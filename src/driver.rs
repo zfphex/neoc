@@ -1833,6 +1833,17 @@ fn compile_multi_files(
     mut diags: DiagBag,
 ) -> Result<CompiledProgram, CompileError> {
     let file_srcs: Vec<&str> = file_srcs_owned.iter().map(|s| s.as_str()).collect();
+    index.std_files = sources
+        .files()
+        .iter()
+        .map(|f| {
+            let name = f.name.as_str();
+            name.starts_with("std/")
+                || name.starts_with("std\\")
+                || name.contains("/std/")
+                || name.contains("\\std\\")
+        })
+        .collect();
     let t_sema = Instant::now();
     index.register_items_multi(&file_srcs, all_items, &mut diags);
     if !diags.has_errors() && index.has_gpu_fns {

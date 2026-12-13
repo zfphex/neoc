@@ -337,8 +337,332 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         }
     }
 
+    // `@ui` auto-skip prologue: snapshots `@state` epochs, `Table[T]` epochs/dirty columns,
+    // and <= 256B `Copy` POD params, skipping the body in O(1) when unchanged.
+    let mut ui_slot_val: Option<ValueId> = None;
+    let mut ui_table_clears: Vec<(ValueId, u64)> = Vec::new();
+    if sig.ui_mode == crate::sema::UiMode::Tracked && sig.ret_ty == TypeId::VOID {
+        let mut state_ptrs: Vec<(ValueId, i32)> = Vec::new();
+        let mut table_ptrs: Vec<(ValueId, u64)> = Vec::new();
+        let mut pod_params: Vec<(ValueId, TypeId, u32)> = Vec::new();
+        let mut state_id_val = lowerer
+            .ir
+            .push_inst(lowerer.cur_bb, IrType::I64, Op::ConstInt(0));
+        let mut got_state_id = false;
+        let mut pod_total: u32 = 0;
+
+        for (pi, p) in sig.params.iter().enumerate().skip(1) {
+            let pval = lowerer.local_vals[pi];
+            if pval == ValueId::NONE {
+                continue;
+            }
+            let pm = index.type_meta(p.ty);
+            match &pm.kind {
+                TypeKind::Struct(sm) if sm.is_state => {
+                    let sh = sm.state_header_offset as i32;
+                    state_ptrs.push((pval, sh));
+                    if !got_state_id {
+                        state_id_val = lowerer.ir.push_inst(
+                            lowerer.cur_bb,
+                            IrType::I64,
+                            Op::Load {
+                                ptr: pval,
+                                offset: sh + 16,
+                            },
+                        );
+                        got_state_id = true;
+                    }
+                }
+                TypeKind::Table(_) => {
+                    let rmask = lowerer
+                        .typed
+                        .table_read_masks
+                        .iter()
+                        .find(|(l, _)| *l == LocalId(pi as u32))
+                        .map(|(_, m)| *m)
+                        .unwrap_or(!0u64);
+                    table_ptrs.push((pval, rmask));
+                }
+                _ if pm.is_copy && pm.size > 0 && pod_total + pm.size <= 256 => {
+                    pod_params.push((pval, p.ty, pod_total));
+                    pod_total += pm.size;
+                }
+                _ => {}
+            }
+        }
+
+        let num_epochs = (state_ptrs.len() + table_ptrs.len()).min(8);
+        let mut force_dirty_64 = lowerer
+            .ir
+            .push_inst(lowerer.cur_bb, IrType::I64, Op::ConstInt(0));
+        let epochs_ptr = if num_epochs > 0 {
+            let ep_slot = lowerer.ir.new_slot((num_epochs as u32) * 8, 8);
+            let ep_p = lowerer
+                .ir
+                .push_inst(lowerer.cur_bb, IrType::Ptr, Op::SlotAddr(ep_slot));
+            let mut ei = 0i32;
+            for &(sp, sh) in &state_ptrs {
+                if ei >= 8 {
+                    break;
+                }
+                let ep = lowerer.ir.push_inst(
+                    lowerer.cur_bb,
+                    IrType::I64,
+                    Op::Load { ptr: sp, offset: sh },
+                );
+                lowerer.ir.push_inst(
+                    lowerer.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: ep_p,
+                        offset: ei * 8,
+                        val: ep,
+                    },
+                );
+                ei += 1;
+            }
+            for &(tp, rmask) in &table_ptrs {
+                if ei >= 8 {
+                    break;
+                }
+                let sep = lowerer.ir.push_inst(
+                    lowerer.cur_bb,
+                    IrType::I64,
+                    Op::Load {
+                        ptr: tp,
+                        offset: crate::runtime::TABLE_STRUCT_EPOCH_OFFSET as i32,
+                    },
+                );
+                lowerer.ir.push_inst(
+                    lowerer.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: ep_p,
+                        offset: ei * 8,
+                        val: sep,
+                    },
+                );
+                let dcols = lowerer.ir.push_inst(
+                    lowerer.cur_bb,
+                    IrType::I64,
+                    Op::Load {
+                        ptr: tp,
+                        offset: crate::runtime::TABLE_DIRTY_COLS_OFFSET as i32,
+                    },
+                );
+                let rmask_v = lowerer
+                    .ir
+                    .push_inst(lowerer.cur_bb, IrType::I64, Op::ConstInt(rmask as i64));
+                let dirty_hit = lowerer
+                    .ir
+                    .push_inst(lowerer.cur_bb, IrType::I64, Op::And(dcols, rmask_v));
+                force_dirty_64 = lowerer
+                    .ir
+                    .push_inst(lowerer.cur_bb, IrType::I64, Op::Or(force_dirty_64, dirty_hit));
+                ei += 1;
+            }
+            ep_p
+        } else {
+            lowerer
+                .ir
+                .push_inst(lowerer.cur_bb, IrType::Ptr, Op::ConstInt(0))
+        };
+
+        let pod_ptr = if pod_total > 0 {
+            let pod_slot = lowerer.ir.new_slot(pod_total, 8);
+            let pod_p = lowerer
+                .ir
+                .push_inst(lowerer.cur_bb, IrType::Ptr, Op::SlotAddr(pod_slot));
+            lowerer.ir.push_inst(
+                lowerer.cur_bb,
+                IrType::Void,
+                Op::MemZero {
+                    dst: pod_p,
+                    size: pod_total,
+                },
+            );
+            for &(pval, pty, off) in &pod_params {
+                if lowerer.typed.is_scalar_ir(index, pty) {
+                    lowerer.ir.push_inst(
+                        lowerer.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: pod_p,
+                            offset: off as i32,
+                            val: pval,
+                        },
+                    );
+                } else {
+                    let dst_p = if off == 0 {
+                        pod_p
+                    } else {
+                        let ov = lowerer
+                            .ir
+                            .push_inst(lowerer.cur_bb, IrType::Ptr, Op::ConstInt(off as i64));
+                        lowerer
+                            .ir
+                            .push_inst(lowerer.cur_bb, IrType::Ptr, Op::Add(pod_p, ov))
+                    };
+                    lowerer.ir.push_inst(
+                        lowerer.cur_bb,
+                        IrType::Void,
+                        Op::Memcpy {
+                            dst: dst_p,
+                            src: pval,
+                            size: index.type_meta(pty).size,
+                        },
+                    );
+                }
+            }
+            pod_p
+        } else {
+            lowerer
+                .ir
+                .push_inst(lowerer.cur_bb, IrType::Ptr, Op::ConstInt(0))
+        };
+
+        let fid_v = lowerer
+            .ir
+            .push_inst(lowerer.cur_bb, IrType::I32, Op::ConstInt(fn_id.0 as i64));
+        let nep_v = lowerer
+            .ir
+            .push_inst(lowerer.cur_bb, IrType::I32, Op::ConstInt(num_epochs as i64));
+        let plen_v = lowerer
+            .ir
+            .push_inst(lowerer.cur_bb, IrType::I32, Op::ConstInt(pod_total as i64));
+        let zero64_fd = lowerer
+            .ir
+            .push_inst(lowerer.cur_bb, IrType::I64, Op::ConstInt(0));
+        let fd_bool = lowerer.ir.push_inst(
+            lowerer.cur_bb,
+            IrType::I8,
+            Op::ICmp(ICmpCond::Ne, force_dirty_64, zero64_fd),
+        );
+        let fd_v = lowerer
+            .ir
+            .push_inst(lowerer.cur_bb, IrType::I32, Op::ZExt(fd_bool));
+        let args = lowerer.ir.push_args(&[
+            fid_v,
+            state_id_val,
+            epochs_ptr,
+            nep_v,
+            pod_ptr,
+            plen_v,
+            fd_v,
+        ]);
+        let slot_idx = lowerer.ir.push_inst(
+            lowerer.cur_bb,
+            IrType::I64,
+            Op::CallRuntime {
+                func: RuntimeFn::UiRegionBegin,
+                args,
+            },
+        );
+        let zero64 = lowerer
+            .ir
+            .push_inst(lowerer.cur_bb, IrType::I64, Op::ConstInt(0));
+        let is_skip = lowerer.ir.push_inst(
+            lowerer.cur_bb,
+            IrType::I8,
+            Op::ICmp(ICmpCond::Slt, slot_idx, zero64),
+        );
+        let skip_bb = lowerer.ir.create_block(&[]);
+        let run_bb = lowerer.ir.create_block(&[]);
+        lowerer.ir.set_term(
+            lowerer.cur_bb,
+            Term::BrIf {
+                cond: is_skip,
+                then_bb: skip_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: run_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+        lowerer.ir.begin_block(skip_bb);
+        lowerer.cur_bb = skip_bb;
+        lowerer.ir.set_term(skip_bb, Term::Ret(ArgRange::EMPTY));
+
+        lowerer.ir.begin_block(run_bb);
+        lowerer.cur_bb = run_bb;
+        // Register `slot_bit = 1 << (slot_idx & 63)` into `@state._region_mask` and `Table.region_mask`
+        if !state_ptrs.is_empty() || !table_ptrs.is_empty() {
+            let m63 = lowerer
+                .ir
+                .push_inst(lowerer.cur_bb, IrType::I64, Op::ConstInt(63));
+            let shift = lowerer
+                .ir
+                .push_inst(lowerer.cur_bb, IrType::I64, Op::And(slot_idx, m63));
+            let one64 = lowerer
+                .ir
+                .push_inst(lowerer.cur_bb, IrType::I64, Op::ConstInt(1));
+            let bit = lowerer
+                .ir
+                .push_inst(lowerer.cur_bb, IrType::I64, Op::Shl(one64, shift));
+            for &(sp, sh) in &state_ptrs {
+                lowerer.ir.push_inst(
+                    lowerer.cur_bb,
+                    IrType::Void,
+                    Op::AtomicOrRelaxed64 {
+                        ptr: sp,
+                        offset: sh + 8,
+                        val: bit,
+                    },
+                );
+            }
+            for &(tp, rmask) in &table_ptrs {
+                lowerer.ir.push_inst(
+                    lowerer.cur_bb,
+                    IrType::Void,
+                    Op::AtomicOrRelaxed64 {
+                        ptr: tp,
+                        offset: crate::runtime::TABLE_REGION_MASK_OFFSET as i32,
+                        val: bit,
+                    },
+                );
+                ui_table_clears.push((tp, rmask));
+            }
+        }
+        ui_slot_val = Some(slot_idx);
+    }
+
     let tail = lowerer.lower_block(body.stmts, true);
     if !lowerer.terminated {
+        for &(tp, rmask) in &ui_table_clears {
+            let dcols = lowerer.ir.push_inst(
+                lowerer.cur_bb,
+                IrType::I64,
+                Op::Load {
+                    ptr: tp,
+                    offset: crate::runtime::TABLE_DIRTY_COLS_OFFSET as i32,
+                },
+            );
+            let clear_m = lowerer
+                .ir
+                .push_inst(lowerer.cur_bb, IrType::I64, Op::ConstInt((!rmask) as i64));
+            let cleared = lowerer
+                .ir
+                .push_inst(lowerer.cur_bb, IrType::I64, Op::And(dcols, clear_m));
+            lowerer.ir.push_inst(
+                lowerer.cur_bb,
+                IrType::Void,
+                Op::Store {
+                    ptr: tp,
+                    offset: crate::runtime::TABLE_DIRTY_COLS_OFFSET as i32,
+                    val: cleared,
+                },
+            );
+        }
+        if let Some(sidx) = ui_slot_val {
+            let r = lowerer.ir.push_args(&[sidx]);
+            lowerer.ir.push_inst(
+                lowerer.cur_bb,
+                IrType::Void,
+                Op::CallRuntime {
+                    func: RuntimeFn::UiRegionEnd,
+                    args: r,
+                },
+            );
+        }
         if lowerer.sret_ptr.is_some() {
             if let Some(tv) = tail {
                 let sz = index.type_meta(sig.ret_ty).size;
@@ -1234,6 +1558,98 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             let sid = self.ast.stmt_ids[start + i];
             last = self.lower_stmt(sid);
+            if !self.terminated && !self.typed.ui_dirty_barriers.is_empty() {
+                for bi in 0..self.typed.ui_dirty_barriers.len() {
+                    let (bsid, lid, col_mask) = self.typed.ui_dirty_barriers[bi];
+                    if bsid != sid {
+                        continue;
+                    }
+                    let ptr = self.local_vals[lid.0 as usize];
+                    if ptr == ValueId::NONE {
+                        continue;
+                    }
+                    let lty = self.typed.locals[lid.0 as usize].ty;
+                    match &self.tmeta(lty).kind {
+                        TypeKind::Struct(sm) if sm.is_state => {
+                            let sh = sm.state_header_offset as i32;
+                            let ep = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::Load { ptr, offset: sh },
+                            );
+                            let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                            let next_ep = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(ep, one));
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store {
+                                    ptr,
+                                    offset: sh,
+                                    val: next_ep,
+                                },
+                            );
+                            let rmask = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::LoadRelaxed64 {
+                                    ptr,
+                                    offset: sh + 8,
+                                },
+                            );
+                            let r = self.ir.push_args(&[rmask]);
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::CallRuntime {
+                                    func: RuntimeFn::UiDirtyMaskOr,
+                                    args: r,
+                                },
+                            );
+                        }
+                        TypeKind::Table(_) => {
+                            let dcols = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::Load {
+                                    ptr,
+                                    offset: crate::runtime::TABLE_DIRTY_COLS_OFFSET as i32,
+                                },
+                            );
+                            let cm = self
+                                .ir
+                                .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(col_mask as i64));
+                            let nd = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Or(dcols, cm));
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store {
+                                    ptr,
+                                    offset: crate::runtime::TABLE_DIRTY_COLS_OFFSET as i32,
+                                    val: nd,
+                                },
+                            );
+                            let rmask = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::LoadRelaxed64 {
+                                    ptr,
+                                    offset: crate::runtime::TABLE_REGION_MASK_OFFSET as i32,
+                                },
+                            );
+                            let r = self.ir.push_args(&[rmask]);
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::CallRuntime {
+                                    func: RuntimeFn::UiDirtyMaskOr,
+                                    args: r,
+                                },
+                            );
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
         if !is_fn_root && !self.terminated {
             if len > 0 && last.is_some() {
@@ -10963,9 +11379,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                 };
-                let fields = match &meta.kind {
-                    TypeKind::Struct(sm) => sm.fields.as_slice(),
-                    _ => &[],
+                let (fields, state_hdr_off) = match &meta.kind {
+                    TypeKind::Struct(sm) => (
+                        sm.fields.as_slice(),
+                        if sm.is_state {
+                            Some(sm.state_header_offset as i32)
+                        } else {
+                            None
+                        },
+                    ),
+                    _ => (&[][..], None),
                 };
                 if let Some(StructSpread::Base(base_expr)) = spread {
                     // Evaluate explicit override expressions first, then copy `base` and overwrite.
@@ -11025,6 +11448,44 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 },
                             );
                         }
+                    }
+                    if let Some(sh_off) = state_hdr_off {
+                        let ep = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load {
+                                ptr,
+                                offset: sh_off,
+                            },
+                        );
+                        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                        let next_ep = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(ep, one));
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr,
+                                offset: sh_off,
+                                val: next_ep,
+                            },
+                        );
+                        let rmask = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::LoadRelaxed64 {
+                                ptr,
+                                offset: sh_off + 8,
+                            },
+                        );
+                        let r = self.ir.push_args(&[rmask]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::UiDirtyMaskOr,
+                                args: r,
+                            },
+                        );
                     }
                     return ptr;
                 }
@@ -11212,6 +11673,45 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             }
                         }
                     }
+                }
+                if let Some(sh_off) = state_hdr_off {
+                    let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                    let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr,
+                            offset: sh_off,
+                            val: one,
+                        },
+                    );
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::StoreRelaxed64 {
+                            ptr,
+                            offset: sh_off + 8,
+                            val: zero,
+                        },
+                    );
+                    let sid = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::CallRuntime {
+                            func: RuntimeFn::NextStateId,
+                            args: ArgRange::EMPTY,
+                        },
+                    );
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr,
+                            offset: sh_off + 16,
+                            val: sid,
+                        },
+                    );
                 }
                 ptr
             }

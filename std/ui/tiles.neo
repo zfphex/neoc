@@ -5,6 +5,13 @@ use ui.schema
 const TILE_SHIFT: u32 = 5
 const TILE_SIZE: u32  = 32
 
+struct HitRect:
+    x:         f32 = 0.0
+    y:         f32 = 0.0
+    w:         f32 = 0.0
+    h:         f32 = 0.0
+    widget_id: u32 = 0
+
 struct TileGrid:
     width:       u32
     height:      u32
@@ -16,6 +23,9 @@ struct TileGrid:
     tile_counts: Vec[u32]
     tile_offs:   Vec[u32]
     tile_prims:  Vec[u32]
+    hit_counts:  Vec[u32]
+    hit_offs:    Vec[u32]
+    hit_prims:   Vec[u32]
 
 fn tile_grid_new(w: u32, h: u32) -> TileGrid:
     cols = (w + 31) >> 5
@@ -31,12 +41,17 @@ fn tile_grid_new(w: u32, h: u32) -> TileGrid:
 
     mut tile_counts = Vec[u32]()
     mut tile_offs = Vec[u32]()
+    mut hit_counts = Vec[u32]()
+    mut hit_offs = Vec[u32]()
     i = 0
     loop i < nt:
         tile_counts.push(0)
         tile_offs.push(0)
+        hit_counts.push(0)
+        hit_offs.push(0)
         i += 1
     tile_offs.push(0)
+    hit_offs.push(0)
 
     return TileGrid(
         width: w,
@@ -49,6 +64,9 @@ fn tile_grid_new(w: u32, h: u32) -> TileGrid:
         tile_counts: tile_counts,
         tile_offs: tile_offs,
         tile_prims: Vec[u32](),
+        hit_counts: hit_counts,
+        hit_offs: hit_offs,
+        hit_prims: Vec[u32](),
     )
 
 fn tile_grid_resize(mut g: TileGrid, w: u32, h: u32):
@@ -67,12 +85,17 @@ fn tile_grid_resize(mut g: TileGrid, w: u32, h: u32):
         i += 1
     g.tile_counts.clear()
     g.tile_offs.clear()
+    g.hit_counts.clear()
+    g.hit_offs.clear()
     i = 0
     loop i < g.num_tiles:
         g.tile_counts.push(0)
         g.tile_offs.push(0)
+        g.hit_counts.push(0)
+        g.hit_offs.push(0)
         i += 1
     g.tile_offs.push(0)
+    g.hit_offs.push(0)
 
 fn tile_grid_mark_all_dirty(mut g: TileGrid):
     mut i: u64 = 0
@@ -234,3 +257,124 @@ fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
                         tx += 1
                     ty += 1
         pi += 1
+
+# Bins interactive hit rects into 32x32 tile lists for O(1)-tile mouse hit-testing.
+fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):
+    mut i: u64 = 0
+    loop i < g.hit_counts.len:
+        g.hit_counts[i] = 0
+        i += 1
+
+    hcount = hits.count as u32
+    if hcount == 0 || g.num_tiles == 0:
+        g.hit_prims.clear()
+        return
+
+    mut hi: u32 = 0
+    loop hi < hcount:
+        hx = hits.x[hi as u64]
+        hy = hits.y[hi as u64]
+        hw = hits.w[hi as u64]
+        hh = hits.h[hi as u64]
+        if hw > 0.0 && hh > 0.0:
+            mut x0 = hx as i32
+            mut y0 = hy as i32
+            mut x1 = (hx + hw + 1.0) as i32
+            mut y1 = (hy + hh + 1.0) as i32
+            if x0 < 0:
+                x0 = 0
+            if y0 < 0:
+                y0 = 0
+            if x1 > (g.width as i32):
+                x1 = g.width as i32
+            if y1 > (g.height as i32):
+                y1 = g.height as i32
+            if x1 > x0 && y1 > y0:
+                tx0 = (x0 as u32) >> 5
+                ty0 = (y0 as u32) >> 5
+                tx1 = ((x1 - 1) as u32) >> 5
+                ty1 = ((y1 - 1) as u32) >> 5
+                mut ty = ty0
+                loop ty <= ty1:
+                    row_base = ty * g.cols
+                    mut tx = tx0
+                    loop tx <= tx1:
+                        tidx = (row_base + tx) as u64
+                        g.hit_counts[tidx] = g.hit_counts[tidx] + 1
+                        tx += 1
+                    ty += 1
+        hi += 1
+
+    mut total: u32 = 0
+    mut ti: u64 = 0
+    nt = g.num_tiles as u64
+    loop ti < nt:
+        g.hit_offs[ti] = total
+        total += g.hit_counts[ti]
+        g.hit_counts[ti] = g.hit_offs[ti]
+        ti += 1
+
+    g.hit_prims.resize(total as u64, 0)
+
+    hi = 0
+    loop hi < hcount:
+        hx = hits.x[hi as u64]
+        hy = hits.y[hi as u64]
+        hw = hits.w[hi as u64]
+        hh = hits.h[hi as u64]
+        if hw > 0.0 && hh > 0.0:
+            mut x0 = hx as i32
+            mut y0 = hy as i32
+            mut x1 = (hx + hw + 1.0) as i32
+            mut y1 = (hy + hh + 1.0) as i32
+            if x0 < 0:
+                x0 = 0
+            if y0 < 0:
+                y0 = 0
+            if x1 > (g.width as i32):
+                x1 = g.width as i32
+            if y1 > (g.height as i32):
+                y1 = g.height as i32
+            if x1 > x0 && y1 > y0:
+                tx0 = (x0 as u32) >> 5
+                ty0 = (y0 as u32) >> 5
+                tx1 = ((x1 - 1) as u32) >> 5
+                ty1 = ((y1 - 1) as u32) >> 5
+                mut ty = ty0
+                loop ty <= ty1:
+                    row_base = ty * g.cols
+                    mut tx = tx0
+                    loop tx <= tx1:
+                        tidx = (row_base + tx) as u64
+                        dst = g.hit_counts[tidx]
+                        g.hit_prims[dst as u64] = hi
+                        g.hit_counts[tidx] = dst + 1
+                        tx += 1
+                    ty += 1
+        hi += 1
+
+# Single-tile O(k) hit-test at (mx, my). Returns top-most widget_id or 0 if none.
+fn tile_hit_test(g: TileGrid, hits: Table[HitRect], mx: f32, my: f32) -> u32:
+    if mx < 0.0 || my < 0.0 || mx >= (g.width as f32) || my >= (g.height as f32):
+        return 0
+    tx = (mx as u32) >> 5
+    ty = (my as u32) >> 5
+    tidx = (ty * g.cols + tx) as u64
+    if tidx >= g.hit_offs.len:
+        return 0
+    start = g.hit_offs[tidx]
+    end = g.hit_counts[tidx]
+    if start >= end:
+        return 0
+    mut hit_id: u32 = 0
+    mut bi = start
+    loop bi < end:
+        hi = g.hit_prims[bi as u64] as u64
+        hx = hits.x[hi]
+        hy = hits.y[hi]
+        hw = hits.w[hi]
+        hh = hits.h[hi]
+        if mx >= hx && mx < hx + hw && my >= hy && my < hy + hh:
+            hit_id = hits.widget_id[hi]
+        bi += 1
+    return hit_id

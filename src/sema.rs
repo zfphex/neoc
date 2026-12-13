@@ -183,6 +183,8 @@ pub struct StructMeta {
     pub repr_c: bool,
     pub is_simd: bool,
     pub is_swizzle: bool,
+    pub is_state: bool,
+    pub state_header_offset: u32,
     pub simd_lane: Option<TypeId>,
     pub simd_lanes: u8,
     pub drop_fn: Option<FnId>,
@@ -319,6 +321,14 @@ impl CodegenContracts {
     }
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum UiMode {
+    #[default]
+    None,
+    Tracked,
+    Always,
+}
+
 #[derive(Clone, Debug)]
 pub struct FnSig {
     pub id: FnId,
@@ -333,6 +343,8 @@ pub struct FnSig {
     pub is_inline_always: bool,
     pub is_offthread: bool,
     pub requires_offthread: bool,
+    pub ui_mode: UiMode,
+    pub allow_ui_untracked: bool,
     pub inline_body: Option<std::sync::Arc<InlineBody>>,
     pub profile_tag: Option<String>,
     pub test_name: Option<String>,
@@ -365,6 +377,7 @@ pub struct ProgramIndex {
     /// Multi-package Go-style import tables (`items.use.package`, `items.use.forms`).
     pub multi_package: bool,
     pub file_pkgs: Vec<PackageId>,
+    pub std_files: Vec<bool>,
     pub file_import_entries: Vec<(SymId, PackageId)>,
     pub file_import_ranges: Vec<(u32, u32)>,
     pub type_pkgs: Vec<PackageId>,
@@ -468,6 +481,7 @@ impl ProgramIndex {
             method_by_key: FxHashMap::default(),
             multi_package: false,
             file_pkgs: Vec::new(),
+            std_files: Vec::new(),
             file_import_entries: Vec::new(),
             file_import_ranges: Vec::new(),
             type_pkgs: vec![PackageId::GLOBAL; 18],
@@ -536,6 +550,11 @@ impl ProgramIndex {
         self.pkg_types.clear();
         self.pkg_fns.clear();
         self.pkg_consts.clear();
+    }
+
+    #[inline]
+    pub fn is_std_file(&self, f: FileId) -> bool {
+        self.std_files.get(f.0 as usize).copied().unwrap_or(false)
     }
 
     #[inline]
@@ -1175,17 +1194,27 @@ impl ProgramIndex {
                     let repr_c = has_attr_arg(&s.attrs, &self.interner, "repr", Some("c"));
                     let is_simd = has_attr_arg(&s.attrs, &self.interner, "simd", None);
                     let is_swizzle = has_attr_arg(&s.attrs, &self.interner, "swizzle", None);
+                    let is_state = has_attr_arg(&s.attrs, &self.interner, "state", None);
                     let has_drop = find_attr_ident(&s.attrs, &self.interner, "drop").is_some();
+                    if is_state && (repr_c || is_simd) {
+                        diags.error(
+                            s.span,
+                            "ui.state.layout",
+                            "`@state` cannot be combined with `@repr(c)` or `@simd`",
+                        );
+                    }
                     self.types.push(TypeMeta {
                         name: s.name,
                         size: 0,
                         align: 1,
-                        is_copy: !has_drop,
+                        is_copy: !has_drop && !is_state,
                         kind: TypeKind::Struct(StructMeta {
                             fields: Vec::new(),
                             repr_c,
                             is_simd,
                             is_swizzle,
+                            is_state,
+                            state_header_offset: 0,
                             simd_lane: None,
                             simd_lanes: 0,
                             drop_fn: None,
@@ -1574,6 +1603,46 @@ impl ProgramIndex {
                     }
                     let allow_set_collision =
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
+                    let allow_ui_untracked =
+                        has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("ui_untracked"));
+                    let ui_mode = if has_attr_arg(&hdr.attrs, &self.interner, "ui", Some("always")) {
+                        UiMode::Always
+                    } else if has_attr_arg(&hdr.attrs, &self.interner, "ui", None) {
+                        UiMode::Tracked
+                    } else {
+                        UiMode::None
+                    };
+                    if ui_mode != UiMode::None {
+                        let first_ok = params.first().is_some_and(|p| {
+                            p.mode == ParamMode::Mut
+                                && matches!(self.type_meta(p.ty).kind, TypeKind::Struct(_))
+                        });
+                        if !first_ok {
+                            diags.error(
+                                hdr.header_span,
+                                "ui.fn.sig",
+                                "`@ui` function must take `mut ui: Ui` (mutable struct) as its first parameter",
+                            );
+                        }
+                        if ui_mode == UiMode::Tracked {
+                            for p in params.iter().skip(1) {
+                                let pm = self.type_meta(p.ty);
+                                if let TypeKind::Struct(sm) = &pm.kind {
+                                    if !sm.is_state && (!pm.is_copy || pm.size > 256) {
+                                        diags.error(
+                                            p.span,
+                                            "ui.param.state",
+                                            format!(
+                                                "`@ui` parameter `{}` is a non-Copy or > 256-byte struct ({} B); mark the struct `@state`",
+                                                self.interner.resolve(p.name),
+                                                pm.size
+                                            ),
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
                     let is_inline_always =
                         has_attr_arg(&hdr.attrs, &self.interner, "inline", None);
                     let is_offthread =
@@ -1600,7 +1669,9 @@ impl ProgramIndex {
                     }
                     let is_c_abi = has_attr_arg(&hdr.attrs, &self.interner, "extern", None);
                     if is_c_abi {
-                        if self.profile == CompileProfile::Sandbox {
+                        if self.profile == CompileProfile::Sandbox
+                            && !self.is_std_file(hdr.header_span.file)
+                        {
                             diags.error(
                                 hdr.header_span,
                                 "ffi.profiles",
@@ -1704,6 +1775,8 @@ impl ProgramIndex {
                         is_inline_always,
                         is_offthread,
                         requires_offthread,
+                        ui_mode,
+                        allow_ui_untracked,
                         inline_body,
                         profile_tag,
                         test_name,
@@ -1758,7 +1831,7 @@ impl ProgramIndex {
                     }
                 }
                 TopItem::ExternBlock(fns, sp) => {
-                    if self.profile == CompileProfile::Sandbox {
+                    if self.profile == CompileProfile::Sandbox && !self.is_std_file(sp.file) {
                         diags.error(
                             *sp,
                             "ffi.profiles",
@@ -1816,6 +1889,8 @@ impl ProgramIndex {
                             is_inline_always: false,
                             is_offthread: false,
                             requires_offthread: false,
+                            ui_mode: UiMode::None,
+                            allow_ui_untracked: false,
                             inline_body: None,
                             profile_tag: None,
                             test_name: None,
@@ -2366,6 +2441,7 @@ impl ProgramIndex {
                     }
                     TypeKind::Struct(sm) if !sm.is_simd => {
                         let repr_c = sm.repr_c;
+                        let is_state = sm.is_state;
                         let mut fields = sm.fields.clone();
                         if !repr_c {
                             fields.sort_by(|a, b| {
@@ -2376,7 +2452,7 @@ impl ProgramIndex {
                         }
                         let mut offset = 0u32;
                         let mut max_align = 1u32;
-                        let mut is_copy = self.types[ti].is_copy;
+                        let mut is_copy = self.types[ti].is_copy && !is_state;
                         for f in &mut fields {
                             let fm = &self.types[f.ty.0 as usize];
                             max_align = max_align.max(fm.align);
@@ -2385,10 +2461,17 @@ impl ProgramIndex {
                             offset += fm.size;
                             is_copy &= fm.is_copy;
                         }
-                        let total_size = align_up(offset, max_align);
+                        let (state_header_offset, total_size) = if is_state {
+                            max_align = max_align.max(8);
+                            let sh_off = align_up(offset, 8);
+                            (sh_off, align_up(sh_off + 24, max_align))
+                        } else {
+                            (0, align_up(offset, max_align))
+                        };
                         let layout_changed = self.types[ti].size != total_size
                             || self.types[ti].align != max_align
                             || self.types[ti].is_copy != is_copy
+                            || sm.state_header_offset != state_header_offset
                             || sm.fields.len() != fields.len()
                             || sm
                                 .fields
@@ -2402,6 +2485,7 @@ impl ProgramIndex {
                             meta.is_copy = is_copy;
                             if let TypeKind::Struct(sm_mut) = &mut meta.kind {
                                 sm_mut.fields = fields;
+                                sm_mut.state_header_offset = state_header_offset;
                             }
                             changed = true;
                         }
@@ -3428,7 +3512,9 @@ impl ProgramIndex {
                         t
                     }
                     "Ptr" if arg_tids.len() == 1 => {
-                        if self.profile == CompileProfile::Sandbox {
+                        if self.profile == CompileProfile::Sandbox
+                            && !self.is_std_file(tr.span.file)
+                        {
                             diags.error(
                                 tr.span,
                                 "ffi.profiles",
@@ -3571,10 +3657,16 @@ impl ProgramIndex {
         span: Span,
         diags: &mut DiagBag,
     ) {
-        let (repr_c, is_simd, is_swizzle, already_non_copy) = {
+        let (repr_c, is_simd, is_swizzle, is_state, already_non_copy) = {
             let m = &self.types[tid.0 as usize];
             match &m.kind {
-                TypeKind::Struct(sm) => (sm.repr_c, sm.is_simd, sm.is_swizzle, !m.is_copy),
+                TypeKind::Struct(sm) => (
+                    sm.repr_c,
+                    sm.is_simd,
+                    sm.is_swizzle,
+                    sm.is_state,
+                    !m.is_copy,
+                ),
                 _ => return,
             }
         };
@@ -3598,7 +3690,15 @@ impl ProgramIndex {
             offset += fm.size;
             is_copy &= fm.is_copy;
         }
-        let mut total_size = align_up(offset, max_align);
+        let mut state_header_offset = 0u32;
+        let mut total_size = if is_state {
+            is_copy = false;
+            max_align = max_align.max(8);
+            state_header_offset = align_up(offset, 8);
+            align_up(state_header_offset + 24, max_align)
+        } else {
+            align_up(offset, max_align)
+        };
 
         let mut simd_lane = None;
         let mut simd_lanes = 0u8;
@@ -3660,6 +3760,7 @@ impl ProgramIndex {
         meta.is_copy = is_copy;
         if let TypeKind::Struct(sm) = &mut meta.kind {
             sm.fields = fields;
+            sm.state_header_offset = state_header_offset;
             sm.simd_lane = simd_lane;
             sm.simd_lanes = simd_lanes;
         }
@@ -5336,6 +5437,10 @@ pub struct TypedBody {
     pub simd_plans: Vec<SimdLoopPlan>,
     /// Compile-time reflection strings referenced by `ResolvedCall::ComptimeStr(idx)` / `FieldsOfName(idx)`.
     pub comptime_strs: Vec<String>,
+    /// Per-`Table[T]` parameter column read bitmasks collected inside `@ui` functions (`AUTO_READ_MASK`).
+    pub table_read_masks: Vec<(LocalId, u64)>,
+    /// Hoisted UI dirty write barriers: `(after_stmt, root_local, table_col_mask)`.
+    pub ui_dirty_barriers: Vec<(StmtId, LocalId, u64)>,
     /// Static unrolling plans for `loop field in fields_of(...):` (`refl.unroll`).
     pub fields_of_plans: Vec<FieldsOfPlan>,
 }
@@ -5359,6 +5464,8 @@ impl TypedBody {
         self.extra_types.clear();
         self.simd_plans.clear();
         self.comptime_strs.clear();
+        self.table_read_masks.clear();
+        self.ui_dirty_barriers.clear();
         self.fields_of_plans.clear();
     }
 
@@ -5592,6 +5699,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
         active_simd: None,
         unsafe_depth: 0,
         fields_of_stack: Vec::new(),
+        pending_barriers: Vec::new(),
         diags,
     };
 
@@ -5665,6 +5773,7 @@ struct BodyChecker<'a, I: SymInterner> {
     active_simd: Option<ActiveSimdLoop>,
     unsafe_depth: u32,
     fields_of_stack: Vec<ActiveFieldsOfCheck>,
+    pending_barriers: Vec<(LocalId, u64)>,
     diags: &'a mut DiagBag,
 }
 
@@ -6663,7 +6772,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.intern_local_type(TypeKind::Tuple(vec![w, r]), 16, 8, false)
                     }
                     "Ptr" if arg_tids.len() == 1 => {
-                        if self.index.profile == CompileProfile::Sandbox {
+                        if self.index.profile == CompileProfile::Sandbox
+                            && !self.index.is_std_file(tr.span.file)
+                        {
                             self.diags.error(
                                 tr.span,
                                 "ffi.profiles",
@@ -6724,10 +6835,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let start = stmts.start as usize;
         let len = stmts.len as usize;
         let mut last_ty = TypeId::VOID;
+        let b_mark = self.pending_barriers.len();
         for i in 0..len {
             let sid = self.ast.stmt_ids[start + i];
             let is_last = i + 1 == len;
             last_ty = self.check_stmt(sid, if is_last { expected_tail } else { None });
+            if self.loop_depth == 0
+                && self.pending_barriers.len() > b_mark
+                && !matches!(self.ast.stmt(sid).kind, StmtKind::Return(_))
+            {
+                let drained: Vec<(LocalId, u64)> = self.pending_barriers.drain(b_mark..).collect();
+                for (lid, mask) in drained {
+                    if let Some(ex) = self
+                        .out
+                        .ui_dirty_barriers
+                        .iter_mut()
+                        .find(|(s, l, _)| *s == sid && *l == lid)
+                    {
+                        ex.2 |= mask;
+                    } else {
+                        self.out.ui_dirty_barriers.push((sid, lid, mask));
+                    }
+                }
+            }
         }
         self.scopes.truncate(mark);
         if !self.borrows.is_empty() {
@@ -8200,7 +8330,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "`unsafe:` blocks are forbidden inside `simd loop`",
                     );
                 }
-                if self.index.profile == CompileProfile::Sandbox {
+                if self.index.profile == CompileProfile::Sandbox
+                    && !self.index.is_std_file(span.file)
+                {
                     self.diags.error(
                         span,
                         "ffi.profiles",
@@ -8614,9 +8746,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 ResolvedField::TableCol { col_idx, .. } => {
                     is_col_write = true;
+                    let bit = 1u64 << (col_idx & 63);
+                    if let Some((root_lid, _)) = self.resolve_place(target) {
+                        self.pending_barriers.push((root_lid, bit));
+                    }
                     if self.track_accesses {
                         if let Some(last) = self.accesses.last_mut() {
-                            let bit = 1u64 << (col_idx & 63);
                             if is_plain_assign {
                                 last.2 &= !bit;
                             }
@@ -8683,6 +8818,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_not_moved(lid, span);
             }
             self.check_borrow_conflict(lid, field, true, span);
+            let root_ty = self.out.locals[lid.0 as usize].ty;
+            if matches!(&self.tmeta(root_ty).kind, TypeKind::Struct(sm) if sm.is_state) {
+                self.pending_barriers.push((lid, 0));
+            }
             if self.track_accesses && !is_col_write {
                 self.accesses.push((
                     lid,
@@ -9508,7 +9647,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "`unsafe:` expressions are forbidden inside `simd loop`",
                     );
                 }
-                if self.index.profile == CompileProfile::Sandbox {
+                if self.index.profile == CompileProfile::Sandbox
+                    && !self.index.is_std_file(span.file)
+                {
                     self.diags.error(
                         span,
                         "ffi.profiles",
@@ -10507,6 +10648,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             _ => None,
         };
         if let Some((rf, rty)) = found_res {
+            if self.sig.ui_mode == UiMode::Tracked {
+                if let ResolvedField::TableCol { col_idx, .. } = rf {
+                    if let Some((lid, _)) = self.resolve_place(base) {
+                        let bit = 1u64 << (col_idx & 63);
+                        if let Some(ex) = self.out.table_read_masks.iter_mut().find(|(l, _)| *l == lid)
+                        {
+                            ex.1 |= bit;
+                        } else {
+                            self.out.table_read_masks.push((lid, bit));
+                        }
+                    }
+                }
+            }
             self.out.field_targets[eid.0 as usize] = rf;
             return rty;
         }
@@ -13543,7 +13697,26 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
                 return res_ty;
             }
+            if name == "ui_frame_begin" {
+                self.out.call_targets[eid.0 as usize] =
+                    ResolvedCall::Runtime(RuntimeFn::UiFrameBegin);
+                return TypeId::U64;
+            }
+            if name == "ui_region_reset" {
+                self.out.call_targets[eid.0 as usize] =
+                    ResolvedCall::Runtime(RuntimeFn::UiRegionReset);
+                return TypeId::VOID;
+            }
             if let Some(rt) = lookup_clock_intrinsic(name) {
+                if self.sig.ui_mode == UiMode::Tracked && !self.sig.allow_ui_untracked {
+                    self.diags.warning(
+                        span,
+                        "ui.purity",
+                        format!(
+                            "untracked `{name}()` call inside `@ui` function; use `@ui(always)` or `@allow(ui_untracked)`"
+                        ),
+                    );
+                }
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
                 return if rt == RuntimeFn::ClockSeconds {
                     TypeId::F64
@@ -14011,6 +14184,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     match mode {
                         ParamMode::Own => self.consume_expr(a.expr),
                         ParamMode::Mut => {
+                            let root_ty = self.out.locals[lid.0 as usize].ty;
+                            match &self.tmeta(root_ty).kind {
+                                TypeKind::Struct(sm) if sm.is_state => {
+                                    self.pending_barriers.push((lid, 0));
+                                }
+                                TypeKind::Table(_) => {
+                                    self.pending_barriers.push((lid, !0u64));
+                                }
+                                _ => {}
+                            }
                             if !self.out.locals[lid.0 as usize].is_mut {
                                 let loc = self.out.locals[lid.0 as usize];
                                 let lname = self.interner.resolve_sym(loc.name).to_string();
@@ -14171,6 +14354,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 "non-inlinable function calls are forbidden inside `simd loop`",
             );
         }
+        if target_sig.is_extern
+            && self.sig.ui_mode == UiMode::Tracked
+            && !self.sig.allow_ui_untracked
+        {
+            self.diags.warning(
+                span,
+                "ui.purity",
+                "untracked `extern:` call inside `@ui` function; use `@ui(always)` or `@allow(ui_untracked)`",
+            );
+        }
         if target_sig.is_extern && self.unsafe_depth == 0 {
             self.diags.error(
                 span,
@@ -14266,6 +14459,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     match p.mode {
                         ParamMode::Own => self.consume_expr(aexpr),
                         ParamMode::Mut => {
+                            if target_sig.ui_mode == UiMode::None {
+                                let root_ty = self.out.locals[lid.0 as usize].ty;
+                                match &self.tmeta(root_ty).kind {
+                                    TypeKind::Struct(sm) if sm.is_state => {
+                                        self.pending_barriers.push((lid, 0));
+                                    }
+                                    TypeKind::Table(_) => {
+                                        self.pending_barriers.push((lid, !0u64));
+                                    }
+                                    _ => {}
+                                }
+                            }
                             if !self.out.locals[lid.0 as usize].is_mut {
                                 let loc = self.out.locals[lid.0 as usize];
                                 let lname = self.interner.resolve_sym(loc.name).to_string();

@@ -491,6 +491,13 @@ pub struct TableSlot {
 #[unsafe(no_mangle)]
 pub static NEO_UI_DIRTY_MASK: AtomicU64 = AtomicU64::new(0);
 
+static NEO_NEXT_STATE_ID: AtomicU64 = AtomicU64::new(1);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_next_state_id() -> u64 {
+    NEO_NEXT_STATE_ID.fetch_add(1, Ordering::Relaxed)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_ui_dirty_mask_take() -> u64 {
     NEO_UI_DIRTY_MASK.swap(0, Ordering::Relaxed)
@@ -501,6 +508,160 @@ pub extern "C" fn rt_ui_dirty_mask_or(bits: u64) {
     if bits != 0 {
         NEO_UI_DIRTY_MASK.fetch_or(bits, Ordering::Relaxed);
     }
+}
+
+struct UiRegionEntry {
+    fn_id: u32,
+    state_id: u64,
+    subtree_mask: u64,
+    epochs: [u64; 8],
+    num_epochs: u8,
+    pod_bytes: [u8; 256],
+    pod_len: u16,
+    valid: bool,
+}
+
+struct UiRegionCache {
+    frame_dirty_mask: u64,
+    slots: Vec<UiRegionEntry>,
+    parent_stack: Vec<usize>,
+}
+
+thread_local! {
+    static UI_REGION_CACHE: std::cell::UnsafeCell<UiRegionCache> = const {
+        std::cell::UnsafeCell::new(UiRegionCache {
+            frame_dirty_mask: 0,
+            slots: Vec::new(),
+            parent_stack: Vec::new(),
+        })
+    };
+}
+
+/// Snapshots and clears `NEO_UI_DIRTY_MASK` for the upcoming UI frame.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ui_frame_begin() -> u64 {
+    let mask = NEO_UI_DIRTY_MASK.swap(0, Ordering::Relaxed);
+    UI_REGION_CACHE.with(|cell| unsafe {
+        let c = &mut *cell.get();
+        c.frame_dirty_mask = mask;
+        c.parent_stack.clear();
+    });
+    mask
+}
+
+/// Resets the thread-local `@ui` region cache and global dirty mask (for tests / window recreation).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ui_region_reset() {
+    NEO_UI_DIRTY_MASK.store(0, Ordering::Relaxed);
+    UI_REGION_CACHE.with(|cell| unsafe {
+        let c = &mut *cell.get();
+        c.frame_dirty_mask = 0;
+        c.slots.clear();
+        c.parent_stack.clear();
+    });
+}
+
+/// `@ui` function prologue check.
+/// Returns `-1` when the region is clean and can be skipped, or `slot_idx >= 0` when it must run.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ui_region_begin(
+    fn_id: u32,
+    state_id: u64,
+    epochs_ptr: *const u64,
+    num_epochs: u32,
+    pod_ptr: *const u8,
+    pod_len: u32,
+    force_dirty: u32,
+) -> i64 {
+    UI_REGION_CACHE.with(|cell| unsafe {
+        let c = &mut *cell.get();
+        let n_ep = (num_epochs as usize).min(8);
+        let epochs = if n_ep > 0 && !epochs_ptr.is_null() {
+            std::slice::from_raw_parts(epochs_ptr, n_ep)
+        } else {
+            &[]
+        };
+        let n_pod = (pod_len as usize).min(256);
+        let pod = if n_pod > 0 && !pod_ptr.is_null() {
+            std::slice::from_raw_parts(pod_ptr, n_pod)
+        } else {
+            &[]
+        };
+
+        let mut found: Option<usize> = None;
+        for (i, s) in c.slots.iter().enumerate() {
+            if s.fn_id == fn_id && s.state_id == state_id {
+                found = Some(i);
+                break;
+            }
+        }
+
+        let slot_idx = match found {
+            Some(i) => i,
+            None => {
+                let idx = c.slots.len();
+                c.slots.push(UiRegionEntry {
+                    fn_id,
+                    state_id,
+                    subtree_mask: 1u64 << (idx & 63),
+                    epochs: [0; 8],
+                    num_epochs: 0,
+                    pod_bytes: [0; 256],
+                    pod_len: 0,
+                    valid: false,
+                });
+                idx
+            }
+        };
+
+        let slot_bit = 1u64 << (slot_idx & 63);
+        let entry = &mut c.slots[slot_idx];
+        let sub_mask = entry.subtree_mask;
+
+        // Propagate this slot's subtree mask up into parent
+        if let Some(&parent_idx) = c.parent_stack.last() {
+            c.slots[parent_idx].subtree_mask |= sub_mask | slot_bit;
+        }
+
+        let entry = &mut c.slots[slot_idx];
+        let child_dirty = (c.frame_dirty_mask & (entry.subtree_mask & !slot_bit)) != 0;
+        if entry.valid
+            && force_dirty == 0
+            && !child_dirty
+            && entry.num_epochs as usize == n_ep
+            && entry.pod_len as usize == n_pod
+            && &entry.epochs[..n_ep] == epochs
+            && &entry.pod_bytes[..n_pod] == pod
+        {
+            return -1;
+        }
+
+        entry.epochs[..n_ep].copy_from_slice(epochs);
+        entry.num_epochs = n_ep as u8;
+        entry.pod_bytes[..n_pod].copy_from_slice(pod);
+        entry.pod_len = n_pod as u16;
+        entry.valid = true;
+        entry.subtree_mask |= slot_bit;
+
+        c.parent_stack.push(slot_idx);
+        slot_idx as i64
+    })
+}
+
+/// `@ui` function epilogue: pops parent region stack and propagates child subtree bits upward.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_ui_region_end(slot_idx: i64) {
+    if slot_idx < 0 {
+        return;
+    }
+    UI_REGION_CACHE.with(|cell| unsafe {
+        let c = &mut *cell.get();
+        c.parent_stack.pop();
+        let child_mask = c.slots[slot_idx as usize].subtree_mask;
+        if let Some(&parent_idx) = c.parent_stack.last() {
+            c.slots[parent_idx].subtree_mask |= child_mask;
+        }
+    });
 }
 
 /// Byte offsets of UI dirty-tracking fields inside `NeoTableHeader`.

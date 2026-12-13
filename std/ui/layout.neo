@@ -15,6 +15,16 @@ const ALIGN_END: u32          = 2
 
 const TIER1_SIMD_THRESHOLD: u32 = 64
 
+struct ScrollState:
+    offset_y:   f32 = 0.0
+    velocity_y: f32 = 0.0
+    row_h:      f32 = 28.0
+
+struct VirtualRange:
+    first:   u64 = 0
+    end:     u64 = 0
+    sub_off: f32 = 0.0
+
 struct LayoutFrame:
     dir:         u32 = 0
     align_x:     u32 = 0
@@ -50,6 +60,11 @@ struct Ui:
     stack:        Vec[LayoutFrame]
     prev_x:       Vec[f32]
     prev_y:       Vec[f32]
+    hits:         Table[HitRect]
+    hovered_id:   u32
+    hover_cursor: u32
+    hover_vals:   Vec[f32]
+    anim_active:  bool
 
 fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
     mut ui = Ui(
@@ -69,6 +84,11 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         stack: Vec[LayoutFrame](),
         prev_x: Vec[f32](),
         prev_y: Vec[f32](),
+        hits: Table[HitRect](),
+        hovered_id: 0,
+        hover_cursor: 0,
+        hover_vals: Vec[f32](),
+        anim_active: false,
     )
     ui.anims.push(AnimSlot(..default))
     return ui
@@ -92,7 +112,10 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
         si += 1
 
     ui.prims.clear()
+    ui.hits.clear()
     ui.group_xforms.clear()
+    ui.hover_cursor = 0
+    ui.anim_active = false
     ui.stack.clear()
     ui.stack.push(LayoutFrame(
         dir: LAYOUT_FLOW_DOWN,
@@ -246,6 +269,57 @@ fn ui_end_frame(mut ui: Ui):
         pi += 1
 
     tile_grid_bin_dirty(mut ui.tiles, ui.prims)
+    tile_grid_bin_hits(mut ui.tiles, ui.hits)
+
+# Fast idle gate: runs single-tile hit-test and checks global dirty mask.
+# Returns `true` when the frame is completely idle (0 `@ui` regions need to run).
+fn ui_idle_check(mut ui: Ui, mx: f32, my: f32, mclick: bool) -> bool:
+    new_hover = tile_hit_test(ui.tiles, ui.hits, mx, my)
+    dirty_mask = ui_frame_begin()
+    if !mclick && !ui.anim_active && dirty_mask == 0 && new_hover == ui.hovered_id:
+        return true
+    ui.hovered_id = new_hover
+    return false
+
+# Region-local positional hover fade helper (zero widget IDs, zero prop-drilling).
+fn ui_hover_t(mut ui: Ui, speed: f32, dt: f32, hovered: bool) -> f32:
+    idx = ui.hover_cursor as u64
+    ui.hover_cursor += 1
+    loop ui.hover_vals.len <= idx:
+        ui.hover_vals.push(0.0)
+    mut t = ui.hover_vals[idx]
+    step = speed * dt
+    if hovered:
+        if t < 1.0:
+            t += step
+            if t > 1.0:
+                t = 1.0
+            ui.anim_active = true
+    else:
+        if t > 0.0:
+            t -= step
+            if t < 0.0:
+                t = 0.0
+            ui.anim_active = true
+    ui.hover_vals[idx] = t
+    return t
+
+# Virtual list visible-row window + sub-row offset (sub-row scrolling mutates only AnimSlot).
+fn ui_virtual_list_range(scroll: ScrollState, count: u64, viewport_h: f32) -> VirtualRange:
+    if count == 0 || scroll.row_h <= 0.0:
+        return VirtualRange(first: 0, end: 0, sub_off: 0.0)
+    mut off = scroll.offset_y
+    if off < 0.0:
+        off = 0.0
+    first = (off / scroll.row_h) as u64
+    sub_off = (first as f32) * scroll.row_h - off
+    visible = ((viewport_h / scroll.row_h) as u64) + 2
+    mut end = first + visible
+    if end > count:
+        end = count
+    if first >= count:
+        return VirtualRange(first: count, end: count, sub_off: 0.0)
+    return VirtualRange(first: first, end: end, sub_off: sub_off)
 
 # -- Core Widgets -------------------------------------------------------------------------
 
@@ -311,6 +385,13 @@ fn ui_button(mut ui: Ui, w: f32, h: f32, bg: u32, hover_bg: u32, radius: f32) ->
         radii_packed: pack_radii(radius, radius, radius, radius),
         prim_flags: PrimFlags.RoundedRect | PrimFlags.Border,
         ..default
+    ))
+    ui.hits.push(HitRect(
+        x: hx,
+        y: hy,
+        w: w,
+        h: h,
+        widget_id: (pidx as u32) + 1,
     ))
     ui_advance_cursor(mut ui, w, h)
     return hovered && ui.mouse_click
