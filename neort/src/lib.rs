@@ -174,6 +174,10 @@ define_runtime_fns! {
     TableAppend         => rt_table_append,
     TableDrop           => rt_table_drop,
 
+    // UI Dirty Mask
+    UiDirtyMaskTake     => rt_ui_dirty_mask_take,
+    UiDirtyMaskOr       => rt_ui_dirty_mask_or,
+
     // Concurrency Primitives (`spec/08`)
     // Atomic[T]
     AtomicNew32         => rt_atomic_new_32,

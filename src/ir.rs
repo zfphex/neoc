@@ -324,6 +324,23 @@ pub enum Op {
     /// Store fence for non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64).
     VZeroUpper,
     StoreFence,
+    /// Inline relaxed 64-bit atomic load from `[ptr + offset]` (`mov` / `ldr`).
+    LoadRelaxed64 {
+        ptr: ValueId,
+        offset: i32,
+    },
+    /// Inline relaxed 64-bit atomic store to `[ptr + offset]` (`mov` / `str`).
+    StoreRelaxed64 {
+        ptr: ValueId,
+        offset: i32,
+        val: ValueId,
+    },
+    /// Inline relaxed 64-bit atomic bitwise-OR into `[ptr + offset]` (`lock or` / `stset`).
+    AtomicOrRelaxed64 {
+        ptr: ValueId,
+        offset: i32,
+        val: ValueId,
+    },
     /// Extracts the sign bit (MSB) of each lane of a `V128` register into a `u32` bitmask.
     VMoveMask(ValueId),
     /// 16-byte parallel lookup (`pshufb` / `tbl`): lane `i` = `idx[i] < 16 ? lut[idx[i]] : 0`.
@@ -695,6 +712,7 @@ impl IrFunc {
             | Op::FloatToInt { src: a, .. }
             | Op::FloatCast(a)
             | Op::Load { ptr: a, .. }
+            | Op::LoadRelaxed64 { ptr: a, .. }
             | Op::MemZero { dst: a, .. }
             | Op::VLoad { ptr: a, .. }
             | Op::VLoadExtend { ptr: a, .. }
@@ -741,6 +759,8 @@ impl IrFunc {
             | Op::ICmp(_, a, b)
             | Op::FCmp(_, a, b)
             | Op::Store { ptr: a, val: b, .. }
+            | Op::StoreRelaxed64 { ptr: a, val: b, .. }
+            | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
             | Op::VStore { ptr: a, val: b, .. }
             | Op::VStreamStore { ptr: a, val: b, .. }
@@ -1316,12 +1336,12 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: slot_addr must produce Ptr"));
             }
         }
-        Op::Load { ptr, .. } => {
+        Op::Load { ptr, .. } | Op::LoadRelaxed64 { ptr, .. } => {
             if func.val_ty(ptr) != IrType::Ptr {
                 return Err(format!("bb{bi}: load ptr must have type Ptr"));
             }
         }
-        Op::Store { ptr, .. } => {
+        Op::Store { ptr, .. } | Op::StoreRelaxed64 { ptr, .. } | Op::AtomicOrRelaxed64 { ptr, .. } => {
             if func.val_ty(ptr) != IrType::Ptr {
                 return Err(format!("bb{bi}: store ptr must have type Ptr"));
             }
@@ -1805,18 +1825,26 @@ fn interp_call(
                     Op::SlotAddr(slot) => slot_addrs[slot.0 as usize],
                     Op::DataAddr(did) => data_addrs[did.0 as usize],
                     Op::FnAddr(fid) => fid as i64,
-                    Op::Load { ptr, offset } => {
+                    Op::Load { ptr, offset } | Op::LoadRelaxed64 { ptr, offset } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let sz = inst.ty.byte_size() as usize;
                         let mut buf = [0u8; 8];
                         buf[..sz].copy_from_slice(&mem[addr..addr + sz]);
                         i64::from_le_bytes(buf)
                     }
-                    Op::Store { ptr, offset, val } => {
+                    Op::Store { ptr, offset, val } | Op::StoreRelaxed64 { ptr, offset, val } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let sz = func.val_ty(val).byte_size() as usize;
                         let bytes = vals[val.0 as usize].to_le_bytes();
                         mem[addr..addr + sz].copy_from_slice(&bytes[..sz]);
+                        0
+                    }
+                    Op::AtomicOrRelaxed64 { ptr, offset, val } => {
+                        let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let mut buf = [0u8; 8];
+                        buf.copy_from_slice(&mem[addr..addr + 8]);
+                        let cur = u64::from_le_bytes(buf) | (vals[val.0 as usize] as u64);
+                        mem[addr..addr + 8].copy_from_slice(&cur.to_le_bytes());
                         0
                     }
                     Op::Memcpy { dst, src, size } => {

@@ -1,0 +1,97 @@
+# Shared CPU/GPU UI Data Schema (`std/ui/schema.neo`)
+# Flat SoA primitive table (16 columns <= 64) and 32-byte animation slots.
+
+type Tex2d = u32
+
+flags PrimFlags: u32:
+    RoundedRect = 1
+    Border      = 2
+    Textured    = 4
+    Glyph       = 8
+    Clipped     = 16
+
+@simd
+struct Vec4f:
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+
+# 16 columns total (well under Table[T]'s 64-column SoA limit).
+# 8 scalar geometry/clip columns allow full-width SIMD layout & tiling sweeps.
+struct UiPrim:
+    x:            f32       = 0.0
+    y:            f32       = 0.0
+    w:            f32       = 0.0
+    h:            f32       = 0.0
+    clip_min_x:   f32       = 0.0
+    clip_min_y:   f32       = 0.0
+    clip_max_x:   f32       = 100000.0
+    clip_max_y:   f32       = 100000.0
+    color:        u32       = 0xFFFFFFFF
+    border_color: u32       = 0
+    radii_packed: u32       = 0
+    meta_packed:  u32       = 0
+    border_w:     f32       = 0.0
+    tex:          Tex2d     = Tex2d(0)
+    @packed uv:   Vec4f     = Vec4f(x: 0.0, y: 0.0, z: 1.0, w: 1.0)
+    prim_flags:   PrimFlags = PrimFlags.RoundedRect
+
+# 32-byte per-region/per-widget transform & tint slot (mutated in O(1) without re-running widgets).
+@repr(c)
+struct AnimSlot:
+    offset_x: f32 = 0.0
+    offset_y: f32 = 0.0
+    scale_x:  f32 = 1.0
+    scale_y:  f32 = 1.0
+    tint:     u32 = 0xFFFFFFFF
+    dirty:    u32 = 0
+    _pad0:    u32 = 0
+    _pad1:    u32 = 0
+
+static_assert(size_of(AnimSlot) == 32)
+
+# Deferred O(1) group shift for Tier 1 containers holding > 64 primitives.
+struct GroupTransform:
+    start_prim: u32 = 0
+    end_prim:   u32 = 0
+    dx:         f32 = 0.0
+    dy:         f32 = 0.0
+
+# Persistent per-@ui region record with power-of-two capacity slack in Table[UiPrim].
+struct RegionSlot:
+    fn_id:         u32 = 0
+    call_site:     u32 = 0
+    prim_start:    u32 = 0
+    prim_count:    u32 = 0
+    prim_cap:      u32 = 0
+    anim_idx:      u32 = 0
+    subtree_mask:  u64 = 0
+    old_min_tx:    u32 = 0
+    old_min_ty:    u32 = 0
+    old_max_tx:    u32 = 0
+    old_max_ty:    u32 = 0
+
+# Packed RGBA8 (0xAABBGGRR little-endian, or 0xAARRGGBB matching neowin BGRA/ARGB).
+# Standard ARGB8888 (A in bits 24..31, R in 16..23, G in 8..15, B in 0..7) matches neowin framebuffer directly.
+const UI_WHITE: u32       = 0xFFFFFFFF
+const UI_BLACK: u32       = 0xFF000000
+const UI_TRANSPARENT: u32 = 0x00000000
+const UI_RED: u32         = 0xFFE53935
+const UI_GREEN: u32       = 0xFF43A047
+const UI_BLUE: u32        = 0xFF1E88E5
+const UI_DARK_BG: u32     = 0xFF181A1F
+const UI_PANEL_BG: u32    = 0xFF232730
+const UI_ACCENT: u32      = 0xFF3B82F6
+
+@inline
+fn pack_rgba8(r: u32, g: u32, b: u32, a: u32) -> u32:
+    return ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+
+@inline
+fn pack_radii(tl: f32, tr: f32, br: f32, bl: f32) -> u32:
+    r0 = (tl as u32) & 0xFF
+    r1 = (tr as u32) & 0xFF
+    r2 = (br as u32) & 0xFF
+    r3 = (bl as u32) & 0xFF
+    return r0 | (r1 << 8) | (r2 << 16) | (r3 << 24)

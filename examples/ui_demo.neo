@@ -1,0 +1,84 @@
+# Interactive Single-Threaded SIMD UI Demo (Milestone 1)
+# Demonstrates Tier 1 `@scope_exit` layout, 32x32 dirty-tile CPU rasterization,
+# and event-driven presentation via `std/window`.
+
+use window
+use ui.schema
+use ui.tiles
+use ui.layout
+use ui.render_cpu
+
+@offthread
+fn main() -> i32:
+    mut win = window_create("Neolang UI M1 Demo", 640, 420)
+    mut ui = ui_new(640, 420, 1.0)
+    mut cpu = cpu_renderer_new(640, 420, UI_DARK_BG)
+
+    mut hp: i32 = 6
+    mut max_hp: i32 = 10
+
+    loop win.is_open():
+        win.poll_events()
+        if !win.is_open() || win.is_escape_pressed():
+            break
+
+        sw = win.scaled_width()
+        sh = win.scaled_height()
+        if sw <= 0 || sh <= 0:
+            win.wait_for_event()
+            continue
+
+        w_u32 = sw as u32
+        h_u32 = sh as u32
+        scale = win.scale_factor() as f32
+        mx = (win.mouse_x() as f32) * scale
+        my = (win.mouse_y() as f32) * scale
+        mdown = win.is_mouse_down(MouseButton.Left)
+        mclick = win.is_mouse_pressed(MouseButton.Left)
+
+        # Build frame with Tier 1 `@scope_exit` containers
+        ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, mclick)
+        tile_grid_mark_all_dirty(mut ui.tiles)
+
+        with ui.center():
+            with ui.flow_down(18.0, 24.0):
+                # Status bar panel: 10 segmented HP pips
+                with ui.flow_right(6.0, 0.0):
+                    mut i: i32 = 0
+                    loop i < max_hp:
+                        mut pip_col = UI_PANEL_BG
+                        if i < hp:
+                            if hp <= 3:
+                                pip_col = UI_RED
+                            else:
+                                pip_col = UI_GREEN
+                        ui_badge(mut ui, 28.0, 22.0, pip_col, UI_WHITE, 1.0, 5.0)
+                        i += 1
+
+                # Action buttons row: Damage (-), Heal (+), Reset
+                with ui.flow_right(12.0, 0.0):
+                    if ui_button(mut ui, 102.0, 42.0, UI_RED, 0xFFFF5252, 8.0):
+                        if hp > 0:
+                            hp -= 1
+                    if ui_button(mut ui, 102.0, 42.0, UI_GREEN, 0xFF66BB6A, 8.0):
+                        if hp < max_hp:
+                            hp += 1
+                    if ui_button(mut ui, 102.0, 42.0, UI_BLUE, 0xFF42A5F5, 8.0):
+                        hp = 6
+
+        ui_end_frame(mut ui)
+
+        rendered = cpu_render_dirty_tiles(mut cpu, ui.tiles, ui.prims)
+        if rendered > 0:
+            mut fb = win.framebuffer_slice()
+            src = cpu.pixels.as_slice()
+            n = fb.len
+            if n == src.len && n > 0:
+                fb.copy_from(src)
+            win.present()
+
+        tile_grid_clear_dirty(mut ui.tiles)
+        win.wait_for_event()
+
+    win.close()
+    return 0

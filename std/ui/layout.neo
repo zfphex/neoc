@@ -1,0 +1,316 @@
+# Tier 1 Scoped Layout & Core Widgets (`std/ui/layout.neo`)
+# Uses `@scope_exit` for zero-closure indentation-scoped containers.
+# Containers with <= 64 primitives shift `prims.x/y` in-place via L1d `simd loop`.
+# Containers with > 64 primitives push one `GroupTransform` row (O(1)) resolved linearly at frame end.
+
+use ui.schema
+use ui.tiles
+
+const LAYOUT_FLOW_DOWN: u32   = 0
+const LAYOUT_FLOW_RIGHT: u32  = 1
+
+const ALIGN_START: u32        = 0
+const ALIGN_CENTER: u32       = 1
+const ALIGN_END: u32          = 2
+
+const TIER1_SIMD_THRESHOLD: u32 = 64
+
+struct LayoutFrame:
+    dir:         u32 = 0
+    align_x:     u32 = 0
+    align_y:     u32 = 0
+    avail_x:     f32 = 0.0
+    avail_y:     f32 = 0.0
+    avail_w:     f32 = 0.0
+    avail_h:     f32 = 0.0
+    cursor_x:    f32 = 0.0
+    cursor_y:    f32 = 0.0
+    content_w:   f32 = 0.0
+    content_h:   f32 = 0.0
+    gap:         f32 = 0.0
+    pad:         f32 = 0.0
+    prim_start:  u32 = 0
+    child_count: u32 = 0
+
+@scope_exit(ui_scope_exit)
+struct Ui:
+    win_w:        f32
+    win_h:        f32
+    dpi:          f32
+    mouse_x:      f32
+    mouse_y:      f32
+    mouse_down:   bool
+    mouse_click:  bool
+    prims:        Table[UiPrim]
+    anims:        Vec[AnimSlot]
+    group_xforms: Table[GroupTransform]
+    regions:      Vec[RegionSlot]
+    tiles:        TileGrid
+    frame_arena:  Region
+    stack:        Vec[LayoutFrame]
+    prev_x:       Vec[f32]
+    prev_y:       Vec[f32]
+
+fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
+    mut ui = Ui(
+        win_w: w as f32,
+        win_h: h as f32,
+        dpi: dpi,
+        mouse_x: -1.0,
+        mouse_y: -1.0,
+        mouse_down: false,
+        mouse_click: false,
+        prims: Table[UiPrim](),
+        anims: Vec[AnimSlot](),
+        group_xforms: Table[GroupTransform](),
+        regions: Vec[RegionSlot](),
+        tiles: tile_grid_new(w, h),
+        frame_arena: Region(65536),
+        stack: Vec[LayoutFrame](),
+        prev_x: Vec[f32](),
+        prev_y: Vec[f32](),
+    )
+    ui.anims.push(AnimSlot(..default))
+    return ui
+
+fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mclick: bool):
+    ui.win_w = w as f32
+    ui.win_h = h as f32
+    ui.mouse_x = mx
+    ui.mouse_y = my
+    ui.mouse_down = mdown
+    ui.mouse_click = mclick
+    tile_grid_resize(mut ui.tiles, w, h)
+    # Snapshot previous frame's final shifted coordinates for accurate hit-testing inside Tier 1 containers
+    prev_cnt = ui.prims.count as u64
+    ui.prev_x.clear()
+    ui.prev_y.clear()
+    mut si: u64 = 0
+    loop si < prev_cnt:
+        ui.prev_x.push(ui.prims.x[si])
+        ui.prev_y.push(ui.prims.y[si])
+        si += 1
+
+    ui.prims.clear()
+    ui.group_xforms.clear()
+    ui.stack.clear()
+    ui.stack.push(LayoutFrame(
+        dir: LAYOUT_FLOW_DOWN,
+        align_x: ALIGN_START,
+        align_y: ALIGN_START,
+        avail_x: 0.0,
+        avail_y: 0.0,
+        avail_w: ui.win_w,
+        avail_h: ui.win_h,
+        cursor_x: 0.0,
+        cursor_y: 0.0,
+        content_w: 0.0,
+        content_h: 0.0,
+        gap: 0.0,
+        pad: 0.0,
+        prim_start: 0,
+        child_count: 0,
+    ))
+
+fn ui_push_container(mut ui: Ui, dir: u32, align_x: u32, align_y: u32, gap: f32, pad: f32) -> i32:
+    top_idx = ui.stack.len - 1
+    parent = ui.stack[top_idx]
+    ax = parent.cursor_x + pad
+    ay = parent.cursor_y + pad
+    mut aw = parent.avail_w - (parent.cursor_x - parent.avail_x) - pad * 2.0
+    mut ah = parent.avail_h - (parent.cursor_y - parent.avail_y) - pad * 2.0
+    if aw < 0.0:
+        aw = 0.0
+    if ah < 0.0:
+        ah = 0.0
+    ui.stack.push(LayoutFrame(
+        dir: dir,
+        align_x: align_x,
+        align_y: align_y,
+        avail_x: ax,
+        avail_y: ay,
+        avail_w: aw,
+        avail_h: ah,
+        cursor_x: ax,
+        cursor_y: ay,
+        content_w: 0.0,
+        content_h: 0.0,
+        gap: gap,
+        pad: pad,
+        prim_start: ui.prims.count as u32,
+        child_count: 0,
+    ))
+    return ui.stack.len as i32
+
+fn flow_right(mut ui: Ui, gap: f32, pad: f32) -> i32:
+    return ui_push_container(mut ui, LAYOUT_FLOW_RIGHT, ALIGN_START, ALIGN_START, gap, pad)
+
+fn flow_down(mut ui: Ui, gap: f32, pad: f32) -> i32:
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, gap, pad)
+
+fn center(mut ui: Ui) -> i32:
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_CENTER, ALIGN_CENTER, 0.0, 0.0)
+
+fn align_right(mut ui: Ui) -> i32:
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_END, ALIGN_START, 0.0, 0.0)
+
+fn align_bottom(mut ui: Ui) -> i32:
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_END, 0.0, 0.0)
+
+# Tier 1 `@scope_exit`: resolves container alignment by shifting emitted primitives.
+# <= 64 prims: immediate L1d `simd loop` shift. > 64 prims: O(1) `GroupTransform` row.
+fn ui_scope_exit(mut ui: Ui, _depth: i32):
+    if ui.stack.len <= 1:
+        return
+    if ui.stack.pop() is Some(f):
+        prim_end = ui.prims.count as u32
+        prim_cnt = prim_end - f.prim_start
+
+        mut dx: f32 = 0.0
+        mut dy: f32 = 0.0
+        if f.align_x == ALIGN_CENTER && f.avail_w > f.content_w:
+            dx = (f.avail_w - f.content_w) * 0.5
+        else if f.align_x == ALIGN_END && f.avail_w > f.content_w:
+            dx = f.avail_w - f.content_w
+
+        if f.align_y == ALIGN_CENTER && f.avail_h > f.content_h:
+            dy = (f.avail_h - f.content_h) * 0.5
+        else if f.align_y == ALIGN_END && f.avail_h > f.content_h:
+            dy = f.avail_h - f.content_h
+
+        if prim_cnt > 0 && (dx != 0.0 || dy != 0.0):
+            if prim_cnt <= TIER1_SIMD_THRESHOLD:
+                start_i = f.prim_start as i64
+                end_i = prim_end as i64
+                simd loop i in start_i..end_i:
+                    ui.prims.x[i] = ui.prims.x[i] + dx
+                    ui.prims.y[i] = ui.prims.y[i] + dy
+            else:
+                ui.group_xforms.push(GroupTransform(
+                    start_prim: f.prim_start,
+                    end_prim: prim_end,
+                    dx: dx,
+                    dy: dy,
+                ))
+
+        # Advance parent layout cursor by this container's outer bounds
+        total_w = f.content_w + f.pad * 2.0
+        total_h = f.content_h + f.pad * 2.0
+        ui_advance_cursor(mut ui, total_w, total_h)
+
+fn ui_advance_cursor(mut ui: Ui, item_w: f32, item_h: f32):
+    top_idx = ui.stack.len - 1
+    mut f = ui.stack[top_idx]
+    if f.dir == LAYOUT_FLOW_RIGHT:
+        if f.child_count > 0:
+            f.content_w += f.gap
+        f.content_w += item_w
+        if item_h > f.content_h:
+            f.content_h = item_h
+        f.cursor_x = f.avail_x + f.content_w + f.gap
+    else:
+        if f.child_count > 0:
+            f.content_h += f.gap
+        f.content_h += item_h
+        if item_w > f.content_w:
+            f.content_w = item_w
+        f.cursor_y = f.avail_y + f.content_h + f.gap
+    f.child_count += 1
+    ui.stack[top_idx] = f
+
+# Resolves all deferred `GroupTransform` rows in a single linear pass at frame end.
+fn ui_end_frame(mut ui: Ui):
+    gcount = ui.group_xforms.count as u32
+    mut gi: u32 = 0
+    loop gi < gcount:
+        s = ui.group_xforms.start_prim[gi as u64] as i64
+        e = ui.group_xforms.end_prim[gi as u64] as i64
+        dx = ui.group_xforms.dx[gi as u64]
+        dy = ui.group_xforms.dy[gi as u64]
+        simd loop i in s..e:
+            ui.prims.x[i] = ui.prims.x[i] + dx
+            ui.prims.y[i] = ui.prims.y[i] + dy
+        gi += 1
+
+    # Mark dirty tiles for all emitted primitives (M2 adds per-region skip & old/new bounds union)
+    pcount = ui.prims.count as u32
+    mut pi: u32 = 0
+    loop pi < pcount:
+        tile_grid_mark_rect(
+            mut ui.tiles,
+            ui.prims.x[pi as u64],
+            ui.prims.y[pi as u64],
+            ui.prims.w[pi as u64],
+            ui.prims.h[pi as u64],
+        )
+        pi += 1
+
+    tile_grid_bin_dirty(mut ui.tiles, ui.prims)
+
+# -- Core Widgets -------------------------------------------------------------------------
+
+fn ui_rect(mut ui: Ui, w: f32, h: f32, color: u32, radius: f32):
+    top_idx = ui.stack.len - 1
+    f = ui.stack[top_idx]
+    px = f.cursor_x
+    py = f.cursor_y
+    ui.prims.push(UiPrim(
+        x: px,
+        y: py,
+        w: w,
+        h: h,
+        color: color,
+        radii_packed: pack_radii(radius, radius, radius, radius),
+        prim_flags: PrimFlags.RoundedRect,
+        ..default
+    ))
+    ui_advance_cursor(mut ui, w, h)
+
+fn ui_badge(mut ui: Ui, w: f32, h: f32, bg: u32, border: u32, border_w: f32, radius: f32):
+    top_idx = ui.stack.len - 1
+    f = ui.stack[top_idx]
+    px = f.cursor_x
+    py = f.cursor_y
+    ui.prims.push(UiPrim(
+        x: px,
+        y: py,
+        w: w,
+        h: h,
+        color: bg,
+        border_color: border,
+        border_w: border_w,
+        radii_packed: pack_radii(radius, radius, radius, radius),
+        prim_flags: PrimFlags.RoundedRect | PrimFlags.Border,
+        ..default
+    ))
+    ui_advance_cursor(mut ui, w, h)
+
+fn ui_button(mut ui: Ui, w: f32, h: f32, bg: u32, hover_bg: u32, radius: f32) -> bool:
+    top_idx = ui.stack.len - 1
+    f = ui.stack[top_idx]
+    px = f.cursor_x
+    py = f.cursor_y
+    pidx = ui.prims.count as u64
+    mut hx = px
+    mut hy = py
+    if pidx < ui.prev_x.len:
+        hx = ui.prev_x[pidx]
+        hy = ui.prev_y[pidx]
+    hovered = ui.mouse_x >= hx && ui.mouse_x < hx + w && ui.mouse_y >= hy && ui.mouse_y < hy + h
+    mut col = bg
+    if hovered:
+        col = hover_bg
+    ui.prims.push(UiPrim(
+        x: px,
+        y: py,
+        w: w,
+        h: h,
+        color: col,
+        border_color: UI_WHITE,
+        border_w: 1.0,
+        radii_packed: pack_radii(radius, radius, radius, radius),
+        prim_flags: PrimFlags.RoundedRect | PrimFlags.Border,
+        ..default
+    ))
+    ui_advance_cursor(mut ui, w, h)
+    return hovered && ui.mouse_click

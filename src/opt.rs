@@ -1250,6 +1250,8 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                 && matches!(
                     op,
                     Op::Store { .. }
+                        | Op::StoreRelaxed64 { .. }
+                        | Op::AtomicOrRelaxed64 { .. }
                         | Op::Memcpy { .. }
                         | Op::MemZero { .. }
                         | Op::VStore { .. }
@@ -2460,6 +2462,9 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::CallRuntime { .. }
                     | Op::CallRet(_)
                     | Op::Store { .. }
+                    | Op::LoadRelaxed64 { .. }
+                    | Op::StoreRelaxed64 { .. }
+                    | Op::AtomicOrRelaxed64 { .. }
                     | Op::VStore { .. }
                     | Op::VStreamStore { .. }
                     | Op::StoreFence
@@ -2578,6 +2583,20 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
             offset,
         },
         Op::Store { ptr, offset, val } => Op::Store {
+            ptr: r(ptr),
+            offset,
+            val: r(val),
+        },
+        Op::LoadRelaxed64 { ptr, offset } => Op::LoadRelaxed64 {
+            ptr: r(ptr),
+            offset,
+        },
+        Op::StoreRelaxed64 { ptr, offset, val } => Op::StoreRelaxed64 {
+            ptr: r(ptr),
+            offset,
+            val: r(val),
+        },
+        Op::AtomicOrRelaxed64 { ptr, offset, val } => Op::AtomicOrRelaxed64 {
             ptr: r(ptr),
             offset,
             val: r(val),
@@ -2823,6 +2842,20 @@ fn clone_callee_op(
             offset,
         },
         Op::Store { ptr, offset, val } => Op::Store {
+            ptr: m(ptr),
+            offset,
+            val: m(val),
+        },
+        Op::LoadRelaxed64 { ptr, offset } => Op::LoadRelaxed64 {
+            ptr: m(ptr),
+            offset,
+        },
+        Op::StoreRelaxed64 { ptr, offset, val } => Op::StoreRelaxed64 {
+            ptr: m(ptr),
+            offset,
+            val: m(val),
+        },
+        Op::AtomicOrRelaxed64 { ptr, offset, val } => Op::AtomicOrRelaxed64 {
             ptr: m(ptr),
             offset,
             val: m(val),

@@ -1,0 +1,236 @@
+# 32x32 Tile Grid, Zero-Hash Damage Bitset, and Per-Tile Primitive Binning (`std/ui/tiles.neo`)
+
+use ui.schema
+
+const TILE_SHIFT: u32 = 5
+const TILE_SIZE: u32  = 32
+
+struct TileGrid:
+    width:       u32
+    height:      u32
+    cols:        u32
+    rows:        u32
+    num_tiles:   u32
+    dirty_words: Vec[u64]
+    dirty_list:  Vec[u32]
+    tile_counts: Vec[u32]
+    tile_offs:   Vec[u32]
+    tile_prims:  Vec[u32]
+
+fn tile_grid_new(w: u32, h: u32) -> TileGrid:
+    cols = (w + 31) >> 5
+    rows = (h + 31) >> 5
+    nt = cols * rows
+    words = (nt + 63) >> 6
+
+    mut dirty_words = Vec[u64]()
+    mut i: u32 = 0
+    loop i < words:
+        dirty_words.push(0)
+        i += 1
+
+    mut tile_counts = Vec[u32]()
+    mut tile_offs = Vec[u32]()
+    i = 0
+    loop i < nt:
+        tile_counts.push(0)
+        tile_offs.push(0)
+        i += 1
+    tile_offs.push(0)
+
+    return TileGrid(
+        width: w,
+        height: h,
+        cols: cols,
+        rows: rows,
+        num_tiles: nt,
+        dirty_words: dirty_words,
+        dirty_list: Vec[u32](),
+        tile_counts: tile_counts,
+        tile_offs: tile_offs,
+        tile_prims: Vec[u32](),
+    )
+
+fn tile_grid_resize(mut g: TileGrid, w: u32, h: u32):
+    if g.width == w && g.height == h:
+        return
+    g.width = w
+    g.height = h
+    g.cols = (w + 31) >> 5
+    g.rows = (h + 31) >> 5
+    g.num_tiles = g.cols * g.rows
+    words = (g.num_tiles + 63) >> 6
+    g.dirty_words.clear()
+    mut i: u32 = 0
+    loop i < words:
+        g.dirty_words.push(0xFFFFFFFFFFFFFFFF)
+        i += 1
+    g.tile_counts.clear()
+    g.tile_offs.clear()
+    i = 0
+    loop i < g.num_tiles:
+        g.tile_counts.push(0)
+        g.tile_offs.push(0)
+        i += 1
+    g.tile_offs.push(0)
+
+fn tile_grid_mark_all_dirty(mut g: TileGrid):
+    mut i: u64 = 0
+    loop i < g.dirty_words.len:
+        g.dirty_words[i] = 0xFFFFFFFFFFFFFFFF
+        i += 1
+
+fn tile_grid_clear_dirty(mut g: TileGrid):
+    mut i: u64 = 0
+    loop i < g.dirty_words.len:
+        g.dirty_words[i] = 0
+        i += 1
+    g.dirty_list.clear()
+
+fn tile_grid_mark_rect(mut g: TileGrid, x: f32, y: f32, w: f32, h: f32):
+    if g.num_tiles == 0 || w <= 0.0 || h <= 0.0:
+        return
+    mut x0 = x as i32
+    mut y0 = y as i32
+    mut x1 = (x + w + 1.0) as i32
+    mut y1 = (y + h + 1.0) as i32
+    if x0 < 0:
+        x0 = 0
+    if y0 < 0:
+        y0 = 0
+    if x1 > (g.width as i32):
+        x1 = g.width as i32
+    if y1 > (g.height as i32):
+        y1 = g.height as i32
+    if x1 <= x0 || y1 <= y0:
+        return
+
+    tx0 = (x0 as u32) >> 5
+    ty0 = (y0 as u32) >> 5
+    tx1 = ((x1 - 1) as u32) >> 5
+    ty1 = ((y1 - 1) as u32) >> 5
+
+    mut ty = ty0
+    loop ty <= ty1:
+        row_base = ty * g.cols
+        mut tx = tx0
+        loop tx <= tx1:
+            tidx = row_base + tx
+            w_idx = (tidx >> 6) as u64
+            bit = 1 as u64 << ((tidx & 63) as u64)
+            g.dirty_words[w_idx] = g.dirty_words[w_idx] | bit
+            tx += 1
+        ty += 1
+
+# Extracts set bits from `dirty_words` via `ctz` into `dirty_list` and bins overlapping primitives
+# from `prims` into compact CSR lists (`tile_offs`, `tile_prims`).
+fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
+    g.dirty_list.clear()
+    mut wi: u64 = 0
+    loop wi < g.dirty_words.len:
+        mut word = g.dirty_words[wi]
+        base = (wi as u32) << 6
+        loop word != 0:
+            tz = ctz(word) as u32
+            tidx = base + tz
+            if tidx < g.num_tiles:
+                g.dirty_list.push(tidx)
+                g.tile_counts[tidx as u64] = 0
+            word = word & (word - 1)
+        wi += 1
+
+    if g.dirty_list.len == 0:
+        return
+
+    # Pass 1: count primitives intersecting dirty tiles
+    pcount = prims.count as u32
+    mut pi: u32 = 0
+    loop pi < pcount:
+        px = prims.x[pi as u64]
+        py = prims.y[pi as u64]
+        pw = prims.w[pi as u64]
+        ph = prims.h[pi as u64]
+        if pw > 0.0 && ph > 0.0:
+            mut x0 = px as i32
+            mut y0 = py as i32
+            mut x1 = (px + pw + 1.0) as i32
+            mut y1 = (py + ph + 1.0) as i32
+            if x0 < 0:
+                x0 = 0
+            if y0 < 0:
+                y0 = 0
+            if x1 > (g.width as i32):
+                x1 = g.width as i32
+            if y1 > (g.height as i32):
+                y1 = g.height as i32
+            if x1 > x0 && y1 > y0:
+                tx0 = (x0 as u32) >> 5
+                ty0 = (y0 as u32) >> 5
+                tx1 = ((x1 - 1) as u32) >> 5
+                ty1 = ((y1 - 1) as u32) >> 5
+                mut ty = ty0
+                loop ty <= ty1:
+                    row_base = ty * g.cols
+                    mut tx = tx0
+                    loop tx <= tx1:
+                        tidx = row_base + tx
+                        w_idx = (tidx >> 6) as u64
+                        bit = 1 as u64 << ((tidx & 63) as u64)
+                        if (g.dirty_words[w_idx] & bit) != 0:
+                            g.tile_counts[tidx as u64] = g.tile_counts[tidx as u64] + 1
+                        tx += 1
+                    ty += 1
+        pi += 1
+
+    # Prefix sum over dirty tiles
+    mut total: u32 = 0
+    mut di: u64 = 0
+    loop di < g.dirty_list.len:
+        tidx = g.dirty_list[di] as u64
+        g.tile_offs[tidx] = total
+        total += g.tile_counts[tidx]
+        g.tile_counts[tidx] = g.tile_offs[tidx]
+        di += 1
+
+    g.tile_prims.resize(total as u64, 0)
+
+    # Pass 2: scatter primitive indices into per-tile bins
+    pi = 0
+    loop pi < pcount:
+        px = prims.x[pi as u64]
+        py = prims.y[pi as u64]
+        pw = prims.w[pi as u64]
+        ph = prims.h[pi as u64]
+        if pw > 0.0 && ph > 0.0:
+            mut x0 = px as i32
+            mut y0 = py as i32
+            mut x1 = (px + pw + 1.0) as i32
+            mut y1 = (py + ph + 1.0) as i32
+            if x0 < 0:
+                x0 = 0
+            if y0 < 0:
+                y0 = 0
+            if x1 > (g.width as i32):
+                x1 = g.width as i32
+            if y1 > (g.height as i32):
+                y1 = g.height as i32
+            if x1 > x0 && y1 > y0:
+                tx0 = (x0 as u32) >> 5
+                ty0 = (y0 as u32) >> 5
+                tx1 = ((x1 - 1) as u32) >> 5
+                ty1 = ((y1 - 1) as u32) >> 5
+                mut ty = ty0
+                loop ty <= ty1:
+                    row_base = ty * g.cols
+                    mut tx = tx0
+                    loop tx <= tx1:
+                        tidx = row_base + tx
+                        w_idx = (tidx >> 6) as u64
+                        bit = 1 as u64 << ((tidx & 63) as u64)
+                        if (g.dirty_words[w_idx] & bit) != 0:
+                            dst = g.tile_counts[tidx as u64]
+                            g.tile_prims[dst as u64] = pi
+                            g.tile_counts[tidx as u64] = dst + 1
+                        tx += 1
+                    ty += 1
+        pi += 1

@@ -2892,6 +2892,26 @@ fn emit_x64_inst(
             e.buf.emit_u8(0xF8);
             asm!(e, "sfence");
         }
+        Op::LoadRelaxed64 { ptr, offset } => {
+            let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
+            let rd = x64_dst_gp(dst_loc, XS0);
+            X64Enc::new(buf).load(true, rd, Mem::base_disp(rp, offset));
+            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::StoreRelaxed64 { ptr, offset, val } => {
+            let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
+            let rv = x64_load_gp(alloc.loc(val), XS1, true, frame, buf);
+            X64Enc::new(buf).store(true, Mem::base_disp(rp, offset), rv);
+        }
+        Op::AtomicOrRelaxed64 { ptr, offset, val } => {
+            let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
+            let rv = x64_load_gp(alloc.loc(val), XS1, true, frame, buf);
+            let mem = Mem::base_disp(rp, offset);
+            let mut e = X64Enc::new(buf);
+            e.buf.emit_u8(0xF0);
+            e.emit_mem_op(true, &[0x09], rv.low3(), rv.hi(), mem);
+            asm!(e, "lock or [{} + {}], {}", rp.name(true), offset, rv.name(true));
+        }
         Op::VPermuteU8 { lut, idx, bounded } => {
             let xlut = x64_load_v128(alloc.loc(lut), XFS0, frame, buf);
             let xidx = x64_load_v128(alloc.loc(idx), XFS1, frame, buf);

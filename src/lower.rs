@@ -13592,7 +13592,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     IrType::Ptr,
                                     Op::Load {
                                         ptr: tp,
-                                        offset: 24 + (ci as i32) * 8,
+                                        offset: crate::runtime::TABLE_COL_PTRS_OFFSET as i32
+                                            + (ci as i32) * 8,
                                     },
                                 );
                                 let esz = self.tmeta(col.ty).size.max(1) as i64;
@@ -13665,6 +13666,36 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     ptr: tp,
                                     offset: 0,
                                     val: next_cnt,
+                                },
+                            );
+                            // Mark all columns dirty and bump struct_epoch in fast path
+                            let all_dirty = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(-1));
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store {
+                                    ptr: tp,
+                                    offset: crate::runtime::TABLE_DIRTY_COLS_OFFSET as i32,
+                                    val: all_dirty,
+                                },
+                            );
+                            let ep = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::Load {
+                                    ptr: tp,
+                                    offset: crate::runtime::TABLE_STRUCT_EPOCH_OFFSET as i32,
+                                },
+                            );
+                            let one64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                            let next_ep = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(ep, one64));
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Store {
+                                    ptr: tp,
+                                    offset: crate::runtime::TABLE_STRUCT_EPOCH_OFFSET as i32,
+                                    val: next_ep,
                                 },
                             );
                             let fast_args = self.ir.push_args(&[count_v]);

@@ -3224,6 +3224,45 @@ fn emit_arm64_inst(
         Op::StoreFence => {
             // ARMv8 `stnp` is coherent on the same core without an explicit fence.
         }
+        Op::LoadRelaxed64 { ptr, offset } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let rd = dst_gp_reg(dst_loc, S0);
+            let mut e = Arm64Enc::new(buf);
+            if offset >= 0 && (offset as u32) % 8 == 0 && ((offset as u32) / 8) < 4096 {
+                e.ldr_uoff(3, rd, rp, offset as u32);
+            } else {
+                e.mov_imm64(S1, offset as i64 as u64);
+                e.add(true, S0, rp, S1);
+                e.ldr_uoff(3, rd, S0, 0);
+            }
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::StoreRelaxed64 { ptr, offset, val } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let rv = load_gp_reg(loc_of(val), S1, true, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            if offset >= 0 && (offset as u32) % 8 == 0 && ((offset as u32) / 8) < 4096 {
+                e.str_uoff(3, rv, rp, offset as u32);
+            } else {
+                e.add_imm(true, S0, rp, offset as u16, false);
+                e.str_uoff(3, rv, S0, 0);
+            }
+        }
+        Op::AtomicOrRelaxed64 { ptr, offset, val } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let rv = load_gp_reg(loc_of(val), S1, true, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            let base = if offset == 0 {
+                rp
+            } else {
+                e.add_imm(true, S0, rp, offset as u16, false);
+                S0
+            };
+            // ARMv8.1 LSE `stset x_val, [base]` (ldset x_val, xzr, [base])
+            let insn = 0xF820_301Fu32 | ((rv.enc() as u32) << 16) | ((base.enc() as u32) << 5);
+            e.emit(insn);
+            asm!(e, "stset {}, [{}]", rv.name(true), base.name(true));
+        }
         Op::VPermuteU8 { lut, idx, .. } => {
             let flut = load_v128_reg(loc_of(lut), FS0, frame, buf);
             let fidx = load_v128_reg(loc_of(idx), FS1, frame, buf);

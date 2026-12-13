@@ -1,0 +1,141 @@
+# Strictly Single-Threaded SIMD CPU Tile Renderer (`std/ui/render_cpu.neo`)
+# Zero thread-pool wakeups. Rasterizes only dirty 32x32 tiles in a 4 KiB L1d scratch tile,
+# then flushes scanlines to the persistent backing buffer with `@stream(unfenced)` `simd loop`
+# followed by a single trailing `simd_stream_fence()`.
+
+use ui.schema
+use ui.sdf
+use ui.tiles
+
+struct CpuRenderer:
+    width:  u32
+    height: u32
+    bg:     u32
+    pixels: Vec[u32]
+    tile:   Vec[u32]
+
+fn cpu_renderer_new(w: u32, h: u32, bg: u32) -> CpuRenderer:
+    mut pixels = Vec[u32]()
+    total = (w as u64) * (h as u64)
+    pixels.resize(total, bg)
+    mut tile = Vec[u32]()
+    tile.resize(1024, bg)
+    return CpuRenderer(
+        width: w,
+        height: h,
+        bg: bg,
+        pixels: pixels,
+        tile: tile,
+    )
+
+fn cpu_renderer_resize(mut r: CpuRenderer, w: u32, h: u32):
+    if r.width == w && r.height == h:
+        return
+    r.width = w
+    r.height = h
+    total = (w as u64) * (h as u64)
+    r.pixels.clear()
+    r.pixels.resize(total, r.bg)
+
+# Rasterizes all dirty 32x32 tiles into `r.pixels` using single-threaded SIMD.
+# Returns the number of tiles rasterized (0 on idle frames).
+fn cpu_render_dirty_tiles(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim]) -> u32:
+    dirty_cnt = g.dirty_list.len
+    if dirty_cnt == 0:
+        return 0
+
+    cpu_renderer_resize(mut r, g.width, g.height)
+    bg = r.bg
+    w_u32 = r.width
+    h_u32 = r.height
+    mut out = r.pixels.as_mut_slice()
+    mut tile = r.tile.as_mut_slice()
+
+    mut di: u64 = 0
+    loop di < dirty_cnt:
+        tidx = g.dirty_list[di]
+        tx = tidx % g.cols
+        ty = tidx / g.cols
+        tile_x0 = tx << 5
+        tile_y0 = ty << 5
+
+        # Clear 4 KiB L1d tile via SIMD
+        simd loop k in 0..1024:
+            tile[k] = bg
+
+        start = g.tile_offs[tidx as u64]
+        end = g.tile_counts[tidx as u64]
+
+        mut bi = start
+        loop bi < end:
+            pi = g.tile_prims[bi as u64] as u64
+            px = prims.x[pi]
+            py = prims.y[pi]
+            pw = prims.w[pi]
+            ph = prims.h[pi]
+            pcol = prims.color[pi]
+            pbcol = prims.border_color[pi]
+            pbw = prims.border_w[pi]
+            pradii = prims.radii_packed[pi]
+
+            # Clamp primitive bounding box to local 32x32 tile coordinates
+            mut lx0 = (px as i32) - (tile_x0 as i32)
+            mut ly0 = (py as i32) - (tile_y0 as i32)
+            mut lx1 = ((px + pw + 1.0) as i32) - (tile_x0 as i32)
+            mut ly1 = ((py + ph + 1.0) as i32) - (tile_y0 as i32)
+            if lx0 < 0:
+                lx0 = 0
+            if ly0 < 0:
+                ly0 = 0
+            if lx1 > 32:
+                lx1 = 32
+            if ly1 > 32:
+                ly1 = 32
+
+            if lx1 > lx0 && ly1 > ly0:
+                mut ly = ly0
+                loop ly < ly1:
+                    fy = ((tile_y0 as i32) + ly) as f32 + 0.5
+                    row_off = (ly as u32) << 5
+                    mut lx = lx0
+                    loop lx < lx1:
+                        fx = ((tile_x0 as i32) + lx) as f32 + 0.5
+                        idx = (row_off + (lx as u32)) as u64
+                        tile[idx] = shade_rounded_rect(
+                            tile[idx], fx, fy, px, py, pw, ph,
+                            pcol, pbcol, pbw, pradii,
+                        )
+                        lx += 1
+                    ly += 1
+            bi += 1
+
+        # Flush L1d tile scanlines to persistent backing buffer via non-temporal `@stream(unfenced)`
+        mut copy_w: u32 = 32
+        if tile_x0 + 32 > w_u32:
+            copy_w = w_u32 - tile_x0
+        mut copy_h: u32 = 32
+        if tile_y0 + 32 > h_u32:
+            copy_h = h_u32 - tile_y0
+
+        mut row: u32 = 0
+        loop row < copy_h:
+            dst_off = ((tile_y0 + row) * w_u32 + tile_x0) as i64
+            src_off = (row << 5) as i64
+            if copy_w == 32:
+                @stream(unfenced)
+                @simd_unroll(2)
+                simd loop x in 0..32:
+                    out[dst_off + x] = tile[src_off + x]
+            else:
+                mut x: i64 = 0
+                cw = copy_w as i64
+                loop x < cw:
+                    out[dst_off + x] = tile[src_off + x]
+                    x += 1
+            row += 1
+
+        di += 1
+
+    # Single trailing fence for all non-temporal tile flushes
+    simd_stream_fence()
+    return dirty_cnt as u32
