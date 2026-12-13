@@ -57,6 +57,7 @@ struct GroupTransform:
     end_prim:   u32 = 0
     dx:         f32 = 0.0
     dy:         f32 = 0.0
+    depth:      u32 = 0
 
 # Persistent per-@ui region record with power-of-two capacity slack in Table[UiPrim].
 struct RegionSlot:

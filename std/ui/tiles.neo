@@ -205,11 +205,27 @@ fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
         py = prims.y[pi as u64]
         pw = prims.w[pi as u64]
         ph = prims.h[pi as u64]
-        if pw > 0.0 && ph > 0.0:
+        cmin_x = prims.clip_min_x[pi as u64]
+        cmin_y = prims.clip_min_y[pi as u64]
+        cmax_x = prims.clip_max_x[pi as u64]
+        cmax_y = prims.clip_max_y[pi as u64]
+        if pw > 0.0 && ph > 0.0 && cmax_x > cmin_x && cmax_y > cmin_y:
             mut x0 = px as i32
             mut y0 = py as i32
             mut x1 = (px + pw + 1.0) as i32
             mut y1 = (py + ph + 1.0) as i32
+            cx0 = cmin_x as i32
+            cy0 = cmin_y as i32
+            cx1 = (cmax_x + 1.0) as i32
+            cy1 = (cmax_y + 1.0) as i32
+            if x0 < cx0:
+                x0 = cx0
+            if y0 < cy0:
+                y0 = cy0
+            if x1 > cx1:
+                x1 = cx1
+            if y1 > cy1:
+                y1 = cy1
             if x0 < 0:
                 x0 = 0
             if y0 < 0:
@@ -256,11 +272,27 @@ fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
         py = prims.y[pi as u64]
         pw = prims.w[pi as u64]
         ph = prims.h[pi as u64]
-        if pw > 0.0 && ph > 0.0:
+        cmin_x = prims.clip_min_x[pi as u64]
+        cmin_y = prims.clip_min_y[pi as u64]
+        cmax_x = prims.clip_max_x[pi as u64]
+        cmax_y = prims.clip_max_y[pi as u64]
+        if pw > 0.0 && ph > 0.0 && cmax_x > cmin_x && cmax_y > cmin_y:
             mut x0 = px as i32
             mut y0 = py as i32
             mut x1 = (px + pw + 1.0) as i32
             mut y1 = (py + ph + 1.0) as i32
+            cx0 = cmin_x as i32
+            cy0 = cmin_y as i32
+            cx1 = (cmax_x + 1.0) as i32
+            cy1 = (cmax_y + 1.0) as i32
+            if x0 < cx0:
+                x0 = cx0
+            if y0 < cy0:
+                y0 = cy0
+            if x1 > cx1:
+                x1 = cx1
+            if y1 > cy1:
+                y1 = cy1
             if x0 < 0:
                 x0 = 0
             if y0 < 0:

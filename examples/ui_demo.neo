@@ -1,6 +1,9 @@
-# Interactive Single-Threaded SIMD + Native GPU UI Demo with Subpixel-AA Text
-# Press SPACE or click the bottom button to toggle live between CPU SIMD and GPU Compute.
-# Run with `--ui-debug-damage` to see the per-tile redraw heat map.
+# Interactive Single-Threaded SIMD + Native GPU UI Demo
+# Showcases:
+# - Subpixel-AA TrueType text, rounded SDF widgets, CPU SIMD vs GPU Compute live toggle
+# - Clipped 10,000-row virtual_list driven by `win.scroll_events()`
+# - Desktop widgets: `ui_checkbox`, `ui_slider`, and single-line `ui_text_input`
+# Press SPACE (when text input is unfocused) or click the renderer button to toggle CPU/GPU.
 
 use window
 use gpu
@@ -13,64 +16,107 @@ use ui.render_gpu
 
 const UI_PURPLE: u32 = 0xFF7C3AED
 const UI_ORANGE: u32 = 0xFFEA580C
+const UI_ROW_ALT: u32 = 0xFF1E222B
 
 @state
-struct HudState:
-    hp:      i32  = 6
-    max_hp:  i32  = 10
-    use_gpu: bool = true
+struct DemoState:
+    hp:         i32  = 6
+    max_hp:     i32  = 10
+    volume:     f32  = 65.0
+    debug_heat: bool = false
+    use_gpu:    bool = true
 
-fn draw_hud(mut ui: Ui, mut f: UiFont, mut state: HudState):
-    with ui.center():
-        with ui.flow_down(16.0, 24.0):
-            # Zero-allocation formatted header via `ui.frame_arena`
-            with mut ui.frame_arena:
-                hp_label = ui.frame_arena.format("Player Health: % / %", state.hp, state.max_hp)
-                ui_text(mut ui, mut f, hp_label, 22.0, UI_WHITE)
+fn draw_demo(
+    mut ui: Ui,
+    mut f: UiFont,
+    mut state: DemoState,
+    mut name_input: TextInputState,
+    mut scroll: ScrollState,
+):
+    with ui.frame_arena.checkpoint():
+        with ui.center():
+            with ui.flow_right(28.0, 24.0):
+                # Left column: HUD + core desktop widgets
+                with ui.flow_down(14.0, 0.0):
+                    hp_label = ui.frame_arena.format("Player Health: % / %", state.hp, state.max_hp)
+                    ui_text(mut ui, mut f, hp_label, 22.0, UI_WHITE)
 
-            # Status bar panel: 10 segmented HP pips
-            with ui.flow_right(6.0, 0.0):
-                mut i: i32 = 0
-                loop i < state.max_hp:
-                    mut pip_col = UI_PANEL_BG
-                    if i < state.hp:
-                        if state.hp <= 3:
-                            pip_col = UI_RED
+                    # 10 segmented HP pips
+                    with ui.flow_right(6.0, 0.0):
+                        mut i: i32 = 0
+                        loop i < state.max_hp:
+                            mut pip_col = UI_PANEL_BG
+                            if i < state.hp:
+                                if state.hp <= 3:
+                                    pip_col = UI_RED
+                                else:
+                                    pip_col = UI_GREEN
+                            ui_badge(mut ui, 28.0, 22.0, pip_col, UI_WHITE, 1.0, 5.0)
+                            i += 1
+
+                    # Action buttons
+                    with ui.flow_right(12.0, 0.0):
+                        if ui_button_label(mut ui, mut f, "Damage -", 15.0, 102.0, 38.0, UI_RED, 0xFFFF5252, UI_WHITE, 8.0):
+                            if state.hp > 0:
+                                state.hp -= 1
+                        if ui_button_label(mut ui, mut f, "Heal +", 15.0, 102.0, 38.0, UI_GREEN, 0xFF66BB6A, UI_WHITE, 8.0):
+                            if state.hp < state.max_hp:
+                                state.hp += 1
+                        if ui_button_label(mut ui, mut f, "Reset", 15.0, 102.0, 38.0, UI_BLUE, 0xFF42A5F5, UI_WHITE, 8.0):
+                            state.hp = 6
+
+                    # Single-line text input
+                    ui_text(mut ui, mut f, "Player Name (click to edit):", 14.0, 0xFF94A3B8)
+                    _ = ui_text_input(mut ui, mut f, mut name_input, 330.0, 34.0, 15.0)
+
+                    # Horizontal slider
+                    vol_i = (state.volume + 0.5) as i32
+                    vol_label = ui.frame_arena.format("Master Volume: % pct", vol_i)
+                    ui_text(mut ui, mut f, vol_label, 14.0, 0xFF94A3B8)
+                    state.volume = ui_slider(mut ui, 330.0, 24.0, state.volume, 0.0, 100.0)
+
+                    # Checkbox toggling live dirty-tile heat map
+                    prev_heat = state.debug_heat
+                    state.debug_heat = ui_checkbox(mut ui, mut f, "Show Dirty-Tile Heat Map", 15.0, state.debug_heat)
+                    if state.debug_heat != prev_heat:
+                        ui_set_debug_damage(state.debug_heat)
+
+                    # Backend toggle button: Purple = GPU Compute, Orange = CPU SIMD
+                    mut mode_bg: u32 = UI_ORANGE
+                    mut mode_hover: u32 = 0xFFF97316
+                    mut mode_label = "Renderer: CPU SIMD (Click or Space)"
+                    if state.use_gpu:
+                        mode_bg = UI_PURPLE
+                        mode_hover = 0xFF8B5CF6
+                        mode_label = "Renderer: GPU Compute (Click or Space)"
+                    if ui_button_label(mut ui, mut f, mode_label, 15.0, 330.0, 40.0, mode_bg, mode_hover, UI_WHITE, 8.0):
+                        state.use_gpu = !state.use_gpu
+                        if state.use_gpu:
+                            print("Renderer: GPU (@gpu(compute, 16, 16, 1))")
                         else:
-                            pip_col = UI_GREEN
-                    ui_badge(mut ui, 28.0, 22.0, pip_col, UI_WHITE, 1.0, 5.0)
-                    i += 1
+                            print("Renderer: CPU (single-threaded SIMD @stream)")
 
-            # Action buttons row with centered subpixel-AA text labels
-            with ui.flow_right(12.0, 0.0):
-                if ui_button_label(mut ui, mut f, "Damage -", 16.0, 102.0, 42.0, UI_RED, 0xFFFF5252, UI_WHITE, 8.0):
-                    if state.hp > 0:
-                        state.hp -= 1
-                if ui_button_label(mut ui, mut f, "Heal +", 16.0, 102.0, 42.0, UI_GREEN, 0xFF66BB6A, UI_WHITE, 8.0):
-                    if state.hp < state.max_hp:
-                        state.hp += 1
-                if ui_button_label(mut ui, mut f, "Reset", 16.0, 102.0, 42.0, UI_BLUE, 0xFF42A5F5, UI_WHITE, 8.0):
-                    state.hp = 6
+                # Right column: Clipped 10,000-row virtual_list
+                with ui.flow_down(10.0, 0.0):
+                    top_row = (scroll.offset_y / scroll.row_h) as i32
+                    list_hdr = ui.frame_arena.format("Virtual List (10,000 rows, top #%)", top_row)
+                    ui_text(mut ui, mut f, list_hdr, 16.0, UI_WHITE)
 
-            # Backend toggle button: Purple = GPU Compute, Orange = CPU SIMD
-            mut mode_bg: u32 = UI_ORANGE
-            mut mode_hover: u32 = 0xFFF97316
-            mut mode_label = "Renderer: CPU SIMD (Click or Space)"
-            if state.use_gpu:
-                mode_bg = UI_PURPLE
-                mode_hover = 0xFF8B5CF6
-                mode_label = "Renderer: GPU Compute (Click or Space)"
-            if ui_button_label(mut ui, mut f, mode_label, 15.0, 330.0, 40.0, mode_bg, mode_hover, UI_WHITE, 8.0):
-                state.use_gpu = !state.use_gpu
-                if state.use_gpu:
-                    print("Renderer: GPU (@gpu(compute, 8, 8, 1))")
-                else:
-                    print("Renderer: CPU (single-threaded SIMD @stream)")
+                    vr = ui_virtual_list_update(ui, mut scroll, 10000, 320.0, 380.0)
+                    with ui.virtual_list(320.0, 380.0, vr):
+                        mut r = vr.first
+                        loop r < vr.end:
+                            mut rcol = UI_PANEL_BG
+                            if (r & 1) == 0:
+                                rcol = UI_ROW_ALT
+                            row_txt = ui.frame_arena.format("Item #%  -  clipped virtual row", r)
+                            _ = ui_button_label(mut ui, mut f, row_txt, 14.0, 320.0, 28.0, rcol, 0xFF2D3342, UI_WHITE, 0.0)
+                            r += 1
 
 @offthread
 fn main() -> i32:
     ui_region_reset()
-    win = window_create_gpu("Neolang UI Demo [Space: Toggle CPU/GPU]", 640, 420)
+    win = window_create_gpu("Neolang UI Demo [Widgets + 10k Virtual List + CPU/GPU]", 820, 500)
     mut g = gpu_create()
     init_w = win.scaled_width() as u32
     init_h = win.scaled_height() as u32
@@ -79,18 +125,21 @@ fn main() -> i32:
     mut font_atlas = ui_font_load_system()
     mut cpu = cpu_renderer_new(init_w, init_h, UI_DARK_BG)
     mut gpu_r = gpu_renderer_new(mut g, init_w, init_h, UI_DARK_BG)
-    mut state = HudState(hp: 6, max_hp: 10, use_gpu: true)
+    mut state = DemoState(hp: 6, max_hp: 10, volume: 65.0, debug_heat: ui_debug_damage(), use_gpu: true)
+    mut name_input = text_input_new("Player")
+    mut scroll = ScrollState(offset_y: 0.0, velocity_y: 0.0, row_h: 28.0)
+
     mut first_frame = true
     mut need_redraw = true
     mut prev_w: u32 = 0
     mut prev_h: u32 = 0
     mut prev_use_gpu = state.use_gpu
 
-    print("Renderer: GPU (@gpu(compute, 8, 8, 1)) - press Space or click bottom bar to toggle")
+    print("Renderer: GPU (@gpu(compute, 16, 16, 1)) - scroll right pane, edit text, drag slider, Space toggles CPU/GPU")
 
     loop win.is_open():
         fi = win.poll_frame()
-        if fi.open == 0 || win.is_escape_pressed():
+        if fi.open == 0 || (win.is_escape_pressed() && !name_input.focused):
             break
 
         sw = fi.scaled_w
@@ -99,12 +148,17 @@ fn main() -> i32:
             win.wait_for_event()
             continue
 
+        scroll_evs = win.scroll_events()
+        pressed_ks = win.pressed_keys()
+        has_scroll = scroll_evs.len > 0
+        has_keys = pressed_ks.len > 0
+
         mut toggled = false
-        if win.is_space_pressed():
+        if !name_input.focused && win.is_space_pressed():
             state.use_gpu = !state.use_gpu
             toggled = true
             if state.use_gpu:
-                print("Renderer: GPU (@gpu(compute, 8, 8, 1))")
+                print("Renderer: GPU (@gpu(compute, 16, 16, 1))")
             else:
                 print("Renderer: CPU (single-threaded SIMD @stream)")
 
@@ -120,7 +174,7 @@ fn main() -> i32:
         mdown = (fi.mouse_down & 1) != 0
         mclick = (fi.mouse_pressed & 1) != 0
 
-        if !first_frame && !resized && !toggled && !need_redraw && !mclick && ui_idle_check(mut ui, mx, my, mclick):
+        if !first_frame && !resized && !toggled && !need_redraw && !mclick && !mdown && !has_scroll && !has_keys && ui_idle_check(mut ui, mx, my, mclick):
             win.wait_for_event()
             continue
 
@@ -132,21 +186,31 @@ fn main() -> i32:
 
         hp_before = state.hp
         gpu_before = state.use_gpu
+        heat_before = state.debug_heat
 
         ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, mclick)
+        mut si: u64 = 0
+        loop si < scroll_evs.len:
+            ev = scroll_evs[si]
+            ui_feed_scroll(mut ui, ev.delta_y, ev.precise)
+            si += 1
+        shift = win.is_key_down(KeyCode.Shift)
+        mut ki: u64 = 0
+        loop ki < pressed_ks.len:
+            ui_feed_key(mut ui, pressed_ks[ki] as i32, shift)
+            ki += 1
+
         if full_redraw:
             tile_grid_mark_all_dirty(mut ui.tiles)
 
-        draw_hud(mut ui, mut font_atlas, mut state)
+        draw_demo(mut ui, mut font_atlas, mut state, mut name_input, mut scroll)
 
-        # If a button click mutated state or toggled CPU/GPU, re-emit immediately so the
-        # screen reflects the new HP/mode on this very click without waiting for another event.
-        if state.hp != hp_before || state.use_gpu != gpu_before:
-            switched_backend = state.use_gpu != prev_use_gpu
+        if state.hp != hp_before || state.use_gpu != gpu_before || state.debug_heat != heat_before:
+            switched_backend = state.use_gpu != prev_use_gpu || state.debug_heat != heat_before
             ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, false)
             if full_redraw || switched_backend:
                 tile_grid_mark_all_dirty(mut ui.tiles)
-            draw_hud(mut ui, mut font_atlas, mut state)
+            draw_demo(mut ui, mut font_atlas, mut state, mut name_input, mut scroll)
         else if state.use_gpu != prev_use_gpu:
             tile_grid_mark_all_dirty(mut ui.tiles)
 
@@ -167,7 +231,7 @@ fn main() -> i32:
                 gpu_present_cpu_pixels(mut gpu_r, mut g, surf, cpu.pixels.as_slice(), w_u32, h_u32)
 
         tile_grid_clear_dirty(mut ui.tiles)
-        if resized:
+        if resized || mdown || has_scroll:
             win.wait_for_vsync()
         else:
             win.wait_for_event()

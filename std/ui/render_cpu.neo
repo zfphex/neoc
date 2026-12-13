@@ -79,6 +79,10 @@ fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Tab
             py = prims.y[pi]
             pw = prims.w[pi]
             ph = prims.h[pi]
+            cmin_x = prims.clip_min_x[pi]
+            cmin_y = prims.clip_min_y[pi]
+            cmax_x = prims.clip_max_x[pi]
+            cmax_y = prims.clip_max_y[pi]
             pcol = prims.color[pi]
             pbcol = prims.border_color[pi]
             pbw = prims.border_w[pi]
@@ -87,14 +91,42 @@ fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Tab
             pflags = prims.prim_flags[pi] as u32
             is_glyph = (pflags & 8) != 0
 
-            # Clamp primitive bounding box to local 32x32 tile coordinates
-            mut lx0 = (px as i32) - (tile_x0 as i32)
-            mut ly0 = (py as i32) - (tile_y0 as i32)
+            # Exact pixel-center clip bounds matching GPU: fx >= cmin_x && fx < cmax_x (fx = x + 0.5)
+            mut cx0 = cmin_x as i32
+            if (cx0 as f32) + 0.5 < cmin_x:
+                cx0 += 1
+            mut cy0 = cmin_y as i32
+            if (cy0 as f32) + 0.5 < cmin_y:
+                cy0 += 1
+            mut cx1 = (cmax_x as i32) + 1
+            if ((cx1 - 1) as f32) + 0.5 >= cmax_x:
+                cx1 -= 1
+            mut cy1 = (cmax_y as i32) + 1
+            if ((cy1 - 1) as f32) + 0.5 >= cmax_y:
+                cy1 -= 1
+
+            # Clamp primitive bounding box + clip rect to local 32x32 tile coordinates
+            mut lx0 = ((px - 1.0) as i32) - (tile_x0 as i32)
+            mut ly0 = ((py - 1.0) as i32) - (tile_y0 as i32)
             mut lx1 = ((px + pw + 1.0) as i32) - (tile_x0 as i32)
             mut ly1 = ((py + ph + 1.0) as i32) - (tile_y0 as i32)
             if is_glyph:
+                lx0 = (px as i32) - (tile_x0 as i32)
+                ly0 = (py as i32) - (tile_y0 as i32)
                 lx1 = ((px + pw) as i32) - (tile_x0 as i32)
                 ly1 = ((py + ph) as i32) - (tile_y0 as i32)
+            clx0 = cx0 - (tile_x0 as i32)
+            cly0 = cy0 - (tile_y0 as i32)
+            clx1 = cx1 - (tile_x0 as i32)
+            cly1 = cy1 - (tile_y0 as i32)
+            if lx0 < clx0:
+                lx0 = clx0
+            if ly0 < cly0:
+                ly0 = cly0
+            if lx1 > clx1:
+                lx1 = clx1
+            if ly1 > cly1:
+                ly1 = cly1
             if lx0 < 0:
                 lx0 = 0
             if ly0 < 0:

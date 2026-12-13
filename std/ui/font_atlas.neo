@@ -598,3 +598,81 @@ fn ui_font_emit_text_prims(
             prev_ascii = -1
         i += 1
     return pen_x - x
+
+# Measures horizontal advance width of an ASCII byte slice `[u8]` (zero allocation for `ui_text_input`).
+fn ui_font_measure_bytes_width(r: UiFont, bytes: [u8], px_size: f32) -> f32:
+    if !font_is_valid(r.font) || bytes.len == 0:
+        return (bytes.len as f32) * (px_size * 0.6)
+    scale = px_size / (r.metrics.units_per_em as f32)
+    mut pen_x: f32 = 0.0
+    mut prev_ascii: i32 = -1
+    tlen = bytes.len as i32
+    mut i: i32 = 0
+    loop i < tlen:
+        b = bytes[i as u64] as i32
+        if b < 128:
+            if prev_ascii >= 0 && r.has_kern:
+                pen_x += (r.ascii_kern[prev_ascii * 128 + b] as f32) * scale
+            pen_x += (r.ascii_adv[b] as f32) * scale
+            prev_ascii = b
+        else:
+            prev_ascii = -1
+        i += 1
+    return pen_x
+
+# Emits `PrimFlags.Glyph` `UiPrim` rows into `prims` for an ASCII byte slice `[u8]` at `(x, y)`.
+fn ui_font_emit_bytes_prims(
+    mut f: UiFont,
+    mut prims: Table[UiPrim],
+    bytes: [u8],
+    x: f32,
+    y: f32,
+    px_size: f32,
+    color: u32,
+) -> f32:
+    if !font_is_valid(f.font) || bytes.len == 0:
+        return 0.0
+    scale = px_size / (f.metrics.units_per_em as f32)
+    size_q = (px_size * 4.0 + 0.5) as u32
+    base_y = y + ui_font_ascender(f, px_size)
+    mut pen_x = x
+    mut prev_ascii: i32 = -1
+    tlen = bytes.len as i32
+    mut i: i32 = 0
+    loop i < tlen:
+        b = bytes[i as u64] as i32
+        if b < 128:
+            if prev_ascii >= 0 && f.has_kern:
+                pen_x += (f.ascii_kern[prev_ascii * 128 + b] as f32) * scale
+            gid = f.ascii_gid[b]
+            ix = ui_floor_i32(pen_x)
+            frac = pen_x - (ix as f32)
+            mut phase = (frac * (UI_SUBPIXEL_PHASES as f32)) as i32
+            if phase >= UI_SUBPIXEL_PHASES:
+                phase = UI_SUBPIXEL_PHASES - 1
+            if phase < 0:
+                phase = 0
+            g_idx = ui_font_rasterize_glyph(mut f, gid, px_size, size_q, phase)
+            gw = f.glyphs.width[g_idx as u64]
+            gh = f.glyphs.height[g_idx as u64]
+            if gw > 0 && gh > 0:
+                ax = f.glyphs.atlas_x[g_idx as u64] as u32
+                ay = f.glyphs.atlas_y[g_idx as u64] as u32
+                gx = (ix + f.glyphs.bearing_x[g_idx as u64]) as f32
+                gy = (ui_floor_i32(base_y) + f.glyphs.bearing_y[g_idx as u64]) as f32
+                prims.push(UiPrim(
+                    x: gx,
+                    y: gy,
+                    w: gw as f32,
+                    h: gh as f32,
+                    color: color,
+                    meta_packed: (ax & 0xFFFF) | ((ay & 0xFFFF) << 16),
+                    prim_flags: PrimFlags.Glyph,
+                    ..default
+                ))
+            pen_x += f.glyphs.advance[g_idx as u64]
+            prev_ascii = b
+        else:
+            prev_ascii = -1
+        i += 1
+    return pen_x - x

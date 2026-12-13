@@ -32,5 +32,9 @@ path = "benches/ab_bench.rs"
 name = "massive_bench"
 path = "benches/massive_bench.rs"
 
+[[bin]]
+name = "ui_bench"
+path = "benches/ui_bench.rs"
+
 [profile.release]
 debug = true

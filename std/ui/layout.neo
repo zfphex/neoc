@@ -27,6 +27,27 @@ struct VirtualRange:
     end:     u64 = 0
     sub_off: f32 = 0.0
 
+struct TextInputState:
+    buf:       Vec[u8]
+    cursor:    u64  = 0
+    scroll_x:  f32  = 0.0
+    focused:   bool = false
+    submitted: bool = false
+
+fn text_input_new(initial: str) -> TextInputState:
+    mut buf = Vec[u8]()
+    mut i: u64 = 0
+    loop i < initial.len:
+        buf.push(initial[i])
+        i += 1
+    return TextInputState(
+        buf: buf,
+        cursor: initial.len,
+        scroll_x: 0.0,
+        focused: false,
+        submitted: false,
+    )
+
 struct LayoutFrame:
     dir:             u32 = 0
     align_x:         u32 = 0
@@ -46,35 +67,53 @@ struct LayoutFrame:
     flex_weight_sum: f32 = 0.0
     flex_fixed_sum:  f32 = 0.0
     flex_unit:       f32 = 0.0
+    clip_min_x:      f32 = 0.0
+    clip_min_y:      f32 = 0.0
+    clip_max_x:      f32 = 100000.0
+    clip_max_y:      f32 = 100000.0
+    clip_depth:      u32 = 0
+    fixed_w:         f32 = -1.0
+    fixed_h:         f32 = -1.0
 
 @scope_exit(ui_scope_exit)
 struct Ui:
-    win_w:        f32
-    win_h:        f32
-    dpi:          f32
-    mouse_x:      f32
-    mouse_y:      f32
-    mouse_down:   bool
-    mouse_click:  bool
-    prims:        Table[UiPrim]
-    anims:        Vec[AnimSlot]
-    group_xforms: Table[GroupTransform]
-    regions:      Vec[RegionSlot]
-    tiles:        TileGrid
-    frame_arena:  Region
-    stack:        Vec[LayoutFrame]
-    prev_x:       Vec[f32]
-    prev_y:       Vec[f32]
-    prev_w:       Vec[f32]
-    prev_h:       Vec[f32]
-    prev_color:   Vec[u32]
-    prev_meta:    Vec[u32]
-    hits:         Table[HitRect]
-    hovered_id:   u32
-    hover_cursor: u32
-    hover_vals:   Vec[f32]
-    anim_active:  bool
-    measuring:    bool
+    win_w:           f32
+    win_h:           f32
+    dpi:             f32
+    mouse_x:         f32
+    mouse_y:         f32
+    mouse_down:      bool
+    mouse_click:     bool
+    scroll_dy:       f32
+    shift_down:      bool
+    prims:           Table[UiPrim]
+    prim_clip_depth: Vec[u32]
+    anims:           Vec[AnimSlot]
+    group_xforms:    Table[GroupTransform]
+    regions:         Vec[RegionSlot]
+    tiles:           TileGrid
+    frame_arena:     Region
+    stack:           Vec[LayoutFrame]
+    prev_x:          Vec[f32]
+    prev_y:          Vec[f32]
+    prev_w:          Vec[f32]
+    prev_h:          Vec[f32]
+    prev_cmin_x:     Vec[f32]
+    prev_cmin_y:     Vec[f32]
+    prev_cmax_x:     Vec[f32]
+    prev_cmax_y:     Vec[f32]
+    prev_color:      Vec[u32]
+    prev_meta:       Vec[u32]
+    hits:            Table[HitRect]
+    hovered_id:      u32
+    active_id:       u32
+    focused_id:      u32
+    hover_cursor:    u32
+    hover_vals:      Vec[f32]
+    keys:            Vec[i32]
+    chars:           Vec[u8]
+    anim_active:     bool
+    measuring:       bool
 
 fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
     mut ui = Ui(
@@ -85,7 +124,10 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         mouse_y: -1.0,
         mouse_down: false,
         mouse_click: false,
+        scroll_dy: 0.0,
+        shift_down: false,
         prims: Table[UiPrim](),
+        prim_clip_depth: Vec[u32](),
         anims: Vec[AnimSlot](),
         group_xforms: Table[GroupTransform](),
         regions: Vec[RegionSlot](),
@@ -96,17 +138,44 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         prev_y: Vec[f32](),
         prev_w: Vec[f32](),
         prev_h: Vec[f32](),
+        prev_cmin_x: Vec[f32](),
+        prev_cmin_y: Vec[f32](),
+        prev_cmax_x: Vec[f32](),
+        prev_cmax_y: Vec[f32](),
         prev_color: Vec[u32](),
         prev_meta: Vec[u32](),
         hits: Table[HitRect](),
         hovered_id: 0,
+        active_id: 0,
+        focused_id: 0,
         hover_cursor: 0,
         hover_vals: Vec[f32](),
+        keys: Vec[i32](),
+        chars: Vec[u8](),
         anim_active: false,
         measuring: false,
     )
     ui.anims.push(AnimSlot(..default))
     return ui
+
+# Feeds a scroll event (e.g. from `win.scroll_events()`) into the current frame.
+# `precise != 0` treats `delta_y` as pixel delta (trackpad); `precise == 0` scales wheel notches by 40px.
+fn ui_feed_scroll(mut ui: Ui, delta_y: f32, precise: i32):
+    if precise != 0:
+        ui.scroll_dy += delta_y
+    else:
+        ui.scroll_dy += delta_y * 40.0
+
+# Feeds a pressed key code (e.g. `KeyCode as i32` from `win.pressed_keys()`) into the current frame.
+fn ui_feed_key(mut ui: Ui, key_code: i32, shift: bool):
+    mut packed = key_code & 0xFFFF
+    if shift:
+        packed = packed | 0x10000
+    ui.keys.push(packed)
+
+# Feeds a raw printable ASCII byte into the current frame for `ui_text_input`.
+fn ui_feed_char(mut ui: Ui, ch: u8):
+    ui.chars.push(ch)
 
 fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mclick: bool):
     ui.win_w = w as f32
@@ -115,13 +184,23 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
     ui.mouse_y = my
     ui.mouse_down = mdown
     ui.mouse_click = mclick
+    if !mdown:
+        ui.active_id = 0
+    ui.scroll_dy = 0.0
+    ui.shift_down = false
+    ui.keys.clear()
+    ui.chars.clear()
     tile_grid_resize(mut ui.tiles, w, h)
-    # Snapshot previous frame's final shifted geometry + color for hit-testing & per-primitive damage diff
+    # Snapshot previous frame's final shifted geometry + clip + color for hit-testing & damage diff
     prev_cnt = ui.prims.count as u64
     ui.prev_x.clear()
     ui.prev_y.clear()
     ui.prev_w.clear()
     ui.prev_h.clear()
+    ui.prev_cmin_x.clear()
+    ui.prev_cmin_y.clear()
+    ui.prev_cmax_x.clear()
+    ui.prev_cmax_y.clear()
     ui.prev_color.clear()
     ui.prev_meta.clear()
     mut si: u64 = 0
@@ -130,11 +209,16 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
         ui.prev_y.push(ui.prims.y[si])
         ui.prev_w.push(ui.prims.w[si])
         ui.prev_h.push(ui.prims.h[si])
+        ui.prev_cmin_x.push(ui.prims.clip_min_x[si])
+        ui.prev_cmin_y.push(ui.prims.clip_min_y[si])
+        ui.prev_cmax_x.push(ui.prims.clip_max_x[si])
+        ui.prev_cmax_y.push(ui.prims.clip_max_y[si])
         ui.prev_color.push(ui.prims.color[si])
         ui.prev_meta.push(ui.prims.meta_packed[si])
         si += 1
 
     ui.prims.clear()
+    ui.prim_clip_depth.clear()
     ui.hits.clear()
     ui.group_xforms.clear()
     ui.hover_cursor = 0
@@ -160,6 +244,13 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
         flex_weight_sum: 0.0,
         flex_fixed_sum: 0.0,
         flex_unit: 0.0,
+        clip_min_x: 0.0,
+        clip_min_y: 0.0,
+        clip_max_x: ui.win_w,
+        clip_max_y: ui.win_h,
+        clip_depth: 0,
+        fixed_w: -1.0,
+        fixed_h: -1.0,
     ))
 
 fn ui_push_container(mut ui: Ui, dir: u32, align_x: u32, align_y: u32, gap: f32, pad: f32) -> i32:
@@ -192,6 +283,209 @@ fn ui_push_container(mut ui: Ui, dir: u32, align_x: u32, align_y: u32, gap: f32,
         flex_weight_sum: 0.0,
         flex_fixed_sum: 0.0,
         flex_unit: 0.0,
+        clip_min_x: parent.clip_min_x,
+        clip_min_y: parent.clip_min_y,
+        clip_max_x: parent.clip_max_x,
+        clip_max_y: parent.clip_max_y,
+        clip_depth: parent.clip_depth,
+        fixed_w: -1.0,
+        fixed_h: -1.0,
+    ))
+    return ui.stack.len as i32
+
+# Scoped clip container (`with ui.clip_rect(w, h):`). Intersects with parent clip rect.
+fn clip_rect(mut ui: Ui, w: f32, h: f32) -> i32:
+    top_idx = ui.stack.len - 1
+    parent = ui.stack[top_idx]
+    ax = parent.cursor_x
+    ay = parent.cursor_y
+    mut cmin_x = ax
+    mut cmin_y = ay
+    mut cmax_x = ax + w
+    mut cmax_y = ay + h
+    if cmin_x < parent.clip_min_x:
+        cmin_x = parent.clip_min_x
+    if cmin_y < parent.clip_min_y:
+        cmin_y = parent.clip_min_y
+    if cmax_x > parent.clip_max_x:
+        cmax_x = parent.clip_max_x
+    if cmax_y > parent.clip_max_y:
+        cmax_y = parent.clip_max_y
+    if cmax_x < cmin_x:
+        cmax_x = cmin_x
+    if cmax_y < cmin_y:
+        cmax_y = cmin_y
+    new_depth = ui.stack.len as u32
+    ui.stack.push(LayoutFrame(
+        dir: LAYOUT_FLOW_DOWN,
+        align_x: ALIGN_START,
+        align_y: ALIGN_START,
+        avail_x: ax,
+        avail_y: ay,
+        avail_w: w,
+        avail_h: h,
+        cursor_x: ax,
+        cursor_y: ay,
+        content_w: 0.0,
+        content_h: 0.0,
+        gap: 0.0,
+        pad: 0.0,
+        prim_start: ui.prims.count as u32,
+        child_count: 0,
+        flex_weight_sum: 0.0,
+        flex_fixed_sum: 0.0,
+        flex_unit: 0.0,
+        clip_min_x: cmin_x,
+        clip_min_y: cmin_y,
+        clip_max_x: cmax_x,
+        clip_max_y: cmax_y,
+        clip_depth: new_depth,
+        fixed_w: w,
+        fixed_h: h,
+    ))
+    return ui.stack.len as i32
+
+# Clipped vertical scroll container (`with ui.scroll_area(mut scroll, w, h, content_h):`).
+fn scroll_area(mut ui: Ui, mut scroll: ScrollState, w: f32, h: f32, content_h: f32) -> i32:
+    top_idx = ui.stack.len - 1
+    parent = ui.stack[top_idx]
+    ax = parent.cursor_x
+    ay = parent.cursor_y
+    mut cmin_x = ax
+    mut cmin_y = ay
+    mut cmax_x = ax + w
+    mut cmax_y = ay + h
+    if cmin_x < parent.clip_min_x:
+        cmin_x = parent.clip_min_x
+    if cmin_y < parent.clip_min_y:
+        cmin_y = parent.clip_min_y
+    if cmax_x > parent.clip_max_x:
+        cmax_x = parent.clip_max_x
+    if cmax_y > parent.clip_max_y:
+        cmax_y = parent.clip_max_y
+    if cmax_x < cmin_x:
+        cmax_x = cmin_x
+    if cmax_y < cmin_y:
+        cmax_y = cmin_y
+    if ui.scroll_dy != 0.0 && ui.mouse_x >= cmin_x && ui.mouse_x < cmax_x && ui.mouse_y >= cmin_y && ui.mouse_y < cmax_y:
+        scroll.offset_y -= ui.scroll_dy
+    mut max_off = content_h - h
+    if max_off < 0.0:
+        max_off = 0.0
+    if scroll.offset_y < 0.0:
+        scroll.offset_y = 0.0
+    if scroll.offset_y > max_off:
+        scroll.offset_y = max_off
+    new_depth = ui.stack.len as u32
+    ui.stack.push(LayoutFrame(
+        dir: LAYOUT_FLOW_DOWN,
+        align_x: ALIGN_START,
+        align_y: ALIGN_START,
+        avail_x: ax,
+        avail_y: ay - scroll.offset_y,
+        avail_w: w,
+        avail_h: h,
+        cursor_x: ax,
+        cursor_y: ay - scroll.offset_y,
+        content_w: 0.0,
+        content_h: 0.0,
+        gap: 0.0,
+        pad: 0.0,
+        prim_start: ui.prims.count as u32,
+        child_count: 0,
+        flex_weight_sum: 0.0,
+        flex_fixed_sum: 0.0,
+        flex_unit: 0.0,
+        clip_min_x: cmin_x,
+        clip_min_y: cmin_y,
+        clip_max_x: cmax_x,
+        clip_max_y: cmax_y,
+        clip_depth: new_depth,
+        fixed_w: w,
+        fixed_h: h,
+    ))
+    return ui.stack.len as i32
+
+# Updates `ScrollState` from `ui.scroll_dy` (when hovered) and returns the visible `VirtualRange`.
+fn ui_virtual_list_update(ui: Ui, mut scroll: ScrollState, count: u64, w: f32, h: f32) -> VirtualRange:
+    top_idx = ui.stack.len - 1
+    parent = ui.stack[top_idx]
+    ax = parent.cursor_x
+    ay = parent.cursor_y
+    mut cmin_x = ax
+    mut cmin_y = ay
+    mut cmax_x = ax + w
+    mut cmax_y = ay + h
+    if cmin_x < parent.clip_min_x:
+        cmin_x = parent.clip_min_x
+    if cmin_y < parent.clip_min_y:
+        cmin_y = parent.clip_min_y
+    if cmax_x > parent.clip_max_x:
+        cmax_x = parent.clip_max_x
+    if cmax_y > parent.clip_max_y:
+        cmax_y = parent.clip_max_y
+    if ui.scroll_dy != 0.0 && ui.mouse_x >= cmin_x && ui.mouse_x < cmax_x && ui.mouse_y >= cmin_y && ui.mouse_y < cmax_y:
+        scroll.offset_y -= ui.scroll_dy
+    content_h = (count as f32) * scroll.row_h
+    mut max_off = content_h - h
+    if max_off < 0.0:
+        max_off = 0.0
+    if scroll.offset_y < 0.0:
+        scroll.offset_y = 0.0
+    if scroll.offset_y > max_off:
+        scroll.offset_y = max_off
+    return ui_virtual_list_range(scroll, count, h)
+
+# Clipped virtual list container (`with ui.virtual_list(w, h, vr):`).
+# Starts cursor at `ay + vr.sub_off` so partially scrolled top/bottom rows are pixel-clipped.
+fn virtual_list(mut ui: Ui, w: f32, h: f32, vr: VirtualRange) -> i32:
+    top_idx = ui.stack.len - 1
+    parent = ui.stack[top_idx]
+    ax = parent.cursor_x
+    ay = parent.cursor_y
+    mut cmin_x = ax
+    mut cmin_y = ay
+    mut cmax_x = ax + w
+    mut cmax_y = ay + h
+    if cmin_x < parent.clip_min_x:
+        cmin_x = parent.clip_min_x
+    if cmin_y < parent.clip_min_y:
+        cmin_y = parent.clip_min_y
+    if cmax_x > parent.clip_max_x:
+        cmax_x = parent.clip_max_x
+    if cmax_y > parent.clip_max_y:
+        cmax_y = parent.clip_max_y
+    if cmax_x < cmin_x:
+        cmax_x = cmin_x
+    if cmax_y < cmin_y:
+        cmax_y = cmin_y
+    new_depth = ui.stack.len as u32
+    ui.stack.push(LayoutFrame(
+        dir: LAYOUT_FLOW_DOWN,
+        align_x: ALIGN_START,
+        align_y: ALIGN_START,
+        avail_x: ax,
+        avail_y: ay + vr.sub_off,
+        avail_w: w,
+        avail_h: h,
+        cursor_x: ax,
+        cursor_y: ay + vr.sub_off,
+        content_w: 0.0,
+        content_h: 0.0,
+        gap: 0.0,
+        pad: 0.0,
+        prim_start: ui.prims.count as u32,
+        child_count: 0,
+        flex_weight_sum: 0.0,
+        flex_fixed_sum: 0.0,
+        flex_unit: 0.0,
+        clip_min_x: cmin_x,
+        clip_min_y: cmin_y,
+        clip_max_x: cmax_x,
+        clip_max_y: cmax_y,
+        clip_depth: new_depth,
+        fixed_w: w,
+        fixed_h: h,
     ))
     return ui.stack.len as i32
 
@@ -256,6 +550,7 @@ fn ui_scope_exit(mut ui: Ui, _depth: i32):
     if ui.stack.len <= 1:
         return
     if ui.stack.pop() is Some(f):
+        my_depth = ui.stack.len as u32
         prim_end = ui.prims.count as u32
         prim_cnt = prim_end - f.prim_start
 
@@ -278,17 +573,31 @@ fn ui_scope_exit(mut ui: Ui, _depth: i32):
                 simd loop i in start_i..end_i:
                     ui.prims.x[i] = ui.prims.x[i] + dx
                     ui.prims.y[i] = ui.prims.y[i] + dy
+                mut ci = f.prim_start as u64
+                end_u = prim_end as u64
+                loop ci < end_u:
+                    if ui.prim_clip_depth[ci] > my_depth:
+                        ui.prims.clip_min_x[ci] = ui.prims.clip_min_x[ci] + dx
+                        ui.prims.clip_max_x[ci] = ui.prims.clip_max_x[ci] + dx
+                        ui.prims.clip_min_y[ci] = ui.prims.clip_min_y[ci] + dy
+                        ui.prims.clip_max_y[ci] = ui.prims.clip_max_y[ci] + dy
+                    ci += 1
             else:
                 ui.group_xforms.push(GroupTransform(
                     start_prim: f.prim_start,
                     end_prim: prim_end,
                     dx: dx,
                     dy: dy,
+                    depth: my_depth,
                 ))
 
-        # Advance parent layout cursor by this container's outer bounds
-        total_w = f.content_w + f.pad * 2.0
-        total_h = f.content_h + f.pad * 2.0
+        # Advance parent layout cursor by this container's outer bounds (or fixed viewport bounds)
+        mut total_w = f.content_w + f.pad * 2.0
+        mut total_h = f.content_h + f.pad * 2.0
+        if f.fixed_w >= 0.0:
+            total_w = f.fixed_w
+        if f.fixed_h >= 0.0:
+            total_h = f.fixed_h
         ui_advance_cursor(mut ui, total_w, total_h)
 
 fn ui_advance_cursor(mut ui: Ui, item_w: f32, item_h: f32):
@@ -320,12 +629,22 @@ fn ui_end_frame(mut ui: Ui):
         e = ui.group_xforms.end_prim[gi as u64] as i64
         dx = ui.group_xforms.dx[gi as u64]
         dy = ui.group_xforms.dy[gi as u64]
+        gd = ui.group_xforms.depth[gi as u64]
         simd loop i in s..e:
             ui.prims.x[i] = ui.prims.x[i] + dx
             ui.prims.y[i] = ui.prims.y[i] + dy
+        mut ci = s as u64
+        eu = e as u64
+        loop ci < eu:
+            if ui.prim_clip_depth[ci] > gd:
+                ui.prims.clip_min_x[ci] = ui.prims.clip_min_x[ci] + dx
+                ui.prims.clip_max_x[ci] = ui.prims.clip_max_x[ci] + dx
+                ui.prims.clip_min_y[ci] = ui.prims.clip_min_y[ci] + dy
+                ui.prims.clip_max_y[ci] = ui.prims.clip_max_y[ci] + dy
+            ci += 1
         gi += 1
 
-    # Mark dirty tiles ONLY for primitives whose geometry or color changed since last frame
+    # Mark dirty tiles ONLY for primitives whose geometry, clip, or color changed since last frame
     pcount = ui.prims.count as u64
     prev_cnt = ui.prev_x.len
     mut pi: u64 = 0
@@ -334,25 +653,85 @@ fn ui_end_frame(mut ui: Ui):
         ny = ui.prims.y[pi]
         nw = ui.prims.w[pi]
         nh = ui.prims.h[pi]
+        ncmin_x = ui.prims.clip_min_x[pi]
+        ncmin_y = ui.prims.clip_min_y[pi]
+        ncmax_x = ui.prims.clip_max_x[pi]
+        ncmax_y = ui.prims.clip_max_y[pi]
         nc = ui.prims.color[pi]
         nm = ui.prims.meta_packed[pi]
         if pi >= prev_cnt:
-            tile_grid_mark_rect(mut ui.tiles, nx, ny, nw, nh)
+            mut rx0 = nx
+            mut ry0 = ny
+            mut rx1 = nx + nw
+            mut ry1 = ny + nh
+            if rx0 < ncmin_x:
+                rx0 = ncmin_x
+            if ry0 < ncmin_y:
+                ry0 = ncmin_y
+            if rx1 > ncmax_x:
+                rx1 = ncmax_x
+            if ry1 > ncmax_y:
+                ry1 = ncmax_y
+            if rx1 > rx0 && ry1 > ry0:
+                tile_grid_mark_rect(mut ui.tiles, rx0, ry0, rx1 - rx0, ry1 - ry0)
         else:
             ox = ui.prev_x[pi]
             oy = ui.prev_y[pi]
             ow = ui.prev_w[pi]
             oh = ui.prev_h[pi]
+            ocmin_x = ui.prev_cmin_x[pi]
+            ocmin_y = ui.prev_cmin_y[pi]
+            ocmax_x = ui.prev_cmax_x[pi]
+            ocmax_y = ui.prev_cmax_y[pi]
             oc = ui.prev_color[pi]
             om = ui.prev_meta[pi]
-            if nx != ox || ny != oy || nw != ow || nh != oh || nc != oc || nm != om:
-                tile_grid_mark_rect(mut ui.tiles, ox, oy, ow, oh)
-                tile_grid_mark_rect(mut ui.tiles, nx, ny, nw, nh)
+            if nx != ox || ny != oy || nw != ow || nh != oh || nc != oc || nm != om || ncmin_x != ocmin_x || ncmin_y != ocmin_y || ncmax_x != ocmax_x || ncmax_y != ocmax_y:
+                mut orx0 = ox
+                mut ory0 = oy
+                mut orx1 = ox + ow
+                mut ory1 = oy + oh
+                if orx0 < ocmin_x:
+                    orx0 = ocmin_x
+                if ory0 < ocmin_y:
+                    ory0 = ocmin_y
+                if orx1 > ocmax_x:
+                    orx1 = ocmax_x
+                if ory1 > ocmax_y:
+                    ory1 = ocmax_y
+                if orx1 > orx0 && ory1 > ory0:
+                    tile_grid_mark_rect(mut ui.tiles, orx0, ory0, orx1 - orx0, ory1 - ory0)
+                mut nrx0 = nx
+                mut nry0 = ny
+                mut nrx1 = nx + nw
+                mut nry1 = ny + nh
+                if nrx0 < ncmin_x:
+                    nrx0 = ncmin_x
+                if nry0 < ncmin_y:
+                    nry0 = ncmin_y
+                if nrx1 > ncmax_x:
+                    nrx1 = ncmax_x
+                if nry1 > ncmax_y:
+                    nry1 = ncmax_y
+                if nrx1 > nrx0 && nry1 > nry0:
+                    tile_grid_mark_rect(mut ui.tiles, nrx0, nry0, nrx1 - nrx0, nry1 - nry0)
         pi += 1
     # Mark tiles of any removed primitives from previous frame
     mut ri = pcount
     loop ri < prev_cnt:
-        tile_grid_mark_rect(mut ui.tiles, ui.prev_x[ri], ui.prev_y[ri], ui.prev_w[ri], ui.prev_h[ri])
+        mut rrx0 = ui.prev_x[ri]
+        mut rry0 = ui.prev_y[ri]
+        mut rrx1 = rrx0 + ui.prev_w[ri]
+        mut rry1 = rry0 + ui.prev_h[ri]
+        if rrx0 < ui.prev_cmin_x[ri]:
+            rrx0 = ui.prev_cmin_x[ri]
+        if rry0 < ui.prev_cmin_y[ri]:
+            rry0 = ui.prev_cmin_y[ri]
+        if rrx1 > ui.prev_cmax_x[ri]:
+            rrx1 = ui.prev_cmax_x[ri]
+        if rry1 > ui.prev_cmax_y[ri]:
+            rry1 = ui.prev_cmax_y[ri]
+        if rrx1 > rrx0 && rry1 > rry0:
+            tile_grid_mark_rect(mut ui.tiles, rrx0, rry0, rrx1 - rrx0, rry1 - rry0)
         ri += 1
 
     tile_grid_bin_dirty(mut ui.tiles, ui.prims)
@@ -423,16 +802,24 @@ fn ui_rect(mut ui: Ui, w: f32, h: f32, color: u32, radius: f32):
         return
     px = f.cursor_x
     py = f.cursor_y
+    mut fl = PrimFlags.RoundedRect
+    if f.clip_depth > 0:
+        fl = fl | PrimFlags.Clipped
     ui.prims.push(UiPrim(
         x: px,
         y: py,
         w: w,
         h: h,
+        clip_min_x: f.clip_min_x,
+        clip_min_y: f.clip_min_y,
+        clip_max_x: f.clip_max_x,
+        clip_max_y: f.clip_max_y,
         color: color,
         radii_packed: pack_radii(radius, radius, radius, radius),
-        prim_flags: PrimFlags.RoundedRect,
+        prim_flags: fl,
         ..default
     ))
+    ui.prim_clip_depth.push(f.clip_depth)
     ui_advance_cursor(mut ui, w, h)
 
 # Tier 2 flexible rectangle consuming `weight * f.flex_unit` along the container's main axis.
@@ -465,18 +852,26 @@ fn ui_badge(mut ui: Ui, w: f32, h: f32, bg: u32, border: u32, border_w: f32, rad
     f = ui.stack[top_idx]
     px = f.cursor_x
     py = f.cursor_y
+    mut fl = PrimFlags.RoundedRect | PrimFlags.Border
+    if f.clip_depth > 0:
+        fl = fl | PrimFlags.Clipped
     ui.prims.push(UiPrim(
         x: px,
         y: py,
         w: w,
         h: h,
+        clip_min_x: f.clip_min_x,
+        clip_min_y: f.clip_min_y,
+        clip_max_x: f.clip_max_x,
+        clip_max_y: f.clip_max_y,
         color: bg,
         border_color: border,
         border_w: border_w,
         radii_packed: pack_radii(radius, radius, radius, radius),
-        prim_flags: PrimFlags.RoundedRect | PrimFlags.Border,
+        prim_flags: fl,
         ..default
     ))
+    ui.prim_clip_depth.push(f.clip_depth)
     ui_advance_cursor(mut ui, w, h)
 
 fn ui_button(mut ui: Ui, w: f32, h: f32, bg: u32, hover_bg: u32, radius: f32) -> bool:
@@ -487,32 +882,61 @@ fn ui_button(mut ui: Ui, w: f32, h: f32, bg: u32, hover_bg: u32, radius: f32) ->
     pidx = ui.prims.count as u64
     mut hx = px
     mut hy = py
+    mut hcmin_x = f.clip_min_x
+    mut hcmin_y = f.clip_min_y
+    mut hcmax_x = f.clip_max_x
+    mut hcmax_y = f.clip_max_y
     if pidx < ui.prev_x.len:
         hx = ui.prev_x[pidx]
         hy = ui.prev_y[pidx]
-    hovered = ui.mouse_x >= hx && ui.mouse_x < hx + w && ui.mouse_y >= hy && ui.mouse_y < hy + h
+        hcmin_x = ui.prev_cmin_x[pidx]
+        hcmin_y = ui.prev_cmin_y[pidx]
+        hcmax_x = ui.prev_cmax_x[pidx]
+        hcmax_y = ui.prev_cmax_y[pidx]
+    mut rx0 = hx
+    mut ry0 = hy
+    mut rx1 = hx + w
+    mut ry1 = hy + h
+    if rx0 < hcmin_x:
+        rx0 = hcmin_x
+    if ry0 < hcmin_y:
+        ry0 = hcmin_y
+    if rx1 > hcmax_x:
+        rx1 = hcmax_x
+    if ry1 > hcmax_y:
+        ry1 = hcmax_y
+    hovered = rx1 > rx0 && ry1 > ry0 && ui.mouse_x >= rx0 && ui.mouse_x < rx1 && ui.mouse_y >= ry0 && ui.mouse_y < ry1
     mut col = bg
     if hovered:
         col = hover_bg
+    mut fl = PrimFlags.RoundedRect | PrimFlags.Border
+    if f.clip_depth > 0:
+        fl = fl | PrimFlags.Clipped
     ui.prims.push(UiPrim(
         x: px,
         y: py,
         w: w,
         h: h,
+        clip_min_x: f.clip_min_x,
+        clip_min_y: f.clip_min_y,
+        clip_max_x: f.clip_max_x,
+        clip_max_y: f.clip_max_y,
         color: col,
         border_color: UI_WHITE,
         border_w: 1.0,
         radii_packed: pack_radii(radius, radius, radius, radius),
-        prim_flags: PrimFlags.RoundedRect | PrimFlags.Border,
+        prim_flags: fl,
         ..default
     ))
-    ui.hits.push(HitRect(
-        x: hx,
-        y: hy,
-        w: w,
-        h: h,
-        widget_id: (pidx as u32) + 1,
-    ))
+    ui.prim_clip_depth.push(f.clip_depth)
+    if rx1 > rx0 && ry1 > ry0:
+        ui.hits.push(HitRect(
+            x: rx0,
+            y: ry0,
+            w: rx1 - rx0,
+            h: ry1 - ry0,
+            widget_id: (pidx as u32) + 1,
+        ))
     ui_advance_cursor(mut ui, w, h)
     return hovered && ui.mouse_click
 
@@ -532,7 +956,19 @@ fn ui_text(mut ui: Ui, mut f: UiFont, text: str, size_px: f32, color: u32):
         return
     px = lf.cursor_x
     py = lf.cursor_y
+    g_start = ui.prims.count as u64
     _ = ui_font_emit_text_prims(mut f, mut ui.prims, text, px, py, size_px, color)
+    g_end = ui.prims.count as u64
+    mut gi = g_start
+    loop gi < g_end:
+        ui.prims.clip_min_x[gi] = lf.clip_min_x
+        ui.prims.clip_min_y[gi] = lf.clip_min_y
+        ui.prims.clip_max_x[gi] = lf.clip_max_x
+        ui.prims.clip_max_y[gi] = lf.clip_max_y
+        if lf.clip_depth > 0:
+            ui.prims.prim_flags[gi] = ui.prims.prim_flags[gi] | PrimFlags.Clipped
+        ui.prim_clip_depth.push(lf.clip_depth)
+        gi += 1
     ui_advance_cursor(mut ui, tw, th)
 
 # Rounded button with centered subpixel-AA text label.
@@ -558,5 +994,560 @@ fn ui_button_label(
         th = ui_font_line_height(f, size_px)
         tx = px + (w - tw) * 0.5
         ty = py + (h - th) * 0.5
+        g_start = ui.prims.count as u64
         _ = ui_font_emit_text_prims(mut f, mut ui.prims, label, tx, ty, size_px, text_col)
+        g_end = ui.prims.count as u64
+        mut gi = g_start
+        loop gi < g_end:
+            ui.prims.clip_min_x[gi] = lf.clip_min_x
+            ui.prims.clip_min_y[gi] = lf.clip_min_y
+            ui.prims.clip_max_x[gi] = lf.clip_max_x
+            ui.prims.clip_max_y[gi] = lf.clip_max_y
+            if lf.clip_depth > 0:
+                ui.prims.prim_flags[gi] = ui.prims.prim_flags[gi] | PrimFlags.Clipped
+            ui.prim_clip_depth.push(lf.clip_depth)
+            gi += 1
     return clicked
+
+# Desktop checkbox widget with optional subpixel-AA label. Returns updated `checked` state.
+fn ui_checkbox(mut ui: Ui, mut f: UiFont, label: str, size_px: f32, checked: bool) -> bool:
+    top_idx = ui.stack.len - 1
+    mut lf = ui.stack[top_idx]
+    mut box_sz = size_px
+    if box_sz < 18.0:
+        box_sz = 18.0
+    tw = ui_font_measure_width(f, label, size_px)
+    th = ui_font_line_height(f, size_px)
+    mut total_w = box_sz
+    if label.len > 0:
+        total_w = box_sz + 8.0 + tw
+    mut total_h = box_sz
+    if th > total_h:
+        total_h = th
+    if ui.measuring:
+        if lf.dir == LAYOUT_FLOW_RIGHT:
+            lf.flex_fixed_sum += total_w
+        else:
+            lf.flex_fixed_sum += total_h
+        lf.child_count += 1
+        ui.stack[top_idx] = lf
+        return checked
+
+    px = lf.cursor_x
+    py = lf.cursor_y
+    pidx = ui.prims.count as u64
+    mut hx = px
+    mut hy = py
+    mut hcmin_x = lf.clip_min_x
+    mut hcmin_y = lf.clip_min_y
+    mut hcmax_x = lf.clip_max_x
+    mut hcmax_y = lf.clip_max_y
+    if pidx < ui.prev_x.len:
+        hx = ui.prev_x[pidx]
+        hy = ui.prev_y[pidx] - (total_h - box_sz) * 0.5
+        hcmin_x = ui.prev_cmin_x[pidx]
+        hcmin_y = ui.prev_cmin_y[pidx]
+        hcmax_x = ui.prev_cmax_x[pidx]
+        hcmax_y = ui.prev_cmax_y[pidx]
+    mut rx0 = hx
+    mut ry0 = hy
+    mut rx1 = hx + total_w
+    mut ry1 = hy + total_h
+    if rx0 < hcmin_x:
+        rx0 = hcmin_x
+    if ry0 < hcmin_y:
+        ry0 = hcmin_y
+    if rx1 > hcmax_x:
+        rx1 = hcmax_x
+    if ry1 > hcmax_y:
+        ry1 = hcmax_y
+    hovered = rx1 > rx0 && ry1 > ry0 && ui.mouse_x >= rx0 && ui.mouse_x < rx1 && ui.mouse_y >= ry0 && ui.mouse_y < ry1
+    mut next_checked = checked
+    if hovered && ui.mouse_click:
+        next_checked = !checked
+
+    box_y = py + (total_h - box_sz) * 0.5
+    mut box_bg = UI_PANEL_BG
+    mut border_col: u32 = 0xFF64748B
+    if hovered:
+        border_col = UI_WHITE
+    if next_checked:
+        box_bg = UI_ACCENT
+        border_col = UI_ACCENT
+    mut fl = PrimFlags.RoundedRect | PrimFlags.Border
+    if lf.clip_depth > 0:
+        fl = fl | PrimFlags.Clipped
+    ui.prims.push(UiPrim(
+        x: px,
+        y: box_y,
+        w: box_sz,
+        h: box_sz,
+        clip_min_x: lf.clip_min_x,
+        clip_min_y: lf.clip_min_y,
+        clip_max_x: lf.clip_max_x,
+        clip_max_y: lf.clip_max_y,
+        color: box_bg,
+        border_color: border_col,
+        border_w: 1.5,
+        radii_packed: pack_radii(4.0, 4.0, 4.0, 4.0),
+        prim_flags: fl,
+        ..default
+    ))
+    ui.prim_clip_depth.push(lf.clip_depth)
+
+    if next_checked:
+        inner_pad = box_sz * 0.28
+        inner_sz = box_sz - inner_pad * 2.0
+        mut ifl = PrimFlags.RoundedRect
+        if lf.clip_depth > 0:
+            ifl = ifl | PrimFlags.Clipped
+        ui.prims.push(UiPrim(
+            x: px + inner_pad,
+            y: box_y + inner_pad,
+            w: inner_sz,
+            h: inner_sz,
+            clip_min_x: lf.clip_min_x,
+            clip_min_y: lf.clip_min_y,
+            clip_max_x: lf.clip_max_x,
+            clip_max_y: lf.clip_max_y,
+            color: UI_WHITE,
+            radii_packed: pack_radii(2.0, 2.0, 2.0, 2.0),
+            prim_flags: ifl,
+            ..default
+        ))
+        ui.prim_clip_depth.push(lf.clip_depth)
+
+    if label.len > 0:
+        tx = px + box_sz + 8.0
+        ty = py + (total_h - th) * 0.5
+        g_start = ui.prims.count as u64
+        _ = ui_font_emit_text_prims(mut f, mut ui.prims, label, tx, ty, size_px, UI_WHITE)
+        g_end = ui.prims.count as u64
+        mut gi = g_start
+        loop gi < g_end:
+            ui.prims.clip_min_x[gi] = lf.clip_min_x
+            ui.prims.clip_min_y[gi] = lf.clip_min_y
+            ui.prims.clip_max_x[gi] = lf.clip_max_x
+            ui.prims.clip_max_y[gi] = lf.clip_max_y
+            if lf.clip_depth > 0:
+                ui.prims.prim_flags[gi] = ui.prims.prim_flags[gi] | PrimFlags.Clipped
+            ui.prim_clip_depth.push(lf.clip_depth)
+            gi += 1
+
+    if rx1 > rx0 && ry1 > ry0:
+        ui.hits.push(HitRect(
+            x: rx0,
+            y: ry0,
+            w: rx1 - rx0,
+            h: ry1 - ry0,
+            widget_id: (pidx as u32) + 1,
+        ))
+    ui_advance_cursor(mut ui, total_w, total_h)
+    return next_checked
+
+# Horizontal desktop slider widget with click + drag capture via `ui.active_id`.
+# Returns updated value clamped to `[min_val, max_val]`.
+fn ui_slider(mut ui: Ui, w: f32, h: f32, val: f32, min_val: f32, max_val: f32) -> f32:
+    top_idx = ui.stack.len - 1
+    mut lf = ui.stack[top_idx]
+    if ui.measuring:
+        if lf.dir == LAYOUT_FLOW_RIGHT:
+            lf.flex_fixed_sum += w
+        else:
+            lf.flex_fixed_sum += h
+        lf.child_count += 1
+        ui.stack[top_idx] = lf
+        return val
+
+    px = lf.cursor_x
+    py = lf.cursor_y
+    pidx = ui.prims.count as u64
+    wid = (pidx as u32) + 1
+    mut hx = px
+    mut hy = py
+    mut hcmin_x = lf.clip_min_x
+    mut hcmin_y = lf.clip_min_y
+    mut hcmax_x = lf.clip_max_x
+    mut hcmax_y = lf.clip_max_y
+    if pidx < ui.prev_x.len:
+        hx = ui.prev_x[pidx]
+        hy = ui.prev_y[pidx] - (h - 6.0) * 0.5
+        hcmin_x = ui.prev_cmin_x[pidx]
+        hcmin_y = ui.prev_cmin_y[pidx]
+        hcmax_x = ui.prev_cmax_x[pidx]
+        hcmax_y = ui.prev_cmax_y[pidx]
+    mut rx0 = hx
+    mut ry0 = hy
+    mut rx1 = hx + w
+    mut ry1 = hy + h
+    if rx0 < hcmin_x:
+        rx0 = hcmin_x
+    if ry0 < hcmin_y:
+        ry0 = hcmin_y
+    if rx1 > hcmax_x:
+        rx1 = hcmax_x
+    if ry1 > hcmax_y:
+        ry1 = hcmax_y
+    hovered = rx1 > rx0 && ry1 > ry0 && ui.mouse_x >= rx0 && ui.mouse_x < rx1 && ui.mouse_y >= ry0 && ui.mouse_y < ry1
+
+    if hovered && ui.mouse_click:
+        ui.active_id = wid
+    mut out_val = val
+    span = max_val - min_val
+    if ui.active_id == wid && ui.mouse_down && w > 0.0 && span > 0.0:
+        mut nt = (ui.mouse_x - hx) / w
+        if nt < 0.0:
+            nt = 0.0
+        if nt > 1.0:
+            nt = 1.0
+        out_val = min_val + nt * span
+    if out_val < min_val:
+        out_val = min_val
+    if out_val > max_val:
+        out_val = max_val
+
+    mut norm: f32 = 0.0
+    if span > 0.0:
+        norm = (out_val - min_val) / span
+    if norm < 0.0:
+        norm = 0.0
+    if norm > 1.0:
+        norm = 1.0
+
+    track_h: f32 = 6.0
+    track_y = py + (h - track_h) * 0.5
+    mut fl = PrimFlags.RoundedRect
+    if lf.clip_depth > 0:
+        fl = fl | PrimFlags.Clipped
+    # Track background
+    ui.prims.push(UiPrim(
+        x: px,
+        y: track_y,
+        w: w,
+        h: track_h,
+        clip_min_x: lf.clip_min_x,
+        clip_min_y: lf.clip_min_y,
+        clip_max_x: lf.clip_max_x,
+        clip_max_y: lf.clip_max_y,
+        color: UI_PANEL_BG,
+        radii_packed: pack_radii(3.0, 3.0, 3.0, 3.0),
+        prim_flags: fl,
+        ..default
+    ))
+    ui.prim_clip_depth.push(lf.clip_depth)
+
+    # Active filled portion
+    fill_w = w * norm
+    if fill_w > 0.5:
+        ui.prims.push(UiPrim(
+            x: px,
+            y: track_y,
+            w: fill_w,
+            h: track_h,
+            clip_min_x: lf.clip_min_x,
+            clip_min_y: lf.clip_min_y,
+            clip_max_x: lf.clip_max_x,
+            clip_max_y: lf.clip_max_y,
+            color: UI_ACCENT,
+            radii_packed: pack_radii(3.0, 3.0, 3.0, 3.0),
+            prim_flags: fl,
+            ..default
+        ))
+        ui.prim_clip_depth.push(lf.clip_depth)
+
+    # Draggable thumb knob
+    mut knob_sz = h - 4.0
+    if knob_sz < 12.0:
+        knob_sz = 12.0
+    knob_r = knob_sz * 0.5
+    mut knob_x = px + fill_w - knob_r
+    if knob_x < px:
+        knob_x = px
+    if knob_x > px + w - knob_sz:
+        knob_x = px + w - knob_sz
+    knob_y = py + (h - knob_sz) * 0.5
+    mut knob_col = UI_WHITE
+    if ui.active_id == wid:
+        knob_col = 0xFFE0F2FE
+    mut kfl = PrimFlags.RoundedRect | PrimFlags.Border
+    if lf.clip_depth > 0:
+        kfl = kfl | PrimFlags.Clipped
+    ui.prims.push(UiPrim(
+        x: knob_x,
+        y: knob_y,
+        w: knob_sz,
+        h: knob_sz,
+        clip_min_x: lf.clip_min_x,
+        clip_min_y: lf.clip_min_y,
+        clip_max_x: lf.clip_max_x,
+        clip_max_y: lf.clip_max_y,
+        color: knob_col,
+        border_color: UI_ACCENT,
+        border_w: 1.5,
+        radii_packed: pack_radii(knob_r, knob_r, knob_r, knob_r),
+        prim_flags: kfl,
+        ..default
+    ))
+    ui.prim_clip_depth.push(lf.clip_depth)
+
+    if rx1 > rx0 && ry1 > ry0:
+        ui.hits.push(HitRect(
+            x: rx0,
+            y: ry0,
+            w: rx1 - rx0,
+            h: ry1 - ry0,
+            widget_id: wid,
+        ))
+    ui_advance_cursor(mut ui, w, h)
+    return out_val
+
+# Single-line desktop text input widget with focus, caret, horizontal scroll, and inner clip rect.
+# Returns `true` when the text buffer changed or Enter was pressed (`state.submitted`).
+fn ui_text_input(
+    mut ui: Ui,
+    mut f: UiFont,
+    mut state: TextInputState,
+    w: f32,
+    h: f32,
+    size_px: f32,
+) -> bool:
+    top_idx = ui.stack.len - 1
+    mut lf = ui.stack[top_idx]
+    if ui.measuring:
+        if lf.dir == LAYOUT_FLOW_RIGHT:
+            lf.flex_fixed_sum += w
+        else:
+            lf.flex_fixed_sum += h
+        lf.child_count += 1
+        ui.stack[top_idx] = lf
+        return false
+
+    px = lf.cursor_x
+    py = lf.cursor_y
+    pidx = ui.prims.count as u64
+    wid = (pidx as u32) + 1
+    mut hx = px
+    mut hy = py
+    mut hcmin_x = lf.clip_min_x
+    mut hcmin_y = lf.clip_min_y
+    mut hcmax_x = lf.clip_max_x
+    mut hcmax_y = lf.clip_max_y
+    if pidx < ui.prev_x.len:
+        hx = ui.prev_x[pidx]
+        hy = ui.prev_y[pidx]
+        hcmin_x = ui.prev_cmin_x[pidx]
+        hcmin_y = ui.prev_cmin_y[pidx]
+        hcmax_x = ui.prev_cmax_x[pidx]
+        hcmax_y = ui.prev_cmax_y[pidx]
+    mut rx0 = hx
+    mut ry0 = hy
+    mut rx1 = hx + w
+    mut ry1 = hy + h
+    if rx0 < hcmin_x:
+        rx0 = hcmin_x
+    if ry0 < hcmin_y:
+        ry0 = hcmin_y
+    if rx1 > hcmax_x:
+        rx1 = hcmax_x
+    if ry1 > hcmax_y:
+        ry1 = hcmax_y
+    hovered = rx1 > rx0 && ry1 > ry0 && ui.mouse_x >= rx0 && ui.mouse_x < rx1 && ui.mouse_y >= ry0 && ui.mouse_y < ry1
+
+    if ui.mouse_click:
+        if hovered:
+            state.focused = true
+            ui.focused_id = wid
+        else if state.focused:
+            state.focused = false
+            if ui.focused_id == wid:
+                ui.focused_id = 0
+
+    state.submitted = false
+    mut changed = false
+    if state.cursor > state.buf.len:
+        state.cursor = state.buf.len
+
+    if state.focused:
+        # Process fed key codes (VK codes matching `std/window.neo` `KeyCode`)
+        mut ki: u64 = 0
+        loop ki < ui.keys.len:
+            raw_kc = ui.keys[ki]
+            is_shift = (raw_kc & 0x10000) != 0
+            kc = raw_kc & 0xFFFF
+            if kc == 0x08:
+                # Backspace
+                if state.cursor > 0 && state.buf.len > 0:
+                    del_i = state.cursor - 1
+                    mut mi = del_i
+                    last = state.buf.len - 1
+                    loop mi < last:
+                        state.buf[mi] = state.buf[mi + 1]
+                        mi += 1
+                    _ = state.buf.pop()
+                    state.cursor = del_i
+                    changed = true
+            else if kc == 0x2E:
+                # Delete
+                if state.cursor < state.buf.len:
+                    mut mi = state.cursor
+                    last = state.buf.len - 1
+                    loop mi < last:
+                        state.buf[mi] = state.buf[mi + 1]
+                        mi += 1
+                    _ = state.buf.pop()
+                    changed = true
+            else if kc == 0x25:
+                # Left
+                if state.cursor > 0:
+                    state.cursor -= 1
+            else if kc == 0x27:
+                # Right
+                if state.cursor < state.buf.len:
+                    state.cursor += 1
+            else if kc == 0x24:
+                # Home
+                state.cursor = 0
+            else if kc == 0x23:
+                # End
+                state.cursor = state.buf.len
+            else if kc == 0x0D:
+                # Enter
+                state.submitted = true
+            else if kc == 0x1B:
+                # Escape
+                state.focused = false
+            else if kc == 0x20 || (kc >= 0x30 && kc <= 0x39) || (kc >= 0x41 && kc <= 0x5A):
+                mut ch: u8 = kc as u8
+                if kc >= 0x41 && kc <= 0x5A && !is_shift:
+                    ch = (kc + 32) as u8
+                state.buf.push(0)
+                mut mi = state.buf.len - 1
+                loop mi > state.cursor:
+                    state.buf[mi] = state.buf[mi - 1]
+                    mi -= 1
+                state.buf[state.cursor] = ch
+                state.cursor += 1
+                changed = true
+            ki += 1
+
+        # Process raw printable ASCII characters
+        mut ci: u64 = 0
+        loop ci < ui.chars.len:
+            ch = ui.chars[ci]
+            if ch >= 32 && ch < 127:
+                state.buf.push(0)
+                mut mi = state.buf.len - 1
+                loop mi > state.cursor:
+                    state.buf[mi] = state.buf[mi - 1]
+                    mi -= 1
+                state.buf[state.cursor] = ch
+                state.cursor += 1
+                changed = true
+            ci += 1
+
+    # Box background + border
+    mut border_col: u32 = 0xFF475569
+    if state.focused:
+        border_col = UI_ACCENT
+    else if hovered:
+        border_col = 0xFF94A3B8
+    mut fl = PrimFlags.RoundedRect | PrimFlags.Border
+    if lf.clip_depth > 0:
+        fl = fl | PrimFlags.Clipped
+    ui.prims.push(UiPrim(
+        x: px,
+        y: py,
+        w: w,
+        h: h,
+        clip_min_x: lf.clip_min_x,
+        clip_min_y: lf.clip_min_y,
+        clip_max_x: lf.clip_max_x,
+        clip_max_y: lf.clip_max_y,
+        color: UI_PANEL_BG,
+        border_color: border_col,
+        border_w: 1.5,
+        radii_packed: pack_radii(4.0, 4.0, 4.0, 4.0),
+        prim_flags: fl,
+        ..default
+    ))
+    ui.prim_clip_depth.push(lf.clip_depth)
+
+    # Inner clip rect for text & caret (intersected with parent clip rect)
+    pad_x: f32 = 8.0
+    mut inner_min_x = px + pad_x
+    mut inner_min_y = py + 2.0
+    mut inner_max_x = px + w - pad_x
+    mut inner_max_y = py + h - 2.0
+    if inner_min_x < lf.clip_min_x:
+        inner_min_x = lf.clip_min_x
+    if inner_min_y < lf.clip_min_y:
+        inner_min_y = lf.clip_min_y
+    if inner_max_x > lf.clip_max_x:
+        inner_max_x = lf.clip_max_x
+    if inner_max_y > lf.clip_max_y:
+        inner_max_y = lf.clip_max_y
+    if inner_max_x < inner_min_x:
+        inner_max_x = inner_min_x
+    if inner_max_y < inner_min_y:
+        inner_max_y = inner_min_y
+
+    inner_w = w - pad_x * 2.0
+    bs = state.buf.as_slice()
+    caret_px = ui_font_measure_bytes_width(f, bs[0..state.cursor], size_px)
+    if caret_px - state.scroll_x > inner_w - 4.0 && inner_w > 4.0:
+        state.scroll_x = caret_px - (inner_w - 4.0)
+    if caret_px - state.scroll_x < 0.0:
+        state.scroll_x = caret_px
+    if state.scroll_x < 0.0:
+        state.scroll_x = 0.0
+
+    th = ui_font_line_height(f, size_px)
+    tx = px + pad_x - state.scroll_x
+    ty = py + (h - th) * 0.5
+    inner_clip_depth = ui.stack.len as u32
+
+    if state.buf.len > 0:
+        g_start = ui.prims.count as u64
+        _ = ui_font_emit_bytes_prims(mut f, mut ui.prims, state.buf.as_slice(), tx, ty, size_px, UI_WHITE)
+        g_end = ui.prims.count as u64
+        mut gi = g_start
+        loop gi < g_end:
+            ui.prims.clip_min_x[gi] = inner_min_x
+            ui.prims.clip_min_y[gi] = inner_min_y
+            ui.prims.clip_max_x[gi] = inner_max_x
+            ui.prims.clip_max_y[gi] = inner_max_y
+            ui.prims.prim_flags[gi] = ui.prims.prim_flags[gi] | PrimFlags.Clipped
+            ui.prim_clip_depth.push(inner_clip_depth)
+            gi += 1
+
+    if state.focused:
+        caret_x = tx + caret_px
+        caret_y = py + 5.0
+        mut caret_h = h - 10.0
+        if caret_h < 4.0:
+            caret_h = 4.0
+        ui.prims.push(UiPrim(
+            x: caret_x,
+            y: caret_y,
+            w: 2.0,
+            h: caret_h,
+            clip_min_x: inner_min_x,
+            clip_min_y: inner_min_y,
+            clip_max_x: inner_max_x,
+            clip_max_y: inner_max_y,
+            color: UI_WHITE,
+            prim_flags: PrimFlags.RoundedRect | PrimFlags.Clipped,
+            ..default
+        ))
+        ui.prim_clip_depth.push(inner_clip_depth)
+
+    if rx1 > rx0 && ry1 > ry0:
+        ui.hits.push(HitRect(
+            x: rx0,
+            y: ry0,
+            w: rx1 - rx0,
+            h: ry1 - ry0,
+            widget_id: wid,
+        ))
+    ui_advance_cursor(mut ui, w, h)
+    return changed || state.submitted
