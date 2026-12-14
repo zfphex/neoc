@@ -869,119 +869,70 @@ fn ui_emit_boxes(mut ui: Ui):
         mut base_fl = PrimFlags.RoundedRect
         if is_clipped:
             base_fl = base_fl | PrimFlags.Clipped
+        base_prim = UiPrim(
+            clip_min_x: cmin_x,
+            clip_min_y: cmin_y,
+            clip_max_x: cmax_x,
+            clip_max_y: cmax_y,
+            ..default
+        )
 
-        if kind == BOX_RECT:
+        if kind == BOX_RECT || kind == BOX_BUTTON:
             mut pfl = base_fl
-            if (fl & BF_HAS_BORDER) != 0:
+            if kind == BOX_BUTTON || (fl & BF_HAS_BORDER) != 0:
                 pfl = pfl | PrimFlags.Border
             ui_put_shape(mut ui, UiPrim(
-                x: bx,
-                y: by,
-                w: bw,
-                h: bh,
-                clip_min_x: cmin_x,
-                clip_min_y: cmin_y,
-                clip_max_x: cmax_x,
-                clip_max_y: cmax_y,
+                ..base_prim,
+                x: bx, y: by, w: bw, h: bh,
                 color: ui.boxes.color[i],
                 border_color: ui.boxes.border_color[i],
                 border_w: ui.boxes.border_w[i],
                 prim_flags: pfl,
-                ..default
             ), 0, ui.boxes.radius[i])
+            if kind == BOX_BUTTON && ui.boxes.glyph_count[i] > 0:
+                ui_emit_glyph_run(mut ui, ui.boxes.glyph_start[i], ui.boxes.glyph_count[i], bx * d, by * d, cmin_x, cmin_y, cmax_x, cmax_y, is_clipped)
         else if kind == BOX_TEXT:
-            gc = ui.boxes.glyph_count[i]
-            if gc > 0:
-                ui_emit_glyph_run(mut ui, ui.boxes.glyph_start[i], gc, bx * d, by * d, cmin_x, cmin_y, cmax_x, cmax_y, is_clipped)
-        else if kind == BOX_BUTTON:
-            pfl = base_fl | PrimFlags.Border
-            ui_put_shape(mut ui, UiPrim(
-                x: bx,
-                y: by,
-                w: bw,
-                h: bh,
-                clip_min_x: cmin_x,
-                clip_min_y: cmin_y,
-                clip_max_x: cmax_x,
-                clip_max_y: cmax_y,
-                color: ui.boxes.color[i],
-                border_color: ui.boxes.border_color[i],
-                border_w: ui.boxes.border_w[i],
-                prim_flags: pfl,
-                ..default
-            ), 0, ui.boxes.radius[i])
-            gc = ui.boxes.glyph_count[i]
-            if gc > 0:
-                ui_emit_glyph_run(mut ui, ui.boxes.glyph_start[i], gc, bx * d, by * d, cmin_x, cmin_y, cmax_x, cmax_y, is_clipped)
+            if ui.boxes.glyph_count[i] > 0:
+                ui_emit_glyph_run(mut ui, ui.boxes.glyph_start[i], ui.boxes.glyph_count[i], bx * d, by * d, cmin_x, cmin_y, cmax_x, cmax_y, is_clipped)
         else if kind == BOX_CHECKBOX:
             box_sz = ui.boxes.aux_f0[i]
             box_y = by + (bh - box_sz) * 0.5
-            pfl = base_fl | PrimFlags.Border
             ui_put_shape(mut ui, UiPrim(
-                x: bx,
-                y: box_y,
-                w: box_sz,
-                h: box_sz,
-                clip_min_x: cmin_x,
-                clip_min_y: cmin_y,
-                clip_max_x: cmax_x,
-                clip_max_y: cmax_y,
+                ..base_prim,
+                x: bx, y: box_y, w: box_sz, h: box_sz,
                 color: ui.boxes.color[i],
                 border_color: ui.boxes.border_color[i],
                 border_w: 1.5,
-                prim_flags: pfl,
-                ..default
+                prim_flags: base_fl | PrimFlags.Border,
             ), 0, 4.0)
             if (fl & BF_AUX_FLAG) != 0:
                 inner_pad = box_sz * 0.28
                 inner_sz = box_sz - inner_pad * 2.0
                 ui_put_shape(mut ui, UiPrim(
-                    x: bx + inner_pad,
-                    y: box_y + inner_pad,
-                    w: inner_sz,
-                    h: inner_sz,
-                    clip_min_x: cmin_x,
-                    clip_min_y: cmin_y,
-                    clip_max_x: cmax_x,
-                    clip_max_y: cmax_y,
+                    ..base_prim,
+                    x: bx + inner_pad, y: box_y + inner_pad, w: inner_sz, h: inner_sz,
                     color: UI_WHITE,
                     prim_flags: base_fl,
-                    ..default
                 ), 0, 2.0)
-            gc = ui.boxes.glyph_count[i]
-            if gc > 0:
-                ui_emit_glyph_run(mut ui, ui.boxes.glyph_start[i], gc, bx * d, by * d, cmin_x, cmin_y, cmax_x, cmax_y, is_clipped)
+            if ui.boxes.glyph_count[i] > 0:
+                ui_emit_glyph_run(mut ui, ui.boxes.glyph_start[i], ui.boxes.glyph_count[i], bx * d, by * d, cmin_x, cmin_y, cmax_x, cmax_y, is_clipped)
         else if kind == BOX_SLIDER:
             norm = ui.boxes.aux_f0[i]
             track_h: f32 = 6.0
             track_y = by + (bh - track_h) * 0.5
             ui_put_shape(mut ui, UiPrim(
-                x: bx,
-                y: track_y,
-                w: bw,
-                h: track_h,
-                clip_min_x: cmin_x,
-                clip_min_y: cmin_y,
-                clip_max_x: cmax_x,
-                clip_max_y: cmax_y,
+                ..base_prim,
+                x: bx, y: track_y, w: bw, h: track_h,
                 color: UI_PANEL_BG,
                 prim_flags: base_fl,
-                ..default
             ), 0, 3.0)
             fill_w = bw * norm
             if fill_w > 0.5:
                 ui_put_shape(mut ui, UiPrim(
-                    x: bx,
-                    y: track_y,
-                    w: fill_w,
-                    h: track_h,
-                    clip_min_x: cmin_x,
-                    clip_min_y: cmin_y,
-                    clip_max_x: cmax_x,
-                    clip_max_y: cmax_y,
+                    ..base_prim,
+                    x: bx, y: track_y, w: fill_w, h: track_h,
                     color: UI_ACCENT,
                     prim_flags: base_fl,
-                    ..default
                 ), 0, 3.0)
             mut knob_sz = bh - 4.0
             if knob_sz < 12.0:
@@ -993,77 +944,38 @@ fn ui_emit_boxes(mut ui: Ui):
             if knob_x > bx + bw - knob_sz:
                 knob_x = bx + bw - knob_sz
             knob_y = by + (bh - knob_sz) * 0.5
-            mut knob_col = UI_WHITE
-            if (fl & BF_AUX_FLAG) != 0:
-                knob_col = 0xFFE0F2FE
-            kfl = base_fl | PrimFlags.Border
+            knob_col = select((fl & BF_AUX_FLAG) != 0, 0xFFE0F2FE as u32, UI_WHITE)
             ui_put_shape(mut ui, UiPrim(
-                x: knob_x,
-                y: knob_y,
-                w: knob_sz,
-                h: knob_sz,
-                clip_min_x: cmin_x,
-                clip_min_y: cmin_y,
-                clip_max_x: cmax_x,
-                clip_max_y: cmax_y,
+                ..base_prim,
+                x: knob_x, y: knob_y, w: knob_sz, h: knob_sz,
                 color: knob_col,
                 border_color: UI_ACCENT,
                 border_w: 1.5,
-                prim_flags: kfl,
-                ..default
+                prim_flags: base_fl | PrimFlags.Border,
             ), 0, knob_r)
         else if kind == BOX_TEXT_INPUT:
-            pfl = base_fl | PrimFlags.Border
             ui_put_shape(mut ui, UiPrim(
-                x: bx,
-                y: by,
-                w: bw,
-                h: bh,
-                clip_min_x: cmin_x,
-                clip_min_y: cmin_y,
-                clip_max_x: cmax_x,
-                clip_max_y: cmax_y,
+                ..base_prim,
+                x: bx, y: by, w: bw, h: bh,
                 color: ui.boxes.color[i],
                 border_color: ui.boxes.border_color[i],
                 border_w: 1.5,
-                prim_flags: pfl,
-                ..default
+                prim_flags: base_fl | PrimFlags.Border,
             ), 0, 4.0)
             pad_x: f32 = 8.0
-            mut inner_min_x = bx + pad_x
-            mut inner_min_y = by + 2.0
-            mut inner_max_x = bx + bw - pad_x
-            mut inner_max_y = by + bh - 2.0
-            if inner_min_x < cmin_x:
-                inner_min_x = cmin_x
-            if inner_min_y < cmin_y:
-                inner_min_y = cmin_y
-            if inner_max_x > cmax_x:
-                inner_max_x = cmax_x
-            if inner_max_y > cmax_y:
-                inner_max_y = cmax_y
-            if inner_max_x < inner_min_x:
-                inner_max_x = inner_min_x
-            if inner_max_y < inner_min_y:
-                inner_max_y = inner_min_y
-            gc = ui.boxes.glyph_count[i]
-            if gc > 0:
-                ui_emit_glyph_run(mut ui, ui.boxes.glyph_start[i], gc, bx * d, by * d, inner_min_x, inner_min_y, inner_max_x, inner_max_y, true)
+            mut inner_min_x = max(bx + pad_x, cmin_x)
+            mut inner_min_y = max(by + 2.0, cmin_y)
+            mut inner_max_x = max(min(bx + bw - pad_x, cmax_x), inner_min_x)
+            mut inner_max_y = max(min(by + bh - 2.0, cmax_y), inner_min_y)
+            if ui.boxes.glyph_count[i] > 0:
+                ui_emit_glyph_run(mut ui, ui.boxes.glyph_start[i], ui.boxes.glyph_count[i], bx * d, by * d, inner_min_x, inner_min_y, inner_max_x, inner_max_y, true)
             if (fl & BF_AUX_FLAG) != 0:
                 caret_x = bx + ui.boxes.aux_f0[i]
-                caret_y = by + 5.0
-                mut caret_h = bh - 10.0
-                if caret_h < 4.0:
-                    caret_h = 4.0
+                caret_h = max(bh - 10.0, 4.0)
                 ui_put_shape(mut ui, UiPrim(
-                    x: caret_x,
-                    y: caret_y,
-                    w: 2.0,
-                    h: caret_h,
-                    clip_min_x: inner_min_x,
-                    clip_min_y: inner_min_y,
-                    clip_max_x: inner_max_x,
-                    clip_max_y: inner_max_y,
+                    x: caret_x, y: by + 5.0, w: 2.0, h: caret_h,
+                    clip_min_x: inner_min_x, clip_min_y: inner_min_y,
+                    clip_max_x: inner_max_x, clip_max_y: inner_max_y,
                     color: UI_WHITE,
                     prim_flags: PrimFlags.RoundedRect | PrimFlags.Clipped,
                     ..default

@@ -283,200 +283,60 @@ fn tile_grid_sort_tile_z(mut g: TileGrid, prims: Table[UiPrim], tidx: u32):
         g.tile_prims[j] = key_pi
         i += 1
 
-# Extracts set bits from `dirty_words` via `ctz` into `dirty_list` and bins overlapping primitives
-# from `prims` into compact CSR lists (`tile_offs`, `tile_prims`) with single-pass float clamping.
-fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
-    if !tile_grid_extract_dirty(mut g):
-        return
-
-    # Pass 1: clamp once, cache packed tile bounds, count dirty tiles, and compact `dirty_prims`
-    pcount = prims.count as u32
-    g.prim_bounds.resize(pcount as u64, 0xFFFFFFFFFFFFFFFF)
-    g.dirty_prims.clear()
-    mut pi: u32 = 0
-    loop pi < pcount:
-        pi_u = pi as u64
-        px = prims.x[pi_u]
-        py = prims.y[pi_u]
-        pw = prims.w[pi_u]
-        ph = prims.h[pi_u]
+# Clamps primitive `pi_u` against its clip rect (if `Clipped`) and viewport, returning packed
+# `(tx0 | ty0<<16 | tx1<<32 | ty1<<48)` or `0xFFFFFFFFFFFFFFFF` if culled.
+@inline
+fn tile_prim_bounds(g: TileGrid, prims: Table[UiPrim], pi_u: u64, honor_clip_flag: bool) -> u64:
+    px = prims.x[pi_u]
+    py = prims.y[pi_u]
+    pw = prims.w[pi_u]
+    ph = prims.h[pi_u]
+    if pw <= 0.0 || ph <= 0.0:
+        return 0xFFFFFFFFFFFFFFFF
+    mut x0 = px as i32
+    mut y0 = py as i32
+    mut x1 = (px + pw + 1.0) as i32
+    mut y1 = (py + ph + 1.0) as i32
+    if !honor_clip_flag || ((prims.prim_flags[pi_u] as u32) & 16) != 0:
         cmin_x = prims.clip_min_x[pi_u]
         cmin_y = prims.clip_min_y[pi_u]
         cmax_x = prims.clip_max_x[pi_u]
         cmax_y = prims.clip_max_y[pi_u]
-        if pw > 0.0 && ph > 0.0 && cmax_x > cmin_x && cmax_y > cmin_y:
-            mut x0 = px as i32
-            mut y0 = py as i32
-            mut x1 = (px + pw + 1.0) as i32
-            mut y1 = (py + ph + 1.0) as i32
-            cx0 = cmin_x as i32
-            cy0 = cmin_y as i32
-            cx1 = (cmax_x + 1.0) as i32
-            cy1 = (cmax_y + 1.0) as i32
-            if x0 < cx0:
-                x0 = cx0
-            if y0 < cy0:
-                y0 = cy0
-            if x1 > cx1:
-                x1 = cx1
-            if y1 > cy1:
-                y1 = cy1
-            if x0 < 0:
-                x0 = 0
-            if y0 < 0:
-                y0 = 0
-            if x1 > (g.width as i32):
-                x1 = g.width as i32
-            if y1 > (g.height as i32):
-                y1 = g.height as i32
-            if x1 > x0 && y1 > y0:
-                tx0 = (x0 as u32) >> 5
-                ty0 = (y0 as u32) >> 5
-                tx1 = ((x1 - 1) as u32) >> 5
-                ty1 = ((y1 - 1) as u32) >> 5
-                mut touched = false
-                mut ty = ty0
-                loop ty <= ty1:
-                    row_base = ty * g.cols
-                    mut tx = tx0
-                    loop tx <= tx1:
-                        tidx = row_base + tx
-                        w_idx = (tidx >> 6) as u64
-                        bit = (1 as u64) << ((tidx & 63) as u64)
-                        if (g.dirty_words[w_idx] & bit) != 0:
-                            g.tile_counts[tidx as u64] = g.tile_counts[tidx as u64] + 1
-                            touched = true
-                        tx += 1
-                    ty += 1
-                if touched:
-                    g.prim_bounds[pi_u] = (tx0 as u64) | ((ty0 as u64) << 16) | ((tx1 as u64) << 32) | ((ty1 as u64) << 48)
-                    g.dirty_prims.push(pi)
-        pi += 1
+        if cmax_x <= cmin_x || cmax_y <= cmin_y:
+            return 0xFFFFFFFFFFFFFFFF
+        cx0 = cmin_x as i32
+        cy0 = cmin_y as i32
+        cx1 = (cmax_x + 1.0) as i32
+        cy1 = (cmax_y + 1.0) as i32
+        if x0 < cx0:
+            x0 = cx0
+        if y0 < cy0:
+            y0 = cy0
+        if x1 > cx1:
+            x1 = cx1
+        if y1 > cy1:
+            y1 = cy1
+    if x0 < 0:
+        x0 = 0
+    if y0 < 0:
+        y0 = 0
+    if x1 > (g.width as i32):
+        x1 = g.width as i32
+    if y1 > (g.height as i32):
+        y1 = g.height as i32
+    if x1 <= x0 || y1 <= y0:
+        return 0xFFFFFFFFFFFFFFFF
+    tx0 = (x0 as u32) >> 5
+    ty0 = (y0 as u32) >> 5
+    tx1 = ((x1 - 1) as u32) >> 5
+    ty1 = ((y1 - 1) as u32) >> 5
+    return (tx0 as u64) | ((ty0 as u64) << 16) | ((tx1 as u64) << 32) | ((ty1 as u64) << 48)
 
-    # Pass 2: prefix sum + scatter only dirty-touching primitives (zero float math)
-    tile_grid_scatter_dirty(mut g)
-
-    # Pass 3: per-tile L1d insertion sort by `z_key` for exact back-to-front paint order
-    mut sdi: u64 = 0
-    loop sdi < g.dirty_list.len:
-        tile_grid_sort_tile_z(mut g, prims, g.dirty_list[sdi])
-        sdi += 1
-
-# Order-sensitive per-tile u64 hashing + dirty-tile extraction + single-bounds CSR binning.
-# Replaces fragile primitive-index diffing: immune to index shifts and removed primitives.
-fn tile_grid_hash_and_bin(mut g: TileGrid, prims: Table[UiPrim]):
-    nt = g.num_tiles as u64
-    if nt == 0:
-        g.dirty_list.clear()
-        return
-
-    # Reset current frame tile hashes
-    mut ti_z: u64 = 0
-    loop ti_z < nt:
-        g.tile_hashes[ti_z] = 0
-        ti_z += 1
-
+# Counts dirty-tile overlaps from cached `g.prim_bounds`, scatters CSR lists, and Z-sorts dirty tiles.
+fn tile_grid_bin_from_bounds(mut g: TileGrid, prims: Table[UiPrim]):
     pcount = prims.count as u32
-    g.prim_bounds.resize(pcount as u64, 0xFFFFFFFFFFFFFFFF)
-
-    # Pass 1: compute per-primitive visual/clip hash and cache clamped tile bounds
-    mut pi: u32 = 0
-    loop pi < pcount:
-        pi_u = pi as u64
-        px = prims.x[pi_u]
-        py = prims.y[pi_u]
-        pw = prims.w[pi_u]
-        ph_f = prims.h[pi_u]
-        pflags = prims.prim_flags[pi_u] as u32
-        is_clipped = (pflags & 16) != 0
-        mut packed_b: u64 = 0xFFFFFFFFFFFFFFFF
-        if pw > 0.0 && ph_f > 0.0:
-            mut x0 = px as i32
-            mut y0 = py as i32
-            mut x1 = (px + pw + 1.0) as i32
-            mut y1 = (py + ph_f + 1.0) as i32
-            mut cmin_x: f32 = 0.0
-            mut cmin_y: f32 = 0.0
-            mut cmax_x: f32 = 0.0
-            mut cmax_y: f32 = 0.0
-            mut visible = true
-            if is_clipped:
-                cmin_x = prims.clip_min_x[pi_u]
-                cmin_y = prims.clip_min_y[pi_u]
-                cmax_x = prims.clip_max_x[pi_u]
-                cmax_y = prims.clip_max_y[pi_u]
-                if cmax_x <= cmin_x || cmax_y <= cmin_y:
-                    visible = false
-                else:
-                    cx0 = cmin_x as i32
-                    cy0 = cmin_y as i32
-                    cx1 = (cmax_x + 1.0) as i32
-                    cy1 = (cmax_y + 1.0) as i32
-                    if x0 < cx0:
-                        x0 = cx0
-                    if y0 < cy0:
-                        y0 = cy0
-                    if x1 > cx1:
-                        x1 = cx1
-                    if y1 > cy1:
-                        y1 = cy1
-            if visible:
-                if x0 < 0:
-                    x0 = 0
-                if y0 < 0:
-                    y0 = 0
-                if x1 > (g.width as i32):
-                    x1 = g.width as i32
-                if y1 > (g.height as i32):
-                    y1 = g.height as i32
-                if x1 > x0 && y1 > y0:
-                    tx0 = (x0 as u32) >> 5
-                    ty0 = (y0 as u32) >> 5
-                    tx1 = ((x1 - 1) as u32) >> 5
-                    ty1 = ((y1 - 1) as u32) >> 5
-                    packed_b = (tx0 as u64) | ((ty0 as u64) << 16) | ((tx1 as u64) << 32) | ((ty1 as u64) << 48)
-
-                    mut ph: u64 = 0x517CC1B727220A95
-                    ph = ui_hash_mix(ph, ui_q64(px) | (ui_q64(py) << 32))
-                    ph = ui_hash_mix(ph, ui_q64(pw) | (ui_q64(ph_f) << 32))
-                    if is_clipped:
-                        ph = ui_hash_mix(ph, ui_q64(cmin_x) | (ui_q64(cmin_y) << 32))
-                        ph = ui_hash_mix(ph, ui_q64(cmax_x) | (ui_q64(cmax_y) << 32))
-                    ph = ui_hash_mix(ph, (prims.color[pi_u] as u64) | ((prims.border_color[pi_u] as u64) << 32))
-                    ph = ui_hash_mix(ph, (prims.radii_packed[pi_u] as u64) | ((prims.meta_packed[pi_u] as u64) << 32))
-                    ph = ui_hash_mix(ph, ui_q64(prims.border_w[pi_u]) | ((pflags as u64) << 32))
-                    ph = ui_hash_mix(ph, prims.z_key[pi_u] as u64)
-
-                    mut ty = ty0
-                    loop ty <= ty1:
-                        row_base = ty * g.cols
-                        mut tx = tx0
-                        loop tx <= tx1:
-                            tidx = (row_base + tx) as u64
-                            g.tile_hashes[tidx] = ui_hash_mix(g.tile_hashes[tidx], ph)
-                            tx += 1
-                        ty += 1
-        g.prim_bounds[pi_u] = packed_b
-        pi += 1
-
-    # Diff per-tile hashes against previous frame (OR into dirty_words so explicit marks are preserved)
-    mut ti: u64 = 0
-    loop ti < nt:
-        cur_h = g.tile_hashes[ti]
-        if cur_h != g.prev_tile_hashes[ti]:
-            g.prev_tile_hashes[ti] = cur_h
-            w_idx = ti >> 6
-            bit = (1 as u64) << (ti & 63)
-            g.dirty_words[w_idx] = g.dirty_words[w_idx] | bit
-        ti += 1
-
-    # Extract dirty_list via ctz and update heat map if enabled
-    if !tile_grid_extract_dirty(mut g):
-        return
-
-    # Pass 2a: count primitives overlapping dirty tiles and compact `dirty_prims` (zero float math)
     g.dirty_prims.clear()
-    pi = 0
+    mut pi: u32 = 0
     loop pi < pcount:
         b = g.prim_bounds[pi as u64]
         if b != 0xFFFFFFFFFFFFFFFF:
@@ -502,14 +362,88 @@ fn tile_grid_hash_and_bin(mut g: TileGrid, prims: Table[UiPrim]):
                 g.dirty_prims.push(pi)
         pi += 1
 
-    # Pass 2b: prefix sum + scatter only dirty-touching primitives
     tile_grid_scatter_dirty(mut g)
 
-    # Pass 2c: per-tile L1d insertion sort by `z_key` for exact back-to-front paint order
     mut sdi: u64 = 0
     loop sdi < g.dirty_list.len:
         tile_grid_sort_tile_z(mut g, prims, g.dirty_list[sdi])
         sdi += 1
+
+# Extracts set bits from `dirty_words` via `ctz` into `dirty_list` and bins overlapping primitives
+# from `prims` into compact CSR lists (`tile_offs`, `tile_prims`).
+fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
+    if !tile_grid_extract_dirty(mut g):
+        return
+    pcount = prims.count as u32
+    g.prim_bounds.resize(pcount as u64, 0xFFFFFFFFFFFFFFFF)
+    mut pi: u32 = 0
+    loop pi < pcount:
+        pi_u = pi as u64
+        g.prim_bounds[pi_u] = tile_prim_bounds(g, prims, pi_u, false)
+        pi += 1
+    tile_grid_bin_from_bounds(mut g, prims)
+
+# Order-sensitive per-tile u64 hashing + dirty-tile extraction + single-bounds CSR binning.
+fn tile_grid_hash_and_bin(mut g: TileGrid, prims: Table[UiPrim]):
+    nt = g.num_tiles as u64
+    if nt == 0:
+        g.dirty_list.clear()
+        return
+
+    mut ti_z: u64 = 0
+    loop ti_z < nt:
+        g.tile_hashes[ti_z] = 0
+        ti_z += 1
+
+    pcount = prims.count as u32
+    g.prim_bounds.resize(pcount as u64, 0xFFFFFFFFFFFFFFFF)
+
+    mut pi: u32 = 0
+    loop pi < pcount:
+        pi_u = pi as u64
+        packed_b = tile_prim_bounds(g, prims, pi_u, true)
+        g.prim_bounds[pi_u] = packed_b
+        if packed_b != 0xFFFFFFFFFFFFFFFF:
+            tx0 = (packed_b & 0xFFFF) as u32
+            ty0 = ((packed_b >> 16) & 0xFFFF) as u32
+            tx1 = ((packed_b >> 32) & 0xFFFF) as u32
+            ty1 = ((packed_b >> 48) & 0xFFFF) as u32
+            pflags = prims.prim_flags[pi_u] as u32
+            mut ph: u64 = 0x517CC1B727220A95
+            ph = ui_hash_mix(ph, ui_q64(prims.x[pi_u]) | (ui_q64(prims.y[pi_u]) << 32))
+            ph = ui_hash_mix(ph, ui_q64(prims.w[pi_u]) | (ui_q64(prims.h[pi_u]) << 32))
+            if (pflags & 16) != 0:
+                ph = ui_hash_mix(ph, ui_q64(prims.clip_min_x[pi_u]) | (ui_q64(prims.clip_min_y[pi_u]) << 32))
+                ph = ui_hash_mix(ph, ui_q64(prims.clip_max_x[pi_u]) | (ui_q64(prims.clip_max_y[pi_u]) << 32))
+            ph = ui_hash_mix(ph, (prims.color[pi_u] as u64) | ((prims.border_color[pi_u] as u64) << 32))
+            ph = ui_hash_mix(ph, (prims.radii_packed[pi_u] as u64) | ((prims.meta_packed[pi_u] as u64) << 32))
+            ph = ui_hash_mix(ph, ui_q64(prims.border_w[pi_u]) | ((pflags as u64) << 32))
+            ph = ui_hash_mix(ph, prims.z_key[pi_u] as u64)
+
+            mut ty = ty0
+            loop ty <= ty1:
+                row_base = ty * g.cols
+                mut tx = tx0
+                loop tx <= tx1:
+                    tidx = (row_base + tx) as u64
+                    g.tile_hashes[tidx] = ui_hash_mix(g.tile_hashes[tidx], ph)
+                    tx += 1
+                ty += 1
+        pi += 1
+
+    mut ti: u64 = 0
+    loop ti < nt:
+        cur_h = g.tile_hashes[ti]
+        if cur_h != g.prev_tile_hashes[ti]:
+            g.prev_tile_hashes[ti] = cur_h
+            w_idx = ti >> 6
+            bit = (1 as u64) << (ti & 63)
+            g.dirty_words[w_idx] = g.dirty_words[w_idx] | bit
+        ti += 1
+
+    if !tile_grid_extract_dirty(mut g):
+        return
+    tile_grid_bin_from_bounds(mut g, prims)
 
 # Bins interactive hit rects into 32x32 tile lists for O(1)-tile mouse hit-testing.
 fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):

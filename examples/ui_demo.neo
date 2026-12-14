@@ -6,13 +6,11 @@
 # Press SPACE (when text input is unfocused) or click the renderer button to toggle CPU/GPU.
 
 use window
-use gpu
 use ui.schema
 use ui.tiles
 use ui.font_atlas
 use ui.layout
-use ui.render_cpu
-use ui.render_gpu
+use ui.host
 
 const UI_PURPLE: u32 = 0xFF7C3AED
 const UI_ORANGE: u32 = 0xFFEA580C
@@ -26,17 +24,6 @@ struct DemoState:
     debug_heat: bool = false
     use_gpu:    bool = false
     gpu_ready:  bool = false
-
-struct GpuInit:
-    g:     Gpu
-    gpu_r: GpuRenderer
-
-fn init_gpu_bg(w: u32, h: u32, bg: u32) -> Option[GpuInit]:
-    mut g = gpu_create()
-    if g.handle == 0:
-        return None
-    gpu_r = gpu_renderer_new(mut g, w, h, bg)
-    return Some(GpuInit(g: g, gpu_r: gpu_r))
 
 fn draw_demo(
     mut ui: Ui,
@@ -132,194 +119,43 @@ fn draw_demo(
 
 @offthread
 fn main():
-    _ = ui_frame_begin()
-    mut win = window_create("Neolang UI Demo [Widgets + 10k Virtual List + CPU/GPU]", 820, 500)
-    init_w = win.scaled_width() as u32
-    init_h = win.scaled_height() as u32
-    gpu_task = spawn init_gpu_bg(init_w, init_h, UI_DARK_BG)
-    mut gpu_pending = true
-    mut gpu_ready = false
-    mut g = Gpu(handle: 0, last_ticket: 0)
-    mut surf = GpuSurface(handle: 0)
-    mut gpu_r_slot = Vec[GpuRenderer]()
-
-    mut ui = ui_new(init_w, init_h, win.scale_factor() as f32)
-    mut font_atlas = ui_font_load_system()
-    mut cpu = cpu_renderer_new(init_w, init_h, UI_DARK_BG)
+    mut host = ui_host_new("Neolang UI Demo [Widgets + 10k Virtual List + CPU/GPU]", 820, 500, UI_DARK_BG)
     mut state = DemoState(hp: 6, max_hp: 10, volume: 65.0, debug_heat: ui_debug_damage(), use_gpu: false, gpu_ready: false)
     mut name_input = text_input_new("Player")
     mut scroll = ScrollState(offset_y: 0.0, velocity_y: 0.0, row_h: 28.0)
-
-    mut first_frame = true
-    mut need_redraw = true
-    mut prev_w: u32 = 0
-    mut prev_h: u32 = 0
-    mut prev_use_gpu = state.use_gpu
+    mut prev_use_gpu = false
 
     print("Renderer: CPU (single-threaded SIMD @stream) - initializing GPU context in background...")
 
-    loop win.is_open():
-        fi = win.poll_frame()
-        if fi.open == 0 || (win.is_escape_pressed() && !name_input.focused):
+    loop host.win.is_open():
+        if !ui_host_begin_frame(mut host, false):
+            continue
+        if host.win.is_escape_pressed() && !name_input.focused:
             break
 
-        sw = fi.scaled_w
-        sh = fi.scaled_h
-        if sw <= 0 || sh <= 0:
-            if gpu_pending:
-                win.wait_for_event_timeout(16)
-            else:
-                win.wait_for_event()
-            continue
+        if host.gpu_ready && !state.gpu_ready:
+            state.gpu_ready = true
+            state.use_gpu = host.use_gpu
+            print("Renderer: GPU (@gpu(compute, 16, 16, 1)) - context ready, swapped from CPU")
 
-        w_u32 = sw as u32
-        h_u32 = sh as u32
-
-        mut toggled = false
-        if gpu_pending:
-            match gpu_task.try_take():
-                Some(maybe_init):
-                    gpu_pending = false
-                    match maybe_init:
-                        Some(init):
-                            mut new_g = init.g
-                            mut new_r = init.gpu_r
-                            new_surf = new_g.surface_create(win.native_handle(), w_u32, h_u32)
-                            if new_surf.handle != 0:
-                                g = new_g
-                                surf = new_surf
-                                gpu_r_slot.push(new_r)
-                                gpu_ready = true
-                                state.gpu_ready = true
-                                state.use_gpu = true
-                                toggled = true
-                                print("Renderer: GPU (@gpu(compute, 16, 16, 1)) - context ready, swapped from CPU")
-                            else:
-                                gpu_renderer_free(mut new_r, mut new_g)
-                                new_g.gpu_destroy()
-                        None:
-                            print("GPU init unavailable - staying on CPU SIMD renderer")
-                None:
-                    _ = 0
-
-        scroll_evs = win.scroll_events()
-        pressed_ks = win.pressed_keys()
-        has_scroll = scroll_evs.len > 0
-        has_keys = pressed_ks.len > 0
-
-        if !name_input.focused && win.is_space_pressed() && gpu_ready:
+        if !name_input.focused && host.win.is_space_pressed() && host.gpu_ready:
             state.use_gpu = !state.use_gpu
-            toggled = true
+            tile_grid_mark_all_dirty(mut host.ui.tiles)
             if state.use_gpu:
                 print("Renderer: GPU (@gpu(compute, 16, 16, 1))")
             else:
                 print("Renderer: CPU (single-threaded SIMD @stream)")
 
-        scale = max(fi.scale, 1) as f32
-        scale_changed = scale != ui.dpi
-        resized = w_u32 != prev_w || h_u32 != prev_h || scale_changed
-        if scale_changed:
-            ui.dpi = scale
-            ui_font_reset_atlas(mut font_atlas)
-        mx = fi.mouse_x as f32
-        my = fi.mouse_y as f32
-        mdown = (fi.mouse_down & 1) != 0
-        mclick = (fi.mouse_pressed & 1) != 0
-
-        if !first_frame && !resized && !toggled && !need_redraw && !mclick && !mdown && !has_scroll && !has_keys && ui_idle_check(mut ui, mx, my, mclick):
-            if gpu_pending:
-                win.wait_for_event_timeout(16)
-            else:
-                win.wait_for_event()
-            continue
-
-        full_redraw = first_frame || resized || toggled
-        first_frame = false
-        need_redraw = false
-        prev_w = w_u32
-        prev_h = h_u32
-
         prev_heat = state.debug_heat
+        draw_demo(mut host.ui, mut host.font, mut state, mut name_input, mut scroll)
 
-        _ = ui_frame_begin()
-        ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, mclick)
-        mut si: u64 = 0
-        loop si < scroll_evs.len:
-            ev = scroll_evs[si]
-            ui_feed_scroll(mut ui, ev.delta_y, ev.precise)
-            si += 1
-        shift = win.is_key_down(KeyCode.Shift)
-        mut ki: u64 = 0
-        loop ki < pressed_ks.len:
-            ui_feed_key(mut ui, pressed_ks[ki] as i32, shift)
-            ki += 1
-
-        if full_redraw:
-            tile_grid_mark_all_dirty(mut ui.tiles)
-
-        draw_demo(mut ui, mut font_atlas, mut state, mut name_input, mut scroll)
-
-        if ui_frame_begin() != 0:
-            switched_backend = state.use_gpu != prev_use_gpu || state.debug_heat != prev_heat
-            ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, false)
-            if full_redraw || switched_backend:
-                tile_grid_mark_all_dirty(mut ui.tiles)
-            draw_demo(mut ui, mut font_atlas, mut state, mut name_input, mut scroll)
+        switched = state.use_gpu != prev_use_gpu || state.debug_heat != prev_heat
+        if ui_host_needs_repass(mut host, switched):
+            draw_demo(mut host.ui, mut host.font, mut state, mut name_input, mut scroll)
             _ = ui_frame_begin()
-        else if state.use_gpu != prev_use_gpu:
-            tile_grid_mark_all_dirty(mut ui.tiles)
 
+        host.use_gpu = state.use_gpu
         prev_use_gpu = state.use_gpu
-        ui_end_frame(mut ui)
+        ui_host_end_and_present(mut host)
 
-        if state.use_gpu && gpu_ready:
-            drawn = gpu_render_and_present_with_atlas(
-                mut gpu_r_slot[0], mut g, surf, ui.tiles, ui.prims,
-                font_atlas.atlas.as_slice(), font_atlas.atlas_gen,
-            )
-            if drawn > 0:
-                if g.last_ticket == 0:
-                    need_redraw = true
-                else:
-                    win.mark_presented(w_u32 as i32, h_u32 as i32)
-        else:
-            rendered = cpu_render_dirty_tiles_with_atlas(
-                mut cpu, ui.tiles, ui.prims,
-                font_atlas.atlas.as_slice(),
-            )
-            if rendered > 0:
-                if gpu_ready:
-                    gpu_present_cpu_pixels(mut gpu_r_slot[0], mut g, surf, cpu.pixels.as_slice(), w_u32, h_u32)
-                    if g.last_ticket == 0:
-                        need_redraw = true
-                    else:
-                        win.mark_presented(w_u32 as i32, h_u32 as i32)
-                else:
-                    mut fb = win.framebuffer_slice()
-                    px = cpu.pixels.as_slice()
-                    total_px = (w_u32 * h_u32) as i32
-                    if fb.len >= (total_px as u64) && px.len >= (total_px as u64):
-                        simd loop i in (0 as i32)..total_px:
-                            fb[i] = px[i]
-                    win.present()
-
-        if !need_redraw:
-            tile_grid_clear_dirty(mut ui.tiles)
-
-        if !(resized && gpu_ready):
-            if need_redraw || gpu_pending:
-                win.wait_for_event_timeout(16)
-            else if resized || mdown || has_scroll:
-                win.wait_for_vsync()
-            else:
-                win.wait_for_event()
-
-    ui_font_destroy(mut font_atlas)
-    if gpu_ready:
-        gpu_renderer_free(mut gpu_r_slot[0], mut g)
-        g.wait_idle()
-        destroy_surface(surf)
-        g.gpu_destroy()
-    else if gpu_pending:
-        gpu_task.cancel()
-    win.close()
+    ui_host_close(mut host)

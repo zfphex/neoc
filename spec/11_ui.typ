@@ -32,15 +32,13 @@ StateAttr :
 ]
 
 #rule("ui.table.reactive")[
-  `Table[T]` headers natively participate in reactive UI invalidation:
-  - Every `Table[T]` header carries a 64-bit `dirty_cols` bitmask, a `struct_epoch: u64`,
-    and an atomic `region_mask: u64`.
-  - Structural mutations (`push`, `clear`) increment `struct_epoch`, mark all columns dirty
-    (`dirty_cols = !0`), and OR `region_mask` into `NEO_UI_DIRTY_MASK`.
-  - Column element writes mark the corresponding column bit in `dirty_cols` and propagate
-    `region_mask` into `NEO_UI_DIRTY_MASK`.
-  - `TripleBuffer[Table[T]].swap()` marks all columns dirty on the newly published front
-    table and propagates `region_mask` into `NEO_UI_DIRTY_MASK`.
+  `Table[T]` headers track per-column dirty state:
+  - Every `Table[T]` header carries a 64-bit `dirty_cols` bitmask and a `struct_epoch: u64`.
+  - Structural mutations (`push`, `clear`) increment `struct_epoch` and mark all columns dirty
+    (`dirty_cols = !0`).
+  - Column element writes mark the corresponding column bit in `dirty_cols`.
+  - `TripleBuffer[Table[T]].swap()` marks all columns dirty and bumps `struct_epoch` on the
+    newly published front table.
 ]
 
 #rule("ui.intrinsics")[
@@ -225,11 +223,11 @@ fn draw_hud(mut ui: Ui, mut f: UiFont, mut player: PlayerState):
   `gpu_render_and_present_with_atlas`, `gpu_present_cpu_pixels`) executes the same
   dirty-tile pipeline on Metal 4 and Vulkan 1.4 via `@gpu(compute, 16, 16, 1)`
   (`ui_tile_compute`):
-  - All tile inputs are passed through a 112-byte `@repr(c)` `UiTileRoot` struct (within the
-    128-byte Vulkan push-constant limit) referencing a `Gpu[GpuPrimCols]` descriptor over the
-    14 contiguous SoA primitive column buffers (uploaded directly from `Table[UiPrim]` with
-    zero CPU AoS repacking), `dirty_tiles`, per-tile bin offsets/counts/indices, and the
-    shared glyph atlas.
+  - All tile inputs are passed through an 88-byte `@repr(c)` `UiTileRoot` struct (within the
+    128-byte Vulkan push-constant limit) referencing 3 SoA primitive slab buffers (`prim_f32`,
+    `prim_u32`, `prim_flags`, uploaded directly from `Table[UiPrim]` with zero CPU AoS
+    repacking), a packed `tile_meta` slab (`dirty`, `offs`, `counts`), per-tile bin indices,
+    and the shared glyph atlas.
   - `gpu_present_cpu_pixels` uploads CPU-rasterized ARGB8888 (little-endian BGRA8) pixels
     directly into a persistent `FORMAT_BGRA8_UNORM` texture via `texture_write_u32` and
     blits to the swapchain in a single submission without a compute unpack pass.

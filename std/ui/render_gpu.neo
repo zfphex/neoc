@@ -9,25 +9,10 @@ use ui.schema
 use ui.sdf
 use ui.tiles
 
-# 112 bytes: device pointers to the 14 active SoA columns of `Table[UiPrim]`.
-@repr(c)
-struct GpuPrimCols:
-    x:            Gpu[f32]
-    y:            Gpu[f32]
-    w:            Gpu[f32]
-    h:            Gpu[f32]
-    clip_min_x:   Gpu[f32]
-    clip_min_y:   Gpu[f32]
-    clip_max_x:   Gpu[f32]
-    clip_max_y:   Gpu[f32]
-    color:        Gpu[u32]
-    border_color: Gpu[u32]
-    border_w:     Gpu[f32]
-    radii_packed: Gpu[u32]
-    meta_packed:  Gpu[u32]
-    prim_flags:   Gpu[PrimFlags]
-
-# 112 bytes total (<= 128-byte Vulkan push-constant limit)
+# 88 bytes total (<= 128-byte Vulkan push-constant limit).
+# Prim SoA columns are sub-allocated inside 3 slab buffers (`prim_f32`, `prim_u32`, `prim_flags`)
+# with column stride `prim_stride`, and tile metadata (`dirty`, `offs`, `counts`) shares `tile_meta`
+# with stride `tile_stride`.
 @repr(c)
 struct UiTileRoot:
     dst:         Tex2dRw
@@ -36,11 +21,13 @@ struct UiTileRoot:
     bg:          u32
     dirty_count: u32
     atlas_len:   u32
-    prims:       Gpu[GpuPrimCols]
-    dirty_tiles: GpuSlice[u32]
-    tile_offs:   GpuSlice[u32]
-    tile_counts: GpuSlice[u32]
-    tile_prims:  GpuSlice[u32]
+    prim_stride: u32
+    tile_stride: u32
+    prim_f32:    Gpu[f32]
+    prim_u32:    Gpu[u32]
+    prim_flags:  Gpu[PrimFlags]
+    tile_meta:   Gpu[u32]
+    tile_prims:  Gpu[u32]
     tile_heat:   Gpu[u32]
     atlas:       Gpu[u32]
 
@@ -67,14 +54,15 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
     cols = root.cols_dbg & 0xFFFF
     debug_damage = (root.cols_dbg >> 16) & 0xFFFF
 
-    tidx = root.dirty_tiles[dirty_idx]
+    tstride = root.tile_stride
+    tidx = root.tile_meta[dirty_idx]
     tx = tidx % cols
     ty = tidx / cols
     tile_x0 = tx * 32
     tile_y0 = ty * 32
 
-    start = root.tile_offs[dirty_idx]
-    end = root.tile_counts[dirty_idx]
+    start = root.tile_meta[tstride + dirty_idx]
+    end = root.tile_meta[tstride * 2 + dirty_idx]
 
     bg_col = root.bg
     lx0 = lid.x * 2
@@ -95,16 +83,16 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
     mut c01: u32 = bg_col
     mut c11: u32 = bg_col
 
-    cols_p = root.prims[0]
+    pstride = root.prim_stride
     mut bi = start
     loop bi < end:
         p_idx = root.tile_prims[bi]
-        pflags = cols_p.prim_flags[p_idx] as u32
+        pflags = root.prim_flags[p_idx] as u32
         if (pflags & 16) == 0:
-            px = cols_p.x[p_idx]
-            py = cols_p.y[p_idx]
-            pw = cols_p.w[p_idx]
-            ph = cols_p.h[p_idx]
+            px = root.prim_f32[p_idx]
+            py = root.prim_f32[pstride + p_idx]
+            pw = root.prim_f32[pstride * 2 + p_idx]
+            ph = root.prim_f32[pstride * 3 + p_idx]
             if (pflags & 8) != 0:
                 gx = px as i32
                 gy = py as i32
@@ -113,8 +101,8 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
                 sx0 = (px0 as i32) - gx
                 sy0 = (py0 as i32) - gy
                 if sx0 + 1 >= 0 && sx0 < gw && sy0 + 1 >= 0 && sy0 < gh && root.atlas_len >= 262144:
-                    pcol = cols_p.color[p_idx]
-                    pmeta = cols_p.meta_packed[p_idx]
+                    pcol = root.prim_u32[p_idx]
+                    pmeta = root.prim_u32[pstride * 3 + p_idx]
                     ax = (pmeta & 0xFFFF) as i32
                     ay = ((pmeta >> 16) & 0xFFFF) as i32
                     sx1 = sx0 + 1
@@ -132,10 +120,10 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
                         if sx1 >= 0 && sx1 < gw:
                             c11 = blend_subpixel_u32(c11, pcol, root.atlas[(row_b + sx1) as u32])
             else if fx1 >= px - 1.0 && fx0 <= px + pw + 1.0 && fy1 >= py - 1.0 && fy0 <= py + ph + 1.0:
-                pcol = cols_p.color[p_idx]
-                pbcol = cols_p.border_color[p_idx]
-                pbw = cols_p.border_w[p_idx]
-                pradii = cols_p.radii_packed[p_idx]
+                pcol = root.prim_u32[p_idx]
+                pbcol = root.prim_u32[pstride + p_idx]
+                pbw = root.prim_f32[pstride * 8 + p_idx]
+                pradii = root.prim_u32[pstride * 2 + p_idx]
                 r0 = pradii & 0xFF
                 r1 = (pradii >> 8) & 0xFF
                 r2 = (pradii >> 16) & 0xFF
@@ -166,15 +154,15 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
                         if fx1 >= px - 1.0 && fx1 <= px + pw + 1.0:
                             c11 = shade_rounded_rect(c11, fx1, fy1, px, py, pw, ph, pcol, pbcol, pbw, pradii)
         else:
-            cmin_x = cols_p.clip_min_x[p_idx]
-            cmin_y = cols_p.clip_min_y[p_idx]
-            cmax_x = cols_p.clip_max_x[p_idx]
-            cmax_y = cols_p.clip_max_y[p_idx]
+            cmin_x = root.prim_f32[pstride * 4 + p_idx]
+            cmin_y = root.prim_f32[pstride * 5 + p_idx]
+            cmax_x = root.prim_f32[pstride * 6 + p_idx]
+            cmax_y = root.prim_f32[pstride * 7 + p_idx]
             if fx1 >= cmin_x && fx0 < cmax_x && fy1 >= cmin_y && fy0 < cmax_y:
-                px = cols_p.x[p_idx]
-                py = cols_p.y[p_idx]
-                pw = cols_p.w[p_idx]
-                ph = cols_p.h[p_idx]
+                px = root.prim_f32[p_idx]
+                py = root.prim_f32[pstride + p_idx]
+                pw = root.prim_f32[pstride * 2 + p_idx]
+                ph = root.prim_f32[pstride * 3 + p_idx]
                 if (pflags & 8) != 0:
                     gx = px as i32
                     gy = py as i32
@@ -183,8 +171,8 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
                     sx0 = (px0 as i32) - gx
                     sy0 = (py0 as i32) - gy
                     if sx0 + 1 >= 0 && sx0 < gw && sy0 + 1 >= 0 && sy0 < gh && root.atlas_len >= 262144:
-                        pcol = cols_p.color[p_idx]
-                        pmeta = cols_p.meta_packed[p_idx]
+                        pcol = root.prim_u32[p_idx]
+                        pmeta = root.prim_u32[pstride * 3 + p_idx]
                         ax = (pmeta & 0xFFFF) as i32
                         ay = ((pmeta >> 16) & 0xFFFF) as i32
                         sx1 = sx0 + 1
@@ -202,10 +190,10 @@ fn ui_tile_compute(root: Gpu[UiTileRoot]):
                             if sx1 >= 0 && sx1 < gw && fx1 >= cmin_x && fx1 < cmax_x:
                                 c11 = blend_subpixel_u32(c11, pcol, root.atlas[(row_b + sx1) as u32])
                 else if fx1 >= px - 1.0 && fx0 <= px + pw + 1.0 && fy1 >= py - 1.0 && fy0 <= py + ph + 1.0:
-                    pcol = cols_p.color[p_idx]
-                    pbcol = cols_p.border_color[p_idx]
-                    pbw = cols_p.border_w[p_idx]
-                    pradii = cols_p.radii_packed[p_idx]
+                    pcol = root.prim_u32[p_idx]
+                    pbcol = root.prim_u32[pstride + p_idx]
+                    pbw = root.prim_f32[pstride * 8 + p_idx]
+                    pradii = root.prim_u32[pstride * 2 + p_idx]
                     r0 = pradii & 0xFF
                     r1 = (pradii >> 8) & 0xFF
                     r2 = (pradii >> 16) & 0xFF
@@ -323,50 +311,18 @@ struct GpuRenderer:
     cpu_tex:       GpuTexture
     has_cpu_tex:   bool
     samp:          GpuSampler
-    prim_cap:      u64
-    prim_cols_buf: GpuBuffer[GpuPrimCols]
-    col_x:         GpuBuffer[f32]
-    col_y:         GpuBuffer[f32]
-    col_w:         GpuBuffer[f32]
-    col_h:         GpuBuffer[f32]
-    col_cmin_x:    GpuBuffer[f32]
-    col_cmin_y:    GpuBuffer[f32]
-    col_cmax_x:    GpuBuffer[f32]
-    col_cmax_y:    GpuBuffer[f32]
-    col_color:     GpuBuffer[u32]
-    col_bcolor:    GpuBuffer[u32]
-    col_bw:        GpuBuffer[f32]
-    col_radii:     GpuBuffer[u32]
-    col_meta:      GpuBuffer[u32]
-    col_flags:     GpuBuffer[PrimFlags]
-    dirty_buf:     GpuBuffer[u32]
-    offs_buf:      GpuBuffer[u32]
-    counts_buf:    GpuBuffer[u32]
-    bins_buf:      GpuBuffer[u32]
-    heat_buf:      GpuBuffer[u32]
-    atlas_buf:     GpuBuffer[u32]
-    atlas_gen:     u32
-    stage_offs:    Vec[u32]
-    stage_ends:    Vec[u32]
-
-fn gpu_sync_prim_cols_desc(mut r: GpuRenderer):
-    desc: [GpuPrimCols, 1] = [GpuPrimCols(
-        x: r.col_x.ptr(),
-        y: r.col_y.ptr(),
-        w: r.col_w.ptr(),
-        h: r.col_h.ptr(),
-        clip_min_x: r.col_cmin_x.ptr(),
-        clip_min_y: r.col_cmin_y.ptr(),
-        clip_max_x: r.col_cmax_x.ptr(),
-        clip_max_y: r.col_cmax_y.ptr(),
-        color: r.col_color.ptr(),
-        border_color: r.col_bcolor.ptr(),
-        border_w: r.col_bw.ptr(),
-        radii_packed: r.col_radii.ptr(),
-        meta_packed: r.col_meta.ptr(),
-        prim_flags: r.col_flags.ptr(),
-    )]
-    r.prim_cols_buf.write(0, desc)
+    prim_cap:       u64
+    tile_cap:       u64
+    prim_f32_buf:   GpuBuffer[f32]
+    prim_u32_buf:   GpuBuffer[u32]
+    prim_flags_buf: GpuBuffer[PrimFlags]
+    tile_meta_buf:  GpuBuffer[u32]
+    bins_buf:       GpuBuffer[u32]
+    heat_buf:       GpuBuffer[u32]
+    atlas_buf:      GpuBuffer[u32]
+    atlas_gen:      u32
+    stage_offs:     Vec[u32]
+    stage_ends:     Vec[u32]
 
 fn gpu_renderer_new(mut g: Gpu, w: u32, h: u32, bg: u32) -> GpuRenderer:
     cs = g.shader(ui_tile_compute)
@@ -380,7 +336,7 @@ fn gpu_renderer_new(mut g: Gpu, w: u32, h: u32, bg: u32) -> GpuRenderer:
     rows = (tex_h + 31) >> 5
     nt = ((cols * rows) as u64) + 1
     init_cap: u64 = 256
-    mut r = GpuRenderer(
+    return GpuRenderer(
         width: w,
         height: h,
         tex_w: tex_w,
@@ -394,24 +350,11 @@ fn gpu_renderer_new(mut g: Gpu, w: u32, h: u32, bg: u32) -> GpuRenderer:
         has_cpu_tex: false,
         samp: samp,
         prim_cap: init_cap,
-        prim_cols_buf: GpuBuffer[GpuPrimCols](g, 1),
-        col_x: GpuBuffer[f32](g, init_cap),
-        col_y: GpuBuffer[f32](g, init_cap),
-        col_w: GpuBuffer[f32](g, init_cap),
-        col_h: GpuBuffer[f32](g, init_cap),
-        col_cmin_x: GpuBuffer[f32](g, init_cap),
-        col_cmin_y: GpuBuffer[f32](g, init_cap),
-        col_cmax_x: GpuBuffer[f32](g, init_cap),
-        col_cmax_y: GpuBuffer[f32](g, init_cap),
-        col_color: GpuBuffer[u32](g, init_cap),
-        col_bcolor: GpuBuffer[u32](g, init_cap),
-        col_bw: GpuBuffer[f32](g, init_cap),
-        col_radii: GpuBuffer[u32](g, init_cap),
-        col_meta: GpuBuffer[u32](g, init_cap),
-        col_flags: GpuBuffer[PrimFlags](g, init_cap),
-        dirty_buf: GpuBuffer[u32](g, nt),
-        offs_buf: GpuBuffer[u32](g, nt),
-        counts_buf: GpuBuffer[u32](g, nt),
+        tile_cap: nt,
+        prim_f32_buf: GpuBuffer[f32](g, init_cap * 9),
+        prim_u32_buf: GpuBuffer[u32](g, init_cap * 4),
+        prim_flags_buf: GpuBuffer[PrimFlags](g, init_cap),
+        tile_meta_buf: GpuBuffer[u32](g, nt * 3),
         bins_buf: GpuBuffer[u32](g, 1024),
         heat_buf: GpuBuffer[u32](g, nt),
         atlas_buf: GpuBuffer[u32](g, 64),
@@ -419,28 +362,12 @@ fn gpu_renderer_new(mut g: Gpu, w: u32, h: u32, bg: u32) -> GpuRenderer:
         stage_offs: Vec[u32](),
         stage_ends: Vec[u32](),
     )
-    gpu_sync_prim_cols_desc(mut r)
-    return r
 
 fn gpu_renderer_free(mut r: GpuRenderer, mut g: Gpu):
-    r.prim_cols_buf.free(g)
-    r.col_x.free(g)
-    r.col_y.free(g)
-    r.col_w.free(g)
-    r.col_h.free(g)
-    r.col_cmin_x.free(g)
-    r.col_cmin_y.free(g)
-    r.col_cmax_x.free(g)
-    r.col_cmax_y.free(g)
-    r.col_color.free(g)
-    r.col_bcolor.free(g)
-    r.col_bw.free(g)
-    r.col_radii.free(g)
-    r.col_meta.free(g)
-    r.col_flags.free(g)
-    r.dirty_buf.free(g)
-    r.offs_buf.free(g)
-    r.counts_buf.free(g)
+    r.prim_f32_buf.free(g)
+    r.prim_u32_buf.free(g)
+    r.prim_flags_buf.free(g)
+    r.tile_meta_buf.free(g)
     r.bins_buf.free(g)
     r.heat_buf.free(g)
     r.atlas_buf.free(g)
@@ -450,7 +377,7 @@ fn gpu_renderer_free(mut r: GpuRenderer, mut g: Gpu):
         g.free_texture(r.cpu_tex)
         r.has_cpu_tex = false
 
-# Direct SoA column upload from `Table[UiPrim]` into GPU buffers (zero CPU AoS repacking).
+# Direct SoA column upload from `Table[UiPrim]` into 3 slab GPU buffers (zero CPU AoS repacking).
 fn gpu_upload_prim_rows(mut r: GpuRenderer, mut g: Gpu, dst_row: u64, prims: Table[UiPrim], start: u64, end: u64):
     if end <= start:
         return
@@ -459,51 +386,29 @@ fn gpu_upload_prim_rows(mut r: GpuRenderer, mut g: Gpu, dst_row: u64, prims: Tab
         mut new_cap = r.prim_cap * 2
         if new_cap < need:
             new_cap = need
-        r.col_x.free(g)
-        r.col_y.free(g)
-        r.col_w.free(g)
-        r.col_h.free(g)
-        r.col_cmin_x.free(g)
-        r.col_cmin_y.free(g)
-        r.col_cmax_x.free(g)
-        r.col_cmax_y.free(g)
-        r.col_color.free(g)
-        r.col_bcolor.free(g)
-        r.col_bw.free(g)
-        r.col_radii.free(g)
-        r.col_meta.free(g)
-        r.col_flags.free(g)
-        r.col_x = GpuBuffer[f32](g, new_cap)
-        r.col_y = GpuBuffer[f32](g, new_cap)
-        r.col_w = GpuBuffer[f32](g, new_cap)
-        r.col_h = GpuBuffer[f32](g, new_cap)
-        r.col_cmin_x = GpuBuffer[f32](g, new_cap)
-        r.col_cmin_y = GpuBuffer[f32](g, new_cap)
-        r.col_cmax_x = GpuBuffer[f32](g, new_cap)
-        r.col_cmax_y = GpuBuffer[f32](g, new_cap)
-        r.col_color = GpuBuffer[u32](g, new_cap)
-        r.col_bcolor = GpuBuffer[u32](g, new_cap)
-        r.col_bw = GpuBuffer[f32](g, new_cap)
-        r.col_radii = GpuBuffer[u32](g, new_cap)
-        r.col_meta = GpuBuffer[u32](g, new_cap)
-        r.col_flags = GpuBuffer[PrimFlags](g, new_cap)
+        r.prim_f32_buf.free(g)
+        r.prim_u32_buf.free(g)
+        r.prim_flags_buf.free(g)
+        r.prim_f32_buf = GpuBuffer[f32](g, new_cap * 9)
+        r.prim_u32_buf = GpuBuffer[u32](g, new_cap * 4)
+        r.prim_flags_buf = GpuBuffer[PrimFlags](g, new_cap)
         r.prim_cap = new_cap
-        gpu_sync_prim_cols_desc(mut r)
 
-    r.col_x.write(dst_row, prims.x.as_slice()[start..end])
-    r.col_y.write(dst_row, prims.y.as_slice()[start..end])
-    r.col_w.write(dst_row, prims.w.as_slice()[start..end])
-    r.col_h.write(dst_row, prims.h.as_slice()[start..end])
-    r.col_cmin_x.write(dst_row, prims.clip_min_x.as_slice()[start..end])
-    r.col_cmin_y.write(dst_row, prims.clip_min_y.as_slice()[start..end])
-    r.col_cmax_x.write(dst_row, prims.clip_max_x.as_slice()[start..end])
-    r.col_cmax_y.write(dst_row, prims.clip_max_y.as_slice()[start..end])
-    r.col_color.write(dst_row, prims.color.as_slice()[start..end])
-    r.col_bcolor.write(dst_row, prims.border_color.as_slice()[start..end])
-    r.col_bw.write(dst_row, prims.border_w.as_slice()[start..end])
-    r.col_radii.write(dst_row, prims.radii_packed.as_slice()[start..end])
-    r.col_meta.write(dst_row, prims.meta_packed.as_slice()[start..end])
-    r.col_flags.write(dst_row, prims.prim_flags.as_slice()[start..end])
+    s = r.prim_cap
+    r.prim_f32_buf.write(dst_row, prims.x.as_slice()[start..end])
+    r.prim_f32_buf.write(s + dst_row, prims.y.as_slice()[start..end])
+    r.prim_f32_buf.write(s * 2 + dst_row, prims.w.as_slice()[start..end])
+    r.prim_f32_buf.write(s * 3 + dst_row, prims.h.as_slice()[start..end])
+    r.prim_f32_buf.write(s * 4 + dst_row, prims.clip_min_x.as_slice()[start..end])
+    r.prim_f32_buf.write(s * 5 + dst_row, prims.clip_min_y.as_slice()[start..end])
+    r.prim_f32_buf.write(s * 6 + dst_row, prims.clip_max_x.as_slice()[start..end])
+    r.prim_f32_buf.write(s * 7 + dst_row, prims.clip_max_y.as_slice()[start..end])
+    r.prim_f32_buf.write(s * 8 + dst_row, prims.border_w.as_slice()[start..end])
+    r.prim_u32_buf.write(dst_row, prims.color.as_slice()[start..end])
+    r.prim_u32_buf.write(s + dst_row, prims.border_color.as_slice()[start..end])
+    r.prim_u32_buf.write(s * 2 + dst_row, prims.radii_packed.as_slice()[start..end])
+    r.prim_u32_buf.write(s * 3 + dst_row, prims.meta_packed.as_slice()[start..end])
+    r.prim_flags_buf.write(dst_row, prims.prim_flags.as_slice()[start..end])
 
 # Dispatches `@gpu(compute, 16, 16, 1)` over dirty 32x32 tiles into `r.surface_tex` (no glyph atlas).
 fn gpu_render_dirty_tiles(mut r: GpuRenderer, mut g: Gpu, tiles: TileGrid, prims: Table[UiPrim]) -> u32:
@@ -569,29 +474,17 @@ fn gpu_prepare_dirty_tiles(
             r.bins_buf = GpuBuffer[u32](g, nc)
         r.bins_buf.write(0, tiles.tile_prims.as_slice())
 
-    if dirty_cnt > r.dirty_buf.len:
-        mut nc = r.dirty_buf.len * 2
+    if dirty_cnt > r.tile_cap:
+        mut nc = r.tile_cap * 2
         if nc < dirty_cnt:
             nc = dirty_cnt
-        r.dirty_buf.free(g)
-        r.dirty_buf = GpuBuffer[u32](g, nc)
-    r.dirty_buf.write(0, tiles.dirty_list.as_slice())
-
-    if dirty_cnt > r.offs_buf.len:
-        mut nc = r.offs_buf.len * 2
-        if nc < dirty_cnt:
-            nc = dirty_cnt
-        r.offs_buf.free(g)
-        r.offs_buf = GpuBuffer[u32](g, nc)
-    r.offs_buf.write(0, r.stage_offs.as_slice())
-
-    if dirty_cnt > r.counts_buf.len:
-        mut nc = r.counts_buf.len * 2
-        if nc < dirty_cnt:
-            nc = dirty_cnt
-        r.counts_buf.free(g)
-        r.counts_buf = GpuBuffer[u32](g, nc)
-    r.counts_buf.write(0, r.stage_ends.as_slice())
+        r.tile_meta_buf.free(g)
+        r.tile_meta_buf = GpuBuffer[u32](g, nc * 3)
+        r.tile_cap = nc
+    ts = r.tile_cap
+    r.tile_meta_buf.write(0, tiles.dirty_list.as_slice())
+    r.tile_meta_buf.write(ts, r.stage_offs.as_slice())
+    r.tile_meta_buf.write(ts * 2, r.stage_ends.as_slice())
 
     mut dbg_flag: u32 = 0
     if ui_debug_damage():
@@ -611,11 +504,13 @@ fn gpu_prepare_dirty_tiles(
         bg: r.bg,
         dirty_count: dirty_cnt as u32,
         atlas_len: atlas.len as u32,
-        prims: r.prim_cols_buf.ptr(),
-        dirty_tiles: r.dirty_buf.slice(),
-        tile_offs: r.offs_buf.slice(),
-        tile_counts: r.counts_buf.slice(),
-        tile_prims: r.bins_buf.slice(),
+        prim_stride: r.prim_cap as u32,
+        tile_stride: r.tile_cap as u32,
+        prim_f32: r.prim_f32_buf.ptr(),
+        prim_u32: r.prim_u32_buf.ptr(),
+        prim_flags: r.prim_flags_buf.ptr(),
+        tile_meta: r.tile_meta_buf.ptr(),
+        tile_prims: r.bins_buf.ptr(),
         tile_heat: r.heat_buf.ptr(),
         atlas: r.atlas_buf.ptr(),
     )

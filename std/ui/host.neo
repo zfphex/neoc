@@ -1,0 +1,239 @@
+# Windowed CPU/GPU UI Host (`std/ui/host.neo`)
+# Encapsulates async GPU init, event feeding, idle sleep, and CPU SIMD / GPU compute presentation
+# so applications don't duplicate ~120 lines of frame-loop boilerplate.
+
+use window
+use gpu
+use ui.schema
+use ui.tiles
+use ui.font_atlas
+use ui.layout
+use ui.render_cpu
+use ui.render_gpu
+
+struct UiGpuInit:
+    g:     Gpu
+    gpu_r: GpuRenderer
+
+fn ui_init_gpu_bg(w: u32, h: u32, bg: u32) -> Option[UiGpuInit]:
+    mut g = gpu_create()
+    if g.handle == 0:
+        return None
+    gpu_r = gpu_renderer_new(mut g, w, h, bg)
+    return Some(UiGpuInit(g: g, gpu_r: gpu_r))
+
+struct UiHost:
+    win:         Window
+    ui:          Ui
+    font:        UiFont
+    cpu:         CpuRenderer
+    g:           Gpu
+    surf:        GpuSurface
+    gpu_r_slot:  Vec[GpuRenderer]
+    gpu_task:    Task[Option[UiGpuInit]]
+    gpu_pending: bool
+    gpu_ready:   bool
+    use_gpu:     bool
+    first_frame: bool
+    need_redraw: bool
+    full_redraw: bool
+    resized:     bool
+    mdown:       bool
+    has_scroll:  bool
+    prev_w:      u32
+    prev_h:      u32
+    cur_w:       u32
+    cur_h:       u32
+    mx:          f32
+    my:          f32
+
+fn ui_host_new(title: str, w: i32, h: i32, bg: u32) -> UiHost:
+    _ = ui_frame_begin()
+    win = window_create(title, w, h)
+    init_w = win.scaled_width() as u32
+    init_h = win.scaled_height() as u32
+    init_dpi = win.scale_factor() as f32
+    return UiHost(
+        win: win,
+        ui: ui_new(init_w, init_h, init_dpi),
+        font: ui_font_load_system(),
+        cpu: cpu_renderer_new(init_w, init_h, bg),
+        g: Gpu(handle: 0, last_ticket: 0),
+        surf: GpuSurface(handle: 0),
+        gpu_r_slot: Vec[GpuRenderer](),
+        gpu_task: spawn ui_init_gpu_bg(init_w, init_h, bg),
+        gpu_pending: true,
+        gpu_ready: false,
+        use_gpu: false,
+        first_frame: true,
+        need_redraw: true,
+        full_redraw: true,
+        resized: false,
+        mdown: false,
+        has_scroll: false,
+        prev_w: 0,
+        prev_h: 0,
+        cur_w: init_w,
+        cur_h: init_h,
+        mx: -1.0,
+        my: -1.0,
+    )
+
+# Polls OS events, checks async GPU init, handles idle sleep, and starts a UI frame.
+# Returns `true` when the app should draw a frame, `false` if sleeping/minimized/closed.
+fn ui_host_begin_frame(mut h: UiHost, force_redraw: bool) -> bool:
+    fi = h.win.poll_frame()
+    if fi.open == 0:
+        return false
+
+    if fi.scaled_w <= 0 || fi.scaled_h <= 0:
+        if h.gpu_pending:
+            h.win.wait_for_event_timeout(16)
+        else:
+            h.win.wait_for_event()
+        return false
+
+    w_u32 = fi.scaled_w as u32
+    h_u32 = fi.scaled_h as u32
+    h.cur_w = w_u32
+    h.cur_h = h_u32
+
+    mut toggled = force_redraw
+    if h.gpu_pending:
+        match h.gpu_task.try_take():
+            Some(maybe_init):
+                h.gpu_pending = false
+                match maybe_init:
+                    Some(init):
+                        mut new_g = init.g
+                        mut new_r = init.gpu_r
+                        new_surf = new_g.surface_create(h.win.native_handle(), w_u32, h_u32)
+                        if new_surf.handle != 0:
+                            h.g = new_g
+                            h.surf = new_surf
+                            h.gpu_r_slot.push(new_r)
+                            h.gpu_ready = true
+                            h.use_gpu = true
+                            toggled = true
+                        else:
+                            gpu_renderer_free(mut new_r, mut new_g)
+                            new_g.gpu_destroy()
+                    None:
+                        _ = 0
+            None:
+                _ = 0
+
+    scroll_evs = h.win.scroll_events()
+    pressed_ks = h.win.pressed_keys()
+    h.has_scroll = scroll_evs.len > 0
+    has_keys = pressed_ks.len > 0
+
+    scale = max(fi.scale, 1) as f32
+    scale_changed = scale != h.ui.dpi
+    h.resized = w_u32 != h.prev_w || h_u32 != h.prev_h || scale_changed
+    if scale_changed:
+        h.ui.dpi = scale
+        ui_font_reset_atlas(mut h.font)
+
+    h.mx = fi.mouse_x as f32
+    h.my = fi.mouse_y as f32
+    h.mdown = (fi.mouse_down & 1) != 0
+    mclick = (fi.mouse_pressed & 1) != 0
+
+    if !h.first_frame && !h.resized && !toggled && !h.need_redraw && !mclick && !h.mdown && !h.has_scroll && !has_keys && ui_idle_check(mut h.ui, h.mx, h.my, mclick):
+        if h.gpu_pending:
+            h.win.wait_for_event_timeout(16)
+        else:
+            h.win.wait_for_event()
+        return false
+
+    h.full_redraw = h.first_frame || h.resized || toggled
+    h.first_frame = false
+    h.need_redraw = false
+    h.prev_w = w_u32
+    h.prev_h = h_u32
+
+    _ = ui_frame_begin()
+    ui_begin_frame(mut h.ui, w_u32, h_u32, h.mx, h.my, h.mdown, mclick)
+    mut si: u64 = 0
+    loop si < scroll_evs.len:
+        ev = scroll_evs[si]
+        ui_feed_scroll(mut h.ui, ev.delta_y, ev.precise)
+        si += 1
+    shift = h.win.is_key_down(KeyCode.Shift)
+    mut ki: u64 = 0
+    loop ki < pressed_ks.len:
+        ui_feed_key(mut h.ui, pressed_ks[ki] as i32, shift)
+        ki += 1
+
+    if h.full_redraw:
+        tile_grid_mark_all_dirty(mut h.ui.tiles)
+    return true
+
+# Prepares a second immediate-mode pass if `@state` mutated during the first pass.
+fn ui_host_needs_repass(mut h: UiHost, force_full_dirty: bool) -> bool:
+    if ui_frame_begin() != 0:
+        ui_begin_frame(mut h.ui, h.cur_w, h.cur_h, h.mx, h.my, h.mdown, false)
+        if h.full_redraw || force_full_dirty:
+            tile_grid_mark_all_dirty(mut h.ui.tiles)
+        return true
+    if force_full_dirty:
+        tile_grid_mark_all_dirty(mut h.ui.tiles)
+    return false
+
+# Runs layout/binning, renders dirty tiles on GPU or CPU, presents, and paces the loop.
+fn ui_host_end_and_present(mut h: UiHost):
+    ui_end_frame(mut h.ui)
+
+    if h.use_gpu && h.gpu_ready:
+        drawn = gpu_render_and_present_with_atlas(
+            mut h.gpu_r_slot[0], mut h.g, h.surf, h.ui.tiles, h.ui.prims,
+            h.font.atlas.as_slice(), h.font.atlas_gen,
+        )
+        if drawn > 0:
+            if h.g.last_ticket == 0:
+                h.need_redraw = true
+            else:
+                h.win.mark_presented(h.cur_w as i32, h.cur_h as i32)
+    else:
+        rendered = cpu_render_dirty_tiles_with_atlas(
+            mut h.cpu, h.ui.tiles, h.ui.prims,
+            h.font.atlas.as_slice(),
+        )
+        if rendered > 0:
+            if h.gpu_ready:
+                gpu_present_cpu_pixels(mut h.gpu_r_slot[0], mut h.g, h.surf, h.cpu.pixels.as_slice(), h.cur_w, h.cur_h)
+                if h.g.last_ticket == 0:
+                    h.need_redraw = true
+                else:
+                    h.win.mark_presented(h.cur_w as i32, h.cur_h as i32)
+            else:
+                mut fb = h.win.framebuffer_slice()
+                px = h.cpu.pixels.as_slice()
+                total_px = (h.cur_w * h.cur_h) as i32
+                if fb.len >= (total_px as u64) && px.len >= (total_px as u64):
+                    simd loop i in (0 as i32)..total_px:
+                        fb[i] = px[i]
+                h.win.present()
+
+    if !h.need_redraw:
+        tile_grid_clear_dirty(mut h.ui.tiles)
+
+    if !(h.resized && h.gpu_ready):
+        if h.need_redraw || h.gpu_pending:
+            h.win.wait_for_event_timeout(16)
+        else if h.resized || h.mdown || h.has_scroll:
+            h.win.wait_for_vsync()
+        else:
+            h.win.wait_for_event()
+
+fn ui_host_close(mut h: UiHost):
+    ui_font_destroy(mut h.font)
+    if h.gpu_ready:
+        gpu_renderer_free(mut h.gpu_r_slot[0], mut h.g)
+        h.g.wait_idle()
+        destroy_surface(h.surf)
+        h.g.gpu_destroy()
+    else if h.gpu_pending:
+        h.gpu_task.cancel()
+    h.win.close()
