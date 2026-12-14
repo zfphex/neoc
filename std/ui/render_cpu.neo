@@ -65,12 +65,22 @@ fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Tab
         tile_x0 = tx << 5
         tile_y0 = ty << 5
 
-        # Clear 4 KiB L1d tile via SIMD
-        simd loop k in 0..1024:
-            tile[k] = bg
-
         start = g.tile_offs[tidx as u64]
         end = g.tile_counts[tidx as u64]
+
+        # Skip initial 4 KiB tile clear if the first primitive is an opaque sharp rect covering the whole tile
+        mut need_clear = true
+        if start < end:
+            p0 = g.tile_prims[start as u64] as u64
+            p0_fl = prims.prim_flags[p0] as u32
+            if (p0_fl & (8 | 16)) == 0 && prims.radii_packed[p0] == 0 && prims.border_w[p0] == 0.0 && ((prims.color[p0] >> 24) & 0xFF) == 255:
+                tx0_f = tile_x0 as f32
+                ty0_f = tile_y0 as f32
+                if prims.x[p0] <= tx0_f && prims.y[p0] <= ty0_f && (prims.x[p0] + prims.w[p0]) >= tx0_f + 32.0 && (prims.y[p0] + prims.h[p0]) >= ty0_f + 32.0:
+                    need_clear = false
+        if need_clear:
+            simd loop k in 0..1024:
+                tile[k] = bg
 
         mut bi = start
         loop bi < end:
@@ -86,6 +96,58 @@ fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Tab
             pmeta = prims.meta_packed[pi]
             pflags = prims.prim_flags[pi] as u32
             is_glyph = (pflags & 8) != 0
+
+            # Skip completely invisible non-glyph rects
+            if !is_glyph && ((pcol >> 24) & 0xFF) == 0 && (pbw == 0.0 || ((pbcol >> 24) & 0xFF) == 0):
+                bi += 1
+                continue
+
+            # Fast path: integer-aligned opaque sharp rect -> 100% SIMD fill, zero SDF calls
+            if !is_glyph && pradii == 0 && pbw == 0.0 && ((pcol >> 24) & 0xFF) == 255:
+                px_i = px as i32
+                py_i = py as i32
+                pw_i = pw as i32
+                ph_i = ph as i32
+                if (px_i as f32) == px && (py_i as f32) == py && (pw_i as f32) == pw && (ph_i as f32) == ph:
+                    mut flx0 = px_i - (tile_x0 as i32)
+                    mut fly0 = py_i - (tile_y0 as i32)
+                    mut flx1 = (px_i + pw_i) - (tile_x0 as i32)
+                    mut fly1 = (py_i + ph_i) - (tile_y0 as i32)
+                    if (pflags & 16) != 0:
+                        clx0 = (prims.clip_min_x[pi] as i32) - (tile_x0 as i32)
+                        cly0 = (prims.clip_min_y[pi] as i32) - (tile_y0 as i32)
+                        clx1 = (prims.clip_max_x[pi] as i32) - (tile_x0 as i32)
+                        cly1 = (prims.clip_max_y[pi] as i32) - (tile_y0 as i32)
+                        if flx0 < clx0:
+                            flx0 = clx0
+                        if fly0 < cly0:
+                            fly0 = cly0
+                        if flx1 > clx1:
+                            flx1 = clx1
+                        if fly1 > cly1:
+                            fly1 = cly1
+                    if flx0 < 0:
+                        flx0 = 0
+                    if fly0 < 0:
+                        fly0 = 0
+                    if flx1 > 32:
+                        flx1 = 32
+                    if fly1 > 32:
+                        fly1 = 32
+                    if flx1 > flx0 && fly1 > fly0:
+                        if flx0 == 0 && fly0 == 0 && flx1 == 32 && fly1 == 32:
+                            simd loop k in 0..1024:
+                                tile[k] = pcol
+                        else:
+                            span_w = (flx1 - flx0) as i64
+                            mut ly = fly0
+                            loop ly < fly1:
+                                base = (((ly as u32) << 5) + (flx0 as u32)) as i64
+                                simd loop x in 0..span_w:
+                                    tile[base + x] = pcol
+                                ly += 1
+                    bi += 1
+                    continue
 
             # Clamp primitive bounding box (+ optional pre-rounded clip rect) to local 32x32 tile coordinates
             mut lx0 = ((px - 1.0) as i32) - (tile_x0 as i32)
@@ -137,7 +199,26 @@ fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Tab
                                 cov = atlas[(at_row + sx) as u64]
                                 if cov != 0:
                                     idx = (row_off + (lx as u32)) as u64
-                                    tile[idx] = blend_subpixel_u32(tile[idx], pcol, cov)
+                                    dst = tile[idx]
+                                    if ((pcol >> 24) & 0xFF) == 255:
+                                        cr = (cov >> 16) & 0xFF
+                                        cg = (cov >> 8) & 0xFF
+                                        cb = cov & 0xFF
+                                        dr = (dst >> 16) & 0xFF
+                                        dg = (dst >> 8) & 0xFF
+                                        db = dst & 0xFF
+                                        fr = (pcol >> 16) & 0xFF
+                                        fg_c = (pcol >> 8) & 0xFF
+                                        fb = pcol & 0xFF
+                                        tr = dr * (255 - cr) + fr * cr + 127
+                                        tg = dg * (255 - cg) + fg_c * cg + 127
+                                        tb = db * (255 - cb) + fb * cb + 127
+                                        or_u = (tr + 1 + (tr >> 8)) >> 8
+                                        og_u = (tg + 1 + (tg >> 8)) >> 8
+                                        ob_u = (tb + 1 + (tb >> 8)) >> 8
+                                        tile[idx] = 0xFF000000 | (or_u << 16) | (og_u << 8) | ob_u
+                                    else:
+                                        tile[idx] = blend_subpixel_u32(dst, pcol, cov)
                                 lx += 1
                             ly += 1
                 else:
@@ -160,11 +241,12 @@ fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Tab
                                 r_max_u = r2
                             if r3 > r_max_u:
                                 r_max_u = r3
-                        inset = (r_max_u as f32) + pbw + 1.0
-                        in_min_x = px + inset
-                        in_max_x = px + pw - inset
-                        in_min_y = py + inset
-                        in_max_y = py + ph - inset
+                        inset_x = (r_max_u as f32) + pbw + 1.0
+                        inset_y = select(pbw == 0.0, 1.0 as f32, pbw + 1.0)
+                        in_min_x = px + inset_x
+                        in_max_x = px + pw - inset_x
+                        in_min_y = py + inset_y
+                        in_max_y = py + ph - inset_y
                         if in_max_x > in_min_x && in_max_y > in_min_y:
                             mut ix0 = in_min_x as i32
                             if (ix0 as f32) + 0.5 < in_min_x:
@@ -264,7 +346,6 @@ fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Tab
             dst_off = ((tile_y0 + row) * w_u32 + tile_x0) as i64
             src_off = (row << 5) as i64
             if copy_w == 32:
-                @stream(unfenced)
                 @simd_unroll(2)
                 simd loop x in 0..32:
                     out[dst_off + x] = tile[src_off + x]
@@ -278,6 +359,4 @@ fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Tab
 
         di += 1
 
-    # Single trailing fence for all non-temporal tile flushes
-    simd_stream_fence()
     return dirty_cnt as u32

@@ -341,6 +341,7 @@ pub struct FnSig {
     pub bench_iters: Option<u64>,
     pub contracts: CodegenContracts,
     pub gpu_stage: Option<GpuStage>,
+    pub ui_region_id: Option<u8>,
     pub allow_set_collision: bool,
     pub header_span: Span,
     pub body_span: Span,
@@ -380,6 +381,8 @@ pub struct ProgramIndex {
     pub test_fns: Vec<(FnId, String)>,
     pub bench_fns: Vec<(FnId, String)>,
     pub has_gpu_fns: bool,
+    pub has_ui_regions: bool,
+    pub state_field_regions: FxHashMap<(TypeId, u8), u64>,
     pub gpu_shaders: Vec<(FnId, CompiledShader)>,
     pub profile: CompileProfile,
     /// Target hardware SIMD vector width in bytes (`16`, `32`, or `64`).
@@ -483,6 +486,8 @@ impl ProgramIndex {
             test_fns: Vec::new(),
             bench_fns: Vec::new(),
             has_gpu_fns: false,
+            has_ui_regions: false,
+            state_field_regions: FxHashMap::default(),
             gpu_shaders: Vec::new(),
             profile,
             target_simd_bytes,
@@ -1589,6 +1594,11 @@ impl ProgramIndex {
                     if gpu_stage.is_some() {
                         self.has_gpu_fns = true;
                     }
+                    let ui_region_id =
+                        extract_ui_region_id(&hdr.attrs, &self.interner, hdr.header_span, diags);
+                    if ui_region_id.is_some() {
+                        self.has_ui_regions = true;
+                    }
                     let allow_set_collision =
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
                     let is_inline_always =
@@ -1730,6 +1740,7 @@ impl ProgramIndex {
                         bench_iters,
                         contracts,
                         gpu_stage,
+                        ui_region_id,
                         allow_set_collision,
                         header_span: hdr.header_span,
                         body_span: hdr.body_span,
@@ -1842,6 +1853,7 @@ impl ProgramIndex {
                             bench_iters: None,
                             contracts: CodegenContracts::default(),
                             gpu_stage: None,
+                            ui_region_id: None,
                             allow_set_collision: false,
                             header_span: ef.span,
                             body_span: Span::DUMMY,
@@ -4584,6 +4596,168 @@ fn extract_codegen_contracts(
         }
     }
     c
+}
+
+fn extract_ui_region_id(
+    attrs: &[Attr],
+    interner: &Interner,
+    span: Span,
+    diags: &mut DiagBag,
+) -> Option<u8> {
+    for a in attrs {
+        if interner.resolve(a.name) == "ui_region" {
+            if let [AttrArg::Int(k)] = a.args.as_slice() {
+                if *k >= 0 && *k < 64 {
+                    return Some(*k as u8);
+                }
+            }
+            diags.error(
+                span,
+                "ui.region.attr",
+                "`@ui_region(k)` expects an integer region index `0..63`",
+            );
+            return Some(0);
+        }
+    }
+    None
+}
+
+/// Scans `@ui_region(k)` functions (and their direct callees) to build `(state_ty, field_idx) -> u64 region_mask`.
+/// Runs only when `index.has_ui_regions` is true (zero cost otherwise).
+pub fn collect_ui_region_masks(
+    index: &ProgramIndex,
+    file_srcs: &[&str],
+) -> FxHashMap<(TypeId, u8), u64> {
+    let mut out: FxHashMap<(TypeId, u8), u64> = FxHashMap::default();
+    if !index.has_ui_regions {
+        return out;
+    }
+    let mut regions: Vec<(FnId, u8)> = Vec::new();
+    for f in &index.fns {
+        if let Some(rid) = f.ui_region_id {
+            regions.push((f.id, rid));
+        }
+    }
+    let mut state_fields: Vec<(TypeId, Vec<(SymId, u8)>)> = Vec::new();
+    for (ti, tm) in index.types.iter().enumerate() {
+        if let TypeKind::Struct(sm) = &tm.kind {
+            if sm.is_state {
+                let mut flds = Vec::with_capacity(sm.fields.len());
+                for (fi, f) in sm.fields.iter().enumerate() {
+                    flds.push((f.name, (fi.min(63)) as u8));
+                }
+                state_fields.push((TypeId(ti as u32), flds));
+            }
+        }
+    }
+    if state_fields.is_empty() {
+        return out;
+    }
+
+    let ui_ty: Option<TypeId> = index
+        .types
+        .iter()
+        .enumerate()
+        .find(|(_, t)| index.interner.resolve(t.name) == "Ui")
+        .map(|(i, _)| TypeId(i as u32));
+    let mut tokens = crate::lexer::Tokens::new();
+    let mut ast = AstArena::new();
+    let mut parser_sc = crate::parser::ParserScratch::new();
+    let mut diags = DiagBag::new();
+    let mut local_interner = crate::span::LocalInterner::new(&index.interner);
+    let mut write_only_exprs: Vec<bool> = Vec::new();
+    for (root_fid, rid) in regions {
+        let bit = 1u64 << rid;
+        let mut work = vec![root_fid];
+        let mut visited = vec![false; index.fns.len()];
+        while let Some(fid) = work.pop() {
+            let fi = fid.0 as usize;
+            if fi >= index.fns.len() || visited[fi] {
+                continue;
+            }
+            visited[fi] = true;
+            let body_span = index.fns[fi].body_span;
+            if body_span == Span::DUMMY {
+                continue;
+            }
+            let src = file_srcs
+                .get(body_span.file.0 as usize)
+                .copied()
+                .unwrap_or(file_srcs[0]);
+            let param_state_tys: Vec<TypeId> = index.fns[fi]
+                .params
+                .iter()
+                .map(|p| p.ty)
+                .filter(|&ty| state_fields.iter().any(|(st, _)| *st == ty))
+                .collect();
+            tokens.clear();
+            ast.clear();
+            diags.clear();
+            local_interner.clear();
+            let _ = crate::parser::parse_body_with_scratch(
+                src,
+                body_span,
+                &mut tokens,
+                &mut ast,
+                &mut parser_sc,
+                &mut local_interner,
+                &mut diags,
+            );
+            write_only_exprs.clear();
+            write_only_exprs.resize(ast.exprs.len(), false);
+            for stmt in &ast.stmts {
+                if let StmtKind::Assign {
+                    op: AssignOp::Assign,
+                    target,
+                    ..
+                } = stmt.kind
+                {
+                    if let Some(slot) = write_only_exprs.get_mut(target.0 as usize) {
+                        *slot = true;
+                    }
+                }
+            }
+            for (ei, expr) in ast.exprs.iter().enumerate() {
+                if write_only_exprs[ei] {
+                    continue;
+                }
+                match expr.kind {
+                    ExprKind::Field(_, fname) => {
+                        for &sty in &param_state_tys {
+                            if let Some((_, flds)) = state_fields.iter().find(|(s, _)| *s == sty) {
+                                for &(sym, fidx) in flds {
+                                    if sym == fname {
+                                        *out.entry((sty, fidx)).or_insert(0) |= bit;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    ExprKind::Call { callee, .. } => {
+                        if let ExprKind::Ident(cname) = ast.expr(callee).kind {
+                            if let Some(&cfid) = index.fn_by_name.get(&cname) {
+                                let cfi = cfid.0 as usize;
+                                if !visited[cfi] {
+                                    let cparams = &index.fns[cfi].params;
+                                    let mutates_state = cparams.iter().any(|p| {
+                                        matches!(p.mode, ParamMode::Mut)
+                                            && state_fields.iter().any(|(st, _)| *st == p.ty)
+                                    });
+                                    let takes_ui =
+                                        ui_ty.is_some_and(|ut| cparams.iter().any(|p| p.ty == ut));
+                                    if !mutates_state || takes_ui {
+                                        work.push(cfid);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+    }
+    out
 }
 
 fn extract_gpu_stage(

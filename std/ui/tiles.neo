@@ -11,6 +11,7 @@ struct HitRect:
     w:         f32 = 0.0
     h:         f32 = 0.0
     widget_id: u32 = 0
+    region_id: u32 = 0
 
 struct TileGrid:
     width:            u32
@@ -30,6 +31,13 @@ struct TileGrid:
     hit_counts:       Vec[u32]
     hit_offs:         Vec[u32]
     hit_prims:        Vec[u32]
+    hit_x0:           Vec[f32]
+    hit_y0:           Vec[f32]
+    hit_x1:           Vec[f32]
+    hit_y1:           Vec[f32]
+    hit_rid:          Vec[u32]
+    hit_wid:          Vec[u32]
+    hit_mask:         Vec[u32]
     tile_heat:        Vec[u32]
 
 @inline
@@ -91,6 +99,13 @@ fn tile_grid_new(w: u32, h: u32) -> TileGrid:
         hit_counts: hit_counts,
         hit_offs: hit_offs,
         hit_prims: Vec[u32](),
+        hit_x0: Vec[f32](),
+        hit_y0: Vec[f32](),
+        hit_x1: Vec[f32](),
+        hit_y1: Vec[f32](),
+        hit_rid: Vec[u32](),
+        hit_wid: Vec[u32](),
+        hit_mask: Vec[u32](),
         tile_heat: tile_heat,
     )
 
@@ -445,6 +460,98 @@ fn tile_grid_hash_and_bin(mut g: TileGrid, prims: Table[UiPrim]):
         return
     tile_grid_bin_from_bounds(mut g, prims)
 
+# Order-sensitive per-tile u64 hashing scoped strictly to one region's tiles and primitives.
+# Populates `g.prim_bounds[prim_start..prims.count]` and marks only changed tiles in `(rx, ry, rw, rh)` dirty.
+fn tile_grid_diff_region(mut g: TileGrid, prims: Table[UiPrim], prim_start: u32, rx: f32, ry: f32, rw: f32, rh: f32):
+    if g.num_tiles == 0 || rw <= 0.0 || rh <= 0.0:
+        return
+    mut x0 = rx as i32
+    mut y0 = ry as i32
+    mut x1 = (rx + rw) as i32
+    mut y1 = (ry + rh) as i32
+    if x0 < 0:
+        x0 = 0
+    if y0 < 0:
+        y0 = 0
+    if x1 > (g.width as i32):
+        x1 = g.width as i32
+    if y1 > (g.height as i32):
+        y1 = g.height as i32
+    if x1 <= x0 || y1 <= y0:
+        return
+
+    rtx0 = (x0 as u32) >> 5
+    rty0 = (y0 as u32) >> 5
+    rtx1 = ((x1 - 1) as u32) >> 5
+    rty1 = ((y1 - 1) as u32) >> 5
+
+    mut ty = rty0
+    loop ty <= rty1:
+        row_base = ty * g.cols
+        mut tx = rtx0
+        loop tx <= rtx1:
+            g.tile_hashes[(row_base + tx) as u64] = 0
+            tx += 1
+        ty += 1
+
+    pcount = prims.count as u32
+    g.prim_bounds.resize(pcount as u64, 0xFFFFFFFFFFFFFFFF)
+    mut pi = prim_start
+    loop pi < pcount:
+        pi_u = pi as u64
+        packed_b = tile_prim_bounds(g, prims, pi_u, true)
+        g.prim_bounds[pi_u] = packed_b
+        if packed_b != 0xFFFFFFFFFFFFFFFF:
+            mut tx0 = (packed_b & 0xFFFF) as u32
+            mut ty0 = ((packed_b >> 16) & 0xFFFF) as u32
+            mut tx1 = ((packed_b >> 32) & 0xFFFF) as u32
+            mut ty1 = ((packed_b >> 48) & 0xFFFF) as u32
+            if tx0 < rtx0:
+                tx0 = rtx0
+            if ty0 < rty0:
+                ty0 = rty0
+            if tx1 > rtx1:
+                tx1 = rtx1
+            if ty1 > rty1:
+                ty1 = rty1
+            if tx0 <= tx1 && ty0 <= ty1:
+                pflags = prims.prim_flags[pi_u] as u32
+                mut ph: u64 = 0x517CC1B727220A95
+                ph = ui_hash_mix(ph, ui_q64(prims.x[pi_u]) | (ui_q64(prims.y[pi_u]) << 32))
+                ph = ui_hash_mix(ph, ui_q64(prims.w[pi_u]) | (ui_q64(prims.h[pi_u]) << 32))
+                if (pflags & 16) != 0:
+                    ph = ui_hash_mix(ph, ui_q64(prims.clip_min_x[pi_u]) | (ui_q64(prims.clip_min_y[pi_u]) << 32))
+                    ph = ui_hash_mix(ph, ui_q64(prims.clip_max_x[pi_u]) | (ui_q64(prims.clip_max_y[pi_u]) << 32))
+                ph = ui_hash_mix(ph, (prims.color[pi_u] as u64) | ((prims.border_color[pi_u] as u64) << 32))
+                ph = ui_hash_mix(ph, (prims.radii_packed[pi_u] as u64) | ((prims.meta_packed[pi_u] as u64) << 32))
+                ph = ui_hash_mix(ph, ui_q64(prims.border_w[pi_u]) | ((pflags as u64) << 32))
+                ph = ui_hash_mix(ph, prims.z_key[pi_u] as u64)
+                mut pty = ty0
+                loop pty <= ty1:
+                    prow = pty * g.cols
+                    mut ptx = tx0
+                    loop ptx <= tx1:
+                        tidx = (prow + ptx) as u64
+                        g.tile_hashes[tidx] = ui_hash_mix(g.tile_hashes[tidx], ph)
+                        ptx += 1
+                    pty += 1
+        pi += 1
+
+    ty = rty0
+    loop ty <= rty1:
+        row_base = ty * g.cols
+        mut tx = rtx0
+        loop tx <= rtx1:
+            tidx = (row_base + tx) as u64
+            h = g.tile_hashes[tidx]
+            if h != g.prev_tile_hashes[tidx]:
+                g.prev_tile_hashes[tidx] = h
+                w_idx = tidx >> 6
+                bit = (1 as u64) << (tidx & 63)
+                g.dirty_words[w_idx] = g.dirty_words[w_idx] | bit
+            tx += 1
+        ty += 1
+
 # Bins interactive hit rects into 32x32 tile lists for O(1)-tile mouse hit-testing.
 fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):
     mut i: u64 = 0
@@ -502,6 +609,13 @@ fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):
         ti += 1
 
     g.hit_prims.resize(total as u64, 0)
+    g.hit_x0.resize(total as u64, 0.0)
+    g.hit_y0.resize(total as u64, 0.0)
+    g.hit_x1.resize(total as u64, 0.0)
+    g.hit_y1.resize(total as u64, 0.0)
+    g.hit_rid.resize(total as u64, 0)
+    g.hit_wid.resize(total as u64, 0)
+    g.hit_mask.resize(total as u64, 0)
 
     hi = 0
     loop hi < hcount:
@@ -509,11 +623,15 @@ fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):
         hy = hits.y[hi as u64]
         hw = hits.w[hi as u64]
         hh = hits.h[hi as u64]
+        hrid = hits.region_id[hi as u64]
+        hwid = hits.widget_id[hi as u64]
+        hx1_f = hx + hw
+        hy1_f = hy + hh
         if hw > 0.0 && hh > 0.0:
             mut x0 = hx as i32
             mut y0 = hy as i32
-            mut x1 = (hx + hw + 1.0) as i32
-            mut y1 = (hy + hh + 1.0) as i32
+            mut x1 = (hx1_f + 1.0) as i32
+            mut y1 = (hy1_f + 1.0) as i32
             if x0 < 0:
                 x0 = 0
             if y0 < 0:
@@ -534,7 +652,14 @@ fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):
                     loop tx <= tx1:
                         tidx = (row_base + tx) as u64
                         dst = g.hit_counts[tidx]
-                        g.hit_prims[dst as u64] = hi
+                        du = dst as u64
+                        g.hit_prims[du] = hi
+                        g.hit_x0[du] = hx
+                        g.hit_y0[du] = hy
+                        g.hit_x1[du] = hx1_f
+                        g.hit_y1[du] = hy1_f
+                        g.hit_rid[du] = hrid
+                        g.hit_wid[du] = hwid
                         g.hit_counts[tidx] = dst + 1
                         tx += 1
                     ty += 1
@@ -565,3 +690,44 @@ fn tile_hit_test(g: TileGrid, hits: Table[HitRect], mx: f32, my: f32) -> u32:
             hit_id = hits.widget_id[hi]
         bi += 1
     return hit_id
+
+# Tile-binned SIMD hit-test at (mx, my): returns `(region_id, widget_id)` or `(0, 0)` if none.
+fn tile_hit_test_simd(mut g: TileGrid, mx: f32, my: f32) -> (u32, u32):
+    if mx < 0.0 || my < 0.0 || mx >= (g.width as f32) || my >= (g.height as f32):
+        return (0, 0)
+    tx = (mx as u32) >> 5
+    ty = (my as u32) >> 5
+    tidx = (ty * g.cols + tx) as u64
+    if tidx >= g.hit_offs.len:
+        return (0, 0)
+    start = g.hit_offs[tidx]
+    end = g.hit_counts[tidx]
+    if start >= end:
+        return (0, 0)
+    cnt = end - start
+    if cnt >= 4:
+        hx0 = g.hit_x0.as_slice()
+        hy0 = g.hit_y0.as_slice()
+        hx1 = g.hit_x1.as_slice()
+        hy1 = g.hit_y1.as_slice()
+        mut hmask = g.hit_mask.as_mut_slice()
+        s_i32 = start as i32
+        e_i32 = end as i32
+        simd loop i in s_i32..e_i32:
+            in_x = mx >= hx0[i] && mx < hx1[i]
+            in_y = my >= hy0[i] && my < hy1[i]
+            hmask[i] = select(in_x && in_y, 1 as u32, 0 as u32)
+        mut bi = end
+        loop bi > start:
+            bi -= 1
+            du = bi as u64
+            if g.hit_mask[du] != 0:
+                return (g.hit_rid[du], g.hit_wid[du])
+        return (0, 0)
+    mut bi = end
+    loop bi > start:
+        bi -= 1
+        du = bi as u64
+        if mx >= g.hit_x0[du] && mx < g.hit_x1[du] && my >= g.hit_y0[du] && my < g.hit_y1[du]:
+            return (g.hit_rid[du], g.hit_wid[du])
+    return (0, 0)

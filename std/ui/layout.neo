@@ -193,6 +193,8 @@ struct Ui:
     chars:          Vec[u8]
     anim_active:    bool
     z_layer:        u32
+    cur_region_id:         u32
+    cur_region_prim_start: u32
 
 fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
     scale = select(dpi > 0.0, dpi, 1.0)
@@ -226,6 +228,8 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         chars: Vec[u8](),
         anim_active: false,
         z_layer: 0,
+        cur_region_id: 0,
+        cur_region_prim_start: 0,
     )
     return ui
 
@@ -609,12 +613,12 @@ fn ui_layout_boxes(mut ui: Ui):
         mut bh = ui.boxes.h[fi]
 
         if fi == 0:
-            ui.boxes.x[0] = 0.0
-            ui.boxes.y[0] = 0.0
-            ui.boxes.clip_min_x[0] = 0.0
-            ui.boxes.clip_min_y[0] = 0.0
-            ui.boxes.clip_max_x[0] = bw
-            ui.boxes.clip_max_y[0] = bh
+            bx = ui.boxes.x[0]
+            by = ui.boxes.y[0]
+            ui.boxes.clip_min_x[0] = bx
+            ui.boxes.clip_min_y[0] = by
+            ui.boxes.clip_max_x[0] = bx + bw
+            ui.boxes.clip_max_y[0] = by + bh
         else:
             p_idx = ui.boxes.parent[fi] as u64
             pfl = ui.boxes.box_flags[p_idx]
@@ -1008,6 +1012,78 @@ fn ui_end_frame(mut ui: Ui):
     tile_grid_hash_and_bin(mut ui.tiles, ui.prims)
     tile_grid_bin_hits(mut ui.tiles, ui.hits)
 
+# Prepares a frame for hardware bit-scan (`ctz`/`blsr`) partial region updates (zero full-screen hashing).
+fn ui_begin_region_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mclick: bool):
+    ui.win_w = (w as f32) / ui.dpi
+    ui.win_h = (h as f32) / ui.dpi
+    ui.mouse_x = mx
+    ui.mouse_y = my
+    ui.mouse_down = mdown
+    ui.mouse_click = mclick
+    if !mdown:
+        ui.active_id = 0
+    ui.scroll_dy = 0.0
+    ui.shift_down = false
+    ui.keys.clear()
+    ui.chars.clear()
+    tile_grid_resize(mut ui.tiles, w, h)
+    tile_grid_clear_dirty(mut ui.tiles)
+    ui.prims.clear()
+    ui.hits.clear()
+    ui.hover_cursor = 0
+    ui.anim_active = false
+
+# Starts an isolated immediate-mode region `rid` (0..63) at fixed logical bounds `(rx, ry, rw, rh)`.
+fn ui_begin_region(mut ui: Ui, rid: u32, rx: f32, ry: f32, rw: f32, rh: f32):
+    ui.cur_region_id = rid
+    ui.cur_region_prim_start = ui.prims.count as u32
+    ui.boxes.clear()
+    ui.glyph_buf.clear()
+    ui.parent_stack.clear()
+    ui.next_widget_id = (rid << 16) + 1
+    ui.next_scroll_id = (rid << 16) + 1
+    ui.boxes.push(LayoutBox(
+        parent: 0,
+        box_flags: pack_box_flags(BOX_CONTAINER, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_FIXED, SIZE_FIXED, BF_CLIPS | BF_CLIPPED),
+        x: rx,
+        y: ry,
+        w: rw,
+        h: rh,
+        clip_min_x: rx,
+        clip_min_y: ry,
+        clip_max_x: rx + rw,
+        clip_max_y: ry + rh,
+        ..default
+    ))
+    ui.parent_stack.push(ParentScope(
+        box_idx: 0,
+        dir: LAYOUT_FLOW_DOWN,
+        gap: 0.0,
+        pad: 0.0,
+        est_x: rx,
+        est_y: ry,
+        est_w: rw,
+        est_h: rh,
+        est_cmin_x: rx,
+        est_cmin_y: ry,
+        est_cmax_x: rx + rw,
+        est_cmax_y: ry + rh,
+        est_cnt: 0,
+    ))
+
+# Lays out and emits ONLY the active region's primitives, hashing only this region's tiles.
+fn ui_end_region(mut ui: Ui, rx: f32, ry: f32, rw: f32, rh: f32):
+    ui_layout_boxes(mut ui)
+    ui_emit_boxes(mut ui)
+    ui.z_layer = 0
+    d = ui.dpi
+    tile_grid_diff_region(mut ui.tiles, ui.prims, ui.cur_region_prim_start, rx * d, ry * d, rw * d, rh * d)
+
+# Extracts changed tiles across dirty regions and bins ONLY their primitives (reuses cached `prim_bounds`).
+fn ui_end_region_frame(mut ui: Ui):
+    if tile_grid_extract_dirty(mut ui.tiles):
+        tile_grid_bin_from_bounds(mut ui.tiles, ui.prims)
+
 # Fast idle gate: runs single-tile hit-test and checks global dirty mask.
 # Returns `true` when the frame is completely idle (no `@state` / `Table` mutations or input changes).
 fn ui_idle_check(mut ui: Ui, mx: f32, my: f32, mclick: bool) -> bool:
@@ -1097,7 +1173,7 @@ fn ui_put_hit(mut ui: Ui, x_pt: f32, y_pt: f32, w_pt: f32, h_pt: f32, widget_id:
     y = y_pt * ui.dpi
     w = w_pt * ui.dpi
     h = h_pt * ui.dpi
-    ui.hits.push(HitRect(x: x, y: y, w: w, h: h, widget_id: widget_id))
+    ui.hits.push(HitRect(x: x, y: y, w: w, h: h, widget_id: widget_id, region_id: ui.cur_region_id))
 
 # Immediate hit-test for an interactive widget being built: checks previous frame's resolved rect
 # (exact across centering/flex/nesting), falling back to Frame-1 estimated rect.

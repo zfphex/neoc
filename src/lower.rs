@@ -1249,21 +1249,51 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let lty = self.typed.locals[lid.0 as usize].ty;
                     match &self.tmeta(lty).kind {
                         TypeKind::Struct(sm) if sm.is_state => {
-                            let mask_ptr = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Ptr,
-                                Op::RuntimeDataAddr(crate::runtime::RuntimeData::UiDirtyMask),
-                            );
-                            let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::AtomicOrIfUnsetRelaxed64 {
-                                    ptr: mask_ptr,
-                                    offset: 0,
-                                    val: one,
-                                },
-                            );
+                            let dirty_bits: u64 = if !self.index.has_ui_regions {
+                                1u64
+                            } else if col_mask == 0 || col_mask == !0u64 {
+                                let mut all = 0u64;
+                                for fi in 0..sm.fields.len().min(64) {
+                                    if let Some(&m) =
+                                        self.index.state_field_regions.get(&(lty, fi as u8))
+                                    {
+                                        all |= m;
+                                    }
+                                }
+                                all
+                            } else {
+                                let mut m = 0u64;
+                                let mut cm = col_mask;
+                                while cm != 0 {
+                                    let fi = cm.trailing_zeros() as u8;
+                                    if let Some(&rb) = self.index.state_field_regions.get(&(lty, fi)) {
+                                        m |= rb;
+                                    }
+                                    cm &= cm - 1;
+                                }
+                                m
+                            };
+                            if dirty_bits != 0 {
+                                let mask_ptr = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::RuntimeDataAddr(crate::runtime::RuntimeData::UiDirtyMask),
+                                );
+                                let bits_v = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::ConstInt(dirty_bits as i64),
+                                );
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::AtomicOrIfUnsetRelaxed64 {
+                                        ptr: mask_ptr,
+                                        offset: 0,
+                                        val: bits_v,
+                                    },
+                                );
+                            }
                         }
                         TypeKind::Table(_) => {
                             let dcols = self.ir.push_inst(
