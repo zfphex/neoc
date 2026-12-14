@@ -1486,7 +1486,13 @@ pub fn emit_x64_with_mode(
         let mut gp_i = 0usize;
         let mut fp_i = 0usize;
         let mut pos = 0usize;
-        for &pv in &func.block_params[entry.params_range()] {
+        let is_ui_cc = func.call_conv == CallConv::Ui;
+        let ui_pinned = target.ui_pinned_gp();
+        for (pidx, &pv) in func.block_params[entry.params_range()].iter().enumerate() {
+            if is_ui_cc && pidx < 2 {
+                pre_prologue_alloc_locs[pv.0 as usize] = Loc::Reg(PReg(ui_pinned[pidx]));
+                continue;
+            }
             let ty = func.val_ty(pv);
             if cfg!(windows) {
                 match TargetDesc::reg_class(ty) {
@@ -1531,9 +1537,15 @@ pub fn emit_x64_with_mode(
         let mut fp_i = 0usize;
         let mut pos = 0usize;
         let mut stack_i = 0i32;
-        for &pv in &func.block_params[entry.params_range()] {
+        let is_ui_cc = func.call_conv == CallConv::Ui;
+        let ui_pinned = target.ui_pinned_gp();
+        for (pidx, &pv) in func.block_params[entry.params_range()].iter().enumerate() {
             let dst = alloc.loc(pv);
             let ty = func.val_ty(pv);
+            if is_ui_cc && pidx < 2 {
+                tmp_copies.push((dst, Loc::Reg(PReg(ui_pinned[pidx])), ty));
+                continue;
+            }
             if cfg!(windows) {
                 let cls = match TargetDesc::reg_class(ty) {
                     Some(c) => c,
@@ -1822,7 +1834,21 @@ pub fn emit_x64_with_mode(
                         emit_x64_move(mv.dst, mv.src, mv.ty, frame, cfg, buf);
                     }
                 }
-                if alloc.has_v256 {
+                let need_vzeroupper = if alloc.has_v256 {
+                    if is_fast_exit {
+                        let uses_v256 = |b_idx: usize| {
+                            func.insts[func.blocks[b_idx].insts_range()]
+                                .iter()
+                                .any(|inst| matches!(inst.ty, IrType::V256(_)))
+                        };
+                        uses_v256(0) || uses_v256(bi)
+                    } else {
+                        true
+                    }
+                } else {
+                    false
+                };
+                if need_vzeroupper {
                     X64Enc::new(buf).vzeroupper();
                 }
                 if !frame.omit_frame && !is_fast_exit {
@@ -1830,7 +1856,11 @@ pub fn emit_x64_with_mode(
                 }
                 X64Enc::new(buf).ret();
             }
-            Term::TailCall { target_fn, args } => {
+            Term::TailCall {
+                target_fn,
+                args,
+                call_conv,
+            } => {
                 emit_x64_call_args(
                     func,
                     target,
@@ -1839,7 +1869,7 @@ pub fn emit_x64_with_mode(
                     cfg,
                     args,
                     None,
-                    false,
+                    call_conv,
                     &mut tmp_copies,
                     &mut resolved,
                     buf,
@@ -2729,14 +2759,30 @@ fn emit_x64_inst(
                 emit_x64_move(dst_loc, ret_loc, inst.ty, frame, cfg, buf);
             }
         }
-        Op::Call { target_fn, args } => {
+        Op::Call {
+            target_fn,
+            args,
+            call_conv,
+        } => {
+            let need_ui_trampoline =
+                call_conv == CallConv::Ui && func.call_conv != CallConv::Ui;
+            if need_ui_trampoline {
+                let mut e = X64Enc::new(buf);
+                e.push(Gpr::R15);
+                e.push(Gpr::R14);
+            }
             emit_x64_call_args(
-                func, target, alloc, frame, cfg, args, None, false, tmp_copies, resolved, buf,
+                func, target, alloc, frame, cfg, args, None, call_conv, tmp_copies, resolved, buf,
             );
             if alloc.has_v256 {
                 X64Enc::new(buf).vzeroupper();
             }
             X64Enc::new(buf).call_reloc(target_fn);
+            if need_ui_trampoline {
+                let mut e = X64Enc::new(buf);
+                e.pop(Gpr::R14);
+                e.pop(Gpr::R15);
+            }
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
                 let ret_loc = match TargetDesc::reg_class(inst.ty) {
                     Some(RegClass::Gp) => {
@@ -2765,7 +2811,7 @@ fn emit_x64_inst(
                 cfg,
                 args,
                 Some((alloc.loc(callee), Gpr::RAX)),
-                false,
+                CallConv::Default,
                 tmp_copies,
                 resolved,
                 buf,
@@ -2793,7 +2839,17 @@ fn emit_x64_inst(
         }
         Op::CallRuntime { func: rt, args } => {
             emit_x64_call_args(
-                func, target, alloc, frame, cfg, args, None, true, tmp_copies, resolved, buf,
+                func,
+                target,
+                alloc,
+                frame,
+                cfg,
+                args,
+                None,
+                CallConv::ExternC,
+                tmp_copies,
+                resolved,
+                buf,
             );
             let mut e = X64Enc::new(buf);
             if alloc.has_v256 {
@@ -2909,18 +2965,29 @@ fn emit_x64_inst(
             e.buf.emit_u8(0xF8);
             asm!(e, "sfence");
         }
-        Op::LoadRelaxed64 { ptr, offset } => {
+        Op::LoadRelaxed64 { ptr, offset } | Op::LoadAcquire64 { ptr, offset } => {
             let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
             let rd = x64_dst_gp(dst_loc, XS0);
             X64Enc::new(buf).load(true, rd, Mem::base_disp(rp, offset));
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::StoreRelaxed64 { ptr, offset, val } => {
+        Op::LoadAcquire32 { ptr, offset } => {
+            let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
+            let rd = x64_dst_gp(dst_loc, XS0);
+            X64Enc::new(buf).load(false, rd, Mem::base_disp(rp, offset));
+            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::StoreRelaxed64 { ptr, offset, val } | Op::StoreRelease64 { ptr, offset, val } => {
             let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
             let rv = x64_load_gp(alloc.loc(val), XS1, true, frame, buf);
             X64Enc::new(buf).store(true, Mem::base_disp(rp, offset), rv);
         }
-        Op::AtomicOrRelaxed64 { ptr, offset, val } => {
+        Op::StoreRelease32 { ptr, offset, val } => {
+            let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
+            let rv = x64_load_gp(alloc.loc(val), XS1, false, frame, buf);
+            X64Enc::new(buf).store(false, Mem::base_disp(rp, offset), rv);
+        }
+        Op::AtomicOrRelaxed64 { ptr, offset, val } | Op::AtomicOrAcqRel64 { ptr, offset, val } => {
             let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
             let rv = x64_load_gp(alloc.loc(val), XS1, true, frame, buf);
             let mem = Mem::base_disp(rp, offset);
@@ -4570,7 +4637,7 @@ fn emit_x64_call_args(
     cfg: &OptConfig,
     args: ArgRange,
     extra_callee: Option<(Loc, Gpr)>,
-    _is_c_abi: bool,
+    call_conv: CallConv,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
     buf: &mut CodeBuf,
@@ -4580,9 +4647,18 @@ fn emit_x64_call_args(
     let mut fp_i = 0usize;
     let mut pos = 0usize;
     let mut stack_i = 0i32;
-    for &a in &func.args[args.as_usize()] {
+    let is_ui_cc = call_conv == CallConv::Ui;
+    let ui_pinned = target.ui_pinned_gp();
+    for (arg_idx, &a) in func.args[args.as_usize()].iter().enumerate() {
         let ty = func.val_ty(a);
         let src = alloc.loc(a);
+        if is_ui_cc && arg_idx < 2 {
+            let dst = Loc::Reg(PReg(ui_pinned[arg_idx]));
+            if src != dst {
+                tmp_copies.push((dst, src, ty));
+            }
+            continue;
+        }
         if cfg!(windows) {
             let cls = match TargetDesc::reg_class(ty) {
                 Some(c) => c,

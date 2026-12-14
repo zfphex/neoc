@@ -337,6 +337,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         }
     }
 
+    let ui_region_ep = lowerer.emit_ui_region_fast_exit_prologue(sig.id, sig);
     let tail = lowerer.lower_block(body.stmts, true);
     if !lowerer.terminated {
         if lowerer.sret_ptr.is_some() {
@@ -357,6 +358,9 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
                 .ir
                 .set_term(lowerer.cur_bb, Term::Ret(ArgRange::EMPTY));
         } else if lowerer.ir.ret_types.is_empty() {
+            if let Some(ep) = ui_region_ep {
+                lowerer.emit_ui_region_epilogue(ep);
+            }
             lowerer.emit_cleanups_to(0);
             lowerer
                 .ir
@@ -487,6 +491,494 @@ struct Lowerer<'a, I: SymInterner> {
     in_validated_simd_tail: bool,
     enable_avx2: bool,
     avx2_body: bool,
+}
+
+struct UiRegionEpilogue {
+    ui_ptr: ValueId,
+    reg_ptr: ValueId,
+    next_rid: ValueId,
+    off_retained_mode: i32,
+    off_region_cursor: i32,
+    off_child_region_count: i32,
+}
+
+impl<'a, I: SymInterner> Lowerer<'a, I> {
+    /// Automatically injects a zero-ID `RegionMeta` fast-exit prologue for reactive `@ui` functions:
+    /// - When `ui.retained_mode == 0`: falls straight through to `body_bb` (100% immediate-mode compatible).
+    /// - When `ui.retained_mode != 0`: acquires `ui.regions[ui.region_cursor++]`, checks `is_mounted`,
+    ///   reads 2-slot `@state` dirty bits (`rt_state_read_dirty & fn_state_read_mask`), and compares
+    ///   up to 32 bytes of scalar `Copy` params against `copy_snap0..3`. If clean, skips the entire
+    ///   function body (and advances `region_cursor` past `child_region_count`) with 0 region writes!
+    fn emit_ui_region_fast_exit_prologue(
+        &mut self,
+        fid: FnId,
+        sig: &FnSig,
+    ) -> Option<UiRegionEpilogue> {
+        if sig.ui_kind != Some(crate::sema::UiFnKind::Reactive)
+            || sig.ret_ty != TypeId::VOID
+            || !self.ir.ret_types.is_empty()
+            || sig.params.is_empty()
+        {
+            return None;
+        }
+        let summary = self.index.ui_summaries.get(fid.0 as usize).copied()?;
+        if summary.state_read_mask == 0 {
+            return None;
+        }
+        // Param 0 must be `Ui` with retained-slab fields.
+        let ui_ty = sig.params[0].ty;
+        let ui_meta = self.index.type_meta(ui_ty);
+        if self.index.interner.resolve(ui_meta.name) != "Ui" {
+            return None;
+        }
+        let TypeKind::Struct(ui_sm) = &ui_meta.kind else {
+            return None;
+        };
+        let find_field = |sm: &crate::sema::StructMeta, name: &str| -> Option<(i32, TypeId)> {
+            sm.fields
+                .iter()
+                .find(|f| self.index.interner.resolve(f.name) == name)
+                .map(|f| (f.offset as i32, f.ty))
+        };
+        let (off_retained_mode, _) = find_field(ui_sm, "retained_mode")?;
+        let (off_render_tick, _) = find_field(ui_sm, "render_tick")?;
+        let (off_region_cursor, _) = find_field(ui_sm, "region_cursor")?;
+        let (off_regions, regions_vec_ty) = find_field(ui_sm, "regions")?;
+
+        let TypeKind::Vec(rm_ty) = self.index.type_meta(regions_vec_ty).kind else {
+            return None;
+        };
+        let rm_meta = self.index.type_meta(rm_ty);
+        let rm_size = rm_meta.size as i64;
+        let TypeKind::Struct(rm_sm) = &rm_meta.kind else {
+            return None;
+        };
+        let (off_region_flags, _) = find_field(rm_sm, "region_flags")?;
+        let (off_last_seen_tick, _) = find_field(rm_sm, "last_seen_tick")?;
+        let (off_child_region_count, _) = find_field(rm_sm, "child_region_count")?;
+        let off_copy_snap = [
+            find_field(rm_sm, "copy_snap0")?.0,
+            find_field(rm_sm, "copy_snap1")?.0,
+            find_field(rm_sm, "copy_snap2")?.0,
+            find_field(rm_sm, "copy_snap3")?.0,
+        ];
+
+        let ensure_fid = self
+            .index
+            .fns
+            .iter()
+            .find(|f| self.index.interner.resolve(f.name) == "ui_region_ensure")
+            .map(|f| f.id)?;
+
+        // Classify params 1..N into `@state` params and <= 4 integer/bool/ptr `Copy` params.
+        let mut state_params: Vec<(ValueId, i32)> = Vec::new();
+        let mut copy_params: Vec<(ValueId, IrType)> = Vec::new();
+        for i in 1..sig.params.len() {
+            let p = &sig.params[i];
+            let pv = self.local_vals[i];
+            if pv == ValueId::NONE {
+                return None;
+            }
+            let pm = self.index.type_meta(p.ty);
+            if let TypeKind::Struct(sm) = &pm.kind {
+                if sm.is_state {
+                    if let Some(toff) = sm.state_trailer_offset {
+                        state_params.push((pv, toff as i32));
+                        continue;
+                    }
+                    return None;
+                }
+            }
+            if pm.is_copy {
+                let ir_ty = self.ir.val_ty(pv);
+                if matches!(ir_ty, IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 | IrType::Ptr)
+                    && copy_params.len() < 4
+                {
+                    copy_params.push((pv, ir_ty));
+                    continue;
+                }
+            }
+            // Non-Copy or >32B Copy parameter: conservatively skip auto fast-exit.
+            return None;
+        }
+        if state_params.is_empty() {
+            return None;
+        }
+
+        let ui_ptr = self.local_vals[0];
+        let z8 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+        let ret_mode = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I8,
+            Op::Load {
+                ptr: ui_ptr,
+                offset: off_retained_mode,
+            },
+        );
+        let is_retained = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I8,
+            Op::ICmp(ICmpCond::Ne, ret_mode, z8),
+        );
+
+        let check_bb = self.ir.create_block(&[]);
+        let ensure_bb = self.ir.create_block(&[]);
+        self.ir.blocks[ensure_bb.0 as usize].is_cold = true;
+        let load_reg_bb = self.ir.create_block(&[]);
+        let cmp_bb = self.ir.create_block(&[]);
+        let fast_exit_bb = self.ir.create_block(&[]);
+        let mount_bb = self.ir.create_block(&[]);
+        let body_bb = self.ir.create_block(&[IrType::Ptr, IrType::I32]);
+
+        let null_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(0));
+        let zero32 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0));
+        let imm_body_args = self.ir.push_args(&[null_ptr, zero32]);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: is_retained,
+                then_bb: check_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: body_bb,
+                else_args: imm_body_args,
+            },
+        );
+
+        // `check_bb`: bump `ui.region_cursor`, ensure `ui.regions.len > rid`.
+        self.ir.begin_block(check_bb);
+        self.cur_bb = check_bb;
+        let rid = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I32,
+            Op::Load {
+                ptr: ui_ptr,
+                offset: off_region_cursor,
+            },
+        );
+        let one32 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(1));
+        let next_rid = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Add(rid, one32));
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::Store {
+                ptr: ui_ptr,
+                offset: off_region_cursor,
+                val: next_rid,
+            },
+        );
+        let rid64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(rid));
+        let reg_len = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I64,
+            Op::Load {
+                ptr: ui_ptr,
+                offset: off_regions + 8,
+            },
+        );
+        let in_bounds = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I8,
+            Op::ICmp(ICmpCond::Ult, rid64, reg_len),
+        );
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: in_bounds,
+                then_bb: load_reg_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: ensure_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        // Cold `ensure_bb`: grow `ui.regions` via `ui_region_ensure(ui, rid)`.
+        self.ir.begin_block(ensure_bb);
+        self.cur_bb = ensure_bb;
+        let eargs = self.ir.push_args(&[ui_ptr, rid]);
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::Call {
+                target_fn: ensure_fid.0,
+                args: eargs,
+                call_conv: CallConv::Default,
+            },
+        );
+        self.ir.set_term(
+            self.cur_bb,
+            Term::Br {
+                target: load_reg_bb,
+                args: ArgRange::EMPTY,
+            },
+        );
+
+        // `load_reg_bb`: compute `reg_ptr = ui.regions.ptr + rid * sizeof(RegionMeta)`, check `is_mounted`.
+        self.ir.begin_block(load_reg_bb);
+        self.cur_bb = load_reg_bb;
+        let reg_base = self.ir.push_inst(
+            self.cur_bb,
+            IrType::Ptr,
+            Op::Load {
+                ptr: ui_ptr,
+                offset: off_regions,
+            },
+        );
+        let stride = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(rm_size));
+        let byte_off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(rid64, stride));
+        let reg_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(reg_base, byte_off));
+        let rflags = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I32,
+            Op::Load {
+                ptr: reg_ptr,
+                offset: off_region_flags,
+            },
+        );
+        let one32_b = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(1));
+        let mounted_bit = self.ir.push_inst(self.cur_bb, IrType::I32, Op::And(rflags, one32_b));
+        let z32_b = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0));
+        let is_mounted = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I8,
+            Op::ICmp(ICmpCond::Ne, mounted_bit, z32_b),
+        );
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: is_mounted,
+                then_bb: cmp_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: mount_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        // `cmp_bb`: check 2-slot `@state` dirty mask + inline 32B `copy_snap`.
+        self.ir.begin_block(cmp_bb);
+        self.cur_bb = cmp_bb;
+        let render_tick = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I32,
+            Op::Load {
+                ptr: ui_ptr,
+                offset: off_render_tick,
+            },
+        );
+        let last_seen = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I32,
+            Op::Load {
+                ptr: reg_ptr,
+                offset: off_last_seen_tick,
+            },
+        );
+        let mut dirty_union = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+        for &(sp, toff) in &state_params {
+            let toff_v = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(toff as i64));
+            let hdr_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(sp, toff_v));
+            let rargs = self.ir.push_args(&[hdr_ptr, render_tick, last_seen]);
+            let dm = self.ir.push_inst(
+                self.cur_bb,
+                IrType::I64,
+                Op::CallRuntime {
+                    func: RuntimeFn::StateReadDirty,
+                    args: rargs,
+                },
+            );
+            dirty_union = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Or(dirty_union, dm));
+        }
+        let fmask = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I64,
+            Op::ConstInt(summary.state_read_mask as i64),
+        );
+        let mut need_run = self.ir.push_inst(self.cur_bb, IrType::I64, Op::And(dirty_union, fmask));
+        for (ci, &(pv, pty)) in copy_params.iter().enumerate() {
+            let p64 = if matches!(pty, IrType::I64 | IrType::Ptr) {
+                pv
+            } else {
+                self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(pv))
+            };
+            let prev = self.ir.push_inst(
+                self.cur_bb,
+                IrType::I64,
+                Op::Load {
+                    ptr: reg_ptr,
+                    offset: off_copy_snap[ci],
+                },
+            );
+            let diff = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Xor(p64, prev));
+            need_run = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Or(need_run, diff));
+        }
+        let z64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+        let is_clean = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I8,
+            Op::ICmp(ICmpCond::Eq, need_run, z64),
+        );
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: is_clean,
+                then_bb: fast_exit_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: mount_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        // `fast_exit_bb`: skip entire body & advance `region_cursor` past skipped children!
+        self.ir.begin_block(fast_exit_bb);
+        self.cur_bb = fast_exit_bb;
+        let child_cnt = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I32,
+            Op::Load {
+                ptr: reg_ptr,
+                offset: off_child_region_count,
+            },
+        );
+        let skip_cursor = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Add(next_rid, child_cnt));
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::Store {
+                ptr: ui_ptr,
+                offset: off_region_cursor,
+                val: skip_cursor,
+            },
+        );
+        self.ir.set_term(self.cur_bb, Term::Ret(ArgRange::EMPTY));
+
+        // `mount_bb`: update `region_flags |= MOUNTED`, `last_seen_tick = render_tick`, `copy_snap0..3`.
+        self.ir.begin_block(mount_bb);
+        self.cur_bb = mount_bb;
+        let rt_now = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I32,
+            Op::Load {
+                ptr: ui_ptr,
+                offset: off_render_tick,
+            },
+        );
+        let one32_m = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(1));
+        let new_flags = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Or(rflags, one32_m));
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::Store {
+                ptr: reg_ptr,
+                offset: off_region_flags,
+                val: new_flags,
+            },
+        );
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::Store {
+                ptr: reg_ptr,
+                offset: off_last_seen_tick,
+                val: rt_now,
+            },
+        );
+        for (ci, &(pv, pty)) in copy_params.iter().enumerate() {
+            let p64 = if matches!(pty, IrType::I64 | IrType::Ptr) {
+                pv
+            } else {
+                self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(pv))
+            };
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::Store {
+                    ptr: reg_ptr,
+                    offset: off_copy_snap[ci],
+                    val: p64,
+                },
+            );
+        }
+        let ret_body_args = self.ir.push_args(&[reg_ptr, next_rid]);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::Br {
+                target: body_bb,
+                args: ret_body_args,
+            },
+        );
+
+        // `body_bb`: continue lowering the user's `@ui` function body!
+        self.ir.begin_block(body_bb);
+        self.cur_bb = body_bb;
+        let body_reg_ptr = self.ir.block_param(body_bb, 0);
+        let body_next_rid = self.ir.block_param(body_bb, 1);
+
+        Some(UiRegionEpilogue {
+            ui_ptr,
+            reg_ptr: body_reg_ptr,
+            next_rid: body_next_rid,
+            off_retained_mode,
+            off_region_cursor,
+            off_child_region_count,
+        })
+    }
+
+    fn emit_ui_region_epilogue(&mut self, ep: UiRegionEpilogue) {
+        let z8 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+        let rm = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I8,
+            Op::Load {
+                ptr: ep.ui_ptr,
+                offset: ep.off_retained_mode,
+            },
+        );
+        let is_ret = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, rm, z8));
+        let rec_bb = self.ir.create_block(&[]);
+        let done_bb = self.ir.create_block(&[]);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: is_ret,
+                then_bb: rec_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: done_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+        self.ir.begin_block(rec_bb);
+        self.cur_bb = rec_bb;
+        let cur_c = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I32,
+            Op::Load {
+                ptr: ep.ui_ptr,
+                offset: ep.off_region_cursor,
+            },
+        );
+        let child_cnt = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I32, Op::Sub(cur_c, ep.next_rid));
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::Store {
+                ptr: ep.reg_ptr,
+                offset: ep.off_child_region_count,
+                val: child_cnt,
+            },
+        );
+        self.ir.set_term(
+            self.cur_bb,
+            Term::Br {
+                target: done_bb,
+                args: ArgRange::EMPTY,
+            },
+        );
+        self.ir.begin_block(done_bb);
+        self.cur_bb = done_bb;
+    }
 }
 
 impl<'a, I: SymInterner> Lowerer<'a, I> {
@@ -641,6 +1133,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         Op::Call {
                             target_fn: exit_fn.0,
                             args,
+                            call_conv: CallConv::Default,
                         },
                     );
                 }
@@ -942,6 +1435,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         Op::Call {
                             target_fn: drop_fn.0,
                             args,
+                            call_conv: CallConv::Default,
                         },
                     );
                 }
@@ -1247,6 +1741,165 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let lty = self.typed.locals[lid.0 as usize].ty;
                     match &self.tmeta(lty).kind {
                         TypeKind::Struct(sm) if sm.is_state => {
+                            if let Some(trailer_off) = sm.state_trailer_offset {
+                                let off_v = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::ConstInt(trailer_off as i64),
+                                );
+                                let hdr_ptr = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Add(ptr, off_v),
+                                );
+                                let bit_val = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::ConstInt(col_mask.max(1) as i64),
+                                );
+                                let tick_addr = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::RuntimeDataAddr(crate::runtime::RuntimeData::UiTick),
+                                );
+                                let t1_64 = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::LoadAcquire64 {
+                                        ptr: tick_addr,
+                                        offset: 0,
+                                    },
+                                );
+                                let t1 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Trunc(t1_64));
+                                let one64 =
+                                    self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                                let slot = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::And(t1_64, one64),
+                                );
+                                let two64 =
+                                    self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(2));
+                                let st_off = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::Shl(slot, two64),
+                                );
+                                let st_ptr = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Add(hdr_ptr, st_off),
+                                );
+                                let cur_st = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I32,
+                                    Op::LoadAcquire32 {
+                                        ptr: st_ptr,
+                                        offset: 0,
+                                    },
+                                );
+                                let st_ok = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I8,
+                                    Op::ICmp(ICmpCond::Eq, cur_st, t1),
+                                );
+                                let fast_bb = self.ir.create_block(&[]);
+                                let roll_bb = self.ir.create_block(&[IrType::I32]);
+                                self.ir.blocks[roll_bb.0 as usize].is_cold = true;
+                                let done_bb = self.ir.create_block(&[]);
+                                let roll_args_1 = self.ir.push_args(&[t1]);
+                                self.ir.set_term(
+                                    self.cur_bb,
+                                    Term::BrIf {
+                                        cond: st_ok,
+                                        then_bb: fast_bb,
+                                        then_args: ArgRange::EMPTY,
+                                        else_bb: roll_bb,
+                                        else_args: roll_args_1,
+                                    },
+                                );
+
+                                // Fast path: slot already at `t1`, OR dirty bit + RCsc post-check `t2 == t1`.
+                                self.ir.begin_block(fast_bb);
+                                self.cur_bb = fast_bb;
+                                let three64 =
+                                    self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(3));
+                                let eight64 =
+                                    self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(8));
+                                let d_shift = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::Shl(slot, three64),
+                                );
+                                let d_off = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::Add(eight64, d_shift),
+                                );
+                                let d_ptr = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Add(hdr_ptr, d_off),
+                                );
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::AtomicOrAcqRel64 {
+                                        ptr: d_ptr,
+                                        offset: 0,
+                                        val: bit_val,
+                                    },
+                                );
+                                let t2_64 = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::LoadAcquire64 {
+                                        ptr: tick_addr,
+                                        offset: 0,
+                                    },
+                                );
+                                let t2 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Trunc(t2_64));
+                                let t_same = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I8,
+                                    Op::ICmp(ICmpCond::Eq, t2, t1),
+                                );
+                                let roll_args_2 = self.ir.push_args(&[t2]);
+                                self.ir.set_term(
+                                    self.cur_bb,
+                                    Term::BrIf {
+                                        cond: t_same,
+                                        then_bb: done_bb,
+                                        then_args: ArgRange::EMPTY,
+                                        else_bb: roll_bb,
+                                        else_args: roll_args_2,
+                                    },
+                                );
+
+                                // Cold path: roll slot via `rt_state_roll_slot(hdr, t_param, bit)`.
+                                self.ir.begin_block(roll_bb);
+                                self.cur_bb = roll_bb;
+                                let t_param = self.ir.block_param(roll_bb, 0);
+                                let call_args = self.ir.push_args(&[hdr_ptr, t_param, bit_val]);
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::CallRuntime {
+                                        func: RuntimeFn::StateRollSlot,
+                                        args: call_args,
+                                    },
+                                );
+                                self.ir.set_term(
+                                    self.cur_bb,
+                                    Term::Br {
+                                        target: done_bb,
+                                        args: ArgRange::EMPTY,
+                                    },
+                                );
+
+                                self.ir.begin_block(done_bb);
+                                self.cur_bb = done_bb;
+                            }
                             let mask_ptr = self.ir.push_inst(
                                 self.cur_bb,
                                 IrType::Ptr,
@@ -2894,6 +3547,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             Op::Call {
                 target_fn: fid.0,
                 args: arg_range,
+                call_conv: CallConv::Default,
             },
         );
         sret_val.unwrap_or(res)
@@ -3664,6 +4318,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 cond,
                 then_stmts,
                 else_stmts,
+                ..
             } => {
                 let mask = self.lower_simd_mask(
                     cond, step, var_lid, vi, slice_iter, col_ptrs, slice_ptrs, vlocals,
@@ -4213,6 +4868,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 cond,
                 then_stmts,
                 else_stmts,
+                ..
             } => {
                 let (mask, _) = self.lower_inline_simd_expr(iast, cond, env, step, TypeId::BOOL);
                 let StmtKind::Expr(te) = iast.stmt(iast.stmt_ids[then_stmts.as_usize()][0]).kind
@@ -6715,6 +7371,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 cond,
                 then_stmts,
                 else_stmts,
+                ..
             } => self.lower_if(*cond, *then_stmts, *else_stmts, ty),
             ExprKind::Match { scrutinee, arms } => self.lower_match(*scrutinee, *arms, ty),
             ExprKind::Spawn(inner) => self.lower_spawn(*inner),
@@ -11041,9 +11698,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                 };
-                let (fields, is_state) = match &meta.kind {
-                    TypeKind::Struct(sm) => (sm.fields.as_slice(), sm.is_state),
-                    _ => (&[][..], false),
+                let (fields, is_state, state_trailer_offset) = match &meta.kind {
+                    TypeKind::Struct(sm) => (sm.fields.as_slice(), sm.is_state, sm.state_trailer_offset),
+                    _ => (&[][..], false, None),
                 };
                 if let Some(StructSpread::Base(base_expr)) = spread {
                     // Evaluate explicit override expressions first, then copy `base` and overwrite.
@@ -11105,6 +11762,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                     }
                     if is_state {
+                        if let Some(toff) = state_trailer_offset {
+                            let z64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                            for k in 0..3i32 {
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::Store {
+                                        ptr,
+                                        offset: toff as i32 + k * 8,
+                                        val: z64,
+                                    },
+                                );
+                            }
+                        }
                         let mask_ptr = self.ir.push_inst(
                             self.cur_bb,
                             IrType::Ptr,
@@ -11306,6 +11977,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 );
                             }
                         }
+                    }
+                }
+                if let Some(toff) = state_trailer_offset {
+                    let z64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                    for k in 0..3i32 {
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr,
+                                offset: toff as i32 + k * 8,
+                                val: z64,
+                            },
+                        );
                     }
                 }
                 ptr
@@ -14547,6 +15232,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     None
                 };
 
+                let implicit_ui = self
+                    .typed
+                    .implicit_ui_args
+                    .iter()
+                    .find(|&&(ce, _)| ce == cur_eid)
+                    .map(|&(_, lid)| lid);
+                let implicit_shift = usize::from(implicit_ui.is_some());
+                if let Some(ui_lid) = implicit_ui {
+                    self.vals_buf.push(self.local_vals[ui_lid.0 as usize]);
+                }
                 let total_req = rlen + usize::from(ufcs_recv.is_some());
                 let n_recv = usize::from(ufcs_recv.is_some());
                 for i in 0..total_req {
@@ -14555,7 +15250,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     } else {
                         self.ast.call_args[rstart + (i - n_recv)].expr
                     };
-                    if let Some(p) = target_sig.params.get(i) {
+                    if let Some(p) = target_sig.params.get(i + implicit_shift) {
                         let a_ty = self.typed.expr_types[aexpr.0 as usize];
                         let v = self.lower_expr(aexpr);
                         // Zero-monomorphization `Table[T]` -> `view`, `view` -> narrower `view`, and `[T, N]` -> `[T]` coercion!
@@ -15132,6 +15827,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     Op::Call {
                         target_fn: target_fid.0,
                         args: range,
+                        call_conv: CallConv::Default,
                     },
                 );
                 sret_val.unwrap_or(res)
@@ -17384,6 +18080,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 cond,
                 then_stmts,
                 else_stmts,
+                ..
             } => {
                 self.collect_expr_locals(*cond, out);
                 self.collect_stmts_locals(*then_stmts, out);

@@ -91,6 +91,7 @@ unsafe extern "C" {
     fn CVDisplayLinkRelease(link: *mut c_void);
 }
 
+#[allow(dead_code)]
 const QOS_CLASS_USER_INTERACTIVE: u32 = 0x21;
 const KCG_BITMAP_BYTE_ORDER_32_LITTLE: u32 = 2 << 12;
 const KCG_IMAGE_ALPHA_NONE_SKIP_FIRST: u32 = 6;
@@ -444,7 +445,10 @@ pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
         let mut attr: PthreadAttr = std::mem::zeroed();
         pthread_attr_init(&mut attr);
         pthread_attr_setstacksize(&mut attr, 8 * 1024 * 1024);
-        pthread_attr_set_qos_class_np(&mut attr, QOS_CLASS_USER_INTERACTIVE, 0);
+        // AppKit main thread stays USER_INTERACTIVE; UI layout/render worker starts on E-cluster
+        // (QOS_CLASS_UTILITY = 0x11) and escalates dynamically via `rt_ui_power_frame_report`.
+        const QOS_CLASS_UTILITY: u32 = 0x11;
+        pthread_attr_set_qos_class_np(&mut attr, QOS_CLASS_UTILITY, 0);
         let mut tid: usize = 0;
         let rc = pthread_create(&mut tid, &attr, app_thread_entry, entry as *mut c_void);
         pthread_attr_destroy(&mut attr);

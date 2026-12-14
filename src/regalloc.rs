@@ -177,6 +177,22 @@ impl TargetDesc {
         (m & (1u64 << r.0)) != 0
     }
 
+    /// Pinned callee-saved GP registers for `CallConv::Ui` tree-invariant params 0 & 1:
+    /// `R15/R14` on x86-64, `X28/X27` on AArch64.
+    #[inline]
+    pub const fn ui_pinned_gp(&self) -> [u8; 2] {
+        match self.arch {
+            TargetArch::X86_64 => [15, 14],
+            TargetArch::AArch64 => [28, 27],
+        }
+    }
+
+    #[inline]
+    pub const fn ui_pinned_gp_mask(&self) -> u64 {
+        let p = self.ui_pinned_gp();
+        (1u64 << p[0]) | (1u64 << p[1])
+    }
+
     #[inline]
     pub fn reg_class(ty: IrType) -> Option<RegClass> {
         match ty {
@@ -323,7 +339,12 @@ pub fn allocate_regs(
     };
 
     // Record sorted callee-saved regs actually used (O(1) bitmask check, zero value scan!).
-    let gp_mask = used_gp_mask & target.gp_callee_mask;
+    let pinned_exclude = if func.call_conv == CallConv::Ui {
+        target.ui_pinned_gp_mask()
+    } else {
+        0
+    };
+    let gp_mask = used_gp_mask & target.gp_callee_mask & !pinned_exclude;
     if gp_mask != 0 {
         for &r in target.gp_callee {
             if (gp_mask & (1u64 << r)) != 0 {
@@ -383,6 +404,20 @@ fn compute_liveness(
     scratch.loop_forest_valid = true;
     out.block_order
         .extend_from_slice(&scratch.loop_forest.layout[..scratch.loop_forest.num_reachable]);
+    if out.block_order.iter().any(|&bi| func.blocks[bi as usize].is_cold) {
+        let mut hot: Vec<u32> = Vec::with_capacity(out.block_order.len());
+        let mut cold: Vec<u32> = Vec::new();
+        for &bi in &out.block_order {
+            if bi == 0 || !func.blocks[bi as usize].is_cold {
+                hot.push(bi);
+            } else {
+                cold.push(bi);
+            }
+        }
+        out.block_order.clear();
+        out.block_order.extend_from_slice(&hot);
+        out.block_order.extend_from_slice(&cold);
+    }
     let has_loops = scratch.loop_forest.loops.len() > 1;
     if has_loops {
         scratch.val_def_lpos.clear();
@@ -417,17 +452,30 @@ fn compute_liveness(
             }
             if bi == 0 && cfg.reg_hints {
                 let ty = func.val_ty(pv);
-                let hint = match TargetDesc::reg_class(ty) {
-                    Some(RegClass::Gp) => target.gp_args.get(pi).copied().map(PReg),
-                    Some(RegClass::Fp) => target.fp_args.get(pi).copied().map(PReg),
-                    None => None,
+                let hint = if func.call_conv == CallConv::Ui && pi < 2 {
+                    Some(PReg(target.ui_pinned_gp()[pi]))
+                } else {
+                    let adj_pi = if func.call_conv == CallConv::Ui {
+                        pi.saturating_sub(2)
+                    } else {
+                        pi
+                    };
+                    match TargetDesc::reg_class(ty) {
+                        Some(RegClass::Gp) => target.gp_args.get(adj_pi).copied().map(PReg),
+                        Some(RegClass::Fp) => target.fp_args.get(adj_pi).copied().map(PReg),
+                        None => None,
+                    }
                 };
                 scratch.val_hint[pvi] = hint;
             }
         }
         pos += 2;
 
-        let blk_w = 1u32 << ((block_depth[bi].min(3) as u32) * 3);
+        let blk_w = if b.is_cold {
+            1u32
+        } else {
+            20u32 << ((block_depth[bi].min(3) as u32) * 3)
+        };
         for inst in &func.insts[b.insts_range()] {
             if matches!(inst.op, Op::Nop) {
                 continue;
@@ -485,7 +533,17 @@ fn compute_liveness(
                 let mut fp_i = 0usize;
                 let mut stack_n = 0u32;
                 let mut win_pos = 0u32;
-                for &a in &func.args[args.as_usize()] {
+                let skip_ui_pinned = matches!(
+                    inst.op,
+                    Op::Call {
+                        call_conv: CallConv::Ui,
+                        ..
+                    }
+                );
+                for (arg_idx, &a) in func.args[args.as_usize()].iter().enumerate() {
+                    if skip_ui_pinned && arg_idx < 2 {
+                        continue;
+                    }
                     match TargetDesc::reg_class(func.val_ty(a)) {
                         Some(RegClass::Gp) => {
                             if is_win64 {
@@ -772,9 +830,51 @@ fn run_linear_scan(
         if (cls == RegClass::Gp && !scratch.has_gp) || (cls == RegClass::Fp && !scratch.has_fp) {
             continue;
         }
+        let ui_pinned_mask = if func.call_conv == CallConv::Ui && cls == RegClass::Gp {
+            target.ui_pinned_gp_mask()
+        } else {
+            0
+        };
         let (caller_mask, callee_mask) = match cls {
-            RegClass::Gp => (target.gp_caller_mask, target.gp_callee_mask),
+            RegClass::Gp => (target.gp_caller_mask, target.gp_callee_mask & !ui_pinned_mask),
             RegClass::Fp => (target.fp_caller_mask, target.fp_callee_mask),
+        };
+        // Avoid clobbering incoming ABI arg regs with `bb0` fast-exit temporaries so shrink-wrapping triggers!
+        let (bb0_end, sw_entry_arg_mask) = if cfg.shrink_wrap
+            && func.blocks.len() >= 3
+            && !scratch.block_end.is_empty()
+            && matches!(func.blocks[0].term, Term::BrIf { .. })
+        {
+            let mut m = 0u64;
+            let mut gp_i = 0usize;
+            let mut fp_i = 0usize;
+            let is_ui_cc = func.call_conv == CallConv::Ui;
+            for (pidx, &pv) in func.block_params[func.blocks[0].params_range()]
+                .iter()
+                .enumerate()
+            {
+                if is_ui_cc && pidx < 2 {
+                    continue;
+                }
+                match (cls, TargetDesc::reg_class(func.val_ty(pv))) {
+                    (RegClass::Gp, Some(RegClass::Gp)) => {
+                        if let Some(&r) = target.gp_args.get(gp_i) {
+                            m |= 1u64 << r;
+                        }
+                        gp_i += 1;
+                    }
+                    (RegClass::Fp, Some(RegClass::Fp)) => {
+                        if let Some(&r) = target.fp_args.get(fp_i) {
+                            m |= 1u64 << r;
+                        }
+                        fp_i += 1;
+                    }
+                    _ => {}
+                }
+            }
+            (scratch.block_end[0], m)
+        } else {
+            (0, 0)
         };
         let mut reg_start = [0u32; 32];
         let mut reg_end = [0u32; 32];
@@ -790,6 +890,17 @@ fn run_linear_scan(
             let iv = out.intervals[idx];
             if iv.cls != cls {
                 continue;
+            }
+            if func.call_conv == CallConv::Ui && cls == RegClass::Gp && !func.blocks.is_empty() {
+                let ep = &func.block_params[func.blocks[0].params_range()];
+                if ep.first() == Some(&iv.val) {
+                    out.locs[iv.val.0 as usize] = Loc::Reg(PReg(target.ui_pinned_gp()[0]));
+                    continue;
+                }
+                if ep.get(1) == Some(&iv.val) {
+                    out.locs[iv.val.0 as usize] = Loc::Reg(PReg(target.ui_pinned_gp()[1]));
+                    continue;
+                }
             }
             // Expire active registers ending at or before `iv.start` via set-bit iteration.
             if iv.start >= min_active_end {
@@ -824,11 +935,21 @@ fn run_linear_scan(
                 out.locs[iv.val.0 as usize] = Loc::Spill(slot);
                 continue;
             }
+            let pref_caller_mask = if sw_entry_arg_mask != 0
+                && !iv.crosses_call
+                && iv.start > 0
+                && iv.start <= bb0_end
+                && ((caller_mask & !sw_entry_arg_mask) & !used_mask) != 0
+            {
+                caller_mask & !sw_entry_arg_mask
+            } else {
+                caller_mask
+            };
             let chosen = pick_free_reg(
                 used_mask,
                 iv.crosses_call,
                 iv.hint.or(peer_hint),
-                caller_mask,
+                pref_caller_mask,
                 callee_mask,
             );
 
@@ -943,8 +1064,13 @@ fn run_reverse_sweep(
             continue;
         }
         scratch.active.clear();
+        let ui_pinned_mask = if func.call_conv == CallConv::Ui && cls == RegClass::Gp {
+            target.ui_pinned_gp_mask()
+        } else {
+            0
+        };
         let (caller_mask, callee_mask) = match cls {
-            RegClass::Gp => (target.gp_caller_mask, target.gp_callee_mask),
+            RegClass::Gp => (target.gp_caller_mask, target.gp_callee_mask & !ui_pinned_mask),
             RegClass::Fp => (target.fp_caller_mask, target.fp_callee_mask),
         };
         let mut used_mask: u64 = 0;
@@ -954,6 +1080,17 @@ fn run_reverse_sweep(
             let iv = out.intervals[idx];
             if iv.cls != cls {
                 continue;
+            }
+            if func.call_conv == CallConv::Ui && cls == RegClass::Gp && !func.blocks.is_empty() {
+                let ep = &func.block_params[func.blocks[0].params_range()];
+                if ep.first() == Some(&iv.val) {
+                    out.locs[iv.val.0 as usize] = Loc::Reg(PReg(target.ui_pinned_gp()[0]));
+                    continue;
+                }
+                if ep.get(1) == Some(&iv.val) {
+                    out.locs[iv.val.0 as usize] = Loc::Reg(PReg(target.ui_pinned_gp()[1]));
+                    continue;
+                }
             }
             // Expire intervals whose `start >= iv.end` (defined after `iv` dies).
             let mut i = 0;
@@ -1077,6 +1214,34 @@ pub fn verify_regalloc(
                         "v{} crosses call but is assigned caller-saved reg {:?}",
                         iv.val.0, r
                     ));
+                }
+                if func.call_conv == CallConv::Ui && iv.cls == RegClass::Gp {
+                    let pinned = target.ui_pinned_gp();
+                    let ep = if func.blocks.is_empty() {
+                        &[][..]
+                    } else {
+                        &func.block_params[func.blocks[0].params_range()]
+                    };
+                    let is_p0 = ep.first() == Some(&iv.val);
+                    let is_p1 = ep.get(1) == Some(&iv.val);
+                    if is_p0 && r.0 != pinned[0] {
+                        return Err(format!(
+                            "CallConv::Ui param 0 (v{}) must be pinned to r{}, got r{}",
+                            iv.val.0, pinned[0], r.0
+                        ));
+                    }
+                    if is_p1 && r.0 != pinned[1] {
+                        return Err(format!(
+                            "CallConv::Ui param 1 (v{}) must be pinned to r{}, got r{}",
+                            iv.val.0, pinned[1], r.0
+                        ));
+                    }
+                    if !is_p0 && !is_p1 && (r.0 == pinned[0] || r.0 == pinned[1]) {
+                        return Err(format!(
+                            "CallConv::Ui non-pinned v{} assigned reserved pinned reg r{}",
+                            iv.val.0, r.0
+                        ));
+                    }
                 }
             }
             Loc::Spill(s) => {
@@ -1580,7 +1745,7 @@ fn detect_shrink_wrap(
     target: &TargetDesc,
     alloc: &RegAllocation,
 ) -> Option<ShrinkWrapPlan> {
-    if func.blocks.len() < 3 || !func.slots.is_empty() {
+    if func.blocks.len() < 3 {
         return None;
     }
     let bb0 = &func.blocks[0];
@@ -1605,7 +1770,12 @@ fn detect_shrink_wrap(
     let mut fp_i = 0usize;
     let mut pos = 0usize;
     let win64 = cfg!(windows) && target.arch == TargetArch::X86_64;
-    for &pv in entry_params {
+    let is_ui_cc = func.call_conv == CallConv::Ui;
+    for (pidx, &pv) in entry_params.iter().enumerate() {
+        if is_ui_cc && pidx < 2 {
+            entry_gp_mask |= 1u64 << target.ui_pinned_gp()[pidx];
+            continue;
+        }
         if win64 {
             match TargetDesc::reg_class(func.val_ty(pv)) {
                 Some(RegClass::Gp) => {
@@ -1658,6 +1828,7 @@ fn detect_shrink_wrap(
         &is_entry_param,
         entry_gp_mask,
         entry_fp_mask,
+        false,
     ) {
         return None;
     }
@@ -1673,6 +1844,7 @@ fn detect_shrink_wrap(
                 &is_entry_param,
                 entry_gp_mask,
                 entry_fp_mask,
+                true,
             )
             && count_predecessors(func, bb) == 1
         {
@@ -1709,8 +1881,26 @@ fn block_is_shrink_wrap_safe(
     is_entry_param: &impl Fn(ValueId) -> bool,
     entry_gp_mask: u64,
     entry_fp_mask: u64,
+    is_fast_ret_bb: bool,
 ) -> bool {
     let b = &func.blocks[bi];
+    // On `fast_exit_bb`, overwriting an incoming ABI arg reg is safe as long as `fast_exit_bb`
+    // itself does not read any entry parameter (it returns immediately without entering `slow_entry_bb`).
+    let mut fast_uses_entry = false;
+    if is_fast_ret_bb {
+        for inst in &func.insts[b.insts_range()] {
+            func.for_each_op_use(inst.op, |u| {
+                if is_entry_param(u) {
+                    fast_uses_entry = true;
+                }
+            });
+        }
+        func.for_each_term_use(b.term, |u| {
+            if is_entry_param(u) {
+                fast_uses_entry = true;
+            }
+        });
+    }
     let ok_val = |v: ValueId, is_def: bool| -> bool {
         if v == ValueId::NONE || is_entry_param(v) {
             return true;
@@ -1721,7 +1911,7 @@ fn block_is_shrink_wrap_safe(
                     if !target.is_caller_saved(c, r) {
                         return false;
                     }
-                    if is_def {
+                    if is_def && !(is_fast_ret_bb && !fast_uses_entry) {
                         let mask = match c {
                             RegClass::Gp => entry_gp_mask,
                             RegClass::Fp => entry_fp_mask,

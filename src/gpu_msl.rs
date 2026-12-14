@@ -804,8 +804,16 @@ impl<'a> BodyEmitter<'a> {
                     cond,
                     then_stmts,
                     else_stmts,
+                    uniform_skip,
                 } = self.cf.ast.expr(*e).kind
                 {
+                    if uniform_skip && else_stmts.len == 0 {
+                        self.write_indent();
+                        self.out.push_str("if (simd_any(");
+                        self.emit_expr(cond);
+                        self.out.push_str(")) {\n");
+                        self.indent += 1;
+                    }
                     self.write_indent();
                     self.out.push_str("if (");
                     self.emit_expr(cond);
@@ -822,6 +830,11 @@ impl<'a> BodyEmitter<'a> {
                     }
                     self.write_indent();
                     self.out.push_str("}\n");
+                    if uniform_skip && else_stmts.len == 0 {
+                        self.indent -= 1;
+                        self.write_indent();
+                        self.out.push_str("}\n");
+                    }
                 } else {
                     self.write_indent();
                     self.emit_expr(*e);

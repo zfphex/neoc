@@ -24,6 +24,7 @@ pub mod parser;
 pub mod regalloc;
 pub mod sema;
 pub mod span;
+pub mod ui_summary;
 pub mod x86_64;
 
 pub use neort as runtime;

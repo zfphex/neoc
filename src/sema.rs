@@ -184,6 +184,8 @@ pub struct StructMeta {
     pub is_simd: bool,
     pub is_swizzle: bool,
     pub is_state: bool,
+    /// Byte offset of the trailing 24-byte `NeoStateHeader` when `is_state == true`.
+    pub state_trailer_offset: Option<u32>,
     pub simd_lane: Option<TypeId>,
     pub simd_lanes: u8,
     pub drop_fn: Option<FnId>,
@@ -320,6 +322,62 @@ impl CodegenContracts {
     }
 }
 
+/// Appends the 24-byte `NeoStateHeader` (align >= 8) to `@state` structs in both layout passes.
+#[inline]
+fn apply_state_trailer_layout(
+    is_state: bool,
+    offset: u32,
+    max_align: &mut u32,
+) -> (Option<u32>, u32) {
+    if is_state {
+        *max_align = (*max_align).max(8);
+        let trailer_off = align_up(offset, 8);
+        let total = align_up(trailer_off + 24, *max_align);
+        (Some(trailer_off), total)
+    } else {
+        (None, align_up(offset, *max_align))
+    }
+}
+
+/// Loop identity provenance inferred for `@ui` reactive lowering.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum UiLoopProvenance {
+    TableRows { sparse_eligible: bool },
+    HandleVec,
+    Positional,
+}
+
+/// Per-function UI region & reactive-island metadata (reused in `SemaScratch`).
+#[derive(Clone, Debug, Default)]
+pub struct UiRegionPlan {
+    /// Total static box count emitted directly by this function body.
+    pub static_box_count: u32,
+    /// Per-statement effective `@state` field read mask `(stmt_id, state_local, mask)`.
+    pub stmt_read_masks: Vec<(StmtId, LocalId, u64)>,
+    /// Per-loop identity provenance `(loop_stmt_id, provenance)`.
+    pub loop_provenance: Vec<(StmtId, UiLoopProvenance)>,
+    /// Union of all `@state` field bits read anywhere in this function.
+    pub fn_state_read_mask: u64,
+    /// Union of all `Table[T]` column bits read anywhere in this function.
+    pub fn_table_read_mask: u64,
+}
+
+impl UiRegionPlan {
+    pub fn clear(&mut self) {
+        self.static_box_count = 0;
+        self.stmt_read_masks.clear();
+        self.loop_provenance.clear();
+        self.fn_state_read_mask = 0;
+        self.fn_table_read_mask = 0;
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum UiFnKind {
+    Reactive,
+    Always,
+}
+
 #[derive(Clone, Debug)]
 pub struct FnSig {
     pub id: FnId,
@@ -334,6 +392,8 @@ pub struct FnSig {
     pub is_inline_always: bool,
     pub is_offthread: bool,
     pub requires_offthread: bool,
+    pub ui_kind: Option<UiFnKind>,
+    pub has_implicit_ui: bool,
     pub inline_body: Option<std::sync::Arc<InlineBody>>,
     pub profile_tag: Option<String>,
     pub test_name: Option<String>,
@@ -380,6 +440,9 @@ pub struct ProgramIndex {
     pub test_fns: Vec<(FnId, String)>,
     pub bench_fns: Vec<(FnId, String)>,
     pub has_gpu_fns: bool,
+    pub has_ui_fns: bool,
+    /// Read-only per-function UI summaries populated once by `collect_ui_summaries` when `has_ui_fns`.
+    pub ui_summaries: Vec<crate::ui_summary::FnUiSummary>,
     pub gpu_shaders: Vec<(FnId, CompiledShader)>,
     pub profile: CompileProfile,
     /// Target hardware SIMD vector width in bytes (`16`, `32`, or `64`).
@@ -483,6 +546,8 @@ impl ProgramIndex {
             test_fns: Vec::new(),
             bench_fns: Vec::new(),
             has_gpu_fns: false,
+            has_ui_fns: false,
+            ui_summaries: Vec::new(),
             gpu_shaders: Vec::new(),
             profile,
             target_simd_bytes,
@@ -1203,6 +1268,7 @@ impl ProgramIndex {
                             is_simd,
                             is_swizzle,
                             is_state,
+                            state_trailer_offset: None,
                             simd_lane: None,
                             simd_lanes: 0,
                             drop_fn: None,
@@ -1589,6 +1655,48 @@ impl ProgramIndex {
                     if gpu_stage.is_some() {
                         self.has_gpu_fns = true;
                     }
+                    let ui_kind =
+                        extract_ui_fn_kind(&hdr.attrs, &self.interner, hdr.header_span, diags);
+                    let mut has_implicit_ui = false;
+                    if ui_kind.is_some() {
+                        self.has_ui_fns = true;
+                        if gpu_stage.is_some() || test_name.is_some() || bench_name.is_some() {
+                            diags.error(
+                                hdr.header_span,
+                                "ui.attr",
+                                "`@ui` cannot be combined with `@gpu`, `@test`, or `@bench`",
+                            );
+                        }
+                        let ui_sym = self.interner.intern("ui");
+                        let ui_type_sym = self.interner.intern("Ui");
+                        let ui_ty_opt = self
+                            .type_by_name
+                            .get(&ui_type_sym)
+                            .copied()
+                            .or_else(|| {
+                                self.pkg_types
+                                    .iter()
+                                    .find(|((_, sym), _)| *sym == ui_type_sym)
+                                    .map(|(_, &tid)| tid)
+                            });
+                        let has_explicit_ui = params.first().is_some_and(|p| {
+                            p.name == ui_sym || ui_ty_opt.is_some_and(|ut| p.ty == ut)
+                        });
+                        if !has_explicit_ui && owner_type.is_none() {
+                            if let Some(ui_ty) = ui_ty_opt {
+                                params.insert(
+                                    0,
+                                    ParamSig {
+                                        mode: ParamMode::Mut,
+                                        name: ui_sym,
+                                        ty: ui_ty,
+                                        span: hdr.header_span,
+                                    },
+                                );
+                                has_implicit_ui = true;
+                            }
+                        }
+                    }
                     let allow_set_collision =
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
                     let is_inline_always =
@@ -1723,6 +1831,8 @@ impl ProgramIndex {
                         is_inline_always,
                         is_offthread,
                         requires_offthread,
+                        ui_kind,
+                        has_implicit_ui,
                         inline_body,
                         profile_tag,
                         test_name,
@@ -1835,6 +1945,8 @@ impl ProgramIndex {
                             is_inline_always: false,
                             is_offthread: false,
                             requires_offthread: false,
+                            ui_kind: None,
+                            has_implicit_ui: false,
                             inline_body: None,
                             profile_tag: None,
                             test_name: None,
@@ -2405,10 +2517,12 @@ impl ProgramIndex {
                             offset += fm.size;
                             is_copy &= fm.is_copy;
                         }
-                        let total_size = align_up(offset, max_align);
+                        let (trailer_off, total_size) =
+                            apply_state_trailer_layout(is_state, offset, &mut max_align);
                         let layout_changed = self.types[ti].size != total_size
                             || self.types[ti].align != max_align
                             || self.types[ti].is_copy != is_copy
+                            || sm.state_trailer_offset != trailer_off
                             || sm.fields.len() != fields.len()
                             || sm
                                 .fields
@@ -2422,6 +2536,7 @@ impl ProgramIndex {
                             meta.is_copy = is_copy;
                             if let TypeKind::Struct(sm_mut) = &mut meta.kind {
                                 sm_mut.fields = fields;
+                                sm_mut.state_trailer_offset = trailer_off;
                             }
                             changed = true;
                         }
@@ -3629,7 +3744,8 @@ impl ProgramIndex {
         if is_state {
             is_copy = false;
         }
-        let mut total_size = align_up(offset, max_align);
+        let (state_trailer_offset, mut total_size) =
+            apply_state_trailer_layout(is_state, offset, &mut max_align);
 
         let mut simd_lane = None;
         let mut simd_lanes = 0u8;
@@ -3691,6 +3807,7 @@ impl ProgramIndex {
         meta.is_copy = is_copy;
         if let TypeKind::Struct(sm) = &mut meta.kind {
             sm.fields = fields;
+            sm.state_trailer_offset = state_trailer_offset;
             sm.simd_lane = simd_lane;
             sm.simd_lanes = simd_lanes;
         }
@@ -4586,6 +4703,35 @@ fn extract_codegen_contracts(
     c
 }
 
+fn extract_ui_fn_kind(
+    attrs: &[Attr],
+    interner: &Interner,
+    span: Span,
+    diags: &mut DiagBag,
+) -> Option<UiFnKind> {
+    for a in attrs {
+        if interner.resolve(a.name) == "ui" {
+            if a.args.is_empty() {
+                return Some(UiFnKind::Reactive);
+            }
+            if a.args.len() == 1 {
+                if let AttrArg::Ident(id) = &a.args[0] {
+                    if interner.resolve(*id) == "always" {
+                        return Some(UiFnKind::Always);
+                    }
+                }
+            }
+            diags.error(
+                span,
+                "ui.attr",
+                "`@ui` accepts either no arguments or `@ui(always)`",
+            );
+            return Some(UiFnKind::Reactive);
+        }
+    }
+    None
+}
+
 fn extract_gpu_stage(
     attrs: &[Attr],
     interner: &Interner,
@@ -5369,6 +5515,10 @@ pub struct TypedBody {
     pub comptime_strs: Vec<String>,
     /// Hoisted UI dirty write barriers: `(after_stmt, root_local, table_col_mask)`.
     pub ui_dirty_barriers: Vec<(StmtId, LocalId, u64)>,
+    /// Implicit `ui` local injected as arg 0 for calls to `@ui` functions with `has_implicit_ui`.
+    pub implicit_ui_args: Vec<(ExprId, LocalId)>,
+    /// Per-function reactive UI plan (box counts, reactive-island read masks, loop provenance).
+    pub ui_plan: UiRegionPlan,
     /// Static unrolling plans for `loop field in fields_of(...):` (`refl.unroll`).
     pub fields_of_plans: Vec<FieldsOfPlan>,
 }
@@ -5393,6 +5543,8 @@ impl TypedBody {
         self.simd_plans.clear();
         self.comptime_strs.clear();
         self.ui_dirty_barriers.clear();
+        self.implicit_ui_args.clear();
+        self.ui_plan.clear();
         self.fields_of_plans.clear();
     }
 
@@ -6767,7 +6919,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let sid = self.ast.stmt_ids[start + i];
             let is_last = i + 1 == len;
             last_ty = self.check_stmt(sid, if is_last { expected_tail } else { None });
-            if self.loop_depth == 0
+            if self.simd_loop_depth == 0
                 && self.pending_barriers.len() > b_mark
                 && !matches!(self.ast.stmt(sid).kind, StmtKind::Return(_))
             {
@@ -7003,6 +7155,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 cond,
                 then_stmts,
                 else_stmts,
+                ..
             } => {
                 self.check_collect_uses_expr(cond, collects);
                 self.check_collect_uses_stmts(then_stmts, collects);
@@ -8746,8 +8899,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             self.check_borrow_conflict(lid, field, true, span);
             let root_ty = self.out.locals[lid.0 as usize].ty;
-            if matches!(&self.tmeta(root_ty).kind, TypeKind::Struct(sm) if sm.is_state) {
-                self.pending_barriers.push((lid, 0));
+            if let TypeKind::Struct(sm) = &self.tmeta(root_ty).kind {
+                if sm.is_state {
+                    let bit = if let ExprKind::Field(_, fname) = self.ast.expr(target).kind {
+                        let fidx = sm
+                            .fields
+                            .iter()
+                            .position(|f| f.name == fname)
+                            .unwrap_or(63)
+                            .min(63);
+                        1u64 << fidx
+                    } else {
+                        !0u64
+                    };
+                    self.pending_barriers.push((lid, bit));
+                }
             }
             if self.track_accesses && !is_col_write {
                 self.accesses.push((
@@ -9699,6 +9865,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 cond,
                 then_stmts,
                 else_stmts,
+                ..
             } => {
                 if self.simd_loop_depth > 0 {
                     let then_s = &self.ast.stmt_ids[then_stmts.as_usize()];
@@ -13620,6 +13787,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ResolvedCall::Runtime(RuntimeFn::UiFrameBegin);
                 return TypeId::U64;
             }
+            if name == "ui_tick_advance" {
+                self.out.call_targets[eid.0 as usize] =
+                    ResolvedCall::Runtime(RuntimeFn::UiTickAdvance);
+                return TypeId::U64;
+            }
+            if name == "ui_power_frame_report" && arg_list.len() == 2 {
+                self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                self.check_expr(arg_list[1].expr, Some(TypeId::U32));
+                self.out.call_targets[eid.0 as usize] =
+                    ResolvedCall::Runtime(RuntimeFn::UiPowerFrameReport);
+                return TypeId::U8;
+            }
             if name == "ui_debug_damage" {
                 self.out.call_targets[eid.0 as usize] =
                     ResolvedCall::Runtime(RuntimeFn::UiDebugDamage);
@@ -14304,7 +14483,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             None => ResolvedCall::DirectFn(fid),
         };
 
-        let total_args = args.len() + usize::from(ufcs_recv.is_some());
+        let mut implicit_ui_shift = 0usize;
+        if ufcs_recv.is_none()
+            && target_sig.has_implicit_ui
+            && args.len() + 1 == target_sig.params.len()
+        {
+            if let Some(ui_sym) = self.index.interner.lookup("ui") {
+                if let Some(ui_lid) = self.lookup_local(ui_sym) {
+                    let ui_ty = self.out.locals[ui_lid.0 as usize].ty;
+                    if ui_ty == target_sig.params[0].ty {
+                        self.out.implicit_ui_args.push((eid, ui_lid));
+                        implicit_ui_shift = 1;
+                    }
+                }
+            }
+        }
+        let total_args = args.len() + usize::from(ufcs_recv.is_some()) + implicit_ui_shift;
         if total_args != target_sig.params.len() {
             let fn_name = self.index.interner.resolve(target_sig.name);
             let exp = target_sig.params.len();
@@ -14328,7 +14522,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let mut cb_len = 0usize;
         let n_recv = usize::from(ufcs_recv.is_some());
 
-        for i in 0..total_args {
+        for i in 0..(args.len() + n_recv) {
             let (aexpr, aspan) = if i == 0 && ufcs_recv.is_some() {
                 let r = ufcs_recv.unwrap();
                 (r, self.ast.expr(r).span)
@@ -14336,7 +14530,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let a = args[i - n_recv];
                 (a.expr, a.span)
             };
-            let param = target_sig.params.get(i);
+            let param = target_sig.params.get(i + implicit_ui_shift);
             let pt = param.map(|p| p.ty);
             let at = if ufcs_recv == Some(aexpr) {
                 self.out.expr_types[aexpr.0 as usize]

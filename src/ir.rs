@@ -331,14 +331,42 @@ pub enum Op {
         ptr: ValueId,
         offset: i32,
     },
+    /// Inline acquire 32-bit atomic load from `[ptr + offset]` (`mov` / `ldar`).
+    LoadAcquire32 {
+        ptr: ValueId,
+        offset: i32,
+    },
+    /// Inline acquire 64-bit atomic load from `[ptr + offset]` (`mov` / `ldar`).
+    LoadAcquire64 {
+        ptr: ValueId,
+        offset: i32,
+    },
     /// Inline relaxed 64-bit atomic store to `[ptr + offset]` (`mov` / `str`).
     StoreRelaxed64 {
         ptr: ValueId,
         offset: i32,
         val: ValueId,
     },
+    /// Inline release 32-bit atomic store to `[ptr + offset]` (`mov` / `stlr`).
+    StoreRelease32 {
+        ptr: ValueId,
+        offset: i32,
+        val: ValueId,
+    },
+    /// Inline release 64-bit atomic store to `[ptr + offset]` (`mov` / `stlr`).
+    StoreRelease64 {
+        ptr: ValueId,
+        offset: i32,
+        val: ValueId,
+    },
     /// Inline relaxed 64-bit atomic bitwise-OR into `[ptr + offset]` (`lock or` / `stset`).
     AtomicOrRelaxed64 {
+        ptr: ValueId,
+        offset: i32,
+        val: ValueId,
+    },
+    /// Inline acquire-release 64-bit atomic bitwise-OR into `[ptr + offset]` (`lock or` / `ldsetal`).
+    AtomicOrAcqRel64 {
         ptr: ValueId,
         offset: i32,
         val: ValueId,
@@ -448,6 +476,7 @@ pub enum Op {
     Call {
         target_fn: u32,
         args: ArgRange,
+        call_conv: CallConv,
     },
     CallIndirect {
         callee: ValueId,
@@ -469,6 +498,16 @@ pub struct Inst {
     pub op: Op,
 }
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum CallConv {
+    #[default]
+    Default,
+    ExternC,
+    /// UI widget convention: tree-invariant params 0 & 1 (`ui`, `frame_ctx`) pinned to
+    /// `R15/R14` (x86-64) or `X28/X27` (AArch64); user params (`idx >= 2`) start at `gp_args[0]`/`fp_args[0]`.
+    Ui,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Term {
     None,
@@ -487,6 +526,7 @@ pub enum Term {
     TailCall {
         target_fn: u32,
         args: ArgRange,
+        call_conv: CallConv,
     },
     Unreachable,
 }
@@ -498,6 +538,7 @@ pub struct Block {
     pub insts_start: u32,
     pub insts_len: u32,
     pub term: Term,
+    pub is_cold: bool,
 }
 
 impl Block {
@@ -522,6 +563,7 @@ pub struct StackSlot {
 #[derive(Clone, Debug, Default)]
 pub struct IrFunc {
     pub fn_id: u32,
+    pub call_conv: CallConv,
     pub ret_types: Vec<IrType>,
     pub param_types: Vec<IrType>,
     pub value_types: Vec<IrType>,
@@ -545,6 +587,7 @@ impl IrFunc {
 
     pub fn clear(&mut self) {
         self.fn_id = 0;
+        self.call_conv = CallConv::Default;
         self.ret_types.clear();
         self.param_types.clear();
         self.value_types.clear();
@@ -629,6 +672,7 @@ impl IrFunc {
             insts_start: 0,
             insts_len: 0,
             term: Term::None,
+            is_cold: false,
         });
         bid
     }
@@ -730,6 +774,8 @@ impl IrFunc {
             | Op::FloatCast(a)
             | Op::Load { ptr: a, .. }
             | Op::LoadRelaxed64 { ptr: a, .. }
+            | Op::LoadAcquire32 { ptr: a, .. }
+            | Op::LoadAcquire64 { ptr: a, .. }
             | Op::MemZero { dst: a, .. }
             | Op::VLoad { ptr: a, .. }
             | Op::VLoadExtend { ptr: a, .. }
@@ -777,7 +823,10 @@ impl IrFunc {
             | Op::FCmp(_, a, b)
             | Op::Store { ptr: a, val: b, .. }
             | Op::StoreRelaxed64 { ptr: a, val: b, .. }
+            | Op::StoreRelease32 { ptr: a, val: b, .. }
+            | Op::StoreRelease64 { ptr: a, val: b, .. }
             | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
+            | Op::AtomicOrAcqRel64 { ptr: a, val: b, .. }
             | Op::AtomicOrIfUnsetRelaxed64 { ptr: a, val: b, .. }
             | Op::AtomicSwapIfNonZeroRelaxed64 { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
@@ -1008,6 +1057,225 @@ pub fn verify_ir(func: &IrFunc) -> Result<(), String> {
     verify_ssa_dominance(func)?;
 
     Ok(())
+}
+
+/// Reusable scratch buffers for Cooper–Harvey–Kennedy immediate dominators + Euler tour `(dom_in, dom_out)`.
+#[derive(Debug, Default)]
+pub struct DomEulerScratch {
+    pub visited: Vec<bool>,
+    pub rpo: Vec<usize>,
+    pub dfs_stack: Vec<(usize, u8)>,
+    pub rpo_idx: Vec<usize>,
+    pub pred_counts: Vec<u32>,
+    pub pred_offsets: Vec<u32>,
+    pub pred_cursor: Vec<u32>,
+    pub pred_data: Vec<u32>,
+    pub idom: Vec<usize>,
+    pub dom_first_child: Vec<u32>,
+    pub dom_next_sib: Vec<u32>,
+    pub dom_in: Vec<u32>,
+    pub dom_out: Vec<u32>,
+    pub dom_gen: u32,
+}
+
+impl DomEulerScratch {
+    #[inline]
+    pub fn dominates(&self, a: usize, b: usize) -> bool {
+        a < self.dom_in.len()
+            && b < self.dom_in.len()
+            && self.dom_in[a] != 0
+            && self.dom_in[a] <= self.dom_in[b]
+            && self.dom_out[b] <= self.dom_out[a]
+    }
+}
+
+/// Computes Cooper–Harvey–Kennedy immediate dominators and Euler timestamps `(dom_in, dom_out)`
+/// into reusable `DomEulerScratch` buffers (zero per-call heap allocations once warmed).
+pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
+    let nblocks = func.blocks.len();
+    sc.dom_in.clear();
+    sc.dom_in.resize(nblocks, 0);
+    sc.dom_out.clear();
+    sc.dom_out.resize(nblocks, 0);
+    if nblocks == 0 {
+        return;
+    }
+
+    sc.visited.clear();
+    sc.visited.resize(nblocks, false);
+    sc.rpo.clear();
+    sc.dfs_stack.clear();
+    sc.dfs_stack.push((0, 0));
+    sc.visited[0] = true;
+    while let Some((bi, state)) = sc.dfs_stack.pop() {
+        if state == 1 {
+            sc.rpo.push(bi);
+            continue;
+        }
+        sc.dfs_stack.push((bi, 1));
+        match func.blocks[bi].term {
+            Term::Br { target, .. } => {
+                let t = target.0 as usize;
+                if t < nblocks && !sc.visited[t] {
+                    sc.visited[t] = true;
+                    sc.dfs_stack.push((t, 0));
+                }
+            }
+            Term::BrIf {
+                then_bb, else_bb, ..
+            } => {
+                for target in [else_bb, then_bb] {
+                    let t = target.0 as usize;
+                    if t < nblocks && !sc.visited[t] {
+                        sc.visited[t] = true;
+                        sc.dfs_stack.push((t, 0));
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    sc.rpo.reverse();
+    sc.rpo_idx.clear();
+    sc.rpo_idx.resize(nblocks, usize::MAX);
+    for (i, &bi) in sc.rpo.iter().enumerate() {
+        sc.rpo_idx[bi] = i;
+    }
+
+    sc.pred_counts.clear();
+    sc.pred_counts.resize(nblocks, 0);
+    for &bi in &sc.rpo {
+        match func.blocks[bi].term {
+            Term::Br { target, .. } => {
+                let t = target.0 as usize;
+                if t < nblocks && sc.rpo_idx[t] != usize::MAX {
+                    sc.pred_counts[t] += 1;
+                }
+            }
+            Term::BrIf {
+                then_bb, else_bb, ..
+            } => {
+                let t1 = then_bb.0 as usize;
+                let t2 = else_bb.0 as usize;
+                if t1 < nblocks && sc.rpo_idx[t1] != usize::MAX {
+                    sc.pred_counts[t1] += 1;
+                }
+                if t2 < nblocks && sc.rpo_idx[t2] != usize::MAX && t2 != t1 {
+                    sc.pred_counts[t2] += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+    sc.pred_offsets.clear();
+    sc.pred_offsets.resize(nblocks + 1, 0);
+    for i in 0..nblocks {
+        sc.pred_offsets[i + 1] = sc.pred_offsets[i] + sc.pred_counts[i];
+    }
+    let total_preds = sc.pred_offsets[nblocks] as usize;
+    sc.pred_data.clear();
+    sc.pred_data.resize(total_preds, 0);
+    sc.pred_cursor.clear();
+    sc.pred_cursor.extend_from_slice(&sc.pred_offsets[..nblocks]);
+    for &bi in &sc.rpo {
+        match func.blocks[bi].term {
+            Term::Br { target, .. } => {
+                let t = target.0 as usize;
+                if t < nblocks && sc.rpo_idx[t] != usize::MAX {
+                    let pos = sc.pred_cursor[t] as usize;
+                    sc.pred_data[pos] = bi as u32;
+                    sc.pred_cursor[t] += 1;
+                }
+            }
+            Term::BrIf {
+                then_bb, else_bb, ..
+            } => {
+                let t1 = then_bb.0 as usize;
+                let t2 = else_bb.0 as usize;
+                if t1 < nblocks && sc.rpo_idx[t1] != usize::MAX {
+                    let pos = sc.pred_cursor[t1] as usize;
+                    sc.pred_data[pos] = bi as u32;
+                    sc.pred_cursor[t1] += 1;
+                }
+                if t2 < nblocks && sc.rpo_idx[t2] != usize::MAX && t2 != t1 {
+                    let pos = sc.pred_cursor[t2] as usize;
+                    sc.pred_data[pos] = bi as u32;
+                    sc.pred_cursor[t2] += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    sc.idom.clear();
+    sc.idom.resize(nblocks, usize::MAX);
+    sc.idom[0] = 0;
+    let intersect = |mut a: usize, mut b: usize, idom: &[usize], rpo_idx: &[usize]| -> usize {
+        while a != b {
+            while rpo_idx[a] > rpo_idx[b] {
+                a = idom[a];
+            }
+            while rpo_idx[b] > rpo_idx[a] {
+                b = idom[b];
+            }
+        }
+        a
+    };
+    let mut changed = true;
+    while changed {
+        changed = false;
+        for i in 1..sc.rpo.len() {
+            let bi = sc.rpo[i];
+            let mut new_idom = usize::MAX;
+            let pstart = sc.pred_offsets[bi] as usize;
+            let pend = sc.pred_offsets[bi + 1] as usize;
+            for &p32 in &sc.pred_data[pstart..pend] {
+                let p = p32 as usize;
+                if sc.idom[p] != usize::MAX {
+                    new_idom = if new_idom == usize::MAX {
+                        p
+                    } else {
+                        intersect(p, new_idom, &sc.idom, &sc.rpo_idx)
+                    };
+                }
+            }
+            if new_idom != usize::MAX && sc.idom[bi] != new_idom {
+                sc.idom[bi] = new_idom;
+                changed = true;
+            }
+        }
+    }
+
+    sc.dom_first_child.clear();
+    sc.dom_first_child.resize(nblocks, u32::MAX);
+    sc.dom_next_sib.clear();
+    sc.dom_next_sib.resize(nblocks, u32::MAX);
+    for i in 1..sc.rpo.len() {
+        let bi = sc.rpo[i];
+        let p = sc.idom[bi];
+        if p != usize::MAX {
+            sc.dom_next_sib[bi] = sc.dom_first_child[p];
+            sc.dom_first_child[p] = bi as u32;
+        }
+    }
+    let mut timer = 0u32;
+    sc.dfs_stack.clear();
+    sc.dfs_stack.push((0, 0));
+    while let Some((bi, state)) = sc.dfs_stack.pop() {
+        if state == 1 {
+            sc.dom_out[bi] = timer;
+            continue;
+        }
+        timer += 1;
+        sc.dom_in[bi] = timer;
+        sc.dfs_stack.push((bi, 1));
+        let mut child = sc.dom_first_child[bi];
+        while child != u32::MAX {
+            let c = child as usize;
+            sc.dfs_stack.push((c, 0));
+            child = sc.dom_next_sib[c];
+        }
+    }
 }
 
 fn verify_ssa_dominance(func: &IrFunc) -> Result<(), String> {
@@ -1355,14 +1623,20 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: slot_addr must produce Ptr"));
             }
         }
-        Op::Load { ptr, .. } | Op::LoadRelaxed64 { ptr, .. } => {
+        Op::Load { ptr, .. }
+        | Op::LoadRelaxed64 { ptr, .. }
+        | Op::LoadAcquire32 { ptr, .. }
+        | Op::LoadAcquire64 { ptr, .. } => {
             if func.val_ty(ptr) != IrType::Ptr {
                 return Err(format!("bb{bi}: load ptr must have type Ptr"));
             }
         }
         Op::Store { ptr, .. }
         | Op::StoreRelaxed64 { ptr, .. }
+        | Op::StoreRelease32 { ptr, .. }
+        | Op::StoreRelease64 { ptr, .. }
         | Op::AtomicOrRelaxed64 { ptr, .. }
+        | Op::AtomicOrAcqRel64 { ptr, .. }
         | Op::AtomicOrIfUnsetRelaxed64 { ptr, .. }
         | Op::AtomicSwapIfNonZeroRelaxed64 { ptr, .. } => {
             if func.val_ty(ptr) != IrType::Ptr {
@@ -1849,26 +2123,44 @@ fn interp_call(
                     Op::DataAddr(did) => data_addrs[did.0 as usize],
                     Op::FnAddr(fid) => fid as i64,
                     Op::RuntimeDataAddr(rd) => rd.addr() as i64,
-                    Op::Load { ptr, offset } | Op::LoadRelaxed64 { ptr, offset } => {
+                    Op::Load { ptr, offset }
+                    | Op::LoadRelaxed64 { ptr, offset }
+                    | Op::LoadAcquire32 { ptr, offset }
+                    | Op::LoadAcquire64 { ptr, offset } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let sz = inst.ty.byte_size() as usize;
-                        let mut buf = [0u8; 8];
-                        buf[..sz].copy_from_slice(&mem[addr..addr + sz]);
-                        i64::from_le_bytes(buf)
+                        if addr + sz <= mem.len() {
+                            let mut buf = [0u8; 8];
+                            buf[..sz].copy_from_slice(&mem[addr..addr + sz]);
+                            i64::from_le_bytes(buf)
+                        } else {
+                            0
+                        }
                     }
-                    Op::Store { ptr, offset, val } | Op::StoreRelaxed64 { ptr, offset, val } => {
+                    Op::Store { ptr, offset, val }
+                    | Op::StoreRelaxed64 { ptr, offset, val }
+                    | Op::StoreRelease32 { ptr, offset, val }
+                    | Op::StoreRelease64 { ptr, offset, val } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let sz = func.val_ty(val).byte_size() as usize;
                         let bytes = vals[val.0 as usize].to_le_bytes();
-                        mem[addr..addr + sz].copy_from_slice(&bytes[..sz]);
+                        if addr + sz <= mem.len() {
+                            mem[addr..addr + sz].copy_from_slice(&bytes[..sz]);
+                        }
                         0
                     }
-                    Op::AtomicOrRelaxed64 { ptr, offset, val } => {
+                    Op::AtomicOrRelaxed64 { ptr, offset, val }
+                    | Op::AtomicOrAcqRel64 { ptr, offset, val } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
-                        let mut buf = [0u8; 8];
-                        buf.copy_from_slice(&mem[addr..addr + 8]);
-                        let cur = u64::from_le_bytes(buf) | (vals[val.0 as usize] as u64);
-                        mem[addr..addr + 8].copy_from_slice(&cur.to_le_bytes());
+                        let bits = vals[val.0 as usize] as u64;
+                        if addr + 8 <= mem.len() {
+                            let mut buf = [0u8; 8];
+                            buf.copy_from_slice(&mem[addr..addr + 8]);
+                            let cur = u64::from_le_bytes(buf) | bits;
+                            mem[addr..addr + 8].copy_from_slice(&cur.to_le_bytes());
+                        } else if addr == crate::runtime::RuntimeData::UiDirtyMask.addr() {
+                            crate::runtime::rt_ui_dirty_mask_or(bits);
+                        }
                         0
                     }
                     Op::AtomicOrIfUnsetRelaxed64 { ptr, offset, val } => {
@@ -3126,7 +3418,7 @@ fn interp_call(
                             }
                         }
                     }
-                    Op::Call { target_fn, args } => {
+                    Op::Call { target_fn, args, .. } => {
                         let cargs: Vec<i64> = func.args[args.as_usize()]
                             .iter()
                             .map(|a| vals[a.0 as usize])
@@ -3299,7 +3591,7 @@ fn interp_call(
                     mem.truncate(mem_base);
                     return Ok(out);
                 }
-                Term::TailCall { target_fn, args } => {
+                Term::TailCall { target_fn, args, .. } => {
                     cur_args = func.args[args.as_usize()]
                         .iter()
                         .map(|a| vals[a.0 as usize])

@@ -36,9 +36,11 @@ pub mod core;
 pub mod file;
 pub mod font;
 pub mod gpu;
+pub mod ui_power;
 pub mod window;
 
 pub use crate::core::*;
+pub use crate::ui_power::*;
 
 #[cfg(not(feature = "gpu"))]
 extern "C" fn rt_gpu_feature_disabled() -> ! {
@@ -137,15 +139,17 @@ macro_rules! gpu_addr {
 #[repr(u16)]
 pub enum RuntimeData {
     UiDirtyMask,
+    UiTick,
 }
 
 impl RuntimeData {
-    pub const ALL: &'static [Self] = &[Self::UiDirtyMask];
+    pub const ALL: &'static [Self] = &[Self::UiDirtyMask, Self::UiTick];
 
     /// Returns the raw address of the static symbol for JIT emission.
     pub fn addr(self) -> usize {
         match self {
             Self::UiDirtyMask => (&raw const NEO_UI_DIRTY_MASK) as usize,
+            Self::UiTick => (&raw const NEO_UI_TICK) as usize,
         }
     }
 
@@ -153,6 +157,7 @@ impl RuntimeData {
     pub const fn symbol_name(self) -> &'static str {
         match self {
             Self::UiDirtyMask => "NEO_UI_DIRTY_MASK",
+            Self::UiTick => "NEO_UI_TICK",
         }
     }
 
@@ -206,13 +211,22 @@ define_runtime_fns! {
     TableResolveHandle  => rt_table_resolve_handle,
     TableAppend         => rt_table_append,
     TableDrop           => rt_table_drop,
+    TableEnableUiTrack  => rt_table_enable_ui_tracking,
+    TableMarkRowDirty   => rt_table_mark_row_dirty,
+    TableMarkRangeDirty => rt_table_mark_rows_range_dirty,
+    TableRowSlot        => rt_table_row_slot,
 
-    // UI Dirty Mask & Debug Damage
+    // UI Dirty Mask, 2-Slot Tick Protocol & Debug Damage
     UiDirtyMaskTake     => rt_ui_dirty_mask_take,
     UiDirtyMaskOr       => rt_ui_dirty_mask_or,
     UiFrameBegin        => rt_ui_frame_begin,
+    UiTickLoad          => rt_ui_tick_load,
+    UiTickAdvance       => rt_ui_tick_advance,
+    StateRollSlot       => rt_state_roll_slot,
+    StateReadDirty      => rt_state_read_dirty,
     UiDebugDamage       => rt_ui_debug_damage,
     UiSetDebugDamage    => rt_ui_set_debug_damage,
+    UiPowerFrameReport  => rt_ui_power_frame_report,
 
     // Concurrency Primitives (`spec/08`)
     // Atomic[T]

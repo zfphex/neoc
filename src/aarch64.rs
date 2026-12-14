@@ -1497,7 +1497,13 @@ pub fn emit_arm64_with_mode(
         let entry = &func.blocks[0];
         let mut gp_i = 0usize;
         let mut fp_i = 0usize;
-        for &pv in &func.block_params[entry.params_range()] {
+        let is_ui_cc = func.call_conv == CallConv::Ui;
+        let ui_pinned = target.ui_pinned_gp();
+        for (pidx, &pv) in func.block_params[entry.params_range()].iter().enumerate() {
+            if is_ui_cc && pidx < 2 {
+                scratch.pre_locs[pv.0 as usize] = Loc::Reg(PReg(ui_pinned[pidx]));
+                continue;
+            }
             let ty = func.val_ty(pv);
             match TargetDesc::reg_class(ty) {
                 Some(RegClass::Gp) => {
@@ -1523,9 +1529,15 @@ pub fn emit_arm64_with_mode(
         let mut gp_i = 0usize;
         let mut fp_i = 0usize;
         let mut stack_i = 0u32;
-        for &pv in &func.block_params[entry.params_range()] {
+        let is_ui_cc = func.call_conv == CallConv::Ui;
+        let ui_pinned = target.ui_pinned_gp();
+        for (pidx, &pv) in func.block_params[entry.params_range()].iter().enumerate() {
             let dst = alloc.loc(pv);
             let ty = func.val_ty(pv);
+            if is_ui_cc && pidx < 2 {
+                tmp_copies.push((dst, Loc::Reg(PReg(ui_pinned[pidx])), ty));
+                continue;
+            }
             let src = match TargetDesc::reg_class(ty) {
                 Some(RegClass::Gp) => {
                     if gp_i < target.gp_args.len() {
@@ -1789,7 +1801,11 @@ pub fn emit_arm64_with_mode(
                 }
                 Arm64Enc::new(buf).ret();
             }
-            Term::TailCall { target_fn, args } => {
+            Term::TailCall {
+                target_fn,
+                args,
+                call_conv,
+            } => {
                 emit_arm64_call_args(
                     func,
                     target,
@@ -1798,6 +1814,7 @@ pub fn emit_arm64_with_mode(
                     cfg,
                     args,
                     None,
+                    call_conv,
                     &mut scratch.tmp_copies,
                     &mut scratch.resolved,
                     buf,
@@ -3142,11 +3159,24 @@ fn emit_arm64_inst(
                 }
             }
         }
-        Op::Call { target_fn, args } => {
+        Op::Call {
+            target_fn,
+            args,
+            call_conv,
+        } => {
+            let need_ui_trampoline =
+                call_conv == CallConv::Ui && func.call_conv != CallConv::Ui;
+            if need_ui_trampoline {
+                // Save callee-saved X27/X28 on stack in non-@ui -> @ui root call trampoline.
+                Arm64Enc::new(buf).stp_pre(Gpr(27), Gpr(28), Gpr::SP, -16);
+            }
             emit_arm64_call_args(
-                func, target, locs, frame, cfg, args, None, tmp_copies, resolved, buf,
+                func, target, locs, frame, cfg, args, None, call_conv, tmp_copies, resolved, buf,
             );
             Arm64Enc::new(buf).bl_reloc(target_fn);
+            if need_ui_trampoline {
+                Arm64Enc::new(buf).ldp_post(Gpr(27), Gpr(28), Gpr::SP, 16);
+            }
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
                 let ret_loc = match TargetDesc::reg_class(inst.ty) {
                     Some(RegClass::Gp) => {
@@ -3175,6 +3205,7 @@ fn emit_arm64_inst(
                 cfg,
                 args,
                 Some((loc_of(callee), Gpr::X9)),
+                CallConv::Default,
                 tmp_copies,
                 resolved,
                 buf,
@@ -3199,7 +3230,17 @@ fn emit_arm64_inst(
         }
         Op::CallRuntime { func: rt, args } => {
             emit_arm64_call_args(
-                func, target, locs, frame, cfg, args, None, tmp_copies, resolved, buf,
+                func,
+                target,
+                locs,
+                frame,
+                cfg,
+                args,
+                None,
+                CallConv::ExternC,
+                tmp_copies,
+                resolved,
+                buf,
             );
             let mut e = Arm64Enc::new(buf);
             if aot {
@@ -3292,6 +3333,106 @@ fn emit_arm64_inst(
                 e.add_imm(true, S0, rp, offset as u16, false);
                 e.str_uoff(3, rv, S0, 0);
             }
+        }
+        Op::LoadAcquire32 { ptr, offset } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let rd = dst_gp_reg(dst_loc, S0);
+            let mut e = Arm64Enc::new(buf);
+            let base = if offset == 0 {
+                rp
+            } else if offset > 0 && offset < 4096 {
+                e.add_imm(true, S0, rp, offset as u16, false);
+                S0
+            } else {
+                e.mov_imm64(S1, offset as i64 as u64);
+                e.add(true, S0, rp, S1);
+                S0
+            };
+            // `ldar w_rd, [base]`
+            let insn = 0x88DF_FC00u32 | ((base.enc() as u32) << 5) | (rd.enc() as u32);
+            e.emit(insn);
+            asm!(e, "ldar {}, [{}]", rd.name(false), base.name(true));
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::LoadAcquire64 { ptr, offset } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let rd = dst_gp_reg(dst_loc, S0);
+            let mut e = Arm64Enc::new(buf);
+            let base = if offset == 0 {
+                rp
+            } else if offset > 0 && offset < 4096 {
+                e.add_imm(true, S0, rp, offset as u16, false);
+                S0
+            } else {
+                e.mov_imm64(S1, offset as i64 as u64);
+                e.add(true, S0, rp, S1);
+                S0
+            };
+            // `ldar x_rd, [base]`
+            let insn = 0xC8DF_FC00u32 | ((base.enc() as u32) << 5) | (rd.enc() as u32);
+            e.emit(insn);
+            asm!(e, "ldar {}, [{}]", rd.name(true), base.name(true));
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::StoreRelease32 { ptr, offset, val } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let rv = load_gp_reg(loc_of(val), S1, false, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            let base = if offset == 0 {
+                rp
+            } else if offset > 0 && offset < 4096 {
+                e.add_imm(true, S0, rp, offset as u16, false);
+                S0
+            } else {
+                e.mov_imm64(S0, offset as i64 as u64);
+                e.add(true, S0, rp, S0);
+                S0
+            };
+            // `stlr w_rv, [base]`
+            let insn = 0x889F_FC00u32 | ((base.enc() as u32) << 5) | (rv.enc() as u32);
+            e.emit(insn);
+            asm!(e, "stlr {}, [{}]", rv.name(false), base.name(true));
+        }
+        Op::StoreRelease64 { ptr, offset, val } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let rv = load_gp_reg(loc_of(val), S1, true, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            let base = if offset == 0 {
+                rp
+            } else if offset > 0 && offset < 4096 {
+                e.add_imm(true, S0, rp, offset as u16, false);
+                S0
+            } else {
+                e.mov_imm64(S0, offset as i64 as u64);
+                e.add(true, S0, rp, S0);
+                S0
+            };
+            // `stlr x_rv, [base]`
+            let insn = 0xC89F_FC00u32 | ((base.enc() as u32) << 5) | (rv.enc() as u32);
+            e.emit(insn);
+            asm!(e, "stlr {}, [{}]", rv.name(true), base.name(true));
+        }
+        Op::AtomicOrAcqRel64 { ptr, offset, val } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let rv = load_gp_reg(loc_of(val), S1, true, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            let base = if offset == 0 {
+                rp
+            } else if offset > 0 && offset < 4096 {
+                e.add_imm(true, S0, rp, offset as u16, false);
+                S0
+            } else {
+                e.mov_imm64(S0, offset as i64 as u64);
+                e.add(true, S0, rp, S0);
+                S0
+            };
+            // ARMv8.1 LSE `ldsetal x_val, x16, [base]` (non-XZR Rt guarantees full Acquire+Release RCsc)
+            let insn = 0xF8E0_3000u32
+                | ((rv.enc() as u32) << 16)
+                | ((base.enc() as u32) << 5)
+                | (S0.enc() as u32);
+            e.emit(insn);
+            asm!(e, "ldsetal {}, {}, [{}]", rv.name(true), S0.name(true), base.name(true));
         }
         Op::AtomicOrRelaxed64 { ptr, offset, val } => {
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
@@ -4377,6 +4518,7 @@ fn emit_arm64_call_args(
     cfg: &OptConfig,
     args: ArgRange,
     extra_callee: Option<(Loc, Gpr)>,
+    call_conv: CallConv,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
     buf: &mut CodeBuf,
@@ -4385,9 +4527,18 @@ fn emit_arm64_call_args(
     let mut gp_i = 0usize;
     let mut fp_i = 0usize;
     let mut stack_i = 0u32;
-    for &a in &func.args[args.as_usize()] {
+    let is_ui_cc = call_conv == CallConv::Ui;
+    let ui_pinned = target.ui_pinned_gp();
+    for (arg_idx, &a) in func.args[args.as_usize()].iter().enumerate() {
         let ty = func.val_ty(a);
         let src = locs[a.0 as usize];
+        if is_ui_cc && arg_idx < 2 {
+            let dst = Loc::Reg(PReg(ui_pinned[arg_idx]));
+            if src != dst {
+                tmp_copies.push((dst, src, ty));
+            }
+            continue;
+        }
         match TargetDesc::reg_class(ty) {
             Some(RegClass::Gp) => {
                 if gp_i < target.gp_args.len() {

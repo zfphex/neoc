@@ -1957,6 +1957,85 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 self.bump();
                 let (aname, aspan) = self.expect_ident("items.attr")?;
                 let attr_str = self.interner.resolve_sym(aname);
+                if attr_str == "positional" {
+                    if self.eat(TokKind::LParen) {
+                        self.diags.error(
+                            aspan,
+                            "ui.attr.positional",
+                            "`@positional` does not accept arguments",
+                        );
+                        while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                            self.bump();
+                        }
+                        self.eat(TokKind::RParen);
+                    }
+                    while self.eat(TokKind::Newline) {}
+                    let sid = self.parse_stmt()?;
+                    match &mut self.arena.stmts[sid.0 as usize].kind {
+                        StmtKind::LoopFor {
+                            is_simd: false,
+                            is_positional,
+                            ..
+                        } => {
+                            *is_positional = true;
+                        }
+                        _ => {
+                            self.diags.error(
+                                aspan,
+                                "ui.attr.positional",
+                                "`@positional` is only valid on a scalar `loop x in ...:` statement",
+                            );
+                        }
+                    }
+                    return Some(sid);
+                }
+                if attr_str == "uniform_skip" {
+                    if self.eat(TokKind::LParen) {
+                        self.diags.error(
+                            aspan,
+                            "ui.attr.uniform_skip",
+                            "`@uniform_skip` does not accept arguments",
+                        );
+                        while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                            self.bump();
+                        }
+                        self.eat(TokKind::RParen);
+                    }
+                    while self.eat(TokKind::Newline) {}
+                    let sid = self.parse_stmt()?;
+                    let mut applied = false;
+                    match &mut self.arena.stmts[sid.0 as usize].kind {
+                        StmtKind::LoopFor {
+                            is_simd: true,
+                            uniform_skip,
+                            ..
+                        }
+                        | StmtKind::ParLoop {
+                            is_simd: true,
+                            uniform_skip,
+                            ..
+                        } => {
+                            *uniform_skip = true;
+                            applied = true;
+                        }
+                        StmtKind::Expr(eid) => {
+                            let eidx = eid.0 as usize;
+                            if let ExprKind::If { uniform_skip, .. } = &mut self.arena.exprs[eidx].kind {
+                                *uniform_skip = true;
+                                applied = true;
+                            }
+                        }
+                        _ => {}
+                    }
+                    if !applied {
+                        self.diags.error(
+                            aspan,
+                            "ui.attr.uniform_skip",
+                            "`@uniform_skip` is only valid on `if`, `simd loop`, or `par simd loop` statements",
+                        );
+                    }
+                    return Some(sid);
+                }
                 if attr_str == "stream" {
                     let mut unfenced = false;
                     if self.eat(TokKind::LParen) {
@@ -2128,7 +2207,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                         aspan,
                         "items.attr",
                         format!(
-                            "unsupported statement attribute `@{}` (expected `@align(N)` or `@stream`)",
+                            "unsupported statement attribute `@{}` (expected `@align(N)`, `@stream`, `@positional`, or `@uniform_skip`)",
                             attr_str
                         ),
                     );
@@ -2460,6 +2539,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     is_simd: false,
                     is_stream: false,
                     stream_unfenced: false,
+                    is_positional: false,
+                    uniform_skip: false,
                     simd_width: 0,
                     simd_unroll: 0,
                     var,
@@ -2504,6 +2585,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 is_simd: true,
                 is_stream: false,
                 stream_unfenced: false,
+                is_positional: false,
+                uniform_skip: false,
                 simd_width: 0,
                 simd_unroll: 0,
                 var,
@@ -2581,6 +2664,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 is_simd,
                 is_stream: false,
                 stream_unfenced: false,
+                uniform_skip: false,
                 simd_width: 0,
                 simd_unroll: 0,
                 index_var,
@@ -3185,6 +3269,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 cond,
                 then_stmts,
                 else_stmts,
+                uniform_skip: false,
             },
             start.merge(end),
         ))

@@ -623,10 +623,13 @@ fn compile_parallel_chunks(
     let next_fn = std::sync::atomic::AtomicUsize::new(0);
     // Small work-stealing batch (16) keeps P-cores busy without stalling on slower E-core tails!
     let batch_size = 16usize;
+    let mut dummy_rodata = Vec::new();
+    if index.has_ui_fns {
+        index.ui_summaries = crate::ui_summary::collect_ui_summaries(&index, &[src]);
+    }
+    let inline_irs = precompile_inline_irs(&index, &[src], opts, &mut dummy_rodata, false);
     let index_ref = &index;
     let next_ref = &next_fn;
-    let mut dummy_rodata = Vec::new();
-    let inline_irs = precompile_inline_irs(&index, &[src], opts, &mut dummy_rodata, false);
     let inline_irs_ref = &inline_irs;
 
     let worker_outputs: Vec<(WorkerCodeChunk, DiagBag, [Duration; 6])> = std::thread::scope(|s| {
@@ -1022,6 +1025,9 @@ fn compile_source_single(
     let mut total_spills = 0usize;
     let num_user_fns = index.fns.len() as u32;
     let mut extra_funcs: Vec<IrFunc> = Vec::new();
+    if index.has_ui_fns {
+        index.ui_summaries = crate::ui_summary::collect_ui_summaries(&index, &[src]);
+    }
     let inline_irs = precompile_inline_irs(&index, &[src], opts, &mut rodata, true);
 
     for fi in 0..index.fns.len() {
@@ -1865,6 +1871,9 @@ fn compile_multi_files(
     let mut total_spills = 0usize;
     let num_user_fns = index.fns.len() as u32;
     let mut extra_funcs: Vec<IrFunc> = Vec::new();
+    if index.has_ui_fns {
+        index.ui_summaries = crate::ui_summary::collect_ui_summaries(&index, &file_srcs);
+    }
     let inline_irs = precompile_inline_irs(&index, &file_srcs, opts, &mut rodata, true);
 
     for fi in 0..index.fns.len() {

@@ -27,7 +27,7 @@ const SPV_MAGIC: u32 = 0x0723_0203;
 const SPV_VERSION_1_5: u32 = 0x0001_0500;
 
 // Capabilities (ordered for bitmask emission)
-const CAP_TABLE: [u32; 14] = [
+const CAP_TABLE: [u32; 15] = [
     1,    // 0: Shader
     11,   // 1: Int64
     22,   // 2: Int16
@@ -35,13 +35,14 @@ const CAP_TABLE: [u32; 14] = [
     55,   // 4: StorageImageReadWithoutFormat
     56,   // 5: StorageImageWriteWithoutFormat
     4427, // 6: DrawParameters
-    4433, // 7: StorageBuffer16BitAccess
-    4448, // 8: StorageBuffer8BitAccess
-    5301, // 9: ShaderNonUniform
-    5302, // 10: RuntimeDescriptorArray
-    5307, // 11: SampledImageArrayNonUniformIndexing
-    5309, // 12: StorageImageArrayNonUniformIndexing
-    5347, // 13: PhysicalStorageBufferAddresses
+    4428, // 7: GroupNonUniformVote
+    4433, // 8: StorageBuffer16BitAccess
+    4448, // 9: StorageBuffer8BitAccess
+    5301, // 10: ShaderNonUniform
+    5302, // 11: RuntimeDescriptorArray
+    5307, // 12: SampledImageArrayNonUniformIndexing
+    5309, // 13: StorageImageArrayNonUniformIndexing
+    5347, // 14: PhysicalStorageBufferAddresses
 ];
 const CAP_BIT_SHADER: u32 = 1 << 0;
 const CAP_BIT_INT64: u32 = 1 << 1;
@@ -50,13 +51,19 @@ const CAP_BIT_INT8: u32 = 1 << 3;
 const CAP_BIT_STORAGE_IMG_READ: u32 = 1 << 4;
 const CAP_BIT_STORAGE_IMG_WRITE: u32 = 1 << 5;
 const CAP_BIT_DRAW_PARAMS: u32 = 1 << 6;
-const CAP_BIT_STORAGE_BUF_16: u32 = 1 << 7;
-const CAP_BIT_STORAGE_BUF_8: u32 = 1 << 8;
-const CAP_BIT_NON_UNIFORM: u32 = 1 << 9;
-const CAP_BIT_RUNTIME_DESC_ARR: u32 = 1 << 10;
-const CAP_BIT_SAMPLED_NON_UNIFORM: u32 = 1 << 11;
-const CAP_BIT_STORAGE_NON_UNIFORM: u32 = 1 << 12;
-const CAP_BIT_PHYS_STORAGE_BUF: u32 = 1 << 13;
+const CAP_BIT_GROUP_NON_UNIFORM_VOTE: u32 = 1 << 7;
+const CAP_BIT_STORAGE_BUF_16: u32 = 1 << 8;
+const CAP_BIT_STORAGE_BUF_8: u32 = 1 << 9;
+const CAP_BIT_NON_UNIFORM: u32 = 1 << 10;
+const CAP_BIT_RUNTIME_DESC_ARR: u32 = 1 << 11;
+const CAP_BIT_SAMPLED_NON_UNIFORM: u32 = 1 << 12;
+const CAP_BIT_STORAGE_NON_UNIFORM: u32 = 1 << 13;
+const CAP_BIT_PHYS_STORAGE_BUF: u32 = 1 << 14;
+
+#[allow(dead_code)]
+const OP_GROUP_NON_UNIFORM_ALL: u16 = 339;
+const OP_GROUP_NON_UNIFORM_ANY: u16 = 340;
+const SCOPE_SUBGROUP: u32 = 3;
 
 // Addressing / Memory models
 const ADDR_PHYSICAL_STORAGE_BUFFER_64: u32 = 5348;
@@ -1513,12 +1520,37 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     cond,
                     then_stmts,
                     else_stmts,
+                    uniform_skip,
                 } = self.cf.ast.expr(e).kind
                 {
                     let cond_v = self.emit_expr(cond);
+                    let has_else = else_stmts.len > 0;
+                    let outer_merge_bb = if uniform_skip && !has_else {
+                        self.m.caps_mask |= CAP_BIT_GROUP_NON_UNIFORM_VOTE;
+                        let bool_ty = self.m.ty_bool();
+                        let scope_c = self.m.const_u32(SCOPE_SUBGROUP);
+                        let any_v = self.m.alloc_id();
+                        push_inst(
+                            &mut self.m.s.body,
+                            OP_GROUP_NON_UNIFORM_ANY,
+                            &[bool_ty, any_v, scope_c, cond_v],
+                        );
+                        let inner_bb = self.m.alloc_id();
+                        let outer_merge = self.m.alloc_id();
+                        push_inst(&mut self.m.s.body, OP_SELECTION_MERGE, &[outer_merge, 0]);
+                        push_inst(
+                            &mut self.m.s.body,
+                            OP_BRANCH_CONDITIONAL,
+                            &[any_v, inner_bb, outer_merge],
+                        );
+                        self.terminated = true;
+                        self.emit_label(inner_bb);
+                        Some(outer_merge)
+                    } else {
+                        None
+                    };
                     let then_bb = self.m.alloc_id();
                     let merge_bb = self.m.alloc_id();
-                    let has_else = else_stmts.len > 0;
                     let else_bb = if has_else {
                         self.m.alloc_id()
                     } else {
@@ -1542,6 +1574,10 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                         self.emit_branch(merge_bb);
                     }
                     self.emit_label(merge_bb);
+                    if let Some(outer_merge) = outer_merge_bb {
+                        self.emit_branch(outer_merge);
+                        self.emit_label(outer_merge);
+                    }
                 } else {
                     let _ = self.emit_expr(e);
                 }

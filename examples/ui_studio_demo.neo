@@ -1,0 +1,648 @@
+# Neolang Zero-ID Reactive UI Studio Demo (`examples/ui_studio_demo.neo`)
+#
+# Extensive multi-panel desktop application demonstrating:
+# - `@ui` and `@ui(always)` components with implicit `ui` context propagation
+# - `@state` 2-slot tick-stamped reactive state with automatic field-level write barriers
+# - `@positional` loops for static tab bars, accent swatches, and KPI metric cards
+# - Persistent SoA `GlyphPool` (segregated power-of-two buckets) & 2-level `DirtyBitTrie`
+# - 10,000-row clipped virtualized data grid with row selection, priority badges, and search
+# - Multi-tab workspace (Dashboard, Controls, Data Grid, Inspector) + Z-ordered modal overlay
+# - Live CPU SIMD vs Native GPU Compute toggle + Dirty-Tile Damage Heat Map
+#
+# Controls:
+#   - Click tabs or widgets directly
+#   - SPACE (when text inputs are unfocused): toggle CPU SIMD / GPU Compute renderer
+#   - ESC: close modal (or exit when no modal is open and inputs are unfocused)
+
+use window
+use gpu
+use ui.schema
+use ui.arena
+use ui.tiles
+use ui.font_atlas
+use ui.layout
+use ui.render_cpu
+use ui.render_gpu
+
+# Studio palette
+const COL_BG:       u32 = 0xFF12151C
+const COL_SURFACE:  u32 = 0xFF1B1F2A
+const COL_ELEVATED: u32 = 0xFF242938
+const COL_BORDER:   u32 = 0xFF333B4F
+const COL_MUTED:    u32 = 0xFF94A3B8
+const COL_ROW_ALT:  u32 = 0xFF171B24
+const COL_ROW_SEL:  u32 = 0xFF1E3A5F
+const COL_PURPLE:   u32 = 0xFF7C3AED
+const COL_ORANGE:   u32 = 0xFFEA580C
+const COL_TEAL:     u32 = 0xFF0D9488
+const COL_ROSE:     u32 = 0xFFE11D48
+const COL_AMBER:    u32 = 0xFFD97706
+
+const TAB_DASHBOARD: i32 = 0
+const TAB_CONTROLS:  i32 = 1
+const TAB_DATAGRID:  i32 = 2
+const TAB_INSPECTOR: i32 = 3
+
+@state
+struct StudioState:
+    active_tab:       i32  = 0
+    accent_idx:       i32  = 0
+    selected_row:     u64  = 0
+    completed_count:  i32  = 1284
+    active_workers:   i32  = 4
+    brush_radius:     f32  = 24.0
+    opacity_pct:      f32  = 88.0
+    spring_stiffness: f32  = 180.0
+    sim_speed:        f32  = 1.0
+    aa_enabled:       bool = true
+    vsync_enabled:    bool = true
+    debug_heat:       bool = false
+    show_modal:       bool = false
+    use_gpu:          bool = false
+    gpu_ready:        bool = false
+    frame_counter:    u64  = 0
+    last_dirty_tiles: u32  = 0
+    pool_allocs:      u32  = 0
+
+struct GpuInit:
+    g:     Gpu
+    gpu_r: GpuRenderer
+
+fn init_gpu_bg(w: u32, h: u32, bg: u32) -> Option[GpuInit]:
+    mut g = gpu_create()
+    if g.handle == 0:
+        return None
+    gpu_r = gpu_renderer_new(mut g, w, h, bg)
+    return Some(GpuInit(g: g, gpu_r: gpu_r))
+
+@inline
+fn accent_color(idx: i32) -> u32:
+    if idx == 1:
+        return COL_PURPLE
+    if idx == 2:
+        return COL_TEAL
+    if idx == 3:
+        return COL_ROSE
+    return UI_ACCENT
+
+@inline
+fn accent_hover(idx: i32) -> u32:
+    if idx == 1:
+        return 0xFF8B5CF6
+    if idx == 2:
+        return 0xFF14B8A6
+    if idx == 3:
+        return 0xFFF43F5E
+    return 0xFF60A5FA
+
+# ---------------------------------------------------------------------------
+# Modular `@ui` Components (implicit `ui: mut Ui` context)
+# ---------------------------------------------------------------------------
+
+@ui
+fn top_toolbar(mut f: UiFont, mut state: StudioState):
+    acc = accent_color(state.accent_idx)
+    acc_h = accent_hover(state.accent_idx)
+
+    with ui.flow_right(14.0, 12.0):
+        # Brand badge & title
+        ui_badge(mut ui, 28.0, 28.0, acc, UI_WHITE, 1.0, 7.0)
+        with ui.flow_down(2.0, 0.0):
+            ui_text(mut ui, mut f, "NEOLANG UI STUDIO", 16.0, UI_WHITE)
+            ui_text(mut ui, mut f, "Zero-ID Reactive SoA + SIMD/GPU Workspace", 11.0, COL_MUTED)
+
+        # Positional tab switcher
+        tab_ids = [TAB_DASHBOARD, TAB_CONTROLS, TAB_DATAGRID, TAB_INSPECTOR]
+        with ui.flow_right(6.0, 0.0):
+            @positional
+            loop tid in tab_ids:
+                mut lbl = "Dashboard"
+                if tid == TAB_CONTROLS:
+                    lbl = "Controls"
+                else if tid == TAB_DATAGRID:
+                    lbl = "10k Grid"
+                else if tid == TAB_INSPECTOR:
+                    lbl = "Inspector"
+
+                mut bg = COL_ELEVATED
+                mut hv = COL_BORDER
+                if state.active_tab == tid:
+                    bg = acc
+                    hv = acc_h
+                if ui_button_label(mut ui, mut f, lbl, 13.0, 96.0, 32.0, bg, hv, UI_WHITE, 6.0):
+                    state.active_tab = tid
+
+        # Quick modal trigger
+        if ui_button_label(mut ui, mut f, "Modal +", 13.0, 84.0, 32.0, COL_ELEVATED, COL_BORDER, UI_WHITE, 6.0):
+            state.show_modal = !state.show_modal
+
+        # Live backend switcher
+        mut mode_bg: u32 = COL_ORANGE
+        mut mode_hv: u32 = 0xFFF97316
+        mut mode_txt = "CPU SIMD (Init...)"
+        if state.use_gpu:
+            mode_bg = COL_PURPLE
+            mode_hv = 0xFF8B5CF6
+            mode_txt = "GPU Compute"
+        else if state.gpu_ready:
+            mode_txt = "CPU SIMD"
+        if ui_button_label(mut ui, mut f, mode_txt, 13.0, 138.0, 32.0, mode_bg, mode_hv, UI_WHITE, 6.0):
+            if state.gpu_ready:
+                state.use_gpu = !state.use_gpu
+
+@ui
+fn kpi_cards_row(mut f: UiFont, state: StudioState):
+    acc = accent_color(state.accent_idx)
+    cards = [0, 1, 2, 3]
+    with ui.flow_right(14.0, 0.0):
+        @positional
+        loop cid in cards:
+            with ui.flow_down(6.0, 12.0):
+                if cid == 0:
+                    ui_text(mut ui, mut f, "COMPLETED TASKS", 11.0, COL_MUTED)
+                    val_s = ui.frame_arena.format("% / 10,000", state.completed_count)
+                    ui_text(mut ui, mut f, val_s, 20.0, UI_GREEN)
+                    ui_badge(mut ui, 170.0, 6.0, UI_GREEN, COL_BORDER, 0.0, 3.0)
+                else if cid == 1:
+                    ui_text(mut ui, mut f, "DIRTY TILES (LAST)", 11.0, COL_MUTED)
+                    val_s = ui.frame_arena.format("% tiles", state.last_dirty_tiles)
+                    ui_text(mut ui, mut f, val_s, 20.0, acc)
+                    ui_badge(mut ui, 170.0, 6.0, acc, COL_BORDER, 0.0, 3.0)
+                else if cid == 2:
+                    ui_text(mut ui, mut f, "GLYPH POOL SPANS", 11.0, COL_MUTED)
+                    val_s = ui.frame_arena.format("% recycled", state.pool_allocs)
+                    ui_text(mut ui, mut f, val_s, 20.0, COL_AMBER)
+                    ui_badge(mut ui, 170.0, 6.0, COL_AMBER, COL_BORDER, 0.0, 3.0)
+                else:
+                    ui_text(mut ui, mut f, "ACTIVE FRAMES", 11.0, COL_MUTED)
+                    val_s = ui.frame_arena.format("#%", state.frame_counter)
+                    ui_text(mut ui, mut f, val_s, 20.0, UI_WHITE)
+                    ui_badge(mut ui, 170.0, 6.0, COL_PURPLE, COL_BORDER, 0.0, 3.0)
+
+@ui
+fn controls_workspace(
+    mut f: UiFont,
+    mut state: StudioState,
+    mut filter_input: TextInputState,
+    mut pool: GlyphPool,
+    mut trie: DirtyBitTrie,
+):
+    acc = accent_color(state.accent_idx)
+    acc_h = accent_hover(state.accent_idx)
+
+    with ui.flow_right(28.0, 8.0):
+        # Left column: sliders + theme swatches
+        with ui.flow_down(12.0, 0.0):
+            ui_text(mut ui, mut f, "Interactive Parameters", 16.0, UI_WHITE)
+
+            r_lbl = ui.frame_arena.format("Brush Radius: % px", (state.brush_radius + 0.5) as i32)
+            ui_text(mut ui, mut f, r_lbl, 13.0, COL_MUTED)
+            nr = ui_slider(mut ui, 340.0, 22.0, state.brush_radius, 4.0, 96.0)
+            if nr != state.brush_radius:
+                state.brush_radius = nr
+                dirty_trie_mark(mut trie, 1)
+
+            op_lbl = ui.frame_arena.format("Layer Opacity: % pct", (state.opacity_pct + 0.5) as i32)
+            ui_text(mut ui, mut f, op_lbl, 13.0, COL_MUTED)
+            nop = ui_slider(mut ui, 340.0, 22.0, state.opacity_pct, 0.0, 100.0)
+            if nop != state.opacity_pct:
+                state.opacity_pct = nop
+                dirty_trie_mark(mut trie, 2)
+
+            sp_lbl = ui.frame_arena.format("Spring Stiffness: % N/m", (state.spring_stiffness + 0.5) as i32)
+            ui_text(mut ui, mut f, sp_lbl, 13.0, COL_MUTED)
+            nsp = ui_slider(mut ui, 340.0, 22.0, state.spring_stiffness, 40.0, 400.0)
+            if nsp != state.spring_stiffness:
+                state.spring_stiffness = nsp
+                dirty_trie_mark(mut trie, 3)
+
+            # Accent palette swatches
+            ui_text(mut ui, mut f, "Studio Accent Palette:", 13.0, COL_MUTED)
+            swatches = [0, 1, 2, 3]
+            with ui.flow_right(10.0, 0.0):
+                @positional
+                loop sw in swatches:
+                    scol = accent_color(sw)
+                    shov = accent_hover(sw)
+                    mut slbl = "Blue"
+                    if sw == 1:
+                        slbl = "Purple"
+                    else if sw == 2:
+                        slbl = "Teal"
+                    else if sw == 3:
+                        slbl = "Rose"
+                    if ui_button_label(mut ui, mut f, slbl, 13.0, 76.0, 32.0, scol, shov, UI_WHITE, 6.0):
+                        state.accent_idx = sw
+
+        # Right column: toggles, text input, and pool stress actions
+        with ui.flow_down(12.0, 0.0):
+            ui_text(mut ui, mut f, "Workspace Controls & Pool Stress", 16.0, UI_WHITE)
+
+            ui_text(mut ui, mut f, "Search / Tag Filter (click to edit):", 13.0, COL_MUTED)
+            _ = ui_text_input(mut ui, mut f, mut filter_input, 340.0, 34.0, 14.0)
+
+            naa = ui_checkbox(mut ui, mut f, "Subpixel SDF Anti-Aliasing", 14.0, state.aa_enabled)
+            if naa != state.aa_enabled:
+                state.aa_enabled = naa
+
+            nvs = ui_checkbox(mut ui, mut f, "VSync Frame Pacing", 14.0, state.vsync_enabled)
+            if nvs != state.vsync_enabled:
+                state.vsync_enabled = nvs
+
+            nheat = ui_checkbox(mut ui, mut f, "Show Dirty-Tile Damage Heat Map", 14.0, state.debug_heat)
+            if nheat != state.debug_heat:
+                state.debug_heat = nheat
+                ui_set_debug_damage(state.debug_heat)
+
+            with ui.flow_right(10.0, 0.0):
+                if ui_button_label(mut ui, mut f, "Complete +10", 13.0, 110.0, 34.0, UI_GREEN, 0xFF66BB6A, UI_WHITE, 6.0):
+                    if state.completed_count + 10 <= 10000:
+                        state.completed_count += 10
+                if ui_button_label(mut ui, mut f, "Recycle Glyph", 13.0, 118.0, 34.0, acc, acc_h, UI_WHITE, 6.0):
+                    sp = glyph_pool_alloc(mut pool, 14)
+                    glyph_pool_free(mut pool, sp)
+                    state.pool_allocs += 1
+                    dirty_trie_mark(mut trie, state.pool_allocs & 255)
+                if ui_button_label(mut ui, mut f, "Reset", 13.0, 88.0, 34.0, UI_RED, 0xFFFF5252, UI_WHITE, 6.0):
+                    state.completed_count = 1284
+                    state.brush_radius = 24.0
+                    state.opacity_pct = 88.0
+                    state.spring_stiffness = 180.0
+                    dirty_trie_clear(mut trie)
+
+@ui
+fn data_grid_workspace(
+    mut f: UiFont,
+    mut state: StudioState,
+    mut scroll: ScrollState,
+):
+    acc = accent_color(state.accent_idx)
+    top_row = (scroll.offset_y / scroll.row_h) as i32
+    with ui.flow_down(10.0, 8.0):
+        hdr = ui.frame_arena.format(
+            "Virtualized 10,000-Row Data Grid  |  Top Row: #%  |  Selected: #%",
+            top_row,
+            state.selected_row,
+        )
+        ui_text(mut ui, mut f, hdr, 15.0, UI_WHITE)
+
+        vr = ui_virtual_list_update(ui, mut scroll, 10000, 760.0, 340.0)
+        with ui.virtual_list(760.0, 340.0, vr):
+            mut r = vr.first
+            loop r < vr.end:
+                mut rcol = COL_SURFACE
+                if r == state.selected_row:
+                    rcol = COL_ROW_SEL
+                else if (r & 1) == 0:
+                    rcol = COL_ROW_ALT
+
+                mut status_s = "ACTIVE"
+                if (r % 5) == 0:
+                    status_s = "DONE"
+                else if (r % 7) == 0:
+                    status_s = "REVIEW"
+
+                row_txt = ui.frame_arena.format(
+                    "Row #%   |   Status: %   |   Priority: P%   |   Slot: %",
+                    r,
+                    status_s,
+                    (r & 3) + 1,
+                    r,
+                )
+                if ui_button_label(mut ui, mut f, row_txt, 13.0, 760.0, 28.0, rcol, acc, UI_WHITE, 0.0):
+                    state.selected_row = r
+                r += 1
+
+@ui
+fn inspector_workspace(
+    mut f: UiFont,
+    state: StudioState,
+    pool: GlyphPool,
+    trie: DirtyBitTrie,
+):
+    with ui.flow_down(10.0, 8.0):
+        ui_text(mut ui, mut f, "Architecture & Memory Telemetry Inspector", 16.0, UI_WHITE)
+
+        l1 = ui.frame_arena.format("State Struct Size (incl. 24B 2-slot header): % bytes", size_of(StudioState))
+        ui_text(mut ui, mut f, l1, 14.0, UI_GREEN)
+
+        l2 = ui.frame_arena.format("RegionMeta Size (incl. 32B inline copy_snap): % bytes", size_of(RegionMeta))
+        ui_text(mut ui, mut f, l2, 14.0, UI_WHITE)
+
+        l3 = ui.frame_arena.format(
+            "GlyphPool: % prims allocated | free_8=% free_16=% free_32=%",
+            pool.prims.count,
+            pool.free_8.len,
+            pool.free_16.len,
+            pool.free_32.len,
+        )
+        ui_text(mut ui, mut f, l3, 14.0, COL_AMBER)
+
+        mut trie_s = "CLEAN (0 dirty bits)"
+        if dirty_trie_any(trie):
+            trie_s = "DIRTY (bits set in L0/L1 bit-trie)"
+        l4 = ui.frame_arena.format("Spineless 2-Level DirtyBitTrie: %", trie_s)
+        ui_text(mut ui, mut f, l4, 14.0, UI_ACCENT)
+
+        l5 = ui.frame_arena.format(
+            "Tile Grid: % x % (% tiles, 32x32 px) | Last dirty: %",
+            ui.tiles.cols,
+            ui.tiles.rows,
+            ui.tiles.num_tiles,
+            state.last_dirty_tiles,
+        )
+        ui_text(mut ui, mut f, l5, 14.0, COL_MUTED)
+
+        l6 = ui.frame_arena.format(
+            "Selected Grid Row: #% | Brush: %px | Opacity: % pct",
+            state.selected_row,
+            (state.brush_radius + 0.5) as i32,
+            (state.opacity_pct + 0.5) as i32,
+        )
+        ui_text(mut ui, mut f, l6, 14.0, COL_MUTED)
+
+@ui(always)
+fn popup_modal_overlay(mut f: UiFont, mut state: StudioState):
+    if !state.show_modal:
+        return
+    # Dimmed fullscreen scrim (Layer 2, local_z = 0) + elevated modal card (Layer 2, local_z = 1)
+    # centered in the viewport; modal text & button are stamped on Layer 2 with higher local_z
+    # so per-tile `z_key` insertion sort always paints the modal cleanly on top of every panel.
+    card_w: f32 = 460.0
+    card_h: f32 = 170.0
+    card_x = (ui.win_w - card_w) * 0.5
+    card_y = (ui.win_h - card_h) * 0.5
+    ui_put_shape(
+        mut ui,
+        UiPrim(
+            x: 0.0,
+            y: 0.0,
+            w: ui.win_w,
+            h: ui.win_h,
+            clip_min_x: 0.0,
+            clip_min_y: 0.0,
+            clip_max_x: ui.win_w,
+            clip_max_y: ui.win_h,
+            color: 0xAA0A0C12,
+            prim_flags: PrimFlags.RoundedRect,
+            z_key: pack_z_key(2, 0, 0),
+            ..default
+        ),
+        0,
+        0.0,
+    )
+    ui_put_shape(
+        mut ui,
+        UiPrim(
+            x: card_x,
+            y: card_y,
+            w: card_w,
+            h: card_h,
+            clip_min_x: 0.0,
+            clip_min_y: 0.0,
+            clip_max_x: ui.win_w,
+            clip_max_y: ui.win_h,
+            color: COL_ELEVATED,
+            border_color: accent_color(state.accent_idx),
+            border_w: 2.0,
+            prim_flags: PrimFlags.RoundedRect | PrimFlags.Border,
+            z_key: pack_z_key(2, 0, 1),
+            ..default
+        ),
+        0,
+        12.0,
+    )
+    start_box = ui.boxes.count
+    with ui.center():
+        with ui.flow_down(12.0, 20.0):
+            ui_text(mut ui, mut f, "Z-Ordered Modal Overlay (Layer 2)", 18.0, UI_WHITE)
+            ui_text(mut ui, mut f, "Per-tile z_key insertion sort guarantees exact paint order.", 13.0, COL_MUTED)
+            if ui_button_label(mut ui, mut f, "Close Modal", 14.0, 140.0, 34.0, accent_color(state.accent_idx), accent_hover(state.accent_idx), UI_WHITE, 6.0):
+                state.show_modal = false
+    ui_stamp_boxes_z_layer(mut ui, start_box, 2)
+
+@ui
+fn studio_root(
+    mut f: UiFont,
+    mut state: StudioState,
+    mut filter_input: TextInputState,
+    mut scroll: ScrollState,
+    mut pool: GlyphPool,
+    mut trie: DirtyBitTrie,
+):
+    with ui.frame_arena.checkpoint():
+        with ui.flow_down(16.0, 20.0):
+            top_toolbar(mut f, mut state)
+            kpi_cards_row(mut f, state)
+
+            if state.active_tab == TAB_DASHBOARD:
+                controls_workspace(mut f, mut state, mut filter_input, mut pool, mut trie)
+            else if state.active_tab == TAB_CONTROLS:
+                controls_workspace(mut f, mut state, mut filter_input, mut pool, mut trie)
+            else if state.active_tab == TAB_DATAGRID:
+                data_grid_workspace(mut f, mut state, mut scroll)
+            else:
+                inspector_workspace(mut f, state, pool, trie)
+
+        popup_modal_overlay(mut f, mut state)
+
+# ---------------------------------------------------------------------------
+# Application Entry Point (`@offthread` event + render loop)
+# ---------------------------------------------------------------------------
+
+@offthread
+fn main():
+    _ = ui_frame_begin()
+    mut win = window_create("Neolang Zero-ID Reactive UI Studio Demo", 960, 620)
+    init_w = win.scaled_width() as u32
+    init_h = win.scaled_height() as u32
+    gpu_task = spawn init_gpu_bg(init_w, init_h, COL_BG)
+    mut gpu_pending = true
+    mut gpu_ready = false
+    mut g = Gpu(handle: 0, last_ticket: 0)
+    mut surf = GpuSurface(handle: 0)
+    mut gpu_r_slot = Vec[GpuRenderer]()
+
+    mut ui = ui_new(init_w, init_h, win.scale_factor() as f32)
+    mut font_atlas = ui_font_load_system()
+    mut cpu = cpu_renderer_new(init_w, init_h, COL_BG)
+    mut state = StudioState(debug_heat: ui_debug_damage(), ..default)
+    mut filter_input = text_input_new("status:active")
+    mut scroll = ScrollState(offset_y: 0.0, velocity_y: 0.0, row_h: 28.0)
+    mut pool = glyph_pool_new()
+    mut trie = dirty_trie_new(8)
+
+    mut first_frame = true
+    mut need_redraw = true
+    mut prev_w: u32 = 0
+    mut prev_h: u32 = 0
+    mut prev_use_gpu = state.use_gpu
+
+    loop win.is_open():
+        fi = win.poll_frame()
+        if fi.open == 0:
+            break
+        if win.is_escape_pressed() && !filter_input.focused:
+            if state.show_modal:
+                state.show_modal = false
+                need_redraw = true
+            else:
+                break
+
+        sw = fi.scaled_w
+        sh = fi.scaled_h
+        if sw <= 0 || sh <= 0:
+            if gpu_pending:
+                win.wait_for_event_timeout(16)
+            else:
+                win.wait_for_event()
+            continue
+
+        w_u32 = sw as u32
+        h_u32 = sh as u32
+
+        mut toggled = false
+        if gpu_pending:
+            match gpu_task.try_take():
+                Some(maybe_init):
+                    gpu_pending = false
+                    match maybe_init:
+                        Some(init):
+                            mut new_g = init.g
+                            mut new_r = init.gpu_r
+                            new_surf = new_g.surface_create(win.native_handle(), w_u32, h_u32)
+                            if new_surf.handle != 0:
+                                g = new_g
+                                surf = new_surf
+                                gpu_r_slot.push(new_r)
+                                gpu_ready = true
+                                state.gpu_ready = true
+                                state.use_gpu = true
+                                toggled = true
+                            else:
+                                gpu_renderer_free(mut new_r, mut new_g)
+                                new_g.gpu_destroy()
+                        None:
+                            _ = 0
+                None:
+                    _ = 0
+
+        scroll_evs = win.scroll_events()
+        pressed_ks = win.pressed_keys()
+        has_scroll = scroll_evs.len > 0
+        has_keys = pressed_ks.len > 0
+
+        if !filter_input.focused && win.is_space_pressed() && gpu_ready:
+            state.use_gpu = !state.use_gpu
+            toggled = true
+
+        scale = max(fi.scale, 1) as f32
+        scale_changed = scale != ui.dpi
+        resized = w_u32 != prev_w || h_u32 != prev_h || scale_changed
+        if scale_changed:
+            ui.dpi = scale
+            ui_font_reset_atlas(mut font_atlas)
+
+        mx = fi.mouse_x as f32
+        my = fi.mouse_y as f32
+        mdown = (fi.mouse_down & 1) != 0
+        mclick = (fi.mouse_pressed & 1) != 0
+
+        if !first_frame && !resized && !toggled && !need_redraw && !mclick && !mdown && !has_scroll && !has_keys && ui_idle_check(mut ui, mx, my, mclick):
+            if gpu_pending:
+                win.wait_for_event_timeout(16)
+            else:
+                win.wait_for_event()
+            continue
+
+        full_redraw = first_frame || resized || toggled
+        first_frame = false
+        need_redraw = false
+        prev_w = w_u32
+        prev_h = h_u32
+        prev_heat = state.debug_heat
+
+        _ = ui_frame_begin()
+        ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, mclick)
+        mut si: u64 = 0
+        loop si < scroll_evs.len:
+            ev = scroll_evs[si]
+            ui_feed_scroll(mut ui, ev.delta_y, ev.precise)
+            si += 1
+        shift = win.is_key_down(KeyCode.Shift)
+        mut ki: u64 = 0
+        loop ki < pressed_ks.len:
+            ui_feed_key(mut ui, pressed_ks[ki] as i32, shift)
+            ki += 1
+
+        if full_redraw:
+            tile_grid_mark_all_dirty(mut ui.tiles)
+
+        state.frame_counter += 1
+        studio_root(mut font_atlas, mut state, mut filter_input, mut scroll, mut pool, mut trie)
+
+        if ui_frame_begin() != 0:
+            switched_backend = state.use_gpu != prev_use_gpu || state.debug_heat != prev_heat
+            ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, false)
+            if full_redraw || switched_backend:
+                tile_grid_mark_all_dirty(mut ui.tiles)
+            studio_root(mut font_atlas, mut state, mut filter_input, mut scroll, mut pool, mut trie)
+            _ = ui_frame_begin()
+        else if state.use_gpu != prev_use_gpu:
+            tile_grid_mark_all_dirty(mut ui.tiles)
+
+        prev_use_gpu = state.use_gpu
+        ui_end_frame(mut ui)
+        state.last_dirty_tiles = ui.tiles.dirty_list.len as u32
+
+        if state.use_gpu && gpu_ready:
+            drawn = gpu_render_and_present_with_atlas(
+                mut gpu_r_slot[0], mut g, surf, ui.tiles, ui.prims,
+                font_atlas.atlas.as_slice(), font_atlas.atlas_gen,
+            )
+            if drawn > 0:
+                if g.last_ticket == 0:
+                    need_redraw = true
+                else:
+                    win.mark_presented(w_u32 as i32, h_u32 as i32)
+        else:
+            rendered = cpu_render_dirty_tiles_with_atlas(
+                mut cpu, ui.tiles, ui.prims,
+                font_atlas.atlas.as_slice(),
+            )
+            if rendered > 0:
+                if gpu_ready:
+                    gpu_present_cpu_pixels(mut gpu_r_slot[0], mut g, surf, cpu.pixels.as_slice(), w_u32, h_u32)
+                    if g.last_ticket == 0:
+                        need_redraw = true
+                    else:
+                        win.mark_presented(w_u32 as i32, h_u32 as i32)
+                else:
+                    mut fb = win.framebuffer_slice()
+                    px = cpu.pixels.as_slice()
+                    total_px = (w_u32 * h_u32) as i32
+                    if fb.len >= (total_px as u64) && px.len >= (total_px as u64):
+                        simd loop i in (0 as i32)..total_px:
+                            fb[i] = px[i]
+                    win.present()
+
+        if !need_redraw:
+            tile_grid_clear_dirty(mut ui.tiles)
+
+        if !(resized && gpu_ready):
+            if need_redraw || gpu_pending:
+                win.wait_for_event_timeout(16)
+            else if resized || mdown || has_scroll:
+                win.wait_for_vsync()
+            else:
+                win.wait_for_event()
+
+    ui_font_destroy(mut font_atlas)
+    if gpu_ready:
+        gpu_renderer_free(mut gpu_r_slot[0], mut g)
+        g.wait_idle()
+        destroy_surface(surf)
+        g.gpu_destroy()
+    else if gpu_pending:
+        gpu_task.cancel()
+    win.close()
