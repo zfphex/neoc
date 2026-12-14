@@ -704,7 +704,6 @@ pub enum StmtKind {
         is_simd: bool,
         is_stream: bool,
         stream_unfenced: bool,
-        is_positional: bool,
         uniform_skip: bool,
         simd_width: u8,
         simd_unroll: u8,

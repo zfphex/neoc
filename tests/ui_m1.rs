@@ -7,22 +7,17 @@ use neoc::link::{CodeBuf, jit::JitMemory, link_functions_full};
 use neoc::opt::{OptScratch, run_ir_opts};
 use neoc::regalloc::{RegAllocScratch, RegAllocation, TargetDesc, allocate_regs, plan_frame};
 use neoc::runtime::{
-    NEO_UI_DIRTY_MASK, NeoTableHeader, TABLE_COL_PTRS_OFFSET, TABLE_DIRTY_COLS_OFFSET,
-    TABLE_REGION_MASK_OFFSET, TABLE_STRUCT_EPOCH_OFFSET, rt_table_clear, rt_table_drop,
-    rt_table_new, rt_table_push_row, rt_triple_drop, rt_triple_front_ptr, rt_triple_new_table,
-    rt_triple_publish, rt_triple_swap, rt_ui_dirty_mask_take,
+    NeoTableHeader, TABLE_COL_PTRS_OFFSET, TABLE_DIRTY_COLS_OFFSET, TABLE_STRUCT_EPOCH_OFFSET,
+    rt_table_clear, rt_table_drop, rt_table_new, rt_table_push_row, rt_triple_drop,
+    rt_triple_front_ptr, rt_triple_new_table, rt_triple_publish, rt_triple_swap,
 };
 
 #[test]
 fn test_table_dirty_header_and_triple_buffer_propagation() {
     assert_eq!(TABLE_DIRTY_COLS_OFFSET, 24);
     assert_eq!(TABLE_STRUCT_EPOCH_OFFSET, 32);
-    assert_eq!(TABLE_REGION_MASK_OFFSET, 40);
-    assert_eq!(TABLE_COL_PTRS_OFFSET, 48);
-    assert_eq!(std::mem::size_of::<NeoTableHeader>(), 48);
-
-    // Clear any leftover bits from other tests
-    let _ = rt_ui_dirty_mask_take();
+    assert_eq!(TABLE_COL_PTRS_OFFSET, 40);
+    assert_eq!(std::mem::size_of::<NeoTableHeader>(), 40);
 
     let elem_sizes = [4u32, 4u32];
     let tbl = rt_table_new(2, elem_sizes.as_ptr(), 4);
@@ -30,10 +25,7 @@ fn test_table_dirty_header_and_triple_buffer_propagation() {
         let hdr = &mut *(tbl as *mut NeoTableHeader);
         assert_eq!(hdr.dirty_cols, !0u64);
         assert_eq!(hdr.struct_epoch, 1);
-        assert_eq!(hdr.region_mask.load(Ordering::Relaxed), 0);
 
-        // Register region bit 5 and clear dirty_cols
-        hdr.region_mask.store(1u64 << 5, Ordering::Relaxed);
         hdr.dirty_cols = 0;
 
         let row = [1.0f32, 2.0f32];
@@ -42,28 +34,20 @@ fn test_table_dirty_header_and_triple_buffer_propagation() {
 
         assert_eq!(hdr.struct_epoch, 2);
         assert_eq!(hdr.dirty_cols, !0u64);
-        assert_ne!(NEO_UI_DIRTY_MASK.load(Ordering::Relaxed) & (1u64 << 5), 0);
 
-        let _ = rt_ui_dirty_mask_take();
         hdr.dirty_cols = 0;
         rt_table_clear(tbl);
         assert_eq!(hdr.struct_epoch, 3);
         assert_eq!(hdr.dirty_cols, !0u64);
-        assert_ne!(NEO_UI_DIRTY_MASK.load(Ordering::Relaxed) & (1u64 << 5), 0);
     }
     rt_table_drop(tbl);
 
-    // Verify TripleBuffer[Table[T]].swap() marks all columns dirty and propagates region_mask
-    let _ = rt_ui_dirty_mask_take();
+    // Verify TripleBuffer[Table[T]].swap() marks all columns dirty and bumps struct_epoch
     let t0 = rt_table_new(2, elem_sizes.as_ptr(), 4);
     let t1 = rt_table_new(2, elem_sizes.as_ptr(), 4);
     let t2 = rt_table_new(2, elem_sizes.as_ptr(), 4);
     let tb = rt_triple_new_table(t0, t1, t2);
     unsafe {
-        let front = rt_triple_front_ptr(tb);
-        let fh = &mut *(front as *mut NeoTableHeader);
-        fh.region_mask.store(1u64 << 11, Ordering::Relaxed);
-
         rt_triple_publish(tb);
         let swapped = rt_triple_swap(tb);
         assert_eq!(swapped, 1);
@@ -71,8 +55,6 @@ fn test_table_dirty_header_and_triple_buffer_propagation() {
         let new_front = rt_triple_front_ptr(tb);
         let nfh = &*(new_front as *const NeoTableHeader);
         assert_eq!(nfh.dirty_cols, !0u64);
-        assert_ne!(nfh.region_mask.load(Ordering::Relaxed) & (1u64 << 11), 0);
-        assert_ne!(NEO_UI_DIRTY_MASK.load(Ordering::Relaxed) & (1u64 << 11), 0);
     }
     rt_triple_drop(tb);
 }

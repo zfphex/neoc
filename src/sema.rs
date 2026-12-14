@@ -320,45 +320,6 @@ impl CodegenContracts {
     }
 }
 
-/// Loop identity provenance inferred for `@ui` reactive lowering.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum UiLoopProvenance {
-    TableRows { sparse_eligible: bool },
-    HandleVec,
-    Positional,
-}
-
-/// Per-function UI region & reactive-island metadata (reused in `SemaScratch`).
-#[derive(Clone, Debug, Default)]
-pub struct UiRegionPlan {
-    /// Total static box count emitted directly by this function body.
-    pub static_box_count: u32,
-    /// Per-statement effective `@state` field read mask `(stmt_id, state_local, mask)`.
-    pub stmt_read_masks: Vec<(StmtId, LocalId, u64)>,
-    /// Per-loop identity provenance `(loop_stmt_id, provenance)`.
-    pub loop_provenance: Vec<(StmtId, UiLoopProvenance)>,
-    /// Union of all `@state` field bits read anywhere in this function.
-    pub fn_state_read_mask: u64,
-    /// Union of all `Table[T]` column bits read anywhere in this function.
-    pub fn_table_read_mask: u64,
-}
-
-impl UiRegionPlan {
-    pub fn clear(&mut self) {
-        self.static_box_count = 0;
-        self.stmt_read_masks.clear();
-        self.loop_provenance.clear();
-        self.fn_state_read_mask = 0;
-        self.fn_table_read_mask = 0;
-    }
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum UiFnKind {
-    Reactive,
-    Always,
-}
-
 #[derive(Clone, Debug)]
 pub struct FnSig {
     pub id: FnId,
@@ -373,8 +334,6 @@ pub struct FnSig {
     pub is_inline_always: bool,
     pub is_offthread: bool,
     pub requires_offthread: bool,
-    pub ui_kind: Option<UiFnKind>,
-    pub has_implicit_ui: bool,
     pub inline_body: Option<std::sync::Arc<InlineBody>>,
     pub profile_tag: Option<String>,
     pub test_name: Option<String>,
@@ -1630,47 +1589,6 @@ impl ProgramIndex {
                     if gpu_stage.is_some() {
                         self.has_gpu_fns = true;
                     }
-                    let ui_kind =
-                        extract_ui_fn_kind(&hdr.attrs, &self.interner, hdr.header_span, diags);
-                    let mut has_implicit_ui = false;
-                    if ui_kind.is_some() {
-                        if gpu_stage.is_some() || test_name.is_some() || bench_name.is_some() {
-                            diags.error(
-                                hdr.header_span,
-                                "ui.attr",
-                                "`@ui` cannot be combined with `@gpu`, `@test`, or `@bench`",
-                            );
-                        }
-                        let ui_sym = self.interner.intern("ui");
-                        let ui_type_sym = self.interner.intern("Ui");
-                        let ui_ty_opt = self
-                            .type_by_name
-                            .get(&ui_type_sym)
-                            .copied()
-                            .or_else(|| {
-                                self.pkg_types
-                                    .iter()
-                                    .find(|((_, sym), _)| *sym == ui_type_sym)
-                                    .map(|(_, &tid)| tid)
-                            });
-                        let has_explicit_ui = params.first().is_some_and(|p| {
-                            p.name == ui_sym || ui_ty_opt.is_some_and(|ut| p.ty == ut)
-                        });
-                        if !has_explicit_ui && owner_type.is_none() {
-                            if let Some(ui_ty) = ui_ty_opt {
-                                params.insert(
-                                    0,
-                                    ParamSig {
-                                        mode: ParamMode::Mut,
-                                        name: ui_sym,
-                                        ty: ui_ty,
-                                        span: hdr.header_span,
-                                    },
-                                );
-                                has_implicit_ui = true;
-                            }
-                        }
-                    }
                     let allow_set_collision =
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
                     let is_inline_always =
@@ -1805,8 +1723,6 @@ impl ProgramIndex {
                         is_inline_always,
                         is_offthread,
                         requires_offthread,
-                        ui_kind,
-                        has_implicit_ui,
                         inline_body,
                         profile_tag,
                         test_name,
@@ -1919,8 +1835,6 @@ impl ProgramIndex {
                             is_inline_always: false,
                             is_offthread: false,
                             requires_offthread: false,
-                            ui_kind: None,
-                            has_implicit_ui: false,
                             inline_body: None,
                             profile_tag: None,
                             test_name: None,
@@ -4672,35 +4586,6 @@ fn extract_codegen_contracts(
     c
 }
 
-fn extract_ui_fn_kind(
-    attrs: &[Attr],
-    interner: &Interner,
-    span: Span,
-    diags: &mut DiagBag,
-) -> Option<UiFnKind> {
-    for a in attrs {
-        if interner.resolve(a.name) == "ui" {
-            if a.args.is_empty() {
-                return Some(UiFnKind::Reactive);
-            }
-            if a.args.len() == 1 {
-                if let AttrArg::Ident(id) = &a.args[0] {
-                    if interner.resolve(*id) == "always" {
-                        return Some(UiFnKind::Always);
-                    }
-                }
-            }
-            diags.error(
-                span,
-                "ui.attr",
-                "`@ui` accepts either no arguments or `@ui(always)`",
-            );
-            return Some(UiFnKind::Reactive);
-        }
-    }
-    None
-}
-
 fn extract_gpu_stage(
     attrs: &[Attr],
     interner: &Interner,
@@ -5484,10 +5369,6 @@ pub struct TypedBody {
     pub comptime_strs: Vec<String>,
     /// Hoisted UI dirty write barriers: `(after_stmt, root_local, table_col_mask)`.
     pub ui_dirty_barriers: Vec<(StmtId, LocalId, u64)>,
-    /// Implicit `ui` local injected as arg 0 for calls to `@ui` functions with `has_implicit_ui`.
-    pub implicit_ui_args: Vec<(ExprId, LocalId)>,
-    /// Per-function reactive UI plan (box counts, reactive-island read masks, loop provenance).
-    pub ui_plan: UiRegionPlan,
     /// Static unrolling plans for `loop field in fields_of(...):` (`refl.unroll`).
     pub fields_of_plans: Vec<FieldsOfPlan>,
 }
@@ -5512,8 +5393,6 @@ impl TypedBody {
         self.simd_plans.clear();
         self.comptime_strs.clear();
         self.ui_dirty_barriers.clear();
-        self.implicit_ui_args.clear();
-        self.ui_plan.clear();
         self.fields_of_plans.clear();
     }
 
@@ -14447,22 +14326,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             None => ResolvedCall::DirectFn(fid),
         };
 
-        let mut implicit_ui_shift = 0usize;
-        if ufcs_recv.is_none()
-            && target_sig.has_implicit_ui
-            && args.len() + 1 == target_sig.params.len()
-        {
-            if let Some(ui_sym) = self.index.interner.lookup("ui") {
-                if let Some(ui_lid) = self.lookup_local(ui_sym) {
-                    let ui_ty = self.out.locals[ui_lid.0 as usize].ty;
-                    if ui_ty == target_sig.params[0].ty {
-                        self.out.implicit_ui_args.push((eid, ui_lid));
-                        implicit_ui_shift = 1;
-                    }
-                }
-            }
-        }
-        let total_args = args.len() + usize::from(ufcs_recv.is_some()) + implicit_ui_shift;
+        let total_args = args.len() + usize::from(ufcs_recv.is_some());
         if total_args != target_sig.params.len() {
             let fn_name = self.index.interner.resolve(target_sig.name);
             let exp = target_sig.params.len();
@@ -14494,7 +14358,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let a = args[i - n_recv];
                 (a.expr, a.span)
             };
-            let param = target_sig.params.get(i + implicit_ui_shift);
+            let param = target_sig.params.get(i);
             let pt = param.map(|p| p.ty);
             let at = if ufcs_recv == Some(aexpr) {
                 self.out.expr_types[aexpr.0 as usize]

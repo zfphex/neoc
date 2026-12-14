@@ -535,12 +535,11 @@ pub extern "C" fn rt_ui_frame_begin() -> u64 {
     ui_dirty_mask_take_fast()
 }
 
-/// Byte offsets of UI dirty-tracking fields inside `NeoTableHeader`.
+/// Byte offsets of dirty-tracking fields inside `NeoTableHeader`.
 pub const TABLE_DIRTY_COLS_OFFSET: usize = 24;
 pub const TABLE_STRUCT_EPOCH_OFFSET: usize = 32;
-pub const TABLE_REGION_MASK_OFFSET: usize = 40;
 /// Byte offset of the inline trailing `[*mut u8; num_cols]` column-pointer array inside `NeoTableHeader`.
-pub const TABLE_COL_PTRS_OFFSET: usize = 48;
+pub const TABLE_COL_PTRS_OFFSET: usize = 40;
 
 #[repr(C)]
 pub struct NeoTableHeader {
@@ -551,14 +550,12 @@ pub struct NeoTableHeader {
     pub cold: *mut NeoTableCold, // offset 16
     pub dirty_cols: u64,         // offset 24
     pub struct_epoch: u64,       // offset 32
-    pub region_mask: AtomicU64,  // offset 40
-    // offset 48: inline trailing `[*mut u8; num_cols]`
+    // offset 40: inline trailing `[*mut u8; num_cols]`
 }
 
 const _: () = assert!(std::mem::size_of::<NeoTableHeader>() == TABLE_COL_PTRS_OFFSET);
 const _: () = assert!(std::mem::offset_of!(NeoTableHeader, dirty_cols) == TABLE_DIRTY_COLS_OFFSET);
 const _: () = assert!(std::mem::offset_of!(NeoTableHeader, struct_epoch) == TABLE_STRUCT_EPOCH_OFFSET);
-const _: () = assert!(std::mem::offset_of!(NeoTableHeader, region_mask) == TABLE_REGION_MASK_OFFSET);
 
 pub struct NeoTableCold {
     pub free_head: u32,
@@ -647,7 +644,6 @@ pub extern "C" fn rt_table_new(
                 cold,
                 dirty_cols: !0u64,
                 struct_epoch: 1,
-                region_mask: AtomicU64::new(0),
             },
         );
         raw
@@ -722,8 +718,6 @@ pub extern "C" fn rt_table_clear(tbl: *mut u8) {
         t.count = 0;
         t.dirty_cols = !0u64;
         t.struct_epoch = t.struct_epoch.wrapping_add(1);
-        let rmask = t.region_mask.load(Ordering::Relaxed);
-        ui_dirty_mask_or_fast(rmask);
         let cold = &mut *t.cold;
         cold.slots.clear();
         cold.dense_to_slot.clear();
@@ -762,8 +756,6 @@ unsafe fn table_push_row_inner(
         hdr.count += 1;
         hdr.dirty_cols = !0u64;
         hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
-        let rmask = hdr.region_mask.load(Ordering::Relaxed);
-        ui_dirty_mask_or_fast(rmask);
         let (slot_idx, generation) = if force_alloc_slot {
             table_alloc_slot_for_dense(cold, idx as u32)
         } else {
@@ -856,8 +848,6 @@ pub extern "C" fn rt_table_destroy_handle(tbl: *mut u8, handle: u64) -> u8 {
         hdr.count -= 1;
         hdr.dirty_cols = !0u64;
         hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
-        let rmask = hdr.region_mask.load(Ordering::Relaxed);
-        ui_dirty_mask_or_fast(rmask);
         cold.slots[slot_idx as usize].generation = generation.wrapping_add(1);
         cold.slots[slot_idx as usize].dense_idx = cold.free_head;
         cold.free_head = slot_idx;
@@ -893,8 +883,6 @@ pub extern "C" fn rt_table_append(dst_tbl: *mut u8, src_tbl: *mut u8) {
         hdr.count += s_count;
         hdr.dirty_cols = !0u64;
         hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
-        let rmask = hdr.region_mask.load(Ordering::Relaxed);
-        ui_dirty_mask_or_fast(rmask);
     }
 }
 
@@ -1575,22 +1563,11 @@ pub extern "C" fn rt_triple_swap(ptr: *mut u8) -> u8 {
         let new_front = prev & 0x3;
         tb.front_idx.0.set(new_front);
         if tb.is_table {
-            let old_tbl = tb.slots[cur_front as usize].ptr;
             let new_tbl = tb.slots[new_front as usize].ptr;
             if !new_tbl.is_null() {
                 let nh = &mut *(new_tbl as *mut NeoTableHeader);
-                let mut rmask = nh.region_mask.load(Ordering::Relaxed);
-                if !old_tbl.is_null() {
-                    let oh = &*(old_tbl as *const NeoTableHeader);
-                    let omask = oh.region_mask.load(Ordering::Relaxed);
-                    if omask != 0 {
-                        rmask |= omask;
-                        nh.region_mask.fetch_or(omask, Ordering::Relaxed);
-                    }
-                }
                 nh.dirty_cols = !0u64;
                 nh.struct_epoch = nh.struct_epoch.wrapping_add(1);
-                ui_dirty_mask_or_fast(rmask);
             }
         }
         1

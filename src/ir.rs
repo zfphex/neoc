@@ -331,24 +331,8 @@ pub enum Op {
         ptr: ValueId,
         offset: i32,
     },
-    /// Inline acquire 32-bit atomic load from `[ptr + offset]` (`mov` / `ldar`).
-    LoadAcquire32 {
-        ptr: ValueId,
-        offset: i32,
-    },
-    /// Inline acquire 64-bit atomic load from `[ptr + offset]` (`mov` / `ldar`).
-    LoadAcquire64 {
-        ptr: ValueId,
-        offset: i32,
-    },
     /// Inline relaxed 64-bit atomic store to `[ptr + offset]` (`mov` / `str`).
     StoreRelaxed64 {
-        ptr: ValueId,
-        offset: i32,
-        val: ValueId,
-    },
-    /// Inline release 32-bit atomic store to `[ptr + offset]` (`mov` / `stlr`).
-    StoreRelease32 {
         ptr: ValueId,
         offset: i32,
         val: ValueId,
@@ -361,12 +345,6 @@ pub enum Op {
     },
     /// Inline relaxed 64-bit atomic bitwise-OR into `[ptr + offset]` (`lock or` / `stset`).
     AtomicOrRelaxed64 {
-        ptr: ValueId,
-        offset: i32,
-        val: ValueId,
-    },
-    /// Inline acquire-release 64-bit atomic bitwise-OR into `[ptr + offset]` (`lock or` / `ldsetal`).
-    AtomicOrAcqRel64 {
         ptr: ValueId,
         offset: i32,
         val: ValueId,
@@ -503,9 +481,6 @@ pub enum CallConv {
     #[default]
     Default,
     ExternC,
-    /// UI widget convention: tree-invariant params 0 & 1 (`ui`, `frame_ctx`) pinned to
-    /// `R15/R14` (x86-64) or `X28/X27` (AArch64); user params (`idx >= 2`) start at `gp_args[0]`/`fp_args[0]`.
-    Ui,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -774,8 +749,6 @@ impl IrFunc {
             | Op::FloatCast(a)
             | Op::Load { ptr: a, .. }
             | Op::LoadRelaxed64 { ptr: a, .. }
-            | Op::LoadAcquire32 { ptr: a, .. }
-            | Op::LoadAcquire64 { ptr: a, .. }
             | Op::MemZero { dst: a, .. }
             | Op::VLoad { ptr: a, .. }
             | Op::VLoadExtend { ptr: a, .. }
@@ -823,10 +796,8 @@ impl IrFunc {
             | Op::FCmp(_, a, b)
             | Op::Store { ptr: a, val: b, .. }
             | Op::StoreRelaxed64 { ptr: a, val: b, .. }
-            | Op::StoreRelease32 { ptr: a, val: b, .. }
             | Op::StoreRelease64 { ptr: a, val: b, .. }
             | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
-            | Op::AtomicOrAcqRel64 { ptr: a, val: b, .. }
             | Op::AtomicOrIfUnsetRelaxed64 { ptr: a, val: b, .. }
             | Op::AtomicSwapIfNonZeroRelaxed64 { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
@@ -1623,20 +1594,15 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: slot_addr must produce Ptr"));
             }
         }
-        Op::Load { ptr, .. }
-        | Op::LoadRelaxed64 { ptr, .. }
-        | Op::LoadAcquire32 { ptr, .. }
-        | Op::LoadAcquire64 { ptr, .. } => {
+        Op::Load { ptr, .. } | Op::LoadRelaxed64 { ptr, .. } => {
             if func.val_ty(ptr) != IrType::Ptr {
                 return Err(format!("bb{bi}: load ptr must have type Ptr"));
             }
         }
         Op::Store { ptr, .. }
         | Op::StoreRelaxed64 { ptr, .. }
-        | Op::StoreRelease32 { ptr, .. }
         | Op::StoreRelease64 { ptr, .. }
         | Op::AtomicOrRelaxed64 { ptr, .. }
-        | Op::AtomicOrAcqRel64 { ptr, .. }
         | Op::AtomicOrIfUnsetRelaxed64 { ptr, .. }
         | Op::AtomicSwapIfNonZeroRelaxed64 { ptr, .. } => {
             if func.val_ty(ptr) != IrType::Ptr {
@@ -2123,10 +2089,7 @@ fn interp_call(
                     Op::DataAddr(did) => data_addrs[did.0 as usize],
                     Op::FnAddr(fid) => fid as i64,
                     Op::RuntimeDataAddr(rd) => rd.addr() as i64,
-                    Op::Load { ptr, offset }
-                    | Op::LoadRelaxed64 { ptr, offset }
-                    | Op::LoadAcquire32 { ptr, offset }
-                    | Op::LoadAcquire64 { ptr, offset } => {
+                    Op::Load { ptr, offset } | Op::LoadRelaxed64 { ptr, offset } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let sz = inst.ty.byte_size() as usize;
                         if addr + sz <= mem.len() {
@@ -2139,7 +2102,6 @@ fn interp_call(
                     }
                     Op::Store { ptr, offset, val }
                     | Op::StoreRelaxed64 { ptr, offset, val }
-                    | Op::StoreRelease32 { ptr, offset, val }
                     | Op::StoreRelease64 { ptr, offset, val } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let sz = func.val_ty(val).byte_size() as usize;
@@ -2149,8 +2111,7 @@ fn interp_call(
                         }
                         0
                     }
-                    Op::AtomicOrRelaxed64 { ptr, offset, val }
-                    | Op::AtomicOrAcqRel64 { ptr, offset, val } => {
+                    Op::AtomicOrRelaxed64 { ptr, offset, val } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let bits = vals[val.0 as usize] as u64;
                         if addr + 8 <= mem.len() {

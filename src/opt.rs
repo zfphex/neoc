@@ -1501,13 +1501,9 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                 && matches!(
                     op,
                     Op::Store { .. }
-                        | Op::LoadAcquire32 { .. }
-                        | Op::LoadAcquire64 { .. }
                         | Op::StoreRelaxed64 { .. }
-                        | Op::StoreRelease32 { .. }
                         | Op::StoreRelease64 { .. }
                         | Op::AtomicOrRelaxed64 { .. }
-                        | Op::AtomicOrAcqRel64 { .. }
                     | Op::AtomicOrIfUnsetRelaxed64 { .. }
                     | Op::AtomicSwapIfNonZeroRelaxed64 { .. }
                         | Op::Memcpy { .. }
@@ -2730,13 +2726,9 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::CallRet(_)
                     | Op::Store { .. }
                     | Op::LoadRelaxed64 { .. }
-                    | Op::LoadAcquire32 { .. }
-                    | Op::LoadAcquire64 { .. }
                     | Op::StoreRelaxed64 { .. }
-                    | Op::StoreRelease32 { .. }
                     | Op::StoreRelease64 { .. }
                     | Op::AtomicOrRelaxed64 { .. }
-                    | Op::AtomicOrAcqRel64 { .. }
                     | Op::AtomicOrIfUnsetRelaxed64 { .. }
                     | Op::AtomicSwapIfNonZeroRelaxed64 { .. }
                     | Op::VStore { .. }
@@ -2866,20 +2858,7 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
             ptr: r(ptr),
             offset,
         },
-        Op::LoadAcquire32 { ptr, offset } => Op::LoadAcquire32 {
-            ptr: r(ptr),
-            offset,
-        },
-        Op::LoadAcquire64 { ptr, offset } => Op::LoadAcquire64 {
-            ptr: r(ptr),
-            offset,
-        },
         Op::StoreRelaxed64 { ptr, offset, val } => Op::StoreRelaxed64 {
-            ptr: r(ptr),
-            offset,
-            val: r(val),
-        },
-        Op::StoreRelease32 { ptr, offset, val } => Op::StoreRelease32 {
             ptr: r(ptr),
             offset,
             val: r(val),
@@ -2890,11 +2869,6 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
             val: r(val),
         },
         Op::AtomicOrRelaxed64 { ptr, offset, val } => Op::AtomicOrRelaxed64 {
-            ptr: r(ptr),
-            offset,
-            val: r(val),
-        },
-        Op::AtomicOrAcqRel64 { ptr, offset, val } => Op::AtomicOrAcqRel64 {
             ptr: r(ptr),
             offset,
             val: r(val),
@@ -3169,20 +3143,7 @@ fn clone_callee_op(
             ptr: m(ptr),
             offset,
         },
-        Op::LoadAcquire32 { ptr, offset } => Op::LoadAcquire32 {
-            ptr: m(ptr),
-            offset,
-        },
-        Op::LoadAcquire64 { ptr, offset } => Op::LoadAcquire64 {
-            ptr: m(ptr),
-            offset,
-        },
         Op::StoreRelaxed64 { ptr, offset, val } => Op::StoreRelaxed64 {
-            ptr: m(ptr),
-            offset,
-            val: m(val),
-        },
-        Op::StoreRelease32 { ptr, offset, val } => Op::StoreRelease32 {
             ptr: m(ptr),
             offset,
             val: m(val),
@@ -3193,11 +3154,6 @@ fn clone_callee_op(
             val: m(val),
         },
         Op::AtomicOrRelaxed64 { ptr, offset, val } => Op::AtomicOrRelaxed64 {
-            ptr: m(ptr),
-            offset,
-            val: m(val),
-        },
-        Op::AtomicOrAcqRel64 { ptr, offset, val } => Op::AtomicOrAcqRel64 {
             ptr: m(ptr),
             offset,
             val: m(val),

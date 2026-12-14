@@ -1486,13 +1486,7 @@ pub fn emit_x64_with_mode(
         let mut gp_i = 0usize;
         let mut fp_i = 0usize;
         let mut pos = 0usize;
-        let is_ui_cc = func.call_conv == CallConv::Ui;
-        let ui_pinned = target.ui_pinned_gp();
-        for (pidx, &pv) in func.block_params[entry.params_range()].iter().enumerate() {
-            if is_ui_cc && pidx < 2 {
-                pre_prologue_alloc_locs[pv.0 as usize] = Loc::Reg(PReg(ui_pinned[pidx]));
-                continue;
-            }
+        for &pv in &func.block_params[entry.params_range()] {
             let ty = func.val_ty(pv);
             if cfg!(windows) {
                 match TargetDesc::reg_class(ty) {
@@ -1537,15 +1531,9 @@ pub fn emit_x64_with_mode(
         let mut fp_i = 0usize;
         let mut pos = 0usize;
         let mut stack_i = 0i32;
-        let is_ui_cc = func.call_conv == CallConv::Ui;
-        let ui_pinned = target.ui_pinned_gp();
-        for (pidx, &pv) in func.block_params[entry.params_range()].iter().enumerate() {
+        for &pv in &func.block_params[entry.params_range()] {
             let dst = alloc.loc(pv);
             let ty = func.val_ty(pv);
-            if is_ui_cc && pidx < 2 {
-                tmp_copies.push((dst, Loc::Reg(PReg(ui_pinned[pidx])), ty));
-                continue;
-            }
             if cfg!(windows) {
                 let cls = match TargetDesc::reg_class(ty) {
                     Some(c) => c,
@@ -1731,25 +1719,33 @@ pub fn emit_x64_with_mode(
                         buf,
                     );
                     tmp_copies.clear();
-                    if inst.dst != ValueId::NONE {
+                    let mut gp_i = 0usize;
+                    let mut fp_i = 0usize;
+                    let ret0_loc = match TargetDesc::reg_class(inst.ty) {
+                        Some(RegClass::Gp) => {
+                            let r = PReg(target.gp_rets[gp_i]);
+                            gp_i += 1;
+                            if inst.dst != ValueId::NONE && cur_alloc.loc(inst.dst) != Loc::None {
+                                let gr = Gpr(r.0);
+                                match inst.ty {
+                                    IrType::I8 => X64Enc::new(buf).movzx_r8(gr, gr),
+                                    IrType::I16 => X64Enc::new(buf).movzx_r16(gr, gr),
+                                    _ => {}
+                                }
+                            }
+                            Loc::Reg(r)
+                        }
+                        Some(RegClass::Fp) => {
+                            let r = PReg(target.fp_rets[fp_i]);
+                            fp_i += 1;
+                            Loc::Reg(r)
+                        }
+                        None => Loc::None,
+                    };
+                    if inst.dst != ValueId::NONE && ret0_loc != Loc::None {
                         let dst_loc = cur_alloc.loc(inst.dst);
                         if dst_loc != Loc::None {
-                            let ret_loc = match TargetDesc::reg_class(inst.ty) {
-                                Some(RegClass::Gp) => {
-                                    let r = Gpr(target.gp_ret);
-                                    match inst.ty {
-                                        IrType::I8 => X64Enc::new(buf).movzx_r8(r, r),
-                                        IrType::I16 => X64Enc::new(buf).movzx_r16(r, r),
-                                        _ => {}
-                                    }
-                                    Loc::Reg(PReg(target.gp_ret))
-                                }
-                                Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
-                                None => Loc::None,
-                            };
-                            if ret_loc != Loc::None {
-                                tmp_copies.push((dst_loc, ret_loc, inst.ty));
-                            }
+                            tmp_copies.push((dst_loc, ret0_loc, inst.ty));
                         }
                     }
                     ii = scan;
@@ -1759,24 +1755,26 @@ pub fn emit_x64_with_mode(
                             ii += 1;
                             continue;
                         }
-                        let Op::CallRet(idx) = rinst.op else {
+                        let Op::CallRet(_) = rinst.op else {
                             break;
                         };
-                        if !fused_skip[ii] && rinst.dst != ValueId::NONE {
+                        let rloc = match TargetDesc::reg_class(rinst.ty) {
+                            Some(RegClass::Gp) => {
+                                let r = Loc::Reg(PReg(target.gp_rets[gp_i]));
+                                gp_i += 1;
+                                r
+                            }
+                            Some(RegClass::Fp) => {
+                                let r = Loc::Reg(PReg(target.fp_rets[fp_i]));
+                                fp_i += 1;
+                                r
+                            }
+                            None => Loc::None,
+                        };
+                        if !fused_skip[ii] && rinst.dst != ValueId::NONE && rloc != Loc::None {
                             let dloc = cur_alloc.loc(rinst.dst);
                             if dloc != Loc::None {
-                                let rloc = match TargetDesc::reg_class(rinst.ty) {
-                                    Some(RegClass::Gp) => {
-                                        Loc::Reg(PReg(target.gp_rets[idx as usize]))
-                                    }
-                                    Some(RegClass::Fp) => {
-                                        Loc::Reg(PReg(target.fp_rets[idx as usize]))
-                                    }
-                                    None => Loc::None,
-                                };
-                                if rloc != Loc::None {
-                                    tmp_copies.push((dloc, rloc, rinst.ty));
-                                }
+                                tmp_copies.push((dloc, rloc, rinst.ty));
                             }
                         }
                         ii += 1;
@@ -2764,13 +2762,6 @@ fn emit_x64_inst(
             args,
             call_conv,
         } => {
-            let need_ui_trampoline =
-                call_conv == CallConv::Ui && func.call_conv != CallConv::Ui;
-            if need_ui_trampoline {
-                let mut e = X64Enc::new(buf);
-                e.push(Gpr::R15);
-                e.push(Gpr::R14);
-            }
             emit_x64_call_args(
                 func, target, alloc, frame, cfg, args, None, call_conv, tmp_copies, resolved, buf,
             );
@@ -2778,11 +2769,6 @@ fn emit_x64_inst(
                 X64Enc::new(buf).vzeroupper();
             }
             X64Enc::new(buf).call_reloc(target_fn);
-            if need_ui_trampoline {
-                let mut e = X64Enc::new(buf);
-                e.pop(Gpr::R14);
-                e.pop(Gpr::R15);
-            }
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
                 let ret_loc = match TargetDesc::reg_class(inst.ty) {
                     Some(RegClass::Gp) => {
@@ -2965,16 +2951,10 @@ fn emit_x64_inst(
             e.buf.emit_u8(0xF8);
             asm!(e, "sfence");
         }
-        Op::LoadRelaxed64 { ptr, offset } | Op::LoadAcquire64 { ptr, offset } => {
+        Op::LoadRelaxed64 { ptr, offset } => {
             let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
             let rd = x64_dst_gp(dst_loc, XS0);
             X64Enc::new(buf).load(true, rd, Mem::base_disp(rp, offset));
-            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
-        }
-        Op::LoadAcquire32 { ptr, offset } => {
-            let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
-            let rd = x64_dst_gp(dst_loc, XS0);
-            X64Enc::new(buf).load(false, rd, Mem::base_disp(rp, offset));
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::StoreRelaxed64 { ptr, offset, val } | Op::StoreRelease64 { ptr, offset, val } => {
@@ -2982,12 +2962,7 @@ fn emit_x64_inst(
             let rv = x64_load_gp(alloc.loc(val), XS1, true, frame, buf);
             X64Enc::new(buf).store(true, Mem::base_disp(rp, offset), rv);
         }
-        Op::StoreRelease32 { ptr, offset, val } => {
-            let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
-            let rv = x64_load_gp(alloc.loc(val), XS1, false, frame, buf);
-            X64Enc::new(buf).store(false, Mem::base_disp(rp, offset), rv);
-        }
-        Op::AtomicOrRelaxed64 { ptr, offset, val } | Op::AtomicOrAcqRel64 { ptr, offset, val } => {
+        Op::AtomicOrRelaxed64 { ptr, offset, val } => {
             let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
             let rv = x64_load_gp(alloc.loc(val), XS1, true, frame, buf);
             let mem = Mem::base_disp(rp, offset);
@@ -4637,7 +4612,7 @@ fn emit_x64_call_args(
     cfg: &OptConfig,
     args: ArgRange,
     extra_callee: Option<(Loc, Gpr)>,
-    call_conv: CallConv,
+    _call_conv: CallConv,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
     buf: &mut CodeBuf,
@@ -4647,18 +4622,9 @@ fn emit_x64_call_args(
     let mut fp_i = 0usize;
     let mut pos = 0usize;
     let mut stack_i = 0i32;
-    let is_ui_cc = call_conv == CallConv::Ui;
-    let ui_pinned = target.ui_pinned_gp();
-    for (arg_idx, &a) in func.args[args.as_usize()].iter().enumerate() {
+    for &a in &func.args[args.as_usize()] {
         let ty = func.val_ty(a);
         let src = alloc.loc(a);
-        if is_ui_cc && arg_idx < 2 {
-            let dst = Loc::Reg(PReg(ui_pinned[arg_idx]));
-            if src != dst {
-                tmp_copies.push((dst, src, ty));
-            }
-            continue;
-        }
         if cfg!(windows) {
             let cls = match TargetDesc::reg_class(ty) {
                 Some(c) => c,

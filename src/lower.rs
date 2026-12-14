@@ -1287,28 +1287,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     val: nd,
                                 },
                             );
-                            let rmask = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::I64,
-                                Op::LoadRelaxed64 {
-                                    ptr,
-                                    offset: crate::runtime::TABLE_REGION_MASK_OFFSET as i32,
-                                },
-                            );
-                            let mask_ptr = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Ptr,
-                                Op::RuntimeDataAddr(crate::runtime::RuntimeData::UiDirtyMask),
-                            );
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::AtomicOrIfUnsetRelaxed64 {
-                                    ptr: mask_ptr,
-                                    offset: 0,
-                                    val: rmask,
-                                },
-                            );
                         }
                         _ => {}
                     }
@@ -14553,16 +14531,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     None
                 };
 
-                let implicit_ui = self
-                    .typed
-                    .implicit_ui_args
-                    .iter()
-                    .find(|&&(ce, _)| ce == cur_eid)
-                    .map(|&(_, lid)| lid);
-                let implicit_shift = usize::from(implicit_ui.is_some());
-                if let Some(ui_lid) = implicit_ui {
-                    self.vals_buf.push(self.local_vals[ui_lid.0 as usize]);
-                }
                 let total_req = rlen + usize::from(ufcs_recv.is_some());
                 let n_recv = usize::from(ufcs_recv.is_some());
                 for i in 0..total_req {
@@ -14571,7 +14539,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     } else {
                         self.ast.call_args[rstart + (i - n_recv)].expr
                     };
-                    if let Some(p) = target_sig.params.get(i + implicit_shift) {
+                    if let Some(p) = target_sig.params.get(i) {
                         let a_ty = self.typed.expr_types[aexpr.0 as usize];
                         let v = self.lower_expr(aexpr);
                         // Zero-monomorphization `Table[T]` -> `view`, `view` -> narrower `view`, and `[T, N]` -> `[T]` coercion!
