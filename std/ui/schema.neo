@@ -32,31 +32,6 @@ struct UiPrim:
 fn pack_z_key(layer: u32, region_z: u32, local_z: u32) -> u32:
     return ((layer & 0xF) << 28) | ((region_z & 0x3FFF) << 14) | (local_z & 0x3FFF)
 
-# 8-byte segregated glyph span handle (32-bit offset only; zero 64-bit pointers).
-struct GlyphSpan:
-    offset: u32 = 0
-    len:    u16 = 0
-    cap:    u16 = 0
-
-# Region metadata flags (bit 0 = is_mounted, bit 1 = layout_invariant, bit 2 = contain_w, bit 3 = contain_h).
-const REGION_FLAG_MOUNTED:          u32 = 1
-const REGION_FLAG_LAYOUT_INVARIANT: u32 = 2
-const REGION_FLAG_CONTAIN_W:        u32 = 4
-const REGION_FLAG_CONTAIN_H:        u32 = 8
-
-# Persistent reactive region header with 32-byte inline `copy_snap` (shrink-wrap safe).
-struct RegionMeta:
-    region_flags:       u32 = 0
-    last_seen_tick:     u32 = 0
-    box_offset:         u32 = 0
-    box_count:          u32 = 0
-    z_base:             u32 = 0
-    child_region_count: u32 = 0
-    copy_snap0:         u64 = 0
-    copy_snap1:         u64 = 0
-    copy_snap2:         u64 = 0
-    copy_snap3:         u64 = 0
-
 # Packed RGBA8 (0xAABBGGRR little-endian, or 0xAARRGGBB matching neowin BGRA/ARGB).
 # Standard ARGB8888 (A in bits 24..31, R in 16..23, G in 8..15, B in 0..7) matches neowin framebuffer directly.
 const UI_WHITE: u32       = 0xFFFFFFFF

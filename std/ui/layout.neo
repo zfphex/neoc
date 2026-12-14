@@ -10,7 +10,6 @@
 #      and `HitRect`s at their exact final coordinates.
 
 use ui.schema
-use ui.arena
 use ui.tiles
 use ui.font_atlas
 
@@ -194,13 +193,6 @@ struct Ui:
     chars:          Vec[u8]
     anim_active:    bool
     z_layer:        u32
-    # Retained-slab reactive state (O(k) incremental mode)
-    regions:        Vec[RegionMeta]
-    dirty_trie:     DirtyBitTrie
-    render_tick:    u32
-    region_cursor:  u32
-    retained_mode:  bool
-    layout_dirty:   bool
 
 fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
     scale = select(dpi > 0.0, dpi, 1.0)
@@ -234,12 +226,6 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         chars: Vec[u8](),
         anim_active: false,
         z_layer: 0,
-        regions: Vec[RegionMeta](),
-        dirty_trie: dirty_trie_new(8),
-        render_tick: 0,
-        region_cursor: 0,
-        retained_mode: false,
-        layout_dirty: false,
     )
     return ui
 
@@ -285,8 +271,6 @@ fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mcl
     ui.next_scroll_id = 1
     ui.hover_cursor = 0
     ui.anim_active = false
-    ui.retained_mode = false
-    ui.layout_dirty = false
 
     # Root box (index 0): fixed to logical viewport
     ui.boxes.push(LayoutBox(
@@ -1111,106 +1095,6 @@ fn ui_end_frame(mut ui: Ui):
     ui.z_layer = 0
     tile_grid_hash_and_bin(mut ui.tiles, ui.prims)
     tile_grid_bin_hits(mut ui.tiles, ui.hits)
-
-# Begins a retained-slab O(k) reactive frame: advances `NEO_UI_TICK` once, preserves `ui.prims`
-# and `ui.boxes` across frames, and resets `region_cursor = 0` for zero-ID `@ui` fast-exit skips.
-fn ui_begin_retained_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mclick: bool) -> u32:
-    ui.win_w = (w as f32) / ui.dpi
-    ui.win_h = (h as f32) / ui.dpi
-    ui.mouse_x = mx
-    ui.mouse_y = my
-    ui.mouse_down = mdown
-    ui.mouse_click = mclick
-    if !mdown:
-        ui.active_id = 0
-    ui.scroll_dy = 0.0
-    ui.shift_down = false
-    ui.keys.clear()
-    ui.chars.clear()
-    tile_grid_resize(mut ui.tiles, w, h)
-    ui.retained_mode = true
-    ui.layout_dirty = false
-    ui.region_cursor = 0
-    ui.render_tick = ui_tick_advance() as u32
-    return ui.render_tick
-
-# Ensures `ui.regions[rid]` exists (called on first mount of a `@ui` region).
-fn ui_region_ensure(mut ui: Ui, rid: u32):
-    target_len = (rid as u64) + 1
-    loop ui.regions.len < target_len:
-        ui.regions.push(RegionMeta(..default))
-
-# Overwrites a persistent primitive slot in-place and marks `old_bbox ∪ new_bbox` in `dirty_words`
-# (zero hashing!). Sets `ui.layout_dirty` only when geometry changes.
-fn ui_put_shape_retained(mut ui: Ui, slot_idx: u32, shape: UiPrim, radius: f32):
-    mut p = shape
-    d = ui.dpi
-    p.x *= d
-    p.y *= d
-    p.w *= d
-    p.h *= d
-    p.clip_min_x *= d
-    p.clip_min_y *= d
-    p.clip_max_x *= d
-    p.clip_max_y *= d
-    p.border_w *= d
-    r = min(radius * d, 255.0)
-    p.radii_packed = pack_radii(r, r, r, r)
-
-    idx = slot_idx as u64
-    if idx >= ui.prims.count:
-        loop ui.prims.count <= idx:
-            ui.prims.push(UiPrim(..default))
-        ui.prims.x[idx] = p.x
-        ui.prims.y[idx] = p.y
-        ui.prims.w[idx] = p.w
-        ui.prims.h[idx] = p.h
-        ui.prims.clip_min_x[idx] = p.clip_min_x
-        ui.prims.clip_min_y[idx] = p.clip_min_y
-        ui.prims.clip_max_x[idx] = p.clip_max_x
-        ui.prims.clip_max_y[idx] = p.clip_max_y
-        ui.prims.color[idx] = p.color
-        ui.prims.border_color[idx] = p.border_color
-        ui.prims.radii_packed[idx] = p.radii_packed
-        ui.prims.border_w[idx] = p.border_w
-        ui.prims.prim_flags[idx] = p.prim_flags
-        ui.prims.z_key[idx] = p.z_key
-        tile_grid_cache_prim_bounds(mut ui.tiles, slot_idx, p.x, p.y, p.w, p.h)
-        tile_grid_mark_rect(mut ui.tiles, p.x, p.y, p.w, p.h)
-        ui.layout_dirty = true
-        dirty_trie_mark(mut ui.dirty_trie, slot_idx)
-        return
-
-    ox = ui.prims.x[idx]
-    oy = ui.prims.y[idx]
-    ow = ui.prims.w[idx]
-    oh = ui.prims.h[idx]
-    geom_changed = ox != p.x || oy != p.y || ow != p.w || oh != p.h
-    vis_changed = ui.prims.color[idx] != p.color || ui.prims.border_color[idx] != p.border_color || ui.prims.z_key[idx] != p.z_key
-    if !geom_changed && !vis_changed:
-        return
-
-    ui.prims.x[idx] = p.x
-    ui.prims.y[idx] = p.y
-    ui.prims.w[idx] = p.w
-    ui.prims.h[idx] = p.h
-    ui.prims.color[idx] = p.color
-    ui.prims.border_color[idx] = p.border_color
-    ui.prims.z_key[idx] = p.z_key
-    tile_grid_mark_prim_diff(mut ui.tiles, ox, oy, ow, oh, p.x, p.y, p.w, p.h, vis_changed)
-    if geom_changed:
-        tile_grid_cache_prim_bounds(mut ui.tiles, slot_idx, p.x, p.y, p.w, p.h)
-        ui.layout_dirty = true
-        dirty_trie_mark(mut ui.dirty_trie, slot_idx)
-
-# Finalizes a retained-slab O(k) frame:
-# - Skips layout completely (0 cycles) when `!ui.layout_dirty`.
-# - Skips tile binning completely (~5 ns) when 0 tiles are dirty.
-fn ui_end_retained_frame(mut ui: Ui):
-    if ui.layout_dirty:
-        dirty_trie_clear(mut ui.dirty_trie)
-        ui.layout_dirty = false
-    tile_grid_bin_dirty_cached(mut ui.tiles, ui.prims)
 
 # Fast idle gate: runs single-tile hit-test and checks global dirty mask.
 # Returns `true` when the frame is completely idle (no `@state` / `Table` mutations or input changes).

@@ -491,139 +491,6 @@ pub struct TableSlot {
 #[unsafe(no_mangle)]
 pub static NEO_UI_DIRTY_MASK: AtomicU64 = AtomicU64::new(0);
 
-/// Global monotonic UI tick counter (starts at 1; incremented once per multi-window UI tick
-/// with `Ordering::SeqCst` before rendering `render_tick = t_now - 1`).
-#[unsafe(no_mangle)]
-pub static NEO_UI_TICK: AtomicU64 = AtomicU64::new(1);
-
-/// 24-byte 2-slot ping-pong dirty header appended to every `@state` struct (align >= 8).
-#[repr(C, align(8))]
-pub struct NeoStateHeader {
-    pub slot_tick: [AtomicU32; 2], // Slot 0 owns even ticks, Slot 1 owns odd ticks; u32::MAX = RESETTING
-    pub dirty: [AtomicU64; 2],     // 64-bit field mask per slot (bits 0..62 = leaf fields, 63 = overflow)
-}
-
-pub const STATE_HDR_SIZE: usize = 24;
-pub const STATE_HDR_SLOT_TICK_OFFSET: usize = 0;
-pub const STATE_HDR_DIRTY_OFFSET: usize = 8;
-const _: () = assert!(std::mem::size_of::<NeoStateHeader>() == STATE_HDR_SIZE);
-const _: () = assert!(std::mem::offset_of!(NeoStateHeader, slot_tick) == STATE_HDR_SLOT_TICK_OFFSET);
-const _: () = assert!(std::mem::offset_of!(NeoStateHeader, dirty) == STATE_HDR_DIRTY_OFFSET);
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_ui_tick_load() -> u64 {
-    NEO_UI_TICK.load(Ordering::Acquire)
-}
-
-/// Advances `NEO_UI_TICK` with `SeqCst` and returns the frozen `render_tick = old_tick`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_ui_tick_advance() -> u64 {
-    NEO_UI_TICK.fetch_add(1, Ordering::SeqCst)
-}
-
-/// Cold path for 2-slot `@state` write barrier when `hdr.slot_tick[t1 & 1] != t1`.
-/// Uses `u32::MAX` (`RESETTING`) sentinel with `old == u32::MAX || old < t1` spin guard
-/// so a concurrent writer never exits mid-reset and a stale preempted writer never clobbers a newer tick.
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_state_roll_slot(hdr: *mut NeoStateHeader, t1: u32, bit: u64) {
-    if hdr.is_null() {
-        return;
-    }
-    let h = unsafe { &*hdr };
-    let mut cur_t = t1;
-    loop {
-        let s = (cur_t & 1) as usize;
-        loop {
-            let old = h.slot_tick[s].load(Ordering::Acquire);
-            if old == u32::MAX {
-                std::hint::spin_loop();
-                continue;
-            }
-            if old >= cur_t {
-                break;
-            }
-            if h.slot_tick[s]
-                .compare_exchange(old, u32::MAX, Ordering::AcqRel, Ordering::Acquire)
-                .is_ok()
-            {
-                h.dirty[s].store(0, Ordering::Release);
-                h.slot_tick[s].store(cur_t, Ordering::Release);
-                break;
-            }
-        }
-        h.dirty[s].fetch_or(bit, Ordering::AcqRel);
-        let t2 = NEO_UI_TICK.load(Ordering::Acquire) as u32;
-        if t2 == cur_t {
-            break;
-        }
-        cur_t = t2;
-    }
-    ui_dirty_mask_or_fast(1u64);
-}
-
-/// Race-free, zero-mutation 2-slot reader for `@state` headers (safe for mixed-rate multi-window
-/// rendering and skipped subtrees).
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_state_read_dirty(
-    hdr: *const NeoStateHeader,
-    render_tick: u32,
-    last_seen_tick: u32,
-) -> u64 {
-    if hdr.is_null() {
-        return !0u64;
-    }
-    let h = unsafe { &*hdr };
-    let gap = render_tick.saturating_sub(last_seen_tick);
-    if gap == 0 {
-        return 0;
-    }
-    if gap == 1 {
-        let s = (render_tick & 1) as usize;
-        let st1 = h.slot_tick[s].load(Ordering::Acquire);
-        if st1 == u32::MAX {
-            return !0u64;
-        }
-        if st1 <= last_seen_tick {
-            return 0;
-        }
-        if st1 == render_tick {
-            let m = h.dirty[s].load(Ordering::Acquire);
-            if h.slot_tick[s].load(Ordering::Acquire) == render_tick {
-                return m;
-            }
-        }
-        return !0u64;
-    }
-    // Lagged window or skipped subtree (`last_seen_tick < render_tick - 1`): must inspect BOTH slots!
-    let st0 = h.slot_tick[0].load(Ordering::Acquire);
-    let st1 = h.slot_tick[1].load(Ordering::Acquire);
-    if st0 == u32::MAX || st1 == u32::MAX {
-        return !0u64;
-    }
-    if st0 <= last_seen_tick && st1 <= last_seen_tick {
-        return 0;
-    }
-    if gap == 2 {
-        let mut mask = 0u64;
-        for (slot_idx, &st) in [st0, st1].iter().enumerate() {
-            if st > last_seen_tick {
-                if st <= render_tick {
-                    let m = h.dirty[slot_idx].load(Ordering::Acquire);
-                    if h.slot_tick[slot_idx].load(Ordering::Acquire) == st {
-                        mask |= m;
-                    } else {
-                        return !0u64;
-                    }
-                } else {
-                    return !0u64;
-                }
-            }
-        }
-        return mask;
-    }
-    !0u64
-}
-
 static NEO_UI_DEBUG_DAMAGE: AtomicBool = AtomicBool::new(false);
 
 #[unsafe(no_mangle)]
@@ -693,63 +560,11 @@ const _: () = assert!(std::mem::offset_of!(NeoTableHeader, dirty_cols) == TABLE_
 const _: () = assert!(std::mem::offset_of!(NeoTableHeader, struct_epoch) == TABLE_STRUCT_EPOCH_OFFSET);
 const _: () = assert!(std::mem::offset_of!(NeoTableHeader, region_mask) == TABLE_REGION_MASK_OFFSET);
 
-/// Fixed ABI offsets inside `#[repr(C)] NeoTableCold` (offsets 0..48).
-pub const TABLE_COLD_DIRTY_ROWS_OFFSET: usize = 0;
-pub const TABLE_COLD_DIRTY_ROWS_L0_OFFSET: usize = 16;
-pub const TABLE_COLD_DIRTY_ROWS_TICK_OFFSET: usize = 32;
-pub const TABLE_COLD_DIRTY_ROWS_WORDS_OFFSET: usize = 40;
-pub const TABLE_COLD_UI_FLAGS_OFFSET: usize = 44;
-
-pub const TABLE_UI_FLAG_TRACK_SLOTS: u32 = 1 << 0;
-pub const TABLE_UI_FLAG_HAS_DIRTY_ROWS: u32 = 1 << 1;
-
-#[repr(C)]
 pub struct NeoTableCold {
-    // Fixed ABI prefix (offsets 0..48), safely loadable by lowered IR:
-    pub dirty_rows: [*mut AtomicU64; 2],   // off 0, 8  (BOTH NULL for non-UI tables!)
-    pub dirty_rows_l0: [AtomicU64; 2],     // off 16, 24 (64-bit word summary per ping-pong slot)
-    pub dirty_rows_tick: [AtomicU32; 2],   // off 32, 36 (2-slot tick protocol)
-    pub dirty_rows_words: u32,             // off 40
-    pub ui_flags: AtomicU32,               // off 44 (Bit 0: TRACK_SLOTS | Bit 1: HAS_DIRTY_ROWS)
-    // Rust-owned fields (touched ONLY inside neort):
     pub free_head: u32,
     pub slots: Vec<TableSlot>,
     pub dense_to_slot: Vec<u32>,
     pub col_elem_sizes: Vec<u32>,
-}
-
-const _: () = assert!(std::mem::offset_of!(NeoTableCold, dirty_rows) == TABLE_COLD_DIRTY_ROWS_OFFSET);
-const _: () = assert!(std::mem::offset_of!(NeoTableCold, dirty_rows_l0) == TABLE_COLD_DIRTY_ROWS_L0_OFFSET);
-const _: () = assert!(std::mem::offset_of!(NeoTableCold, dirty_rows_tick) == TABLE_COLD_DIRTY_ROWS_TICK_OFFSET);
-const _: () = assert!(std::mem::offset_of!(NeoTableCold, dirty_rows_words) == TABLE_COLD_DIRTY_ROWS_WORDS_OFFSET);
-const _: () = assert!(std::mem::offset_of!(NeoTableCold, ui_flags) == TABLE_COLD_UI_FLAGS_OFFSET);
-
-unsafe fn alloc_dirty_rows_buf(words: u32) -> *mut AtomicU64 {
-    let w = (words as usize).max(1);
-    let layout = Layout::from_size_align(w * 8, 8).unwrap();
-    unsafe { alloc_zeroed_checked(layout.size(), layout.align()) as *mut AtomicU64 }
-}
-
-unsafe fn dealloc_dirty_rows_buf(ptr: *mut AtomicU64, words: u32) {
-    if !ptr.is_null() {
-        let w = (words as usize).max(1);
-        let layout = Layout::from_size_align(w * 8, 8).unwrap();
-        unsafe { dealloc(ptr as *mut u8, layout) };
-    }
-}
-
-unsafe fn table_clear_dirty_rows(cold: &NeoTableCold) {
-    if cold.dirty_rows[0].is_null() {
-        return;
-    }
-    let words = cold.dirty_rows_words as usize;
-    for s in 0..2 {
-        cold.dirty_rows_l0[s].store(0, Ordering::Release);
-        let p = cold.dirty_rows[s];
-        if !p.is_null() && words > 0 {
-            unsafe { std::ptr::write_bytes(p, 0, words) };
-        }
-    }
 }
 
 unsafe fn table_alloc_slot_for_dense(cold: &mut NeoTableCold, dense_idx: u32) -> (u32, u32) {
@@ -814,11 +629,6 @@ pub extern "C" fn rt_table_new(
 ) -> *mut u8 {
     let elem_sizes = unsafe { std::slice::from_raw_parts(elem_sizes_ptr, num_cols as usize) };
     let cold = Box::into_raw(Box::new(NeoTableCold {
-        dirty_rows: [std::ptr::null_mut(), std::ptr::null_mut()],
-        dirty_rows_l0: [AtomicU64::new(0), AtomicU64::new(0)],
-        dirty_rows_tick: [AtomicU32::new(0), AtomicU32::new(0)],
-        dirty_rows_words: 0,
-        ui_flags: AtomicU32::new(0),
         free_head: u32::MAX,
         slots: Vec::new(),
         dense_to_slot: Vec::new(),
@@ -901,26 +711,6 @@ pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
             }
             col_ptrs[c] = new_ptr;
         }
-        let cold_mut = &mut *cold_ptr;
-        if !cold_mut.dirty_rows[0].is_null() {
-            let new_words = ((new_cap + 63) / 64).max(1);
-            if new_words > cold_mut.dirty_rows_words {
-                let old_words = cold_mut.dirty_rows_words;
-                for s in 0..2 {
-                    let nb = alloc_dirty_rows_buf(new_words);
-                    if !cold_mut.dirty_rows[s].is_null() && old_words > 0 {
-                        std::ptr::copy_nonoverlapping(
-                            cold_mut.dirty_rows[s] as *const u8,
-                            nb as *mut u8,
-                            old_words as usize * 8,
-                        );
-                        dealloc_dirty_rows_buf(cold_mut.dirty_rows[s], old_words);
-                    }
-                    cold_mut.dirty_rows[s] = nb;
-                }
-                cold_mut.dirty_rows_words = new_words;
-            }
-        }
         (*(tbl as *mut NeoTableHeader)).capacity = new_cap;
     }
 }
@@ -935,7 +725,6 @@ pub extern "C" fn rt_table_clear(tbl: *mut u8) {
         let rmask = t.region_mask.load(Ordering::Relaxed);
         ui_dirty_mask_or_fast(rmask);
         let cold = &mut *t.cold;
-        table_clear_dirty_rows(cold);
         cold.slots.clear();
         cold.dense_to_slot.clear();
         cold.free_head = u32::MAX;
@@ -973,11 +762,9 @@ unsafe fn table_push_row_inner(
         hdr.count += 1;
         hdr.dirty_cols = !0u64;
         hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
-        table_clear_dirty_rows(cold);
         let rmask = hdr.region_mask.load(Ordering::Relaxed);
         ui_dirty_mask_or_fast(rmask);
-        let track = (cold.ui_flags.load(Ordering::Acquire) & TABLE_UI_FLAG_TRACK_SLOTS) != 0;
-        let (slot_idx, generation) = if force_alloc_slot || track {
+        let (slot_idx, generation) = if force_alloc_slot {
             table_alloc_slot_for_dense(cold, idx as u32)
         } else {
             (u32::MAX, 0)
@@ -1069,7 +856,6 @@ pub extern "C" fn rt_table_destroy_handle(tbl: *mut u8, handle: u64) -> u8 {
         hdr.count -= 1;
         hdr.dirty_cols = !0u64;
         hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
-        table_clear_dirty_rows(cold);
         let rmask = hdr.region_mask.load(Ordering::Relaxed);
         ui_dirty_mask_or_fast(rmask);
         cold.slots[slot_idx as usize].generation = generation.wrapping_add(1);
@@ -1107,136 +893,8 @@ pub extern "C" fn rt_table_append(dst_tbl: *mut u8, src_tbl: *mut u8) {
         hdr.count += s_count;
         hdr.dirty_cols = !0u64;
         hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
-        let d_cold_mut = &mut *d_cold_ptr;
-        table_clear_dirty_rows(d_cold_mut);
-        if (d_cold_mut.ui_flags.load(Ordering::Acquire) & TABLE_UI_FLAG_TRACK_SLOTS) != 0 {
-            for k in 0..s_count {
-                table_alloc_slot_for_dense(d_cold_mut, d_count + k);
-            }
-        }
         let rmask = hdr.region_mask.load(Ordering::Relaxed);
         ui_dirty_mask_or_fast(rmask);
-    }
-}
-
-/// Enables 2-slot per-row dirty tracking and generational slot identity on a `Table[T]`.
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_table_enable_ui_tracking(tbl: *mut u8) {
-    if tbl.is_null() {
-        return;
-    }
-    unsafe {
-        let hdr = &*(tbl as *const NeoTableHeader);
-        let cold = &mut *hdr.cold;
-        let prev = cold
-            .ui_flags
-            .fetch_or(TABLE_UI_FLAG_TRACK_SLOTS | TABLE_UI_FLAG_HAS_DIRTY_ROWS, Ordering::AcqRel);
-        if (prev & TABLE_UI_FLAG_TRACK_SLOTS) == 0 {
-            // Lazily seed `slots`/`dense_to_slot` for any existing dense rows `0..count`.
-            if cold.dense_to_slot.len() < hdr.count as usize {
-                cold.dense_to_slot.resize(hdr.count as usize, u32::MAX);
-            }
-            for i in 0..hdr.count {
-                if cold.dense_to_slot[i as usize] == u32::MAX {
-                    table_alloc_slot_for_dense(cold, i);
-                }
-            }
-        }
-        if cold.dirty_rows[0].is_null() {
-            let words = ((hdr.capacity.max(hdr.count) + 63) / 64).max(1);
-            cold.dirty_rows[0] = alloc_dirty_rows_buf(words);
-            cold.dirty_rows[1] = alloc_dirty_rows_buf(words);
-            cold.dirty_rows_words = words;
-        }
-    }
-}
-
-/// Marks a single dense row `row_idx` dirty in the current 2-slot tick buffer (thread-safe).
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_table_mark_row_dirty(tbl: *mut u8, row_idx: u32) {
-    if tbl.is_null() {
-        return;
-    }
-    unsafe {
-        let hdr = &*(tbl as *const NeoTableHeader);
-        let cold = &*hdr.cold;
-        if cold.dirty_rows[0].is_null() {
-            return;
-        }
-        let word = (row_idx >> 6) as usize;
-        if word >= cold.dirty_rows_words as usize {
-            return;
-        }
-        let bit = 1u64 << (row_idx & 63);
-        let l0_bit = 1u64 << (word.min(63));
-        let mut cur_t = NEO_UI_TICK.load(Ordering::Acquire) as u32;
-        loop {
-            let s = (cur_t & 1) as usize;
-            loop {
-                let old = cold.dirty_rows_tick[s].load(Ordering::Acquire);
-                if old == u32::MAX {
-                    std::hint::spin_loop();
-                    continue;
-                }
-                if old >= cur_t {
-                    break;
-                }
-                if cold.dirty_rows_tick[s]
-                    .compare_exchange(old, u32::MAX, Ordering::AcqRel, Ordering::Acquire)
-                    .is_ok()
-                {
-                    let words = cold.dirty_rows_words as usize;
-                    cold.dirty_rows_l0[s].store(0, Ordering::Release);
-                    std::ptr::write_bytes(cold.dirty_rows[s], 0, words);
-                    cold.dirty_rows_tick[s].store(cur_t, Ordering::Release);
-                    break;
-                }
-            }
-            (*cold.dirty_rows[s].add(word)).fetch_or(bit, Ordering::AcqRel);
-            cold.dirty_rows_l0[s].fetch_or(l0_bit, Ordering::AcqRel);
-            let t2 = NEO_UI_TICK.load(Ordering::Acquire) as u32;
-            if t2 == cur_t {
-                break;
-            }
-            cur_t = t2;
-        }
-        ui_dirty_mask_or_fast(1u64);
-    }
-}
-
-/// Marks dense rows `[start..end)` dirty in a single hoisted call (used after `simd loop` writes).
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_table_mark_rows_range_dirty(tbl: *mut u8, start: u32, end: u32) {
-    if tbl.is_null() || start >= end {
-        return;
-    }
-    unsafe {
-        let hdr = &*(tbl as *const NeoTableHeader);
-        let cold = &*hdr.cold;
-        if cold.dirty_rows[0].is_null() {
-            return;
-        }
-        let max_rows = (cold.dirty_rows_words * 64).min(hdr.count);
-        let hi = end.min(max_rows);
-        for r in start..hi {
-            rt_table_mark_row_dirty(tbl, r);
-        }
-    }
-}
-
-/// Returns the stable slot index for dense row `dense_idx`, or `u32::MAX` if untracked/out-of-bounds.
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_table_row_slot(tbl: *const u8, dense_idx: u32) -> u32 {
-    if tbl.is_null() {
-        return u32::MAX;
-    }
-    unsafe {
-        let hdr = &*(tbl as *const NeoTableHeader);
-        let cold = &*hdr.cold;
-        cold.dense_to_slot
-            .get(dense_idx as usize)
-            .copied()
-            .unwrap_or(u32::MAX)
     }
 }
 
@@ -1264,10 +922,6 @@ pub extern "C" fn rt_table_drop(tbl: *mut u8) {
                     dealloc(col_ptrs[c], layout);
                 }
             }
-        }
-        if !cold.dirty_rows[0].is_null() {
-            dealloc_dirty_rows_buf(cold.dirty_rows[0], cold.dirty_rows_words);
-            dealloc_dirty_rows_buf(cold.dirty_rows[1], cold.dirty_rows_words);
         }
         drop(cold);
         let hdr_layout = table_header_layout(num_cols);
@@ -1936,7 +1590,6 @@ pub extern "C" fn rt_triple_swap(ptr: *mut u8) -> u8 {
                 }
                 nh.dirty_cols = !0u64;
                 nh.struct_epoch = nh.struct_epoch.wrapping_add(1);
-                table_clear_dirty_rows(&*nh.cold);
                 ui_dirty_mask_or_fast(rmask);
             }
         }

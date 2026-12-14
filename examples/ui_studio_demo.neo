@@ -17,7 +17,6 @@
 use window
 use gpu
 use ui.schema
-use ui.arena
 use ui.tiles
 use ui.font_atlas
 use ui.layout
@@ -184,8 +183,6 @@ fn controls_workspace(
     mut f: UiFont,
     mut state: StudioState,
     mut filter_input: TextInputState,
-    mut pool: GlyphPool,
-    mut trie: DirtyBitTrie,
 ):
     acc = accent_color(state.accent_idx)
     acc_h = accent_hover(state.accent_idx)
@@ -200,21 +197,18 @@ fn controls_workspace(
             nr = ui_slider(mut ui, 340.0, 22.0, state.brush_radius, 4.0, 96.0)
             if nr != state.brush_radius:
                 state.brush_radius = nr
-                dirty_trie_mark(mut trie, 1)
 
             op_lbl = ui.frame_arena.format("Layer Opacity: % pct", (state.opacity_pct + 0.5) as i32)
             ui_text(mut ui, mut f, op_lbl, 13.0, COL_MUTED)
             nop = ui_slider(mut ui, 340.0, 22.0, state.opacity_pct, 0.0, 100.0)
             if nop != state.opacity_pct:
                 state.opacity_pct = nop
-                dirty_trie_mark(mut trie, 2)
 
             sp_lbl = ui.frame_arena.format("Spring Stiffness: % N/m", (state.spring_stiffness + 0.5) as i32)
             ui_text(mut ui, mut f, sp_lbl, 13.0, COL_MUTED)
             nsp = ui_slider(mut ui, 340.0, 22.0, state.spring_stiffness, 40.0, 400.0)
             if nsp != state.spring_stiffness:
                 state.spring_stiffness = nsp
-                dirty_trie_mark(mut trie, 3)
 
             # Accent palette swatches
             ui_text(mut ui, mut f, "Studio Accent Palette:", 13.0, COL_MUTED)
@@ -258,17 +252,11 @@ fn controls_workspace(
                 if ui_button_label(mut ui, mut f, "Complete +10", 13.0, 110.0, 34.0, UI_GREEN, 0xFF66BB6A, UI_WHITE, 6.0):
                     if state.completed_count + 10 <= 10000:
                         state.completed_count += 10
-                if ui_button_label(mut ui, mut f, "Recycle Glyph", 13.0, 118.0, 34.0, acc, acc_h, UI_WHITE, 6.0):
-                    sp = glyph_pool_alloc(mut pool, 14)
-                    glyph_pool_free(mut pool, sp)
-                    state.pool_allocs += 1
-                    dirty_trie_mark(mut trie, state.pool_allocs & 255)
                 if ui_button_label(mut ui, mut f, "Reset", 13.0, 88.0, 34.0, UI_RED, 0xFFFF5252, UI_WHITE, 6.0):
                     state.completed_count = 1284
                     state.brush_radius = 24.0
                     state.opacity_pct = 88.0
                     state.spring_stiffness = 180.0
-                    dirty_trie_clear(mut trie)
 
 @ui
 fn data_grid_workspace(
@@ -317,32 +305,12 @@ fn data_grid_workspace(
 fn inspector_workspace(
     mut f: UiFont,
     state: StudioState,
-    pool: GlyphPool,
-    trie: DirtyBitTrie,
 ):
     with ui.flow_down(10.0, 8.0):
         ui_text(mut ui, mut f, "Architecture & Memory Telemetry Inspector", 16.0, UI_WHITE)
 
-        l1 = ui.frame_arena.format("State Struct Size (incl. 24B 2-slot header): % bytes", size_of(StudioState))
+        l1 = ui.frame_arena.format("State Struct Size: % bytes", size_of(StudioState))
         ui_text(mut ui, mut f, l1, 14.0, UI_GREEN)
-
-        l2 = ui.frame_arena.format("RegionMeta Size (incl. 32B inline copy_snap): % bytes", size_of(RegionMeta))
-        ui_text(mut ui, mut f, l2, 14.0, UI_WHITE)
-
-        l3 = ui.frame_arena.format(
-            "GlyphPool: % prims allocated | free_8=% free_16=% free_32=%",
-            pool.prims.count,
-            pool.free_8.len,
-            pool.free_16.len,
-            pool.free_32.len,
-        )
-        ui_text(mut ui, mut f, l3, 14.0, COL_AMBER)
-
-        mut trie_s = "CLEAN (0 dirty bits)"
-        if dirty_trie_any(trie):
-            trie_s = "DIRTY (bits set in L0/L1 bit-trie)"
-        l4 = ui.frame_arena.format("Spineless 2-Level DirtyBitTrie: %", trie_s)
-        ui_text(mut ui, mut f, l4, 14.0, UI_ACCENT)
 
         l5 = ui.frame_arena.format(
             "Tile Grid: % x % (% tiles, 32x32 px) | Last dirty: %",
@@ -427,8 +395,6 @@ fn studio_root(
     mut state: StudioState,
     mut filter_input: TextInputState,
     mut scroll: ScrollState,
-    mut pool: GlyphPool,
-    mut trie: DirtyBitTrie,
 ):
     with ui.frame_arena.checkpoint():
         with ui.flow_down(16.0, 20.0):
@@ -436,13 +402,13 @@ fn studio_root(
             kpi_cards_row(mut f, state)
 
             if state.active_tab == TAB_DASHBOARD:
-                controls_workspace(mut f, mut state, mut filter_input, mut pool, mut trie)
+                controls_workspace(mut f, mut state, mut filter_input)
             else if state.active_tab == TAB_CONTROLS:
-                controls_workspace(mut f, mut state, mut filter_input, mut pool, mut trie)
+                controls_workspace(mut f, mut state, mut filter_input)
             else if state.active_tab == TAB_DATAGRID:
                 data_grid_workspace(mut f, mut state, mut scroll)
             else:
-                inspector_workspace(mut f, state, pool, trie)
+                inspector_workspace(mut f, state)
 
         popup_modal_overlay(mut f, mut state)
 
@@ -469,8 +435,6 @@ fn main():
     mut state = StudioState(debug_heat: ui_debug_damage(), ..default)
     mut filter_input = text_input_new("status:active")
     mut scroll = ScrollState(offset_y: 0.0, velocity_y: 0.0, row_h: 28.0)
-    mut pool = glyph_pool_new()
-    mut trie = dirty_trie_new(8)
 
     mut first_frame = true
     mut need_redraw = true
@@ -579,14 +543,14 @@ fn main():
             tile_grid_mark_all_dirty(mut ui.tiles)
 
         state.frame_counter += 1
-        studio_root(mut font_atlas, mut state, mut filter_input, mut scroll, mut pool, mut trie)
+        studio_root(mut font_atlas, mut state, mut filter_input, mut scroll)
 
         if ui_frame_begin() != 0:
             switched_backend = state.use_gpu != prev_use_gpu || state.debug_heat != prev_heat
             ui_begin_frame(mut ui, w_u32, h_u32, mx, my, mdown, false)
             if full_redraw || switched_backend:
                 tile_grid_mark_all_dirty(mut ui.tiles)
-            studio_root(mut font_atlas, mut state, mut filter_input, mut scroll, mut pool, mut trie)
+            studio_root(mut font_atlas, mut state, mut filter_input, mut scroll)
             _ = ui_frame_begin()
         else if state.use_gpu != prev_use_gpu:
             tile_grid_mark_all_dirty(mut ui.tiles)

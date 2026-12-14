@@ -184,8 +184,6 @@ pub struct StructMeta {
     pub is_simd: bool,
     pub is_swizzle: bool,
     pub is_state: bool,
-    /// Byte offset of the trailing 24-byte `NeoStateHeader` when `is_state == true`.
-    pub state_trailer_offset: Option<u32>,
     pub simd_lane: Option<TypeId>,
     pub simd_lanes: u8,
     pub drop_fn: Option<FnId>,
@@ -322,23 +320,6 @@ impl CodegenContracts {
     }
 }
 
-/// Appends the 24-byte `NeoStateHeader` (align >= 8) to `@state` structs in both layout passes.
-#[inline]
-fn apply_state_trailer_layout(
-    is_state: bool,
-    offset: u32,
-    max_align: &mut u32,
-) -> (Option<u32>, u32) {
-    if is_state {
-        *max_align = (*max_align).max(8);
-        let trailer_off = align_up(offset, 8);
-        let total = align_up(trailer_off + 24, *max_align);
-        (Some(trailer_off), total)
-    } else {
-        (None, align_up(offset, *max_align))
-    }
-}
-
 /// Loop identity provenance inferred for `@ui` reactive lowering.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum UiLoopProvenance {
@@ -440,9 +421,6 @@ pub struct ProgramIndex {
     pub test_fns: Vec<(FnId, String)>,
     pub bench_fns: Vec<(FnId, String)>,
     pub has_gpu_fns: bool,
-    pub has_ui_fns: bool,
-    /// Read-only per-function UI summaries populated once by `collect_ui_summaries` when `has_ui_fns`.
-    pub ui_summaries: Vec<crate::ui_summary::FnUiSummary>,
     pub gpu_shaders: Vec<(FnId, CompiledShader)>,
     pub profile: CompileProfile,
     /// Target hardware SIMD vector width in bytes (`16`, `32`, or `64`).
@@ -546,8 +524,6 @@ impl ProgramIndex {
             test_fns: Vec::new(),
             bench_fns: Vec::new(),
             has_gpu_fns: false,
-            has_ui_fns: false,
-            ui_summaries: Vec::new(),
             gpu_shaders: Vec::new(),
             profile,
             target_simd_bytes,
@@ -1268,7 +1244,6 @@ impl ProgramIndex {
                             is_simd,
                             is_swizzle,
                             is_state,
-                            state_trailer_offset: None,
                             simd_lane: None,
                             simd_lanes: 0,
                             drop_fn: None,
@@ -1659,7 +1634,6 @@ impl ProgramIndex {
                         extract_ui_fn_kind(&hdr.attrs, &self.interner, hdr.header_span, diags);
                     let mut has_implicit_ui = false;
                     if ui_kind.is_some() {
-                        self.has_ui_fns = true;
                         if gpu_stage.is_some() || test_name.is_some() || bench_name.is_some() {
                             diags.error(
                                 hdr.header_span,
@@ -2517,12 +2491,10 @@ impl ProgramIndex {
                             offset += fm.size;
                             is_copy &= fm.is_copy;
                         }
-                        let (trailer_off, total_size) =
-                            apply_state_trailer_layout(is_state, offset, &mut max_align);
+                        let total_size = align_up(offset, max_align);
                         let layout_changed = self.types[ti].size != total_size
                             || self.types[ti].align != max_align
                             || self.types[ti].is_copy != is_copy
-                            || sm.state_trailer_offset != trailer_off
                             || sm.fields.len() != fields.len()
                             || sm
                                 .fields
@@ -2536,7 +2508,6 @@ impl ProgramIndex {
                             meta.is_copy = is_copy;
                             if let TypeKind::Struct(sm_mut) = &mut meta.kind {
                                 sm_mut.fields = fields;
-                                sm_mut.state_trailer_offset = trailer_off;
                             }
                             changed = true;
                         }
@@ -3744,8 +3715,7 @@ impl ProgramIndex {
         if is_state {
             is_copy = false;
         }
-        let (state_trailer_offset, mut total_size) =
-            apply_state_trailer_layout(is_state, offset, &mut max_align);
+        let mut total_size = align_up(offset, max_align);
 
         let mut simd_lane = None;
         let mut simd_lanes = 0u8;
@@ -3807,7 +3777,6 @@ impl ProgramIndex {
         meta.is_copy = is_copy;
         if let TypeKind::Struct(sm) = &mut meta.kind {
             sm.fields = fields;
-            sm.state_trailer_offset = state_trailer_offset;
             sm.simd_lane = simd_lane;
             sm.simd_lanes = simd_lanes;
         }
@@ -13785,11 +13754,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if name == "ui_frame_begin" {
                 self.out.call_targets[eid.0 as usize] =
                     ResolvedCall::Runtime(RuntimeFn::UiFrameBegin);
-                return TypeId::U64;
-            }
-            if name == "ui_tick_advance" {
-                self.out.call_targets[eid.0 as usize] =
-                    ResolvedCall::Runtime(RuntimeFn::UiTickAdvance);
                 return TypeId::U64;
             }
             if name == "ui_power_frame_report" && arg_list.len() == 2 {

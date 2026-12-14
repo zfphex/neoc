@@ -8,162 +8,14 @@ use neoc::ir::*;
 use neoc::link::{CodeBuf, jit::JitMemory};
 use neoc::opt::{OptScratch, run_ir_opts};
 use neoc::regalloc::{FramePlan, RegAllocScratch, RegAllocation, TargetDesc, allocate_regs, plan_frame_into};
-use neoc::runtime::{
-    NeoStateHeader, NeoTableHeader, TABLE_UI_FLAG_TRACK_SLOTS,
-    rt_state_read_dirty, rt_state_roll_slot, rt_table_destroy_handle, rt_table_drop,
-    rt_table_enable_ui_tracking, rt_table_mark_row_dirty, rt_table_new, rt_table_push_row,
-    rt_table_reserve, rt_table_row_slot, rt_table_spawn_row, rt_ui_power_frame_report,
-    rt_ui_tick_advance, rt_ui_tick_load,
-};
+use neoc::runtime::rt_ui_power_frame_report;
 use neoc::x86_64::emit_x64_with_mode;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 fn run_jit_src(src: &str) -> i32 {
     let compiled = compile_source("test.neo", src, CompileOptions::default())
         .unwrap_or_else(|e| panic!("compile_source failed:\n{e}"));
     let jit = JitMemory::from_code(&compiled.linked.code).expect("jit failed");
     jit.call_i32(compiled.linked.entry_offset.expect("entry"))
-}
-
-#[test]
-fn test_v3_two_slot_state_rollover_multithread_stress() {
-    // 4 writer threads hammering distinct dirty bits while UI thread advances UI_TICK rapidly.
-    // Asserts 0 lost dirty bits under preemption and u32::MAX RESETTING sentinel contention.
-    let hdr = Arc::new(NeoStateHeader {
-        slot_tick: [AtomicU32::new(0), AtomicU32::new(0)],
-        dirty: [AtomicU64::new(0), AtomicU64::new(0)],
-    });
-    let done = Arc::new(AtomicBool::new(false));
-    let mut handles = Vec::new();
-    for tid in 0..4u32 {
-        let h = Arc::clone(&hdr);
-        let d = Arc::clone(&done);
-        handles.push(std::thread::spawn(move || {
-            let bit = 1u64 << tid;
-            let mut iters = 0u32;
-            while !d.load(Ordering::Relaxed) && iters < 20_000 {
-                let t1 = rt_ui_tick_load() as u32;
-                rt_state_roll_slot(&*h as *const NeoStateHeader as *mut NeoStateHeader, t1, bit);
-                iters += 1;
-            }
-        }));
-    }
-
-    let mut seen_union = 0u64;
-    let mut last_seen = (rt_ui_tick_load() as u32).saturating_sub(1);
-    for _ in 0..2_000 {
-        let render_tick = rt_ui_tick_advance() as u32;
-        let mask = rt_state_read_dirty(&*hdr as *const NeoStateHeader, render_tick, last_seen);
-        seen_union |= mask;
-        last_seen = render_tick;
-    }
-    done.store(true, Ordering::Relaxed);
-    for h in handles {
-        h.join().unwrap();
-    }
-    // Final drain after writers stop: all 4 writer bits must have been observed!
-    let final_tick = rt_ui_tick_advance() as u32;
-    seen_union |= rt_state_read_dirty(&*hdr as *const NeoStateHeader, final_tick, last_seen);
-    assert_eq!(seen_union & 0xF, 0xF, "all 4 writer threads' dirty bits must be observed");
-}
-
-#[test]
-fn test_v3_lagged_dual_window_and_skipped_subtree_never_misses_updates() {
-    let hdr = NeoStateHeader {
-        slot_tick: [AtomicU32::new(0), AtomicU32::new(0)],
-        dirty: [AtomicU64::new(0), AtomicU64::new(0)],
-    };
-    let start_tick = rt_ui_tick_advance() as u32; // freeze previous tick
-    let tick_a = rt_ui_tick_load() as u32;
-    let mut win_a_seen = start_tick;
-    let win_b_seen = start_tick;
-
-    // Tick A: mutate field 3 (bit 1 << 3).
-    rt_state_roll_slot(&hdr as *const _ as *mut _, tick_a, 1u64 << 3);
-    let render_a = rt_ui_tick_advance() as u32;
-    assert_eq!(render_a, tick_a);
-
-    // Window A (120 Hz) renders Tick A -> observes bit 3.
-    let mask_a1 = rt_state_read_dirty(&hdr, render_a, win_a_seen);
-    assert_eq!(mask_a1, 1u64 << 3);
-    win_a_seen = render_a;
-
-    // Tick B: NO mutations to `@state`. Advance UI_TICK.
-    let render_b = rt_ui_tick_advance() as u32;
-    // Window A renders Tick B -> clean skip (0)!
-    assert_eq!(rt_state_read_dirty(&hdr, render_b, win_a_seen), 0);
-
-    // Window B (30 Hz) wakes up at Tick B with `win_b_seen == start_tick < render_b - 1`:
-    // Must STILL observe bit 3 from Tick A (not skip because slot `render_b & 1` is untouched)!
-    let mask_b = rt_state_read_dirty(&hdr, render_b, win_b_seen);
-    assert_ne!(mask_b & (1u64 << 3), 0, "lagged Window B must not miss Tick A mutation");
-
-    // Advance 3 more quiet ticks: Window A (seen up to render_a) must STILL get 0 (0-write skip)!
-    let _ = rt_ui_tick_advance();
-    let _ = rt_ui_tick_advance();
-    let render_e = rt_ui_tick_advance() as u32;
-    assert_eq!(
-        rt_state_read_dirty(&hdr, render_e, render_a),
-        0,
-        "untouched state must return 0 even across multi-tick gaps"
-    );
-}
-
-#[test]
-fn test_v3_table_cold_ui_tracking_no_double_slot_and_drop() {
-    let col_sizes = [4u32, 4u32];
-    let tbl = rt_table_new(2, col_sizes.as_ptr(), 4);
-    rt_table_enable_ui_tracking(tbl);
-
-    let offsets = [0u32, 4u32];
-    let row0 = [10u32, 20u32];
-    let row1 = [30u32, 40u32];
-    let idx0 = rt_table_push_row(tbl, row0.as_ptr() as *const u8, offsets.as_ptr());
-    assert_eq!(idx0, 0);
-    let slot0 = rt_table_row_slot(tbl, 0);
-    assert_eq!(slot0, 0);
-
-    // `rt_table_spawn_row` must NOT double-allocate a slot when TRACK_SLOTS is set!
-    let h1 = rt_table_spawn_row(tbl, row1.as_ptr() as *const u8, offsets.as_ptr());
-    let slot1 = (h1 & 0xFFFF_FFFF) as u32;
-    assert_eq!(slot1, 1, "spawn_row must allocate slot 1, not double-allocate slot 2");
-    assert_eq!(rt_table_row_slot(tbl, 1), 1);
-
-    // Verify cold flags & dirty row marking + reserve growth.
-    unsafe {
-        let hdr = &*(tbl as *const NeoTableHeader);
-        let cold = &*hdr.cold;
-        assert_ne!(cold.ui_flags.load(Ordering::Acquire) & TABLE_UI_FLAG_TRACK_SLOTS, 0);
-        assert!(!cold.dirty_rows[0].is_null());
-        assert!(!cold.dirty_rows[1].is_null());
-    }
-    rt_table_mark_row_dirty(tbl, 1);
-    rt_table_reserve(tbl, 256);
-    assert_eq!(rt_table_destroy_handle(tbl, h1), 1);
-    rt_table_drop(tbl);
-}
-
-#[test]
-fn test_v3_state_24b_trailer_layout_and_spread_zeroing_jit() {
-    let src = r#"
-@state
-struct AppState:
-    counter: i32 = 0
-    hover:   bool = false
-
-fn main() -> i32:
-    mut s = AppState(counter: 1, hover: false)
-    s.counter = 7
-    s2 = AppState(..s, counter: 42)
-    if s2.counter != 42:
-        return 1
-    if size_of(AppState) < 32:
-        return 2
-    return 0
-"#;
-    let rc = run_jit_src(src);
-    assert_eq!(rc, 0);
 }
 
 #[test]
@@ -369,38 +221,19 @@ fn main() -> i32:
 }
 
 #[test]
-fn test_v3_std_ui_glyph_pool_dirty_trie_and_z_order_sort() {
+fn test_v3_std_ui_z_order_sort() {
     let src = r#"
 use ui.schema
-use ui.arena
 use ui.tiles
 
 fn main() -> i32:
-    # 1. Segregated glyph pool alloc / free / recycle
-    mut pool = glyph_pool_new()
-    s1 = glyph_pool_alloc(mut pool, 5)
-    assert(s1.cap == 8 && s1.len == 5)
-    s2 = glyph_pool_alloc(mut pool, 20)
-    assert(s2.cap == 32 && s2.len == 20)
-    glyph_pool_free(mut pool, s1)
-    s3 = glyph_pool_alloc(mut pool, 7)
-    assert(s3.offset == s1.offset && s3.cap == 8)
-
-    # 2. Spineless 2-level dirty bit-trie
-    mut trie = dirty_trie_new(4)
-    assert(!dirty_trie_any(trie))
-    dirty_trie_mark(mut trie, 130)
-    assert(dirty_trie_any(trie))
-    dirty_trie_clear(mut trie)
-    assert(!dirty_trie_any(trie))
-
-    # 3. Per-tile exact Z-order insertion sort
+    # Per-tile exact Z-order insertion sort
     mut prims = Table[UiPrim]()
     # Push high-Z popup FIRST (idx 0), low-Z background SECOND (idx 1)
     prims.push(UiPrim(x: 4.0, y: 4.0, w: 20.0, h: 20.0, color: UI_RED, z_key: pack_z_key(2, 0, 0), ..default))
     prims.push(UiPrim(x: 4.0, y: 4.0, w: 20.0, h: 20.0, color: UI_BLUE, z_key: pack_z_key(0, 0, 1), ..default))
     mut g = tile_grid_new(64, 64)
-    tile_grid_mark_prim_diff(mut g, 0.0, 0.0, 0.0, 0.0, 4.0, 4.0, 20.0, 20.0, true)
+    tile_grid_mark_rect(mut g, 4.0, 4.0, 20.0, 20.0)
     tile_grid_bin_dirty(mut g, prims)
     assert(g.dirty_list.len == 1 && g.dirty_list[0] == 0)
     start = g.tile_offs[0] as u64
@@ -430,34 +263,13 @@ fn test_v3_power_governor_tiers_and_hysteresis() {
 }
 
 #[test]
-fn test_v3_studio_demo_compiles_both_targets_with_ui_summaries() {
+fn test_v3_studio_demo_compiles_both_targets() {
     let demo = std::path::Path::new("examples/ui_studio_demo.neo");
     for arch in [TargetArch::AArch64, TargetArch::X86_64] {
         let mut opts = CompileOptions::default();
         opts.profile = neoc::config::CompileProfile::Native;
         opts.target = arch;
-        let compiled = compile_file(demo, opts)
+        let _compiled = compile_file(demo, opts)
             .unwrap_or_else(|e| panic!("ui_studio_demo.neo failed on {arch:?}:\n{e}"));
-        assert!(compiled.index.has_ui_fns, "expected @ui functions in ui_studio_demo.neo");
-        assert!(
-            !compiled.index.ui_summaries.is_empty(),
-            "expected populated ui_summaries on {arch:?}"
-        );
-        let root_fid = compiled
-            .index
-            .fns
-            .iter()
-            .find(|f| compiled.index.interner.resolve(f.name) == "studio_root")
-            .map(|f| f.id)
-            .expect("studio_root not found");
-        let summary = compiled.index.ui_summaries[root_fid.0 as usize];
-        assert_ne!(
-            summary.state_read_mask, 0,
-            "studio_root must transitively accumulate @state read mask"
-        );
-        assert!(
-            summary.static_box_count > 0,
-            "studio_root must transitively accumulate static_box_count"
-        );
     }
 }
