@@ -915,6 +915,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             TypeKind::String => DropAction::Vec(TypeId::U8),
             TypeKind::Map(..) => DropAction::Runtime(RuntimeFn::MapDrop),
             TypeKind::Region => DropAction::Runtime(RuntimeFn::RegionDrop),
+            TypeKind::Slab(_) => DropAction::Runtime(RuntimeFn::SlabDrop),
+            TypeKind::PtdiUi => DropAction::Runtime(RuntimeFn::PtdiDrop),
             TypeKind::Table(_) => DropAction::Runtime(RuntimeFn::TableDrop),
             TypeKind::RingTx(_) | TypeKind::RingRx(_) => DropAction::Runtime(RuntimeFn::RingDrop),
             TypeKind::TripleWriter(_) | TypeKind::TripleReader(_) => {
@@ -12061,6 +12063,27 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         },
                     )
                 }
+                TypeKind::Slab(elem_ty) => {
+                    let esz = self.tmeta(elem_ty).size.max(1) as i64;
+                    let eszv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                    let r = self.ir.push_args(&[eszv]);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Ptr,
+                        Op::CallRuntime {
+                            func: RuntimeFn::SlabNew,
+                            args: r,
+                        },
+                    )
+                }
+                TypeKind::PtdiUi => self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Ptr,
+                    Op::CallRuntime {
+                        func: RuntimeFn::PtdiNew,
+                        args: ArgRange::EMPTY,
+                    },
+                ),
                 TypeKind::Table(tm) => {
                     let mut sizes_bytes = Vec::with_capacity(tm.cols.len() * 4);
                     for c in &tm.cols {
@@ -12810,6 +12833,182 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 args: r,
                             },
                         )
+                    }
+                }
+            }
+            ResolvedCall::SlabMethod { recv, elem_ty, op } => {
+                let sp = self.lower_expr(recv);
+                match op {
+                    SlabOp::Insert => {
+                        let ev = self.lower_expr(call_args[0].expr);
+                        let ep = self.spill_scalar_to_temp(ev, elem_ty);
+                        let r = self.ir.push_args(&[sp, ep]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I32,
+                            Op::CallRuntime {
+                                func: RuntimeFn::SlabInsert,
+                                args: r,
+                            },
+                        )
+                    }
+                    SlabOp::Remove => {
+                        let iv = self.lower_expr(call_args[0].expr);
+                        let iv32 = self.coerce_value(iv, TypeId::U32);
+                        let r = self.ir.push_args(&[sp, iv32]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::CallRuntime {
+                                func: RuntimeFn::SlabRemove,
+                                args: r,
+                            },
+                        )
+                    }
+                    SlabOp::Get => {
+                        let iv = self.lower_expr(call_args[0].expr);
+                        let iv32 = self.coerce_value(iv, TypeId::U32);
+                        let em = self.tmeta(elem_ty).clone();
+                        let slot = self.ir.new_slot(em.size.max(1), em.align.max(1));
+                        let out_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let r = self.ir.push_args(&[sp, iv32, out_p]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::CallRuntime {
+                                func: RuntimeFn::SlabGet,
+                                args: r,
+                            },
+                        );
+                        if self.typed.is_scalar_ir(self.index, elem_ty) {
+                            let ty = self.scalar_ty(elem_ty);
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                ty,
+                                Op::Load {
+                                    ptr: out_p,
+                                    offset: 0,
+                                },
+                            )
+                        } else {
+                            out_p
+                        }
+                    }
+                    SlabOp::Set => {
+                        let iv = self.lower_expr(call_args[0].expr);
+                        let iv32 = self.coerce_value(iv, TypeId::U32);
+                        let ev = self.lower_expr(call_args[1].expr);
+                        let ep = self.spill_scalar_to_temp(ev, elem_ty);
+                        let r = self.ir.push_args(&[sp, iv32, ep]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::CallRuntime {
+                                func: RuntimeFn::SlabSet,
+                                args: r,
+                            },
+                        )
+                    }
+                    SlabOp::IsAlive => {
+                        let iv = self.lower_expr(call_args[0].expr);
+                        let iv32 = self.coerce_value(iv, TypeId::U32);
+                        let r = self.ir.push_args(&[sp, iv32]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::CallRuntime {
+                                func: RuntimeFn::SlabIsAlive,
+                                args: r,
+                            },
+                        )
+                    }
+                    // Direct JIT header loads (zero C-ABI call overhead)
+                    SlabOp::Len => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I32,
+                        Op::Load { ptr: sp, offset: 0 },
+                    ),
+                    SlabOp::Cap => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I32,
+                        Op::Load { ptr: sp, offset: 4 },
+                    ),
+                    SlabOp::DirtyCount => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I32,
+                        Op::Load { ptr: sp, offset: 12 },
+                    ),
+                    SlabOp::ClearDeltas => {
+                        let r = self.ir.push_args(&[sp]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::SlabClearDeltas,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    SlabOp::Clear => {
+                        let r = self.ir.push_args(&[sp]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::SlabClear,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                }
+            }
+            ResolvedCall::PtdiMethod { recv, op } => {
+                let up = self.lower_expr(recv);
+                match op {
+                    // Direct JIT header load/store (zero C-ABI call overhead)
+                    PtdiOp::SetFocus => {
+                        let v0 = self.lower_expr(call_args[0].expr);
+                        let a0 = self.coerce_value(v0, TypeId::U32);
+                        self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: up, offset: 12, val: a0 });
+                        ValueId::NONE
+                    }
+                    PtdiOp::Focused => self.ir.push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: up, offset: 12 }),
+                    PtdiOp::DirtyDraws => self.ir.push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: up, offset: 4 }),
+                    PtdiOp::NodeCount => self.ir.push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: up, offset: 0 }),
+                    _ => {
+                        let (func, ret_ty, arg_tys): (RuntimeFn, IrType, &[Option<TypeId>]) = match op {
+                            PtdiOp::Root => (RuntimeFn::PtdiRoot, IrType::I32, &[Some(TypeId::F32), Some(TypeId::F32), Some(TypeId::I32), Some(TypeId::F32), Some(TypeId::F32)]),
+                            PtdiOp::Box => (RuntimeFn::PtdiBox, IrType::I32, &[Some(TypeId::U32), Some(TypeId::F32), Some(TypeId::F32), Some(TypeId::I32), Some(TypeId::F32), Some(TypeId::F32)]),
+                            PtdiOp::FixedText => (RuntimeFn::PtdiFixedText, IrType::I32, &[Some(TypeId::U32), Some(TypeId::F32), Some(TypeId::F32), Some(TypeId::U32), Some(TypeId::F32)]),
+                            PtdiOp::SetSize => (RuntimeFn::PtdiSetSize, IrType::Void, &[Some(TypeId::U32), Some(TypeId::F32), Some(TypeId::F32)]),
+                            PtdiOp::SetTextLen => (RuntimeFn::PtdiSetTextLen, IrType::Void, &[Some(TypeId::U32), Some(TypeId::U32)]),
+                            PtdiOp::BindSlab => (RuntimeFn::PtdiBindSlab, IrType::I32, &[Some(TypeId::U32), None, Some(TypeId::I32), Some(TypeId::F32), Some(TypeId::F32)]),
+                            PtdiOp::SyncSlab => (RuntimeFn::PtdiSyncSlab, IrType::I32, &[Some(TypeId::U32), None]),
+                            PtdiOp::SlotNode => (RuntimeFn::PtdiSlotNode, IrType::I32, &[Some(TypeId::U32), Some(TypeId::U32)]),
+                            PtdiOp::Layout => (RuntimeFn::PtdiLayout, IrType::I32, &[]),
+                            PtdiOp::RectX => (RuntimeFn::PtdiRectX, IrType::F32, &[Some(TypeId::U32)]),
+                            PtdiOp::RectY => (RuntimeFn::PtdiRectY, IrType::F32, &[Some(TypeId::U32)]),
+                            PtdiOp::RectW => (RuntimeFn::PtdiRectW, IrType::F32, &[Some(TypeId::U32)]),
+                            PtdiOp::RectH => (RuntimeFn::PtdiRectH, IrType::F32, &[Some(TypeId::U32)]),
+                            PtdiOp::HitTest => (RuntimeFn::PtdiHitTest, IrType::I32, &[Some(TypeId::F32), Some(TypeId::F32)]),
+                            PtdiOp::Animate => (RuntimeFn::PtdiAnimate, IrType::Void, &[Some(TypeId::U32), Some(TypeId::F32), Some(TypeId::F32), Some(TypeId::F32), Some(TypeId::F32)]),
+                            PtdiOp::EvalAnim => (RuntimeFn::PtdiEvalAnim, IrType::F32, &[Some(TypeId::U32), Some(TypeId::F32)]),
+                            _ => unreachable!(),
+                        };
+                        let mut vals = [ValueId::NONE; 8];
+                        vals[0] = up;
+                        for (i, &ty_opt) in arg_tys.iter().enumerate() {
+                            let v = self.lower_expr(call_args[i].expr);
+                            vals[i + 1] = match ty_opt {
+                                Some(t) => self.coerce_value(v, t),
+                                None => v,
+                            };
+                        }
+                        let r = self.ir.push_args(&vals[..arg_tys.len() + 1]);
+                        let res = self.ir.push_inst(self.cur_bb, ret_ty, Op::CallRuntime { func, args: r });
+                        if ret_ty == IrType::Void { ValueId::NONE } else { res }
                     }
                 }
             }

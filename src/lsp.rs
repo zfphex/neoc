@@ -1381,6 +1381,8 @@ fn hover_from_resolved_call(
         | ResolvedCall::StrMethod { .. }
         | ResolvedCall::AsciiMethod { .. }
         | ResolvedCall::RegionMethod { .. }
+        | ResolvedCall::SlabMethod { .. }
+        | ResolvedCall::PtdiMethod { .. }
         | ResolvedCall::SliceMethod { .. }
         | ResolvedCall::GpuPtrMethod { .. }
         | ResolvedCall::GpuSliceMethod { .. }
@@ -2718,6 +2720,26 @@ fn push_dot_completions(
                 }
                 TypeKind::Region => {
                     out.push("checkpoint", completion_item_kind::METHOD, "fn() -> i64");
+                }
+                TypeKind::Slab(elem) => {
+                    let t = format_type(index, typed, *elem);
+                    out.push("insert", completion_item_kind::METHOD, format!("fn(val: {t}) -> u32"));
+                    out.push("remove", completion_item_kind::METHOD, "fn(slot: u32) -> bool");
+                    out.push("get", completion_item_kind::METHOD, format!("fn(slot: u32) -> {t}"));
+                    out.push("set", completion_item_kind::METHOD, format!("fn(slot: u32, val: {t}) -> bool"));
+                    out.push("is_alive", completion_item_kind::METHOD, "fn(slot: u32) -> bool");
+                    out.push("len", completion_item_kind::METHOD, "fn() -> u32");
+                    out.push("dirty_count", completion_item_kind::METHOD, "fn() -> u32");
+                    out.push("clear_deltas", completion_item_kind::METHOD, "fn()");
+                }
+                TypeKind::PtdiUi => {
+                    out.push("root", completion_item_kind::METHOD, "fn(w: f32, h: f32, axis: i32, pad: f32, gap: f32) -> u32");
+                    out.push("box", completion_item_kind::METHOD, "fn(parent: u32, w: f32, h: f32, axis: i32, pad: f32, gap: f32) -> u32");
+                    out.push("fixed_text", completion_item_kind::METHOD, "fn(parent: u32, fixed_w: f32, line_h: f32, chars: u32, char_w: f32) -> u32");
+                    out.push("bind_slab", completion_item_kind::METHOD, "fn(parent: u32, slab: Slab[T], axis: i32, item_w: f32, item_h: f32) -> u32");
+                    out.push("sync_slab", completion_item_kind::METHOD, "fn(binding: u32, slab: Slab[T]) -> u32");
+                    out.push("slot_node", completion_item_kind::METHOD, "fn(binding: u32, slot: u32) -> u32");
+                    out.push("layout", completion_item_kind::METHOD, "fn() -> u32");
                 }
                 TypeKind::Task(inner) => {
                     let t = format_type(index, typed, *inner);

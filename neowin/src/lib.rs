@@ -148,6 +148,8 @@ pub(crate) struct SharedState {
     pub key_down: [AtomicU64; 4],
     pub key_pressed: [AtomicU64; 4],
     pub key_released: [AtomicU64; 4],
+    pub wake_on_hover: AtomicBool,
+    pub waiting: AtomicBool,
     pub event_seq: AtomicU32,
 }
 
@@ -187,6 +189,8 @@ impl SharedState {
                 AtomicU64::new(0),
                 AtomicU64::new(0),
             ],
+            wake_on_hover: AtomicBool::new(true),
+            waiting: AtomicBool::new(false),
             event_seq: AtomicU32::new(0),
         }
     }
@@ -212,8 +216,13 @@ impl SharedState {
 
     #[inline]
     pub fn set_mouse_pos(&self, x: i32, y: i32) {
-        self.mouse_xy.store(pack_xy(x, y), Ordering::Relaxed);
-        self.bump_event();
+        let packed = pack_xy(x, y);
+        if self.mouse_xy.swap(packed, Ordering::Relaxed) == packed {
+            return;
+        }
+        if self.wake_on_hover.load(Ordering::Relaxed) || self.mouse_down.load(Ordering::Relaxed) != 0 {
+            self.bump_event();
+        }
     }
 
     #[inline]
@@ -263,7 +272,9 @@ impl SharedState {
     #[inline]
     pub fn bump_event(&self) {
         self.event_seq.fetch_add(1, Ordering::Release);
-        platform::wake_event_waiters(&self.event_seq);
+        if self.waiting.load(Ordering::Acquire) {
+            platform::wake_event_waiters(&self.event_seq);
+        }
     }
 }
 
@@ -420,9 +431,25 @@ impl Window {
     }
 
     #[inline]
+    pub fn set_hover_wake(&mut self, enabled: bool) {
+        self.inner.shared().wake_on_hover.store(enabled, Ordering::Relaxed);
+    }
+
+    #[inline]
     pub fn wait_for_event(&mut self, timeout_ms: i32) {
         let shared = self.inner.shared();
-        platform::wait_event(&shared.event_seq, self.last_event_seq, timeout_ms);
+        if !shared.open.load(Ordering::Relaxed)
+            || shared.event_seq.load(Ordering::Acquire) != self.last_event_seq
+        {
+            return;
+        }
+        shared.waiting.store(true, Ordering::Release);
+        if shared.open.load(Ordering::Relaxed)
+            && shared.event_seq.load(Ordering::Acquire) == self.last_event_seq
+        {
+            platform::wait_event(&shared.event_seq, self.last_event_seq, timeout_ms);
+        }
+        shared.waiting.store(false, Ordering::Relaxed);
     }
 
     #[inline]

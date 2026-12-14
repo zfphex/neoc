@@ -36,9 +36,11 @@ pub mod core;
 pub mod file;
 pub mod font;
 pub mod gpu;
+pub mod ptdi;
 pub mod window;
 
 pub use crate::core::*;
+pub use crate::ptdi::*;
 
 #[cfg(not(feature = "gpu"))]
 extern "C" fn rt_gpu_feature_disabled() -> ! {
@@ -298,6 +300,44 @@ define_runtime_fns! {
     GpuBufferFree       => neolang_gpu_buffer_free       : gpu_addr!(neolang_gpu_buffer_free),
     GpuShaderMsl        => neolang_gpu_shader_msl        : gpu_addr!(neolang_gpu_shader_msl),
     GpuShaderSpirv      => neolang_gpu_shader_spirv      : gpu_addr!(neolang_gpu_shader_spirv),
+
+    // PTDI: Generational DBSP Z-Set Slab[T]
+    SlabNew             => rt_slab_new,
+    SlabInsert          => rt_slab_insert,
+    SlabRemove          => rt_slab_remove,
+    SlabGet             => rt_slab_get,
+    SlabSet             => rt_slab_set,
+    SlabIsAlive         => rt_slab_is_alive,
+    SlabLen             => rt_slab_len,
+    SlabCap             => rt_slab_cap,
+    SlabDirtyCount      => rt_slab_dirty_count,
+    SlabClearDeltas     => rt_slab_clear_deltas,
+    SlabClear           => rt_slab_clear,
+    SlabDrop            => rt_slab_drop,
+
+    // PTDI: Flat SoA ID-Free UI Engine
+    PtdiNew             => rt_ptdi_new,
+    PtdiRoot            => rt_ptdi_root,
+    PtdiBox             => rt_ptdi_box,
+    PtdiFixedText       => rt_ptdi_fixed_text,
+    PtdiSetSize         => rt_ptdi_set_size,
+    PtdiSetTextLen      => rt_ptdi_set_text_len,
+    PtdiBindSlab        => rt_ptdi_bind_slab,
+    PtdiSyncSlab        => rt_ptdi_sync_slab,
+    PtdiSlotNode        => rt_ptdi_slot_node,
+    PtdiLayout          => rt_ptdi_layout,
+    PtdiRectX           => rt_ptdi_rect_x,
+    PtdiRectY           => rt_ptdi_rect_y,
+    PtdiRectW           => rt_ptdi_rect_w,
+    PtdiRectH           => rt_ptdi_rect_h,
+    PtdiSetFocus        => rt_ptdi_set_focus,
+    PtdiFocused         => rt_ptdi_focused,
+    PtdiDirtyDraws      => rt_ptdi_dirty_draws,
+    PtdiNodeCount       => rt_ptdi_node_count,
+    PtdiHitTest         => rt_ptdi_hit_test,
+    PtdiAnimate         => rt_ptdi_animate,
+    PtdiEvalAnim        => rt_ptdi_eval_anim,
+    PtdiDrop            => rt_ptdi_drop,
 }
 
 /// Resolves an `extern:` C-ABI symbol address for JIT execution.

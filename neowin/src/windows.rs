@@ -288,7 +288,9 @@ pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
 
         let mut msg: Msg = std::mem::zeroed();
         while GetMessageW(&mut msg, null_mut(), 0, 0) > 0 {
-            TranslateMessage(&msg);
+            if msg.message >= WM_KEYDOWN && msg.message <= WM_SYSKEYUP {
+                TranslateMessage(&msg);
+            }
             DispatchMessageW(&msg);
         }
 

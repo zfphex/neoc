@@ -44,6 +44,7 @@ impl TypeId {
     pub const NEVER: Self = Self(15);
     pub const STRING: Self = Self(16);
     pub const ORDERING: Self = Self(17);
+    pub const PTDI_UI: Self = Self(18);
 
     #[inline]
     pub const fn is_signed_int(self) -> bool {
@@ -127,6 +128,8 @@ pub enum TypeKind {
     /// Built-in stack/register-resident Structure-of-Arrays block `Soa[T, N]` (`types.simd.soa`).
     Soa { elem: TypeId, len: u8 },
     Vec(TypeId),
+    Slab(TypeId),
+    PtdiUi,
     Table(TableMeta),
     Map(TypeId, TypeId),
     Option(TypeId),
@@ -391,6 +394,7 @@ enum CompositeKey {
     Slice(TypeId, bool),
     Array(TypeId, u32),
     Vec(TypeId),
+    Slab(TypeId),
     Table(TypeId),
     Map(TypeId, TypeId),
     Option(TypeId),
@@ -418,7 +422,7 @@ impl ProgramIndex {
         let mut type_by_name = FxHashMap::default();
         let target_simd_bytes = target_simd_bytes.max(16);
 
-        let builtins: [(&str, u32, u32, bool, TypeKind); 18] = [
+        let builtins: [(&str, u32, u32, bool, TypeKind); 19] = [
             ("void", 0, 1, true, TypeKind::Primitive),
             ("bool", 1, 1, true, TypeKind::Primitive),
             ("i8", 1, 1, true, TypeKind::Primitive),
@@ -437,6 +441,7 @@ impl ProgramIndex {
             ("<never>", 0, 1, true, TypeKind::Never),
             ("String", 24, 8, false, TypeKind::String),
             ("Ordering", 1, 1, true, TypeKind::Ordering),
+            ("PtdiUi", 8, 8, false, TypeKind::PtdiUi),
         ];
 
         for (i, (name, size, align, is_copy, kind)) in builtins.into_iter().enumerate() {
@@ -448,7 +453,7 @@ impl ProgramIndex {
                 is_copy,
                 kind,
             });
-            if i < 14 || i == 16 || i == 17 {
+            if i < 14 || i == 16 || i == 17 || i == 18 {
                 type_by_name.insert(sym, TypeId(i as u32));
             }
         }
@@ -705,6 +710,7 @@ impl ProgramIndex {
         match &meta.kind {
             TypeKind::Primitive
             | TypeKind::Region
+            | TypeKind::PtdiUi
             | TypeKind::String
             | TypeKind::Ordering
             | TypeKind::Struct(_)
@@ -723,6 +729,7 @@ impl ProgramIndex {
                 }
             }
             TypeKind::Vec(e) => format!("Vec[{}]", self.format_type(typed, *e)),
+            TypeKind::Slab(e) => format!("Slab[{}]", self.format_type(typed, *e)),
             TypeKind::Table(tm) => format!("Table[{}]", self.format_type(typed, tm.row_ty)),
             TypeKind::Map(k, v) => format!(
                 "Map[{}, {}]",
@@ -1080,6 +1087,8 @@ impl ProgramIndex {
             | TypeKind::FnPtr(_)
             | TypeKind::GpuPtr { .. }
             | TypeKind::Table(_)
+            | TypeKind::Slab(_)
+            | TypeKind::PtdiUi
             | TypeKind::Map(..)
             | TypeKind::Task(_)
             | TypeKind::Atomic(_)
@@ -3282,6 +3291,23 @@ impl ProgramIndex {
                         self.composite_cache.insert(k, t);
                         t
                     }
+                    "Slab" if arg_tids.len() == 1 => {
+                        let k = CompositeKey::Slab(arg_tids[0]);
+                        if let Some(&t) = self.composite_cache.get(&k) {
+                            return t;
+                        }
+                        let elem_ty = arg_tids[0];
+                        if !self.type_meta(elem_ty).is_copy {
+                            diags.error(
+                                tr.span,
+                                "data.slab.pod",
+                                "`Slab[T]` element type `T` must be POD with no `@drop` destructor",
+                            );
+                        }
+                        let t = self.intern_composite(TypeKind::Slab(elem_ty), 8, 8, false);
+                        self.composite_cache.insert(k, t);
+                        t
+                    }
                     "Table" if arg_tids.len() == 1 => {
                         let k = CompositeKey::Table(arg_tids[0]);
                         if let Some(&t) = self.composite_cache.get(&k) {
@@ -4846,6 +4872,15 @@ pub enum ResolvedCall {
         tbl_ty: TypeId,
         op: TableOp,
     },
+    SlabMethod {
+        recv: ExprId,
+        elem_ty: TypeId,
+        op: SlabOp,
+    },
+    PtdiMethod {
+        recv: ExprId,
+        op: PtdiOp,
+    },
     AtomicMethod {
         recv: ExprId,
         elem_ty: TypeId,
@@ -5069,6 +5104,44 @@ pub enum SimdMethodOp {
     Lookup,
     Slide,
     Shuffle,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SlabOp {
+    Insert,
+    Remove,
+    Get,
+    Set,
+    IsAlive,
+    Len,
+    Cap,
+    DirtyCount,
+    ClearDeltas,
+    Clear,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtdiOp {
+    Root,
+    Box,
+    FixedText,
+    SetSize,
+    SetTextLen,
+    BindSlab,
+    SyncSlab,
+    SlotNode,
+    Layout,
+    RectX,
+    RectY,
+    RectW,
+    RectH,
+    SetFocus,
+    Focused,
+    DirtyDraws,
+    NodeCount,
+    HitTest,
+    Animate,
+    EvalAnim,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5416,6 +5489,8 @@ impl TypedBody {
                 TypeKind::Handle(_)
                     | TypeKind::Mask(_)
                     | TypeKind::Table(_)
+                    | TypeKind::Slab(_)
+                    | TypeKind::PtdiUi
                     | TypeKind::Map(..)
                     | TypeKind::Task(_)
             | TypeKind::Atomic(_)
@@ -5709,6 +5784,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Array { elem: e2, len: l2 },
             ) => l1 == l2 && self.types_exact_eq(*e1, *e2),
             (TypeKind::Vec(e1), TypeKind::Vec(e2)) => self.types_exact_eq(*e1, *e2),
+            (TypeKind::Slab(e1), TypeKind::Slab(e2)) => self.types_exact_eq(*e1, *e2),
             (TypeKind::Mask(a), TypeKind::Mask(b)) => a == b,
             (
                 TypeKind::SimdVec { elem: e1, len: l1 },
@@ -5767,6 +5843,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.types_exact_eq(*e1, *e2)
             }
             (TypeKind::Vec(e1), TypeKind::Vec(e2)) => self.types_exact_eq(*e1, *e2),
+            (TypeKind::Slab(e1), TypeKind::Slab(e2)) => self.types_exact_eq(*e1, *e2),
             (TypeKind::Mask(a), TypeKind::Mask(b)) => a == b,
             (
                 TypeKind::SimdVec { elem: e1, len: l1 },
@@ -6537,6 +6614,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return t;
                         }
                         self.intern_local_type(TypeKind::Map(arg_tids[0], arg_tids[1]), 8, 8, false)
+                    }
+                    "Slab" if arg_tids.len() == 1 => {
+                        let elem_ty = arg_tids[0];
+                        if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Slab(elem_ty)) {
+                            return t;
+                        }
+                        if !self.tmeta(elem_ty).is_copy {
+                            self.diags.error(
+                                tr.span,
+                                "data.slab.pod",
+                                "`Slab[T]` element type `T` must be POD with no `@drop` destructor",
+                            );
+                        }
+                        self.intern_local_type(TypeKind::Slab(elem_ty), 8, 8, false)
                     }
                     "Table" if arg_tids.len() == 1 => {
                         let row_ty = arg_tids[0];
@@ -11676,6 +11767,322 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         _ => {}
                     }
                 }
+                TypeKind::Slab(elem_ty) => match mname {
+                    "insert" => {
+                        let call = ResolvedCall::SlabMethod { recv: base, elem_ty, op: SlabOp::Insert };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "insert", 1, arg_list.len(), call) {
+                            let vt = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                            if !self.types_compatible(vt, elem_ty) {
+                                self.diags.error(self.ast.expr(arg_list[0].expr).span, "data.slab.type", "mismatched element type for `Slab.insert`");
+                            }
+                        }
+                        return TypeId::U32;
+                    }
+                    "remove" => {
+                        let call = ResolvedCall::SlabMethod { recv: base, elem_ty, op: SlabOp::Remove };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "remove", 1, arg_list.len(), call) {
+                            let it = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            if !self.types_compatible(it, TypeId::U32) {
+                                self.diags.error(self.ast.expr(arg_list[0].expr).span, "data.slab.type", "`Slab.remove` expects `u32` slot index");
+                            }
+                        }
+                        return TypeId::BOOL;
+                    }
+                    "get" => {
+                        let call = ResolvedCall::SlabMethod { recv: base, elem_ty, op: SlabOp::Get };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "get", 1, arg_list.len(), call) {
+                            let it = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            if !self.types_compatible(it, TypeId::U32) {
+                                self.diags.error(self.ast.expr(arg_list[0].expr).span, "data.slab.type", "`Slab.get` expects `u32` slot index");
+                            }
+                        }
+                        return elem_ty;
+                    }
+                    "set" => {
+                        let call = ResolvedCall::SlabMethod { recv: base, elem_ty, op: SlabOp::Set };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "set", 2, arg_list.len(), call) {
+                            let it = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            if !self.types_compatible(it, TypeId::U32) {
+                                self.diags.error(self.ast.expr(arg_list[0].expr).span, "data.slab.type", "`Slab.set` expects `u32` slot index");
+                            }
+                            let vt = self.check_expr(arg_list[1].expr, Some(elem_ty));
+                            if !self.types_compatible(vt, elem_ty) {
+                                self.diags.error(self.ast.expr(arg_list[1].expr).span, "data.slab.type", "mismatched element type for `Slab.set`");
+                            }
+                        }
+                        return TypeId::BOOL;
+                    }
+                    "is_alive" => {
+                        let call = ResolvedCall::SlabMethod { recv: base, elem_ty, op: SlabOp::IsAlive };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "is_alive", 1, arg_list.len(), call) {
+                            let it = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            if !self.types_compatible(it, TypeId::U32) {
+                                self.diags.error(self.ast.expr(arg_list[0].expr).span, "data.slab.type", "`Slab.is_alive` expects `u32` slot index");
+                            }
+                        }
+                        return TypeId::BOOL;
+                    }
+                    "len" => {
+                        let call = ResolvedCall::SlabMethod { recv: base, elem_ty, op: SlabOp::Len };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
+                        return TypeId::U32;
+                    }
+                    "cap" => {
+                        let call = ResolvedCall::SlabMethod { recv: base, elem_ty, op: SlabOp::Cap };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "cap", 0, arg_list.len(), call);
+                        return TypeId::U32;
+                    }
+                    "dirty_count" => {
+                        let call = ResolvedCall::SlabMethod { recv: base, elem_ty, op: SlabOp::DirtyCount };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "dirty_count", 0, arg_list.len(), call);
+                        return TypeId::U32;
+                    }
+                    "clear_deltas" => {
+                        let call = ResolvedCall::SlabMethod { recv: base, elem_ty, op: SlabOp::ClearDeltas };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "clear_deltas", 0, arg_list.len(), call);
+                        return TypeId::VOID;
+                    }
+                    "clear" => {
+                        let call = ResolvedCall::SlabMethod { recv: base, elem_ty, op: SlabOp::Clear };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "clear", 0, arg_list.len(), call);
+                        return TypeId::VOID;
+                    }
+                    _ => {}
+                },
+                TypeKind::PtdiUi => match mname {
+                    "root" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::Root };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "root", 5, arg_list.len(), call) {
+                            let expected = [TypeId::F32, TypeId::F32, TypeId::I32, TypeId::F32, TypeId::F32];
+                            for (a, exp) in arg_list.iter().zip(expected) {
+                                let t = self.check_expr(a.expr, Some(exp));
+                                if !self.types_compatible(t, exp) {
+                                    self.diags.error(self.ast.expr(a.expr).span, "ptdi.type", "mismatched argument type in `PtdiUi.root`");
+                                }
+                            }
+                        }
+                        return TypeId::U32;
+                    }
+                    "box" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::Box };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "box", 6, arg_list.len(), call) {
+                            let expected = [TypeId::U32, TypeId::F32, TypeId::F32, TypeId::I32, TypeId::F32, TypeId::F32];
+                            for (a, exp) in arg_list.iter().zip(expected) {
+                                let t = self.check_expr(a.expr, Some(exp));
+                                if !self.types_compatible(t, exp) {
+                                    self.diags.error(self.ast.expr(a.expr).span, "ptdi.type", "mismatched argument type in `PtdiUi.box`");
+                                }
+                            }
+                        }
+                        return TypeId::U32;
+                    }
+                    "fixed_text" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::FixedText };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "fixed_text", 5, arg_list.len(), call) {
+                            let expected = [TypeId::U32, TypeId::F32, TypeId::F32, TypeId::U32, TypeId::F32];
+                            for (a, exp) in arg_list.iter().zip(expected) {
+                                let t = self.check_expr(a.expr, Some(exp));
+                                if !self.types_compatible(t, exp) {
+                                    self.diags.error(self.ast.expr(a.expr).span, "ptdi.type", "mismatched argument type in `PtdiUi.fixed_text`");
+                                }
+                            }
+                        }
+                        return TypeId::U32;
+                    }
+                    "set_size" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::SetSize };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "set_size", 3, arg_list.len(), call) {
+                            let expected = [TypeId::U32, TypeId::F32, TypeId::F32];
+                            for (a, exp) in arg_list.iter().zip(expected) {
+                                let t = self.check_expr(a.expr, Some(exp));
+                                if !self.types_compatible(t, exp) {
+                                    self.diags.error(self.ast.expr(a.expr).span, "ptdi.type", "mismatched argument type in `PtdiUi.set_size`");
+                                }
+                            }
+                        }
+                        return TypeId::VOID;
+                    }
+                    "set_text_len" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::SetTextLen };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "set_text_len", 2, arg_list.len(), call) {
+                            let expected = [TypeId::U32, TypeId::U32];
+                            for (a, exp) in arg_list.iter().zip(expected) {
+                                let t = self.check_expr(a.expr, Some(exp));
+                                if !self.types_compatible(t, exp) {
+                                    self.diags.error(self.ast.expr(a.expr).span, "ptdi.type", "mismatched argument type in `PtdiUi.set_text_len`");
+                                }
+                            }
+                        }
+                        return TypeId::VOID;
+                    }
+                    "bind_slab" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::BindSlab };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "bind_slab", 5, arg_list.len(), call) {
+                            let t0 = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            if !self.types_compatible(t0, TypeId::U32) {
+                                self.diags.error(self.ast.expr(arg_list[0].expr).span, "ptdi.type", "`PtdiUi.bind_slab` parent must be `u32`");
+                            }
+                            let t1 = self.check_expr(arg_list[1].expr, None);
+                            if !matches!(self.tmeta(t1).kind, TypeKind::Slab(_)) {
+                                self.diags.error(
+                                    self.ast.expr(arg_list[1].expr).span,
+                                    "ptdi.bind_slab.type",
+                                    "`PtdiUi.bind_slab` second argument must be a `Slab[T]`",
+                                );
+                            }
+                            let expected = [TypeId::I32, TypeId::F32, TypeId::F32];
+                            for (a, exp) in arg_list[2..].iter().zip(expected) {
+                                let t = self.check_expr(a.expr, Some(exp));
+                                if !self.types_compatible(t, exp) {
+                                    self.diags.error(self.ast.expr(a.expr).span, "ptdi.type", "mismatched argument type in `PtdiUi.bind_slab`");
+                                }
+                            }
+                        }
+                        return TypeId::U32;
+                    }
+                    "sync_slab" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::SyncSlab };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "sync_slab", 2, arg_list.len(), call) {
+                            let t0 = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            if !self.types_compatible(t0, TypeId::U32) {
+                                self.diags.error(self.ast.expr(arg_list[0].expr).span, "ptdi.type", "`PtdiUi.sync_slab` binding must be `u32`");
+                            }
+                            let t1 = self.check_expr(arg_list[1].expr, None);
+                            if !matches!(self.tmeta(t1).kind, TypeKind::Slab(_)) {
+                                self.diags.error(
+                                    self.ast.expr(arg_list[1].expr).span,
+                                    "ptdi.sync_slab.type",
+                                    "`PtdiUi.sync_slab` second argument must be a `Slab[T]`",
+                                );
+                            }
+                        }
+                        return TypeId::U32;
+                    }
+                    "slot_node" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::SlotNode };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "slot_node", 2, arg_list.len(), call) {
+                            for a in arg_list {
+                                let t = self.check_expr(a.expr, Some(TypeId::U32));
+                                if !self.types_compatible(t, TypeId::U32) {
+                                    self.diags.error(self.ast.expr(a.expr).span, "ptdi.type", "`PtdiUi.slot_node` expects `u32`");
+                                }
+                            }
+                        }
+                        return TypeId::U32;
+                    }
+                    "layout" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::Layout };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "layout", 0, arg_list.len(), call);
+                        return TypeId::U32;
+                    }
+                    "rect_x" | "rect_y" | "rect_w" | "rect_h" => {
+                        let op = match mname {
+                            "rect_x" => PtdiOp::RectX,
+                            "rect_y" => PtdiOp::RectY,
+                            "rect_w" => PtdiOp::RectW,
+                            _ => PtdiOp::RectH,
+                        };
+                        let call = ResolvedCall::PtdiMethod { recv: base, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                            let t = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            if !self.types_compatible(t, TypeId::U32) {
+                                self.diags.error(self.ast.expr(arg_list[0].expr).span, "ptdi.type", "rect query expects `u32` node index");
+                            }
+                        }
+                        return TypeId::F32;
+                    }
+                    "set_focus" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::SetFocus };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "set_focus", 1, arg_list.len(), call) {
+                            let t = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            if !self.types_compatible(t, TypeId::U32) {
+                                self.diags.error(self.ast.expr(arg_list[0].expr).span, "ptdi.type", "`PtdiUi.set_focus` expects `u32` node index");
+                            }
+                        }
+                        return TypeId::VOID;
+                    }
+                    "focused" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::Focused };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "focused", 0, arg_list.len(), call);
+                        return TypeId::U32;
+                    }
+                    "dirty_draws" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::DirtyDraws };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "dirty_draws", 0, arg_list.len(), call);
+                        return TypeId::U32;
+                    }
+                    "node_count" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::NodeCount };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "node_count", 0, arg_list.len(), call);
+                        return TypeId::U32;
+                    }
+                    "hit_test" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::HitTest };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "hit_test", 2, arg_list.len(), call) {
+                            for a in arg_list {
+                                let t = self.check_expr(a.expr, Some(TypeId::F32));
+                                if !self.types_compatible(t, TypeId::F32) {
+                                    self.diags.error(self.ast.expr(a.expr).span, "ptdi.type", "`PtdiUi.hit_test` expects `f32` coordinates");
+                                }
+                            }
+                        }
+                        return TypeId::U32;
+                    }
+                    "animate" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::Animate };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "animate", 5, arg_list.len(), call) {
+                            let expected = [TypeId::U32, TypeId::F32, TypeId::F32, TypeId::F32, TypeId::F32];
+                            for (a, exp) in arg_list.iter().zip(expected) {
+                                let t = self.check_expr(a.expr, Some(exp));
+                                if !self.types_compatible(t, exp) {
+                                    self.diags.error(self.ast.expr(a.expr).span, "ptdi.type", "mismatched argument type in `PtdiUi.animate`");
+                                }
+                            }
+                        }
+                        return TypeId::VOID;
+                    }
+                    "eval_anim" => {
+                        let call = ResolvedCall::PtdiMethod { recv: base, op: PtdiOp::EvalAnim };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "eval_anim", 2, arg_list.len(), call) {
+                            let expected = [TypeId::U32, TypeId::F32];
+                            for (a, exp) in arg_list.iter().zip(expected) {
+                                let t = self.check_expr(a.expr, Some(exp));
+                                if !self.types_compatible(t, exp) {
+                                    self.diags.error(self.ast.expr(a.expr).span, "ptdi.type", "mismatched argument type in `PtdiUi.eval_anim`");
+                                }
+                            }
+                        }
+                        return TypeId::F32;
+                    }
+                    _ => {}
+                },
                 TypeKind::Region => {
                     if mname == "checkpoint" {
                         let call = ResolvedCall::RegionMethod { recv: base, op: RegionOp::Checkpoint };
@@ -13231,6 +13638,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ContainerInit(TypeId::REGION);
                 return TypeId::REGION;
+            }
+            if name == "PtdiUi" {
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::ContainerInit(TypeId::PTDI_UI);
+                return TypeId::PTDI_UI;
             }
             if let Some(op) = lookup_poly_math(name) {
                 return self.check_poly_math_call(eid, op, None, &arg_list, span);

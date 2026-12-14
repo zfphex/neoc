@@ -2912,6 +2912,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                         txt,
                         "Vec"
                             | "Map"
+                            | "Slab"
                             | "Table"
                             | "Atomic"
                             | "RingBuffer"

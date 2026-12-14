@@ -146,6 +146,7 @@ extern:
     fn neowin_framebuffer(handle: i64) -> Ptr[u32]
     fn neowin_present(handle: i64, rects_ptr: Ptr[DamageRect], count: i64)
     fn neowin_wait(handle: i64, mode: i32, timeout_ms: i32)
+    fn neowin_set_hover_wake(handle: i64, enabled: i32)
     fn neowin_clock_us() -> i64
 
 @requires(offthread)
@@ -215,6 +216,10 @@ fn wait_for_event(win: Window):
 fn wait_for_event_timeout(win: Window, timeout_ms: i32):
     unsafe:
         neowin_wait(win.handle, 0, timeout_ms)
+
+fn set_hover_wake(win: Window, enabled: bool):
+    unsafe:
+        neowin_set_hover_wake(win.handle, select(enabled, 1, 0))
 
 fn wait(win: Window):
     set:

@@ -1,0 +1,299 @@
+# PTDI Interactive Demo (Provenance-Typed Data-Flow UI + DBSP Z-Set Slab)
+#
+# Controls:
+#   Click item    -> Focus item + start analytical pulse animation (no widget IDs)
+#   A / Space     -> Insert new task into Slab[Task] (+1 Z-set delta)
+#   D / Backspace -> Remove earliest live task (-1 Z-set delta; focus stays pinned!)
+#   T / Enter     -> Toggle focused task done state (0 Z-set delta -> 1 dirty draw)
+#   Left / Right  -> Resize fixed-width wrapping text column (2-pass layout)
+#   Escape        -> Quit
+
+use window
+use math
+
+struct Task:
+    color: u32 = 0xFF3B82F6
+    done: bool = false
+    weight: i32 = 1
+
+@inline
+fn lerp_channel(a: u32, b: u32, t: f32) -> u32:
+    fa = a as f32
+    fb = b as f32
+    return (fa + (fb - fa) * t) as u32
+
+@inline
+fn blend_rgb(c0: u32, c1: u32, t: f32) -> u32:
+    r = lerp_channel((c0 >> 16) & 0xFF, (c1 >> 16) & 0xFF, t)
+    g = lerp_channel((c0 >> 8) & 0xFF, (c1 >> 8) & 0xFF, t)
+    b = lerp_channel(c0 & 0xFF, c1 & 0xFF, t)
+    return 0xFF000000 | (r << 16) | (g << 8) | b
+
+@offthread
+fn main() -> i32:
+    win = window_create("PTDI Demo — A:add D:del-first T:toggle Arrows:wrap Click:focus ESC:quit", 820, 620)
+    # No rate limiting: mouse_xy still updates at full hardware rate,
+    # but passive hover does not wake the sleeping UI thread.
+    win.set_hover_wake(false)
+
+    # Palette (0xAARRGGBB)
+    bg_col: u32 = 0xFF14161D
+    panel_col: u32 = 0xFF1E222D
+    text_box_col: u32 = 0xFF282E3D
+    accent_col: u32 = 0xFF38BDF8
+    done_col: u32 = 0xFF22C55E
+    pulse_col: u32 = 0xFFF59E0B
+    meter_bg: u32 = 0xFF252A38
+
+    palette: [u32, 6] = [
+        0xFF3B82F6,
+        0xFF8B5CF6,
+        0xFFEC4899,
+        0xFF14B8A6,
+        0xFFF97316,
+        0xFF6366F1,
+    ]
+
+    # 1. Data-owned Slab[Task] (DBSP Z-set delta source)
+    mut tasks = Slab[Task]()
+    mut live_slots = Vec[u32]()
+    mut next_color: u32 = 0
+
+    mut init_i: u32 = 0
+    loop init_i < 6:
+        col = palette[(next_color % 6) as i32]
+        next_color += 1
+        slot = tasks.insert(Task(color: col, done: false, weight: (init_i as i32) + 1))
+        live_slots.push(slot)
+        init_i += 1
+
+    # 2. Baked-in PTDI flat SoA UI graph
+    mut ui = PtdiUi()
+    root = ui.root(820.0, 620.0, 0, 20.0, 14.0)
+
+    # Top telemetry bar (fixed height)
+    header = ui.box(root, 780.0, 44.0, 1, 10.0, 12.0)
+
+    # Fixed-width wrapping text block (Pass 1 deterministic height, no 3rd pass)
+    mut wrap_w: f32 = 420.0
+    wrap_box = ui.fixed_text(root, wrap_w, 18.0, 180, 8.5)
+
+    # Provenance-bound task list container (zero widget IDs)
+    list_box = ui.box(root, 780.0, 0.0, 0, 12.0, 8.0)
+    list_bind = ui.bind_slab(list_box, tasks, 0, 756.0, 38.0)
+
+    ui.sync_slab(list_bind, tasks)
+    mut last_laid = ui.layout()
+    mut last_draws = ui.dirty_draws()
+
+    # Focus the 3rd item initially so pressing 'D' immediately demonstrates focus stability
+    mut focused_slot: u32 = live_slots[2]
+    ui.set_focus(ui.slot_node(list_bind, focused_slot))
+
+    mut anim_node: u32 = 0xFFFFFFFF
+    mut anim_slot: u32 = 0
+    mut anim_end: f32 = 0.0
+    mut was_anim = false
+    mut full_redraw = true
+    mut anim_redraw = false
+    mut last_win_w = win.width()
+    mut last_win_h = win.height()
+
+    loop win.is_open():
+        win.poll_events()
+
+        now = clock_seconds() as f32
+        mut mutated = false
+
+        # Window resize check
+        cur_w = win.width()
+        cur_h = win.height()
+        if cur_w != last_win_w || cur_h != last_win_h:
+            last_win_w = cur_w
+            last_win_h = cur_h
+            ui.set_size(root, cur_w as f32, cur_h as f32)
+            mutated = true
+
+        # Keyboard actions
+        loop key in win.pressed_keys():
+            match key:
+                KeyCode.Escape:
+                    win.close()
+                KeyCode.A | KeyCode.Space:
+                    col = palette[(next_color % 6) as i32]
+                    next_color += 1
+                    slot = tasks.insert(Task(color: col, done: false, weight: 1))
+                    live_slots.push(slot)
+                    mutated = true
+                KeyCode.D | KeyCode.Backspace:
+                    if live_slots.len() > 0:
+                        first_slot = live_slots[0]
+                        tasks.remove(first_slot)
+                        live_slots.remove(0)
+                        mutated = true
+                KeyCode.T | KeyCode.Enter:
+                    if tasks.is_alive(focused_slot):
+                        cur = tasks.get(focused_slot)
+                        tasks.set(focused_slot, Task(color: cur.color, done: !cur.done, weight: cur.weight))
+                        mutated = true
+                KeyCode.Left:
+                    wrap_w = max(140.0 as f32, wrap_w - 28.0)
+                    ui.set_size(wrap_box, wrap_w, 0.0)
+                    mutated = true
+                KeyCode.Right:
+                    wrap_w = min(760.0 as f32, wrap_w + 28.0)
+                    ui.set_size(wrap_box, wrap_w, 0.0)
+                    mutated = true
+                _:
+                    continue
+
+        # Mouse click -> flat SoA hit test + analytical animation
+        if win.is_mouse_pressed(MouseButton.Left):
+            mx = win.mouse_x() as f32
+            my = win.mouse_y() as f32
+            hit = ui.hit_test(mx, my)
+            mut idx: u64 = 0
+            loop idx < live_slots.len():
+                sl = live_slots[idx]
+                nd = ui.slot_node(list_bind, sl)
+                if nd == hit:
+                    focused_slot = sl
+                    ui.set_focus(nd)
+                    ui.animate(nd, 1.0, 0.0, now, 0.30)
+                    anim_node = nd
+                    anim_slot = sl
+                    anim_end = now + 0.32
+                    full_redraw = true
+                    break
+                idx += 1
+
+        # Sync ONLY DBSP Z-set deltas + run 2-pass bitmask layout
+        if mutated:
+            ui.sync_slab(list_bind, tasks)
+            last_laid = ui.layout()
+            last_draws = ui.dirty_draws()
+            full_redraw = true
+
+        anim_active = anim_node != 0xFFFFFFFF && now <= anim_end
+        if anim_active:
+            anim_redraw = true
+            was_anim = true
+        else if was_anim:
+            anim_redraw = true
+            was_anim = false
+
+        # Fast path: during analytical pulse animation, redraw + present_rect ONLY the single animated row!
+        if !full_redraw && anim_redraw && win.is_open():
+            if anim_node != 0xFFFFFFFF && tasks.is_alive(anim_slot):
+                scale = win.scale_factor()
+                task = tasks.get(anim_slot)
+                rx = (ui.rect_x(anim_node) as i32) * scale
+                ry = (ui.rect_y(anim_node) as i32) * scale
+                rw = (ui.rect_w(anim_node) as i32) * scale
+                rh = (ui.rect_h(anim_node) as i32) * scale
+
+                mut fill_col = select(task.done, done_col, task.color)
+                if anim_active:
+                    pulse = ui.eval_anim(anim_node, now)
+                    fill_col = blend_rgb(fill_col, pulse_col, pulse)
+
+                b = 3 * scale
+                if anim_node == ui.focused():
+                    win.fill_rect(rx - b, ry - b, rw + b * 2, rh + b * 2, 0xFFFFFFFF)
+                win.fill_rect(rx, ry, rw, rh, fill_col)
+                badge_col: u32 = select(task.done, 0xFFFFFFFF, 0xFF0F172A)
+                win.fill_rect(rx + 12 * scale, ry + 10 * scale, 18 * scale, 18 * scale, badge_col)
+                win.present_rect(rx - b, ry - b, rw + b * 2, rh + b * 2)
+
+            if !anim_active:
+                anim_node = 0xFFFFFFFF
+            anim_redraw = false
+
+        # Full redraw only on structural/focus/resize changes
+        if full_redraw && win.is_open():
+            scale = win.scale_factor()
+            win.clear(bg_col)
+
+            # Header panel + live telemetry meters
+            hx = (ui.rect_x(header) as i32) * scale
+            hy = (ui.rect_y(header) as i32) * scale
+            hw = (ui.rect_w(header) as i32) * scale
+            hh = (ui.rect_h(header) as i32) * scale
+            win.fill_rect(hx, hy, hw, hh, panel_col)
+
+            # Meter 1: live slab items (blue)
+            win.fill_rect(hx + 12 * scale, hy + 14 * scale, 200 * scale, 16 * scale, meter_bg)
+            m1_w = min(200, (tasks.len() as i32) * 14)
+            win.fill_rect(hx + 12 * scale, hy + 14 * scale, m1_w * scale, 16 * scale, accent_col)
+
+            # Meter 2: nodes laid out last frame (green)
+            win.fill_rect(hx + 232 * scale, hy + 14 * scale, 200 * scale, 16 * scale, meter_bg)
+            m2_w = min(200, (last_laid as i32) * 12)
+            win.fill_rect(hx + 232 * scale, hy + 14 * scale, m2_w * scale, 16 * scale, done_col)
+
+            # Meter 3: dirty draw slots patched (amber)
+            win.fill_rect(hx + 452 * scale, hy + 14 * scale, 200 * scale, 16 * scale, meter_bg)
+            m3_w = min(200, (last_draws as i32) * 12)
+            win.fill_rect(hx + 452 * scale, hy + 14 * scale, m3_w * scale, 16 * scale, pulse_col)
+
+            # Fixed-width wrapping text block (draw simulated wrapped line bars)
+            tx = (ui.rect_x(wrap_box) as i32) * scale
+            ty = (ui.rect_y(wrap_box) as i32) * scale
+            tw = (ui.rect_w(wrap_box) as i32) * scale
+            th = (ui.rect_h(wrap_box) as i32) * scale
+            win.fill_rect(tx, ty, tw, th, text_box_col)
+            line_h_px = 18 * scale
+            mut ly = ty + 5 * scale
+            loop ly + 6 * scale <= ty + th:
+                win.fill_rect(tx + 8 * scale, ly, max(0, tw - 16 * scale), 6 * scale, 0xFF64748B)
+                ly += line_h_px
+
+            # List container background
+            lx = (ui.rect_x(list_box) as i32) * scale
+            ly_box = (ui.rect_y(list_box) as i32) * scale
+            lw = (ui.rect_w(list_box) as i32) * scale
+            lh = (ui.rect_h(list_box) as i32) * scale
+            win.fill_rect(lx, ly_box, lw, lh, panel_col)
+
+            # Slab-bound items (rendered directly from SoA rects + data slot provenance)
+            foc = ui.focused()
+            mut i: u64 = 0
+            loop i < live_slots.len():
+                sl = live_slots[i]
+                nd = ui.slot_node(list_bind, sl)
+                task = tasks.get(sl)
+                rx = (ui.rect_x(nd) as i32) * scale
+                ry = (ui.rect_y(nd) as i32) * scale
+                rw = (ui.rect_w(nd) as i32) * scale
+                rh = (ui.rect_h(nd) as i32) * scale
+
+                mut fill_col = select(task.done, done_col, task.color)
+                if nd == anim_node && anim_active:
+                    pulse = ui.eval_anim(nd, now)
+                    fill_col = blend_rgb(fill_col, pulse_col, pulse)
+
+                # Focus ring around focused node (stays pinned across inserts/deletes!)
+                if nd == foc:
+                    b = 3 * scale
+                    win.fill_rect(rx - b, ry - b, rw + b * 2, rh + b * 2, 0xFFFFFFFF)
+
+                win.fill_rect(rx, ry, rw, rh, fill_col)
+
+                # Status badge on left of each row
+                badge_col: u32 = select(task.done, 0xFFFFFFFF, 0xFF0F172A)
+                win.fill_rect(rx + 12 * scale, ry + 10 * scale, 18 * scale, 18 * scale, badge_col)
+                i += 1
+
+            win.present()
+            full_redraw = false
+            anim_redraw = false
+            if !anim_active:
+                anim_node = 0xFFFFFFFF
+
+        # Zero-polling idle sleep: wait on OS event when idle, vsync only during animation
+        if anim_active:
+            win.wait_for_vsync()
+        else:
+            win.wait_for_event()
+
+    return 0

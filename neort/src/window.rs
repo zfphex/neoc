@@ -118,6 +118,12 @@ mod imp {
             }
         }
 
+        fn neowin_set_hover_wake(handle: i64, enabled: i32) {
+            if let Some(w) = as_win(handle) {
+                w.set_hover_wake(enabled != 0);
+            }
+        }
+
         fn neowin_clock_us() -> i64 {
             static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
             START.get_or_init(std::time::Instant::now).elapsed().as_micros() as i64
