@@ -70,6 +70,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn IOSurfaceCreate(properties: *const c_void) -> *mut c_void;
     fn IOSurfaceGetBaseAddress(surface: *mut c_void) -> *mut c_void;
+    fn IOSurfaceGetBytesPerRow(surface: *mut c_void) -> usize;
     fn IOSurfaceLock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
     fn IOSurfaceUnlock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
     static kIOSurfaceWidth: *const c_void;
@@ -544,6 +545,7 @@ pub(crate) struct PlatformWindow {
     fb: Vec<u32>,
     io_surface: *mut c_void,
     io_base: *mut u32,
+    io_locked: bool,
     fb_w: i32,
     fb_h: i32,
 }
@@ -582,7 +584,7 @@ unsafe fn create_io_surface(w: i32, h: i32) -> (*mut c_void, *mut u32) {
         return (null_mut(), null_mut());
     }
     let base = IOSurfaceGetBaseAddress(surf) as *mut u32;
-    if base.is_null() {
+    if base.is_null() || IOSurfaceGetBytesPerRow(surf) != bpr as usize {
         CFRelease(surf);
         return (null_mut(), null_mut());
     }
@@ -811,6 +813,7 @@ impl PlatformWindow {
             fb: Vec::new(),
             io_surface: null_mut(),
             io_base: null_mut(),
+            io_locked: false,
             fb_w: 0,
             fb_h: 0,
         };
@@ -831,11 +834,22 @@ impl PlatformWindow {
     }
 
     #[inline]
-    pub fn framebuffer_ptr(&self) -> *mut u32 {
-        if !self.io_base.is_null() {
-            self.io_base
-        } else {
-            self.fb.as_ptr() as *mut u32
+    pub fn framebuffer_ptr(&mut self) -> *mut u32 {
+        if self.io_surface.is_null() {
+            return self.fb.as_mut_ptr();
+        }
+        // Repeated calls (e.g. drawing several rects) share a single write interval.
+        if !self.io_locked {
+            assert_eq!(unsafe { IOSurfaceLock(self.io_surface, 0, null_mut()) }, 0);
+            self.io_locked = true;
+        }
+        self.io_base
+    }
+
+    fn finish_writes(&mut self) {
+        if self.io_locked {
+            unsafe { IOSurfaceUnlock(self.io_surface, 0, null_mut()); }
+            self.io_locked = false;
         }
     }
 
@@ -843,6 +857,7 @@ impl PlatformWindow {
         if self.gpu || w <= 0 || h <= 0 || (w == self.fb_w && h == self.fb_h) {
             return;
         }
+        self.finish_writes();
         unsafe {
             if !self.io_surface.is_null() {
                 CFRelease(self.io_surface);
@@ -866,15 +881,10 @@ impl PlatformWindow {
         if self.gpu || self.ns_view.is_null() || (self.io_surface.is_null() && self.fb.is_empty()) {
             return;
         }
-        if !self.io_surface.is_null() {
-            unsafe {
-                IOSurfaceLock(self.io_surface, 0, null_mut());
-                IOSurfaceUnlock(self.io_surface, 0, null_mut());
-            }
-        }
+        self.finish_writes();
         let mut args = PresentArgs {
             view: self.ns_view,
-            pixels: self.framebuffer_ptr(),
+            pixels: self.fb.as_mut_ptr(),
             io_surface: self.io_surface,
             w: self.fb_w as usize,
             h: self.fb_h as usize,
@@ -923,6 +933,7 @@ impl Drop for PlatformWindow {
         if !args.win.is_null() {
             dispatch_main_sync(destroy_on_main, &mut args as *mut DestroyArgs as *mut u8);
         }
+        self.finish_writes();
         if !self.io_surface.is_null() {
             unsafe { CFRelease(self.io_surface); }
             self.io_surface = null_mut();

@@ -1,7 +1,6 @@
 # Adaptive Single-Threaded / 4-Core Parallel SIMD CPU Tile Renderer (`std/ui/render_cpu.neo`)
 # For `dirty_cnt < 256`: strictly single-threaded (zero thread-pool wakeup overhead).
-# For `dirty_cnt >= 256`: 4-way strided `parallel:` fork-join across P-cores with per-worker 4 KiB L1d scratch tiles
-# (128-byte tile scanlines match Apple Silicon cache line size -> zero false sharing).
+# For larger updates, split by estimated work into four disjoint row bands with 4 KiB scratch per worker.
 
 use ui.schema
 use ui.sdf
@@ -14,15 +13,12 @@ struct CpuRenderer:
     height:    u32
     bg:        u32
     pixels:    Vec[u32]
-    tile:      Vec[u32]
     par_tiles: Vec[u32]
 
 fn cpu_renderer_new(w: u32, h: u32, bg: u32) -> CpuRenderer:
     mut pixels = Vec[u32]()
     total = (w as u64) * (h as u64)
     pixels.resize(total, bg)
-    mut tile = Vec[u32]()
-    tile.resize(1024, bg)
     mut par_tiles = Vec[u32]()
     par_tiles.resize(4096, bg)
     return CpuRenderer(
@@ -30,7 +26,6 @@ fn cpu_renderer_new(w: u32, h: u32, bg: u32) -> CpuRenderer:
         height: h,
         bg: bg,
         pixels: pixels,
-        tile: tile,
         par_tiles: par_tiles,
     )
 
@@ -474,7 +469,7 @@ fn cpu_raster_rounded_rect_tile(
                     lx += 1
         ly += 1
 
-# Rasterizes all dirty 32x32 tiles into `r.pixels` using single-threaded SIMD (no glyph atlas).
+# Rasterizes dirty tiles without a glyph atlas.
 fn cpu_render_dirty_tiles(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim]) -> u32:
     empty: [u32, 0] = []
     return cpu_render_dirty_tiles_with_atlas(mut r, g, prims, empty.as_slice())
@@ -669,25 +664,46 @@ fn cpu_render_tile_band(
 # Rasterizes all dirty 32x32 tiles into `r.pixels` using 100% safe adaptive single-threaded / 4-core parallel SIMD.
 # Returns the number of tiles rasterized (0 on idle frames).
 fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim], atlas: [u32]) -> u32:
+    if g.dirty_list.len == 0:
+        return 0
+    cpu_renderer_resize(mut r, g.width, g.height)
+    return cpu_render_into(r.pixels.as_mut_slice(), r.par_tiles.as_mut_slice(), r.bg, g, prims, atlas)
+
+# CSR offsets + dirty index give a prefix cost: one fill per tile plus its primitives.
+fn cpu_band_cut(g: TileGrid, quarter: u32, low: u32, debug: bool) -> u32:
+    if debug:
+        return (g.rows * quarter) >> 2
+    mut lo: u64 = 0
+    mut hi = g.dirty_list.len
+    target = ((hi + g.tile_prims.len) * (quarter as u64)) >> 2
+    loop lo < hi:
+        mid = (lo + hi) >> 1
+        tile = g.dirty_list[mid] as u64
+        if mid + (g.tile_offs[tile] as u64) < target:
+            lo = mid + 1
+        else:
+            hi = mid
+    if lo == g.dirty_list.len:
+        lo -= 1
+    row = (g.dirty_list[lo] + (g.cols >> 1)) / g.cols
+    return min(max(row, low), g.rows - (4 - quarter))
+
+# The destination persists across frames; workers finish before the caller presents it.
+fn cpu_render_into(out: mut [u32], scratch: mut [u32], bg: u32, g: TileGrid, prims: Table[UiPrim], atlas: [u32]) -> u32:
     dirty_cnt = g.dirty_list.len
     if dirty_cnt == 0:
         return 0
-
-    cpu_renderer_resize(mut r, g.width, g.height)
-    bg = r.bg
-    w_u32 = r.width
-    h_u32 = r.height
+    w_u32 = g.width
+    h_u32 = g.height
+    assert(out.len >= (w_u32 as u64) * (h_u32 as u64))
     debug_dmg = ui_debug_damage()
-    mut out = r.pixels.as_mut_slice()
-
     if dirty_cnt < CPU_PAR_TILE_THRESHOLD || g.rows < 4:
-        mut t_s = r.tile.as_mut_slice()
-        cpu_render_tile_band(out, t_s, w_u32, h_u32, 0, g.rows, bg, debug_dmg, g, prims, atlas)
+        cpu_render_tile_band(out, scratch, w_u32, h_u32, 0, g.rows, bg, debug_dmg, g, prims, atlas)
     else:
         # Split framebuffer into 4 disjoint horizontal tile-row bands using safe `split_at` (zero unsafe).
-        ty1 = g.rows >> 2
-        ty2 = g.rows >> 1
-        ty3 = (g.rows * 3) >> 2
+        ty1 = cpu_band_cut(g, 1, 1, debug_dmg)
+        ty2 = cpu_band_cut(g, 2, ty1 + 1, debug_dmg)
+        ty3 = cpu_band_cut(g, 3, ty2 + 1, debug_dmg)
         row_px = (w_u32 as u64) * 32
         top, bot = out.split_at((ty2 as u64) * row_px)
         b0, b1 = top.split_at((ty1 as u64) * row_px)
@@ -697,8 +713,7 @@ fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Tab
         h2 = (ty3 - ty2) << 5
         h3 = h_u32 - (ty3 << 5)
 
-        mut pt = r.par_tiles.as_mut_slice()
-        pt_top, pt_bot = pt.split_at(2048)
+        pt_top, pt_bot = scratch.split_at(2048)
         t0, t1 = pt_top.split_at(1024)
         t2, t3 = pt_bot.split_at(1024)
 

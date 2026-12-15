@@ -201,6 +201,30 @@ fn main() -> i32:
     assert(ui.prims.x[0] == 54.0)
     assert(ui.prims.y[0] == 29.0)
 
+    # First-frame interaction inside a centered group, without a previous layout.
+    ui_begin_frame(mut ui, 128, 128, 68.0, 48.0, true, true)
+    with ui.center():
+        with ui.panel(LAYOUT_FLOW_RIGHT, 72.0, 32.0, 8.0, 0.0):
+            assert(!ui_button(mut ui, 32.0, 32.0, UI_RED, UI_GREEN, 0.0))
+            assert(ui_button(mut ui, 32.0, 32.0, UI_BLUE, UI_GREEN, 0.0))
+    ui_end_frame(mut ui)
+    assert(ui.prims.x[1] == 68.0 && ui.prims.y[1] == 48.0)
+
+    # Uneven work, partial edge tiles, and an external persistent framebuffer.
+    ui_begin_frame(mut ui, 527, 513, -1.0, -1.0, false, false)
+    ui_rect(mut ui, 527.0, 67.0, UI_RED, 6.0)
+    ui_end_frame(mut ui)
+    mut dst = Vec[u32]()
+    dst.resize(527 * 513 + 1, UI_BLUE)
+    empty = Vec[u32]()
+    assert(cpu_render_into(dst.as_mut_slice(), cpu.par_tiles.as_mut_slice(), cpu.bg, ui.tiles, ui.prims, empty.as_slice()) == 289)
+    cpu_renderer_resize(mut cpu, 527, 513)
+    cpu_render_tile_band(cpu.pixels.as_mut_slice(), cpu.par_tiles.as_mut_slice(), 527, 513, 0, 17, cpu.bg, false, ui.tiles, ui.prims, empty.as_slice())
+    mut j: u64 = 0
+    loop j < 527 * 513:
+        assert(dst[j] == cpu.pixels[j])
+        j += 1
+    assert(dst[j] == UI_BLUE)
     return 0
 "#;
 

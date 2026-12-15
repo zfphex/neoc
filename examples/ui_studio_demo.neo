@@ -361,14 +361,16 @@ fn popup_modal_overlay(mut ui: Ui, mut f: UiFont, mut state: StudioState):
         0,
         12.0,
     )
-    start_box = ui.boxes.count
-    with ui.center():
-        with ui.flow_down(12.0, 20.0):
-            ui_text(mut ui, mut f, "Z-Ordered Modal Overlay (Layer 2)", 18.0, UI_WHITE)
-            ui_text(mut ui, mut f, "Per-tile z_key insertion sort guarantees exact paint order.", 13.0, COL_MUTED)
-            if ui_button_label(mut ui, mut f, "Close Modal", 14.0, 140.0, 34.0, accent_color(state.accent_idx), accent_hover(state.accent_idx), UI_WHITE, 6.0):
-                state.show_modal = false
-    ui_stamp_boxes_z_layer(mut ui, start_box, 2)
+    # Start an independent layout root, not a sibling below the dashboard.
+    ui_layout_boxes(mut ui)
+    ui_emit_boxes(mut ui)
+    ui_begin_region(mut ui, 0, card_x, card_y, card_w, card_h)
+    with ui.flow_down(12.0, 20.0):
+        ui_text(mut ui, mut f, "Z-Ordered Modal Overlay (Layer 2)", 18.0, UI_WHITE)
+        ui_text(mut ui, mut f, "Per-tile z_key insertion sort guarantees exact paint order.", 13.0, COL_MUTED)
+        if ui_button_label(mut ui, mut f, "Close Modal", 14.0, 140.0, 34.0, accent_color(state.accent_idx), accent_hover(state.accent_idx), UI_WHITE, 6.0):
+            state.show_modal = false
+    ui_stamp_boxes_z_layer(mut ui, 0, 2)
 
 fn studio_root(
     mut ui: Ui,
@@ -378,6 +380,13 @@ fn studio_root(
     mut scroll: ScrollState,
 ):
     with ui.frame_arena.checkpoint():
+        click = ui.mouse_click
+        modal = state.show_modal
+        if modal:
+            ui.mouse_click = false
+            ui.mouse_down = false
+            ui.scroll_dy = 0.0
+            filter_input.focused = false
         with ui.flow_down(16.0, 20.0):
             top_toolbar(mut ui, mut f, mut state)
             kpi_cards_row(mut ui, mut f, state)
@@ -391,6 +400,7 @@ fn studio_root(
             else:
                 inspector_workspace(mut ui, mut f, state)
 
+        ui.mouse_click = modal && click
         popup_modal_overlay(mut ui, mut f, mut state)
 
 # ---------------------------------------------------------------------------
@@ -425,6 +435,8 @@ fn main():
 
         prev_heat = state.debug_heat
         state.frame_counter += 1
+        # Pre-build writes are already visible. Only edits during the build need a repass.
+        _ = ui_frame_begin()
         studio_root(mut host.ui, mut host.font, mut state, mut filter_input, mut scroll)
 
         switched = state.use_gpu != prev_use_gpu || state.debug_heat != prev_heat

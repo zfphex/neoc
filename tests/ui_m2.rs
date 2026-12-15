@@ -126,21 +126,28 @@ fn main() -> i32:
     _ = ui_button(mut ui, 80.0, 32.0, UI_BLUE, UI_ACCENT, 4.0)
     ui_end_frame(mut ui)
 
-    # Single-tile hit-testing
-    assert(tile_hit_test(ui.tiles, ui.hits, 10.0, 10.0) == 1)
-    assert(tile_hit_test(ui.tiles, ui.hits, 200.0, 200.0) == 0)
-
     # Idle gate: moving mouse over empty space (hover 0 -> 0) with clean dirty mask returns true
     assert(ui_idle_check(mut ui, 200.0, 200.0, false))
     assert(ui_idle_check(mut ui, 210.0, 215.0, false))
     # Moving mouse onto the button changes hover (0 -> 1) -> NOT idle!
     assert(!ui_idle_check(mut ui, 15.0, 15.0, false))
-    assert(ui.hovered_id == 1)
     # Staying on the button without click -> idle again!
     assert(ui_idle_check(mut ui, 20.0, 15.0, false))
 
-    # Positional hover_t fade
-    t1 = ui_hover_t(mut ui, 10.0, 0.05, true)
+    assert(ui_idle_check(mut ui, 79.0, 31.0, false))
+    assert(!ui_idle_check(mut ui, 80.0, 15.0, false))
+    assert(ui_idle_check(mut ui, 90.0, 15.0, false))
+    # A new layout invalidates the cached empty area.
+    ui_begin_frame(mut ui, 256, 256, 90.0, 15.0, false, false)
+    ui_rect(mut ui, 1.0, 32.0, UI_RED, 0.0)
+    _ = ui_button(mut ui, 120.0, 32.0, UI_BLUE, UI_ACCENT, 4.0)
+    ui_end_frame(mut ui)
+    assert(!ui_idle_check(mut ui, 90.0, 32.0, false))
+
+    # Caller-owned fade; rebuilding in a different order cannot mix values.
+    t1 = ui_hover_t(mut ui, 10.0, 0.05, true, 0.0)
+    t2 = ui_hover_t(mut ui, 10.0, 0.025, false, t1)
+    assert(t2 > 0.24 && t2 < 0.26)
     assert(t1 > 0.49 && t1 < 0.51)
     assert(ui.anim_active)
 

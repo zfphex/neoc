@@ -112,9 +112,16 @@ fn main() -> i32:
     _ = ui_frame_begin()
     mut ui = ui_new(1280, 720, 1.0)
 
-    # Seed one button
+    # A moving pointer in empty space should not rescan all 200 buttons per event.
     ui_begin_frame(mut ui, 1280, 720, -1.0, -1.0, false, false)
-    _ = ui_button(mut ui, 100.0, 32.0, UI_BLUE, UI_ACCENT, 4.0)
+    mut row = 0
+    loop row < 20:
+        with ui.flow_right(2.0, 0.0):
+            mut col = 0
+            loop col < 10:
+                _ = ui_button(mut ui, 80.0, 28.0, UI_BLUE, UI_ACCENT, 4.0)
+                col += 1
+        row += 1
     ui_end_frame(mut ui)
 
     # 1. Idle hover gate benchmark (10,000 iterations)
@@ -122,7 +129,7 @@ fn main() -> i32:
     mut i: i32 = 0
     mut idle_hits: i32 = 0
     loop i < 10000:
-        if ui_idle_check(mut ui, 500.0, 500.0, false):
+        if ui_idle_check(mut ui, 900.0 + ((i & 1) as f32), 600.0, false):
             idle_hits += 1
         i += 1
     t1 = clock_cycles()

@@ -7,7 +7,7 @@
 #      - Forward pass (0 to N-1): resolves grow/flex sizes, text wrapping, centering,
 #        clipping, and final `(x, y, w, h)` coordinates.
 #   3. Emit pass: one linear pass converts visible (non-culled) boxes into `UiPrim`s
-#      and `HitRect`s at their exact final coordinates.
+#      at their exact final coordinates.
 
 use ui.schema
 use ui.tiles
@@ -127,26 +127,13 @@ struct LayoutBox:
     border_color:    u32 = 0
     border_w:        f32 = 0.0
     radius:          f32 = 0.0
-    widget_id:       u32 = 0
     glyph_start:     u32 = 0
     glyph_count:     u32 = 0
     aux_f0:          f32 = 0.0
     aux_f1:          f32 = 0.0
     z_layer:         u32 = 0
 
-# Lightweight resolved geometry from the previous frame (stored only for interactive widgets & scroll viewports).
-struct PrevHitRect:
-    kind:       u32 = 0
-    x:          f32 = 0.0
-    y:          f32 = 0.0
-    w:          f32 = 0.0
-    h:          f32 = 0.0
-    clip_min_x: f32 = 0.0
-    clip_min_y: f32 = 0.0
-    clip_max_x: f32 = 0.0
-    clip_max_y: f32 = 0.0
-
-# Lightweight build-time scope stack entry (parent box index + Frame-1 fallback cursor).
+# Frame-local layout cursor. Fit extents propagate on scope exit.
 struct ParentScope:
     box_idx:    u32 = 0
     dir:        u32 = 0
@@ -160,6 +147,8 @@ struct ParentScope:
     est_cmin_y: f32 = 0.0
     est_cmax_x: f32 = 100000.0
     est_cmax_y: f32 = 100000.0
+    fit_w:      f32 = 0.0
+    fit_h:      f32 = 0.0
     est_cnt:    u32 = 0
 
 @scope_exit(ui_pop_box)
@@ -178,22 +167,17 @@ struct Ui:
     tiles:          TileGrid
     frame_arena:    Region
     boxes:          Table[LayoutBox]
-    prev_hits:      Table[PrevHitRect]
-    prev_scrolls:   Table[PrevHitRect]
     parent_stack:   Vec[ParentScope]
-    hits:           Table[HitRect]
-    next_widget_id: u32
-    next_scroll_id: u32
-    hovered_id:     u32
-    active_id:      u32
-    focused_id:     u32
-    hover_cursor:   u32
-    hover_vals:     Vec[f32]
+    press_x:        f32
+    press_y:        f32
+    idle_x0:        f32 = 0.0
+    idle_y0:        f32 = 0.0
+    idle_x1:        f32 = 0.0
+    idle_y1:        f32 = 0.0
     keys:           Vec[i32]
     chars:          Vec[u8]
     anim_active:    bool
     z_layer:        u32
-    cur_region_id:         u32
     cur_region_prim_start: u32
 
 fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
@@ -213,22 +197,13 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         tiles: tile_grid_new(w, h),
         frame_arena: Region(65536),
         boxes: Table[LayoutBox](),
-        prev_hits: Table[PrevHitRect](),
-        prev_scrolls: Table[PrevHitRect](),
         parent_stack: Vec[ParentScope](),
-        hits: Table[HitRect](),
-        next_widget_id: 1,
-        next_scroll_id: 1,
-        hovered_id: 0,
-        active_id: 0,
-        focused_id: 0,
-        hover_cursor: 0,
-        hover_vals: Vec[f32](),
+        press_x: -1.0,
+        press_y: -1.0,
         keys: Vec[i32](),
         chars: Vec[u8](),
         anim_active: false,
         z_layer: 0,
-        cur_region_id: 0,
         cur_region_prim_start: 0,
     )
     return ui
@@ -252,29 +227,33 @@ fn ui_feed_key(mut ui: Ui, key_code: i32, shift: bool):
 fn ui_feed_char(mut ui: Ui, ch: u8):
     ui.chars.push(ch)
 
-fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mclick: bool):
+fn ui_reset_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mclick: bool):
     ui.win_w = (w as f32) / ui.dpi
     ui.win_h = (h as f32) / ui.dpi
     ui.mouse_x = mx
     ui.mouse_y = my
     ui.mouse_down = mdown
     ui.mouse_click = mclick
-    if !mdown:
-        ui.active_id = 0
+    ui.idle_x1 = ui.idle_x0
+    if mclick:
+        ui.press_x = mx
+        ui.press_y = my
+    else if !mdown:
+        ui.press_x = -1.0
+        ui.press_y = -1.0
     ui.scroll_dy = 0.0
     ui.shift_down = false
     ui.keys.clear()
     ui.chars.clear()
     tile_grid_resize(mut ui.tiles, w, h)
     ui.prims.clear()
+    ui.anim_active = false
+
+fn ui_begin_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mclick: bool):
+    ui_reset_frame(mut ui, w, h, mx, my, mdown, mclick)
     ui.glyph_buf.clear()
-    ui.hits.clear()
     ui.boxes.clear()
     ui.parent_stack.clear()
-    ui.next_widget_id = 1
-    ui.next_scroll_id = 1
-    ui.hover_cursor = 0
-    ui.anim_active = false
 
     # Root box (index 0): fixed to logical viewport
     ui.boxes.push(LayoutBox(
@@ -311,8 +290,8 @@ fn ui_pop_box(mut ui: Ui, _idx: i32):
     if ui.parent_stack.pop() is Some(popped):
         bi = popped.box_idx as u64
         fl = ui.boxes.box_flags[bi]
-        mut adv_w: f32 = 0.0
-        mut adv_h: f32 = 0.0
+        mut adv_w = popped.fit_w + 2.0 * popped.pad
+        mut adv_h = popped.fit_h + 2.0 * popped.pad
         if ((fl >> 9) & 3) == SIZE_FIXED:
             adv_w = ui.boxes.w[bi]
         if ((fl >> 11) & 3) == SIZE_FIXED:
@@ -322,16 +301,29 @@ fn ui_pop_box(mut ui: Ui, _idx: i32):
 fn ui_advance_est(mut ui: Ui, item_w: f32, item_h: f32):
     top = ui.parent_stack.len - 1
     mut s = ui.parent_stack[top]
+    gap = select(s.est_cnt > 0, s.gap, 0.0)
     if s.dir == LAYOUT_FLOW_RIGHT:
-        if s.est_cnt > 0:
-            s.est_x += s.gap
-        s.est_x += item_w
+        s.fit_w += gap + item_w
+        s.fit_h = max(s.fit_h, item_h)
+        s.est_x += item_w + s.gap
     else:
-        if s.est_cnt > 0:
-            s.est_y += s.gap
-        s.est_y += item_h
+        s.fit_h += gap + item_h
+        s.fit_w = max(s.fit_w, item_w)
+        s.est_y += item_h + s.gap
     s.est_cnt += 1
     ui.parent_stack[top] = s
+
+# Aligned interactive groups need a known outer size at the point of the call.
+fn ui_origin(s: ParentScope, fl: u32, w: f32, h: f32) -> (f32, f32):
+    ax = (fl >> 5) & 3
+    ay = (fl >> 7) & 3
+    mut x = s.est_x
+    mut y = s.est_y
+    if ax != ALIGN_START:
+        x += max(0.0, s.est_w - w) * select(ax == ALIGN_CENTER, 0.5, 1.0)
+    if ay != ALIGN_START:
+        y += max(0.0, s.est_h - h) * select(ay == ALIGN_CENTER, 0.5, 1.0)
+    return (x, y)
 
 fn ui_push_container(
     mut ui: Ui,
@@ -346,7 +338,6 @@ fn ui_push_container(
     pad: f32,
     scroll_y: f32,
     clips: bool,
-    scroll_id: u32,
 ) -> i32:
     parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
     idx = ui.boxes.count as u32
@@ -362,12 +353,12 @@ fn ui_push_container(
         gap: gap,
         pad: pad,
         scroll_y: scroll_y,
-        widget_id: scroll_id,
         ..default
     ))
 
-    mut ax = parent_scope.est_x + pad
-    mut ay = parent_scope.est_y + pad + scroll_y
+    x, y = ui_origin(parent_scope, ui.boxes.box_flags[parent_scope.box_idx as u64], fixed_w, fixed_h)
+    ax = x + pad
+    ay = y + pad + scroll_y
     mut aw = parent_scope.est_w - pad * 2.0
     mut ah = parent_scope.est_h - pad * 2.0
     if size_mode_x == SIZE_FIXED:
@@ -384,18 +375,10 @@ fn ui_push_container(
     mut cmax_x = parent_scope.est_cmax_x
     mut cmax_y = parent_scope.est_cmax_y
     if clips:
-        if parent_scope.est_x > cmin_x:
-            cmin_x = parent_scope.est_x
-        if parent_scope.est_y > cmin_y:
-            cmin_y = parent_scope.est_y
-        if parent_scope.est_x + fixed_w < cmax_x:
-            cmax_x = parent_scope.est_x + fixed_w
-        if parent_scope.est_y + fixed_h < cmax_y:
-            cmax_y = parent_scope.est_y + fixed_h
-        if cmax_x < cmin_x:
-            cmax_x = cmin_x
-        if cmax_y < cmin_y:
-            cmax_y = cmin_y
+        cmin_x = max(cmin_x, x)
+        cmin_y = max(cmin_y, y)
+        cmax_x = min(cmax_x, x + fixed_w)
+        cmax_y = min(cmax_y, y + fixed_h)
 
     ui.parent_stack.push(ParentScope(
         box_idx: idx,
@@ -414,35 +397,19 @@ fn ui_push_container(
     ))
     return idx as i32
 
-# Checks whether the mouse is hovering the upcoming scroll/virtual-list container.
-# Uses previous frame's resolved geometry when available, falling back to Frame-1 estimate.
+fn ui_widget_hit(ui: Ui, w: f32, h: f32, mx: f32, my: f32) -> (f32, bool):
+    s = ui.parent_stack[ui.parent_stack.len - 1]
+    x, y = ui_origin(s, ui.boxes.box_flags[s.box_idx as u64], w, h)
+    inside = mx >= max(x, s.est_cmin_x) && mx < min(x + w, s.est_cmax_x) && my >= max(y, s.est_cmin_y) && my < min(y + h, s.est_cmax_y)
+    return (x, inside)
+
 fn ui_scroll_hovered(ui: Ui, w: f32, h: f32) -> bool:
-    sidx = (ui.next_scroll_id - 1) as u64
-    if sidx < ui.prev_scrolls.count:
-        if ui.prev_scrolls.w[sidx] == w && ui.prev_scrolls.h[sidx] == h:
-            cmin_x = ui.prev_scrolls.clip_min_x[sidx]
-            cmin_y = ui.prev_scrolls.clip_min_y[sidx]
-            cmax_x = ui.prev_scrolls.clip_max_x[sidx]
-            cmax_y = ui.prev_scrolls.clip_max_y[sidx]
-            return cmax_x > cmin_x && cmax_y > cmin_y && ui.mouse_x >= cmin_x && ui.mouse_x < cmax_x && ui.mouse_y >= cmin_y && ui.mouse_y < cmax_y
-    parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
-    mut cmin_x = parent_scope.est_x
-    mut cmin_y = parent_scope.est_y
-    mut cmax_x = cmin_x + w
-    mut cmax_y = cmin_y + h
-    if cmin_x < parent_scope.est_cmin_x:
-        cmin_x = parent_scope.est_cmin_x
-    if cmin_y < parent_scope.est_cmin_y:
-        cmin_y = parent_scope.est_cmin_y
-    if cmax_x > parent_scope.est_cmax_x:
-        cmax_x = parent_scope.est_cmax_x
-    if cmax_y > parent_scope.est_cmax_y:
-        cmax_y = parent_scope.est_cmax_y
-    return cmax_x > cmin_x && cmax_y > cmin_y && ui.mouse_x >= cmin_x && ui.mouse_x < cmax_x && ui.mouse_y >= cmin_y && ui.mouse_y < cmax_y
+    _, inside = ui_widget_hit(ui, w, h, ui.mouse_x, ui.mouse_y)
+    return inside
 
 # Scoped clip container (`with ui.clip_rect(w, h):`). Intersects with parent clip rect.
 fn clip_rect(mut ui: Ui, w: f32, h: f32) -> i32:
-    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_FIXED, SIZE_FIXED, w, h, 0.0, 0.0, 0.0, true, 0)
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_FIXED, SIZE_FIXED, w, h, 0.0, 0.0, 0.0, true)
 
 # Clipped vertical scroll container (`with ui.scroll_area(mut scroll, w, h, content_h):`).
 fn scroll_area(mut ui: Ui, mut scroll: ScrollState, w: f32, h: f32, content_h: f32) -> i32:
@@ -455,9 +422,7 @@ fn scroll_area(mut ui: Ui, mut scroll: ScrollState, w: f32, h: f32, content_h: f
         scroll.offset_y = 0.0
     if scroll.offset_y > max_off:
         scroll.offset_y = max_off
-    sid = ui.next_scroll_id
-    ui.next_scroll_id += 1
-    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_FIXED, SIZE_FIXED, w, h, 0.0, 0.0, -scroll.offset_y, true, sid)
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_FIXED, SIZE_FIXED, w, h, 0.0, 0.0, -scroll.offset_y, true)
 
 # Updates `ScrollState` from `ui.scroll_dy` (when hovered) and returns the visible `VirtualRange`.
 fn ui_virtual_list_update(ui: Ui, mut scroll: ScrollState, count: u64, w: f32, h: f32) -> VirtualRange:
@@ -475,31 +440,33 @@ fn ui_virtual_list_update(ui: Ui, mut scroll: ScrollState, count: u64, w: f32, h
 
 # Clipped virtual list container (`with ui.virtual_list(w, h, vr):`).
 fn virtual_list(mut ui: Ui, w: f32, h: f32, vr: VirtualRange) -> i32:
-    sid = ui.next_scroll_id
-    ui.next_scroll_id += 1
-    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_FIXED, SIZE_FIXED, w, h, 0.0, 0.0, vr.sub_off, true, sid)
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_FIXED, SIZE_FIXED, w, h, 0.0, 0.0, vr.sub_off, true)
 
 fn flow_right(mut ui: Ui, gap: f32, pad: f32) -> i32:
-    return ui_push_container(mut ui, LAYOUT_FLOW_RIGHT, ALIGN_START, ALIGN_START, SIZE_FIT, SIZE_FIT, 0.0, 0.0, gap, pad, 0.0, false, 0)
+    return ui_push_container(mut ui, LAYOUT_FLOW_RIGHT, ALIGN_START, ALIGN_START, SIZE_FIT, SIZE_FIT, 0.0, 0.0, gap, pad, 0.0, false)
 
 fn flow_down(mut ui: Ui, gap: f32, pad: f32) -> i32:
-    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_FIT, SIZE_FIT, 0.0, 0.0, gap, pad, 0.0, false, 0)
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_FIT, SIZE_FIT, 0.0, 0.0, gap, pad, 0.0, false)
+
+# Fixed outer size makes nested controls inside aligned groups interactive immediately.
+fn panel(mut ui: Ui, dir: u32, w: f32, h: f32, gap: f32, pad: f32) -> i32:
+    return ui_push_container(mut ui, dir, ALIGN_START, ALIGN_START, SIZE_FIXED, SIZE_FIXED, w, h, gap, pad, 0.0, false)
 
 fn center(mut ui: Ui) -> i32:
-    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_CENTER, ALIGN_CENTER, SIZE_GROW, SIZE_GROW, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0)
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_CENTER, ALIGN_CENTER, SIZE_GROW, SIZE_GROW, 0.0, 0.0, 0.0, 0.0, 0.0, false)
 
 fn align_right(mut ui: Ui) -> i32:
-    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_END, ALIGN_START, SIZE_GROW, SIZE_FIT, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0)
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_END, ALIGN_START, SIZE_GROW, SIZE_FIT, 0.0, 0.0, 0.0, 0.0, 0.0, false)
 
 fn align_bottom(mut ui: Ui) -> i32:
-    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_END, SIZE_FIT, SIZE_GROW, 0.0, 0.0, 0.0, 0.0, 0.0, false, 0)
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_END, SIZE_FIT, SIZE_GROW, 0.0, 0.0, 0.0, 0.0, 0.0, false)
 
 # Single-pass flex containers (grow/flex resolved automatically in layout pass).
 fn flex_row(mut ui: Ui, gap: f32, pad: f32) -> i32:
-    return ui_push_container(mut ui, LAYOUT_FLOW_RIGHT, ALIGN_START, ALIGN_START, SIZE_GROW, SIZE_FIT, 0.0, 0.0, gap, pad, 0.0, false, 0)
+    return ui_push_container(mut ui, LAYOUT_FLOW_RIGHT, ALIGN_START, ALIGN_START, SIZE_GROW, SIZE_FIT, 0.0, 0.0, gap, pad, 0.0, false)
 
 fn flex_col(mut ui: Ui, gap: f32, pad: f32) -> i32:
-    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_GROW, SIZE_GROW, 0.0, 0.0, gap, pad, 0.0, false, 0)
+    return ui_push_container(mut ui, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_GROW, SIZE_GROW, 0.0, 0.0, gap, pad, 0.0, false)
 
 # -- Layout & Emit Passes (in-place SoA column sweeps) ------------------------------------
 
@@ -809,10 +776,8 @@ fn ui_emit_glyph_run(
         ))
         gi += 1
 
-# Pass 3: Single linear emit pass converting visible (non-culled) boxes into `UiPrim`s & `HitRect`s.
+# Pass 3: Emit visible primitives.
 fn ui_emit_boxes(mut ui: Ui):
-    ui.prev_hits.clear()
-    ui.prev_scrolls.clear()
     n = ui.boxes.count
     d = ui.dpi
     mut i: u64 = 0
@@ -822,20 +787,6 @@ fn ui_emit_boxes(mut ui: Ui):
         kind = fl & BF_KIND_MASK
 
         if kind == BOX_CONTAINER:
-            # Record resolved scroll viewport geometry only for scroll/virtual_list containers
-            sid = ui.boxes.widget_id[i]
-            if sid != 0:
-                ui.prev_scrolls.push(PrevHitRect(
-                    kind: BOX_CONTAINER,
-                    x: ui.boxes.x[i],
-                    y: ui.boxes.y[i],
-                    w: ui.boxes.w[i],
-                    h: ui.boxes.h[i],
-                    clip_min_x: ui.boxes.clip_min_x[i],
-                    clip_min_y: ui.boxes.clip_min_y[i],
-                    clip_max_x: ui.boxes.clip_max_x[i],
-                    clip_max_y: ui.boxes.clip_max_y[i],
-                ))
             i += 1
             continue
 
@@ -847,22 +798,6 @@ fn ui_emit_boxes(mut ui: Ui):
         cmin_y = ui.boxes.clip_min_y[i]
         cmax_x = ui.boxes.clip_max_x[i]
         cmax_y = ui.boxes.clip_max_y[i]
-        wid = ui.boxes.widget_id[i]
-
-        # Record resolved geometry for interactive widgets (used for next-frame hit-testing)
-        if wid != 0:
-            ui.prev_hits.push(PrevHitRect(
-                kind: kind,
-                x: bx,
-                y: by,
-                w: bw,
-                h: bh,
-                clip_min_x: cmin_x,
-                clip_min_y: cmin_y,
-                clip_max_x: cmax_x,
-                clip_max_y: cmax_y,
-            ))
-
         # Cull invisible or out-of-clip boxes
         if bw <= 0.0 || bh <= 0.0 || cmax_x <= cmin_x || cmax_y <= cmin_y:
             i += 1
@@ -987,63 +922,26 @@ fn ui_emit_boxes(mut ui: Ui):
                     ..default
                 ), 0, 0.0)
 
-        # Emit clipped HitRect for interactive widgets
-        if wid != 0:
-            mut rx0 = bx
-            mut ry0 = by
-            mut rx1 = bx + bw
-            mut ry1 = by + bh
-            if rx0 < cmin_x:
-                rx0 = cmin_x
-            if ry0 < cmin_y:
-                ry0 = cmin_y
-            if rx1 > cmax_x:
-                rx1 = cmax_x
-            if ry1 > cmax_y:
-                ry1 = cmax_y
-            if rx1 > rx0 && ry1 > ry0:
-                ui_put_hit(mut ui, rx0, ry0, rx1 - rx0, ry1 - ry0, wid)
-
         i += 1
 
-# Runs Layout (reverse + forward) + Emit passes, then per-tile hashing and hit binning.
+# Resolve layout, emit primitives, then diff and bin damaged tiles.
 fn ui_end_frame(mut ui: Ui):
     ui_layout_boxes(mut ui)
     ui_emit_boxes(mut ui)
     ui.z_layer = 0
     tile_grid_hash_and_bin(mut ui.tiles, ui.prims)
-    tile_grid_bin_hits(mut ui.tiles, ui.hits)
 
 # Prepares a frame for hardware bit-scan (`ctz`/`blsr`) partial region updates (zero full-screen hashing).
 fn ui_begin_region_frame(mut ui: Ui, w: u32, h: u32, mx: f32, my: f32, mdown: bool, mclick: bool):
-    ui.win_w = (w as f32) / ui.dpi
-    ui.win_h = (h as f32) / ui.dpi
-    ui.mouse_x = mx
-    ui.mouse_y = my
-    ui.mouse_down = mdown
-    ui.mouse_click = mclick
-    if !mdown:
-        ui.active_id = 0
-    ui.scroll_dy = 0.0
-    ui.shift_down = false
-    ui.keys.clear()
-    ui.chars.clear()
-    tile_grid_resize(mut ui.tiles, w, h)
+    ui_reset_frame(mut ui, w, h, mx, my, mdown, mclick)
     tile_grid_clear_dirty(mut ui.tiles)
-    ui.prims.clear()
-    ui.hits.clear()
-    ui.hover_cursor = 0
-    ui.anim_active = false
 
 # Starts an isolated immediate-mode region `rid` (0..63) at fixed logical bounds `(rx, ry, rw, rh)`.
-fn ui_begin_region(mut ui: Ui, rid: u32, rx: f32, ry: f32, rw: f32, rh: f32):
-    ui.cur_region_id = rid
+fn ui_begin_region(mut ui: Ui, _rid: u32, rx: f32, ry: f32, rw: f32, rh: f32):
     ui.cur_region_prim_start = ui.prims.count as u32
     ui.boxes.clear()
     ui.glyph_buf.clear()
     ui.parent_stack.clear()
-    ui.next_widget_id = (rid << 16) + 1
-    ui.next_scroll_id = (rid << 16) + 1
     ui.boxes.push(LayoutBox(
         parent: 0,
         box_flags: pack_box_flags(BOX_CONTAINER, LAYOUT_FLOW_DOWN, ALIGN_START, ALIGN_START, SIZE_FIXED, SIZE_FIXED, BF_CLIPS | BF_CLIPPED),
@@ -1086,23 +984,58 @@ fn ui_end_region_frame(mut ui: Ui):
     if tile_grid_extract_dirty(mut ui.tiles):
         tile_grid_bin_from_bounds(mut ui.tiles, ui.prims)
 
-# Fast idle gate: runs single-tile hit-test and checks global dirty mask.
-# Returns `true` when the frame is completely idle (no `@state` / `Table` mutations or input changes).
+# A pointer move is idle iff it crosses no interactive boundary. No target is retained.
 fn ui_idle_check(mut ui: Ui, mx: f32, my: f32, mclick: bool) -> bool:
-    new_hover = tile_hit_test(ui.tiles, ui.hits, mx * ui.dpi, my * ui.dpi)
-    dirty_mask = ui_frame_begin()
-    if !mclick && !ui.anim_active && dirty_mask == 0 && new_hover == ui.hovered_id:
+    if ui_frame_begin() != 0 || mclick || ui.mouse_down || ui.anim_active:
+        return false
+    px = ui.mouse_x
+    py = ui.mouse_y
+    if px == mx && py == my:
         return true
-    ui.hovered_id = new_hover
-    return false
+    ui.mouse_x = mx
+    ui.mouse_y = my
+    if mx >= ui.idle_x0 && mx < ui.idle_x1 && my >= ui.idle_y0 && my < ui.idle_y1:
+        return true
+    # Intersect half-planes that preserve containment; cache only the safe area.
+    mut left: f32 = 0.0
+    mut top: f32 = 0.0
+    mut right = ui.win_w
+    mut bottom = ui.win_h
+    mut i: u64 = 0
+    loop i < ui.boxes.count:
+        if (ui.boxes.box_flags[i] & BF_KIND_MASK) >= BOX_BUTTON:
+            x0 = max(ui.boxes.x[i], ui.boxes.clip_min_x[i])
+            y0 = max(ui.boxes.y[i], ui.boxes.clip_min_y[i])
+            x1 = min(ui.boxes.x[i] + ui.boxes.w[i], ui.boxes.clip_max_x[i])
+            y1 = min(ui.boxes.y[i] + ui.boxes.h[i], ui.boxes.clip_max_y[i])
+            before = px >= x0 && px < x1 && py >= y0 && py < y1
+            after = mx >= x0 && mx < x1 && my >= y0 && my < y1
+            if before != after:
+                ui.idle_x1 = ui.idle_x0
+                return false
+            if mx < x0:
+                right = min(right, x0)
+            else if mx >= x1:
+                left = max(left, x1)
+            else if my < y0:
+                bottom = min(bottom, y0)
+            else if my >= y1:
+                top = max(top, y1)
+            else:
+                left = max(left, x0)
+                right = min(right, x1)
+                top = max(top, y0)
+                bottom = min(bottom, y1)
+        i += 1
+    ui.idle_x0 = left
+    ui.idle_y0 = top
+    ui.idle_x1 = right
+    ui.idle_y1 = bottom
+    return true
 
-# Region-local positional hover fade helper (zero widget IDs, zero prop-drilling).
-fn ui_hover_t(mut ui: Ui, speed: f32, dt: f32, hovered: bool) -> f32:
-    idx = ui.hover_cursor as u64
-    ui.hover_cursor += 1
-    loop ui.hover_vals.len <= idx:
-        ui.hover_vals.push(0.0)
-    mut t = ui.hover_vals[idx]
+# Animation state belongs to the caller.
+fn ui_hover_t(mut ui: Ui, speed: f32, dt: f32, hovered: bool, previous: f32) -> f32:
+    mut t = previous
     step = speed * dt
     if hovered:
         if t < 1.0:
@@ -1116,7 +1049,6 @@ fn ui_hover_t(mut ui: Ui, speed: f32, dt: f32, hovered: bool) -> f32:
             if t < 0.0:
                 t = 0.0
             ui.anim_active = true
-    ui.hover_vals[idx] = t
     return t
 
 # Virtual list visible-row window + sub-row offset.
@@ -1169,57 +1101,6 @@ fn ui_stamp_boxes_z_layer(mut ui: Ui, from_box: u64, layer: u32):
     loop bi < ui.boxes.count:
         ui.boxes.z_layer[bi] = layer
         bi += 1
-
-fn ui_put_hit(mut ui: Ui, x_pt: f32, y_pt: f32, w_pt: f32, h_pt: f32, widget_id: u32):
-    x = x_pt * ui.dpi
-    y = y_pt * ui.dpi
-    w = w_pt * ui.dpi
-    h = h_pt * ui.dpi
-    ui.hits.push(HitRect(x: x, y: y, w: w, h: h, widget_id: widget_id, region_id: ui.cur_region_id))
-
-# Immediate hit-test for an interactive widget being built: checks previous frame's resolved rect
-# (exact across centering/flex/nesting), falling back to Frame-1 estimated rect.
-fn ui_widget_hit(ui: Ui, wid: u32, kind: u32, w: f32, h: f32) -> (f32, bool):
-    hidx = (wid - 1) as u64
-    mut bx: f32 = 0.0
-    mut by: f32 = 0.0
-    mut bw = w
-    mut bh = h
-    mut cmin_x: f32 = 0.0
-    mut cmin_y: f32 = 0.0
-    mut cmax_x: f32 = 0.0
-    mut cmax_y: f32 = 0.0
-    if hidx < ui.prev_hits.count && ui.prev_hits.kind[hidx] == kind && ui.prev_hits.w[hidx] == w && ui.prev_hits.h[hidx] == h:
-        bx = ui.prev_hits.x[hidx]
-        by = ui.prev_hits.y[hidx]
-        bw = ui.prev_hits.w[hidx]
-        bh = ui.prev_hits.h[hidx]
-        cmin_x = ui.prev_hits.clip_min_x[hidx]
-        cmin_y = ui.prev_hits.clip_min_y[hidx]
-        cmax_x = ui.prev_hits.clip_max_x[hidx]
-        cmax_y = ui.prev_hits.clip_max_y[hidx]
-    else:
-        parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
-        bx = parent_scope.est_x
-        by = parent_scope.est_y
-        cmin_x = parent_scope.est_cmin_x
-        cmin_y = parent_scope.est_cmin_y
-        cmax_x = parent_scope.est_cmax_x
-        cmax_y = parent_scope.est_cmax_y
-    mut rx0 = bx
-    mut ry0 = by
-    mut rx1 = bx + bw
-    mut ry1 = by + bh
-    if rx0 < cmin_x:
-        rx0 = cmin_x
-    if ry0 < cmin_y:
-        ry0 = cmin_y
-    if rx1 > cmax_x:
-        rx1 = cmax_x
-    if ry1 > cmax_y:
-        ry1 = cmax_y
-    hovered = rx1 > rx0 && ry1 > ry0 && ui.mouse_x >= rx0 && ui.mouse_x < rx1 && ui.mouse_y >= ry0 && ui.mouse_y < ry1
-    return (bx, hovered)
 
 fn ui_rect(mut ui: Ui, w: f32, h: f32, color: u32, radius: f32):
     parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
@@ -1301,9 +1182,7 @@ fn ui_badge(mut ui: Ui, w: f32, h: f32, bg: u32, border: u32, border_w: f32, rad
 
 fn ui_button(mut ui: Ui, w: f32, h: f32, bg: u32, hover_bg: u32, radius: f32) -> bool:
     parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
-    wid = ui.next_widget_id
-    ui.next_widget_id += 1
-    _, hovered = ui_widget_hit(ui, wid, BOX_BUTTON, w, h)
+    _, hovered = ui_widget_hit(ui, w, h, ui.mouse_x, ui.mouse_y)
     mut col = bg
     if hovered:
         col = hover_bg
@@ -1316,7 +1195,6 @@ fn ui_button(mut ui: Ui, w: f32, h: f32, bg: u32, hover_bg: u32, radius: f32) ->
         border_color: UI_WHITE,
         border_w: 1.0,
         radius: radius,
-        widget_id: wid,
         ..default
     ))
     ui_advance_est(mut ui, w, h)
@@ -1358,9 +1236,7 @@ fn ui_button_label(
     radius: f32,
 ) -> bool:
     parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
-    wid = ui.next_widget_id
-    ui.next_widget_id += 1
-    _, hovered = ui_widget_hit(ui, wid, BOX_BUTTON, w, h)
+    _, hovered = ui_widget_hit(ui, w, h, ui.mouse_x, ui.mouse_y)
     mut col = bg
     if hovered:
         col = hover_bg
@@ -1379,7 +1255,6 @@ fn ui_button_label(
         border_color: UI_WHITE,
         border_w: 1.0,
         radius: radius,
-        widget_id: wid,
         glyph_start: g_start,
         glyph_count: g_count,
         aux_f0: tx_off_px,
@@ -1415,9 +1290,7 @@ fn ui_checkbox(mut ui: Ui, mut f: UiFont, label: str, size_px: f32, checked: boo
     if label.len > 0:
         total_w = box_sz + 8.0 + tw
 
-    wid = ui.next_widget_id
-    ui.next_widget_id += 1
-    _, hovered = ui_widget_hit(ui, wid, BOX_CHECKBOX, total_w, total_h)
+    _, hovered = ui_widget_hit(ui, total_w, total_h, ui.mouse_x, ui.mouse_y)
     mut next_checked = checked
     if hovered && ui.mouse_click:
         next_checked = !checked
@@ -1441,7 +1314,6 @@ fn ui_checkbox(mut ui: Ui, mut f: UiFont, label: str, size_px: f32, checked: boo
         h: total_h,
         color: box_bg,
         border_color: border_col,
-        widget_id: wid,
         glyph_start: g_start,
         glyph_count: g_count,
         aux_f0: box_sz,
@@ -1450,19 +1322,15 @@ fn ui_checkbox(mut ui: Ui, mut f: UiFont, label: str, size_px: f32, checked: boo
     ui_advance_est(mut ui, total_w, total_h)
     return next_checked
 
-# Horizontal desktop slider widget with click + drag capture via `ui.active_id`.
-# Returns updated value clamped to `[min_val, max_val]`.
+# Drag uses the press point against current geometry, even outside the track.
 fn ui_slider(mut ui: Ui, w: f32, h: f32, val: f32, min_val: f32, max_val: f32) -> f32:
     parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
-    wid = ui.next_widget_id
-    ui.next_widget_id += 1
-    hx, hovered = ui_widget_hit(ui, wid, BOX_SLIDER, w, h)
+    hx, pressed = ui_widget_hit(ui, w, h, ui.press_x, ui.press_y)
+    active = pressed && ui.mouse_down
 
-    if hovered && ui.mouse_click:
-        ui.active_id = wid
     mut out_val = val
     span = max_val - min_val
-    if ui.active_id == wid && ui.mouse_down && w > 0.0 && span > 0.0:
+    if active && w > 0.0 && span > 0.0:
         mut nt = (ui.mouse_x - hx) / w
         if nt < 0.0:
             nt = 0.0
@@ -1483,7 +1351,7 @@ fn ui_slider(mut ui: Ui, w: f32, h: f32, val: f32, min_val: f32, max_val: f32) -
         norm = 1.0
 
     mut extra: u32 = 0
-    if ui.active_id == wid:
+    if active:
         extra = BF_AUX_FLAG
 
     ui.boxes.push(LayoutBox(
@@ -1491,7 +1359,6 @@ fn ui_slider(mut ui: Ui, w: f32, h: f32, val: f32, min_val: f32, max_val: f32) -
         box_flags: pack_box_flags(BOX_SLIDER, 0, 0, 0, SIZE_FIXED, SIZE_FIXED, extra),
         w: w,
         h: h,
-        widget_id: wid,
         aux_f0: norm,
         ..default
     ))
@@ -1509,19 +1376,10 @@ fn ui_text_input(
     size_px: f32,
 ) -> bool:
     parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
-    wid = ui.next_widget_id
-    ui.next_widget_id += 1
-    _, hovered = ui_widget_hit(ui, wid, BOX_TEXT_INPUT, w, h)
+    _, hovered = ui_widget_hit(ui, w, h, ui.mouse_x, ui.mouse_y)
 
     if ui.mouse_click:
-        if hovered:
-            state.focused = true
-            ui.focused_id = wid
-        else if state.focused:
-            state.focused = false
-            if ui.focused_id == wid:
-                ui.focused_id = 0
-
+        state.focused = hovered
     state.submitted = false
     mut changed = false
     if state.cursor > state.buf.len:
@@ -1642,7 +1500,6 @@ fn ui_text_input(
         h: h,
         color: UI_PANEL_BG,
         border_color: border_col,
-        widget_id: wid,
         glyph_start: g_start,
         glyph_count: g_count,
         aux_f0: tx_rel + caret_px,

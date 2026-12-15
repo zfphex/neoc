@@ -16,7 +16,9 @@ struct UiGpuInit:
     g:     Gpu
     gpu_r: GpuRenderer
 
-fn ui_init_gpu_bg(w: u32, h: u32, bg: u32) -> Option[UiGpuInit]:
+fn ui_init_gpu_bg(w: u32, h: u32, bg: u32, backend: i32) -> Option[UiGpuInit]:
+    if backend == UI_PERF_BACKEND_CPU:
+        return None
     mut g = gpu_create()
     if g.handle == 0:
         return None
@@ -76,11 +78,11 @@ fn ui_host_new_impl(title: str, w: i32, h: i32, bg: u32, perf_hud: bool) -> UiHo
         perf_forced_be: perf_forced_be,
         ui: ui_new(init_w, init_h, init_dpi),
         font: ui_font_load_system(),
-        cpu: cpu_renderer_new(init_w, init_h, bg),
+        cpu: cpu_renderer_new(0, 0, bg),
         g: Gpu(handle: 0, last_ticket: 0),
         surf: GpuSurface(handle: 0),
         gpu_r_slot: Vec[GpuRenderer](),
-        gpu_task: spawn ui_init_gpu_bg(init_w, init_h, bg),
+        gpu_task: spawn ui_init_gpu_bg(init_w, init_h, bg, perf_forced_be),
         gpu_pending: true,
         gpu_ready: false,
         use_gpu: false,
@@ -240,22 +242,17 @@ fn ui_host_end_and_present(mut h: UiHost):
                 h.need_redraw = true
             else:
                 h.win.mark_presented(h.cur_w as i32, h.cur_h as i32)
-    else:
-        rendered = cpu_render_dirty_tiles_with_atlas(
-            mut h.cpu, h.ui.tiles, h.ui.prims,
-            h.font.atlas.as_slice(),
-        )
-        if rendered > 0:
-            if h.gpu_ready:
-                gpu_present_cpu_pixels(mut h.gpu_r_slot[0], mut h.g, h.surf, h.cpu.pixels.as_slice(), h.cur_w, h.cur_h)
-                if h.g.last_ticket == 0:
-                    h.need_redraw = true
-                else:
-                    h.win.mark_presented(h.cur_w as i32, h.cur_h as i32)
+    else if dirty_tiles > 0:
+        if h.gpu_ready:
+            _ = cpu_render_dirty_tiles_with_atlas(mut h.cpu, h.ui.tiles, h.ui.prims, h.font.atlas.as_slice())
+            gpu_present_cpu_pixels(mut h.gpu_r_slot[0], mut h.g, h.surf, h.cpu.pixels.as_slice(), h.cur_w, h.cur_h)
+            if h.g.last_ticket == 0:
+                h.need_redraw = true
             else:
-                mut fb = h.win.framebuffer_slice()
-                cpu_copy_dirty_tiles(fb, h.cpu.pixels.as_slice(), h.ui.tiles)
-                h.win.present()
+                h.win.mark_presented(h.cur_w as i32, h.cur_h as i32)
+        else:
+            _ = cpu_render_into(h.win.framebuffer_slice(), h.cpu.par_tiles.as_mut_slice(), h.cpu.bg, h.ui.tiles, h.ui.prims, h.font.atlas.as_slice())
+            h.win.present()
 
     if !h.need_redraw:
         tile_grid_clear_dirty(mut h.ui.tiles)

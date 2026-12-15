@@ -34,7 +34,7 @@ fn draw_demo(
 ):
     with ui.frame_arena.checkpoint():
         with ui.center():
-            with ui.flow_right(28.0, 24.0):
+            with ui.panel(LAYOUT_FLOW_RIGHT, 726.0, 460.0, 28.0, 24.0):
                 # Left column: HUD + core desktop widgets
                 with ui.flow_down(14.0, 0.0):
                     hp_label = ui.frame_arena.format("Player Health: % / %", state.hp, state.max_hp)

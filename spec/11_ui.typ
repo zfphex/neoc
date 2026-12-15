@@ -99,12 +99,15 @@ fn draw_hud(mut ui: Ui, mut f: UiFont, mut player: PlayerState):
 
 #rule("ui.layout.pipeline")[
   Layout separates box declaration from primitive emission using a contiguous Structure-of-Arrays
-  `Table[LayoutBox]` arena (`ui.boxes`, 31 columns with bit-packed `box_flags`):
+  `Table[LayoutBox]` arena (`ui.boxes`, with bit-packed `box_flags`):
   - *Build Pass (User Code Runs Once):* Containers and widgets append lightweight `LayoutBox`
     rows (parent index, sizing modes `SIZE_FIT` / `SIZE_FIXED` / `SIZE_GROW`, padding, gap,
     clipping, and widget payload) into `ui.boxes` without emitting primitives. Interactive
-    widgets resolve immediate hover/click state against the previous frame's resolved bounds
-    (`prev_hits` / `prev_scrolls`), falling back to a running scope estimate on frame 1.
+    widgets use the current flow cursor and clip, never a widget ID or a previous slot.
+    A synchronous hit test cannot depend on later siblings. For an aligned group, give
+    its single child known dimensions (`with ui.panel(dir, w, h, gap, pad):`). Avoid
+    placing interactive controls after unresolved flex spacers or inside aligned groups
+    whose dimensions depend on later content; their input bounds can differ from paint.
   - *Layout Pass (`ui_layout_boxes`, In-Place SoA Math):*
     1. A reverse pass (`N - 1` down to `0`) computes bottom-up fit-content sizes, propagates
        `SIZE_GROW` requirements to `SIZE_FIT` ancestors, and accumulates per-container fixed
@@ -112,9 +115,8 @@ fn draw_hud(mut ui: Ui, mut f: UiFont, mut player: PlayerState):
     2. A forward pass (`0` to `N - 1`) resolves `SIZE_GROW` / flex dimensions, width-dependent
        text wrapping, alignment and centering offsets, intersected clip rectangles, and final
        `(x, y, w, h)` coordinates.
-  - *Emit Pass (`ui_emit_boxes`):* A single linear pass records resolved bounds for
-    interactive widgets and scroll viewports, culls zero-size or out-of-clip boxes, and emits
-    visible `UiPrim` rows and clipped `HitRect` entries at their exact final coordinates.
+  - *Emit Pass (`ui_emit_boxes`):* A linear pass culls zero-size or out-of-clip boxes
+    and emits visible `UiPrim` rows at their final coordinates.
 ]
 
 #rule("ui.layout.dpi")[
@@ -127,27 +129,27 @@ fn draw_hud(mut ui: Ui, mut f: UiFont, mut player: PlayerState):
 
 #rule("ui.layout.frame")[
   A UI frame follows a deterministic zero-allocation lifecycle:
-  - *Idle Gate:* `ui_idle_check(mut ui, mx, my, mclick) -> bool` performs single-tile
-    hit-testing and checks active animations and reactive dirty bits; when `true`, the
+  - *Idle Gate:* `ui_idle_check(mut ui, mx, my, mclick) -> bool` checks pointer changes,
+    active animations and reactive dirty bits; when `true`, the
     application may sleep on `win.wait_for_event()` with zero layout or rendering work.
   - *Frame Begin / Input / End:* `ui_begin_frame(mut ui, w, h, mx, my, mdown, mclick)`
-    resets per-frame box, primitive, glyph, and hit tables; `ui_feed_scroll`, `ui_feed_key`, and
+    resets per-frame box, primitive and glyph tables; `ui_feed_scroll`, `ui_feed_key`, and
     `ui_feed_char` ingest window events; `with ui.frame_arena.checkpoint():` scopes
     zero-allocation `ui.frame_arena.format(...)` strings; and `ui_end_frame(mut ui)` runs
-    `ui_layout_boxes`, emits visible primitives and hit rects via `ui_emit_boxes`, hashes
-    primitives per $32 times 32$ tile against the previous frame to mark dirty tiles, and bins
-    primitives and hit rects into `ui.tiles`.
-  - *Animations:* `ui_hover_t(mut ui, speed, dt, hovered) -> f32` tracks smooth positional
-    hover transitions and sets `ui.anim_active` while in motion.
+    `ui_layout_boxes`, emits visible primitives via `ui_emit_boxes`, hashes primitives per
+    $32 times 32$ tile against the previous frame, and bins dirty primitives into `ui.tiles`.
+  - *Animations:* `ui_hover_t(mut ui, speed, dt, hovered, previous) -> f32` advances a
+    caller-owned value and sets `ui.anim_active` while in motion.
 ]
 
 #rule("ui.layout.widgets")[
   `std.ui.layout` provides core immediate-mode widgets backed by `Table[LayoutBox]`,
-  `Table[UiPrim]`, and `TileGrid` hit-testing:
+  `Table[UiPrim]`, and geometric hit-testing:
   - `ui_rect`, `ui_badge`, `ui_button`, `ui_button_label`, `ui_text`, `ui_flex_rect`, and
     `ui_wrapped_text_box`.
-  - `ui_checkbox` (click-to-toggle boolean state), `ui_slider` (click and pointer-captured
-    drag across `[min, max]`), and `ui_text_input` (`TextInputState` with focus, cursor
+  - `ui_checkbox` (click-to-toggle boolean state), `ui_slider` (drag while the press point
+    lies in the current track, so moving a track can retarget a drag), and `ui_text_input`
+    (`TextInputState` with focus, cursor
     navigation, character insertion, backspace, inner clipping, and Enter submission).
   - Virtualized lists (`ScrollState`, `VirtualRange`, `ui_virtual_list_range`,
     `ui_virtual_list_update`, `with ui.virtual_list(...)`) that emit only visible rows plus
@@ -171,10 +173,12 @@ fn draw_hud(mut ui: Ui, mut f: UiFont, mut player: PlayerState):
 ]
 
 #rule("ui.tiles.hit")[
-  Interactive widget bounds are stored in `Table[HitRect]` and binned into per-tile hit
-  lists (`hit_counts`, `hit_offs`, `hit_prims`). `tile_hit_test(tiles, hits, x, y) -> u32`
-  resolves the topmost widget under $(x, y)$ by scanning only the single $32 times 32$ tile
-  containing the pointer, honoring all active `clip_rect` bounds.
+  The idle gate is constant time for a stationary pointer or movement within a cached
+  safe rectangle. Otherwise it compares both points against clipped interactive boxes,
+  stopping at the first change in containment. For each box, the safe area preserves
+  either containment or one separating half-plane. It expires on the next build.
+  There is no retained interaction target or cross-frame matching. Modal callers must
+  suppress input to underlying controls.
 ]
 
 == Text Shaping and Subpixel Glyph Atlas (`std.ui.font_atlas`)
@@ -210,12 +214,11 @@ fn draw_hud(mut ui: Ui, mut f: UiFont, mut player: PlayerState):
 
 #rule("ui.render.cpu")[
   `CpuRenderer` (`std.ui.render_cpu`: `cpu_render_dirty_tiles`,
-  `cpu_render_dirty_tiles_with_atlas`) is strictly single-threaded with zero thread-pool
-  wakeups:
-  - When `tiles.dirty_list.len == 0`, it returns `0` immediately.
-  - Each dirty $32 times 32$ tile is rasterized into a 4 KiB L1d-resident scratch tile and
-    flushed to the persistent backing buffer (`pixels: Vec[u32]`) using `@stream(unfenced)`
-    `simd loop` followed by a single trailing `simd_stream_fence()`.
+  `cpu_render_dirty_tiles_with_atlas`) skips empty damage and runs serially below 256
+  dirty tiles or four tile rows. Larger jobs split into four disjoint horizontal bands
+  weighted by tile and primitive-reference counts (equal-height for debug damage).
+  Each worker has 4 KiB scratch. `cpu_render_into` writes to a persistent, tightly packed
+  output slice, allowing CPU windows to avoid an intermediate framebuffer copy.
 ]
 
 #rule("ui.render.gpu")[

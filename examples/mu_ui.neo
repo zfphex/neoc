@@ -392,9 +392,7 @@ fn mu_row_btn(
     left_pad: f32,
 ) -> bool:
     parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
-    wid = ui.next_widget_id
-    ui.next_widget_id += 1
-    _, hovered = ui_widget_hit(ui, wid, BOX_BUTTON, w, h)
+    _, hovered = ui_widget_hit(ui, w, h, ui.mouse_x, ui.mouse_y)
     col = select(hovered, hover_bg, bg)
     th = ui_font_line_height(f, size_px)
     ty_rel = (h - th) * 0.5
@@ -411,7 +409,6 @@ fn mu_row_btn(
         border_color: 0,
         border_w: 0.0,
         radius: radius,
-        widget_id: wid,
         glyph_start: g_start,
         glyph_count: g_count,
         ..default
@@ -695,6 +692,20 @@ fn draw_mu_seek_bar(
     ui_end_region(mut ui, rx, ry, rw, rh)
 
 # Hardware bit-scan (`ctz` / `blsr`) dispatcher: executes ONLY dirty regions in `dirty_mask`.
+fn mu_split(sidebar: bool, win_h: f32) -> (f32, f32):
+    sb_w = select(sidebar, 288.0 as f32, 64.0 as f32)
+    body_h = (((max(win_h - 96.0, 128.0)) as u32) & 0xFFFFFFE0) as f32
+    return (sb_w, body_h)
+
+fn mu_pointer_region(x: f32, y: f32, sb_w: f32, body_h: f32) -> u64:
+    if x < sb_w:
+        return 1
+    if y < body_h:
+        return 2
+    if y < body_h + 64.0:
+        return 4
+    return 8
+
 fn draw_mu_dirty_regions(
     mut ui: Ui,
     mut f: UiFont,
@@ -711,9 +722,8 @@ fn draw_mu_dirty_regions(
 ):
     win_w = ui.win_w
     win_h = ui.win_h
-    sb_w = select(app.sidebar_active, 288.0 as f32, 64.0 as f32)
+    sb_w, body_h = mu_split(app.sidebar_active, win_h)
     right_w = max(win_w - sb_w, 320.0)
-    body_h = (((max(win_h - 96.0, 128.0)) as u32) & 0xFFFFFFE0) as f32
     seek_h = max(win_h - body_h - 64.0, 32.0)
 
     with ui.frame_arena.checkpoint():
@@ -787,7 +797,7 @@ fn main():
     mut queue_scroll = ScrollState(offset_y: 0.0, velocity_y: 0.0, row_h: 44.0)
 
     # Pure CPU SIMD or pure GPU compute (no hybrid)
-    mut cpu = cpu_renderer_new(init_w, init_h, BODY)
+    mut cpu = cpu_renderer_new(0, 0, BODY)
     mut g = Gpu(handle: 0, last_ticket: 0)
     mut surf = GpuSurface(handle: 0)
     mut gpu_r_slot = Vec[GpuRenderer]()
@@ -808,8 +818,6 @@ fn main():
     mut first_frame = true
     mut prev_w: u32 = 0
     mut prev_h: u32 = 0
-    mut prev_hover_rid: u32 = 0
-    mut prev_hover_wid: u32 = 0
 
     loop win.is_open():
         tick_playback(mut app, mut au, queue, songs)
@@ -860,21 +868,12 @@ fn main():
         mdown = (fi.mouse_down & 1) != 0
         mclick = (fi.mouse_pressed & 1) != 0
 
-        # Tile-binned SIMD hit-test: dirty ONLY the hovered/clicked region(s)
         mut dirty_regions = ui_frame_begin()
-        h_rid, h_wid = tile_hit_test_simd(mut ui.tiles, mx * ui.dpi, my * ui.dpi)
-        if h_wid != prev_hover_wid || h_rid != prev_hover_rid:
-            if prev_hover_wid != 0:
-                dirty_regions = dirty_regions | ((1 as u64) << (prev_hover_rid as u64))
-            if h_wid != 0:
-                dirty_regions = dirty_regions | ((1 as u64) << (h_rid as u64))
-            prev_hover_rid = h_rid
-            prev_hover_wid = h_wid
-        if mclick || mdown || has_scroll:
-            if h_wid != 0:
-                dirty_regions = dirty_regions | ((1 as u64) << (h_rid as u64))
-            else:
-                dirty_regions = dirty_regions | 0xF
+        if mx != ui.mouse_x || my != ui.mouse_y || mclick || mdown || ui.mouse_down || has_scroll:
+            sb_w, body_h = mu_split(app.sidebar_active, ui.win_h)
+            dirty_regions = dirty_regions | mu_pointer_region(mx, my, sb_w, body_h) | mu_pointer_region(ui.mouse_x, ui.mouse_y, sb_w, body_h)
+            if ui.mouse_down:
+                dirty_regions = dirty_regions | mu_pointer_region(ui.press_x, ui.press_y, sb_w, body_h)
         if first_frame || resized || perf_stress:
             dirty_regions = 0xF
 
@@ -906,8 +905,6 @@ fn main():
             _ = ui_frame_begin()
 
         ui_end_region_frame(mut ui)
-        if dirty_regions == 0xF:
-            tile_grid_bin_hits(mut ui.tiles, ui.hits)
 
         dirty_tiles = ui.tiles.dirty_list.len as u32
         mut backend = UI_PERF_BACKEND_CPU
@@ -931,12 +928,9 @@ fn main():
                     gpu_submit_us = (gpu_t1 - gpu_t0) as u32
             if drawn > 0 && g.last_ticket != 0:
                 win.mark_presented(w_u32 as i32, h_u32 as i32)
-        else:
-            rendered = cpu_render_dirty_tiles_with_atlas(mut cpu, ui.tiles, ui.prims, f.atlas.as_slice())
-            if rendered > 0:
-                mut fb = win.framebuffer_slice()
-                cpu_copy_dirty_tiles(fb, cpu.pixels.as_slice(), ui.tiles)
-                win.present()
+        else if dirty_tiles > 0:
+            _ = cpu_render_into(win.framebuffer_slice(), cpu.par_tiles.as_mut_slice(), cpu.bg, ui.tiles, ui.prims, f.atlas.as_slice())
+            win.present()
 
         tile_grid_clear_dirty(mut ui.tiles)
 

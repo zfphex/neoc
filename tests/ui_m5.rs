@@ -100,11 +100,20 @@ fn main() -> i32:
     slider_val = ui_slider(mut ui, 200.0, 24.0, slider_val, 0.0, 100.0)
     ui_end_frame(mut ui)
     assert(slider_val > 74.9 && slider_val < 75.1)
-    # Frame D: mouse released -> active_id cleared
+    # Frame D: mouse released -> drag ends
     ui_begin_frame(mut ui, 320, 240, 20.0, 12.0, false, false)
     slider_val = ui_slider(mut ui, 200.0, 24.0, slider_val, 0.0, 100.0)
     ui_end_frame(mut ui)
     assert(slider_val > 74.9 && slider_val < 75.1)
+
+    # Inserting a same-sized button must not reuse the old slot's geometry.
+    ui_begin_frame(mut ui, 320, 240, 8.0, 34.0, true, true)
+    with ui.flow_down(6.0, 2.0):
+        with ui.flow_right(4.0, 1.0):
+            assert(!ui_button(mut ui, 60.0, 22.0, UI_BLUE, UI_GREEN, 0.0))
+        assert(ui_button(mut ui, 60.0, 22.0, UI_BLUE, UI_GREEN, 0.0))
+    ui_end_frame(mut ui)
+    assert(ui.prims.y[1] == 32.0)
 
     # 5. ui_text_input: focus, type, backspace, left/right, enter submit, inner clip rect
     mut inp = text_input_new("hi")
@@ -165,9 +174,9 @@ fn main() -> i32:
     assert(glyph >= 0)
     assert(panel.prims.h[1] == (f.glyphs.height[glyph as u64] as f32))
     assert(!ui_idle_check(mut panel, 105.0, 45.0, false))
-    assert(panel.hovered_id == 1)
+    panel.mouse_down = false
+    assert(ui_idle_check(mut panel, 106.0, 45.0, false))
     assert(!ui_idle_check(mut panel, 115.0, 45.0, false))
-    assert(panel.hovered_id == 0)
 
     # Scroll near the lower right edge of the aligned viewport.
     ui_begin_frame(mut panel, 320, 240, 105.0, 80.0, false, false)
