@@ -13,6 +13,8 @@ const UI_GLYPH_CACHE_CAP: i32 = 4096
 const UI_GLYPH_CACHE_MAX: i32 = 2800
 const UI_GLYPH_CACHE_MASK: u64 = 4095
 const UI_SHAPED_RUN_CAP: u32 = 256
+const UI_ASCII_LUT_SLOTS: i32 = 8
+const UI_ASCII_LUT_STRIDE: i32 = 384
 
 const UI_SUBPIXEL_PHASES: i32 = 3
 const UI_SUBPIXEL_PAD: i32 = 2
@@ -29,6 +31,15 @@ struct UiAtlasGlyph:
     bearing_x: i32 = 0
     bearing_y: i32 = 0
     advance:   f32 = 0.0
+
+# Compact 24-byte contiguous glyph staging record (replaces 15-column Table[UiPrim] staging).
+struct GlyphScratch:
+    x:           f32 = 0.0
+    y:           f32 = 0.0
+    w:           f32 = 0.0
+    h:           f32 = 0.0
+    color:       u32 = 0xFFFFFFFF
+    meta_packed: u32 = 0
 
 struct ShapedRunKey:
     text_hash:   u64 = 0
@@ -60,6 +71,10 @@ struct UiFont:
     glyphs:     Table[UiAtlasGlyph]
     cache_keys: Vec[u64]
     cache_vals: Vec[i32]
+    # Direct-mapped O(1) ASCII glyph LUT (8 recent size_q slots x 128 chars x 3 phases = 12 KiB L1d-hot)
+    lut_sizes:  Vec[u32]
+    lut_glyphs: Vec[i32]
+    lut_next:   i32
     # Content-addressed shaped-run LRU cache
     runs:       Vec[ShapedRun]
     run_frame:  u64
@@ -127,6 +142,11 @@ fn ui_font_new(f: Font) -> UiFont:
     ckeys.resize(UI_GLYPH_CACHE_CAP as u64, 0)
     cvals.resize(UI_GLYPH_CACHE_CAP as u64, -1)
 
+    mut lut_sizes = Vec[u32]()
+    mut lut_glyphs = Vec[i32]()
+    lut_sizes.resize(UI_ASCII_LUT_SLOTS as u64, 0)
+    lut_glyphs.resize((UI_ASCII_LUT_SLOTS * UI_ASCII_LUT_STRIDE) as u64, -1)
+
     mut q_x0 = Vec[f32]()
     mut q_y0 = Vec[f32]()
     mut q_cx = Vec[f32]()
@@ -157,6 +177,9 @@ fn ui_font_new(f: Font) -> UiFont:
         glyphs: Table[UiAtlasGlyph](),
         cache_keys: ckeys,
         cache_vals: cvals,
+        lut_sizes: lut_sizes,
+        lut_glyphs: lut_glyphs,
+        lut_next: 0,
         runs: runs,
         run_frame: 1,
         run_hits: 0,
@@ -215,6 +238,13 @@ fn ui_font_reset_atlas(mut r: UiFont):
     simd loop i in (0 as i32)..UI_GLYPH_CACHE_CAP:
         ck[i] = 0
         cv[i] = -1
+    mut ls = r.lut_sizes.as_mut_slice()
+    loop i in 0..UI_ASCII_LUT_SLOTS:
+        ls[i] = 0
+    mut lg = r.lut_glyphs.as_mut_slice()
+    simd loop i in (0 as i32)..(UI_ASCII_LUT_SLOTS * UI_ASCII_LUT_STRIDE):
+        lg[i] = -1
+    r.lut_next = 0
     r.glyphs.clear()
     r.atlas_x = 1
     r.atlas_y = 1
@@ -649,6 +679,23 @@ fn ui_font_rasterize_glyph(mut r: UiFont, gid: u32, px_size: f32, size_q: u32, p
     r.atlas_gen += 1
     return idx
 
+# Returns the base offset (`slot * 384`) into `f.lut_glyphs` for `size_q`, allocating/clearing a slot on miss.
+@inline
+fn ui_font_lut_slot(mut f: UiFont, size_q: u32) -> i32:
+    mut s: i32 = 0
+    loop s < UI_ASCII_LUT_SLOTS:
+        if f.lut_sizes[s as u64] == size_q:
+            return s * UI_ASCII_LUT_STRIDE
+        s += 1
+    slot = f.lut_next
+    f.lut_next = (slot + 1) & (UI_ASCII_LUT_SLOTS - 1)
+    f.lut_sizes[slot as u64] = size_q
+    base = slot * UI_ASCII_LUT_STRIDE
+    mut lg = f.lut_glyphs.as_mut_slice()
+    simd loop k in (0 as i32)..UI_ASCII_LUT_STRIDE:
+        lg[base + k] = -1
+    return base
+
 # Emits `PrimFlags.Glyph` `UiPrim` rows into `prims` for `text` at top-left `(x, y)`.
 # Returns total horizontal advance width in pixels.
 fn ui_font_emit_text_prims(
@@ -664,7 +711,9 @@ fn ui_font_emit_text_prims(
         return 0.0
     scale = px_size / (f.metrics.units_per_em as f32)
     size_q = (px_size * 4.0 + 0.5) as u32
-    base_y = y + ui_font_ascender(f, px_size)
+    base_y_i = ui_floor_i32(y + ui_font_ascender(f, px_size))
+    lut_base = ui_font_lut_slot(mut f, size_q)
+    has_kern = f.has_kern
     mut pen_x = x
     mut prev_ascii: i32 = -1
     tlen = text.len as i32
@@ -672,9 +721,8 @@ fn ui_font_emit_text_prims(
     loop i < tlen:
         b = text[i] as i32
         if b < 128:
-            if prev_ascii >= 0 && f.has_kern:
+            if prev_ascii >= 0 && has_kern:
                 pen_x += (f.ascii_kern[prev_ascii * 128 + b] as f32) * scale
-            gid = f.ascii_gid[b]
             ix = ui_floor_i32(pen_x)
             frac = pen_x - (ix as f32)
             mut phase = (frac * (UI_SUBPIXEL_PHASES as f32)) as i32
@@ -682,14 +730,20 @@ fn ui_font_emit_text_prims(
                 phase = UI_SUBPIXEL_PHASES - 1
             if phase < 0:
                 phase = 0
-            g_idx = ui_font_rasterize_glyph(mut f, gid, px_size, size_q, phase)
-            gw = f.glyphs.width[g_idx as u64]
-            gh = f.glyphs.height[g_idx as u64]
+            lut_idx = (lut_base + b * 3 + phase) as u64
+            mut g_idx = f.lut_glyphs[lut_idx]
+            if g_idx < 0:
+                gid = f.ascii_gid[b]
+                g_idx = ui_font_rasterize_glyph(mut f, gid, px_size, size_q, phase)
+                f.lut_glyphs[lut_idx] = g_idx
+            gu = g_idx as u64
+            gw = f.glyphs.width[gu]
+            gh = f.glyphs.height[gu]
             if gw > 0 && gh > 0:
-                ax = f.glyphs.atlas_x[g_idx as u64] as u32
-                ay = f.glyphs.atlas_y[g_idx as u64] as u32
-                gx = (ix + f.glyphs.bearing_x[g_idx as u64]) as f32
-                gy = (ui_floor_i32(base_y) + f.glyphs.bearing_y[g_idx as u64]) as f32
+                ax = f.glyphs.atlas_x[gu] as u32
+                ay = f.glyphs.atlas_y[gu] as u32
+                gx = (ix + f.glyphs.bearing_x[gu]) as f32
+                gy = (base_y_i + f.glyphs.bearing_y[gu]) as f32
                 prims.push(UiPrim(
                     x: gx,
                     y: gy,
@@ -700,7 +754,7 @@ fn ui_font_emit_text_prims(
                     prim_flags: PrimFlags.Glyph,
                     ..default
                 ))
-            pen_x += f.glyphs.advance[g_idx as u64]
+            pen_x += f.glyphs.advance[gu]
             prev_ascii = b
         else:
             prev_ascii = -1
@@ -742,7 +796,9 @@ fn ui_font_emit_bytes_prims(
         return 0.0
     scale = px_size / (f.metrics.units_per_em as f32)
     size_q = (px_size * 4.0 + 0.5) as u32
-    base_y = y + ui_font_ascender(f, px_size)
+    base_y_i = ui_floor_i32(y + ui_font_ascender(f, px_size))
+    lut_base = ui_font_lut_slot(mut f, size_q)
+    has_kern = f.has_kern
     mut pen_x = x
     mut prev_ascii: i32 = -1
     tlen = bytes.len as i32
@@ -750,9 +806,8 @@ fn ui_font_emit_bytes_prims(
     loop i < tlen:
         b = bytes[i as u64] as i32
         if b < 128:
-            if prev_ascii >= 0 && f.has_kern:
+            if prev_ascii >= 0 && has_kern:
                 pen_x += (f.ascii_kern[prev_ascii * 128 + b] as f32) * scale
-            gid = f.ascii_gid[b]
             ix = ui_floor_i32(pen_x)
             frac = pen_x - (ix as f32)
             mut phase = (frac * (UI_SUBPIXEL_PHASES as f32)) as i32
@@ -760,14 +815,20 @@ fn ui_font_emit_bytes_prims(
                 phase = UI_SUBPIXEL_PHASES - 1
             if phase < 0:
                 phase = 0
-            g_idx = ui_font_rasterize_glyph(mut f, gid, px_size, size_q, phase)
-            gw = f.glyphs.width[g_idx as u64]
-            gh = f.glyphs.height[g_idx as u64]
+            lut_idx = (lut_base + b * 3 + phase) as u64
+            mut g_idx = f.lut_glyphs[lut_idx]
+            if g_idx < 0:
+                gid = f.ascii_gid[b]
+                g_idx = ui_font_rasterize_glyph(mut f, gid, px_size, size_q, phase)
+                f.lut_glyphs[lut_idx] = g_idx
+            gu = g_idx as u64
+            gw = f.glyphs.width[gu]
+            gh = f.glyphs.height[gu]
             if gw > 0 && gh > 0:
-                ax = f.glyphs.atlas_x[g_idx as u64] as u32
-                ay = f.glyphs.atlas_y[g_idx as u64] as u32
-                gx = (ix + f.glyphs.bearing_x[g_idx as u64]) as f32
-                gy = (ui_floor_i32(base_y) + f.glyphs.bearing_y[g_idx as u64]) as f32
+                ax = f.glyphs.atlas_x[gu] as u32
+                ay = f.glyphs.atlas_y[gu] as u32
+                gx = (ix + f.glyphs.bearing_x[gu]) as f32
+                gy = (base_y_i + f.glyphs.bearing_y[gu]) as f32
                 prims.push(UiPrim(
                     x: gx,
                     y: gy,
@@ -778,7 +839,131 @@ fn ui_font_emit_bytes_prims(
                     prim_flags: PrimFlags.Glyph,
                     ..default
                 ))
-            pen_x += f.glyphs.advance[g_idx as u64]
+            pen_x += f.glyphs.advance[gu]
+            prev_ascii = b
+        else:
+            prev_ascii = -1
+        i += 1
+    return pen_x - x
+
+# Compact single-push glyph emitter into contiguous `Vec[GlyphScratch]` (24 B/glyph vs 15-column Table push).
+fn ui_font_emit_text_scratch(
+    mut f: UiFont,
+    mut dst: Vec[GlyphScratch],
+    text: str,
+    x: f32,
+    y: f32,
+    px_size: f32,
+    color: u32,
+) -> f32:
+    if !font_is_valid(f.font) || text.len == 0:
+        return 0.0
+    scale = px_size / (f.metrics.units_per_em as f32)
+    size_q = (px_size * 4.0 + 0.5) as u32
+    base_y_i = ui_floor_i32(y + ui_font_ascender(f, px_size))
+    lut_base = ui_font_lut_slot(mut f, size_q)
+    has_kern = f.has_kern
+    mut pen_x = x
+    mut prev_ascii: i32 = -1
+    tlen = text.len as i32
+    mut i: i32 = 0
+    loop i < tlen:
+        b = text[i] as i32
+        if b < 128:
+            if prev_ascii >= 0 && has_kern:
+                pen_x += (f.ascii_kern[prev_ascii * 128 + b] as f32) * scale
+            ix = ui_floor_i32(pen_x)
+            frac = pen_x - (ix as f32)
+            mut phase = (frac * (UI_SUBPIXEL_PHASES as f32)) as i32
+            if phase >= UI_SUBPIXEL_PHASES:
+                phase = UI_SUBPIXEL_PHASES - 1
+            if phase < 0:
+                phase = 0
+            lut_idx = (lut_base + b * 3 + phase) as u64
+            mut g_idx = f.lut_glyphs[lut_idx]
+            if g_idx < 0:
+                gid = f.ascii_gid[b]
+                g_idx = ui_font_rasterize_glyph(mut f, gid, px_size, size_q, phase)
+                f.lut_glyphs[lut_idx] = g_idx
+            gu = g_idx as u64
+            gw = f.glyphs.width[gu]
+            gh = f.glyphs.height[gu]
+            if gw > 0 && gh > 0:
+                ax = f.glyphs.atlas_x[gu] as u32
+                ay = f.glyphs.atlas_y[gu] as u32
+                gx = (ix + f.glyphs.bearing_x[gu]) as f32
+                gy = (base_y_i + f.glyphs.bearing_y[gu]) as f32
+                dst.push(GlyphScratch(
+                    x: gx,
+                    y: gy,
+                    w: gw as f32,
+                    h: gh as f32,
+                    color: color,
+                    meta_packed: (ax & 0xFFFF) | ((ay & 0xFFFF) << 16),
+                ))
+            pen_x += f.glyphs.advance[gu]
+            prev_ascii = b
+        else:
+            prev_ascii = -1
+        i += 1
+    return pen_x - x
+
+# Compact single-push glyph emitter for ASCII byte slices `[u8]` into contiguous `Vec[GlyphScratch]`.
+fn ui_font_emit_bytes_scratch(
+    mut f: UiFont,
+    mut dst: Vec[GlyphScratch],
+    bytes: [u8],
+    x: f32,
+    y: f32,
+    px_size: f32,
+    color: u32,
+) -> f32:
+    if !font_is_valid(f.font) || bytes.len == 0:
+        return 0.0
+    scale = px_size / (f.metrics.units_per_em as f32)
+    size_q = (px_size * 4.0 + 0.5) as u32
+    base_y_i = ui_floor_i32(y + ui_font_ascender(f, px_size))
+    lut_base = ui_font_lut_slot(mut f, size_q)
+    has_kern = f.has_kern
+    mut pen_x = x
+    mut prev_ascii: i32 = -1
+    tlen = bytes.len as i32
+    mut i: i32 = 0
+    loop i < tlen:
+        b = bytes[i as u64] as i32
+        if b < 128:
+            if prev_ascii >= 0 && has_kern:
+                pen_x += (f.ascii_kern[prev_ascii * 128 + b] as f32) * scale
+            ix = ui_floor_i32(pen_x)
+            frac = pen_x - (ix as f32)
+            mut phase = (frac * (UI_SUBPIXEL_PHASES as f32)) as i32
+            if phase >= UI_SUBPIXEL_PHASES:
+                phase = UI_SUBPIXEL_PHASES - 1
+            if phase < 0:
+                phase = 0
+            lut_idx = (lut_base + b * 3 + phase) as u64
+            mut g_idx = f.lut_glyphs[lut_idx]
+            if g_idx < 0:
+                gid = f.ascii_gid[b]
+                g_idx = ui_font_rasterize_glyph(mut f, gid, px_size, size_q, phase)
+                f.lut_glyphs[lut_idx] = g_idx
+            gu = g_idx as u64
+            gw = f.glyphs.width[gu]
+            gh = f.glyphs.height[gu]
+            if gw > 0 && gh > 0:
+                ax = f.glyphs.atlas_x[gu] as u32
+                ay = f.glyphs.atlas_y[gu] as u32
+                gx = (ix + f.glyphs.bearing_x[gu]) as f32
+                gy = (base_y_i + f.glyphs.bearing_y[gu]) as f32
+                dst.push(GlyphScratch(
+                    x: gx,
+                    y: gy,
+                    w: gw as f32,
+                    h: gh as f32,
+                    color: color,
+                    meta_packed: (ax & 0xFFFF) | ((ay & 0xFFFF) << 16),
+                ))
+            pen_x += f.glyphs.advance[gu]
             prev_ascii = b
         else:
             prev_ascii = -1

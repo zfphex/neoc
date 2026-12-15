@@ -21,6 +21,8 @@ struct TileGrid:
     num_tiles:        u32
     dirty_words:      Vec[u64]
     dirty_list:       Vec[u32]
+    active_words:     Vec[u64]
+    prev_active_words: Vec[u64]
     tile_hashes:      Vec[u64]
     prev_tile_hashes: Vec[u64]
     prim_bounds:      Vec[u64]
@@ -38,6 +40,7 @@ struct TileGrid:
     hit_rid:          Vec[u32]
     hit_wid:          Vec[u32]
     hit_mask:         Vec[u32]
+    prev_hits_hash:   u64
     tile_heat:        Vec[u32]
 
 @inline
@@ -56,9 +59,13 @@ fn tile_grid_new(w: u32, h: u32) -> TileGrid:
     words = (nt + 63) >> 6
 
     mut dirty_words = Vec[u64]()
+    mut active_words = Vec[u64]()
+    mut prev_active_words = Vec[u64]()
     mut i: u32 = 0
     loop i < words:
         dirty_words.push(0)
+        active_words.push(0)
+        prev_active_words.push(0xFFFFFFFFFFFFFFFF)
         i += 1
 
     mut tile_hashes = Vec[u64]()
@@ -89,6 +96,8 @@ fn tile_grid_new(w: u32, h: u32) -> TileGrid:
         num_tiles: nt,
         dirty_words: dirty_words,
         dirty_list: Vec[u32](),
+        active_words: active_words,
+        prev_active_words: prev_active_words,
         tile_hashes: tile_hashes,
         prev_tile_hashes: prev_tile_hashes,
         prim_bounds: Vec[u64](),
@@ -106,6 +115,7 @@ fn tile_grid_new(w: u32, h: u32) -> TileGrid:
         hit_rid: Vec[u32](),
         hit_wid: Vec[u32](),
         hit_mask: Vec[u32](),
+        prev_hits_hash: 0xFFFFFFFFFFFFFFFF,
         tile_heat: tile_heat,
     )
 
@@ -125,6 +135,10 @@ fn tile_grid_resize(mut g: TileGrid, w: u32, h: u32):
     words = (g.num_tiles + 63) >> 6
     g.dirty_words.clear()
     g.dirty_words.resize(words as u64, 0xFFFFFFFFFFFFFFFF)
+    g.active_words.clear()
+    g.active_words.resize(words as u64, 0)
+    g.prev_active_words.clear()
+    g.prev_active_words.resize(words as u64, 0xFFFFFFFFFFFFFFFF)
     nt = g.num_tiles as u64
     g.tile_hashes.clear()
     g.tile_hashes.resize(nt, 0)
@@ -138,6 +152,7 @@ fn tile_grid_resize(mut g: TileGrid, w: u32, h: u32):
     g.hit_counts.resize(nt, 0)
     g.hit_offs.clear()
     g.hit_offs.resize(nt + 1, 0)
+    g.prev_hits_hash = 0xFFFFFFFFFFFFFFFF
     g.tile_heat.clear()
     g.tile_heat.resize(nt, 0)
 
@@ -347,9 +362,10 @@ fn tile_prim_bounds(g: TileGrid, prims: Table[UiPrim], pi_u: u64, honor_clip_fla
     ty1 = ((y1 - 1) as u32) >> 5
     return (tx0 as u64) | ((ty0 as u64) << 16) | ((tx1 as u64) << 32) | ((ty1 as u64) << 48)
 
-# Counts dirty-tile overlaps from cached `g.prim_bounds`, scatters CSR lists, and Z-sorts dirty tiles.
-fn tile_grid_bin_from_bounds(mut g: TileGrid, prims: Table[UiPrim]):
+# Counts dirty-tile overlaps from cached `g.prim_bounds`, scatters CSR lists, and Z-sorts dirty tiles when needed.
+fn tile_grid_bin_from_bounds_z(mut g: TileGrid, prims: Table[UiPrim], needs_z_sort: bool):
     pcount = prims.count as u32
+    cols = g.cols
     g.dirty_prims.clear()
     mut pi: u32 = 0
     loop pi < pcount:
@@ -359,30 +375,42 @@ fn tile_grid_bin_from_bounds(mut g: TileGrid, prims: Table[UiPrim]):
             ty0 = ((b >> 16) & 0xFFFF) as u32
             tx1 = ((b >> 32) & 0xFFFF) as u32
             ty1 = ((b >> 48) & 0xFFFF) as u32
-            mut touched = false
-            mut ty = ty0
-            loop ty <= ty1:
-                row_base = ty * g.cols
-                mut tx = tx0
-                loop tx <= tx1:
-                    tidx = row_base + tx
-                    w_idx = (tidx >> 6) as u64
-                    bit = (1 as u64) << ((tidx & 63) as u64)
-                    if (g.dirty_words[w_idx] & bit) != 0:
-                        g.tile_counts[tidx as u64] = g.tile_counts[tidx as u64] + 1
-                        touched = true
-                    tx += 1
-                ty += 1
-            if touched:
-                g.dirty_prims.push(pi)
+            if tx0 == tx1 && ty0 == ty1:
+                tidx = ty0 * cols + tx0
+                w_idx = (tidx >> 6) as u64
+                bit = (1 as u64) << ((tidx & 63) as u64)
+                if (g.dirty_words[w_idx] & bit) != 0:
+                    g.tile_counts[tidx as u64] = g.tile_counts[tidx as u64] + 1
+                    g.dirty_prims.push(pi)
+            else:
+                mut touched = false
+                mut ty = ty0
+                loop ty <= ty1:
+                    row_base = ty * cols
+                    mut tx = tx0
+                    loop tx <= tx1:
+                        tidx = row_base + tx
+                        w_idx = (tidx >> 6) as u64
+                        bit = (1 as u64) << ((tidx & 63) as u64)
+                        if (g.dirty_words[w_idx] & bit) != 0:
+                            g.tile_counts[tidx as u64] = g.tile_counts[tidx as u64] + 1
+                            touched = true
+                        tx += 1
+                    ty += 1
+                if touched:
+                    g.dirty_prims.push(pi)
         pi += 1
 
     tile_grid_scatter_dirty(mut g)
 
-    mut sdi: u64 = 0
-    loop sdi < g.dirty_list.len:
-        tile_grid_sort_tile_z(mut g, prims, g.dirty_list[sdi])
-        sdi += 1
+    if needs_z_sort:
+        mut sdi: u64 = 0
+        loop sdi < g.dirty_list.len:
+            tile_grid_sort_tile_z(mut g, prims, g.dirty_list[sdi])
+            sdi += 1
+
+fn tile_grid_bin_from_bounds(mut g: TileGrid, prims: Table[UiPrim]):
+    tile_grid_bin_from_bounds_z(mut g, prims, true)
 
 # Extracts set bits from `dirty_words` via `ctz` into `dirty_list` and bins overlapping primitives
 # from `prims` into compact CSR lists (`tile_offs`, `tile_prims`).
@@ -398,67 +426,152 @@ fn tile_grid_bin_dirty(mut g: TileGrid, prims: Table[UiPrim]):
         pi += 1
     tile_grid_bin_from_bounds(mut g, prims)
 
-# Order-sensitive per-tile u64 hashing + dirty-tile extraction + single-bounds CSR binning.
+# Order-sensitive per-tile u64 hashing + active-tile bitset diff + single-bounds CSR binning.
 fn tile_grid_hash_and_bin(mut g: TileGrid, prims: Table[UiPrim]):
     nt = g.num_tiles as u64
     if nt == 0:
         g.dirty_list.clear()
         return
 
-    mut ti_z: u64 = 0
-    loop ti_z < nt:
-        g.tile_hashes[ti_z] = 0
-        ti_z += 1
+    words = g.active_words.len
+    mut wi: u64 = 0
+    loop wi < words:
+        mut pw = g.prev_active_words[wi]
+        base = (wi as u32) << 6
+        loop pw != 0:
+            tz = ctz(pw) as u32
+            tidx = (base + tz) as u64
+            if tidx < nt:
+                g.tile_hashes[tidx] = 0
+            pw = pw & (pw - 1)
+        g.active_words[wi] = 0
+        wi += 1
 
     pcount = prims.count as u32
+    cols = g.cols
+    gw = g.width as i32
+    gh = g.height as i32
     g.prim_bounds.resize(pcount as u64, 0xFFFFFFFFFFFFFFFF)
 
+    mut has_z = false
     mut pi: u32 = 0
     loop pi < pcount:
         pi_u = pi as u64
-        packed_b = tile_prim_bounds(g, prims, pi_u, true)
-        g.prim_bounds[pi_u] = packed_b
-        if packed_b != 0xFFFFFFFFFFFFFFFF:
-            tx0 = (packed_b & 0xFFFF) as u32
-            ty0 = ((packed_b >> 16) & 0xFFFF) as u32
-            tx1 = ((packed_b >> 32) & 0xFFFF) as u32
-            ty1 = ((packed_b >> 48) & 0xFFFF) as u32
+        px = prims.x[pi_u]
+        py = prims.y[pi_u]
+        pw = prims.w[pi_u]
+        ph_f = prims.h[pi_u]
+        mut packed_b: u64 = 0xFFFFFFFFFFFFFFFF
+        if pw > 0.0 && ph_f > 0.0:
             pflags = prims.prim_flags[pi_u] as u32
-            mut ph: u64 = 0x517CC1B727220A95
-            ph = ui_hash_mix(ph, ui_q64(prims.x[pi_u]) | (ui_q64(prims.y[pi_u]) << 32))
-            ph = ui_hash_mix(ph, ui_q64(prims.w[pi_u]) | (ui_q64(prims.h[pi_u]) << 32))
+            mut x0 = px as i32
+            mut y0 = py as i32
+            mut x1 = (px + pw + 1.0) as i32
+            mut y1 = (py + ph_f + 1.0) as i32
+            mut valid = true
+            mut cmin_x: f32 = 0.0
+            mut cmin_y: f32 = 0.0
+            mut cmax_x: f32 = 0.0
+            mut cmax_y: f32 = 0.0
             if (pflags & 16) != 0:
-                ph = ui_hash_mix(ph, ui_q64(prims.clip_min_x[pi_u]) | (ui_q64(prims.clip_min_y[pi_u]) << 32))
-                ph = ui_hash_mix(ph, ui_q64(prims.clip_max_x[pi_u]) | (ui_q64(prims.clip_max_y[pi_u]) << 32))
-            ph = ui_hash_mix(ph, (prims.color[pi_u] as u64) | ((prims.border_color[pi_u] as u64) << 32))
-            ph = ui_hash_mix(ph, (prims.radii_packed[pi_u] as u64) | ((prims.meta_packed[pi_u] as u64) << 32))
-            ph = ui_hash_mix(ph, ui_q64(prims.border_w[pi_u]) | ((pflags as u64) << 32))
-            ph = ui_hash_mix(ph, prims.z_key[pi_u] as u64)
+                cmin_x = prims.clip_min_x[pi_u]
+                cmin_y = prims.clip_min_y[pi_u]
+                cmax_x = prims.clip_max_x[pi_u]
+                cmax_y = prims.clip_max_y[pi_u]
+                if cmax_x <= cmin_x || cmax_y <= cmin_y:
+                    valid = false
+                else:
+                    cx0 = cmin_x as i32
+                    cy0 = cmin_y as i32
+                    cx1 = (cmax_x + 1.0) as i32
+                    cy1 = (cmax_y + 1.0) as i32
+                    if x0 < cx0:
+                        x0 = cx0
+                    if y0 < cy0:
+                        y0 = cy0
+                    if x1 > cx1:
+                        x1 = cx1
+                    if y1 > cy1:
+                        y1 = cy1
+            if valid:
+                if x0 < 0:
+                    x0 = 0
+                if y0 < 0:
+                    y0 = 0
+                if x1 > gw:
+                    x1 = gw
+                if y1 > gh:
+                    y1 = gh
+                if x1 > x0 && y1 > y0:
+                    tx0 = (x0 as u32) >> 5
+                    ty0 = (y0 as u32) >> 5
+                    tx1 = ((x1 - 1) as u32) >> 5
+                    ty1 = ((y1 - 1) as u32) >> 5
+                    packed_b = (tx0 as u64) | ((ty0 as u64) << 16) | ((tx1 as u64) << 32) | ((ty1 as u64) << 48)
+                    zk = prims.z_key[pi_u]
+                    if zk != 0:
+                        has_z = true
+                    mut h1: u64 = 0x517CC1B727220A95
+                    mut h2: u64 = 0x9E3779B97F4A7C15
+                    h1 = ui_hash_mix(h1, ui_q64(px) | (ui_q64(py) << 32))
+                    h2 = ui_hash_mix(h2, ui_q64(pw) | (ui_q64(ph_f) << 32))
+                    if (pflags & 16) != 0:
+                        h1 = ui_hash_mix(h1, ui_q64(cmin_x) | (ui_q64(cmin_y) << 32))
+                        h2 = ui_hash_mix(h2, ui_q64(cmax_x) | (ui_q64(cmax_y) << 32))
+                    if (pflags & 8) != 0:
+                        h1 = ui_hash_mix(h1, (prims.color[pi_u] as u64) | ((prims.meta_packed[pi_u] as u64) << 32))
+                        h2 = ui_hash_mix(h2, (pflags as u64) | ((zk as u64) << 32))
+                    else:
+                        h1 = ui_hash_mix(h1, (prims.color[pi_u] as u64) | ((prims.border_color[pi_u] as u64) << 32))
+                        h2 = ui_hash_mix(h2, (prims.radii_packed[pi_u] as u64) | ((prims.meta_packed[pi_u] as u64) << 32))
+                        h1 = ui_hash_mix(h1, ui_q64(prims.border_w[pi_u]) | ((pflags as u64) << 32))
+                        h2 = ui_hash_mix(h2, zk as u64)
+                    ph = h1 ^ ((h2 << 7) | (h2 >> 57))
 
-            mut ty = ty0
-            loop ty <= ty1:
-                row_base = ty * g.cols
-                mut tx = tx0
-                loop tx <= tx1:
-                    tidx = (row_base + tx) as u64
-                    g.tile_hashes[tidx] = ui_hash_mix(g.tile_hashes[tidx], ph)
-                    tx += 1
-                ty += 1
+                    if tx0 == tx1 && ty0 == ty1:
+                        tidx = (ty0 * cols + tx0) as u64
+                        g.tile_hashes[tidx] = ui_hash_mix(g.tile_hashes[tidx], ph)
+                        aw_i = tidx >> 6
+                        g.active_words[aw_i] = g.active_words[aw_i] | ((1 as u64) << (tidx & 63))
+                    else:
+                        mut ty = ty0
+                        loop ty <= ty1:
+                            row_base = ty * cols
+                            mut tx = tx0
+                            loop tx <= tx1:
+                                tidx = (row_base + tx) as u64
+                                g.tile_hashes[tidx] = ui_hash_mix(g.tile_hashes[tidx], ph)
+                                aw_i = tidx >> 6
+                                g.active_words[aw_i] = g.active_words[aw_i] | ((1 as u64) << (tidx & 63))
+                                tx += 1
+                            ty += 1
+        g.prim_bounds[pi_u] = packed_b
         pi += 1
 
-    mut ti: u64 = 0
-    loop ti < nt:
-        cur_h = g.tile_hashes[ti]
-        if cur_h != g.prev_tile_hashes[ti]:
-            g.prev_tile_hashes[ti] = cur_h
-            w_idx = ti >> 6
-            bit = (1 as u64) << (ti & 63)
-            g.dirty_words[w_idx] = g.dirty_words[w_idx] | bit
-        ti += 1
+    # Compare ONLY tiles active this frame or last frame (skips ~80% empty screen tiles via hardware ctz)
+    wi = 0
+    loop wi < words:
+        aw = g.active_words[wi]
+        mut check_w = aw | g.prev_active_words[wi]
+        g.prev_active_words[wi] = aw
+        base = (wi as u32) << 6
+        mut dirty_bits: u64 = 0
+        loop check_w != 0:
+            tz = ctz(check_w) as u32
+            tidx = (base + tz) as u64
+            if tidx < nt:
+                cur_h = g.tile_hashes[tidx]
+                if cur_h != g.prev_tile_hashes[tidx]:
+                    g.prev_tile_hashes[tidx] = cur_h
+                    dirty_bits = dirty_bits | ((1 as u64) << (tz as u64))
+            check_w = check_w & (check_w - 1)
+        if dirty_bits != 0:
+            g.dirty_words[wi] = g.dirty_words[wi] | dirty_bits
+        wi += 1
 
     if !tile_grid_extract_dirty(mut g):
         return
-    tile_grid_bin_from_bounds(mut g, prims)
+    tile_grid_bin_from_bounds_z(mut g, prims, has_z)
 
 # Order-sensitive per-tile u64 hashing scoped strictly to one region's tiles and primitives.
 # Populates `g.prim_bounds[prim_start..prims.count]` and marks only changed tiles in `(rx, ry, rw, rh)` dirty.
@@ -553,13 +666,27 @@ fn tile_grid_diff_region(mut g: TileGrid, prims: Table[UiPrim], prim_start: u32,
         ty += 1
 
 # Bins interactive hit rects into 32x32 tile lists for O(1)-tile mouse hit-testing.
+# Skips re-binning completely when the content hash of `hits` is unchanged from the previous frame.
 fn tile_grid_bin_hits(mut g: TileGrid, hits: Table[HitRect]):
-    mut i: u64 = 0
-    loop i < g.hit_counts.len:
-        g.hit_counts[i] = 0
-        i += 1
-
     hcount = hits.count as u32
+    mut hh_val: u64 = (hcount as u64) *% (0x9E3779B97F4A7C15 as u64)
+    mut hci: u32 = 0
+    loop hci < hcount:
+        hu = hci as u64
+        hh_val = ui_hash_mix(hh_val, ui_q64(hits.x[hu]) | (ui_q64(hits.y[hu]) << 32))
+        hh_val = ui_hash_mix(hh_val, ui_q64(hits.w[hu]) | (ui_q64(hits.h[hu]) << 32))
+        hh_val = ui_hash_mix(hh_val, (hits.widget_id[hu] as u64) | ((hits.region_id[hu] as u64) << 32))
+        hci += 1
+    if hh_val == g.prev_hits_hash:
+        return
+    g.prev_hits_hash = hh_val
+
+    if true:
+        mut hc_s = g.hit_counts.as_mut_slice()
+        hc_len = g.hit_counts.len as i64
+        simd loop i in 0..hc_len:
+            hc_s[i] = 0
+
     if hcount == 0 || g.num_tiles == 0:
         g.hit_prims.clear()
         return

@@ -398,10 +398,10 @@ fn mu_row_btn(
     col = select(hovered, hover_bg, bg)
     th = ui_font_line_height(f, size_px)
     ty_rel = (h - th) * 0.5
-    g_start = ui.glyph_buf.count as u32
+    g_start = ui.glyph_buf.len as u32
     if label.len > 0:
-        _ = ui_font_emit_text_prims(mut f, mut ui.glyph_buf, label, left_pad * ui.dpi, ty_rel * ui.dpi, size_px * ui.dpi, text_col)
-    g_count = (ui.glyph_buf.count as u32) - g_start
+        _ = ui_font_emit_text_scratch(mut f, mut ui.glyph_buf, label, left_pad * ui.dpi, ty_rel * ui.dpi, size_px * ui.dpi, text_col)
+    g_count = (ui.glyph_buf.len as u32) - g_start
     ui.boxes.push(LayoutBox(
         parent: parent_scope.box_idx,
         box_flags: pack_box_flags(BOX_BUTTON, 0, 0, 0, SIZE_FIXED, SIZE_FIXED, 0),
@@ -935,11 +935,7 @@ fn main():
             rendered = cpu_render_dirty_tiles_with_atlas(mut cpu, ui.tiles, ui.prims, f.atlas.as_slice())
             if rendered > 0:
                 mut fb = win.framebuffer_slice()
-                px = cpu.pixels.as_slice()
-                total_px = (w_u32 * h_u32) as i32
-                if fb.len >= (total_px as u64) && px.len >= (total_px as u64):
-                    simd loop i in (0 as i32)..total_px:
-                        fb[i] = px[i]
+                cpu_copy_dirty_tiles(fb, cpu.pixels.as_slice(), ui.tiles)
                 win.present()
 
         tile_grid_clear_dirty(mut ui.tiles)

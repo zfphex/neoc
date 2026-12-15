@@ -174,7 +174,7 @@ struct Ui:
     scroll_dy:      f32
     shift_down:     bool
     prims:          Table[UiPrim]
-    glyph_buf:      Table[UiPrim]
+    glyph_buf:      Vec[GlyphScratch]
     tiles:          TileGrid
     frame_arena:    Region
     boxes:          Table[LayoutBox]
@@ -209,7 +209,7 @@ fn ui_new(w: u32, h: u32, dpi: f32) -> Ui:
         scroll_dy: 0.0,
         shift_down: false,
         prims: Table[UiPrim](),
-        glyph_buf: Table[UiPrim](),
+        glyph_buf: Vec[GlyphScratch](),
         tiles: tile_grid_new(w, h),
         frame_arena: Region(65536),
         boxes: Table[LayoutBox](),
@@ -781,26 +781,28 @@ fn ui_emit_glyph_run(
         c0y = ui_round_clip_px(c0y)
         c1x = ui_round_clip_px(c1x)
         c1y = ui_round_clip_px(c1y)
+    mut fl = PrimFlags.Glyph
+    if clipped:
+        fl = fl | PrimFlags.Clipped
     mut gi = g_start as u64
     g_end = (g_start + g_count) as u64
+    z_layer = ui.z_layer
     loop gi < g_end:
-        mut fl = ui.glyph_buf.prim_flags[gi]
-        if clipped:
-            fl = fl | PrimFlags.Clipped
+        gs = ui.glyph_buf[gi]
         mut gz: u32 = 0
-        if ui.z_layer != 0:
-            gz = pack_z_key(ui.z_layer, 0, ui.prims.count as u32)
+        if z_layer != 0:
+            gz = pack_z_key(z_layer, 0, ui.prims.count as u32)
         ui.prims.push(UiPrim(
-            x: ui.glyph_buf.x[gi] + ox_px,
-            y: ui.glyph_buf.y[gi] + oy_px,
-            w: ui.glyph_buf.w[gi],
-            h: ui.glyph_buf.h[gi],
+            x: gs.x + ox_px,
+            y: gs.y + oy_px,
+            w: gs.w,
+            h: gs.h,
             clip_min_x: c0x,
             clip_min_y: c0y,
             clip_max_x: c1x,
             clip_max_y: c1y,
-            color: ui.glyph_buf.color[gi],
-            meta_packed: ui.glyph_buf.meta_packed[gi],
+            color: gs.color,
+            meta_packed: gs.meta_packed,
             prim_flags: fl,
             z_key: gz,
             ..default
@@ -894,7 +896,7 @@ fn ui_emit_boxes(mut ui: Ui):
                 prim_flags: pfl,
             ), 0, ui.boxes.radius[i])
             if kind == BOX_BUTTON && ui.boxes.glyph_count[i] > 0:
-                ui_emit_glyph_run(mut ui, ui.boxes.glyph_start[i], ui.boxes.glyph_count[i], bx * d, by * d, cmin_x, cmin_y, cmax_x, cmax_y, is_clipped)
+                ui_emit_glyph_run(mut ui, ui.boxes.glyph_start[i], ui.boxes.glyph_count[i], bx * d + ui.boxes.aux_f0[i], by * d, cmin_x, cmin_y, cmax_x, cmax_y, is_clipped)
         else if kind == BOX_TEXT:
             if ui.boxes.glyph_count[i] > 0:
                 ui_emit_glyph_run(mut ui, ui.boxes.glyph_start[i], ui.boxes.glyph_count[i], bx * d, by * d, cmin_x, cmin_y, cmax_x, cmax_y, is_clipped)
@@ -1320,14 +1322,17 @@ fn ui_button(mut ui: Ui, w: f32, h: f32, bg: u32, hover_bg: u32, radius: f32) ->
     ui_advance_est(mut ui, w, h)
     return hovered && ui.mouse_click
 
-# Subpixel-AA text label widget backed by `UiFont`.
+# Subpixel-AA text label widget backed by `UiFont` (single-pass emit + measure).
 fn ui_text(mut ui: Ui, mut f: UiFont, text: str, size_px: f32, color: u32):
     parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
-    tw = ui_font_measure_width(f, text, size_px)
     th = ui_font_line_height(f, size_px)
-    g_start = ui.glyph_buf.count as u32
-    _ = ui_font_emit_text_prims(mut f, mut ui.glyph_buf, text, 0.0, 0.0, size_px * ui.dpi, color)
-    g_count = (ui.glyph_buf.count as u32) - g_start
+    g_start = ui.glyph_buf.len as u32
+    adv_px = ui_font_emit_text_scratch(mut f, mut ui.glyph_buf, text, 0.0, 0.0, size_px * ui.dpi, color)
+    g_count = (ui.glyph_buf.len as u32) - g_start
+    tw = if adv_px > 0.0:
+        adv_px / ui.dpi
+    else:
+        ui_font_measure_width(f, text, size_px)
     ui.boxes.push(LayoutBox(
         parent: parent_scope.box_idx,
         box_flags: pack_box_flags(BOX_TEXT, 0, 0, 0, SIZE_FIXED, SIZE_FIXED, 0),
@@ -1339,7 +1344,7 @@ fn ui_text(mut ui: Ui, mut f: UiFont, text: str, size_px: f32, color: u32):
     ))
     ui_advance_est(mut ui, tw, th)
 
-# Rounded button with centered subpixel-AA text label.
+# Rounded button with centered subpixel-AA text label (single-pass emit + center offset).
 fn ui_button_label(
     mut ui: Ui,
     mut f: UiFont,
@@ -1359,13 +1364,12 @@ fn ui_button_label(
     mut col = bg
     if hovered:
         col = hover_bg
-    tw = ui_font_measure_width(f, label, size_px)
     th = ui_font_line_height(f, size_px)
-    tx_rel = (w - tw) * 0.5
     ty_rel = (h - th) * 0.5
-    g_start = ui.glyph_buf.count as u32
-    _ = ui_font_emit_text_prims(mut f, mut ui.glyph_buf, label, tx_rel * ui.dpi, ty_rel * ui.dpi, size_px * ui.dpi, text_col)
-    g_count = (ui.glyph_buf.count as u32) - g_start
+    g_start = ui.glyph_buf.len as u32
+    adv_px = ui_font_emit_text_scratch(mut f, mut ui.glyph_buf, label, 0.0, ty_rel * ui.dpi, size_px * ui.dpi, text_col)
+    g_count = (ui.glyph_buf.len as u32) - g_start
+    tx_off_px = ((w * ui.dpi - adv_px) * 0.5) as i32 as f32
     ui.boxes.push(LayoutBox(
         parent: parent_scope.box_idx,
         box_flags: pack_box_flags(BOX_BUTTON, 0, 0, 0, SIZE_FIXED, SIZE_FIXED, BF_HAS_BORDER),
@@ -1378,25 +1382,38 @@ fn ui_button_label(
         widget_id: wid,
         glyph_start: g_start,
         glyph_count: g_count,
+        aux_f0: tx_off_px,
         ..default
     ))
     ui_advance_est(mut ui, w, h)
     return hovered && ui.mouse_click
 
-# Desktop checkbox widget with optional subpixel-AA label. Returns updated `checked` state.
+# Desktop checkbox widget with optional subpixel-AA label (single-pass emit + measure).
 fn ui_checkbox(mut ui: Ui, mut f: UiFont, label: str, size_px: f32, checked: bool) -> bool:
     parent_scope = ui.parent_stack[ui.parent_stack.len - 1]
     mut box_sz = size_px
     if box_sz < 18.0:
         box_sz = 18.0
-    tw = ui_font_measure_width(f, label, size_px)
     th = ui_font_line_height(f, size_px)
-    mut total_w = box_sz
-    if label.len > 0:
-        total_w = box_sz + 8.0 + tw
     mut total_h = box_sz
     if th > total_h:
         total_h = th
+
+    g_start = ui.glyph_buf.len as u32
+    mut tw: f32 = 0.0
+    if label.len > 0:
+        tx_rel = box_sz + 8.0
+        ty_rel = (total_h - th) * 0.5
+        adv_px = ui_font_emit_text_scratch(mut f, mut ui.glyph_buf, label, tx_rel * ui.dpi, ty_rel * ui.dpi, size_px * ui.dpi, UI_WHITE)
+        tw = if adv_px > 0.0:
+            adv_px / ui.dpi
+        else:
+            ui_font_measure_width(f, label, size_px)
+    g_count = (ui.glyph_buf.len as u32) - g_start
+
+    mut total_w = box_sz
+    if label.len > 0:
+        total_w = box_sz + 8.0 + tw
 
     wid = ui.next_widget_id
     ui.next_widget_id += 1
@@ -1412,13 +1429,6 @@ fn ui_checkbox(mut ui: Ui, mut f: UiFont, label: str, size_px: f32, checked: boo
     if next_checked:
         box_bg = UI_ACCENT
         border_col = UI_ACCENT
-
-    g_start = ui.glyph_buf.count as u32
-    if label.len > 0:
-        tx_rel = box_sz + 8.0
-        ty_rel = (total_h - th) * 0.5
-        _ = ui_font_emit_text_prims(mut f, mut ui.glyph_buf, label, tx_rel * ui.dpi, ty_rel * ui.dpi, size_px * ui.dpi, UI_WHITE)
-    g_count = (ui.glyph_buf.count as u32) - g_start
 
     mut extra: u32 = 0
     if next_checked:
@@ -1616,10 +1626,10 @@ fn ui_text_input(
     tx_rel = pad_x - state.scroll_x
     ty_rel = (h - th) * 0.5
 
-    g_start = ui.glyph_buf.count as u32
+    g_start = ui.glyph_buf.len as u32
     if state.buf.len > 0:
-        _ = ui_font_emit_bytes_prims(mut f, mut ui.glyph_buf, state.buf.as_slice(), tx_rel * ui.dpi, ty_rel * ui.dpi, size_px * ui.dpi, UI_WHITE)
-    g_count = (ui.glyph_buf.count as u32) - g_start
+        _ = ui_font_emit_bytes_scratch(mut f, mut ui.glyph_buf, state.buf.as_slice(), tx_rel * ui.dpi, ty_rel * ui.dpi, size_px * ui.dpi, UI_WHITE)
+    g_count = (ui.glyph_buf.len as u32) - g_start
 
     mut extra: u32 = 0
     if state.focused:

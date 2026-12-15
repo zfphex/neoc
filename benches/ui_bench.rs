@@ -37,15 +37,12 @@ struct BenchState:
     counter: i64
     score: i64
 
-@noinline
 fn bench_bump_state(mut s: BenchState):
     s.counter = s.counter + 1
 
-@noinline
 fn bench_set_state(mut s: BenchState, v: i64):
     s.score = v
 
-@noinline
 fn bench_idle_frame_begin(n: i64) -> u64:
     _ = ui_frame_begin()
     mut acc: u64 = 0
@@ -55,7 +52,6 @@ fn bench_idle_frame_begin(n: i64) -> u64:
         i += 1
     return acc
 
-@noinline
 fn bench_hot_state_barrier(mut s: BenchState, n: i64) -> i64:
     mut i: i64 = 0
     loop i < n:
@@ -63,7 +59,6 @@ fn bench_hot_state_barrier(mut s: BenchState, n: i64) -> i64:
         i += 1
     return s.counter
 
-@noinline
 fn bench_dirty_cycle(mut s: BenchState, n: i64) -> u64:
     _ = ui_frame_begin()
     mut acc: u64 = 0

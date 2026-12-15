@@ -13654,7 +13654,69 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         self.ir.begin_block(exit_bb);
                         ValueId::NONE
                     }
-                    SliceOp::SplitAt => sp,
+                    SliceOp::SplitAt => {
+                        let mid = self.lower_expr(call_args[0].expr);
+                        let dp = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::Load { ptr: sp, offset: 0 },
+                        );
+                        let len = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: sp, offset: 8 },
+                        );
+                        // Bounds check: mid <= len (unsigned)
+                        let oob = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::ICmp(ICmpCond::Ugt, mid, len),
+                        );
+                        let trap_bb = self.get_bounds_trap_bb();
+                        let ok_bb = self.ir.create_block(&[]);
+                        self.ir.set_term(
+                            self.cur_bb,
+                            Term::BrIf {
+                                cond: oob,
+                                then_bb: trap_bb,
+                                then_args: ArgRange::EMPTY,
+                                else_bb: ok_bb,
+                                else_args: ArgRange::EMPTY,
+                            },
+                        );
+                        self.cur_bb = ok_bb;
+                        self.ir.begin_block(ok_bb);
+
+                        let esz = self.tmeta(elem_ty).size as i64;
+                        let eszv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let byte_off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(mid, eszv));
+                        let right_dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, byte_off));
+                        let right_len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, mid));
+
+                        let slot = self.ir.new_slot(32, 8);
+                        let out_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store { ptr: out_p, offset: 0, val: dp },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store { ptr: out_p, offset: 8, val: mid },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store { ptr: out_p, offset: 16, val: right_dp },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store { ptr: out_p, offset: 24, val: right_len },
+                        );
+                        out_p
+                    }
                 }
             }
             ResolvedCall::TableMethod { recv, tbl_ty, op } => {

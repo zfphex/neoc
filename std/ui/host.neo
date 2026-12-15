@@ -254,11 +254,7 @@ fn ui_host_end_and_present(mut h: UiHost):
                     h.win.mark_presented(h.cur_w as i32, h.cur_h as i32)
             else:
                 mut fb = h.win.framebuffer_slice()
-                px = h.cpu.pixels.as_slice()
-                total_px = (h.cur_w * h.cur_h) as i32
-                if fb.len >= (total_px as u64) && px.len >= (total_px as u64):
-                    simd loop i in (0 as i32)..total_px:
-                        fb[i] = px[i]
+                cpu_copy_dirty_tiles(fb, h.cpu.pixels.as_slice(), h.ui.tiles)
                 h.win.present()
 
     if !h.need_redraw:

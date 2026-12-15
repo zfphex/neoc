@@ -1626,6 +1626,20 @@ impl ProgramIndex {
                         }
                     }
                     let is_c_abi = has_attr_arg(&hdr.attrs, &self.interner, "extern", None);
+                    for attr in &hdr.attrs {
+                        let aname = self.interner.resolve(attr.name);
+                        match aname {
+                            "inline" | "cold" | "requires" | "profile" | "test" | "bench"
+                            | "gpu" | "ui_region" | "allow" | "offthread" | "extern" => {}
+                            _ => {
+                                diags.error(
+                                    attr.span,
+                                    "items.attr.unknown",
+                                    format!("unknown function attribute `@{aname}`"),
+                                );
+                            }
+                        }
+                    }
                     if is_c_abi {
                         if self.profile == CompileProfile::Sandbox
                             && !self.is_std_file(hdr.header_span.file)

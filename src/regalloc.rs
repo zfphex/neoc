@@ -194,7 +194,9 @@ pub struct LiveInterval {
     pub val: ValueId,
     pub cls: RegClass,
     pub crosses_call: bool,
-    pub is_v256: bool,
+    /// True when the value's ABI width exceeds the callee-saved portion of registers
+    /// (`V256` on all targets; `V128` on AArch64 where AAPCS64 only preserves `d8..d15`).
+    pub no_callee_save: bool,
     pub hint: Option<PReg>,
 }
 
@@ -691,6 +693,8 @@ fn compute_liveness(
         // VZeroUpper zeroes YMM upper halves without being a call; only V256
         // intervals that span it must spill (GP / XMM low halves are intact).
         let is_v256 = matches!(ty, IrType::V256(_));
+        let no_callee_save =
+            is_v256 || (target.arch == TargetArch::AArch64 && matches!(ty, IrType::V128(_)));
         if is_v256 && !scratch.vzeroupper_positions.is_empty() {
             let crosses_vzu = if scratch.vzeroupper_positions.len() == 1 {
                 let zp = scratch.vzeroupper_positions[0];
@@ -710,7 +714,7 @@ fn compute_liveness(
             start,
             end,
             crosses_call,
-            is_v256,
+            no_callee_save,
             hint: scratch.val_hint[vi],
         });
     }
@@ -866,7 +870,8 @@ fn run_linear_scan(
                 None
             };
             // Windows x64: upper 128 bits of YMM6..YMM15 are volatile across calls.
-            if iv.crosses_call && iv.is_v256 {
+            // AArch64 (AAPCS64): upper 64 bits of Q8..Q15 (V8..V15) are volatile across calls.
+            if iv.crosses_call && iv.no_callee_save {
                 let slot = out.num_spills;
                 out.num_spills += 1;
                 out.locs[iv.val.0 as usize] = Loc::Spill(slot);
@@ -1024,7 +1029,7 @@ fn run_reverse_sweep(
                 }
             }
 
-            if iv.crosses_call && iv.is_v256 {
+            if iv.crosses_call && iv.no_callee_save {
                 let slot = out.num_spills;
                 out.num_spills += 1;
                 out.locs[iv.val.0 as usize] = Loc::Spill(slot);
@@ -1130,9 +1135,9 @@ pub fn verify_regalloc(
         match loc {
             Loc::None => return Err(format!("live value v{} has Loc::None", iv.val.0)),
             Loc::Reg(r) => {
-                if iv.crosses_call && target.is_caller_saved(iv.cls, r) {
+                if iv.crosses_call && (target.is_caller_saved(iv.cls, r) || iv.no_callee_save) {
                     return Err(format!(
-                        "v{} crosses call but is assigned caller-saved reg {:?}",
+                        "v{} crosses call but is assigned non-preserved reg {:?}",
                         iv.val.0, r
                     ));
                 }
@@ -2164,5 +2169,45 @@ mod tests {
         assert_eq!(lf.loops.len(), 2);
         assert!(lf.loops[1].irreducible);
         allocate_regs(&irr, &target, &OptConfig::default(), &mut ra_scratch, &mut alloc);
+    }
+
+    #[test]
+    fn test_aarch64_v128_crosses_call_must_spill() {
+        // Under AAPCS64, v8..v15 only preserve their lower 64 bits (d8..d15) across calls.
+        // A 128-bit V128 value live across a call must NEVER be assigned to a register.
+        let mut func = IrFunc::new();
+        func.param_types.push(IrType::I32);
+        func.ret_types.push(IrType::V128(crate::ir::V128Lane::I32x4));
+        let bb0 = func.create_block(&[IrType::I32]);
+        let x = func.block_param(bb0, 0);
+        func.begin_block(bb0);
+        let v = func.push_inst(bb0, IrType::V128(crate::ir::V128Lane::I32x4), Op::VSplat(x));
+        let _call = func.push_inst(
+            bb0,
+            IrType::Void,
+            Op::Call {
+                target_fn: 1,
+                args: ArgRange::EMPTY,
+                call_conv: crate::ir::CallConv::Default,
+            },
+        );
+        let ret_args = func.push_args(&[v]);
+        func.set_term(bb0, Term::Ret(ret_args));
+
+        let target = TargetDesc::for_arch(TargetArch::AArch64);
+        for kind in [RegAllocKind::LinearScan, RegAllocKind::ReverseSweep] {
+            let mut cfg = OptConfig::default();
+            cfg.regalloc = kind;
+            let mut scratch = RegAllocScratch::default();
+            let mut alloc = RegAllocation::default();
+            allocate_regs(&func, &target, &cfg, &mut scratch, &mut alloc);
+            assert!(
+                matches!(alloc.loc(v), Loc::Spill(_)),
+                "V128 value live across call on AArch64 must spill (got {:?} with {:?})",
+                alloc.loc(v),
+                kind
+            );
+            assert!(alloc.has_v128);
+        }
     }
 }

@@ -51,6 +51,34 @@ unsafe extern "C" {
 #[link(name = "AppKit", kind = "framework")]
 unsafe extern "C" {}
 
+#[link(name = "CoreFoundation", kind = "framework")]
+unsafe extern "C" {
+    fn CFRelease(cf: *const c_void);
+    fn CFDictionaryCreateMutable(
+        allocator: *const c_void,
+        capacity: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
+    ) -> *mut c_void;
+    fn CFDictionarySetValue(dict: *mut c_void, key: *const c_void, value: *const c_void);
+    fn CFNumberCreate(allocator: *const c_void, the_type: isize, value_ptr: *const c_void) -> *mut c_void;
+    static kCFTypeDictionaryKeyCallBacks: c_void;
+    static kCFTypeDictionaryValueCallBacks: c_void;
+}
+
+#[link(name = "IOSurface", kind = "framework")]
+unsafe extern "C" {
+    fn IOSurfaceCreate(properties: *const c_void) -> *mut c_void;
+    fn IOSurfaceGetBaseAddress(surface: *mut c_void) -> *mut c_void;
+    fn IOSurfaceLock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
+    fn IOSurfaceUnlock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
+    static kIOSurfaceWidth: *const c_void;
+    static kIOSurfaceHeight: *const c_void;
+    static kIOSurfaceBytesPerElement: *const c_void;
+    static kIOSurfaceBytesPerRow: *const c_void;
+    static kIOSurfacePixelFormat: *const c_void;
+}
+
 #[link(name = "CoreGraphics", kind = "framework")]
 unsafe extern "C" {
     fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
@@ -514,8 +542,51 @@ pub(crate) struct PlatformWindow {
     shared: Box<SharedState>,
     gpu: bool,
     fb: Vec<u32>,
+    io_surface: *mut c_void,
+    io_base: *mut u32,
     fb_w: i32,
     fb_h: i32,
+}
+
+unsafe fn create_io_surface(w: i32, h: i32) -> (*mut c_void, *mut u32) {
+    const KCF_NUMBER_SINT32_TYPE: isize = 3;
+    const BGRA_FOURCC: i32 = 0x4247_5241; // 'BGRA' (little-endian ARGB8888)
+    let dict = CFDictionaryCreateMutable(
+        null(),
+        5,
+        &kCFTypeDictionaryKeyCallBacks as *const c_void,
+        &kCFTypeDictionaryValueCallBacks as *const c_void,
+    );
+    if dict.is_null() {
+        return (null_mut(), null_mut());
+    }
+    let bpe: i32 = 4;
+    let bpr: i32 = w * 4;
+    let pairs: [(*const c_void, i32); 5] = [
+        (kIOSurfaceWidth, w),
+        (kIOSurfaceHeight, h),
+        (kIOSurfaceBytesPerElement, bpe),
+        (kIOSurfaceBytesPerRow, bpr),
+        (kIOSurfacePixelFormat, BGRA_FOURCC),
+    ];
+    for (k, v) in pairs {
+        let num = CFNumberCreate(null(), KCF_NUMBER_SINT32_TYPE, &v as *const i32 as *const c_void);
+        if !num.is_null() {
+            CFDictionarySetValue(dict, k, num);
+            CFRelease(num);
+        }
+    }
+    let surf = IOSurfaceCreate(dict);
+    CFRelease(dict);
+    if surf.is_null() {
+        return (null_mut(), null_mut());
+    }
+    let base = IOSurfaceGetBaseAddress(surf) as *mut u32;
+    if base.is_null() {
+        CFRelease(surf);
+        return (null_mut(), null_mut());
+    }
+    (surf, base)
 }
 
 #[repr(C)]
@@ -600,6 +671,7 @@ extern "C" fn create_on_main(raw: *mut u8) {
 struct PresentArgs {
     view: Id,
     pixels: *const u32,
+    io_surface: *mut c_void,
     w: usize,
     h: usize,
 }
@@ -621,6 +693,16 @@ extern "C" fn present_on_main(raw: *mut u8) {
         let cur_w = (bounds.size.width * scale as f64).round().max(1.0) as usize;
         let cur_h = (bounds.size.height * scale as f64).round().max(1.0) as usize;
         if args.w != cur_w || args.h != cur_h {
+            return;
+        }
+        if !args.io_surface.is_null() {
+            // Zero-copy unified-memory present: WindowServer reads the exact same IOSurface pages.
+            let cat = cls(b"CATransaction\0");
+            msg0(cat, sel(b"begin\0"));
+            msg1_bool(cat, sel(b"setDisableActions:\0"), 1);
+            msg1_id(layer, sel(b"setContents:\0"), null_mut());
+            msg1_id(layer, sel(b"setContents:\0"), args.io_surface);
+            msg0(cat, sel(b"commit\0"));
             return;
         }
         let cs = CGColorSpaceCreateDeviceRGB();
@@ -727,6 +809,8 @@ impl PlatformWindow {
             shared,
             gpu,
             fb: Vec::new(),
+            io_surface: null_mut(),
+            io_base: null_mut(),
             fb_w: 0,
             fb_h: 0,
         };
@@ -748,25 +832,50 @@ impl PlatformWindow {
 
     #[inline]
     pub fn framebuffer_ptr(&self) -> *mut u32 {
-        self.fb.as_ptr() as *mut u32
+        if !self.io_base.is_null() {
+            self.io_base
+        } else {
+            self.fb.as_ptr() as *mut u32
+        }
     }
 
     pub fn sync_framebuffer(&mut self, w: i32, h: i32) {
         if self.gpu || w <= 0 || h <= 0 || (w == self.fb_w && h == self.fb_h) {
             return;
         }
-        self.fb.resize((w as usize) * (h as usize), 0);
+        unsafe {
+            if !self.io_surface.is_null() {
+                CFRelease(self.io_surface);
+                self.io_surface = null_mut();
+                self.io_base = null_mut();
+            }
+            let (surf, base) = create_io_surface(w, h);
+            if !surf.is_null() {
+                self.io_surface = surf;
+                self.io_base = base;
+                self.fb.clear();
+            } else {
+                self.fb.resize((w as usize) * (h as usize), 0);
+            }
+        }
         self.fb_w = w;
         self.fb_h = h;
     }
 
     pub fn present(&mut self, _rects: &[Rect]) {
-        if self.gpu || self.fb.is_empty() || self.ns_view.is_null() {
+        if self.gpu || self.ns_view.is_null() || (self.io_surface.is_null() && self.fb.is_empty()) {
             return;
+        }
+        if !self.io_surface.is_null() {
+            unsafe {
+                IOSurfaceLock(self.io_surface, 0, null_mut());
+                IOSurfaceUnlock(self.io_surface, 0, null_mut());
+            }
         }
         let mut args = PresentArgs {
             view: self.ns_view,
-            pixels: self.fb.as_ptr(),
+            pixels: self.framebuffer_ptr(),
+            io_surface: self.io_surface,
             w: self.fb_w as usize,
             h: self.fb_h as usize,
         };
@@ -813,6 +922,11 @@ impl Drop for PlatformWindow {
         self.ns_view = null_mut();
         if !args.win.is_null() {
             dispatch_main_sync(destroy_on_main, &mut args as *mut DestroyArgs as *mut u8);
+        }
+        if !self.io_surface.is_null() {
+            unsafe { CFRelease(self.io_surface); }
+            self.io_surface = null_mut();
+            self.io_base = null_mut();
         }
     }
 }
