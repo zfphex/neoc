@@ -3706,28 +3706,28 @@ fn emit_arm64_inst(
                     _ => 2,
                 };
                 let arr = ["16b", "8h", "4s", "2d"][sz as usize];
-                let imm5: u32 = 1u32 << sz;
-                e.mov_imm64(S0, imm as u64);
-                e.emit(0x4E00_0C00 | (imm5 << 16) | (S0.enc() << 5) | FS1.enc());
-                asm!(e, "dup {}.{}, {}", FS1.v(), arr, if sz == 3 { S0.x() } else { S0.w() });
-                match inst.op {
-                    Op::VShlImm(..) => {
-                        e.emit(0x6E20_4400 | (sz << 22) | (FS1.enc() << 16) | (fa.enc() << 5) | fd.enc());
-                        asm!(e, "ushl {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, FS1.v(), arr);
-                    }
-                    Op::VLShrImm(..) => {
-                        e.emit(0x6E20_B800 | (sz << 22) | (FS1.enc() << 5) | FS1.enc());
-                        asm!(e, "neg {}.{}, {}.{}", FS1.v(), arr, FS1.v(), arr);
-                        e.emit(0x6E20_4400 | (sz << 22) | (FS1.enc() << 16) | (fa.enc() << 5) | fd.enc());
-                        asm!(e, "ushl {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, FS1.v(), arr);
-                    }
-                    Op::VAShrImm(..) => {
-                        e.emit(0x6E20_B800 | (sz << 22) | (FS1.enc() << 5) | FS1.enc());
-                        asm!(e, "neg {}.{}, {}.{}", FS1.v(), arr, FS1.v(), arr);
-                        e.emit(0x4E20_4400 | (sz << 22) | (FS1.enc() << 16) | (fa.enc() << 5) | fd.enc());
-                        asm!(e, "sshl {}.{}, {}.{}, {}.{}", fd.v(), arr, fa.v(), arr, FS1.v(), arr);
-                    }
-                    _ => unreachable!(),
+                let bits = 8u32 << sz;
+                let n = u32::from(imm);
+                if n == 0 {
+                    e.mov_v128(fd, fa);
+                } else if n < bits {
+                    // NEON encodes element width and shift together in immh:immb.
+                    let (op, name, amount) = match inst.op {
+                        Op::VShlImm(..) => (0x4F00_5400, "shl", bits + n),
+                        Op::VLShrImm(..) => (0x6F00_0400, "ushr", 2 * bits - n),
+                        _ => (0x4F00_0400, "sshr", 2 * bits - n),
+                    };
+                    e.emit(op | (amount << 16) | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "{} {}.{}, {}.{}, #{}", name, fd.v(), arr, fa.v(), arr, n);
+                } else {
+                    // Preserve the register-shift behavior for out-of-range counts.
+                    let count = if matches!(inst.op, Op::VShlImm(..)) { imm } else { imm.wrapping_neg() };
+                    e.mov_imm64(S0, count as u64);
+                    e.dup_vec_gp(1 << sz, FS1, S0);
+                    let signed = matches!(inst.op, Op::VAShrImm(..));
+                    let op = if signed { 0x4E20_4400 } else { 0x6E20_4400 };
+                    e.emit(op | (sz << 22) | (FS1.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                    asm!(e, "{} {}.{}, {}.{}, {}.{}", if signed { "sshl" } else { "ushl" }, fd.v(), arr, fa.v(), arr, FS1.v(), arr);
                 }
             }
             store_if_spilled_v128(dst_loc, fd, frame, buf);

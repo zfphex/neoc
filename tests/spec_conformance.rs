@@ -4180,6 +4180,28 @@ fn main():
         "mem.own.affine",
     );
 
+    // Forward-referenced row struct inside `Table[Row]` field (`Holder` before `Row`)
+    let fwd_table_src = r#"
+struct Holder:
+    rows: Table[Row]
+
+struct Row:
+    x: i32
+    y: i32
+
+fn sum_first(rows: Table[Row]) -> i32:
+    return rows.x[0] + rows.y[0]
+
+fn main() -> i32:
+    mut h = Holder(rows: Table[Row]())
+    h.rows.push(Row(x: 17, y: 25))
+    return sum_first(h.rows)
+"#;
+    assert_eq!(
+        run_jit_i32(fwd_table_src, CompileOptions::default()).unwrap(),
+        42
+    );
+
     // 3. `..base` struct update drops overridden affine field (no leak).
     let update_drop_src = r#"
 extern:

@@ -2459,6 +2459,19 @@ impl ProgramIndex {
                 break;
             }
         }
+        // Re-flatten `Table[T]` columns now that all forward-referenced structs
+        // and their field offsets/sizes have converged.
+        for ti in 0..n {
+            let row_ty = match &self.types[ti].kind {
+                TypeKind::Table(tm) => tm.row_ty,
+                _ => continue,
+            };
+            let mut cols = Vec::new();
+            self.flatten_table_columns(row_ty, 0, &mut Vec::new(), &mut cols);
+            if let TypeKind::Table(tm) = &mut self.types[ti].kind {
+                tm.cols = cols;
+            }
+        }
     }
 
     fn finish_struct(
