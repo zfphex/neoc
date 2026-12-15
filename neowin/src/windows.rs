@@ -42,6 +42,7 @@ const WM_CAPTURECHANGED: u32 = 0x0215;
 const WM_DPICHANGED: u32 = 0x02E0;
 const WM_APP_CMD: u32 = 0x8001;
 const WM_APP_EXIT: u32 = 0x8002;
+const WM_APP_CMD_ASYNC: u32 = 0x8003;
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
 const SW_SHOW: i32 = 5;
@@ -179,6 +180,7 @@ unsafe extern "system" {
     fn ValidateRect(hwnd: Hwnd, rect: *const WinRect) -> i32;
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
     fn ReleaseCapture() -> i32;
+    fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -355,6 +357,11 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam:
     match msg {
         WM_APP_CMD => {
             let cmd = unsafe { &*(lparam as *const MainCmd) };
+            (cmd.f)(cmd.data);
+            return 0;
+        }
+        WM_APP_CMD_ASYNC => {
+            let cmd = unsafe { Box::from_raw(lparam as *mut MainCmd) };
             (cmd.f)(cmd.data);
             return 0;
         }
@@ -602,6 +609,20 @@ extern "C" fn destroy_on_main(raw: *mut u8) {
     }
 }
 
+struct SetTitleArgs {
+    hwnd: Hwnd,
+    wide: Vec<u16>,
+}
+
+extern "C" fn set_title_on_main(raw: *mut u8) {
+    unsafe {
+        let args = Box::from_raw(raw as *mut SetTitleArgs);
+        if !args.hwnd.is_null() {
+            SetWindowTextW(args.hwnd, args.wide.as_ptr());
+        }
+    }
+}
+
 impl PlatformWindow {
     pub fn create(title: &str, width: i32, height: i32, gpu: bool) -> Self {
         let shared = Box::new(SharedState::new(width, height, 1));
@@ -726,6 +747,31 @@ impl PlatformWindow {
         if !ev.is_null() {
             unsafe {
                 SetEvent(ev);
+            }
+        }
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        if self.hwnd.is_null() {
+            return;
+        }
+        let wide: Vec<u16> = title.encode_utf16().chain(std::iter::once(0)).collect();
+        let data = Box::into_raw(Box::new(SetTitleArgs { hwnd: self.hwnd, wide })) as *mut u8;
+        unsafe {
+            let tid = MAIN_THREAD_ID.load(Ordering::Acquire);
+            if tid == 0 || GetCurrentThreadId() == tid {
+                set_title_on_main(data);
+                return;
+            }
+            let coord = COORD_HWND.load(Ordering::Acquire) as Hwnd;
+            if coord.is_null() {
+                set_title_on_main(data);
+                return;
+            }
+            let cmd = Box::into_raw(Box::new(MainCmd { f: set_title_on_main, data }));
+            if PostMessageW(coord, WM_APP_CMD_ASYNC, 0, cmd as Lparam) == 0 {
+                drop(Box::from_raw(cmd));
+                drop(Box::from_raw(data as *mut SetTitleArgs));
             }
         }
     }

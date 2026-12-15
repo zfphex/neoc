@@ -10,6 +10,7 @@ use ui.font_atlas
 use ui.layout
 use ui.render_cpu
 use ui.render_gpu
+use ui.perf
 
 struct UiGpuInit:
     g:     Gpu
@@ -23,8 +24,11 @@ fn ui_init_gpu_bg(w: u32, h: u32, bg: u32) -> Option[UiGpuInit]:
     return Some(UiGpuInit(g: g, gpu_r: gpu_r))
 
 struct UiHost:
-    win:         Window
-    ui:          Ui
+    win:            Window
+    perf:           UiPerf
+    perf_stress:    bool
+    perf_forced_be: i32
+    ui:             Ui
     font:        UiFont
     cpu:         CpuRenderer
     g:           Gpu
@@ -48,13 +52,28 @@ struct UiHost:
     my:          f32
 
 fn ui_host_new(title: str, w: i32, h: i32, bg: u32) -> UiHost:
+    return ui_host_new_impl(title, w, h, bg, false)
+
+fn ui_host_new_with_perf(title: str, w: i32, h: i32, bg: u32) -> UiHost:
+    return ui_host_new_impl(title, w, h, bg, true)
+
+fn ui_host_new_impl(title: str, w: i32, h: i32, bg: u32, perf_hud: bool) -> UiHost:
     _ = ui_frame_begin()
     win = window_create(title, w, h)
     init_w = win.scaled_width() as u32
     init_h = win.scaled_height() as u32
     init_dpi = win.scale_factor() as f32
+    perf = if perf_hud:
+        ui_perf_create_hud(title)
+    else:
+        ui_perf_create(title)
+    perf_stress = ui_perf_stress_mode(perf)
+    perf_forced_be = ui_perf_forced_backend(perf)
     return UiHost(
         win: win,
+        perf: perf,
+        perf_stress: perf_stress,
+        perf_forced_be: perf_forced_be,
         ui: ui_new(init_w, init_h, init_dpi),
         font: ui_font_load_system(),
         cpu: cpu_renderer_new(init_w, init_h, bg),
@@ -113,7 +132,7 @@ fn ui_host_begin_frame(mut h: UiHost, force_redraw: bool) -> bool:
                             h.surf = new_surf
                             h.gpu_r_slot.push(new_r)
                             h.gpu_ready = true
-                            h.use_gpu = true
+                            h.use_gpu = h.perf_forced_be != UI_PERF_BACKEND_CPU
                             toggled = true
                         else:
                             gpu_renderer_free(mut new_r, mut new_g)
@@ -140,19 +159,24 @@ fn ui_host_begin_frame(mut h: UiHost, force_redraw: bool) -> bool:
     h.mdown = (fi.mouse_down & 1) != 0
     mclick = (fi.mouse_pressed & 1) != 0
 
-    if !h.first_frame && !h.resized && !toggled && !h.need_redraw && !mclick && !h.mdown && !h.has_scroll && !has_keys && ui_idle_check(mut h.ui, h.mx, h.my, mclick):
+    if !h.perf_stress && !h.first_frame && !h.resized && !toggled && !h.need_redraw && !mclick && !h.mdown && !h.has_scroll && !has_keys && ui_idle_check(mut h.ui, h.mx, h.my, mclick):
         if h.gpu_pending:
             h.win.wait_for_event_timeout(16)
         else:
-            h.win.wait_for_event()
+            idle_ms = ui_perf_idle_tick(h.perf, h.win)
+            if idle_ms > 0:
+                h.win.wait_for_event_timeout(idle_ms)
+            else:
+                h.win.wait_for_event()
         return false
 
-    h.full_redraw = h.first_frame || h.resized || toggled
+    h.full_redraw = h.first_frame || h.resized || toggled || h.perf_stress
     h.first_frame = false
     h.need_redraw = false
     h.prev_w = w_u32
     h.prev_h = h_u32
 
+    ui_perf_frame_begin(h.perf)
     _ = ui_frame_begin()
     ui_begin_frame(mut h.ui, w_u32, h_u32, h.mx, h.my, h.mdown, mclick)
     mut si: u64 = 0
@@ -185,11 +209,32 @@ fn ui_host_needs_repass(mut h: UiHost, force_full_dirty: bool) -> bool:
 fn ui_host_end_and_present(mut h: UiHost):
     ui_end_frame(mut h.ui)
 
+    if h.perf_forced_be == UI_PERF_BACKEND_CPU:
+        h.use_gpu = false
+    else if h.perf_forced_be == UI_PERF_BACKEND_GPU && h.gpu_ready:
+        h.use_gpu = true
+
+    perf_on = h.perf.handle != 0
+    dirty_tiles = h.ui.tiles.dirty_list.len as u32
+    mut backend = UI_PERF_BACKEND_CPU
+    mut gpu_submit_us: u32 = 0
+
     if h.use_gpu && h.gpu_ready:
+        backend = UI_PERF_BACKEND_GPU
+        mut gpu_t0: i64 = 0
+        if perf_on:
+            unsafe:
+                gpu_t0 = neowin_clock_us()
         drawn = gpu_render_and_present_with_atlas(
             mut h.gpu_r_slot[0], mut h.g, h.surf, h.ui.tiles, h.ui.prims,
             h.font.atlas.as_slice(), h.font.atlas_gen,
         )
+        if perf_on:
+            mut gpu_t1: i64 = 0
+            unsafe:
+                gpu_t1 = neowin_clock_us()
+            if gpu_t1 > gpu_t0:
+                gpu_submit_us = (gpu_t1 - gpu_t0) as u32
         if drawn > 0:
             if h.g.last_ticket == 0:
                 h.need_redraw = true
@@ -219,15 +264,24 @@ fn ui_host_end_and_present(mut h: UiHost):
     if !h.need_redraw:
         tile_grid_clear_dirty(mut h.ui.tiles)
 
-    if !(h.resized && h.gpu_ready):
+    if ui_perf_frame_end(h.perf, h.win, dirty_tiles, backend, gpu_submit_us):
+        h.win.close()
+        return
+
+    if !h.perf_stress && !(h.resized && h.gpu_ready):
         if h.need_redraw || h.gpu_pending:
             h.win.wait_for_event_timeout(16)
         else if h.resized || h.mdown || h.has_scroll:
             h.win.wait_for_vsync()
         else:
-            h.win.wait_for_event()
+            idle_ms = ui_perf_idle_tick(h.perf, h.win)
+            if idle_ms > 0:
+                h.win.wait_for_event_timeout(idle_ms)
+            else:
+                h.win.wait_for_event()
 
 fn ui_host_close(mut h: UiHost):
+    ui_perf_destroy(mut h.perf)
     ui_font_destroy(mut h.font)
     if h.gpu_ready:
         gpu_renderer_free(mut h.gpu_r_slot[0], mut h.g)

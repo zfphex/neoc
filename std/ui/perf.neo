@@ -1,0 +1,71 @@
+# Opt-in Realtime UI Performance Telemetry (`std/ui/perf.neo`)
+# Wraps `neort::ui_perf` hardware counters (instructions/frame, cycles/frame, CPU %, GPU %, power mW),
+# live titlebar HUD (`NEO_UI_PERF_TITLE=1`), and agent-friendly JSONL telemetry (`NEO_UI_PERF=1`).
+# Disabled by default (returns handle 0 for zero per-frame FFI overhead).
+
+use window
+
+const UI_PERF_BACKEND_IDLE: i32 = 0
+const UI_PERF_BACKEND_CPU:  i32 = 1
+const UI_PERF_BACKEND_GPU:  i32 = 2
+
+@repr(c)
+@drop(ui_perf_destroy)
+struct UiPerf:
+    handle: i64
+
+extern:
+    fn neort_ui_perf_create(title_ptr: Ptr[u8], title_len: i64, default_title: i32) -> i64
+    fn neort_ui_perf_destroy(handle: i64)
+    fn neort_ui_perf_frame_begin(handle: i64)
+    fn neort_ui_perf_frame_end(handle: i64, win_handle: i64, dirty_tiles: u32, backend: i32, gpu_submit_us: u32) -> i32
+    fn neort_ui_perf_idle_tick(handle: i64, win_handle: i64) -> i32
+    fn neort_ui_perf_stress_mode(handle: i64) -> i32
+    fn neort_ui_perf_forced_backend(handle: i64) -> i32
+
+fn ui_perf_create(base_title: str) -> UiPerf:
+    mut h: i64 = 0
+    unsafe:
+        h = neort_ui_perf_create(base_title.as_ptr(), base_title.len as i64, 0)
+    return UiPerf(handle: h)
+
+fn ui_perf_create_hud(base_title: str) -> UiPerf:
+    mut h: i64 = 0
+    unsafe:
+        h = neort_ui_perf_create(base_title.as_ptr(), base_title.len as i64, 1)
+    return UiPerf(handle: h)
+
+fn ui_perf_destroy(mut p: UiPerf):
+    if p.handle != 0:
+        unsafe:
+            neort_ui_perf_destroy(p.handle)
+        p.handle = 0
+
+fn ui_perf_frame_begin(p: UiPerf):
+    if p.handle != 0:
+        unsafe:
+            neort_ui_perf_frame_begin(p.handle)
+
+fn ui_perf_frame_end(p: UiPerf, win: Window, dirty_tiles: u32, backend: i32, gpu_submit_us: u32) -> bool:
+    if p.handle == 0:
+        return false
+    unsafe:
+        return neort_ui_perf_frame_end(p.handle, win.handle, dirty_tiles, backend, gpu_submit_us) != 0
+
+fn ui_perf_idle_tick(p: UiPerf, win: Window) -> i32:
+    if p.handle == 0:
+        return 0
+    unsafe:
+        return neort_ui_perf_idle_tick(p.handle, win.handle)
+
+fn ui_perf_stress_mode(p: UiPerf) -> bool:
+    if p.handle == 0:
+        return false
+    unsafe:
+        return neort_ui_perf_stress_mode(p.handle) != 0
+
+fn ui_perf_forced_backend(p: UiPerf) -> i32:
+    if p.handle == 0:
+        return 0
+    unsafe:
+        return neort_ui_perf_forced_backend(p.handle)

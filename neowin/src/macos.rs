@@ -104,6 +104,7 @@ struct PthreadAttr {
 unsafe extern "C" {
     static _dispatch_main_q: c_void;
     fn dispatch_sync_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
+    fn dispatch_async_f(queue: *const c_void, context: *mut c_void, work: extern "C" fn(*mut c_void));
     fn pthread_main_np() -> i32;
     fn pthread_attr_init(attr: *mut PthreadAttr) -> i32;
     fn pthread_attr_destroy(attr: *mut PthreadAttr) -> i32;
@@ -673,6 +674,35 @@ extern "C" fn destroy_on_main(raw: *mut u8) {
     }
 }
 
+struct SetTitleArgs {
+    win: Id,
+    title: Box<str>,
+}
+
+extern "C" fn set_title_on_main(raw: *mut c_void) {
+    unsafe {
+        let args = Box::from_raw(raw as *mut SetTitleArgs);
+        if args.win.is_null() {
+            return;
+        }
+        const NS_UTF8_STRING_ENCODING: usize = 4;
+        let alloc = msg0(cls(b"NSString\0"), sel(b"alloc\0"));
+        let init_f: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) -> Id =
+            std::mem::transmute(objc_msgSend as *const c_void);
+        let title_ns = init_f(
+            alloc,
+            sel(b"initWithBytes:length:encoding:\0"),
+            args.title.as_ptr() as *const c_void,
+            args.title.len(),
+            NS_UTF8_STRING_ENCODING,
+        );
+        if !title_ns.is_null() {
+            msg1_id(args.win, sel(b"setTitle:\0"), title_ns);
+            msg0(title_ns, sel(b"release\0"));
+        }
+    }
+}
+
 impl PlatformWindow {
     pub fn create(title: &str, width: i32, height: i32, gpu: bool) -> Self {
         let shared = Box::new(SharedState::new(width, height, 1));
@@ -750,6 +780,23 @@ impl PlatformWindow {
         let guard = VSYNC_WAKE.0.lock().unwrap();
         if VSYNC_SEQ.load(Ordering::Acquire) == cur {
             let _ = VSYNC_WAKE.1.wait_timeout(guard, Duration::from_millis(32));
+        }
+    }
+
+    pub fn set_title(&mut self, title: &str) {
+        if self.ns_window.is_null() {
+            return;
+        }
+        let args = Box::into_raw(Box::new(SetTitleArgs {
+            win: self.ns_window,
+            title: title.into(),
+        })) as *mut c_void;
+        unsafe {
+            if pthread_main_np() != 0 {
+                set_title_on_main(args);
+            } else {
+                dispatch_async_f(&_dispatch_main_q, args, set_title_on_main);
+            }
         }
     }
 

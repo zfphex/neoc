@@ -399,7 +399,7 @@ fn studio_root(
 
 @offthread
 fn main():
-    mut host = ui_host_new("Neolang UI Studio Demo", 960, 620, COL_BG)
+    mut host = ui_host_new_with_perf("Neolang UI Studio Demo", 960, 620, COL_BG)
     mut state = StudioState(debug_heat: ui_debug_damage(), ..default)
     mut filter_input = text_input_new("status:active")
     mut scroll = ScrollState(offset_y: 0.0, velocity_y: 0.0, row_h: 28.0)

@@ -457,6 +457,11 @@ impl Window {
     }
 
     #[inline]
+    pub fn set_title(&mut self, title: &str) {
+        self.inner.set_title(title);
+    }
+
+    #[inline]
     pub fn close(&mut self) {
         self.inner.shared().open.store(false, Ordering::Relaxed);
         self.state.open = 0;

@@ -138,6 +138,7 @@ extern:
     fn neowin_create(title_ptr: Ptr[u8], title_len: i64, width: i32, height: i32, gpu: i32) -> i64
     fn neowin_destroy(handle: i64)
     fn neowin_close(handle: i64)
+    fn neowin_set_title(handle: i64, title_ptr: Ptr[u8], title_len: i64)
     fn neowin_native_handle(handle: i64) -> i64
     fn neowin_poll(handle: i64, out: Ptr[FrameInput])
     fn neowin_key_state(handle: i64, key: i32, kind: i32) -> i32
@@ -377,6 +378,10 @@ fn scroll_dx(win: Window) -> i32:
 @inline
 fn scroll_dy(win: Window) -> i32:
     return win.state_i32(11, 0)
+
+fn set_title(win: Window, title: str):
+    unsafe:
+        neowin_set_title(win.handle, title.as_ptr(), title.len as i64)
 
 fn close(win: Window):
     unsafe:

@@ -29,5 +29,6 @@ impl PlatformWindow {
     pub fn present(&mut self, _rects: &[Rect]) {}
     pub fn signal_present(&self) {}
     pub fn wait_for_vsync(&self) {}
+    pub fn set_title(&mut self, _title: &str) {}
     pub fn close(&mut self) {}
 }

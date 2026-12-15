@@ -36,6 +36,7 @@ pub mod core;
 pub mod file;
 pub mod font;
 pub mod gpu;
+pub mod ui_perf;
 pub mod ui_power;
 pub mod window;
 
@@ -359,6 +360,9 @@ pub fn resolve_extern_symbol(name: &str) -> Option<usize> {
         return Some(addr);
     }
     if let Some(addr) = gpu::resolve_gpu_symbol(name) {
+        return Some(addr);
+    }
+    if let Some(addr) = ui_perf::resolve_ui_perf_symbol(name) {
         return Some(addr);
     }
     if let Some(rt) = RuntimeFn::from_symbol_name(name) {

@@ -46,6 +46,17 @@ mod imp {
             }
         }
 
+        fn neowin_set_title(handle: i64, title_ptr: *const u8, title_len: i64) {
+            if let Some(w) = as_win(handle) {
+                if !title_ptr.is_null() && title_len >= 0 {
+                    let bytes = unsafe { std::slice::from_raw_parts(title_ptr, title_len as usize) };
+                    if let Ok(title) = std::str::from_utf8(bytes) {
+                        w.set_title(title);
+                    }
+                }
+            }
+        }
+
         fn neowin_native_handle(handle: i64) -> i64 {
             as_win(handle).map_or(0, |w| w.native_handle() as i64)
         }

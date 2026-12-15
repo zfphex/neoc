@@ -16,6 +16,7 @@ use ui.font_atlas
 use ui.layout
 use ui.render_cpu
 use ui.render_gpu
+use ui.perf
 
 const USE_GPU: bool = false
 
@@ -774,6 +775,9 @@ fn main():
 
     _ = ui_frame_begin()
     mut win = window_create("mu (std.ui)", 1200, 780)
+    mut perf = ui_perf_create_hud("mu (std.ui)")
+    perf_stress = ui_perf_stress_mode(perf)
+    perf_forced_be = ui_perf_forced_backend(perf)
     init_w = win.scaled_width() as u32
     init_h = win.scaled_height() as u32
     mut ui = ui_new(init_w, init_h, win.scale_factor() as f32)
@@ -788,7 +792,12 @@ fn main():
     mut surf = GpuSurface(handle: 0)
     mut gpu_r_slot = Vec[GpuRenderer]()
     mut gpu_active = false
-    if USE_GPU:
+    mut want_gpu = USE_GPU
+    if perf_forced_be == UI_PERF_BACKEND_GPU:
+        want_gpu = true
+    else if perf_forced_be == UI_PERF_BACKEND_CPU:
+        want_gpu = false
+    if want_gpu:
         g = gpu_create()
         if g.handle != 0:
             surf = g.surface_create(win.native_handle(), init_w, init_h)
@@ -866,17 +875,22 @@ fn main():
                 dirty_regions = dirty_regions | ((1 as u64) << (h_rid as u64))
             else:
                 dirty_regions = dirty_regions | 0xF
-        if first_frame || resized:
+        if first_frame || resized || perf_stress:
             dirty_regions = 0xF
 
         if dirty_regions == 0:
-            win.wait_for_event()
+            idle_ms = ui_perf_idle_tick(perf, win)
+            if idle_ms > 0:
+                win.wait_for_event_timeout(idle_ms)
+            else:
+                win.wait_for_event()
             continue
 
         first_frame = false
         prev_w = w_u32
         prev_h = h_u32
 
+        ui_perf_frame_begin(perf)
         ui_begin_region_frame(mut ui, w_u32, h_u32, mx, my, mdown, mclick)
         mut si: u64 = 0
         loop si < scroll_evs.len:
@@ -895,11 +909,26 @@ fn main():
         if dirty_regions == 0xF:
             tile_grid_bin_hits(mut ui.tiles, ui.hits)
 
+        dirty_tiles = ui.tiles.dirty_list.len as u32
+        mut backend = UI_PERF_BACKEND_CPU
+        mut gpu_submit_us: u32 = 0
+
         if gpu_active:
+            backend = UI_PERF_BACKEND_GPU
+            mut gpu_t0: i64 = 0
+            if perf.handle != 0:
+                unsafe:
+                    gpu_t0 = neowin_clock_us()
             drawn = gpu_render_and_present_with_atlas(
                 mut gpu_r_slot[0], mut g, surf, ui.tiles, ui.prims,
                 f.atlas.as_slice(), f.atlas_gen,
             )
+            if perf.handle != 0:
+                mut gpu_t1: i64 = 0
+                unsafe:
+                    gpu_t1 = neowin_clock_us()
+                if gpu_t1 > gpu_t0:
+                    gpu_submit_us = (gpu_t1 - gpu_t0) as u32
             if drawn > 0 && g.last_ticket != 0:
                 win.mark_presented(w_u32 as i32, h_u32 as i32)
         else:
@@ -915,13 +944,22 @@ fn main():
 
         tile_grid_clear_dirty(mut ui.tiles)
 
-        if app.playing:
-            win.wait_for_event_timeout(33)
-        else if resized || mdown || has_scroll:
-            win.wait_for_vsync()
-        else:
-            win.wait_for_event()
+        if ui_perf_frame_end(perf, win, dirty_tiles, backend, gpu_submit_us):
+            break
 
+        if !perf_stress:
+            if app.playing:
+                win.wait_for_event_timeout(33)
+            else if resized || mdown || has_scroll:
+                win.wait_for_vsync()
+            else:
+                idle_ms = ui_perf_idle_tick(perf, win)
+                if idle_ms > 0:
+                    win.wait_for_event_timeout(idle_ms)
+                else:
+                    win.wait_for_event()
+
+    ui_perf_destroy(mut perf)
     ui_font_destroy(mut f)
     if gpu_active:
         gpu_renderer_free(mut gpu_r_slot[0], mut g)
