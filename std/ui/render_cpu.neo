@@ -725,43 +725,77 @@ fn cpu_render_into(out: mut [u32], scratch: mut [u32], bg: u32, g: TileGrid, pri
 
     return dirty_cnt as u32
 
+@inline
+fn copy_rows_32_stream(dp_in: Ptr[u32], sp_in: Ptr[u32], stride_bytes: u64, rows: u32):
+    unsafe:
+        mut dp = dp_in
+        mut sp = sp_in
+        @nonzero
+        loop _ in 0..rows:
+            dp.stream_from(sp, 32)
+            dp = dp.byte_add(stride_bytes)
+            sp = sp.byte_add(stride_bytes)
+
+@inline
+fn copy_rows_small(dp_in: Ptr[u32], sp_in: Ptr[u32], stride_bytes: u64, cw: u32, rows: u32):
+    unsafe:
+        mut dp = dp_in
+        mut sp = sp_in
+        bytes = (cw as u64) << 2
+        if bytes >= 16:
+            tail = bytes -% 16
+            @nonzero
+            loop _ in 0..rows:
+                mut off: u64 = 0
+                loop off < tail:
+                    dp.byte_add(off).copy_from(sp.byte_add(off), 4)
+                    off = off +% 16
+                dp.byte_add(tail).copy_from(sp.byte_add(tail), 4)
+                dp = dp.byte_add(stride_bytes)
+                sp = sp.byte_add(stride_bytes)
+        else if bytes >= 8:
+            tail = bytes -% 8
+            @nonzero
+            loop _ in 0..rows:
+                dp.copy_from(sp, 2)
+                dp.byte_add(tail).copy_from(sp.byte_add(tail), 2)
+                dp = dp.byte_add(stride_bytes)
+                sp = sp.byte_add(stride_bytes)
+        else:
+            @nonzero
+            loop _ in 0..rows:
+                dp.copy_from(sp, 1)
+                dp = dp.byte_add(stride_bytes)
+                sp = sp.byte_add(stride_bytes)
+
 # Copies ONLY dirty 32x32 tiles from `src` to `dst` (e.g. persistent IOSurface framebuffer).
 # O(D * 4 KiB) instead of O(W * H * 4 B) full-screen blit.
 fn cpu_copy_dirty_tiles(dst: mut [u32], src: [u32], g: TileGrid):
-    dirty_cnt = g.dirty_list.len
-    if dirty_cnt == 0:
+    cols = g.cols
+    if g.dirty_list.len == 0 || cols == 0:
         return
-    w_u32 = g.width
-    h_u32 = g.height
-    total = (w_u32 as u64) * (h_u32 as u64)
+    w = g.width
+    h = g.height
+    total = mul_wide(w, h)
     if dst.len < total || src.len < total:
         return
-    mut di: u64 = 0
-    loop di < dirty_cnt:
-        tidx = g.dirty_list[di]
-        tx = tidx % g.cols
-        ty = tidx / g.cols
-        tile_x0 = tx << 5
-        tile_y0 = ty << 5
-        mut copy_w: u32 = 32
-        if tile_x0 + 32 > w_u32:
-            copy_w = w_u32 - tile_x0
-        mut copy_h: u32 = 32
-        if tile_y0 + 32 > h_u32:
-            copy_h = h_u32 - tile_y0
-        if copy_w == 32:
-            mut row: u32 = 0
-            loop row < copy_h:
-                off = ((tile_y0 + row) * w_u32 + tile_x0) as i64
-                simd loop x in 0..32:
-                    dst[off + x] = src[off + x]
-                row += 1
-        else:
-            cw = copy_w as i64
-            mut row: u32 = 0
-            loop row < copy_h:
-                off = ((tile_y0 + row) * w_u32 + tile_x0) as i64
-                simd loop x in 0..cw:
-                    dst[off + x] = src[off + x]
-                row += 1
-        di += 1
+    unsafe:
+        dst_base = dst.as_mut_ptr()
+        src_base = src.as_ptr()
+        stride_bytes = (w as u64) << 2
+        loop tidx in g.dirty_list.as_slice():
+            ty, tx = divmod_unchecked(tidx, cols)
+            x0 = tx << 5
+            y0 = ty << 5
+            if x0 >= w || y0 >= h:
+                continue
+            cw = min(w -% x0, 32 as u32)
+            ch = min(h -% y0, 32 as u32)
+            off = madd_wide(y0, w, x0)
+            dp = dst_base.add(off)
+            sp = src_base.add(off)
+            if cw == 32:
+                copy_rows_32_stream(dp, sp, stride_bytes, ch)
+            else:
+                @cold
+                copy_rows_small(dp, sp, stride_bytes, cw, ch)

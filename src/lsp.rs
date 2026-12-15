@@ -1337,6 +1337,29 @@ fn hover_from_resolved_call(
                 format_type(index, Some(typed), arg_ty)
             ))
         }
+        ResolvedCall::MulWide => Some(
+            "```neolang\nfn mul_wide(a: u32, b: u32) -> u64\n```\nWidening unsigned 32×32 → 64 multiply (cannot overflow).".into(),
+        ),
+        ResolvedCall::MaddWide => Some(
+            "```neolang\nfn madd_wide(a: u32, b: u32, c: u32) -> u64\n```\nWidening unsigned 32×32 + 32 → 64 multiply-add.".into(),
+        ),
+        ResolvedCall::DivModUnchecked => Some(
+            "```neolang\nunsafe fn divmod_unchecked(n: u32, d: u32) -> (u32, u32)\n```\nReturns `(n / d, n % d)` with a single division and no zero check.".into(),
+        ),
+        ResolvedCall::PtrMethod { elem_ty, op, .. } => {
+            let t = format_type(index, Some(typed), elem_ty);
+            let sig = match op {
+                crate::sema::PtrOp::Add => format!("unsafe fn Ptr[{t}].add(self, offset: u64) -> Ptr[{t}]"),
+                crate::sema::PtrOp::ByteAdd => format!("unsafe fn Ptr[{t}].byte_add(self, bytes: u64) -> Ptr[{t}]"),
+                crate::sema::PtrOp::Load => format!("unsafe fn Ptr[{t}].load(self) -> {t}"),
+                crate::sema::PtrOp::Store => format!("unsafe fn Ptr[{t}].store(self, val: {t})"),
+                crate::sema::PtrOp::CopyFrom { count, stream } => {
+                    let m = if stream { "stream_from" } else { "copy_from" };
+                    format!("unsafe fn Ptr[{t}].{m}(self, src: Ptr[{t}], {count})")
+                }
+            };
+            Some(format!("```neolang\n{sig}\n```"))
+        }
         ResolvedCall::SliceFromRawParts { is_mut } => Some(if is_mut {
             "```neolang\nunsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]\n```".into()
         } else {

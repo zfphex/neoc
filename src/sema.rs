@@ -912,6 +912,7 @@ impl ProgramIndex {
                 Some(match op {
                     SliceOp::Len => format!("fn [{t}].len(self) -> u64"),
                     SliceOp::AsPtr => format!("fn [{t}].as_ptr(self) -> Ptr[{t}]"),
+                    SliceOp::AsMutPtr => format!("fn mut [{t}].as_mut_ptr(mut self) -> Ptr[{t}]"),
                     SliceOp::SplitAt => format!("fn [{t}].split_at(self, mid: u64) -> ([{t}], [{t}])"),
                     SliceOp::Fill => format!("fn mut [{t}].fill(mut self, val: {t})"),
                     SliceOp::CopyFrom => format!("fn mut [{t}].copy_from(mut self, src: [{t}])"),
@@ -920,6 +921,19 @@ impl ProgramIndex {
                     SliceOp::SetUnchecked => format!("fn mut [{t}].set_unchecked(mut self, idx: u64, val: {t})"),
                     SliceOp::IndexOf => format!("fn [{t}].index_of(self, val: {t}) -> Option[u64]"),
                     SliceOp::Contains => format!("fn [{t}].contains(self, val: {t}) -> bool"),
+                })
+            }
+            ResolvedCall::PtrMethod { elem_ty, op, .. } => {
+                let t = fmt(elem_ty);
+                Some(match op {
+                    PtrOp::Add => format!("fn Ptr[{t}].add(self, offset: u64) -> Ptr[{t}]"),
+                    PtrOp::ByteAdd => format!("fn Ptr[{t}].byte_add(self, bytes: u64) -> Ptr[{t}]"),
+                    PtrOp::Load => format!("fn Ptr[{t}].load(self) -> {t}"),
+                    PtrOp::Store => format!("fn Ptr[{t}].store(self, val: {t})"),
+                    PtrOp::CopyFrom { count, stream } => {
+                        let m = if stream { "stream_from" } else { "copy_from" };
+                        format!("fn Ptr[{t}].{m}(self, src: Ptr[{t}], {count})")
+                    }
                 })
             }
             ResolvedCall::GpuPtrMethod { elem_ty, op, .. } => {
@@ -4071,6 +4085,7 @@ fn eval_const_expr_inner<I: SymInterner>(
             callee,
             args,
             spread,
+            ..
         } => {
             let ExprKind::Ident(sym) = ast.expr(*callee).kind else {
                 return None;
@@ -4937,6 +4952,7 @@ pub enum StringOp {
 pub enum SliceOp {
     Len,
     AsPtr,
+    AsMutPtr,
     AsBytes,
     SplitAt,
     Fill,
@@ -5196,6 +5212,18 @@ pub enum ResolvedCall {
         op: BitOp,
         arg_ty: TypeId,
     },
+    /// Widening unsigned 32x32->64 multiply: `mul_wide(a: u32, b: u32) -> u64`
+    MulWide,
+    /// Widening unsigned 32x32+32->64 multiply-add: `madd_wide(a: u32, b: u32, c: u32) -> u64`
+    MaddWide,
+    /// Unchecked unsigned divmod: `divmod_unchecked(n: u32, d: u32) -> (u32, u32)` (requires `unsafe:`)
+    DivModUnchecked,
+    /// Raw pointer method: `Ptr[T].add / byte_add / load / store / copy_from / stream_from` (requires `unsafe:`)
+    PtrMethod {
+        recv: ExprId,
+        elem_ty: TypeId,
+        op: PtrOp,
+    },
     /// `slice_from_raw_parts(ptr, len)` / `slice_from_raw_parts_mut(ptr, len)` (`ffi.ptr.quarantine`)
     SliceFromRawParts {
         is_mut: bool,
@@ -5319,6 +5347,15 @@ pub enum ColReduceOp {
     Max,
     Any,
     All,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtrOp {
+    Add,
+    ByteAdd,
+    Load,
+    Store,
+    CopyFrom { count: u32, stream: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -9226,6 +9263,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             ExprKind::Binary(BinOp::Range, l, r) => {
+                if matches!(self.ast.expr(*l).kind, ExprKind::Int(_)) {
+                    let rt = self.check_expr(*r, None);
+                    if rt.is_int() {
+                        self.check_expr(*l, Some(rt));
+                        return rt;
+                    }
+                }
                 let lt = self.check_expr(*l, None);
                 self.check_expr(*r, Some(lt));
                 lt
@@ -9692,6 +9736,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 callee,
                 args,
                 spread,
+                ..
             } => self.check_call(eid, *callee, *args, *spread, expected, span),
             ExprKind::Try(inner) => self.check_error_prop(*inner, None, span),
             ExprKind::Coalesce(inner, fallback) => {
@@ -12153,6 +12198,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         return self.intern_local_type(TypeKind::Ptr(elem), 8, 8, true);
                     }
+                    "as_mut_ptr" => {
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::AsMutPtr };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "as_mut_ptr", 0, arg_list.len(), call);
+                        if !is_mut {
+                            self.diags.error(
+                                span,
+                                "types.slice",
+                                "`slice.as_mut_ptr()` requires `mut [T]`",
+                            );
+                        } else if self.index.profile != CompileProfile::Native
+                            && !self.index.is_std_file(span.file)
+                        {
+                            self.diags.error(
+                                span,
+                                "ffi.profiles",
+                                "`slice.as_mut_ptr()` is forbidden in the `sandbox` profile",
+                            );
+                        } else if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "`slice.as_mut_ptr()` requires an `unsafe:` block",
+                            );
+                        }
+                        return self.intern_local_type(TypeKind::Ptr(elem), 8, 8, true);
+                    }
                     "as_bytes" => {
                         let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::AsBytes };
                         self.out.call_targets[eid.0 as usize] = call;
@@ -12166,6 +12238,98 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return TypeId::ERROR;
                         }
                         return self.intern_local_slice(TypeId::U8, false);
+                    }
+                    _ => {}
+                },
+                TypeKind::Ptr(elem) => match mname {
+                    "add" | "byte_add" => {
+                        let op = if mname == "add" { PtrOp::Add } else { PtrOp::ByteAdd };
+                        let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                format!("`Ptr.{mname}()` requires an `unsafe:` block"),
+                            );
+                        }
+                        if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        }
+                        return recv_ty;
+                    }
+                    "load" => {
+                        let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op: PtrOp::Load };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "`Ptr.load()` requires an `unsafe:` block",
+                            );
+                        }
+                        self.check_builtin_arity(span, recv_ty, "load", 0, arg_list.len(), call);
+                        return elem;
+                    }
+                    "store" => {
+                        let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op: PtrOp::Store };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "`Ptr.store()` requires an `unsafe:` block",
+                            );
+                        }
+                        if self.check_builtin_arity(span, recv_ty, "store", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(elem));
+                        }
+                        return TypeId::VOID;
+                    }
+                    "copy_from" | "stream_from" => {
+                        let stream = mname == "stream_from";
+                        if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                format!("`Ptr.{mname}()` requires an `unsafe:` block"),
+                            );
+                        }
+                        let mut count = 1u32;
+                        if arg_list.len() != 2 {
+                            self.diags.error(
+                                span,
+                                "expr.call",
+                                format!("`Ptr.{mname}` expects 2 arguments: `dst.{mname}(src, CONST_COUNT)`"),
+                            );
+                        } else {
+                            let src_ty = self.check_expr(arg_list[0].expr, Some(recv_ty));
+                            if src_ty != TypeId::ERROR && src_ty != recv_ty {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "expr.call",
+                                    format!("`Ptr.{mname}` source pointer must match destination `Ptr[T]` type"),
+                                );
+                            }
+                            self.check_expr(arg_list[1].expr, Some(TypeId::U64));
+                            match self.ast.expr(arg_list[1].expr).kind {
+                                ExprKind::Int(n) if n > 0 && n <= 1024 => count = n as u32,
+                                _ => {
+                                    self.diags.error(
+                                        arg_list[1].span,
+                                        "expr.call",
+                                        format!("`Ptr.{mname}` count must be a constant integer literal in `1..=1024`"),
+                                    );
+                                }
+                            }
+                        }
+                        let call = ResolvedCall::PtrMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: PtrOp::CopyFrom { count, stream },
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        return TypeId::VOID;
                     }
                     _ => {}
                 },
@@ -13764,6 +13928,40 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     arg_ty: base_ty,
                 };
                 return TypeId::U32;
+            }
+            if name == "mul_wide" {
+                if arg_list.len() != 2 {
+                    self.diags.error(span, "expr.call", "`mul_wide` expects 2 `u32` arguments: `mul_wide(a, b)`");
+                    return TypeId::U64;
+                }
+                self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                self.check_expr(arg_list[1].expr, Some(TypeId::U32));
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::MulWide;
+                return TypeId::U64;
+            }
+            if name == "madd_wide" {
+                if arg_list.len() != 3 {
+                    self.diags.error(span, "expr.call", "`madd_wide` expects 3 `u32` arguments: `madd_wide(a, b, c)`");
+                    return TypeId::U64;
+                }
+                self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                self.check_expr(arg_list[1].expr, Some(TypeId::U32));
+                self.check_expr(arg_list[2].expr, Some(TypeId::U32));
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::MaddWide;
+                return TypeId::U64;
+            }
+            if name == "divmod_unchecked" {
+                if self.unsafe_depth == 0 {
+                    self.diags.error(span, "ffi.ptr.quarantine", "`divmod_unchecked` requires an `unsafe:` block");
+                }
+                if arg_list.len() != 2 {
+                    self.diags.error(span, "expr.call", "`divmod_unchecked` expects 2 `u32` arguments: `divmod_unchecked(n, d)`");
+                    return self.intern_local_type(TypeKind::Tuple(vec![TypeId::U32, TypeId::U32]), 8, 4, true);
+                }
+                self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                self.check_expr(arg_list[1].expr, Some(TypeId::U32));
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::DivModUnchecked;
+                return self.intern_local_type(TypeKind::Tuple(vec![TypeId::U32, TypeId::U32]), 8, 4, true);
             }
             if (name == "slice_from_raw_parts" || name == "slice_from_raw_parts_mut")
                 && arg_list.len() == 2

@@ -1497,6 +1497,7 @@ fn layout_stack_slots(
                 Op::Load { .. }
                 | Op::VLoad { .. }
                 | Op::Memcpy { .. }
+                | Op::MemCopyFixed { .. }
                 | Op::MemZero { .. }
                 | Op::ICmp(_, _, _) => {}
                 Op::Call { .. } => {

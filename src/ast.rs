@@ -671,6 +671,7 @@ pub enum SetParam {
 pub struct Stmt {
     pub kind: StmtKind,
     pub span: Span,
+    pub is_cold: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -705,6 +706,7 @@ pub enum StmtKind {
         is_stream: bool,
         stream_unfenced: bool,
         uniform_skip: bool,
+        is_nonzero: bool,
         simd_width: u8,
         simd_unroll: u8,
         var: SymId,
@@ -803,7 +805,7 @@ impl AstArena {
     #[inline]
     pub fn alloc_stmt(&mut self, kind: StmtKind, span: Span) -> StmtId {
         let id = StmtId(self.stmts.len() as u32);
-        self.stmts.push(Stmt { kind, span });
+        self.stmts.push(Stmt { kind, span, is_cold: false });
         id
     }
 

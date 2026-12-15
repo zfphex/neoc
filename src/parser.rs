@@ -2054,6 +2054,29 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     }
                     return Some(sid);
                 }
+                if attr_str == "cold" {
+                    while self.eat(TokKind::Newline) {}
+                    let sid = self.parse_stmt()?;
+                    self.arena.stmts[sid.0 as usize].is_cold = true;
+                    return Some(sid);
+                }
+                if attr_str == "nonzero" {
+                    while self.eat(TokKind::Newline) {}
+                    let sid = self.parse_stmt()?;
+                    match &mut self.arena.stmts[sid.0 as usize].kind {
+                        StmtKind::LoopFor { is_nonzero, .. } => {
+                            *is_nonzero = true;
+                        }
+                        _ => {
+                            self.diags.error(
+                                aspan,
+                                "stmt.loop.unified",
+                                "`@nonzero` is only valid on `loop x in iter:` statements",
+                            );
+                        }
+                    }
+                    return Some(sid);
+                }
                 if matches!(attr_str, "simd_unroll" | "unroll" | "lanes") {
                     let mut width_opt: Option<u8> = None;
                     let mut unroll_opt: Option<u8> = None;
@@ -2508,6 +2531,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     is_stream: false,
                     stream_unfenced: false,
                     uniform_skip: false,
+                    is_nonzero: false,
                     simd_width: 0,
                     simd_unroll: 0,
                     var,
@@ -2553,6 +2577,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 is_stream: false,
                 stream_unfenced: false,
                 uniform_skip: false,
+                is_nonzero: false,
                 simd_width: 0,
                 simd_unroll: 0,
                 var,

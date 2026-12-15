@@ -452,6 +452,7 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                         | Op::CallIndirect { .. }
                         | Op::CallRuntime { .. }
                         | Op::Memcpy { .. }
+                        | Op::MemCopyFixed { .. }
                         | Op::MemZero { .. } => {
                             alive_loads = 0;
                         }
@@ -1507,6 +1508,7 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                     | Op::AtomicOrIfUnsetRelaxed64 { .. }
                     | Op::AtomicSwapIfNonZeroRelaxed64 { .. }
                         | Op::Memcpy { .. }
+                        | Op::MemCopyFixed { .. }
                         | Op::MemZero { .. }
                         | Op::VStore { .. }
                         | Op::VStreamStore { .. }
@@ -2737,6 +2739,7 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
         | Op::VZeroUpper
                     | Op::VTruncStore { .. }
                     | Op::Memcpy { .. }
+                    | Op::MemCopyFixed { .. }
                     | Op::MemZero { .. }
                     | Op::Trap
                     | Op::SAddTrap(..)
@@ -2820,6 +2823,8 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
         Op::Ctz(a) => Op::Ctz(r(a)),
         Op::Clz(a) => Op::Clz(r(a)),
         Op::Popcnt(a) => Op::Popcnt(r(a)),
+        Op::UMulWide(a, b) => Op::UMulWide(r(a), r(b)),
+        Op::UMaddWide(a, b, c) => Op::UMaddWide(r(a), r(b), r(c)),
         Op::FAdd(a, b) => Op::FAdd(r(a), r(b)),
         Op::FSub(a, b) => Op::FSub(r(a), r(b)),
         Op::FMul(a, b) => Op::FMul(r(a), r(b)),
@@ -2889,6 +2894,13 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
             dst: r(dst),
             src: r(src),
             size,
+        },
+        Op::MemCopyFixed { dst, src, size, stream, vec_bytes } => Op::MemCopyFixed {
+            dst: r(dst),
+            src: r(src),
+            size,
+            stream,
+            vec_bytes,
         },
         Op::MemZero { dst, size } => Op::MemZero { dst: r(dst), size },
         Op::VLoad { ptr, offset } => Op::VLoad {
@@ -3105,6 +3117,8 @@ fn clone_callee_op(
         Op::Ctz(a) => Op::Ctz(m(a)),
         Op::Clz(a) => Op::Clz(m(a)),
         Op::Popcnt(a) => Op::Popcnt(m(a)),
+        Op::UMulWide(a, b) => Op::UMulWide(m(a), m(b)),
+        Op::UMaddWide(a, b, c) => Op::UMaddWide(m(a), m(b), m(c)),
         Op::FAdd(a, b) => Op::FAdd(m(a), m(b)),
         Op::FSub(a, b) => Op::FSub(m(a), m(b)),
         Op::FMul(a, b) => Op::FMul(m(a), m(b)),
@@ -3174,6 +3188,13 @@ fn clone_callee_op(
             dst: m(dst),
             src: m(src),
             size,
+        },
+        Op::MemCopyFixed { dst, src, size, stream, vec_bytes } => Op::MemCopyFixed {
+            dst: m(dst),
+            src: m(src),
+            size,
+            stream,
+            vec_bytes,
         },
         Op::MemZero { dst, size } => Op::MemZero { dst: m(dst), size },
         Op::VLoad { ptr, offset } => Op::VLoad {
@@ -3566,7 +3587,7 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
                 insts_start,
                 insts_len,
                 term,
-                is_cold: callee.blocks[cbi].is_cold,
+                is_cold: callee.blocks[cbi].is_cold || func.blocks[bi].is_cold,
             });
         }
 

@@ -236,6 +236,10 @@ pub enum Op {
     Clz(ValueId),
     /// Count set bits (`I32` or `I64` operand -> `I32` result).
     Popcnt(ValueId),
+    /// Widening unsigned 32×32 -> 64 multiply (`umull` on AArch64).
+    UMulWide(ValueId, ValueId),
+    /// Widening unsigned 32×32 + 32 -> 64 multiply-add (`umaddl` on AArch64).
+    UMaddWide(ValueId, ValueId, ValueId),
 
     // Float ALU
     FAdd(ValueId, ValueId),
@@ -296,6 +300,14 @@ pub enum Op {
         dst: ValueId,
         src: ValueId,
         size: u32,
+    },
+    /// Straight-line fixed-size vector/paired memory copy (`ldp q`/`stp q` or `stnp q` on AArch64; `vmovups`/`movups`/`movntdq` on x86-64).
+    MemCopyFixed {
+        dst: ValueId,
+        src: ValueId,
+        size: u32,
+        stream: bool,
+        vec_bytes: u8,
     },
     MemZero {
         dst: ValueId,
@@ -772,6 +784,7 @@ impl IrFunc {
             Op::Add(a, b)
             | Op::Sub(a, b)
             | Op::Mul(a, b)
+            | Op::UMulWide(a, b)
             | Op::SAddTrap(a, b)
             | Op::UAddTrap(a, b)
             | Op::SSubTrap(a, b)
@@ -801,6 +814,7 @@ impl IrFunc {
             | Op::AtomicOrIfUnsetRelaxed64 { ptr: a, val: b, .. }
             | Op::AtomicSwapIfNonZeroRelaxed64 { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
+            | Op::MemCopyFixed { dst: a, src: b, .. }
             | Op::VStore { ptr: a, val: b, .. }
             | Op::VStreamStore { ptr: a, val: b, .. }
             | Op::VTruncStore { ptr: a, val: b, .. }
@@ -825,7 +839,7 @@ impl IrFunc {
                 f(a);
                 f(b);
             }
-            Op::FFma(a, b, c) | Op::VFma(a, b, c) => {
+            Op::FFma(a, b, c) | Op::VFma(a, b, c) | Op::UMaddWide(a, b, c) => {
                 f(a);
                 f(b);
                 f(c);
@@ -1609,7 +1623,7 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: store ptr must have type Ptr"));
             }
         }
-        Op::Memcpy { dst, src, .. } => {
+        Op::Memcpy { dst, src, .. } | Op::MemCopyFixed { dst, src, .. } => {
             if func.val_ty(dst) != IrType::Ptr || func.val_ty(src) != IrType::Ptr {
                 return Err(format!("bb{bi}: memcpy operands must have type Ptr"));
             }
@@ -1929,6 +1943,17 @@ fn interp_call(
                         };
                         r as i64
                     }
+                    Op::UMulWide(a, b) => {
+                        let va = (vals[a.0 as usize] as u32) as u64;
+                        let vb = (vals[b.0 as usize] as u32) as u64;
+                        va.wrapping_mul(vb) as i64
+                    }
+                    Op::UMaddWide(a, b, c) => {
+                        let va = (vals[a.0 as usize] as u32) as u64;
+                        let vb = (vals[b.0 as usize] as u32) as u64;
+                        let vc = (vals[c.0 as usize] as u32) as u64;
+                        va.wrapping_mul(vb).wrapping_add(vc) as i64
+                    }
                     Op::FAdd(a, b) => {
                         eval_fbin(vals[a.0 as usize], vals[b.0 as usize], inst.ty, |x, y| {
                             x + y
@@ -2156,7 +2181,7 @@ fn interp_call(
                             0
                         }
                     }
-                    Op::Memcpy { dst, src, size } => {
+                    Op::Memcpy { dst, src, size } | Op::MemCopyFixed { dst, src, size, .. } => {
                         let d = vals[dst.0 as usize] as usize;
                         let s = vals[src.0 as usize] as usize;
                         let n = size as usize;
