@@ -1353,9 +1353,15 @@ fn hover_from_resolved_call(
                 crate::sema::PtrOp::ByteAdd => format!("unsafe fn Ptr[{t}].byte_add(self, bytes: u64) -> Ptr[{t}]"),
                 crate::sema::PtrOp::Load => format!("unsafe fn Ptr[{t}].load(self) -> {t}"),
                 crate::sema::PtrOp::Store => format!("unsafe fn Ptr[{t}].store(self, val: {t})"),
+                crate::sema::PtrOp::LoadAt => format!("unsafe fn Ptr[{t}].load_at(self, idx: u64) -> {t}"),
+                crate::sema::PtrOp::StoreAt => format!("unsafe fn Ptr[{t}].store_at(self, idx: u64, val: {t})"),
                 crate::sema::PtrOp::CopyFrom { count, stream } => {
                     let m = if stream { "stream_from" } else { "copy_from" };
                     format!("unsafe fn Ptr[{t}].{m}(self, src: Ptr[{t}], {count})")
+                }
+                crate::sema::PtrOp::Fill { count, stream } => {
+                    let m = if stream { "stream_fill" } else { "fill" };
+                    format!("unsafe fn Ptr[{t}].{m}(self, val: {t}, {count})")
                 }
             };
             Some(format!("```neolang\n{sig}\n```"))
@@ -1585,6 +1591,10 @@ fn hover_from_resolved_call(
         ResolvedCall::SoaStore { elem_ty, len, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
             Some(format!("```neolang\nfn Soa[{et}, {len}].store(self, dst: mut [{et}])\n```"))
+        }
+        ResolvedCall::TableColAsPtr { col_ty, .. } => {
+            let ct = format_type(index, Some(typed), col_ty);
+            Some(format!("```neolang\nunsafe fn col.as_ptr(self) -> Ptr[{ct}]\n```"))
         }
     }
 }

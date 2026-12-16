@@ -453,6 +453,8 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                         | Op::CallRuntime { .. }
                         | Op::Memcpy { .. }
                         | Op::MemCopyFixed { .. }
+                        | Op::MemFillFixed { .. }
+                        | Op::StoreIdx { .. }
                         | Op::MemZero { .. } => {
                             alive_loads = 0;
                         }
@@ -1509,6 +1511,8 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                     | Op::AtomicSwapIfNonZeroRelaxed64 { .. }
                         | Op::Memcpy { .. }
                         | Op::MemCopyFixed { .. }
+                        | Op::MemFillFixed { .. }
+                        | Op::StoreIdx { .. }
                         | Op::MemZero { .. }
                         | Op::VStore { .. }
                         | Op::VStreamStore { .. }
@@ -2740,6 +2744,8 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::VTruncStore { .. }
                     | Op::Memcpy { .. }
                     | Op::MemCopyFixed { .. }
+                    | Op::MemFillFixed { .. }
+                    | Op::StoreIdx { .. }
                     | Op::MemZero { .. }
                     | Op::Trap
                     | Op::SAddTrap(..)
@@ -2901,6 +2907,25 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
             size,
             stream,
             vec_bytes,
+        },
+        Op::MemFillFixed { dst, val, elem_size, count, stream, vec_bytes } => Op::MemFillFixed {
+            dst: r(dst),
+            val: r(val),
+            elem_size,
+            count,
+            stream,
+            vec_bytes,
+        },
+        Op::LoadIdx { base, index, scale } => Op::LoadIdx {
+            base: r(base),
+            index: r(index),
+            scale,
+        },
+        Op::StoreIdx { base, index, scale, val } => Op::StoreIdx {
+            base: r(base),
+            index: r(index),
+            scale,
+            val: r(val),
         },
         Op::MemZero { dst, size } => Op::MemZero { dst: r(dst), size },
         Op::VLoad { ptr, offset } => Op::VLoad {
@@ -3195,6 +3220,25 @@ fn clone_callee_op(
             size,
             stream,
             vec_bytes,
+        },
+        Op::MemFillFixed { dst, val, elem_size, count, stream, vec_bytes } => Op::MemFillFixed {
+            dst: m(dst),
+            val: m(val),
+            elem_size,
+            count,
+            stream,
+            vec_bytes,
+        },
+        Op::LoadIdx { base, index, scale } => Op::LoadIdx {
+            base: m(base),
+            index: m(index),
+            scale,
+        },
+        Op::StoreIdx { base, index, scale, val } => Op::StoreIdx {
+            base: m(base),
+            index: m(index),
+            scale,
+            val: m(val),
         },
         Op::MemZero { dst, size } => Op::MemZero { dst: m(dst), size },
         Op::VLoad { ptr, offset } => Op::VLoad {

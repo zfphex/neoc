@@ -663,6 +663,54 @@ impl<'a> Arm64Enc<'a> {
         }
     }
 
+    /// Register-indexed load: `ldr{b,h,w,x} rt, [rn, rm, lsl #size_log2]`.
+    pub fn ldr_reg(&mut self, size_log2: u8, rt: Gpr, rn: Gpr, rm: Gpr) {
+        assert!(size_log2 <= 3);
+        let s_bit = if size_log2 > 0 { 1u32 << 12 } else { 0 };
+        self.emit(
+            ((size_log2 as u32) << 30)
+                | 0x3860_6800
+                | (rm.enc() << 16)
+                | s_bit
+                | (rn.enc() << 5)
+                | rt.enc(),
+        );
+        let mn = match size_log2 {
+            0 => "ldrb",
+            1 => "ldrh",
+            _ => "ldr",
+        };
+        if size_log2 == 0 {
+            asm!(self, "{mn} {}, [{}, {}]", rt.name(false), rn.sp(), rm.x());
+        } else {
+            asm!(self, "{mn} {}, [{}, {}, lsl #{}]", rt.name(size_log2 == 3), rn.sp(), rm.x(), size_log2);
+        }
+    }
+
+    /// Register-indexed store: `str{b,h,w,x} rt, [rn, rm, lsl #size_log2]`.
+    pub fn str_reg(&mut self, size_log2: u8, rt: Gpr, rn: Gpr, rm: Gpr) {
+        assert!(size_log2 <= 3);
+        let s_bit = if size_log2 > 0 { 1u32 << 12 } else { 0 };
+        self.emit(
+            ((size_log2 as u32) << 30)
+                | 0x3820_6800
+                | (rm.enc() << 16)
+                | s_bit
+                | (rn.enc() << 5)
+                | rt.enc(),
+        );
+        let mn = match size_log2 {
+            0 => "strb",
+            1 => "strh",
+            _ => "str",
+        };
+        if size_log2 == 0 {
+            asm!(self, "{mn} {}, [{}, {}]", rt.name(false), rn.sp(), rm.x());
+        } else {
+            asm!(self, "{mn} {}, [{}, {}, lsl #{}]", rt.name(size_log2 == 3), rn.sp(), rm.x(), size_log2);
+        }
+    }
+
     /// `stp rt, rt2, [rn, #imm_bytes]!` (64-bit pre-indexed).
     pub fn stp_pre(&mut self, rt: Gpr, rt2: Gpr, rn: Gpr, imm_bytes: i16) {
         let imm7 = encode_pair_imm7(imm_bytes);
@@ -929,6 +977,22 @@ impl<'a> Arm64Enc<'a> {
         } else {
             asm!(self, "str {}, [{}, #{}]", rt.sd(is_f64), rn.sp(), offset_bytes);
         }
+    }
+
+    /// Register-indexed FP load: `ldr st/dt, [rn, rm, lsl #2/#3]`.
+    pub fn ldr_fp_reg(&mut self, is_f64: bool, rt: Fpr, rn: Gpr, rm: Gpr) {
+        let base = if is_f64 { 0xFC60_7800 } else { 0xBC60_7800 };
+        let shift = if is_f64 { 3 } else { 2 };
+        self.emit(base | (rm.enc() << 16) | (rn.enc() << 5) | rt.enc());
+        asm!(self, "ldr {}, [{}, {}, lsl #{}]", rt.sd(is_f64), rn.sp(), rm.x(), shift);
+    }
+
+    /// Register-indexed FP store: `str st/dt, [rn, rm, lsl #2/#3]`.
+    pub fn str_fp_reg(&mut self, is_f64: bool, rt: Fpr, rn: Gpr, rm: Gpr) {
+        let base = if is_f64 { 0xFC20_7800 } else { 0xBC20_7800 };
+        let shift = if is_f64 { 3 } else { 2 };
+        self.emit(base | (rm.enc() << 16) | (rn.enc() << 5) | rt.enc());
+        asm!(self, "str {}, [{}, {}, lsl #{}]", rt.sd(is_f64), rn.sp(), rm.x(), shift);
     }
 
     /// `sxtw xd, wn` (sign-extend 32-bit to 64-bit: `sbfm xd, xn, #0, #31`).
@@ -3071,6 +3135,104 @@ fn emit_arm64_inst(
                     e.str_uoff(0, tmp, rd, off);
                     off += 1;
                 }
+            }
+        }
+        Op::MemFillFixed { dst, val, elem_size, count, stream, .. } => {
+            let total_bytes = count.saturating_mul(elem_size as u32);
+            let rd = load_gp_reg(loc_of(dst), S0, true, frame, buf);
+            let vty = func.val_ty(val);
+            if total_bytes >= 8 {
+                let rv_opt = if vty.is_float() {
+                    let rv = load_fp_reg(loc_of(val), FS0, vty == IrType::F64, frame, buf);
+                    Arm64Enc::new(buf).dup_vec_elem0(elem_size as u32, FS0, rv);
+                    None
+                } else {
+                    let rv = load_gp_reg(loc_of(val), S1, elem_size == 8, frame, buf);
+                    Arm64Enc::new(buf).dup_vec_gp(elem_size as u32, FS0, rv);
+                    Some(rv)
+                };
+                let mut e = Arm64Enc::new(buf);
+                let mut off = 0u32;
+                while off + 32 <= total_bytes && off <= 1008 {
+                    if stream {
+                        e.stnp_q_off(FS0, FS0, rd, off as i16);
+                    } else {
+                        e.stp_q_off(FS0, FS0, rd, off as i16);
+                    }
+                    off += 32;
+                }
+                while off + 16 <= total_bytes && off <= 4080 {
+                    e.str_q_uoff(FS0, rd, off);
+                    off += 16;
+                }
+                if off + 8 <= total_bytes {
+                    e.str_fp_uoff(true, FS0, rd, off);
+                    off += 8;
+                }
+                if off + 4 <= total_bytes {
+                    e.str_fp_uoff(false, FS0, rd, off);
+                    off += 4;
+                }
+                if off < total_bytes {
+                    let sz_log2 = elem_size.trailing_zeros() as u8;
+                    if let Some(rv) = rv_opt {
+                        while off < total_bytes {
+                            e.str_uoff(sz_log2, rv, rd, off);
+                            off += elem_size as u32;
+                        }
+                    }
+                }
+            } else {
+                let sz_log2 = elem_size.trailing_zeros() as u8;
+                if vty.is_float() {
+                    let rv = load_fp_reg(loc_of(val), FS0, vty == IrType::F64, frame, buf);
+                    let mut e = Arm64Enc::new(buf);
+                    let mut off = 0u32;
+                    for _ in 0..count {
+                        e.str_fp_uoff(vty == IrType::F64, rv, rd, off);
+                        off += elem_size as u32;
+                    }
+                } else {
+                    let rv = load_gp_reg(loc_of(val), S1, elem_size == 8, frame, buf);
+                    let mut e = Arm64Enc::new(buf);
+                    let mut off = 0u32;
+                    for _ in 0..count {
+                        e.str_uoff(sz_log2, rv, rd, off);
+                        off += elem_size as u32;
+                    }
+                }
+            }
+        }
+        Op::LoadIdx { base, index, scale } => {
+            let rb = load_gp_reg(loc_of(base), S0, true, frame, buf);
+            let ri = load_gp_reg(loc_of(index), S1, true, frame, buf);
+            let sz_log2 = scale.trailing_zeros() as u8;
+            if inst.ty.is_float() {
+                let is_f64 = inst.ty == IrType::F64;
+                let rt = dst_fp_reg(dst_loc, FS0);
+                Arm64Enc::new(buf).ldr_fp_reg(is_f64, rt, rb, ri);
+                store_if_spilled_fp(dst_loc, rt, is_f64, frame, buf);
+            } else {
+                let rt = dst_gp_reg(dst_loc, S0);
+                Arm64Enc::new(buf).ldr_reg(sz_log2, rt, rb, ri);
+                store_if_spilled_gp(dst_loc, rt, frame, buf);
+            }
+        }
+        Op::StoreIdx { base, index, scale, val } => {
+            let rb = load_gp_reg(loc_of(base), S0, true, frame, buf);
+            let ri = load_gp_reg(loc_of(index), S1, true, frame, buf);
+            let sz_log2 = scale.trailing_zeros() as u8;
+            let vty = func.val_ty(val);
+            if vty.is_float() {
+                let is_f64 = vty == IrType::F64;
+                let rv = load_fp_reg(loc_of(val), FS0, is_f64, frame, buf);
+                Arm64Enc::new(buf).str_fp_reg(is_f64, rv, rb, ri);
+            } else if let Loc::Reg(rv_id) = loc_of(val) {
+                Arm64Enc::new(buf).str_reg(sz_log2, Gpr(rv_id.0), rb, ri);
+            } else {
+                Arm64Enc::new(buf).add_lsl(S0, rb, ri, sz_log2);
+                let rv = load_gp_reg(loc_of(val), S1, sz_log2 == 3, frame, buf);
+                Arm64Enc::new(buf).str_uoff(sz_log2, rv, S0, 0);
             }
         }
         Op::Memcpy { dst, src, size } => {

@@ -839,6 +839,8 @@ impl ProgramIndex {
                     VecOp::Resize => format!("fn Vec[{t}].resize(mut self, len: u64, val: {t})"),
                     VecOp::SortBy => format!("fn Vec[{t}].sort_by(mut self, cmp: fn({t}, {t}) -> bool)"),
                     VecOp::AsSlice => format!("fn Vec[{t}].as_slice(self) -> [{t}]"),
+                    VecOp::AsPtr => format!("fn Vec[{t}].as_ptr(self) -> Ptr[{t}]"),
+                    VecOp::AsMutPtr => format!("fn Vec[{t}].as_mut_ptr(mut self) -> Ptr[{t}]"),
                     VecOp::GetUnchecked => format!("fn Vec[{t}].get_unchecked(self, idx: u64) -> {t}"),
                     VecOp::SetUnchecked => format!("fn Vec[{t}].set_unchecked(mut self, idx: u64, val: {t})"),
                 })
@@ -930,9 +932,15 @@ impl ProgramIndex {
                     PtrOp::ByteAdd => format!("fn Ptr[{t}].byte_add(self, bytes: u64) -> Ptr[{t}]"),
                     PtrOp::Load => format!("fn Ptr[{t}].load(self) -> {t}"),
                     PtrOp::Store => format!("fn Ptr[{t}].store(self, val: {t})"),
+                    PtrOp::LoadAt => format!("fn Ptr[{t}].load_at(self, idx: u64) -> {t}"),
+                    PtrOp::StoreAt => format!("fn Ptr[{t}].store_at(self, idx: u64, val: {t})"),
                     PtrOp::CopyFrom { count, stream } => {
                         let m = if stream { "stream_from" } else { "copy_from" };
                         format!("fn Ptr[{t}].{m}(self, src: Ptr[{t}], {count})")
+                    }
+                    PtrOp::Fill { count, stream } => {
+                        let m = if stream { "stream_fill" } else { "fill" };
+                        format!("fn Ptr[{t}].{m}(self, val: {t}, {count})")
                     }
                 })
             }
@@ -4911,6 +4919,8 @@ pub enum VecOp {
     Resize,
     SortBy,
     AsSlice,
+    AsPtr,
+    AsMutPtr,
     GetUnchecked,
     SetUnchecked,
 }
@@ -5303,6 +5313,13 @@ pub enum ResolvedCall {
         col_ty: TypeId,
         is_view: bool,
     },
+    /// Unchecked raw column data pointer `t.col.as_ptr()` (`Ptr[ColTy]`, requires `unsafe:`)
+    TableColAsPtr {
+        col_expr: ExprId,
+        col_idx: u16,
+        col_ty: TypeId,
+        is_view: bool,
+    },
     /// Column reductions `t.col.sum()` / `.min()` / `.max()` / `.any()` / `.all()` (`data.simd-loop.reductions`)
     ColReduce {
         col_expr: ExprId,
@@ -5355,7 +5372,10 @@ pub enum PtrOp {
     ByteAdd,
     Load,
     Store,
+    LoadAt,
+    StoreAt,
     CopyFrom { count: u32, stream: bool },
+    Fill { count: u32, stream: bool },
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11433,6 +11453,30 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     };
                     return self.intern_local_slice(col_ty, want_mut);
                 }
+                if mname == "as_ptr" && arg_list.is_empty() {
+                    if self.index.profile != CompileProfile::Native
+                        && !self.index.is_std_file(span.file)
+                    {
+                        self.diags.error(
+                            span,
+                            "ffi.profiles",
+                            "`table.col.as_ptr()` is forbidden in the `sandbox` profile",
+                        );
+                    } else if self.unsafe_depth == 0 {
+                        self.diags.error(
+                            span,
+                            "ffi.ptr.quarantine",
+                            "`table.col.as_ptr()` requires an `unsafe:` block",
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::TableColAsPtr {
+                        col_expr: base,
+                        col_idx,
+                        col_ty,
+                        is_view,
+                    };
+                    return self.intern_local_type(TypeKind::Ptr(col_ty), 8, 8, true);
+                }
                 let red_op = match mname {
                     "sum" => Some(ColReduceOp::Sum),
                     "min" => Some(ColReduceOp::Min),
@@ -11725,6 +11769,43 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 });
                             }
                             return self.intern_local_slice(elem_ty, is_mut_req);
+                        }
+                        "as_ptr" | "as_mut_ptr" => {
+                            let want_mut = mname == "as_mut_ptr";
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: if want_mut { VecOp::AsMutPtr } else { VecOp::AsPtr },
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                            if want_mut {
+                                if let Some((lid, _)) = self.resolve_place(base) {
+                                    if !self.out.locals[lid.0 as usize].is_mut {
+                                        self.diags.error(
+                                            span,
+                                            "types.vec",
+                                            "cannot take `as_mut_ptr()` of immutable `Vec`",
+                                        );
+                                    }
+                                }
+                            }
+                            if self.index.profile != CompileProfile::Native
+                                && !self.index.is_std_file(span.file)
+                            {
+                                self.diags.error(
+                                    span,
+                                    "ffi.profiles",
+                                    format!("`Vec.{mname}()` is forbidden in the `sandbox` profile"),
+                                );
+                            } else if self.unsafe_depth == 0 {
+                                self.diags.error(
+                                    span,
+                                    "ffi.ptr.quarantine",
+                                    format!("`Vec.{mname}()` requires an `unsafe:` block"),
+                                );
+                            }
+                            return self.intern_local_type(TypeKind::Ptr(elem_ty), 8, 8, true);
                         }
                         "get_unchecked" => {
                             let call = ResolvedCall::VecMethod {
@@ -12284,6 +12365,83 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         if self.check_builtin_arity(span, recv_ty, "store", 1, arg_list.len(), call) {
                             self.check_expr(arg_list[0].expr, Some(elem));
                         }
+                        return TypeId::VOID;
+                    }
+                    "load_at" => {
+                        let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op: PtrOp::LoadAt };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "`Ptr.load_at()` requires an `unsafe:` block",
+                            );
+                        }
+                        if self.check_builtin_arity(span, recv_ty, "load_at", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        }
+                        return elem;
+                    }
+                    "store_at" => {
+                        let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op: PtrOp::StoreAt };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "`Ptr.store_at()` requires an `unsafe:` block",
+                            );
+                        }
+                        if self.check_builtin_arity(span, recv_ty, "store_at", 2, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            self.check_expr(arg_list[1].expr, Some(elem));
+                        }
+                        return TypeId::VOID;
+                    }
+                    "fill" | "stream_fill" => {
+                        let stream = mname == "stream_fill";
+                        if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                format!("`Ptr.{mname}()` requires an `unsafe:` block"),
+                            );
+                        }
+                        let esz = self.tmeta(elem).size;
+                        if !matches!(esz, 1 | 2 | 4 | 8) {
+                            self.diags.error(
+                                span,
+                                "expr.call",
+                                format!("`Ptr.{mname}` requires a 1, 2, 4, or 8-byte scalar element type"),
+                            );
+                        }
+                        let mut count = 1u32;
+                        if arg_list.len() != 2 {
+                            self.diags.error(
+                                span,
+                                "expr.call",
+                                format!("`Ptr.{mname}` expects 2 arguments: `dst.{mname}(val, CONST_COUNT)`"),
+                            );
+                        } else {
+                            self.check_expr(arg_list[0].expr, Some(elem));
+                            self.check_expr(arg_list[1].expr, Some(TypeId::U64));
+                            match self.ast.expr(arg_list[1].expr).kind {
+                                ExprKind::Int(n) if n > 0 && n <= 1024 => count = n as u32,
+                                _ => {
+                                    self.diags.error(
+                                        arg_list[1].span,
+                                        "expr.call",
+                                        format!("`Ptr.{mname}` count must be a constant integer literal in `1..=1024`"),
+                                    );
+                                }
+                            }
+                        }
+                        let call = ResolvedCall::PtrMethod {
+                            recv: base,
+                            elem_ty: elem,
+                            op: PtrOp::Fill { count, stream },
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
                         return TypeId::VOID;
                     }
                     "copy_from" | "stream_from" => {

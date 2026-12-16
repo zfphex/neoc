@@ -10146,6 +10146,27 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
                 sp
             }
+            ResolvedCall::TableColAsPtr {
+                col_expr,
+                col_idx,
+                is_view,
+                ..
+            } => {
+                let root_expr = self.table_or_view_root_expr(col_expr).unwrap_or(col_expr);
+                let root_ptr = self.lower_expr(root_expr);
+                if is_view {
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Ptr,
+                        Op::Load {
+                            ptr: root_ptr,
+                            offset: 8 + (col_idx as i32) * 8,
+                        },
+                    )
+                } else {
+                    self.emit_col_ptr(root_ptr, col_idx as usize, false)
+                }
+            }
             ResolvedCall::ColReduce {
                 col_expr,
                 col_idx,
@@ -11230,6 +11251,69 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     PtrOp::Store => {
                         let val = self.lower_expr(call_args[0].expr);
                         self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: pv, offset: 0, val });
+                        ValueId::NONE
+                    }
+                    PtrOp::LoadAt => {
+                        let idx = self.lower_expr(call_args[0].expr);
+                        let idx64 = self.coerce_value(idx, TypeId::U64);
+                        let lt = self.scalar_ty(elem_ty);
+                        let esz = self.tmeta(elem_ty).size.max(1);
+                        if matches!(esz, 1 | 2 | 4 | 8) {
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                lt,
+                                Op::LoadIdx {
+                                    base: pv,
+                                    index: idx64,
+                                    scale: esz as u8,
+                                },
+                            )
+                        } else {
+                            let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz as i64));
+                            let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(idx64, esz_v));
+                            let addr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(pv, off));
+                            self.ir.push_inst(self.cur_bb, lt, Op::Load { ptr: addr, offset: 0 })
+                        }
+                    }
+                    PtrOp::StoreAt => {
+                        let idx = self.lower_expr(call_args[0].expr);
+                        let idx64 = self.coerce_value(idx, TypeId::U64);
+                        let val = self.lower_expr(call_args[1].expr);
+                        let esz = self.tmeta(elem_ty).size.max(1);
+                        if matches!(esz, 1 | 2 | 4 | 8) {
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::StoreIdx {
+                                    base: pv,
+                                    index: idx64,
+                                    scale: esz as u8,
+                                    val,
+                                },
+                            );
+                        } else {
+                            let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz as i64));
+                            let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(idx64, esz_v));
+                            let addr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(pv, off));
+                            self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: addr, offset: 0, val });
+                        }
+                        ValueId::NONE
+                    }
+                    PtrOp::Fill { count, stream } => {
+                        let val = self.lower_expr(call_args[0].expr);
+                        let esz = self.tmeta(elem_ty).size.max(1) as u8;
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::MemFillFixed {
+                                dst: pv,
+                                val,
+                                elem_size: esz,
+                                count,
+                                stream,
+                                vec_bytes: self.index.target_simd_bytes as u8,
+                            },
+                        );
                         ValueId::NONE
                     }
                     PtrOp::CopyFrom { count, stream } => {
@@ -12940,6 +13024,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         ValueId::NONE
                     }
+                    VecOp::AsPtr | VecOp::AsMutPtr => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Ptr,
+                        Op::Load { ptr: vp, offset: 0 },
+                    ),
                     VecOp::AsSlice => {
                         // NeoVec layout starts with `{ ptr: *mut u8, len: u64 }` — identical to Slice!
                         let slot = self.ir.new_slot(16, 8);
