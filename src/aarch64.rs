@@ -1492,13 +1492,13 @@ pub fn emit_arm64_with_mode(
                             {
                                 scratch.fused_skip[scratch.def_inst[ri] as usize] = true;
                             }
-                        } else if has_mul && let Some((mx, my)) = scratch.mul_defs[ri] {
+                        } else if has_mul && let Some((mx, _)) = scratch.mul_defs[ri] {
                             let di = scratch.def_inst[ri] as usize;
                             if scratch.use_counts[ri] == 1
                                 && scratch.def_block[ri] == bi_u32
                                 && di + 1 == ii
                                 && matches!(alloc.loc(mx), Loc::Reg(_))
-                                && matches!(alloc.loc(my), Loc::Reg(_))
+                                // The second factor may spill: MSUB reloads it into S1.
                                 && matches!(alloc.loc(lhs), Loc::Reg(_))
                             {
                                 scratch.fused_skip[di] = true;
@@ -1548,9 +1548,7 @@ pub fn emit_arm64_with_mode(
                         if let Some(c) = scratch.const_ints[ri] {
                             let max = if inst.ty.is_64() { 64 } else { 32 };
                             let min = if matches!(inst.op, Op::Shl(..)) { 0 } else { 1 };
-                            if (min..max).contains(&c)
-                                && scratch.use_counts[ri] == 1
-                                && scratch.def_block[ri] == bi_u32
+                            if (min..max).contains(&c) && scratch.use_counts[ri] == 1
                             {
                                 scratch.fused_skip[scratch.def_inst[ri] as usize] = true;
                             }
@@ -2030,6 +2028,22 @@ pub fn emit_arm64_with_mode(
                         }
                     }
                 } else {
+                    // A coalesced countdown backedge needs no edge block or separate compare.
+                    if let Some((ICmpCond::Ne, count, zero)) = fused_cmp
+                        && then_bb.0 as usize == bi
+                        && scratch.const_ints[zero.0 as usize] == Some(0)
+                        && func.args[then_args.as_usize()].iter().zip(func.block_params(then_bb))
+                            .all(|(a, p)| cur_locs[a.0 as usize] == cur_locs[p.0 as usize])
+                    {
+                        let reg = load_gp_reg(cur_locs[count.0 as usize], S0, func.val_ty(count).is_64(), frame, buf);
+                        Arm64Enc::new(buf).cbnz(func.val_ty(count).is_64(), reg, scratch.labels[bi]);
+                        emit_arm64_edge_copies(func, cur_locs, frame, cfg, else_bb, else_args,
+                            &mut scratch.tmp_copies, &mut scratch.resolved, buf);
+                        if next_bb != Some(else_bb.0 as usize) {
+                            Arm64Enc::new(buf).b(scratch.labels[else_bb.0 as usize]);
+                        }
+                        continue;
+                    }
                     let l_else_edge = buf.new_label();
                     if let Some((cc, a, b)) = fused_cmp {
                         emit_arm64_cmp_operands(
@@ -2736,7 +2750,7 @@ fn emit_arm64_inst(
                 let bi = b.0 as usize;
                 if let Some(c) = const_ints[bi] {
                     let max = if is_64 { 64 } else { 32 };
-                    if (0..max).contains(&c) && use_counts[bi] == 1 && def_block[bi] == cur_bi {
+                    if (0..max).contains(&c) {
                         Arm64Enc::new(buf).lsl_imm(is_64, rd, ra, c as u8);
                         store_if_spilled_gp(dst_loc, rd, frame, buf);
                         return;
@@ -2754,7 +2768,7 @@ fn emit_arm64_inst(
                 let bi = b.0 as usize;
                 if let Some(c) = const_ints[bi] {
                     let max = if is_64 { 64 } else { 32 };
-                    if (1..max).contains(&c) && use_counts[bi] == 1 && def_block[bi] == cur_bi {
+                    if (1..max).contains(&c) {
                         Arm64Enc::new(buf).lsr_imm(is_64, rd, ra, c as u8);
                         store_if_spilled_gp(dst_loc, rd, frame, buf);
                         return;
@@ -2772,7 +2786,7 @@ fn emit_arm64_inst(
                 let bi = b.0 as usize;
                 if let Some(c) = const_ints[bi] {
                     let max = if is_64 { 64 } else { 32 };
-                    if (1..max).contains(&c) && use_counts[bi] == 1 && def_block[bi] == cur_bi {
+                    if (1..max).contains(&c) {
                         Arm64Enc::new(buf).asr_imm(is_64, rd, ra, c as u8);
                         store_if_spilled_gp(dst_loc, rd, frame, buf);
                         return;
@@ -3134,6 +3148,9 @@ fn emit_arm64_inst(
                     e.ldr_uoff(0, tmp, rs, off);
                     e.str_uoff(0, tmp, rd, off);
                     off += 1;
+                    if tmp == rs && off < size {
+                        load_gp_reg(loc_of(src), S1, true, frame, e.buf);
+                    }
                 }
             }
         }
@@ -3142,7 +3159,11 @@ fn emit_arm64_inst(
             let rd = load_gp_reg(loc_of(dst), S0, true, frame, buf);
             let vty = func.val_ty(val);
             if total_bytes >= 8 {
-                let rv_opt = if vty.is_float() {
+                let mut vector = FS0;
+                let rv_opt = if matches!(vty, IrType::V128(_)) {
+                    vector = load_v128_reg(loc_of(val), FS0, frame, buf);
+                    None
+                } else if vty.is_float() {
                     let rv = load_fp_reg(loc_of(val), FS0, vty == IrType::F64, frame, buf);
                     Arm64Enc::new(buf).dup_vec_elem0(elem_size as u32, FS0, rv);
                     None
@@ -3155,22 +3176,22 @@ fn emit_arm64_inst(
                 let mut off = 0u32;
                 while off + 32 <= total_bytes && off <= 1008 {
                     if stream {
-                        e.stnp_q_off(FS0, FS0, rd, off as i16);
+                        e.stnp_q_off(vector, vector, rd, off as i16);
                     } else {
-                        e.stp_q_off(FS0, FS0, rd, off as i16);
+                        e.stp_q_off(vector, vector, rd, off as i16);
                     }
                     off += 32;
                 }
                 while off + 16 <= total_bytes && off <= 4080 {
-                    e.str_q_uoff(FS0, rd, off);
+                    e.str_q_uoff(vector, rd, off);
                     off += 16;
                 }
                 if off + 8 <= total_bytes {
-                    e.str_fp_uoff(true, FS0, rd, off);
+                    e.str_fp_uoff(true, vector, rd, off);
                     off += 8;
                 }
                 if off + 4 <= total_bytes {
-                    e.str_fp_uoff(false, FS0, rd, off);
+                    e.str_fp_uoff(false, vector, rd, off);
                     off += 4;
                 }
                 if off < total_bytes {

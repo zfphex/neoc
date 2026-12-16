@@ -2245,7 +2245,11 @@ fn interp_call(
                     } => {
                         let d = vals[dst.0 as usize] as usize;
                         let esz = elem_size as usize;
-                        let bytes = vals[val.0 as usize].to_le_bytes();
+                        let scalar = match func.val_ty(val) {
+                            IrType::V128(_) | IrType::V256(_) => vecs[val.0 as usize][0] as i64,
+                            _ => vals[val.0 as usize],
+                        };
+                        let bytes = scalar.to_le_bytes();
                         for k in 0..(count as usize) {
                             let off = d + k * esz;
                             if off + esz <= mem.len() {

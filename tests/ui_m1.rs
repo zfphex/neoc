@@ -225,6 +225,21 @@ fn main() -> i32:
         assert(dst[j] == cpu.pixels[j])
         j += 1
     assert(dst[j] == UI_BLUE)
+
+    # Every partial width, plus a one-row bottom edge and a guard pixel.
+    mut w: u32 = 1
+    loop w <= 32:
+        mut grid = tile_grid_new(w, 33)
+        tile_grid_mark_all_dirty(mut grid)
+        _ = tile_grid_extract_dirty(mut grid)
+        n = (w as u64) * 33
+        dst[n] = UI_BLUE
+        cpu.pixels[n] = UI_BLUE
+        cpu_render_tile_band(dst.as_mut_slice(), cpu.par_tiles.as_mut_slice(), w, 33, 0, 2, UI_RED, false, grid, ui.prims, empty.as_slice())
+        cpu_copy_dirty_tiles(cpu.pixels.as_mut_slice(), dst.as_slice(), grid)
+        assert(dst[n] == UI_BLUE && cpu.pixels[n] == UI_BLUE)
+        assert(cpu.pixels[0] == UI_RED && cpu.pixels[n - 1] == UI_RED)
+        w += 1
     return 0
 "#;
 

@@ -925,25 +925,7 @@ impl ProgramIndex {
                     SliceOp::Contains => format!("fn [{t}].contains(self, val: {t}) -> bool"),
                 })
             }
-            ResolvedCall::PtrMethod { elem_ty, op, .. } => {
-                let t = fmt(elem_ty);
-                Some(match op {
-                    PtrOp::Add => format!("fn Ptr[{t}].add(self, offset: u64) -> Ptr[{t}]"),
-                    PtrOp::ByteAdd => format!("fn Ptr[{t}].byte_add(self, bytes: u64) -> Ptr[{t}]"),
-                    PtrOp::Load => format!("fn Ptr[{t}].load(self) -> {t}"),
-                    PtrOp::Store => format!("fn Ptr[{t}].store(self, val: {t})"),
-                    PtrOp::LoadAt => format!("fn Ptr[{t}].load_at(self, idx: u64) -> {t}"),
-                    PtrOp::StoreAt => format!("fn Ptr[{t}].store_at(self, idx: u64, val: {t})"),
-                    PtrOp::CopyFrom { count, stream } => {
-                        let m = if stream { "stream_from" } else { "copy_from" };
-                        format!("fn Ptr[{t}].{m}(self, src: Ptr[{t}], {count})")
-                    }
-                    PtrOp::Fill { count, stream } => {
-                        let m = if stream { "stream_fill" } else { "fill" };
-                        format!("fn Ptr[{t}].{m}(self, val: {t}, {count})")
-                    }
-                })
-            }
+            ResolvedCall::PtrMethod { elem_ty, op, .. } => Some(op.signature(&fmt(elem_ty))),
             ResolvedCall::GpuPtrMethod { elem_ty, op, .. } => {
                 let t = fmt(elem_ty);
                 Some(match op {
@@ -5313,8 +5295,9 @@ pub enum ResolvedCall {
         col_ty: TypeId,
         is_view: bool,
     },
-    /// Unchecked raw column data pointer `t.col.as_ptr()` (`Ptr[ColTy]`, requires `unsafe:`)
-    TableColAsPtr {
+    /// Unsafe scalar column access: raw pointer, or a load at an explicitly unchecked index.
+    TableColAccess {
+        index: Option<ExprId>,
         col_expr: ExprId,
         col_idx: u16,
         col_ty: TypeId,
@@ -5376,6 +5359,37 @@ pub enum PtrOp {
     StoreAt,
     CopyFrom { count: u32, stream: bool },
     Fill { count: u32, stream: bool },
+    Rows { width: u32, copy: bool, stream: bool },
+}
+
+impl PtrOp {
+    pub(crate) fn signature(self, t: &str) -> String {
+        match self {
+            Self::Add => format!("fn Ptr[{t}].add(self, offset: u64) -> Ptr[{t}]"),
+            Self::ByteAdd => format!("fn Ptr[{t}].byte_add(self, bytes: u64) -> Ptr[{t}]"),
+            Self::Load => format!("fn Ptr[{t}].load(self) -> {t}"),
+            Self::Store => format!("fn Ptr[{t}].store(self, val: {t})"),
+            Self::LoadAt => format!("fn Ptr[{t}].load_at(self, idx: u64) -> {t}"),
+            Self::StoreAt => format!("fn Ptr[{t}].store_at(self, idx: u64, val: {t})"),
+            Self::CopyFrom { count, stream } => {
+                let name = if stream { "stream_from" } else { "copy_from" };
+                format!("fn Ptr[{t}].{name}(self, src: Ptr[{t}], {count})")
+            }
+            Self::Fill { count, stream } => {
+                let name = if stream { "stream_fill" } else { "fill" };
+                format!("fn Ptr[{t}].{name}(self, val: {t}, {count})")
+            }
+            Self::Rows { copy, stream, .. } => {
+                let prefix = if stream { "stream_" } else { "" };
+                let args = "width: u32, rows: u32, dst_stride: u32";
+                if copy {
+                    format!("fn Ptr[{t}].{prefix}copy_rows_from(self, src: Ptr[{t}], {args}, src_stride: u32)")
+                } else {
+                    format!("fn Ptr[{t}].{prefix}fill_rows(self, val: {t}, {args})")
+                }
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -11453,28 +11467,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     };
                     return self.intern_local_slice(col_ty, want_mut);
                 }
-                if mname == "as_ptr" && arg_list.is_empty() {
+                if (mname == "as_ptr" && arg_list.is_empty()) || (mname == "get_unchecked" && arg_list.len() == 1) {
                     if self.index.profile != CompileProfile::Native
                         && !self.index.is_std_file(span.file)
                     {
                         self.diags.error(
                             span,
                             "ffi.profiles",
-                            "`table.col.as_ptr()` is forbidden in the `sandbox` profile",
+                            format!("`table.col.{mname}()` is forbidden in the `sandbox` profile"),
                         );
                     } else if self.unsafe_depth == 0 {
                         self.diags.error(
                             span,
                             "ffi.ptr.quarantine",
-                            "`table.col.as_ptr()` requires an `unsafe:` block",
+                            format!("`table.col.{mname}()` requires an `unsafe:` block"),
                         );
                     }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::TableColAsPtr {
-                        col_expr: base,
-                        col_idx,
-                        col_ty,
-                        is_view,
+                    let index = arg_list.first().map(|a| a.expr);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::TableColAccess {
+                        col_expr: base, col_idx, col_ty, is_view, index,
                     };
+                    if let Some(idx) = index {
+                        let ty = self.check_expr(idx, Some(TypeId::U64));
+                        if !self.types_compatible(ty, TypeId::U64) || !self.out.is_scalar_ir(self.index, col_ty) {
+                            self.diags.error(span, "expr.call", "get_unchecked requires a scalar column and a u64 index");
+                        }
+                        return col_ty;
+                    }
                     return self.intern_local_type(TypeKind::Ptr(col_ty), 8, 8, true);
                 }
                 let red_op = match mname {
@@ -12367,7 +12386,48 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         return TypeId::VOID;
                     }
+                    "fill_rows" | "stream_fill_rows" | "copy_rows_from" | "stream_copy_rows_from" => {
+                        let copy = mname.ends_with("copy_rows_from");
+                        let stream = mname.starts_with("stream_");
+                        if self.unsafe_depth == 0 {
+                            self.diags.error(span, "ffi.ptr.quarantine", format!("`Ptr.{mname}()` requires an `unsafe:` block"));
+                        }
+                        let size = self.tmeta(elem).size;
+                        if !self.out.is_scalar_ir(self.index, elem) || !matches!(size, 1 | 2 | 4 | 8) {
+                            self.diags.error(span, "expr.call", "row operations require scalar elements");
+                        }
+                        let arity = if copy { 5 } else { 4 };
+                        if arg_list.len() != arity {
+                            self.diags.error(span, "expr.call", format!("`Ptr.{mname}` expects {arity} arguments"));
+                            return TypeId::ERROR;
+                        }
+                        let expected = if copy { recv_ty } else { elem };
+                        let actual = self.check_expr(arg_list[0].expr, Some(expected));
+                        if actual != TypeId::ERROR && !(actual == expected || copy && self.types_compatible(actual, expected)) {
+                            self.diags.error(arg_list[0].span, "expr.call", "row source type mismatch");
+                        }
+                        for arg in &arg_list[1..] {
+                            let ty = self.check_expr(arg.expr, Some(TypeId::U32));
+                            if ty != TypeId::U32 && ty != TypeId::ERROR {
+                                self.diags.error(arg.span, "expr.call", "row dimensions and strides must be u32");
+                            }
+                        }
+                        let width = match self.ast.expr(arg_list[1].expr).kind {
+                            ExprKind::Int(n) if n >= 0 && n <= 256 / size.max(1) as i128 => n as u32,
+                            _ => {
+                                self.diags.error(arg_list[1].span, "expr.call", "row width must be a constant of at most 256 bytes");
+                                return TypeId::ERROR;
+                            }
+                        };
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::PtrMethod {
+                            recv: base, elem_ty: elem, op: PtrOp::Rows { width, copy, stream },
+                        };
+                        return TypeId::VOID;
+                    }
                     "load_at" => {
+                        if !self.out.is_scalar_ir(self.index, elem) {
+                            self.diags.error(span, "expr.call", "indexed loads require scalar elements");
+                        }
                         let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op: PtrOp::LoadAt };
                         self.out.call_targets[eid.0 as usize] = call;
                         if self.unsafe_depth == 0 {
@@ -12383,6 +12443,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return elem;
                     }
                     "store_at" => {
+                        if !self.out.is_scalar_ir(self.index, elem) {
+                            self.diags.error(span, "expr.call", "indexed stores require scalar elements");
+                        }
                         let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op: PtrOp::StoreAt };
                         self.out.call_targets[eid.0 as usize] = call;
                         if self.unsafe_depth == 0 {
@@ -12408,7 +12471,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             );
                         }
                         let esz = self.tmeta(elem).size;
-                        if !matches!(esz, 1 | 2 | 4 | 8) {
+                        if !self.out.is_scalar_ir(self.index, elem) || !matches!(esz, 1 | 2 | 4 | 8) {
                             self.diags.error(
                                 span,
                                 "expr.call",

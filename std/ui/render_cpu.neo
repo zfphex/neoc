@@ -38,58 +38,6 @@ fn cpu_renderer_resize(mut r: CpuRenderer, w: u32, h: u32):
     if r.pixels.len < total:
         r.pixels.resize(total, r.bg)
 
-# Direct-to-framebuffer SIMD fill for empty or single-opaque-rect tiles (zero L1d scratch traffic).
-fn cpu_fill_tile_direct(out: mut [u32], w_u32: u32, h_u32: u32, tile_x0: u32, tile_y0: u32, col: u32):
-    mut copy_w: u32 = 32
-    if tile_x0 + 32 > w_u32:
-        copy_w = w_u32 - tile_x0
-    mut copy_h: u32 = 32
-    if tile_y0 + 32 > h_u32:
-        copy_h = h_u32 - tile_y0
-    if copy_w == 32:
-        mut row: u32 = 0
-        loop row < copy_h:
-            dst_off = ((tile_y0 + row) * w_u32 + tile_x0) as i64
-            @simd_unroll(4)
-            simd loop x in 0..32:
-                out[dst_off + x] = col
-            row += 1
-    else:
-        cw = copy_w as i64
-        mut row: u32 = 0
-        loop row < copy_h:
-            dst_off = ((tile_y0 + row) * w_u32 + tile_x0) as i64
-            simd loop x in 0..cw:
-                out[dst_off + x] = col
-            row += 1
-
-# Flushes the 4 KiB L1d scratch tile to the persistent backing buffer via SIMD.
-fn cpu_flush_tile(out: mut [u32], tile: [u32], w_u32: u32, h_u32: u32, tile_x0: u32, tile_y0: u32):
-    mut copy_w: u32 = 32
-    if tile_x0 + 32 > w_u32:
-        copy_w = w_u32 - tile_x0
-    mut copy_h: u32 = 32
-    if tile_y0 + 32 > h_u32:
-        copy_h = h_u32 - tile_y0
-    if copy_w == 32:
-        mut row: u32 = 0
-        loop row < copy_h:
-            dst_off = ((tile_y0 + row) * w_u32 + tile_x0) as i64
-            src_off = (row << 5) as i64
-            @simd_unroll(4)
-            simd loop x in 0..32:
-                out[dst_off + x] = tile[src_off + x]
-            row += 1
-    else:
-        cw = copy_w as i64
-        mut row: u32 = 0
-        loop row < copy_h:
-            dst_off = ((tile_y0 + row) * w_u32 + tile_x0) as i64
-            src_off = (row << 5) as i64
-            simd loop x in 0..cw:
-                out[dst_off + x] = tile[src_off + x]
-            row += 1
-
 # NEON SIMD ClearType RGB subpixel glyph blend into the 32x32 L1d scratch tile.
 # Bit-exact for cov == 0 (tr = dr*255 + 127 => (tr + 1 + (tr>>8)) >> 8 == dr for all dr in 0..255).
 fn cpu_blend_glyph_tile(
@@ -474,24 +422,6 @@ fn cpu_render_dirty_tiles(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim])
     empty: [u32, 0] = []
     return cpu_render_dirty_tiles_with_atlas(mut r, g, prims, empty.as_slice())
 
-@inline
-fn fill_rows_32_stream(dp_in: Ptr[u32], stride_bytes: u64, rows: u32, col: u32):
-    unsafe:
-        mut dp = dp_in
-        @nonzero
-        loop _ in 0..rows:
-            dp.stream_fill(col, 32)
-            dp = dp.byte_add(stride_bytes)
-
-@inline
-fn fill_rows_32(dp_in: Ptr[u32], stride_bytes: u64, rows: u32, col: u32):
-    unsafe:
-        mut dp = dp_in
-        @nonzero
-        loop _ in 0..rows:
-            dp.fill(col, 32)
-            dp = dp.byte_add(stride_bytes)
-
 fn fill_rows_small(dp_in: Ptr[u32], stride_bytes: u64, cw: u32, rows: u32, col: u32):
     unsafe:
         mut dp = dp_in
@@ -518,17 +448,6 @@ fn fill_rows_small(dp_in: Ptr[u32], stride_bytes: u64, cw: u32, rows: u32, col: 
             loop _ in 0..rows:
                 dp.fill(col, 1)
                 dp = dp.byte_add(stride_bytes)
-
-@inline
-fn flush_rows_32_stream(dp_in: Ptr[u32], sp_in: Ptr[u32], stride_bytes: u64, rows: u32):
-    unsafe:
-        mut dp = dp_in
-        mut sp = sp_in
-        @nonzero
-        loop _ in 0..rows:
-            dp.stream_from(sp, 32)
-            dp = dp.byte_add(stride_bytes)
-            sp = sp.byte_add(128)
 
 fn copy_rows_small_strided(dp_in: Ptr[u32], sp_in: Ptr[u32], dst_stride: u64, src_stride: u64, cw: u32, rows: u32):
     unsafe:
@@ -579,10 +498,10 @@ fn clamp_tile_box(
     mut ly1 = y1_in -% ty0
     if (pflags & 16) != 0:
         unsafe:
-            lx0 = max(lx0, (prims.clip_min_x.as_ptr().load_at(pi) as i32) -% tx0)
-            ly0 = max(ly0, (prims.clip_min_y.as_ptr().load_at(pi) as i32) -% ty0)
-            lx1 = min(lx1, (prims.clip_max_x.as_ptr().load_at(pi) as i32) -% tx0)
-            ly1 = min(ly1, (prims.clip_max_y.as_ptr().load_at(pi) as i32) -% ty0)
+            lx0 = max(lx0, (prims.clip_min_x.get_unchecked(pi) as i32) -% tx0)
+            ly0 = max(ly0, (prims.clip_min_y.get_unchecked(pi) as i32) -% ty0)
+            lx1 = min(lx1, (prims.clip_max_x.get_unchecked(pi) as i32) -% tx0)
+            ly1 = min(ly1, (prims.clip_max_y.get_unchecked(pi) as i32) -% ty0)
     return (
         max(lx0, 0 as i32),
         max(ly0, 0 as i32),
@@ -625,31 +544,28 @@ fn cpu_raster_tile_prims(
         mut bi = bi_in
         loop bi < end:
             pi = tprims_ptr.load_at(bi) as u64
+            assert(pi < prims.count)
             bi = bi +% 1
-            pflags = prims.prim_flags.as_ptr().load_at(pi) as u32
-            pcol = prims.color.as_ptr().load_at(pi)
+            pflags = prims.prim_flags.get_unchecked(pi) as u32
+            pcol = prims.color.get_unchecked(pi)
+            px = prims.x.get_unchecked(pi)
+            py = prims.y.get_unchecked(pi)
+            pw = prims.w.get_unchecked(pi)
+            ph = prims.h.get_unchecked(pi)
 
             if (pflags & 8) != 0:
-                px = prims.x.as_ptr().load_at(pi)
-                py = prims.y.as_ptr().load_at(pi)
-                pw = prims.w.as_ptr().load_at(pi)
-                ph = prims.h.as_ptr().load_at(pi)
                 lx0, ly0, lx1, ly1 = clamp_tile_box(px as i32, py as i32, (px + pw) as i32, (py + ph) as i32, tx0_i, ty0_i, pflags, prims, pi)
                 if lx1 > lx0 && ly1 > ly0 && atlas.len >= 262144:
                     lbox = (lx0 as u32) | ((ly0 as u32) << 8) | ((lx1 as u32) << 16) | ((ly1 as u32) << 24)
-                    pmeta = prims.meta_packed.as_ptr().load_at(pi)
+                    pmeta = prims.meta_packed.get_unchecked(pi)
                     cpu_blend_glyph_tile(tile, atlas, lbox, tile_xy, px as i32, py as i32, pmeta, pcol)
                 continue
 
-            pbw = prims.border_w.as_ptr().load_at(pi)
-            if (pcol >> 24) == 0 && (pbw == 0.0 || (prims.border_color.as_ptr().load_at(pi) >> 24) == 0):
+            pbw = prims.border_w.get_unchecked(pi)
+            if (pcol >> 24) == 0 && (pbw == 0.0 || (prims.border_color.get_unchecked(pi) >> 24) == 0):
                 continue
 
-            pradii = prims.radii_packed.as_ptr().load_at(pi)
-            px = prims.x.as_ptr().load_at(pi)
-            py = prims.y.as_ptr().load_at(pi)
-            pw = prims.w.as_ptr().load_at(pi)
-            ph = prims.h.as_ptr().load_at(pi)
+            pradii = prims.radii_packed.get_unchecked(pi)
 
             # Fast path: integer-aligned opaque sharp rect -> 100% SIMD fill, zero SDF calls
             if pradii == 0 && pbw == 0.0 && (pcol >> 24) == 255:
@@ -664,7 +580,7 @@ fn cpu_raster_tile_prims(
                         rh = (fly1 -% fly0) as u32
                         rp = tile_ptr.add((((fly0 as u32) << 5) +% (flx0 as u32)) as u64)
                         if rw == 32:
-                            fill_rows_32(rp, 128, rh, pcol)
+                            rp.fill_rows(pcol, 32, rh, 32)
                         else:
                             fill_rows_small(rp, 128, rw, rh, pcol)
                     continue
@@ -672,8 +588,20 @@ fn cpu_raster_tile_prims(
             lx0, ly0, lx1, ly1 = clamp_tile_box((px - 1.0) as i32, (py - 1.0) as i32, (px + pw + 1.0) as i32, (py + ph + 1.0) as i32, tx0_i, ty0_i, pflags, prims, pi)
             if lx1 > lx0 && ly1 > ly0:
                 lbox = (lx0 as u32) | ((ly0 as u32) << 8) | ((lx1 as u32) << 16) | ((ly1 as u32) << 24)
-                pbcol = prims.border_color.as_ptr().load_at(pi)
+                pbcol = prims.border_color.get_unchecked(pi)
                 cpu_raster_rounded_rect_tile(tile, lbox, tile_xy, px, py, pw, ph, pcol, pbcol, pbw, pradii)
+
+# Normal damage extraction visits set bits in order. Debug heat tiles may be appended out of order.
+fn cpu_dirty_start(ids: [u32], key: u32) -> u64:
+    mut lo: u64 = 0
+    mut hi = ids.len
+    loop lo < hi:
+        mid = (lo +% hi) >> 1
+        if ids[mid] < key:
+            lo = mid +% 1
+        else:
+            hi = mid
+    return lo
 
 # Horizontal tile-row band rasterizer (`ty in [band_ty0, band_ty1)`).
 # `out` is the disjoint framebuffer slice starting at pixel row `band_ty0 * 32` with height `band_h`.
@@ -691,14 +619,23 @@ fn cpu_render_tile_band(
     atlas: [u32],
 ):
     cols = g.cols
-    num_tiles = g.num_tiles as u64
-    if g.dirty_list.len == 0 || cols == 0 || band_ty0 >= band_ty1 || tile.len < 1024 || out.len < mul_wide(w_u32, band_h) || g.tile_offs.len < num_tiles || g.tile_counts.len < num_tiles || (debug_dmg && g.tile_heat.len < num_tiles):
+    if g.dirty_list.len == 0 || cols == 0 || band_ty0 >= band_ty1:
+        return
+    if tile.len < 1024 || out.len < mul_wide(w_u32, band_h):
         return
     band_rows = band_ty1 -% band_ty0
     stride_bytes = (w_u32 as u64) << 2
+    ids = g.dirty_list.as_slice()
+    mut first: u64 = 0
+    mut last = ids.len
+    if !debug_dmg:
+        if band_ty0 != 0:
+            first = cpu_dirty_start(ids, band_ty0 * cols)
+        if band_ty1 < g.rows:
+            last = cpu_dirty_start(ids, band_ty1 * cols)
     unsafe:
         out_ptr = out.as_mut_ptr()
-        loop tidx in g.dirty_list.as_slice():
+        loop tidx in ids[first..last]:
             ty, tx = divmod_unchecked(tidx, cols)
             rel_ty = ty -% band_ty0
             if rel_ty >= band_rows:
@@ -706,60 +643,63 @@ fn cpu_render_tile_band(
             tile_x0 = tx << 5
             tile_y0 = ty << 5
             local_y0 = rel_ty << 5
-            if tile_x0 >= w_u32 || local_y0 >= band_h:
+            if tile_x0 >= w_u32:
+                continue
+            if local_y0 >= band_h:
                 continue
             cw = min(w_u32 -% tile_x0, 32 as u32)
             ch = min(band_h -% local_y0, 32 as u32)
             dp = out_ptr.add(madd_wide(local_y0, w_u32, tile_x0))
 
             tidx_u = tidx as u64
-            mut bi = g.tile_offs.as_ptr().load_at(tidx_u) as u64
-            end = g.tile_counts.as_ptr().load_at(tidx_u) as u64
+            mut bi = g.tile_offs[tidx_u] as u64
+            end = g.tile_counts[tidx_u] as u64
 
             # Direct-to-framebuffer fast path: empty tile OR single opaque sharp full-tile rect
             mut clear_col = bg
-            mut is_direct = bi == end && !debug_dmg
-            if !is_direct && bi < end:
+            if bi < end:
+                assert(end <= g.tile_prims.len)
                 p0 = g.tile_prims.as_ptr().load_at(bi) as u64
-                p0_fl = prims.prim_flags.as_ptr().load_at(p0) as u32
-                p0_r = prims.radii_packed.as_ptr().load_at(p0)
-                p0_bw = prims.border_w.as_ptr().load_at(p0)
-                p0_col = prims.color.as_ptr().load_at(p0)
+                assert(p0 < prims.count)
+                p0_fl = prims.prim_flags.get_unchecked(p0) as u32
+                p0_r = prims.radii_packed.get_unchecked(p0)
+                p0_bw = prims.border_w.get_unchecked(p0)
+                p0_col = prims.color.get_unchecked(p0)
                 if ((p0_fl & 24) | p0_r) == 0 && p0_bw == 0.0 && (p0_col >> 24) == 255:
                     tx0_f = tile_x0 as f32
                     ty0_f = tile_y0 as f32
-                    p0_x = prims.x.as_ptr().load_at(p0)
-                    p0_y = prims.y.as_ptr().load_at(p0)
-                    if p0_x <= tx0_f && p0_y <= ty0_f && (p0_x + prims.w.as_ptr().load_at(p0)) >= tx0_f + 32.0 && (p0_y + prims.h.as_ptr().load_at(p0)) >= ty0_f + 32.0:
+                    p0_x = prims.x.get_unchecked(p0)
+                    p0_y = prims.y.get_unchecked(p0)
+                    if p0_x <= tx0_f && p0_y <= ty0_f && (p0_x + prims.w.get_unchecked(p0)) >= tx0_f + 32.0 && (p0_y + prims.h.get_unchecked(p0)) >= ty0_f + 32.0:
                         bi = bi +% 1
                         clear_col = p0_col
-                        if bi == end && !debug_dmg:
-                            is_direct = true
 
-            if is_direct:
+            if bi == end && !debug_dmg:
                 if cw == 32:
-                    fill_rows_32_stream(dp, stride_bytes, ch, clear_col)
+                    dp.stream_fill_rows(clear_col, 32, ch, w_u32)
                 else:
                     @cold
                     fill_rows_small(dp, stride_bytes, cw, ch, clear_col)
                 continue
 
             tile_ptr = tile.as_mut_ptr()
-            fill_rows_32(tile_ptr, 128, 32, clear_col)
+            tile_ptr.fill(clear_col, 1024)
             if bi < end:
                 cpu_raster_tile_prims(tile, tile_x0, tile_y0, bi, end, g.tile_prims.as_ptr(), prims, atlas)
 
             if debug_dmg:
                 @cold
-                cpu_overlay_debug_damage(tile, g.tile_heat.as_ptr().load_at(tidx_u))
+                cpu_overlay_debug_damage(tile, g.tile_heat[tidx_u])
 
             if cw == 32:
-                flush_rows_32_stream(dp, tile_ptr, stride_bytes, ch)
+                dp.stream_copy_rows_from(tile_ptr, 32, ch, w_u32, 32)
             else:
                 @cold
                 copy_rows_small_strided(dp, tile_ptr, stride_bytes, 128, cw, ch)
 
-# Rasterizes all dirty 32x32 tiles into `r.pixels` using 100% safe adaptive single-threaded / 4-core parallel SIMD.
+        simd_stream_fence()
+
+# Rasterizes all dirty 32x32 tiles into `r.pixels` using one or four workers.
 # Returns the number of tiles rasterized (0 on idle frames).
 fn cpu_render_dirty_tiles_with_atlas(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim], atlas: [u32]) -> u32:
     if g.dirty_list.len == 0:
@@ -823,49 +763,6 @@ fn cpu_render_into(out: mut [u32], scratch: mut [u32], bg: u32, g: TileGrid, pri
 
     return dirty_cnt as u32
 
-@inline
-fn copy_rows_32_stream(dp_in: Ptr[u32], sp_in: Ptr[u32], stride_bytes: u64, rows: u32):
-    unsafe:
-        mut dp = dp_in
-        mut sp = sp_in
-        @nonzero
-        loop _ in 0..rows:
-            dp.stream_from(sp, 32)
-            dp = dp.byte_add(stride_bytes)
-            sp = sp.byte_add(stride_bytes)
-
-@inline
-fn copy_rows_small(dp_in: Ptr[u32], sp_in: Ptr[u32], stride_bytes: u64, cw: u32, rows: u32):
-    unsafe:
-        mut dp = dp_in
-        mut sp = sp_in
-        bytes = (cw as u64) << 2
-        if bytes >= 16:
-            tail = bytes -% 16
-            @nonzero
-            loop _ in 0..rows:
-                mut off: u64 = 0
-                loop off < tail:
-                    dp.byte_add(off).copy_from(sp.byte_add(off), 4)
-                    off = off +% 16
-                dp.byte_add(tail).copy_from(sp.byte_add(tail), 4)
-                dp = dp.byte_add(stride_bytes)
-                sp = sp.byte_add(stride_bytes)
-        else if bytes >= 8:
-            tail = bytes -% 8
-            @nonzero
-            loop _ in 0..rows:
-                dp.copy_from(sp, 2)
-                dp.byte_add(tail).copy_from(sp.byte_add(tail), 2)
-                dp = dp.byte_add(stride_bytes)
-                sp = sp.byte_add(stride_bytes)
-        else:
-            @nonzero
-            loop _ in 0..rows:
-                dp.copy_from(sp, 1)
-                dp = dp.byte_add(stride_bytes)
-                sp = sp.byte_add(stride_bytes)
-
 # Copies ONLY dirty 32x32 tiles from `src` to `dst` (e.g. persistent IOSurface framebuffer).
 # O(D * 4 KiB) instead of O(W * H * 4 B) full-screen blit.
 fn cpu_copy_dirty_tiles(dst: mut [u32], src: [u32], g: TileGrid):
@@ -893,7 +790,8 @@ fn cpu_copy_dirty_tiles(dst: mut [u32], src: [u32], g: TileGrid):
             dp = dst_base.add(off)
             sp = src_base.add(off)
             if cw == 32:
-                copy_rows_32_stream(dp, sp, stride_bytes, ch)
+                dp.stream_copy_rows_from(sp, 32, ch, w, w)
             else:
                 @cold
-                copy_rows_small(dp, sp, stride_bytes, cw, ch)
+                copy_rows_small_strided(dp, sp, stride_bytes, stride_bytes, cw, ch)
+        simd_stream_fence()

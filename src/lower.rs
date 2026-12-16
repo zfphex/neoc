@@ -7667,12 +7667,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.ir.push_inst(self.cur_bb, ir_ty, iop)
     }
 
-    fn emit_bounds_checked_elem_ptr(
-        &mut self,
-        slice_or_vec_ptr: ValueId,
-        idx_u64: ValueId,
-        elem_ty: TypeId,
-    ) -> ValueId {
+    fn checked_data_ptr(&mut self, slice_or_vec_ptr: ValueId, idx_u64: ValueId) -> ValueId {
         let data_ptr = self.ir.push_inst(
             self.cur_bb,
             IrType::Ptr,
@@ -7716,15 +7711,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.cur_bb = ok_bb;
             self.ir.begin_block(ok_bb);
         }
+        data_ptr
+    }
+
+    fn emit_bounds_checked_elem_ptr(&mut self, header: ValueId, idx_u64: ValueId, elem_ty: TypeId) -> ValueId {
+        let data_ptr = self.checked_data_ptr(header, idx_u64);
         let esz = self.tmeta(elem_ty).size.max(1) as i64;
-        let esz_v = self
-            .ir
-            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
-        let off = self
-            .ir
-            .push_inst(self.cur_bb, IrType::I64, Op::Mul(idx_u64, esz_v));
-        self.ir
-            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(data_ptr, off))
+        let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+        let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(idx_u64, esz_v));
+        self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(data_ptr, off))
     }
 
     fn emit_array_bounds_checked_elem_ptr(
@@ -9279,6 +9274,57 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
+    // Fixed-width strided kernels. Keep the broadcast and byte strides outside the loop.
+    fn lower_rows(&mut self, dst: ValueId, src: ValueId, elem: TypeId, width: u32,
+                  rows: ValueId, dst_stride: ValueId, src_stride: Option<ValueId>, stream: bool) {
+        if width == 0 { return; }
+        let size = self.tmeta(elem).size;
+        let bytes = size * width;
+        let vec_bytes = self.index.target_simd_bytes as u8;
+        let val = if src_stride.is_none() && size == 4 && bytes >= 16 {
+            let ty = if vec_bytes >= 32 && bytes >= 32 {
+                IrType::V256(if self.scalar_ty(elem).is_float() { V256Lane::F32x8 } else { V256Lane::I32x8 })
+            } else {
+                IrType::V128(if self.scalar_ty(elem).is_float() { V128Lane::F32x4 } else { V128Lane::I32x4 })
+            };
+            self.ir.push_inst(self.cur_bb, ty, Op::VSplat(src))
+        } else { src };
+        let mut stride = |v| {
+            let wide = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(v));
+            let shift = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(size.trailing_zeros() as i64));
+            self.ir.push_inst(self.cur_bb, IrType::I64, Op::Shl(wide, shift))
+        };
+        let ds = stride(dst_stride);
+        let ss = src_stride.map(stride);
+        let n = if ss.is_some() { 3 } else { 2 };
+        let body = self.ir.create_block(&[IrType::I32, IrType::Ptr, IrType::Ptr][..n]);
+        let done = self.ir.create_block(&[]);
+        let args = self.ir.push_args(&[rows, dst, src][..n]);
+        let zero = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0));
+        let cond = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, rows, zero));
+        self.ir.set_term(self.cur_bb, Term::BrIf { cond, then_bb: body, then_args: args, else_bb: done, else_args: ArgRange::EMPTY });
+        self.cur_bb = body;
+        self.ir.begin_block(body);
+        let left = self.ir.block_param(body, 0);
+        let dst = self.ir.block_param(body, 1);
+        let next_src = if let Some(ss) = ss {
+            let src = self.ir.block_param(body, 2);
+            self.ir.push_inst(body, IrType::Void, Op::MemCopyFixed { dst, src, size: bytes, stream, vec_bytes });
+            self.ir.push_inst(body, IrType::Ptr, Op::Add(src, ss))
+        } else {
+            self.ir.push_inst(body, IrType::Void, Op::MemFillFixed { dst, val, elem_size: size as u8, count: width, stream, vec_bytes });
+            src
+        };
+        let next_dst = self.ir.push_inst(body, IrType::Ptr, Op::Add(dst, ds));
+        let one = self.ir.push_inst(body, IrType::I32, Op::ConstInt(1));
+        let left = self.ir.push_inst(body, IrType::I32, Op::Sub(left, one));
+        let cond = self.ir.push_inst(body, IrType::I8, Op::ICmp(ICmpCond::Ne, left, zero));
+        let args = self.ir.push_args(&[left, next_dst, next_src][..n]);
+        self.ir.set_term(body, Term::BrIf { cond, then_bb: body, then_args: args, else_bb: done, else_args: ArgRange::EMPTY });
+        self.cur_bb = done;
+        self.ir.begin_block(done);
+    }
+
     fn lower_index(
         &mut self,
         _eid: ExprId,
@@ -9309,73 +9355,21 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
                 return dst_ptr;
             }
-            ResolvedField::TableCol {
-                col_idx, col_ty, ..
-            } => {
-                if let Some(tbl_expr) = self.table_or_view_root_expr(base) {
-                    let tbl_ptr = self.lower_expr(tbl_expr);
-                    let iv64 = self.coerce_index_u64(idx);
-                    self.emit_count_bounds_check(tbl_ptr, iv64);
-                    let col_ptr = self.emit_col_ptr(tbl_ptr, col_idx as usize, false);
-                    let esz = self.tmeta(col_ty).size.max(1) as i64;
-                    let esz_v = self
-                        .ir
-                        .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
-                    let off = self
-                        .ir
-                        .push_inst(self.cur_bb, IrType::I64, Op::Mul(iv64, esz_v));
-                    let eptr = self
-                        .ir
-                        .push_inst(self.cur_bb, IrType::Ptr, Op::Add(col_ptr, off));
-                    if !self.index.is_scalar_ir(col_ty) {
-                        return eptr;
+            ResolvedField::TableCol { col_idx, col_ty, .. }
+            | ResolvedField::ViewCol { col_idx, col_ty, .. } => {
+                if let Some(root) = self.table_or_view_root_expr(base) {
+                    let is_view = matches!(self.typed.field_targets[base.0 as usize], ResolvedField::ViewCol { .. });
+                    let owner = self.lower_expr(root);
+                    let index = self.coerce_index_u64(idx);
+                    self.emit_count_bounds_check(owner, index);
+                    let col = self.emit_col_ptr(owner, col_idx as usize, is_view);
+                    if self.typed.is_scalar_ir(self.index, col_ty) {
+                        return self.indexed_load(col, index, col_ty);
                     }
-                    return self.ir.push_inst(
-                        self.cur_bb,
-                        self.scalar_ty(col_ty),
-                        Op::Load {
-                            ptr: eptr,
-                            offset: 0,
-                        },
-                    );
-                }
-            }
-            ResolvedField::ViewCol {
-                col_idx, col_ty, ..
-            } => {
-                if let Some(view_expr) = self.table_or_view_root_expr(base) {
-                    let view_ptr = self.lower_expr(view_expr);
-                    let iv64 = self.coerce_index_u64(idx);
-                    self.emit_count_bounds_check(view_ptr, iv64);
-                    let col_ptr = self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::Ptr,
-                        Op::Load {
-                            ptr: view_ptr,
-                            offset: 8 + (col_idx as i32) * 8,
-                        },
-                    );
-                    let esz = self.tmeta(col_ty).size.max(1) as i64;
-                    let esz_v = self
-                        .ir
-                        .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
-                    let off = self
-                        .ir
-                        .push_inst(self.cur_bb, IrType::I64, Op::Mul(iv64, esz_v));
-                    let eptr = self
-                        .ir
-                        .push_inst(self.cur_bb, IrType::Ptr, Op::Add(col_ptr, off));
-                    if !self.index.is_scalar_ir(col_ty) {
-                        return eptr;
-                    }
-                    return self.ir.push_inst(
-                        self.cur_bb,
-                        self.scalar_ty(col_ty),
-                        Op::Load {
-                            ptr: eptr,
-                            offset: 0,
-                        },
-                    );
+                    let size = self.tmeta(col_ty).size.max(1) as i64;
+                    let size = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(size));
+                    let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(index, size));
+                    return self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(col, off));
                 }
             }
             _ => {}
@@ -9586,6 +9580,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         };
         let bptr = self.lower_expr(base);
         let iv64 = self.coerce_index_u64(idx);
+        if arr_len.is_none() && self.typed.is_scalar_ir(self.index, elem_ty) {
+            let data = self.checked_data_ptr(bptr, iv64);
+            return self.indexed_load(data, iv64, elem_ty);
+        }
         let eptr = if let Some(alen) = arr_len {
             self.emit_array_bounds_checked_elem_ptr(bptr, alen, iv64, elem_ty)
         } else {
@@ -9603,6 +9601,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         } else {
             eptr
         }
+    }
+
+    fn indexed_load(&mut self, base: ValueId, index: ValueId, ty: TypeId) -> ValueId {
+        let ty = self.scalar_ty(ty);
+        self.ir.push_inst(self.cur_bb, ty, Op::LoadIdx { base, index, scale: ty.byte_size() as u8 })
     }
 
     fn emit_table_gather_row(
@@ -10146,25 +10149,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
                 sp
             }
-            ResolvedCall::TableColAsPtr {
-                col_expr,
-                col_idx,
-                is_view,
-                ..
-            } => {
-                let root_expr = self.table_or_view_root_expr(col_expr).unwrap_or(col_expr);
-                let root_ptr = self.lower_expr(root_expr);
-                if is_view {
-                    self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::Ptr,
-                        Op::Load {
-                            ptr: root_ptr,
-                            offset: 8 + (col_idx as i32) * 8,
-                        },
-                    )
-                } else {
-                    self.emit_col_ptr(root_ptr, col_idx as usize, false)
+            ResolvedCall::TableColAccess { col_expr, col_idx, is_view, col_ty, index } => {
+                let root = self.table_or_view_root_expr(col_expr).unwrap_or(col_expr);
+                let owner = self.lower_expr(root);
+                let index = index.map(|idx| self.coerce_index_u64(idx));
+                let col = self.emit_col_ptr(owner, col_idx as usize, is_view);
+                match index {
+                    Some(idx) => self.indexed_load(col, idx, col_ty),
+                    None => col,
                 }
             }
             ResolvedCall::ColReduce {
@@ -11256,24 +11248,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     PtrOp::LoadAt => {
                         let idx = self.lower_expr(call_args[0].expr);
                         let idx64 = self.coerce_value(idx, TypeId::U64);
-                        let lt = self.scalar_ty(elem_ty);
-                        let esz = self.tmeta(elem_ty).size.max(1);
-                        if matches!(esz, 1 | 2 | 4 | 8) {
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                lt,
-                                Op::LoadIdx {
-                                    base: pv,
-                                    index: idx64,
-                                    scale: esz as u8,
-                                },
-                            )
-                        } else {
-                            let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz as i64));
-                            let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(idx64, esz_v));
-                            let addr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(pv, off));
-                            self.ir.push_inst(self.cur_bb, lt, Op::Load { ptr: addr, offset: 0 })
-                        }
+                        self.indexed_load(pv, idx64, elem_ty)
                     }
                     PtrOp::StoreAt => {
                         let idx = self.lower_expr(call_args[0].expr);
@@ -11299,14 +11274,34 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                         ValueId::NONE
                     }
+                    PtrOp::Rows { width, copy, stream } => {
+                        let src = self.lower_expr(call_args[0].expr);
+                        let rows = self.lower_expr(call_args[2].expr);
+                        let ds = self.lower_expr(call_args[3].expr);
+                        let ss = copy.then(|| self.lower_expr(call_args[4].expr));
+                        self.lower_rows(pv, src, elem_ty, width, rows, ds, ss, stream);
+                        ValueId::NONE
+                    }
                     PtrOp::Fill { count, stream } => {
                         let val = self.lower_expr(call_args[0].expr);
                         let esz = self.tmeta(elem_ty).size.max(1) as u8;
+                        let chunk = 128 / esz as u32;
+                        let mut dst = pv;
+                        let mut count = count;
+                        if count > chunk {
+                            let rows = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt((count / chunk) as i64));
+                            let stride = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(chunk as i64));
+                            self.lower_rows(dst, val, elem_ty, chunk, rows, stride, None, stream);
+                            let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt((count / chunk * 128) as i64));
+                            dst = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(dst, off));
+                            count %= chunk;
+                            if count == 0 { return ValueId::NONE; }
+                        }
                         self.ir.push_inst(
                             self.cur_bb,
                             IrType::Void,
                             Op::MemFillFixed {
-                                dst: pv,
+                                dst,
                                 val,
                                 elem_size: esz,
                                 count,

@@ -5023,6 +5023,51 @@ fn main():
 }
 
 #[test]
+fn strided_rows_and_large_fill() {
+    let src = r#"
+fn paint(dst: mut [u32], col: u32, rows: u32):
+    unsafe:
+        dst.as_mut_ptr().stream_fill_rows(col, 32, rows, 35)
+        simd_stream_fence()
+
+fn main() -> i32:
+    mut src: [u32, 70] = splat(0)
+    mut dst: [u32, 72] = splat(9)
+    mut wide: [f64, 1024] = splat(0.0)
+    paint(src.as_mut_slice(), 7, 2)
+    unsafe:
+        d = dst.as_mut_slice().as_mut_ptr()
+        d.copy_rows_from(src.as_slice().as_ptr(), 32, 2, 36, 35)
+        d.fill_rows(1, 32, 0, 36)
+        d.fill_rows(1, 0, 2, 36)
+        wide.as_mut_slice().as_mut_ptr().fill(3.0, 1023)
+    assert(wide[0] == 3.0 && wide[700] == 3.0 && wide[1022] == 3.0 && wide[1023] == 0.0)
+    assert(src[32] == 0 && src[67] == 0)
+    assert(dst[0] == 7 && dst[31] == 7 && dst[32] == 9 && dst[35] == 9)
+    assert(dst[36] == 7 && dst[67] == 7 && dst[68] == 9)
+    return 42
+"#;
+    verify_differential_i32(src, 42);
+    for (target, width, store) in [
+        (TargetArch::AArch64, 16, "stnp q"),
+        (TargetArch::X86_64, 16, "movntdq"),
+        (TargetArch::X86_64, 32, "vmovntdq"),
+    ] {
+        let opts = CompileOptions { target, target_simd_bytes: width, emit_asm: true, ..CompileOptions::default() };
+        let prog = compile_source("rows.neo", src, opts).unwrap();
+        let (_, asm) = prog.asm_funcs.iter().find(|(name, _)| name == "paint").unwrap();
+        assert_eq!(asm.matches(store).count(), if width == 16 && target == TargetArch::X86_64 { 8 } else { 4 }, "{asm}");
+        if target == TargetArch::AArch64 {
+            let body = &asm[asm.find(store).unwrap()..asm.rfind("cbnz").unwrap()];
+            assert_eq!(asm.matches("dup ").count(), 1);
+            assert!(!body.contains("[sp") && !body.contains("cmp "), "{asm}");
+        } else {
+            assert_eq!(asm.matches("sfence").count(), 1);
+        }
+    }
+}
+
+#[test]
 fn test_bit_intrinsics_unfenced_stream_and_simd_unroll() {
     use neoc::driver::compile_source_with_ir;
     use neoc::ir::{Op, interp_program_with_rodata};

@@ -1348,23 +1348,7 @@ fn hover_from_resolved_call(
         ),
         ResolvedCall::PtrMethod { elem_ty, op, .. } => {
             let t = format_type(index, Some(typed), elem_ty);
-            let sig = match op {
-                crate::sema::PtrOp::Add => format!("unsafe fn Ptr[{t}].add(self, offset: u64) -> Ptr[{t}]"),
-                crate::sema::PtrOp::ByteAdd => format!("unsafe fn Ptr[{t}].byte_add(self, bytes: u64) -> Ptr[{t}]"),
-                crate::sema::PtrOp::Load => format!("unsafe fn Ptr[{t}].load(self) -> {t}"),
-                crate::sema::PtrOp::Store => format!("unsafe fn Ptr[{t}].store(self, val: {t})"),
-                crate::sema::PtrOp::LoadAt => format!("unsafe fn Ptr[{t}].load_at(self, idx: u64) -> {t}"),
-                crate::sema::PtrOp::StoreAt => format!("unsafe fn Ptr[{t}].store_at(self, idx: u64, val: {t})"),
-                crate::sema::PtrOp::CopyFrom { count, stream } => {
-                    let m = if stream { "stream_from" } else { "copy_from" };
-                    format!("unsafe fn Ptr[{t}].{m}(self, src: Ptr[{t}], {count})")
-                }
-                crate::sema::PtrOp::Fill { count, stream } => {
-                    let m = if stream { "stream_fill" } else { "fill" };
-                    format!("unsafe fn Ptr[{t}].{m}(self, val: {t}, {count})")
-                }
-            };
-            Some(format!("```neolang\n{sig}\n```"))
+            Some(format!("```neolang\nunsafe {}\n```", op.signature(&t)))
         }
         ResolvedCall::SliceFromRawParts { is_mut } => Some(if is_mut {
             "```neolang\nunsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]\n```".into()
@@ -1592,9 +1576,10 @@ fn hover_from_resolved_call(
             let et = format_type(index, Some(typed), elem_ty);
             Some(format!("```neolang\nfn Soa[{et}, {len}].store(self, dst: mut [{et}])\n```"))
         }
-        ResolvedCall::TableColAsPtr { col_ty, .. } => {
+        ResolvedCall::TableColAccess { col_ty, index: idx, .. } => {
             let ct = format_type(index, Some(typed), col_ty);
-            Some(format!("```neolang\nunsafe fn col.as_ptr(self) -> Ptr[{ct}]\n```"))
+            let sig = if idx.is_some() { format!("get_unchecked(self, idx: u64) -> {ct}") } else { format!("as_ptr(self) -> Ptr[{ct}]") };
+            Some(format!("```neolang\nunsafe fn col.{sig}\n```"))
         }
     }
 }
