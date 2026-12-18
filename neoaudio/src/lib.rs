@@ -38,12 +38,15 @@ pub struct DeviceInfo {
 /// `out` points to `total_samples` interleaved `f32` samples.
 pub type RawCallback = extern "C" fn(ctx: *mut c_void, out: *mut f32, total_samples: usize);
 
+#[repr(align(128))]
+struct CachePadded<T>(T);
+
 /// Lock-free SPSC ring buffer of interleaved `f32` samples with race-free producer flush.
 pub(crate) struct SampleRing {
     buf: Box<[UnsafeCell<f32>]>,
     mask: usize,
-    head: AtomicUsize,
-    tail: AtomicUsize,
+    head: CachePadded<AtomicUsize>,
+    tail: CachePadded<AtomicUsize>,
     flush_to: AtomicUsize,
     flush_gen: AtomicU32,
     local_flush_gen: UnsafeCell<u32>,
@@ -62,8 +65,8 @@ impl SampleRing {
         Self {
             buf: v.into_boxed_slice(),
             mask: cap - 1,
-            head: AtomicUsize::new(0),
-            tail: AtomicUsize::new(0),
+            head: CachePadded(AtomicUsize::new(0)),
+            tail: CachePadded(AtomicUsize::new(0)),
             flush_to: AtomicUsize::new(0),
             flush_gen: AtomicU32::new(0),
             local_flush_gen: UnsafeCell::new(0),
@@ -77,8 +80,8 @@ impl SampleRing {
 
     #[inline]
     pub fn buffered(&self) -> usize {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
         tail.wrapping_sub(head)
     }
 
@@ -90,8 +93,8 @@ impl SampleRing {
     /// Producer side: pushes as many interleaved `f32` samples as fit, returning the count written.
     #[inline]
     pub fn write(&self, src: &[f32]) -> usize {
-        let tail = self.tail.load(Ordering::Relaxed);
-        let head = self.head.load(Ordering::Acquire);
+        let tail = self.tail.0.load(Ordering::Relaxed);
+        let head = self.head.0.load(Ordering::Acquire);
         let cap = self.capacity();
         let free = cap.saturating_sub(tail.wrapping_sub(head));
         let n = src.len().min(free);
@@ -107,7 +110,7 @@ impl SampleRing {
                 std::ptr::copy_nonoverlapping(src.as_ptr().add(first), base, n - first);
             }
         }
-        self.tail.store(tail.wrapping_add(n), Ordering::Release);
+        self.tail.0.store(tail.wrapping_add(n), Ordering::Release);
         n
     }
 
@@ -115,7 +118,7 @@ impl SampleRing {
     /// audio thread, without discarding samples written after this call.
     #[inline]
     pub fn flush(&self) {
-        let t = self.tail.load(Ordering::Relaxed);
+        let t = self.tail.0.load(Ordering::Relaxed);
         self.flush_to.store(t, Ordering::Release);
         self.flush_gen.fetch_add(1, Ordering::Release);
     }
@@ -124,8 +127,8 @@ impl SampleRing {
     /// and zero-fills any remaining underrun samples. Returns the number of samples read.
     #[inline]
     pub fn read_scaled(&self, dst: &mut [f32], gain: f32) -> usize {
-        let mut head = self.head.load(Ordering::Relaxed);
-        let tail = self.tail.load(Ordering::Acquire);
+        let mut head = self.head.0.load(Ordering::Relaxed);
+        let tail = self.tail.0.load(Ordering::Acquire);
 
         // Apply any pending producer flush up to `flush_to`.
         let flush_gen = self.flush_gen.load(Ordering::Acquire);
@@ -160,7 +163,7 @@ impl SampleRing {
         if n < dst.len() {
             dst[n..].fill(0.0);
         }
-        self.head.store(head, Ordering::Release);
+        self.head.0.store(head, Ordering::Release);
         n
     }
 }
@@ -383,6 +386,10 @@ impl AudioOutput {
 
     /// Blocks until at least `min_samples` are writable in the ring buffer or `timeout_ms` elapses.
     /// Returns `true` if space is available, `false` on timeout or shutdown.
+    ///
+    /// Uses a single-shot coalesced sleep computed from the exact sample drain rate rather than
+    /// a fixed 2 ms polling loop, allowing deep CPU idle states (CC6 on Zen 3, cluster gating on
+    /// Apple Silicon) while keeping the real-time audio callback 100% syscall-free.
     pub fn wait_writable(&self, min_samples: usize, timeout_ms: i32) -> bool {
         let target = min_samples.min(self.shared.ring.capacity());
         if self.shared.ring.writable() >= target {
@@ -393,16 +400,39 @@ impl AudioOutput {
         } else {
             None
         };
+        let samples_per_sec =
+            (self.shared.sample_rate.max(1) as u64) * (self.shared.channels.max(1) as u64);
         while !self.shared.shutdown.load(Ordering::Relaxed) {
-            if self.shared.ring.writable() >= target {
+            let writable = self.shared.ring.writable();
+            if writable >= target {
                 return true;
             }
-            if let Some(dl) = deadline {
-                if Instant::now() >= dl {
+            let now = Instant::now();
+            let remaining = if let Some(dl) = deadline {
+                if now >= dl {
                     return false;
                 }
+                Some(dl.duration_since(now))
+            } else {
+                None
+            };
+
+            let mut sleep_dur = if self.shared.paused.load(Ordering::Relaxed) {
+                Duration::from_millis(10)
+            } else {
+                let needed = (target - writable) as u64;
+                // Expected drain duration in microseconds, minus a 1 ms wake-jitter margin.
+                let drain_us = needed.saturating_mul(1_000_000) / samples_per_sec;
+                let coalesced_us = drain_us.saturating_sub(1_000).clamp(1_000, 50_000);
+                Duration::from_micros(coalesced_us)
+            };
+
+            if let Some(rem) = remaining {
+                if sleep_dur > rem {
+                    sleep_dur = rem;
+                }
             }
-            std::thread::sleep(Duration::from_millis(2));
+            std::thread::sleep(sleep_dur);
         }
         false
     }

@@ -6196,6 +6196,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 self.out.expr_moves[eid.0 as usize] = true;
             }
+        } else if matches!(self.ast.expr(eid).kind, ExprKind::Field(..)) {
+            let ty = self.out.expr_types[eid.0 as usize];
+            if !self.tmeta(ty).is_copy {
+                if self.out.expr_moves.is_empty() {
+                    self.out.expr_moves.resize(self.ast.exprs.len(), false);
+                }
+                self.out.expr_moves[eid.0 as usize] = true;
+            }
         }
     }
 

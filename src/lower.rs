@@ -8253,22 +8253,66 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             ResolvedField::StructField { offset, field_ty } => {
                 let bptr = self.lower_expr(base);
+                let is_move_non_copy =
+                    self.typed.is_expr_move(eid) && !self.tmeta(field_ty).is_copy;
                 if self.typed.is_scalar_ir(self.index, field_ty) {
                     let ir_ty = self.scalar_ty(field_ty);
-                    self.ir.push_inst(
+                    let v = self.ir.push_inst(
                         self.cur_bb,
                         ir_ty,
                         Op::Load {
                             ptr: bptr,
                             offset: offset as i32,
                         },
-                    )
+                    );
+                    if is_move_non_copy {
+                        let zero = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(0));
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: bptr,
+                                offset: offset as i32,
+                                val: zero,
+                            },
+                        );
+                    }
+                    v
                 } else {
                     let off_v =
                         self.ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(offset as i64));
-                    self.ir
-                        .push_inst(self.cur_bb, IrType::Ptr, Op::Add(bptr, off_v))
+                    let src_ptr = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::Ptr, Op::Add(bptr, off_v));
+                    if is_move_non_copy {
+                        let m = self.tmeta(field_ty);
+                        let sz = m.size.max(1);
+                        let slot = self.ir.new_slot(sz, m.align);
+                        let dst_ptr = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Memcpy {
+                                dst: dst_ptr,
+                                src: src_ptr,
+                                size: sz,
+                            },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::MemZero {
+                                dst: src_ptr,
+                                size: sz,
+                            },
+                        );
+                        dst_ptr
+                    } else {
+                        src_ptr
+                    }
                 }
             }
             ResolvedField::TableCount => {

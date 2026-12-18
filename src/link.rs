@@ -2692,6 +2692,7 @@ pub fn link_macho_static(
             cmd.args(["-framework", "AppKit"])
                 .args(["-framework", "CoreGraphics"])
                 .args(["-framework", "CoreVideo"])
+                .args(["-framework", "IOSurface"])
                 .args(["-framework", "CoreFoundation"]);
         }
         if needs_audio {

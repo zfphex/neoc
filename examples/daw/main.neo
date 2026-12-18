@@ -1,0 +1,291 @@
+# NeoDAW — Minimal Ableton-Inspired Arrangement DAW in Pure NeoLang
+# Run:
+#   neoc run examples/daw/main.neo --profile=native
+# Or pass .wav / .flac files as arguments:
+#   neoc run examples/daw/main.neo --profile=native -- kick.wav bass.flac
+
+use ui
+use window
+use file
+use math
+use audio_data
+use wav
+use flac
+use dsp
+use engine
+use ui_daw
+
+fn load_audio_file(path: str) -> Option[AudioAsset]:
+    bytes = match read_bytes(path):
+        Result.Ok(b): b
+        Result.Err(_): return Option.None
+    sl = bytes.as_slice()
+    if sl.len < 4:
+        return Option.None
+    # Detect magic: "fLaC" vs "RIFF"
+    if sl[0] == 102 && sl[1] == 76 && sl[2] == 97 && sl[3] == 67:
+        return match decode_flac(sl, path):
+            Result.Ok(a): Option.Some(resample_asset(own a, SAMPLE_RATE))
+            Result.Err(_): Option.None
+    else:
+        return match decode_wav(sl, path):
+            Result.Ok(a): Option.Some(resample_asset(own a, SAMPLE_RATE))
+            Result.Err(_): Option.None
+
+fn build_demo_project(bpm: f32) -> (EngineInit, DawUiState):
+    mut eng_assets = Vec[EngineAsset]()
+    mut ui_assets = Vec[UiAssetView]()
+    mut track_names = Vec[String]()
+    mut eng_tracks = Vec[TrackParam]()
+    mut ui_tracks = Vec[TrackParam]()
+    mut eng_clips = Vec[ClipData]()
+    mut ui_clips = Vec[ClipData]()
+
+    colors: [u32, 4] = [0xFF5EC2F2, 0xFF9C7CF4, 0xFFF29B4B, 0xFF5CE09B]
+    spb = ((SAMPLE_RATE as f64) * 60.0 / (bpm as f64)) as u64
+    spbar = spb * 4
+
+    argc = arg_count()
+    if argc > 1:
+        mut a_i: i64 = 1
+        mut tid: i32 = 0
+        loop a_i < argc && tid < MAX_TRACKS:
+            path_opt = arg(a_i)
+            if path_opt is Some(p):
+                loaded = load_audio_file(p.as_str())
+                if loaded is Some(asset):
+                    nf = asset.num_frames
+                    (ea, uv) = split_asset_for_threads(own asset)
+                    col = colors[(tid as u64) & 3]
+                    eng_assets.push(own ea)
+                    ui_assets.push(own uv)
+                    track_names.push(format("Track %", tid + 1))
+                    tp = TrackParam(gain: 0.85, pan: 0.0, color: col, ..default)
+                    eng_tracks.push(tp)
+                    ui_tracks.push(tp)
+                    cl = ClipData(
+                        track_id: tid,
+                        asset_id: tid,
+                        start_frame: 0,
+                        len_frames: nf,
+                        offset_frames: 0,
+                        gain: 1.0,
+                        fade_in: 64,
+                        fade_out: 64,
+                        color: col,
+                    )
+                    eng_clips.push(cl)
+                    ui_clips.push(cl)
+                    tid += 1
+            a_i += 1
+
+    # Default 4-track musical arrangement (WAV + FLAC decoded on startup)
+    if eng_assets.len == 0:
+        a0 = synth_drums_asset(bpm)
+        a1 = synth_bass_asset(bpm)
+        a2 = synth_chords_asset(bpm)
+        a3 = synth_arp_asset(bpm)
+
+        nf0 = a0.num_frames
+        nf1 = a1.num_frames
+        nf2 = a2.num_frames
+        nf3 = a3.num_frames
+
+        (ea0, uv0) = split_asset_for_threads(own a0)
+        (ea1, uv1) = split_asset_for_threads(own a1)
+        (ea2, uv2) = split_asset_for_threads(own a2)
+        (ea3, uv3) = split_asset_for_threads(own a3)
+
+        eng_assets.push(own ea0)
+        eng_assets.push(own ea1)
+        eng_assets.push(own ea2)
+        eng_assets.push(own ea3)
+        ui_assets.push(own uv0)
+        ui_assets.push(own uv1)
+        ui_assets.push(own uv2)
+        ui_assets.push(own uv3)
+
+        track_names.push(String.from("1 Drums"))
+        track_names.push(String.from("2 Sub Bass"))
+        track_names.push(String.from("3 Warm Pad"))
+        track_names.push(String.from("4 Pluck Arp"))
+
+        t0 = TrackParam(gain: 0.90, pan: 0.0, color: colors[0], ..default)
+        t1 = TrackParam(gain: 0.85, pan: 0.0, color: colors[1], ..default)
+        t2 = TrackParam(gain: 0.80, pan: -0.1, color: colors[2], ..default)
+        t3 = TrackParam(gain: 0.72, pan: 0.15, color: colors[3], ..default)
+        eng_tracks.push(t0)
+        eng_tracks.push(t1)
+        eng_tracks.push(t2)
+        eng_tracks.push(t3)
+        ui_tracks.push(t0)
+        ui_tracks.push(t1)
+        ui_tracks.push(t2)
+        ui_tracks.push(t3)
+
+        # 4-bar arrangement with repeated 2-bar clips
+        c0 = ClipData(track_id: 0, asset_id: 0, start_frame: 0, len_frames: nf0, color: colors[0], ..default)
+        c1 = ClipData(track_id: 0, asset_id: 0, start_frame: spbar * 2, len_frames: nf0, color: colors[0], ..default)
+        c2 = ClipData(track_id: 1, asset_id: 1, start_frame: 0, len_frames: nf1, color: colors[1], ..default)
+        c3 = ClipData(track_id: 1, asset_id: 1, start_frame: spbar * 2, len_frames: nf1, color: colors[1], ..default)
+        c4 = ClipData(track_id: 2, asset_id: 2, start_frame: 0, len_frames: nf2, color: colors[2], ..default)
+        c5 = ClipData(track_id: 3, asset_id: 3, start_frame: spbar * 2, len_frames: nf3, color: colors[3], ..default)
+
+        eng_clips.push(c0)
+        eng_clips.push(c1)
+        eng_clips.push(c2)
+        eng_clips.push(c3)
+        eng_clips.push(c4)
+        eng_clips.push(c5)
+        ui_clips.push(c0)
+        ui_clips.push(c1)
+        ui_clips.push(c2)
+        ui_clips.push(c3)
+        ui_clips.push(c4)
+        ui_clips.push(c5)
+
+    mut pk_l = Vec[f32]()
+    mut pk_r = Vec[f32]()
+    pk_l.resize(ui_tracks.len, 0.0)
+    pk_r.resize(ui_tracks.len, 0.0)
+
+    loop_end = spbar * 4
+
+    eng_init = EngineInit(
+        assets: own eng_assets,
+        tracks: own eng_tracks,
+        clips: own eng_clips,
+        bpm: bpm,
+        loop_enabled: true,
+        loop_start: 0,
+        loop_end: loop_end,
+    )
+
+    ui_state = DawUiState(
+        assets: own ui_assets,
+        track_names: own track_names,
+        tracks: own ui_tracks,
+        clips: own ui_clips,
+        track_peak_l: own pk_l,
+        track_peak_r: own pk_r,
+        bpm: bpm,
+        loop_enabled: true,
+        loop_start: 0,
+        loop_end: loop_end,
+        ..default
+    )
+    return (eng_init, ui_state)
+
+fn load_daw_font(mut ui: Ui):
+    if env_var("LOCALAPPDATA") is Some(d) && ui.load_font(format("%/Microsoft/Windows/Fonts/NeoGrotesque-Regular.ttf", d)):
+        return
+    paths: [str, 8] = [
+        "/Users/bay/Library/Fonts/NeoGrotesque-Regular.ttf",
+        "/Users/bay/Library/Fonts/Aptos.ttf",
+        "/Library/Fonts/Aptos.ttf",
+        "C:/Windows/Fonts/aptos.ttf",
+        "/System/Library/Fonts/SFNS.ttf",
+        "/System/Library/Fonts/HelveticaNeue.ttc",
+        "C:/Windows/Fonts/segoeui.ttf",
+        "/usr/share/fonts/truetype/inter/Inter-Regular.ttf",
+    ]
+    loop path in paths:
+        if ui.load_font(path):
+            return
+    ui.load_system_font()
+
+@offthread
+fn main():
+    bpm: f32 = 120.0
+    (eng_init, mut st) = build_demo_project(bpm)
+
+    (mut cmd_tx, cmd_rx) = RingBuffer[EngineCmd](cap: 256)
+    (telem_tx, mut telem_rx) = TripleBuffer[Vec[f32]]()
+    wake_epoch = Atomic[u32](0)
+    wake_bg = wake_epoch.share()
+
+    eng_task = spawn audio_engine_thread(own eng_init, own cmd_rx, own telem_tx, own wake_bg)
+
+    mut ui = ui_create("neodaw", 1280, 760)
+    ui.set_base_font_size(14.0)
+    load_daw_font(ui)
+
+    loop ui.window.is_open():
+        mut key_dirty = false
+        loop key in ui.window.pressed_keys():
+            key_dirty = true
+            match key:
+                KeyCode.Escape:
+                    ui.window.close()
+                KeyCode.Space:
+                    if st.playing:
+                        st.playing = false
+                        send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_PAUSE, ..default))
+                    else:
+                        st.playing = true
+                        send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_PLAY, ..default))
+                KeyCode.L:
+                    st.loop_enabled = !st.loop_enabled
+                    send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_SET_LOOP, a: select(st.loop_enabled, 1, 0), u: st.loop_start, u2: st.loop_end, ..default))
+                KeyCode.Backspace:
+                    st.playhead_frame = st.loop_start
+                    send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_SEEK, u: st.loop_start, ..default))
+                _:
+                    continue
+
+        # Poll lock-free telemetry from audio engine (TripleBuffer)
+        mut telem_dirty = false
+        if telem_rx.swap():
+            telem_dirty = true
+            with telem_rx.front() as buf:
+                s = buf.as_slice()
+                if s.len >= TELEM_HEADER:
+                    if !ui.mouse_down:
+                        st.playhead_frame = decode_playhead_from_telem(s)
+                    st.power_mode = s[3]
+                    st.master_peak_l = s[4]
+                    st.master_peak_r = s[5]
+                    with st.track_peak_l.as_mut_slice() as mut tpl:
+                        with st.track_peak_r.as_mut_slice() as mut tpr:
+                            mut ti: u64 = 0
+                            loop ti < tpl.len:
+                                off = TELEM_HEADER + ti * 2
+                                if off + 1 < s.len:
+                                    tpl[ti] = s[off]
+                                    tpr[ti] = s[off + 1]
+                                ti += 1
+
+        if ui.input_changed() || key_dirty || telem_dirty:
+            draw_daw_frame(ui, st, cmd_tx, wake_epoch)
+            ui.draw().bg(BODY)
+        else:
+            ui.last_rendered = false
+            ui.consec_renders = 0
+            ui.frame_begun = false
+
+        # Zero-Hz sleep when stopped; playhead-pixel-paced wake when playing (mu.neo style)
+        if st.playing:
+            px_per_sec_phys = (st.px_per_sec * (ui.win_scale as f32)).max(1.0)
+            ms_per_px = (1000.0 / px_per_sec_phys) as i32
+            wait_ms = ms_per_px.clamp(16, 40)
+            ui.wait().timeout_ms(wait_ms)
+        else:
+            ui.wait()
+
+    # Clean shutdown via Proof 2 SeqCst wake
+    send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_SHUTDOWN, ..default))
+    eng_task.join()
+
+@test("demo_project_startup_and_teardown")
+fn test_demo_project_startup():
+    (eng_init, st) = build_demo_project(120.0)
+    assert(st.assets.len == 4)
+    assert(st.tracks.len == 4)
+    assert(st.clips.len == 6)
+    (mut cmd_tx, cmd_rx) = RingBuffer[EngineCmd](cap: 32)
+    (telem_tx, _telem_rx) = TripleBuffer[Vec[f32]]()
+    wake_epoch = Atomic[u32](0)
+    wake_bg = wake_epoch.share()
+    eng_task = spawn audio_engine_thread(own eng_init, own cmd_rx, own telem_tx, own wake_bg)
+    send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_SHUTDOWN, ..default))
+    eng_task.join()
