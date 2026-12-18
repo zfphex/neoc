@@ -20,7 +20,6 @@ use ui_render
 #   w / h / wh < 0            => fill remaining space minus |size| (FillMinus)
 #   0 (default)               => auto / fit content
 
-const MAX_ANIM_SLOTS: i32 = 256
 const RUBBER_BAND_STIFFNESS: f32 = 20.0
 const RELEASE_AMPLITUDE: f32 = 0.31
 const RELEASE_PERIOD: f32 = 1.6
@@ -464,13 +463,13 @@ struct TextLine:
     width: f32
     hash: u64
 
-struct AnimSlot:
-    id: u64 = 0
+struct Anim:
     current: f32 = 0.0
     start: f32 = 0.0
     target: f32 = 0.0
     elapsed: f32 = 0.0
     duration: f32 = 0.0
+    initialized: bool = false
 
 # ------------------------------------------------------------------------------
 # 4. Ui Context & Lifecycle
@@ -541,7 +540,6 @@ struct Ui:
     idle_y0: f32 = 0.0
     idle_x1: f32 = 0.0
     idle_y1: f32 = 0.0
-    anims: [AnimSlot, 256]
     animating: bool = false
     tw_keys: [u64, 256]
     tw_lens: [i32, 256]
@@ -570,7 +568,6 @@ fn ui_destroy(mut ui: Ui):
 
 fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
     frames: [Frame, 32] = splat(Frame(..default))
-    anims: [AnimSlot, 256] = splat(AnimSlot(..default))
     tw_keys: [u64, 256] = splat(0)
     tw_lens: [i32, 256] = splat(0)
     tw_vals: [f32, 256] = splat(0.0)
@@ -598,7 +595,6 @@ fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         scroll_max: Vec[f32](),
         scroll_content_h: Vec[f32](),
         hit_rects: Vec[Rect](),
-        anims: anims,
         tw_keys: tw_keys,
         tw_lens: tw_lens,
         tw_vals: tw_vals,
@@ -2289,7 +2285,7 @@ fn Ui.circle(mut ui: Ui) -> State:
     return st
 
 # ------------------------------------------------------------------------------
-# 9. Keyed Animations
+# 9. Caller-Owned Animations (Zero IDs)
 # ------------------------------------------------------------------------------
 
 @inline
@@ -2301,66 +2297,51 @@ fn ease_eval(t: f32, ease_type: Ease) -> f32:
         Ease.OutBack: 1.0 + 2.70158 * inv * inv * inv + 1.70158 * inv * inv
         _: t
 
-fn Ui.animate_f32(mut ui: Ui, id: u64, target: f32, duration: f32, ease_type: Ease) -> f32:
-    key = select(id == 0, 1 as u64, id)
-    mut idx = ((key *% (0x9E3779B97F4A7C15 as u64)) >> 56) as i32
-    mut found = -1
-    loop probe in 0..MAX_ANIM_SLOTS:
-        slot_idx = (idx + probe) & 255
-        sid = ui.anims[slot_idx].id
-        if sid == key:
-            found = slot_idx
-            break
-        if sid == 0:
-            ui.anims[slot_idx] = AnimSlot(
-                id: key,
-                current: target,
-                start: target,
-                target: target,
-                elapsed: duration,
-                duration: duration,
-            )
-            return target
-
-    if found < 0:
+fn Ui.animate_f32(mut ui: Ui, mut a: Anim, target: f32, duration: f32, ease_type: Ease) -> f32:
+    if !a.initialized:
+        a.initialized = true
+        a.current = target
+        a.start = target
+        a.target = target
+        a.elapsed = duration
+        a.duration = duration
         return target
 
-    with mut ui.anims[found] as a:
-        if duration <= 0.0:
-            a.current = target
-            a.start = target
-            a.target = target
-            a.elapsed = 0.0
-            a.duration = 0.0
-            return target
+    if duration <= 0.0:
+        a.current = target
+        a.start = target
+        a.target = target
+        a.elapsed = 0.0
+        a.duration = 0.0
+        return target
 
-        mut just_started = false
-        if abs(target - a.target) > 0.0001:
-            a.start = a.current
-            a.target = target
-            a.elapsed = 0.0
-            a.duration = duration
-            just_started = true
+    mut just_started = false
+    if abs(target - a.target) > 0.0001:
+        a.start = a.current
+        a.target = target
+        a.elapsed = 0.0
+        a.duration = duration
+        just_started = true
 
-        if a.duration <= 0.0:
-            a.current = a.target
-        else if just_started:
+    if a.duration <= 0.0:
+        a.current = a.target
+    else if just_started:
+        ui.animating = true
+    else if a.elapsed < a.duration:
+        a.elapsed += min(ui.dt, 0.05)
+        t = (a.elapsed / a.duration).clamp(0.0, 1.0)
+        a.current = lerp(a.start, a.target, ease_eval(t, ease_type))
+        if t < 1.0:
             ui.animating = true
-        else if a.elapsed < a.duration:
-            a.elapsed += min(ui.dt, 0.05)
-            t = (a.elapsed / a.duration).clamp(0.0, 1.0)
-            a.current = lerp(a.start, a.target, ease_eval(t, ease_type))
-            if t < 1.0:
-                ui.animating = true
-            else:
-                a.current = a.target
         else:
             a.current = a.target
+    else:
+        a.current = a.target
 
-        return a.current
+    return a.current
 
-fn Ui.animate_i32(mut ui: Ui, id: u64, target: i32, duration: f32, ease_type: Ease) -> i32:
-    return round(ui.animate_f32(id, target as f32, duration, ease_type)) as i32
+fn Ui.animate_i32(mut ui: Ui, mut a: Anim, target: i32, duration: f32, ease_type: Ease) -> i32:
+    return round(ui.animate_f32(a, target as f32, duration, ease_type)) as i32
 
 # ------------------------------------------------------------------------------
 # 10. Frame Presentation & Event Loop Integration

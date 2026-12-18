@@ -229,6 +229,16 @@ fn main() -> i32:
     )
     dirty = ui.render_to_buffer(fb.as_mut_slice(), 320, 200, 1, bg)
     assert(dirty > 0)
+
+    # Caller-owned Anim (no IDs): snaps on first frame, then interpolates toward new target
+    mut a = Anim(..default)
+    v0 = ui.animate_f32(a, 10.0, 0.1, Ease.Linear)
+    assert(v0 == 10.0)
+    v1 = ui.animate_f32(a, 110.0, 0.1, Ease.Linear)
+    assert(v1 == 10.0 && ui.animating)
+    ui.begin_raw(320, 200, 50.0, 10.0, false, false, 0, 0.05, 0.066)
+    v2 = ui.animate_f32(a, 110.0, 0.1, Ease.Linear)
+    assert(v2 > 59.0 && v2 < 61.0)
     return 0
 "#;
     assert_eq!(run_neo(src, "paint_gradient_drag"), 0);
