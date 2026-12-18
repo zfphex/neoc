@@ -3389,21 +3389,7 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).adr_fn_reloc(rd, fid);
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::RuntimeDataAddr(rd_sym) => {
-            let rd = dst_gp_reg(dst_loc, S0);
-            let mut e = Arm64Enc::new(buf);
-            if aot {
-                let off = e.buf.len() as u32;
-                e.emit(0x9000_0000 | (rd.enc() as u32)); // adrp rd, #0
-                e.emit(0xF940_0000 | ((rd.enc() as u32) << 5) | (rd.enc() as u32)); // ldr rd, [rd, #0]
-                e.buf
-                    .add_reloc(off, rd_sym as u32, RelocKind::Arm64RuntimeDataGot);
-                asm!(e, "adrp {}, {}@GOTPAGE; ldr {}, [{}, {}@GOTPAGEOFF]", rd.x(), rd_sym.symbol_name(), rd.x(), rd.x(), rd_sym.symbol_name());
-            } else {
-                e.mov_imm64(rd, rd_sym.addr() as u64);
-            }
-            store_if_spilled_gp(dst_loc, rd, frame, buf);
-        }
+        Op::RuntimeDataAddr(rd_sym) => match rd_sym {},
         Op::Memcpy { dst, src, size } => {
             let rd = load_gp_reg(loc_of(dst), S0, true, frame, buf);
             let rs = load_gp_reg(loc_of(src), S1, true, frame, buf);
@@ -3865,89 +3851,6 @@ fn emit_arm64_inst(
             let insn = 0xF820_301Fu32 | ((rv.enc() as u32) << 16) | ((base.enc() as u32) << 5);
             e.emit(insn);
             asm!(e, "stset {}, [{}]", rv.name(true), base.name(true));
-        }
-        Op::AtomicOrIfUnsetRelaxed64 { ptr, offset, val } => {
-            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
-            let rv = load_gp_reg(loc_of(val), S1, true, frame, buf);
-            let mut e = Arm64Enc::new(buf);
-            let base = if offset == 0 {
-                rp
-            } else {
-                e.add_imm(true, S0, rp, offset as u16, false);
-                S0
-            };
-            let tmp = if base != S0 && rv != S0 {
-                Some(S0)
-            } else if base != S1 && rv != S1 {
-                Some(S1)
-            } else {
-                None
-            };
-            if let Some(tmp) = tmp {
-                let skip = e.buf.new_label();
-                e.ldr_uoff(3, tmp, base, 0);
-                // `bic tmp, rv, tmp` -> `rv & !cur` (zero iff `(cur & rv) == rv`, including `rv == 0`)
-                let bic = 0x8A20_0000u32
-                    | ((tmp.enc() as u32) << 16)
-                    | ((rv.enc() as u32) << 5)
-                    | (tmp.enc() as u32);
-                e.emit(bic);
-                asm!(e, "bic {}, {}, {}", tmp.x(), rv.x(), tmp.x());
-                e.cbz(true, tmp, skip);
-                let insn = 0xF820_301Fu32 | ((rv.enc() as u32) << 16) | ((base.enc() as u32) << 5);
-                e.emit(insn);
-                asm!(e, "stset {}, [{}]", rv.name(true), base.name(true));
-                e.buf.bind_label(skip);
-            } else {
-                let insn = 0xF820_301Fu32 | ((rv.enc() as u32) << 16) | ((base.enc() as u32) << 5);
-                e.emit(insn);
-                asm!(e, "stset {}, [{}]", rv.name(true), base.name(true));
-            }
-        }
-        Op::AtomicSwapIfNonZeroRelaxed64 { ptr, offset, val } => {
-            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
-            let rv = load_gp_reg(loc_of(val), S1, true, frame, buf);
-            let rd = dst_gp_reg(dst_loc, S0);
-            let mut e = Arm64Enc::new(buf);
-            let base = if offset == 0 {
-                rp
-            } else {
-                e.add_imm(true, S0, rp, offset as u16, false);
-                S0
-            };
-            let out = if rd != base && rd != rv {
-                Some(rd)
-            } else if base != S0 && rv != S0 {
-                Some(S0)
-            } else if base != S1 && rv != S1 {
-                Some(S1)
-            } else {
-                None
-            };
-            if let Some(out) = out {
-                let skip = e.buf.new_label();
-                e.ldr_uoff(3, out, base, 0);
-                e.cbz(true, out, skip);
-                // ARMv8.1 LSE `swp rv, out, [base]` (64-bit relaxed atomic swap)
-                let swp = 0xF820_8000u32
-                    | ((rv.enc() as u32) << 16)
-                    | ((base.enc() as u32) << 5)
-                    | (out.enc() as u32);
-                e.emit(swp);
-                asm!(e, "swp {}, {}, [{}]", rv.x(), out.x(), base.x());
-                e.buf.bind_label(skip);
-                if out != rd {
-                    e.mov(true, rd, out);
-                }
-            } else {
-                let swp = 0xF820_8000u32
-                    | ((rv.enc() as u32) << 16)
-                    | ((base.enc() as u32) << 5)
-                    | (rd.enc() as u32);
-                e.emit(swp);
-                asm!(e, "swp {}, {}, [{}]", rv.x(), rd.x(), base.x());
-            }
-            store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::VPermuteU8 { lut, idx, .. } => {
             let flut = load_v128_reg(loc_of(lut), FS0, frame, buf);

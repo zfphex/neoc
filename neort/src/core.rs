@@ -486,60 +486,8 @@ pub struct TableSlot {
     pub generation: u32,
 }
 
-/// Global UI dirty region bitmask (64-bit hash-folded bucket mask).
-/// Updated by `@state` write barriers and `Table[T]` structural mutations.
-#[unsafe(no_mangle)]
-pub static NEO_UI_DIRTY_MASK: AtomicU64 = AtomicU64::new(0);
-
-static NEO_UI_DEBUG_DAMAGE: AtomicBool = AtomicBool::new(false);
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_ui_debug_damage() -> u8 {
-    u8::from(NEO_UI_DEBUG_DAMAGE.load(Ordering::Relaxed))
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_ui_set_debug_damage(on: u8) {
-    NEO_UI_DEBUG_DAMAGE.store(on != 0, Ordering::Relaxed);
-}
-
-#[inline(always)]
-fn ui_dirty_mask_or_fast(bits: u64) {
-    if (NEO_UI_DIRTY_MASK.load(Ordering::Relaxed) & bits) != bits {
-        NEO_UI_DIRTY_MASK.fetch_or(bits, Ordering::Relaxed);
-    }
-}
-
-#[inline(always)]
-fn ui_dirty_mask_take_fast() -> u64 {
-    if NEO_UI_DIRTY_MASK.load(Ordering::Relaxed) != 0 {
-        NEO_UI_DIRTY_MASK.swap(0, Ordering::Relaxed)
-    } else {
-        0
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_ui_dirty_mask_take() -> u64 {
-    ui_dirty_mask_take_fast()
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_ui_dirty_mask_or(bits: u64) {
-    ui_dirty_mask_or_fast(bits);
-}
-
-/// Atomically snapshots and clears `NEO_UI_DIRTY_MASK` for the upcoming UI frame.
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_ui_frame_begin() -> u64 {
-    ui_dirty_mask_take_fast()
-}
-
-/// Byte offsets of dirty-tracking fields inside `NeoTableHeader`.
-pub const TABLE_DIRTY_COLS_OFFSET: usize = 24;
-pub const TABLE_STRUCT_EPOCH_OFFSET: usize = 32;
 /// Byte offset of the inline trailing `[*mut u8; num_cols]` column-pointer array inside `NeoTableHeader`.
-pub const TABLE_COL_PTRS_OFFSET: usize = 40;
+pub const TABLE_COL_PTRS_OFFSET: usize = 24;
 
 #[repr(C)]
 pub struct NeoTableHeader {
@@ -548,14 +496,10 @@ pub struct NeoTableHeader {
     pub num_cols: u32,           // offset 8
     pub _pad: u32,               // offset 12
     pub cold: *mut NeoTableCold, // offset 16
-    pub dirty_cols: u64,         // offset 24
-    pub struct_epoch: u64,       // offset 32
-    // offset 40: inline trailing `[*mut u8; num_cols]`
+    // offset 24: inline trailing `[*mut u8; num_cols]`
 }
 
 const _: () = assert!(std::mem::size_of::<NeoTableHeader>() == TABLE_COL_PTRS_OFFSET);
-const _: () = assert!(std::mem::offset_of!(NeoTableHeader, dirty_cols) == TABLE_DIRTY_COLS_OFFSET);
-const _: () = assert!(std::mem::offset_of!(NeoTableHeader, struct_epoch) == TABLE_STRUCT_EPOCH_OFFSET);
 
 pub struct NeoTableCold {
     pub free_head: u32,
@@ -642,8 +586,6 @@ pub extern "C" fn rt_table_new(
                 num_cols,
                 _pad: 0,
                 cold,
-                dirty_cols: !0u64,
-                struct_epoch: 1,
             },
         );
         raw
@@ -716,8 +658,6 @@ pub extern "C" fn rt_table_clear(tbl: *mut u8) {
     unsafe {
         let t = &mut *(tbl as *mut NeoTableHeader);
         t.count = 0;
-        t.dirty_cols = !0u64;
-        t.struct_epoch = t.struct_epoch.wrapping_add(1);
         let cold = &mut *t.cold;
         cold.slots.clear();
         cold.dense_to_slot.clear();
@@ -754,8 +694,6 @@ unsafe fn table_push_row_inner(
         }
         let hdr = &mut *(tbl as *mut NeoTableHeader);
         hdr.count += 1;
-        hdr.dirty_cols = !0u64;
-        hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
         let (slot_idx, generation) = if force_alloc_slot {
             table_alloc_slot_for_dense(cold, idx as u32)
         } else {
@@ -846,8 +784,6 @@ pub extern "C" fn rt_table_destroy_handle(tbl: *mut u8, handle: u64) -> u8 {
         }
         let hdr = &mut *(tbl as *mut NeoTableHeader);
         hdr.count -= 1;
-        hdr.dirty_cols = !0u64;
-        hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
         cold.slots[slot_idx as usize].generation = generation.wrapping_add(1);
         cold.slots[slot_idx as usize].dense_idx = cold.free_head;
         cold.free_head = slot_idx;
@@ -881,8 +817,6 @@ pub extern "C" fn rt_table_append(dst_tbl: *mut u8, src_tbl: *mut u8) {
         }
         let hdr = &mut *(dst_tbl as *mut NeoTableHeader);
         hdr.count += s_count;
-        hdr.dirty_cols = !0u64;
-        hdr.struct_epoch = hdr.struct_epoch.wrapping_add(1);
     }
 }
 
@@ -1562,14 +1496,6 @@ pub extern "C" fn rt_triple_swap(ptr: *mut u8) -> u8 {
         let prev = tb.staging.0.swap(cur_front, Ordering::AcqRel);
         let new_front = prev & 0x3;
         tb.front_idx.0.set(new_front);
-        if tb.is_table {
-            let new_tbl = tb.slots[new_front as usize].ptr;
-            if !new_tbl.is_null() {
-                let nh = &mut *(new_tbl as *mut NeoTableHeader);
-                nh.dirty_cols = !0u64;
-                nh.struct_epoch = nh.struct_epoch.wrapping_add(1);
-            }
-        }
         1
     }
 }

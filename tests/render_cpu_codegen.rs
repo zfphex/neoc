@@ -1,27 +1,5 @@
 use neoc::config::{CompileOptions, TargetArch};
-use neoc::driver::{compile_file, compile_source, run_jit_i32};
-use neoc::link::jit::JitMemory;
-
-#[test]
-fn unsorted_debug_tiles_match_single_band() {
-    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/render_cpu_cases.neo");
-    let program = compile_file(&path, CompileOptions::default()).unwrap_or_else(|e| panic!("{e}"));
-    let jit = JitMemory::from_code(&program.linked.code).unwrap();
-    assert_eq!(jit.call_i32(program.linked.entry_offset.unwrap()), 0);
-    for (target, target_simd_bytes) in [
-        (TargetArch::AArch64, 16),
-        (TargetArch::X86_64, 16),
-        (TargetArch::X86_64, 32),
-    ] {
-        let opts = CompileOptions {
-            target,
-            target_simd_bytes,
-            emit_asm: true,
-            ..Default::default()
-        };
-        compile_file(&path, opts).unwrap_or_else(|e| panic!("{e}"));
-    }
-}
+use neoc::driver::{compile_source, run_jit_i32};
 
 fn run(src: &str) {
     let result = run_jit_i32(src, CompileOptions::default()).unwrap();

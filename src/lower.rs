@@ -1238,92 +1238,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             let sid = self.ast.stmt_ids[start + i];
             last = self.lower_stmt(sid);
-            if !self.terminated && !self.typed.ui_dirty_barriers.is_empty() {
-                for bi in 0..self.typed.ui_dirty_barriers.len() {
-                    let (bsid, lid, col_mask) = self.typed.ui_dirty_barriers[bi];
-                    if bsid != sid {
-                        continue;
-                    }
-                    let ptr = self.local_vals[lid.0 as usize];
-                    if ptr == ValueId::NONE {
-                        continue;
-                    }
-                    let lty = self.typed.locals[lid.0 as usize].ty;
-                    match &self.tmeta(lty).kind {
-                        TypeKind::Struct(sm) if sm.is_state => {
-                            let dirty_bits: u64 = if !self.index.has_ui_regions {
-                                1u64
-                            } else if col_mask == 0 || col_mask == !0u64 {
-                                let mut all = 0u64;
-                                for fi in 0..sm.fields.len().min(64) {
-                                    if let Some(&m) =
-                                        self.index.state_field_regions.get(&(lty, fi as u8))
-                                    {
-                                        all |= m;
-                                    }
-                                }
-                                all
-                            } else {
-                                let mut m = 0u64;
-                                let mut cm = col_mask;
-                                while cm != 0 {
-                                    let fi = cm.trailing_zeros() as u8;
-                                    if let Some(&rb) = self.index.state_field_regions.get(&(lty, fi)) {
-                                        m |= rb;
-                                    }
-                                    cm &= cm - 1;
-                                }
-                                m
-                            };
-                            if dirty_bits != 0 {
-                                let mask_ptr = self.ir.push_inst(
-                                    self.cur_bb,
-                                    IrType::Ptr,
-                                    Op::RuntimeDataAddr(crate::runtime::RuntimeData::UiDirtyMask),
-                                );
-                                let bits_v = self.ir.push_inst(
-                                    self.cur_bb,
-                                    IrType::I64,
-                                    Op::ConstInt(dirty_bits as i64),
-                                );
-                                self.ir.push_inst(
-                                    self.cur_bb,
-                                    IrType::Void,
-                                    Op::AtomicOrIfUnsetRelaxed64 {
-                                        ptr: mask_ptr,
-                                        offset: 0,
-                                        val: bits_v,
-                                    },
-                                );
-                            }
-                        }
-                        TypeKind::Table(_) => {
-                            let dcols = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::I64,
-                                Op::Load {
-                                    ptr,
-                                    offset: crate::runtime::TABLE_DIRTY_COLS_OFFSET as i32,
-                                },
-                            );
-                            let cm = self
-                                .ir
-                                .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(col_mask as i64));
-                            let nd = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Or(dcols, cm));
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::Store {
-                                    ptr,
-                                    offset: crate::runtime::TABLE_DIRTY_COLS_OFFSET as i32,
-                                    val: nd,
-                                },
-                            );
-                        }
-                        _ => {}
-                    }
-                }
-            }
         }
         if !is_fn_root && !self.terminated {
             if len > 0 && last.is_some() {
@@ -11729,9 +11643,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                 };
-                let (fields, is_state) = match &meta.kind {
-                    TypeKind::Struct(sm) => (sm.fields.as_slice(), sm.is_state),
-                    _ => (&[][..], false),
+                let fields = match &meta.kind {
+                    TypeKind::Struct(sm) => sm.fields.as_slice(),
+                    _ => &[][..],
                 };
                 if let Some(StructSpread::Base(base_expr)) = spread {
                     // Evaluate explicit override expressions first, then copy `base` and overwrite.
@@ -11791,23 +11705,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 },
                             );
                         }
-                    }
-                    if is_state {
-                        let mask_ptr = self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Ptr,
-                            Op::RuntimeDataAddr(crate::runtime::RuntimeData::UiDirtyMask),
-                        );
-                        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::AtomicOrIfUnsetRelaxed64 {
-                                ptr: mask_ptr,
-                                offset: 0,
-                                val: one,
-                            },
-                        );
                     }
                     return ptr;
                 }
@@ -12347,23 +12244,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             ResolvedCall::UfcsRuntime { func: rt, receiver } => {
                 self.emit_runtime_call_f32_compat(rt, Some(receiver), call_args, ir_ty)
-            }
-            ResolvedCall::Runtime(RuntimeFn::UiFrameBegin) => {
-                let mask_ptr = self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Ptr,
-                    Op::RuntimeDataAddr(crate::runtime::RuntimeData::UiDirtyMask),
-                );
-                let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::I64,
-                    Op::AtomicSwapIfNonZeroRelaxed64 {
-                        ptr: mask_ptr,
-                        offset: 0,
-                        val: zero,
-                    },
-                )
             }
             ResolvedCall::Runtime(rt) => {
                 self.emit_runtime_call_f32_compat(rt, None, call_args, ir_ty)
@@ -14533,36 +14413,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     ptr: tp,
                                     offset: 0,
                                     val: next_cnt,
-                                },
-                            );
-                            // Mark all columns dirty and bump struct_epoch in fast path
-                            let all_dirty = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(-1));
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::Store {
-                                    ptr: tp,
-                                    offset: crate::runtime::TABLE_DIRTY_COLS_OFFSET as i32,
-                                    val: all_dirty,
-                                },
-                            );
-                            let ep = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::I64,
-                                Op::Load {
-                                    ptr: tp,
-                                    offset: crate::runtime::TABLE_STRUCT_EPOCH_OFFSET as i32,
-                                },
-                            );
-                            let one64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                            let next_ep = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(ep, one64));
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::Store {
-                                    ptr: tp,
-                                    offset: crate::runtime::TABLE_STRUCT_EPOCH_OFFSET as i32,
-                                    val: next_ep,
                                 },
                             );
                             let fast_args = self.ir.push_args(&[count_v]);

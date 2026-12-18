@@ -1505,8 +1505,6 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         | Op::StoreRelaxed64 { .. }
                         | Op::StoreRelease64 { .. }
                         | Op::AtomicOrRelaxed64 { .. }
-                    | Op::AtomicOrIfUnsetRelaxed64 { .. }
-                    | Op::AtomicSwapIfNonZeroRelaxed64 { .. }
                         | Op::Memcpy { .. }
                         | Op::MemZero { .. }
                         | Op::VStore { .. }
@@ -2745,8 +2743,6 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::StoreRelaxed64 { .. }
                     | Op::StoreRelease64 { .. }
                     | Op::AtomicOrRelaxed64 { .. }
-                    | Op::AtomicOrIfUnsetRelaxed64 { .. }
-                    | Op::AtomicSwapIfNonZeroRelaxed64 { .. }
                     | Op::VStore { .. }
                     | Op::VStreamStore { .. }
                     | Op::StoreFence
@@ -2890,18 +2886,6 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
             offset,
             val: r(val),
         },
-        Op::AtomicOrIfUnsetRelaxed64 { ptr, offset, val } => Op::AtomicOrIfUnsetRelaxed64 {
-            ptr: r(ptr),
-            offset,
-            val: r(val),
-        },
-        Op::AtomicSwapIfNonZeroRelaxed64 { ptr, offset, val } => {
-            Op::AtomicSwapIfNonZeroRelaxed64 {
-                ptr: r(ptr),
-                offset,
-                val: r(val),
-            }
-        }
         Op::Memcpy { dst, src, size } => Op::Memcpy {
             dst: r(dst),
             src: r(src),
@@ -3176,18 +3160,6 @@ fn clone_callee_op(
             offset,
             val: m(val),
         },
-        Op::AtomicOrIfUnsetRelaxed64 { ptr, offset, val } => Op::AtomicOrIfUnsetRelaxed64 {
-            ptr: m(ptr),
-            offset,
-            val: m(val),
-        },
-        Op::AtomicSwapIfNonZeroRelaxed64 { ptr, offset, val } => {
-            Op::AtomicSwapIfNonZeroRelaxed64 {
-                ptr: m(ptr),
-                offset,
-                val: m(val),
-            }
-        }
         Op::Memcpy { dst, src, size } => Op::Memcpy {
             dst: m(dst),
             src: m(src),

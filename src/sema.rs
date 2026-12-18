@@ -190,7 +190,6 @@ pub struct StructMeta {
     pub repr_c: bool,
     pub is_simd: bool,
     pub is_swizzle: bool,
-    pub is_state: bool,
     pub simd_lane: Option<TypeId>,
     pub simd_lanes: u8,
     pub drop_fn: Option<FnId>,
@@ -350,7 +349,6 @@ pub struct FnSig {
     pub bench_iters: Option<u64>,
     pub contracts: CodegenContracts,
     pub gpu_stage: Option<GpuStage>,
-    pub ui_region_id: Option<u8>,
     pub allow_set_collision: bool,
     pub header_span: Span,
     pub body_span: Span,
@@ -390,8 +388,6 @@ pub struct ProgramIndex {
     pub test_fns: Vec<(FnId, String)>,
     pub bench_fns: Vec<(FnId, String)>,
     pub has_gpu_fns: bool,
-    pub has_ui_regions: bool,
-    pub state_field_regions: FxHashMap<(TypeId, u8), u64>,
     pub gpu_shaders: Vec<(FnId, CompiledShader)>,
     pub profile: CompileProfile,
     /// Target hardware SIMD vector width in bytes (`16`, `32`, or `64`).
@@ -497,8 +493,6 @@ impl ProgramIndex {
             test_fns: Vec::new(),
             bench_fns: Vec::new(),
             has_gpu_fns: false,
-            has_ui_regions: false,
-            state_field_regions: FxHashMap::default(),
             gpu_shaders: Vec::new(),
             profile,
             target_simd_bytes,
@@ -1230,26 +1224,17 @@ impl ProgramIndex {
                     let repr_c = has_attr_arg(&s.attrs, &self.interner, "repr", Some("c"));
                     let is_simd = has_attr_arg(&s.attrs, &self.interner, "simd", None);
                     let is_swizzle = has_attr_arg(&s.attrs, &self.interner, "swizzle", None);
-                    let is_state = has_attr_arg(&s.attrs, &self.interner, "state", None);
                     let has_drop = find_attr_ident(&s.attrs, &self.interner, "drop").is_some();
-                    if is_state && (repr_c || is_simd) {
-                        diags.error(
-                            s.span,
-                            "ui.state.layout",
-                            "`@state` cannot be combined with `@repr(c)` or `@simd`",
-                        );
-                    }
                     self.types.push(TypeMeta {
                         name: s.name,
                         size: 0,
                         align: 1,
-                        is_copy: !has_drop && !is_state,
+                        is_copy: !has_drop,
                         kind: TypeKind::Struct(StructMeta {
                             fields: Vec::new(),
                             repr_c,
                             is_simd,
                             is_swizzle,
-                            is_state,
                             simd_lane: None,
                             simd_lanes: 0,
                             drop_fn: None,
@@ -1636,11 +1621,6 @@ impl ProgramIndex {
                     if gpu_stage.is_some() {
                         self.has_gpu_fns = true;
                     }
-                    let ui_region_id =
-                        extract_ui_region_id(&hdr.attrs, &self.interner, hdr.header_span, diags);
-                    if ui_region_id.is_some() {
-                        self.has_ui_regions = true;
-                    }
                     let allow_set_collision =
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
                     let is_inline_always =
@@ -1672,7 +1652,7 @@ impl ProgramIndex {
                         let aname = self.interner.resolve(attr.name);
                         match aname {
                             "inline" | "cold" | "requires" | "profile" | "test" | "bench"
-                            | "gpu" | "ui_region" | "allow" | "offthread" | "extern" => {}
+                            | "gpu" | "allow" | "offthread" | "extern" => {}
                             _ => {
                                 diags.error(
                                     attr.span,
@@ -1796,7 +1776,6 @@ impl ProgramIndex {
                         bench_iters,
                         contracts,
                         gpu_stage,
-                        ui_region_id,
                         allow_set_collision,
                         header_span: hdr.header_span,
                         body_span: hdr.body_span,
@@ -1909,7 +1888,6 @@ impl ProgramIndex {
                             bench_iters: None,
                             contracts: CodegenContracts::default(),
                             gpu_stage: None,
-                            ui_region_id: None,
                             allow_set_collision: false,
                             header_span: ef.span,
                             body_span: Span::DUMMY,
@@ -2453,7 +2431,6 @@ impl ProgramIndex {
                     }
                     TypeKind::Struct(sm) if !sm.is_simd => {
                         let repr_c = sm.repr_c;
-                        let is_state = sm.is_state;
                         let mut fields = sm.fields.clone();
                         if !repr_c {
                             fields.sort_by(|a, b| {
@@ -2464,7 +2441,7 @@ impl ProgramIndex {
                         }
                         let mut offset = 0u32;
                         let mut max_align = 1u32;
-                        let mut is_copy = self.types[ti].is_copy && !is_state;
+                        let mut is_copy = self.types[ti].is_copy;
                         for f in &mut fields {
                             let fm = &self.types[f.ty.0 as usize];
                             max_align = max_align.max(fm.align);
@@ -3722,14 +3699,13 @@ impl ProgramIndex {
         span: Span,
         diags: &mut DiagBag,
     ) {
-        let (repr_c, is_simd, is_swizzle, is_state, already_non_copy) = {
+        let (repr_c, is_simd, is_swizzle, already_non_copy) = {
             let m = &self.types[tid.0 as usize];
             match &m.kind {
                 TypeKind::Struct(sm) => (
                     sm.repr_c,
                     sm.is_simd,
                     sm.is_swizzle,
-                    sm.is_state,
                     !m.is_copy,
                 ),
                 _ => return,
@@ -3754,9 +3730,6 @@ impl ProgramIndex {
             f.offset = offset;
             offset += fm.size;
             is_copy &= fm.is_copy;
-        }
-        if is_state {
-            is_copy = false;
         }
         let mut total_size = align_up(offset, max_align);
 
@@ -4717,168 +4690,6 @@ fn extract_codegen_contracts(
     c
 }
 
-fn extract_ui_region_id(
-    attrs: &[Attr],
-    interner: &Interner,
-    span: Span,
-    diags: &mut DiagBag,
-) -> Option<u8> {
-    for a in attrs {
-        if interner.resolve(a.name) == "ui_region" {
-            if let [AttrArg::Int(k)] = a.args.as_slice() {
-                if *k >= 0 && *k < 64 {
-                    return Some(*k as u8);
-                }
-            }
-            diags.error(
-                span,
-                "ui.region.attr",
-                "`@ui_region(k)` expects an integer region index `0..63`",
-            );
-            return Some(0);
-        }
-    }
-    None
-}
-
-/// Scans `@ui_region(k)` functions (and their direct callees) to build `(state_ty, field_idx) -> u64 region_mask`.
-/// Runs only when `index.has_ui_regions` is true (zero cost otherwise).
-pub fn collect_ui_region_masks(
-    index: &ProgramIndex,
-    file_srcs: &[&str],
-) -> FxHashMap<(TypeId, u8), u64> {
-    let mut out: FxHashMap<(TypeId, u8), u64> = FxHashMap::default();
-    if !index.has_ui_regions {
-        return out;
-    }
-    let mut regions: Vec<(FnId, u8)> = Vec::new();
-    for f in &index.fns {
-        if let Some(rid) = f.ui_region_id {
-            regions.push((f.id, rid));
-        }
-    }
-    let mut state_fields: Vec<(TypeId, Vec<(SymId, u8)>)> = Vec::new();
-    for (ti, tm) in index.types.iter().enumerate() {
-        if let TypeKind::Struct(sm) = &tm.kind {
-            if sm.is_state {
-                let mut flds = Vec::with_capacity(sm.fields.len());
-                for (fi, f) in sm.fields.iter().enumerate() {
-                    flds.push((f.name, (fi.min(63)) as u8));
-                }
-                state_fields.push((TypeId(ti as u32), flds));
-            }
-        }
-    }
-    if state_fields.is_empty() {
-        return out;
-    }
-
-    let ui_ty: Option<TypeId> = index
-        .types
-        .iter()
-        .enumerate()
-        .find(|(_, t)| index.interner.resolve(t.name) == "Ui")
-        .map(|(i, _)| TypeId(i as u32));
-    let mut tokens = crate::lexer::Tokens::new();
-    let mut ast = AstArena::new();
-    let mut parser_sc = crate::parser::ParserScratch::new();
-    let mut diags = DiagBag::new();
-    let mut local_interner = crate::span::LocalInterner::new(&index.interner);
-    let mut write_only_exprs: Vec<bool> = Vec::new();
-    for (root_fid, rid) in regions {
-        let bit = 1u64 << rid;
-        let mut work = vec![root_fid];
-        let mut visited = vec![false; index.fns.len()];
-        while let Some(fid) = work.pop() {
-            let fi = fid.0 as usize;
-            if fi >= index.fns.len() || visited[fi] {
-                continue;
-            }
-            visited[fi] = true;
-            let body_span = index.fns[fi].body_span;
-            if body_span == Span::DUMMY {
-                continue;
-            }
-            let src = file_srcs
-                .get(body_span.file.0 as usize)
-                .copied()
-                .unwrap_or(file_srcs[0]);
-            let param_state_tys: Vec<TypeId> = index.fns[fi]
-                .params
-                .iter()
-                .map(|p| p.ty)
-                .filter(|&ty| state_fields.iter().any(|(st, _)| *st == ty))
-                .collect();
-            tokens.clear();
-            ast.clear();
-            diags.clear();
-            local_interner.clear();
-            let _ = crate::parser::parse_body_with_scratch(
-                src,
-                body_span,
-                &mut tokens,
-                &mut ast,
-                &mut parser_sc,
-                &mut local_interner,
-                &mut diags,
-            );
-            write_only_exprs.clear();
-            write_only_exprs.resize(ast.exprs.len(), false);
-            for stmt in &ast.stmts {
-                if let StmtKind::Assign {
-                    op: AssignOp::Assign,
-                    target,
-                    ..
-                } = stmt.kind
-                {
-                    if let Some(slot) = write_only_exprs.get_mut(target.0 as usize) {
-                        *slot = true;
-                    }
-                }
-            }
-            for (ei, expr) in ast.exprs.iter().enumerate() {
-                if write_only_exprs[ei] {
-                    continue;
-                }
-                match expr.kind {
-                    ExprKind::Field(_, fname) => {
-                        for &sty in &param_state_tys {
-                            if let Some((_, flds)) = state_fields.iter().find(|(s, _)| *s == sty) {
-                                for &(sym, fidx) in flds {
-                                    if sym == fname {
-                                        *out.entry((sty, fidx)).or_insert(0) |= bit;
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    ExprKind::Call { callee, .. } => {
-                        if let ExprKind::Ident(cname) = ast.expr(callee).kind {
-                            if let Some(&cfid) = index.fn_by_name.get(&cname) {
-                                let cfi = cfid.0 as usize;
-                                if !visited[cfi] {
-                                    let cparams = &index.fns[cfi].params;
-                                    let mutates_state = cparams.iter().any(|p| {
-                                        matches!(p.mode, ParamMode::Mut)
-                                            && state_fields.iter().any(|(st, _)| *st == p.ty)
-                                    });
-                                    let takes_ui =
-                                        ui_ty.is_some_and(|ut| cparams.iter().any(|p| p.ty == ut));
-                                    if !mutates_state || takes_ui {
-                                        work.push(cfid);
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-    out
-}
-
 fn extract_gpu_stage(
     attrs: &[Attr],
     interner: &Interner,
@@ -5697,8 +5508,6 @@ pub struct TypedBody {
     pub simd_plans: Vec<SimdLoopPlan>,
     /// Compile-time reflection strings referenced by `ResolvedCall::ComptimeStr(idx)` / `FieldsOfName(idx)`.
     pub comptime_strs: Vec<String>,
-    /// Hoisted UI dirty write barriers: `(after_stmt, root_local, table_col_mask)`.
-    pub ui_dirty_barriers: Vec<(StmtId, LocalId, u64)>,
     /// Static unrolling plans for `loop field in fields_of(...):` (`refl.unroll`).
     pub fields_of_plans: Vec<FieldsOfPlan>,
 }
@@ -5723,7 +5532,6 @@ impl TypedBody {
         self.extra_types.clear();
         self.simd_plans.clear();
         self.comptime_strs.clear();
-        self.ui_dirty_barriers.clear();
         self.fields_of_plans.clear();
     }
 
@@ -5977,7 +5785,6 @@ pub fn check_body_with_scratch<I: SymInterner>(
         unsafe_depth: 0,
         nonzero_mask: 0,
         fields_of_stack: Vec::new(),
-        pending_barriers: Vec::new(),
         diags,
     };
 
@@ -6054,7 +5861,6 @@ struct BodyChecker<'a, I: SymInterner> {
     /// Bitmask of locals (LocalId < 64) statically known to be non-zero in the current path.
     nonzero_mask: u64,
     fields_of_stack: Vec<ActiveFieldsOfCheck>,
-    pending_barriers: Vec<(LocalId, u64)>,
     diags: &'a mut DiagBag,
 }
 
@@ -7239,29 +7045,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let start = stmts.start as usize;
         let len = stmts.len as usize;
         let mut last_ty = TypeId::VOID;
-        let b_mark = self.pending_barriers.len();
         for i in 0..len {
             let sid = self.ast.stmt_ids[start + i];
             let is_last = i + 1 == len;
             last_ty = self.check_stmt(sid, if is_last { expected_tail } else { None });
-            if self.simd_loop_depth == 0
-                && self.pending_barriers.len() > b_mark
-                && !matches!(self.ast.stmt(sid).kind, StmtKind::Return(_))
-            {
-                let drained: Vec<(LocalId, u64)> = self.pending_barriers.drain(b_mark..).collect();
-                for (lid, mask) in drained {
-                    if let Some(ex) = self
-                        .out
-                        .ui_dirty_barriers
-                        .iter_mut()
-                        .find(|(s, l, _)| *s == sid && *l == lid)
-                    {
-                        ex.2 |= mask;
-                    } else {
-                        self.out.ui_dirty_barriers.push((sid, lid, mask));
-                    }
-                }
-            }
         }
         self.scopes.truncate(mark);
         if !self.borrows.is_empty() {
@@ -9251,9 +9038,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 ResolvedField::TableCol { col_idx, .. } => {
                     is_col_write = true;
                     let bit = 1u64 << (col_idx & 63);
-                    if let Some((root_lid, _)) = self.resolve_place(target) {
-                        self.pending_barriers.push((root_lid, bit));
-                    }
                     if self.track_accesses {
                         if let Some(last) = self.accesses.last_mut() {
                             if is_plain_assign {
@@ -9322,23 +9106,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_not_moved(lid, span);
             }
             self.check_borrow_conflict(lid, field, true, span);
-            let root_ty = self.out.locals[lid.0 as usize].ty;
-            if let TypeKind::Struct(sm) = &self.tmeta(root_ty).kind {
-                if sm.is_state {
-                    let bit = if let ExprKind::Field(_, fname) = self.ast.expr(target).kind {
-                        let fidx = sm
-                            .fields
-                            .iter()
-                            .position(|f| f.name == fname)
-                            .unwrap_or(63)
-                            .min(63);
-                        1u64 << fidx
-                    } else {
-                        !0u64
-                    };
-                    self.pending_barriers.push((lid, bit));
-                }
-            }
             if self.track_accesses && !is_col_write {
                 self.accesses.push((
                     lid,
@@ -14513,29 +14280,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
                 return res_ty;
             }
-            if name == "ui_frame_begin" {
-                self.out.call_targets[eid.0 as usize] =
-                    ResolvedCall::Runtime(RuntimeFn::UiFrameBegin);
-                return TypeId::U64;
-            }
-            if name == "ui_power_frame_report" && arg_list.len() == 2 {
-                self.check_expr(arg_list[0].expr, Some(TypeId::U32));
-                self.check_expr(arg_list[1].expr, Some(TypeId::U32));
-                self.out.call_targets[eid.0 as usize] =
-                    ResolvedCall::Runtime(RuntimeFn::UiPowerFrameReport);
-                return TypeId::U8;
-            }
-            if name == "ui_debug_damage" {
-                self.out.call_targets[eid.0 as usize] =
-                    ResolvedCall::Runtime(RuntimeFn::UiDebugDamage);
-                return TypeId::BOOL;
-            }
-            if name == "ui_set_debug_damage" && arg_list.len() == 1 {
-                self.check_expr(arg_list[0].expr, Some(TypeId::BOOL));
-                self.out.call_targets[eid.0 as usize] =
-                    ResolvedCall::Runtime(RuntimeFn::UiSetDebugDamage);
-                return TypeId::VOID;
-            }
             if let Some(rt) = lookup_clock_intrinsic(name) {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
                 return if rt == RuntimeFn::ClockSeconds {
@@ -15004,18 +14748,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     match mode {
                         ParamMode::Own => self.consume_expr(a.expr),
                         ParamMode::Mut => {
-                            let root_ty = self.out.locals[lid.0 as usize].ty;
-                            match &self.tmeta(root_ty).kind {
-                                TypeKind::Struct(sm) if sm.is_state => {
-                                    if fp.is_extern || field != FieldPath::EMPTY {
-                                        self.pending_barriers.push((lid, 0));
-                                    }
-                                }
-                                TypeKind::Table(_) => {
-                                    self.pending_barriers.push((lid, !0u64));
-                                }
-                                _ => {}
-                            }
                             if !self.out.locals[lid.0 as usize].is_mut {
                                 let loc = self.out.locals[lid.0 as usize];
                                 let lname = self.interner.resolve_sym(loc.name).to_string();
@@ -15271,18 +15003,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     match p.mode {
                         ParamMode::Own => self.consume_expr(aexpr),
                         ParamMode::Mut => {
-                            let root_ty = self.out.locals[lid.0 as usize].ty;
-                            match &self.tmeta(root_ty).kind {
-                                TypeKind::Struct(sm) if sm.is_state => {
-                                    if target_sig.is_extern || field != FieldPath::EMPTY {
-                                        self.pending_barriers.push((lid, 0));
-                                    }
-                                }
-                                TypeKind::Table(_) => {
-                                    self.pending_barriers.push((lid, !0u64));
-                                }
-                                _ => {}
-                            }
                             if !self.out.locals[lid.0 as usize].is_mut {
                                 let loc = self.out.locals[lid.0 as usize];
                                 let lname = self.interner.resolve_sym(loc.name).to_string();

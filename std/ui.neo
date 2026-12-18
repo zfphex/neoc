@@ -36,7 +36,6 @@ const HASH_PRIME: u32 = 0x9E3779B1
 const FILL: i32 = -1000000
 
 const MAX_DEPTH: i32 = 16
-const MAX_SCROLL_SLOTS: i32 = 32
 const MAX_ANIM_SLOTS: i32 = 256
 
 const RUBBER_BAND_STIFFNESS: f32 = 20.0
@@ -195,7 +194,31 @@ struct Scroll:
     anchor_y: f32 = 0.0
     max_scroll: f32 = 0.0
     content_height: f32 = 0.0
-    slot: i32 = -1
+
+struct VirtualRange:
+    first: u64 = 0
+    end: u64 = 0
+    sub_off: f32 = 0.0
+
+fn virtual_list_range(scroll: Scroll, count: u64, row_h: f32, viewport_h: f32) -> VirtualRange:
+    if count == 0 || row_h <= 0.0:
+        return VirtualRange(first: 0, end: 0, sub_off: 0.0)
+    mut off = scroll.offset + scroll.stretch
+    if off < 0.0:
+        off = 0.0
+    first = (off / row_h) as u64
+    if first >= count:
+        return VirtualRange(first: count, end: count, sub_off: 0.0)
+    sub_off = (first as f32) * row_h - off
+    visible = ((viewport_h / row_h) as u64) + 2
+    mut end = first + visible
+    if end > count:
+        end = count
+    return VirtualRange(first: first, end: end, sub_off: sub_off)
+
+fn scroll_sync(ui: Ui, mut s: Scroll):
+    s.max_scroll = ui.last_scroll.max_scroll
+    s.content_height = ui.last_scroll.content_height
 
 fn scroll_jump(mut s: Scroll, offset: f32):
     s.offset = offset.clamp(0.0, max(0.0, s.max_scroll))
@@ -321,7 +344,6 @@ struct Frame:
     is_selected: bool = false
     scroll_y: i32 = 0
     is_scroll: bool = false
-    scroll_slot: i32 = -1
     is_clip_only: bool = false
 
 struct AnimSlot:
@@ -500,9 +522,12 @@ struct Ui:
     scroll_events: Vec[ScrollEvent]
     last: State = State(..default)
     last_scroll: ScrollState = ScrollState(..default)
-    scroll_max: [f32, 32]
-    scroll_content_h: [f32, 32]
-    scroll_slot_count: i32 = 0
+    hit_rects: Vec[Rect]
+    hit_rects_fresh: bool = false
+    idle_x0: f32 = 0.0
+    idle_y0: f32 = 0.0
+    idle_x1: f32 = 0.0
+    idle_y1: f32 = 0.0
     anims: [AnimSlot, 256]
     animating: bool = false
     tw_keys: [u64, 256]
@@ -511,6 +536,7 @@ struct Ui:
     font_renderer: FontRenderer
     has_font: bool = false
     owns_font: bool = false
+    debug_damage: bool = false
     font_config: FontConfig = FontConfig(..default)
 
 fn apply_font_config(mut ui: Ui):
@@ -520,8 +546,6 @@ fn apply_font_config(mut ui: Ui):
 
 fn ui_create_with_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
     frames: [Frame, 32] = splat(Frame(..default))
-    scroll_max: [f32, 32] = splat(0.0)
-    scroll_content_h: [f32, 32] = splat(0.0)
     anims: [AnimSlot, 256] = splat(AnimSlot(..default))
     tw_keys: [u64, 256] = splat(0)
     tw_lens: [i32, 256] = splat(0)
@@ -546,8 +570,7 @@ fn ui_create_with_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         win_scale: 1,
         last_time: now,
         scroll_events: Vec[ScrollEvent](),
-        scroll_max: scroll_max,
-        scroll_content_h: scroll_content_h,
+        hit_rects: Vec[Rect](),
         anims: anims,
         tw_keys: tw_keys,
         tw_lens: tw_lens,
@@ -645,6 +668,12 @@ fn set_base_font_size(mut ui: Ui, size: f32):
 fn invalidate(mut ui: Ui):
     ui.cache.force_full = true
 
+fn set_debug_damage(mut ui: Ui, on: bool):
+    ui.debug_damage = on
+    ui.cache.force_full = true
+    if !on:
+        ui.cache.tile_heat.clear()
+
 @inline
 fn font_scale_to_px(ui: Ui, font_scale: i32) -> f32:
     s = max(1, font_scale)
@@ -699,7 +728,19 @@ fn ui_begin(mut ui: Ui, win_w: i32, win_h: i32, mx: f32, my: f32, m_down: bool, 
     ui.last_scroll = ScrollState(..default)
 
     ui.mouse_released = ui.prev_mouse_down && !m_down
-    ui.input_dirty = !ui.had_frame || ui.prev_animating || ui.prev_had_action || ui.cache.force_full || win_w != ui.prev_w || win_h != ui.prev_h || mx != ui.prev_mx || my != ui.prev_my || m_down != ui.prev_mouse_down || m_pressed || ui.mouse_released || s_dy != 0
+    ui.hit_rects_fresh = false
+    non_move_dirty = !ui.had_frame || ui.prev_animating || ui.prev_had_action || ui.cache.force_full || win_w != ui.prev_w || win_h != ui.prev_h || m_down != ui.prev_mouse_down || m_pressed || ui.mouse_released || s_dy != 0
+    if non_move_dirty:
+        ui.input_dirty = true
+        ui.idle_x1 = ui.idle_x0
+    else if mx != ui.prev_mx || my != ui.prev_my:
+        if ui_idle_check(ui, mx, my, m_pressed):
+            ui.input_dirty = false
+        else:
+            ui.input_dirty = true
+            ui.idle_x1 = ui.idle_x0
+    else:
+        ui.input_dirty = false
     ui.prev_had_action = m_pressed || ui.mouse_released || s_dy != 0
     ui.prev_w = win_w
     ui.prev_h = win_h
@@ -903,8 +944,69 @@ fn point_in_clipped(ui: Ui, px: f32, py: f32, b: Rect) -> bool:
     y1 = min((b.y + b.h) as f32, -c.ny1)
     return x1 > x0 && y1 > y0 && px >= x0 && px < x1 && py >= y0 && py < y1
 
+# Geometric safe-area idle gate (~3 ns on cache hit): a pointer move is idle iff it
+# crosses no interactive boundary. Zero widget IDs or retained targets.
+fn ui_idle_check(mut ui: Ui, mx: f32, my: f32, mclick: bool) -> bool:
+    if mclick || ui.mouse_down || ui.animating:
+        return false
+    px = ui.prev_mx
+    py = ui.prev_my
+    if px == mx && py == my:
+        return true
+    if mx >= ui.idle_x0 && mx < ui.idle_x1 && my >= ui.idle_y0 && my < ui.idle_y1:
+        return true
+    mut left: f32 = 0.0
+    mut top: f32 = 0.0
+    mut right = ui.win_w as f32
+    mut bottom = ui.win_h as f32
+    mut i: u64 = 0
+    loop i < ui.hit_rects.len:
+        r = ui.hit_rects[i]
+        x0 = r.x as f32
+        y0 = r.y as f32
+        x1 = (r.x + r.w) as f32
+        y1 = (r.y + r.h) as f32
+        before = px >= x0 && px < x1 && py >= y0 && py < y1
+        after = mx >= x0 && mx < x1 && my >= y0 && my < y1
+        if before != after:
+            ui.idle_x1 = ui.idle_x0
+            return false
+        if mx < x0:
+            right = min(right, x0)
+        else if mx >= x1:
+            left = max(left, x1)
+        else if my < y0:
+            bottom = min(bottom, y0)
+        else if my >= y1:
+            top = max(top, y1)
+        else:
+            left = max(left, x0)
+            right = min(right, x1)
+            top = max(top, y0)
+            bottom = min(bottom, y1)
+        i += 1
+    ui.idle_x0 = left
+    ui.idle_y0 = top
+    ui.idle_x1 = right
+    ui.idle_y1 = bottom
+    return true
+
 @inline
-fn rect_state_inner(ui: Ui, b: Rect, inner: Rect) -> State:
+fn ui_record_hit(mut ui: Ui, b: Rect):
+    if !ui.hit_rects_fresh:
+        ui.hit_rects.clear()
+        ui.hit_rects_fresh = true
+    c = current_clip(ui)
+    x0 = max(b.x, c.x0 as i32)
+    y0 = max(b.y, c.y0 as i32)
+    x1 = min(b.x + b.w, (-c.nx1) as i32)
+    y1 = min(b.y + b.h, (-c.ny1) as i32)
+    if x1 > x0 && y1 > y0:
+        ui.hit_rects.push(Rect(x0, y0, x1 - x0, y1 - y0))
+
+@inline
+fn rect_state_inner(mut ui: Ui, b: Rect, inner: Rect) -> State:
+    ui_record_hit(ui, b)
     h = point_in_clipped(ui, ui.mouse_x, ui.mouse_y, b)
     rel = h && ui.mouse_released && ui.has_drag_start && point_in_clipped(ui, ui.drag_start_x, ui.drag_start_y, b)
     return State(
@@ -918,7 +1020,7 @@ fn rect_state_inner(ui: Ui, b: Rect, inner: Rect) -> State:
     )
 
 @inline
-fn rect_state(ui: Ui, b: Rect) -> State:
+fn rect_state(mut ui: Ui, b: Rect) -> State:
     return rect_state_inner(ui, b, b)
 
 @inline
@@ -1180,15 +1282,11 @@ fn pop(mut ui: Ui):
             if ui.rects.border_thickness[r_idx] <= 0.0:
                 ui.rects.border_thickness[r_idx] = 1.0
 
-    # Update scroll bounds cache for next frame and expose ui.last_scroll
+    # Expose ui.last_scroll for caller-owned Scroll sync
     if ui.frames[d].is_scroll:
         inner_h = max(0, final_h - f_pt - f_pb) as f32
         fitted_hf = fitted_h as f32
         max_s = max(0.0, fitted_hf - inner_h)
-        s_slot = ui.frames[d].scroll_slot
-        if s_slot >= 0 && s_slot < MAX_SCROLL_SLOTS:
-            ui.scroll_max[s_slot] = max_s
-            ui.scroll_content_h[s_slot] = fitted_hf
         ev_cnt = ui.scroll_events.len as i32
         mut dir: i32 = 0
         if st.hovered && ev_cnt > 0:
@@ -1203,7 +1301,7 @@ fn pop(mut ui: Ui):
         parent_gap = ui.frames[ui.depth - 1].gap
         advance_frame(ui, final_w, final_h, parent_gap)
 
-fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_parent: bool, is_scroll: bool, scroll_y: i32, scroll_slot: i32) -> i32:
+fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_parent: bool, is_scroll: bool, scroll_y: i32) -> i32:
     ensure_frame(ui)
     pl = resolve_edges(props.pad, props.padlr, props.padl)
     pr = resolve_edges(props.pad, props.padlr, props.padr)
@@ -1295,7 +1393,6 @@ fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_par
         is_selected: props.is_selected,
         scroll_y: scroll_y,
         is_scroll: is_scroll,
-        scroll_slot: scroll_slot,
         is_clip_only: false,
         ..default
     )
@@ -1304,35 +1401,35 @@ fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_par
 
 fn flow_down(mut ui: Ui) -> i32:
     set ..BoxProps as style
-    return push_container(ui, FlowDirection.Down, style, true, false, 0, -1)
+    return push_container(ui, FlowDirection.Down, style, true, false, 0)
 
 fn flow_right(mut ui: Ui) -> i32:
     set ..BoxProps as style
-    return push_container(ui, FlowDirection.Right, style, true, false, 0, -1)
+    return push_container(ui, FlowDirection.Right, style, true, false, 0)
 
 fn flow_up(mut ui: Ui) -> i32:
     set ..BoxProps as style
-    return push_container(ui, FlowDirection.Up, style, true, false, 0, -1)
+    return push_container(ui, FlowDirection.Up, style, true, false, 0)
 
 fn flow_left(mut ui: Ui) -> i32:
     set ..BoxProps as style
-    return push_container(ui, FlowDirection.Left, style, true, false, 0, -1)
+    return push_container(ui, FlowDirection.Left, style, true, false, 0)
 
 fn place_down(mut ui: Ui) -> i32:
     set ..BoxProps as style
-    return push_container(ui, FlowDirection.Down, style, false, false, 0, -1)
+    return push_container(ui, FlowDirection.Down, style, false, false, 0)
 
 fn place_right(mut ui: Ui) -> i32:
     set ..BoxProps as style
-    return push_container(ui, FlowDirection.Right, style, false, false, 0, -1)
+    return push_container(ui, FlowDirection.Right, style, false, false, 0)
 
 fn place_up(mut ui: Ui) -> i32:
     set ..BoxProps as style
-    return push_container(ui, FlowDirection.Up, style, false, false, 0, -1)
+    return push_container(ui, FlowDirection.Up, style, false, false, 0)
 
 fn place_left(mut ui: Ui) -> i32:
     set ..BoxProps as style
-    return push_container(ui, FlowDirection.Left, style, false, false, 0, -1)
+    return push_container(ui, FlowDirection.Left, style, false, false, 0)
 
 fn clipped(mut ui: Ui, r: Rect) -> i32:
     p_clip = current_clip(ui)
@@ -1351,13 +1448,6 @@ fn clipped(mut ui: Ui, r: Rect) -> i32:
     return -1
 
 fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
-    if s.slot < 0 && ui.scroll_slot_count < MAX_SCROLL_SLOTS:
-        s.slot = ui.scroll_slot_count
-        ui.scroll_slot_count += 1
-    if s.slot >= 0 && s.slot < MAX_SCROLL_SLOTS:
-        s.max_scroll = ui.scroll_max[s.slot]
-        s.content_height = ui.scroll_content_h[s.slot]
-
     max_s = max(0.0, s.max_scroll)
     if bounds.w <= 0 || bounds.h <= 0:
         return
@@ -1505,7 +1595,7 @@ fn scroll(mut ui: Ui, mut s: Scroll) -> i32:
     else:
         current_frame_bounds(ui)
     scroll_step(ui, s, view_b, style.elastic)
-    return push_container(ui, FlowDirection.Down, style, true, true, round(s.offset + s.stretch) as i32, s.slot)
+    return push_container(ui, FlowDirection.Down, style, true, true, round(s.offset + s.stretch) as i32)
 
 fn flow_scroll(mut ui: Ui, mut s: Scroll) -> i32:
     set ..BoxProps as style
@@ -1515,7 +1605,7 @@ fn flow_scroll(mut ui: Ui, mut s: Scroll) -> i32:
     else:
         current_frame_bounds(ui)
     scroll_step(ui, s, view_b, style.elastic)
-    return push_container(ui, FlowDirection.Down, style, true, true, round(s.offset + s.stretch) as i32, s.slot)
+    return push_container(ui, FlowDirection.Down, style, true, true, round(s.offset + s.stretch) as i32)
 
 fn gap(mut ui: Ui, size: i32):
     advance_frame(ui, 0, 0, size)
@@ -2384,6 +2474,7 @@ struct RenderCache:
     prev_hashes: Vec[u32]
     curr_hashes: Vec[u32]
     dirty_flags: Vec[u8]
+    tile_heat: Vec[u32]
     sorted_cmds: Vec[u32]
     damage_rects: Vec[DamageRect]
     cols: i32 = 0
@@ -2404,10 +2495,80 @@ fn render_cache_create(size: i32) -> RenderCache:
         prev_hashes: prev_h,
         curr_hashes: curr_h,
         dirty_flags: d_flags,
+        tile_heat: Vec[u32](),
         sorted_cmds: Vec[u32](),
         damage_rects: Vec[DamageRect](),
         ..default
     )
+
+# Debug damage heat map color (ARGB8888, translucent interior).
+# `heat` in 1..=255: cool cyan (low redraws) -> green -> yellow -> hot red (thrashing).
+@inline
+fn heat_map_color(heat: u32) -> u32:
+    if heat == 0:
+        return 0
+    mut h = heat
+    if h > 255:
+        h = 255
+    mut r: u32 = 0
+    mut g: u32 = 0
+    mut b: u32 = 0
+    if h <= 85:
+        t = h * 3
+        r = 0
+        g = (180 as u32) + (t * 75) / 255
+        b = (255 as u32) - t
+    else if h <= 170:
+        t = (h - 85) * 3
+        r = t
+        g = 255
+        b = 0
+    else:
+        t = (h - 170) * 3
+        r = 255
+        g = (255 as u32) - t
+        b = 0
+    a = (80 as u32) + (h * 80) / 255
+    return ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
+
+# Out-of-line per-tile debug damage heat map grid overlay (zero cost when `ui.debug_damage == false`).
+@cold
+fn overlay_debug_damage_grid(mut fb: mut [u32], fb_w: i32, fb_h: i32, cols: i32, rows: i32, heat: [u32], dflags: [u8]):
+    loop ty in 0..rows:
+        y0 = ty << TILE_H_SHIFT
+        y1 = min(y0 + TILE_H, fb_h)
+        row_base = ty * cols
+        loop tx in 0..cols:
+            tidx = row_base + tx
+            if dflags[tidx] == 0:
+                continue
+            h = heat[tidx]
+            if h == 0:
+                continue
+            x0 = tx << TILE_W_SHIFT
+            x1 = min(x0 + TILE_W, fb_w)
+            w = x1 - x0
+            hcol = heat_map_color(h)
+            border_col = hcol | (0xFF000000 as u32)
+            a = ((hcol >> 24) & 255) + 1
+            inv = (256 as u32) - a
+            sr = ((hcol >> 16) & 255) * a
+            sg = ((hcol >> 8) & 255) * a
+            sb = (hcol & 255) * a
+            # Top 1px tile border
+            top_base = y0 * fb_w + x0
+            simd loop x in (0 as i32)..w:
+                fb[top_base + x] = border_col
+            # Interior translucent heat tint + left 1px border
+            loop sy in (y0 + 1)..y1:
+                row_off = sy * fb_w + x0
+                fb[row_off] = border_col
+                simd loop x in (1 as i32)..w:
+                    dst = fb[row_off + x]
+                    r = (sr + ((dst >> 16) & 255) * inv) >> 8
+                    g = (sg + ((dst >> 8) & 255) * inv) >> 8
+                    b = (sb + (dst & 255) * inv) >> 8
+                    fb[row_off + x] = (0xFF000000 as u32) | (r << 16) | (g << 8) | b
 
 fn init_tile_hashes_simd(mut curr: mut [u32], tile_count: i32, seed: u32):
     simd loop t in (0 as i32)..tile_count:
@@ -2580,6 +2741,29 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
     )
     ui.cache.force_full = false
 
+    # Optional per-tile debug damage heat map update (cool previous heat, bump freshly dirty tiles)
+    if ui.debug_damage:
+        if (ui.cache.tile_heat.len as i32) < tile_count:
+            ui.cache.tile_heat.resize(tile_count as u64, 0)
+        mut any_hot = false
+        loop t in 0..tile_count:
+            was_dirty = ui.cache.dirty_flags[t] != 0
+            mut h = ui.cache.tile_heat[t]
+            if h > 0:
+                if h > 12:
+                    h -= 12
+                else:
+                    h = 0
+                if !was_dirty:
+                    ui.cache.dirty_flags[t] = 1
+            if was_dirty:
+                h = min(h + 48, 255 as u32)
+            ui.cache.tile_heat[t] = h
+            if h > 0:
+                any_hot = true
+        if any_hot:
+            ui.animating = true
+
     # Step 4: Build merged damage rects directly from dirty_flags
     ui.cache.damage_rects.clear()
     mut dirty_count = 0
@@ -2723,6 +2907,8 @@ fn render_ui_to_buffer(mut ui: Ui, mut fb: mut [u32], fb_w: i32, fb_h: i32, win_
                                 raster_circle_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.circles, idx)
                             else:
                                 raster_tri_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.tris, idx)
+    if ui.debug_damage:
+        overlay_debug_damage_grid(fb, fb_w, fb_h, cols, rows, ui.cache.tile_heat.as_slice(), ui.cache.dirty_flags.as_slice())
     return dirty_count
 
 fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
@@ -2760,7 +2946,7 @@ fn draw(mut ui: Ui) -> bool:
     ui.frame_begun = false
     return rendered
 
-fn wait(mut ui: Ui):
+fn Ui.wait(mut ui: Ui):
     set:
         timeout_ms: i32 = -1
     if ui.window.handle == 0 || !ui.window.is_open():

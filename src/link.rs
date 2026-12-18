@@ -478,7 +478,7 @@ pub struct ImportEntry {
     pub lib: ImportLib,
     /// Offset of the generated GOT/IAT jump stub inside `LinkedProgram::code` (unused when `is_data` is true).
     pub stub_offset: usize,
-    /// True for imported data symbols (e.g. `NEO_UI_DIRTY_MASK`) loaded via `data_got_relocs`.
+    /// True for imported data symbols loaded via `data_got_relocs`.
     pub is_data: bool,
 }
 

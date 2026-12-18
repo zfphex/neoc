@@ -1,6 +1,5 @@
 use ui
 use window
-use neoui
 use file
 
 const BODY: str = "Text runs with a fixed width breaks at that width, otherwise text won't break"

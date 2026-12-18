@@ -1,6 +1,6 @@
 use math
 use window
-use neoui
+use ui
 use file
 use str
 use audio
@@ -642,6 +642,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                     ui.gap(art_h)
                 cur_y += art_h
 
+        scroll_sync(ui, app.artist_scroll)
         draw_alpha_bar(ui, app, alpha_r, ui.last_scroll.max_scroll, cur_letter_b)
 
 fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Table[Artist], albums: Table[Album], songs: Table[Song], bounds: Rect):
@@ -726,6 +727,7 @@ fn draw_library(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], artists: Tab
                     else:
                         ui.gap(49)
                     cur_y += 49
+        scroll_sync(ui, app.library_scroll)
     if ui.mouse_pressed && !track_clicked:
         app.selected_song = -1
 
@@ -858,6 +860,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], songs: Table[S
                         else if row_st.clicked:
                             row_clicked = true
                             app.selected_song = sid
+        scroll_sync(ui, app.queue_scroll)
     if ui.mouse_pressed && !row_clicked && !app.is_dragging:
         app.selected_song = -1
 

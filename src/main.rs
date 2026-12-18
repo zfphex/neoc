@@ -129,8 +129,6 @@ fn main() {
             layout_filter = Some(l.to_string());
         } else if a == "--regs" {
             show_regs = true;
-        } else if a == "--ui-debug-damage" {
-            neort::core::rt_ui_set_debug_damage(1);
         } else if let Some(s) = a
             .strip_prefix("--sort=")
             .or_else(|| (a == "--sort" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))

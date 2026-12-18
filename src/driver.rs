@@ -658,9 +658,6 @@ fn compile_parallel_chunks(
     // Small work-stealing batch (16) keeps P-cores busy without stalling on slower E-core tails!
     let batch_size = 16usize;
     let mut dummy_rodata = Vec::new();
-    if index.has_ui_regions {
-        index.state_field_regions = crate::sema::collect_ui_region_masks(&index, &[src]);
-    }
     let inline_irs = precompile_inline_irs(&index, &[src], opts, &mut dummy_rodata, false);
     let index_ref = &index;
     let next_ref = &next_fn;
@@ -1055,9 +1052,6 @@ fn compile_source_single(
     let t_cg = Instant::now();
     let target = TargetDesc::for_arch(opts.target);
     let mut scratch = WorkerScratch::new();
-    if index.has_ui_regions {
-        index.state_field_regions = crate::sema::collect_ui_region_masks(&index, &[src]);
-    }
     let mut local_interner = LocalInterner::new(&index.interner);
     let mut fn_bufs = Vec::with_capacity(index.fns.len());
     let mut inspect_reports = Vec::new();
@@ -1910,9 +1904,6 @@ fn compile_multi_files(
     let t_cg = Instant::now();
     let target = TargetDesc::for_arch(opts.target);
     let mut scratch = WorkerScratch::new();
-    if index.has_ui_regions {
-        index.state_field_regions = crate::sema::collect_ui_region_masks(&index, &file_srcs);
-    }
     let mut local_interner = LocalInterner::new(&index.interner);
     let mut fn_bufs = Vec::with_capacity(index.fns.len());
     let mut inspect_reports = Vec::new();

@@ -37,11 +37,9 @@ pub mod file;
 pub mod font;
 pub mod gpu;
 pub mod ui_perf;
-pub mod ui_power;
 pub mod window;
 
 pub use crate::core::*;
-pub use crate::ui_power::*;
 
 #[cfg(not(feature = "gpu"))]
 extern "C" fn rt_gpu_feature_disabled() -> ! {
@@ -137,26 +135,19 @@ macro_rules! gpu_addr {
 
 /// Compiler-known runtime static data symbols addressed via `Op::RuntimeDataAddr`.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-#[repr(u16)]
-pub enum RuntimeData {
-    UiDirtyMask,
-}
+pub enum RuntimeData {}
 
 impl RuntimeData {
-    pub const ALL: &'static [Self] = &[Self::UiDirtyMask];
+    pub const ALL: &'static [Self] = &[];
 
     /// Returns the raw address of the static symbol for JIT emission.
     pub fn addr(self) -> usize {
-        match self {
-            Self::UiDirtyMask => (&raw const NEO_UI_DIRTY_MASK) as usize,
-        }
+        match self {}
     }
 
     /// Canonical C-ABI symbol name exported by `libneort` / `libneoc` for AOT linking.
     pub const fn symbol_name(self) -> &'static str {
-        match self {
-            Self::UiDirtyMask => "NEO_UI_DIRTY_MASK",
-        }
+        match self {}
     }
 
     pub fn from_u16(raw: u16) -> Option<Self> {
@@ -209,14 +200,6 @@ define_runtime_fns! {
     TableResolveHandle  => rt_table_resolve_handle,
     TableAppend         => rt_table_append,
     TableDrop           => rt_table_drop,
-
-    // UI Dirty Mask & Debug Damage
-    UiDirtyMaskTake     => rt_ui_dirty_mask_take,
-    UiDirtyMaskOr       => rt_ui_dirty_mask_or,
-    UiFrameBegin        => rt_ui_frame_begin,
-    UiDebugDamage       => rt_ui_debug_damage,
-    UiSetDebugDamage    => rt_ui_set_debug_damage,
-    UiPowerFrameReport  => rt_ui_power_frame_report,
 
     // Concurrency Primitives (`spec/08`)
     // Atomic[T]

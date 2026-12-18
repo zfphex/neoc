@@ -2671,23 +2671,7 @@ fn emit_x64_inst(
             X64Enc::new(buf).lea_rip_fn(rd, fid);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::RuntimeDataAddr(rd_sym) => {
-            let rd = x64_dst_gp(dst_loc, XS0);
-            let mut e = X64Enc::new(buf);
-            if aot {
-                e.emit_rex(true, rd.hi(), false, false);
-                e.buf.emit_u8(0x8B);
-                e.emit_modrm(0b00, rd.low3(), 5); // [rip + disp32]
-                let off = e.buf.len() as u32;
-                e.buf.emit_u32(0);
-                e.buf
-                    .add_reloc(off, rd_sym as u32, RelocKind::X86RuntimeDataGot);
-                asm!(e, "mov {}, qword ptr [rip + {}@GOTPCREL]", rd.r64(), rd_sym.symbol_name());
-            } else {
-                e.mov_imm64(rd, rd_sym.addr() as u64);
-            }
-            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
-        }
+        Op::RuntimeDataAddr(rd_sym) => match rd_sym {},
         Op::Load { ptr, offset } => {
             let mem = if let Some((gb, gi, sc)) = sib_addrs[ptr.0 as usize] {
                 Mem::sib(gb, gi, sc, offset)
@@ -3044,68 +3028,6 @@ fn emit_x64_inst(
             e.buf.emit_u8(0xF0);
             e.emit_mem_op(true, &[0x09], rv.low3(), rv.hi(), mem);
             asm!(e, "lock or [{} + {}], {}", rp.name(true), offset, rv.name(true));
-        }
-        Op::AtomicOrIfUnsetRelaxed64 { ptr, offset, val } => {
-            let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
-            let rv = x64_load_gp(alloc.loc(val), XS1, true, frame, buf);
-            let mem = Mem::base_disp(rp, offset);
-            let tmp = if rp != XS0 && rv != XS0 {
-                Some(XS0)
-            } else if rp != XS1 && rv != XS1 {
-                Some(XS1)
-            } else {
-                None
-            };
-            let mut e = X64Enc::new(buf);
-            if let Some(tmp) = tmp {
-                let skip = e.buf.new_label();
-                e.load(true, tmp, mem);
-                e.and(true, tmp, rv);
-                e.cmp(true, tmp, rv);
-                e.jcc(Cond::E, skip);
-                e.buf.emit_u8(0xF0);
-                e.emit_mem_op(true, &[0x09], rv.low3(), rv.hi(), mem);
-                asm!(e, "lock or [{} + {}], {}", rp.name(true), offset, rv.name(true));
-                e.buf.bind_label(skip);
-            } else {
-                e.buf.emit_u8(0xF0);
-                e.emit_mem_op(true, &[0x09], rv.low3(), rv.hi(), mem);
-                asm!(e, "lock or [{} + {}], {}", rp.name(true), offset, rv.name(true));
-            }
-        }
-        Op::AtomicSwapIfNonZeroRelaxed64 { ptr, offset, val } => {
-            let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
-            let rv = x64_load_gp(alloc.loc(val), XS1, true, frame, buf);
-            let rd = x64_dst_gp(dst_loc, XS0);
-            let mem = Mem::base_disp(rp, offset);
-            let out = if rd != rp && rd != rv {
-                Some(rd)
-            } else if rp != XS0 && rv != XS0 {
-                Some(XS0)
-            } else if rp != XS1 && rv != XS1 {
-                Some(XS1)
-            } else {
-                None
-            };
-            let mut e = X64Enc::new(buf);
-            if let Some(out) = out {
-                let skip = e.buf.new_label();
-                e.load(true, out, mem);
-                e.test(true, out, out);
-                e.jcc(Cond::E, skip);
-                e.mov(true, out, rv);
-                e.emit_mem_op(true, &[0x87], out.low3(), out.hi(), mem);
-                asm!(e, "xchg [{} + {}], {}", rp.name(true), offset, out.name(true));
-                e.buf.bind_label(skip);
-                if out != rd {
-                    e.mov(true, rd, out);
-                }
-                x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
-            } else {
-                e.emit_mem_op(true, &[0x87], rv.low3(), rv.hi(), mem);
-                asm!(e, "xchg [{} + {}], {}", rp.name(true), offset, rv.name(true));
-                x64_store_if_spilled_gp(dst_loc, rv, frame, buf);
-            }
         }
         Op::VPermuteU8 { lut, idx, bounded } => {
             let xlut = x64_load_v128(alloc.loc(lut), XFS0, frame, buf);
