@@ -1549,15 +1549,27 @@ impl ProgramIndex {
                             "function returning a slice must declare its origin via `-> ... from param_name`",
                         );
                     }
+                    // `from` origin parameters cannot be `own` (owned parameters are dropped at function exit).
+                    for &pidx in &origin_params {
+                        let p = &params[pidx as usize];
+                        if p.mode == ParamMode::Own {
+                            diags.error(
+                                hdr.header_span,
+                                "mem.borrow.origin",
+                                "cannot return borrow originating from an `own` parameter",
+                            );
+                        }
+                    }
                     // Mutable slice returns require every listed origin parameter to be mutable.
-                    if matches!(self.type_meta(ret_ty).kind, TypeKind::Slice { is_mut: true, .. }) {
+                    if self.type_contains_mut_slice(ret_ty) {
                         for &pidx in &origin_params {
                             let p = &params[pidx as usize];
                             let param_is_mut = p.mode == ParamMode::Mut
                                 || matches!(
                                     self.type_meta(p.ty).kind,
                                     TypeKind::Slice { is_mut: true, .. }
-                                );
+                                )
+                                || matches!(&self.type_meta(p.ty).kind, TypeKind::View(vm) if vm.has_mut());
                             if !param_is_mut {
                                 diags.error(
                                     hdr.header_span,
@@ -2936,7 +2948,11 @@ impl ProgramIndex {
     }
 
     pub fn type_contains_slice(&self, ty: TypeId) -> bool {
-        type_contains_slice_with(ty, &|t| self.type_meta(t))
+        type_contains_slice_with(ty, false, &|t| self.type_meta(t))
+    }
+
+    pub fn type_contains_mut_slice(&self, ty: TypeId) -> bool {
+        type_contains_slice_with(ty, true, &|t| self.type_meta(t))
     }
 
     pub fn is_c_abi_compatible(&self, ty: TypeId) -> bool {
@@ -4623,17 +4639,25 @@ fn extract_bench_spec(
     None
 }
 
-fn type_contains_slice_with<'a>(ty: TypeId, meta: &impl Fn(TypeId) -> &'a TypeMeta) -> bool {
+fn type_contains_slice_with<'a>(
+    ty: TypeId,
+    mut_only: bool,
+    meta: &impl Fn(TypeId) -> &'a TypeMeta,
+) -> bool {
     match &meta(ty).kind {
-        TypeKind::Slice { .. } | TypeKind::View(_) => true,
-        TypeKind::Array { elem, .. } => type_contains_slice_with(*elem, meta),
+        TypeKind::Slice { is_mut, .. } => !mut_only || *is_mut,
+        TypeKind::View(vm) => !mut_only || vm.has_mut(),
+        TypeKind::Array { elem, .. } => type_contains_slice_with(*elem, mut_only, meta),
         TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
-            type_contains_slice_with(*underlying, meta)
+            type_contains_slice_with(*underlying, mut_only, meta)
         }
-        TypeKind::Tuple(elems) => elems.iter().any(|&e| type_contains_slice_with(e, meta)),
-        TypeKind::Option(t) => type_contains_slice_with(*t, meta),
+        TypeKind::Tuple(elems) => elems
+            .iter()
+            .any(|&e| type_contains_slice_with(e, mut_only, meta)),
+        TypeKind::Option(t) => type_contains_slice_with(*t, mut_only, meta),
         TypeKind::Result(t, e) => {
-            type_contains_slice_with(*t, meta) || type_contains_slice_with(*e, meta)
+            type_contains_slice_with(*t, mut_only, meta)
+                || type_contains_slice_with(*e, mut_only, meta)
         }
         _ => false,
     }
@@ -4793,6 +4817,10 @@ pub struct LocalInfo {
     pub needs_drop_flag: bool,
     /// Optional origin param index if this local holds a borrowed slice (`from param`).
     pub slice_origin: Option<u64>,
+    /// Lexical scope depth where this local was declared (0 for parameters).
+    pub scope_depth: u32,
+    /// Deepest lexical scope depth of any local borrowed by this slice-containing local.
+    pub borrow_depth: u32,
     pub span: Span,
 }
 
@@ -5677,6 +5705,8 @@ pub struct SemaScratch {
     move_states: Vec<MoveState>,
     move_spans: Vec<Span>,
     borrows: Vec<ActiveBorrow>,
+    call_borrows: Vec<(LocalId, FieldPath, bool, Option<(u64, u64)>)>,
+    call_borrow_indices: Vec<usize>,
     saved_moves: Vec<MoveState>,
     accesses: Vec<(LocalId, FieldPath, u64, u64)>,
     in_bounds_of: Vec<(u32, u32)>,
@@ -5695,6 +5725,8 @@ impl SemaScratch {
         self.move_states.clear();
         self.move_spans.clear();
         self.borrows.clear();
+        self.call_borrows.clear();
+        self.call_borrow_indices.clear();
         self.saved_moves.clear();
         self.accesses.clear();
         self.in_bounds_of.clear();
@@ -5768,6 +5800,8 @@ pub fn check_body_with_scratch<I: SymInterner>(
             is_param: true,
             needs_drop_flag: false,
             slice_origin: if pi < 64 { Some(1u64 << pi) } else { None },
+            scope_depth: 0,
+            borrow_depth: 0,
             span: p.span,
         });
         scratch.move_states.push(MoveState::Live);
@@ -5788,6 +5822,8 @@ pub fn check_body_with_scratch<I: SymInterner>(
             is_param: true,
             needs_drop_flag: false,
             slice_origin: None,
+            scope_depth: 0,
+            borrow_depth: 0,
             span: sig.header_span,
         });
         scratch.move_states.push(MoveState::Live);
@@ -5811,6 +5847,8 @@ pub fn check_body_with_scratch<I: SymInterner>(
             is_param: false,
             needs_drop_flag: false,
             slice_origin: None,
+            scope_depth: 0,
+            borrow_depth: 0,
             span: sig.header_span,
         });
         scratch.move_states.push(MoveState::Live);
@@ -5828,6 +5866,8 @@ pub fn check_body_with_scratch<I: SymInterner>(
         move_states: &mut scratch.move_states,
         move_spans: &mut scratch.move_spans,
         borrows: &mut scratch.borrows,
+        call_borrows: &mut scratch.call_borrows,
+        call_borrow_indices: &mut scratch.call_borrow_indices,
         accesses: &mut scratch.accesses,
         track_accesses: false,
         has_non_copy,
@@ -5908,6 +5948,8 @@ struct BodyChecker<'a, I: SymInterner> {
     move_states: &'a mut Vec<MoveState>,
     move_spans: &'a mut Vec<Span>,
     borrows: &'a mut Vec<ActiveBorrow>,
+    call_borrows: &'a mut Vec<(LocalId, FieldPath, bool, Option<(u64, u64)>)>,
+    call_borrow_indices: &'a mut Vec<usize>,
     accesses: &'a mut Vec<(LocalId, FieldPath, u64, u64)>,
     track_accesses: bool,
     has_non_copy: bool,
@@ -6195,9 +6237,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     #[inline]
-    fn consume_expr(&mut self, eid: ExprId) {
+    fn consume_expr(&mut self, mut eid: ExprId) {
         if !self.has_non_copy {
             return;
+        }
+        while let ExprKind::Paren(inner) = self.ast.expr(eid).kind {
+            eid = inner;
         }
         if let Some(lid) = self.out.expr_locals[eid.0 as usize] {
             let ty = self.out.locals[lid.0 as usize].ty;
@@ -6212,6 +6257,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         } else if matches!(self.ast.expr(eid).kind, ExprKind::Field(..)) {
             let ty = self.out.expr_types[eid.0 as usize];
             if !self.tmeta(ty).is_copy {
+                if let Some((lid, field)) = self.resolve_place(eid) {
+                    let span = self.ast.expr(eid).span;
+                    if let Some(active) = self
+                        .borrows
+                        .iter()
+                        .find(|b| b.local == lid && !b.field.is_disjoint(field))
+                    {
+                        let loc = self.out.locals[lid.0 as usize];
+                        let lname = self.interner.resolve_sym(loc.name).to_string();
+                        let b_span = active.span;
+                        self.diags.emit(
+                            Diagnostic::error(
+                                span,
+                                format!("cannot move `{lname}` while it is lexically borrowed"),
+                            )
+                            .with_rule("mem.borrow.aliasing")
+                            .with_primary_label(format!("move out of `{lname}` occurs here"))
+                            .with_label(b_span, format!("borrow of `{lname}` occurs here")),
+                        );
+                    }
+                }
                 if self.out.expr_moves.is_empty() {
                     self.out.expr_moves.resize(self.ast.exprs.len(), false);
                 }
@@ -6274,12 +6340,32 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     fn resolve_place(&self, eid: ExprId) -> Option<(LocalId, FieldPath)> {
         match self.ast.expr(eid).kind {
             ExprKind::Ident(sym) => self.lookup_local(sym).map(|l| (l, FieldPath::EMPTY)),
+            ExprKind::Paren(inner) => self.resolve_place(inner),
             ExprKind::Field(base, field) => {
                 let (l, path) = self.resolve_place(base)?;
                 Some((l, path.push(field)))
             }
             ExprKind::Index(base, _) => self.resolve_place(base),
             _ => None,
+        }
+    }
+
+    fn place_is_mutable(&self, eid: ExprId) -> bool {
+        match self.ast.expr(eid).kind {
+            ExprKind::Ident(sym) => self
+                .lookup_local(sym)
+                .is_some_and(|l| self.out.locals[l.0 as usize].is_mut),
+            ExprKind::Paren(inner) => self.place_is_mutable(inner),
+            ExprKind::Field(base, _) => self.place_is_mutable(base),
+            ExprKind::Index(base, _) => {
+                let bty = self.out.expr_types[base.0 as usize];
+                match self.tmeta(bty).kind {
+                    TypeKind::Slice { is_mut, .. } => is_mut,
+                    TypeKind::GpuPtr { is_rw, .. } | TypeKind::GpuSlice { is_rw, .. } => is_rw,
+                    _ => self.place_is_mutable(base),
+                }
+            }
+            _ => false,
         }
     }
 
@@ -8446,6 +8532,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 init,
                 ..
             } => {
+                let borrow_mark = self.borrows.len();
                 let annotated = ty.map(|tr| self.resolve_local_type_ref(tr));
                 let init_ty = self.check_expr(*init, annotated);
                 self.consume_expr(*init);
@@ -8496,6 +8583,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                 }
+                let (slice_origin, bdepth) = if self.local_type_contains_slice(final_ty) {
+                    self.infer_slice_provenance_with_borrows(*init, borrow_mark)
+                } else {
+                    (None, 0)
+                };
                 let lid = LocalId(self.out.locals.len() as u32);
                 self.out.locals.push(LocalInfo {
                     name: *name,
@@ -8503,7 +8595,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     is_mut: *is_mut,
                     is_param: false,
                     needs_drop_flag: false,
-                    slice_origin: self.infer_slice_origin(*init),
+                    slice_origin,
+                    scope_depth: self.scope_depth as u32,
+                    borrow_depth: bdepth,
                     span,
                 });
                 self.move_states.push(MoveState::Live);
@@ -8530,11 +8624,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if *op == AssignOp::Assign {
                     if let ExprKind::Ident(sym) = target_expr.kind {
                         if self.lookup_local(sym).is_none() {
+                            let borrow_mark = self.borrows.len();
                             let val_ty = self.check_expr(*value, None);
                             self.consume_expr(*value);
                             if !self.tmeta(val_ty).is_copy {
                                 self.has_non_copy = true;
                             }
+                            let (slice_origin, bdepth) = if self.local_type_contains_slice(val_ty) {
+                                self.infer_slice_provenance_with_borrows(*value, borrow_mark)
+                            } else {
+                                (None, 0)
+                            };
                             let lid = LocalId(self.out.locals.len() as u32);
                             self.out.locals.push(LocalInfo {
                                 name: sym,
@@ -8542,7 +8642,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 is_mut: false,
                                 is_param: false,
                                 needs_drop_flag: false,
-                                slice_origin: self.infer_slice_origin(*value),
+                                slice_origin,
+                                scope_depth: self.scope_depth as u32,
+                                borrow_depth: bdepth,
                                 span,
                             });
                             self.move_states.push(MoveState::Live);
@@ -8556,6 +8658,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 }
                 let lhs_ty = self.check_lvalue(*target, *op == AssignOp::Assign, span);
+                let rhs_borrow_mark = self.borrows.len();
                 let rhs_ty = self.check_expr(*value, Some(lhs_ty));
                 if let ExprKind::Ident(_) = target_expr.kind
                     && let Some(lid) = self.out.expr_locals[target.0 as usize]
@@ -8634,6 +8737,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             {
                                 self.out.locals[lid.0 as usize].needs_drop_flag = true;
                             }
+                            if self.local_type_contains_slice(lhs_ty) {
+                                self.check_slice_assign_escape(lid, *value, rhs_borrow_mark, span);
+                            }
                             self.out.stmt_locals[sid.0 as usize] = Some(lid);
                         }
                     }
@@ -8645,6 +8751,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             StmtKind::MultiAssign { targets, values } => {
                 let tlist: Vec<MultiTarget> = self.ast.multi_targets[targets.as_usize()].to_vec();
                 let vlist: Vec<ExprId> = self.ast.expr_ids[values.as_usize()].to_vec();
+                let rhs_borrow_mark = self.borrows.len();
                 let mut rhs_types = Vec::new();
                 if vlist.len() == 1 && tlist.len() > 1 {
                     let vt = self.check_expr(vlist[0], None);
@@ -8735,6 +8842,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             {
                                 self.out.locals[lid.0 as usize].needs_drop_flag = true;
                             }
+                            if self.local_type_contains_slice(info.ty) {
+                                let rhs_e = if vlist.len() == 1 && tlist.len() > 1 {
+                                    vlist[0]
+                                } else {
+                                    vlist.get(i).copied().unwrap_or(vlist[0])
+                                };
+                                self.check_slice_assign_escape(lid, rhs_e, rhs_borrow_mark, t.span);
+                            }
                             self.out.multi_target_locals[targets.start as usize + i] = Some(lid);
                             continue;
                         }
@@ -8745,6 +8860,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if !self.tmeta(final_ty).is_copy {
                         self.has_non_copy = true;
                     }
+                    let bdepth = if self.local_type_contains_slice(final_ty) && !vlist.is_empty() {
+                        let rhs_e = if vlist.len() == 1 && tlist.len() > 1 {
+                            vlist[0]
+                        } else {
+                            vlist.get(i).copied().unwrap_or(vlist[0])
+                        };
+                        self.infer_slice_provenance_with_borrows(rhs_e, rhs_borrow_mark).1
+                    } else {
+                        0
+                    };
                     let lid = LocalId(self.out.locals.len() as u32);
                     self.out.locals.push(LocalInfo {
                         name: t.name,
@@ -8753,6 +8878,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         is_param: false,
                         needs_drop_flag: false,
                         slice_origin: None,
+                        scope_depth: self.scope_depth as u32,
+                        borrow_depth: bdepth,
                         span: t.span,
                     });
                     self.move_states.push(MoveState::Live);
@@ -8839,6 +8966,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     ),
                                 );
                             }
+                        }
+                        if !self.sig.origin_params.is_empty() && self.local_type_contains_slice(t) {
+                            self.verify_slice_origin(vid, span);
                         }
                     }
                 }
@@ -9126,6 +9256,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     is_param: false,
                     needs_drop_flag: false,
                     slice_origin: None,
+                    scope_depth: self.scope_depth as u32,
+                    borrow_depth: self.scope_depth as u32,
                     span,
                 });
                 self.move_states.push(MoveState::Live);
@@ -9142,6 +9274,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         is_param: false,
                         needs_drop_flag: false,
                         slice_origin: None,
+                        scope_depth: self.scope_depth as u32,
+                        borrow_depth: self.scope_depth as u32,
                         span,
                     });
                     self.move_states.push(MoveState::Live);
@@ -9210,6 +9344,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             is_param: false,
                             needs_drop_flag: false,
                             slice_origin: None,
+                            scope_depth: self.scope_depth as u32,
+                            borrow_depth: self.scope_depth as u32,
                             span,
                         });
                         self.move_states.push(MoveState::Live);
@@ -9251,6 +9387,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             is_param: false,
                             needs_drop_flag: false,
                             slice_origin: None,
+                            scope_depth: self.scope_depth as u32,
+                            borrow_depth: self.scope_depth as u32,
                             span,
                         });
                         self.move_states.push(MoveState::Live);
@@ -9443,6 +9581,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         is_param: false,
                         needs_drop_flag: false,
                         slice_origin: None,
+                        scope_depth: self.scope_depth as u32,
+                        borrow_depth: 0,
                         span,
                     });
                     self.move_states.push(MoveState::Live);
@@ -9456,6 +9596,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     is_param: false,
                     needs_drop_flag: false,
                     slice_origin: None,
+                    scope_depth: self.scope_depth as u32,
+                    borrow_depth: self.scope_depth as u32,
                     span,
                 });
                 self.move_states.push(MoveState::Live);
@@ -9787,7 +9929,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 allowed_mask |= 1u64 << p;
             }
         }
-        match self.infer_slice_origin(eid) {
+        match self.infer_slice_provenance(eid).0 {
             Some(mask) if (mask & !allowed_mask) == 0 => {}
             _ => {
                 self.diags.error(
@@ -9799,121 +9941,196 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
-    fn infer_block_slice_origin(&self, stmts: IdRange) -> Option<u64> {
+    fn local_type_contains_slice(&self, ty: TypeId) -> bool {
+        type_contains_slice_with(ty, false, &|t| self.tmeta(t))
+    }
+
+    fn local_type_contains_mut_slice(&self, ty: TypeId) -> bool {
+        type_contains_slice_with(ty, true, &|t| self.tmeta(t))
+    }
+
+    /// Call-site argument compatibility: extends `types_compatible` with zero-copy
+    /// `Vec[T]` -> `[T]` / `mut [T]` slice coercion (kept call-scoped so temporaries
+    /// and local returns cannot produce dangling slices).
+    fn call_arg_compatible(&self, src: TypeId, dst: TypeId) -> bool {
+        if self.types_compatible(src, dst) {
+            return true;
+        }
+        matches!(
+            (&self.tmeta(src).kind, &self.tmeta(dst).kind),
+            (TypeKind::Vec(e1), TypeKind::Slice { elem: e2, .. }) if self.types_exact_eq(*e1, *e2)
+        )
+    }
+
+    #[inline]
+    fn merge_provenance(a: (Option<u64>, u32), b: (Option<u64>, u32)) -> (Option<u64>, u32) {
+        (a.0.zip(b.0).map(|(m1, m2)| m1 | m2), a.1.max(b.1))
+    }
+
+    fn infer_block_slice_provenance(&self, stmts: IdRange) -> (Option<u64>, u32) {
         if stmts.len == 0 {
-            return Some(0);
+            return (Some(0), 0);
         }
         let last_sid = self.ast.stmt_ids[(stmts.start + stmts.len - 1) as usize];
         match self.ast.stmt(last_sid).kind {
-            StmtKind::Expr(e) => self.infer_slice_origin(e),
+            StmtKind::Expr(e) => self.infer_slice_provenance(e),
             // Diverging statements (`return`, `break`, `continue`) don't yield a value to this branch.
-            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => Some(0),
-            _ => None,
+            StmtKind::Return(_) | StmtKind::Break | StmtKind::Continue => (Some(0), 0),
+            _ => (None, 0),
         }
     }
 
-    fn local_type_contains_slice(&self, ty: TypeId) -> bool {
-        type_contains_slice_with(ty, &|t| self.tmeta(t))
-    }
-
-    fn infer_slice_origin(&self, eid: ExprId) -> Option<u64> {
+    /// Computes `(origin_param_mask, deepest_borrowed_scope_depth)` in a single AST pass.
+    fn infer_slice_provenance(&self, eid: ExprId) -> (Option<u64>, u32) {
         match self.ast.expr(eid).kind {
             // String literals have static storage duration and outlive all lexical scopes.
-            ExprKind::Str(_) => Some(0),
+            ExprKind::Str(_) => (Some(0), 0),
             ExprKind::Ident(sym) => {
-                let lid = self.lookup_local(sym)?;
-                self.out.locals[lid.0 as usize].slice_origin
+                let Some(lid) = self.lookup_local(sym) else {
+                    return (None, 0);
+                };
+                let loc = self.out.locals[lid.0 as usize];
+                let depth = if self.local_type_contains_slice(loc.ty) {
+                    loc.borrow_depth
+                } else {
+                    loc.scope_depth
+                };
+                (loc.slice_origin, depth)
             }
             ExprKind::Field(inner, _) => {
                 if matches!(self.out.field_targets[eid.0 as usize], ResolvedField::OptionNone(_)) {
-                    Some(0)
+                    (Some(0), 0)
                 } else {
-                    self.infer_slice_origin(inner)
+                    self.infer_slice_provenance(inner)
                 }
             }
             ExprKind::Tuple(elems) => {
-                let mut mask = 0u64;
+                let mut acc = (Some(0u64), 0u32);
                 for &e in &self.ast.expr_ids[elems.as_usize()] {
                     if self.local_type_contains_slice(self.out.expr_types[e.0 as usize]) {
-                        mask |= self.infer_slice_origin(e)?;
+                        acc = Self::merge_provenance(acc, self.infer_slice_provenance(e));
                     }
                 }
-                Some(mask)
+                acc
             }
             ExprKind::Paren(inner)
             | ExprKind::Index(inner, _)
-            | ExprKind::Try(inner) => self.infer_slice_origin(inner),
-            ExprKind::Coalesce(inner, fb) => {
-                let m1 = self.infer_slice_origin(inner)?;
-                let m2 = self.infer_slice_origin(fb)?;
-                Some(m1 | m2)
-            }
-            ExprKind::CoalesceBlock(inner, stmts) => {
-                let m1 = self.infer_slice_origin(inner)?;
-                let m2 = self.infer_block_slice_origin(stmts)?;
-                Some(m1 | m2)
-            }
-            ExprKind::Unsafe { body } => self.infer_block_slice_origin(body),
+            | ExprKind::Try(inner) => self.infer_slice_provenance(inner),
+            ExprKind::Coalesce(inner, fb) => Self::merge_provenance(
+                self.infer_slice_provenance(inner),
+                self.infer_slice_provenance(fb),
+            ),
+            ExprKind::CoalesceBlock(inner, stmts) => Self::merge_provenance(
+                self.infer_slice_provenance(inner),
+                self.infer_block_slice_provenance(stmts),
+            ),
+            ExprKind::Unsafe { body } => self.infer_block_slice_provenance(body),
             ExprKind::If {
                 then_stmts,
                 else_stmts,
                 ..
-            } => {
-                let m1 = self.infer_block_slice_origin(then_stmts)?;
-                let m2 = self.infer_block_slice_origin(else_stmts)?;
-                Some(m1 | m2)
-            }
+            } => Self::merge_provenance(
+                self.infer_block_slice_provenance(then_stmts),
+                self.infer_block_slice_provenance(else_stmts),
+            ),
             ExprKind::Match { arms, .. } => {
-                let mut mask = 0u64;
+                let mut acc = (Some(0u64), 0u32);
                 for arm in &self.ast.match_arms[arms.as_usize()] {
-                    mask |= self.infer_block_slice_origin(arm.body)?;
+                    acc = Self::merge_provenance(acc, self.infer_block_slice_provenance(arm.body));
                 }
-                Some(mask)
+                acc
             }
             ExprKind::Call { args, .. } => {
                 let arg_list = &self.ast.call_args[args.as_usize()];
                 match self.out.call_targets[eid.0 as usize] {
-                    ResolvedCall::SliceFromRawParts { .. } => Some(0),
+                    ResolvedCall::SliceFromRawParts { .. } => (Some(0), 0),
                     ResolvedCall::DirectFn(fid) => {
                         let tsig = &self.index.fns[fid.0 as usize];
                         if tsig.origin_params.is_empty() {
-                            return None;
+                            return (None, 0);
                         }
-                        let mut mask = 0u64;
+                        let mut acc = (Some(0u64), 0u32);
                         for &pidx in &tsig.origin_params {
-                            let arg = arg_list.get(pidx as usize)?;
-                            mask |= self.infer_slice_origin(arg.expr)?;
+                            let p = arg_list
+                                .get(pidx as usize)
+                                .map_or((None, 0), |a| self.infer_slice_provenance(a.expr));
+                            acc = Self::merge_provenance(acc, p);
                         }
-                        Some(mask)
+                        acc
                     }
                     ResolvedCall::UfcsFn { fid, receiver } => {
                         let tsig = &self.index.fns[fid.0 as usize];
                         if tsig.origin_params.is_empty() {
-                            return None;
+                            return (None, 0);
                         }
-                        let mut mask = 0u64;
+                        let mut acc = (Some(0u64), 0u32);
                         for &pidx in &tsig.origin_params {
                             let ae = if pidx == 0 {
-                                receiver
+                                Some(receiver)
                             } else {
-                                arg_list.get((pidx - 1) as usize)?.expr
+                                arg_list.get((pidx - 1) as usize).map(|a| a.expr)
                             };
-                            mask |= self.infer_slice_origin(ae)?;
+                            let p = ae.map_or((None, 0), |e| self.infer_slice_provenance(e));
+                            acc = Self::merge_provenance(acc, p);
                         }
-                        Some(mask)
+                        acc
                     }
                     ResolvedCall::ArrayAsSlice { recv, .. }
                     | ResolvedCall::VecMethod { recv, .. }
                     | ResolvedCall::RegionMethod { recv, .. }
-                    | ResolvedCall::SliceMethod { recv, .. } => self.infer_slice_origin(recv),
-                    ResolvedCall::OptionSome(_) | ResolvedCall::ResultOk(_) => {
-                        arg_list.first().and_then(|a| self.infer_slice_origin(a.expr))
-                    }
-                    _ => None,
+                    | ResolvedCall::SliceMethod { recv, .. } => self.infer_slice_provenance(recv),
+                    ResolvedCall::OptionSome(_) | ResolvedCall::ResultOk(_) => arg_list
+                        .first()
+                        .map_or((None, 0), |a| self.infer_slice_provenance(a.expr)),
+                    _ => (None, 0),
                 }
             }
-            _ => None,
+            _ => (None, 0),
         }
+    }
+
+    fn infer_slice_provenance_with_borrows(
+        &self,
+        eid: ExprId,
+        borrow_mark: usize,
+    ) -> (Option<u64>, u32) {
+        let (origin, mut depth) = self.infer_slice_provenance(eid);
+        if borrow_mark < self.borrows.len() {
+            for b in &self.borrows[borrow_mark..] {
+                depth = depth.max(self.out.locals[b.local.0 as usize].scope_depth);
+            }
+        }
+        (origin, depth)
+    }
+
+    fn check_slice_assign_escape(
+        &mut self,
+        target_lid: LocalId,
+        rhs_expr: ExprId,
+        rhs_borrow_mark: usize,
+        span: Span,
+    ) {
+        let target_depth = self.out.locals[target_lid.0 as usize].scope_depth;
+        let (new_orig, rhs_depth) =
+            self.infer_slice_provenance_with_borrows(rhs_expr, rhs_borrow_mark);
+        if rhs_depth > target_depth {
+            self.diags.error(
+                span,
+                "mem.borrow.origin",
+                "borrowed slice does not live long enough to be assigned to outer binding",
+            );
+        } else if (target_depth as usize) < self.scope_depth {
+            for b in &mut self.borrows[rhs_borrow_mark..] {
+                b.scope_depth = b.scope_depth.min(target_depth as usize);
+            }
+        }
+        let loc = &mut self.out.locals[target_lid.0 as usize];
+        loc.borrow_depth = loc.borrow_depth.max(rhs_depth);
+        loc.slice_origin = match (loc.slice_origin, new_orig) {
+            (_, None) => None,
+            (Some(old), Some(m)) if self.scope_depth > (loc.scope_depth as usize) => Some(old | m),
+            (_, Some(m)) => Some(m),
+        };
     }
 
     fn check_expr(&mut self, eid: ExprId, expected: Option<TypeId>) -> TypeId {
@@ -15552,147 +15769,242 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
 
         let call_borrow_mark = self.borrows.len();
-        let mut call_borrows: [(LocalId, FieldPath, bool, Option<(u64, u64)>); 16] =
-            [(LocalId(0), FieldPath::EMPTY, false, None); 16];
-        let mut cb_len = 0usize;
+        let cb_mark = self.call_borrows.len();
 
         for (i, a) in args.iter().enumerate() {
             let param = fp.params.get(i).copied();
             let pt = param.map(|(_, t)| t);
             let at = self.check_expr(a.expr, pt);
             if let Some((mode, pty)) = param {
-                if !self.types_compatible(at, pty) {
-                    let exp_s = self.fmt_ty(pty);
-                    let got_s = self.fmt_ty(at);
-                    self.diags.error(
-                        a.span,
-                        "types.prim.widening",
+                self.check_call_arg(a.expr, a.span, at, mode, pty, cb_mark, false, false, None);
+            }
+        }
+        self.call_borrows.truncate(cb_mark);
+        self.borrows.truncate(call_borrow_mark);
+        fp.ret
+    }
+
+    /// Validates type compatibility, mutability, borrow conflicts, and call-scoped
+    /// aliasing for a single call argument (shared between direct calls and fn-ptr calls).
+    #[allow(clippy::too_many_arguments)]
+    fn check_call_arg(
+        &mut self,
+        aexpr: ExprId,
+        aspan: Span,
+        at: TypeId,
+        mode: ParamMode,
+        pty: TypeId,
+        cb_mark: usize,
+        track_borrow_indices: bool,
+        is_origin_param: bool,
+        callee_label: Option<(SymId, SymId, Span)>,
+    ) {
+        let compat = !(mode == ParamMode::Own
+            && matches!(self.tmeta(pty).kind, TypeKind::Slice { .. })
+            && matches!(self.tmeta(at).kind, TypeKind::Vec(_) | TypeKind::Array { .. }))
+            && self.call_arg_compatible(at, pty);
+        if !compat {
+            let exp_s = self.fmt_ty(pty);
+            let got_s = self.fmt_ty(at);
+            if let Some((fn_sym, p_sym, header_span)) = callee_label {
+                let fn_name = self.index.interner.resolve(fn_sym);
+                let p_name = self.index.interner.resolve(p_sym);
+                self.diags.emit(
+                    Diagnostic::error(
+                        aspan,
                         format!("mismatched argument type: expected `{exp_s}`, found `{got_s}`"),
-                    );
-                }
-                if let Some((lid, field)) = self.resolve_place(a.expr) {
-                    match mode {
-                        ParamMode::Own => self.consume_expr(a.expr),
-                        ParamMode::Mut => {
-                            if !self.out.locals[lid.0 as usize].is_mut {
-                                let loc = self.out.locals[lid.0 as usize];
-                                let lname = self.interner.resolve_sym(loc.name).to_string();
-                                self.diags.error(
-                                    a.span,
-                                    "mem.borrow.call-scoped",
-                                    format!("cannot pass immutable binding `{lname}` to `mut` parameter"),
-                                );
-                            }
-                            self.check_borrow_conflict(lid, field, true, a.span);
-                            for &(bl, bf, _, _) in &call_borrows[..cb_len] {
-                                if bl == lid && !bf.is_disjoint(field) {
-                                    self.diags.error(
-                                        a.span,
-                                        "mem.borrow.aliasing",
-                                        "conflicting `mut` borrow in same call expression",
-                                    );
-                                }
-                            }
-                            if cb_len < 16 {
-                                call_borrows[cb_len] = (lid, field, true, None);
-                                cb_len += 1;
-                            }
-                            if self.track_accesses {
-                                self.accesses.push((lid, field, u64::MAX, u64::MAX));
-                            }
-                        }
-                        ParamMode::Borrow => {
-                            let view_has_mut =
-                                matches!(&self.tmeta(pty).kind, TypeKind::View(vm) if vm.has_mut());
-                            let slice_is_mut = matches!(
-                                self.tmeta(pty).kind,
-                                TypeKind::Slice { is_mut: true, .. }
+                    )
+                    .with_rule("types.prim.widening")
+                    .with_primary_label(format!("expected `{exp_s}`, found `{got_s}`"))
+                    .with_label(
+                        header_span,
+                        format!("parameter `{p_name}: {exp_s}` of `{fn_name}` defined here"),
+                    ),
+                );
+            } else {
+                self.diags.error(
+                    aspan,
+                    "types.prim.widening",
+                    format!("mismatched argument type: expected `{exp_s}`, found `{got_s}`"),
+                );
+            }
+        }
+        if let Some((lid, field)) = self.resolve_place(aexpr) {
+            match mode {
+                ParamMode::Own => self.consume_expr(aexpr),
+                ParamMode::Mut => {
+                    if !self.place_is_mutable(aexpr) {
+                        if !self.out.locals[lid.0 as usize].is_mut {
+                            let loc = self.out.locals[lid.0 as usize];
+                            let lname = self.interner.resolve_sym(loc.name).to_string();
+                            let mut diag = Diagnostic::error(
+                                aspan,
+                                format!("cannot pass immutable binding `{lname}` to `mut` parameter"),
+                            )
+                            .with_rule("mem.borrow.call-scoped")
+                            .with_primary_label("cannot borrow as mutable")
+                            .with_label(
+                                loc.span,
+                                format!("`{lname}` declared immutable here"),
                             );
-                            let borrow_is_mut = view_has_mut || slice_is_mut;
-                            let by_val_copy =
-                                self.tmeta(pty).is_copy && self.out.is_scalar_ir(self.index, pty);
-                            let view_mask = if matches!(self.tmeta(at).kind, TypeKind::Table(_))
-                                && matches!(self.tmeta(pty).kind, TypeKind::View(_))
-                            {
-                                Some(self.view_table_masks(at, pty))
+                            if !loc.is_param {
+                                diag = diag.with_help(format!(
+                                    "consider making this binding mutable: `mut {lname}`"
+                                ));
                             } else {
-                                None
+                                diag = diag.with_help(format!(
+                                    "consider marking parameter `{lname}` as `mut`"
+                                ));
+                            }
+                            self.diags.emit(diag);
+                        } else {
+                            self.diags.error(
+                                aspan,
+                                "mem.borrow.call-scoped",
+                                "cannot mutably borrow element through an immutable slice",
+                            );
+                        }
+                    }
+                    self.check_borrow_conflict(lid, field, true, aspan);
+                    for &(bl, bf, _, _) in &self.call_borrows[cb_mark..] {
+                        if bl == lid && !bf.is_disjoint(field) {
+                            self.diags.error(
+                                aspan,
+                                "mem.borrow.aliasing",
+                                "conflicting `mut` borrow in same call expression",
+                            );
+                        }
+                    }
+                    if track_borrow_indices {
+                        self.call_borrow_indices.push(self.borrows.len());
+                    }
+                    self.borrows.push(ActiveBorrow {
+                        local: lid,
+                        field,
+                        is_mut: false,
+                        scope_depth: self.scope_depth,
+                        span: aspan,
+                    });
+                    self.call_borrows.push((lid, field, true, None));
+                    if self.track_accesses {
+                        self.accesses.push((lid, field, u64::MAX, u64::MAX));
+                    }
+                }
+                ParamMode::Borrow => {
+                    let view_has_mut =
+                        matches!(&self.tmeta(pty).kind, TypeKind::View(vm) if vm.has_mut());
+                    let slice_is_mut = matches!(
+                        self.tmeta(pty).kind,
+                        TypeKind::Slice { is_mut: true, .. }
+                    );
+                    let borrow_is_mut = view_has_mut || slice_is_mut;
+                    let by_val_copy =
+                        self.tmeta(pty).is_copy && self.out.is_scalar_ir(self.index, pty);
+                    let view_mask = if matches!(self.tmeta(at).kind, TypeKind::Table(_))
+                        && matches!(self.tmeta(pty).kind, TypeKind::View(_))
+                    {
+                        Some(self.view_table_masks(at, pty))
+                    } else {
+                        None
+                    };
+                    if matches!(
+                        self.tmeta(at).kind,
+                        TypeKind::Array { .. } | TypeKind::Vec(_)
+                    ) && slice_is_mut
+                        && !self.place_is_mutable(aexpr)
+                    {
+                        let (rule, what) = if matches!(self.tmeta(at).kind, TypeKind::Vec(_)) {
+                            ("types.vec", "`Vec`")
+                        } else {
+                            ("types.array.ops", "array")
+                        };
+                        self.diags.error(
+                            aspan,
+                            rule,
+                            format!("cannot implicitly borrow immutable {what} as `mut [T]`"),
+                        );
+                    }
+                    if view_has_mut
+                        && matches!(self.tmeta(at).kind, TypeKind::Table(_))
+                        && !self.place_is_mutable(aexpr)
+                    {
+                        self.diags.error(
+                            aspan,
+                            "data.view.usage",
+                            "cannot pass immutable table to `view` with `mut` columns",
+                        );
+                    }
+                    if !by_val_copy {
+                        self.check_borrow_conflict(lid, field, borrow_is_mut, aspan);
+                        for &(bl, bf, bmut, bmask) in &self.call_borrows[cb_mark..] {
+                            let disjoint = match (bmask, view_mask) {
+                                (Some((pr, pw)), Some((rm, wm))) => {
+                                    ((wm & (pr | pw)) | (pw & rm)) == 0
+                                }
+                                _ => bf.is_disjoint(field),
                             };
-                            if matches!(self.tmeta(at).kind, TypeKind::Array { .. })
-                                && slice_is_mut
-                                && !self.out.locals[lid.0 as usize].is_mut
-                            {
+                            if bl == lid && !disjoint && (bmut || borrow_is_mut) {
                                 self.diags.error(
-                                    a.span,
-                                    "mem.borrow.call-scoped",
-                                    "cannot borrow immutable array as `mut [T]`",
+                                    aspan,
+                                    "mem.borrow.aliasing",
+                                    "cannot pass conflicting borrows of same place in call expression",
                                 );
                             }
-                            if !by_val_copy {
-                                if let Some((rm, wm)) = view_mask {
-                                    if wm != 0 && !self.out.locals[lid.0 as usize].is_mut {
-                                        self.diags.error(
-                                            a.span,
-                                            "data.view.usage",
-                                            "cannot pass immutable `Table` to a `view` with `mut` columns",
-                                        );
-                                    }
-                                    for &(bl, _, bmut, bmask) in &call_borrows[..cb_len] {
-                                        if bl == lid {
-                                            let conflict = match bmask {
-                                                Some((brm, bwm)) => {
-                                                    (wm & (brm | bwm)) != 0 || (bwm & rm) != 0
-                                                }
-                                                None => bmut || wm != 0,
-                                            };
-                                            if conflict {
-                                                self.diags.error(
-                                                    a.span,
-                                                    "mem.borrow.aliasing",
-                                                    "conflicting table column borrows in same call expression",
-                                                );
-                                            }
-                                        }
-                                    }
-                                    if cb_len < 16 {
-                                        call_borrows[cb_len] =
-                                            (lid, field, wm != 0, Some((rm, wm)));
-                                        cb_len += 1;
-                                    }
-                                    if self.track_accesses {
-                                        self.accesses.push((lid, field, rm, wm));
-                                    }
-                                } else {
-                                    self.check_borrow_conflict(lid, field, borrow_is_mut, a.span);
-                                    for &(bl, bf, bmut, _) in &call_borrows[..cb_len] {
-                                        if bl == lid
-                                            && !bf.is_disjoint(field)
-                                            && (borrow_is_mut || bmut)
-                                        {
-                                            self.diags.error(
-                                                a.span,
-                                                "mem.borrow.aliasing",
-                                                "conflicting borrow in same call expression",
-                                            );
-                                        }
-                                    }
-                                    if cb_len < 16 {
-                                        call_borrows[cb_len] = (lid, field, borrow_is_mut, None);
-                                        cb_len += 1;
-                                    }
-                                    if self.track_accesses {
-                                        let wm = if borrow_is_mut { u64::MAX } else { 0 };
-                                        self.accesses.push((lid, field, u64::MAX, wm));
-                                    }
-                                }
-                            }
                         }
+                        if view_mask.is_none() {
+                            if track_borrow_indices {
+                                self.call_borrow_indices.push(self.borrows.len());
+                            }
+                            self.borrows.push(ActiveBorrow {
+                                local: lid,
+                                field,
+                                is_mut: false,
+                                scope_depth: self.scope_depth,
+                                span: aspan,
+                            });
+                        }
+                        self.call_borrows
+                            .push((lid, field, borrow_is_mut, view_mask));
+                    }
+                    if self.track_accesses {
+                        let (rm, wm) = match view_mask {
+                            Some(m) => m,
+                            None => match &self.tmeta(pty).kind {
+                                TypeKind::View(vm) => {
+                                    let mut r = 0u64;
+                                    let mut w = 0u64;
+                                    for (ci, col) in vm.columns.iter().enumerate() {
+                                        let bit = 1u64 << (ci & 63);
+                                        r |= bit;
+                                        if col.is_mut {
+                                            w |= bit;
+                                        }
+                                    }
+                                    (r, w)
+                                }
+                                _ if slice_is_mut => (u64::MAX, u64::MAX),
+                                _ => (u64::MAX, 0),
+                            },
+                        };
+                        self.accesses.push((lid, field, rm, wm));
                     }
                 }
             }
+        } else if matches!(self.tmeta(at).kind, TypeKind::Vec(_))
+            && matches!(self.tmeta(pty).kind, TypeKind::Slice { .. })
+            && !is_origin_param
+        {
+            let rule = if mode == ParamMode::Mut {
+                "mem.borrow.call-scoped"
+            } else {
+                "types.vec"
+            };
+            self.diags.error(
+                aspan,
+                rule,
+                "cannot implicitly borrow temporary `Vec` as slice; bind it to a local variable first",
+            );
         }
-        self.borrows.truncate(call_borrow_mark);
-        fp.ret
     }
 
     fn check_print_args(&mut self, fn_name: &str, arg_list: &[CallArg]) {
@@ -15879,11 +16191,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
 
         // Call-scoped borrow aliasing check across arguments (`mem.borrow.call-scoped`, `mem.borrow.aliasing`).
-        // Stack-allocated for <= 16 args (zero heap allocation per call!).
         let call_borrow_mark = self.borrows.len();
-        let mut call_borrows: [(LocalId, FieldPath, bool, Option<(u64, u64)>); 16] =
-            [(LocalId(0), FieldPath::EMPTY, false, None); 16];
-        let mut cb_len = 0usize;
+        let cb_mark = self.call_borrows.len();
+        let cbi_mark = self.call_borrow_indices.len();
+        let has_origins = !target_sig.origin_params.is_empty();
         let n_recv = usize::from(ufcs_recv.is_some());
 
         for i in 0..(args.len() + n_recv) {
@@ -15902,159 +16213,78 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_expr(aexpr, pt)
             };
             if let Some(p) = param {
-                if !self.types_compatible(at, p.ty) {
-                    let exp_s = self.fmt_ty(p.ty);
-                    let got_s = self.fmt_ty(at);
-                    let fn_name = self.index.interner.resolve(target_sig.name);
-                    let p_name = self.index.interner.resolve(p.name);
-                    self.diags.emit(
-                        Diagnostic::error(
-                            aspan,
-                            format!("mismatched argument type: expected `{exp_s}`, found `{got_s}`"),
-                        )
-                        .with_rule("types.prim.widening")
-                        .with_primary_label(format!("expected `{exp_s}`, found `{got_s}`"))
-                        .with_label(
-                            target_sig.header_span,
-                            format!("parameter `{p_name}: {exp_s}` of `{fn_name}` defined here"),
-                        ),
-                    );
-                }
-                if let Some((lid, field)) = self.resolve_place(aexpr) {
-                    match p.mode {
-                        ParamMode::Own => self.consume_expr(aexpr),
-                        ParamMode::Mut => {
-                            if !self.out.locals[lid.0 as usize].is_mut {
-                                let loc = self.out.locals[lid.0 as usize];
-                                let lname = self.interner.resolve_sym(loc.name).to_string();
-                                let mut diag = Diagnostic::error(
-                                    aspan,
-                                    format!("cannot pass immutable binding `{lname}` to `mut` parameter"),
-                                )
-                                .with_rule("mem.borrow.call-scoped")
-                                .with_primary_label("cannot borrow as mutable")
-                                .with_label(
-                                    loc.span,
-                                    format!("`{lname}` declared immutable here"),
-                                );
-                                if !loc.is_param {
-                                    diag = diag.with_help(format!(
-                                        "consider making this binding mutable: `mut {lname}`"
-                                    ));
-                                } else {
-                                    diag = diag.with_help(format!(
-                                        "consider marking parameter `{lname}` as `mut`"
-                                    ));
-                                }
-                                self.diags.emit(diag);
-                            }
-                            self.check_borrow_conflict(lid, field, true, aspan);
-                            for &(bl, bf, _, _) in &call_borrows[..cb_len] {
-                                let disjoint = bf.is_disjoint(field);
-                                if bl == lid && !disjoint {
-                                    self.diags.error(
-                                        aspan,
-                                        "mem.borrow.aliasing",
-                                        "conflicting `mut` borrow in same call expression",
-                                    );
-                                }
-                            }
-                            if cb_len < 16 {
-                                call_borrows[cb_len] = (lid, field, true, None);
-                                cb_len += 1;
-                            }
-                            if self.track_accesses {
-                                self.accesses.push((lid, field, u64::MAX, u64::MAX));
-                            }
-                        }
-                        ParamMode::Borrow => {
-                            let view_has_mut = matches!(&self.tmeta(p.ty).kind, TypeKind::View(vm) if vm.has_mut());
-                            let slice_is_mut = matches!(
-                                self.tmeta(p.ty).kind,
-                                TypeKind::Slice { is_mut: true, .. }
-                            );
-                            let borrow_is_mut = view_has_mut || slice_is_mut;
-                            let by_val_copy =
-                                self.tmeta(p.ty).is_copy && self.out.is_scalar_ir(self.index, p.ty);
-                            let view_mask = if matches!(self.tmeta(at).kind, TypeKind::Table(_))
-                                && matches!(self.tmeta(p.ty).kind, TypeKind::View(_))
-                            {
-                                Some(self.view_table_masks(at, p.ty))
-                            } else {
-                                None
-                            };
-                            if matches!(self.tmeta(at).kind, TypeKind::Array { .. })
-                                && slice_is_mut
-                                && !self.out.locals[lid.0 as usize].is_mut
-                            {
-                                self.diags.error(
-                                    aspan,
-                                    "types.array.ops",
-                                    "cannot implicitly borrow immutable array as `mut [T]`",
-                                );
-                            }
-                            if view_has_mut
-                                && matches!(self.tmeta(at).kind, TypeKind::Table(_))
-                                && !self.out.locals[lid.0 as usize].is_mut
-                            {
-                                self.diags.error(
-                                    aspan,
-                                    "data.view.usage",
-                                    "cannot pass immutable table to `view` with `mut` columns",
-                                );
-                            }
-                            self.check_borrow_conflict(lid, field, borrow_is_mut, aspan);
-                            if !by_val_copy {
-                                for &(bl, bf, bmut, bmask) in &call_borrows[..cb_len] {
-                                    let disjoint = match (bmask, view_mask) {
-                                        (Some((pr, pw)), Some((rm, wm))) => {
-                                            ((wm & (pr | pw)) | (pw & rm)) == 0
-                                        }
-                                        _ => bf.is_disjoint(field),
-                                    };
-                                    if bl == lid && !disjoint && (bmut || borrow_is_mut) {
-                                        self.diags.error(
-                                            aspan,
-                                            "mem.borrow.aliasing",
-                                            "cannot pass conflicting borrows of same place in call expression",
-                                        );
-                                    }
-                                }
-                                if cb_len < 16 {
-                                    call_borrows[cb_len] = (lid, field, borrow_is_mut, view_mask);
-                                    cb_len += 1;
-                                }
-                            }
-                            if self.track_accesses {
-                                let (rm, wm) = match view_mask {
-                                    Some(m) => m,
-                                    None => match &self.tmeta(p.ty).kind {
-                                        TypeKind::View(vm) => {
-                                            let mut r = 0u64;
-                                            let mut w = 0u64;
-                                            for (ci, col) in vm.columns.iter().enumerate() {
-                                                let bit = 1u64 << (ci & 63);
-                                                r |= bit;
-                                                if col.is_mut {
-                                                    w |= bit;
-                                                }
-                                            }
-                                            (r, w)
-                                        }
-                                        _ if slice_is_mut => (u64::MAX, u64::MAX),
-                                        _ => (u64::MAX, 0),
-                                    },
-                                };
-                                self.accesses.push((lid, field, rm, wm));
-                            }
-                        }
-                    }
-                }
+                let is_origin = has_origins && target_sig.origin_params.contains(&(i as u32));
+                self.check_call_arg(
+                    aexpr,
+                    aspan,
+                    at,
+                    p.mode,
+                    p.ty,
+                    cb_mark,
+                    has_origins,
+                    is_origin,
+                    Some((target_sig.name, p.name, target_sig.header_span)),
+                );
             }
         }
 
-        if target_sig.origin_params.is_empty() {
+        self.call_borrows.truncate(cb_mark);
+        if !has_origins {
             self.borrows.truncate(call_borrow_mark);
+        } else {
+            for &idx in self.call_borrow_indices[cbi_mark..].iter().rev() {
+                if idx < self.borrows.len() {
+                    self.borrows.remove(idx);
+                }
+            }
+            self.call_borrow_indices.truncate(cbi_mark);
+            let ret_has_mut = self.local_type_contains_mut_slice(target_sig.ret_ty);
+            for &pidx in &target_sig.origin_params {
+                let i = pidx as usize;
+                let Some(p) = target_sig.params.get(i) else {
+                    continue;
+                };
+                if i >= args.len() + n_recv {
+                    continue;
+                }
+                let (aexpr, aspan) = if i == 0 && ufcs_recv.is_some() {
+                    let r = ufcs_recv.unwrap();
+                    (r, self.ast.expr(r).span)
+                } else {
+                    let a = args[i - n_recv];
+                    (a.expr, a.span)
+                };
+                let at = self.out.expr_types[aexpr.0 as usize];
+                if matches!(
+                    self.tmeta(at).kind,
+                    TypeKind::Vec(_)
+                        | TypeKind::Array { .. }
+                        | TypeKind::String
+                        | TypeKind::Table(_)
+                ) {
+                    if let Some((lid, field)) = self.resolve_place(aexpr) {
+                        let origin_is_mut = ret_has_mut
+                            || p.mode == ParamMode::Mut
+                            || matches!(
+                                self.tmeta(p.ty).kind,
+                                TypeKind::Slice { is_mut: true, .. }
+                            );
+                        self.borrows.push(ActiveBorrow {
+                            local: lid,
+                            field,
+                            is_mut: origin_is_mut,
+                            scope_depth: self.scope_depth,
+                            span: aspan,
+                        });
+                    } else {
+                        self.diags.error(
+                            aspan,
+                            "mem.borrow.origin",
+                            "cannot return borrow originating from a temporary value",
+                        );
+                    }
+                }
+            }
         }
         target_sig.ret_ty
     }
@@ -16475,6 +16705,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     is_param: false,
                     needs_drop_flag: false,
                     slice_origin: None,
+                    scope_depth: self.scope_depth as u32,
+                    borrow_depth: self.scope_depth as u32,
                     span: pat.span,
                 });
                 self.move_states.push(MoveState::Live);

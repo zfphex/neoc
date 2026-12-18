@@ -8,6 +8,8 @@
 //!   including sibling package & `use`-imported declarations
 //! - Rich typed hover (`textDocument/hover`)
 //! - Single-file & cross-file go-to-definition (`textDocument/definition`)
+//! - Single-file & cross-file find-all-references (`textDocument/references`)
+//! - Single-file & cross-file rename (`textDocument/prepareRename`, `textDocument/rename`)
 //! - Context-aware completion (`textDocument/completion`: dot/member, type, and scope)
 //! - Hierarchical document symbols (`textDocument/documentSymbol`)
 //! - Semantic highlighting (`textDocument/semanticTokens/full`)
@@ -601,6 +603,7 @@ fn analyze_document(
     open_docs: &FxHashMap<String, String>,
     workspace_root: Option<&Path>,
     opts: CompileOptions,
+    body_filter: Option<&str>,
 ) -> DocAnalysis {
     let mut combined_src = String::with_capacity(text.len() + 256);
     combined_src.push_str(text);
@@ -792,6 +795,13 @@ fn analyze_document(
         if sig.is_extern || sig.header_span.file != FileId(0) {
             continue;
         }
+        if let Some(filter_name) = body_filter {
+            let bstart = (sig.body_span.start as usize).min(combined_src.len());
+            let bend = (sig.body_span.end as usize).min(combined_src.len());
+            if bstart >= bend || !src_contains_ident(&combined_src[bstart..bend], filter_name) {
+                continue;
+            }
+        }
         let fid = FnId(fi as u32);
         let mut ast = AstArena::new();
         let mut typed = TypedBody::new();
@@ -828,7 +838,10 @@ fn analyze_document(
             diags.extend(fn_diags);
             diags.extend(sema_diags);
         }
-        if !had_fn_err && (sig.contracts.needs_inspect() || !ast.loop_requirements.is_empty()) {
+        if body_filter.is_none()
+            && !had_fn_err
+            && (sig.contracts.needs_inspect() || !ast.loop_requirements.is_empty())
+        {
             let mut c_opts = opts;
             c_opts.aot = true;
             let sc = inspect_scratch.get_or_insert_with(InspectScratch::default);
@@ -4156,10 +4169,19 @@ fn resolve_type_ref_target_at(
         .flatten()
 }
 
-fn collect_local_uses(src: &str, fa: &FnAnalysis, lid: LocalId, name: &str, out: &mut Vec<Span>) {
-    if let Some(local) = fa.typed.locals.get(lid.0 as usize) {
-        if let Some(sp) = find_ident_span(src, local.span, name, false) {
-            out.push(sp);
+fn collect_local_uses(
+    src: &str,
+    fa: &FnAnalysis,
+    lid: LocalId,
+    name: &str,
+    include_decl: bool,
+    out: &mut Vec<Span>,
+) {
+    if include_decl {
+        if let Some(local) = fa.typed.locals.get(lid.0 as usize) {
+            if let Some(sp) = find_ident_span(src, local.span, name, false) {
+                out.push(sp);
+            }
         }
     }
     for (ei, expr) in fa.ast.exprs.iter().enumerate() {
@@ -4739,6 +4761,7 @@ fn collect_rename_spans_in_file(
     target: &RenameTarget,
     file_id: FileId,
     fn_analyses: &[FnAnalysis],
+    include_decl: bool,
 ) -> RenameSpans {
     let mut out = Vec::new();
     let mut ufcs_out = Vec::new();
@@ -4750,7 +4773,7 @@ fn collect_rename_spans_in_file(
     if let DocTarget::Local { fid, lid, name } = dt {
         if file_id == FileId(0) {
             if let Some(fa) = fn_analyses.iter().find(|f| f.fid == fid) {
-                collect_local_uses(src, fa, lid, name, &mut out);
+                collect_local_uses(src, fa, lid, name, include_decl, &mut out);
             }
         }
         return RenameSpans { full: out, ufcs: ufcs_out };
@@ -4765,7 +4788,7 @@ fn collect_rename_spans_in_file(
         match item {
             TopItem::Callable(hdr) if hdr.header_span.file == file_id => match dt {
                 DocTarget::Function { fid, has_owner, name } => {
-                    if doc.index.fns[fid.0 as usize].header_span == hdr.header_span {
+                    if include_decl && doc.index.fns[fid.0 as usize].header_span == hdr.header_span {
                         if let Some(sp) = fn_header_ident_span(src, hdr.header_span, name, false, has_owner) {
                             out.push(sp);
                         }
@@ -4800,7 +4823,7 @@ fn collect_rename_spans_in_file(
                 for ef in fns {
                     match dt {
                         DocTarget::Function { fid, has_owner: false, name }
-                            if doc.index.fns[fid.0 as usize].header_span == ef.span =>
+                            if include_decl && doc.index.fns[fid.0 as usize].header_span == ef.span =>
                         {
                             if let Some(nsp) = fn_header_ident_span(src, ef.span, name, false, false) {
                                 out.push(nsp);
@@ -4820,7 +4843,7 @@ fn collect_rename_spans_in_file(
             }
             TopItem::Struct(s) if s.span.file == file_id => match dt {
                 DocTarget::Type { tid, name } => {
-                    if type_decl_matches(s.name, tid) {
+                    if include_decl && type_decl_matches(s.name, tid) {
                         if let Some(sp) = decl_header_ident_span(src, s.span, name) {
                             out.push(sp);
                         }
@@ -4829,7 +4852,9 @@ fn collect_rename_spans_in_file(
                         collect_spans_in_type_ref(doc, None, &f.ty, dt, &mut out);
                     }
                 }
-                DocTarget::StructField { tid, field_name } if type_decl_matches(s.name, tid) => {
+                DocTarget::StructField { tid, field_name }
+                    if include_decl && type_decl_matches(s.name, tid) =>
+                {
                     for f in &s.fields {
                         if doc.index.interner.resolve(f.name) == field_name {
                             if let Some(sp) = decl_header_ident_span(src, f.span, field_name) {
@@ -4860,7 +4885,7 @@ fn collect_rename_spans_in_file(
             },
             TopItem::Enum(e) if e.span.file == file_id => match dt {
                 DocTarget::Type { tid, name } => {
-                    if type_decl_matches(e.name, tid) {
+                    if include_decl && type_decl_matches(e.name, tid) {
                         if let Some(sp) = decl_header_ident_span(src, e.span, name) {
                             out.push(sp);
                         }
@@ -4871,7 +4896,9 @@ fn collect_rename_spans_in_file(
                         }
                     }
                 }
-                DocTarget::EnumVariant { tid, variant_name } if type_decl_matches(e.name, tid) => {
+                DocTarget::EnumVariant { tid, variant_name }
+                    if include_decl && type_decl_matches(e.name, tid) =>
+                {
                     for v in &e.variants {
                         if doc.index.interner.resolve(v.name) == variant_name {
                             if let Some(sp) = decl_header_ident_span(src, v.span, variant_name) {
@@ -4890,12 +4917,14 @@ fn collect_rename_spans_in_file(
                 _ => {}
             },
             TopItem::Flags(f) if f.span.file == file_id => match dt {
-                DocTarget::Type { tid, name } if type_decl_matches(f.name, tid) => {
+                DocTarget::Type { tid, name } if include_decl && type_decl_matches(f.name, tid) => {
                     if let Some(sp) = decl_header_ident_span(src, f.span, name) {
                         out.push(sp);
                     }
                 }
-                DocTarget::FlagVariant { tid, variant_name } if type_decl_matches(f.name, tid) => {
+                DocTarget::FlagVariant { tid, variant_name }
+                    if include_decl && type_decl_matches(f.name, tid) =>
+                {
                     for v in &f.variants {
                         if doc.index.interner.resolve(v.name) == variant_name {
                             if let Some(sp) = decl_header_ident_span(src, v.span, variant_name) {
@@ -4908,7 +4937,7 @@ fn collect_rename_spans_in_file(
             },
             TopItem::View(v) if v.span.file == file_id => {
                 if let DocTarget::Type { tid, name } = dt {
-                    if type_decl_matches(v.name, tid) {
+                    if include_decl && type_decl_matches(v.name, tid) {
                         if let Some(sp) = decl_header_ident_span(src, v.span, name) {
                             out.push(sp);
                         }
@@ -4917,7 +4946,7 @@ fn collect_rename_spans_in_file(
             }
             TopItem::DistinctType(d) if d.span.file == file_id => match dt {
                 DocTarget::Type { tid, name } => {
-                    if type_decl_matches(d.name, tid) {
+                    if include_decl && type_decl_matches(d.name, tid) {
                         if let Some(sp) = decl_header_ident_span(src, d.span, name) {
                             out.push(sp);
                         }
@@ -4930,7 +4959,7 @@ fn collect_rename_spans_in_file(
                 _ => {}
             },
             TopItem::Const(c) if c.span.file == file_id => match dt {
-                DocTarget::Const { sym, name } if c.name == sym => {
+                DocTarget::Const { sym, name } if include_decl && c.name == sym => {
                     if let Some(sp) = decl_header_ident_span(src, c.span, name) {
                         out.push(sp);
                     }
@@ -4966,7 +4995,7 @@ fn collect_rename_spans_in_file(
                     .enumerate()
                     .find(|(_, l)| fa.resolve_sym(&doc.index, l.name) == field_name)
                 {
-                    collect_local_uses(src, fa, LocalId(li as u32), field_name, &mut out);
+                    collect_local_uses(src, fa, LocalId(li as u32), field_name, include_decl, &mut out);
                 }
             }
             _ => {}
@@ -5342,6 +5371,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                 &self.documents,
                 self.workspace_root.as_deref(),
                 self.inspect_opts,
+                None,
             );
             self.cache.insert(uri.to_string(), analysis);
         }
@@ -5771,6 +5801,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                             capabilities: {
                                 textDocumentSync: 1,
                                 definitionProvider: true,
+                                referencesProvider: true,
                                 hoverProvider: true,
                                 renameProvider: {
                                     prepareProvider: true,
@@ -5931,6 +5962,22 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                     };
                     self.send_response(id, result)?;
                 }
+                "textDocument/references" => {
+                    let result = match msg["params"]["textDocument"]["uri"].as_str() {
+                        Some(uri) => {
+                            let line = msg["params"]["position"]["line"].as_u32().unwrap_or(0);
+                            let ch = msg["params"]["position"]["character"]
+                                .as_u32()
+                                .unwrap_or(0);
+                            let include_decl = msg["params"]["context"]["includeDeclaration"]
+                                .as_bool()
+                                .unwrap_or(true);
+                            self.handle_references(uri, line, ch, include_decl)
+                        }
+                        None => JsonValue::Null,
+                    };
+                    self.send_response(id, result)?;
+                }
                 "textDocument/completion" => {
                     let result = match msg["params"]["textDocument"]["uri"].as_str() {
                         Some(uri) => {
@@ -6005,38 +6052,29 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
         Ok(())
     }
 
-    fn handle_rename(&mut self, uri: &str, line: u32, ch: u32, new_name: &str) -> JsonValue {
+    fn collect_target_occurrences(
+        &mut self,
+        uri: &str,
+        target: &RenameTarget,
+        include_decl: bool,
+    ) -> Vec<(String, Vec<(u32, u32, JsonValue, bool)>)> {
         let Some(doc) = self.ensure_analysis(uri) else {
-            return JsonValue::Null;
-        };
-        let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, ch);
-        let Some((target, _)) = resolve_rename_target(doc, offset) else {
-            return JsonValue::Null;
-        };
-        let ufcs_name = if is_valid_rename_ident(new_name) {
-            new_name
-        } else if matches!(target, RenameTarget::Function { owner_type: None, .. }) {
-            let Some((_, method)) = parse_qualified_fn_rename(new_name) else {
-                return JsonValue::Null;
-            };
-            method
-        } else {
-            return JsonValue::Null;
+            return Vec::new();
         };
         let target_name = target.name().to_string();
 
         // Collect (start_byte_in_file, end_byte_in_file, range_json, is_ufcs) per URI.
-        let mut edits_by_uri: FxHashMap<String, Vec<(u32, u32, JsonValue, bool)>> = FxHashMap::default();
+        let mut by_uri: FxHashMap<String, Vec<(u32, u32, JsonValue, bool)>> = FxHashMap::default();
         let mut visited_uris: FxHashSet<String> = FxHashSet::default();
 
         let push_spans = |doc: &DocAnalysis,
                           file_id: FileId,
                           spans: RenameSpans,
-                          edits_by_uri: &mut FxHashMap<String, Vec<(u32, u32, JsonValue, bool)>>| {
+                          by_uri: &mut FxHashMap<String, Vec<(u32, u32, JsonValue, bool)>>| {
             let Some(f) = doc.file_for(file_id) else {
                 return;
             };
-            let entry = edits_by_uri.entry(f.uri.clone()).or_default();
+            let entry = by_uri.entry(f.uri.clone()).or_default();
             for (sp, is_ufcs) in spans
                 .full
                 .into_iter()
@@ -6052,12 +6090,13 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
         };
 
         // 1. Active file (`FileId(0)`).
-        let active_spans = collect_rename_spans_in_file(doc, &target, FileId(0), &doc.fn_analyses);
-        push_spans(doc, FileId(0), active_spans, &mut edits_by_uri);
+        let active_spans =
+            collect_rename_spans_in_file(doc, target, FileId(0), &doc.fn_analyses, include_decl);
+        push_spans(doc, FileId(0), active_spans, &mut by_uri);
         visited_uris.insert(doc.active_file().uri.clone());
 
-        // 2. Cross-file rename across imported files in `doc.files[1..]`, open docs (reusing cache),
-        //    and unopened workspace `.neo` files.
+        // 2. Cross-file occurrences across imported files in `doc.files[1..]`, open docs
+        //    (reusing cache), and unopened workspace `.neo` files.
         if !target.is_local() {
             for fi in 1..doc.files.len() {
                 let fid = FileId(fi as u32);
@@ -6068,8 +6107,9 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                     continue;
                 }
                 let extra_fns = analyze_file_bodies(doc, fid, &target_name);
-                let spans = collect_rename_spans_in_file(doc, &target, fid, &extra_fns);
-                push_spans(doc, fid, spans, &mut edits_by_uri);
+                let spans =
+                    collect_rename_spans_in_file(doc, target, fid, &extra_fns, include_decl);
+                push_spans(doc, fid, spans, &mut by_uri);
             }
 
             // Open documents: reuse/populate `self.cache` instead of re-analyzing from scratch.
@@ -6086,15 +6126,16 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                 if let Some(open_doc) = self.ensure_analysis(&open_uri) {
                     let spans = collect_rename_spans_in_file(
                         open_doc,
-                        &target,
+                        target,
                         FileId(0),
                         &open_doc.fn_analyses,
+                        include_decl,
                     );
-                    push_spans(open_doc, FileId(0), spans, &mut edits_by_uri);
+                    push_spans(open_doc, FileId(0), spans, &mut by_uri);
                 }
             }
 
-            // Unopened workspace/sibling `.neo` files on disk.
+            // Unopened workspace/sibling `.neo` files on disk (body-filtered fast path).
             let search_root = self.workspace_root.clone().or_else(|| {
                 uri_to_path(uri).and_then(|p| p.parent().map(|d| d.to_path_buf()))
             });
@@ -6119,26 +6160,84 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                         &self.documents,
                         self.workspace_root.as_deref(),
                         self.inspect_opts,
+                        Some(&target_name),
                     );
                     let spans = collect_rename_spans_in_file(
                         &cand_doc,
-                        &target,
+                        target,
                         FileId(0),
                         &cand_doc.fn_analyses,
+                        include_decl,
                     );
-                    push_spans(&cand_doc, FileId(0), spans, &mut edits_by_uri);
+                    push_spans(&cand_doc, FileId(0), spans, &mut by_uri);
                 }
             }
         }
 
-        // Deduplicate & sort edits per URI, then format WorkspaceEdit.
-        let mut changes = jzon::object::Object::new();
-        for (edit_uri, mut list) in edits_by_uri {
-            if list.is_empty() {
-                continue;
+        let mut results: Vec<(String, Vec<(u32, u32, JsonValue, bool)>)> = by_uri
+            .into_iter()
+            .filter_map(|(file_uri, mut list)| {
+                if list.is_empty() {
+                    return None;
+                }
+                list.sort_by_key(|(s, e, _, _)| (*s, *e));
+                list.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+                Some((file_uri, list))
+            })
+            .collect();
+        results.sort_by(|a, b| a.0.cmp(&b.0));
+        results
+    }
+
+    fn handle_references(
+        &mut self,
+        uri: &str,
+        line: u32,
+        ch: u32,
+        include_decl: bool,
+    ) -> JsonValue {
+        let Some(doc) = self.ensure_analysis(uri) else {
+            return JsonValue::Null;
+        };
+        let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, ch);
+        let Some((target, _)) = resolve_rename_target(doc, offset) else {
+            return JsonValue::Null;
+        };
+
+        let occurrences = self.collect_target_occurrences(uri, &target, include_decl);
+        let mut locations = array![];
+        for (ref_uri, list) in occurrences {
+            for (_, _, range, _) in list {
+                let _ = locations.push(object! {
+                    uri: ref_uri.as_str(),
+                    range: range,
+                });
             }
-            list.sort_by_key(|(s, e, _, _)| (*s, *e));
-            list.dedup_by(|a, b| a.0 == b.0 && a.1 == b.1);
+        }
+        locations
+    }
+
+    fn handle_rename(&mut self, uri: &str, line: u32, ch: u32, new_name: &str) -> JsonValue {
+        let Some(doc) = self.ensure_analysis(uri) else {
+            return JsonValue::Null;
+        };
+        let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, ch);
+        let Some((target, _)) = resolve_rename_target(doc, offset) else {
+            return JsonValue::Null;
+        };
+        let ufcs_name = if is_valid_rename_ident(new_name) {
+            new_name
+        } else if matches!(target, RenameTarget::Function { owner_type: None, .. }) {
+            let Some((_, method)) = parse_qualified_fn_rename(new_name) else {
+                return JsonValue::Null;
+            };
+            method
+        } else {
+            return JsonValue::Null;
+        };
+
+        let mut changes = jzon::object::Object::new();
+        for (edit_uri, list) in self.collect_target_occurrences(uri, &target, true) {
             let mut arr = array![];
             for (_, _, range, is_ufcs) in list {
                 let _ = arr.push(object! {
@@ -7404,5 +7503,262 @@ fn bench_add() -> i64:
         assert_eq!(r2["name"].as_str(), Some("add_loop"));
         assert!(r2["iters"].as_u64().unwrap_or(0) >= 10);
         assert!(r2["codeBytes"].as_u32().unwrap_or(0) > 0);
+    }
+
+    #[test]
+    fn lsp_find_all_references_single_and_cross_file() {
+        let src = "\
+const LIMIT: i64 = 10
+
+enum Anchor:
+    TopLeft
+    Center
+
+struct Box:
+    w: i64
+
+@inline
+fn anchor_x(a: Anchor) -> i64:
+    return match a:
+        Anchor.Center: LIMIT
+        _: 0
+
+fn unused_fn() -> i64:
+    return 1
+
+fn main() -> i64:
+    let b = Box(w: 4)
+    let x = anchor_x(Anchor.Center)
+    let y = Anchor.TopLeft.anchor_x()
+    return b.w + x + y
+";
+        let uri = "file:///tmp/test_refs_single.neo";
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, languageId: "neolang", version: 1, text: src } },
+            },
+            // 2: `anchor_x` with includeDeclaration = true (decl + direct call + UFCS call = 3)
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "textDocument/references",
+                params: {
+                    textDocument: { uri: uri },
+                    position: { line: 10, character: 5 },
+                    context: { includeDeclaration: true },
+                },
+            },
+            // 3: `anchor_x` with includeDeclaration = false (direct call + UFCS call = 2)
+            object! {
+                jsonrpc: "2.0",
+                id: 3,
+                method: "textDocument/references",
+                params: {
+                    textDocument: { uri: uri },
+                    position: { line: 10, character: 5 },
+                    context: { includeDeclaration: false },
+                },
+            },
+            // 4: local `a` in `anchor_x` with includeDeclaration = false (only `match a:` = 1)
+            object! {
+                jsonrpc: "2.0",
+                id: 4,
+                method: "textDocument/references",
+                params: {
+                    textDocument: { uri: uri },
+                    position: { line: 10, character: 12 },
+                    context: { includeDeclaration: false },
+                },
+            },
+            // 5: struct field `w` with includeDeclaration = false (`Box(w: 4)` + `b.w` = 2)
+            object! {
+                jsonrpc: "2.0",
+                id: 5,
+                method: "textDocument/references",
+                params: {
+                    textDocument: { uri: uri },
+                    position: { line: 7, character: 4 },
+                    context: { includeDeclaration: false },
+                },
+            },
+            // 6: enum variant `Center` with includeDeclaration = true (decl + match + call = 3)
+            object! {
+                jsonrpc: "2.0",
+                id: 6,
+                method: "textDocument/references",
+                params: {
+                    textDocument: { uri: uri },
+                    position: { line: 4, character: 5 },
+                    context: { includeDeclaration: true },
+                },
+            },
+            // 7: const `LIMIT` with includeDeclaration = false (1)
+            object! {
+                jsonrpc: "2.0",
+                id: 7,
+                method: "textDocument/references",
+                params: {
+                    textDocument: { uri: uri },
+                    position: { line: 0, character: 7 },
+                    context: { includeDeclaration: false },
+                },
+            },
+            // 8: unreferenced function with includeDeclaration = false -> []
+            object! {
+                jsonrpc: "2.0",
+                id: 8,
+                method: "textDocument/references",
+                params: {
+                    textDocument: { uri: uri },
+                    position: { line: 15, character: 5 },
+                    context: { includeDeclaration: false },
+                },
+            },
+            // 9: keyword `fn` -> null
+            object! {
+                jsonrpc: "2.0",
+                id: 9,
+                method: "textDocument/references",
+                params: {
+                    textDocument: { uri: uri },
+                    position: { line: 10, character: 0 },
+                    context: { includeDeclaration: true },
+                },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        let resp_by_id = |id: i32| -> &JsonValue {
+            &responses
+                .iter()
+                .find(|r| r["id"].as_i32() == Some(id))
+                .unwrap()["result"]
+        };
+
+        assert_eq!(resp_by_id(1)["capabilities"]["referencesProvider"], JsonValue::Boolean(true));
+
+        let anchor_with_decl = resp_by_id(2);
+        let anchor_lines: Vec<u32> = anchor_with_decl
+            .members()
+            .map(|loc| loc["range"]["start"]["line"].as_u32().unwrap())
+            .collect();
+        assert_eq!(anchor_lines, vec![10, 20, 21], "anchor_x with decl: {anchor_with_decl}");
+
+        let anchor_no_decl = resp_by_id(3);
+        let anchor_no_decl_lines: Vec<u32> = anchor_no_decl
+            .members()
+            .map(|loc| loc["range"]["start"]["line"].as_u32().unwrap())
+            .collect();
+        assert_eq!(anchor_no_decl_lines, vec![20, 21], "anchor_x without decl: {anchor_no_decl}");
+
+        assert_eq!(resp_by_id(4).len(), 1, "local `a` without decl: {}", resp_by_id(4));
+        assert_eq!(resp_by_id(5).len(), 2, "field `w` without decl: {}", resp_by_id(5));
+        assert_eq!(resp_by_id(6).len(), 3, "variant `Center` with decl: {}", resp_by_id(6));
+        assert_eq!(resp_by_id(7).len(), 1, "const `LIMIT` without decl: {}", resp_by_id(7));
+        assert_eq!(resp_by_id(8).len(), 0, "unused_fn without decl: {}", resp_by_id(8));
+        assert!(resp_by_id(9).is_null(), "keyword should return null: {}", resp_by_id(9));
+
+        // Cross-file references: defs.neo (open), app.neo (open), extra.neo (unopened on disk).
+        let dir = std::env::temp_dir().join(format!("neolang_lsp_refs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+
+        let defs_path = dir.join("defs.neo");
+        let app_path = dir.join("app.neo");
+        let extra_path = dir.join("extra.neo");
+
+        let defs_src = "\
+fn helper(v: i64) -> i64:
+    return v + 1
+";
+        let app_src = "\
+use defs
+
+fn run_app() -> i64:
+    return helper(2)
+";
+        let extra_src = "\
+use defs
+
+fn unrelated() -> i64:
+    return 99
+
+fn run_extra() -> i64:
+    return helper(3)
+";
+        std::fs::write(&defs_path, defs_src).unwrap();
+        std::fs::write(&app_path, app_src).unwrap();
+        std::fs::write(&extra_path, extra_src).unwrap();
+
+        let root_uri = path_to_uri(&dir);
+        let defs_uri = path_to_uri(&defs_path);
+        let app_uri = path_to_uri(&app_path);
+        let extra_uri = path_to_uri(&extra_path);
+
+        let cross = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: { rootUri: root_uri } },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: defs_uri.clone(), languageId: "neolang", version: 1, text: defs_src } },
+            },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: app_uri.clone(), languageId: "neolang", version: 1, text: app_src } },
+            },
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "textDocument/references",
+                params: {
+                    textDocument: { uri: defs_uri.clone() },
+                    position: { line: 0, character: 4 },
+                    context: { includeDeclaration: true },
+                },
+            },
+            object! {
+                jsonrpc: "2.0",
+                id: 3,
+                method: "textDocument/references",
+                params: {
+                    textDocument: { uri: defs_uri.clone() },
+                    position: { line: 0, character: 4 },
+                    context: { includeDeclaration: false },
+                },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let cross_with_decl = &cross
+            .iter()
+            .find(|r| r["id"].as_i32() == Some(2))
+            .unwrap()["result"];
+        let uris_with_decl: Vec<&str> = cross_with_decl
+            .members()
+            .map(|l| l["uri"].as_str().unwrap())
+            .collect();
+        assert_eq!(uris_with_decl.len(), 3, "cross-file with decl: {cross_with_decl}");
+        assert!(uris_with_decl.contains(&app_uri.as_str()));
+        assert!(uris_with_decl.contains(&defs_uri.as_str()));
+        assert!(uris_with_decl.contains(&extra_uri.as_str()));
+
+        let cross_no_decl = &cross
+            .iter()
+            .find(|r| r["id"].as_i32() == Some(3))
+            .unwrap()["result"];
+        let uris_no_decl: Vec<&str> = cross_no_decl
+            .members()
+            .map(|l| l["uri"].as_str().unwrap())
+            .collect();
+        assert_eq!(uris_no_decl.len(), 2, "cross-file without decl: {cross_no_decl}");
+        assert!(uris_no_decl.contains(&app_uri.as_str()));
+        assert!(uris_no_decl.contains(&extra_uri.as_str()));
+        assert!(!uris_no_decl.contains(&defs_uri.as_str()));
     }
 }

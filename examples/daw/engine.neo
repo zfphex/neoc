@@ -466,33 +466,27 @@ fn audio_engine_thread(
         # Render burst up to high_wm BEFORE unpausing (prevents startup underrun click!)
         mut rendered_any = false
         loop (out.buffered() / 2) + BLOCK_FRAMES <= high_wm:
-            with mut runtimes.as_mut_slice() as rs:
-                with mut trk_l_vec.as_mut_slice() as tl:
-                    with mut trk_r_vec.as_mut_slice() as tr:
-                        with mut mst_l_vec.as_mut_slice() as ml:
-                            with mut mst_r_vec.as_mut_slice() as mr:
-                                (nph, mpl, mpr) = render_one_block(
-                                    assets.as_slice(),
-                                    tracks.as_slice(),
-                                    rs,
-                                    clips.as_slice(),
-                                    playhead,
-                                    loop_enabled,
-                                    loop_start,
-                                    loop_end,
-                                    declick_next,
-                                    tl,
-                                    tr,
-                                    ml,
-                                    mr,
-                                )
-                                declick_next = false
-                                playhead = nph
-                                master_peak_l = mpl.max(master_peak_l * 0.82)
-                                master_peak_r = mpr.max(master_peak_r * 0.82)
-                                with mut interleaved_vec.as_mut_slice() as il:
-                                    pack_stereo_interleaved(ml, mr, il)
-                                    out.write(il)
+            (nph, mpl, mpr) = render_one_block(
+                assets,
+                tracks,
+                runtimes,
+                clips,
+                playhead,
+                loop_enabled,
+                loop_start,
+                loop_end,
+                declick_next,
+                trk_l_vec,
+                trk_r_vec,
+                mst_l_vec,
+                mst_r_vec,
+            )
+            declick_next = false
+            playhead = nph
+            master_peak_l = mpl.max(master_peak_l * 0.82)
+            master_peak_r = mpr.max(master_peak_r * 0.82)
+            pack_stereo_interleaved(mst_l_vec, mst_r_vec, interleaved_vec)
+            out.write(interleaved_vec)
             rendered_any = true
             if live_hold > 0:
                 live_hold -= 1

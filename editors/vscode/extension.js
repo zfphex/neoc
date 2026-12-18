@@ -956,6 +956,30 @@ function activate(context) {
     })
   );
 
+  // Reference Provider (Find All References)
+  context.subscriptions.push(
+    vscode.languages.registerReferenceProvider(docSelector, {
+      async provideReferences(doc, pos, refContext) {
+        syncDocument(doc);
+        const res = await rpc.request('textDocument/references', {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: pos.line, character: pos.character },
+          context: { includeDeclaration: refContext?.includeDeclaration ?? true }
+        });
+        if (!Array.isArray(res)) return null;
+        return res
+          .filter((loc) => loc?.uri && loc?.range)
+          .map((loc) => new vscode.Location(
+            vscode.Uri.parse(loc.uri),
+            new vscode.Range(
+              loc.range.start.line, loc.range.start.character,
+              loc.range.end.line, loc.range.end.character
+            )
+          ));
+      }
+    })
+  );
+
   // Completion Provider
   context.subscriptions.push(
     vscode.languages.registerCompletionItemProvider(docSelector, {

@@ -304,3 +304,48 @@ fn main() -> i32:
     assert_eq!(body.matches("csel").count(), 2, "{body}");
     assert!(!body.contains("cset"), "{body}");
 }
+
+#[test]
+fn small_simd_reinterpret_avoids_stack_allocations() {
+    let src = r#"
+@simd
+type Halfwords = [u16, 2]
+
+@simd
+type Bytes = [u8, 4]
+
+@simd
+type Vec2f = [f32, 2]
+
+fn mul_wide_bytes(a: u32, b: u32) -> u32:
+    x = reinterpret[Halfwords](a & 0x00FF00FF)
+    y = reinterpret[Halfwords](b & 0x00FF00FF)
+    return reinterpret[u32](x *% y)
+
+fn sum_bytes_via_halfwords(x: u32) -> u32:
+    h = reinterpret[Halfwords](x)
+    b = reinterpret[Bytes](h)
+    return (b[0] as u32) + (b[1] as u32) + (b[2] as u32) + (b[3] as u32)
+
+fn add_vec2f_bits(a: u64, b: u64) -> u64:
+    va = reinterpret[Vec2f](a)
+    vb = reinterpret[Vec2f](b)
+    return reinterpret[u64](va + vb)
+
+fn main() -> i32:
+    assert(mul_wide_bytes(0x00020003, 0x00040005) == 0x0008000F)
+    assert(sum_bytes_via_halfwords(0x01020304) == 10)
+    # (1.0, 2.0) + (3.0, 4.0) == (4.0, 6.0)
+    # lo=2.0 (0x40000000), hi=1.0 (0x3F800000); lo=4.0 (0x40800000), hi=3.0 (0x40400000)
+    # result: lo=6.0 (0x40C00000), hi=4.0 (0x40800000)
+    assert(add_vec2f_bits(0x3F80000040000000, 0x4040000040800000) == 0x4080000040C00000)
+    return 0
+"#;
+    run(src);
+    for func in ["mul_wide_bytes", "sum_bytes_via_halfwords", "add_vec2f_bits"] {
+        let arm = asm(src, func, TargetArch::AArch64);
+        assert!(!arm.contains("sp,"), "{func} (aarch64) allocated stack:\n{arm}");
+        let x86 = asm(src, func, TargetArch::X86_64);
+        assert!(!x86.contains("sub rsp"), "{func} (x86_64) allocated stack:\n{x86}");
+    }
+}

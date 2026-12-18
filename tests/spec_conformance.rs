@@ -7413,6 +7413,232 @@ fn main() -> i32:
     );
 }
 
+#[test]
+fn test_vec_to_slice_call_coercion() {
+    let ok_src = r#"
+struct Bufs:
+    a: Vec[i32]
+    b: Vec[i32]
+
+fn sum_slice(xs: [i32]) -> i32:
+    mut acc: i32 = 0
+    loop i in 0..xs.len:
+        acc += xs[i]
+    return acc
+
+fn scale_and_rebind(mut xs: mut [i32], k: i32):
+    loop i in 0..xs.len:
+        xs[i] = xs[i] * k
+    # Rebinding the slice header must NOT corrupt the caller's Vec header!
+    if xs.len > 1:
+        xs = xs[1..xs.len]
+        xs[0] = xs[0] + 1
+
+fn add_pairs(mut a: mut [i32], mut b: mut [i32]):
+    loop i in 0..a.len:
+        a[i] = a[i] + b[i]
+        b[i] = b[i] * 2
+
+fn head_mut(mut xs: mut [i32], n: u64) -> mut [i32] from xs:
+    return xs[0..n]
+
+fn split_i32(mut xs: mut [i32], mid: u64) -> (mut [i32], mut [i32]) from xs:
+    return xs.split_at(mid)
+
+fn main() -> i32:
+    mut v = Vec[i32]()
+    v.push(1)
+    v.push(2)
+    v.push(3)
+    v.push(4)
+
+    # 1. Direct immutable & mutable Vec -> slice coercion (including callee slice rebind)
+    s0 = sum_slice(v)
+    assert(s0 == 10)
+    scale_and_rebind(v, 10)
+    # v is now [10, 21, 30, 40] and still has len == 4
+    assert(v.len == 4)
+    assert(sum_slice(v) == 101)
+
+    # 2. Indirect function pointer call coercion
+    fp = sum_slice
+    assert(fp(v) == 101)
+
+    # 3. Mutable `from` return on coerced Vec (scoped inside `if true:` so borrow ends)
+    if true:
+        mut h = head_mut(v, 2)
+        h[0] = h[0] + 5
+    # Borrow ended: structural mutation is valid again
+    v.push(50)
+    assert(v.len == 5)
+    assert(v[0] == 15)
+
+    # 4. Disjoint `split_at` tuple return from coerced Vec
+    if true:
+        (mut lo, mut hi) = split_i32(v, 2)
+        # lo = [15, 21], hi = [30, 40, 50]
+        add_pairs(lo, hi)
+        # lo = [45, 61], hi = [60, 80, 50]
+    assert(v[0] == 45)
+    assert(v[1] == 61)
+    assert(v[2] == 60)
+    assert(v[3] == 80)
+    assert(v[4] == 50)
+
+    # 5. Disjoint struct fields coerced to `mut [i32]` in the same call
+    mut bufs = Bufs(a: Vec[i32](), b: Vec[i32]())
+    bufs.a.push(1)
+    bufs.a.push(2)
+    bufs.b.push(3)
+    bufs.b.push(4)
+    add_pairs(bufs.a, bufs.b)
+    assert(bufs.a[0] == 4)
+    assert(bufs.a[1] == 6)
+    assert(bufs.b[0] == 6)
+    assert(bufs.b[1] == 8)
+
+    return sum_slice(v)
+"#;
+    assert_eq!(
+        run_jit_i32(ok_src, CompileOptions::default()).unwrap(),
+        296
+    );
+
+    // Negative 1: immutable Vec passed to `mut [i32]` (borrow param)
+    expect_error_rule(
+        "fn bump(xs: mut [i32]):\n    xs[0] = 1\nfn main():\n    v = Vec[i32]()\n    bump(v)\n",
+        "types.vec",
+    );
+
+    // Negative 2: immutable Vec passed to `mut xs: mut [i32]` (mut param)
+    expect_error_rule(
+        "fn bump(mut xs: mut [i32]):\n    xs[0] = 1\nfn main():\n    v = Vec[i32]()\n    bump(v)\n",
+        "mem.borrow.call-scoped",
+    );
+
+    // Negative 3: temporary Vec passed to a `from` origin parameter
+    expect_error_rule(
+        "fn mk() -> Vec[i32]:\n    mut v = Vec[i32]()\n    v.push(1)\n    return v\nfn head_mut(mut xs: mut [i32]) -> mut [i32] from xs:\n    return xs\nfn main():\n    _ = head_mut(mk())\n",
+        "mem.borrow.origin",
+    );
+
+    // Negative 4: pushing to Vec while a mutable `from` slice is still live
+    expect_error_rule(
+        "fn head_mut(mut xs: mut [i32]) -> mut [i32] from xs:\n    return xs\nfn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    mut h = head_mut(v)\n    v.push(2)\n    h[0] = 3\n",
+        "mem.borrow.aliasing",
+    );
+
+    // Negative 5: pushing to Vec while a disjoint `(mut [i32], mut [i32]) from xs` tuple is live
+    expect_error_rule(
+        "fn split_i32(mut xs: mut [i32], mid: u64) -> (mut [i32], mut [i32]) from xs:\n    return xs.split_at(mid)\nfn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    v.push(2)\n    (mut a, mut b) = split_i32(v, 1)\n    v.push(3)\n    a[0] = b[0]\n",
+        "mem.borrow.aliasing",
+    );
+
+    // Negative 6: tuple containing `mut [i32]` requires mutable `from` origin parameter
+    expect_error_rule(
+        "fn bad(xs: [i32]) -> (mut [i32], mut [i32]) from xs:\n    return xs.split_at(0)\nfn main():\n    return\n",
+        "mem.borrow.origin",
+    );
+
+    // Negative 7: aliasing the same Vec as two `mut [i32]` args in one call
+    expect_error_rule(
+        "fn both(mut a: mut [i32], mut b: mut [i32]):\n    a[0] = b[0]\nfn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    both(v, v)\n",
+        "mem.borrow.aliasing",
+    );
+
+    // Negative 8: non-call-site coercion (`let` binding) is rejected
+    expect_error_rule(
+        "fn main():\n    v = Vec[i32]()\n    s: [i32] = v\n    _ = s.len\n",
+        "types.prim.widening",
+    );
+
+    // Negative 9: argument-evaluation-order UAF (realloc in later arg of same call)
+    expect_error_rule(
+        "fn f(xs: [i32], y: i32) -> i32:\n    return xs[0] + y\nfn realloc_v(mut v: Vec[i32]) -> i32:\n    v.push(1)\n    return 42\nfn main() -> i32:\n    mut v = Vec[i32]()\n    v.push(1)\n    return f(v, realloc_v(v))\n",
+        "mem.borrow.aliasing",
+    );
+
+    // Negative 10: argument-evaluation-order UAF (move/drop in later arg of same call)
+    expect_error_rule(
+        "fn f(xs: [i32], y: i32) -> i32:\n    return xs[0] + y\nfn drop_v(own v: Vec[i32]) -> i32:\n    return v.len as i32\nfn main() -> i32:\n    mut v = Vec[i32]()\n    v.push(1)\n    return f(v, drop_v(v))\n",
+        "mem.borrow.aliasing",
+    );
+
+    // Negative 11: parenthesized `(v)` cannot bypass immutability or aliasing checks
+    expect_error_rule(
+        "fn bump(xs: mut [i32]):\n    xs[0] = 1\nfn main():\n    v = Vec[i32]()\n    bump((v))\n",
+        "types.vec",
+    );
+    expect_error_rule(
+        "fn both(mut a: mut [i32], mut b: mut [i32]):\n    a[0] = b[0]\nfn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    both(v, (v))\n",
+        "mem.borrow.aliasing",
+    );
+
+    // Negative 12: indexing through an immutable slice `[Vec[i32]]` held in a `mut` binding
+    expect_error_rule(
+        "fn bump(mut xs: mut [i32]):\n    xs[0] = 1\nfn bad(mut xs: [Vec[i32]]):\n    bump(xs[0])\nfn main():\n    return\n",
+        "mem.borrow.call-scoped",
+    );
+
+    // Negative 13: scope escape via reassignment (`Assign` and `MultiAssign`)
+    expect_error_rule(
+        "fn head_mut(mut xs: mut [i32], n: u64) -> mut [i32] from xs:\n    return xs[0..n]\nfn main() -> i32:\n    mut backing = Vec[i32]()\n    backing.push(1)\n    mut s = head_mut(backing, 1)\n    if true:\n        mut inner = Vec[i32]()\n        inner.push(9)\n        s = head_mut(inner, 1)\n    return s[0]\n",
+        "mem.borrow.origin",
+    );
+    expect_error_rule(
+        "fn split_i32(mut xs: mut [i32], mid: u64) -> (mut [i32], mut [i32]) from xs:\n    return xs.split_at(mid)\nfn main() -> i32:\n    mut b = Vec[i32]()\n    b.push(1)\n    b.push(2)\n    (mut lo, mut hi) = split_i32(b, 1)\n    if true:\n        mut inner = Vec[i32]()\n        inner.push(9)\n        inner.push(8)\n        (lo, hi) = split_i32(inner, 1)\n    return lo[0]\n",
+        "mem.borrow.origin",
+    );
+
+    // Negative 14: return escape via slice reassignment (`slice_origin` updated on Assign)
+    expect_error_rule(
+        "fn head_mut(mut xs: mut [i32], n: u64) -> mut [i32] from xs:\n    return xs[0..n]\nfn escape(mut xs: mut [i32]) -> mut [i32] from xs:\n    mut s = xs[0..1]\n    mut local_v = Vec[i32]()\n    local_v.push(9)\n    s = head_mut(local_v, 1)\n    return s\nfn main():\n    return\n",
+        "mem.borrow.origin",
+    );
+
+    // Negative 15: multi-return `return e1, e2` verifies `from` slice origins
+    expect_error_rule(
+        "fn head_mut(mut xs: mut [i32], n: u64) -> mut [i32] from xs:\n    return xs[0..n]\nfn escape2(mut xs: mut [i32]) -> (mut [i32], mut [i32]) from xs:\n    mut local_v = Vec[i32]()\n    local_v.push(9)\n    mut s = head_mut(local_v, 1)\n    return s, xs[0..1]\nfn main():\n    return\n",
+        "mem.borrow.origin",
+    );
+
+    // Negative 16: `from` origin on non-slice `Vec` parameter locks the argument in caller
+    expect_error_rule(
+        "fn head_mut(mut xs: mut [i32], n: u64) -> mut [i32] from xs:\n    return xs[0..n]\nfn wrap(mut v: Vec[i32]) -> mut [i32] from v:\n    return head_mut(v, 1)\nfn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    mut h = wrap(v)\n    v.push(2)\n    h[0] = 3\n",
+        "mem.borrow.aliasing",
+    );
+
+    // Negative 17: `own` parameter forbidden in `from` clause
+    expect_error_rule(
+        "fn id_slice(xs: [i32]) -> [i32] from xs:\n    return xs\nfn leak_own(own v: Vec[i32]) -> [i32] from v:\n    return id_slice(v)\nfn main():\n    return\n",
+        "mem.borrow.origin",
+    );
+
+    // Negative 18: moving a borrowed struct field while `from` borrow is active
+    expect_error_rule(
+        "struct Bufs:\n    a: Vec[i32]\n    b: Vec[i32]\nfn head_mut(mut xs: mut [i32], n: u64) -> mut [i32] from xs:\n    return xs[0..n]\nfn drop_v(own v: Vec[i32]):\n    return\nfn main():\n    mut bufs = Bufs(a: Vec[i32](), b: Vec[i32]())\n    bufs.a.push(1)\n    mut h = head_mut(bufs.a, 1)\n    drop_v(bufs.a)\n    h[0] = 2\n",
+        "mem.borrow.aliasing",
+    );
+
+    // Negative 19: `ParamMode::Own` rejects `Vec -> Slice` coercion
+    expect_error_rule(
+        "fn take_own(own xs: mut [i32]):\n    xs[0] = 1\nfn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    take_own(v)\n",
+        "types.prim.widening",
+    );
+
+    // Negative 20: temporary `Vec` rvalue rejected for call-site slice coercion
+    expect_error_rule(
+        "fn mk() -> Vec[i32]:\n    mut v = Vec[i32]()\n    v.push(1)\n    return v\nfn bump(mut xs: mut [i32]):\n    xs[0] = 2\nfn main():\n    bump(mk())\n",
+        "mem.borrow.call-scoped",
+    );
+
+    // Negative 21: >16 arguments aliasing is still caught (no 16-slot cap)
+    expect_error_rule(
+        "fn f18(a0: [i32], a1: [i32], a2: [i32], a3: [i32], a4: [i32], a5: [i32], a6: [i32], a7: [i32], a8: [i32], a9: [i32], a10: [i32], a11: [i32], a12: [i32], a13: [i32], a14: [i32], a15: [i32], mut m1: mut [i32], mut m2: mut [i32]):\n    m1[0] = m2[0]\nfn main():\n    mut d = Vec[i32]()\n    mut v = Vec[i32]()\n    v.push(1)\n    f18(d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, v, v)\n",
+        "mem.borrow.aliasing",
+    );
+}
+
 
 
 
