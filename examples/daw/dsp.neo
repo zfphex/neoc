@@ -109,8 +109,8 @@ fn test_dsp_mix_and_peak():
     sr.resize(BLOCK_FRAMES, -0.25)
     ml.resize(BLOCK_FRAMES, 0.0)
     mr.resize(BLOCK_FRAMES, 0.0)
-    with ml.as_mut_slice() as mut d_l:
-        with mr.as_mut_slice() as mut d_r:
+    with mut ml.as_mut_slice() as d_l:
+        with mut mr.as_mut_slice() as d_r:
             mix_track_to_master(sl.as_slice(), sr.as_slice(), d_l, d_r, 0.5, 0.5, 0.5, 0.5)
     (pk_l, rms_l) = block_peak_rms(ml.as_slice())
     assert(abs(pk_l - 0.25) < 0.001)

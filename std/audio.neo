@@ -21,7 +21,13 @@ extern:
     fn neoaudio_device_list_count(handle: i64) -> i64
     fn neoaudio_device_list_name(handle: i64, idx: i64, out_len: Ptr[i64]) -> Ptr[u8]
     fn neoaudio_device_list_is_default(handle: i64, idx: i64) -> i32
-    fn neoaudio_open(dev_ptr: Ptr[u8], dev_len: i64, sample_rate: u32, channels: u32, buffer_frames: u32) -> i64
+    fn neoaudio_open(
+        dev_ptr: Ptr[u8],
+        dev_len: i64,
+        sample_rate: u32,
+        channels: u32,
+        buffer_frames: u32,
+    ) -> i64
     fn neoaudio_destroy(handle: i64)
     fn neoaudio_write(handle: i64, ptr: Ptr[f32], len: u64) -> u64
     fn neoaudio_writable(handle: i64) -> u64
@@ -91,7 +97,12 @@ fn audio_device_list_destroy(mut list: AudioDeviceList):
 # Opens an audio output stream. Pass `""` for `device` to follow the system default
 # device with automatic hot switching. `sample_rate`, `channels`, and `buffer_frames`
 # default to 48000, 2, and 8192 when passed as 0.
-fn audio_open(device: str, sample_rate: u32, channels: u32, buffer_frames: u32) -> Option[AudioOutput]:
+fn audio_open(
+    device: str,
+    sample_rate: u32,
+    channels: u32,
+    buffer_frames: u32,
+) -> Option[AudioOutput]:
     mut h: i64 = 0
     unsafe:
         h = neoaudio_open(device.as_ptr(), device.len as i64, sample_rate, channels, buffer_frames)

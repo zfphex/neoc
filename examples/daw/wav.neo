@@ -96,8 +96,8 @@ fn decode_wav(data: [u8], name: str) -> Result[AudioAsset, String]:
             if audio_fmt == 0xFFFE && clamped_sz >= 40:
                 audio_fmt = read_u16_le(data, body + 24)
             has_fmt = true
-        # "data"
         else if match_fourcc(data, pos, 100, 97, 116, 97):
+            # "data"
             data_offset = body
             data_size = clamped_sz
             has_data = true
@@ -115,7 +115,8 @@ fn decode_wav(data: [u8], name: str) -> Result[AudioAsset, String]:
         return Result.Err(String.from("Unsupported WAV format (only PCM and IEEE Float supported)"))
     if num_ch == 0 || sample_rate == 0:
         return Result.Err(String.from("Invalid WAV channel count or sample rate"))
-    if bits_per_sample != 8 && bits_per_sample != 16 && bits_per_sample != 24 && bits_per_sample != 32:
+    if ((bits_per_sample != 8 && bits_per_sample != 16 && bits_per_sample != 24
+        && bits_per_sample != 32)):
         return Result.Err(String.from("Unsupported WAV bit depth"))
 
     bytes_per_sample = (bits_per_sample as u64) / 8
@@ -129,8 +130,8 @@ fn decode_wav(data: [u8], name: str) -> Result[AudioAsset, String]:
     left.resize(num_frames, 0.0)
     right.resize(num_frames, 0.0)
 
-    with left.as_mut_slice() as mut l_dst:
-        with right.as_mut_slice() as mut r_dst:
+    with mut left.as_mut_slice() as l_dst:
+        with mut right.as_mut_slice() as r_dst:
             mut f: u64 = 0
             if num_ch == 1:
                 loop f < num_frames:
@@ -143,7 +144,12 @@ fn decode_wav(data: [u8], name: str) -> Result[AudioAsset, String]:
                 loop f < num_frames:
                     p = data_offset + f * frame_stride
                     l_dst[f] = decode_wav_sample(data, p, audio_fmt, bits_per_sample)
-                    r_dst[f] = decode_wav_sample(data, p + bytes_per_sample, audio_fmt, bits_per_sample)
+                    r_dst[f] = decode_wav_sample(
+                        data,
+                        p + bytes_per_sample,
+                        audio_fmt,
+                        bits_per_sample,
+                    )
                     f += 1
 
     return Result.Ok(make_audio_asset(String.from(name), sample_rate, own left, own right))

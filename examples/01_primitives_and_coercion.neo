@@ -3,11 +3,11 @@
 fn main() -> i32:
     # Signed/unsigned integers, floats, and bool
     small: i16 = 42
-    wide: i64 = small           # lossless widening is implicit
+    wide: i64 = small  # lossless widening is implicit
     assert(wide == 42)
 
     pi: f32 = 3.14
-    precise: f64 = pi           # f32 -> f64 widening is implicit
+    precise: f64 = pi  # f32 -> f64 widening is implicit
     assert(precise > 3.13)
 
     # Narrowing and float<->int conversions require explicit `as`

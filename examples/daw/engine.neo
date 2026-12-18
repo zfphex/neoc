@@ -86,6 +86,7 @@ struct TrackParam:
     color: u32 = 0xFF4EA8DE
 
 struct TrackRuntime:
+
     # Smoothed stereo gains for zipper-free fader/pan drags
     cur_gl: f32 = 0.56
     cur_gr: f32 = 0.56
@@ -117,7 +118,7 @@ fn split_asset_for_threads(own a: AudioAsset) -> (EngineAsset, UiAssetView):
 
 # Producer helper (UI thread): enqueues command and wakes engine via Proof 2 SeqCst epoch
 fn send_engine_cmd(mut tx: RingTx[EngineCmd], wake_epoch: Atomic[u32], cmd: EngineCmd):
-    with tx.write_slice(1) as mut dst:
+    with mut tx.write_slice(1) as dst:
         if dst.len >= 1:
             dst[0] = cmd
     wake_epoch.fetch_add(1, Ordering.SeqCst)
@@ -132,11 +133,11 @@ fn publish_telemetry(
     master_r: f32,
     runtimes: [TrackRuntime],
 ):
-    with writer.back() as mut buf:
+    with mut writer.back() as buf:
         need = TELEM_HEADER + ((MAX_TRACKS as u64) * 2)
         if buf.len < need:
             buf.resize(need, 0.0)
-        with buf.as_mut_slice() as mut s:
+        with mut buf.as_mut_slice() as s:
             s[0] = ((playhead >> 16) as u32) as f32
             s[1] = (playhead & 65535) as f32
             s[2] = select(playing, 1.0, 0.0)
@@ -391,44 +392,44 @@ fn audio_engine_thread(
                 else if c.kind == CMD_TRACK_GAIN:
                     idx = c.a as u64
                     if idx < tracks.len:
-                        with tracks.as_mut_slice() as mut ts:
+                        with mut tracks.as_mut_slice() as ts:
                             ts[idx].gain = c.f.clamp(0.0, 1.5)
                         live_hold = LIVE_HOLD_BLOCKS
                 else if c.kind == CMD_TRACK_PAN:
                     idx = c.a as u64
                     if idx < tracks.len:
-                        with tracks.as_mut_slice() as mut ts:
+                        with mut tracks.as_mut_slice() as ts:
                             ts[idx].pan = c.f.clamp(-1.0, 1.0)
                         live_hold = LIVE_HOLD_BLOCKS
                 else if c.kind == CMD_TRACK_MUTE:
                     idx = c.a as u64
                     if idx < tracks.len:
-                        with tracks.as_mut_slice() as mut ts:
+                        with mut tracks.as_mut_slice() as ts:
                             ts[idx].mute = c.b != 0
                         live_hold = LIVE_HOLD_BLOCKS
                 else if c.kind == CMD_TRACK_SOLO:
                     idx = c.a as u64
                     if idx < tracks.len:
-                        with tracks.as_mut_slice() as mut ts:
+                        with mut tracks.as_mut_slice() as ts:
                             ts[idx].solo = c.b != 0
                         live_hold = LIVE_HOLD_BLOCKS
                 else if c.kind == CMD_CLIP_MOVE:
                     idx = c.a as u64
                     if idx < clips.len:
-                        with clips.as_mut_slice() as mut cs:
+                        with mut clips.as_mut_slice() as cs:
                             cs[idx].track_id = c.b
                             cs[idx].start_frame = c.u
                         live_hold = LIVE_HOLD_BLOCKS
                 else if c.kind == CMD_CLIP_TRIM:
                     idx = c.a as u64
                     if idx < clips.len:
-                        with clips.as_mut_slice() as mut cs:
+                        with mut clips.as_mut_slice() as cs:
                             cs[idx].len_frames = c.u
                         live_hold = LIVE_HOLD_BLOCKS
                 else if c.kind == CMD_CLIP_GAIN:
                     idx = c.a as u64
                     if idx < clips.len:
-                        with clips.as_mut_slice() as mut cs:
+                        with mut clips.as_mut_slice() as cs:
                             cs[idx].gain = c.f.clamp(0.0, 2.0)
                         live_hold = LIVE_HOLD_BLOCKS
                 else if c.kind == CMD_MASTER_VOL:
@@ -445,7 +446,7 @@ fn audio_engine_thread(
         if !playing:
             master_peak_l = 0.0
             master_peak_r = 0.0
-            with runtimes.as_mut_slice() as mut rs:
+            with mut runtimes.as_mut_slice() as rs:
                 mut r_i: u64 = 0
                 loop r_i < rs.len:
                     rs[r_i].peak_l = 0.0
@@ -465,11 +466,11 @@ fn audio_engine_thread(
         # Render burst up to high_wm BEFORE unpausing (prevents startup underrun click!)
         mut rendered_any = false
         loop (out.buffered() / 2) + BLOCK_FRAMES <= high_wm:
-            with runtimes.as_mut_slice() as mut rs:
-                with trk_l_vec.as_mut_slice() as mut tl:
-                    with trk_r_vec.as_mut_slice() as mut tr:
-                        with mst_l_vec.as_mut_slice() as mut ml:
-                            with mst_r_vec.as_mut_slice() as mut mr:
+            with mut runtimes.as_mut_slice() as rs:
+                with mut trk_l_vec.as_mut_slice() as tl:
+                    with mut trk_r_vec.as_mut_slice() as tr:
+                        with mut mst_l_vec.as_mut_slice() as ml:
+                            with mut mst_r_vec.as_mut_slice() as mr:
                                 (nph, mpl, mpr) = render_one_block(
                                     assets.as_slice(),
                                     tracks.as_slice(),
@@ -489,7 +490,7 @@ fn audio_engine_thread(
                                 playhead = nph
                                 master_peak_l = mpl.max(master_peak_l * 0.82)
                                 master_peak_r = mpr.max(master_peak_r * 0.82)
-                                with interleaved_vec.as_mut_slice() as mut il:
+                                with mut interleaved_vec.as_mut_slice() as il:
                                     pack_stereo_interleaved(ml, mr, il)
                                     out.write(il)
             rendered_any = true
@@ -501,7 +502,15 @@ fn audio_engine_thread(
             out_paused = false
 
         if rendered_any:
-            publish_telemetry(telem_tx, playhead, true, pwr_mode, master_peak_l, master_peak_r, runtimes.as_slice())
+            publish_telemetry(
+                telem_tx,
+                playhead,
+                true,
+                pwr_mode,
+                master_peak_l,
+                master_peak_r,
+                runtimes.as_slice(),
+            )
 
         # Single coalesced sleep until ring drains to low_wm (32 ms in ECO, 10.7 ms in LIVE)
         cap_samples = (RING_CAPACITY_FRAMES as u64) * 2
@@ -523,8 +532,8 @@ fn synth_drums_asset(bpm: f32) -> AudioAsset:
     sr_f = SAMPLE_RATE as f64
     mut rng: u32 = 0x12345678
 
-    with l.as_mut_slice() as mut ls:
-        with r.as_mut_slice() as mut rs:
+    with mut l.as_mut_slice() as ls:
+        with mut r.as_mut_slice() as rs:
             mut i: u64 = 0
             loop i < total:
                 beat_pos = i % spb
@@ -584,18 +593,28 @@ fn synth_bass_asset(bpm: f32) -> AudioAsset:
     r.resize(total, 0.0)
     sr_f = SAMPLE_RATE as f64
 
-    with l.as_mut_slice() as mut ls:
-        with r.as_mut_slice() as mut rs:
+    with mut l.as_mut_slice() as ls:
+        with mut r.as_mut_slice() as rs:
             mut i: u64 = 0
             loop i < total:
                 beat_idx = (i / spb) % 8
                 step_pos = i % note_len
                 t_step = (step_pos as f64) / sr_f
                 rem_s = ((note_len - step_pos) as f64) / sr_f
-                freq = select(beat_idx < 2, 55.0, select(beat_idx < 4, 43.65, select(beat_idx < 6, 65.41, 49.0)))
+                freq = select(
+                    beat_idx < 2,
+                    55.0,
+                    select(beat_idx < 4, 43.65, select(beat_idx < 6, 65.41, 49.0)),
+                )
                 tail_fade = (rem_s / 0.015).min(1.0)
                 env = (1.0 - exp(-t_step * 60.0)) * exp(-t_step * 2.2) * tail_fade
-                s = ((sin(6.2831853 * freq * t_step) * 0.65 + sin(6.2831853 * freq * 2.0 * t_step) * 0.22) * env * 0.62) as f32
+                s = (
+                    (
+                        sin(6.2831853 * freq * t_step) * 0.65 + sin(
+                            6.2831853 * freq * 2.0 * t_step
+                        ) * 0.22
+                    ) * env * 0.62
+                ) as f32
                 ls[i] = s
                 rs[i] = s
                 i += 1
@@ -616,23 +635,43 @@ fn synth_chords_asset(bpm: f32) -> AudioAsset:
     r.resize(total, 0.0)
     sr_f = SAMPLE_RATE as f64
 
-    with l.as_mut_slice() as mut ls:
-        with r.as_mut_slice() as mut rs:
+    with mut l.as_mut_slice() as ls:
+        with mut r.as_mut_slice() as rs:
             mut i: u64 = 0
             loop i < total:
                 bar = (i / bar_len) % 4
                 bar_pos = i % bar_len
                 tb = (bar_pos as f64) / sr_f
                 rem_s = ((bar_len - bar_pos) as f64) / sr_f
-                f1 = select(bar == 0, 220.0, select(bar == 1, 174.61, select(bar == 2, 261.63, 196.0)))
-                f2 = select(bar == 0, 261.63, select(bar == 1, 220.0, select(bar == 2, 329.63, 246.94)))
-                f3 = select(bar == 0, 329.63, select(bar == 1, 261.63, select(bar == 2, 392.0, 293.66)))
-                f4 = select(bar == 0, 392.0, select(bar == 1, 329.63, select(bar == 2, 493.88, 329.63)))
+                f1 = select(
+                    bar == 0,
+                    220.0,
+                    select(bar == 1, 174.61, select(bar == 2, 261.63, 196.0)),
+                )
+                f2 = select(
+                    bar == 0,
+                    261.63,
+                    select(bar == 1, 220.0, select(bar == 2, 329.63, 246.94)),
+                )
+                f3 = select(
+                    bar == 0,
+                    329.63,
+                    select(bar == 1, 261.63, select(bar == 2, 392.0, 293.66)),
+                )
+                f4 = select(
+                    bar == 0,
+                    392.0,
+                    select(bar == 1, 329.63, select(bar == 2, 493.88, 329.63)),
+                )
                 tail_fade = (rem_s / 0.020).min(1.0)
                 env = (1.0 - exp(-tb * 30.0)) * exp(-tb * 0.9) * tail_fade
                 trem_l = 0.85 + 0.15 * sin(6.2831853 * 3.0 * tb)
                 trem_r = 0.85 + 0.15 * cos(6.2831853 * 3.0 * tb)
-                ch = (sin(6.2831853 * f1 * tb) + sin(6.2831853 * f2 * tb) + sin(6.2831853 * f3 * tb) + sin(6.2831853 * f4 * tb)) * 0.11 * env
+                ch = (
+                    sin(6.2831853 * f1 * tb) + sin(6.2831853 * f2 * tb) + sin(
+                        6.2831853 * f3 * tb
+                    ) + sin(6.2831853 * f4 * tb)
+                ) * 0.11 * env
                 ls[i] = (ch * trem_l) as f32
                 rs[i] = (ch * trem_r) as f32
                 i += 1
@@ -653,18 +692,40 @@ fn synth_arp_asset(bpm: f32) -> AudioAsset:
     r.resize(total, 0.0)
     sr_f = SAMPLE_RATE as f64
 
-    with l.as_mut_slice() as mut ls:
-        with r.as_mut_slice() as mut rs:
+    with mut l.as_mut_slice() as ls:
+        with mut r.as_mut_slice() as rs:
             mut i: u64 = 0
             loop i < total:
                 step = (i / step_len) % 8
                 sp = i % step_len
                 ts = (sp as f64) / sr_f
                 rem_s = ((step_len - sp) as f64) / sr_f
-                freq = select(step == 0, 440.0, select(step == 1, 523.25, select(step == 2, 659.25, select(step == 3, 783.99, select(step == 4, 880.0, select(step == 5, 783.99, select(step == 6, 659.25, 523.25)))))))
+                freq = select(
+                    step == 0,
+                    440.0,
+                    select(
+                        step == 1,
+                        523.25,
+                        select(
+                            step == 2,
+                            659.25,
+                            select(
+                                step == 3,
+                                783.99,
+                                select(
+                                    step == 4,
+                                    880.0,
+                                    select(step == 5, 783.99, select(step == 6, 659.25, 523.25)),
+                                ),
+                            ),
+                        ),
+                    ),
+                )
                 tail_fade = (rem_s / 0.008).min(1.0)
                 env = (1.0 - exp(-ts * 200.0)) * exp(-ts * 14.0) * tail_fade
-                v = (sin(6.2831853 * freq * ts) * 0.7 + sin(6.2831853 * freq * 2.0 * ts) * 0.25) * env * 0.28
+                v = (
+                    sin(6.2831853 * freq * ts) * 0.7 + sin(6.2831853 * freq * 2.0 * ts) * 0.25
+                ) * env * 0.28
                 pan_l = select((step & 1) == 0, 1.15, 0.65)
                 pan_r = select((step & 1) == 0, 0.65, 1.15)
                 ls[i] = (v * pan_l) as f32

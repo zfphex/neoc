@@ -11,6 +11,7 @@ pub mod ast;
 pub mod config;
 pub mod diag;
 pub mod driver;
+pub mod fmt;
 pub mod gpu_msl;
 pub mod gpu_spirv;
 pub mod inspect;

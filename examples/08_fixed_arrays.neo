@@ -15,8 +15,8 @@ fn main() -> i32:
     a[0] = 10
     assert(a.len == 4)
     assert(a != zeros)
-    assert(sum(a) == 19)            # implicit [T, N] -> [T] slice borrow
-    assert(sum(a[1..4]) == 9)       # sub-slicing
+    assert(sum(a) == 19)  # implicit [T, N] -> [T] slice borrow
+    assert(sum(a[1..4]) == 9)  # sub-slicing
 
     # Uninitialized stack array (native profile, zero-cost before fill)
     mut buf: [i32, 4] = unsafe:

@@ -130,7 +130,8 @@ fn meter_v(mut ui: Ui, w: i32, h: i32, level: f32):
     fh = ((bar.bounds.h as f32) * cl) as i32
     if fh > 0:
         col = select(cl > 0.92, METER_CLIP, select(cl > 0.72, METER_WARN, PLAY_GREEN))
-        paint_rect(ui, Rect(x: bar.bounds.x, y: bar.bounds.bottom() - fh, w: bar.bounds.w, h: fh)).bg(col).rad(2)
+        paint_rect(ui, Rect(x: bar.bounds.x, y: bar.bounds.bottom() - fh, w: bar.bounds.w, h: fh))
+            .bg(col).rad(2)
 
 fn meter_h(mut ui: Ui, w: i32, h: i32, level: f32):
     bar = ui.rect().w(w).h(h).rad(2).bg(0xFF141416)
@@ -168,7 +169,11 @@ fn draw_waveform_in(
         step = PEAK_MIP1_STEP
         mip = 1
 
-    peaks = select(mip == 2, asset.peaks_hi.as_slice(), select(mip == 1, asset.peaks_mid.as_slice(), asset.peaks_lo.as_slice()))
+    peaks = select(
+        mip == 2,
+        asset.peaks_hi.as_slice(),
+        select(mip == 1, asset.peaks_mid.as_slice(), asset.peaks_lo.as_slice()),
+    )
     num_bins = peaks.len / 2
     if num_bins == 0:
         return
@@ -177,7 +182,9 @@ fn draw_waveform_in(
     half_h = ((bounds.h as f32) * 0.44).max(1.0)
     wave_col = with_alpha(color, 210)
 
-    paint_rect(ui, Rect(x: bounds.x + start_px, y: mid_y, w: end_px - start_px, h: 1)).bg(with_alpha(TEXT, 24))
+    paint_rect(ui, Rect(x: bounds.x + start_px, y: mid_y, w: end_px - start_px, h: 1)).bg(
+        with_alpha(TEXT, 24)
+    )
     mut px = start_px & ~1
     loop px < end_px:
         f0 = clip_offset + (((px as f64) * frames_per_px) as u64)
@@ -215,15 +222,15 @@ fn draw_waveform_in(
 # Views: Transport, Arrangement (Headers + Timeline), Clip Inspector
 # ------------------------------------------------------------------------------
 
-fn draw_transport(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: RingTx[EngineCmd], wake_epoch: Atomic[u32]):
-    btn = text_style()
-        .padlr(12)
-        .padtb(6)
-        .rad(6)
-        .bg(ROW_SELECTED)
-        .hover(ROW_HOVER)
-        .fg(TEXT_SECONDARY)
-        .font_size(13.0)
+fn draw_transport(
+    mut ui: Ui,
+    mut st: DawUiState,
+    bounds: Rect,
+    mut cmd_tx: RingTx[EngineCmd],
+    wake_epoch: Atomic[u32],
+):
+    btn = text_style().padlr(12).padtb(6).rad(6).bg(ROW_SELECTED).hover(ROW_HOVER)
+        .fg(TEXT_SECONDARY).font_size(13.0)
 
     paint_rect(ui, bounds).bg(PANEL).border(BORDER_DIM).border_sides(BorderSide.Bottom)
     left_r, mid_r, right_r = split_hs3(bounds, 0.36, 0.30, 0.34)
@@ -232,38 +239,42 @@ fn draw_transport(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ring
     with ui.flow_right().bounds(left_r).padlr(16).gap(8).align(Anchor.CenterLeft):
         ui.text("neodaw").fg(TEXT).font_size(15.0)
         ui.gap(8)
-        if ui.text(select(st.playing, "Pause", "Play"))
-            .style(btn)
-            .selected(PLAY_GREEN)
-            .selected_fg(BODY)
-            .is_selected(st.playing)
-            .clicked:
+        if (ui.text(select(st.playing, "Pause", "Play")).style(btn).selected(PLAY_GREEN)
+              .selected_fg(BODY).is_selected(st.playing).clicked):
             st.playing = !st.playing
-            send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: select(st.playing, CMD_PLAY, CMD_PAUSE), ..default))
+            send_engine_cmd(
+                cmd_tx,
+                wake_epoch,
+                EngineCmd(kind: select(st.playing, CMD_PLAY, CMD_PAUSE), ..default),
+            )
 
         if ui.text("Stop").style(btn).clicked:
             st.playing = false
             st.playhead_frame = st.loop_start
             send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_STOP, ..default))
 
-        if ui.text("Loop")
-            .style(btn)
-            .selected(ACCENT)
-            .selected_fg(BODY)
-            .is_selected(st.loop_enabled)
-            .clicked:
+        if (ui.text("Loop").style(btn).selected(ACCENT).selected_fg(BODY)
+              .is_selected(st.loop_enabled).clicked):
             st.loop_enabled = !st.loop_enabled
-            send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_SET_LOOP, a: select(st.loop_enabled, 1, 0), u: st.loop_start, u2: st.loop_end, ..default))
+            send_engine_cmd(
+                cmd_tx,
+                wake_epoch,
+                EngineCmd(
+                    kind: CMD_SET_LOOP,
+                    a: select(st.loop_enabled, 1, 0),
+                    u: st.loop_start,
+                    u2: st.loop_end,
+                    ..default
+                ),
+            )
 
     # Center: BPM + Bar.Beat.16th + Zoom
     with ui.flow_right().bounds(mid_r).gap(8).align(Anchor.CenterLeft):
-        ui.text(format("% BPM", st.bpm as i32).as_str())
-            .padlr(10).padtb(5).rad(6).bg(BODY).border(BORDER_DIM)
-            .fg(ACCENT).font_size(13.0)
+        ui.text(format("% BPM", st.bpm as i32).as_str()).padlr(10).padtb(5).rad(6).bg(BODY)
+          .border(BORDER_DIM).fg(ACCENT).font_size(13.0)
 
-        ui.text(format_bbt(st.playhead_frame, st.bpm).as_str())
-            .padlr(12).padtb(5).rad(6).bg(BODY).border(BORDER_DIM)
-            .fg(TEXT).font_size(13.0)
+        ui.text(format_bbt(st.playhead_frame, st.bpm).as_str()).padlr(12).padtb(5).rad(6).bg(BODY)
+          .border(BORDER_DIM).fg(TEXT).font_size(13.0)
 
         if ui.text("-").style(btn).padlr(9).clicked:
             st.px_per_sec = (st.px_per_sec * 0.8).max(32.0)
@@ -279,14 +290,31 @@ fn draw_transport(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ring
         mv_pct = slider_h(ui, 72, st.master_vol / 1.5, ACCENT, false)
         if mv_pct >= 0.0:
             st.master_vol = (mv_pct * 1.5).clamp(0.0, 1.5)
-            send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_MASTER_VOL, f: st.master_vol, ..default))
+            send_engine_cmd(
+                cmd_tx,
+                wake_epoch,
+                EngineCmd(kind: CMD_MASTER_VOL, f: st.master_vol, ..default),
+            )
 
         ui.text("MASTER").fg(TEXT_MUTED).font_size(11.0)
 
-        pwr_bg = select(st.power_mode > 1.5, PWR_LIVE_BG, select(st.power_mode > 0.5, PWR_ECO_BG, BODY))
-        pwr_fg = select(st.power_mode > 1.5, MUTE_AMBER, select(st.power_mode > 0.5, PLAY_GREEN, TEXT_MUTED))
-        pwr_lbl = select(st.power_mode > 1.5, "LIVE 10ms", select(st.power_mode > 0.5, "ECO 32ms", "IDLE 0Hz"))
-        ui.text(pwr_lbl).padlr(10).padtb(5).rad(6).bg(pwr_bg).border(BORDER_DIM).fg(pwr_fg).font_size(11.0)
+        pwr_bg = select(
+            st.power_mode > 1.5,
+            PWR_LIVE_BG,
+            select(st.power_mode > 0.5, PWR_ECO_BG, BODY),
+        )
+        pwr_fg = select(
+            st.power_mode > 1.5,
+            MUTE_AMBER,
+            select(st.power_mode > 0.5, PLAY_GREEN, TEXT_MUTED),
+        )
+        pwr_lbl = select(
+            st.power_mode > 1.5,
+            "LIVE 10ms",
+            select(st.power_mode > 0.5, "ECO 32ms", "IDLE 0Hz"),
+        )
+        ui.text(pwr_lbl).padlr(10).padtb(5).rad(6).bg(pwr_bg).border(BORDER_DIM).fg(pwr_fg)
+          .font_size(11.0)
 
 fn draw_track_header(
     mut ui: Ui,
@@ -299,52 +327,61 @@ fn draw_track_header(
     tp = get_track(st.tracks, ti)
     is_sel = st.selected_track == (ti as i32)
 
-    toggle_btn = text_style()
-        .wh(22)
-        .rad(4)
-        .bg(BODY)
-        .hover(ROW_HOVER)
-        .fg(TEXT_MUTED)
-        .selected_fg(BODY)
-        .font_size(11.0)
-        .align(Anchor.Center)
+    toggle_btn = text_style().wh(22).rad(4).bg(BODY).hover(ROW_HOVER).fg(TEXT_MUTED)
+        .selected_fg(BODY).font_size(11.0).align(Anchor.Center)
 
-    with ui.flow_right()
-        .bounds(bounds)
-        .bg(select(is_sel, ROW_SELECTED, PANEL))
-        .border(BORDER_DIM)
-        .border_sides(BorderSide.Bottom | BorderSide.Right):
+    with (ui.flow_right().bounds(bounds).bg(select(is_sel, ROW_SELECTED, PANEL)).border(BORDER_DIM)
+            .border_sides(BorderSide.Bottom | BorderSide.Right)):
         ui.rect().w(4).h(bounds.h).bg(tp.color)
 
         with ui.flow_down().w(max(0, ui.rem_w() - 30)).h(bounds.h).padlr(10).padtb(8).gap(6):
-            if ui.text(st.track_names.as_slice()[ti].as_str())
-                .fill_w()
-                .fg(select(is_sel, TEXT, TEXT_SECONDARY))
-                .font_size(13.0)
-                .clicked:
+            if (ui.text(st.track_names.as_slice()[ti].as_str()).fill_w()
+                  .fg(select(is_sel, TEXT, TEXT_SECONDARY)).font_size(13.0).clicked):
                 st.selected_track = ti as i32
 
             with ui.flow_right().fill_w().h(22).gap(6).align(Anchor.CenterLeft):
                 if ui.text("M").style(toggle_btn).selected(MUTE_AMBER).is_selected(tp.mute).clicked:
                     nm = !tp.mute
-                    with st.tracks.as_mut_slice() as mut ts:
+                    with mut st.tracks.as_mut_slice() as ts:
                         ts[ti].mute = nm
-                    send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_TRACK_MUTE, a: ti as i32, b: select(nm, 1, 0), ..default))
+                    send_engine_cmd(
+                        cmd_tx,
+                        wake_epoch,
+                        EngineCmd(
+                            kind: CMD_TRACK_MUTE,
+                            a: ti as i32,
+                            b: select(nm, 1, 0),
+                            ..default
+                        ),
+                    )
 
                 if ui.text("S").style(toggle_btn).selected(SOLO_BLUE).is_selected(tp.solo).clicked:
                     ns = !tp.solo
-                    with st.tracks.as_mut_slice() as mut ts:
+                    with mut st.tracks.as_mut_slice() as ts:
                         ts[ti].solo = ns
-                    send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_TRACK_SOLO, a: ti as i32, b: select(ns, 1, 0), ..default))
+                    send_engine_cmd(
+                        cmd_tx,
+                        wake_epoch,
+                        EngineCmd(
+                            kind: CMD_TRACK_SOLO,
+                            a: ti as i32,
+                            b: select(ns, 1, 0),
+                            ..default
+                        ),
+                    )
 
                 ui.gap(2)
                 g_pct = slider_h(ui, 120, tp.gain / 1.5, tp.color, false)
                 if g_pct >= 0.0:
                     ng = (g_pct * 1.5).clamp(0.0, 1.5)
                     st.selected_track = ti as i32
-                    with st.tracks.as_mut_slice() as mut ts:
+                    with mut st.tracks.as_mut_slice() as ts:
                         ts[ti].gain = ng
-                    send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_TRACK_GAIN, a: ti as i32, f: ng, ..default))
+                    send_engine_cmd(
+                        cmd_tx,
+                        wake_epoch,
+                        EngineCmd(kind: CMD_TRACK_GAIN, a: ti as i32, f: ng, ..default),
+                    )
 
             with ui.flow_right().fill_w().h(16).gap(8).align(Anchor.CenterLeft):
                 ui.text("PAN").fg(TEXT_FAINT).font_size(10.0).w(26)
@@ -352,9 +389,13 @@ fn draw_track_header(
                 if p_pct >= 0.0:
                     np = (p_pct * 2.0 - 1.0).clamp(-1.0, 1.0)
                     st.selected_track = ti as i32
-                    with st.tracks.as_mut_slice() as mut ts:
+                    with mut st.tracks.as_mut_slice() as ts:
                         ts[ti].pan = np
-                    send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_TRACK_PAN, a: ti as i32, f: np, ..default))
+                    send_engine_cmd(
+                        cmd_tx,
+                        wake_epoch,
+                        EngineCmd(kind: CMD_TRACK_PAN, a: ti as i32, f: np, ..default),
+                    )
 
         with ui.flow_right().w(26).h(bounds.h).padtb(10).padlr(4).gap(3).align(Anchor.CenterLeft):
             meter_v(ui, 6, bounds.h - 20, st.track_peak_l.as_slice()[ti])
@@ -390,11 +431,15 @@ fn update_clip_drag(
         new_tr = (rel_y / TRACK_H).clamp(0, max_tr)
         cur = get_clip(st.clips, idx)
         if snapped != cur.start_frame || new_tr != cur.track_id:
-            with st.clips.as_mut_slice() as mut cs:
+            with mut st.clips.as_mut_slice() as cs:
                 cs[idx].start_frame = snapped
                 cs[idx].track_id = new_tr
             st.selected_track = new_tr
-            send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_CLIP_MOVE, a: st.drag_clip, b: new_tr, u: snapped, ..default))
+            send_engine_cmd(
+                cmd_tx,
+                wake_epoch,
+                EngineCmd(kind: CMD_CLIP_MOVE, a: st.drag_clip, b: new_tr, u: snapped, ..default),
+            )
     else if st.drag_mode == DRAG_CLIP_TRIM:
         min_l: i64 = (SAMPLE_RATE / 8) as i64
         mut new_l = ((st.drag_orig_len as i64) + df).max(min_l) as u64
@@ -405,11 +450,21 @@ fn update_clip_drag(
             if new_l > max_l:
                 new_l = max_l
         if new_l != cur.len_frames:
-            with st.clips.as_mut_slice() as mut cs:
+            with mut st.clips.as_mut_slice() as cs:
                 cs[idx].len_frames = new_l
-            send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_CLIP_TRIM, a: st.drag_clip, u: new_l, ..default))
+            send_engine_cmd(
+                cmd_tx,
+                wake_epoch,
+                EngineCmd(kind: CMD_CLIP_TRIM, a: st.drag_clip, u: new_l, ..default),
+            )
 
-fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: RingTx[EngineCmd], wake_epoch: Atomic[u32]):
+fn draw_arrangement(
+    mut ui: Ui,
+    mut st: DawUiState,
+    bounds: Rect,
+    mut cmd_tx: RingTx[EngineCmd],
+    wake_epoch: Atomic[u32],
+):
     hdr_col, tl_col = bounds.split_h(HEADER_W)
     corner_r, hdr_rows_r = hdr_col.split_v(RULER_H)
     ruler_r, lanes_r = tl_col.split_v(RULER_H)
@@ -418,13 +473,8 @@ fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ri
     update_clip_drag(ui, st, lanes_r, cmd_tx, wake_epoch)
 
     # Top-left corner
-    with ui.flow_right()
-        .bounds(corner_r)
-        .bg(PANEL)
-        .border(BORDER_DIM)
-        .border_sides(BorderSide.Bottom | BorderSide.Right)
-        .padlr(14)
-        .align(Anchor.CenterLeft):
+    with (ui.flow_right().bounds(corner_r).bg(PANEL).border(BORDER_DIM)
+            .border_sides(BorderSide.Bottom | BorderSide.Right).padlr(14).align(Anchor.CenterLeft)):
         ui.text("ARRANGEMENT").fg(TEXT_FAINT).font_size(11.0)
 
     # Timeline ruler (click/drag anywhere to seek when not dragging a clip)
@@ -444,7 +494,8 @@ fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ri
             lx0 = frames_to_x(st.loop_start, st.scroll_frames, ruler_r.x, st.px_per_sec)
             lx1 = frames_to_x(st.loop_end, st.scroll_frames, ruler_r.x, st.px_per_sec)
             if lx1 > ruler_r.x && lx0 < ruler_r.right():
-                paint_rect(ui, Rect(x: lx0, y: ruler_r.y + 3, w: (lx1 - lx0).max(2), h: 4)).bg(ACCENT).rad(2)
+                paint_rect(ui, Rect(x: lx0, y: ruler_r.y + 3, w: (lx1 - lx0).max(2), h: 4))
+                    .bg(ACCENT).rad(2)
 
         mut bar_i: u64 = 0
         loop bar_i < 64:
@@ -453,7 +504,8 @@ fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ri
                 break
             if bx >= ruler_r.x - 16:
                 paint_rect(ui, Rect(x: bx, y: ruler_r.y + 12, w: 1, h: ruler_r.h - 12)).bg(GRID_BAR)
-                ui.text(format("%", (bar_i + 1) as i32).as_str()).x(bx + 5).y(ruler_r.y + 10).fg(TEXT_MUTED).font_size(11.0)
+                ui.text(format("%", (bar_i + 1) as i32).as_str()).x(bx + 5).y(ruler_r.y + 10)
+                  .fg(TEXT_MUTED).font_size(11.0)
             bar_i += 1
 
     # Left Track Headers + Right Track Lanes
@@ -464,10 +516,18 @@ fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ri
         if ry >= bounds.bottom():
             break
 
-        draw_track_header(ui, st, ti, Rect(x: hdr_rows_r.x, y: ry, w: hdr_rows_r.w, h: TRACK_H), cmd_tx, wake_epoch)
+        draw_track_header(
+            ui,
+            st,
+            ti,
+            Rect(x: hdr_rows_r.x, y: ry, w: hdr_rows_r.w, h: TRACK_H),
+            cmd_tx,
+            wake_epoch,
+        )
 
         lane_r = Rect(x: lanes_r.x, y: ry, w: lanes_r.w, h: TRACK_H)
-        paint_rect(ui, lane_r).bg(select((ti & 1) == 0, LANE_A, LANE_B)).border(BORDER_DIM).border_sides(BorderSide.Bottom)
+        paint_rect(ui, lane_r).bg(select((ti & 1) == 0, LANE_A, LANE_B)).border(BORDER_DIM)
+            .border_sides(BorderSide.Bottom)
 
         with ui.place_down().bounds(lane_r).clip():
             # Beat & bar grid lines
@@ -477,7 +537,9 @@ fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ri
                 if gx > lane_r.right():
                     break
                 if gx >= lane_r.x:
-                    paint_rect(ui, Rect(x: gx, y: lane_r.y, w: 1, h: lane_r.h)).bg(select((bi & 3) == 0, GRID_BAR, GRID_BEAT))
+                    paint_rect(ui, Rect(x: gx, y: lane_r.y, w: 1, h: lane_r.h)).bg(
+                        select((bi & 3) == 0, GRID_BAR, GRID_BEAT)
+                    )
                 bi += 1
 
             # Clips on this track
@@ -486,7 +548,12 @@ fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ri
                 cl = get_clip(st.clips, ci)
                 if cl.track_id == (ti as i32):
                     cx0 = frames_to_x(cl.start_frame, st.scroll_frames, lane_r.x, st.px_per_sec)
-                    cx1 = frames_to_x(cl.start_frame + cl.len_frames, st.scroll_frames, lane_r.x, st.px_per_sec)
+                    cx1 = frames_to_x(
+                        cl.start_frame + cl.len_frames,
+                        st.scroll_frames,
+                        lane_r.x,
+                        st.px_per_sec,
+                    )
                     cw = (cx1 - cx0).max(12)
                     if cx1 > lane_r.x && cx0 < lane_r.right():
                         c_sel = st.selected_clip == (ci as i32)
@@ -495,19 +562,21 @@ fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ri
                         bcol: u32 = select(c_sel || c_drag, TEXT, with_alpha(cl.color, 120))
                         clip_depth: u8 = select(c_drag, 1, 0)
 
-                        with ui.flow_down()
-                            .bounds(clip_r)
-                            .bg(with_alpha(cl.color, select(c_sel || c_drag, 56, 28)))
-                            .border(bcol)
-                            .rad(6)
-                            .depth(clip_depth)
-                            .clip():
+                        with (ui.flow_down().bounds(clip_r)
+                                .bg(with_alpha(cl.color, select(c_sel || c_drag, 56, 28)))
+                                .border(bcol).rad(6).depth(clip_depth).clip()):
                             if cl.asset_id >= 0 && (cl.asset_id as u64) < st.assets.len:
                                 aname = st.assets.as_slice()[cl.asset_id as u64].name.as_str()
-                                with ui.flow_right().fill_w().h(19).bg(cl.color).padlr(7).align(Anchor.CenterLeft):
+                                with (ui.flow_right().fill_w().h(19).bg(cl.color).padlr(7)
+                                        .align(Anchor.CenterLeft)):
                                     ui.text(aname).fg(BODY).font_size(11.0).clip()
 
-                                wf_r = Rect(x: clip_r.x + 2, y: clip_r.y + 20, w: clip_r.w - 4, h: clip_r.h - 22)
+                                wf_r = Rect(
+                                    x: clip_r.x + 2,
+                                    y: clip_r.y + 20,
+                                    w: clip_r.w - 4,
+                                    h: clip_r.h - 22,
+                                )
                                 draw_waveform_in(
                                     ui,
                                     st.assets.as_slice()[cl.asset_id as u64],
@@ -521,8 +590,19 @@ fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ri
 
                         # Start drag ONLY on mouse-down (`clicked`), never on held `pressed`!
                         if st.drag_mode == DRAG_NONE:
-                            trim_st = rect_state(ui, Rect(x: clip_r.right() - 10, y: clip_r.y, w: 10, h: clip_r.h))
-                            body_st = rect_state(ui, Rect(x: clip_r.x, y: clip_r.y, w: (clip_r.w - 10).max(2), h: clip_r.h))
+                            trim_st = rect_state(
+                                ui,
+                                Rect(x: clip_r.right() - 10, y: clip_r.y, w: 10, h: clip_r.h),
+                            )
+                            body_st = rect_state(
+                                ui,
+                                Rect(
+                                    x: clip_r.x,
+                                    y: clip_r.y,
+                                    w: (clip_r.w - 10).max(2),
+                                    h: clip_r.h,
+                                ),
+                            )
                             if trim_st.clicked:
                                 st.selected_clip = ci as i32
                                 st.selected_track = ti as i32
@@ -547,7 +627,13 @@ fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ri
         paint_rect(ui, Rect(x: ph_x - 4, y: ruler_r.y, w: 9, h: 8)).bg(ACCENT).rad(2).depth(2)
         paint_rect(ui, Rect(x: ph_x, y: ruler_r.y, w: 2, h: bounds.h)).bg(ACCENT).depth(2)
 
-fn draw_inspector(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: RingTx[EngineCmd], wake_epoch: Atomic[u32]):
+fn draw_inspector(
+    mut ui: Ui,
+    mut st: DawUiState,
+    bounds: Rect,
+    mut cmd_tx: RingTx[EngineCmd],
+    wake_epoch: Atomic[u32],
+):
     paint_rect(ui, bounds).bg(PANEL).border(BORDER_DIM).border_sides(BorderSide.Top)
 
     with ui.flow_down().bounds(bounds).padlr(16).padtb(10).gap(8):
@@ -559,23 +645,46 @@ fn draw_inspector(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ring
                 asset = st.assets.as_slice()[aid]
                 dur_ms = ((cl.len_frames * 1000) / (SAMPLE_RATE as u64)) as i32
                 with ui.flow_right().fill_w().h(20).gap(12).align(Anchor.CenterLeft):
-                    ui.text(format("CLIP · %  (% ms · % Hz)", asset.name.as_str(), dur_ms, asset.sample_rate).as_str())
-                        .fg(TEXT_MUTED)
-                        .font_size(11.0)
+                    ui.text(
+                          format(
+                              "CLIP · %  (% ms · % Hz)",
+                              asset.name.as_str(),
+                              dur_ms,
+                              asset.sample_rate,
+                          ).as_str()
+                      ).fg(TEXT_MUTED).font_size(11.0)
                     ui.rect().w(max(0, ui.rem_w() - 210)).h(1)
                     ui.text("GAIN").fg(TEXT_MUTED).font_size(11.0)
                     gp = slider_h(ui, 150, cl.gain / 2.0, cl.color, false)
                     if gp >= 0.0:
                         ng = (gp * 2.0).clamp(0.0, 2.0)
-                        with st.clips.as_mut_slice() as mut cs:
+                        with mut st.clips.as_mut_slice() as cs:
                             cs[ci].gain = ng
-                        send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_CLIP_GAIN, a: ci as i32, f: ng, ..default))
+                        send_engine_cmd(
+                            cmd_tx,
+                            wake_epoch,
+                            EngineCmd(kind: CMD_CLIP_GAIN, a: ci as i32, f: ng, ..default),
+                        )
 
                 wf_box = ui.rect().fill_w().h(bounds.h - 48).rad(6).bg(BODY).border(BORDER_DIM)
                 inner = wf_box.bounds.inset(4, 4, 4, 4)
-                draw_waveform_in(ui, asset, cl.offset_frames, cl.len_frames, inner, inner.x, inner.right(), cl.color)
+                draw_waveform_in(
+                    ui,
+                    asset,
+                    cl.offset_frames,
+                    cl.len_frames,
+                    inner,
+                    inner.x,
+                    inner.right(),
+                    cl.color,
+                )
 
-fn draw_daw_frame(mut ui: Ui, mut st: DawUiState, mut cmd_tx: RingTx[EngineCmd], wake_epoch: Atomic[u32]):
+fn draw_daw_frame(
+    mut ui: Ui,
+    mut st: DawUiState,
+    mut cmd_tx: RingTx[EngineCmd],
+    wake_epoch: Atomic[u32],
+):
     with ui.flow_down():
         transport_r, rest_r = ui.split_v(TRANSPORT_H)
         arr_r, insp_r = rest_r.split_v(-INSPECTOR_H)

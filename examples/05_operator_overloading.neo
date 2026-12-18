@@ -12,8 +12,8 @@ fn Duration.neg(a: Duration) -> Duration:
 
 fn main() -> i32:
     mut total = Duration(100) + Duration(50)
-    total += Duration(25)           # compound assignment uses @op(+)
-    inv = -total                    # unary negation uses @op(-)
+    total += Duration(25)  # compound assignment uses @op(+)
+    inv = -total  # unary negation uses @op(-)
 
     assert(total.ms == 175)
     assert(inv.ms == -175)

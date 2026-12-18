@@ -27,7 +27,7 @@ fn build_peaks_mip0(left: [f32], right: [f32]) -> Vec[f32]:
     bins = peak_bin_count(n, PEAK_MIP0_STEP)
     mut out = Vec[f32]()
     out.resize(bins * 2, 0.0)
-    with out.as_mut_slice() as mut dst:
+    with mut out.as_mut_slice() as dst:
         mut b: u64 = 0
         loop b < bins:
             start = b * PEAK_MIP0_STEP
@@ -56,7 +56,7 @@ fn downsample_peaks_8x(src: [f32]) -> Vec[f32]:
     dst_bins = (src_bins + 7) / 8
     mut out = Vec[f32]()
     out.resize(dst_bins * 2, 0.0)
-    with out.as_mut_slice() as mut dst:
+    with mut out.as_mut_slice() as dst:
         mut b: u64 = 0
         loop b < dst_bins:
             start = b * 8
@@ -79,7 +79,12 @@ fn downsample_peaks_8x(src: [f32]) -> Vec[f32]:
             b += 1
     return out
 
-fn make_audio_asset(own name: String, sr: u32, own left: Vec[f32], own right: Vec[f32]) -> AudioAsset:
+fn make_audio_asset(
+    own name: String,
+    sr: u32,
+    own left: Vec[f32],
+    own right: Vec[f32],
+) -> AudioAsset:
     n = left.len
     p0 = build_peaks_mip0(left.as_slice(), right.as_slice())
     p1 = downsample_peaks_8x(p0.as_slice())
@@ -110,7 +115,7 @@ fn resample_channel_hermite(src: [f32], src_rate: u32, dst_rate: u32) -> Vec[f32
     if src_rate == dst_rate:
         mut copy_vec = Vec[f32]()
         copy_vec.resize(src.len, 0.0)
-        with copy_vec.as_mut_slice() as mut dst:
+        with mut copy_vec.as_mut_slice() as dst:
             simd loop i in 0..src.len:
                 dst[i] = src[i]
         return copy_vec
@@ -124,7 +129,7 @@ fn resample_channel_hermite(src: [f32], src_rate: u32, dst_rate: u32) -> Vec[f32
     out.resize(dst_len, 0.0)
     last = (src.len - 1) as i64
 
-    with out.as_mut_slice() as mut dst:
+    with mut out.as_mut_slice() as dst:
         mut i: u64 = 0
         loop i < dst_len:
             pos = (i as f64) * ratio
@@ -165,10 +170,10 @@ fn test_peak_pyramid():
     mut r = Vec[f32]()
     l.resize(1024, 0.0)
     r.resize(1024, 0.0)
-    with l.as_mut_slice() as mut ls:
+    with mut l.as_mut_slice() as ls:
         ls[100] = 0.8
         ls[500] = -0.6
-    with r.as_mut_slice() as mut rs:
+    with mut r.as_mut_slice() as rs:
         rs[100] = 0.8
         rs[500] = -0.6
     asset = make_audio_asset(String.from("test"), 48000, own l, own r)

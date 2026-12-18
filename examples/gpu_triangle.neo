@@ -21,10 +21,7 @@ struct VertexOut:
 @gpu(vertex)
 fn tri_vert(root: Gpu[DrawRoot]) -> VertexOut:
     v = root.vertices[gpu.vertex_id()]
-    return VertexOut(
-        pos: root.mvp * f32x4(v.pos.x, v.pos.y, v.pos.z, 1.0),
-        color: v.color,
-    )
+    return VertexOut(pos: root.mvp * f32x4(v.pos.x, v.pos.y, v.pos.z, 1.0), color: v.color)
 
 @gpu(fragment)
 fn tri_frag(inp: VertexOut) -> f32x4:
@@ -34,7 +31,11 @@ fn tri_frag(inp: VertexOut) -> f32x4:
 fn main() -> i32:
     win = window_create_gpu("Neolang + noapi", 800, 600)
     mut g = gpu_create()
-    surf = g.surface_create(win.native_handle(), win.scaled_width() as u32, win.scaled_height() as u32)
+    surf = g.surface_create(
+        win.native_handle(),
+        win.scaled_width() as u32,
+        win.scaled_height() as u32,
+    )
 
     vs = g.shader(tri_vert)
     fs = g.shader(tri_frag)

@@ -30,8 +30,8 @@ fn main() -> i32:
             if win.is_mouse_down(MouseButton.Left):
                 # Red box when dragging left click
                 win.fill_rect(mx - 8 * scale, my - 8 * scale, 16 * scale, 16 * scale, 0xFFF38BA8)
-            else:
                 # Cyan indicator tracking cursor
+            else:
                 win.fill_rect(mx - 4 * scale, my - 4 * scale, 8 * scale, 8 * scale, 0xFF89DCEB)
 
         win.present()

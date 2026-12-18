@@ -167,60 +167,68 @@ fn spawn_world() -> World:
     loop i in 0..32:
         fi = i as f32
         if i % 2 == 0:
-            actors.push(Actor(
-                pos_x: -20.0 + fi * 0.5,
-                pos_y: fi * 1.0,
-                vel_x: 4.0,
-                vel_y: 0.0,
-                hp: 100.0,
-                max_hp: 100.0,
-                regen: 1.5,
-                cooldown: 0.25,
-                damage_taken: 0.0,
-                team: 0,
-                alive: 1,
-            ))
+            actors.push(
+                Actor(
+                    pos_x: -20.0 + fi * 0.5,
+                    pos_y: fi * 1.0,
+                    vel_x: 4.0,
+                    vel_y: 0.0,
+                    hp: 100.0,
+                    max_hp: 100.0,
+                    regen: 1.5,
+                    cooldown: 0.25,
+                    damage_taken: 0.0,
+                    team: 0,
+                    alive: 1,
+                )
+            )
         else:
-            actors.push(Actor(
-                pos_x: 20.0 - fi * 0.5,
-                pos_y: (fi - 1.0) * 1.0,
-                vel_x: -4.0,
-                vel_y: 0.0,
-                hp: 100.0,
-                max_hp: 100.0,
-                regen: 1.5,
-                cooldown: 0.25,
-                damage_taken: 0.0,
-                team: 1,
-                alive: 1,
-            ))
+            actors.push(
+                Actor(
+                    pos_x: 20.0 - fi * 0.5,
+                    pos_y: (fi - 1.0) * 1.0,
+                    vel_x: -4.0,
+                    vel_y: 0.0,
+                    hp: 100.0,
+                    max_hp: 100.0,
+                    regen: 1.5,
+                    cooldown: 0.25,
+                    damage_taken: 0.0,
+                    team: 1,
+                    alive: 1,
+                )
+            )
 
     # 16 projectiles aimed across the arena
     loop i in 0..16:
         fi = (i * 2) as f32
-        projectiles.push(Projectile(
-            pos_x: -18.0 + fi * 0.5,
-            pos_y: fi * 1.0,
-            vel_x: 24.0,
-            vel_y: 0.0,
-            radius: 2.0,
-            damage: 35.0,
-            ttl: 2.0,
-            team: 0,
-            active: 1,
-        ))
+        projectiles.push(
+            Projectile(
+                pos_x: -18.0 + fi * 0.5,
+                pos_y: fi * 1.0,
+                vel_x: 24.0,
+                vel_y: 0.0,
+                radius: 2.0,
+                damage: 35.0,
+                ttl: 2.0,
+                team: 0,
+                active: 1,
+            )
+        )
 
     # 64 ambient particles
     loop i in 0..64:
         fi = i as f32
-        particles.push(Particle(
-            pos_x: fi * 0.25,
-            pos_y: fi * 0.1,
-            vel_x: 1.0,
-            vel_y: 0.5,
-            life: 2.0,
-            alpha: 1.0,
-        ))
+        particles.push(
+            Particle(
+                pos_x: fi * 0.25,
+                pos_y: fi * 0.1,
+                vel_x: 1.0,
+                vel_y: 0.5,
+                life: 2.0,
+                alpha: 1.0,
+            )
+        )
 
     return World(
         actors: actors,
@@ -244,11 +252,7 @@ fn step_world(mut world: World, dt: f32) -> f32:
         simd loop i in world.actors.rows:
             world.actors.vel_x[i] *= 0.995
             world.actors.vel_y[i] *= 0.995
-        tick_ttl(
-            world.projectiles.ttl.as_mut_slice(),
-            world.projectiles.active.as_mut_slice(),
-            dt,
-        )
+        tick_ttl(world.projectiles.ttl.as_mut_slice(), world.projectiles.active.as_mut_slice(), dt)
 
     # Phase 3: Read-against-read sharing on world.actors.pos_x / alive while writing damage_taken
     mut bounds = Bounds(..default)
@@ -287,14 +291,16 @@ fn step_world(mut world: World, dt: f32) -> f32:
             if world.actors.hp[i] <= 0.0:
                 world.actors.hp[i] = 0.0
                 world.actors.alive[i] = 0
-            world.particles.push(Particle(
-                pos_x: world.actors.pos_x[i],
-                pos_y: world.actors.pos_y[i],
-                vel_x: 0.0,
-                vel_y: 3.0,
-                life: 0.5,
-                alpha: 0.5,
-            ))
+            world.particles.push(
+                Particle(
+                    pos_x: world.actors.pos_x[i],
+                    pos_y: world.actors.pos_y[i],
+                    vel_x: 0.0,
+                    vel_y: 3.0,
+                    life: 0.5,
+                    alpha: 0.5,
+                )
+            )
 
     world.total_hits += frame_hits
     world.frame += 1
@@ -310,5 +316,12 @@ fn main() -> i32:
     assert(world.frame == 60)
     assert(world.total_hits > 0)
     assert(world.particles.count > 64)
-    print("ECS 60 frames complete: hits =", world.total_hits, "particles =", world.particles.count, "centroid_x =", last_centroid)
+    print(
+        "ECS 60 frames complete: hits =",
+        world.total_hits,
+        "particles =",
+        world.particles.count,
+        "centroid_x =",
+        last_centroid,
+    )
     return 0

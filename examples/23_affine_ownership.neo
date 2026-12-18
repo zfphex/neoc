@@ -3,13 +3,13 @@
 struct Buffer:
     size: i32
 
-fn inspect(b: Buffer) -> i32:       # shared borrow (read-only)
+fn inspect(b: Buffer) -> i32:  # shared borrow (read-only)
     return b.size
 
-fn grow(mut b: Buffer, delta: i32): # mutable borrow
+fn grow(mut b: Buffer, delta: i32):  # mutable borrow
     b.size += delta
 
-fn consume(own b: Buffer) -> i32:   # moves ownership (affine)
+fn consume(own b: Buffer) -> i32:  # moves ownership (affine)
     return b.size * 2
 
 fn main() -> i32:

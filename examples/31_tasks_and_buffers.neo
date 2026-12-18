@@ -4,12 +4,12 @@ fn compute(seed: i32) -> i32:
     return seed * 10
 
 fn produce_ring(own tx: RingTx[i32]):
-    with tx.write_slice(2) as mut dst:
+    with mut tx.write_slice(2) as dst:
         dst[0] = 7
         dst[1] = 9
 
 fn produce_frame(own writer: TripleWriter[Vec[i32]], own ready: Atomic[u32]):
-    with writer.back() as mut buf:
+    with mut writer.back() as buf:
         buf.clear()
         buf.push(10)
         buf.push(20)

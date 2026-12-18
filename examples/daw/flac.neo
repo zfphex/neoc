@@ -211,7 +211,9 @@ fn flac_decode_subframe(
             mut k = order
             loop k < block_size:
                 ku = k as u64
-                out[ku] = out[ku] +% (4 *% out[ku - 1] -% 6 *% out[ku - 2] +% 4 *% out[ku - 3] -% out[ku - 4])
+                out[ku] = out[ku] +% (
+                    4 *% out[ku - 1] -% 6 *% out[ku - 2] +% 4 *% out[ku - 3] -% out[ku - 4]
+                )
                 k += 1
     else if sub_type >= 32 && sub_type <= 63:
         # LPC predictor (orders 1..32)
@@ -226,7 +228,40 @@ fn flac_decode_subframe(
         if qlp_prec == 16:
             return false
         qlp_shift = flac_read_i32(data, br, 5)
-        mut coeffs: [i32, 32] = [0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0]
+        mut coeffs: [i32, 32] = [
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+        ]
         mut c_idx: u32 = 0
         loop c_idx < order:
             coeffs[c_idx as u64] = flac_read_i32(data, br, qlp_prec)
@@ -299,7 +334,8 @@ fn decode_flac(data: [u8], name: str) -> Result[AudioAsset, String]:
         hdr = data[pos]
         is_last = (hdr & 0x80) != 0
         btype = hdr & 0x7F
-        blen = ((data[pos + 1] as u64) << 16) | ((data[pos + 2] as u64) << 8) | (data[pos + 3] as u64)
+        blen = (((data[pos + 1] as u64) << 16) | ((data[pos + 2] as u64) << 8)
+            | (data[pos + 3] as u64))
         pos += 4
         if pos + blen > data.len:
             return Result.Err(String.from("Truncated FLAC metadata block"))
@@ -313,7 +349,9 @@ fn decode_flac(data: [u8], name: str) -> Result[AudioAsset, String]:
             si_sr = (b10 << 12) | (b11 << 4) | (b12 >> 4)
             si_ch = ((b12 >> 1) & 0x07) + 1
             si_bps = (((b12 & 0x01) << 4) | (b13 >> 4)) + 1
-            si_total = (((b13 & 0x0F) as u64) << 32) | ((data[pos + 14] as u64) << 24) | ((data[pos + 15] as u64) << 16) | ((data[pos + 16] as u64) << 8) | (data[pos + 17] as u64)
+            si_total = ((((b13 & 0x0F) as u64) << 32) | ((data[pos + 14] as u64) << 24)
+                | ((data[pos + 15] as u64) << 16) | ((data[pos + 16] as u64) << 8)
+                | (data[pos + 17] as u64))
             has_si = true
 
         pos += blen
@@ -399,16 +437,17 @@ fn decode_flac(data: [u8], name: str) -> Result[AudioAsset, String]:
         mut c: u32 = 0
         loop c < frame_ch:
             mut sub_bps = frame_bps
-            if (ch_assign == 8 && c == 1) || (ch_assign == 9 && c == 0) || (ch_assign == 10 && c == 1):
+            if (((ch_assign == 8 && c == 1) || (ch_assign == 9 && c == 0)
+                || (ch_assign == 10 && c == 1))):
                 sub_bps = frame_bps + 1
             if c == 0:
-                with ch0_buf.as_mut_slice() as mut s0:
+                with mut ch0_buf.as_mut_slice() as s0:
                     ok = flac_decode_subframe(data, br, s0, block_size, sub_bps)
             else if c == 1:
-                with ch1_buf.as_mut_slice() as mut s1:
+                with mut ch1_buf.as_mut_slice() as s1:
                     ok = flac_decode_subframe(data, br, s1, block_size, sub_bps)
             else:
-                with scratch_buf.as_mut_slice() as mut sc:
+                with mut scratch_buf.as_mut_slice() as sc:
                     ok = flac_decode_subframe(data, br, sc, block_size, sub_bps)
             if !ok:
                 break

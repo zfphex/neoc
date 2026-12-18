@@ -28,9 +28,8 @@ fn main() {
     }
 
     let (cmd, mut i) = match args[0].as_str() {
-        c @ ("run" | "build" | "check" | "test" | "bench" | "asm" | "inspect" | "audit" | "lsp") => {
-            (c, 1)
-        }
+        c @ ("run" | "build" | "check" | "test" | "bench" | "asm" | "inspect" | "audit" | "lsp"
+        | "fmt") => (c, 1),
         _ => ("run", 0),
     };
     if cmd == "lsp" {
@@ -38,6 +37,10 @@ fn main() {
             eprintln!("[neoc-lsp] fatal error: {e}");
             process::exit(1);
         }
+        return;
+    }
+    if cmd == "fmt" {
+        run_fmt_cli(&args[1..]);
         return;
     }
     let mut file_path: Option<String> = None;
@@ -579,8 +582,131 @@ fn main() {
             );
         }
         other => {
-            eprintln!("error: unknown command `{other}` (expected `run`, `build`, `check`, `test`, `asm`, `inspect`, `audit`, or `lsp`)");
+            eprintln!("error: unknown command `{other}` (expected `run`, `build`, `check`, `test`, `asm`, `inspect`, `audit`, `lsp`, or `fmt`)");
             process::exit(1);
         }
+    }
+}
+
+fn run_fmt_cli(args: &[String]) {
+    use neoc::fmt::{FmtConfig, format_source};
+
+    let mut cfg = FmtConfig::default();
+    let mut check_only = false;
+    let mut write_in_place = false;
+    let mut files: Vec<String> = Vec::new();
+
+    for a in args {
+        if a == "--check" {
+            check_only = true;
+        } else if a == "--write" || a == "-w" {
+            write_in_place = true;
+        } else if let Some(w) = a.strip_prefix("--width=") {
+            match w.parse::<u32>() {
+                Ok(n) if n >= 20 => cfg.max_width = n,
+                _ => {
+                    eprintln!("error: invalid --width value `{w}`");
+                    process::exit(1);
+                }
+            }
+        } else if a == "--help" || a == "-h" {
+            eprintln!("Usage: neoc fmt [--check] [--write|-w] [--width=100] <file.neo ...>");
+            return;
+        } else {
+            files.push(a.clone());
+        }
+    }
+
+    if files.is_empty() {
+        eprintln!("Usage: neoc fmt [--check] [--write|-w] [--width=100] <file.neo ...>");
+        process::exit(1);
+    }
+
+    let num_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(files.len());
+
+    let results: Vec<(String, Result<(String, bool), String>)> = if num_threads <= 1 {
+        files
+            .iter()
+            .map(|p| {
+                let res = fs::read_to_string(p)
+                    .map_err(|e| format!("failed to read `{p}`: {e}"))
+                    .and_then(|src| {
+                        format_source(&src, cfg)
+                            .map(|out| {
+                                let changed = out != src;
+                                (out, changed)
+                            })
+                            .map_err(|e| format!("{p}: {e}"))
+                    });
+                (p.clone(), res)
+            })
+            .collect()
+    } else {
+        let chunk_size = files.len().div_ceil(num_threads);
+        std::thread::scope(|s| {
+            let handles: Vec<_> = files
+                .chunks(chunk_size)
+                .map(|chunk| {
+                    s.spawn(move || {
+                        chunk
+                            .iter()
+                            .map(|p| {
+                                let res = fs::read_to_string(p)
+                                    .map_err(|e| format!("failed to read `{p}`: {e}"))
+                                    .and_then(|src| {
+                                        format_source(&src, cfg)
+                                            .map(|out| {
+                                                let changed = out != src;
+                                                (out, changed)
+                                            })
+                                            .map_err(|e| format!("{p}: {e}"))
+                                    });
+                                (p.clone(), res)
+                            })
+                            .collect::<Vec<_>>()
+                    })
+                })
+                .collect();
+            let mut all = Vec::with_capacity(files.len());
+            for h in handles {
+                all.extend(h.join().unwrap());
+            }
+            all
+        })
+    };
+
+    let mut had_err = false;
+    let mut needs_fmt = false;
+    for (path, res) in results {
+        match res {
+            Ok((formatted, changed)) => {
+                if check_only {
+                    if changed {
+                        eprintln!("unformatted: {path}");
+                        needs_fmt = true;
+                    }
+                } else if write_in_place {
+                    if changed {
+                        if let Err(e) = fs::write(&path, formatted) {
+                            eprintln!("error writing `{path}`: {e}");
+                            had_err = true;
+                        }
+                    }
+                } else {
+                    print!("{formatted}");
+                }
+            }
+            Err(e) => {
+                eprintln!("error: {e}");
+                had_err = true;
+            }
+        }
+    }
+
+    if had_err || (check_only && needs_fmt) {
+        process::exit(1);
     }
 }

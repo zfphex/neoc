@@ -25,7 +25,7 @@ fn load_system_font() -> Result[Font, str]:
         "/System/Library/Fonts/Geneva.ttf",
         "/System/Library/Fonts/SFNS.ttf",
         "/usr/share/fonts/truetype/dejavu/DejaVuSans.ttf",
-        "/usr/share/fonts/TTF/DejaVuSans.ttf"
+        "/usr/share/fonts/TTF/DejaVuSans.ttf",
     ]
     loop path in paths:
         f = font_load(path)
@@ -38,7 +38,16 @@ fn load_system_font() -> Result[Font, str]:
     return Result.Err("could not load any usable system font")
 
 # Fast SIMD horizontal fill for background panels & loupe borders
-fn fill_rect_simd(mut fb: mut [u32], fb_w: i32, fb_h: i32, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
+fn fill_rect_simd(
+    mut fb: mut [u32],
+    fb_w: i32,
+    fb_h: i32,
+    rx: i32,
+    ry: i32,
+    rw: i32,
+    rh: i32,
+    color: u32,
+):
     x0 = max(rx, 0)
     y0 = max(ry, 0)
     x1 = min(rx + rw, fb_w)
@@ -99,8 +108,42 @@ fn draw_loupe(mut fb: mut [u32], fb_w: i32, fb_h: i32, mx: i32, my: i32, mut sna
 # Headless verification of FIR energy conservation, glyph rasterization, and SIMD blend
 fn verify_renderer(mut r: FontRenderer) -> bool:
     # 1. Verify 5-tap FIR filter energy conservation on a step pulse
-    mut raw: [f32, 16] = [0.0, 0.0, 0.0, 0.0, 1.0, 1.0, 1.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
-    mut out: [f32, 16] = [0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+    mut raw: [f32, 16] = [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+        1.0,
+        1.0,
+        1.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ]
+    mut out: [f32, 16] = [
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+    ]
     fir5_row_simd(raw.as_slice(), out.as_slice(), 2, 2, 12)
     mut sum_raw: f32 = 0.0
     mut sum_out: f32 = 0.0
@@ -133,7 +176,20 @@ fn verify_renderer(mut r: FontRenderer) -> bool:
     # 3. Verify SIMD gamma-correct blend (black text on white bg with full R, half G, zero B)
     mut fb_test: [u32, 4] = [0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF, 0xFFFFFFFF]
     mut cov_test: [u32, 4] = [0x00FF8000, 0x00FF8000, 0x00FF8000, 0x00FF8000]
-    blit_glyph_rgb_gamma_simd(fb_test.as_mut_slice(), 0, 4, cov_test.as_slice(), 0, 4, 4, 1, 0.0, 0.0, 0.0, 1.0)
+    blit_glyph_rgb_gamma_simd(
+        fb_test.as_mut_slice(),
+        0,
+        4,
+        cov_test.as_slice(),
+        0,
+        4,
+        4,
+        1,
+        0.0,
+        0.0,
+        0.0,
+        1.0,
+    )
     px0 = fb_test[0]
     r_ch = (px0 >> 16) & 255
     g_ch = (px0 >> 8) & 255
@@ -153,7 +209,7 @@ fn render_column(
     fg: u32,
     muted: u32,
     accent: u32,
-    header: str
+    header: str,
 ):
     mut y = y_start
     font_push_text(r, header, x0, y, 22.0, accent)
@@ -170,7 +226,7 @@ fn render_column(
         "16px  Sphinx of black quartz, judge my vow! []{}()",
         "20px  Pack my box with five dozen liquor jugs.",
         "28px  ClearType Subpixel SIMD",
-        "38px  Crisp Vector Text"
+        "38px  Crisp Vector Text",
     ]
     loop i in 0..9:
         sz = sizes[i]
@@ -182,19 +238,46 @@ fn render_column(
     font_push_text(r, "Interactive body sample (Up/Down or Wheel to scale):", x0, y, 13.0, muted)
     lh = font_line_height(r, body_size)
     y += lh + 4.0
-    font_push_text(r, "Neolang compiles flat SoA loops directly to 128-bit SIMD.", x0, y, body_size, fg)
+    font_push_text(
+        r,
+        "Neolang compiles flat SoA loops directly to 128-bit SIMD.",
+        x0,
+        y,
+        body_size,
+        fg,
+    )
     y += lh
-    font_push_text(r, "Each glyph uses 3x horizontal oversampling, analytic area", x0, y, body_size, fg)
+    font_push_text(
+        r,
+        "Each glyph uses 3x horizontal oversampling, analytic area",
+        x0,
+        y,
+        body_size,
+        fg,
+    )
     y += lh
-    font_push_text(r, "integration, a 5-tap energy-conserving FIR filter, and", x0, y, body_size, fg)
+    font_push_text(
+        r,
+        "integration, a 5-tap energy-conserving FIR filter, and",
+        x0,
+        y,
+        body_size,
+        fg,
+    )
     y += lh
-    font_push_text(r, "linear-light gamma 2.0 per-channel blending with stem boost.", x0, y, body_size, fg)
+    font_push_text(
+        r,
+        "linear-light gamma 2.0 per-channel blending with stem boost.",
+        x0,
+        y,
+        body_size,
+        fg,
+    )
 
 @offthread
 fn main() -> i32:
     f = match load_system_font():
-        Result.Ok(loaded):
-            loaded
+        Result.Ok(loaded): loaded
         Result.Err(err):
             print("Error:", err)
             return 1
@@ -205,7 +288,11 @@ fn main() -> i32:
         return 2
     print("Self-test passed: FIR energy conservation, outline rasterizer, SIMD gamma blend OK.")
 
-    mut win = window_create("Neolang SIMD Subpixel Font Renderer (1/2/3 Mode, G Gamma, C Contrast, Z Loupe)", 1180, 740)
+    mut win = window_create(
+        "Neolang SIMD Subpixel Font Renderer (1/2/3 Mode, G Gamma, C Contrast, Z Loupe)",
+        1180,
+        740,
+    )
     mut body_size: f32 = 15.0
     mut show_loupe = false
     mut last_us: i64 = 0
@@ -288,12 +375,21 @@ fn main() -> i32:
             # Status bar text
             mode_lbl = if renderer.subpixel_mode == SUBPIXEL_RGB:
                 "Mode: [1] RGB ClearType"
-            else if renderer.subpixel_mode == SUBPIXEL_BGR:
-                "Mode: [2] BGR ClearType"
             else:
-                "Mode: [3] Grayscale AA"
-            gamma_lbl = select(renderer.gamma_correct, " | [G] Gamma: Linear", " | [G] Gamma: Naive sRGB")
-            contrast_lbl = select(renderer.contrast > 0.05, " | [C] Contrast: On", " | [C] Contrast: Off")
+                if renderer.subpixel_mode == SUBPIXEL_BGR:
+                    "Mode: [2] BGR ClearType"
+                else:
+                    "Mode: [3] Grayscale AA"
+            gamma_lbl = select(
+                renderer.gamma_correct,
+                " | [G] Gamma: Linear",
+                " | [G] Gamma: Naive sRGB",
+            )
+            contrast_lbl = select(
+                renderer.contrast > 0.05,
+                " | [C] Contrast: On",
+                " | [C] Contrast: Off",
+            )
             loupe_lbl = select(show_loupe, " | [Z] Loupe: On", " | [Z] Loupe: Off")
 
             mut bar_x = font_push_text(renderer, mode_lbl, 18.0, 28.0, 14.0, 0xFF93C5FD)
@@ -302,8 +398,26 @@ fn main() -> i32:
             bar_x = font_push_text(renderer, loupe_lbl, bar_x, 28.0, 14.0, 0xFFFCA5A5)
 
             # Light canvas (left) and dark canvas (right)
-            render_column(renderer, 24.0, (bar_h + 36) as f32, body_size, 0xFF111318, 0xFF526075, 0xFF1D4ED8, "Light Canvas (Dark Ink)")
-            render_column(renderer, (half_w + 24) as f32, (bar_h + 36) as f32, body_size, 0xFFE8ECF4, 0xFF94A3B8, 0xFF60A5FA, "Dark Canvas (Light Ink)")
+            render_column(
+                renderer,
+                24.0,
+                (bar_h + 36) as f32,
+                body_size,
+                0xFF111318,
+                0xFF526075,
+                0xFF1D4ED8,
+                "Light Canvas (Dark Ink)",
+            )
+            render_column(
+                renderer,
+                (half_w + 24) as f32,
+                (bar_h + 36) as f32,
+                body_size,
+                0xFFE8ECF4,
+                0xFF94A3B8,
+                0xFF60A5FA,
+                "Dark Canvas (Light Ink)",
+            )
 
             font_flush(renderer, fb, fb_w, fb_h)
 

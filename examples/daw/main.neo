@@ -124,12 +124,54 @@ fn build_demo_project(bpm: f32) -> (EngineInit, DawUiState):
         ui_tracks.push(t3)
 
         # 4-bar arrangement with repeated 2-bar clips
-        c0 = ClipData(track_id: 0, asset_id: 0, start_frame: 0, len_frames: nf0, color: colors[0], ..default)
-        c1 = ClipData(track_id: 0, asset_id: 0, start_frame: spbar * 2, len_frames: nf0, color: colors[0], ..default)
-        c2 = ClipData(track_id: 1, asset_id: 1, start_frame: 0, len_frames: nf1, color: colors[1], ..default)
-        c3 = ClipData(track_id: 1, asset_id: 1, start_frame: spbar * 2, len_frames: nf1, color: colors[1], ..default)
-        c4 = ClipData(track_id: 2, asset_id: 2, start_frame: 0, len_frames: nf2, color: colors[2], ..default)
-        c5 = ClipData(track_id: 3, asset_id: 3, start_frame: spbar * 2, len_frames: nf3, color: colors[3], ..default)
+        c0 = ClipData(
+            track_id: 0,
+            asset_id: 0,
+            start_frame: 0,
+            len_frames: nf0,
+            color: colors[0],
+            ..default
+        )
+        c1 = ClipData(
+            track_id: 0,
+            asset_id: 0,
+            start_frame: spbar * 2,
+            len_frames: nf0,
+            color: colors[0],
+            ..default
+        )
+        c2 = ClipData(
+            track_id: 1,
+            asset_id: 1,
+            start_frame: 0,
+            len_frames: nf1,
+            color: colors[1],
+            ..default
+        )
+        c3 = ClipData(
+            track_id: 1,
+            asset_id: 1,
+            start_frame: spbar * 2,
+            len_frames: nf1,
+            color: colors[1],
+            ..default
+        )
+        c4 = ClipData(
+            track_id: 2,
+            asset_id: 2,
+            start_frame: 0,
+            len_frames: nf2,
+            color: colors[2],
+            ..default
+        )
+        c5 = ClipData(
+            track_id: 3,
+            asset_id: 3,
+            start_frame: spbar * 2,
+            len_frames: nf3,
+            color: colors[3],
+            ..default
+        )
 
         eng_clips.push(c0)
         eng_clips.push(c1)
@@ -177,7 +219,9 @@ fn build_demo_project(bpm: f32) -> (EngineInit, DawUiState):
     return (eng_init, ui_state)
 
 fn load_daw_font(mut ui: Ui):
-    if env_var("LOCALAPPDATA") is Some(d) && ui.load_font(format("%/Microsoft/Windows/Fonts/NeoGrotesque-Regular.ttf", d)):
+    if (env_var("LOCALAPPDATA") is Some(d) && ui.load_font(
+        format("%/Microsoft/Windows/Fonts/NeoGrotesque-Regular.ttf", d)
+    )):
         return
     paths: [str, 8] = [
         "/Users/bay/Library/Fonts/NeoGrotesque-Regular.ttf",
@@ -215,8 +259,7 @@ fn main():
         loop key in ui.window.pressed_keys():
             key_dirty = true
             match key:
-                KeyCode.Escape:
-                    ui.window.close()
+                KeyCode.Escape: ui.window.close()
                 KeyCode.Space:
                     if st.playing:
                         st.playing = false
@@ -226,12 +269,25 @@ fn main():
                         send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_PLAY, ..default))
                 KeyCode.L:
                     st.loop_enabled = !st.loop_enabled
-                    send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_SET_LOOP, a: select(st.loop_enabled, 1, 0), u: st.loop_start, u2: st.loop_end, ..default))
+                    send_engine_cmd(
+                        cmd_tx,
+                        wake_epoch,
+                        EngineCmd(
+                            kind: CMD_SET_LOOP,
+                            a: select(st.loop_enabled, 1, 0),
+                            u: st.loop_start,
+                            u2: st.loop_end,
+                            ..default
+                        ),
+                    )
                 KeyCode.Backspace:
                     st.playhead_frame = st.loop_start
-                    send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_SEEK, u: st.loop_start, ..default))
-                _:
-                    continue
+                    send_engine_cmd(
+                        cmd_tx,
+                        wake_epoch,
+                        EngineCmd(kind: CMD_SEEK, u: st.loop_start, ..default),
+                    )
+                _: continue
 
         # Poll lock-free telemetry from audio engine (TripleBuffer)
         mut telem_dirty = false
@@ -245,8 +301,8 @@ fn main():
                     st.power_mode = s[3]
                     st.master_peak_l = s[4]
                     st.master_peak_r = s[5]
-                    with st.track_peak_l.as_mut_slice() as mut tpl:
-                        with st.track_peak_r.as_mut_slice() as mut tpr:
+                    with mut st.track_peak_l.as_mut_slice() as tpl:
+                        with mut st.track_peak_r.as_mut_slice() as tpr:
                             mut ti: u64 = 0
                             loop ti < tpl.len:
                                 off = TELEM_HEADER + ti * 2

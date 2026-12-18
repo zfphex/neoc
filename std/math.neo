@@ -60,11 +60,7 @@ fn dot4(a: f32x4, b: f32x4) -> f32:
     return p.x + p.y + p.z + p.w
 
 fn cross3(a: f32x3, b: f32x3) -> f32x3:
-    return f32x3(
-        a.y * b.z - a.z * b.y,
-        a.z * b.x - a.x * b.z,
-        a.x * b.y - a.y * b.x,
-    )
+    return f32x3(a.y * b.z - a.z * b.y, a.z * b.x - a.x * b.z, a.x * b.y - a.y * b.x)
 
 @op(*, f32x4x4.mul_vec), op(*, f32x4x4.mul_mat)
 struct f32x4x4:
@@ -85,9 +81,4 @@ fn f32x4x4.mul_vec(m: f32x4x4, v: f32x4) -> f32x4:
     return m.c0 * v.x + m.c1 * v.y + m.c2 * v.z + m.c3 * v.w
 
 fn f32x4x4.mul_mat(a: f32x4x4, b: f32x4x4) -> f32x4x4:
-    return f32x4x4(
-        a * b.c0,
-        a * b.c1,
-        a * b.c2,
-        a * b.c3,
-    )
+    return f32x4x4(a * b.c0, a * b.c1, a * b.c2, a * b.c3)

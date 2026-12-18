@@ -15,7 +15,7 @@ fn main() -> i32:
     scale(data.as_mut_slice(), 2)
     assert(sum(data) == 30)
 
-    mid = data[1..4]                # zero-copy sub-slice [4, 6, 8]
+    mid = data[1..4]  # zero-copy sub-slice [4, 6, 8]
     assert(mid.len == 3)
     assert(sum(mid) == 18)
     return 0

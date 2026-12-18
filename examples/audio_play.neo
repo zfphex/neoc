@@ -48,7 +48,11 @@ fn play_chord() -> i32:
             fade_in = ((cur as f64) / 1200.0).min(1.0)
             fade_out = (((total_frames - 1 - cur) as f64) / 2400.0).min(1.0)
             env = fade_in.min(fade_out)
-            s = ((sin(two_pi * 440.0 * t) + sin(two_pi * 554.37 * t) + sin(two_pi * 659.25 * t)) * (0.25 * env)) as f32
+            s = (
+                (sin(two_pi * 440.0 * t) + sin(two_pi * 554.37 * t) + sin(two_pi * 659.25 * t)) * (
+                    0.25 * env
+                )
+            ) as f32
             idx = f * 2
             dst[idx] = s
             dst[idx + 1] = s

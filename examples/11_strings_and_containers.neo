@@ -8,7 +8,7 @@ fn main() -> i32:
     s.push_str("-")
     s.push_fmt("v%", 2)
     assert(s == "neo-v2")
-    assert(str_len(s) == 6)         # implicit String -> str borrow
+    assert(str_len(s) == 6)  # implicit String -> str borrow
 
     formatted = format("x=% hex=%x", 10, 255)
     assert(formatted == "x=10 hex=ff")
