@@ -188,9 +188,11 @@ UnsafeStmt :
     bounds checks. The caller must validate the index and keep the storage live.
   - `dst.fill_rows(value, width, rows, dst_stride)` and
     `dst.copy_rows_from(src, width, rows, dst_stride, src_stride)` operate on scalar
-    elements inside `unsafe:`. Dimensions and strides are `u32` element counts. Width
-    is a literal covering at most 256 bytes; either dimension may be zero. The caller
-    guarantees valid rows, writable destinations and non-overlapping copy regions.
+    elements inside `unsafe:`. Dimensions and strides are `u32` element counts; either
+    dimension may be zero, and no row padding is accessed. Non-streaming `Ptr[u32]` calls
+    accept a runtime `width`; all other forms require a compile-time constant `width`
+    covering at most 256 bytes. The caller guarantees valid rows, writable destinations,
+    and non-overlapping copy regions.
     `stream_fill_rows` and `stream_copy_rows_from` request non-temporal stores without
     an implicit fence. Each writer calls `simd_stream_fence()` before publishing data.
   - Invoking any `extern:` function, obtaining a raw pointer via `slice.as_ptr()` /

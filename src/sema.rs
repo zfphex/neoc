@@ -298,6 +298,7 @@ pub struct InlineBody {
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct CodegenContracts {
+    pub assert_no_calls: bool,
     pub assert_no_spills: bool,
     pub assert_no_checks: bool,
     pub assert_no_tail: bool,
@@ -308,7 +309,8 @@ pub struct CodegenContracts {
 impl CodegenContracts {
     #[inline]
     pub const fn needs_inspect(self) -> bool {
-        self.assert_no_spills
+        self.assert_no_calls
+            || self.assert_no_spills
             || self.assert_no_checks
             || self.assert_no_tail
             || self.max_bytes.is_some()
@@ -577,6 +579,18 @@ impl ProgramIndex {
             }
         }
         None
+    }
+
+    pub(crate) fn reinterpret_target(&self, ast: &AstArena, target: ExprId) -> Option<TypeId> {
+        let file = ast.expr(target).span.file;
+        match ast.expr(target).kind {
+            ExprKind::Ident(sym) => self.resolve_type_in_file(file, sym),
+            ExprKind::Field(pkg, sym) => match ast.expr(pkg).kind {
+                ExprKind::Ident(alias) => self.resolve_qualified_type(file, alias, sym),
+                _ => None,
+            },
+            _ => None,
+        }
     }
 
     pub fn resolve_type_in_file(&self, f: FileId, sym: SymId) -> Option<TypeId> {
@@ -4582,6 +4596,7 @@ fn extract_codegen_contracts(
                 for arg in &a.args {
                     match arg {
                         AttrArg::Ident(sym) => match interner.resolve(*sym) {
+                            "no_calls" => c.assert_no_calls = true,
                             "no_spills" => c.assert_no_spills = true,
                             "no_checks" => c.assert_no_checks = true,
                             "no_tail" => c.assert_no_tail = true,
@@ -5204,6 +5219,8 @@ pub enum ResolvedCall {
         op: BitOp,
         arg_ty: TypeId,
     },
+    /// Bit-preserving conversion between equal-sized numeric values.
+    Reinterpret,
     /// Widening unsigned 32x32->64 multiply: `mul_wide(a: u32, b: u32) -> u64`
     MulWide,
     /// Widening unsigned 32x32+32->64 multiply-add: `madd_wide(a: u32, b: u32, c: u32) -> u64`
@@ -5357,9 +5374,19 @@ pub enum PtrOp {
     Store,
     LoadAt,
     StoreAt,
-    CopyFrom { count: u32, stream: bool },
-    Fill { count: u32, stream: bool },
-    Rows { width: u32, copy: bool, stream: bool },
+    CopyFrom {
+        count: u32,
+        stream: bool,
+    },
+    Fill {
+        count: u32,
+        stream: bool,
+    },
+    Rows {
+        width: Option<u32>,
+        copy: bool,
+        stream: bool,
+    },
 }
 
 impl PtrOp {
@@ -5570,6 +5597,8 @@ pub struct SimdSliceAccess {
 #[derive(Debug, Clone)]
 pub struct SimdLoopPlan {
     pub stmt: StmtId,
+    /// Whether the induction variable is data, not just an address index.
+    pub index_as_value: bool,
     pub step: usize,
     pub cols: Vec<(ExprId, u16, bool, TypeId)>,
     pub slices: Vec<SimdSliceAccess>,
@@ -5943,6 +5972,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
 
 struct ActiveSimdLoop {
     var_lid: LocalId,
+    index_as_value: bool,
     min_lanes: usize,
     saw_any: bool,
     float_lanes: Option<usize>,
@@ -7362,6 +7392,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             || matches!(self.ast.expr(iter).kind, ExprKind::Binary(BinOp::Range, ..));
         let mut plan = ActiveSimdLoop {
             var_lid,
+            index_as_value: false,
             min_lanes: 16,
             saw_any: false,
             float_lanes: None,
@@ -7381,6 +7412,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
     fn simd_plan_consider_ty(&self, plan: &mut ActiveSimdLoop, ty: TypeId) {
         if ty == TypeId::ERROR || ty == TypeId::VOID || ty == TypeId::NEVER {
+            return;
+        }
+        if matches!(
+            self.simd_shape(ty),
+            Some((TypeId::I16 | TypeId::U16, 2) | (TypeId::I8 | TypeId::U8, 4))
+        ) {
+            plan.min_lanes = plan.min_lanes.min(4);
+            plan.saw_any = true;
             return;
         }
         if let Some(n) = self.out.simd_type_native_lanes(self.index, ty) {
@@ -7410,6 +7449,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if p.valid && float_ok {
                 self.out.simd_plans.push(SimdLoopPlan {
                     stmt: sid,
+                    index_as_value: p.index_as_value,
                     step,
                     cols: p.cols,
                     slices: p.slices,
@@ -7496,6 +7536,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             | ExprKind::Bool(_)
             | ExprKind::Byte(_)
             | ExprKind::Ident(_) => {
+                if self.out.expr_locals[eid.0 as usize] == Some(plan.var_lid) {
+                    // Subscript expressions are checked with active_simd suspended.
+                    plan.index_as_value = true;
+                }
                 self.simd_plan_consider_ty(&mut plan, ty);
             }
             ExprKind::Index(base, idx) => {
@@ -7645,7 +7689,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Field(..) => {
                 self.simd_plan_consider_ty(&mut plan, ty);
             }
-            ExprKind::Call { .. } => {
+            ExprKind::Call { args, .. } => {
                 let ok_call = match self.out.call_targets[eid.0 as usize] {
                     ResolvedCall::PolyMath { .. }
                     | ResolvedCall::Select(_)
@@ -7654,6 +7698,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         func: RuntimeFn::MathSqrt,
                         ..
                     } => true,
+                    ResolvedCall::Reinterpret => {
+                        let cargs = &self.ast.call_args[args.as_usize()];
+                        let ok_ty = |t: TypeId| {
+                            t.is_numeric()
+                                || matches!(
+                                    self.simd_shape(t),
+                                    Some((TypeId::I16 | TypeId::U16, 2) | (TypeId::I8 | TypeId::U8, 4))
+                                )
+                        };
+                        cargs.len() == 1
+                            && ok_ty(ty)
+                            && ok_ty(self.out.expr_types[cargs[0].expr.0 as usize])
+                    }
                     ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
                         self.index.fns[fid.0 as usize].is_inline_always
                     }
@@ -10239,8 +10296,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::BOOL
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
-                let lt = self.check_expr(lhs, expected);
+                let mut lt = self.check_expr(lhs, expected);
                 let rt = self.check_expr(rhs, Some(lt));
+                // A leading literal must not force a signed type on a typed bit mask.
+                if lt != rt && rt.is_int() && self.is_untyped_int_lit(lhs) {
+                    lt = self.check_expr(lhs, Some(rt));
+                }
                 if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
                     return rty;
@@ -10286,7 +10347,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     return lt;
                 }
-                common_numeric(lt, rt).unwrap_or(TypeId::ERROR)
+                match common_numeric(lt, rt) {
+                    Some(t) if t.is_int() => t,
+                    _ => {
+                        if lt != TypeId::ERROR && rt != TypeId::ERROR {
+                            self.diags.error(span, "expr.bitwise.operands",
+                                "bitwise operands must have compatible integer types");
+                        }
+                        TypeId::ERROR
+                    }
+                }
             }
             _ => {
                 let mut lt = self.check_expr(lhs, expected);
@@ -10923,6 +10993,47 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         span: Span,
     ) -> TypeId {
         let arg_list: &[CallArg] = &self.ast.call_args[args.as_usize()];
+
+        // `reinterpret[T](x)` parses as a call with an indexed callee.
+        if let ExprKind::Index(base, target) = self.ast.expr(callee).kind
+            && let ExprKind::Ident(name) = self.ast.expr(base).kind
+            && self.interner.resolve_sym(name) == "reinterpret"
+        {
+            let Some(dst) = self.index.reinterpret_target(self.ast, target) else {
+                self.diags.error(
+                    span,
+                    "expr.reinterpret",
+                    "expected a numeric or SIMD type in `reinterpret[T]`",
+                );
+                return TypeId::ERROR;
+            };
+            if arg_list.len() != 1
+                || arg_list[0].name.is_some()
+                || spread.is_some()
+                || arg_list[0].mode != ParamMode::Borrow
+            {
+                self.diags
+                    .error(span, "expr.reinterpret", "expected `reinterpret[T](value)`");
+                return TypeId::ERROR;
+            }
+            let src = self.check_expr(arg_list[0].expr, None);
+            let valid = |t: TypeId| {
+                t.is_numeric()
+                    || self
+                        .simd_shape(t)
+                        .is_some_and(|(lane, _)| lane.is_numeric())
+            };
+            if !valid(src) || !valid(dst) || self.tmeta(src).size != self.tmeta(dst).size {
+                self.diags.error(
+                    span,
+                    "expr.reinterpret",
+                    "reinterpret requires equal-sized numeric scalars or numeric SIMD types",
+                );
+                return TypeId::ERROR;
+            }
+            self.out.call_targets[eid.0 as usize] = ResolvedCall::Reinterpret;
+            return dst;
+        }
 
         // Case 1: Qualified call `Base.method(args...)` (enum ctor, from_int, Option/Result, Type.fn, UFCS!)
         if let ExprKind::Field(base, method_sym) = self.ast.expr(callee).kind {
@@ -12413,9 +12524,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         }
                         let width = match self.ast.expr(arg_list[1].expr).kind {
-                            ExprKind::Int(n) if n >= 0 && n <= 256 / size.max(1) as i128 => n as u32,
+                            ExprKind::Int(n) if n >= 0 && n <= 256 / size.max(1) as i128 => Some(n as u32),
+                            // Streaming stores require the fixed-width alignment contract.
+                            _ if !stream && elem == TypeId::U32 => None,
                             _ => {
-                                self.diags.error(arg_list[1].span, "expr.call", "row width must be a constant of at most 256 bytes");
+                                self.diags.error(arg_list[1].span, "expr.call", "row width must be a constant of at most 256 bytes (or dynamic for non-streaming u32 rows)");
                                 return TypeId::ERROR;
                             }
                         };

@@ -61,6 +61,14 @@ AttrArg :
     `@allow(set_collision)` or `@allow(unused)`) within the annotated item or scope.
   - `@inline` — marks a `fn` for mandatory inlining at call sites, including lane-wise
     vector inlining of pure leaf functions inside `simd loop` bodies (`data.simd-loop`).
+    With inlining enabled, any surviving direct CPU call to an `@inline` function
+    (including tuple-returning functions) is a compilation error.
+  - `@requires(...)` — enforces code-generation assertions on a `fn` (`no_calls`,
+    `no_checks`, `no_spills`, `no_tail`, `max_bytes(N)`) or a `loop` / `simd loop`
+    (`no_calls`, `no_checks`, `no_spills`). `no_calls` forbids direct, indirect,
+    runtime, and tail calls; `no_checks` forbids surviving bounds and overflow checks;
+    `no_spills` forbids register spills. These are compile-time assertions, not
+    directives to elide safety checks.
   - `@align(N)` — requests power-of-two byte alignment (`N <= 4096`, e.g., `@align(64)`) on
     a local stack binding or fixed-size array (`@align(64) mut tile: [u32, 1024]`).
   - `@lanes(W)` / `@unroll(U)` — sets explicit vector lane width (`W`) and unroll factor

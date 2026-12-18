@@ -71,6 +71,7 @@ impl V128Lane {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum V256Lane {
+    I16x16,
     I32x8,
     F32x8,
 }
@@ -78,7 +79,10 @@ pub enum V256Lane {
 impl V256Lane {
     #[inline]
     pub const fn lanes(self) -> usize {
-        8
+        match self {
+            Self::I16x16 => 16,
+            Self::I32x8 | Self::F32x8 => 8,
+        }
     }
 
     #[inline]
@@ -279,6 +283,8 @@ pub enum Op {
         signed: bool,
     },
     FloatCast(ValueId),
+    /// Bit-preserving reinterpret between equal-width scalar or vector IR types.
+    BitCast(ValueId),
 
     // Memory & Static Data
     SlotAddr(SlotId),
@@ -781,6 +787,7 @@ impl IrFunc {
             | Op::IntToFloat { src: a, .. }
             | Op::FloatToInt { src: a, .. }
             | Op::FloatCast(a)
+            | Op::BitCast(a)
             | Op::Load { ptr: a, .. }
             | Op::LoadRelaxed64 { ptr: a, .. }
             | Op::MemZero { dst: a, .. }
@@ -1632,6 +1639,15 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: copy type mismatch"));
             }
         }
+        Op::BitCast(a) => {
+            let src = func.val_ty(a);
+            if src.byte_size() != inst.ty.byte_size()
+                || src == IrType::Void
+                || inst.ty == IrType::Void
+            {
+                return Err(format!("bb{bi}: bitcast size mismatch"));
+            }
+        }
         Op::SlotAddr(slot) => {
             if (slot.0 as usize) >= func.slots.len() {
                 return Err(format!("bb{bi}: invalid stack slot {}", slot.0));
@@ -1800,7 +1816,7 @@ fn interp_call(
                     Op::Nop => 0,
                     Op::ConstInt(v) => mask_int(v, inst.ty),
                     Op::ConstFloat(bits) => bits as i64,
-                    Op::Copy(a) => {
+                    Op::Copy(a) | Op::BitCast(a) => {
                         vecs[inst.dst.0 as usize] = vecs[a.0 as usize];
                         vals[a.0 as usize]
                     }
@@ -2510,8 +2526,9 @@ fn interp_call(
                                     out[k] = u32::from_le_bytes(bo);
                                 }
                             }
-                            IrType::V128(V128Lane::I16x8) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I16x8) | IrType::V256(V256Lane::I16x16) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let ba = la[k].to_le_bytes();
                                     let bb = lb[k].to_le_bytes();
                                     let mut bo = [0u8; 4];

@@ -1,0 +1,310 @@
+use neoc::config::{CompileOptions, TargetArch};
+use neoc::driver::{compile_file, compile_source, run_jit_i32};
+use neoc::link::jit::JitMemory;
+
+#[test]
+fn unsorted_debug_tiles_match_single_band() {
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("tests/render_cpu_cases.neo");
+    let program = compile_file(&path, CompileOptions::default()).unwrap_or_else(|e| panic!("{e}"));
+    let jit = JitMemory::from_code(&program.linked.code).unwrap();
+    assert_eq!(jit.call_i32(program.linked.entry_offset.unwrap()), 0);
+    for (target, target_simd_bytes) in [
+        (TargetArch::AArch64, 16),
+        (TargetArch::X86_64, 16),
+        (TargetArch::X86_64, 32),
+    ] {
+        let opts = CompileOptions {
+            target,
+            target_simd_bytes,
+            emit_asm: true,
+            ..Default::default()
+        };
+        compile_file(&path, opts).unwrap_or_else(|e| panic!("{e}"));
+    }
+}
+
+fn run(src: &str) {
+    let result = run_jit_i32(src, CompileOptions::default()).unwrap();
+    assert_eq!(result, 0);
+}
+
+fn asm(src: &str, name: &str, target: TargetArch) -> String {
+    let opts = CompileOptions {
+        target,
+        target_simd_bytes: 16,
+        emit_asm: true,
+        ..Default::default()
+    };
+    let p = compile_source("kernel.neo", src, opts).unwrap_or_else(|e| panic!("{e}"));
+    p.asm_funcs.into_iter().find(|(n, _)| n == name).unwrap().1
+}
+
+#[test]
+fn inferred_mask_and_inline_tuple_returns() {
+    let src = r#"
+@inline
+fn one(x: u32) -> (u32, u32):
+    return (x, x +% 1)
+
+@inline
+fn several(x: u32) -> (u32, u32, u32, u32):
+    if x == 0:
+        return (4, 3, 2, 1)
+    a, b = one(x)
+    return (a, b, 3, 4)
+
+fn take_box(x: u32) -> u32:
+    return x
+
+fn pack(seed: u32) -> u32:
+    box = 0x20000000 | (((seed & 31) + 1) << 16)
+    return take_box(box)
+
+@requires(no_calls)
+fn use_results(x: u32) -> u32:
+    a, b, c, d = several(x)
+    return a | (b << 8) | (c << 16) | (d << 24)
+
+fn main() -> i32:
+    assert(pack(3) == 0x20040000)
+    assert(use_results(1) == 0x04030201)
+    assert(use_results(0) == 0x01020304)
+    return 0
+"#;
+    run(src);
+    for target in [TargetArch::AArch64, TargetArch::X86_64] {
+        let body = asm(src, "use_results", target);
+        assert!(!body.contains("several") && !body.contains("one"), "{body}");
+    }
+    let recursive = "@inline\nfn retry(n: u32) -> u32:\n    if n == 0:\n        return 0\n    return retry(n - 1)\nfn main() -> i32:\n    return retry(3) as i32\n";
+    assert!(
+        compile_source("recursive.neo", recursive, Default::default())
+            .err()
+            .unwrap()
+            .has_rule("codegen.inline")
+    );
+    let bad = "fn bad(a: i32, b: u32) -> i32:\n    return a | b\nfn main() -> i32:\n    return bad(1, 2)\n";
+    assert!(
+        compile_source("bad.neo", bad, Default::default())
+            .err()
+            .unwrap()
+            .has_rule("expr.bitwise.operands")
+    );
+}
+
+#[test]
+fn leaf_and_loop_contracts_are_checked_in_both_modes() {
+    for inspect in [false, true] {
+        let opts = CompileOptions {
+            inspect,
+            ..Default::default()
+        };
+        for src in [
+            "fn callee(x: i32) -> i32:\n    return x\n@requires(no_calls)\nfn main() -> i32:\n    return callee(3)\n",
+            "fn callee(x: i32) -> i32:\n    return x\nfn main() -> i32:\n    mut x = 0\n    @requires(no_calls)\n    loop i in 0..4:\n        x = callee(i)\n    return x\n",
+            "fn main() -> i32:\n    mut x = 0\n    @requires(no_checks)\n    loop i in 0..4:\n        x += i\n    return x\n",
+        ] {
+            let error = compile_source("contract.neo", src, opts)
+                .err()
+                .expect("contract ignored");
+            assert!(error.has_rule("codegen.contract"), "{error}");
+        }
+    }
+    run(
+        "fn inc(x: i32) -> i32:\n    return x + 1\nfn main() -> i32:\n    mut x = inc(0)\n    @requires(no_calls, no_spills)\n    loop i in 0..4:\n        x = x +% i\n    return inc(x) - 8\n",
+    );
+}
+
+#[test]
+fn reinterpret_preserves_bits_and_lane_boundaries() {
+    let src = r#"
+@simd
+type Pair = [u16, 2]
+@simd
+type Bytes = [u8, 4]
+fn f2u(x: f32) -> u32:
+    return reinterpret[u32](x)
+fn u2f(x: u32) -> f32:
+    return reinterpret[f32](x)
+fn square(dst: mut [u32], src: [u32], n: i32):
+    simd loop i in (0 as i32)..n:
+        halves = reinterpret[Pair](src[i])
+        dst[i] = reinterpret[u32](halves *% halves +% halves)
+fn add_bytes(dst: mut [u32], src: [u32], n: i32):
+    simd loop i in (0 as i32)..n:
+        bs = reinterpret[Bytes](src[i])
+        dst[i] = reinterpret[u32](bs +% bs)
+fn main() -> i32:
+    bits: u32 = 0x7FC01234
+    assert(f2u(u2f(bits)) == bits)
+    assert(u2f(0x3F800000 as u32) == 1.0)
+    assert(reinterpret[u64](-0.0 as f64) == 0x8000000000000000)
+    p = reinterpret[Pair](bits)
+    assert(p[0] == 0x1234 && p[1] == 0x7FC0)
+    bytes = reinterpret[Bytes](p)
+    assert(bytes[0] == 0x34 && bytes[3] == 0x7F)
+    mut a = Vec[u32]()
+    mut b = Vec[u32]()
+    a.resize(17, 0x0002FFFF)
+    b.resize(17, 0)
+    square(b.as_mut_slice(), a.as_slice(), 17)
+    loop j in 0..17:
+        assert(b[j] == 0x00060000)
+    a.clear()
+    a.resize(17, 0x80018001)
+    add_bytes(b.as_mut_slice(), a.as_slice(), 17)
+    loop j in 0..17:
+        assert(b[j] == 0x00020002)
+    return 0
+"#;
+    run(src);
+    assert!(asm(src, "square", TargetArch::AArch64).contains(".8h"));
+    assert!(asm(src, "square", TargetArch::X86_64).contains("pmullw"));
+    assert!(asm(src, "add_bytes", TargetArch::AArch64).contains(".16b"));
+    assert!(asm(src, "f2u", TargetArch::AArch64).contains("fmov"));
+    assert!(asm(src, "u2f", TargetArch::AArch64).contains("fmov"));
+    assert!(asm(src, "f2u", TargetArch::X86_64).contains("movd"));
+    assert!(asm(src, "u2f", TargetArch::X86_64).contains("movq"));
+    for expr in [
+        "reinterpret[u64](1 as u32)",
+        "reinterpret[u8](true)",
+        "reinterpret[bool](0 as u8)",
+        "reinterpret[u32]()",
+        "reinterpret[u32](1, 2)",
+    ] {
+        let bad = format!("fn main() -> i32:\n    _ = {expr}\n    return 0\n");
+        assert!(
+            compile_source("bad.neo", &bad, Default::default())
+                .err()
+                .unwrap()
+                .has_rule("expr.reinterpret")
+        );
+    }
+}
+
+#[test]
+fn packed_byte_mix_and_consecutive_indices() {
+    let src = concat!(
+        include_str!("../std/packed.neo"),
+        r#"
+fn kernel(dst: mut [u32], input: [u32], n: i32):
+    @lanes(4)
+    simd loop i in (0 as i32)..n:
+        dst[i] = mix_bytes(input[i], 0x19FDE202, (i as u32) *% 0x01030507)
+
+fn coords(out: mut [f32], n: i32):
+    @lanes(4)
+    simd loop i in (3 as i32)..n:
+        out[i] = 0.25 + (i as f32)
+
+fn main() -> i32:
+    lhs = reinterpret[Halfwords](0xFFFF0002 as u32)
+    rhs = reinterpret[Halfwords](0x0002FFFF as u32)
+    assert(reinterpret[u32](lhs *% rhs) == 0xFFFEFFFE)
+    mut a = Vec[u32]()
+    mut b = Vec[u32]()
+    mut f = Vec[f32]()
+    a.resize(259, 0)
+    b.resize(259, 0)
+    f.resize(259, 0.0)
+    loop i in 0..259:
+        a[i] = (i as u32) *% 0x763CBA19
+    loop n in 0..260:
+        kernel(b.as_mut_slice(), a.as_slice(), n)
+        coords(f.as_mut_slice(), n)
+        loop i in 0..n:
+            if i >= 3:
+                assert(f[i] == (i as f32) + 0.25)
+            weights = (i as u32) *% 0x01030507
+            loop j in 0..4:
+                s = (j as u32) * 8
+                x = (a[i] >> s) & 255
+                y = ((0x19FDE202 as u32) >> s) & 255
+                w = (weights >> s) & 255
+                assert(((b[i] >> s) & 255) == (x * (255 - w) + y * w + 127) / 255)
+    return 0
+"#
+    );
+    run(src);
+    let arm = asm(src, "kernel", TargetArch::AArch64);
+    assert!(
+        arm.lines()
+            .any(|s| s.contains("mul v") && s.contains(".8h")),
+        "{arm}"
+    );
+    assert!(asm(src, "kernel", TargetArch::X86_64).contains("pmullw"));
+    run(&src.replace("@lanes(4)", "@lanes(4), unroll(2)"));
+    let wide = src.replace("    @lanes(4)\n", "");
+    let opts = CompileOptions {
+        target: TargetArch::X86_64,
+        target_simd_bytes: 32,
+        emit_asm: true,
+        ..Default::default()
+    };
+    let p = compile_source("wide.neo", &wide, opts).unwrap_or_else(|e| panic!("{e}"));
+    assert!(
+        p.asm_funcs
+            .iter()
+            .any(|(n, body)| n == "kernel" && body.contains("vpmullw"))
+    );
+    let coords = asm(src, "coords", TargetArch::AArch64);
+    assert!(
+        coords.contains("add v") && coords.matches("ins v").count() <= 4,
+        "{coords}"
+    );
+}
+
+#[test]
+fn dynamic_rows_cover_every_width_without_padding_writes() {
+    let src = r#"
+@requires(no_calls, no_spills, no_checks)
+fn rows(dst: mut [u32], src: [u32], w: u32, h: u32):
+    unsafe:
+        dp = dst.as_mut_ptr().add(1)
+        dp.fill_rows(0xFF1234AB, w, h, 71)
+        dp.add(213).copy_rows_from(src.as_ptr(), w, h, 71, 73)
+
+fn main() -> i32:
+    mut a = Vec[u32]()
+    mut b = Vec[u32]()
+    b.resize(219, 0)
+    loop k in 0..219:
+        b[k] = (k as u32) + 1
+    loop w in 0..70:
+        loop h in 0..4:
+            a.clear()
+            a.resize(427, 0)
+            rows(a.as_mut_slice(), b.as_slice(), w as u32, h as u32)
+            assert(a[0] == 0)
+            loop i in 0..213:
+                x = i % 71
+                y = i / 71
+                if x < w && y < h:
+                    assert(a[i+1] == 0xFF1234AB)
+                    assert(a[i+214] == b[y*73+x])
+                else:
+                    assert(a[i+1] == 0 && a[i+214] == 0)
+    return 0
+"#;
+    run(src);
+    asm(src, "rows", TargetArch::X86_64);
+}
+
+#[test]
+fn sorted_search_reuses_the_same_flags() {
+    let src = concat!(
+        include_str!("../std/search.neo"),
+        r#"
+fn main() -> i32:
+    ids: [u32, 5] = [2, 4, 4, 7, 9]
+    assert(lower_bound(ids.as_slice(), 4) == 1)
+    assert(lower_bound(ids.as_slice(), 10) == 5)
+    assert(lower_bound(ids.as_slice()[0..0], 3) == 0)
+    return 0
+"#
+    );
+    run(src);
+    let body = asm(src, "lower_bound", TargetArch::AArch64);
+    assert_eq!(body.matches("csel").count(), 2, "{body}");
+    assert!(!body.contains("cset"), "{body}");
+}

@@ -2060,6 +2060,42 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     self.arena.stmts[sid.0 as usize].is_cold = true;
                     return Some(sid);
                 }
+                if attr_str == "requires" {
+                    use crate::ast::{LOOP_REQ_NO_CALLS, LOOP_REQ_NO_CHECKS, LOOP_REQ_NO_SPILLS};
+                    self.expect(TokKind::LParen, "codegen.contract")?;
+                    let mut mask: u8 = 0;
+                    loop {
+                        let (name, span) = self.expect_ident("codegen.contract")?;
+                        match self.interner.resolve_sym(name) {
+                            "no_calls" => mask |= LOOP_REQ_NO_CALLS,
+                            "no_checks" => mask |= LOOP_REQ_NO_CHECKS,
+                            "no_spills" => mask |= LOOP_REQ_NO_SPILLS,
+                            _ => self.diags.error(
+                                span,
+                                "codegen.contract",
+                                "expected no_calls, no_checks or no_spills on a loop",
+                            ),
+                        }
+                        if !self.eat(TokKind::Comma) {
+                            break;
+                        }
+                    }
+                    self.expect(TokKind::RParen, "codegen.contract")?;
+                    while self.eat(TokKind::Newline) {}
+                    let sid = self.parse_stmt()?;
+                    if !matches!(
+                        self.arena.stmt(sid).kind,
+                        StmtKind::LoopFor { .. }
+                            | StmtKind::LoopCond { .. }
+                            | StmtKind::LoopInfinite { .. }
+                    ) {
+                        self.diags
+                            .error(aspan, "codegen.contract", "expected a loop after `@requires`");
+                    } else if mask != 0 {
+                        self.arena.loop_requirements.push((sid, mask));
+                    }
+                    return Some(sid);
+                }
                 if attr_str == "nonzero" {
                     while self.eat(TokKind::Newline) {}
                     let sid = self.parse_stmt()?;

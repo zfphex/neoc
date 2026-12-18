@@ -25,7 +25,41 @@ use crate::span::{DiagBag, FileId, Interner, LocalInterner, SourceMap, Span};
 use crate::x86_64::{Gpr as X64Gpr, X64Enc, emit_x64_with_mode};
 use std::time::{Duration, Instant};
 
-/// Precompiles `@inline` functions to optimized IR so Pass 1.5 can inline scalar calls.
+pub(crate) fn inline_required(
+    ir: &mut IrFunc,
+    callees: &[Option<IrFunc>],
+    index: &ProgramIndex,
+    diags: &mut DiagBag,
+) {
+    if callees.is_empty() {
+        return;
+    }
+    pass_inline(ir, callees);
+    for block in &ir.blocks {
+        for i in block.insts_range() {
+            let crate::ir::Op::Call { target_fn, .. } = ir.insts[i].op else {
+                continue;
+            };
+            let Some(sig) = index.fns.get(target_fn as usize) else {
+                continue;
+            };
+            if sig.is_inline_always {
+                let span = ir.inst_meta.get(i).map_or(sig.header_span, |m| m.0);
+                diags.error(
+                    span,
+                    "codegen.inline",
+                    format!(
+                        "cannot satisfy mandatory `@inline` for `{}`",
+                        index.interner.resolve(sig.name)
+                    ),
+                );
+                return;
+            }
+        }
+    }
+}
+
+/// Precompiles `@inline` functions to optimized IR for mandatory inlining.
 fn precompile_inline_irs(
     index: &ProgramIndex,
     file_srcs: &[&str],
@@ -752,7 +786,7 @@ fn compile_parallel_chunks(
                             let thunk_base_id =
                                 WORKER_THUNK_TAG | (chunk.thunk_offsets.len() as u32);
                             scratch.lower.enable_avx2 = opts.use_avx2();
-                            scratch.ir.record_meta = sig.contracts.needs_meta();
+                            scratch.ir.record_meta = sig.contracts.needs_meta() || !scratch.ast.loop_requirements.is_empty();
                             lower_fn_with_outlining(
                                 src,
                                 index_ref,
@@ -781,7 +815,7 @@ fn compile_parallel_chunks(
 
                             let t3 = if sample { Some(Instant::now()) } else { None };
                             if opts.opt.inline {
-                                pass_inline(&mut scratch.ir, inline_irs_ref);
+                                inline_required(&mut scratch.ir, inline_irs_ref, index_ref, &mut w_diags);
                             }
                             run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
                             if let Some(t) = t3 {
@@ -839,6 +873,12 @@ fn compile_parallel_chunks(
                                 w_diags.error(sig.header_span, "codegen.emit", e);
                                 continue;
                             }
+                            crate::inspect::check_loop_contracts(
+                                &scratch.ast,
+                                &scratch.ir,
+                                &scratch.alloc,
+                                &mut w_diags,
+                            );
                             if sig.contracts.needs_inspect() {
                                 crate::inspect::check_codegen_contracts_fast(
                                     sig,
@@ -881,6 +921,9 @@ fn compile_parallel_chunks(
                                         "IR verifier failed on worker thunk for fn #{fi}: {e}\n{}",
                                         thunk_ir.dump()
                                     );
+                                }
+                                if opts.opt.inline {
+                                    inline_required(&mut thunk_ir, inline_irs_ref, index_ref, &mut w_diags);
                                 }
                                 run_ir_opts(&mut thunk_ir, &opts.opt, &mut scratch.opt);
                                 allocate_regs(
@@ -1096,7 +1139,7 @@ fn compile_source_single(
 
         let contracts = index.fns[fi].contracts;
         scratch.lower.enable_avx2 = opts.use_avx2();
-        scratch.ir.record_meta = opts.inspect || contracts.needs_meta();
+        scratch.ir.record_meta = opts.inspect || contracts.needs_meta() || !scratch.ast.loop_requirements.is_empty();
         lower_fn_with_outlining(
             src,
             &index,
@@ -1124,7 +1167,7 @@ fn compile_source_single(
         }
 
         if opts.opt.inline {
-            pass_inline(&mut scratch.ir, &inline_irs);
+            inline_required(&mut scratch.ir, &inline_irs, &index, &mut diags);
         }
         run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
 
@@ -1181,6 +1224,7 @@ fn compile_source_single(
             continue;
         }
         fn_stats[fi] = (scratch.code.len() as u32, scratch.alloc.num_spills);
+        crate::inspect::check_loop_contracts(&scratch.ast, &scratch.ir, &scratch.alloc, &mut diags);
         if opts.inspect {
             let fname = index.interner.resolve(index.fns[fi].name).to_string();
             let rep = crate::inspect::build_fn_report(
@@ -1216,6 +1260,9 @@ fn compile_source_single(
                 "IR verifier failed after outlining thunk #{_ei}: {e}\n{}",
                 thunk_ir.dump()
             );
+        }
+        if opts.opt.inline {
+            inline_required(&mut thunk_ir, &inline_irs, &index, &mut diags);
         }
         run_ir_opts(&mut thunk_ir, &opts.opt, &mut scratch.opt);
         if keep_ir {
@@ -1940,7 +1987,7 @@ fn compile_multi_files(
 
         let contracts = index.fns[fi].contracts;
         scratch.lower.enable_avx2 = opts.use_avx2();
-        scratch.ir.record_meta = opts.inspect || contracts.needs_meta();
+        scratch.ir.record_meta = opts.inspect || contracts.needs_meta() || !scratch.ast.loop_requirements.is_empty();
         lower_fn_with_outlining(
             fsrc,
             &index,
@@ -1959,12 +2006,13 @@ fn compile_multi_files(
             &mut scratch.ir,
         );
         if opts.opt.inline {
-            pass_inline(&mut scratch.ir, &inline_irs);
+            inline_required(&mut scratch.ir, &inline_irs, &index, &mut diags);
         }
         match emit_scratch_ir(&target, &opts, &mut scratch) {
             Ok((mut buf, spills)) => {
                 total_spills += spills;
                 fn_stats[fi] = (buf.len() as u32, scratch.alloc.num_spills);
+                crate::inspect::check_loop_contracts(&scratch.ast, &scratch.ir, &scratch.alloc, &mut diags);
                 if opts.inspect {
                     let fname = index.interner.resolve(index.fns[fi].name).to_string();
                     let rep = crate::inspect::build_fn_report(
@@ -1998,7 +2046,7 @@ fn compile_multi_files(
     for mut thunk_ir in extra_funcs {
         std::mem::swap(&mut scratch.ir, &mut thunk_ir);
         if opts.opt.inline {
-            pass_inline(&mut scratch.ir, &inline_irs);
+            inline_required(&mut scratch.ir, &inline_irs, &index, &mut diags);
         }
         match emit_scratch_ir(&target, &opts, &mut scratch) {
             Ok((buf, spills)) => {

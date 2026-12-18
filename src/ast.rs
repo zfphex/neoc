@@ -773,7 +773,12 @@ pub struct AstArena {
     pub multi_targets: Vec<MultiTarget>,
     pub reductions: Vec<ReductionSpec>,
     pub set_params: Vec<SetParam>,
+    pub loop_requirements: Vec<(StmtId, u8)>,
 }
+
+pub const LOOP_REQ_NO_CALLS: u8 = 1 << 0;
+pub const LOOP_REQ_NO_CHECKS: u8 = 1 << 1;
+pub const LOOP_REQ_NO_SPILLS: u8 = 1 << 2;
 
 impl AstArena {
     pub fn new() -> Self {
@@ -793,6 +798,7 @@ impl AstArena {
         self.multi_targets.clear();
         self.reductions.clear();
         self.set_params.clear();
+        self.loop_requirements.clear();
     }
 
     #[inline]

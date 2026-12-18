@@ -201,6 +201,16 @@ From highest to lowest precedence:
     sub-32-bit types). Lowers to NEON `cnt.8b`+`addv` on AArch64 and `popcnt` on x86-64.
 ]
 
+#rule("expr.reinterpret")[
+  `reinterpret[T](x)` reinterprets the bit pattern of `x` as type `T` without numeric
+  conversion, preserving signed zeros and NaN payloads. Both source and target types must
+  be numeric scalars or numeric `@simd` types of equal byte size; booleans, pointers, and
+  arbitrary aggregates are rejected. Scalar bitcasts lower to register moves (`fmov` on
+  AArch64, `movd`/`movq` on x86-64); inside `simd loop`, reinterpreting between packed
+  32-bit values and `[i16|u16, 2]` or `[i8|u8, 4]` lanes lowers to zero-cost vector
+  bitcasts.
+]
+
 #rule("expr.simd.ops")[
   SIMD value methods and explicit casts lower deterministically to hardware vector
   instructions with no raw register intrinsics:

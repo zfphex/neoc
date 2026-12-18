@@ -1,0 +1,32 @@
+use ui.schema
+use ui.tiles
+use ui.sdf
+use ui.render_cpu
+
+fn main() -> i32:
+    # Debug extraction can append out-of-order tiles. Exercise the first and last
+    # tile rows and both partial edges, leaving the skipped bands untouched.
+    mut grid = tile_grid_new(65, 129)
+    grid.dirty_list.clear()
+    grid.dirty_list.push(14)
+    grid.dirty_list.push(0)
+    grid.dirty_list.push(10)
+    grid.dirty_list.push(5)
+    grid.tile_heat[0] = 85
+    grid.tile_heat[5] = 86
+    grid.tile_heat[10] = 170
+    grid.tile_heat[14] = 255
+    prims = Table[UiPrim]()
+    atlas = Vec[u32]()
+    mut r = cpu_renderer_new(65, 129, 0xFF334455)
+    mut out = Vec[u32]()
+    out.resize(65 * 129 + 1, r.bg)
+    cpu_render_parallel(out.as_mut_slice(), r.par_tiles.as_mut_slice(), r.bg, grid, prims, atlas.as_slice(), true)
+    cpu_render_tile_band(r.pixels.as_mut_slice(), r.par_tiles.as_mut_slice(), 65, 129, 0, 5, r.bg, true, grid, prims, atlas.as_slice())
+    loop i in 0..(65 * 129):
+        assert(out[i] == r.pixels[i])
+    assert(out[65 * 129] == r.bg)
+    assert(out[65 * 129 - 1] == (heat_map_color(255) | 0xFF000000))
+    assert(out[66] == blend_over_u32(r.bg, heat_map_color(85), 1.0))
+    assert(out[65 * 70] == r.bg)
+    return 0

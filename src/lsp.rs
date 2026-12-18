@@ -819,7 +819,7 @@ fn analyze_document(
             diags.extend(fn_diags);
             diags.extend(sema_diags);
         }
-        if !had_fn_err && sig.contracts.needs_inspect() {
+        if !had_fn_err && (sig.contracts.needs_inspect() || !ast.loop_requirements.is_empty()) {
             let mut c_opts = opts;
             c_opts.aot = true;
             let sc = inspect_scratch.get_or_insert_with(InspectScratch::default);
@@ -1337,6 +1337,9 @@ fn hover_from_resolved_call(
                 format_type(index, Some(typed), arg_ty)
             ))
         }
+        ResolvedCall::Reinterpret => Some(
+            "```neolang\nreinterpret[T](value)\n```\nPreserve the bits of an equal-sized numeric scalar or SIMD value without numeric conversion.".into(),
+        ),
         ResolvedCall::MulWide => Some(
             "```neolang\nfn mul_wide(a: u32, b: u32) -> u64\n```\nWidening unsigned 32×32 → 64 multiply (cannot overflow).".into(),
         ),

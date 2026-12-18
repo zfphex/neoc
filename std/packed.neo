@@ -1,0 +1,27 @@
+@simd
+type Halfwords = [u16, 2]
+
+# Multiply the low bytes of each 16-bit halfword in `a` and `b` without cross-lane carry.
+@inline
+fn mul_wide_bytes(a: u32, b: u32) -> u32:
+    x = reinterpret[Halfwords](a & 0x00FF00FF)
+    y = reinterpret[Halfwords](b & 0x00FF00FF)
+    return reinterpret[u32](x *% y)
+
+# Divide two pairs of 16-bit sums (each in 0..=65025) by 255 with rounding and interleave into 4 bytes.
+@inline
+fn round_pack_bytes(even: u32, odd: u32) -> u32:
+    mask: u32 = 0x00FF00FF
+    x = even +% 0x00800080
+    y = odd +% 0x00800080
+    lo = ((x +% ((x >> 8) & mask)) >> 8) & mask
+    hi = (y +% ((y >> 8) & mask)) & 0xFF00FF00
+    return lo | hi
+
+# Per-byte linear blend: round((a * (255 - w) + b * w) / 255).
+@inline
+fn mix_bytes(a: u32, b: u32, weights: u32) -> u32:
+    inv = weights ^ 0xFFFFFFFF
+    even = mul_wide_bytes(a, inv) +% mul_wide_bytes(b, weights)
+    odd = mul_wide_bytes(a >> 8, inv >> 8) +% mul_wide_bytes(b >> 8, weights >> 8)
+    return round_pack_bytes(even, odd)

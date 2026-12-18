@@ -164,13 +164,13 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
             debug_verify(func, "licm");
         }
     }
-    if cfg.tail_call {
-        pass_tail_call(func);
-        debug_verify(func, "tail_call");
-    }
     if cfg.dce {
         pass_dce(func, scratch, cfg_simplified);
         debug_verify(func, "dce");
+    }
+    if cfg.tail_call {
+        pass_tail_call(func);
+        debug_verify(func, "tail_call");
     }
     if cfg.peephole && func.blocks.len() > 2 {
         pass_jump_thread(func, scratch);
@@ -1225,6 +1225,7 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                 | Op::Trunc(a)
                 | Op::IntToFloat { src: a, .. }
                 | Op::FloatCast(a)
+                | Op::BitCast(a)
                 | Op::VNeg(a)
                 | Op::VNot(a)
                 | Op::VAbs(a)
@@ -1554,7 +1555,7 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         && matches!(
                             ty,
                             IrType::V128(V128Lane::I16x8 | V128Lane::I32x4 | V128Lane::I64x2)
-                                | IrType::V256(V256Lane::I32x8)
+                                | IrType::V256(V256Lane::I16x16 | V256Lane::I32x8)
                         )
                     {
                         let imm = scratch.const_vals[b.0 as usize].min(255) as u8;
@@ -1568,6 +1569,14 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                     }
                 }
                 Op::Copy(a) => {
+                    let ai = a.0 as usize;
+                    scratch.replacements[d] = a;
+                    scratch.const_kind[d] = scratch.const_kind[ai];
+                    scratch.const_vals[d] = scratch.const_vals[ai];
+                    any_replaced = true;
+                    Some(Op::Nop)
+                }
+                Op::BitCast(a) if func.val_ty(a) == ty => {
                     let ai = a.0 as usize;
                     scratch.replacements[d] = a;
                     scratch.const_kind[d] = scratch.const_kind[ai];
@@ -2480,6 +2489,7 @@ fn cse_ty_bits(ty: IrType) -> u64 {
         IrType::V128(V128Lane::I16x8) => 13,
         IrType::V256(V256Lane::F32x8) => 14,
         IrType::V256(V256Lane::I32x8) => 15,
+        IrType::V256(V256Lane::I16x16) => 16,
     }
 }
 
@@ -2588,8 +2598,14 @@ fn pass_local_cse(func: &mut IrFunc, scratch: &mut OptScratch) {
 // ---------------------------------------------------------------------------
 
 fn pass_tail_call(func: &mut IrFunc) {
-    // Only safe when the function has no address-taken stack slots that could be passed down.
-    if !func.slots.is_empty() {
+    // Only safe when no live stack-slot address can escape to the callee.
+    if !func.slots.is_empty()
+        && func.blocks.iter().any(|b| {
+            func.insts[b.insts_range()]
+                .iter()
+                .any(|i| matches!(i.op, Op::SlotAddr(_)))
+        })
+    {
         return;
     }
     for bi in 0..func.blocks.len() {
@@ -2856,6 +2872,7 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
             signed,
         },
         Op::FloatCast(a) => Op::FloatCast(r(a)),
+        Op::BitCast(a) => Op::BitCast(r(a)),
         Op::Load { ptr, offset } => Op::Load {
             ptr: r(ptr),
             offset,
@@ -3169,6 +3186,7 @@ fn clone_callee_op(
             signed,
         },
         Op::FloatCast(a) => Op::FloatCast(m(a)),
+        Op::BitCast(a) => Op::BitCast(m(a)),
         Op::Load { ptr, offset } => Op::Load {
             ptr: m(ptr),
             offset,
@@ -3357,7 +3375,7 @@ fn clone_callee_op(
     }
 }
 
-/// Inlines scalar `Op::Call` sites targeting `@inline` functions using their precompiled IR.
+/// Inline `@inline` calls, treating a call and its `CallRet` projections as a unit.
 pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
     if inline_irs.is_empty() {
         return;
@@ -3387,10 +3405,6 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
                     if callee.blocks.is_empty() || callee.blocks[0].params_len != args.len {
                         continue;
                     }
-                    // Skip multi-return calls that are followed by `Op::CallRet`.
-                    if ii + 1 < range.end && matches!(func.insts[ii + 1].op, Op::CallRet(_)) {
-                        continue;
-                    }
                     found = Some((bi, ii, target_fn, args));
                     break 'scan;
                 }
@@ -3401,6 +3415,15 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
         };
         let callee = inline_irs[target_fn as usize].as_ref().unwrap();
         let call_inst = func.insts[ii];
+        // Lowering emits the first result on Call and the rest as consecutive
+        // CallRet(1..n). Collect before cloning: appending can move `insts`.
+        let mut tail = ii + 1;
+        while tail < func.blocks[bi].insts_range().end
+            && matches!(func.insts[tail].op, Op::CallRet(_))
+        {
+            tail += 1;
+        }
+        let results = if call_inst.dst == ValueId::NONE { 0 } else { tail - ii };
 
         let slot_off = func.slots.len() as u32;
         func.slots.extend_from_slice(&callee.slots);
@@ -3465,11 +3488,12 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
                         func.inst_meta.push((call_meta.0, m.1));
                     }
                 }
-                if call_inst.dst != ValueId::NONE && ret_args.len > 0 {
-                    let rv = val_map[callee.args[ret_args.start as usize].0 as usize];
+                for j in 0..results.min(ret_args.len as usize) {
+                    let result = func.insts[ii + j];
+                    let rv = val_map[callee.args[ret_args.start as usize + j].0 as usize];
                     func.insts.push(Inst {
-                        dst: call_inst.dst,
-                        ty: call_inst.ty,
+                        dst: result.dst,
+                        ty: result.ty,
                         op: Op::Copy(rv),
                     });
                     if has_meta {
@@ -3477,7 +3501,7 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
                     }
                 }
                 // Copy caller instructions after the call.
-                for idx in (ii + 1)..bi_range.end {
+                for idx in tail..bi_range.end {
                     let ci = func.insts[idx];
                     func.insts.push(ci);
                     if has_meta {
@@ -3522,7 +3546,7 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
 
         let bi_range = func.blocks[bi].insts_range();
         let orig_term = func.blocks[bi].term;
-        let tail_start = (ii + 1) as u32;
+        let tail_start = tail as u32;
         let tail_len = bi_range.end as u32 - tail_start;
 
         // Truncate `bi` before the call and branch to `callee_base`.
@@ -3602,14 +3626,10 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
                     else_args: copy_args(else_args, &mut func.args),
                 },
                 Term::Ret(ret_args) => {
-                    let bargs = if call_inst.dst != ValueId::NONE && ret_args.len > 0 {
-                        let start = func.args.len() as u32;
-                        func.args
-                            .push(val_map[callee.args[ret_args.start as usize].0 as usize]);
-                        ArgRange { start, len: 1 }
-                    } else {
-                        ArgRange::EMPTY
-                    };
+                    let bargs = copy_args(ArgRange {
+                        start: ret_args.start,
+                        len: ret_args.len.min(results as u16),
+                    }, &mut func.args);
                     Term::Br {
                         target: cont_id,
                         args: bargs,
@@ -3635,14 +3655,12 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
             });
         }
 
-        // Build continuation block `cont_bb` with `call_inst.dst` as its block param (if non-void).
+        // Each return edge supplies the complete tuple to the continuation.
         let cont_params_start = func.block_params.len() as u32;
-        let cont_params_len = if call_inst.dst != ValueId::NONE {
-            func.block_params.push(call_inst.dst);
-            1
-        } else {
-            0
-        };
+        for result in &func.insts[ii..ii + results] {
+            func.block_params.push(result.dst);
+        }
+        let cont_params_len = results as u16;
         new_blocks.push(Block {
             params_start: cont_params_start,
             params_len: cont_params_len,

@@ -3107,6 +3107,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn simd_lane_for(&self, ty: TypeId, step: usize) -> Option<V128Lane> {
+        if step == 4 {
+            match self.simd_shape(ty) {
+                Some((TypeId::I16 | TypeId::U16, 2)) => return Some(V128Lane::I16x8),
+                Some((TypeId::I8 | TypeId::U8, 4)) => return Some(V128Lane::I8x16),
+                _ => {}
+            }
+        }
         let base = self.unwrap_distinct_ty(ty);
         match (base, step) {
             (TypeId::F64, 2) => Some(V128Lane::F64x2),
@@ -3164,7 +3171,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     fn simd_vty(&self, ty: TypeId, step: usize) -> IrType {
         if self.avx2_body {
             let base = self.unwrap_distinct_ty(ty);
-            if base == TypeId::F32 {
+            if matches!(self.simd_shape(ty), Some((TypeId::I16 | TypeId::U16, 2))) {
+                IrType::V256(V256Lane::I16x16)
+            } else if base == TypeId::F32 {
                 IrType::V256(V256Lane::F32x8)
             } else {
                 IrType::V256(V256Lane::I32x8)
@@ -3185,14 +3194,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn simd_is_unsigned(&self, ty: TypeId) -> bool {
-        let base = self.unwrap_distinct_ty(ty);
-        match base {
-            TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64 | TypeId::BOOL => true,
-            _ => matches!(
-                &self.tmeta(base).kind,
-                TypeKind::Struct(sm) if sm.is_simd && sm.simd_lane == Some(TypeId::U8)
-            ),
-        }
+        let base = if let Some((lane, _)) = self.simd_shape(ty) {
+            lane
+        } else {
+            self.unwrap_distinct_ty(ty)
+        };
+        matches!(
+            base,
+            TypeId::U8 | TypeId::U16 | TypeId::U32 | TypeId::U64 | TypeId::BOOL
+        )
     }
 
     fn simd_assign_op(op: AssignOp, cur: ValueId, rhs: ValueId, unsigned: bool) -> Op {
@@ -3505,6 +3515,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
+    fn reinterpret_vector(&mut self, value: ValueId, ty: IrType) -> ValueId {
+        if self.ir.val_ty(value) == ty {
+            value
+        } else {
+            self.ir.push_inst(self.cur_bb, ty, Op::BitCast(value))
+        }
+    }
+
     fn lower_simd_expr(
         &mut self,
         eid: ExprId,
@@ -3558,6 +3576,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 if lid == var_lid {
                     if let Some((sdata, selem)) = slice_iter {
                         return self.simd_load_elem(sdata, vi, selem, step);
+                    }
+                    if let Some(&(_, index, _)) = vlocals.iter().find(|v| v.0 == lid) {
+                        return index;
                     }
                     return self.ir.push_inst(self.cur_bb, vty, Op::VStep(vi));
                 }
@@ -3774,6 +3795,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         self.ir
                             .push_inst(self.cur_bb, vty, Op::VSelect { mask, a: tv, b: ev })
+                    }
+                    ResolvedCall::Reinterpret => {
+                        let v = self.lower_simd_expr(
+                            call_args[0].expr, step, var_lid, vi, slice_iter, col_ptrs, slice_ptrs, vlocals,
+                        );
+                        self.reinterpret_vector(v, vty)
                     }
                     ResolvedCall::PolyMath { op, ty, receiver } => {
                         let mut vargs = Vec::with_capacity(call_args.len() + 1);
@@ -4276,6 +4303,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 )
             }
             ExprKind::Call { callee, args, .. } => {
+                if let ExprKind::Index(base, target) = iast.expr(callee).kind
+                    && let ExprKind::Ident(name) = iast.expr(base).kind
+                    && self.index.interner.resolve(name) == "reinterpret"
+                    && args.len == 1
+                    && let Some(dst) = self.index.reinterpret_target(iast, target)
+                {
+                    let input = iast.call_args[args.start as usize].expr;
+                    let (v, _) = self.lower_inline_simd_expr(iast, input, env, step, hint_ty);
+                    return (self.reinterpret_vector(v, self.simd_vty(dst, step)), dst);
+                }
                 if let ExprKind::Ident(sym) = iast.expr(callee).kind {
                     let name = self.index.interner.resolve(sym);
                     let cargs = &iast.call_args[args.as_usize()];
@@ -4629,10 +4666,33 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     TypeId::F32 | TypeId::I32 | TypeId::U32
                 )
             });
+        // Carry consecutive integer indices through the vector loop. Convert to
+        // float at the use, not on the backedge (large f32 coordinates lose bits).
+        let carry_index =
+            plan.index_as_value && slice_iter.is_none() && matches!(step, 2 | 4) && var_ty.is_int();
+        let induction = if carry_index && !can_avx2 {
+            let ty = self.simd_int_vty(step);
+            let init = self.ir.push_inst(self.cur_bb, ty, Op::VStep(vec_start));
+            let scalar = if step == 4 { IrType::I32 } else { IrType::I64 };
+            let delta = self
+                .ir
+                .push_inst(self.cur_bb, scalar, Op::ConstInt(step as i64));
+            let stride = self.ir.push_inst(self.cur_bb, ty, Op::VSplat(delta));
+            vhdr_tys.push(ty);
+            init_vargs.push(init);
+            Some((ty, stride))
+        } else {
+            None
+        };
+        let avx_index_ty = IrType::V256(V256Lane::I32x8);
         let avx_blocks = if can_avx2 {
+            let mut avx_params = vhdr_tys.clone();
+            if carry_index {
+                avx_params.push(avx_index_ty);
+            }
             Some((
                 self.ir.create_block(&[]),
-                self.ir.create_block(&vhdr_tys),
+                self.ir.create_block(&avx_params),
                 self.ir.create_block(&[]),
                 self.ir.create_block(&vhdr_tys),
                 self.ir.create_block(&vhdr_tys),
@@ -4701,11 +4761,22 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.ir.begin_block(avx_pre);
             self.cur_bb = avx_pre;
             self.terminated = false;
+            // After AVX2 at most one narrow group remains, so only the wide
+            // loop needs a carried index. Skip setup for short spans.
+            let avx_stride = if carry_index {
+                let index = self.ir.push_inst(avx_pre, avx_index_ty, Op::VStep(vec_start));
+                init_vargs.push(index);
+                let n = self.ir.push_inst(avx_pre, IrType::I32, Op::ConstInt(avx_step as i64));
+                Some(self.ir.push_inst(avx_pre, avx_index_ty, Op::VSplat(n)))
+            } else {
+                None
+            };
+            let avx_args = self.ir.push_args(&init_vargs);
             self.ir.set_term(
                 self.cur_bb,
                 Term::Br {
                     target: avx_hdr,
-                    args: init_a,
+                    args: avx_args,
                 },
             );
 
@@ -4750,6 +4821,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.cur_bb = avx_body;
             self.terminated = false;
             let mut avlocals: Vec<(LocalId, ValueId, TypeId)> = Vec::with_capacity(8);
+            if carry_index {
+                avlocals.push((var_lid, self.ir.block_param(avx_hdr, 1), var_ty));
+            }
             self.avx2_body = true;
             self.lower_simd_body_stmts(
                 body,
@@ -4766,7 +4840,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 &mut used_stream_store,
             );
             self.avx2_body = false;
-            let aback_args = self.ir.push_args(&[avi_next]);
+            let aback_args = if let Some(stride) = avx_stride {
+                let index = self.ir.block_param(avx_hdr, 1);
+                let next = self.ir.push_inst(self.cur_bb, avx_index_ty, Op::VAdd(index, stride));
+                self.ir.push_args(&[avi_next, next])
+            } else {
+                self.ir.push_args(&[avi_next])
+            };
             self.ir.set_term(
                 self.cur_bb,
                 Term::Br {
@@ -4899,6 +4979,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             for ri in 0..reds.len() {
                 pass_v.push(self.ir.block_param(unroll_hdr, 1 + ri));
             }
+            let mut unrolled_index = induction.map(|_| self.ir.block_param(unroll_hdr, 1 + reds.len()));
+            pass_v.extend(unrolled_index);
             let pass_args = self.ir.push_args(&pass_v);
             self.ir.set_term(
                 self.cur_bb,
@@ -4920,6 +5002,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             for k in 0..unroll_factor {
                 uvlocals.truncate(reds.len());
+                if let (Some(index), Some((ty, stride))) = (unrolled_index, induction) {
+                    uvlocals.push((var_lid, index, var_ty));
+                    unrolled_index = Some(self.ir.push_inst(self.cur_bb, ty, Op::VAdd(index, stride)));
+                }
                 let vi_k = if k == 0 {
                     uvi
                 } else {
@@ -4958,6 +5044,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             for ri in 0..reds.len() {
                 uback_v.push(uvlocals[ri].1);
             }
+            uback_v.extend(unrolled_index);
             let uback_args = self.ir.push_args(&uback_v);
             self.ir.set_term(
                 self.cur_bb,
@@ -5023,6 +5110,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         for (ri, &(_, rlid, rty, _)) in reds.iter().enumerate() {
             vlocals.push((rlid, self.ir.block_param(vec_hdr, 1 + ri), rty));
         }
+        if induction.is_some() {
+            vlocals.push((
+                var_lid,
+                self.ir.block_param(vec_hdr, 1 + reds.len()),
+                var_ty,
+            ));
+        }
         let tail_m = if is_table_rows && (filter.is_some() || !reds.is_empty()) {
             let ilane = Self::simd_int_lane(step);
             let mty = IrType::V128(ilane);
@@ -5086,6 +5180,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         back_v.push(vi_next);
         for ri in 0..reds.len() {
             back_v.push(vlocals[ri].1);
+        }
+        if let Some((ty, stride)) = induction {
+            let index = self.ir.block_param(vec_hdr, 1 + reds.len());
+            back_v.push(self.ir.push_inst(self.cur_bb, ty, Op::VAdd(index, stride)));
         }
         let back_args = self.ir.push_args(&back_v);
         self.ir.set_term(
@@ -9274,6 +9372,188 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
+    // A dynamic u32 row ends with a full vector at width-4. It may overlap
+    // the preceding vector, but never reads or writes beyond the row. This
+    // is legal for fills and disjoint copies only, not read-modify-write.
+    fn lower_dynamic_rows(
+        &mut self,
+        dst: ValueId,
+        src: ValueId,
+        width: ValueId,
+        rows: ValueId,
+        ds: ValueId,
+        ss: Option<ValueId>,
+    ) {
+        let done = self.ir.create_block(&[]);
+        // Dispatch once, outside the height loop. Tiny rows never touch 16 bytes.
+        for n in 0..4 {
+            let next = self.ir.create_block(&[]);
+            let case = if n == 0 {
+                done
+            } else {
+                self.ir.create_block(&[])
+            };
+            let k = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(n));
+            let cond = self
+                .ir
+                .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, width, k));
+            self.ir.set_term(
+                self.cur_bb,
+                Term::BrIf {
+                    cond,
+                    then_bb: case,
+                    then_args: ArgRange::EMPTY,
+                    else_bb: next,
+                    else_args: ArgRange::EMPTY,
+                },
+            );
+            if n != 0 {
+                self.cur_bb = case;
+                self.ir.begin_block(case);
+                self.lower_rows(dst, src, TypeId::U32, n as u32, rows, ds, ss, false);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: done,
+                        args: ArgRange::EMPTY,
+                    },
+                );
+            }
+            self.cur_bb = next;
+            self.ir.begin_block(next);
+        }
+        let pre = self.cur_bb;
+        let four = self.ir.push_inst(pre, IrType::I32, Op::ConstInt(4));
+        let last = self.ir.push_inst(pre, IrType::I32, Op::Sub(width, four));
+        let shift = self.ir.push_inst(pre, IrType::I64, Op::ConstInt(2));
+        let mut bytes = |v| {
+            let wide = self.ir.push_inst(pre, IrType::I64, Op::ZExt(v));
+            self.ir.push_inst(pre, IrType::I64, Op::Shl(wide, shift))
+        };
+        let last = bytes(last);
+        let ds = bytes(ds);
+        let ss = ss.map(bytes);
+        let vt = IrType::V128(V128Lane::I32x4);
+        let fill = ss
+            .is_none()
+            .then(|| self.ir.push_inst(pre, vt, Op::VSplat(src)));
+        let count = if ss.is_some() { 3 } else { 2 };
+        let row = self
+            .ir
+            .create_block(&[IrType::I32, IrType::Ptr, IrType::Ptr][..count]);
+        let chunk = self.ir.create_block(&[IrType::I64]);
+        let advance = self.ir.create_block(&[]);
+        let args = self.ir.push_args(&[rows, dst, src][..count]);
+        let zero = self.ir.push_inst(pre, IrType::I32, Op::ConstInt(0));
+        let cond = self
+            .ir
+            .push_inst(pre, IrType::I8, Op::ICmp(ICmpCond::Ne, rows, zero));
+        self.ir.set_term(
+            pre,
+            Term::BrIf {
+                cond,
+                then_bb: row,
+                then_args: args,
+                else_bb: done,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+        self.ir.begin_block(row);
+        let left = self.ir.block_param(row, 0);
+        let dst = self.ir.block_param(row, 1);
+        let src = ss.map(|_| self.ir.block_param(row, 2));
+        let start = self.ir.push_inst(row, IrType::I64, Op::ConstInt(0));
+        let has_bulk = self
+            .ir
+            .push_inst(row, IrType::I8, Op::ICmp(ICmpCond::Ult, start, last));
+        let args = self.ir.push_args(&[start]);
+        self.ir.set_term(
+            row,
+            Term::BrIf {
+                cond: has_bulk,
+                then_bb: chunk,
+                then_args: args,
+                else_bb: advance,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+        self.ir.begin_block(chunk);
+        let off = self.ir.block_param(chunk, 0);
+        let val = if let Some(src) = src {
+            let ptr = self.ir.push_inst(chunk, IrType::Ptr, Op::Add(src, off));
+            self.ir.push_inst(chunk, vt, Op::VLoad { ptr, offset: 0 })
+        } else {
+            fill.unwrap()
+        };
+        let ptr = self.ir.push_inst(chunk, IrType::Ptr, Op::Add(dst, off));
+        self.ir.push_inst(
+            chunk,
+            IrType::Void,
+            Op::VStore {
+                ptr,
+                offset: 0,
+                val,
+            },
+        );
+        let step = self.ir.push_inst(chunk, IrType::I64, Op::ConstInt(16));
+        let next = self.ir.push_inst(chunk, IrType::I64, Op::Add(off, step));
+        let cond = self
+            .ir
+            .push_inst(chunk, IrType::I8, Op::ICmp(ICmpCond::Ult, next, last));
+        let args = self.ir.push_args(&[next]);
+        self.ir.set_term(
+            chunk,
+            Term::BrIf {
+                cond,
+                then_bb: chunk,
+                then_args: args,
+                else_bb: advance,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+        self.ir.begin_block(advance);
+        let tail_val = if let Some(src) = src {
+            let ptr = self.ir.push_inst(advance, IrType::Ptr, Op::Add(src, last));
+            self.ir.push_inst(advance, vt, Op::VLoad { ptr, offset: 0 })
+        } else {
+            fill.unwrap()
+        };
+        let tail_ptr = self.ir.push_inst(advance, IrType::Ptr, Op::Add(dst, last));
+        self.ir.push_inst(
+            advance,
+            IrType::Void,
+            Op::VStore {
+                ptr: tail_ptr,
+                offset: 0,
+                val: tail_val,
+            },
+        );
+        let dst = self.ir.push_inst(advance, IrType::Ptr, Op::Add(dst, ds));
+        let src = if let (Some(src), Some(ss)) = (src, ss) {
+            self.ir.push_inst(advance, IrType::Ptr, Op::Add(src, ss))
+        } else {
+            ValueId::NONE
+        };
+        let one = self.ir.push_inst(advance, IrType::I32, Op::ConstInt(1));
+        let left = self.ir.push_inst(advance, IrType::I32, Op::Sub(left, one));
+        let args = self.ir.push_args(&[left, dst, src][..count]);
+        let cond = self
+            .ir
+            .push_inst(advance, IrType::I8, Op::ICmp(ICmpCond::Ne, left, zero));
+        self.ir.set_term(
+            advance,
+            Term::BrIf {
+                cond,
+                then_bb: row,
+                then_args: args,
+                else_bb: done,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+        self.cur_bb = done;
+        self.ir.begin_block(done);
+    }
+
     // Fixed-width strided kernels. Keep the broadcast and byte strides outside the loop.
     fn lower_rows(&mut self, dst: ValueId, src: ValueId, elem: TypeId, width: u32,
                   rows: ValueId, dst_stride: ValueId, src_stride: Option<ValueId>, stream: bool) {
@@ -11190,6 +11470,33 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     },
                 }
             }
+            ResolvedCall::Reinterpret => {
+                let input = call_args[0].expr;
+                let src = self.typed.expr_types[input.0 as usize];
+                let val = self.lower_expr(input);
+                let scalar_src = self.typed.is_scalar_ir(self.index, src);
+                if self.typed.is_scalar_ir(self.index, ty) {
+                    if !scalar_src {
+                        return self.load_or_gep(val, 0, ty);
+                    }
+                    let dst_ir = self.scalar_ty(ty);
+                    if self.scalar_ty(src) == dst_ir {
+                        return val;
+                    }
+                    return self.ir.push_inst(self.cur_bb, dst_ir, Op::BitCast(val));
+                }
+                let size = self.tmeta(src).size;
+                let align = self.tmeta(src).align.max(self.tmeta(ty).align);
+                let slot = self.ir.new_slot(size, align);
+                let ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                let write = if scalar_src {
+                    Op::Store { ptr, offset: 0, val }
+                } else {
+                    Op::MemCopyFixed { dst: ptr, src: val, size, stream: false, vec_bytes: 16 }
+                };
+                self.ir.push_inst(self.cur_bb, IrType::Void, write);
+                self.load_or_gep(ptr, 0, ty)
+            }
             ResolvedCall::MulWide => {
                 let a = self.lower_expr(call_args[0].expr);
                 let b = self.lower_expr(call_args[1].expr);
@@ -11276,10 +11583,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                     PtrOp::Rows { width, copy, stream } => {
                         let src = self.lower_expr(call_args[0].expr);
+                        // Evaluate arguments in source order even for a zero-height copy.
+                        let dynamic = width.is_none().then(|| self.lower_expr(call_args[1].expr));
                         let rows = self.lower_expr(call_args[2].expr);
                         let ds = self.lower_expr(call_args[3].expr);
                         let ss = copy.then(|| self.lower_expr(call_args[4].expr));
-                        self.lower_rows(pv, src, elem_ty, width, rows, ds, ss, stream);
+                        if let Some(width) = dynamic {
+                            self.lower_dynamic_rows(pv, src, width, rows, ds, ss);
+                        } else {
+                            self.lower_rows(pv, src, elem_ty, width.unwrap(), rows, ds, ss, stream);
+                        }
                         ValueId::NONE
                     }
                     PtrOp::Fill { count, stream } => {

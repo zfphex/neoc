@@ -1354,6 +1354,7 @@ pub struct Arm64EmitScratch {
     def_inst: Vec<u32>,
     def_block: Vec<u32>,
     fused_skip: Vec<bool>,
+    select_flags: Vec<Option<Cond>>,
     order: Vec<usize>,
     tmp_copies: Vec<(Loc, Loc, IrType)>,
     resolved: Vec<CopyMove>,
@@ -1402,6 +1403,8 @@ pub fn emit_arm64_with_mode(
     scratch.const_ints.resize(nvals, None);
     scratch.use_counts.clear();
     scratch.use_counts.resize(nvals, 0);
+    scratch.select_flags.clear();
+    scratch.select_flags.resize(nvals, None);
     scratch.mul_defs.clear();
     let mut has_mul = false;
     scratch.def_inst.clear();
@@ -1521,7 +1524,25 @@ pub fn emit_arm64_with_mode(
                             }
                         }
                     }
-                    Op::ICmp(_, _, rhs) => {
+                    Op::ICmp(cc, _, rhs) => {
+                        // Fuse multi-use ICmp flags into consecutive Selects when no intervening op clobbers NZCV.
+                        let id = inst.dst.0 as usize;
+                        if scratch.use_counts[id] > 1 {
+                            let mut remaining = scratch.use_counts[id];
+                            for next in &func.insts[ii + 1..b.insts_range().end] {
+                                match next.op {
+                                    Op::Select { cond, .. } if cond == inst.dst => {
+                                        remaining -= 1;
+                                        if remaining == 0 {
+                                            scratch.select_flags[id] = Some(icmp_to_arm64(cc));
+                                            break;
+                                        }
+                                    }
+                                    Op::Nop | Op::ConstInt(_) | Op::Add(..) | Op::Sub(..) => {}
+                                    _ => break,
+                                }
+                            }
+                        }
                         let ri = rhs.0 as usize;
                         if let Some(c) = scratch.const_ints[ri] {
                             if (0..4096).contains(&c)
@@ -1787,6 +1808,7 @@ pub fn emit_arm64_with_mode(
                         &scratch.def_inst,
                         &scratch.def_block,
                         &scratch.fused_skip,
+                        &scratch.select_flags,
                         &mut overflow_trap_label,
                         &mut scratch.tmp_copies,
                         &mut scratch.resolved,
@@ -1872,6 +1894,7 @@ pub fn emit_arm64_with_mode(
                 &scratch.def_inst,
                 &scratch.def_block,
                 &scratch.fused_skip,
+                &scratch.select_flags,
                 &mut overflow_trap_label,
                 &mut scratch.tmp_copies,
                 &mut scratch.resolved,
@@ -2365,6 +2388,7 @@ fn emit_arm64_inst(
     def_inst: &[u32],
     def_block: &[u32],
     fused_skip: &[bool],
+    select_flags: &[Option<Cond>],
     overflow_trap_label: &mut Option<Label>,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
@@ -2990,6 +3014,9 @@ fn emit_arm64_inst(
         }
         Op::ICmp(cc, a, b) => {
             emit_arm64_cmp_operands(func, locs, frame, cfg, a, b, const_ints, buf);
+            if select_flags[inst.dst.0 as usize].is_some() {
+                return;
+            }
             let rd = dst_gp_reg(dst_loc, S0);
             Arm64Enc::new(buf).cset(false, rd, icmp_to_arm64(cc));
             store_if_spilled_gp(dst_loc, rd, frame, buf);
@@ -3071,6 +3098,26 @@ fn emit_arm64_inst(
                 e.fmov(dst_f64, fd, fa);
             }
             store_if_spilled_fp(dst_loc, fd, dst_f64, frame, buf);
+        }
+        Op::BitCast(a) => {
+            let src_ty = func.val_ty(a);
+            match (src_ty, inst.ty) {
+                (IrType::I32, IrType::F32) | (IrType::I64, IrType::F64) => {
+                    let is_64 = inst.ty == IrType::F64;
+                    let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
+                    let fd = dst_fp_reg(dst_loc, FS0);
+                    Arm64Enc::new(buf).fmov_gp_to_fp(is_64, fd, ra);
+                    store_if_spilled_fp(dst_loc, fd, is_64, frame, buf);
+                }
+                (IrType::F32, IrType::I32) | (IrType::F64, IrType::I64) => {
+                    let is_64 = src_ty == IrType::F64;
+                    let fa = load_fp_reg(loc_of(a), FS0, is_64, frame, buf);
+                    let rd = dst_gp_reg(dst_loc, S0);
+                    Arm64Enc::new(buf).fmov_fp_to_gp(is_64, rd, fa);
+                    store_if_spilled_gp(dst_loc, rd, frame, buf);
+                }
+                _ => emit_arm64_move(dst_loc, loc_of(a), inst.ty, frame, cfg, buf),
+            }
         }
         Op::SlotAddr(slot) => {
             let off = frame.slot_offsets[slot.0 as usize];
@@ -4529,7 +4576,9 @@ fn emit_arm64_inst(
         Op::Select { cond, a, b } => {
             let is_64 = matches!(inst.ty, IrType::I64 | IrType::Ptr);
             let ci = cond.0 as usize;
-            let csel_cond = if cfg.addr_folding
+            let csel_cond = if let Some(cc) = select_flags[ci] {
+                cc
+            } else if cfg.addr_folding
                 && def_block[ci] == cur_bi
                 && fused_skip[def_inst[ci] as usize]
             {
@@ -4571,6 +4620,12 @@ fn emit_arm64_inst(
             let la = loc_of(a);
             let lb = loc_of(b);
             let fd = dst_fp_reg(dst_loc, FS0);
+            if let (Loc::Reg(rm), Loc::Reg(ra), Loc::Reg(rb), Loc::Reg(rd)) = (lm, la, lb, dst_loc) {
+                if rd == rm {
+                    Arm64Enc::new(buf).bsl_16b(fd, Fpr(ra.0), Fpr(rb.0));
+                    return;
+                }
+            }
             let fm = load_v128_reg(lm, FS0, frame, buf);
             let fa = load_v128_reg(la, FS1, frame, buf);
             Arm64Enc::new(buf).and_16b(FS0, fm, fa);

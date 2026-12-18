@@ -41,6 +41,7 @@ pub struct FnLoweringReport {
     pub code_bytes: u32,
     pub stack_bytes: u32,
     pub num_spills: u16,
+    pub has_calls: bool,
     pub peak_gp: u8,
     pub avail_gp: u8,
     pub peak_fp: u8,
@@ -222,6 +223,7 @@ pub fn build_fn_report(
         code_bytes,
         stack_bytes: frame.stack_size,
         num_spills: alloc.num_spills,
+        has_calls: has_calls(func),
         peak_gp,
         avail_gp: (target.gp_caller.len() + target.gp_callee.len()) as u8,
         peak_fp,
@@ -1068,7 +1070,8 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
     let Some(sig) = index.fns.get(fi) else {
         return;
     };
-    if !sig.contracts.needs_inspect()
+    let check_loops = !ast.loop_requirements.is_empty();
+    if (!sig.contracts.needs_inspect() && !check_loops)
         || sig.is_extern
         || sig.gpu_stage.is_some()
         || sig.body_span.start == sig.body_span.end
@@ -1079,7 +1082,7 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
     ensure_inline_callees(combined_src, index, fi, &typed.call_targets, opts, inline_irs, sc);
 
     sc.ir.clear();
-    sc.ir.record_meta = sig.contracts.needs_meta();
+    sc.ir.record_meta = sig.contracts.needs_meta() || check_loops;
     sc.lower.enable_avx2 = opts.use_avx2();
     sc.rodata.clear();
     sc.extra_funcs.clear();
@@ -1102,7 +1105,7 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
     );
 
     if opts.opt.inline {
-        pass_inline(&mut sc.ir, inline_irs);
+        crate::driver::inline_required(&mut sc.ir, inline_irs, index, diags);
     }
     run_ir_opts(&mut sc.ir, &opts.opt, &mut sc.opt);
 
@@ -1116,6 +1119,10 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
         &mut sc.ra,
         &mut sc.frame,
     );
+
+    if check_loops {
+        check_loop_contracts(ast, &sc.ir, &sc.alloc, diags);
+    }
 
     let code_bytes = if sig.contracts.max_bytes.is_some() {
         sc.code.clear();
@@ -1485,6 +1492,94 @@ pub fn format_hover_expr_insns(r: &FnLoweringReport, expr_span: Span) -> Option<
     Some(out)
 }
 
+/// Check `@requires(...)` contracts on loops directly against live IR and register allocation.
+pub fn check_loop_contracts(
+    ast: &AstArena,
+    func: &IrFunc,
+    alloc: &RegAllocation,
+    diags: &mut DiagBag,
+) {
+    use crate::ast::{LOOP_REQ_NO_CALLS, LOOP_REQ_NO_CHECKS, LOOP_REQ_NO_SPILLS};
+    if ast.loop_requirements.is_empty() || func.inst_meta.is_empty() {
+        return;
+    }
+    let mut reported = vec![0u8; ast.loop_requirements.len()];
+    for b in &func.blocks {
+        for ii in b.insts_range() {
+            let inst = func.insts[ii];
+            if matches!(inst.op, Op::Nop) {
+                continue;
+            }
+            let Some(&(span, orig)) = func.inst_meta.get(ii) else {
+                continue;
+            };
+            let is_call = matches!(
+                inst.op,
+                Op::Call { .. } | Op::CallRuntime { .. } | Op::CallIndirect { .. }
+            );
+            let is_check = matches!(orig, OriginTag::BoundsCheck | OriginTag::OverflowTrap);
+            let mut has_spill = inst.dst != crate::ir::ValueId::NONE
+                && matches!(alloc.loc(inst.dst), Loc::Spill(_));
+            if !has_spill && alloc.num_spills > 0 {
+                func.for_each_op_use(inst.op, |u| {
+                    if matches!(alloc.loc(u), Loc::Spill(_)) {
+                        has_spill = true;
+                    }
+                });
+            }
+            if !is_call && !is_check && !has_spill {
+                continue;
+            }
+            for (ri, &(sid, req_mask)) in ast.loop_requirements.iter().enumerate() {
+                let pending = req_mask & !reported[ri];
+                if pending == 0 {
+                    continue;
+                }
+                let lspan = ast.stmt(sid).span;
+                if span.file != lspan.file || span.start < lspan.start || span.start >= lspan.end {
+                    continue;
+                }
+                if (pending & LOOP_REQ_NO_CALLS) != 0 && is_call {
+                    reported[ri] |= LOOP_REQ_NO_CALLS;
+                    diags.error(
+                        span,
+                        "codegen.contract",
+                        "loop `@requires(no_calls)` violated: call survived lowering",
+                    );
+                }
+                if (pending & LOOP_REQ_NO_CHECKS) != 0 && is_check {
+                    reported[ri] |= LOOP_REQ_NO_CHECKS;
+                    diags.error(
+                        span,
+                        "codegen.contract",
+                        "loop `@requires(no_checks)` violated: runtime check survived lowering",
+                    );
+                }
+                if (pending & LOOP_REQ_NO_SPILLS) != 0 && has_spill {
+                    reported[ri] |= LOOP_REQ_NO_SPILLS;
+                    diags.error(
+                        span,
+                        "codegen.contract",
+                        "loop `@requires(no_spills)` violated: register spill in loop",
+                    );
+                }
+            }
+        }
+    }
+}
+
+fn has_calls(func: &IrFunc) -> bool {
+    func.blocks.iter().any(|b| {
+        matches!(b.term, crate::ir::Term::TailCall { .. })
+            || func.insts[b.insts_range()].iter().any(|i| {
+                matches!(
+                    i.op,
+                    Op::Call { .. } | Op::CallRuntime { .. } | Op::CallIndirect { .. }
+                )
+            })
+    })
+}
+
 pub fn check_codegen_contracts_fast(
     sig: &FnSig,
     fn_name: &str,
@@ -1494,6 +1589,13 @@ pub fn check_codegen_contracts_fast(
     diags: &mut DiagBag,
 ) {
     let c = sig.contracts;
+    if c.assert_no_calls && has_calls(func) {
+        diags.error(
+            sig.header_span,
+            "codegen.contract",
+            format!("`@requires(no_calls)` violated in `{fn_name}`: call survived lowering"),
+        );
+    }
     if c.assert_no_spills && alloc.num_spills > 0 {
         let mut seen = vec![false; alloc.num_spills as usize];
         let mut names = String::new();
@@ -1579,6 +1681,13 @@ pub fn check_codegen_contracts_fast(
 
 pub fn check_codegen_contracts(sig: &FnSig, r: &FnLoweringReport, diags: &mut DiagBag) {
     let c = sig.contracts;
+    if c.assert_no_calls && r.has_calls {
+        diags.error(
+            sig.header_span,
+            "codegen.contract",
+            format!("`@requires(no_calls)` violated in `{}`: call survived lowering", r.name),
+        );
+    }
     if c.assert_no_spills && r.num_spills > 0 {
         let mut names = String::new();
         for (i, (_, vname)) in r.spilled_vars.iter().take(6).enumerate() {

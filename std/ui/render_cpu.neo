@@ -2,6 +2,8 @@
 # For `dirty_cnt < 256`: strictly single-threaded (zero thread-pool wakeup overhead).
 # For larger updates, split by estimated work into four disjoint row bands with 4 KiB scratch per worker.
 
+use packed
+use search
 use ui.schema
 use ui.sdf
 use ui.tiles
@@ -17,8 +19,7 @@ struct CpuRenderer:
 
 fn cpu_renderer_new(w: u32, h: u32, bg: u32) -> CpuRenderer:
     mut pixels = Vec[u32]()
-    total = (w as u64) * (h as u64)
-    pixels.resize(total, bg)
+    pixels.resize(mul_wide(w, h), bg)
     mut par_tiles = Vec[u32]()
     par_tiles.resize(4096, bg)
     return CpuRenderer(
@@ -34,12 +35,11 @@ fn cpu_renderer_resize(mut r: CpuRenderer, w: u32, h: u32):
         return
     r.width = w
     r.height = h
-    total = (w as u64) * (h as u64)
+    total = mul_wide(w, h)
     if r.pixels.len < total:
         r.pixels.resize(total, r.bg)
 
-# NEON SIMD ClearType RGB subpixel glyph blend into the 32x32 L1d scratch tile.
-# Bit-exact for cov == 0 (tr = dr*255 + 127 => (tr + 1 + (tr>>8)) >> 8 == dr for all dr in 0..255).
+# Subpixel RGB glyph blend into the 32x32 scratch tile.
 fn cpu_blend_glyph_tile(
     tile: mut [u32],
     atlas: [u32],
@@ -60,47 +60,28 @@ fn cpu_blend_glyph_tile(
     ay0 = ((pmeta >> 16) & 0xFFFF) as i32
     span_w = (lx1 - lx0) as i64
     sx_start = (tile_x0 as i32) + lx0 - gx0
-    if ((pcol >> 24) & 0xFF) == 255:
-        fr = (pcol >> 16) & 0xFF
-        fg_c = (pcol >> 8) & 0xFF
-        fb = pcol & 0xFF
-        mut ly = ly0
-        loop ly < ly1:
+    alpha = pcol >> 24
+    if alpha == 0:
+        return
+    if alpha == 255:
+        loop ly in ly0..ly1:
             sy = (tile_y0 as i32) + ly - gy0
             at_base = ((ay0 + sy) * 512 + ax0 + sx_start) as i64
             tile_base = (((ly as u32) << 5) + (lx0 as u32)) as i64
             simd loop x in 0..span_w:
                 cov = atlas[at_base + x]
                 dst = tile[tile_base + x]
-                cr = (cov >> 16) & 0xFF
-                cg = (cov >> 8) & 0xFF
-                cb = cov & 0xFF
-                dr = (dst >> 16) & 0xFF
-                dg = (dst >> 8) & 0xFF
-                db = dst & 0xFF
-                tr = dr * (255 - cr) + fr * cr + 127
-                tg = dg * (255 - cg) + fg_c * cg + 127
-                tb = db * (255 - cb) + fb * cb + 127
-                or_u = (tr + 1 + (tr >> 8)) >> 8
-                og_u = (tg + 1 + (tg >> 8)) >> 8
-                ob_u = (tb + 1 + (tb >> 8)) >> 8
-                tile[tile_base + x] = 0xFF000000 | (or_u << 16) | (og_u << 8) | ob_u
-            ly += 1
+                tile[tile_base + x] = mix_bytes(dst, pcol, cov) | 0xFF000000
     else:
-        mut ly = ly0
-        loop ly < ly1:
+        loop ly in ly0..ly1:
             sy = (tile_y0 as i32) + ly - gy0
-            at_row = (ay0 + sy) * 512 + ax0
-            row_off = (ly as u32) << 5
-            mut lx = lx0
-            loop lx < lx1:
-                sx = (tile_x0 as i32) + lx - gx0
-                cov = atlas[(at_row + sx) as u64]
+            at_base = ((ay0 + sy) * 512 + ax0 + sx_start) as i64
+            tile_base = (((ly as u32) << 5) + (lx0 as u32)) as i64
+            loop x in 0..span_w:
+                cov = atlas[at_base + x]
                 if cov != 0:
-                    idx = (row_off + (lx as u32)) as u64
+                    idx = tile_base + x
                     tile[idx] = blend_subpixel_u32(tile[idx], pcol, cov)
-                lx += 1
-            ly += 1
 
 # Vectorized NEON scanline helper for borderless uniform-radius rounded rects (4 pixels/iter in f32x4).
 # Branchless: when a == 0, (sr*0 + dr*1 + 0.5) as u32 == dr; when a == 1, == sr.
@@ -158,7 +139,7 @@ fn cpu_shade_rrect_span_simd(
         or_c = (sr * a + dr * inv_a + half) as u32
         og_c = (sg * a + dg * inv_a + half) as u32
         ob_c = (sb * a + db * inv_a + half) as u32
-        tile[base + i] = alpha_ff | ((or_c & mask_ff) << sh16) | ((og_c & mask_ff) << sh8) | (ob_c & mask_ff)
+        tile[base + i] = alpha_ff | (or_c << sh16) | (og_c << sh8) | ob_c
 
 # Vectorized NEON scanline helper for bordered uniform-radius rounded rects (4 pixels/iter in f32x4).
 fn cpu_shade_rrect_border_span_simd(
@@ -214,10 +195,10 @@ fn cpu_shade_rrect_border_span_simd(
         inside = min(max(qx, qy), z0)
         dist = outside + inside - r
         cov = clamp(half - dist, z0, one)
-        in_b = dist > neg_pbw
         raw_ic = clamp(half - (dist + pbw), z0, one)
-        ic = select(in_b, raw_ic, cov)
-        bc = select(in_b, clamp(cov - raw_ic, z0, one), z0)
+        ic = select(dist > neg_pbw, raw_ic, cov)
+        # Outside the border ic == cov; for nonnegative width 0 <= ic <= cov.
+        bc = cov - ic
         dst = tile[base + i]
         dr = ((dst >> sh16) & mask_ff) as f32
         dg = ((dst >> sh8) & mask_ff) as f32
@@ -232,9 +213,9 @@ fn cpu_shade_rrect_border_span_simd(
         or_c = (br * a2 + mr * inv2 + half) as u32
         og_c = (bg_c * a2 + mg * inv2 + half) as u32
         ob_c = (bb * a2 + mb * inv2 + half) as u32
-        tile[base + i] = alpha_ff | ((or_c & mask_ff) << sh16) | ((og_c & mask_ff) << sh8) | (ob_c & mask_ff)
+        tile[base + i] = alpha_ff | (or_c << sh16) | (og_c << sh8) | ob_c
 
-# Rasterizes a rounded rectangle (with 2-zone SIMD solid-interior split & NEON edge spans) into the 32x32 scratch tile.
+# Rasterizes a rounded rectangle with two solid-interior zones and antialiased edges.
 fn cpu_raster_rounded_rect_tile(
     tile: mut [u32],
     lbox: u32,
@@ -254,231 +235,107 @@ fn cpu_raster_rounded_rect_tile(
     ly1 = ((lbox >> 24) & 0xFF) as i32
     tile_x0 = tile_xy & 0xFFFF
     tile_y0 = (tile_xy >> 16) & 0xFFFF
-    r0 = pradii & 0xFF
-    r1 = (pradii >> 8) & 0xFF
-    r2 = (pradii >> 16) & 0xFF
-    r3 = (pradii >> 24) & 0xFF
-    uniform_r = (r0 == r1) && (r0 == r2) && (r0 == r3)
-    mut r_max_u = r0
-    if r1 > r_max_u:
-        r_max_u = r1
-    if r2 > r_max_u:
-        r_max_u = r2
-    if r3 > r_max_u:
-        r_max_u = r3
+    tx_i = tile_x0 as i32
+    ty_i = tile_y0 as i32
+    uniform_r = (pradii >> 8) == (pradii & 0xFFFFFF)
+    r_max_u = max(max(pradii & 255, (pradii >> 8) & 255), max((pradii >> 16) & 255, pradii >> 24))
 
     hx = pw * 0.5
     hy = ph * 0.5
     cx = px + hx
     cy = py + hy
-    mut r_eff = r_max_u as f32
-    max_r = min_f32(hx, hy)
-    if r_eff > max_r:
-        r_eff = max_r
+    r = min_f32(r_max_u as f32, min_f32(hx, hy))
+    mut ax0: i32 = 0
+    mut ax1: i32 = 0
+    mut ay0: i32 = 0
+    mut ay1: i32 = 0
+    mut bx0: i32 = 0
+    mut bx1: i32 = 0
+    mut by0: i32 = 0
+    mut by1: i32 = 0
+    if (pcol >> 24) == 255:
+        edge = pbw + 1.0
+        corner = r + edge
+        a_l = px + corner
+        a_r = px + pw - corner
+        a_t = py + edge
+        a_b = py + ph - edge
+        if a_r > a_l && a_b > a_t:
+            li = a_l as i32
+            ri = a_r as i32
+            ti = a_t as i32
+            bi = a_b as i32
+            ax0 = max(select((li as f32) + 0.5 < a_l, li + 1, li) - tx_i, lx0)
+            ax1 = min(select((ri as f32) + 0.5 > a_r, ri, ri + 1) - tx_i, lx1)
+            ay0 = max(select((ti as f32) + 0.5 < a_t, ti + 1, ti) - ty_i, ly0)
+            ay1 = select(ax1 > ax0, min(select((bi as f32) + 0.5 > a_b, bi, bi + 1) - ty_i, ly1), ay0)
+        b_l = px + edge
+        b_r = px + pw - edge
+        b_t = py + corner
+        b_b = py + ph - corner
+        if b_r > b_l && b_b > b_t:
+            li = b_l as i32
+            ri = b_r as i32
+            ti = b_t as i32
+            bi = b_b as i32
+            bx0 = max(select((li as f32) + 0.5 < b_l, li + 1, li) - tx_i, lx0)
+            bx1 = min(select((ri as f32) + 0.5 > b_r, ri, ri + 1) - tx_i, lx1)
+            by0 = max(select((ti as f32) + 0.5 < b_t, ti + 1, ti) - ty_i, ly0)
+            by1 = select(bx1 > bx0, min(select((bi as f32) + 0.5 > b_b, bi, bi + 1) - ty_i, ly1), by0)
 
-    # Compute two-zone solid interior bounds for opaque fills:
-    #   Zone A (corner-inset): x in [px + r + pbw + 1, px + pw - r - pbw - 1], y in [py + pbw + 1, py + ph - pbw - 1]
-    #   Zone B (mid-vertical): x in [px + pbw + 1, px + pw - pbw - 1], y in [py + r + pbw + 1, py + ph - r - pbw - 1]
-    mut has_solid = false
-    mut sx0 = lx1
-    mut sx1 = lx0
-    mut sy0 = ly1
-    mut sy1 = ly0
-    mut has_mid = false
-    mut mx0 = lx1
-    mut mx1 = lx0
-    mut my0 = ly1
-    mut my1 = ly0
-    if ((pcol >> 24) & 0xFF) == 255:
-        edge_in = pbw + 1.0
-        corner_in = r_eff + edge_in
-        # Zone A (corner-inset horizontal span, full interior height)
-        a_min_x = px + corner_in
-        a_max_x = px + pw - corner_in
-        a_min_y = py + edge_in
-        a_max_y = py + ph - edge_in
-        if a_max_x > a_min_x && a_max_y > a_min_y:
-            mut ix0 = a_min_x as i32
-            if (ix0 as f32) + 0.5 < a_min_x:
-                ix0 += 1
-            mut iy0 = a_min_y as i32
-            if (iy0 as f32) + 0.5 < a_min_y:
-                iy0 += 1
-            mut ix1 = (a_max_x as i32) + 1
-            if ((ix1 - 1) as f32) + 0.5 > a_max_x:
-                ix1 -= 1
-            mut iy1 = (a_max_y as i32) + 1
-            if ((iy1 - 1) as f32) + 0.5 > a_max_y:
-                iy1 -= 1
-            sx0 = ix0 - (tile_x0 as i32)
-            sy0 = iy0 - (tile_y0 as i32)
-            sx1 = ix1 - (tile_x0 as i32)
-            sy1 = iy1 - (tile_y0 as i32)
-            if sx0 < lx0:
-                sx0 = lx0
-            if sy0 < ly0:
-                sy0 = ly0
-            if sx1 > lx1:
-                sx1 = lx1
-            if sy1 > ly1:
-                sy1 = ly1
-            if sx1 > sx0 && sy1 > sy0:
-                has_solid = true
-
-        # Zone B (full-width interior between top and bottom corner radii)
-        b_min_x = px + edge_in
-        b_max_x = px + pw - edge_in
-        b_min_y = py + corner_in
-        b_max_y = py + ph - corner_in
-        if b_max_x > b_min_x && b_max_y > b_min_y:
-            mut ix0 = b_min_x as i32
-            if (ix0 as f32) + 0.5 < b_min_x:
-                ix0 += 1
-            mut iy0 = b_min_y as i32
-            if (iy0 as f32) + 0.5 < b_min_y:
-                iy0 += 1
-            mut ix1 = (b_max_x as i32) + 1
-            if ((ix1 - 1) as f32) + 0.5 > b_max_x:
-                ix1 -= 1
-            mut iy1 = (b_max_y as i32) + 1
-            if ((iy1 - 1) as f32) + 0.5 > b_max_y:
-                iy1 -= 1
-            mx0 = ix0 - (tile_x0 as i32)
-            my0 = iy0 - (tile_y0 as i32)
-            mx1 = ix1 - (tile_x0 as i32)
-            my1 = iy1 - (tile_y0 as i32)
-            if mx0 < lx0:
-                mx0 = lx0
-            if my0 < ly0:
-                my0 = ly0
-            if mx1 > lx1:
-                mx1 = lx1
-            if my1 > ly1:
-                my1 = ly1
-            if mx1 > mx0 && my1 > my0:
-                has_mid = true
-
-    mut ly = ly0
-    loop ly < ly1:
-        row_off = (ly as u32) << 5
-        mut cur_sx0 = lx1
-        mut cur_sx1 = lx0
-        if has_mid && ly >= my0 && ly < my1:
-            cur_sx0 = mx0
-            cur_sx1 = mx1
-        else if has_solid && ly >= sy0 && ly < sy1:
-            cur_sx0 = sx0
-            cur_sx1 = sx1
-
-        if cur_sx1 > cur_sx0:
-            if cur_sx0 > lx0 || cur_sx1 < lx1:
-                fy = ((tile_y0 as i32) + ly) as f32 + 0.5
-                if uniform_r:
-                    if pbw <= 0.0:
-                        if cur_sx0 > lx0:
-                            cpu_shade_rrect_span_simd(tile, row_off, lx0, cur_sx0, tile_x0, fy, cx, cy, hx, hy, r_eff, pcol)
-                        if cur_sx1 < lx1:
-                            cpu_shade_rrect_span_simd(tile, row_off, cur_sx1, lx1, tile_x0, fy, cx, cy, hx, hy, r_eff, pcol)
-                    else:
-                        if cur_sx0 > lx0:
-                            cpu_shade_rrect_border_span_simd(tile, row_off, lx0, cur_sx0, tile_x0, fy, cx, cy, hx, hy, r_eff, pcol, pbcol, pbw)
-                        if cur_sx1 < lx1:
-                            cpu_shade_rrect_border_span_simd(tile, row_off, cur_sx1, lx1, tile_x0, fy, cx, cy, hx, hy, r_eff, pcol, pbcol, pbw)
-                else:
-                    mut lx = lx0
-                    loop lx < cur_sx0:
-                        fx = ((tile_x0 as i32) + lx) as f32 + 0.5
-                        idx = (row_off + (lx as u32)) as u64
-                        tile[idx] = shade_rounded_rect(tile[idx], fx, fy, px, py, pw, ph, pcol, pbcol, pbw, pradii)
-                        lx += 1
-                    lx = cur_sx1
-                    loop lx < lx1:
-                        fx = ((tile_x0 as i32) + lx) as f32 + 0.5
-                        idx = (row_off + (lx as u32)) as u64
-                        tile[idx] = shade_rounded_rect(tile[idx], fx, fy, px, py, pw, ph, pcol, pbcol, pbw, pradii)
-                        lx += 1
-            base = (row_off + (cur_sx0 as u32)) as i64
-            span_w = (cur_sx1 - cur_sx0) as i64
-            simd loop x in 0..span_w:
-                tile[base + x] = pcol
+    loop ly in ly0..ly1:
+        row = (ly as u32) << 5
+        mut left = lx1
+        mut right = lx1
+        if ly >= by0 && ly < by1:
+            left = bx0
+            right = bx1
+        else if ly >= ay0 && ly < ay1:
+            left = ax0
+            right = ax1
+        if left < right:
+            base = (row +% (left as u32)) as i64
+            width = (right -% left) as i64
+            simd loop i in 0..width:
+                tile[base + i] = pcol
+        if left == lx0 && right == lx1:
+            continue
+        fy = (ty_i +% ly) as f32 + 0.5
+        if !uniform_r:
+            loop lx in lx0..left:
+                fx = (tx_i + lx) as f32 + 0.5
+                idx = (row + (lx as u32)) as u64
+                tile[idx] = shade_rounded_rect(tile[idx], fx, fy, px, py, pw, ph, pcol, pbcol, pbw, pradii)
+            loop lx in right..lx1:
+                fx = (tx_i + lx) as f32 + 0.5
+                idx = (row + (lx as u32)) as u64
+                tile[idx] = shade_rounded_rect(tile[idx], fx, fy, px, py, pw, ph, pcol, pbcol, pbw, pradii)
+        else if pbw <= 0.0:
+            if left > lx0:
+                cpu_shade_rrect_span_simd(tile, row, lx0, left, tile_x0, fy, cx, cy, hx, hy, r, pcol)
+            if right < lx1:
+                cpu_shade_rrect_span_simd(tile, row, right, lx1, tile_x0, fy, cx, cy, hx, hy, r, pcol)
         else:
-            fy = ((tile_y0 as i32) + ly) as f32 + 0.5
-            if uniform_r:
-                if pbw <= 0.0:
-                    cpu_shade_rrect_span_simd(tile, row_off, lx0, lx1, tile_x0, fy, cx, cy, hx, hy, r_eff, pcol)
-                else:
-                    cpu_shade_rrect_border_span_simd(tile, row_off, lx0, lx1, tile_x0, fy, cx, cy, hx, hy, r_eff, pcol, pbcol, pbw)
-            else:
-                mut lx = lx0
-                loop lx < lx1:
-                    fx = ((tile_x0 as i32) + lx) as f32 + 0.5
-                    idx = (row_off + (lx as u32)) as u64
-                    tile[idx] = shade_rounded_rect(tile[idx], fx, fy, px, py, pw, ph, pcol, pbcol, pbw, pradii)
-                    lx += 1
-        ly += 1
+            if left > lx0:
+                cpu_shade_rrect_border_span_simd(tile, row, lx0, left, tile_x0, fy, cx, cy, hx, hy, r, pcol, pbcol, pbw)
+            if right < lx1:
+                cpu_shade_rrect_border_span_simd(tile, row, right, lx1, tile_x0, fy, cx, cy, hx, hy, r, pcol, pbcol, pbw)
 
 # Rasterizes dirty tiles without a glyph atlas.
 fn cpu_render_dirty_tiles(mut r: CpuRenderer, g: TileGrid, prims: Table[UiPrim]) -> u32:
     empty: [u32, 0] = []
     return cpu_render_dirty_tiles_with_atlas(mut r, g, prims, empty.as_slice())
 
-fn fill_rows_small(dp_in: Ptr[u32], stride_bytes: u64, cw: u32, rows: u32, col: u32):
+# Outlined cold partial-tile row helpers to keep dynamic-width dispatch out of hot tile loops.
+@requires(no_calls, no_spills, no_checks)
+fn cpu_fill_rows(dst: Ptr[u32], stride: u32, cw: u32, rows: u32, col: u32):
     unsafe:
-        mut dp = dp_in
-        bytes = (cw as u64) << 2
-        if bytes >= 16:
-            tail = bytes -% 16
-            @nonzero
-            loop _ in 0..rows:
-                mut off: u64 = 0
-                loop off < tail:
-                    dp.byte_add(off).fill(col, 4)
-                    off = off +% 16
-                dp.byte_add(tail).fill(col, 4)
-                dp = dp.byte_add(stride_bytes)
-        else if bytes >= 8:
-            tail = bytes -% 8
-            @nonzero
-            loop _ in 0..rows:
-                dp.fill(col, 2)
-                dp.byte_add(tail).fill(col, 2)
-                dp = dp.byte_add(stride_bytes)
-        else:
-            @nonzero
-            loop _ in 0..rows:
-                dp.fill(col, 1)
-                dp = dp.byte_add(stride_bytes)
+        dst.fill_rows(col, cw, rows, stride)
 
-fn copy_rows_small_strided(dp_in: Ptr[u32], sp_in: Ptr[u32], dst_stride: u64, src_stride: u64, cw: u32, rows: u32):
+@requires(no_calls, no_spills, no_checks)
+fn cpu_copy_rows(dst: Ptr[u32], src: Ptr[u32], dst_stride: u32, src_stride: u32, cw: u32, rows: u32):
     unsafe:
-        mut dp = dp_in
-        mut sp = sp_in
-        bytes = (cw as u64) << 2
-        if bytes >= 16:
-            tail = bytes -% 16
-            @nonzero
-            loop _ in 0..rows:
-                mut off: u64 = 0
-                loop off < tail:
-                    dp.byte_add(off).copy_from(sp.byte_add(off), 4)
-                    off = off +% 16
-                dp.byte_add(tail).copy_from(sp.byte_add(tail), 4)
-                dp = dp.byte_add(dst_stride)
-                sp = sp.byte_add(src_stride)
-        else if bytes >= 8:
-            tail = bytes -% 8
-            @nonzero
-            loop _ in 0..rows:
-                dp.copy_from(sp, 2)
-                dp.byte_add(tail).copy_from(sp.byte_add(tail), 2)
-                dp = dp.byte_add(dst_stride)
-                sp = sp.byte_add(src_stride)
-        else:
-            @nonzero
-            loop _ in 0..rows:
-                dp.copy_from(sp, 1)
-                dp = dp.byte_add(dst_stride)
-                sp = sp.byte_add(src_stride)
+        dst.copy_rows_from(src, cw, rows, dst_stride, src_stride)
 
 @inline
 fn clamp_tile_box(
@@ -515,15 +372,23 @@ fn cpu_overlay_debug_damage(tile: mut [u32], heat: u32):
         return
     hcol = heat_map_color(heat)
     border_col = hcol | 0xFF000000
-    mut k: u64 = 0
-    loop k < 1024:
-        tile[k] = blend_over_u32(tile[k], hcol, 1.0)
-        k += 1
-    mut border_i: u64 = 0
-    loop border_i < 32:
-        tile[border_i] = border_col
-        tile[border_i << 5] = border_col
-        border_i += 1
+    # Nonzero heat always has alpha in 80..160. Match blend_over_u32's
+    # arithmetic order, but do the constant half of each blend only once.
+    a = ((hcol >> 24) as f32) * (1.0 / 255.0)
+    inv = 1.0 - a
+    sr = (((hcol >> 16) & 255) as f32) * a
+    sg = (((hcol >> 8) & 255) as f32) * a
+    sb = ((hcol & 255) as f32) * a
+    simd loop k in 32..1024:
+        dst = tile[k]
+        r = (sr + (((dst >> 16) & 255) as f32) * inv + 0.5) as u32
+        g = (sg + (((dst >> 8) & 255) as f32) * inv + 0.5) as u32
+        b = (sb + ((dst & 255) as f32) * inv + 0.5) as u32
+        tile[k] = 0xFF000000 | (r << 16) | (g << 8) | b
+    simd loop x in 0..32:
+        tile[x] = border_col
+    loop y in 1..32:
+        tile[y << 5] = border_col
 
 # Inner per-tile primitive loop (kept separate from band loop so neither spills the other's live state).
 fn cpu_raster_tile_prims(
@@ -582,7 +447,7 @@ fn cpu_raster_tile_prims(
                         if rw == 32:
                             rp.fill_rows(pcol, 32, rh, 32)
                         else:
-                            fill_rows_small(rp, 128, rw, rh, pcol)
+                            cpu_fill_rows(rp, 32, rw, rh, pcol)
                     continue
 
             lx0, ly0, lx1, ly1 = clamp_tile_box((px - 1.0) as i32, (py - 1.0) as i32, (px + pw + 1.0) as i32, (py + ph + 1.0) as i32, tx0_i, ty0_i, pflags, prims, pi)
@@ -590,18 +455,6 @@ fn cpu_raster_tile_prims(
                 lbox = (lx0 as u32) | ((ly0 as u32) << 8) | ((lx1 as u32) << 16) | ((ly1 as u32) << 24)
                 pbcol = prims.border_color.get_unchecked(pi)
                 cpu_raster_rounded_rect_tile(tile, lbox, tile_xy, px, py, pw, ph, pcol, pbcol, pbw, pradii)
-
-# Normal damage extraction visits set bits in order. Debug heat tiles may be appended out of order.
-fn cpu_dirty_start(ids: [u32], key: u32) -> u64:
-    mut lo: u64 = 0
-    mut hi = ids.len
-    loop lo < hi:
-        mid = (lo +% hi) >> 1
-        if ids[mid] < key:
-            lo = mid +% 1
-        else:
-            hi = mid
-    return lo
 
 # Horizontal tile-row band rasterizer (`ty in [band_ty0, band_ty1)`).
 # `out` is the disjoint framebuffer slice starting at pixel row `band_ty0 * 32` with height `band_h`.
@@ -621,21 +474,32 @@ fn cpu_render_tile_band(
     cols = g.cols
     if g.dirty_list.len == 0 || cols == 0 || band_ty0 >= band_ty1:
         return
-    if tile.len < 1024 || out.len < mul_wide(w_u32, band_h):
-        return
-    band_rows = band_ty1 -% band_ty0
-    stride_bytes = (w_u32 as u64) << 2
     ids = g.dirty_list.as_slice()
     mut first: u64 = 0
     mut last = ids.len
     if !debug_dmg:
         if band_ty0 != 0:
-            first = cpu_dirty_start(ids, band_ty0 * cols)
+            first = lower_bound(ids, band_ty0 * cols)
         if band_ty1 < g.rows:
-            last = cpu_dirty_start(ids, band_ty1 * cols)
+            last = lower_bound(ids, band_ty1 * cols)
+    cpu_render_tile_range(out, tile, w_u32, band_h, band_ty0, band_ty1, bg, debug_dmg, g, prims, atlas, ids[first..last])
+
+# Workers get the already partitioned dirty list. Debug lists may be unsorted;
+# in that case every worker scans all IDs and filters by its own row range.
+fn cpu_render_tile_range(
+    out: mut [u32], tile: mut [u32], w_u32: u32, band_h: u32,
+    band_ty0: u32, band_ty1: u32, bg: u32, debug_dmg: bool,
+    g: TileGrid, prims: Table[UiPrim], atlas: [u32], ids: [u32],
+):
+    cols = g.cols
+    if ids.len == 0 || cols == 0 || band_ty0 >= band_ty1:
+        return
+    if tile.len < 1024 || out.len < mul_wide(w_u32, band_h):
+        return
+    band_rows = band_ty1 -% band_ty0
     unsafe:
         out_ptr = out.as_mut_ptr()
-        loop tidx in ids[first..last]:
+        loop tidx in ids:
             ty, tx = divmod_unchecked(tidx, cols)
             rel_ty = ty -% band_ty0
             if rel_ty >= band_rows:
@@ -679,7 +543,7 @@ fn cpu_render_tile_band(
                     dp.stream_fill_rows(clear_col, 32, ch, w_u32)
                 else:
                     @cold
-                    fill_rows_small(dp, stride_bytes, cw, ch, clear_col)
+                    cpu_fill_rows(dp, w_u32, cw, ch, clear_col)
                 continue
 
             tile_ptr = tile.as_mut_ptr()
@@ -695,7 +559,7 @@ fn cpu_render_tile_band(
                 dp.stream_copy_rows_from(tile_ptr, 32, ch, w_u32, 32)
             else:
                 @cold
-                copy_rows_small_strided(dp, tile_ptr, stride_bytes, 128, cw, ch)
+                cpu_copy_rows(dp, tile_ptr, w_u32, 32, cw, ch)
 
         simd_stream_fence()
 
@@ -715,12 +579,11 @@ fn cpu_band_cut(g: TileGrid, quarter: u32, low: u32, debug: bool) -> u32:
     mut hi = g.dirty_list.len
     target = ((hi + g.tile_prims.len) * (quarter as u64)) >> 2
     loop lo < hi:
-        mid = (lo + hi) >> 1
+        mid = lo +% ((hi -% lo) >> 1)
         tile = g.dirty_list[mid] as u64
-        if mid + (g.tile_offs[tile] as u64) < target:
-            lo = mid + 1
-        else:
-            hi = mid
+        below = mid + (g.tile_offs[tile] as u64) < target
+        lo = select(below, mid +% 1, lo)
+        hi = select(below, hi, mid)
     if lo == g.dirty_list.len:
         lo -= 1
     row = (g.dirty_list[lo] + (g.cols >> 1)) / g.cols
@@ -729,39 +592,56 @@ fn cpu_band_cut(g: TileGrid, quarter: u32, low: u32, debug: bool) -> u32:
 # The destination persists across frames; workers finish before the caller presents it.
 fn cpu_render_into(out: mut [u32], scratch: mut [u32], bg: u32, g: TileGrid, prims: Table[UiPrim], atlas: [u32]) -> u32:
     dirty_cnt = g.dirty_list.len
-    if dirty_cnt == 0:
+    if dirty_cnt == 0 || g.cols == 0:
         return 0
     w_u32 = g.width
     h_u32 = g.height
-    assert(out.len >= (w_u32 as u64) * (h_u32 as u64))
+    assert(out.len >= mul_wide(w_u32, h_u32))
     debug_dmg = ui_debug_damage()
     if dirty_cnt < CPU_PAR_TILE_THRESHOLD || g.rows < 4:
-        cpu_render_tile_band(out, scratch, w_u32, h_u32, 0, g.rows, bg, debug_dmg, g, prims, atlas)
+        cpu_render_tile_range(out, scratch, w_u32, h_u32, 0, g.rows, bg, debug_dmg, g, prims, atlas, g.dirty_list.as_slice())
     else:
-        # Split framebuffer into 4 disjoint horizontal tile-row bands using safe `split_at` (zero unsafe).
-        ty1 = cpu_band_cut(g, 1, 1, debug_dmg)
-        ty2 = cpu_band_cut(g, 2, ty1 + 1, debug_dmg)
-        ty3 = cpu_band_cut(g, 3, ty2 + 1, debug_dmg)
-        row_px = (w_u32 as u64) * 32
-        top, bot = out.split_at((ty2 as u64) * row_px)
-        b0, b1 = top.split_at((ty1 as u64) * row_px)
-        b2, b3 = bot.split_at(((ty3 - ty2) as u64) * row_px)
-        h0 = ty1 << 5
-        h1 = (ty2 - ty1) << 5
-        h2 = (ty3 - ty2) << 5
-        h3 = h_u32 - (ty3 << 5)
-
-        pt_top, pt_bot = scratch.split_at(2048)
-        t0, t1 = pt_top.split_at(1024)
-        t2, t3 = pt_bot.split_at(1024)
-
-        parallel:
-            cpu_render_tile_band(b0, t0, w_u32, h0, 0, ty1, bg, debug_dmg, g, prims, atlas)
-            cpu_render_tile_band(b1, t1, w_u32, h1, ty1, ty2, bg, debug_dmg, g, prims, atlas)
-            cpu_render_tile_band(b2, t2, w_u32, h2, ty2, ty3, bg, debug_dmg, g, prims, atlas)
-            cpu_render_tile_band(b3, t3, w_u32, h3, ty3, g.rows, bg, debug_dmg, g, prims, atlas)
-
+        cpu_render_parallel(out, scratch, bg, g, prims, atlas, debug_dmg)
     return dirty_cnt as u32
+
+# Keep the worker captures and split descriptors out of the common serial frame.
+fn cpu_render_parallel(out: mut [u32], scratch: mut [u32], bg: u32, g: TileGrid, prims: Table[UiPrim], atlas: [u32], debug: bool):
+    w = g.width
+    ty1 = cpu_band_cut(g, 1, 1, debug)
+    ty2 = cpu_band_cut(g, 2, ty1 + 1, debug)
+    ty3 = cpu_band_cut(g, 3, ty2 + 1, debug)
+    row_px = (w as u64) << 5
+    top, bot = out.split_at((ty2 as u64) * row_px)
+    b0, b1 = top.split_at((ty1 as u64) * row_px)
+    b2, b3 = bot.split_at(((ty3 - ty2) as u64) * row_px)
+    h0 = ty1 << 5
+    h1 = (ty2 - ty1) << 5
+    h2 = (ty3 - ty2) << 5
+    h3 = g.height - (ty3 << 5)
+
+    pt_top, pt_bot = scratch.split_at(2048)
+    t0, t1 = pt_top.split_at(1024)
+    t2, t3 = pt_bot.split_at(1024)
+
+    # Share the three lower bounds between workers. Unsorted debug IDs must
+    # instead be scanned in full by each worker and filtered by tile row.
+    ids = g.dirty_list.as_slice()
+    mut i1 = ids.len
+    mut i2 = ids.len
+    mut i3 = ids.len
+    if !debug:
+        i1 = lower_bound(ids, ty1 * g.cols)
+        i2 = lower_bound(ids, ty2 * g.cols)
+        i3 = lower_bound(ids, ty3 * g.cols)
+    ids0 = ids[0..i1]
+    ids1 = ids[select(debug, 0 as u64, i1)..i2]
+    ids2 = ids[select(debug, 0 as u64, i2)..i3]
+    ids3 = ids[select(debug, 0 as u64, i3)..ids.len]
+    parallel:
+        cpu_render_tile_range(b0, t0, w, h0, 0, ty1, bg, debug, g, prims, atlas, ids0)
+        cpu_render_tile_range(b1, t1, w, h1, ty1, ty2, bg, debug, g, prims, atlas, ids1)
+        cpu_render_tile_range(b2, t2, w, h2, ty2, ty3, bg, debug, g, prims, atlas, ids2)
+        cpu_render_tile_range(b3, t3, w, h3, ty3, g.rows, bg, debug, g, prims, atlas, ids3)
 
 # Copies ONLY dirty 32x32 tiles from `src` to `dst` (e.g. persistent IOSurface framebuffer).
 # O(D * 4 KiB) instead of O(W * H * 4 B) full-screen blit.
@@ -777,7 +657,6 @@ fn cpu_copy_dirty_tiles(dst: mut [u32], src: [u32], g: TileGrid):
     unsafe:
         dst_base = dst.as_mut_ptr()
         src_base = src.as_ptr()
-        stride_bytes = (w as u64) << 2
         loop tidx in g.dirty_list.as_slice():
             ty, tx = divmod_unchecked(tidx, cols)
             x0 = tx << 5
@@ -793,5 +672,5 @@ fn cpu_copy_dirty_tiles(dst: mut [u32], src: [u32], g: TileGrid):
                 dp.stream_copy_rows_from(sp, 32, ch, w, w)
             else:
                 @cold
-                copy_rows_small_strided(dp, sp, stride_bytes, stride_bytes, cw, ch)
+                cpu_copy_rows(dp, sp, w, w, cw, ch)
         simd_stream_fence()
