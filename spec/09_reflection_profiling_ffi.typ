@@ -231,3 +231,14 @@ UnsafeStmt :
     `parse_f32(s: str) -> Result[f32, ParseError]`: strict decimal number parsing (rejecting
     empty input, trailing characters, and `i32` overflow).
 ]
+
+=== Compiler Codegen Inspector (`neoc inspect`)
+
+#rule("tooling.inspect")[
+  `neoc inspect <file.neo>` compiles a module in-memory for any supported target
+  (`--target aarch64`, `x86_64`, or `x86_64-avx2`) and reports per-function code size,
+  register usage, stack frame bytes, spill counts, emitted safety/trap tags (`bounds`,
+  `overflow`, `drop`, `simd_tail`), static check elisions (`RowId`, `NonZero`, `<len`),
+  and `Block[T, N]` lowering widths, with optional `--fn <name>`, `--ir`, and `--asm`
+  annotated disassembly output.
+]

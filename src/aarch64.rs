@@ -2287,6 +2287,7 @@ pub fn emit_arm64_with_mode(
                             cur_locs,
                             frame,
                             cfg,
+                            cc,
                             a,
                             b,
                             &scratch.const_ints,
@@ -2337,6 +2338,7 @@ pub fn emit_arm64_with_mode(
                             cur_locs,
                             frame,
                             cfg,
+                            cc,
                             a,
                             b,
                             &scratch.const_ints,
@@ -3257,7 +3259,7 @@ fn emit_arm64_inst(
             store_if_spilled_fp(dst_loc, rd, f64, frame, buf);
         }
         Op::ICmp(cc, a, b) => {
-            emit_arm64_cmp_operands(func, locs, frame, cfg, a, b, const_ints, buf);
+            emit_arm64_cmp_operands(func, locs, frame, cfg, cc, a, b, const_ints, buf);
             if select_flags[inst.dst.0 as usize].is_some() {
                 return;
             }
@@ -4621,20 +4623,7 @@ fn emit_arm64_inst(
                 && fused_skip[def_inst[ci] as usize]
             {
                 if let Op::ICmp(cc, lhs, rhs) = func.insts[def_inst[ci] as usize].op {
-                    let cmp_64 = func.val_ty(lhs).is_64();
-                    let rl = load_gp_reg(loc_of(lhs), S0, cmp_64, frame, buf);
-                    let ri = rhs.0 as usize;
-                    if let Some(c) = const_ints[ri] {
-                        if (0..4096).contains(&c) {
-                            Arm64Enc::new(buf).cmp_imm(cmp_64, rl, c as u16);
-                        } else {
-                            let rr = load_gp_reg(loc_of(rhs), S1, cmp_64, frame, buf);
-                            Arm64Enc::new(buf).cmp(cmp_64, rl, rr);
-                        }
-                    } else {
-                        let rr = load_gp_reg(loc_of(rhs), S1, cmp_64, frame, buf);
-                        Arm64Enc::new(buf).cmp(cmp_64, rl, rr);
-                    }
+                    emit_arm64_cmp_operands(func, locs, frame, cfg, cc, lhs, rhs, const_ints, buf);
                     icmp_to_arm64(cc)
                 } else {
                     let rc = load_gp_reg(loc_of(cond), S0, false, frame, buf);
@@ -4842,17 +4831,67 @@ fn emit_arm64_inst(
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn emit_arm64_cmp_operands(
     func: &IrFunc,
     locs: &[Loc],
     frame: &FramePlan,
     cfg: &OptConfig,
+    cc: ICmpCond,
     a: ValueId,
     b: ValueId,
     const_ints: &[Option<i64>],
     buf: &mut CodeBuf,
 ) {
-    let is_64 = func.val_ty(a).is_64();
+    let ty = func.val_ty(a);
+    if matches!(ty, IrType::I8 | IrType::I16) {
+        let is_signed = matches!(
+            cc,
+            ICmpCond::Slt | ICmpCond::Sle | ICmpCond::Sgt | ICmpCond::Sge
+        );
+        let ra_raw = load_gp_reg(locs[a.0 as usize], S0, false, frame, buf);
+        {
+            let mut e = Arm64Enc::new(buf);
+            match (ty, is_signed) {
+                (IrType::I8, true) => e.sxtb(false, S0, ra_raw),
+                (IrType::I8, false) => e.and_low_mask(false, S0, ra_raw, 8),
+                (IrType::I16, true) => e.sxth(false, S0, ra_raw),
+                (IrType::I16, false) => e.and_low_mask(false, S0, ra_raw, 16),
+                _ => unreachable!(),
+            }
+        }
+        if cfg.addr_folding {
+            if let Some(c) = const_ints[b.0 as usize] {
+                let cn = match (ty, is_signed) {
+                    (IrType::I8, true) => (c as i8) as i64,
+                    (IrType::I8, false) => (c as u8) as i64,
+                    (IrType::I16, true) => (c as i16) as i64,
+                    (IrType::I16, false) => (c as u16) as i64,
+                    _ => c,
+                };
+                if (0..4096).contains(&cn) {
+                    Arm64Enc::new(buf).cmp_imm(false, S0, cn as u16);
+                } else {
+                    let mut e = Arm64Enc::new(buf);
+                    e.mov_imm64(S1, cn as u64);
+                    e.cmp(false, S0, S1);
+                }
+                return;
+            }
+        }
+        let rb_raw = load_gp_reg(locs[b.0 as usize], S1, false, frame, buf);
+        let mut e = Arm64Enc::new(buf);
+        match (ty, is_signed) {
+            (IrType::I8, true) => e.sxtb(false, S1, rb_raw),
+            (IrType::I8, false) => e.and_low_mask(false, S1, rb_raw, 8),
+            (IrType::I16, true) => e.sxth(false, S1, rb_raw),
+            (IrType::I16, false) => e.and_low_mask(false, S1, rb_raw, 16),
+            _ => unreachable!(),
+        }
+        e.cmp(false, S0, S1);
+        return;
+    }
+    let is_64 = ty.is_64();
     let ra = load_gp_reg(locs[a.0 as usize], S0, is_64, frame, buf);
     if cfg.addr_folding {
         if let Some(c) = const_ints[b.0 as usize] {

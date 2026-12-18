@@ -176,6 +176,12 @@ From highest to lowest precedence:
     reassigned), the compiler records `x` as statically non-zero in $O(1)$. Dividing or
     taking modulo by a statically non-zero unsigned integer emits no zero-divisor trap, and
     `loop _ in 0..x:` omits its empty-range entry branch.
+  - *Local `< len` bounds narrowing:* For an unsigned index `i` and sequence `s` (slice,
+    array, `Vec`, or `str`), after a dominating guard `if i >= s.len: return / continue / break`,
+    inside `if i < s.len:` or `loop i < s.len:`, or inside `loop lo < hi:` where `hi <= s.len`
+    is initialized from `s.len` and preserved across iterations (including midpoint updates
+    `mid = lo + (hi - lo) / 2` and `select` arms), the compiler proves `i < s.len` in $O(1)$
+    and statically elides the runtime bounds check on `s[i]` until `i` or `s` is mutated.
 ]
 
 #rule("expr.lowering.idioms")[

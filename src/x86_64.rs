@@ -525,6 +525,27 @@ impl<'a> X64Enc<'a> {
         self.emit_mem_modrm(src.low3(), mem);
         asm!(self, "vmovups {}, {}", mem, src.ymm_name());
     }
+    pub fn vmovdqu256_load(&mut self, dst: Xmm, mem: Mem) {
+        let idx_hi = mem.index.is_some_and(|(idx, _)| idx.hi());
+        self.emit_vex3(1, 2, true, false, dst.hi(), idx_hi, mem.base.hi(), 0);
+        self.buf.emit_u8(0x6F);
+        self.emit_mem_modrm(dst.low3(), mem);
+        asm!(self, "vmovdqu {}, {}", dst.ymm_name(), mem);
+    }
+    pub fn vmovdqu256_store(&mut self, mem: Mem, src: Xmm) {
+        let idx_hi = mem.index.is_some_and(|(idx, _)| idx.hi());
+        self.emit_vex3(1, 2, true, false, src.hi(), idx_hi, mem.base.hi(), 0);
+        self.buf.emit_u8(0x7F);
+        self.emit_mem_modrm(src.low3(), mem);
+        asm!(self, "vmovdqu {}, {}", mem, src.ymm_name());
+    }
+    pub fn vmovntdq256_store(&mut self, mem: Mem, src: Xmm) {
+        let idx_hi = mem.index.is_some_and(|(idx, _)| idx.hi());
+        self.emit_vex3(1, 1, true, false, src.hi(), idx_hi, mem.base.hi(), 0);
+        self.buf.emit_u8(0xE7);
+        self.emit_mem_modrm(src.low3(), mem);
+        asm!(self, "vmovntdq {}, {}", mem, src.ymm_name());
+    }
     pub fn vmovaps256(&mut self, dst: Xmm, src: Xmm) {
         self.emit_vex3(1, 0, true, false, dst.hi(), false, src.hi(), 0);
         self.buf.emit_u8(0x28);
@@ -543,6 +564,25 @@ impl<'a> X64Enc<'a> {
         self.buf.emit_u8(0x18);
         self.emit_mem_modrm(dst.low3(), mem);
         asm!(self, "vbroadcastss {}, {}", dst.ymm_name(), mem);
+    }
+    pub fn vbroadcastsd256(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_vex3(2, 1, true, false, dst.hi(), false, src.hi(), 0);
+        self.buf.emit_u8(0x19);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "vbroadcastsd {}, {}", dst.ymm_name(), src.name());
+    }
+    pub fn vbroadcastsd256_mem(&mut self, dst: Xmm, mem: Mem) {
+        let idx_hi = mem.index.is_some_and(|(idx, _)| idx.hi());
+        self.emit_vex3(2, 1, true, false, dst.hi(), idx_hi, mem.base.hi(), 0);
+        self.buf.emit_u8(0x19);
+        self.emit_mem_modrm(dst.low3(), mem);
+        asm!(self, "vbroadcastsd {}, {}", dst.ymm_name(), mem);
+    }
+    pub fn vpbroadcast256(&mut self, opcode: u8, mnem: &str, dst: Xmm, src: Xmm) {
+        self.emit_vex3(2, 1, true, false, dst.hi(), false, src.hi(), 0);
+        self.buf.emit_u8(opcode);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "{mnem} {}, {}", dst.ymm_name(), src.name());
     }
     pub fn vmovq_gx(&mut self, dst: Xmm, src: Gpr) {
         self.emit_vex3(1, 1, false, true, dst.hi(), false, src.hi(), 0);
@@ -598,6 +638,18 @@ impl<'a> X64Enc<'a> {
         self.buf.emit_u8(0x51);
         self.emit_modrm(0b11, dst.low3(), src.low3());
         asm!(self, "vsqrtps {}, {}", dst.ymm_name(), src.ymm_name());
+    }
+    pub fn vsqrtpd256(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_vex3(1, 1, true, false, dst.hi(), false, src.hi(), 0);
+        self.buf.emit_u8(0x51);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "vsqrtpd {}, {}", dst.ymm_name(), src.ymm_name());
+    }
+    pub fn vpabsb256(&mut self, dst: Xmm, src: Xmm) {
+        self.emit_vex3(2, 1, true, false, dst.hi(), false, src.hi(), 0);
+        self.buf.emit_u8(0x1C);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        asm!(self, "vpabsb {}, {}", dst.ymm_name(), src.ymm_name());
     }
     pub fn vcvtdq2ps256(&mut self, dst: Xmm, src: Xmm) {
         self.emit_vex3(1, 0, true, false, dst.hi(), false, src.hi(), 0);
@@ -658,6 +710,39 @@ impl<'a> X64Enc<'a> {
         asm!(
             self,
             "vfmadd213ps {}, {}, {}",
+            dst.ymm_name(),
+            src1.ymm_name(),
+            src2.ymm_name()
+        );
+    }
+    pub fn vfmadd213pd256(&mut self, dst: Xmm, src1: Xmm, src2: Xmm) {
+        self.emit_vex3(2, 1, true, true, dst.hi(), false, src2.hi(), src1.0);
+        self.buf.emit_u8(0xA8);
+        self.emit_modrm(0b11, dst.low3(), src2.low3());
+        asm!(
+            self,
+            "vfmadd213pd {}, {}, {}",
+            dst.ymm_name(),
+            src1.ymm_name(),
+            src2.ymm_name()
+        );
+    }
+    pub fn vex256_rrr_w1(
+        &mut self,
+        map: u8,
+        pp: u8,
+        opcode: u8,
+        dst: Xmm,
+        src1: Xmm,
+        src2: Xmm,
+        mnem: &str,
+    ) {
+        self.emit_vex3(map, pp, true, true, dst.hi(), false, src2.hi(), src1.0);
+        self.buf.emit_u8(opcode);
+        self.emit_modrm(0b11, dst.low3(), src2.low3());
+        asm!(
+            self,
+            "{mnem} {}, {}, {}",
             dst.ymm_name(),
             src1.ymm_name(),
             src2.ymm_name()
@@ -1669,17 +1754,8 @@ pub fn emit_x64_with_mode(
             if let Some((cc, ca, cb)) = fused_select_cmp[cur_ii] {
                 if let Op::Select { a: sa, b: sb, .. } = func.insts[cur_ii].op {
                     let dst_loc = cur_alloc.loc(func.insts[cur_ii].dst);
-                    let cmp_64 = func.val_ty(ca).is_64();
                     let sel_64 = matches!(func.insts[cur_ii].ty, IrType::I64 | IrType::Ptr);
-                    let rca = x64_load_gp(cur_alloc.loc(ca), XS0, cmp_64, frame, buf);
-                    if let Some(c) =
-                        const_ints[cb.0 as usize].filter(|&c| !cmp_64 || i32::try_from(c).is_ok())
-                    {
-                        X64Enc::new(buf).cmp_imm(cmp_64, rca, c as i32);
-                    } else {
-                        let rcb = x64_load_gp(cur_alloc.loc(cb), XS1, cmp_64, frame, buf);
-                        X64Enc::new(buf).cmp(cmp_64, rca, rcb);
-                    }
+                    emit_x64_cmp_operands(func, cur_alloc, frame, cc, ca, cb, &const_ints, buf);
                     let ra = x64_load_gp(cur_alloc.loc(sa), XS1, sel_64, frame, buf);
                     let rb = x64_load_gp(cur_alloc.loc(sb), XS0, sel_64, frame, buf);
                     let rd = x64_dst_gp(dst_loc, XS0);
@@ -1993,25 +2069,13 @@ pub fn emit_x64_with_mode(
 
                 let emit_br_cond = |buf: &mut CodeBuf, invert: bool, target_lbl: Label| {
                     if let Some((cc, a, b)) = fused_cmp {
-                        let is_64 = func.val_ty(a).is_64();
-                        let ra = x64_load_gp(cur_alloc.loc(a), XS0, is_64, frame, buf);
                         let cond_x64 = if invert {
                             icmp_to_x64(cc).invert()
                         } else {
                             icmp_to_x64(cc)
                         };
-                        if let Some(c) =
-                            const_ints[b.0 as usize].filter(|&c| !is_64 || i32::try_from(c).is_ok())
-                        {
-                            let mut e = X64Enc::new(buf);
-                            e.cmp_imm(is_64, ra, c as i32);
-                            e.jcc(cond_x64, target_lbl);
-                        } else {
-                            let rb = x64_load_gp(cur_alloc.loc(b), XS1, is_64, frame, buf);
-                            let mut e = X64Enc::new(buf);
-                            e.cmp(is_64, ra, rb);
-                            e.jcc(cond_x64, target_lbl);
-                        }
+                        emit_x64_cmp_operands(func, cur_alloc, frame, cc, a, b, &const_ints, buf);
+                        X64Enc::new(buf).jcc(cond_x64, target_lbl);
                     } else {
                         let rc = x64_load_gp(cur_alloc.loc(cond), XS0, false, frame, buf);
                         let mut e = X64Enc::new(buf);
@@ -2548,23 +2612,11 @@ fn emit_x64_inst(
             x64_store_if_spilled_fp(dst_loc, xd, f64, frame, buf);
         }
         Op::ICmp(cc, a, b) => {
-            let a_64 = func.val_ty(a).is_64();
-            let ra = x64_load_gp(alloc.loc(a), XS0, a_64, frame, buf);
+            emit_x64_cmp_operands(func, alloc, frame, cc, a, b, const_ints, buf);
             let rd = x64_dst_gp(dst_loc, XS0);
-            if let Some(c) =
-                const_ints[b.0 as usize].filter(|&c| !a_64 || i32::try_from(c).is_ok())
-            {
-                let mut e = X64Enc::new(buf);
-                e.cmp_imm(a_64, ra, c as i32);
-                e.setcc(icmp_to_x64(cc), rd);
-                e.movzx_r8(rd, rd);
-            } else {
-                let rb = x64_load_gp(alloc.loc(b), XS1, a_64, frame, buf);
-                let mut e = X64Enc::new(buf);
-                e.cmp(a_64, ra, rb);
-                e.setcc(icmp_to_x64(cc), rd);
-                e.movzx_r8(rd, rd);
-            }
+            let mut e = X64Enc::new(buf);
+            e.setcc(icmp_to_x64(cc), rd);
+            e.movzx_r8(rd, rd);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::FCmp(cc, a, b) => {
@@ -2930,8 +2982,12 @@ fn emit_x64_inst(
                 Mem::base_disp(rp, offset)
             };
             let xd = x64_dst_fp(dst_loc, XFS0);
-            if matches!(inst.ty, IrType::V256(_)) {
-                X64Enc::new(buf).vmovups256_load(xd, mem);
+            if let IrType::V256(lane) = inst.ty {
+                if lane.is_float() {
+                    X64Enc::new(buf).vmovups256_load(xd, mem);
+                } else {
+                    X64Enc::new(buf).vmovdqu256_load(xd, mem);
+                }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
             } else {
                 X64Enc::new(buf).movups_load(xd, mem);
@@ -2945,9 +3001,13 @@ fn emit_x64_inst(
                 let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
                 Mem::base_disp(rp, offset)
             };
-            if matches!(func.val_ty(val), IrType::V256(_)) {
+            if let IrType::V256(lane) = func.val_ty(val) {
                 let xv = x64_load_v256(alloc.loc(val), XFS0, frame, buf);
-                X64Enc::new(buf).vmovups256_store(mem, xv);
+                if lane.is_float() {
+                    X64Enc::new(buf).vmovups256_store(mem, xv);
+                } else {
+                    X64Enc::new(buf).vmovdqu256_store(mem, xv);
+                }
             } else {
                 let xv = x64_load_v128(alloc.loc(val), XFS0, frame, buf);
                 X64Enc::new(buf).movups_store(mem, xv);
@@ -2960,9 +3020,37 @@ fn emit_x64_inst(
             aligned,
         } => {
             let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
-            if matches!(func.val_ty(val), IrType::V256(_)) {
+            if let IrType::V256(lane) = func.val_ty(val) {
                 let xv = x64_load_v256(alloc.loc(val), XFS0, frame, buf);
-                X64Enc::new(buf).vmovups256_store(Mem::base_disp(rp, offset), xv);
+                let mut e = X64Enc::new(buf);
+                let base = if offset != 0 {
+                    e.lea(XS0, Mem::base_disp(rp, offset));
+                    XS0
+                } else {
+                    rp
+                };
+                if aligned {
+                    e.vmovntdq256_store(Mem::base_disp(base, 0), xv);
+                } else {
+                    // Guard `vmovntdq` with a 32-byte alignment check so unaligned addresses never GPF.
+                    e.emit_rex(false, false, false, base.hi());
+                    e.buf.emit_u8(0xF7);
+                    e.emit_modrm(0b11, 0, base.low3());
+                    e.buf.emit_u32(31);
+                    asm!(e, "test {}, 31", base.name(false));
+                    let unaligned = e.buf.new_label();
+                    let done = e.buf.new_label();
+                    e.jcc(Cond::Ne, unaligned);
+                    e.vmovntdq256_store(Mem::base_disp(base, 0), xv);
+                    e.jmp(done);
+                    e.buf.bind_label(unaligned);
+                    if lane.is_float() {
+                        e.vmovups256_store(Mem::base_disp(base, 0), xv);
+                    } else {
+                        e.vmovdqu256_store(Mem::base_disp(base, 0), xv);
+                    }
+                    e.buf.bind_label(done);
+                }
                 return;
             }
             let xv = x64_load_v128(alloc.loc(val), XFS0, frame, buf);
@@ -3165,9 +3253,9 @@ fn emit_x64_inst(
         }
         Op::VSplat(a) => {
             let xd = x64_dst_fp(dst_loc, XFS0);
-            if matches!(inst.ty, IrType::V256(_)) {
-                if func.val_ty(a).is_float() {
-                    match alloc.loc(a) {
+            if let IrType::V256(lane) = inst.ty {
+                match lane {
+                    V256Lane::F32x8 => match alloc.loc(a) {
                         Loc::Reg(r) => X64Enc::new(buf).vbroadcastss256(xd, Xmm(r.0)),
                         Loc::Spill(slot) => X64Enc::new(buf).vbroadcastss256_mem(
                             xd,
@@ -3178,12 +3266,43 @@ fn emit_x64_inst(
                             X64Enc::new(buf).vbroadcastss256(xd, xa);
                         }
                         Loc::None => {}
+                    },
+                    V256Lane::F64x4 => match alloc.loc(a) {
+                        Loc::Reg(r) => X64Enc::new(buf).vbroadcastsd256(xd, Xmm(r.0)),
+                        Loc::Spill(slot) => X64Enc::new(buf).vbroadcastsd256_mem(
+                            xd,
+                            Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
+                        ),
+                        Loc::Remat(_) => {
+                            let xa = x64_load_fp(alloc.loc(a), XFS1, true, frame, buf);
+                            X64Enc::new(buf).vbroadcastsd256(xd, xa);
+                        }
+                        Loc::None => {}
+                    },
+                    V256Lane::I8x32 => {
+                        let ra = x64_load_gp(alloc.loc(a), XS0, false, frame, buf);
+                        let mut e = X64Enc::new(buf);
+                        e.vmovq_gx(xd, ra);
+                        e.vpbroadcast256(0x78, "vpbroadcastb", xd, xd);
                     }
-                } else {
-                    let ra = x64_load_gp(alloc.loc(a), XS0, false, frame, buf);
-                    let mut e = X64Enc::new(buf);
-                    e.vmovq_gx(xd, ra);
-                    e.vbroadcastss256(xd, xd);
+                    V256Lane::I16x16 => {
+                        let ra = x64_load_gp(alloc.loc(a), XS0, false, frame, buf);
+                        let mut e = X64Enc::new(buf);
+                        e.vmovq_gx(xd, ra);
+                        e.vpbroadcast256(0x79, "vpbroadcastw", xd, xd);
+                    }
+                    V256Lane::I32x8 => {
+                        let ra = x64_load_gp(alloc.loc(a), XS0, false, frame, buf);
+                        let mut e = X64Enc::new(buf);
+                        e.vmovq_gx(xd, ra);
+                        e.vpbroadcast256(0x58, "vpbroadcastd", xd, xd);
+                    }
+                    V256Lane::I64x4 => {
+                        let ra = x64_load_gp(alloc.loc(a), XS0, true, frame, buf);
+                        let mut e = X64Enc::new(buf);
+                        e.vmovq_gx(xd, ra);
+                        e.vpbroadcast256(0x59, "vpbroadcastq", xd, xd);
+                    }
                 }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
                 return;
@@ -3280,12 +3399,28 @@ fn emit_x64_inst(
                     (Op::VSub(..), V256Lane::F32x8) => e.vex256_rrr(1, 0, 0x5C, xd, xa, xb, "vsubps"),
                     (Op::VMul(..), V256Lane::F32x8) => e.vex256_rrr(1, 0, 0x59, xd, xa, xb, "vmulps"),
                     (Op::VDiv(..), V256Lane::F32x8) => e.vex256_rrr(1, 0, 0x5E, xd, xa, xb, "vdivps"),
+                    (Op::VAdd(..), V256Lane::F64x4) => e.vex256_rrr(1, 1, 0x58, xd, xa, xb, "vaddpd"),
+                    (Op::VSub(..), V256Lane::F64x4) => e.vex256_rrr(1, 1, 0x5C, xd, xa, xb, "vsubpd"),
+                    (Op::VMul(..), V256Lane::F64x4) => e.vex256_rrr(1, 1, 0x59, xd, xa, xb, "vmulpd"),
+                    (Op::VDiv(..), V256Lane::F64x4) => e.vex256_rrr(1, 1, 0x5E, xd, xa, xb, "vdivpd"),
+                    (Op::VAdd(..), V256Lane::I64x4) => e.vex256_rrr(1, 1, 0xD4, xd, xa, xb, "vpaddq"),
+                    (Op::VSub(..), V256Lane::I64x4) => e.vex256_rrr(1, 1, 0xFB, xd, xa, xb, "vpsubq"),
                     (Op::VAdd(..), V256Lane::I32x8) => e.vex256_rrr(1, 1, 0xFE, xd, xa, xb, "vpaddd"),
                     (Op::VSub(..), V256Lane::I32x8) => e.vex256_rrr(1, 1, 0xFA, xd, xa, xb, "vpsubd"),
                     (Op::VMul(..), V256Lane::I32x8) => e.vex256_rrr(2, 1, 0x40, xd, xa, xb, "vpmulld"),
                     (Op::VAdd(..), V256Lane::I16x16) => e.vex256_rrr(1, 1, 0xFD, xd, xa, xb, "vpaddw"),
                     (Op::VSub(..), V256Lane::I16x16) => e.vex256_rrr(1, 1, 0xF9, xd, xa, xb, "vpsubw"),
                     (Op::VMul(..), V256Lane::I16x16) => e.vex256_rrr(1, 1, 0xD5, xd, xa, xb, "vpmullw"),
+                    (Op::VUAddSat(..), V256Lane::I16x16) => e.vex256_rrr(1, 1, 0xDD, xd, xa, xb, "vpaddusw"),
+                    (Op::VSAddSat(..), V256Lane::I16x16) => e.vex256_rrr(1, 1, 0xED, xd, xa, xb, "vpaddsw"),
+                    (Op::VUSubSat(..), V256Lane::I16x16) => e.vex256_rrr(1, 1, 0xD9, xd, xa, xb, "vpsubusw"),
+                    (Op::VSSubSat(..), V256Lane::I16x16) => e.vex256_rrr(1, 1, 0xE9, xd, xa, xb, "vpsubsw"),
+                    (Op::VAdd(..), V256Lane::I8x32) => e.vex256_rrr(1, 1, 0xFC, xd, xa, xb, "vpaddb"),
+                    (Op::VSub(..), V256Lane::I8x32) => e.vex256_rrr(1, 1, 0xF8, xd, xa, xb, "vpsubb"),
+                    (Op::VUAddSat(..), V256Lane::I8x32) => e.vex256_rrr(1, 1, 0xDC, xd, xa, xb, "vpaddusb"),
+                    (Op::VSAddSat(..), V256Lane::I8x32) => e.vex256_rrr(1, 1, 0xEC, xd, xa, xb, "vpaddsb"),
+                    (Op::VUSubSat(..), V256Lane::I8x32) => e.vex256_rrr(1, 1, 0xD8, xd, xa, xb, "vpsubusb"),
+                    (Op::VSSubSat(..), V256Lane::I8x32) => e.vex256_rrr(1, 1, 0xE8, xd, xa, xb, "vpsubsb"),
                     _ => e.ud2(),
                 }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
@@ -3359,8 +3494,11 @@ fn emit_x64_inst(
                 e.vex256_rrr(1, 0, 0x57, XFS0, XFS0, XFS0, "vxorps");
                 match lane {
                     V256Lane::F32x8 => e.vex256_rrr(1, 0, 0x5C, xd, XFS0, xa, "vsubps"),
+                    V256Lane::F64x4 => e.vex256_rrr(1, 1, 0x5C, xd, XFS0, xa, "vsubpd"),
+                    V256Lane::I64x4 => e.vex256_rrr(1, 1, 0xFB, xd, XFS0, xa, "vpsubq"),
                     V256Lane::I32x8 => e.vex256_rrr(1, 1, 0xFA, xd, XFS0, xa, "vpsubd"),
                     V256Lane::I16x16 => e.vex256_rrr(1, 1, 0xF9, xd, XFS0, xa, "vpsubw"),
+                    V256Lane::I8x32 => e.vex256_rrr(1, 1, 0xF8, xd, XFS0, xa, "vpsubb"),
                 }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
                 return;
@@ -3466,6 +3604,8 @@ fn emit_x64_inst(
                     (V256Lane::I16x16, Op::VShlImm(..)) => (0x71u8, "vpsllw", 6u8),
                     (V256Lane::I16x16, Op::VLShrImm(..)) => (0x71, "vpsrlw", 2),
                     (V256Lane::I16x16, _) => (0x71, "vpsraw", 4),
+                    (V256Lane::I64x4, Op::VShlImm(..)) => (0x73, "vpsllq", 6),
+                    (V256Lane::I64x4, _) => (0x73, "vpsrlq", 2),
                     (_, Op::VShlImm(..)) => (0x72, "vpslld", 6),
                     (_, Op::VLShrImm(..)) => (0x72, "vpsrld", 2),
                     _ => (0x72, "vpsrad", 4),
@@ -3511,6 +3651,8 @@ fn emit_x64_inst(
                         (V256Lane::I16x16, Op::VShl(..)) => (0x71u8, "vpsllw", 6u8),
                         (V256Lane::I16x16, Op::VLShr(..)) => (0x71, "vpsrlw", 2),
                         (V256Lane::I16x16, _) => (0x71, "vpsraw", 4),
+                        (V256Lane::I64x4, Op::VShl(..)) => (0x73, "vpsllq", 6),
+                        (V256Lane::I64x4, _) => (0x73, "vpsrlq", 2),
                         (_, Op::VShl(..)) => (0x72, "vpslld", 6),
                         (_, Op::VLShr(..)) => (0x72, "vpsrld", 2),
                         _ => (0x72, "vpsrad", 4),
@@ -3518,12 +3660,20 @@ fn emit_x64_inst(
                     X64Enc::new(buf).vex256_shift_imm(opc, ext, xd, xa, (c as u64).min(255) as u8, mn);
                 } else {
                     let xb = x64_load_v256(alloc.loc(b), XFS1, frame, buf);
-                    let (mn, opc) = match inst.op {
-                        Op::VShl(..) => ("vpsllvd", 0x47u8),
-                        Op::VLShr(..) => ("vpsrlvd", 0x45u8),
-                        _ => ("vpsravd", 0x46u8),
-                    };
-                    X64Enc::new(buf).vex256_rrr(2, 1, opc, xd, xa, xb, mn);
+                    if lane == V256Lane::I64x4 {
+                        let (mn, opc) = match inst.op {
+                            Op::VShl(..) => ("vpsllvq", 0x47u8),
+                            _ => ("vpsrlvq", 0x45u8),
+                        };
+                        X64Enc::new(buf).vex256_rrr_w1(2, 1, opc, xd, xa, xb, mn);
+                    } else {
+                        let (mn, opc) = match inst.op {
+                            Op::VShl(..) => ("vpsllvd", 0x47u8),
+                            Op::VLShr(..) => ("vpsrlvd", 0x45u8),
+                            _ => ("vpsravd", 0x46u8),
+                        };
+                        X64Enc::new(buf).vex256_rrr(2, 1, opc, xd, xa, xb, mn);
+                    }
                 }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
                 return;
@@ -3603,13 +3753,15 @@ fn emit_x64_inst(
             x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
         }
         Op::VFma(a, b, c) => {
-            if matches!(inst.ty, IrType::V256(_)) {
+            if let IrType::V256(lane) = inst.ty {
+                let is_f64 = lane == V256Lane::F64x4;
                 #[cfg(target_arch = "x86_64")]
-                let use_fma = std::is_x86_feature_detected!("fma")
+                let fma_hw = std::is_x86_feature_detected!("fma");
+                #[cfg(not(target_arch = "x86_64"))]
+                let fma_hw = true; // Cross-compiling for x86_64-avx2 (Haswell+/Zen+ include FMA3)
+                let use_fma = fma_hw
                     && (!matches!(alloc.loc(b), Loc::Spill(_))
                         || !matches!(alloc.loc(c), Loc::Spill(_)));
-                #[cfg(not(target_arch = "x86_64"))]
-                let use_fma = false;
                 let xa = x64_load_v256(alloc.loc(a), XFS0, frame, buf);
                 let xd = x64_dst_fp(dst_loc, XFS0);
                 if use_fma {
@@ -3620,22 +3772,38 @@ fn emit_x64_inst(
                         if xa != xd {
                             e.vmovaps256(xd, xa);
                         }
-                        e.vfmadd213ps256(xd, xb, xc);
+                        if is_f64 {
+                            e.vfmadd213pd256(xd, xb, xc);
+                        } else {
+                            e.vfmadd213ps256(xd, xb, xc);
+                        }
                     } else {
                         let mut e = X64Enc::new(buf);
                         if xa != XFS0 {
                             e.vmovaps256(XFS0, xa);
                         }
-                        e.vfmadd213ps256(XFS0, xb, xc);
+                        if is_f64 {
+                            e.vfmadd213pd256(XFS0, xb, xc);
+                        } else {
+                            e.vfmadd213ps256(XFS0, xb, xc);
+                        }
                         if xd != XFS0 {
                             e.vmovaps256(xd, XFS0);
                         }
                     }
                 } else {
                     let xb = x64_load_v256(alloc.loc(b), XFS1, frame, buf);
-                    X64Enc::new(buf).vex256_rrr(1, 0, 0x59, XFS0, xa, xb, "vmulps");
+                    if is_f64 {
+                        X64Enc::new(buf).vex256_rrr(1, 1, 0x59, XFS0, xa, xb, "vmulpd");
+                    } else {
+                        X64Enc::new(buf).vex256_rrr(1, 0, 0x59, XFS0, xa, xb, "vmulps");
+                    }
                     let xc = x64_load_v256(alloc.loc(c), XFS1, frame, buf);
-                    X64Enc::new(buf).vex256_rrr(1, 0, 0x58, xd, XFS0, xc, "vaddps");
+                    if is_f64 {
+                        X64Enc::new(buf).vex256_rrr(1, 1, 0x58, xd, XFS0, xc, "vaddpd");
+                    } else {
+                        X64Enc::new(buf).vex256_rrr(1, 0, 0x58, xd, XFS0, xc, "vaddps");
+                    }
                 }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
                 return;
@@ -3708,10 +3876,14 @@ fn emit_x64_inst(
             }
         }
         Op::VSqrt(a) => {
-            if matches!(inst.ty, IrType::V256(_)) {
+            if let IrType::V256(lane) = inst.ty {
                 let xa = x64_load_v256(alloc.loc(a), XFS1, frame, buf);
                 let xd = x64_dst_fp(dst_loc, XFS0);
-                X64Enc::new(buf).vsqrtps256(xd, xa);
+                if lane == V256Lane::F64x4 {
+                    X64Enc::new(buf).vsqrtpd256(xd, xa);
+                } else {
+                    X64Enc::new(buf).vsqrtps256(xd, xa);
+                }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
                 return;
             }
@@ -3749,8 +3921,20 @@ fn emit_x64_inst(
                         e.vex256_shift_imm(0x72, 2, XFS0, XFS0, 1, "vpsrld");
                         e.vex256_rrr(1, 0, 0x54, xd, XFS0, xa, "vandps");
                     }
+                    V256Lane::F64x4 => {
+                        e.vex256_rrr(1, 1, 0x76, XFS0, XFS0, XFS0, "vpcmpeqd");
+                        e.vex256_shift_imm(0x73, 2, XFS0, XFS0, 1, "vpsrlq");
+                        e.vex256_rrr(1, 1, 0x54, xd, XFS0, xa, "vandpd");
+                    }
+                    V256Lane::I64x4 => {
+                        e.vex256_rrr(1, 1, 0xEF, XFS0, XFS0, XFS0, "vpxor");
+                        e.vex256_rrr(2, 1, 0x37, XFS0, XFS0, xa, "vpcmpgtq");
+                        e.vex256_rrr(1, 1, 0xEF, xd, xa, XFS0, "vpxor");
+                        e.vex256_rrr(1, 1, 0xFB, xd, xd, XFS0, "vpsubq");
+                    }
                     V256Lane::I32x8 => e.vpabsd256(xd, xa),
                     V256Lane::I16x16 => e.vpabsw256(xd, xa),
+                    V256Lane::I8x32 => e.vpabsb256(xd, xa),
                 }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
                 return;
@@ -3828,6 +4012,8 @@ fn emit_x64_inst(
                 match (lane, is_min, unsigned) {
                     (V256Lane::F32x8, true, _) => e.vex256_rrr(1, 0, 0x5D, xd, xa, xb, "vminps"),
                     (V256Lane::F32x8, false, _) => e.vex256_rrr(1, 0, 0x5F, xd, xa, xb, "vmaxps"),
+                    (V256Lane::F64x4, true, _) => e.vex256_rrr(1, 1, 0x5D, xd, xa, xb, "vminpd"),
+                    (V256Lane::F64x4, false, _) => e.vex256_rrr(1, 1, 0x5F, xd, xa, xb, "vmaxpd"),
                     (V256Lane::I32x8, true, false) => e.vex256_rrr(2, 1, 0x39, xd, xa, xb, "vpminsd"),
                     (V256Lane::I32x8, false, false) => e.vex256_rrr(2, 1, 0x3D, xd, xa, xb, "vpmaxsd"),
                     (V256Lane::I32x8, true, true) => e.vex256_rrr(2, 1, 0x3B, xd, xa, xb, "vpminud"),
@@ -3836,6 +4022,11 @@ fn emit_x64_inst(
                     (V256Lane::I16x16, false, false) => e.vex256_rrr(1, 1, 0xEE, xd, xa, xb, "vpmaxsw"),
                     (V256Lane::I16x16, true, true) => e.vex256_rrr(2, 1, 0x3A, xd, xa, xb, "vpminuw"),
                     (V256Lane::I16x16, false, true) => e.vex256_rrr(2, 1, 0x3E, xd, xa, xb, "vpmaxuw"),
+                    (V256Lane::I8x32, true, false) => e.vex256_rrr(2, 1, 0x38, xd, xa, xb, "vpminsb"),
+                    (V256Lane::I8x32, false, false) => e.vex256_rrr(2, 1, 0x3C, xd, xa, xb, "vpmaxsb"),
+                    (V256Lane::I8x32, true, true) => e.vex256_rrr(1, 1, 0xDA, xd, xa, xb, "vpminub"),
+                    (V256Lane::I8x32, false, true) => e.vex256_rrr(1, 1, 0xDE, xd, xa, xb, "vpmaxub"),
+                    (V256Lane::I64x4, _, _) => e.ud2(),
                 }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
                 return;
@@ -5069,6 +5260,67 @@ fn x64_store_if_spilled_v256(loc: Loc, r: Xmm, frame: &FramePlan, buf: &mut Code
 }
 
 #[inline]
+#[allow(clippy::too_many_arguments)]
+fn emit_x64_cmp_operands(
+    func: &IrFunc,
+    alloc: &RegAllocation,
+    frame: &FramePlan,
+    cc: ICmpCond,
+    a: ValueId,
+    b: ValueId,
+    const_ints: &[Option<i64>],
+    buf: &mut CodeBuf,
+) {
+    let ty = func.val_ty(a);
+    if matches!(ty, IrType::I8 | IrType::I16) {
+        let is_signed = matches!(
+            cc,
+            ICmpCond::Slt | ICmpCond::Sle | ICmpCond::Sgt | ICmpCond::Sge
+        );
+        let ra_raw = x64_load_gp(alloc.loc(a), XS0, false, frame, buf);
+        {
+            let mut e = X64Enc::new(buf);
+            match (ty, is_signed) {
+                (IrType::I8, true) => e.movsx_r8(false, XS0, ra_raw),
+                (IrType::I8, false) => e.movzx_r8(XS0, ra_raw),
+                (IrType::I16, true) => e.movsx_r16(false, XS0, ra_raw),
+                (IrType::I16, false) => e.movzx_r16(XS0, ra_raw),
+                _ => unreachable!(),
+            }
+        }
+        if let Some(c) = const_ints[b.0 as usize] {
+            let cn = match (ty, is_signed) {
+                (IrType::I8, true) => (c as i8) as i32,
+                (IrType::I8, false) => (c as u8) as i32,
+                (IrType::I16, true) => (c as i16) as i32,
+                (IrType::I16, false) => (c as u16) as i32,
+                _ => c as i32,
+            };
+            X64Enc::new(buf).cmp_imm(false, XS0, cn);
+            return;
+        }
+        let rb_raw = x64_load_gp(alloc.loc(b), XS1, false, frame, buf);
+        let mut e = X64Enc::new(buf);
+        match (ty, is_signed) {
+            (IrType::I8, true) => e.movsx_r8(false, XS1, rb_raw),
+            (IrType::I8, false) => e.movzx_r8(XS1, rb_raw),
+            (IrType::I16, true) => e.movsx_r16(false, XS1, rb_raw),
+            (IrType::I16, false) => e.movzx_r16(XS1, rb_raw),
+            _ => unreachable!(),
+        }
+        e.cmp(false, XS0, XS1);
+        return;
+    }
+    let is_64 = ty.is_64();
+    let ra = x64_load_gp(alloc.loc(a), XS0, is_64, frame, buf);
+    if let Some(c) = const_ints[b.0 as usize].filter(|&c| !is_64 || i32::try_from(c).is_ok()) {
+        X64Enc::new(buf).cmp_imm(is_64, ra, c as i32);
+    } else {
+        let rb = x64_load_gp(alloc.loc(b), XS1, is_64, frame, buf);
+        X64Enc::new(buf).cmp(is_64, ra, rb);
+    }
+}
+
 fn icmp_to_x64(c: ICmpCond) -> Cond {
     match c {
         ICmpCond::Eq => Cond::E,

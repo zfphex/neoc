@@ -437,19 +437,29 @@ BlockType :
 
 #rule("types.block.ops")[
   - *Construction:* `Block[T, N].splat(val: T)` broadcasts `val` across all `N` lanes
-    (e.g., `dup` on AArch64, `vpbroadcast*` on x86-64).
-  - *Elementwise operations:* `Block[T, N]` values of identical type support elementwise
-    `+`, `-`, `*`, `+%`, `-%`, `*%`, `+|`, `-|`, `*|`, `&`, `|`, `^`, `~`, `<<`, `>>`, and
-    vector intrinsics `min`, `max`, `clamp`, `abs`, `fma`.
+    (e.g., `dup` on AArch64, `vpbroadcastb`/`w`/`d`/`q` or `vbroadcastss`/`sd` on x86-64 AVX2).
+  - *Elementwise operations & scalar broadcast:* `Block[T, N]` values of identical type (and
+    mixed `Block[T, N]` + scalar `T`, which implicitly broadcasts the scalar once per block
+    expression) support elementwise `+`, `-`, `*`, `/`, `+%`, `-%`, `*%`, `+|`, `-|`, `&`,
+    `|`, `^`, `<<`, `>>`, unary `-` and `~`, and lane-wise methods `.fma(b, c)`, `.min(b)`,
+    `.max(b)`, `.abs()`, and `.sqrt()`.
+  - *Deterministic target lowering:* When targeting x86-64 with AVX2 (`target_simd_bytes == 32`,
+    e.g., `--target x86_64-avx2`) and `N * size_of(T) >= 32`, `Block[T, N]` lowers directly
+    to 256-bit `V256` instructions (`vmovdqu`/`vmovups`, `vpadd*`, `vfmadd213ps`/`pd`,
+    `vmovntdq`, with automatic `vzeroupper` hygiene) across `i8`/`u8`, `i16`/`u16`, `i32`/`u32`,
+    `i64`/`u64`, `f32`, and `f64` lanes, falling back cleanly to 128-bit chunks for
+    16-byte blocks or ops without a direct AVX2 encoding. On AArch64, paired chunk-interleaved
+    lowering emits `ldp q`/`stp q`/`stnp q` over 128-bit NEON registers.
   - *Block cursors:* Iterating `.blocks[N]()`, `.blocks_mut[N]()`, `.strided_blocks[N](...)`,
     or `.strided_blocks_mut[N](...)` yields a lexically scoped block cursor supporting:
     - `row.load() -> Block[T, N]`: straight-line vector loads (paired into `ldp q` on AArch64;
-      `vmovdqu`/`movups` on x86-64).
+      `vmovdqu`/`vmovups` on x86-64 AVX2 or `movups` on SSE2).
     - `row.store(b: Block[T, N])`: straight-line cached vector stores (paired into `stp q` on
-      AArch64; `vmovdqu`/`movups` on x86-64).
+      AArch64; `vmovdqu`/`vmovups` on x86-64 AVX2 or `movups` on SSE2).
     - `row.stream_store(b: Block[T, N])`: straight-line non-temporal streaming stores without
-      an implicit fence (paired `stnp q` on AArch64; alignment-guarded `vmovntdq`/`movntdq`
-      on x86-64). Callers publish streaming writes with a single explicit `simd_stream_fence()`.
+      an implicit fence (paired `stnp q` on AArch64; 32-byte alignment-guarded `vmovntdq` on
+      x86-64 AVX2 or 16-byte `movntdq` on SSE2). Callers publish streaming writes with a
+      single explicit `simd_stream_fence()`.
 ]
 
 #rule("types.slice.scope")[

@@ -2482,6 +2482,9 @@ fn cse_ty_bits(ty: IrType) -> u64 {
         IrType::V256(V256Lane::F32x8) => 14,
         IrType::V256(V256Lane::I32x8) => 15,
         IrType::V256(V256Lane::I16x16) => 16,
+        IrType::V256(V256Lane::I8x32) => 17,
+        IrType::V256(V256Lane::I64x4) => 18,
+        IrType::V256(V256Lane::F64x4) => 19,
     }
 }
 

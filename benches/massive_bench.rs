@@ -424,7 +424,23 @@ fn main() {
     let checksum = prog.jit.call_i32(entry);
     let exec_dur = t_exec.elapsed();
 
+    let total_ms = total_time.as_secs_f64() * 1000.0;
+    let mloc_per_sec = 2.0 / total_time.as_secs_f64();
     println!("\n  ► JIT Execution Result: Checksum = {checksum}");
     println!("  ► JIT Execution Time:   {exec_dur:.2?}");
+    println!("  ► Throughput:           {mloc_per_sec:.2} M LOC/s ({total_ms:.2}ms)");
+
+    if let Ok(max_ms_str) = std::env::var("NEOC_BENCH_MAX_MS") {
+        let max_ms: f64 = max_ms_str
+            .parse()
+            .expect("NEOC_BENCH_MAX_MS must be a valid number of milliseconds");
+        if total_ms > max_ms {
+            eprintln!(
+                "  ✗ REGRESSION GATE FAILED: {total_ms:.2}ms exceeded NEOC_BENCH_MAX_MS={max_ms:.2}ms"
+            );
+            std::process::exit(1);
+        }
+        println!("  ► Regression Gate:      PASS ({total_ms:.2}ms <= {max_ms:.2}ms)");
+    }
     println!("  ► Telemetry Status:     ALL CHECKS PASSED\n");
 }

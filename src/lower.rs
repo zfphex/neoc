@@ -91,6 +91,8 @@ pub struct LowerScratch {
     mutated_buf: Vec<LocalId>,
     tys_buf: Vec<IrType>,
     vals_buf: Vec<ValueId>,
+    block_local_chunks: Vec<(u32, [ValueId; 4], u8)>,
+    block_expr_cache: Vec<(ExprId, ValueId)>,
     pub enable_avx2: bool,
 }
 
@@ -109,6 +111,8 @@ impl LowerScratch {
         self.mutated_buf.clear();
         self.tys_buf.clear();
         self.vals_buf.clear();
+        self.block_local_chunks.clear();
+        self.block_expr_cache.clear();
     }
 }
 
@@ -316,7 +320,8 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         enable_outlining,
         bounds_trap_bb: None,
         trap_bb: None,
-        block_local_chunks: Vec::new(),
+        block_local_chunks: &mut scratch.block_local_chunks,
+        block_expr_cache: &mut scratch.block_expr_cache,
         fields_of_targets: Vec::new(),
         in_validated_simd_tail: false,
         enable_avx2: scratch.enable_avx2,
@@ -485,8 +490,10 @@ struct Lowerer<'a, I: SymInterner> {
     enable_outlining: bool,
     bounds_trap_bb: Option<BlockId>,
     trap_bb: Option<BlockId>,
-    /// Register-resident SSA `V128` chunks for immutable `Block[T, N]` locals (zero stack traffic).
-    block_local_chunks: Vec<(u32, Vec<ValueId>)>,
+    /// Register-resident SSA vector chunks for immutable `Block[T, N]` locals (zero stack traffic).
+    block_local_chunks: &'a mut Vec<(u32, [ValueId; 4], u8)>,
+    /// Reusable cache for subexpressions evaluated once per block operation.
+    block_expr_cache: &'a mut Vec<(ExprId, ValueId)>,
     fields_of_targets: Vec<(u32, ValueId)>,
     in_validated_simd_tail: bool,
     enable_avx2: bool,
@@ -5764,10 +5771,131 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
+    #[inline]
+    fn block_v256_lane(elem: TypeId) -> V256Lane {
+        match elem {
+            TypeId::I8 | TypeId::U8 => V256Lane::I8x32,
+            TypeId::I16 | TypeId::U16 => V256Lane::I16x16,
+            TypeId::I64 | TypeId::U64 => V256Lane::I64x4,
+            TypeId::F32 => V256Lane::F32x8,
+            TypeId::F64 => V256Lane::F64x4,
+            _ => V256Lane::I32x8,
+        }
+    }
+
+    /// Returns true if `expr` (of type `Block[elem_ty, N]`) can be lowered natively in 256-bit
+    /// AVX2 (`V256`) ops without hitting any unimplemented x86-64 V256 instruction.
+    fn block_expr_supports_v256(&self, expr: ExprId, elem_ty: TypeId) -> bool {
+        let ety = self.typed.expr_types[expr.0 as usize];
+        if !matches!(self.tmeta(ety).kind, TypeKind::Block { .. }) {
+            return true;
+        }
+        if let ExprKind::Paren(inner) = self.ast.expr(expr).kind {
+            return self.block_expr_supports_v256(inner, elem_ty);
+        }
+        match self.typed.call_targets[expr.0 as usize] {
+            ResolvedCall::BlockCursorOp {
+                op: BlockCursorOp::Load,
+                ..
+            }
+            | ResolvedCall::BlockSplat { .. } => return true,
+            ResolvedCall::BlockOp { recv, op, .. } => {
+                let args = match self.ast.expr(expr).kind {
+                    ExprKind::Call { args, .. } => args,
+                    _ => IdRange::EMPTY,
+                };
+                let ok_op = match op {
+                    BlockOp::Fma | BlockOp::Sqrt => matches!(elem_ty, TypeId::F32 | TypeId::F64),
+                    BlockOp::Min | BlockOp::Max => !matches!(elem_ty, TypeId::I64 | TypeId::U64),
+                    BlockOp::Abs => true,
+                };
+                if !ok_op || !self.block_expr_supports_v256(recv, elem_ty) {
+                    return false;
+                }
+                for a in &self.ast.call_args[args.as_usize()] {
+                    if !self.block_expr_supports_v256(a.expr, elem_ty) {
+                        return false;
+                    }
+                }
+                return true;
+            }
+            _ => {}
+        }
+        match self.ast.expr(expr).kind {
+            ExprKind::Unary(_, inner) => self.block_expr_supports_v256(inner, elem_ty),
+            ExprKind::Binary(op, lhs, rhs) => {
+                let is_const_shift = matches!(op, BinOp::Shl | BinOp::Shr)
+                    && self.const_int_expr(rhs).is_some();
+                let ok_op = match op {
+                    BinOp::Add | BinOp::WrappingAdd | BinOp::Sub | BinOp::WrappingSub => true,
+                    BinOp::Mul | BinOp::WrappingMul => matches!(
+                        elem_ty,
+                        TypeId::F32 | TypeId::F64 | TypeId::I32 | TypeId::U32 | TypeId::I16 | TypeId::U16
+                    ),
+                    BinOp::Div => matches!(elem_ty, TypeId::F32 | TypeId::F64),
+                    BinOp::SaturatingAdd | BinOp::SaturatingSub => {
+                        matches!(elem_ty, TypeId::I8 | TypeId::U8 | TypeId::I16 | TypeId::U16)
+                    }
+                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => true,
+                    BinOp::Shl => match elem_ty {
+                        TypeId::I32 | TypeId::U32 | TypeId::I64 | TypeId::U64 => true,
+                        TypeId::I16 | TypeId::U16 => is_const_shift,
+                        _ => false,
+                    },
+                    BinOp::Shr => match elem_ty {
+                        TypeId::I32 | TypeId::U32 => true,
+                        TypeId::U64 => true,
+                        TypeId::I16 | TypeId::U16 => is_const_shift,
+                        _ => false,
+                    },
+                    _ => false,
+                };
+                ok_op
+                    && self.block_expr_supports_v256(lhs, elem_ty)
+                    && self.block_expr_supports_v256(rhs, elem_ty)
+            }
+            ExprKind::Ident(_) => {
+                if let Some(lid) = self.typed.expr_locals[expr.0 as usize] {
+                    if let Some(cv) = self.get_block_local_chunk(lid.0, 0) {
+                        return matches!(self.ir.val_ty(cv), IrType::V256(_));
+                    }
+                    let lv = self.local_vals[lid.0 as usize];
+                    if matches!(self.ir.val_ty(lv), IrType::V128(_)) {
+                        return false;
+                    }
+                }
+                true
+            }
+            _ => true,
+        }
+    }
+
+    /// Selects `(chunk_vty, chunk_bytes, chunk_count)` for `Block[elem_ty, len]`.
+    /// When `enable_avx2` (`target_simd_bytes == 32` on x86-64) and `total_bytes >= 32`,
+    /// lowers directly to 256-bit `V256` chunks; otherwise uses 128-bit `V128` chunks.
+    #[inline]
+    fn block_chunk_spec(&self, expr: ExprId, elem_ty: TypeId, len: u16) -> (IrType, usize, usize) {
+        let elem_sz = self.tmeta(elem_ty).size.max(1);
+        let total_bytes = (elem_sz * (len as u32)) as usize;
+        if self.enable_avx2 && total_bytes >= 32 && self.block_expr_supports_v256(expr, elem_ty) {
+            (
+                IrType::V256(Self::block_v256_lane(elem_ty)),
+                32,
+                total_bytes / 32,
+            )
+        } else {
+            (
+                IrType::V128(Self::block_v128_lane(elem_ty)),
+                16,
+                total_bytes / 16,
+            )
+        }
+    }
+
     /// Lowers initialization or assignment of a `Block[elem, len]` local.
-    /// `BlockSplat` stays a single register-resident `V128` for all widths.
-    /// Small immutable locals (`<= 4` × 128-bit chunks = 64 B) stay in SSA `V128` chunks
-    /// (`block_local_chunks`, zero stack traffic); larger or mutable locals use a 16B-aligned
+    /// `BlockSplat` stays a single register-resident vector (`V256` on AVX2, `V128` otherwise).
+    /// Small immutable locals (`<= 4` hardware vector chunks) stay in SSA vector chunks
+    /// (`block_local_chunks`, zero stack traffic); larger or mutable locals use an aligned
     /// stack slot filled via paired chunk-interleaved lowering to keep register pressure bounded.
     fn lower_block_local_init(
         &mut self,
@@ -5780,6 +5908,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         align: Option<u32>,
     ) {
         let is_mut = self.typed.locals[lid.0 as usize].is_mut;
+        let (vty, chunk_bytes, chunks) = self.block_chunk_spec(init, elem, len);
         if is_new && !is_mut {
             if matches!(
                 self.typed.call_targets[init.0 as usize],
@@ -5790,12 +5919,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.local_live[lid.0 as usize] = true;
                 return;
             }
-            let elem_sz = self.tmeta(elem).size.max(1);
-            let chunks = ((elem_sz * (len as u32)) / 16) as usize;
             if chunks <= 4 {
-                let vals = self.lower_block_chunks_vec(init, elem, len);
-                let first = vals.first().copied().unwrap_or(ValueId::NONE);
-                self.set_block_local_chunks(lid.0, vals);
+                let (vals, count) = self.lower_block_chunks_inline(init, elem, vty, chunk_bytes, chunks);
+                let first = if count > 0 { vals[0] } else { ValueId::NONE };
+                self.set_block_local_chunks(lid.0, vals, count);
                 self.local_vals[lid.0 as usize] = first;
                 self.local_live[lid.0 as usize] = true;
                 return;
@@ -5803,8 +5930,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
         let dp = if is_new {
             let dm = self.tmeta(dst_ty);
-            let sz = dm.size.max(16);
-            let al = dm.align.max(16).max(align.unwrap_or(1));
+            let sz = dm.size.max(chunk_bytes as u32);
+            let al = dm.align.max(chunk_bytes as u32).max(align.unwrap_or(1));
             let slot = self.ir.new_slot(sz, al);
             self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
         } else {
@@ -5815,28 +5942,32 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.local_live[lid.0 as usize] = true;
     }
 
-    fn set_block_local_chunks(&mut self, lid: u32, chunks: Vec<ValueId>) {
-        if let Some(slot) = self.block_local_chunks.iter_mut().find(|(k, _)| *k == lid) {
+    fn set_block_local_chunks(&mut self, lid: u32, chunks: [ValueId; 4], count: u8) {
+        if let Some(slot) = self.block_local_chunks.iter_mut().find(|(k, _, _)| *k == lid) {
             slot.1 = chunks;
+            slot.2 = count;
         } else {
-            self.block_local_chunks.push((lid, chunks));
+            self.block_local_chunks.push((lid, chunks, count));
         }
     }
 
     fn get_block_local_chunk(&self, lid: u32, idx: usize) -> Option<ValueId> {
         self.block_local_chunks
             .iter()
-            .find(|(k, _)| *k == lid)
-            .and_then(|(_, v)| v.get(idx).copied())
+            .find(|(k, _, _)| *k == lid)
+            .and_then(|(_, v, cnt)| (idx < *cnt as usize).then_some(v[idx]))
     }
 
     fn lower_block_cached_val(
         &mut self,
         expr: ExprId,
         as_splat: Option<(TypeId, IrType)>,
-        cache: &mut Vec<(ExprId, ValueId)>,
+        cache_mark: usize,
     ) -> ValueId {
-        if let Some(&(_, v)) = cache.iter().find(|&&(e, _)| e == expr) {
+        if let Some(&(_, v)) = self.block_expr_cache[cache_mark..]
+            .iter()
+            .find(|&&(e, _)| e == expr)
+        {
             return v;
         }
         let v = if let Some((elem_ty, vty)) = as_splat {
@@ -5846,11 +5977,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         } else {
             self.lower_expr(expr)
         };
-        cache.push((expr, v));
+        self.block_expr_cache.push((expr, v));
         v
     }
 
-    /// Lowers a single 128-bit (`V128`) chunk `chunk_idx` of a `Block[elem_ty, N]` expression.
+    /// Lowers a single vector chunk (`V128` = 16B or `V256` = 32B) `chunk_idx` of a `Block[elem_ty, N]` expression.
     /// Used by paired chunk-interleaved lowering so peak live vector registers stays O(expr depth)
     /// regardless of `N` (even for 128B–256B blocks on x86-64).
     fn lower_block_chunk(
@@ -5858,24 +5989,33 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         expr: ExprId,
         chunk_idx: usize,
         vty: IrType,
+        chunk_bytes: usize,
         elem_ty: TypeId,
-        cache: &mut Vec<(ExprId, ValueId)>,
+        cache_mark: usize,
     ) -> ValueId {
         let ety = self.typed.expr_types[expr.0 as usize];
         if !matches!(self.tmeta(ety).kind, TypeKind::Block { .. }) {
-            return self.lower_block_cached_val(expr, Some((elem_ty, vty)), cache);
+            return self.lower_block_cached_val(expr, Some((elem_ty, vty)), cache_mark);
         }
         if let ExprKind::Paren(inner) = self.ast.expr(expr).kind {
-            return self.lower_block_chunk(inner, chunk_idx, vty, elem_ty, cache);
+            return self.lower_block_chunk(inner, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
         }
         match self.typed.call_targets[expr.0 as usize] {
+            ResolvedCall::BlockSplat { .. } => {
+                let args = match self.ast.expr(expr).kind {
+                    ExprKind::Call { args, .. } => args,
+                    _ => IdRange::EMPTY,
+                };
+                let aexpr = self.ast.call_args[args.start as usize].expr;
+                return self.lower_block_cached_val(aexpr, Some((elem_ty, vty)), cache_mark);
+            }
             ResolvedCall::BlockCursorOp {
                 recv,
                 op: BlockCursorOp::Load,
                 ..
             } => {
-                let ptr = self.lower_block_cached_val(recv, None, cache);
-                let off = (chunk_idx * 16) as i32;
+                let ptr = self.lower_block_cached_val(recv, None, cache_mark);
+                let off = (chunk_idx * chunk_bytes) as i32;
                 return self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr, offset: off });
             }
             ResolvedCall::BlockOp { recv, op, .. } => {
@@ -5883,20 +6023,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     ExprKind::Call { args, .. } => args,
                     _ => IdRange::EMPTY,
                 };
-                let rv = self.lower_block_chunk(recv, chunk_idx, vty, elem_ty, cache);
+                let rv = self.lower_block_chunk(recv, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
                 let unsigned = elem_ty.is_unsigned_int();
                 let ir_op = match op {
                     BlockOp::Fma => {
-                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, elem_ty, cache);
-                        let c = self.lower_block_chunk(self.ast.call_args[args.start as usize + 1].expr, chunk_idx, vty, elem_ty, cache);
+                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
+                        let c = self.lower_block_chunk(self.ast.call_args[args.start as usize + 1].expr, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
                         Op::VFma(rv, b, c)
                     }
                     BlockOp::Min => {
-                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, elem_ty, cache);
+                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
                         Op::VMin(rv, b, unsigned)
                     }
                     BlockOp::Max => {
-                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, elem_ty, cache);
+                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
                         Op::VMax(rv, b, unsigned)
                     }
                     BlockOp::Abs => Op::VAbs(rv),
@@ -5908,7 +6048,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
         match self.ast.expr(expr).kind {
             ExprKind::Unary(op, inner) => {
-                let iv = self.lower_block_chunk(inner, chunk_idx, vty, elem_ty, cache);
+                let iv = self.lower_block_chunk(inner, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
                 let ir_op = match op {
                     UnOp::Neg => Op::VNeg(iv),
                     UnOp::BitNot => Op::VNot(iv),
@@ -5917,7 +6057,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.ir.push_inst(self.cur_bb, vty, ir_op)
             }
             ExprKind::Binary(op, lhs, rhs) => {
-                let lv = self.lower_block_chunk(lhs, chunk_idx, vty, elem_ty, cache);
+                let lv = self.lower_block_chunk(lhs, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
                 if matches!(op, BinOp::Shl | BinOp::Shr) {
                     if let Some(imm) = self.const_int_expr(rhs) {
                         let sh = (imm.max(0) as u64).min(63) as u8;
@@ -5929,7 +6069,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         return self.ir.push_inst(self.cur_bb, vty, ir_op);
                     }
                 }
-                let rv = self.lower_block_chunk(rhs, chunk_idx, vty, elem_ty, cache);
+                let rv = self.lower_block_chunk(rhs, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
                 let signed = elem_ty.is_signed_int();
                 let ir_op = match op {
                     BinOp::Add | BinOp::WrappingAdd => Op::VAdd(lv, rv),
@@ -5956,38 +6096,69 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ExprKind::Ident(_) => {
                 let lid = self.typed.expr_locals[expr.0 as usize].expect("block ident local");
                 if let Some(cv) = self.get_block_local_chunk(lid.0, chunk_idx) {
-                    return cv;
+                    if self.ir.val_ty(cv) == vty {
+                        return cv;
+                    }
+                }
+                // Bridge when a local holds V256 chunks (or V256 splat) and the consumer fell back to V128.
+                if let Some((_, chunks, cnt)) = self.block_local_chunks.iter().find(|(k, _, _)| *k == lid.0).copied() {
+                    if cnt > 0 && matches!(self.ir.val_ty(chunks[0]), IrType::V256(_)) && chunk_bytes == 16 {
+                        let v256_val = chunks[chunk_idx / 2];
+                        let sub_off = ((chunk_idx % 2) * 16) as i32;
+                        let slot = self.ir.new_slot(32, 32);
+                        let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: sp, offset: 0, val: v256_val });
+                        return self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: sp, offset: sub_off });
+                    }
                 }
                 let lv = self.local_vals[lid.0 as usize];
-                if matches!(self.ir.val_ty(lv), IrType::V128(_)) {
+                let lv_ty = self.ir.val_ty(lv);
+                if lv_ty == vty {
                     lv
+                } else if matches!(lv_ty, IrType::V256(_)) && chunk_bytes == 16 {
+                    // V256 BlockSplat local read in a V128-fallback expression.
+                    let slot = self.ir.new_slot(32, 32);
+                    let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: sp, offset: 0, val: lv });
+                    self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: sp, offset: 0 })
                 } else {
-                    let off = (chunk_idx * 16) as i32;
+                    let off = (chunk_idx * chunk_bytes) as i32;
                     self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: lv, offset: off })
                 }
             }
             _ => {
-                let ptr = self.lower_block_cached_val(expr, None, cache);
-                if matches!(self.ir.val_ty(ptr), IrType::V128(_)) {
+                let ptr = self.lower_block_cached_val(expr, None, cache_mark);
+                let pty = self.ir.val_ty(ptr);
+                if pty == vty {
                     ptr
+                } else if matches!(pty, IrType::V256(_)) && chunk_bytes == 16 {
+                    let slot = self.ir.new_slot(32, 32);
+                    let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: sp, offset: 0, val: ptr });
+                    self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: sp, offset: 0 })
                 } else {
-                    let off = (chunk_idx * 16) as i32;
+                    let off = (chunk_idx * chunk_bytes) as i32;
                     self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr, offset: off })
                 }
             }
         }
     }
 
-    fn lower_block_chunks_vec(&mut self, expr: ExprId, elem_ty: TypeId, len: u16) -> Vec<ValueId> {
-        let elem_sz = self.tmeta(elem_ty).size.max(1);
-        let chunks = ((elem_sz * (len as u32)) / 16) as usize;
-        let vty = IrType::V128(Self::block_v128_lane(elem_ty));
-        let mut cache = Vec::new();
-        let mut out = Vec::with_capacity(chunks);
-        for i in 0..chunks {
-            out.push(self.lower_block_chunk(expr, i, vty, elem_ty, &mut cache));
+    fn lower_block_chunks_inline(
+        &mut self,
+        expr: ExprId,
+        elem_ty: TypeId,
+        vty: IrType,
+        chunk_bytes: usize,
+        chunks: usize,
+    ) -> ([ValueId; 4], u8) {
+        let cache_mark = self.block_expr_cache.len();
+        let mut out = [ValueId::NONE; 4];
+        for (i, slot) in out.iter_mut().enumerate().take(chunks.min(4)) {
+            *slot = self.lower_block_chunk(expr, i, vty, chunk_bytes, elem_ty, cache_mark);
         }
-        out
+        self.block_expr_cache.truncate(cache_mark);
+        (out, chunks.min(4) as u8)
     }
 
     /// Paired chunk-interleaved lowering of a `Block[elem_ty, len]` expression directly into `dst_ptr`.
@@ -5999,16 +6170,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         len: u16,
         stream: bool,
     ) {
-        let elem_sz = self.tmeta(elem_ty).size.max(1);
-        let chunks = ((elem_sz * (len as u32)) / 16) as usize;
-        let vty = IrType::V128(Self::block_v128_lane(elem_ty));
-        let mut cache = Vec::new();
+        let (vty, chunk_bytes, chunks) = self.block_chunk_spec(expr, elem_ty, len);
+        let cache_mark = self.block_expr_cache.len();
         let mut i = 0;
         while i + 1 < chunks {
-            let off0 = (i * 16) as i32;
-            let off1 = off0 + 16;
-            let v0 = self.lower_block_chunk(expr, i, vty, elem_ty, &mut cache);
-            let v1 = self.lower_block_chunk(expr, i + 1, vty, elem_ty, &mut cache);
+            let off0 = (i * chunk_bytes) as i32;
+            let off1 = off0 + (chunk_bytes as i32);
+            let v0 = self.lower_block_chunk(expr, i, vty, chunk_bytes, elem_ty, cache_mark);
+            let v1 = self.lower_block_chunk(expr, i + 1, vty, chunk_bytes, elem_ty, cache_mark);
             if stream {
                 self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr: dst_ptr, offset: off0, val: v0, aligned: false });
                 self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr: dst_ptr, offset: off1, val: v1, aligned: false });
@@ -6019,14 +6188,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             i += 2;
         }
         if i < chunks {
-            let off = (i * 16) as i32;
-            let v = self.lower_block_chunk(expr, i, vty, elem_ty, &mut cache);
+            let off = (i * chunk_bytes) as i32;
+            let v = self.lower_block_chunk(expr, i, vty, chunk_bytes, elem_ty, cache_mark);
             if stream {
                 self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr: dst_ptr, offset: off, val: v, aligned: false });
             } else {
                 self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: dst_ptr, offset: off, val: v });
             }
         }
+        self.block_expr_cache.truncate(cache_mark);
     }
 
     fn lower_block_materialize(
@@ -6038,10 +6208,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     ) -> ValueId {
         let elem_sz = self.tmeta(elem_ty).size.max(1);
         let total_bytes = (elem_sz * (len as u32)).max(16);
+        let align = if self.enable_avx2 && total_bytes >= 32 { 32 } else { 16 };
         let sp = if let Some((dp, _)) = dest {
             dp
         } else {
-            let slot = self.ir.new_slot(total_bytes, 16);
+            let slot = self.ir.new_slot(total_bytes, align);
             self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
         };
         self.lower_block_into_ptr(sp, expr, elem_ty, len, false);
@@ -7420,7 +7591,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.clear_drop_flag(lid);
                 }
                 if let TypeKind::Block { elem, len } = self.tmeta(ty).kind
-                    && self.block_local_chunks.iter().any(|(k, _)| *k == lid.0)
+                    && self.block_local_chunks.iter().any(|(k, _, _)| *k == lid.0)
                 {
                     return self.lower_block_materialize(eid, elem, len, dest);
                 }
@@ -11521,11 +11692,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                 }
             }
-            ResolvedCall::BlockSplat { elem_ty, .. } => {
+            ResolvedCall::BlockSplat { elem_ty, len, .. } => {
                 let aexpr = self.ast.call_args[args.start as usize].expr;
                 let sv = self.lower_expr(aexpr);
                 let sv = self.coerce_value(sv, elem_ty);
-                let vty = IrType::V128(Self::block_v128_lane(elem_ty));
+                let total_bytes = (self.tmeta(elem_ty).size.max(1) * (len as u32)) as usize;
+                let vty = if self.enable_avx2 && total_bytes >= 32 {
+                    IrType::V256(Self::block_v256_lane(elem_ty))
+                } else {
+                    IrType::V128(Self::block_v128_lane(elem_ty))
+                };
                 self.ir.push_inst(self.cur_bb, vty, Op::VSplat(sv))
             }
             ResolvedCall::BlockViewInit { .. } => {
@@ -18160,7 +18336,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 enable_outlining: self.enable_outlining,
                 bounds_trap_bb: None,
                 trap_bb: None,
-                block_local_chunks: Vec::new(),
+                block_local_chunks: &mut sub_scratch.block_local_chunks,
+                block_expr_cache: &mut sub_scratch.block_expr_cache,
                 fields_of_targets: Vec::new(),
                 in_validated_simd_tail: false,
                 enable_avx2: self.enable_avx2,

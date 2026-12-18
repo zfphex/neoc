@@ -7060,6 +7060,182 @@ fn main() -> i32:
     );
 }
 
+#[test]
+fn test_block_v256_avx2_portability_and_oracle() {
+    use neoc::driver::compile_source_with_ir;
+    use neoc::ir::interp_program_with_rodata;
+
+    let src = r#"
+fn add_stream_u32(src: [u32], dst: mut [u32], bias: u32):
+    b = Block[u32, 32].splat(bias)
+    loop (r, w) in zip(src.blocks[32](), dst.blocks_mut[32]()):
+        w.stream_store(r.load() + b)
+    simd_stream_fence()
+
+fn dsp_fma_f32(a: [f32], b: [f32], dst: mut [f32], gain: f32):
+    g = Block[f32, 16].splat(gain)
+    lo = Block[f32, 16].splat(0.0)
+    hi = Block[f32, 16].splat(100.0)
+    loop (ra, rb) in zip(a.blocks[16](), b.blocks[16]()):
+        _ = ra.load().fma(g, rb.load()).sqrt().max(lo).min(hi)
+    loop (ra, w) in zip(a.blocks[16](), dst.blocks_mut[16]()):
+        w.store(ra.load().fma(g, lo).sqrt().max(lo).min(hi))
+
+fn dsp_fma_f64(a: [f64], dst: mut [f64], gain: f64, off: f64):
+    g = Block[f64, 8].splat(gain)
+    o = Block[f64, 8].splat(off)
+    loop (r, w) in zip(a.blocks[8](), dst.blocks_mut[8]()):
+        w.store(r.load().fma(g, o).abs())
+
+fn sat_xor_u8(a: [u8], dst: mut [u8], addv: u8, mask: u8):
+    va = Block[u8, 64].splat(addv)
+    vm = Block[u8, 64].splat(mask)
+    loop (r, w) in zip(a.blocks[64](), dst.blocks_mut[64]()):
+        w.store((r.load() +| va) ^ vm)
+
+fn sat_shift_i16(a: [i16], dst: mut [i16], sub_v: i16):
+    vs = Block[i16, 32].splat(sub_v)
+    loop (r, w) in zip(a.blocks[32](), dst.blocks_mut[32]()):
+        w.store((r.load() -| vs) >> 1)
+
+fn add_abs_i64(a: [i64], dst: mut [i64], delta: i64):
+    vd = Block[i64, 8].splat(delta)
+    loop (r, w) in zip(a.blocks[8](), dst.blocks_mut[8]()):
+        w.store((r.load() + vd).abs())
+
+fn main() -> i32:
+    mut u32_in: [u32, 32] = splat(10)
+    mut u32_out: [u32, 32] = splat(0)
+    add_stream_u32(u32_in.as_slice(), u32_out.as_mut_slice(), 7)
+    assert(u32_out[0] == 17 && u32_out[31] == 17)
+
+    mut f32_a: [f32, 16] = splat(4.0)
+    mut f32_b: [f32, 16] = splat(0.0)
+    mut f32_out: [f32, 16] = splat(0.0)
+    dsp_fma_f32(f32_a.as_slice(), f32_b.as_slice(), f32_out.as_mut_slice(), 4.0)
+    assert(f32_out[0] == 4.0 && f32_out[15] == 4.0)
+
+    mut f64_a: [f64, 8] = splat(-3.0)
+    mut f64_out: [f64, 8] = splat(0.0)
+    dsp_fma_f64(f64_a.as_slice(), f64_out.as_mut_slice(), 2.0, -1.0)
+    assert(f64_out[0] == 7.0 && f64_out[7] == 7.0)
+
+    mut u8_in: [u8, 64] = splat(250)
+    mut u8_out: [u8, 64] = splat(0)
+    sat_xor_u8(u8_in.as_slice(), u8_out.as_mut_slice(), 20, 0x0F)
+    # 250 +| 20 = 255; 255 ^ 0x0F = 240
+    assert(u8_out[0] == 240 && u8_out[63] == 240)
+
+    mut i16_in: [i16, 32] = splat(-30000)
+    mut i16_out: [i16, 32] = splat(0)
+    sat_shift_i16(i16_in.as_slice(), i16_out.as_mut_slice(), 10000)
+    # -30000 -| 10000 = -32768; -32768 >> 1 = -16384
+    assert(i16_out[0] == -16384 && i16_out[31] == -16384)
+    assert(i16_out[0] < 0 && i16_out[0] < -10000 && i16_out[0] > -20000)
+    mut neg_i8: [i8, 4] = splat(-5)
+    assert(neg_i8[0] == -5 && neg_i8[0] < 0 && neg_i8[0] < 10 && neg_i8[0] > -10)
+
+    mut i64_in: [i64, 8] = splat(-100)
+    mut i64_out: [i64, 8] = splat(0)
+    add_abs_i64(i64_in.as_slice(), i64_out.as_mut_slice(), 25)
+    assert(i64_out[0] == 75 && i64_out[7] == 75)
+    return 77
+"#;
+
+    // 1. Host JIT execution (AArch64 NEON or x86-64 host)
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("host JIT execution"),
+        77
+    );
+
+    // 2. x86-64 AVX2 (V256): verify IR (Firewall #1), interpret V256 IR (Firewall #3), and inspect asm!
+    let avx2_opts = CompileOptions {
+        target: TargetArch::X86_64,
+        target_simd_bytes: 32,
+        emit_asm: true,
+        ..CompileOptions::default()
+    };
+    let (avx2_prog, avx2_funcs) =
+        compile_source_with_ir("block_avx2.neo", src, avx2_opts).expect("x86_64-avx2 compile");
+    let main_id = avx2_prog
+        .index
+        .fns
+        .iter()
+        .position(|f| avx2_prog.index.interner.resolve(f.name) == "main")
+        .unwrap();
+    let oracle_ret = interp_program_with_rodata(&avx2_funcs, &avx2_prog.rodata, main_id, &[])
+        .expect("V256 IR oracle execution");
+    assert_eq!(oracle_ret, 77);
+
+    let asm_of = |prog: &neoc::driver::CompiledProgram, name: &str| -> String {
+        prog.asm_funcs
+            .iter()
+            .find(|(n, _)| n == name)
+            .unwrap_or_else(|| panic!("missing asm for {name}"))
+            .1
+            .clone()
+    };
+
+    let u32_asm = asm_of(&avx2_prog, "add_stream_u32");
+    assert!(u32_asm.contains("vpbroadcastd"), "expected vpbroadcastd:\n{u32_asm}");
+    assert!(u32_asm.contains("vmovdqu"), "expected vmovdqu:\n{u32_asm}");
+    assert!(u32_asm.contains("vpaddd"), "expected vpaddd:\n{u32_asm}");
+    assert_eq!(u32_asm.matches("vmovntdq").count(), 4, "128B = 4x 32B vmovntdq:\n{u32_asm}");
+    assert!(u32_asm.contains("sfence"), "expected sfence:\n{u32_asm}");
+    assert!(u32_asm.contains("vzeroupper"), "expected vzeroupper:\n{u32_asm}");
+
+    let f32_asm = asm_of(&avx2_prog, "dsp_fma_f32");
+    assert!(f32_asm.contains("vmovups"), "expected vmovups:\n{f32_asm}");
+    assert!(f32_asm.contains("vfmadd213ps"), "expected vfmadd213ps:\n{f32_asm}");
+    assert!(f32_asm.contains("vsqrtps"), "expected vsqrtps:\n{f32_asm}");
+    assert!(f32_asm.contains("vminps"), "expected vminps:\n{f32_asm}");
+    assert!(f32_asm.contains("vmaxps"), "expected vmaxps:\n{f32_asm}");
+
+    let f64_asm = asm_of(&avx2_prog, "dsp_fma_f64");
+    assert!(f64_asm.contains("vbroadcastsd"), "expected vbroadcastsd:\n{f64_asm}");
+    assert!(f64_asm.contains("vfmadd213pd"), "expected vfmadd213pd:\n{f64_asm}");
+    assert!(f64_asm.contains("vandpd"), "expected vandpd for f64 abs:\n{f64_asm}");
+
+    let u8_asm = asm_of(&avx2_prog, "sat_xor_u8");
+    assert!(u8_asm.contains("vpbroadcastb"), "expected vpbroadcastb:\n{u8_asm}");
+    assert!(u8_asm.contains("vpaddusb"), "expected vpaddusb:\n{u8_asm}");
+    assert!(u8_asm.contains("vpxor"), "expected vpxor:\n{u8_asm}");
+
+    let i16_asm = asm_of(&avx2_prog, "sat_shift_i16");
+    assert!(i16_asm.contains("vpbroadcastw"), "expected vpbroadcastw:\n{i16_asm}");
+    assert!(i16_asm.contains("vpsubsw"), "expected vpsubsw:\n{i16_asm}");
+    assert!(i16_asm.contains("vpsraw"), "expected vpsraw:\n{i16_asm}");
+
+    let i64_asm = asm_of(&avx2_prog, "add_abs_i64");
+    assert!(i64_asm.contains("vpbroadcastq"), "expected vpbroadcastq:\n{i64_asm}");
+    assert!(i64_asm.contains("vpaddq"), "expected vpaddq:\n{i64_asm}");
+    assert!(i64_asm.contains("vpcmpgtq"), "expected vpcmpgtq:\n{i64_asm}");
+
+    // 3. Same source on AArch64 -> paired 128-bit NEON (`ldp q` / `stnp q`)
+    let arm_opts = CompileOptions {
+        target: TargetArch::AArch64,
+        target_simd_bytes: 16,
+        emit_asm: true,
+        ..CompileOptions::default()
+    };
+    let arm_prog = compile_source("block_arm.neo", src, arm_opts).expect("aarch64 compile");
+    let arm_u32 = asm_of(&arm_prog, "add_stream_u32");
+    assert_eq!(arm_u32.matches("stnp q").count(), 4, "128B = 4x paired stnp q:\n{arm_u32}");
+    assert!(arm_u32.contains("dup v"), "expected NEON dup:\n{arm_u32}");
+
+    // 4. Same source on x86-64 SSE2 (16B) -> zero ymm registers
+    let sse_opts = CompileOptions {
+        target: TargetArch::X86_64,
+        target_simd_bytes: 16,
+        emit_asm: true,
+        ..CompileOptions::default()
+    };
+    let sse_prog = compile_source("block_sse.neo", src, sse_opts).expect("x86_64-sse2 compile");
+    let sse_u32 = asm_of(&sse_prog, "add_stream_u32");
+    assert!(!sse_u32.contains("ymm"), "SSE2 target must not emit ymm:\n{sse_u32}");
+    assert!(sse_u32.contains("movntdq"), "SSE2 target should emit movntdq:\n{sse_u32}");
+}
+
 
 
 

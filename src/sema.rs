@@ -5668,6 +5668,10 @@ pub struct SemaScratch {
     borrows: Vec<ActiveBorrow>,
     saved_moves: Vec<MoveState>,
     accesses: Vec<(LocalId, FieldPath, u64, u64)>,
+    in_bounds_of: Vec<(u32, u32)>,
+    le_len_of: Vec<(u32, u32)>,
+    saved_bounds_stack: Vec<(u32, u32)>,
+    tmp_bounds: Vec<(u32, u32)>,
 }
 
 impl SemaScratch {
@@ -5682,6 +5686,10 @@ impl SemaScratch {
         self.borrows.clear();
         self.saved_moves.clear();
         self.accesses.clear();
+        self.in_bounds_of.clear();
+        self.le_len_of.clear();
+        self.saved_bounds_stack.clear();
+        self.tmp_bounds.clear();
     }
 }
 
@@ -5819,8 +5827,10 @@ pub fn check_body_with_scratch<I: SymInterner>(
         active_simd: None,
         unsafe_depth: 0,
         nonzero_mask: 0,
-        in_bounds_of: Vec::new(),
-        le_len_of: Vec::new(),
+        in_bounds_of: &mut scratch.in_bounds_of,
+        le_len_of: &mut scratch.le_len_of,
+        saved_bounds_stack: &mut scratch.saved_bounds_stack,
+        tmp_bounds: &mut scratch.tmp_bounds,
         fields_of_stack: Vec::new(),
         diags,
     };
@@ -5898,9 +5908,13 @@ struct BodyChecker<'a, I: SymInterner> {
     /// Bitmask of locals (LocalId < 64) statically known to be non-zero in the current path.
     nonzero_mask: u64,
     /// O(1) local `< len` narrowing: `(idx_local, seq_local)` where unsigned `idx < seq.len`.
-    in_bounds_of: Vec<(u32, u32)>,
+    in_bounds_of: &'a mut Vec<(u32, u32)>,
     /// O(1) local `<= len` narrowing: `(bound_local, seq_local)` where unsigned `bound <= seq.len`.
-    le_len_of: Vec<(u32, u32)>,
+    le_len_of: &'a mut Vec<(u32, u32)>,
+    /// Reusable save/restore stack for `(in_bounds_of, le_len_of)` across branches/loops.
+    saved_bounds_stack: &'a mut Vec<(u32, u32)>,
+    /// Reusable scratch buffer for temporary condition bounds lists.
+    tmp_bounds: &'a mut Vec<(u32, u32)>,
     fields_of_stack: Vec<ActiveFieldsOfCheck>,
     diags: &'a mut DiagBag,
 }
@@ -6686,7 +6700,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         if let Some(seq_lid) = self.expr_seq_len_local(init) {
             push_uniq(&mut le, &mut le_n, seq_lid.0);
         } else if let Some((lo_lid, hi_lid)) = self.expr_midpoint_locals(init) {
-            for &(k, s) in &self.in_bounds_of {
+            for &(k, s) in self.in_bounds_of.iter() {
                 if k == lo_lid.0 && self.is_le_len_of(hi_lid, LocalId(s)) {
                     push_uniq(&mut ib, &mut ib_n, s);
                     push_uniq(&mut le, &mut le_n, s);
@@ -6697,24 +6711,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.expr_locals[a.0 as usize],
                 self.out.expr_locals[b.0 as usize],
             ) {
-                for &(k, s) in &self.in_bounds_of {
+                for &(k, s) in self.in_bounds_of.iter() {
                     if k == la.0 && self.is_in_bounds_of(lb, LocalId(s)) {
                         push_uniq(&mut ib, &mut ib_n, s);
                     }
                 }
-                for &(k, s) in self.le_len_of.iter().chain(&self.in_bounds_of) {
+                for &(k, s) in self.le_len_of.iter().chain(self.in_bounds_of.iter()) {
                     if k == la.0 && self.is_le_len_of(lb, LocalId(s)) {
                         push_uniq(&mut le, &mut le_n, s);
                     }
                 }
             }
         } else if let Some(src_lid) = self.out.expr_locals[init.0 as usize] {
-            for &(k, s) in &self.in_bounds_of {
+            for &(k, s) in self.in_bounds_of.iter() {
                 if k == src_lid.0 {
                     push_uniq(&mut ib, &mut ib_n, s);
                 }
             }
-            for &(k, s) in &self.le_len_of {
+            for &(k, s) in self.le_len_of.iter() {
                 if k == src_lid.0 {
                     push_uniq(&mut le, &mut le_n, s);
                 }
@@ -6768,7 +6782,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         out.push((idx_lid.0, seq_lid.0));
                     }
                 } else if let Some(hi_lid) = self.out.expr_locals[bound_e.0 as usize] {
-                    for &(k, s) in self.le_len_of.iter().chain(&self.in_bounds_of) {
+                    for &(k, s) in self.le_len_of.iter().chain(self.in_bounds_of.iter()) {
                         if k == hi_lid.0 && !out.contains(&(idx_lid.0, s)) {
                             out.push((idx_lid.0, s));
                         }
@@ -6779,16 +6793,61 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
+    #[inline]
+    fn save_bounds(&mut self) -> (usize, usize, usize) {
+        let mark = self.saved_bounds_stack.len();
+        let in_len = self.in_bounds_of.len();
+        let le_len = self.le_len_of.len();
+        if in_len > 0 {
+            self.saved_bounds_stack.extend_from_slice(self.in_bounds_of);
+        }
+        if le_len > 0 {
+            self.saved_bounds_stack.extend_from_slice(self.le_len_of);
+        }
+        (mark, in_len, le_len)
+    }
+
+    #[inline]
+    fn restore_bounds(&mut self, saved: (usize, usize, usize)) {
+        let (mark, in_len, le_len) = saved;
+        self.in_bounds_of.clear();
+        if in_len > 0 {
+            self.in_bounds_of
+                .extend_from_slice(&self.saved_bounds_stack[mark..mark + in_len]);
+        }
+        self.le_len_of.clear();
+        if le_len > 0 {
+            self.le_len_of
+                .extend_from_slice(&self.saved_bounds_stack[mark + in_len..mark + in_len + le_len]);
+        }
+    }
+
+    #[inline]
+    fn pop_bounds(&mut self, saved: (usize, usize, usize)) {
+        self.restore_bounds(saved);
+        self.saved_bounds_stack.truncate(saved.0);
+    }
+
+    fn collect_lt_bounds_into_tmp(&mut self, eid: ExprId, negated: bool) -> usize {
+        let mark = self.tmp_bounds.len();
+        let mut tmp = std::mem::take(self.tmp_bounds);
+        self.collect_lt_bounds(eid, negated, &mut tmp);
+        *self.tmp_bounds = tmp;
+        mark
+    }
+
     /// O(|body|) pre-check verifying that `loop lo < hi:` preserves `hi <= seq.len`
     /// across iterations (neither shrinking `seq` nor increasing `hi`).
     fn loop_preserves_le_len(&self, body: IdRange, lo_sym: SymId, hi_sym: SymId, seq_sym: SymId) -> bool {
-        let mut mid_syms: Vec<SymId> = Vec::new();
+        let mut mid_syms = [SymId(0); 8];
+        let mut mid_len = 0usize;
         let stmts = &self.ast.stmt_ids[body.as_usize()];
         for &sid in stmts {
             match &self.ast.stmt(sid).kind {
                 StmtKind::VarDecl { is_mut: false, name, init, .. } => {
-                    if self.ast_is_midpoint(*init, lo_sym, hi_sym) {
-                        mid_syms.push(*name);
+                    if self.ast_is_midpoint(*init, lo_sym, hi_sym) && mid_len < mid_syms.len() {
+                        mid_syms[mid_len] = *name;
+                        mid_len += 1;
                     }
                 }
                 StmtKind::Assign { op, target, value, .. } => {
@@ -6801,7 +6860,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 return false;
                             }
                             let arm_ok = |e: ExprId| {
-                                matches!(self.ast.expr(e).kind, ExprKind::Ident(s) if s == hi_sym || mid_syms.contains(&s))
+                                matches!(self.ast.expr(e).kind, ExprKind::Ident(s) if s == hi_sym || mid_syms[..mid_len].contains(&s))
                             };
                             let ok = arm_ok(*value)
                                 || self
@@ -6810,8 +6869,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if !ok {
                                 return false;
                             }
-                        } else if *op == AssignOp::Assign && self.ast_is_midpoint(*value, lo_sym, hi_sym) {
-                            mid_syms.push(tsym);
+                        } else if *op == AssignOp::Assign
+                            && self.ast_is_midpoint(*value, lo_sym, hi_sym)
+                            && mid_len < mid_syms.len()
+                        {
+                            mid_syms[mid_len] = tsym;
+                            mid_len += 1;
                         }
                     }
                 }
@@ -8796,14 +8859,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let prev_loop_mark = self.loop_local_mark;
                 self.loop_local_mark = self.out.locals.len() as u32;
-                let saved_in_bounds = self.in_bounds_of.clone();
-                let saved_le_len = self.le_len_of.clone();
+                let saved_bounds = self.save_bounds();
                 // Loop-entry `< len` narrowing:
                 // 1) `loop i < s.len:` is re-checked every iteration -> `(i, s)` valid at loop top.
                 // 2) `loop lo < hi:` when `hi <= s.len` and body preserves `hi <= s.len` -> `(lo, s)` valid at loop top.
-                let mut cond_bounds = Vec::new();
-                self.collect_lt_bounds(*cond, false, &mut cond_bounds);
-                if !cond_bounds.is_empty() {
+                let cb_mark = self.collect_lt_bounds_into_tmp(*cond, false);
+                let cb_end = self.tmp_bounds.len();
+                if cb_end > cb_mark {
                     // Filter `lo < hi` cases through `loop_preserves_le_len` for multi-iteration soundness.
                     let is_direct_len_cmp = matches!(
                         self.ast.expr(*cond).kind,
@@ -8813,7 +8875,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ExprKind::Binary(BinOp::Gt, l, _) if self.expr_seq_len_local(l).is_some()
                     );
                     if is_direct_len_cmp {
-                        for (i, s) in cond_bounds {
+                        for idx in cb_mark..cb_end {
+                            let (i, s) = self.tmp_bounds[idx];
                             self.add_in_bounds(i, s);
                         }
                     } else if let ExprKind::Binary(op, l, r) = self.ast.expr(*cond).kind
@@ -8826,7 +8889,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ) {
                             let lo_sym = self.out.locals[lo_lid.0 as usize].name;
                             let hi_sym = self.out.locals[hi_lid.0 as usize].name;
-                            for (i, s) in cond_bounds {
+                            for idx in cb_mark..cb_end {
+                                let (i, s) = self.tmp_bounds[idx];
                                 let seq_sym = self.out.locals[s as usize].name;
                                 if i == lo_lid.0 && self.loop_preserves_le_len(*body, lo_sym, hi_sym, seq_sym) {
                                     self.add_in_bounds(i, s);
@@ -8834,12 +8898,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         }
                     }
+                    self.tmp_bounds.truncate(cb_mark);
                 }
                 self.loop_depth += 1;
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
-                self.in_bounds_of = saved_in_bounds;
-                self.le_len_of = saved_le_len;
+                self.pop_bounds(saved_bounds);
                 // Invalidate any pre-loop bounds facts for locals mutated inside the loop body.
                 self.invalidate_bounds_in_stmts(*body);
                 self.loop_local_mark = prev_loop_mark;
@@ -15962,16 +16026,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         let saved_nonzero = self.nonzero_mask;
         let then_nonzero_add = self.collect_cmp_zero_mask(cond, false);
-        let saved_in_bounds = self.in_bounds_of.clone();
-        let saved_le_len = self.le_len_of.clone();
-        let mut then_bounds_add = Vec::new();
-        self.collect_lt_bounds(cond, false, &mut then_bounds_add);
+        let saved_bounds = self.save_bounds();
+        let tb_mark = self.collect_lt_bounds_into_tmp(cond, false);
+        let tb_end = self.tmp_bounds.len();
         let (tt, et) = if self.has_non_copy {
             let saved_moves = self.move_states.clone();
             self.nonzero_mask = saved_nonzero | then_nonzero_add;
-            for &(i, s) in &then_bounds_add {
+            for idx in tb_mark..tb_end {
+                let (i, s) = self.tmp_bounds[idx];
                 self.add_in_bounds(i, s);
             }
+            self.tmp_bounds.truncate(tb_mark);
             let tt = self.check_block(then_stmts, expected);
             self.nonzero_mask = saved_nonzero;
             self.scopes.truncate(mark);
@@ -15982,8 +16047,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
 
             let et = if else_stmts.len > 0 {
-                self.in_bounds_of = saved_in_bounds.clone();
-                self.le_len_of = saved_le_len.clone();
+                self.restore_bounds(saved_bounds);
                 self.check_block(else_stmts, expected.or(Some(tt)))
             } else {
                 TypeId::VOID
@@ -15999,16 +16063,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (tt, et)
         } else {
             self.nonzero_mask = saved_nonzero | then_nonzero_add;
-            for &(i, s) in &then_bounds_add {
+            for idx in tb_mark..tb_end {
+                let (i, s) = self.tmp_bounds[idx];
                 self.add_in_bounds(i, s);
             }
+            self.tmp_bounds.truncate(tb_mark);
             let tt = self.check_block(then_stmts, expected);
             self.nonzero_mask = saved_nonzero;
             self.scopes.truncate(mark);
             self.scope_depth -= 1;
             let et = if else_stmts.len > 0 {
-                self.in_bounds_of = saved_in_bounds.clone();
-                self.le_len_of = saved_le_len.clone();
+                self.restore_bounds(saved_bounds);
                 self.check_block(else_stmts, expected.or(Some(tt)))
             } else {
                 TypeId::VOID
@@ -16017,17 +16082,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         };
         if else_stmts.len == 0 && self.block_diverges(then_stmts) {
             self.nonzero_mask = saved_nonzero | self.collect_cmp_zero_mask(cond, true);
-            self.in_bounds_of = saved_in_bounds;
-            self.le_len_of = saved_le_len;
-            let mut after_bounds = Vec::new();
-            self.collect_lt_bounds(cond, true, &mut after_bounds);
-            for (i, s) in after_bounds {
+            self.pop_bounds(saved_bounds);
+            let ab_mark = self.collect_lt_bounds_into_tmp(cond, true);
+            let ab_end = self.tmp_bounds.len();
+            for idx in ab_mark..ab_end {
+                let (i, s) = self.tmp_bounds[idx];
                 self.add_in_bounds(i, s);
             }
+            self.tmp_bounds.truncate(ab_mark);
         } else {
             self.nonzero_mask = saved_nonzero;
-            self.in_bounds_of = saved_in_bounds;
-            self.le_len_of = saved_le_len;
+            self.pop_bounds(saved_bounds);
         }
 
         if else_stmts.len == 0 {

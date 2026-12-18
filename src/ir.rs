@@ -71,23 +71,33 @@ impl V128Lane {
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum V256Lane {
+    I8x32,
     I16x16,
     I32x8,
+    I64x4,
     F32x8,
+    F64x4,
 }
 
 impl V256Lane {
     #[inline]
     pub const fn lanes(self) -> usize {
         match self {
+            Self::I8x32 => 32,
             Self::I16x16 => 16,
             Self::I32x8 | Self::F32x8 => 8,
+            Self::I64x4 | Self::F64x4 => 4,
         }
     }
 
     #[inline]
+    pub const fn elem_bytes(self) -> usize {
+        32 / self.lanes()
+    }
+
+    #[inline]
     pub const fn is_float(self) -> bool {
-        matches!(self, Self::F32x8)
+        matches!(self, Self::F32x8 | Self::F64x4)
     }
 }
 
@@ -2253,6 +2263,21 @@ fn interp_call(
                                 let hi = (raw >> 32) as u32;
                                 [lo, hi, lo, hi, 0, 0, 0, 0]
                             }
+                            IrType::V256(V256Lane::I8x32) => {
+                                let b = raw as u8;
+                                let w = u32::from_le_bytes([b, b, b, b]);
+                                [w; 8]
+                            }
+                            IrType::V256(V256Lane::I16x16) => {
+                                let h = (raw as u16).to_le_bytes();
+                                let w = u32::from_le_bytes([h[0], h[1], h[0], h[1]]);
+                                [w; 8]
+                            }
+                            IrType::V256(V256Lane::I64x4 | V256Lane::F64x4) => {
+                                let lo = raw as u32;
+                                let hi = (raw >> 32) as u32;
+                                [lo, hi, lo, hi, lo, hi, lo, hi]
+                            }
                             IrType::V256(_) => [raw as u32; 8],
                             _ => {
                                 let w = raw as u32;
@@ -2289,8 +2314,9 @@ fn interp_call(
                                     out[k] = r.to_bits();
                                 }
                             }
-                            IrType::V128(V128Lane::F64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::F64x2) | IrType::V256(V256Lane::F64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let x = f64::from_bits(
                                         (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32),
                                     );
@@ -2309,8 +2335,9 @@ fn interp_call(
                                     out[k * 2 + 1] = (rb >> 32) as u32;
                                 }
                             }
-                            IrType::V128(V128Lane::I64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::I64x2) | IrType::V256(V256Lane::I64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
                                     let y = (lb[k * 2] as u64) | ((lb[k * 2 + 1] as u64) << 32);
                                     let r = match inst.op {
@@ -2327,8 +2354,9 @@ fn interp_call(
                                     out[k * 2 + 1] = (r >> 32) as u32;
                                 }
                             }
-                            IrType::V128(V128Lane::I8x16) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I8x16) | IrType::V256(V256Lane::I8x32) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let ba = la[k].to_le_bytes();
                                     let bb = lb[k].to_le_bytes();
                                     let mut bo = [0u8; 4];
@@ -2576,8 +2604,9 @@ fn interp_call(
                                     out[k] = (-f32::from_bits(la[k])).to_bits();
                                 }
                             }
-                            IrType::V128(V128Lane::F64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::F64x2) | IrType::V256(V256Lane::F64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let x = f64::from_bits(
                                         (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32),
                                     );
@@ -2586,16 +2615,18 @@ fn interp_call(
                                     out[k * 2 + 1] = (rb >> 32) as u32;
                                 }
                             }
-                            IrType::V128(V128Lane::I64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::I64x2) | IrType::V256(V256Lane::I64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
                                     let r = (x as i64).wrapping_neg() as u64;
                                     out[k * 2] = r as u32;
                                     out[k * 2 + 1] = (r >> 32) as u32;
                                 }
                             }
-                            IrType::V128(V128Lane::I16x8) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I16x8) | IrType::V256(V256Lane::I16x16) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let ba = la[k].to_le_bytes();
                                     let mut bo = [0u8; 4];
                                     for j in 0..2 {
@@ -2607,8 +2638,9 @@ fn interp_call(
                                     out[k] = u32::from_le_bytes(bo);
                                 }
                             }
-                            IrType::V128(V128Lane::I8x16) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I8x16) | IrType::V256(V256Lane::I8x32) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let ba = la[k].to_le_bytes();
                                     let mut bo = [0u8; 4];
                                     for j in 0..4 {
@@ -2669,8 +2701,9 @@ fn interp_call(
                         let s = imm as u32;
                         let mut out = [0u32; 8];
                         match inst.ty {
-                            IrType::V128(V128Lane::I64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::I64x2) | IrType::V256(V256Lane::I64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
                                     let r = match inst.op {
                                         Op::VShlImm(..) => x.wrapping_shl(s),
@@ -2691,8 +2724,9 @@ fn interp_call(
                                     };
                                 }
                             }
-                            IrType::V128(V128Lane::I16x8) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I16x8) | IrType::V256(V256Lane::I16x16) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let mut word = 0u32;
                                     for h in 0..2 {
                                         let x = ((la[k] >> (h * 16)) & 0xFFFF) as u16;
@@ -2715,8 +2749,9 @@ fn interp_call(
                         let (la, lb) = (vecs[a.0 as usize], vecs[b.0 as usize]);
                         let mut out = [0u32; 8];
                         match inst.ty {
-                            IrType::V128(V128Lane::I64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::I64x2) | IrType::V256(V256Lane::I64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
                                     let s = ((lb[k * 2] as u64) & 63) as u32;
                                     let r = match inst.op {
@@ -2739,8 +2774,9 @@ fn interp_call(
                                     };
                                 }
                             }
-                            IrType::V128(V128Lane::I16x8) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I16x8) | IrType::V256(V256Lane::I16x16) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let mut word = 0u32;
                                     for h in 0..2 {
                                         let x = ((la[k] >> (h * 16)) & 0xFFFF) as u16;
@@ -2755,8 +2791,9 @@ fn interp_call(
                                     out[k] = word;
                                 }
                             }
-                            IrType::V128(V128Lane::I8x16) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I8x16) | IrType::V256(V256Lane::I8x32) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let mut word = 0u32;
                                     for c in 0..4 {
                                         let x = ((la[k] >> (c * 8)) & 0xFF) as u8;
@@ -2788,8 +2825,9 @@ fn interp_call(
                                         .to_bits();
                                 }
                             }
-                            IrType::V128(V128Lane::F64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::F64x2) | IrType::V256(V256Lane::F64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let fa = f64::from_bits((la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32));
                                     let fb = f64::from_bits((lb[k * 2] as u64) | ((lb[k * 2 + 1] as u64) << 32));
                                     let fc = f64::from_bits((lc[k * 2] as u64) | ((lc[k * 2 + 1] as u64) << 32));
@@ -2813,8 +2851,9 @@ fn interp_call(
                                     out[k] = f32::from_bits(la[k]).sqrt().to_bits();
                                 }
                             }
-                            IrType::V128(V128Lane::F64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::F64x2) | IrType::V256(V256Lane::F64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let fa = f64::from_bits((la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32));
                                     let rb = fa.sqrt().to_bits();
                                     out[k * 2] = rb as u32;
@@ -2836,16 +2875,18 @@ fn interp_call(
                                     out[k] = f32::from_bits(la[k]).abs().to_bits();
                                 }
                             }
-                            IrType::V128(V128Lane::F64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::F64x2) | IrType::V256(V256Lane::F64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let fa = f64::from_bits((la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32));
                                     let rb = fa.abs().to_bits();
                                     out[k * 2] = rb as u32;
                                     out[k * 2 + 1] = (rb >> 32) as u32;
                                 }
                             }
-                            IrType::V128(V128Lane::I64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::I64x2) | IrType::V256(V256Lane::I64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let x = ((la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32)) as i64;
                                     let r = x.wrapping_abs() as u64;
                                     out[k * 2] = r as u32;
@@ -2858,15 +2899,17 @@ fn interp_call(
                                     out[k] = (la[k] as i32).wrapping_abs() as u32;
                                 }
                             }
-                            IrType::V128(V128Lane::I16x8) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I16x8) | IrType::V256(V256Lane::I16x16) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let lo = ((la[k] & 0xFFFF) as i16).wrapping_abs() as u16 as u32;
                                     let hi = (((la[k] >> 16) & 0xFFFF) as i16).wrapping_abs() as u16 as u32;
                                     out[k] = lo | (hi << 16);
                                 }
                             }
-                            IrType::V128(V128Lane::I8x16) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I8x16) | IrType::V256(V256Lane::I8x32) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let mut word = 0u32;
                                     for c in 0..4 {
                                         let x = (((la[k] >> (c * 8)) & 0xFF) as i8).wrapping_abs() as u8;
@@ -2892,8 +2935,9 @@ fn interp_call(
                                     out[k] = (if is_min { x.min(y) } else { x.max(y) }).to_bits();
                                 }
                             }
-                            IrType::V128(V128Lane::F64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::F64x2) | IrType::V256(V256Lane::F64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let x = f64::from_bits(
                                         (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32),
                                     );
@@ -2905,8 +2949,9 @@ fn interp_call(
                                     out[k * 2 + 1] = (rb >> 32) as u32;
                                 }
                             }
-                            IrType::V128(V128Lane::I64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::I64x2) | IrType::V256(V256Lane::I64x4) => {
+                                let n = if matches!(inst.ty, IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
                                     let y = (lb[k * 2] as u64) | ((lb[k * 2 + 1] as u64) << 32);
                                     let r = match (is_min, unsigned) {
@@ -2919,8 +2964,9 @@ fn interp_call(
                                     out[k * 2 + 1] = (r >> 32) as u32;
                                 }
                             }
-                            IrType::V128(V128Lane::I16x8) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I16x8) | IrType::V256(V256Lane::I16x16) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let (ba, bb) = (la[k].to_le_bytes(), lb[k].to_le_bytes());
                                     let mut bo = [0u8; 4];
                                     for j in 0..2 {
@@ -2939,8 +2985,9 @@ fn interp_call(
                                     out[k] = u32::from_le_bytes(bo);
                                 }
                             }
-                            IrType::V128(V128Lane::I8x16) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I8x16) | IrType::V256(V256Lane::I8x32) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let (ba, bb) = (la[k].to_le_bytes(), lb[k].to_le_bytes());
                                     let mut bo = [0u8; 4];
                                     for j in 0..4 {
