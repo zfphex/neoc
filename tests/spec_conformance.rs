@@ -7639,6 +7639,183 @@ fn main() -> i32:
     );
 }
 
+#[test]
+fn test_soundness_audit_fixes() {
+    // 1. Returning local String.as_str() without `from` is rejected (UAF prevention).
+    expect_error_rule(
+        "fn dangling() -> str:\n    s = String.from(\"hi\")\n    return s.as_str()\nfn main():\n    _ = dangling()\n",
+        "mem.borrow.origin",
+    );
+
+    // 2. Assigning inner String.as_str() to outer `mut s: str` is rejected.
+    expect_error_rule(
+        "fn main():\n    mut outer: str = \"\"\n    if true:\n        inner = String.from(\"boom\")\n        outer = inner.as_str()\n    _ = outer\n",
+        "mem.borrow.origin",
+    );
+
+    // 3. Escaping `arena.format(...)` out of `with arena.checkpoint():` is rejected.
+    expect_error_rule(
+        "fn main():\n    arena = Region(1024)\n    mut outer: str = \"\"\n    with arena.checkpoint():\n        outer = arena.format(\"x=%\", 1)\n    _ = outer\n",
+        "mem.borrow.origin",
+    );
+
+    // 4. Moving `Region` while `arena.format(...)` str is live is rejected.
+    expect_error_rule(
+        "fn drop_r(own r: Region):\n    return\nfn main():\n    arena = Region(1024)\n    s = arena.format(\"x=%\", 1)\n    drop_r(arena)\n    _ = s\n",
+        "mem.borrow.aliasing",
+    );
+
+    // 5. Assigning inner `str` to outer struct field is rejected.
+    expect_error_rule(
+        "struct Holder:\n    s: str\nfn main():\n    mut h = Holder(s: \"\")\n    if true:\n        inner = String.from(\"boom\")\n        h.s = inner.as_str()\n    _ = h.s\n",
+        "mem.borrow.origin",
+    );
+
+    // 6. Partial move of non-Copy struct field is rejected.
+    expect_error_rule(
+        "struct BoxS:\n    s: String\nfn take(own x: String):\n    return\nfn main():\n    b = BoxS(s: String.from(\"hi\"))\n    take(b.s)\n",
+        "mem.own.affine",
+    );
+
+    // 7. Indexed move of non-Copy element out of Vec is rejected.
+    expect_error_rule(
+        "fn take(own x: String):\n    return\nfn main():\n    mut v = Vec[String]()\n    v.push(String.from(\"hi\"))\n    take(v[0])\n",
+        "mem.own.affine",
+    );
+
+    // 8. Moving out of `with x as a:` alias is rejected.
+    expect_error_rule(
+        "fn take(own x: String):\n    return\nfn main():\n    s = String.from(\"hi\")\n    with s as a:\n        take(a)\n",
+        "mem.own.affine",
+    );
+
+    // 9. Moving out of `loop item in vec:` or mutating `vec` during iteration is rejected.
+    expect_error_rule(
+        "fn take(own x: String):\n    return\nfn main():\n    mut v = Vec[String]()\n    v.push(String.from(\"hi\"))\n    loop item in v:\n        take(item)\n",
+        "mem.own.affine",
+    );
+    expect_error_rule(
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    loop item in v:\n        v.push(item)\n",
+        "mem.borrow.aliasing",
+    );
+
+    // 10. Moving an outer non-Copy local inside a loop without reassignment is rejected.
+    expect_error_rule(
+        "fn take(own x: String):\n    return\nfn main():\n    s = String.from(\"hi\")\n    loop i in 0..3:\n        take(s)\n",
+        "mem.own.affine",
+    );
+
+    // 11. Branch-tail move in `if` expression marks source as MaybeMoved.
+    expect_error_rule(
+        "fn main():\n    a = String.from(\"hi\")\n    b = if true:\n        a\n    else:\n        String.from(\"no\")\n    _ = a.len()\n    _ = b.len()\n",
+        "mem.own.affine",
+    );
+
+    // 12. Moving a local after `defer` references it is rejected.
+    expect_error_rule(
+        "fn use_s(x: String):\n    return\nfn take(own x: String):\n    return\nfn main():\n    s = String.from(\"hi\")\n    defer use_s(s)\n    take(s)\n",
+        "mem.own.affine",
+    );
+
+    // 13. Self-aliasing `String.push_str(s.as_str())` is rejected.
+    expect_error_rule(
+        "fn main():\n    mut s = String.from(\"hi\")\n    s.push_str(s.as_str())\n",
+        "mem.borrow.aliasing",
+    );
+
+    // 14. `Vec.resize`, `Slice.fill`, and `Map` reject non-Copy types; immutable `Map.insert` rejected.
+    expect_error_rule(
+        "fn main():\n    mut v = Vec[String]()\n    v.resize(4, String.from(\"x\"))\n",
+        "mem.own.affine",
+    );
+    expect_error_rule(
+        "fn main():\n    mut m = Map[i32, String]()\n    _ = m.len()\n",
+        "mem.own.affine",
+    );
+    expect_error_rule(
+        "fn main():\n    m = Map[i32, i32]()\n    m.insert(1, 2)\n",
+        "types.map",
+    );
+
+    // 15. `spawn` rejects UFCS borrow, `mut` Copy arg, and non-static `str`.
+    expect_error_rule(
+        "fn main():\n    v = Vec[i32]()\n    t = spawn v.len()\n    _ = t.join()\n",
+        "conc.spawn.owned",
+    );
+    expect_error_rule(
+        "fn inc(mut x: i32) -> i32:\n    x += 1\n    return x\nfn main():\n    mut a: i32 = 1\n    t = spawn inc(a)\n    _ = t.join()\n",
+        "conc.spawn.owned",
+    );
+
+    // 16. `par loop` rejects outer `Vec.push` and outer struct field mutation.
+    expect_error_rule(
+        "fn main():\n    mut v = Vec[i32]()\n    par loop i in 0..8:\n        v.push(i)\n",
+        "conc.parloop.disjoint",
+    );
+    expect_error_rule(
+        "struct C:\n    n: i32\nfn main():\n    mut c = C(n: 0)\n    par loop i in 0..8:\n        c.n = i\n",
+        "conc.parloop.disjoint",
+    );
+
+    // 17. `match` consuming non-Copy `Option[String]` prevents use-after-move.
+    expect_error_rule(
+        "fn main():\n    opt: Option[String] = Option.Some(String.from(\"hi\"))\n    _ = match opt:\n        Option.Some(v): v.len()\n        Option.None: 0\n    _ = match opt:\n        Option.Some(_): 1\n        Option.None: 0\n",
+        "mem.own.affine",
+    );
+
+    // 18. Runtime JIT check: `with mut` non-Copy aggregate reassignment, field/index overwrite,
+    // `Vec.clear()`, `MultiAssign` wildcard drop, and parenthesized block-tail move.
+    let src = r#"
+struct Boxed:
+    s: String
+
+fn mk_pair() -> (String, i32):
+    return String.from("discarded"), 42
+
+fn main() -> i32:
+    # with mut non-Copy aggregate reassignment updates original in-place
+    mut s = String.from("old")
+    with mut s as alias:
+        alias = String.from("new_val")
+    if s != "new_val":
+        return 1
+
+    # field overwrite drops previous value cleanly
+    mut b = Boxed(s: String.from("first"))
+    b.s = String.from("second")
+    if b.s != "second":
+        return 2
+
+    # Vec index overwrite + Vec.clear() drop elements cleanly
+    mut vs = Vec[String]()
+    vs.push(String.from("a"))
+    vs.push(String.from("b"))
+    vs[0] = String.from("c")
+    if vs[0] != "c":
+        return 3
+    vs.clear()
+    if vs.len != 0:
+        return 4
+
+    # MultiAssign wildcard drops discarded String
+    _, n = mk_pair()
+    if n != 42:
+        return 5
+
+    # Parenthesized tail move in `if` does not UAF
+    x = String.from("paren")
+    y = if true:
+        (x)
+    else:
+        String.from("other")
+    if y != "paren":
+        return 6
+
+    return 0
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+}
+
 
 
 

@@ -341,7 +341,7 @@ fn artist_letter(s: str) -> str:
         return ALPHABET[idx..(idx + 1)]
     return "#"
 
-fn format_duration(arena: Region, duration: f32) -> str:
+fn format_duration(arena: Region, duration: f32) -> str from arena:
     dur_s = duration as i32
     hrs = dur_s / 3600
     mins = (dur_s % 3600) / 60

@@ -362,67 +362,66 @@ fn main() -> i32:
             half_w = fb_w / 2
             bar_h = 44
 
-            mut fb = win.framebuffer_slice()
+            with mut win.framebuffer_slice() as fb:
+                # Top status bar + split light/dark canvas
+                fill_rect_simd(fb, fb_w, fb_h, 0, 0, fb_w, bar_h, 0xFF1E2230)
+                fill_rect_simd(fb, fb_w, fb_h, 0, bar_h, half_w, fb_h - bar_h, 0xFFF7F8FA)
+                fill_rect_simd(fb, fb_w, fb_h, half_w, bar_h, fb_w - half_w, fb_h - bar_h, 0xFF14161F)
+                fill_rect_simd(fb, fb_w, fb_h, half_w - 1, bar_h, 2, fb_h - bar_h, 0xFF334155)
 
-            # Top status bar + split light/dark canvas
-            fill_rect_simd(fb, fb_w, fb_h, 0, 0, fb_w, bar_h, 0xFF1E2230)
-            fill_rect_simd(fb, fb_w, fb_h, 0, bar_h, half_w, fb_h - bar_h, 0xFFF7F8FA)
-            fill_rect_simd(fb, fb_w, fb_h, half_w, bar_h, fb_w - half_w, fb_h - bar_h, 0xFF14161F)
-            fill_rect_simd(fb, fb_w, fb_h, half_w - 1, bar_h, 2, fb_h - bar_h, 0xFF334155)
+                font_begin_frame(renderer)
 
-            font_begin_frame(renderer)
-
-            # Status bar text
-            mode_lbl = if renderer.subpixel_mode == SUBPIXEL_RGB:
-                "Mode: [1] RGB ClearType"
-            else:
-                if renderer.subpixel_mode == SUBPIXEL_BGR:
-                    "Mode: [2] BGR ClearType"
+                # Status bar text
+                mode_lbl = if renderer.subpixel_mode == SUBPIXEL_RGB:
+                    "Mode: [1] RGB ClearType"
                 else:
-                    "Mode: [3] Grayscale AA"
-            gamma_lbl = select(
-                renderer.gamma_correct,
-                " | [G] Gamma: Linear",
-                " | [G] Gamma: Naive sRGB",
-            )
-            contrast_lbl = select(
-                renderer.contrast > 0.05,
-                " | [C] Contrast: On",
-                " | [C] Contrast: Off",
-            )
-            loupe_lbl = select(show_loupe, " | [Z] Loupe: On", " | [Z] Loupe: Off")
+                    if renderer.subpixel_mode == SUBPIXEL_BGR:
+                        "Mode: [2] BGR ClearType"
+                    else:
+                        "Mode: [3] Grayscale AA"
+                gamma_lbl = select(
+                    renderer.gamma_correct,
+                    " | [G] Gamma: Linear",
+                    " | [G] Gamma: Naive sRGB",
+                )
+                contrast_lbl = select(
+                    renderer.contrast > 0.05,
+                    " | [C] Contrast: On",
+                    " | [C] Contrast: Off",
+                )
+                loupe_lbl = select(show_loupe, " | [Z] Loupe: On", " | [Z] Loupe: Off")
 
-            mut bar_x = font_push_text(renderer, mode_lbl, 18.0, 28.0, 14.0, 0xFF93C5FD)
-            bar_x = font_push_text(renderer, gamma_lbl, bar_x, 28.0, 14.0, 0xFFE2E8F0)
-            bar_x = font_push_text(renderer, contrast_lbl, bar_x, 28.0, 14.0, 0xFFE2E8F0)
-            bar_x = font_push_text(renderer, loupe_lbl, bar_x, 28.0, 14.0, 0xFFFCA5A5)
+                mut bar_x = font_push_text(renderer, mode_lbl, 18.0, 28.0, 14.0, 0xFF93C5FD)
+                bar_x = font_push_text(renderer, gamma_lbl, bar_x, 28.0, 14.0, 0xFFE2E8F0)
+                bar_x = font_push_text(renderer, contrast_lbl, bar_x, 28.0, 14.0, 0xFFE2E8F0)
+                bar_x = font_push_text(renderer, loupe_lbl, bar_x, 28.0, 14.0, 0xFFFCA5A5)
 
-            # Light canvas (left) and dark canvas (right)
-            render_column(
-                renderer,
-                24.0,
-                (bar_h + 36) as f32,
-                body_size,
-                0xFF111318,
-                0xFF526075,
-                0xFF1D4ED8,
-                "Light Canvas (Dark Ink)",
-            )
-            render_column(
-                renderer,
-                (half_w + 24) as f32,
-                (bar_h + 36) as f32,
-                body_size,
-                0xFFE8ECF4,
-                0xFF94A3B8,
-                0xFF60A5FA,
-                "Dark Canvas (Light Ink)",
-            )
+                # Light canvas (left) and dark canvas (right)
+                render_column(
+                    renderer,
+                    24.0,
+                    (bar_h + 36) as f32,
+                    body_size,
+                    0xFF111318,
+                    0xFF526075,
+                    0xFF1D4ED8,
+                    "Light Canvas (Dark Ink)",
+                )
+                render_column(
+                    renderer,
+                    (half_w + 24) as f32,
+                    (bar_h + 36) as f32,
+                    body_size,
+                    0xFFE8ECF4,
+                    0xFF94A3B8,
+                    0xFF60A5FA,
+                    "Dark Canvas (Light Ink)",
+                )
 
-            font_flush(renderer, fb, fb_w, fb_h)
+                font_flush(renderer, fb, fb_w, fb_h)
 
-            if show_loupe && mx >= 0 && my >= 0:
-                draw_loupe(fb, fb_w, fb_h, mx, my, loupe_snap)
+                if show_loupe && mx >= 0 && my >= 0:
+                    draw_loupe(fb, fb_w, fb_h, mx, my, loupe_snap)
 
             t1 = clock_seconds()
             last_us = ((t1 - t0) * 1000000.0) as i64

@@ -1248,16 +1248,33 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             let sid = self.ast.stmt_ids[start + i];
             last = self.lower_stmt(sid);
+            // Drop discarded non-Copy rvalue temporaries produced by non-tail expression statements.
+            if i + 1 < len && !self.terminated {
+                if let (StmtKind::Expr(e), Some(v)) = (&self.ast.stmt(sid).kind, last) {
+                    let inner_e = self.strip_parens(*e);
+                    let ty = self.typed.expr_types[inner_e.0 as usize];
+                    if !self.tmeta(ty).is_copy
+                        && self.typed.expr_locals[inner_e.0 as usize].is_none()
+                        && !matches!(
+                            self.ast.expr(inner_e).kind,
+                            ExprKind::Field(..) | ExprKind::Index(..)
+                        )
+                    {
+                        self.emit_drop_value(v, ty);
+                    }
+                }
+            }
         }
         if !is_fn_root && !self.terminated {
             if len > 0 && last.is_some() {
                 if let StmtKind::Expr(tail_e) =
                     self.ast.stmt(self.ast.stmt_ids[start + len - 1]).kind
                 {
+                    let tail_e = self.strip_parens(tail_e);
                     if let ExprKind::Ident(_) = self.ast.expr(tail_e).kind {
                         if let Some(tail_lid) = self.typed.expr_locals[tail_e.0 as usize] {
                             let tty = self.typed.locals[tail_lid.0 as usize].ty;
-                            if !self.tmeta(tty).is_copy {
+                            if !self.tmeta(tty).is_copy && self.typed.is_expr_move(tail_e) {
                                 self.local_live[tail_lid.0 as usize] = false;
                                 self.clear_drop_flag(tail_lid);
                             }
@@ -1269,6 +1286,70 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.cleanups.truncate(cleanup_mark);
         }
         last
+    }
+
+    #[inline]
+    fn strip_parens(&self, mut eid: ExprId) -> ExprId {
+        while let ExprKind::Paren(p) = self.ast.expr(eid).kind {
+            eid = p;
+        }
+        eid
+    }
+
+    fn emit_store_place(
+        &mut self,
+        base_ptr: ValueId,
+        offset: i32,
+        val: ValueId,
+        ty: TypeId,
+        ir_ty: IrType,
+        drop_old: bool,
+    ) {
+        let should_drop = drop_old && !self.tmeta(ty).is_copy;
+        if self.typed.is_scalar_ir(self.index, ty) {
+            if should_drop {
+                let old_v = self.ir.push_inst(
+                    self.cur_bb,
+                    ir_ty,
+                    Op::Load {
+                        ptr: base_ptr,
+                        offset,
+                    },
+                );
+                self.emit_drop_value(old_v, ty);
+            }
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::Store {
+                    ptr: base_ptr,
+                    offset,
+                    val,
+                },
+            );
+        } else {
+            let dst_p = if offset == 0 {
+                base_ptr
+            } else {
+                let off_c = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(offset as i64));
+                self.ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::Add(base_ptr, off_c))
+            };
+            if should_drop {
+                self.emit_drop_value(dst_p, ty);
+            }
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::Memcpy {
+                    dst: dst_p,
+                    src: val,
+                    size: self.tmeta(ty).size,
+                },
+            );
+        }
     }
 
     fn lower_stmt(&mut self, sid: StmtId) -> Option<ValueId> {
@@ -1473,37 +1554,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 self.const_int_expr(*value),
                             )
                         };
-                        if self.typed.is_scalar_ir(self.index, field_ty) {
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::Store {
-                                    ptr: base_ptr,
-                                    offset: offset as i32,
-                                    val: final_val,
-                                },
-                            );
-                        } else {
-                            let off_c = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::I64,
-                                Op::ConstInt(offset as i64),
-                            );
-                            let dst_p = self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Ptr,
-                                Op::Add(base_ptr, off_c),
-                            );
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::Memcpy {
-                                    dst: dst_p,
-                                    src: final_val,
-                                    size: self.tmeta(field_ty).size,
-                                },
-                            );
-                        }
+                        self.emit_store_place(
+                            base_ptr,
+                            offset as i32,
+                            final_val,
+                            field_ty,
+                            ir_ty,
+                            *op == AssignOp::Assign,
+                        );
                         return None;
                     }
                 }
@@ -1743,27 +1801,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     self.const_int_expr(*value),
                                 )
                             };
-                            if self.typed.is_scalar_ir(self.index, elem_ty) {
-                                self.ir.push_inst(
-                                    self.cur_bb,
-                                    IrType::Void,
-                                    Op::Store {
-                                        ptr: elem_ptr,
-                                        offset: 0,
-                                        val: final_val,
-                                    },
-                                );
-                            } else {
-                                self.ir.push_inst(
-                                    self.cur_bb,
-                                    IrType::Void,
-                                    Op::Memcpy {
-                                        dst: elem_ptr,
-                                        src: final_val,
-                                        size: self.tmeta(elem_ty).size,
-                                    },
-                                );
-                            }
+                            self.emit_store_place(
+                                elem_ptr,
+                                0,
+                                final_val,
+                                elem_ty,
+                                ir_ty,
+                                *op == AssignOp::Assign,
+                            );
                             return None;
                         }
                     }
@@ -1848,6 +1893,27 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     )
                 };
                 if !is_new && *op == AssignOp::Assign && !self.tmeta(dst_ty).is_copy {
+                    if self.typed.locals[lid.0 as usize].is_borrowed
+                        && !self.typed.is_scalar_ir(self.index, dst_ty)
+                    {
+                        // Reassigning a `with mut` alias or `mut` aggregate parameter:
+                        // drop old value and overwrite the original storage in-place.
+                        let old_ptr = self.local_vals[lid.0 as usize];
+                        self.emit_drop_value(old_ptr, dst_ty);
+                        let sz = self.tmeta(dst_ty).size;
+                        if new_val != old_ptr && new_val != ValueId::NONE && sz > 0 {
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Memcpy {
+                                    dst: old_ptr,
+                                    src: new_val,
+                                    size: sz,
+                                },
+                            );
+                        }
+                        return None;
+                    }
                     // Drop the previous live value before overwriting it.
                     self.emit_drop_local(lid);
                 }
@@ -1876,7 +1942,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             StmtKind::MultiAssign { targets, values } => {
                 let tlist: Vec<MultiTarget> = self.ast.multi_targets[targets.as_usize()].to_vec();
                 let vlist: Vec<ExprId> = self.ast.expr_ids[values.as_usize()].to_vec();
-                let mut rhs_vals = Vec::new();
+                let mut rhs = Vec::new();
                 if vlist.len() == 1 && tlist.len() > 1 {
                     // Single multi-return call `a, b = f(...)` or `s, c = sincos(x)` / `s, c = x.sincos()`!
                     let sincos_expr = match self.typed.call_targets[vlist[0].0 as usize] {
@@ -1924,8 +1990,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         } else {
                             cv
                         };
-                        rhs_vals.push(sv);
-                        rhs_vals.push(cv);
+                        let sc_ty = if x_is_f32 { TypeId::F32 } else { TypeId::F64 };
+                        rhs.push((sv, sc_ty));
+                        rhs.push((cv, sc_ty));
                     } else {
                         let v0 = self.lower_expr(vlist[0]);
                         let vt = self.typed.expr_types[vlist[0].0 as usize];
@@ -1949,39 +2016,44 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     };
                                     off = align_up(off, ealign);
                                     let ev = self.load_field_val(v0, off as i32, et);
-                                    rhs_vals.push(ev);
+                                    rhs.push((ev, et));
                                     off += esize;
                                 }
                             } else {
-                                rhs_vals.push(v0);
+                                rhs.push((v0, elems[0]));
                                 for (k, &et) in elems.iter().enumerate().skip(1) {
                                     let rk = self.ir.push_inst(
                                         self.cur_bb,
                                         self.scalar_ty(et),
                                         Op::CallRet(k as u8),
                                     );
-                                    rhs_vals.push(rk);
+                                    rhs.push((rk, et));
                                 }
                             }
                         } else {
-                            rhs_vals.push(v0);
+                            rhs.push((v0, vt));
                         }
                     }
                 } else {
                     for ve in vlist {
-                        rhs_vals.push(self.lower_expr(ve));
+                        rhs.push((self.lower_expr(ve), self.typed.expr_types[ve.0 as usize]));
                     }
                 }
-                // Bind each non-wildcard target to its local slot.
+                // Bind each non-wildcard target to its local slot; drop discarded non-Copy wildcards.
                 for (i, t) in tlist.iter().enumerate() {
                     if t.is_wildcard {
+                        if let Some(&(v, rt)) = rhs.get(i) {
+                            if v != ValueId::NONE && !self.tmeta(rt).is_copy {
+                                self.emit_drop_value(v, rt);
+                            }
+                        }
                         continue;
                     }
                     let Some(lid) = self.typed.multi_target_locals[targets.start as usize + i]
                     else {
                         continue;
                     };
-                    if let Some(&v) = rhs_vals.get(i) {
+                    if let Some(&(v, _)) = rhs.get(i) {
                         let idx = lid.0 as usize;
                         let dst_ty = self.typed.locals[idx].ty;
                         let is_new = self.local_vals[idx] == ValueId::NONE;
@@ -13994,6 +14066,19 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: vp, offset: 8 })
                     }
                     VecOp::Clear => {
+                        if !self.tmeta(elem_ty).is_copy {
+                            let data_ptr = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Ptr,
+                                Op::Load { ptr: vp, offset: 0 },
+                            );
+                            let len = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::Load { ptr: vp, offset: 8 },
+                            );
+                            self.emit_drop_contiguous_elements(data_ptr, len, elem_ty);
+                        }
                         let r = self.ir.push_args(&[vp]);
                         self.ir.push_inst(
                             self.cur_bb,
@@ -17394,6 +17479,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.cur_bb = arm_bb;
             self.terminated = false;
             self.ir.begin_block(arm_bb);
+            let arm_cleanup_mark = self.cleanups.len();
             self.emit_pat_bindings(arm.pat, sval, sty);
 
             if let Some(guard) = arm.guard {
@@ -17415,6 +17501,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
             let val = self.lower_block(arm.body, false);
             if !self.terminated {
+                self.emit_cleanups_to(arm_cleanup_mark);
+                self.cleanups.truncate(arm_cleanup_mark);
                 any_fell_through = true;
                 if saved_live.is_some() && fell_live.is_none() {
                     fell_live = Some(self.local_live.clone());
@@ -17437,6 +17525,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         args,
                     },
                 );
+            } else {
+                self.cleanups.truncate(arm_cleanup_mark);
             }
 
             self.cur_bb = next_bb;
@@ -17688,7 +17778,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let pat = self.ast.pat(pid).clone();
         match pat.kind {
             PatKind::Ident(sym) => {
-                if let Some((idx, _)) = self
+                if let Some((idx, loc)) = self
                     .typed
                     .locals
                     .iter()
@@ -17697,6 +17787,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     .find(|(_, l)| l.name == sym && l.span == pat.span)
                 {
                     self.local_vals[idx] = sval;
+                    self.local_live[idx] = true;
+                    if !loc.is_borrowed && !self.tmeta(loc.ty).is_copy {
+                        self.register_local_drop(LocalId(idx as u32));
+                    }
                 }
             }
             PatKind::Call(first, second, sub_range) => {

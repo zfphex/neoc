@@ -3453,6 +3453,14 @@ impl ProgramIndex {
                                 "types.slice.scope",
                                 "lexically borrowed slice `[T]` cannot be stored in `Map[K, V]`",
                             );
+                        } else if (arg_tids[0] != TypeId::ERROR && !self.type_meta(arg_tids[0]).is_copy)
+                            || (arg_tids[1] != TypeId::ERROR && !self.type_meta(arg_tids[1]).is_copy)
+                        {
+                            diags.error(
+                                tr.span,
+                                "mem.own.affine",
+                                "`Map[K, V]` requires `Copy` key and value types",
+                            );
                         }
                         let k = CompositeKey::Map(arg_tids[0], arg_tids[1]);
                         if let Some(&t) = self.composite_cache.get(&k) {
@@ -4639,28 +4647,125 @@ fn extract_bench_spec(
     None
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum BorrowPresence {
+    None,
+    StrOnly,
+    SliceOrView,
+}
+
+fn type_borrow_presence_with<'a>(
+    ty: TypeId,
+    mut_only: bool,
+    meta: &impl Fn(TypeId) -> &'a TypeMeta,
+) -> BorrowPresence {
+    if !mut_only && ty == TypeId::STR {
+        return BorrowPresence::StrOnly;
+    }
+    match &meta(ty).kind {
+        TypeKind::Slice { is_mut, .. } if !mut_only || *is_mut => BorrowPresence::SliceOrView,
+        TypeKind::View(vm) if !mut_only || vm.has_mut() => BorrowPresence::SliceOrView,
+        TypeKind::Array { elem, .. } => type_borrow_presence_with(*elem, mut_only, meta),
+        TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
+            type_borrow_presence_with(*underlying, mut_only, meta)
+        }
+        TypeKind::Tuple(elems) => {
+            let mut acc = BorrowPresence::None;
+            for &e in elems {
+                match type_borrow_presence_with(e, mut_only, meta) {
+                    BorrowPresence::SliceOrView => return BorrowPresence::SliceOrView,
+                    BorrowPresence::StrOnly => acc = BorrowPresence::StrOnly,
+                    BorrowPresence::None => {}
+                }
+            }
+            acc
+        }
+        TypeKind::Option(t) => type_borrow_presence_with(*t, mut_only, meta),
+        TypeKind::Result(t, e) => match type_borrow_presence_with(*t, mut_only, meta) {
+            BorrowPresence::SliceOrView => BorrowPresence::SliceOrView,
+            BorrowPresence::StrOnly => match type_borrow_presence_with(*e, mut_only, meta) {
+                BorrowPresence::SliceOrView => BorrowPresence::SliceOrView,
+                _ => BorrowPresence::StrOnly,
+            },
+            BorrowPresence::None => type_borrow_presence_with(*e, mut_only, meta),
+        },
+        _ => BorrowPresence::None,
+    }
+}
+
 fn type_contains_slice_with<'a>(
     ty: TypeId,
     mut_only: bool,
     meta: &impl Fn(TypeId) -> &'a TypeMeta,
 ) -> bool {
-    match &meta(ty).kind {
-        TypeKind::Slice { is_mut, .. } => !mut_only || *is_mut,
-        TypeKind::View(vm) => !mut_only || vm.has_mut(),
-        TypeKind::Array { elem, .. } => type_contains_slice_with(*elem, mut_only, meta),
-        TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
-            type_contains_slice_with(*underlying, mut_only, meta)
+    type_borrow_presence_with(ty, mut_only, meta) == BorrowPresence::SliceOrView
+}
+
+#[derive(Clone, Copy)]
+enum AstChild {
+    Expr(ExprId),
+    Stmts(IdRange),
+}
+
+fn any_expr_child(ast: &AstArena, eid: ExprId, mut f: impl FnMut(AstChild) -> bool) -> bool {
+    match ast.expr(eid).kind {
+        ExprKind::Paren(inner)
+        | ExprKind::Unary(_, inner)
+        | ExprKind::Field(inner, _)
+        | ExprKind::Cast(inner, ..)
+        | ExprKind::Try(inner)
+        | ExprKind::Spawn(inner) => f(AstChild::Expr(inner)),
+        ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) | ExprKind::Coalesce(l, r) => {
+            f(AstChild::Expr(l)) || f(AstChild::Expr(r))
         }
-        TypeKind::Tuple(elems) => elems
-            .iter()
-            .any(|&e| type_contains_slice_with(e, mut_only, meta)),
-        TypeKind::Option(t) => type_contains_slice_with(*t, mut_only, meta),
-        TypeKind::Result(t, e) => {
-            type_contains_slice_with(*t, mut_only, meta)
-                || type_contains_slice_with(*e, mut_only, meta)
+        ExprKind::Call { callee, args, spread } => {
+            if f(AstChild::Expr(callee)) {
+                return true;
+            }
+            for i in args.start..args.start + args.len {
+                if f(AstChild::Expr(ast.call_args[i as usize].expr)) {
+                    return true;
+                }
+            }
+            matches!(spread, Some(StructSpread::Base(sp)) if f(AstChild::Expr(sp)))
+        }
+        ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) => {
+            for i in elems.start..elems.start + elems.len {
+                if f(AstChild::Expr(ast.expr_ids[i as usize])) {
+                    return true;
+                }
+            }
+            false
+        }
+        ExprKind::If { cond, then_stmts, else_stmts, .. } => {
+            f(AstChild::Expr(cond))
+                || f(AstChild::Stmts(then_stmts))
+                || f(AstChild::Stmts(else_stmts))
+        }
+        ExprKind::Match { scrutinee, arms } => {
+            if f(AstChild::Expr(scrutinee)) {
+                return true;
+            }
+            for i in arms.start..arms.start + arms.len {
+                if f(AstChild::Stmts(ast.match_arms[i as usize].body)) {
+                    return true;
+                }
+            }
+            false
+        }
+        ExprKind::Unsafe { body } => f(AstChild::Stmts(body)),
+        ExprKind::CoalesceBlock(inner, body) => {
+            f(AstChild::Expr(inner)) || f(AstChild::Stmts(body))
         }
         _ => false,
     }
+}
+
+fn for_each_expr_child(ast: &AstArena, eid: ExprId, mut f: impl FnMut(AstChild)) {
+    any_expr_child(ast, eid, |child| {
+        f(child);
+        false
+    });
 }
 
 fn extract_codegen_contracts(
@@ -4814,6 +4919,7 @@ pub struct LocalInfo {
     pub ty: TypeId,
     pub is_mut: bool,
     pub is_param: bool,
+    pub is_borrowed: bool,
     pub needs_drop_flag: bool,
     /// Optional origin param index if this local holds a borrowed slice (`from param`).
     pub slice_origin: Option<u64>,
@@ -5461,12 +5567,72 @@ impl FieldPath {
     }
 }
 
+impl ResolvedCall {
+    fn mutated_receiver(&self) -> Option<ExprId> {
+        match *self {
+            ResolvedCall::VecMethod { recv, op, .. }
+                if matches!(
+                    op,
+                    VecOp::Push
+                        | VecOp::Pop
+                        | VecOp::Insert
+                        | VecOp::Remove
+                        | VecOp::Clear
+                        | VecOp::Reserve
+                        | VecOp::Resize
+                        | VecOp::SortBy
+                        | VecOp::SetUnchecked
+                ) =>
+            {
+                Some(recv)
+            }
+            ResolvedCall::MapMethod { recv, op, .. }
+                if matches!(op, MapOp::Insert | MapOp::Remove) =>
+            {
+                Some(recv)
+            }
+            ResolvedCall::StringMethod { recv, op }
+                if matches!(
+                    op,
+                    StringOp::PushStr | StringOp::PushFmt | StringOp::Reserve | StringOp::Clear
+                ) =>
+            {
+                Some(recv)
+            }
+            ResolvedCall::TableMethod { recv, op, .. }
+                if matches!(
+                    op,
+                    TableOp::Push
+                        | TableOp::Spawn
+                        | TableOp::Destroy
+                        | TableOp::Clear
+                        | TableOp::Reserve
+                        | TableOp::Append
+                        | TableOp::Set
+                ) =>
+            {
+                Some(recv)
+            }
+            _ => None,
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum BorrowKind {
+    Shared,
+    Mut,
+    /// Prevents moving the local (e.g. referenced by `defer` or non-buffer `origin_params`),
+    /// without blocking mutation.
+    MoveLock { is_defer: bool },
+}
+
 /// Active lexical borrow tracked in `BodyChecker`.
 #[derive(Clone, Debug)]
 struct ActiveBorrow {
     local: LocalId,
     field: FieldPath,
-    is_mut: bool,
+    kind: BorrowKind,
     scope_depth: usize,
     span: Span,
 }
@@ -5713,6 +5879,8 @@ pub struct SemaScratch {
     le_len_of: Vec<(u32, u32)>,
     saved_bounds_stack: Vec<(u32, u32)>,
     tmp_bounds: Vec<(u32, u32)>,
+    loop_move_buf: Vec<MoveState>,
+    loop_move_marks: Vec<(usize, u32)>,
 }
 
 impl SemaScratch {
@@ -5733,6 +5901,8 @@ impl SemaScratch {
         self.le_len_of.clear();
         self.saved_bounds_stack.clear();
         self.tmp_bounds.clear();
+        self.loop_move_buf.clear();
+        self.loop_move_marks.clear();
     }
 }
 
@@ -5798,6 +5968,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
             ty: p.ty,
             is_mut: p.mode == ParamMode::Mut || p.mode == ParamMode::Own,
             is_param: true,
+            is_borrowed: p.mode != ParamMode::Own,
             needs_drop_flag: false,
             slice_origin: if pi < 64 { Some(1u64 << pi) } else { None },
             scope_depth: 0,
@@ -5820,6 +5991,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
             ty: sf.ty,
             is_mut: false,
             is_param: true,
+            is_borrowed: true,
             needs_drop_flag: false,
             slice_origin: None,
             scope_depth: 0,
@@ -5845,6 +6017,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
             ty: stid,
             is_mut: false,
             is_param: false,
+            is_borrowed: true,
             needs_drop_flag: false,
             slice_origin: None,
             scope_depth: 0,
@@ -5884,6 +6057,8 @@ pub fn check_body_with_scratch<I: SymInterner>(
         saved_bounds_stack: &mut scratch.saved_bounds_stack,
         tmp_bounds: &mut scratch.tmp_bounds,
         fields_of_stack: Vec::new(),
+        loop_move_buf: &mut scratch.loop_move_buf,
+        loop_move_marks: &mut scratch.loop_move_marks,
         diags,
     };
 
@@ -5919,7 +6094,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
         let last_sid = ast.stmt_ids[(body.stmts.start + body.stmts.len - 1) as usize];
         if let StmtKind::Expr(tail_e) = ast.stmt(last_sid).kind {
             checker.consume_expr(tail_e);
-            if !sig.origin_params.is_empty() {
+            if !sig.origin_params.is_empty() || checker.local_type_contains_borrow(sig.ret_ty) {
                 checker.verify_slice_origin(tail_e, ast.stmt(last_sid).span);
             }
         }
@@ -5971,6 +6146,9 @@ struct BodyChecker<'a, I: SymInterner> {
     /// Reusable scratch buffer for temporary condition bounds lists.
     tmp_bounds: &'a mut Vec<(u32, u32)>,
     fields_of_stack: Vec<ActiveFieldsOfCheck>,
+    /// Flat reusable stack of pre-loop move state snapshots for loop back-edge checks.
+    loop_move_buf: &'a mut Vec<MoveState>,
+    loop_move_marks: &'a mut Vec<(usize, u32)>,
     diags: &'a mut DiagBag,
 }
 
@@ -6212,19 +6390,45 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 .with_label(loc.span, format!("parameter `{lname}` is borrowed here"))
                 .with_help(format!("declare parameter `{lname}` as `own` to take ownership")),
             );
+        } else if loc.is_borrowed {
+            let lname = self.interner.resolve_sym(loc.name).to_string();
+            self.diags.emit(
+                Diagnostic::error(
+                    span,
+                    format!("cannot move out of borrowed binding `{lname}`"),
+                )
+                .with_rule("mem.own.affine")
+                .with_primary_label("move occurs here")
+                .with_label(loc.span, format!("`{lname}` is borrowed here")),
+            );
         }
         if let Some(active) = self.borrows.iter().find(|b| b.local == lid) {
             let lname = self.interner.resolve_sym(loc.name).to_string();
             let b_span = active.span;
-            self.diags.emit(
-                Diagnostic::error(
-                    span,
-                    format!("cannot move `{lname}` while it is lexically borrowed"),
-                )
-                .with_rule("mem.borrow.aliasing")
-                .with_primary_label(format!("move out of `{lname}` occurs here"))
-                .with_label(b_span, format!("borrow of `{lname}` occurs here")),
-            );
+            match active.kind {
+                BorrowKind::MoveLock { is_defer: true } => {
+                    self.diags.emit(
+                        Diagnostic::error(
+                            span,
+                            format!("cannot move `{lname}` while it is referenced by a `defer` statement"),
+                        )
+                        .with_rule("mem.own.affine")
+                        .with_primary_label(format!("move out of `{lname}` occurs here"))
+                        .with_label(b_span, format!("`{lname}` will be used here on scope exit")),
+                    );
+                }
+                _ => {
+                    self.diags.emit(
+                        Diagnostic::error(
+                            span,
+                            format!("cannot move `{lname}` while it is lexically borrowed"),
+                        )
+                        .with_rule("mem.borrow.aliasing")
+                        .with_primary_label(format!("move out of `{lname}` occurs here"))
+                        .with_label(b_span, format!("borrow of `{lname}` occurs here")),
+                    );
+                }
+            }
         }
         self.move_states[lid.0 as usize] = MoveState::Moved;
         if self.move_spans.len() <= lid.0 as usize {
@@ -6257,15 +6461,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         } else if matches!(self.ast.expr(eid).kind, ExprKind::Field(..)) {
             let ty = self.out.expr_types[eid.0 as usize];
             if !self.tmeta(ty).is_copy {
+                let span = self.ast.expr(eid).span;
                 if let Some((lid, field)) = self.resolve_place(eid) {
-                    let span = self.ast.expr(eid).span;
+                    let loc = self.out.locals[lid.0 as usize];
+                    let lname = self.interner.resolve_sym(loc.name).to_string();
                     if let Some(active) = self
                         .borrows
                         .iter()
                         .find(|b| b.local == lid && !b.field.is_disjoint(field))
                     {
-                        let loc = self.out.locals[lid.0 as usize];
-                        let lname = self.interner.resolve_sym(loc.name).to_string();
                         let b_span = active.span;
                         self.diags.emit(
                             Diagnostic::error(
@@ -6276,6 +6480,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             .with_primary_label(format!("move out of `{lname}` occurs here"))
                             .with_label(b_span, format!("borrow of `{lname}` occurs here")),
                         );
+                    } else {
+                        self.diags.emit(
+                            Diagnostic::error(
+                                span,
+                                format!("cannot move non-Copy field out of `{lname}`"),
+                            )
+                            .with_rule("mem.own.affine")
+                            .with_primary_label("partial move out of composite is not permitted"),
+                        );
                     }
                 }
                 if self.out.expr_moves.is_empty() {
@@ -6283,7 +6496,141 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 self.out.expr_moves[eid.0 as usize] = true;
             }
+        } else if let ExprKind::Index(_, idx_e) = self.ast.expr(eid).kind {
+            let ty = self.out.expr_types[eid.0 as usize];
+            if !self.tmeta(ty).is_copy
+                && !matches!(self.ast.expr(idx_e).kind, ExprKind::Binary(BinOp::Range, ..))
+                && !matches!(self.tmeta(ty).kind, TypeKind::Slice { .. })
+            {
+                let span = self.ast.expr(eid).span;
+                self.diags.emit(
+                    Diagnostic::error(
+                        span,
+                        "cannot move non-Copy element out of indexed container",
+                    )
+                    .with_rule("mem.own.affine")
+                    .with_primary_label("indexed move is not permitted; use `.pop()` or `.remove()`"),
+                );
+            }
         }
+    }
+
+    fn consume_block_tail(&mut self, stmts: IdRange) {
+        if !self.has_non_copy || stmts.len == 0 {
+            return;
+        }
+        let last_sid = self.ast.stmt_ids[(stmts.start + stmts.len - 1) as usize];
+        if let StmtKind::Expr(tail_e) = self.ast.stmt(last_sid).kind {
+            let ty = self.out.expr_types[tail_e.0 as usize];
+            if ty != TypeId::VOID && ty != TypeId::NEVER && ty != TypeId::ERROR {
+                self.consume_expr(tail_e);
+            }
+        }
+    }
+
+    #[inline]
+    fn push_borrow(&mut self, local: LocalId, field: FieldPath, is_mut: bool, span: Span) {
+        self.borrows.push(ActiveBorrow {
+            local,
+            field,
+            kind: if is_mut { BorrowKind::Mut } else { BorrowKind::Shared },
+            scope_depth: self.scope_depth,
+            span,
+        });
+    }
+
+    #[inline]
+    fn push_loop_move_check(&mut self, outer_limit: u32) {
+        if self.has_non_copy {
+            let start = self.loop_move_buf.len();
+            let n = (outer_limit as usize).min(self.move_states.len());
+            self.loop_move_buf.extend_from_slice(&self.move_states[..n]);
+            self.loop_move_marks.push((start, n as u32));
+        }
+    }
+
+    fn check_loop_backedge_moves(&mut self, start: usize, len: u32, span: Span, is_continue: bool) {
+        let n = (len as usize).min(self.move_states.len());
+        for i in 0..n {
+            if self.loop_move_buf[start + i] == MoveState::Live
+                && matches!(self.move_states[i], MoveState::Moved | MoveState::MaybeMoved)
+            {
+                let loc = self.out.locals[i];
+                if !self.tmeta(loc.ty).is_copy {
+                    let lname = self.interner.resolve_sym(loc.name).to_string();
+                    if is_continue {
+                        self.diags.emit(
+                            Diagnostic::error(
+                                span,
+                                format!("`continue` jumps to next iteration after moving `{lname}`"),
+                            )
+                            .with_rule("mem.own.affine")
+                            .with_primary_label("value would be moved on next iteration"),
+                        );
+                    } else {
+                        let mv_sp = self
+                            .move_spans
+                            .get(i)
+                            .copied()
+                            .filter(|&s| s != Span::DUMMY)
+                            .unwrap_or(span);
+                        self.diags.emit(
+                            Diagnostic::error(
+                                mv_sp,
+                                format!("cannot move `{lname}` inside a loop without reassigning it"),
+                            )
+                            .with_rule("mem.own.affine")
+                            .with_primary_label("value moved inside loop would be used-after-move on next iteration")
+                            .with_label(loc.span, format!("`{lname}` declared outside the loop here")),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn pop_loop_move_check(&mut self, span: Span) {
+        if let Some((start, len)) = self.loop_move_marks.pop() {
+            self.check_loop_backedge_moves(start, len, span, false);
+            self.loop_move_buf.truncate(start);
+        }
+    }
+
+    fn check_continue_moves(&mut self, span: Span) {
+        if let Some(&(start, len)) = self.loop_move_marks.last() {
+            self.check_loop_backedge_moves(start, len, span, true);
+        }
+    }
+
+    fn lock_defer_expr_locals(&mut self, eid: ExprId, defer_span: Span) {
+        if !self.has_non_copy {
+            return;
+        }
+        if let ExprKind::Ident(_) = self.ast.expr(eid).kind {
+            if let Some(lid) = self.out.expr_locals[eid.0 as usize] {
+                if !self.tmeta(self.out.locals[lid.0 as usize].ty).is_copy
+                    && !self.borrows.iter().any(|b| {
+                        b.local == lid
+                            && b.scope_depth == self.scope_depth
+                            && matches!(b.kind, BorrowKind::MoveLock { is_defer: true })
+                    })
+                {
+                    self.borrows.push(ActiveBorrow {
+                        local: lid,
+                        field: FieldPath::EMPTY,
+                        kind: BorrowKind::MoveLock { is_defer: true },
+                        scope_depth: self.scope_depth,
+                        span: defer_span,
+                    });
+                }
+            }
+            return;
+        }
+        for_each_expr_child(self.ast, eid, |child| {
+            if let AstChild::Expr(e) = child {
+                self.lock_defer_expr_locals(e, defer_span);
+            }
+        });
     }
 
     fn check_borrow_conflict(
@@ -6300,16 +6647,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return;
         }
         for b in self.borrows.iter() {
-            if b.local != lid {
+            if b.local != lid || matches!(b.kind, BorrowKind::MoveLock { .. }) {
                 continue;
             }
             // Disjoint struct fields may be borrowed simultaneously (`mem.borrow.aliasing`).
             let disjoint = b.field.is_disjoint(field);
-            if !disjoint && (b.is_mut || is_mut) {
+            let prev_is_mut = b.kind == BorrowKind::Mut;
+            if !disjoint && (prev_is_mut || is_mut) {
                 let loc = self.out.locals[lid.0 as usize];
                 let lname = self.interner.resolve_sym(loc.name).to_string();
                 let prev_span = b.span;
-                let prev_is_mut = b.is_mut;
                 let (title, primary_lbl) = if is_mut {
                     (
                         format!("cannot borrow `{lname}` as mutable because it is already borrowed"),
@@ -7031,29 +7378,57 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         false
     }
 
+    fn ast_expr_may_modify_syms(&self, eid: ExprId, hi_sym: SymId, seq_sym: SymId) -> bool {
+        if let ExprKind::Ident(s) = self.ast.expr(eid).kind {
+            return s == hi_sym || s == seq_sym;
+        }
+        any_expr_child(self.ast, eid, |child| match child {
+            AstChild::Expr(e) => self.ast_expr_may_modify_syms(e, hi_sym, seq_sym),
+            AstChild::Stmts(s) => self.ast_stmts_modify_sym(s, hi_sym, seq_sym),
+        })
+    }
+
     fn ast_stmts_modify_sym(&self, stmts: IdRange, hi_sym: SymId, seq_sym: SymId) -> bool {
         for &sid in &self.ast.stmt_ids[stmts.as_usize()] {
             match &self.ast.stmt(sid).kind {
-                StmtKind::Assign { target, .. } => {
-                    if matches!(self.ast.expr(*target).kind, ExprKind::Ident(s) if s == hi_sym || s == seq_sym) {
+                StmtKind::Assign { target, value, .. } => {
+                    if matches!(self.ast.expr(*target).kind, ExprKind::Ident(s) if s == hi_sym || s == seq_sym)
+                        || self.ast_expr_may_modify_syms(*value, hi_sym, seq_sym)
+                    {
                         return true;
                     }
                 }
-                StmtKind::Expr(e) => {
-                    if self.ast_expr_mutates_sym(*e, seq_sym) {
-                        return true;
+                StmtKind::MultiAssign { targets, values } => {
+                    for t in &self.ast.multi_targets[targets.as_usize()] {
+                        if !t.is_wildcard && (t.name == hi_sym || t.name == seq_sym) {
+                            return true;
+                        }
                     }
-                    if let ExprKind::If { then_stmts, else_stmts, .. } = self.ast.expr(*e).kind {
-                        if self.ast_stmts_modify_sym(then_stmts, hi_sym, seq_sym)
-                            || self.ast_stmts_modify_sym(else_stmts, hi_sym, seq_sym)
-                        {
+                    for &ve in &self.ast.expr_ids[values.as_usize()] {
+                        if self.ast_expr_may_modify_syms(ve, hi_sym, seq_sym) {
                             return true;
                         }
                     }
                 }
+                StmtKind::VarDecl { init, .. } | StmtKind::Expr(init) | StmtKind::Defer(init) => {
+                    if self.ast_expr_may_modify_syms(*init, hi_sym, seq_sym) {
+                        return true;
+                    }
+                }
+                StmtKind::With { expr, body, .. } => {
+                    if self.ast_expr_may_modify_syms(*expr, hi_sym, seq_sym)
+                        || self.ast_stmts_modify_sym(*body, hi_sym, seq_sym)
+                    {
+                        return true;
+                    }
+                }
                 StmtKind::LoopCond { body: sub, .. }
                 | StmtKind::LoopFor { body: sub, .. }
-                | StmtKind::LoopInfinite { body: sub } => {
+                | StmtKind::LoopInfinite { body: sub }
+                | StmtKind::ParLoop { body: sub, .. }
+                | StmtKind::Unsafe { body: sub }
+                | StmtKind::Parallel { body: sub }
+                | StmtKind::Profile { body: sub, .. } => {
                     if self.ast_stmts_modify_sym(*sub, hi_sym, seq_sym) {
                         return true;
                     }
@@ -7064,6 +7439,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         false
     }
 
+    fn invalidate_bounds_in_expr(&mut self, eid: ExprId) {
+        if self.in_bounds_of.is_empty() && self.le_len_of.is_empty() {
+            return;
+        }
+        if let ExprKind::Call { callee, args, .. } = self.ast.expr(eid).kind {
+            if let ExprKind::Field(base, _) = self.ast.expr(callee).kind {
+                if let Some((lid, _)) = self.resolve_place(base) {
+                    self.invalidate_bounds_for(lid);
+                }
+            }
+            for i in args.start..args.start + args.len {
+                let ae = self.ast.call_args[i as usize].expr;
+                if let Some((lid, _)) = self.resolve_place(ae) {
+                    self.invalidate_bounds_for(lid);
+                }
+            }
+        }
+        for_each_expr_child(self.ast, eid, |child| match child {
+            AstChild::Expr(e) => self.invalidate_bounds_in_expr(e),
+            AstChild::Stmts(s) => self.invalidate_bounds_in_stmts(s),
+        });
+    }
+
     fn invalidate_bounds_in_stmts(&mut self, stmts: IdRange) {
         if self.in_bounds_of.is_empty() && self.le_len_of.is_empty() {
             return;
@@ -7071,22 +7469,44 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         for i in stmts.start..stmts.start + stmts.len {
             let sid = self.ast.stmt_ids[i as usize];
             match self.ast.stmt(sid).kind {
-                StmtKind::Assign { target, .. } => {
-                    if let ExprKind::Ident(sym) = self.ast.expr(target).kind
-                        && let Some(lid) = self.lookup_local(sym)
-                    {
+                StmtKind::Assign { target, value, .. } => {
+                    if let Some((lid, _)) = self.resolve_place(target) {
                         self.invalidate_bounds_for(lid);
                     }
+                    self.invalidate_bounds_in_expr(value);
                 }
-                StmtKind::Expr(e) => {
-                    if let ExprKind::If { then_stmts, else_stmts, .. } = self.ast.expr(e).kind {
-                        self.invalidate_bounds_in_stmts(then_stmts);
-                        self.invalidate_bounds_in_stmts(else_stmts);
+                StmtKind::MultiAssign { targets, values } => {
+                    let tstart = targets.start as usize;
+                    let tlen = targets.len as usize;
+                    for j in 0..tlen {
+                        if let Some(lid) = self.out.multi_target_locals[tstart + j] {
+                            self.invalidate_bounds_for(lid);
+                        }
                     }
+                    let vstart = values.start as usize;
+                    let vlen = values.len as usize;
+                    for j in 0..vlen {
+                        let ve = self.ast.expr_ids[vstart + j];
+                        self.invalidate_bounds_in_expr(ve);
+                    }
+                }
+                StmtKind::VarDecl { init, .. } | StmtKind::Expr(init) | StmtKind::Defer(init) => {
+                    self.invalidate_bounds_in_expr(init);
+                }
+                StmtKind::With { expr, body, .. } => {
+                    if let Some((lid, _)) = self.resolve_place(expr) {
+                        self.invalidate_bounds_for(lid);
+                    }
+                    self.invalidate_bounds_in_expr(expr);
+                    self.invalidate_bounds_in_stmts(body);
                 }
                 StmtKind::LoopCond { body: sub, .. }
                 | StmtKind::LoopFor { body: sub, .. }
-                | StmtKind::LoopInfinite { body: sub } => {
+                | StmtKind::LoopInfinite { body: sub }
+                | StmtKind::ParLoop { body: sub, .. }
+                | StmtKind::Unsafe { body: sub }
+                | StmtKind::Parallel { body: sub }
+                | StmtKind::Profile { body: sub, .. } => {
                     self.invalidate_bounds_in_stmts(sub);
                 }
                 _ => {}
@@ -7509,6 +7929,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         {
                             return t;
                         }
+                        if (arg_tids[0] != TypeId::ERROR && !self.tmeta(arg_tids[0]).is_copy)
+                            || (arg_tids[1] != TypeId::ERROR && !self.tmeta(arg_tids[1]).is_copy)
+                        {
+                            self.diags.error(
+                                tr.span,
+                                "mem.own.affine",
+                                "`Map[K, V]` requires `Copy` key and value types",
+                            );
+                        }
                         self.intern_local_type(TypeKind::Map(arg_tids[0], arg_tids[1]), 8, 8, false)
                     }
                     "Table" if arg_tids.len() == 1 => {
@@ -7754,6 +8183,79 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
+    fn check_par_loop_expr_mutations(
+        &mut self,
+        eid: ExprId,
+        outer_local_limit: u32,
+        red_ops: &[(LocalId, ReduceOp)],
+        collect_locals: &[LocalId],
+    ) {
+        if let ExprKind::Call { args, .. } = self.ast.expr(eid).kind {
+            let span = self.ast.expr(eid).span;
+            let target = self.out.call_targets[eid.0 as usize];
+            let check_outer_mut = |this: &mut Self, expr: ExprId| {
+                if let Some((lid, _)) = this.resolve_place(expr) {
+                    if lid.0 < outer_local_limit
+                        && !collect_locals.contains(&lid)
+                        && !red_ops.iter().any(|&(l, _)| l == lid)
+                    {
+                        this.diags.error(
+                            span,
+                            "conc.parloop.disjoint",
+                            "mutating an outer `mut` variable inside `par loop` requires a `with` reduction or `collect` clause",
+                        );
+                    }
+                }
+            };
+            if let Some(recv) = target.mutated_receiver() {
+                check_outer_mut(self, recv);
+            } else {
+                match target {
+                    ResolvedCall::DirectFn(fid) => {
+                        for j in 0..args.len as usize {
+                            let ae = self.ast.call_args[args.start as usize + j].expr;
+                            if self.index.fns[fid.0 as usize]
+                                .params
+                                .get(j)
+                                .is_some_and(|p| p.mode == ParamMode::Mut)
+                            {
+                                check_outer_mut(self, ae);
+                            }
+                        }
+                    }
+                    ResolvedCall::UfcsFn { fid, receiver } => {
+                        if self.index.fns[fid.0 as usize]
+                            .params
+                            .first()
+                            .is_some_and(|p| p.mode == ParamMode::Mut)
+                        {
+                            check_outer_mut(self, receiver);
+                        }
+                        for j in 0..args.len as usize {
+                            let ae = self.ast.call_args[args.start as usize + j].expr;
+                            if self.index.fns[fid.0 as usize]
+                                .params
+                                .get(j + 1)
+                                .is_some_and(|p| p.mode == ParamMode::Mut)
+                            {
+                                check_outer_mut(self, ae);
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        for_each_expr_child(self.ast, eid, |child| match child {
+            AstChild::Expr(e) => {
+                self.check_par_loop_expr_mutations(e, outer_local_limit, red_ops, collect_locals);
+            }
+            AstChild::Stmts(s) => {
+                self.check_par_loop_mutations(s, outer_local_limit, red_ops, collect_locals);
+            }
+        });
+    }
+
     fn check_par_loop_mutations(
         &mut self,
         stmts: IdRange,
@@ -7766,6 +8268,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let span = self.ast.stmt(bsid).span;
             match self.ast.stmt(bsid).kind {
                 StmtKind::Assign { target, op, value, .. } => {
+                    self.check_par_loop_expr_mutations(value, outer_local_limit, red_ops, collect_locals);
                     if let ExprKind::Ident(_) = self.ast.expr(target).kind {
                         if let Some(alid) = self.out.stmt_locals[bsid.0 as usize] {
                             if alid.0 < outer_local_limit {
@@ -7820,40 +8323,42 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 }
                             }
                         }
-                    }
-                }
-                StmtKind::Expr(e) => match self.ast.expr(e).kind {
-                    ExprKind::If {
-                        then_stmts,
-                        else_stmts,
-                        ..
-                    } => {
-                        self.check_par_loop_mutations(
-                            then_stmts,
-                            outer_local_limit,
-                            red_ops,
-                            collect_locals,
-                        );
-                        self.check_par_loop_mutations(
-                            else_stmts,
-                            outer_local_limit,
-                            red_ops,
-                            collect_locals,
-                        );
-                    }
-                    ExprKind::Match { arms, .. } => {
-                        for ai in 0..arms.len as usize {
-                            let body = self.ast.match_arms[arms.start as usize + ai].body;
-                            self.check_par_loop_mutations(
-                                body,
-                                outer_local_limit,
-                                red_ops,
-                                collect_locals,
-                            );
+                    } else if let ExprKind::Field(..) = self.ast.expr(target).kind {
+                        if let Some((alid, _)) = self.resolve_place(target) {
+                            if alid.0 < outer_local_limit && !collect_locals.contains(&alid) {
+                                self.diags.error(
+                                    span,
+                                    "conc.parloop.disjoint",
+                                    "mutating a field of an outer `mut` variable inside `par loop` is a data race",
+                                );
+                            }
                         }
                     }
-                    _ => {}
-                },
+                }
+                StmtKind::MultiAssign { targets, values } => {
+                    let tstart = targets.start as usize;
+                    let tlen = targets.len as usize;
+                    for j in 0..tlen {
+                        if let Some(alid) = self.out.multi_target_locals[tstart + j] {
+                            if alid.0 < outer_local_limit && !collect_locals.contains(&alid) {
+                                self.diags.error(
+                                    span,
+                                    "conc.parloop.disjoint",
+                                    "mutating an outer `mut` variable inside `par loop` requires a `with` reduction clause",
+                                );
+                            }
+                        }
+                    }
+                    let vstart = values.start as usize;
+                    let vlen = values.len as usize;
+                    for j in 0..vlen {
+                        let ve = self.ast.expr_ids[vstart + j];
+                        self.check_par_loop_expr_mutations(ve, outer_local_limit, red_ops, collect_locals);
+                    }
+                }
+                StmtKind::VarDecl { init, .. } | StmtKind::Expr(init) | StmtKind::Defer(init) => {
+                    self.check_par_loop_expr_mutations(init, outer_local_limit, red_ops, collect_locals);
+                }
                 StmtKind::LoopInfinite { body }
                 | StmtKind::LoopCond { body, .. }
                 | StmtKind::LoopFor { body, .. }
@@ -8573,17 +9078,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 );
                             }
                             self.check_borrow_conflict(tbl_lid, FieldPath::EMPTY, view_mut, span);
-                            self.borrows.push(ActiveBorrow {
-                                local: tbl_lid,
-                                field: FieldPath::EMPTY,
-                                is_mut: view_mut,
-                                scope_depth: self.scope_depth,
-                                span,
-                            });
+                            self.push_borrow(tbl_lid, FieldPath::EMPTY, view_mut, span);
                         }
                     }
                 }
-                let (slice_origin, bdepth) = if self.local_type_contains_slice(final_ty) {
+                let (slice_origin, bdepth) = if self.local_type_contains_borrow(final_ty) {
                     self.infer_slice_provenance_with_borrows(*init, borrow_mark)
                 } else {
                     (None, 0)
@@ -8594,6 +9093,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ty: final_ty,
                     is_mut: *is_mut,
                     is_param: false,
+                    is_borrowed: false,
                     needs_drop_flag: false,
                     slice_origin,
                     scope_depth: self.scope_depth as u32,
@@ -8630,7 +9130,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if !self.tmeta(val_ty).is_copy {
                                 self.has_non_copy = true;
                             }
-                            let (slice_origin, bdepth) = if self.local_type_contains_slice(val_ty) {
+                            let (slice_origin, bdepth) = if self.local_type_contains_borrow(val_ty) {
                                 self.infer_slice_provenance_with_borrows(*value, borrow_mark)
                             } else {
                                 (None, 0)
@@ -8641,6 +9141,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 ty: val_ty,
                                 is_mut: false,
                                 is_param: false,
+                                is_borrowed: false,
                                 needs_drop_flag: false,
                                 slice_origin,
                                 scope_depth: self.scope_depth as u32,
@@ -8737,10 +9238,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             {
                                 self.out.locals[lid.0 as usize].needs_drop_flag = true;
                             }
-                            if self.local_type_contains_slice(lhs_ty) {
+                            if self.local_type_contains_borrow(lhs_ty) {
                                 self.check_slice_assign_escape(lid, *value, rhs_borrow_mark, span);
                             }
                             self.out.stmt_locals[sid.0 as usize] = Some(lid);
+                        }
+                    } else if self.local_type_contains_borrow(lhs_ty) {
+                        if let Some((lid, _)) = self.resolve_place(*target) {
+                            self.check_slice_assign_escape(lid, *value, rhs_borrow_mark, span);
                         }
                     }
                 } else if let Some(lid) = self.out.expr_locals[target.0 as usize] {
@@ -8842,7 +9347,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             {
                                 self.out.locals[lid.0 as usize].needs_drop_flag = true;
                             }
-                            if self.local_type_contains_slice(info.ty) {
+                            if self.local_type_contains_borrow(info.ty) {
                                 let rhs_e = if vlist.len() == 1 && tlist.len() > 1 {
                                     vlist[0]
                                 } else {
@@ -8860,15 +9365,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if !self.tmeta(final_ty).is_copy {
                         self.has_non_copy = true;
                     }
-                    let bdepth = if self.local_type_contains_slice(final_ty) && !vlist.is_empty() {
+                    let (slice_origin, bdepth) = if self.local_type_contains_borrow(final_ty) && !vlist.is_empty() {
                         let rhs_e = if vlist.len() == 1 && tlist.len() > 1 {
                             vlist[0]
                         } else {
                             vlist.get(i).copied().unwrap_or(vlist[0])
                         };
-                        self.infer_slice_provenance_with_borrows(rhs_e, rhs_borrow_mark).1
+                        self.infer_slice_provenance_with_borrows(rhs_e, rhs_borrow_mark)
                     } else {
-                        0
+                        (None, 0)
                     };
                     let lid = LocalId(self.out.locals.len() as u32);
                     self.out.locals.push(LocalInfo {
@@ -8876,8 +9381,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ty: final_ty,
                         is_mut: t.is_mut,
                         is_param: false,
+                        is_borrowed: false,
                         needs_drop_flag: false,
-                        slice_origin: None,
+                        slice_origin,
                         scope_depth: self.scope_depth as u32,
                         borrow_depth: bdepth,
                         span: t.span,
@@ -8926,8 +9432,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             ),
                         );
                     }
-                    // Verify `from param_name` / `from (p1, p2, ...)` origin if declared.
-                    if !self.sig.origin_params.is_empty() {
+                    // Verify `from param_name` / `from (p1, p2, ...)` origin if declared, or static origin for `str`.
+                    if !self.sig.origin_params.is_empty()
+                        || self.local_type_contains_borrow(self.sig.ret_ty)
+                    {
                         self.verify_slice_origin(v0, span);
                     }
                 } else {
@@ -8967,7 +9475,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 );
                             }
                         }
-                        if !self.sig.origin_params.is_empty() && self.local_type_contains_slice(t) {
+                        if (!self.sig.origin_params.is_empty()
+                            || self.local_type_contains_borrow(self.sig.ret_ty))
+                            && self.local_type_contains_borrow(t)
+                        {
                             self.verify_slice_origin(vid, span);
                         }
                     }
@@ -8984,9 +9495,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let prev_loop_mark = self.loop_local_mark;
                 self.loop_local_mark = self.out.locals.len() as u32;
+                self.push_loop_move_check(self.loop_local_mark);
                 self.loop_depth += 1;
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
+                self.pop_loop_move_check(span);
                 self.loop_local_mark = prev_loop_mark;
                 TypeId::VOID
             }
@@ -9051,9 +9564,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     self.tmp_bounds.truncate(cb_mark);
                 }
+                self.push_loop_move_check(self.loop_local_mark);
                 self.loop_depth += 1;
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
+                self.pop_loop_move_check(span);
                 self.pop_bounds(saved_bounds);
                 // Invalidate any pre-loop bounds facts for locals mutated inside the loop body.
                 self.invalidate_bounds_in_stmts(*body);
@@ -9082,6 +9597,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if self.try_check_fields_of_loop(sid, *is_simd, *var, *iter, *filter, *body, span) {
                     return TypeId::VOID;
                 }
+                let iter_borrow_mark = self.borrows.len();
                 let mut is_str_lines = false;
                 let mut is_str_chars = false;
                 let mut is_mask_indices = false;
@@ -9248,12 +9764,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     } else {
                         (elem_ty, Vec::new())
                     };
+                if !self.tmeta(first_var_ty).is_copy {
+                    self.has_non_copy = true;
+                }
                 let lid = LocalId(self.out.locals.len() as u32);
                 self.out.locals.push(LocalInfo {
                     name: *var,
                     ty: first_var_ty,
                     is_mut: false,
                     is_param: false,
+                    is_borrowed: !self.tmeta(first_var_ty).is_copy,
                     needs_drop_flag: false,
                     slice_origin: None,
                     scope_depth: self.scope_depth as u32,
@@ -9272,6 +9792,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ty: v_ty,
                         is_mut: false,
                         is_param: false,
+                        is_borrowed: !self.tmeta(v_ty).is_copy,
                         needs_drop_flag: false,
                         slice_origin: None,
                         scope_depth: self.scope_depth as u32,
@@ -9281,6 +9802,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.move_states.push(MoveState::Live);
                     if self.interner.resolve_sym(v_extra) != "_" {
                         self.scopes.push((v_extra, lid_extra));
+                    }
+                }
+                // Lock iterated Vec/Array/Slice against structural mutation during iteration (`mem.borrow.aliasing`).
+                if matches!(
+                    self.tmeta(iter_ty).kind,
+                    TypeKind::Vec(_) | TypeKind::Array { .. } | TypeKind::Slice { .. }
+                ) {
+                    if let Some((ilid, ifield)) = self.resolve_place(*iter) {
+                        self.check_borrow_conflict(ilid, ifield, false, self.ast.expr(*iter).span);
+                        self.push_borrow(ilid, ifield, false, self.ast.expr(*iter).span);
                     }
                 }
                 let prev_simd = if *is_simd {
@@ -9294,16 +9825,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let prev_loop_mark = self.loop_local_mark;
                 self.loop_local_mark = self.out.locals.len() as u32;
+                self.push_loop_move_check(self.loop_local_mark);
                 self.loop_depth += 1;
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
+                self.pop_loop_move_check(span);
                 self.loop_local_mark = prev_loop_mark;
                 if *is_simd {
                     self.simd_loop_depth -= 1;
                     self.finish_simd_plan(sid, prev_simd);
                 }
                 self.scopes.truncate(mark);
-                self.borrows.retain(|b| b.scope_depth < self.scope_depth);
+                self.borrows.truncate(iter_borrow_mark);
                 self.scope_depth -= 1;
                 TypeId::VOID
             }
@@ -9315,6 +9848,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             } => {
                 self.scope_depth += 1;
                 let mark = self.scopes.len();
+                let mut saved_region_cp: Option<(LocalId, u32)> = None;
                 if let Some((lid, field)) = self.resolve_place(*expr) {
                     // Form 1: Lexical borrow block (`stmt.with.modes`)
                     self.check_not_moved(lid, span);
@@ -9329,19 +9863,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let place_ty = self.check_expr(*expr, None);
                     if let Some(a) = alias {
                         // Lock the original place while aliased via `with [mut] x as a:` (`stmt.with.modes`).
-                        self.borrows.push(ActiveBorrow {
-                            local: lid,
-                            field,
-                            is_mut: *is_mut,
-                            scope_depth: self.scope_depth,
-                            span: self.ast.expr(*expr).span,
-                        });
+                        self.push_borrow(lid, field, *is_mut, self.ast.expr(*expr).span);
                         let alid = LocalId(self.out.locals.len() as u32);
                         self.out.locals.push(LocalInfo {
                             name: *a,
                             ty: place_ty,
                             is_mut: *is_mut,
                             is_param: false,
+                            is_borrowed: true,
                             needs_drop_flag: false,
                             slice_origin: None,
                             scope_depth: self.scope_depth as u32,
@@ -9358,6 +9887,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.with_header_expr = Some(*expr);
                     let ret_ty = self.check_expr(*expr, None);
                     self.with_header_expr = prev_with_hdr;
+                    if let ResolvedCall::RegionMethod {
+                        recv,
+                        op: RegionOp::Checkpoint,
+                    } = self.out.call_targets[expr.0 as usize]
+                    {
+                        if let Some((rlid, _)) = self.resolve_place(recv) {
+                            let loc = &mut self.out.locals[rlid.0 as usize];
+                            saved_region_cp = Some((rlid, loc.borrow_depth));
+                            loc.borrow_depth = loc.borrow_depth.max(self.scope_depth as u32);
+                        }
+                    }
                     let allows_mut_alias = matches!(
                         self.tmeta(ret_ty).kind,
                         TypeKind::Slice { is_mut: true, .. }
@@ -9385,6 +9925,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             ty: ret_ty,
                             is_mut: *is_mut || allows_mut_alias,
                             is_param: false,
+                            is_borrowed: false,
                             needs_drop_flag: false,
                             slice_origin: None,
                             scope_depth: self.scope_depth as u32,
@@ -9397,6 +9938,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 }
                 let block_ty = self.check_block(*body, None);
+                if let Some((rlid, prev_depth)) = saved_region_cp {
+                    self.out.locals[rlid.0 as usize].borrow_depth = prev_depth;
+                }
                 self.scopes.truncate(mark);
                 self.borrows.retain(|b| b.scope_depth < self.scope_depth);
                 self.scope_depth -= 1;
@@ -9452,6 +9996,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
                 self.check_expr(*e, None);
+                self.lock_defer_expr_locals(*e, span);
                 TypeId::VOID
             }
             StmtKind::Parallel { body } => {
@@ -9579,6 +10124,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ty: TypeId::U64,
                         is_mut: false,
                         is_param: false,
+                        is_borrowed: false,
                         needs_drop_flag: false,
                         slice_origin: None,
                         scope_depth: self.scope_depth as u32,
@@ -9594,6 +10140,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ty: elem_ty,
                     is_mut: *var_mut,
                     is_param: false,
+                    is_borrowed: !self.tmeta(elem_ty).is_copy,
                     needs_drop_flag: false,
                     slice_origin: None,
                     scope_depth: self.scope_depth as u32,
@@ -9612,7 +10159,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if let Some(f) = filter {
                     self.check_expr(*f, Some(TypeId::BOOL));
                 }
+                let prev_loop_mark = self.loop_local_mark;
+                self.loop_local_mark = outer_local_limit;
+                self.push_loop_move_check(outer_local_limit);
                 self.check_block(*body, None);
+                self.pop_loop_move_check(span);
+                self.loop_local_mark = prev_loop_mark;
                 if *is_simd && collect_locals.is_empty() {
                     self.simd_loop_depth -= 1;
                     self.finish_simd_plan(sid, prev_simd);
@@ -9641,6 +10193,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "data.simd-loop",
                         "`break`/`continue` are forbidden inside `simd loop`",
                     );
+                }
+                if matches!(stmt.kind, StmtKind::Continue) {
+                    self.check_continue_moves(span);
                 }
                 TypeId::NEVER
             }
@@ -9941,12 +10496,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
-    fn local_type_contains_slice(&self, ty: TypeId) -> bool {
-        type_contains_slice_with(ty, false, &|t| self.tmeta(t))
+    fn local_type_contains_borrow(&self, ty: TypeId) -> bool {
+        type_borrow_presence_with(ty, false, &|t| self.tmeta(t)) != BorrowPresence::None
     }
 
-    fn local_type_contains_mut_slice(&self, ty: TypeId) -> bool {
-        type_contains_slice_with(ty, true, &|t| self.tmeta(t))
+    fn type_owns_buffer(&self, ty: TypeId) -> bool {
+        match &self.tmeta(ty).kind {
+            TypeKind::Vec(_)
+            | TypeKind::Array { .. }
+            | TypeKind::String
+            | TypeKind::Table(_)
+            | TypeKind::Region => true,
+            TypeKind::Struct(sm) => sm.fields.iter().any(|f| self.type_owns_buffer(f.ty)),
+            TypeKind::Tuple(es) => es.iter().any(|&e| self.type_owns_buffer(e)),
+            TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
+                self.type_owns_buffer(*underlying)
+            }
+            _ => false,
+        }
     }
 
     /// Call-site argument compatibility: extends `types_compatible` with zero-copy
@@ -9982,6 +10549,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
     /// Computes `(origin_param_mask, deepest_borrowed_scope_depth)` in a single AST pass.
     fn infer_slice_provenance(&self, eid: ExprId) -> (Option<u64>, u32) {
+        if self.out.expr_consts[eid.0 as usize].is_some() {
+            return (Some(0), 0);
+        }
         match self.ast.expr(eid).kind {
             // String literals have static storage duration and outlive all lexical scopes.
             ExprKind::Str(_) => (Some(0), 0),
@@ -9990,8 +10560,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     return (None, 0);
                 };
                 let loc = self.out.locals[lid.0 as usize];
-                let depth = if self.local_type_contains_slice(loc.ty) {
+                let depth = if self.local_type_contains_borrow(loc.ty) {
                     loc.borrow_depth
+                } else if loc.ty == TypeId::REGION {
+                    loc.scope_depth.max(loc.borrow_depth)
                 } else {
                     loc.scope_depth
                 };
@@ -10004,10 +10576,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.infer_slice_provenance(inner)
                 }
             }
-            ExprKind::Tuple(elems) => {
+            ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) => {
                 let mut acc = (Some(0u64), 0u32);
                 for &e in &self.ast.expr_ids[elems.as_usize()] {
-                    if self.local_type_contains_slice(self.out.expr_types[e.0 as usize]) {
+                    if self.local_type_contains_borrow(self.out.expr_types[e.0 as usize]) {
                         acc = Self::merge_provenance(acc, self.infer_slice_provenance(e));
                     }
                 }
@@ -10077,11 +10649,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     ResolvedCall::ArrayAsSlice { recv, .. }
                     | ResolvedCall::VecMethod { recv, .. }
+                    | ResolvedCall::StringMethod { recv, .. }
                     | ResolvedCall::RegionMethod { recv, .. }
                     | ResolvedCall::SliceMethod { recv, .. } => self.infer_slice_provenance(recv),
-                    ResolvedCall::OptionSome(_) | ResolvedCall::ResultOk(_) => arg_list
-                        .first()
-                        .map_or((None, 0), |a| self.infer_slice_provenance(a.expr)),
+                    ResolvedCall::OptionSome(_)
+                    | ResolvedCall::ResultOk(_)
+                    | ResolvedCall::ResultErr(_) => arg_list.first().map_or((Some(0), 0), |a| {
+                        let aty = self.out.expr_types[a.expr.0 as usize];
+                        if self.local_type_contains_borrow(aty) {
+                            self.infer_slice_provenance(a.expr)
+                        } else {
+                            (Some(0), 0)
+                        }
+                    }),
                     _ => (None, 0),
                 }
             }
@@ -10804,6 +11384,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Try(inner) => self.check_error_prop(*inner, None, span),
             ExprKind::Coalesce(inner, fallback) => {
                 let ity = self.check_expr(*inner, None);
+                self.consume_expr(*inner);
                 let ok_ty = match self.tmeta(ity).kind {
                     TypeKind::Option(t) | TypeKind::Result(t, _) => t,
                     _ => {
@@ -10816,6 +11397,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 };
                 let ft = self.check_expr(*fallback, Some(ok_ty));
+                self.consume_expr(*fallback);
                 if ft != TypeId::NEVER && !self.types_compatible(ft, ok_ty) {
                     self.diags.error(
                         span,
@@ -10827,6 +11409,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             ExprKind::CoalesceBlock(inner, stmts) => {
                 let ity = self.check_expr(*inner, None);
+                self.consume_expr(*inner);
                 let ok_ty = match self.tmeta(ity).kind {
                     TypeKind::Option(t) | TypeKind::Result(t, _) => t,
                     _ => {
@@ -10842,6 +11425,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let saved_moves = self.move_states.clone();
                     let ft = self.check_block(*stmts, Some(ok_ty));
                     if ft != TypeId::NEVER {
+                        self.consume_block_tail(*stmts);
                         for i in 0..saved_moves.len().min(self.move_states.len()) {
                             if saved_moves[i] != self.move_states[i] {
                                 self.move_states[i] = MoveState::MaybeMoved;
@@ -10877,7 +11461,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let sty = self.check_expr(*scrutinee, None);
                 self.scope_depth += 1;
                 let mark = self.scopes.len();
-                self.bind_pattern(*pat, sty);
+                self.bind_pattern(*pat, sty, self.resolve_place(*scrutinee).is_some());
                 self.scopes.truncate(mark);
                 self.scope_depth -= 1;
                 TypeId::BOOL
@@ -10913,38 +11497,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             ExprKind::Spawn(inner) => {
                 let inner_ty = self.check_expr(*inner, None);
-                // `conc.spawn.owned`: verify no lexical borrows or non-Copy borrowed params escape into `spawn`.
-                if let ExprKind::Call { args, .. } = self.ast.expr(*inner).kind {
-                    let target_fid = match self.out.call_targets[inner.0 as usize] {
-                        ResolvedCall::DirectFn(fid) => Some(fid),
-                        _ => None,
-                    };
-                    for (ai, arg) in self.ast.call_args[args.as_usize()].iter().enumerate() {
-                        let at = self.out.expr_types[arg.expr.0 as usize];
-                        if at == TypeId::ERROR {
-                            continue;
-                        }
-                        let is_borrow_ty = matches!(
-                            self.tmeta(at).kind,
-                            TypeKind::Slice { .. } | TypeKind::View(_)
-                        ) || ((at.0 as usize) < self.index.types.len()
-                            && self.index.type_contains_slice(at));
-                        let is_non_owned_non_copy = if !self.tmeta(at).is_copy {
-                            target_fid
-                                .and_then(|fid| self.index.fns[fid.0 as usize].params.get(ai))
-                                .is_some_and(|p| p.mode != ParamMode::Own)
-                        } else {
-                            false
-                        };
-                        if is_borrow_ty || is_non_owned_non_copy {
-                            self.diags.error(
-                                arg.span,
-                                "conc.spawn.owned",
-                                "lexical borrows cannot be passed to `spawn` (arguments must be `own`, `Copy`, or `Handle[T]`)",
-                            );
-                        }
-                    }
-                }
+                // `conc.spawn.owned`: verify no lexical borrows, `mut` params, or non-owned non-Copy
+                // captures escape into `spawn` (across direct, UFCS, indirect, and general exprs).
+                self.check_spawn_captures(*inner, false);
                 self.intern_local_type(TypeKind::Task(inner_ty), 8, 8, false)
             }
             ExprKind::Tuple(elems) => {
@@ -11057,6 +11612,114 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             self.record_simd_expr(eid, ty);
         }
         ty
+    }
+
+    fn check_spawn_captures(&mut self, eid: ExprId, in_mut_arg: bool) {
+        let span = self.ast.expr(eid).span;
+        let ty = self.out.expr_types[eid.0 as usize];
+        if ty != TypeId::ERROR {
+            let bad_borrow = match type_borrow_presence_with(ty, false, &|t| self.tmeta(t)) {
+                BorrowPresence::SliceOrView => true,
+                BorrowPresence::StrOnly => !matches!(self.infer_slice_provenance(eid), (Some(0), 0)),
+                BorrowPresence::None => false,
+            };
+            if bad_borrow {
+                self.diags.error(
+                    span,
+                    "conc.spawn.owned",
+                    "lexical borrows cannot be passed to `spawn` (arguments must be `own`, `Copy`, or `Handle[T]`)",
+                );
+                return;
+            }
+        }
+        match self.ast.expr(eid).kind {
+            ExprKind::Ident(_) => {
+                if let Some(lid) = self.out.expr_locals[eid.0 as usize] {
+                    let lty = self.out.locals[lid.0 as usize].ty;
+                    if lty != TypeId::ERROR
+                        && (in_mut_arg || (!self.tmeta(lty).is_copy && !self.out.is_expr_move(eid)))
+                    {
+                        self.diags.error(
+                            span,
+                            "conc.spawn.owned",
+                            "lexical borrows cannot be passed to `spawn` (arguments must be `own`, `Copy`, or `Handle[T]`)",
+                        );
+                    }
+                }
+            }
+            ExprKind::Call { callee, args, spread } => {
+                let target = self.out.call_targets[eid.0 as usize];
+                let astart = args.start as usize;
+                let alen = args.len as usize;
+                match target {
+                    ResolvedCall::DirectFn(fid) => {
+                        for ai in 0..alen {
+                            let ae = self.ast.call_args[astart + ai].expr;
+                            let is_mut = self.index.fns[fid.0 as usize]
+                                .params
+                                .get(ai)
+                                .is_some_and(|p| p.mode == ParamMode::Mut);
+                            self.check_spawn_captures(ae, is_mut);
+                        }
+                    }
+                    ResolvedCall::UfcsFn { fid, receiver } => {
+                        let recv_mut = self.index.fns[fid.0 as usize]
+                            .params
+                            .first()
+                            .is_some_and(|p| p.mode == ParamMode::Mut);
+                        self.check_spawn_captures(receiver, recv_mut);
+                        for ai in 0..alen {
+                            let ae = self.ast.call_args[astart + ai].expr;
+                            let is_mut = self.index.fns[fid.0 as usize]
+                                .params
+                                .get(ai + 1)
+                                .is_some_and(|p| p.mode == ParamMode::Mut);
+                            self.check_spawn_captures(ae, is_mut);
+                        }
+                    }
+                    ResolvedCall::IndirectFn { callee: c, fn_ty } => {
+                        self.check_spawn_captures(c, false);
+                        for ai in 0..alen {
+                            let ae = self.ast.call_args[astart + ai].expr;
+                            let is_mut = matches!(
+                                &self.tmeta(fn_ty).kind,
+                                TypeKind::FnPtr(fp)
+                                    if fp.params.get(ai).is_some_and(|(m, _)| *m == ParamMode::Mut)
+                            );
+                            self.check_spawn_captures(ae, is_mut);
+                        }
+                    }
+                    _ => {
+                        if let ExprKind::Field(base, _) = self.ast.expr(callee).kind {
+                            self.check_spawn_captures(base, false);
+                        } else {
+                            self.check_spawn_captures(callee, false);
+                        }
+                        for ai in 0..alen {
+                            let ae = self.ast.call_args[astart + ai].expr;
+                            self.check_spawn_captures(ae, false);
+                        }
+                    }
+                }
+                if let Some(StructSpread::Base(sp)) = spread {
+                    self.check_spawn_captures(sp, false);
+                }
+            }
+            ExprKind::Paren(inner)
+            | ExprKind::Unary(_, inner)
+            | ExprKind::Field(inner, _)
+            | ExprKind::Cast(inner, ..)
+            | ExprKind::Try(inner) => {
+                self.check_spawn_captures(inner, in_mut_arg);
+            }
+            _ => {
+                for_each_expr_child(self.ast, eid, |child| {
+                    if let AstChild::Expr(e) = child {
+                        self.check_spawn_captures(e, false);
+                    }
+                });
+            }
+        }
     }
 
     fn find_struct_op(&self, lhs_ty: TypeId, op: BinOp, rhs_ty: TypeId) -> Option<(FnId, TypeId)> {
@@ -12652,13 +13315,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             );
                         }
                         self.check_borrow_conflict(lid, field, want_mut, span);
-                        self.borrows.push(ActiveBorrow {
-                            local: lid,
-                            field,
-                            is_mut: want_mut,
-                            scope_depth: self.scope_depth,
-                            span,
-                        });
+                        self.push_borrow(lid, field, want_mut, span);
                         if self.track_accesses {
                             let bit = 1u64 << (col_idx & 63);
                             self.accesses
@@ -12893,6 +13550,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 op: VecOp::Resize,
                             };
                             self.out.call_targets[eid.0 as usize] = call;
+                            if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
+                                self.diags.error(
+                                    span,
+                                    "mem.own.affine",
+                                    "`Vec.resize` requires a `Copy` element type",
+                                );
+                            }
                             if self.check_builtin_arity(span, recv_ty, "resize", 2, arg_list.len(), call) {
                                 self.check_expr(arg_list[0].expr, Some(TypeId::U64));
                                 let vt = self.check_expr(arg_list[1].expr, Some(elem_ty));
@@ -12956,13 +13620,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     );
                                 }
                                 self.check_borrow_conflict(lid, field, is_mut_req, span);
-                                self.borrows.push(ActiveBorrow {
-                                    local: lid,
-                                    field,
-                                    is_mut: is_mut_req,
-                                    scope_depth: self.scope_depth,
-                                    span,
-                                });
+                                self.push_borrow(lid, field, is_mut_req, span);
                             }
                             return self.intern_local_slice(elem_ty, is_mut_req);
                         }
@@ -13060,7 +13718,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         _ => {}
                     }
                 }
-                TypeKind::Map(key_ty, val_ty) => match mname {
+                TypeKind::Map(key_ty, val_ty) => {
+                    if matches!(mname, "insert" | "remove") {
+                        if let Some((lid, field)) = self.resolve_place(base) {
+                            if !self.out.locals[lid.0 as usize].is_mut {
+                                self.diags.error(
+                                    span,
+                                    "types.map",
+                                    format!("mutating `Map` via `.{mname}` requires a `mut` binding"),
+                                );
+                            }
+                            self.check_borrow_conflict(lid, field, true, span);
+                        }
+                    }
+                    match mname {
                     "insert" => {
                         let call = ResolvedCall::MapMethod {
                             recv: base,
@@ -13128,9 +13799,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return TypeId::U64;
                     }
                     _ => {}
-                },
+                }
+                }
                 TypeKind::String => {
                     let is_mut_op = matches!(mname, "push_str" | "push_fmt" | "reserve" | "clear");
+                    let bmark = self.borrows.len();
                     if is_mut_op {
                         if let Some((lid, field)) = self.resolve_place(base) {
                             if !self.out.locals[lid.0 as usize].is_mut {
@@ -13141,26 +13814,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 );
                             }
                             self.check_borrow_conflict(lid, field, true, span);
+                            self.push_borrow(lid, field, true, span);
                         }
                     }
-                    match mname {
+                    let mut_ret = match mname {
                         "len" => {
                             let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Len };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
-                            return TypeId::U64;
+                            Some(TypeId::U64)
                         }
                         "cap" => {
                             let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Cap };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "cap", 0, arg_list.len(), call);
-                            return TypeId::U64;
+                            Some(TypeId::U64)
                         }
                         "is_empty" => {
                             let call = ResolvedCall::StringMethod { recv: base, op: StringOp::IsEmpty };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "is_empty", 0, arg_list.len(), call);
-                            return TypeId::BOOL;
+                            Some(TypeId::BOOL)
                         }
                         "push_str" => {
                             let call = ResolvedCall::StringMethod { recv: base, op: StringOp::PushStr };
@@ -13176,7 +13850,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     );
                                 }
                             }
-                            return TypeId::VOID;
+                            Some(TypeId::VOID)
                         }
                         "push_fmt" => {
                             let call = ResolvedCall::StringMethod { recv: base, op: StringOp::PushFmt };
@@ -13186,7 +13860,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     self.check_expr(a.expr, None);
                                 }
                             }
-                            return TypeId::VOID;
+                            Some(TypeId::VOID)
                         }
                         "reserve" => {
                             let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Reserve };
@@ -13194,27 +13868,30 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if self.check_builtin_arity(span, recv_ty, "reserve", 1, arg_list.len(), call) {
                                 self.check_expr(arg_list[0].expr, Some(TypeId::U64));
                             }
-                            return TypeId::VOID;
+                            Some(TypeId::VOID)
                         }
                         "clear" => {
                             let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Clear };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "clear", 0, arg_list.len(), call);
-                            return TypeId::VOID;
+                            Some(TypeId::VOID)
                         }
+                        _ => None,
+                    };
+                    if is_mut_op {
+                        self.borrows.truncate(bmark);
+                    }
+                    if let Some(rt) = mut_ret {
+                        return rt;
+                    }
+                    match mname {
                         "as_str" => {
                             let call = ResolvedCall::StringMethod { recv: base, op: StringOp::AsStr };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "as_str", 0, arg_list.len(), call);
                             if let Some((lid, field)) = self.resolve_place(base) {
                                 self.check_borrow_conflict(lid, field, false, span);
-                                self.borrows.push(ActiveBorrow {
-                                    local: lid,
-                                    field,
-                                    is_mut: false,
-                                    scope_depth: self.scope_depth,
-                                    span,
-                                });
+                                self.push_borrow(lid, field, false, span);
                             }
                             return TypeId::STR;
                         }
@@ -13224,13 +13901,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.check_builtin_arity(span, recv_ty, "as_bytes", 0, arg_list.len(), call);
                             if let Some((lid, field)) = self.resolve_place(base) {
                                 self.check_borrow_conflict(lid, field, false, span);
-                                self.borrows.push(ActiveBorrow {
-                                    local: lid,
-                                    field,
-                                    is_mut: false,
-                                    scope_depth: self.scope_depth,
-                                    span,
-                                });
+                                self.push_borrow(lid, field, false, span);
                             }
                             return self.intern_local_slice(TypeId::U8, false);
                         }
@@ -13292,6 +13963,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if mname == "format" {
                         let call = ResolvedCall::RegionMethod { recv: base, op: RegionOp::Format };
                         self.out.call_targets[eid.0 as usize] = call;
+                        if let Some((lid, field)) = self.resolve_place(base) {
+                            self.check_borrow_conflict(lid, field, false, span);
+                            self.push_borrow(lid, field, false, span);
+                        }
                         if self.check_builtin_min_arity(span, recv_ty, "format", 1, arg_list.len(), call) {
                             for a in arg_list {
                                 self.check_expr(a.expr, None);
@@ -13330,13 +14005,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 );
                             }
                             self.check_borrow_conflict(lid, field, want_mut, span);
-                            self.borrows.push(ActiveBorrow {
-                                local: lid,
-                                field,
-                                is_mut: want_mut,
-                                scope_depth: self.scope_depth,
-                                span,
-                            });
+                            self.push_borrow(lid, field, want_mut, span);
                         }
                         return self.intern_local_slice(elem, want_mut);
                     }
@@ -13354,6 +14023,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.out.call_targets[eid.0 as usize] = call;
                         if !is_mut {
                             self.diags.error(span, "types.slice", "`slice.fill` requires `mut [T]`");
+                        }
+                        if elem != TypeId::ERROR && !self.tmeta(elem).is_copy {
+                            self.diags.error(
+                                span,
+                                "mem.own.affine",
+                                "`slice.fill` requires a `Copy` element type",
+                            );
                         }
                         if self.check_builtin_arity(span, recv_ty, "fill", 1, arg_list.len(), call) {
                             self.check_expr(arg_list[0].expr, Some(elem));
@@ -15878,13 +16554,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if track_borrow_indices {
                         self.call_borrow_indices.push(self.borrows.len());
                     }
-                    self.borrows.push(ActiveBorrow {
-                        local: lid,
-                        field,
-                        is_mut: false,
-                        scope_depth: self.scope_depth,
-                        span: aspan,
-                    });
+                    self.push_borrow(lid, field, false, aspan);
                     self.call_borrows.push((lid, field, true, None));
                     if self.track_accesses {
                         self.accesses.push((lid, field, u64::MAX, u64::MAX));
@@ -15955,13 +16625,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if track_borrow_indices {
                                 self.call_borrow_indices.push(self.borrows.len());
                             }
-                            self.borrows.push(ActiveBorrow {
-                                local: lid,
-                                field,
-                                is_mut: false,
-                                scope_depth: self.scope_depth,
-                                span: aspan,
-                            });
+                            self.push_borrow(lid, field, false, aspan);
                         }
                         self.call_borrows
                             .push((lid, field, borrow_is_mut, view_mask));
@@ -16238,7 +16902,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             self.call_borrow_indices.truncate(cbi_mark);
-            let ret_has_mut = self.local_type_contains_mut_slice(target_sig.ret_ty);
             for &pidx in &target_sig.origin_params {
                 let i = pidx as usize;
                 let Some(p) = target_sig.params.get(i) else {
@@ -16255,33 +16918,37 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     (a.expr, a.span)
                 };
                 let at = self.out.expr_types[aexpr.0 as usize];
-                if matches!(
-                    self.tmeta(at).kind,
-                    TypeKind::Vec(_)
-                        | TypeKind::Array { .. }
-                        | TypeKind::String
-                        | TypeKind::Table(_)
-                ) {
+                if self.type_owns_buffer(at) {
                     if let Some((lid, field)) = self.resolve_place(aexpr) {
-                        let origin_is_mut = ret_has_mut
-                            || p.mode == ParamMode::Mut
+                        let origin_is_mut = p.mode == ParamMode::Mut
                             || matches!(
                                 self.tmeta(p.ty).kind,
                                 TypeKind::Slice { is_mut: true, .. }
-                            );
-                        self.borrows.push(ActiveBorrow {
-                            local: lid,
-                            field,
-                            is_mut: origin_is_mut,
-                            scope_depth: self.scope_depth,
-                            span: aspan,
-                        });
-                    } else {
+                            )
+                            || matches!(&self.tmeta(p.ty).kind, TypeKind::View(vm) if vm.has_mut());
+                        self.push_borrow(lid, field, origin_is_mut, aspan);
+                    } else if !matches!(self.infer_slice_provenance(aexpr), (Some(0), 0))
+                        && !matches!(
+                            self.tmeta(at).kind,
+                            TypeKind::Slice { .. } | TypeKind::View(_)
+                        )
+                        && at != TypeId::STR
+                    {
                         self.diags.error(
                             aspan,
                             "mem.borrow.origin",
                             "cannot return borrow originating from a temporary value",
                         );
+                    }
+                } else if !self.tmeta(at).is_copy {
+                    if let Some((lid, field)) = self.resolve_place(aexpr) {
+                        self.borrows.push(ActiveBorrow {
+                            local: lid,
+                            field,
+                            kind: BorrowKind::MoveLock { is_defer: false },
+                            scope_depth: self.scope_depth,
+                            span: aspan,
+                        });
                     }
                 }
             }
@@ -16300,6 +16967,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         span: Span,
     ) -> TypeId {
         let ity = self.check_expr(inner, None);
+        self.consume_expr(inner);
         let ret_kind = self.tmeta(self.sig.ret_ty).kind.clone();
         match self.tmeta(ity).kind.clone() {
             TypeKind::Option(ok) => {
@@ -16426,7 +17094,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
                 let sty = self.check_expr(*scrutinee, None);
-                self.bind_pattern(*pat, sty);
+                self.bind_pattern(*pat, sty, self.resolve_place(*scrutinee).is_some());
                 TypeId::BOOL
             }
             ExprKind::Binary(BinOp::And, lhs, rhs) => {
@@ -16483,6 +17151,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             self.tmp_bounds.truncate(tb_mark);
             let tt = self.check_block(then_stmts, expected);
+            if else_stmts.len > 0 && tt != TypeId::VOID && tt != TypeId::NEVER {
+                self.consume_block_tail(then_stmts);
+            }
             self.nonzero_mask = saved_nonzero;
             self.scopes.truncate(mark);
             self.scope_depth -= 1;
@@ -16493,7 +17164,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
             let et = if else_stmts.len > 0 {
                 self.restore_bounds(saved_bounds);
-                self.check_block(else_stmts, expected.or(Some(tt)))
+                let et = self.check_block(else_stmts, expected.or(Some(tt)));
+                if et != TypeId::VOID && et != TypeId::NEVER {
+                    self.consume_block_tail(else_stmts);
+                }
+                et
             } else {
                 TypeId::VOID
             };
@@ -16578,6 +17253,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let sty = self.check_expr(scrutinee, None);
         let astart = arms.start as usize;
         let alen = arms.len as usize;
+        let scrutinee_non_copy = !self.tmeta(sty).is_copy;
+        if scrutinee_non_copy {
+            self.has_non_copy = true;
+        }
+        let consumes_scrutinee = scrutinee_non_copy && (0..alen).any(|i| {
+            let p = self.ast.match_arms[astart + i].pat;
+            self.pat_has_binding(p)
+        });
+        let scrutinee_place = self.resolve_place(scrutinee);
+        let scrutinee_is_place = scrutinee_place.is_some();
+        let borrow_mark = self.borrows.len();
+        if consumes_scrutinee {
+            self.consume_expr(scrutinee);
+        } else if scrutinee_non_copy {
+            if let Some((slid, sfield)) = scrutinee_place {
+                self.check_borrow_conflict(slid, sfield, false, self.ast.expr(scrutinee).span);
+                self.borrows.push(ActiveBorrow {
+                    local: slid,
+                    field: sfield,
+                    kind: BorrowKind::Shared,
+                    scope_depth: self.scope_depth + 1,
+                    span: self.ast.expr(scrutinee).span,
+                });
+            }
+        }
         let mut has_wildcard = false;
         let mut cov_arr = [SymId::INVALID; 16];
         let mut cov_len = 0usize;
@@ -16601,7 +17301,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             self.scope_depth += 1;
             let mark = self.scopes.len();
-            self.bind_pattern(arm.pat, sty);
+            self.bind_pattern(arm.pat, sty, !consumes_scrutinee && scrutinee_is_place);
             if let Some(g) = arm.guard {
                 self.check_expr(g, Some(TypeId::BOOL));
             } else {
@@ -16615,6 +17315,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 );
             }
             let aty = self.check_block(arm.body, result_ty);
+            if aty != TypeId::VOID && aty != TypeId::NEVER {
+                self.consume_block_tail(arm.body);
+            }
             if result_ty.is_none() && aty != TypeId::NEVER && aty != TypeId::ERROR {
                 result_ty = Some(aty);
             }
@@ -16641,6 +17344,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.move_states[idx] = st;
             }
         }
+        self.borrows.truncate(borrow_mark);
 
         // `pat.exhaustiveness`: verify enum/Option/Result/bool exhaustiveness!
         if !has_wildcard {
@@ -16689,7 +17393,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         result_ty.unwrap_or(TypeId::VOID)
     }
 
-    fn bind_pattern(&mut self, pid: PatId, scrutinee_ty: TypeId) {
+    fn pat_has_binding(&self, pid: PatId) -> bool {
+        match self.ast.pat(pid).kind {
+            PatKind::Ident(sym) => self.interner.resolve_sym(sym) != "None",
+            PatKind::Call(_, _, sub_range) => {
+                let s = sub_range.start as usize;
+                let l = sub_range.len as usize;
+                (0..l).any(|i| self.pat_has_binding(self.ast.pat_ids[s + i]))
+            }
+            PatKind::Or(alts) => {
+                let s = alts.start as usize;
+                let l = alts.len as usize;
+                (0..l).any(|i| self.pat_has_binding(self.ast.pat_ids[s + i]))
+            }
+            _ => false,
+        }
+    }
+
+    fn bind_pattern(&mut self, pid: PatId, scrutinee_ty: TypeId, scrutinee_is_place: bool) {
         let pat = self.ast.pat(pid);
         match pat.kind {
             PatKind::Ident(sym) => {
@@ -16697,12 +17418,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if name == "None" {
                     return;
                 }
+                if !self.tmeta(scrutinee_ty).is_copy {
+                    self.has_non_copy = true;
+                }
                 let lid = LocalId(self.out.locals.len() as u32);
                 self.out.locals.push(LocalInfo {
                     name: sym,
                     ty: scrutinee_ty,
                     is_mut: false,
                     is_param: false,
+                    is_borrowed: scrutinee_is_place && !self.tmeta(scrutinee_ty).is_copy,
                     needs_drop_flag: false,
                     slice_origin: None,
                     scope_depth: self.scope_depth as u32,
@@ -16747,12 +17472,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     } else {
                         TypeId::ERROR
                     };
-                    self.bind_pattern(sp, pt);
+                    self.bind_pattern(sp, pt, scrutinee_is_place);
                 }
             }
             PatKind::Or(alts) => {
                 let first = self.ast.pat_ids[alts.as_usize()][0];
-                self.bind_pattern(first, scrutinee_ty);
+                self.bind_pattern(first, scrutinee_ty, scrutinee_is_place);
             }
             _ => {}
         }
