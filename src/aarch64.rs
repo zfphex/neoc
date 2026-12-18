@@ -2165,6 +2165,14 @@ pub fn emit_arm64_with_mode(
             );
         }
 
+        if buf.inspect_enabled() {
+            buf.set_inspect_ctx(
+                u32::MAX,
+                crate::span::Span::DUMMY,
+                crate::link::OriginTag::UserWork,
+            );
+        }
+
         match b.term {
             Term::None | Term::Unreachable => {
                 Arm64Enc::new(buf).brk(1);
@@ -2255,6 +2263,12 @@ pub fn emit_arm64_with_mode(
                 else_args,
             } => {
                 let ci_v = cond.0 as usize;
+                if buf.inspect_enabled() && scratch.def_block[ci_v] == bi as u32 {
+                    let di = scratch.def_inst[ci_v] as usize;
+                    if let Some(&(sp, orig)) = func.inst_meta.get(di) {
+                        buf.set_inspect_ctx(di as u32, sp, orig);
+                    }
+                }
                 let fused_cmp = if cfg.addr_folding
                     && scratch.use_counts[ci_v] == 1
                     && scratch.def_block[ci_v] == bi as u32
@@ -2382,6 +2396,13 @@ pub fn emit_arm64_with_mode(
     }
 
     if let Some(trap_lbl) = overflow_trap_label {
+        if buf.inspect_enabled() {
+            buf.set_inspect_ctx(
+                u32::MAX,
+                crate::span::Span::DUMMY,
+                crate::link::OriginTag::OverflowTrap,
+            );
+        }
         buf.bind_label(trap_lbl);
         Arm64Enc::new(buf).brk(0xFFF0);
     }

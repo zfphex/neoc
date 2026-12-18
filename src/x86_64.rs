@@ -1953,6 +1953,14 @@ pub fn emit_x64_with_mode(
             );
         }
 
+        if buf.inspect_enabled() {
+            buf.set_inspect_ctx(
+                u32::MAX,
+                crate::span::Span::DUMMY,
+                crate::link::OriginTag::UserWork,
+            );
+        }
+
         match b.term {
             Term::None | Term::Unreachable => X64Enc::new(buf).ud2(),
             Term::Ret(ret_args) => {
@@ -2053,6 +2061,13 @@ pub fn emit_x64_with_mode(
                 else_bb,
                 else_args,
             } => {
+                if buf.inspect_enabled() {
+                    if let Some(di) = range.clone().rev().find(|&ii| func.insts[ii].dst == cond) {
+                        if let Some(&(sp, orig)) = func.inst_meta.get(di) {
+                            buf.set_inspect_ctx(di as u32, sp, orig);
+                        }
+                    }
+                }
                 let fused_cmp = if cfg.addr_folding && use_counts[cond.0 as usize] == 1 {
                     range
                         .clone()
