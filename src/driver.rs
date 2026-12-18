@@ -1221,7 +1221,7 @@ fn compile_source_single(
         crate::inspect::check_loop_contracts(&scratch.ast, &scratch.ir, &scratch.alloc, &mut diags);
         if opts.inspect {
             let fname = index.interner.resolve(index.fns[fi].name).to_string();
-            let rep = crate::inspect::build_fn_report(
+            let mut rep = crate::inspect::build_fn_report(
                 fname,
                 fi as u32,
                 index.fns[fi].header_span,
@@ -1231,6 +1231,7 @@ fn compile_source_single(
                 &scratch.frame,
                 &mut scratch.code,
             );
+            rep.elisions = crate::inspect::collect_elision_summary(&index, &scratch.ast, &scratch.typed);
             crate::inspect::check_codegen_contracts(&index.fns[fi], &rep, &mut diags);
             inspect_reports.push(rep);
         } else if contracts.needs_inspect() {
@@ -2006,7 +2007,7 @@ fn compile_multi_files(
                 crate::inspect::check_loop_contracts(&scratch.ast, &scratch.ir, &scratch.alloc, &mut diags);
                 if opts.inspect {
                     let fname = index.interner.resolve(index.fns[fi].name).to_string();
-                    let rep = crate::inspect::build_fn_report(
+                    let mut rep = crate::inspect::build_fn_report(
                         fname,
                         fi as u32,
                         index.fns[fi].header_span,
@@ -2016,6 +2017,7 @@ fn compile_multi_files(
                         &scratch.frame,
                         &mut buf,
                     );
+                    rep.elisions = crate::inspect::collect_elision_summary(&index, &scratch.ast, &scratch.typed);
                     crate::inspect::check_codegen_contracts(&index.fns[fi], &rep, &mut diags);
                     inspect_reports.push(rep);
                 } else if contracts.needs_inspect() {

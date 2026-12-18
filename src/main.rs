@@ -3,7 +3,10 @@
 use neoc::config::{CompileOptions, CompileProfile, TargetArch};
 use neoc::diag::{format_cli_error, render_diagnostics};
 use neoc::driver::{compile_file, run_compiled_benches, run_compiled_tests};
-use neoc::inspect::{format_audit, format_fn_inspect, format_layout_inspect};
+use neoc::inspect::{
+    BenchBaselineRow, format_audit, format_bench_compare, format_fn_inspect,
+    format_layout_inspect, parse_bench_baseline, serialize_bench_baseline,
+};
 use neoc::link::{
     PE_SUBSYSTEM_CONSOLE, PE_SUBSYSTEM_WINDOWS, emit_macho_64, emit_macho_object, emit_pe_64,
     emit_stub_bundle, jit::JitMemory, link_macho_static, patch_pe_subsystem,
@@ -48,6 +51,10 @@ fn main() {
     let mut show_regs = false;
     let mut sort_by = String::from("spills");
     let mut top_n: Option<usize> = None;
+    let mut bench_save: Option<String> = None;
+    let mut bench_compare: Option<String> = None;
+    let mut bench_threshold = 5.0f64;
+    let mut bench_fail_on_reg = false;
     let mut opts = CompileOptions::default();
     if cmd == "build" {
         opts.aot = true;
@@ -139,6 +146,25 @@ fn main() {
             .or_else(|| (a == "--top" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
         {
             top_n = t.parse::<usize>().ok();
+        } else if let Some(p) = a
+            .strip_prefix("--save=")
+            .or_else(|| (a == "--save" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            bench_save = Some(p.to_string());
+        } else if let Some(p) = a
+            .strip_prefix("--compare=")
+            .or_else(|| (a == "--compare" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            bench_compare = Some(p.to_string());
+        } else if let Some(t) = a
+            .strip_prefix("--threshold=")
+            .or_else(|| (a == "--threshold" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            if let Ok(v) = t.parse::<f64>() {
+                bench_threshold = v;
+            }
+        } else if a == "--fail-on-regression" {
+            bench_fail_on_reg = true;
         } else if a == "--" {
             prog_args.extend(args[i + 1..].iter().cloned());
             break;
@@ -247,6 +273,7 @@ fn main() {
                 total_ms
             );
             let mut failed = false;
+            let mut rows = Vec::with_capacity(report.results.len());
             for r in &report.results {
                 if let Some(err) = &r.error {
                     failed = true;
@@ -256,6 +283,36 @@ fn main() {
                         "  bench {:<30} {:>9.1} ns/iter  |  {:>8.1} cyc  |  {:>2} spills  |  {:>5} B  ({} iters)",
                         r.name, r.ns_per_iter, r.cyc_per_iter, r.num_spills, r.code_bytes, r.iters
                     );
+                    rows.push(BenchBaselineRow {
+                        name: r.name.clone(),
+                        ns_per_iter: r.ns_per_iter,
+                        cyc_per_iter: r.cyc_per_iter,
+                        num_spills: r.num_spills,
+                        code_bytes: r.code_bytes,
+                    });
+                }
+            }
+            if let Some(save_file) = bench_save.as_deref() {
+                let text = serialize_bench_baseline(&rows);
+                fs::write(save_file, text).unwrap_or_else(|e| {
+                    eprintln!("error writing bench baseline `{save_file}`: {e}");
+                    process::exit(1);
+                });
+                println!("  saved baseline to `{save_file}` ({} bench(es))", rows.len());
+            }
+            if let Some(cmp_file) = bench_compare.as_deref() {
+                let text = fs::read_to_string(cmp_file).unwrap_or_else(|e| {
+                    eprintln!("error reading bench baseline `{cmp_file}`: {e}");
+                    process::exit(1);
+                });
+                let base = parse_bench_baseline(&text).unwrap_or_else(|e| {
+                    eprintln!("error parsing bench baseline `{cmp_file}`: {e}");
+                    process::exit(1);
+                });
+                let (table, has_reg) = format_bench_compare(&rows, &base, bench_threshold);
+                print!("{table}");
+                if bench_fail_on_reg && has_reg {
+                    failed = true;
                 }
             }
             if failed {

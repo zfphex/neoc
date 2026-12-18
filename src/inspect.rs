@@ -33,6 +33,90 @@ pub struct ReportInsn {
     pub text: String,
 }
 
+#[derive(Clone, Debug, Default)]
+pub struct ElisionSummary {
+    /// `(elem_type_name, lanes, v128_chunks, is_strided)` for each `BlockViewInit` in the function.
+    pub block_views: Vec<(String, u16, u16, bool)>,
+    /// Number of `RowId[T]` bounds-check-free table/view column accesses.
+    pub rowid_elisions: u32,
+    /// Number of `NonZero` / narrowed div-by-zero check elisions.
+    pub nonzero_elisions: u32,
+    /// Number of local `< len` narrowed bounds-check elisions.
+    pub lt_len_elisions: u32,
+}
+
+impl ElisionSummary {
+    pub fn is_empty(&self) -> bool {
+        self.block_views.is_empty()
+            && self.rowid_elisions == 0
+            && self.nonzero_elisions == 0
+            && self.lt_len_elisions == 0
+    }
+}
+
+pub fn is_rowid_table_index(
+    index: &ProgramIndex,
+    typed: &TypedBody,
+    expr: &crate::ast::Expr,
+) -> bool {
+    if let crate::ast::ExprKind::Index(base, idx) = expr.kind
+        && matches!(
+            typed.field_targets.get(base.0 as usize),
+            Some(
+                crate::sema::ResolvedField::TableCol { .. }
+                    | crate::sema::ResolvedField::ViewCol { .. }
+                    | crate::sema::ResolvedField::TableColGroup { .. }
+            )
+        )
+        && let Some(&ity) = typed.expr_types.get(idx.0 as usize)
+    {
+        matches!(typed.type_meta(index, ity).kind, crate::sema::TypeKind::RowId(_))
+    } else {
+        false
+    }
+}
+
+pub fn collect_elision_summary(
+    index: &ProgramIndex,
+    ast: &crate::ast::AstArena,
+    typed: &TypedBody,
+) -> ElisionSummary {
+    let mut sum = ElisionSummary::default();
+    for rc in &typed.call_targets {
+        if let crate::sema::ResolvedCall::BlockViewInit {
+            elem_ty,
+            len,
+            is_strided,
+            ..
+        } = *rc
+        {
+            let elem_sz = typed.type_meta(index, elem_ty).size.max(1);
+            let chunks = ((elem_sz * (len as u32)) / 16).max(1) as u16;
+            let et = index.format_type(Some(typed), elem_ty);
+            let entry = (et, len, chunks, is_strided);
+            if !sum.block_views.contains(&entry) {
+                sum.block_views.push(entry);
+            }
+        }
+    }
+    for &b in &typed.expr_nonzero {
+        if b {
+            sum.nonzero_elisions += 1;
+        }
+    }
+    for &b in &typed.expr_in_bounds {
+        if b {
+            sum.lt_len_elisions += 1;
+        }
+    }
+    for expr in &ast.exprs {
+        if is_rowid_table_index(index, typed, expr) {
+            sum.rowid_elisions += 1;
+        }
+    }
+    sum
+}
+
 #[derive(Clone, Debug)]
 pub struct FnLoweringReport {
     pub name: String,
@@ -51,6 +135,7 @@ pub struct FnLoweringReport {
     pub spilled_vars: Vec<(u16, String)>,
     pub isa_counts: [u32; IsaClass::COUNT],
     pub origin_counts: [u32; OriginTag::COUNT],
+    pub elisions: ElisionSummary,
     pub insns: Vec<ReportInsn>,
 }
 
@@ -233,6 +318,7 @@ pub fn build_fn_report(
         spilled_vars,
         isa_counts,
         origin_counts,
+        elisions: ElisionSummary::default(),
         insns,
     }
 }
@@ -490,6 +576,26 @@ pub fn format_fn_inspect(
         r.origin_counts[OriginTag::SimdTail.idx()],
         r.origin_counts[OriginTag::PrologueEpilogue.idx()],
     );
+    if !r.elisions.is_empty() {
+        let _ = write!(
+            out,
+            "  elide:  RowId {}  |  NonZero {}  |  <len {}",
+            r.elisions.rowid_elisions,
+            r.elisions.nonzero_elisions,
+            r.elisions.lt_len_elisions,
+        );
+        if !r.elisions.block_views.is_empty() {
+            out.push_str("  |  blocks: ");
+            for (bi, (et, len, chunks, strided)) in r.elisions.block_views.iter().enumerate() {
+                if bi > 0 {
+                    out.push_str(", ");
+                }
+                let kind = if *strided { "strided " } else { "" };
+                let _ = write!(out, "{kind}Block[{et}, {len}] ({chunks}x128b)");
+            }
+        }
+        out.push('\n');
+    }
 
     let vec_w = match target {
         TargetArch::AArch64 => 32usize,
@@ -1049,6 +1155,7 @@ pub fn inspect_typed_fn<I: SymInterner>(
         &sc.frame,
         &mut sc.code,
     );
+    rep.elisions = collect_elision_summary(index, ast, typed);
     resolve_report_fn_refs(std::slice::from_mut(&mut rep), index);
     Some(rep)
 }
@@ -1743,4 +1850,118 @@ pub fn check_codegen_contracts(sig: &FnSig, r: &FnLoweringReport, diags: &mut Di
             );
         }
     }
+}
+
+#[derive(Clone, Debug)]
+pub struct BenchBaselineRow {
+    pub name: String,
+    pub ns_per_iter: f64,
+    pub cyc_per_iter: f64,
+    pub num_spills: u16,
+    pub code_bytes: u32,
+}
+
+pub fn serialize_bench_baseline(rows: &[BenchBaselineRow]) -> String {
+    let mut out = String::from("# name\tns_per_iter\tcyc_per_iter\tnum_spills\tcode_bytes\n");
+    for r in rows {
+        let _ = writeln!(
+            out,
+            "{}\t{:.3}\t{:.3}\t{}\t{}",
+            r.name, r.ns_per_iter, r.cyc_per_iter, r.num_spills, r.code_bytes
+        );
+    }
+    out
+}
+
+pub fn parse_bench_baseline(text: &str) -> Result<Vec<BenchBaselineRow>, String> {
+    let mut rows = Vec::new();
+    for (ln, line) in text.lines().enumerate() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let parts: Vec<&str> = trimmed.split('\t').collect();
+        if parts.len() != 5 {
+            return Err(format!("baseline line {}: expected 5 tab-separated columns", ln + 1));
+        }
+        let ns_per_iter = parts[1]
+            .parse::<f64>()
+            .map_err(|_| format!("baseline line {}: invalid ns_per_iter", ln + 1))?;
+        let cyc_per_iter = parts[2]
+            .parse::<f64>()
+            .map_err(|_| format!("baseline line {}: invalid cyc_per_iter", ln + 1))?;
+        let num_spills = parts[3]
+            .parse::<u16>()
+            .map_err(|_| format!("baseline line {}: invalid num_spills", ln + 1))?;
+        let code_bytes = parts[4]
+            .parse::<u32>()
+            .map_err(|_| format!("baseline line {}: invalid code_bytes", ln + 1))?;
+        rows.push(BenchBaselineRow {
+            name: parts[0].to_string(),
+            ns_per_iter,
+            cyc_per_iter,
+            num_spills,
+            code_bytes,
+        });
+    }
+    Ok(rows)
+}
+
+/// Formats a side-by-side comparison of current benchmark rows against `baseline`.
+/// Returns `(formatted_table, has_regression)` where `has_regression` is true if any
+/// benchmark regressed in `ns_per_iter` by more than `threshold_pct`% or increased spills.
+pub fn format_bench_compare(
+    current: &[BenchBaselineRow],
+    baseline: &[BenchBaselineRow],
+    threshold_pct: f64,
+) -> (String, bool) {
+    let mut out = String::new();
+    let mut has_reg = false;
+    let _ = writeln!(
+        out,
+        "\n  comparison vs baseline (regression threshold: +{threshold_pct:.1}%):"
+    );
+    for cur in current {
+        if let Some(base) = baseline.iter().find(|b| b.name == cur.name) {
+            let pct = if base.ns_per_iter > 0.0 {
+                ((cur.ns_per_iter - base.ns_per_iter) / base.ns_per_iter) * 100.0
+            } else {
+                0.0
+            };
+            let spill_reg = cur.num_spills > base.num_spills;
+            let time_reg = pct > threshold_pct;
+            if spill_reg || time_reg {
+                has_reg = true;
+            }
+            let status = if spill_reg {
+                "REGRESSION (spills)"
+            } else if time_reg {
+                "REGRESSION"
+            } else if pct < -threshold_pct {
+                "faster"
+            } else {
+                "same"
+            };
+            let byte_delta = (cur.code_bytes as i64) - (base.code_bytes as i64);
+            let _ = writeln!(
+                out,
+                "  {:<30} {:>8.1} -> {:>8.1} ns ({:>+6.1}%)  |  spills {}->{}  |  bytes {:+}  [{}]",
+                cur.name,
+                base.ns_per_iter,
+                cur.ns_per_iter,
+                pct,
+                base.num_spills,
+                cur.num_spills,
+                byte_delta,
+                status
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  {:<30} (new) {:>8.1} ns  |  spills {}  |  {} B",
+                cur.name, cur.ns_per_iter, cur.num_spills, cur.code_bytes
+            );
+        }
+    }
+    (out, has_reg)
 }

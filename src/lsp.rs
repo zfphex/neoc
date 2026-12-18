@@ -1568,13 +1568,27 @@ fn hover_from_resolved_call(
         }
         ResolvedCall::BlockSplat { elem_ty, len, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            Some(format!("```neolang\nfn Block[{et}, {len}].splat(val: {et}) -> Block[{et}, {len}]\n```"))
+            Some(format_block_hover(
+                index,
+                typed,
+                elem_ty,
+                len,
+                &format!("fn Block[{et}, {len}].splat(val: {et}) -> Block[{et}, {len}]"),
+                ", register-resident splat",
+            ))
         }
         ResolvedCall::BlockViewInit { elem_ty, len, is_mut, is_strided, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
             let m = if is_mut { "_mut" } else { "" };
             let s = if is_strided { "strided_" } else { "" };
-            Some(format!("```neolang\nfn {s}blocks{m}[{len}](...) -> BlockView[{et}, {len}]\n```"))
+            Some(format_block_hover(
+                index,
+                typed,
+                elem_ty,
+                len,
+                &format!("fn {s}blocks{m}[{len}](...) -> BlockView[{et}, {len}]"),
+                ", paired chunk-interleaved",
+            ))
         }
         ResolvedCall::BlockCursorOp { elem_ty, len, op, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
@@ -1583,9 +1597,50 @@ fn hover_from_resolved_call(
                 crate::sema::BlockCursorOp::Store => format!("store(self, val: Block[{et}, {len}])"),
                 crate::sema::BlockCursorOp::StreamStore => format!("stream_store(self, val: Block[{et}, {len}])"),
             };
-            Some(format!("```neolang\nfn BlockCursor[{et}, {len}].{sig}\n```"))
+            Some(format_block_hover(
+                index,
+                typed,
+                elem_ty,
+                len,
+                &format!("fn BlockCursor[{et}, {len}].{sig}"),
+                "",
+            ))
+        }
+        ResolvedCall::BlockOp { elem_ty, len, op, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            let sig = match op {
+                crate::sema::BlockOp::Fma => format!("fma(self, b: Block[{et}, {len}], c: Block[{et}, {len}]) -> Block[{et}, {len}]"),
+                crate::sema::BlockOp::Min => format!("min(self, b: Block[{et}, {len}]) -> Block[{et}, {len}]"),
+                crate::sema::BlockOp::Max => format!("max(self, b: Block[{et}, {len}]) -> Block[{et}, {len}]"),
+                crate::sema::BlockOp::Abs => format!("abs(self) -> Block[{et}, {len}]"),
+                crate::sema::BlockOp::Sqrt => format!("sqrt(self) -> Block[{et}, {len}]"),
+            };
+            Some(format_block_hover(
+                index,
+                typed,
+                elem_ty,
+                len,
+                &format!("fn Block[{et}, {len}].{sig}"),
+                "",
+            ))
         }
     }
+}
+
+fn format_block_hover(
+    index: &ProgramIndex,
+    typed: &TypedBody,
+    elem_ty: TypeId,
+    len: u16,
+    sig: &str,
+    note: &str,
+) -> String {
+    let et = format_type(index, Some(typed), elem_ty);
+    let bytes = typed.type_meta(index, elem_ty).size.max(1) * (len as u32);
+    let chunks = (bytes / 16).max(1);
+    format!(
+        "```neolang\n{sig}\n```\n\nVector chunking: `{len} × {et}` ({bytes} B → `{chunks} × 128-bit` SIMD chunks{note})"
+    )
 }
 
 fn hover_from_resolved_field(
@@ -1988,6 +2043,15 @@ fn get_hover(
                                 if let Some(asm_md) = format_hover_expr_insns(r, expr.span) {
                                     md.push_str(&asm_md);
                                 }
+                            }
+                            if fa.typed.is_expr_in_bounds(eid) {
+                                md.push_str("\n\n*Bounds check elided* (`< len` local narrowing)");
+                            } else if crate::inspect::is_rowid_table_index(&doc.index, &fa.typed, expr) {
+                                md.push_str("\n\n*Bounds check elided* (`RowId[T]` proof)");
+                            } else if let ExprKind::Binary(BinOp::Div | BinOp::Rem, _, rhs) = expr.kind
+                                && fa.typed.is_expr_nonzero(rhs)
+                            {
+                                md.push_str("\n\n*Div-by-zero check elided* (`NonZero` narrowing)");
                             }
                             return make_hover_json(doc, md, Some(expr.span));
                         }

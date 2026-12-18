@@ -316,6 +316,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         enable_outlining,
         bounds_trap_bb: None,
         trap_bb: None,
+        block_local_chunks: Vec::new(),
         fields_of_targets: Vec::new(),
         in_validated_simd_tail: false,
         enable_avx2: scratch.enable_avx2,
@@ -484,6 +485,8 @@ struct Lowerer<'a, I: SymInterner> {
     enable_outlining: bool,
     bounds_trap_bb: Option<BlockId>,
     trap_bb: Option<BlockId>,
+    /// Register-resident SSA `V128` chunks for immutable `Block[T, N]` locals (zero stack traffic).
+    block_local_chunks: Vec<(u32, Vec<ValueId>)>,
     fields_of_targets: Vec<(u32, ValueId)>,
     in_validated_simd_tail: bool,
     enable_avx2: bool,
@@ -1287,6 +1290,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let lid = self.typed.stmt_locals[sid.0 as usize].expect("var local");
                 let dst_ty = self.typed.locals[lid.0 as usize].ty;
                 let init_ty = self.typed.expr_types[init.0 as usize];
+                if let TypeKind::Block { elem, len } = self.tmeta(dst_ty).kind {
+                    self.lower_block_local_init(lid, dst_ty, elem, len, *init, true, *align);
+                    return None;
+                }
                 let copy_agg = !self.typed.is_scalar_ir(self.index, dst_ty)
                     && self.tmeta(dst_ty).is_copy;
                 let copy_agg = copy_agg
@@ -1685,10 +1692,22 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             };
                             let base_ptr = self.lower_expr(base);
                             let idx_64 = self.coerce_index_u64(idx_expr);
+                            let proven = self.typed.is_expr_in_bounds(*target);
                             let elem_ptr = if let Some(len) = arr_len {
-                                self.emit_array_bounds_checked_elem_ptr(
-                                    base_ptr, len, idx_64, elem_ty,
-                                )
+                                if proven || self.is_statically_in_bounds(idx_expr, len) {
+                                    self.emit_unchecked_elem_ptr(base_ptr, idx_64, elem_ty)
+                                } else {
+                                    self.emit_array_bounds_checked_elem_ptr(
+                                        base_ptr, len, idx_64, elem_ty,
+                                    )
+                                }
+                            } else if proven {
+                                let data = self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Load { ptr: base_ptr, offset: 0 },
+                                );
+                                self.emit_unchecked_elem_ptr(data, idx_64, elem_ty)
                             } else {
                                 self.emit_bounds_checked_elem_ptr(base_ptr, idx_64, elem_ty)
                             };
@@ -1747,6 +1766,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let lid = self.typed.stmt_locals[sid.0 as usize].expect("assign local");
                 let dst_ty = self.typed.locals[lid.0 as usize].ty;
                 let is_new = self.local_vals[lid.0 as usize] == ValueId::NONE;
+                if *op == AssignOp::Assign
+                    && let TypeKind::Block { elem, len } = self.tmeta(dst_ty).kind
+                {
+                    self.lower_block_local_init(lid, dst_ty, elem, len, *value, is_new, None);
+                    return None;
+                }
                 let copy_agg = *op == AssignOp::Assign
                     && !self.typed.is_scalar_ir(self.index, dst_ty)
                     && self.tmeta(dst_ty).is_copy;
@@ -5739,7 +5764,291 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
-    /// Lowers a `BlockView` expression (`s.blocks[N]()`, `s.strided_blocks_mut[N](off, rows, stride)`)
+    /// Lowers initialization or assignment of a `Block[elem, len]` local.
+    /// `BlockSplat` stays a single register-resident `V128` for all widths.
+    /// Small immutable locals (`<= 4` × 128-bit chunks = 64 B) stay in SSA `V128` chunks
+    /// (`block_local_chunks`, zero stack traffic); larger or mutable locals use a 16B-aligned
+    /// stack slot filled via paired chunk-interleaved lowering to keep register pressure bounded.
+    fn lower_block_local_init(
+        &mut self,
+        lid: LocalId,
+        dst_ty: TypeId,
+        elem: TypeId,
+        len: u16,
+        init: ExprId,
+        is_new: bool,
+        align: Option<u32>,
+    ) {
+        let is_mut = self.typed.locals[lid.0 as usize].is_mut;
+        if is_new && !is_mut {
+            if matches!(
+                self.typed.call_targets[init.0 as usize],
+                ResolvedCall::BlockSplat { .. }
+            ) {
+                let v = self.lower_expr(init);
+                self.local_vals[lid.0 as usize] = v;
+                self.local_live[lid.0 as usize] = true;
+                return;
+            }
+            let elem_sz = self.tmeta(elem).size.max(1);
+            let chunks = ((elem_sz * (len as u32)) / 16) as usize;
+            if chunks <= 4 {
+                let vals = self.lower_block_chunks_vec(init, elem, len);
+                let first = vals.first().copied().unwrap_or(ValueId::NONE);
+                self.set_block_local_chunks(lid.0, vals);
+                self.local_vals[lid.0 as usize] = first;
+                self.local_live[lid.0 as usize] = true;
+                return;
+            }
+        }
+        let dp = if is_new {
+            let dm = self.tmeta(dst_ty);
+            let sz = dm.size.max(16);
+            let al = dm.align.max(16).max(align.unwrap_or(1));
+            let slot = self.ir.new_slot(sz, al);
+            self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+        } else {
+            self.local_vals[lid.0 as usize]
+        };
+        self.lower_block_into_ptr(dp, init, elem, len, false);
+        self.local_vals[lid.0 as usize] = dp;
+        self.local_live[lid.0 as usize] = true;
+    }
+
+    fn set_block_local_chunks(&mut self, lid: u32, chunks: Vec<ValueId>) {
+        if let Some(slot) = self.block_local_chunks.iter_mut().find(|(k, _)| *k == lid) {
+            slot.1 = chunks;
+        } else {
+            self.block_local_chunks.push((lid, chunks));
+        }
+    }
+
+    fn get_block_local_chunk(&self, lid: u32, idx: usize) -> Option<ValueId> {
+        self.block_local_chunks
+            .iter()
+            .find(|(k, _)| *k == lid)
+            .and_then(|(_, v)| v.get(idx).copied())
+    }
+
+    fn lower_block_cached_val(
+        &mut self,
+        expr: ExprId,
+        as_splat: Option<(TypeId, IrType)>,
+        cache: &mut Vec<(ExprId, ValueId)>,
+    ) -> ValueId {
+        if let Some(&(_, v)) = cache.iter().find(|&&(e, _)| e == expr) {
+            return v;
+        }
+        let v = if let Some((elem_ty, vty)) = as_splat {
+            let sv = self.lower_expr(expr);
+            let sv = self.coerce_value(sv, elem_ty);
+            self.ir.push_inst(self.cur_bb, vty, Op::VSplat(sv))
+        } else {
+            self.lower_expr(expr)
+        };
+        cache.push((expr, v));
+        v
+    }
+
+    /// Lowers a single 128-bit (`V128`) chunk `chunk_idx` of a `Block[elem_ty, N]` expression.
+    /// Used by paired chunk-interleaved lowering so peak live vector registers stays O(expr depth)
+    /// regardless of `N` (even for 128B–256B blocks on x86-64).
+    fn lower_block_chunk(
+        &mut self,
+        expr: ExprId,
+        chunk_idx: usize,
+        vty: IrType,
+        elem_ty: TypeId,
+        cache: &mut Vec<(ExprId, ValueId)>,
+    ) -> ValueId {
+        let ety = self.typed.expr_types[expr.0 as usize];
+        if !matches!(self.tmeta(ety).kind, TypeKind::Block { .. }) {
+            return self.lower_block_cached_val(expr, Some((elem_ty, vty)), cache);
+        }
+        if let ExprKind::Paren(inner) = self.ast.expr(expr).kind {
+            return self.lower_block_chunk(inner, chunk_idx, vty, elem_ty, cache);
+        }
+        match self.typed.call_targets[expr.0 as usize] {
+            ResolvedCall::BlockCursorOp {
+                recv,
+                op: BlockCursorOp::Load,
+                ..
+            } => {
+                let ptr = self.lower_block_cached_val(recv, None, cache);
+                let off = (chunk_idx * 16) as i32;
+                return self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr, offset: off });
+            }
+            ResolvedCall::BlockOp { recv, op, .. } => {
+                let args = match self.ast.expr(expr).kind {
+                    ExprKind::Call { args, .. } => args,
+                    _ => IdRange::EMPTY,
+                };
+                let rv = self.lower_block_chunk(recv, chunk_idx, vty, elem_ty, cache);
+                let unsigned = elem_ty.is_unsigned_int();
+                let ir_op = match op {
+                    BlockOp::Fma => {
+                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, elem_ty, cache);
+                        let c = self.lower_block_chunk(self.ast.call_args[args.start as usize + 1].expr, chunk_idx, vty, elem_ty, cache);
+                        Op::VFma(rv, b, c)
+                    }
+                    BlockOp::Min => {
+                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, elem_ty, cache);
+                        Op::VMin(rv, b, unsigned)
+                    }
+                    BlockOp::Max => {
+                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, elem_ty, cache);
+                        Op::VMax(rv, b, unsigned)
+                    }
+                    BlockOp::Abs => Op::VAbs(rv),
+                    BlockOp::Sqrt => Op::VSqrt(rv),
+                };
+                return self.ir.push_inst(self.cur_bb, vty, ir_op);
+            }
+            _ => {}
+        }
+        match self.ast.expr(expr).kind {
+            ExprKind::Unary(op, inner) => {
+                let iv = self.lower_block_chunk(inner, chunk_idx, vty, elem_ty, cache);
+                let ir_op = match op {
+                    UnOp::Neg => Op::VNeg(iv),
+                    UnOp::BitNot => Op::VNot(iv),
+                    UnOp::Not => Op::VNot(iv),
+                };
+                self.ir.push_inst(self.cur_bb, vty, ir_op)
+            }
+            ExprKind::Binary(op, lhs, rhs) => {
+                let lv = self.lower_block_chunk(lhs, chunk_idx, vty, elem_ty, cache);
+                if matches!(op, BinOp::Shl | BinOp::Shr) {
+                    if let Some(imm) = self.const_int_expr(rhs) {
+                        let sh = (imm.max(0) as u64).min(63) as u8;
+                        let ir_op = match op {
+                            BinOp::Shl => Op::VShlImm(lv, sh),
+                            BinOp::Shr if elem_ty.is_signed_int() => Op::VAShrImm(lv, sh),
+                            _ => Op::VLShrImm(lv, sh),
+                        };
+                        return self.ir.push_inst(self.cur_bb, vty, ir_op);
+                    }
+                }
+                let rv = self.lower_block_chunk(rhs, chunk_idx, vty, elem_ty, cache);
+                let signed = elem_ty.is_signed_int();
+                let ir_op = match op {
+                    BinOp::Add | BinOp::WrappingAdd => Op::VAdd(lv, rv),
+                    BinOp::Sub | BinOp::WrappingSub => Op::VSub(lv, rv),
+                    BinOp::Mul | BinOp::WrappingMul => Op::VMul(lv, rv),
+                    BinOp::Div => Op::VDiv(lv, rv),
+                    BinOp::SaturatingAdd => {
+                        if signed { Op::VSAddSat(lv, rv) } else { Op::VUAddSat(lv, rv) }
+                    }
+                    BinOp::SaturatingSub => {
+                        if signed { Op::VSSubSat(lv, rv) } else { Op::VUSubSat(lv, rv) }
+                    }
+                    BinOp::BitAnd => Op::VAnd(lv, rv),
+                    BinOp::BitOr => Op::VOr(lv, rv),
+                    BinOp::BitXor => Op::VXor(lv, rv),
+                    BinOp::Shl => Op::VShl(lv, rv),
+                    BinOp::Shr => {
+                        if signed { Op::VAShr(lv, rv) } else { Op::VLShr(lv, rv) }
+                    }
+                    _ => Op::VAdd(lv, rv),
+                };
+                self.ir.push_inst(self.cur_bb, vty, ir_op)
+            }
+            ExprKind::Ident(_) => {
+                let lid = self.typed.expr_locals[expr.0 as usize].expect("block ident local");
+                if let Some(cv) = self.get_block_local_chunk(lid.0, chunk_idx) {
+                    return cv;
+                }
+                let lv = self.local_vals[lid.0 as usize];
+                if matches!(self.ir.val_ty(lv), IrType::V128(_)) {
+                    lv
+                } else {
+                    let off = (chunk_idx * 16) as i32;
+                    self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: lv, offset: off })
+                }
+            }
+            _ => {
+                let ptr = self.lower_block_cached_val(expr, None, cache);
+                if matches!(self.ir.val_ty(ptr), IrType::V128(_)) {
+                    ptr
+                } else {
+                    let off = (chunk_idx * 16) as i32;
+                    self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr, offset: off })
+                }
+            }
+        }
+    }
+
+    fn lower_block_chunks_vec(&mut self, expr: ExprId, elem_ty: TypeId, len: u16) -> Vec<ValueId> {
+        let elem_sz = self.tmeta(elem_ty).size.max(1);
+        let chunks = ((elem_sz * (len as u32)) / 16) as usize;
+        let vty = IrType::V128(Self::block_v128_lane(elem_ty));
+        let mut cache = Vec::new();
+        let mut out = Vec::with_capacity(chunks);
+        for i in 0..chunks {
+            out.push(self.lower_block_chunk(expr, i, vty, elem_ty, &mut cache));
+        }
+        out
+    }
+
+    /// Paired chunk-interleaved lowering of a `Block[elem_ty, len]` expression directly into `dst_ptr`.
+    fn lower_block_into_ptr(
+        &mut self,
+        dst_ptr: ValueId,
+        expr: ExprId,
+        elem_ty: TypeId,
+        len: u16,
+        stream: bool,
+    ) {
+        let elem_sz = self.tmeta(elem_ty).size.max(1);
+        let chunks = ((elem_sz * (len as u32)) / 16) as usize;
+        let vty = IrType::V128(Self::block_v128_lane(elem_ty));
+        let mut cache = Vec::new();
+        let mut i = 0;
+        while i + 1 < chunks {
+            let off0 = (i * 16) as i32;
+            let off1 = off0 + 16;
+            let v0 = self.lower_block_chunk(expr, i, vty, elem_ty, &mut cache);
+            let v1 = self.lower_block_chunk(expr, i + 1, vty, elem_ty, &mut cache);
+            if stream {
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr: dst_ptr, offset: off0, val: v0, aligned: false });
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr: dst_ptr, offset: off1, val: v1, aligned: false });
+            } else {
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: dst_ptr, offset: off0, val: v0 });
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: dst_ptr, offset: off1, val: v1 });
+            }
+            i += 2;
+        }
+        if i < chunks {
+            let off = (i * 16) as i32;
+            let v = self.lower_block_chunk(expr, i, vty, elem_ty, &mut cache);
+            if stream {
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr: dst_ptr, offset: off, val: v, aligned: false });
+            } else {
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: dst_ptr, offset: off, val: v });
+            }
+        }
+    }
+
+    fn lower_block_materialize(
+        &mut self,
+        expr: ExprId,
+        elem_ty: TypeId,
+        len: u16,
+        dest: Option<(ValueId, TypeId)>,
+    ) -> ValueId {
+        let elem_sz = self.tmeta(elem_ty).size.max(1);
+        let total_bytes = (elem_sz * (len as u32)).max(16);
+        let sp = if let Some((dp, _)) = dest {
+            dp
+        } else {
+            let slot = self.ir.new_slot(total_bytes, 16);
+            self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+        };
+        self.lower_block_into_ptr(sp, expr, elem_ty, len, false);
+        sp
+    }
+
+    /// Lowers a `BlockView` expression (`s.blocks[N]()`, `tbl.col.blocks[N]()`, `s.strided_blocks_mut[N](off, rows, stride)`)
     /// into `(start_ptr: Ptr, count: I64, byte_stride: I64, always_nonzero: bool)` with a single
     /// upfront rectangle bounds check for strided views.
     fn lower_block_view_params(&mut self, view_expr: ExprId) -> (ValueId, ValueId, ValueId, bool) {
@@ -5755,14 +6064,38 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             let nullp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(0));
             return (nullp, zero, zero, false);
         };
-        let rty = self.typed.expr_types[recv.0 as usize];
-        let recv_v = self.lower_expr(recv);
-        let (base_ptr, fixed_len, dyn_len) = match self.tmeta(rty).kind {
-            TypeKind::Array { len: alen, .. } => (recv_v, Some(alen as u64), ValueId::NONE),
+        let (base_ptr, fixed_len, dyn_len) = match self.typed.field_targets[recv.0 as usize] {
+            ResolvedField::TableCol { col_idx, .. } => {
+                let root_expr = self.table_or_view_root_expr(recv).unwrap_or(recv);
+                let root_ptr = self.lower_expr(root_expr);
+                let cnt32 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: root_ptr, offset: 0 });
+                let cnt64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(cnt32));
+                let col_ptr = self.emit_col_ptr(root_ptr, col_idx as usize, false);
+                (col_ptr, None, cnt64)
+            }
+            ResolvedField::ViewCol { col_idx, .. } => {
+                let root_expr = self.table_or_view_root_expr(recv).unwrap_or(recv);
+                let root_ptr = self.lower_expr(root_expr);
+                let cnt32 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: root_ptr, offset: 0 });
+                let cnt64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(cnt32));
+                let col_ptr = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Ptr,
+                    Op::Load { ptr: root_ptr, offset: 8 + (col_idx as i32) * 8 },
+                );
+                (col_ptr, None, cnt64)
+            }
             _ => {
-                let dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: recv_v, offset: 0 });
-                let slen = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: recv_v, offset: 8 });
-                (dp, None, slen)
+                let rty = self.typed.expr_types[recv.0 as usize];
+                let recv_v = self.lower_expr(recv);
+                match self.tmeta(rty).kind {
+                    TypeKind::Array { len: alen, .. } => (recv_v, Some(alen as u64), ValueId::NONE),
+                    _ => {
+                        let dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: recv_v, offset: 0 });
+                        let slen = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: recv_v, offset: 8 });
+                        (dp, None, slen)
+                    }
+                }
             }
         };
         let esz = self.tmeta(elem_ty).size.max(1) as u64;
@@ -7086,9 +7419,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.local_live[lid.0 as usize] = false;
                     self.clear_drop_flag(lid);
                 }
+                if let TypeKind::Block { elem, len } = self.tmeta(ty).kind
+                    && self.block_local_chunks.iter().any(|(k, _)| *k == lid.0)
+                {
+                    return self.lower_block_materialize(eid, elem, len, dest);
+                }
                 self.local_vals[lid.0 as usize]
             }
             ExprKind::Unary(op, inner) => {
+                if let TypeKind::Block { elem, len } = self.tmeta(ty).kind {
+                    return self.lower_block_materialize(eid, elem, len, dest);
+                }
                 let v = self.lower_expr(*inner);
                 if let ResolvedCall::DirectFn(fid) = self.typed.call_targets[eid.0 as usize] {
                     return self.emit_op_fn_call(fid, &[v]);
@@ -7139,7 +7480,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             ExprKind::Binary(BinOp::And, lhs, rhs) => self.lower_short_circuit(true, *lhs, *rhs),
             ExprKind::Binary(BinOp::Or, lhs, rhs) => self.lower_short_circuit(false, *lhs, *rhs),
-            ExprKind::Binary(op, lhs, rhs) => self.lower_binary(eid, *op, *lhs, *rhs, ty, ir_ty),
+            ExprKind::Binary(op, lhs, rhs) => {
+                if let TypeKind::Block { elem, len } = self.tmeta(ty).kind {
+                    return self.lower_block_materialize(eid, elem, len, dest);
+                }
+                self.lower_binary(eid, *op, *lhs, *rhs, ty, ir_ty)
+            }
             ExprKind::Field(base, _) => self.lower_field(eid, *base),
             ExprKind::Paren(inner) => {
                 self.pending_dest = dest;
@@ -8030,10 +8376,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn emit_bounds_checked_elem_ptr(&mut self, header: ValueId, idx_u64: ValueId, elem_ty: TypeId) -> ValueId {
         let data_ptr = self.checked_data_ptr(header, idx_u64);
-        let esz = self.tmeta(elem_ty).size.max(1) as i64;
-        let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
-        let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(idx_u64, esz_v));
-        self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(data_ptr, off))
+        self.emit_unchecked_elem_ptr(data_ptr, idx_u64, elem_ty)
     }
 
     fn emit_array_bounds_checked_elem_ptr(
@@ -8068,15 +8411,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.cur_bb = ok_bb;
             self.ir.begin_block(ok_bb);
         }
+        self.emit_unchecked_elem_ptr(arr_ptr, idx_u64, elem_ty)
+    }
+
+    fn emit_unchecked_elem_ptr(&mut self, base_ptr: ValueId, idx_u64: ValueId, elem_ty: TypeId) -> ValueId {
         let esz = self.tmeta(elem_ty).size.max(1) as i64;
-        let esz_v = self
-            .ir
-            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
-        let off = self
-            .ir
-            .push_inst(self.cur_bb, IrType::I64, Op::Mul(idx_u64, esz_v));
-        self.ir
-            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(arr_ptr, off))
+        let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+        let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(idx_u64, esz_v));
+        self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(base_ptr, off))
     }
 
     fn emit_array_to_slice(&mut self, arr_ptr: ValueId, arr_len: u32) -> ValueId {
@@ -9590,7 +9932,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn lower_index(
         &mut self,
-        _eid: ExprId,
+        eid: ExprId,
         base: ExprId,
         idx: ExprId,
         result_ty: TypeId,
@@ -9847,18 +10189,38 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         };
         let bptr = self.lower_expr(base);
         let iv64 = self.coerce_index_u64(idx);
+        let proven = self.typed.is_expr_in_bounds(eid);
         if arr_len.is_none() && self.typed.is_scalar_ir(self.index, elem_ty) {
-            let data = self.checked_data_ptr(bptr, iv64);
+            let data = if proven {
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Ptr,
+                    Op::Load { ptr: bptr, offset: 0 },
+                )
+            } else {
+                self.checked_data_ptr(bptr, iv64)
+            };
             return self.indexed_load(data, iv64, elem_ty);
         }
         if let Some(alen) = arr_len
             && self.typed.is_scalar_ir(self.index, elem_ty)
-            && self.is_statically_in_bounds(idx, alen)
+            && (proven || self.is_statically_in_bounds(idx, alen))
         {
             return self.indexed_load(bptr, iv64, elem_ty);
         }
         let eptr = if let Some(alen) = arr_len {
-            self.emit_array_bounds_checked_elem_ptr(bptr, alen, iv64, elem_ty)
+            if proven || self.is_statically_in_bounds(idx, alen) {
+                self.emit_unchecked_elem_ptr(bptr, iv64, elem_ty)
+            } else {
+                self.emit_array_bounds_checked_elem_ptr(bptr, alen, iv64, elem_ty)
+            }
+        } else if proven {
+            let data = self.ir.push_inst(
+                self.cur_bb,
+                IrType::Ptr,
+                Op::Load { ptr: bptr, offset: 0 },
+            );
+            self.emit_unchecked_elem_ptr(data, iv64, elem_ty)
         } else {
             self.emit_bounds_checked_elem_ptr(bptr, iv64, elem_ty)
         };
@@ -11176,110 +11538,19 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 len,
                 op,
             } => {
-                let ptr = self.lower_expr(recv);
-                let elem_sz = self.tmeta(elem_ty).size.max(1);
-                let total_bytes = elem_sz * (len as u32);
-                let chunks = (total_bytes / 16) as usize;
-                let vty = IrType::V128(Self::block_v128_lane(elem_ty));
                 match op {
-                    BlockCursorOp::Load => {
-                        let slot = self.ir.new_slot(total_bytes, 16);
-                        let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                        let mut i = 0;
-                        while i + 1 < chunks {
-                            let off0 = (i * 16) as i32;
-                            let off1 = off0 + 16;
-                            let v0 = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr, offset: off0 });
-                            let v1 = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr, offset: off1 });
-                            self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: sp, offset: off0, val: v0 });
-                            self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: sp, offset: off1, val: v1 });
-                            i += 2;
-                        }
-                        if i < chunks {
-                            let off = (i * 16) as i32;
-                            let v = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr, offset: off });
-                            self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: sp, offset: off, val: v });
-                        }
-                        sp
-                    }
+                    BlockCursorOp::Load => self.lower_block_materialize(eid, elem_ty, len, dest),
                     BlockCursorOp::Store | BlockCursorOp::StreamStore => {
+                        let ptr = self.lower_expr(recv);
                         let stream = op == BlockCursorOp::StreamStore;
                         let aexpr = self.ast.call_args[args.start as usize].expr;
-                        // Fused zero-stack-traffic copy: `dst.store(src.load())` / `dst.stream_store(src.load())`.
-                        if let ResolvedCall::BlockCursorOp {
-                            recv: src_recv,
-                            op: BlockCursorOp::Load,
-                            ..
-                        } = self.typed.call_targets[aexpr.0 as usize]
-                        {
-                            let src_ptr = self.lower_expr(src_recv);
-                            let mut i = 0;
-                            while i + 1 < chunks {
-                                let off0 = (i * 16) as i32;
-                                let off1 = off0 + 16;
-                                let v0 = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: src_ptr, offset: off0 });
-                                let v1 = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: src_ptr, offset: off1 });
-                                if stream {
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr, offset: off0, val: v0, aligned: false });
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr, offset: off1, val: v1, aligned: false });
-                                } else {
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr, offset: off0, val: v0 });
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr, offset: off1, val: v1 });
-                                }
-                                i += 2;
-                            }
-                            if i < chunks {
-                                let off = (i * 16) as i32;
-                                let v = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: src_ptr, offset: off });
-                                if stream {
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr, offset: off, val: v, aligned: false });
-                                } else {
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr, offset: off, val: v });
-                                }
-                            }
-                            return ValueId::NONE;
-                        }
-                        let val = self.lower_expr(aexpr);
-                        if matches!(self.ir.val_ty(val), IrType::V128(_)) {
-                            // Register-resident splat broadcast: emit straight-line vector stores!
-                            for i in 0..chunks {
-                                let off = (i * 16) as i32;
-                                if stream {
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr, offset: off, val, aligned: false });
-                                } else {
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr, offset: off, val });
-                                }
-                            }
-                        } else {
-                            // General stack-slot Block[T, N]: copy pairs of 16B chunks.
-                            let mut i = 0;
-                            while i + 1 < chunks {
-                                let off0 = (i * 16) as i32;
-                                let off1 = off0 + 16;
-                                let v0 = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: val, offset: off0 });
-                                let v1 = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: val, offset: off1 });
-                                if stream {
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr, offset: off0, val: v0, aligned: false });
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr, offset: off1, val: v1, aligned: false });
-                                } else {
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr, offset: off0, val: v0 });
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr, offset: off1, val: v1 });
-                                }
-                                i += 2;
-                            }
-                            if i < chunks {
-                                let off = (i * 16) as i32;
-                                let v = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: val, offset: off });
-                                if stream {
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr, offset: off, val: v, aligned: false });
-                                } else {
-                                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr, offset: off, val: v });
-                                }
-                            }
-                        }
+                        self.lower_block_into_ptr(ptr, aexpr, elem_ty, len, stream);
                         ValueId::NONE
                     }
                 }
+            }
+            ResolvedCall::BlockOp { elem_ty, len, .. } => {
+                self.lower_block_materialize(eid, elem_ty, len, dest)
             }
             ResolvedCall::SoaLoad {
                 soa_ty,
@@ -17889,6 +18160,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 enable_outlining: self.enable_outlining,
                 bounds_trap_bb: None,
                 trap_bb: None,
+                block_local_chunks: Vec::new(),
                 fields_of_targets: Vec::new(),
                 in_validated_simd_tail: false,
                 enable_avx2: self.enable_avx2,

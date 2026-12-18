@@ -4876,6 +4876,15 @@ pub enum BlockCursorOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockOp {
+    Fma,
+    Min,
+    Max,
+    Abs,
+    Sqrt,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtomicOp {
     Load,
     Store,
@@ -5010,6 +5019,12 @@ pub enum ResolvedCall {
         elem_ty: TypeId,
         len: u16,
         op: BlockCursorOp,
+    },
+    BlockOp {
+        recv: ExprId,
+        elem_ty: TypeId,
+        len: u16,
+        op: BlockOp,
     },
     AtomicMethod {
         recv: ExprId,
@@ -5494,6 +5509,8 @@ pub struct TypedBody {
     pub expr_moves: Vec<bool>,
     /// Compact per-expr statically non-zero flags (lazily populated; empty when unused).
     pub expr_nonzero: Vec<bool>,
+    /// Compact per-expr statically proven in-bounds index flags (lazily populated; empty when unused).
+    pub expr_in_bounds: Vec<bool>,
     pub expr_consts: Vec<Option<ConstVal>>,
     /// Top-level function reference in expression position (`types.fnptr.repr`).
     pub expr_fn_refs: Vec<Option<FnId>>,
@@ -5522,6 +5539,7 @@ impl TypedBody {
         self.expr_locals.clear();
         self.expr_moves.clear();
         self.expr_nonzero.clear();
+        self.expr_in_bounds.clear();
         self.expr_consts.clear();
         self.expr_fn_refs.clear();
         self.call_targets.clear();
@@ -5547,6 +5565,23 @@ impl TypedBody {
     #[inline]
     pub fn is_expr_nonzero(&self, eid: ExprId) -> bool {
         self.expr_nonzero
+            .get(eid.0 as usize)
+            .copied()
+            .unwrap_or(false)
+    }
+
+    #[inline]
+    pub fn mark_in_bounds(&mut self, eid: ExprId) {
+        let idx = eid.0 as usize;
+        if self.expr_in_bounds.len() <= idx {
+            self.expr_in_bounds.resize(self.expr_types.len().max(idx + 1), false);
+        }
+        self.expr_in_bounds[idx] = true;
+    }
+
+    #[inline]
+    pub fn is_expr_in_bounds(&self, eid: ExprId) -> bool {
+        self.expr_in_bounds
             .get(eid.0 as usize)
             .copied()
             .unwrap_or(false)
@@ -5784,6 +5819,8 @@ pub fn check_body_with_scratch<I: SymInterner>(
         active_simd: None,
         unsafe_depth: 0,
         nonzero_mask: 0,
+        in_bounds_of: Vec::new(),
+        le_len_of: Vec::new(),
         fields_of_stack: Vec::new(),
         diags,
     };
@@ -5860,6 +5897,10 @@ struct BodyChecker<'a, I: SymInterner> {
     unsafe_depth: u32,
     /// Bitmask of locals (LocalId < 64) statically known to be non-zero in the current path.
     nonzero_mask: u64,
+    /// O(1) local `< len` narrowing: `(idx_local, seq_local)` where unsigned `idx < seq.len`.
+    in_bounds_of: Vec<(u32, u32)>,
+    /// O(1) local `<= len` narrowing: `(bound_local, seq_local)` where unsigned `bound <= seq.len`.
+    le_len_of: Vec<(u32, u32)>,
     fields_of_stack: Vec<ActiveFieldsOfCheck>,
     diags: &'a mut DiagBag,
 }
@@ -6151,6 +6192,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         is_mut: bool,
         span: Span,
     ) {
+        if is_mut {
+            self.invalidate_bounds_for(lid);
+        }
         if self.borrows.is_empty() {
             return;
         }
@@ -6502,6 +6546,446 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         } else {
             false
         }
+    }
+
+    #[inline]
+    fn is_seq_type(&self, ty: TypeId) -> bool {
+        ty == TypeId::STR
+            || matches!(
+                self.tmeta(ty).kind,
+                TypeKind::Slice { .. } | TypeKind::Vec(_) | TypeKind::Array { .. }
+            )
+    }
+
+    #[inline]
+    fn invalidate_bounds_for(&mut self, lid: LocalId) {
+        if !self.in_bounds_of.is_empty() {
+            self.in_bounds_of.retain(|&(k, s)| k != lid.0 && s != lid.0);
+        }
+        if !self.le_len_of.is_empty() {
+            self.le_len_of.retain(|&(k, s)| k != lid.0 && s != lid.0);
+        }
+    }
+
+    #[inline]
+    fn add_in_bounds(&mut self, idx: u32, seq: u32) {
+        if !self.in_bounds_of.contains(&(idx, seq)) {
+            self.in_bounds_of.push((idx, seq));
+        }
+    }
+
+    #[inline]
+    fn add_le_len(&mut self, bound: u32, seq: u32) {
+        if !self.le_len_of.contains(&(bound, seq)) {
+            self.le_len_of.push((bound, seq));
+        }
+    }
+
+    #[inline]
+    fn is_in_bounds_of(&self, idx: LocalId, seq: LocalId) -> bool {
+        self.in_bounds_of.contains(&(idx.0, seq.0))
+    }
+
+    #[inline]
+    fn is_le_len_of(&self, bound: LocalId, seq: LocalId) -> bool {
+        self.le_len_of.contains(&(bound.0, seq.0)) || self.in_bounds_of.contains(&(bound.0, seq.0))
+    }
+
+    /// Recognizes `s.len` where `s` is a local sequence (`Slice` / `Vec` / `Array` / `str`).
+    fn expr_seq_len_local(&self, eid: ExprId) -> Option<LocalId> {
+        let mut cur = eid;
+        while let ExprKind::Paren(inner) = self.ast.expr(cur).kind {
+            cur = inner;
+        }
+        if let ExprKind::Field(base, fname) = self.ast.expr(cur).kind
+            && self.interner.resolve_sym(fname) == "len"
+            && let Some(seq_lid) = self.out.expr_locals[base.0 as usize]
+            && self.is_seq_type(self.out.locals[seq_lid.0 as usize].ty)
+        {
+            Some(seq_lid)
+        } else {
+            None
+        }
+    }
+
+    /// Recognizes `select(cond, a, b)` and returns `(a, b)`.
+    fn expr_select_arms(&self, eid: ExprId) -> Option<(ExprId, ExprId)> {
+        if let ExprKind::Call { callee, args, .. } = self.ast.expr(eid).kind
+            && args.len == 3
+            && let ExprKind::Ident(sym) = self.ast.expr(callee).kind
+            && self.interner.resolve_sym(sym) == "select"
+        {
+            let a = self.ast.call_args[args.start as usize + 1].expr;
+            let b = self.ast.call_args[args.start as usize + 2].expr;
+            return Some((a, b));
+        }
+        None
+    }
+
+    /// Recognizes midpoint `lo +% ((hi -% lo) >> 1)` or `lo + ((hi - lo) >> 1)`.
+    /// Returns `(lo1, hi, lo2)` with surrounding parentheses stripped.
+    fn ast_midpoint_exprs(&self, eid: ExprId) -> Option<(ExprId, ExprId, ExprId)> {
+        let peel = |mut e: ExprId| {
+            while let ExprKind::Paren(inner) = self.ast.expr(e).kind {
+                e = inner;
+            }
+            e
+        };
+        let e = peel(eid);
+        let ExprKind::Binary(BinOp::Add | BinOp::WrappingAdd, l, r) = self.ast.expr(e).kind else {
+            return None;
+        };
+        let ExprKind::Binary(BinOp::Shr, diff, sh) = self.ast.expr(peel(r)).kind else {
+            return None;
+        };
+        if !matches!(self.ast.expr(peel(sh)).kind, ExprKind::Int(1)) {
+            return None;
+        }
+        let ExprKind::Binary(BinOp::Sub | BinOp::WrappingSub, hi_e, lo2_e) = self.ast.expr(peel(diff)).kind else {
+            return None;
+        };
+        Some((peel(l), peel(hi_e), peel(lo2_e)))
+    }
+
+    /// Recognizes midpoint `lo +% ((hi -% lo) >> 1)` or `lo + ((hi - lo) >> 1)`.
+    /// Returns `(lo_lid, hi_lid)` when both are unsigned integer locals.
+    fn expr_midpoint_locals(&self, eid: ExprId) -> Option<(LocalId, LocalId)> {
+        let (lo1_e, hi_e, lo2_e) = self.ast_midpoint_exprs(eid)?;
+        let lo_lid = self.out.expr_locals[lo1_e.0 as usize]?;
+        let hi_lid = self.out.expr_locals[hi_e.0 as usize]?;
+        let lo2_lid = self.out.expr_locals[lo2_e.0 as usize]?;
+        if lo_lid == lo2_lid
+            && self.out.locals[lo_lid.0 as usize].ty.is_unsigned_int()
+            && self.out.locals[hi_lid.0 as usize].ty.is_unsigned_int()
+        {
+            Some((lo_lid, hi_lid))
+        } else {
+            None
+        }
+    }
+
+    /// Applies `(in_bounds_of, le_len_of)` facts implied by assigning `init` to unsigned local `lid`.
+    /// Uses fixed stack buffers (zero heap allocation).
+    fn apply_bounds_from_expr(&mut self, lid: LocalId, init: ExprId, invalidate_first: bool) {
+        if !self.out.locals[lid.0 as usize].ty.is_unsigned_int() {
+            if invalidate_first {
+                self.invalidate_bounds_for(lid);
+            }
+            return;
+        }
+        let mut ib = [0u32; 8];
+        let mut ib_n = 0usize;
+        let mut le = [0u32; 8];
+        let mut le_n = 0usize;
+        let push_uniq = |buf: &mut [u32; 8], len: &mut usize, v: u32| {
+            if *len < buf.len() && !buf[..*len].contains(&v) {
+                buf[*len] = v;
+                *len += 1;
+            }
+        };
+        if let Some(seq_lid) = self.expr_seq_len_local(init) {
+            push_uniq(&mut le, &mut le_n, seq_lid.0);
+        } else if let Some((lo_lid, hi_lid)) = self.expr_midpoint_locals(init) {
+            for &(k, s) in &self.in_bounds_of {
+                if k == lo_lid.0 && self.is_le_len_of(hi_lid, LocalId(s)) {
+                    push_uniq(&mut ib, &mut ib_n, s);
+                    push_uniq(&mut le, &mut le_n, s);
+                }
+            }
+        } else if let Some((a, b)) = self.expr_select_arms(init) {
+            if let (Some(la), Some(lb)) = (
+                self.out.expr_locals[a.0 as usize],
+                self.out.expr_locals[b.0 as usize],
+            ) {
+                for &(k, s) in &self.in_bounds_of {
+                    if k == la.0 && self.is_in_bounds_of(lb, LocalId(s)) {
+                        push_uniq(&mut ib, &mut ib_n, s);
+                    }
+                }
+                for &(k, s) in self.le_len_of.iter().chain(&self.in_bounds_of) {
+                    if k == la.0 && self.is_le_len_of(lb, LocalId(s)) {
+                        push_uniq(&mut le, &mut le_n, s);
+                    }
+                }
+            }
+        } else if let Some(src_lid) = self.out.expr_locals[init.0 as usize] {
+            for &(k, s) in &self.in_bounds_of {
+                if k == src_lid.0 {
+                    push_uniq(&mut ib, &mut ib_n, s);
+                }
+            }
+            for &(k, s) in &self.le_len_of {
+                if k == src_lid.0 {
+                    push_uniq(&mut le, &mut le_n, s);
+                }
+            }
+        }
+        if invalidate_first {
+            self.invalidate_bounds_for(lid);
+        }
+        for &s in &ib[..ib_n] {
+            self.add_in_bounds(lid.0, s);
+        }
+        for &s in &le[..le_n] {
+            self.add_le_len(lid.0, s);
+        }
+    }
+
+    fn record_bounds_init(&mut self, lid: LocalId, init: ExprId) {
+        self.apply_bounds_from_expr(lid, init, false);
+    }
+
+    /// Collects `(idx_local, seq_local)` pairs proven `idx < seq.len` by `cond`.
+    /// When `negated == false`, walks `&&` for `i < s.len` / `s.len > i` / `lo < hi` (with `hi <= s.len`).
+    /// When `negated == true`, walks `||` for `i >= s.len` / `s.len <= i` / `lo >= hi` (with `hi <= s.len`).
+    fn collect_lt_bounds(&self, eid: ExprId, negated: bool, out: &mut Vec<(u32, u32)>) {
+        match self.ast.expr(eid).kind {
+            ExprKind::Paren(inner) => self.collect_lt_bounds(inner, negated, out),
+            ExprKind::Binary(BinOp::And, l, r) if !negated => {
+                self.collect_lt_bounds(l, false, out);
+                self.collect_lt_bounds(r, false, out);
+            }
+            ExprKind::Binary(BinOp::Or, l, r) if negated => {
+                self.collect_lt_bounds(l, true, out);
+                self.collect_lt_bounds(r, true, out);
+            }
+            ExprKind::Binary(op, l, r) => {
+                let (idx_e, bound_e) = if (!negated && op == BinOp::Lt) || (negated && op == BinOp::Ge) {
+                    (l, r)
+                } else if (!negated && op == BinOp::Gt) || (negated && op == BinOp::Le) {
+                    (r, l)
+                } else {
+                    return;
+                };
+                let Some(idx_lid) = self.out.expr_locals[idx_e.0 as usize] else {
+                    return;
+                };
+                if !self.out.locals[idx_lid.0 as usize].ty.is_unsigned_int() {
+                    return;
+                }
+                if let Some(seq_lid) = self.expr_seq_len_local(bound_e) {
+                    if !out.contains(&(idx_lid.0, seq_lid.0)) {
+                        out.push((idx_lid.0, seq_lid.0));
+                    }
+                } else if let Some(hi_lid) = self.out.expr_locals[bound_e.0 as usize] {
+                    for &(k, s) in self.le_len_of.iter().chain(&self.in_bounds_of) {
+                        if k == hi_lid.0 && !out.contains(&(idx_lid.0, s)) {
+                            out.push((idx_lid.0, s));
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
+    /// O(|body|) pre-check verifying that `loop lo < hi:` preserves `hi <= seq.len`
+    /// across iterations (neither shrinking `seq` nor increasing `hi`).
+    fn loop_preserves_le_len(&self, body: IdRange, lo_sym: SymId, hi_sym: SymId, seq_sym: SymId) -> bool {
+        let mut mid_syms: Vec<SymId> = Vec::new();
+        let stmts = &self.ast.stmt_ids[body.as_usize()];
+        for &sid in stmts {
+            match &self.ast.stmt(sid).kind {
+                StmtKind::VarDecl { is_mut: false, name, init, .. } => {
+                    if self.ast_is_midpoint(*init, lo_sym, hi_sym) {
+                        mid_syms.push(*name);
+                    }
+                }
+                StmtKind::Assign { op, target, value, .. } => {
+                    if let ExprKind::Ident(tsym) = self.ast.expr(*target).kind {
+                        if tsym == seq_sym {
+                            return false;
+                        }
+                        if tsym == hi_sym {
+                            if *op != AssignOp::Assign {
+                                return false;
+                            }
+                            let arm_ok = |e: ExprId| {
+                                matches!(self.ast.expr(e).kind, ExprKind::Ident(s) if s == hi_sym || mid_syms.contains(&s))
+                            };
+                            let ok = arm_ok(*value)
+                                || self
+                                    .expr_select_arms(*value)
+                                    .is_some_and(|(a, b)| arm_ok(a) && arm_ok(b));
+                            if !ok {
+                                return false;
+                            }
+                        } else if *op == AssignOp::Assign && self.ast_is_midpoint(*value, lo_sym, hi_sym) {
+                            mid_syms.push(tsym);
+                        }
+                    }
+                }
+                StmtKind::Expr(e) => {
+                    if self.ast_expr_mutates_sym(*e, seq_sym) {
+                        return false;
+                    }
+                    if let ExprKind::If { then_stmts, else_stmts, .. } = self.ast.expr(*e).kind {
+                        if self.ast_stmts_modify_sym(then_stmts, hi_sym, seq_sym)
+                            || self.ast_stmts_modify_sym(else_stmts, hi_sym, seq_sym)
+                        {
+                            return false;
+                        }
+                    }
+                }
+                StmtKind::LoopCond { body: sub, .. }
+                | StmtKind::LoopFor { body: sub, .. }
+                | StmtKind::LoopInfinite { body: sub } => {
+                    if self.ast_stmts_modify_sym(*sub, hi_sym, seq_sym) {
+                        return false;
+                    }
+                }
+                _ => {}
+            }
+        }
+        true
+    }
+
+    fn ast_is_midpoint(&self, eid: ExprId, lo_sym: SymId, hi_sym: SymId) -> bool {
+        let Some((lo1, hi, lo2)) = self.ast_midpoint_exprs(eid) else {
+            return false;
+        };
+        matches!(self.ast.expr(lo1).kind, ExprKind::Ident(s) if s == lo_sym)
+            && matches!(self.ast.expr(hi).kind, ExprKind::Ident(s) if s == hi_sym)
+            && matches!(self.ast.expr(lo2).kind, ExprKind::Ident(s) if s == lo_sym)
+    }
+
+    fn ast_expr_mutates_sym(&self, eid: ExprId, sym: SymId) -> bool {
+        if let ExprKind::Call { callee, .. } = self.ast.expr(eid).kind {
+            if let ExprKind::Field(base, m) = self.ast.expr(callee).kind {
+                if matches!(self.ast.expr(base).kind, ExprKind::Ident(s) if s == sym) {
+                    let mn = self.interner.resolve_sym(m);
+                    return matches!(mn, "push" | "pop" | "insert" | "remove" | "clear" | "reserve" | "resize" | "sort_by");
+                }
+            }
+        }
+        false
+    }
+
+    fn ast_stmts_modify_sym(&self, stmts: IdRange, hi_sym: SymId, seq_sym: SymId) -> bool {
+        for &sid in &self.ast.stmt_ids[stmts.as_usize()] {
+            match &self.ast.stmt(sid).kind {
+                StmtKind::Assign { target, .. } => {
+                    if matches!(self.ast.expr(*target).kind, ExprKind::Ident(s) if s == hi_sym || s == seq_sym) {
+                        return true;
+                    }
+                }
+                StmtKind::Expr(e) => {
+                    if self.ast_expr_mutates_sym(*e, seq_sym) {
+                        return true;
+                    }
+                    if let ExprKind::If { then_stmts, else_stmts, .. } = self.ast.expr(*e).kind {
+                        if self.ast_stmts_modify_sym(then_stmts, hi_sym, seq_sym)
+                            || self.ast_stmts_modify_sym(else_stmts, hi_sym, seq_sym)
+                        {
+                            return true;
+                        }
+                    }
+                }
+                StmtKind::LoopCond { body: sub, .. }
+                | StmtKind::LoopFor { body: sub, .. }
+                | StmtKind::LoopInfinite { body: sub } => {
+                    if self.ast_stmts_modify_sym(*sub, hi_sym, seq_sym) {
+                        return true;
+                    }
+                }
+                _ => {}
+            }
+        }
+        false
+    }
+
+    fn invalidate_bounds_in_stmts(&mut self, stmts: IdRange) {
+        if self.in_bounds_of.is_empty() && self.le_len_of.is_empty() {
+            return;
+        }
+        for i in stmts.start..stmts.start + stmts.len {
+            let sid = self.ast.stmt_ids[i as usize];
+            match self.ast.stmt(sid).kind {
+                StmtKind::Assign { target, .. } => {
+                    if let ExprKind::Ident(sym) = self.ast.expr(target).kind
+                        && let Some(lid) = self.lookup_local(sym)
+                    {
+                        self.invalidate_bounds_for(lid);
+                    }
+                }
+                StmtKind::Expr(e) => {
+                    if let ExprKind::If { then_stmts, else_stmts, .. } = self.ast.expr(e).kind {
+                        self.invalidate_bounds_in_stmts(then_stmts);
+                        self.invalidate_bounds_in_stmts(else_stmts);
+                    }
+                }
+                StmtKind::LoopCond { body: sub, .. }
+                | StmtKind::LoopFor { body: sub, .. }
+                | StmtKind::LoopInfinite { body: sub } => {
+                    self.invalidate_bounds_in_stmts(sub);
+                }
+                _ => {}
+            }
+        }
+    }
+
+    fn check_block_binary_op(
+        &mut self,
+        op: BinOp,
+        lhs: ExprId,
+        lt: TypeId,
+        rhs: ExprId,
+        rt: TypeId,
+        span: Span,
+    ) -> Option<TypeId> {
+        let (block_ty, elem, other_e, other_ty, block_on_lhs) =
+            if let TypeKind::Block { elem, .. } = self.tmeta(lt).kind {
+                (lt, elem, rhs, rt, true)
+            } else if let TypeKind::Block { elem, .. } = self.tmeta(rt).kind {
+                (rt, elem, lhs, lt, false)
+            } else {
+                return None;
+            };
+        let is_bitwise = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+        let mut other_eff = other_ty;
+        let can_retype = if is_bitwise {
+            self.is_untyped_int_lit(other_e)
+        } else {
+            matches!(
+                self.ast.expr(other_e).kind,
+                ExprKind::Int(_) | ExprKind::Float(_)
+            )
+        };
+        if !self.types_exact_eq(block_ty, other_eff) && other_eff != elem && can_retype {
+            other_eff = self.check_expr(other_e, Some(elem));
+        }
+        let op_ok = match op {
+            BinOp::Add | BinOp::Sub | BinOp::Mul => elem.is_numeric(),
+            BinOp::Div => elem.is_float(),
+            BinOp::BitAnd
+            | BinOp::BitOr
+            | BinOp::BitXor
+            | BinOp::WrappingAdd
+            | BinOp::WrappingSub
+            | BinOp::WrappingMul
+            | BinOp::SaturatingAdd
+            | BinOp::SaturatingSub => elem.is_int(),
+            BinOp::Shl | BinOp::Shr => block_on_lhs && elem.is_int(),
+            _ => false,
+        };
+        let other_ok = if block_on_lhs {
+            self.types_exact_eq(block_ty, other_eff)
+                || other_eff == elem
+                || (matches!(op, BinOp::Shl | BinOp::Shr) && other_eff.is_int())
+        } else {
+            other_eff == elem
+        };
+        if op_ok && other_ok {
+            return Some(block_ty);
+        }
+        if other_eff != TypeId::ERROR {
+            self.diags.error(
+                span,
+                "types.block.ops",
+                "invalid `Block[T, N]` binary operator or operand types",
+            );
+        }
+        Some(TypeId::ERROR)
     }
 
     #[inline]
@@ -7941,6 +8425,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.move_states.push(MoveState::Live);
                 self.out.stmt_locals[sid.0 as usize] = Some(lid);
                 self.scopes.push((*name, lid));
+                self.record_bounds_init(lid, *init);
                 TypeId::VOID
             }
             StmtKind::Assign {
@@ -7981,18 +8466,25 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.expr_locals[target.0 as usize] = Some(lid);
                             self.out.stmt_locals[sid.0 as usize] = Some(lid);
                             self.scopes.push((sym, lid));
+                            self.record_bounds_init(lid, *value);
                             return TypeId::VOID;
                         }
                     }
                 }
                 let lhs_ty = self.check_lvalue(*target, *op == AssignOp::Assign, span);
+                let rhs_ty = self.check_expr(*value, Some(lhs_ty));
                 if let ExprKind::Ident(_) = target_expr.kind
                     && let Some(lid) = self.out.expr_locals[target.0 as usize]
-                    && lid.0 < 64
                 {
-                    self.nonzero_mask &= !(1u64 << lid.0);
+                    if lid.0 < 64 {
+                        self.nonzero_mask &= !(1u64 << lid.0);
+                    }
+                    if *op == AssignOp::Assign {
+                        self.apply_bounds_from_expr(lid, *value, true);
+                    } else {
+                        self.invalidate_bounds_for(lid);
+                    }
                 }
-                let rhs_ty = self.check_expr(*value, Some(lhs_ty));
                 let has_op_compound = if *op != AssignOp::Assign {
                     if let (TypeKind::Struct(sm), Some(aop)) =
                         (&self.tmeta(lhs_ty).kind, assignop_to_attrop(*op))
@@ -8304,9 +8796,52 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let prev_loop_mark = self.loop_local_mark;
                 self.loop_local_mark = self.out.locals.len() as u32;
+                let saved_in_bounds = self.in_bounds_of.clone();
+                let saved_le_len = self.le_len_of.clone();
+                // Loop-entry `< len` narrowing:
+                // 1) `loop i < s.len:` is re-checked every iteration -> `(i, s)` valid at loop top.
+                // 2) `loop lo < hi:` when `hi <= s.len` and body preserves `hi <= s.len` -> `(lo, s)` valid at loop top.
+                let mut cond_bounds = Vec::new();
+                self.collect_lt_bounds(*cond, false, &mut cond_bounds);
+                if !cond_bounds.is_empty() {
+                    // Filter `lo < hi` cases through `loop_preserves_le_len` for multi-iteration soundness.
+                    let is_direct_len_cmp = matches!(
+                        self.ast.expr(*cond).kind,
+                        ExprKind::Binary(BinOp::Lt, _, r) if self.expr_seq_len_local(r).is_some()
+                    ) || matches!(
+                        self.ast.expr(*cond).kind,
+                        ExprKind::Binary(BinOp::Gt, l, _) if self.expr_seq_len_local(l).is_some()
+                    );
+                    if is_direct_len_cmp {
+                        for (i, s) in cond_bounds {
+                            self.add_in_bounds(i, s);
+                        }
+                    } else if let ExprKind::Binary(op, l, r) = self.ast.expr(*cond).kind
+                        && matches!(op, BinOp::Lt | BinOp::Gt)
+                    {
+                        let (lo_e, hi_e) = if op == BinOp::Lt { (l, r) } else { (r, l) };
+                        if let (Some(lo_lid), Some(hi_lid)) = (
+                            self.out.expr_locals[lo_e.0 as usize],
+                            self.out.expr_locals[hi_e.0 as usize],
+                        ) {
+                            let lo_sym = self.out.locals[lo_lid.0 as usize].name;
+                            let hi_sym = self.out.locals[hi_lid.0 as usize].name;
+                            for (i, s) in cond_bounds {
+                                let seq_sym = self.out.locals[s as usize].name;
+                                if i == lo_lid.0 && self.loop_preserves_le_len(*body, lo_sym, hi_sym, seq_sym) {
+                                    self.add_in_bounds(i, s);
+                                }
+                            }
+                        }
+                    }
+                }
                 self.loop_depth += 1;
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
+                self.in_bounds_of = saved_in_bounds;
+                self.le_len_of = saved_le_len;
+                // Invalidate any pre-loop bounds facts for locals mutated inside the loop body.
+                self.invalidate_bounds_in_stmts(*body);
                 self.loop_local_mark = prev_loop_mark;
                 self.scopes.truncate(mark);
                 self.scope_depth -= 1;
@@ -9361,6 +9896,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                 }
+                if let TypeKind::Block { elem, .. } = self.tmeta(it).kind {
+                    match op {
+                        UnOp::Neg if elem.is_float() || elem.is_signed_int() => return it,
+                        UnOp::BitNot if elem.is_int() => return it,
+                        _ => {
+                            self.diags.error(
+                                span,
+                                "types.block.ops",
+                                "unsupported unary operator for `Block[T, N]` element type",
+                            );
+                            return TypeId::ERROR;
+                        }
+                    }
+                }
                 match op {
                     UnOp::Neg => it,
                     UnOp::Not => TypeId::BOOL,
@@ -9762,6 +10311,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         } else {
                             self.check_expr(*idx, Some(TypeId::U64));
+                            if let (Some(seq_lid), Some(idx_lid)) = (
+                                self.out.expr_locals[base.0 as usize],
+                                self.out.expr_locals[idx.0 as usize],
+                            ) && self.is_in_bounds_of(idx_lid, seq_lid)
+                            {
+                                self.out.mark_in_bounds(eid);
+                            }
                             if self.simd_loop_depth > 0
                                 && matches!(self.ast.expr(*idx).kind, ExprKind::Index(..))
                             {
@@ -10379,6 +10935,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return lt;
                     }
                 }
+                if let Some(ty) = self.check_block_binary_op(op, lhs, lt, rhs, rt, span) {
+                    return ty;
+                }
                 if matches!(self.tmeta(lt).kind, TypeKind::Mask(_)) {
                     if !self.types_exact_eq(lt, rt) {
                         self.diags.error(
@@ -10491,6 +11050,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             lt = self.check_expr(lhs, Some(lane));
                         }
                     }
+                }
+                // `Block[T, N]` elementwise arithmetic and shifts (with optional scalar broadcast).
+                if let Some(ty) = self.check_block_binary_op(op, lhs, lt, rhs, rt, span) {
+                    return ty;
                 }
                 if lt == TypeId::ERROR || rt == TypeId::ERROR {
                     TypeId::ERROR
@@ -11087,11 +11650,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let recv_local_mut = self
                     .resolve_place(recv)
                     .is_none_or(|(lid, _)| self.out.locals[lid.0 as usize].is_mut);
-                let (elem_ty, recv_mut_ok, fixed_len) = match self.tmeta(rty).kind {
-                    TypeKind::Slice { elem, is_mut: sm } => (elem, !is_mut || sm, None),
-                    TypeKind::Array { elem, len } => (elem, !is_mut || recv_local_mut, Some(len)),
-                    TypeKind::Vec(elem) => (elem, !is_mut || recv_local_mut, None),
-                    _ => (TypeId::ERROR, true, None),
+                let (elem_ty, recv_mut_ok, fixed_len) = match self.out.field_targets[recv.0 as usize] {
+                    ResolvedField::TableCol { col_idx, col_ty, .. } => {
+                        let mut ok = true;
+                        if let Some((lid, field)) = self.resolve_place(recv) {
+                            if is_mut && !self.out.locals[lid.0 as usize].is_mut {
+                                ok = false;
+                            }
+                            self.check_borrow_conflict(lid, field, is_mut, span);
+                            if self.track_accesses {
+                                let bit = 1u64 << (col_idx & 63);
+                                self.accesses.push((lid, field, bit, if is_mut { bit } else { 0 }));
+                            }
+                        }
+                        (col_ty, ok, None)
+                    }
+                    ResolvedField::ViewCol { col_ty, is_mut: vm, .. } => (col_ty, !is_mut || vm, None),
+                    _ => match self.tmeta(rty).kind {
+                        TypeKind::Slice { elem, is_mut: sm } => (elem, !is_mut || sm, None),
+                        TypeKind::Array { elem, len } => (elem, !is_mut || recv_local_mut, Some(len)),
+                        TypeKind::Vec(elem) => (elem, !is_mut || recv_local_mut, None),
+                        _ => (TypeId::ERROR, true, None),
+                    },
                 };
                 if elem_ty == TypeId::ERROR {
                     self.diags.error(span, "types.block.ops", format!("`.{mname}[N]()` requires a slice, array, or `Vec` of numeric scalars"));
@@ -12671,6 +13251,68 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     _ => {}
                 },
+                TypeKind::Block { elem, len } => {
+                    let check_block_or_scalar = |this: &mut Self, arg: CallArg| {
+                        let exp = if matches!(
+                            this.ast.expr(arg.expr).kind,
+                            ExprKind::Int(_) | ExprKind::Float(_)
+                        ) {
+                            elem
+                        } else {
+                            recv_ty
+                        };
+                        let at = this.check_expr(arg.expr, Some(exp));
+                        if at != TypeId::ERROR && !this.types_exact_eq(at, recv_ty) && at != elem {
+                            this.diags.error(
+                                arg.span,
+                                "types.block.ops",
+                                "expected matching `Block[T, N]` or scalar `T` argument",
+                            );
+                        }
+                    };
+                    match mname {
+                        "fma" => {
+                            if !elem.is_float() {
+                                self.diags.error(span, "types.block.ops", "`Block[T, N].fma(b, c)` requires a float element type");
+                            }
+                            let call = ResolvedCall::BlockOp { recv: base, elem_ty: elem, len, op: BlockOp::Fma };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "fma", 2, arg_list.len(), call) {
+                                check_block_or_scalar(self, arg_list[0]);
+                                check_block_or_scalar(self, arg_list[1]);
+                            }
+                            return recv_ty;
+                        }
+                        "min" | "max" => {
+                            let bop = if mname == "min" { BlockOp::Min } else { BlockOp::Max };
+                            let call = ResolvedCall::BlockOp { recv: base, elem_ty: elem, len, op: bop };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                                check_block_or_scalar(self, arg_list[0]);
+                            }
+                            return recv_ty;
+                        }
+                        "abs" => {
+                            if !elem.is_float() && !elem.is_signed_int() {
+                                self.diags.error(span, "types.block.ops", "`Block[T, N].abs()` requires a float or signed integer element type");
+                            }
+                            let call = ResolvedCall::BlockOp { recv: base, elem_ty: elem, len, op: BlockOp::Abs };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "abs", 0, arg_list.len(), call);
+                            return recv_ty;
+                        }
+                        "sqrt" => {
+                            if !elem.is_float() {
+                                self.diags.error(span, "types.block.ops", "`Block[T, N].sqrt()` requires a float element type");
+                            }
+                            let call = ResolvedCall::BlockOp { recv: base, elem_ty: elem, len, op: BlockOp::Sqrt };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "sqrt", 0, arg_list.len(), call);
+                            return recv_ty;
+                        }
+                        _ => {}
+                    }
+                }
                 TypeKind::BlockCursor { elem, len, is_mut } => {
                     let block_ty = self.intern_local_type(
                         TypeKind::Block { elem, len },
@@ -15320,9 +15962,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         let saved_nonzero = self.nonzero_mask;
         let then_nonzero_add = self.collect_cmp_zero_mask(cond, false);
+        let saved_in_bounds = self.in_bounds_of.clone();
+        let saved_le_len = self.le_len_of.clone();
+        let mut then_bounds_add = Vec::new();
+        self.collect_lt_bounds(cond, false, &mut then_bounds_add);
         let (tt, et) = if self.has_non_copy {
             let saved_moves = self.move_states.clone();
             self.nonzero_mask = saved_nonzero | then_nonzero_add;
+            for &(i, s) in &then_bounds_add {
+                self.add_in_bounds(i, s);
+            }
             let tt = self.check_block(then_stmts, expected);
             self.nonzero_mask = saved_nonzero;
             self.scopes.truncate(mark);
@@ -15333,6 +15982,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
 
             let et = if else_stmts.len > 0 {
+                self.in_bounds_of = saved_in_bounds.clone();
+                self.le_len_of = saved_le_len.clone();
                 self.check_block(else_stmts, expected.or(Some(tt)))
             } else {
                 TypeId::VOID
@@ -15348,11 +15999,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (tt, et)
         } else {
             self.nonzero_mask = saved_nonzero | then_nonzero_add;
+            for &(i, s) in &then_bounds_add {
+                self.add_in_bounds(i, s);
+            }
             let tt = self.check_block(then_stmts, expected);
             self.nonzero_mask = saved_nonzero;
             self.scopes.truncate(mark);
             self.scope_depth -= 1;
             let et = if else_stmts.len > 0 {
+                self.in_bounds_of = saved_in_bounds.clone();
+                self.le_len_of = saved_le_len.clone();
                 self.check_block(else_stmts, expected.or(Some(tt)))
             } else {
                 TypeId::VOID
@@ -15361,8 +16017,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         };
         if else_stmts.len == 0 && self.block_diverges(then_stmts) {
             self.nonzero_mask = saved_nonzero | self.collect_cmp_zero_mask(cond, true);
+            self.in_bounds_of = saved_in_bounds;
+            self.le_len_of = saved_le_len;
+            let mut after_bounds = Vec::new();
+            self.collect_lt_bounds(cond, true, &mut after_bounds);
+            for (i, s) in after_bounds {
+                self.add_in_bounds(i, s);
+            }
         } else {
             self.nonzero_mask = saved_nonzero;
+            self.in_bounds_of = saved_in_bounds;
+            self.le_len_of = saved_le_len;
         }
 
         if else_stmts.len == 0 {

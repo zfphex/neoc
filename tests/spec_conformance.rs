@@ -6514,4 +6514,554 @@ fn main() -> i32:
     assert_eq!(res_opt, res_none);
 }
 
+#[test]
+fn test_block_vector_algebra_and_table_blocks() {
+    let src = r#"
+struct Sample:
+    x: f32
+    y: f32
+    out: f32
+
+@requires(no_calls, no_checks, no_spills)
+fn fma_clamp_256b(a: [f32], mut dst: mut [f32], gain: f32):
+    g = Block[f32, 64].splat(gain)
+    lo = Block[f32, 64].splat(-1.0)
+    hi = Block[f32, 64].splat(10.0)
+    loop (ba, bd) in zip(a.blocks[64](), dst.blocks_mut[64]()):
+        bd.store(ba.load().fma(g, 1.0).max(lo).min(hi))
+
+@requires(no_calls, no_checks, no_spills)
+fn mix_table_cols(mut tbl: Table[Sample], gain: f32):
+    g = Block[f32, 16].splat(gain)
+    loop (bx, bo) in zip(tbl.x.blocks[16](), tbl.out.blocks_mut[16]()):
+        bo.store(bx.load() * g + 2.0)
+    loop (by, bo) in zip(tbl.y.blocks[16](), tbl.out.blocks_mut[16]()):
+        bo.store(bo.load() + by.load())
+
+@requires(no_calls, no_checks, no_spills)
+fn int_bitwise_sat_u8(src: [u8], mut dst: mut [u8]):
+    loop (bs, bd) in zip(src.blocks[32](), dst.blocks_mut[32]()):
+        v = bs.load()
+        masked = ((v & 0x7F) | 0x01) ^ 0x02
+        sat = masked +| 200
+        bd.store(sat)
+
+@requires(no_calls, no_checks, no_spills)
+fn int_shift_wrap_u32(src: [u32], mut dst: mut [u32]):
+    loop (bs, bd) in zip(src.blocks[16](), dst.blocks_mut[16]()):
+        v = bs.load()
+        bd.store(((v << 2) >> 1) +% 5)
+
+fn main() -> i32:
+    # 1. 256-byte (64 x f32 = 16 V128 chunks) paired chunk-interleaved FMA + clamp with 0 spills
+    mut a = Vec[f32]()
+    mut dst = Vec[f32]()
+    loop i in 0..64:
+        a.push(i as f32)
+        dst.push(0.0)
+    fma_clamp_256b(a.as_slice(), dst.as_mut_slice(), 0.5)
+    # dst[0] = 0*0.5 + 1 = 1.0; dst[4] = 4*0.5 + 1 = 3.0; dst[63] = min(32.5, 10.0) = 10.0
+    assert(dst[0] == 1.0)
+    assert(dst[4] == 3.0)
+    assert(dst[63] == 10.0)
+
+    # 2. Table[T] column .blocks[16]() / .blocks_mut[16]()
+    mut tbl = Table[Sample]()
+    loop i in 0..32:
+        tbl.push(Sample(x: i as f32, y: 10.0, out: 0.0))
+    mix_table_cols(tbl, 2.0)
+    # out[i] = x[i]*2.0 + 2.0 + 10.0 = 2*i + 12
+    assert(tbl.out[0] == 12.0)
+    assert(tbl.out[5] == 22.0)
+    assert(tbl.out[31] == 74.0)
+
+    # 3. u8 bitwise + saturating add
+    mut u8_src = Vec[u8]()
+    mut u8_dst = Vec[u8]()
+    loop i in 0..32:
+        u8_src.push((i * 4) as u8)
+        u8_dst.push(0)
+    int_bitwise_sat_u8(u8_src.as_slice(), u8_dst.as_mut_slice())
+    # i=0: ((0 & 0x7F) | 1) ^ 2 = 3; 3 +| 200 = 203
+    assert(u8_dst[0] == 203)
+    # i=31: 124 -> ((124 & 0x7F) | 1) ^ 2 = 127; 127 +| 200 = 255
+    assert(u8_dst[31] == 255)
+
+    # 4. u32 shifts + wrapping add
+    mut u32_src = Vec[u32]()
+    mut u32_dst = Vec[u32]()
+    loop i in 0..16:
+        u32_src.push(i as u32)
+        u32_dst.push(0)
+    int_shift_wrap_u32(u32_src.as_slice(), u32_dst.as_mut_slice())
+    # ((i << 2) >> 1) + 5 = 2*i + 5
+    assert(u32_dst[0] == 5)
+    assert(u32_dst[7] == 19)
+    assert(u32_dst[15] == 35)
+    return 42
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("run block algebra test");
+    assert_eq!(res, 42);
+}
+
+#[test]
+fn test_local_lt_len_narrowing_and_soundness() {
+    let src_ok = r#"
+@requires(no_calls, no_checks, no_spills)
+fn get_if(s: [u32], i: u64) -> u32:
+    if i < s.len:
+        return s[i]
+    return 0
+
+@requires(no_calls, no_checks, no_spills)
+fn get_guard(s: [u32], i: u64) -> u32:
+    if i >= s.len:
+        return 0
+    return s[i]
+
+@requires(no_calls, no_checks, no_spills)
+fn sum_while_lt(s: [u32]) -> u32:
+    mut acc: u32 = 0
+    mut i: u64 = 0
+    loop i < s.len:
+        acc = acc +% s[i]
+        i = i +% 1
+    return acc
+
+@requires(no_calls, no_checks, no_spills)
+fn binsearch_safe(values: [u32], key: u32) -> u64:
+    mut lo: u64 = 0
+    mut hi = values.len
+    loop lo < hi:
+        mid = lo +% ((hi -% lo) >> 1)
+        below = values[mid] < key
+        lo = select(below, mid +% 1, lo)
+        hi = select(below, hi, mid)
+    return lo
+
+fn main() -> i32:
+    mut v = Vec[u32]()
+    v.push(10)
+    v.push(20)
+    v.push(30)
+    v.push(40)
+    s = v.as_slice()
+    assert(get_if(s, 2) == 30)
+    assert(get_if(s, 9) == 0)
+    assert(get_guard(s, 1) == 20)
+    assert(get_guard(s, 4) == 0)
+    assert(sum_while_lt(s) == 100)
+    assert(binsearch_safe(s, 25) == 2)
+    assert(binsearch_safe(s, 40) == 3)
+    assert(binsearch_safe(s, 99) == 4)
+    return 7
+"#;
+    assert_eq!(
+        run_jit_i32(src_ok, CompileOptions::default()).expect("run < len narrowing"),
+        7
+    );
+
+    // Soundness 1: mutating index invalidates `< len` narrowing -> `@requires(no_checks)` must fail.
+    let bad_mut_idx = r#"
+@requires(no_checks)
+fn bad(s: [u32], mut i: u64) -> u32:
+    if i < s.len:
+        i = i +% 1
+        return s[i]
+    return 0
+fn main() -> i32:
+    return 0
+"#;
+    assert!(
+        neoc::driver::compile_source("<bad_idx>", bad_mut_idx, CompileOptions::default()).is_err(),
+        "mutating index must invalidate < len narrowing"
+    );
+
+    // Soundness 2: shrinking Vec invalidates `< len` narrowing -> `@requires(no_checks)` must fail.
+    let bad_shrink = r#"
+@requires(no_checks)
+fn bad(mut v: Vec[u32], i: u64) -> u32:
+    if i < v.len:
+        _ = v.pop()
+        return v[i]
+    return 0
+fn main() -> i32:
+    return 0
+"#;
+    assert!(
+        neoc::driver::compile_source("<bad_shrink>", bad_shrink, CompileOptions::default()).is_err(),
+        "shrinking Vec must invalidate < len narrowing"
+    );
+
+    // Soundness 3: increasing `hi` inside `loop lo < hi:` must NOT allow `< len` narrowing.
+    let bad_hi_grow = r#"
+@requires(no_checks)
+fn bad(s: [u32]) -> u32:
+    mut lo: u64 = 0
+    mut hi = s.len
+    mut acc: u32 = 0
+    loop lo < hi:
+        acc = acc +% s[lo]
+        hi = hi +% 1
+        lo = lo +% 1
+    return acc
+fn main() -> i32:
+    return 0
+"#;
+    assert!(
+        neoc::driver::compile_source("<bad_hi>", bad_hi_grow, CompileOptions::default()).is_err(),
+        "increasing hi in loop must reject < len narrowing"
+    );
+}
+
+#[test]
+fn test_glass_box_inspect_and_bench_compare() {
+    let src = r#"
+struct Item:
+    v: u32
+
+fn inspect_target(t: Table[Item], r: RowId[Item], s: [u32], i: u64, d: u32, a: [f32], mut dst: mut [f32]) -> u32:
+    mut acc: u32 = t.v[r]
+    if d != 0:
+        acc = acc +% (100 / d)
+    if i < s.len:
+        acc = acc +% s[i]
+    loop (ba, bd) in zip(a.blocks[16](), dst.blocks_mut[16]()):
+        bd.store(ba.load() * 2.0)
+    return acc
+
+fn main() -> i32:
+    return 0
+"#;
+    let mut opts = CompileOptions::default();
+    opts.aot = true;
+    opts.inspect = true;
+    let prog = neoc::driver::compile_source("inspect_glassbox.neo", src, opts)
+        .expect("compile with inspect");
+    let rep = prog
+        .inspect_reports
+        .iter()
+        .find(|r| r.name == "inspect_target")
+        .expect("inspect_target report");
+    assert_eq!(rep.elisions.rowid_elisions, 1);
+    assert!(rep.elisions.nonzero_elisions >= 1);
+    assert_eq!(rep.elisions.lt_len_elisions, 1);
+    assert!(
+        rep.elisions
+            .block_views
+            .iter()
+            .any(|(et, len, chunks, _)| et == "f32" && *len == 16 && *chunks == 4)
+    );
+    let formatted = neoc::inspect::format_fn_inspect(
+        rep,
+        opts.target,
+        opts.target_simd_bytes,
+        false,
+        &prog.sources,
+    );
+    assert!(formatted.contains("elide:"), "expected elide summary line:\n{formatted}");
+    assert!(formatted.contains("Block[f32, 16] (4x128b)"), "expected block chunking summary:\n{formatted}");
+
+    // Test bench baseline round-trip + regression detection
+    use neoc::inspect::{
+        BenchBaselineRow, format_bench_compare, parse_bench_baseline, serialize_bench_baseline,
+    };
+    let base = vec![
+        BenchBaselineRow {
+            name: "audio_mix".into(),
+            ns_per_iter: 100.0,
+            cyc_per_iter: 300.0,
+            num_spills: 0,
+            code_bytes: 128,
+        },
+        BenchBaselineRow {
+            name: "utf8_scan".into(),
+            ns_per_iter: 200.0,
+            cyc_per_iter: 600.0,
+            num_spills: 0,
+            code_bytes: 192,
+        },
+    ];
+    let text = serialize_bench_baseline(&base);
+    let parsed = parse_bench_baseline(&text).expect("parse baseline");
+    assert_eq!(parsed.len(), 2);
+
+    let cur_ok = vec![
+        BenchBaselineRow {
+            name: "audio_mix".into(),
+            ns_per_iter: 80.0,
+            cyc_per_iter: 240.0,
+            num_spills: 0,
+            code_bytes: 120,
+        },
+        BenchBaselineRow {
+            name: "utf8_scan".into(),
+            ns_per_iter: 202.0,
+            cyc_per_iter: 605.0,
+            num_spills: 0,
+            code_bytes: 192,
+        },
+    ];
+    let (table_ok, reg_ok) = format_bench_compare(&cur_ok, &parsed, 5.0);
+    assert!(!reg_ok, "should not flag regression:\n{table_ok}");
+    assert!(table_ok.contains("[faster]"));
+
+    let cur_reg = vec![
+        BenchBaselineRow {
+            name: "audio_mix".into(),
+            ns_per_iter: 100.0,
+            cyc_per_iter: 300.0,
+            num_spills: 2,
+            code_bytes: 160,
+        },
+        BenchBaselineRow {
+            name: "utf8_scan".into(),
+            ns_per_iter: 250.0,
+            cyc_per_iter: 750.0,
+            num_spills: 0,
+            code_bytes: 192,
+        },
+    ];
+    let (table_reg, reg_bad) = format_bench_compare(&cur_reg, &parsed, 5.0);
+    assert!(reg_bad, "should flag regression:\n{table_reg}");
+    assert!(table_reg.contains("REGRESSION (spills)"));
+    assert!(table_reg.contains("[REGRESSION]"));
+}
+
+#[test]
+fn test_stress_audio_dsp_and_binary_parsing() {
+    let src = r#"
+struct VoiceBuf:
+    left: f32
+    right: f32
+
+# Workload A.1: Multi-voice stereo sample mixer over Table[VoiceBuf] columns using Block[f32, 16] FMA.
+@requires(no_calls, no_checks, no_spills)
+fn mix_voices_block16(v: Table[VoiceBuf], mut out_l: mut [f32], mut out_r: mut [f32], gain_l: f32, gain_r: f32):
+    gl = Block[f32, 16].splat(gain_l)
+    gr = Block[f32, 16].splat(gain_r)
+    loop (bl, ol) in zip(v.left.blocks[16](), out_l.blocks_mut[16]()):
+        ol.store(bl.load().fma(gl, ol.load()))
+    loop (br, or_) in zip(v.right.blocks[16](), out_r.blocks_mut[16]()):
+        or_.store(br.load().fma(gr, or_.load()))
+
+# Workload A.2: 128-byte Block[f32, 32] gain + DC offset + clamp limiter.
+@requires(no_calls, no_checks, no_spills)
+fn limiter_block32(src: [f32], mut dst: mut [f32], gain: f32, bias: f32):
+    g = Block[f32, 32].splat(gain)
+    b = Block[f32, 32].splat(bias)
+    lo = Block[f32, 32].splat(-1.0)
+    hi = Block[f32, 32].splat(1.0)
+    loop (bs, bd) in zip(src.blocks[32](), dst.blocks_mut[32]()):
+        bd.store(bs.load().fma(g, b).max(lo).min(hi))
+
+# Workload A.3: Radix-2 FFT butterfly stage (real/imag split) using Block[f32, 16].
+@requires(no_calls, no_checks, no_spills)
+fn fft_butterfly_block16(
+    ar: [f32],
+    ai: [f32],
+    br: [f32],
+    bi: [f32],
+    mut out_r: mut [f32],
+    mut out_i: mut [f32],
+    wr: f32,
+    wi: f32,
+):
+    vwr = Block[f32, 16].splat(wr)
+    vwi = Block[f32, 16].splat(wi)
+    # Compute t_r = br*wr - bi*wi into out_r, then add ar; t_i = br*wi + bi*wr into out_i, then add ai.
+    loop (bbr, dst_r) in zip(br.blocks[16](), out_r.blocks_mut[16]()):
+        dst_r.store(bbr.load() * vwr)
+    loop (bbi, dst_r) in zip(bi.blocks[16](), out_r.blocks_mut[16]()):
+        dst_r.store(dst_r.load() - bbi.load() * vwi)
+    loop (bar, dst_r) in zip(ar.blocks[16](), out_r.blocks_mut[16]()):
+        dst_r.store(bar.load() + dst_r.load())
+
+    loop (bbr, dst_i) in zip(br.blocks[16](), out_i.blocks_mut[16]()):
+        dst_i.store(bbr.load() * vwi)
+    loop (bbi, dst_i) in zip(bi.blocks[16](), out_i.blocks_mut[16]()):
+        dst_i.store(dst_i.load().fma(1.0, bbi.load() * vwr))
+    loop (bai, dst_i) in zip(ai.blocks[16](), out_i.blocks_mut[16]()):
+        dst_i.store(bai.load() + dst_i.load())
+
+# Workload B.1: Zero-unsafe UTF-8 validator using `< len` narrowing and bit-twiddling.
+@requires(no_calls, no_checks, no_spills)
+fn validate_utf8_safe(bytes: [u8]) -> bool:
+    mut i: u64 = 0
+    n = bytes.len
+    loop i < bytes.len:
+        b0 = bytes[i]
+        if (b0 & 0x80) == 0:
+            i = i +% 1
+        else if (b0 & 0xE0) == 0xC0:
+            i1 = i +% 1
+            if i1 >= bytes.len:
+                return false
+            b1 = bytes[i1]
+            if b0 < 0xC2 || (b1 & 0xC0) != 0x80:
+                return false
+            i = i +% 2
+        else if (b0 & 0xF0) == 0xE0:
+            i1 = i +% 1
+            i2 = i +% 2
+            if i1 >= bytes.len || i2 >= bytes.len:
+                return false
+            b1 = bytes[i1]
+            b2 = bytes[i2]
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80:
+                return false
+            if (b0 == 0xE0 && b1 < 0xA0) || (b0 == 0xED && b1 >= 0xA0):
+                return false
+            i = i +% 3
+        else if (b0 & 0xF8) == 0xF0:
+            i1 = i +% 1
+            i2 = i +% 2
+            i3 = i +% 3
+            if i1 >= bytes.len || i2 >= bytes.len || i3 >= bytes.len:
+                return false
+            b1 = bytes[i1]
+            b2 = bytes[i2]
+            b3 = bytes[i3]
+            if (b1 & 0xC0) != 0x80 || (b2 & 0xC0) != 0x80 || (b3 & 0xC0) != 0x80:
+                return false
+            if (b0 == 0xF0 && b1 < 0x90) || (b0 == 0xF4 && b1 >= 0x90) || b0 > 0xF4:
+                return false
+            i = i +% 4
+        else:
+            return false
+    return i == n
+
+# Workload B.2: 32-byte Block[u8, 32] stream XOR mask kernel.
+@requires(no_calls, no_checks, no_spills)
+fn xor_mask_block32(src: [u8], mut dst: mut [u8], key: u8):
+    k = Block[u8, 32].splat(key)
+    loop (bs, bd) in zip(src.blocks[32](), dst.blocks_mut[32]()):
+        bd.store(bs.load() ^ k)
+
+# Workload B.3: Zero-unsafe PNG Sub-filter decoder (`out[i] = raw[i] +% prev`).
+@requires(no_calls, no_checks, no_spills)
+fn png_unfilter_sub(raw: [u8], mut out: mut [u8]):
+    mut prev: u8 = 0
+    mut i: u64 = 0
+    loop i < raw.len:
+        if i >= out.len:
+            return
+        cur = raw[i] +% prev
+        out[i] = cur
+        prev = cur
+        i = i +% 1
+
+fn main() -> i32:
+    # --- Test A.1: Voice mixer ---
+    mut voices = Table[VoiceBuf]()
+    mut out_l = Vec[f32]()
+    mut out_r = Vec[f32]()
+    loop i in 0..32:
+        voices.push(VoiceBuf(left: (i as f32) * 0.25, right: 2.0))
+        out_l.push(1.0)
+        out_r.push(0.5)
+    mix_voices_block16(voices, out_l.as_mut_slice(), out_r.as_mut_slice(), 0.5, 0.25)
+    # out_l[0] = 1.0, out_l[8] = 1.0 + 2.0*0.5 = 2.0, out_r[i] = 0.5 + 2.0*0.25 = 1.0
+    assert(out_l[0] == 1.0)
+    assert(out_l[8] == 2.0)
+    assert(out_r[31] == 1.0)
+
+    # --- Test A.2: 128B limiter ---
+    mut lim_out = Vec[f32]()
+    loop i in 0..32:
+        lim_out.push(0.0)
+    limiter_block32(out_l.as_slice(), lim_out.as_mut_slice(), 2.0, -2.5)
+    # lim_out[0] = clamp(1.0*2 - 2.5, -1, 1) = -0.5; lim_out[8] = clamp(2.0*2 - 2.5, -1, 1) = 1.0
+    assert(lim_out[0] == -0.5)
+    assert(lim_out[8] == 1.0)
+
+    # --- Test A.3: FFT butterfly ---
+    mut ar = Vec[f32]()
+    mut ai = Vec[f32]()
+    mut br = Vec[f32]()
+    mut bi = Vec[f32]()
+    mut fr = Vec[f32]()
+    mut fi = Vec[f32]()
+    loop i in 0..16:
+        ar.push(1.0)
+        ai.push(2.0)
+        br.push(3.0)
+        bi.push(4.0)
+        fr.push(0.0)
+        fi.push(0.0)
+    # wr = 0.0, wi = 1.0 => t_r = -4.0, t_i = 3.0 => out_r = -3.0, out_i = 5.0
+    fft_butterfly_block16(
+        ar.as_slice(), ai.as_slice(), br.as_slice(), bi.as_slice(),
+        fr.as_mut_slice(), fi.as_mut_slice(), 0.0, 1.0,
+    )
+    assert(fr[0] == -3.0)
+    assert(fi[0] == 5.0)
+    assert(fr[15] == -3.0)
+    assert(fi[15] == 5.0)
+
+    # --- Test B.1: UTF-8 validation ---
+    # Valid: "Hi" + U+00E9 (C3 A9) + U+4E2D (E4 B8 AD) + U+1F600 (F0 9F 98 80)
+    mut valid_utf8 = Vec[u8]()
+    valid_utf8.push(0x48)
+    valid_utf8.push(0x69)
+    valid_utf8.push(0xC3)
+    valid_utf8.push(0xA9)
+    valid_utf8.push(0xE4)
+    valid_utf8.push(0xB8)
+    valid_utf8.push(0xAD)
+    valid_utf8.push(0xF0)
+    valid_utf8.push(0x9F)
+    valid_utf8.push(0x98)
+    valid_utf8.push(0x80)
+    assert(validate_utf8_safe(valid_utf8.as_slice()))
+
+    # Invalid: UTF-16 surrogate U+D800 (ED A0 80)
+    mut bad_surrogate = Vec[u8]()
+    bad_surrogate.push(0xED)
+    bad_surrogate.push(0xA0)
+    bad_surrogate.push(0x80)
+    assert(!validate_utf8_safe(bad_surrogate.as_slice()))
+
+    # Invalid: overlong 2-byte NUL (C0 80)
+    mut bad_overlong = Vec[u8]()
+    bad_overlong.push(0xC0)
+    bad_overlong.push(0x80)
+    assert(!validate_utf8_safe(bad_overlong.as_slice()))
+
+    # --- Test B.2: 32B XOR mask ---
+    mut raw = Vec[u8]()
+    mut masked = Vec[u8]()
+    loop i in 0..32:
+        raw.push(i as u8)
+        masked.push(0)
+    xor_mask_block32(raw.as_slice(), masked.as_mut_slice(), 0x5A)
+    assert(masked[0] == 0x5A)
+    assert(masked[15] == (15 ^ 0x5A))
+
+    # --- Test B.3: PNG Sub unfilter ---
+    mut sub_in = Vec[u8]()
+    mut sub_out = Vec[u8]()
+    sub_in.push(10)
+    sub_in.push(5)
+    sub_in.push(250)
+    sub_in.push(10)
+    loop i in 0..4:
+        sub_out.push(0)
+    png_unfilter_sub(sub_in.as_slice(), sub_out.as_mut_slice())
+    assert(sub_out[0] == 10)
+    assert(sub_out[1] == 15)
+    assert(sub_out[2] == 9)
+    assert(sub_out[3] == 19)
+    return 100
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("run Audio DSP + UTF-8 stress test"),
+        100
+    );
+}
+
+
+
+
+
 
