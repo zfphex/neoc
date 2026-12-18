@@ -1,41 +1,26 @@
 # ==============================================================================
 # NeoUI: Single-Threaded, L1-Tiled, SIMD-Accelerated Immediate Mode UI Library
-# Strict 0xAARRGGBB colors, homogeneous POD primitive tables, Box4 SIMD clips,
-# flow/place/scroll layout, z-depth sorting, u32 tile hashes, 128-bit row dirty
-# masks, and 64x16 L1-resident tile rasterizer.
+# Strict 0xAARRGGBB colors, single-pass flow/place/scroll layout, clipped
+# hit-testing, z-depth sorting, and dirty-tile SIMD rasterization (`ui_render`).
 # ==============================================================================
 
 use math
 use window
 use font
 use font_renderer
+use ui_render
 
 # ------------------------------------------------------------------------------
-# 1. Constants, Color Helpers, Geometry & Style PODs
+# 1. Constants, Enums, Color Helpers & Geometry
 # ------------------------------------------------------------------------------
 
-const TILE_W: i32 = 64
-const TILE_H: i32 = 32
-const TILE_W_SHIFT: i32 = 6
-const TILE_H_SHIFT: i32 = 5
-const TILE_PIXELS: i32 = 2048
-
-const CMD_RECT: u32 = 0
-const CMD_CIRCLE: u32 = 1
-const CMD_TRI: u32 = 2
-const CMD_TEXT: u32 = 3
-const CMD_IDX_MASK: u32 = 0x3FFFFFFF
-
-const HASH_PRIME: u32 = 0x9E3779B1
-
-# Size convention (non-negative i32 logical pixels + explicit fill flags):
+# Size convention (logical pixels + explicit fill flags):
 #   fill_w / fill_h / fill_wh => fill remaining space on that axis
 #   w / h / wh > 0            => fixed pixels
+#   w / h / wh < 0            => fill remaining space minus |size| (FillMinus)
 #   0 (default)               => auto / fit content
 
-const MAX_DEPTH: i32 = 16
 const MAX_ANIM_SLOTS: i32 = 256
-
 const RUBBER_BAND_STIFFNESS: f32 = 20.0
 const RELEASE_AMPLITUDE: f32 = 0.31
 const RELEASE_PERIOD: f32 = 1.6
@@ -153,6 +138,25 @@ fn Rect.with_h(r: Rect, h: i32) -> Rect:
 fn Rect.inset(r: Rect, pl: i32, pt: i32, pr: i32, pb: i32) -> Rect:
     return Rect(r.x + pl, r.y + pt, max(0, r.w - pl - pr), max(0, r.h - pt - pb))
 
+fn Rect.split_h(r: Rect, size: i32) -> (Rect, Rect):
+    w = select(size < 0, max(0, r.w + size), min(r.w, size))
+    return Rect(r.x, r.y, w, r.h), Rect(r.x + w, r.y, max(0, r.w - w), r.h)
+
+fn Rect.split_v(r: Rect, size: i32) -> (Rect, Rect):
+    h = select(size < 0, max(0, r.h + size), min(r.h, size))
+    return Rect(r.x, r.y, r.w, h), Rect(r.x, r.y + h, r.w, max(0, r.h - h))
+
+fn Rect.split_h3(r: Rect, w0: f32, w1: f32, w2: f32) -> (Rect, Rect, Rect):
+    a_w = ((r.w as f32) * w0) as i32
+    b_w = ((r.w as f32) * w1) as i32
+    c_w = max(0, r.w - a_w - b_w)
+    return Rect(r.x, r.y, a_w, r.h), Rect(r.x + a_w, r.y, b_w, r.h), Rect(
+        r.x + a_w + b_w,
+        r.y,
+        c_w,
+        r.h,
+    )
+
 # Packed SIMD MinMax: (x0, y0, -x1, -y1) -> scissor intersection is 1 SIMD max()
 @simd
 struct Box4:
@@ -168,6 +172,10 @@ fn Box4.from_rect(x: f32, y: f32, w: f32, h: f32) -> Box4:
 @inline
 fn Box4.intersect(a: Box4, b: Box4) -> Box4:
     return max(a, b)
+
+# ------------------------------------------------------------------------------
+# 2. Interaction, Scroll & Style Types
+# ------------------------------------------------------------------------------
 
 struct State:
     clicked: bool = false
@@ -218,16 +226,17 @@ struct Scroll:
     anchor_y: f32 = 0.0
     max_scroll: f32 = 0.0
     content_height: f32 = 0.0
+    slot: i32 = -1
 
 struct VirtualRange:
     first: u64 = 0
     end: u64 = 0
     sub_off: f32 = 0.0
 
-fn virtual_list_range(scroll: Scroll, count: u64, row_h: f32, viewport_h: f32) -> VirtualRange:
+fn Scroll.virtual_range(s: Scroll, count: u64, row_h: f32, viewport_h: f32) -> VirtualRange:
     if count == 0 || row_h <= 0.0:
         return VirtualRange(first: 0, end: 0, sub_off: 0.0)
-    mut off = scroll.offset + scroll.stretch
+    mut off = s.offset + s.stretch
     if off < 0.0:
         off = 0.0
     first = (off / row_h) as u64
@@ -240,12 +249,11 @@ fn virtual_list_range(scroll: Scroll, count: u64, row_h: f32, viewport_h: f32) -
         end = count
     return VirtualRange(first: first, end: end, sub_off: sub_off)
 
-fn scroll_sync(ui: Ui, mut s: Scroll):
-    s.max_scroll = ui.last_scroll.max_scroll
-    s.content_height = ui.last_scroll.content_height
-
-fn scroll_jump(mut s: Scroll, offset: f32):
-    s.offset = offset.clamp(0.0, max(0.0, s.max_scroll))
+fn Scroll.jump(mut s: Scroll, offset: f32):
+    s.offset = if s.max_scroll > 0.0:
+        offset.clamp(0.0, s.max_scroll)
+    else:
+        max(0.0, offset)
     s.stretch = 0.0
     s.velocity = 0.0
     s.gesture = ScrollGesture.Idle
@@ -346,7 +354,6 @@ struct TextStyle:
     fg: u32 = 0xFFEDE9E5
     hover_fg: u32 = 0
     selected_fg: u32 = 0
-    font_scale: i32 = 1
     font_size: f32 = 0.0
     bg: u32 = 0
     rad: i32 = 0
@@ -368,6 +375,7 @@ struct CircleStyle:
     fill_w: bool = false
     fill_h: bool = false
     fill_wh: bool = false
+    bounds: Rect = Rect(..default)
     depth: u8 = 0
     bg: u32 = 0
     hover: u32 = 0
@@ -406,6 +414,10 @@ fn font_config() -> FontConfig:
     set ..FontConfig as config
     return config
 
+# ------------------------------------------------------------------------------
+# 3. Internal Frame, TextLine & Animation Slots
+# ------------------------------------------------------------------------------
+
 struct Frame:
     rect_idx: i32 = -1
     r_start: u32 = 0
@@ -442,8 +454,15 @@ struct Frame:
     selected_border: u32 = 0
     is_selected: bool = false
     scroll_y: i32 = 0
+    scroll_slot: i32 = -1
     is_scroll: bool = false
     is_clip_only: bool = false
+
+struct TextLine:
+    start: u64
+    end: u64
+    width: f32
+    hash: u64
 
 struct AnimSlot:
     id: u64 = 0
@@ -454,125 +473,11 @@ struct AnimSlot:
     duration: f32 = 0.0
 
 # ------------------------------------------------------------------------------
-# 2. Homogeneous POD Primitive Tables (Pure SIMD SoA)
-# ------------------------------------------------------------------------------
-
-struct GradCmd:
-    stop_count: u8 = 0
-    s0_pos: f32 = 0.0
-    s1_pos: f32 = 1.0
-    s2_pos: f32 = 1.0
-    s3_pos: f32 = 1.0
-    s4_pos: f32 = 1.0
-    s0_col: u32 = 0
-    s1_col: u32 = 0
-    s2_col: u32 = 0
-    s3_col: u32 = 0
-    s4_col: u32 = 0
-
-struct RectCmd:
-    x0: f32 = 0.0
-    y0: f32 = 0.0
-    x1: f32 = 0.0
-    y1: f32 = 0.0
-    cx0: f32 = 0.0
-    cy0: f32 = 0.0
-    cx1: f32 = 10000.0
-    cy1: f32 = 10000.0
-    color: u32 = 0
-    grad_idx: i32 = -1
-    radius: f32 = 0.0
-    border_thickness: f32 = 0.0
-    border_color: u32 = 0
-    border_sides: u8 = 0
-    # Prepared screen-space fields (written by `prep_rects_simd`)
-    px0: i32 = 0
-    py0: i32 = 0
-    px1: i32 = 0
-    py1: i32 = 0
-    pradius: f32 = 0.0
-    pborder: f32 = 0.0
-    vx0: i32 = 0
-    vy0: i32 = 0
-    vx1: i32 = 0
-    vy1: i32 = 0
-
-struct CircleCmd:
-    cx: f32 = 0.0
-    cy: f32 = 0.0
-    r: f32 = 0.0
-    cx0: f32 = 0.0
-    cy0: f32 = 0.0
-    cx1: f32 = 10000.0
-    cy1: f32 = 10000.0
-    color: u32 = 0
-    # Prepared screen-space fields (written by `prep_circles_simd`)
-    scx: f32 = 0.0
-    scy: f32 = 0.0
-    sr: f32 = 0.0
-    vx0: i32 = 0
-    vy0: i32 = 0
-    vx1: i32 = 0
-    vy1: i32 = 0
-
-struct TriCmd:
-    ax: f32 = 0.0
-    ay: f32 = 0.0
-    bx: f32 = 0.0
-    by: f32 = 0.0
-    cx: f32 = 0.0
-    cy: f32 = 0.0
-    clip_x0: f32 = 0.0
-    clip_y0: f32 = 0.0
-    clip_x1: f32 = 10000.0
-    clip_y1: f32 = 10000.0
-    color: u32 = 0
-    # Prepared screen-space Pineda edge equations (written by `prep_tris_simd`)
-    e0_origin: f32 = 0.0
-    e1_origin: f32 = 0.0
-    e2_origin: f32 = 0.0
-    dx0: f32 = 0.0
-    dy0: f32 = 0.0
-    dx1: f32 = 0.0
-    dy1: f32 = 0.0
-    dx2: f32 = 0.0
-    dy2: f32 = 0.0
-    vx0: i32 = 0
-    vy0: i32 = 0
-    vx1: i32 = 0
-    vy1: i32 = 0
-
-struct TextRunCmd:
-    x: f32 = 0.0
-    y: f32 = 0.0
-    w: f32 = 0.0
-    line_h: f32 = 13.0
-    cx0: f32 = 0.0
-    cy0: f32 = 0.0
-    cx1: f32 = 10000.0
-    cy1: f32 = 10000.0
-    px_size: f32 = 13.0
-    color: u32 = 0xFFFFFFFF
-    txt: str = ""
-    str_hash: u32 = 0
-    # Prepared screen-space fields (written by `prep_texts_simd`)
-    vx0: i32 = 0
-    vy0: i32 = 0
-    vx1: i32 = 0
-    vy1: i32 = 0
-
-struct TextLine:
-    start: u64
-    end: u64
-    width: f32
-    hash: u64
-
-# ------------------------------------------------------------------------------
-# 4. Ui Context & Input / Animation / Scroll State
+# 4. Ui Context & Lifecycle
 # ------------------------------------------------------------------------------
 
 @drop(ui_destroy)
-@scope_exit(pop)
+@scope_exit(ui_pop)
 struct Ui:
     window: Window
     cache: RenderCache
@@ -626,6 +531,8 @@ struct Ui:
     double_click_active: bool = false
     scroll_dy: i32 = 0
     scroll_events: Vec[ScrollEvent]
+    scroll_max: Vec[f32]
+    scroll_content_h: Vec[f32]
     last: State = State(..default)
     last_scroll: ScrollState = ScrollState(..default)
     hit_rects: Vec[Rect]
@@ -650,7 +557,18 @@ fn apply_font_config(mut ui: Ui):
     ui.font_renderer.gamma_correct = ui.font_config.gamma_correct
     ui.font_renderer.contrast = ui.font_config.contrast
 
-fn ui_create_with_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
+fn clear_tw_cache(mut ui: Ui):
+    loop i in 0..256:
+        ui.tw_keys[i] = 0
+
+fn ui_destroy(mut ui: Ui):
+    if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
+        font_destroy(ui.font_renderer.font)
+    ui.has_font = false
+    ui.owns_font = false
+    ui.font_renderer = font_renderer_empty()
+
+fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
     frames: [Frame, 32] = splat(Frame(..default))
     anims: [AnimSlot, 256] = splat(AnimSlot(..default))
     tw_keys: [u64, 256] = splat(0)
@@ -659,7 +577,7 @@ fn ui_create_with_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
     now = clock_seconds()
     mut ui = Ui(
         window: win,
-        cache: render_cache_create(0),
+        cache: RenderCache.new(0),
         rects: Table[RectCmd](cap: 256),
         grads: Vec[GradCmd](),
         circles: Table[CircleCmd](cap: 64),
@@ -677,6 +595,8 @@ fn ui_create_with_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         win_scale: 1,
         last_time: now,
         scroll_events: Vec[ScrollEvent](),
+        scroll_max: Vec[f32](),
+        scroll_content_h: Vec[f32](),
         hit_rects: Vec[Rect](),
         anims: anims,
         tw_keys: tw_keys,
@@ -685,31 +605,20 @@ fn ui_create_with_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         font_renderer: font_renderer_empty(),
         ..default
     )
-    load_system_font(ui)
+    ui.load_system_font()
     if ui.window.handle != 0:
         begin_frame_from_window(ui)
     return ui
 
 @requires(offthread)
-fn ui_create(title: str, width: i32, height: i32) -> Ui:
+fn Ui.create(title: str, width: i32, height: i32) -> Ui:
     win = window_create(title, width, height)
-    return ui_create_with_window(win, width, height)
+    return Ui.from_window(win, width, height)
 
-fn ui_create_headless(win_w: i32, win_h: i32) -> Ui:
-    return ui_create_with_window(Window(handle: 0), win_w, win_h)
+fn Ui.headless(win_w: i32, win_h: i32) -> Ui:
+    return Ui.from_window(Window(handle: 0), win_w, win_h)
 
-fn ui_destroy(mut ui: Ui):
-    if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
-        font_destroy(ui.font_renderer.font)
-    ui.has_font = false
-    ui.owns_font = false
-    ui.font_renderer = font_renderer_empty()
-
-fn clear_tw_cache(mut ui: Ui):
-    loop i in 0..256:
-        ui.tw_keys[i] = 0
-
-fn set_font(mut ui: Ui, f: Font):
+fn Ui.set_font(mut ui: Ui, f: Font):
     if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
         font_destroy(ui.font_renderer.font)
     clear_tw_cache(ui)
@@ -723,7 +632,7 @@ fn set_font(mut ui: Ui, f: Font):
         ui.has_font = false
         ui.owns_font = false
 
-fn load_font(mut ui: Ui, path: str) -> bool:
+fn Ui.load_font(mut ui: Ui, path: str) -> bool:
     f = font_load(path)
     if !font_is_valid(f):
         return false
@@ -736,7 +645,7 @@ fn load_font(mut ui: Ui, path: str) -> bool:
     apply_font_config(ui)
     return true
 
-fn load_system_font(mut ui: Ui) -> bool:
+fn Ui.load_system_font(mut ui: Ui) -> bool:
     f = font_load_default_system()
     if !font_is_valid(f):
         return false
@@ -749,42 +658,37 @@ fn load_system_font(mut ui: Ui) -> bool:
     apply_font_config(ui)
     return true
 
-fn set_font_config(mut ui: Ui, cfg: FontConfig):
+fn Ui.set_font_config(mut ui: Ui, cfg: FontConfig):
     ui.font_config = cfg
     if ui.has_font:
         apply_font_config(ui)
 
-fn set_subpixel_layout(mut ui: Ui, layout: SubpixelLayout):
+fn Ui.set_subpixel_layout(mut ui: Ui, layout: SubpixelLayout):
     ui.font_config.subpixel_layout = layout
     if ui.has_font:
         ui.font_renderer.subpixel_mode = layout as i32
 
-fn set_gamma_correct(mut ui: Ui, enabled: bool):
+fn Ui.set_gamma_correct(mut ui: Ui, enabled: bool):
     ui.font_config.gamma_correct = enabled
     if ui.has_font:
         ui.font_renderer.gamma_correct = enabled
 
-fn set_font_contrast(mut ui: Ui, contrast: f32):
+fn Ui.set_font_contrast(mut ui: Ui, contrast: f32):
     ui.font_config.contrast = contrast.clamp(0.0, 1.0)
     if ui.has_font:
         ui.font_renderer.contrast = ui.font_config.contrast
 
-fn set_base_font_size(mut ui: Ui, size: f32):
+fn Ui.set_base_font_size(mut ui: Ui, size: f32):
     ui.font_config.base_size = max(6.0, size)
 
-fn invalidate(mut ui: Ui):
+fn Ui.invalidate(mut ui: Ui):
     ui.cache.force_full = true
 
-fn set_debug_damage(mut ui: Ui, on: bool):
+fn Ui.set_debug_damage(mut ui: Ui, on: bool):
     ui.debug_damage = on
     ui.cache.force_full = true
     if !on:
         ui.cache.tile_heat.clear()
-
-@inline
-fn font_scale_to_px(ui: Ui, font_scale: i32) -> f32:
-    s = max(1, font_scale)
-    return ui.font_config.base_size + ((s - 1) as f32) * 7.0
 
 @inline
 fn measure_text_width_h(mut ui: Ui, txt: str, px_size: f32, sh: u64) -> f32:
@@ -802,18 +706,18 @@ fn measure_text_width_h(mut ui: Ui, txt: str, px_size: f32, sh: u64) -> f32:
     ui.tw_vals[slot] = w
     return w
 
-fn measure_text_width(mut ui: Ui, txt: str, px_size: f32) -> f32:
+fn Ui.measure_text_width(mut ui: Ui, txt: str, px_size: f32) -> f32:
     if !ui.has_font || (txt.len as i32) <= 0:
         return 0.0
     return measure_text_width_h(ui, txt, px_size, txt.hash())
 
 @inline
-fn measure_text_height(ui: Ui, px_size: f32) -> f32:
+fn Ui.measure_text_height(ui: Ui, px_size: f32) -> f32:
     if !ui.has_font:
         return 0.0
     return font_line_height(ui.font_renderer, px_size)
 
-fn ui_begin(
+fn Ui.begin_raw(
     mut ui: Ui,
     win_w: i32,
     win_h: i32,
@@ -917,8 +821,7 @@ fn begin_frame_from_window(mut ui: Ui):
     ui.win_scale = max(1, fi.scale)
     if fi.scaled_w != ui.cache.width || fi.scaled_h != ui.cache.height:
         ui.cache.force_full = true
-    ui_begin(
-        ui,
+    ui.begin_raw(
         fi.width,
         fi.height,
         fi.mouse_x as f32,
@@ -948,7 +851,7 @@ fn ensure_frame(mut ui: Ui):
         begin_frame_from_window(ui)
 
 # ------------------------------------------------------------------------------
-# 5. Low-Level Primitive Emission (Fallback / Custom Painting)
+# 5. Internal Primitive Emission & Custom-Widget Painting (`Ui.paint_*`)
 # ------------------------------------------------------------------------------
 
 @inline
@@ -970,12 +873,19 @@ fn emit_draw_cmd(mut ui: Ui, tag: u32, z: u8):
     if z > ui.max_depth:
         ui.max_depth = z
 
-fn push_rect(mut ui: Ui, rx: f32, ry: f32, rw: f32, rh: f32, color: u32, rad: f32) -> i32:
-    set:
-        border_thickness: f32 = 0.0
-        border_color: u32 = 0
-        border_sides: BorderSide = BorderSide.All
-        depth: u8 = 0
+fn push_rect(
+    mut ui: Ui,
+    rx: f32,
+    ry: f32,
+    rw: f32,
+    rh: f32,
+    color: u32,
+    rad: f32,
+    border_thickness: f32,
+    border_color: u32,
+    border_sides: BorderSide,
+    depth: u8,
+) -> i32:
     z = select(depth > 0, depth, current_depth(ui))
     c = current_clip(ui)
     r_idx = ui.rects.push(
@@ -999,9 +909,9 @@ fn push_rect(mut ui: Ui, rx: f32, ry: f32, rw: f32, rh: f32, color: u32, rad: f3
     emit_draw_cmd(ui, (CMD_RECT << 30) | r_idx, z)
     return r_idx as i32
 
-fn push_circle(mut ui: Ui, cx: f32, cy: f32, r: f32, color: u32) -> i32:
+fn push_circle(mut ui: Ui, cx: f32, cy: f32, r: f32, color: u32):
     if color_alpha(color) == 0 || r <= 0.0:
-        return -1
+        return
     z = current_depth(ui)
     c = current_clip(ui)
     c_idx = ui.circles.push(
@@ -1018,11 +928,10 @@ fn push_circle(mut ui: Ui, cx: f32, cy: f32, r: f32, color: u32) -> i32:
         )
     )
     emit_draw_cmd(ui, (CMD_CIRCLE << 30) | c_idx, z)
-    return c_idx as i32
 
-fn push_tri(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: u32) -> i32:
+fn push_tri(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: u32):
     if color_alpha(color) == 0:
-        return -1
+        return
     z = current_depth(ui)
     c = current_clip(ui)
     t_idx = ui.tris.push(
@@ -1042,7 +951,6 @@ fn push_tri(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, co
         )
     )
     emit_draw_cmd(ui, (CMD_TRI << 30) | t_idx, z)
-    return t_idx as i32
 
 fn push_text_px_wh(
     mut ui: Ui,
@@ -1093,23 +1001,43 @@ fn push_text_px_wh(
     )
     emit_draw_cmd(ui, (CMD_TEXT << 30) | t_idx, z)
 
-fn push_text_px_w(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, px_size: f32, tw_hint: f32):
-    push_text_px_wh(ui, tx, ty, txt, color, px_size, tw_hint, 0)
+# Custom-widget painting escape hatches (clipped to current container)
 
-fn push_text_px(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, px_size: f32):
-    push_text_px_w(ui, tx, ty, txt, color, px_size, 0.0)
-
-fn push_text(mut ui: Ui, tx: f32, ty: f32, txt: str, color: u32, font_scale: i32):
-    push_text_px(ui, tx, ty, txt, color, font_scale_to_px(ui, font_scale))
-
-fn paint_rect(mut ui: Ui, r: Rect):
+fn Ui.paint_rect(mut ui: Ui, r: Rect):
     set ..PaintProps as style
     bt = select(color_alpha(style.border) > 0, style.border_thickness as f32, 0.0)
-    push_rect(ui, r.x as f32, r.y as f32, r.w as f32, r.h as f32, style.bg, style.rad as f32)
-        .border_thickness(bt).border_color(style.border).border_sides(style.border_sides)
-        .depth(style.depth)
+    _ = push_rect(
+        ui,
+        r.x as f32,
+        r.y as f32,
+        r.w as f32,
+        r.h as f32,
+        style.bg,
+        style.rad as f32,
+        bt,
+        style.border,
+        style.border_sides,
+        style.depth,
+    )
 
-fn paint_circle(mut ui: Ui, r: Rect, color: u32):
+fn Ui.paint_rect_f(mut ui: Ui, x: f32, y: f32, w: f32, h: f32):
+    set ..PaintProps as style
+    bt = select(color_alpha(style.border) > 0, style.border_thickness as f32, 0.0)
+    _ = push_rect(
+        ui,
+        x,
+        y,
+        w,
+        h,
+        style.bg,
+        style.rad as f32,
+        bt,
+        style.border,
+        style.border_sides,
+        style.depth,
+    )
+
+fn Ui.paint_circle(mut ui: Ui, r: Rect, color: u32):
     rad = (min(r.w, r.h) as f32) * 0.5
     push_circle(
         ui,
@@ -1119,8 +1047,59 @@ fn paint_circle(mut ui: Ui, r: Rect, color: u32):
         color,
     )
 
-fn paint_triangle(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: u32):
+fn Ui.paint_circle_at(mut ui: Ui, cx: f32, cy: f32, r: f32, color: u32):
+    push_circle(ui, cx, cy, r, color)
+
+fn Ui.paint_triangle(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: u32):
     push_tri(ui, ax, ay, bx, by, cx, cy, color)
+
+fn Ui.paint_text(mut ui: Ui, x: f32, y: f32, txt: str, color: u32, px_size: f32):
+    push_text_px_wh(ui, x, y, txt, color, px_size, 0.0, 0)
+
+fn Ui.paint_gradient(mut ui: Ui, r: Rect, stops: [(f32, u32)]):
+    n = stops.len as i32
+    if n < 2:
+        return
+    sc = min(n, 5)
+    mut cmd = GradCmd(stop_count: sc as u8, ..default)
+    p0, c0 = stops[0]
+    p1, c1 = stops[1]
+    cmd.s0_pos = p0
+    cmd.s0_col = c0
+    cmd.s1_pos = p1
+    cmd.s1_col = c1
+    if sc >= 3:
+        p2, c2 = stops[2]
+        cmd.s2_pos = p2
+        cmd.s2_col = c2
+    if sc >= 4:
+        p3, c3 = stops[3]
+        cmd.s3_pos = p3
+        cmd.s3_col = c3
+    if sc >= 5:
+        p4, c4 = stops[4]
+        cmd.s4_pos = p4
+        cmd.s4_col = c4
+
+    z = current_depth(ui)
+    c = current_clip(ui)
+    g_idx = ui.grads.len as i32
+    ui.grads.push(cmd)
+    r_idx = ui.rects.push(
+        RectCmd(
+            x0: r.x as f32,
+            y0: r.y as f32,
+            x1: (r.x + r.w) as f32,
+            y1: (r.y + r.h) as f32,
+            cx0: c.x0,
+            cy0: c.y0,
+            cx1: -c.nx1,
+            cy1: -c.ny1,
+            grad_idx: g_idx,
+            ..default
+        )
+    )
+    emit_draw_cmd(ui, (CMD_RECT << 30) | r_idx, z)
 
 # ------------------------------------------------------------------------------
 # 6. Clipped Hit-Testing & Drag Helpers
@@ -1212,36 +1191,34 @@ fn rect_state_inner(mut ui: Ui, b: Rect, inner: Rect) -> State:
     )
 
 @inline
-fn rect_state(mut ui: Ui, b: Rect) -> State:
+fn Ui.hit(mut ui: Ui, b: Rect) -> State:
     return rect_state_inner(ui, b, b)
 
 @inline
-fn hovered(ui: Ui, r: Rect) -> bool:
+fn Ui.hovered(ui: Ui, r: Rect) -> bool:
     return point_in_clipped(ui, ui.mouse_x, ui.mouse_y, r)
 
 @inline
-fn dragged(ui: Ui, r: Rect) -> bool:
+fn Ui.dragged(ui: Ui, r: Rect) -> bool:
     return (ui.mouse_down && ui.has_drag_start
         && point_in_clipped(ui, ui.drag_start_x, ui.drag_start_y, r))
 
 @inline
-fn released_in(ui: Ui, r: Rect) -> bool:
+fn Ui.released_in(ui: Ui, r: Rect) -> bool:
     return ui.mouse_released && point_in_clipped(ui, ui.mouse_x, ui.mouse_y, r)
 
-# Returns -1.0 when not dragging; 0.0..=1.0 while dragging horizontally inside r
-fn drag_percentage_x(ui: Ui, r: Rect) -> f32:
-    if !dragged(ui, r) || r.w <= 0:
-        return -1.0
-    return ((ui.mouse_x - (r.x as f32)) / (r.w as f32)).clamp(0.0, 1.0)
+fn Ui.drag_percentage_x(ui: Ui, r: Rect) -> Option[f32]:
+    if !ui.dragged(r) || r.w <= 0:
+        return None
+    return Some(((ui.mouse_x - (r.x as f32)) / (r.w as f32)).clamp(0.0, 1.0))
 
-# Returns -1.0 when not dragging; 0.0..=1.0 while dragging vertically inside r
-fn drag_percentage_y(ui: Ui, r: Rect) -> f32:
-    if !dragged(ui, r) || r.h <= 0:
-        return -1.0
-    return ((ui.mouse_y - (r.y as f32)) / (r.h as f32)).clamp(0.0, 1.0)
+fn Ui.drag_percentage_y(ui: Ui, r: Rect) -> Option[f32]:
+    if !ui.dragged(r) || r.h <= 0:
+        return None
+    return Some(((ui.mouse_y - (r.y as f32)) / (r.h as f32)).clamp(0.0, 1.0))
 
 # ------------------------------------------------------------------------------
-# 7. Layout Resolution, Splits & Scoped Containers (flow_* / place_* / scroll)
+# 7. Layout Resolution, Splits & Scoped Containers (`flow_*` / `place_*` / `scroll`)
 # ------------------------------------------------------------------------------
 
 @inline
@@ -1256,11 +1233,13 @@ fn resolve_edges(all: i32, axis: i32, edge: i32) -> i32:
 fn resolve_dim(req: i32, fill: bool, avail: i32, intrinsic: i32) -> i32:
     if fill:
         return max(0, avail)
+    if req < 0:
+        return max(0, avail + req)
     if req > 0:
         return req
     return intrinsic
 
-fn current_frame_bounds(ui: Ui) -> Rect:
+fn Ui.current_frame_bounds(ui: Ui) -> Rect:
     if ui.depth <= 0:
         return Rect(0, 0, ui.win_w, ui.win_h)
     with ui.frames[ui.depth - 1] as f:
@@ -1283,38 +1262,19 @@ fn current_frame_bounds(ui: Ui) -> Rect:
             rem_h = max(0, f.cursor_y - inner_y)
             return Rect(inner_x, inner_y, inner_w, rem_h)
 
-fn Rect.split_h(r: Rect, size: i32) -> (Rect, Rect):
-    w = select(size < 0, max(0, r.w + size), min(r.w, size))
-    return Rect(r.x, r.y, w, r.h), Rect(r.x + w, r.y, max(0, r.w - w), r.h)
-
-fn Rect.split_v(r: Rect, size: i32) -> (Rect, Rect):
-    h = select(size < 0, max(0, r.h + size), min(r.h, size))
-    return Rect(r.x, r.y, r.w, h), Rect(r.x, r.y + h, r.w, max(0, r.h - h))
-
 fn Ui.split_h(ui: Ui, size: i32) -> (Rect, Rect):
-    return Rect.split_h(current_frame_bounds(ui), size)
+    return ui.current_frame_bounds().split_h(size)
 
 fn Ui.split_v(ui: Ui, size: i32) -> (Rect, Rect):
-    return Rect.split_v(current_frame_bounds(ui), size)
+    return ui.current_frame_bounds().split_v(size)
 
 @inline
-fn rem_w(ui: Ui) -> i32:
-    return current_frame_bounds(ui).w
+fn Ui.rem_w(ui: Ui) -> i32:
+    return ui.current_frame_bounds().w
 
 @inline
-fn rem_h(ui: Ui) -> i32:
-    return current_frame_bounds(ui).h
-
-fn split_hs3(r: Rect, w0: f32, w1: f32, w2: f32) -> (Rect, Rect, Rect):
-    a_w = ((r.w as f32) * w0) as i32
-    b_w = ((r.w as f32) * w1) as i32
-    c_w = max(0, r.w - a_w - b_w)
-    return Rect(r.x, r.y, a_w, r.h), Rect(r.x + a_w, r.y, b_w, r.h), Rect(
-        r.x + a_w + b_w,
-        r.y,
-        c_w,
-        r.h,
-    )
+fn Ui.rem_h(ui: Ui) -> i32:
+    return ui.current_frame_bounds().h
 
 fn advance_frame(mut ui: Ui, w: i32, h: i32, extra: i32):
     if ui.depth <= 0:
@@ -1448,7 +1408,7 @@ fn center_row_primitives(
             dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
             ui.texts.y[k] += dy
 
-fn pop(mut ui: Ui):
+fn ui_pop(mut ui: Ui):
     if ui.depth <= 0:
         return
 
@@ -1487,7 +1447,6 @@ fn pop(mut ui: Ui):
     paint_x1 = f_x + final_w + f_mr
     paint_y1 = f_y + final_h + f_mb
 
-    # Fallback vertical centering only when horizontal container had auto height
     if !is_vert && f_h == 0 && anchor_y(ui.frames[d].align) == Align.Center:
         center_row_primitives(
             ui,
@@ -1498,7 +1457,6 @@ fn pop(mut ui: Ui):
             fitted_h as f32,
         )
 
-    # Clipped interaction on finalized bounds (in parent clip space)
     outer_b = Rect(paint_x0, paint_y0, max(0, paint_x1 - paint_x0), max(0, paint_y1 - paint_y0))
     inner_b = Rect(f_x, f_y, final_w, final_h).inset(f_pl, f_pt, f_pr, f_pb)
     st = rect_state_inner(ui, outer_b, inner_b)
@@ -1528,7 +1486,6 @@ fn pop(mut ui: Ui):
             if ui.rects.border_thickness[r_idx] <= 0.0:
                 ui.rects.border_thickness[r_idx] = 1.0
 
-    # Expose ui.last_scroll for caller-owned Scroll sync
     if ui.frames[d].is_scroll:
         inner_h = max(0, final_h - f_pt - f_pb) as f32
         fitted_hf = fitted_h as f32
@@ -1547,6 +1504,10 @@ fn pop(mut ui: Ui):
             scrolled: ev_cnt > 0 && st.hovered,
             direction: dir,
         )
+        slot = ui.frames[d].scroll_slot
+        if slot >= 0 && slot < (ui.scroll_max.len as i32):
+            ui.scroll_max[slot] = max_s
+            ui.scroll_content_h[slot] = fitted_hf
 
     if ui.depth > 0 && ui.frames[d].advances_parent:
         parent_gap = ui.frames[ui.depth - 1].gap
@@ -1559,7 +1520,8 @@ fn push_container(
     advances_parent: bool,
     is_scroll: bool,
     scroll_y: i32,
-) -> i32:
+    scroll_slot: i32,
+):
     ensure_frame(ui)
     pl = resolve_edges(props.pad, props.padlr, props.padl)
     pr = resolve_edges(props.pad, props.padlr, props.padr)
@@ -1576,8 +1538,6 @@ fn push_container(
     exp_x = select(has_bounds, props.bounds.x, props.x)
     exp_y = select(has_bounds, props.bounds.y, props.y)
 
-    # Root flow containers without explicit bounds/size fill the window by default;
-    # scroll views also default to filling remaining parent bounds if size not given.
     fill_root = (ui.depth == 0 && !has_bounds && advances_parent && req_w == 0 && req_h == 0
         && !props.fill_w && !props.fill_h && !props.fill_wh)
     eff_fill_w = (props.fill_w || props.fill_wh || ((is_scroll || fill_root) && req_w == 0)
@@ -1625,7 +1585,11 @@ fn push_container(
             (rh + mt + mb) as f32,
             props.bg,
             props.rad as f32,
-        ).border_thickness(bt).border_color(props.border).border_sides(props.border_sides).depth(z)
+            bt,
+            props.border,
+            props.border_sides,
+            z,
+        )
 
     cx = select(flow == FlowDirection.Left, rx + rw - pr, rx + pl)
     cy = select(flow == FlowDirection.Up, ry + rh - pb, ry + pt - scroll_y)
@@ -1664,55 +1628,55 @@ fn push_container(
         selected_border: props.selected_border,
         is_selected: props.is_selected,
         scroll_y: scroll_y,
+        scroll_slot: scroll_slot,
         is_scroll: is_scroll,
         is_clip_only: false,
         ..default
     )
     ui.depth += 1
-    return idx
 
 @requires(with)
-fn flow_down(mut ui: Ui) -> i32:
+fn Ui.flow_down(mut ui: Ui):
     set ..FlowStyle as style
-    return push_container(ui, FlowDirection.Down, style, true, false, 0)
+    push_container(ui, FlowDirection.Down, style, true, false, 0, -1)
 
 @requires(with)
-fn flow_right(mut ui: Ui) -> i32:
+fn Ui.flow_right(mut ui: Ui):
     set ..FlowStyle as style
-    return push_container(ui, FlowDirection.Right, style, true, false, 0)
+    push_container(ui, FlowDirection.Right, style, true, false, 0, -1)
 
 @requires(with)
-fn flow_up(mut ui: Ui) -> i32:
+fn Ui.flow_up(mut ui: Ui):
     set ..FlowStyle as style
-    return push_container(ui, FlowDirection.Up, style, true, false, 0)
+    push_container(ui, FlowDirection.Up, style, true, false, 0, -1)
 
 @requires(with)
-fn flow_left(mut ui: Ui) -> i32:
+fn Ui.flow_left(mut ui: Ui):
     set ..FlowStyle as style
-    return push_container(ui, FlowDirection.Left, style, true, false, 0)
+    push_container(ui, FlowDirection.Left, style, true, false, 0, -1)
 
 @requires(with)
-fn place_down(mut ui: Ui) -> i32:
+fn Ui.place_down(mut ui: Ui):
     set ..FlowStyle as style
-    return push_container(ui, FlowDirection.Down, style, false, false, 0)
+    push_container(ui, FlowDirection.Down, style, false, false, 0, -1)
 
 @requires(with)
-fn place_right(mut ui: Ui) -> i32:
+fn Ui.place_right(mut ui: Ui):
     set ..FlowStyle as style
-    return push_container(ui, FlowDirection.Right, style, false, false, 0)
+    push_container(ui, FlowDirection.Right, style, false, false, 0, -1)
 
 @requires(with)
-fn place_up(mut ui: Ui) -> i32:
+fn Ui.place_up(mut ui: Ui):
     set ..FlowStyle as style
-    return push_container(ui, FlowDirection.Up, style, false, false, 0)
+    push_container(ui, FlowDirection.Up, style, false, false, 0, -1)
 
 @requires(with)
-fn place_left(mut ui: Ui) -> i32:
+fn Ui.place_left(mut ui: Ui):
     set ..FlowStyle as style
-    return push_container(ui, FlowDirection.Left, style, false, false, 0)
+    push_container(ui, FlowDirection.Left, style, false, false, 0, -1)
 
 @requires(with)
-fn clipped(mut ui: Ui, r: Rect) -> i32:
+fn Ui.clipped(mut ui: Ui, r: Rect):
     p_clip = current_clip(ui)
     clip = Box4.from_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32).intersect(p_clip)
     z = current_depth(ui)
@@ -1729,7 +1693,6 @@ fn clipped(mut ui: Ui, r: Rect) -> i32:
         ..default
     )
     ui.depth += 1
-    return -1
 
 fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
     max_s = max(0.0, s.max_scroll)
@@ -1739,7 +1702,6 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
     dt = min(ui.dt, 1.0 / 30.0)
     is_hovered = point_in_clipped(ui, ui.mouse_x, ui.mouse_y, bounds)
 
-    # Middle-click drag autoscroll
     if is_hovered && ui.middle_pressed:
         s.has_anchor = true
         s.anchor_y = ui.mouse_y
@@ -1784,7 +1746,6 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
                     s.initial_velocity = s.velocity
             continue
 
-        # Fingers back on the trackpad take over immediately; drop stale momentum.
         if s.gesture == ScrollGesture.Active && scroll_phase_is_momentum(ev.phase):
             continue
 
@@ -1808,7 +1769,6 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
             if s.gesture != ScrollGesture.Bouncing:
                 s.gesture = ScrollGesture.Momentum
 
-        # Discrete wheel notch: Chrome impulse ease-out smooth scroll (no rubber-band).
         if ev.phase == ScrollPhase.None:
             base = select(s.wheel_elapsed < WHEEL_DURATION, s.wheel_target, s.offset)
             s.wheel_target = (base + delta).clamp(0.0, max_s)
@@ -1816,7 +1776,6 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
             s.wheel_elapsed = 0.0
             continue
 
-        # Scrolling back toward content closes rubber-band stretch 1:1 with the finger.
         if (s.stretch != 0.0 && (
             (delta > 0.0 && s.stretch < 0.0) || (delta < 0.0 && s.stretch > 0.0)
         )):
@@ -1879,41 +1838,40 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
     if s.gesture != ScrollGesture.Idle || s.wheel_elapsed < WHEEL_DURATION:
         ui.animating = true
 
-fn scroll_impl(mut ui: Ui, mut s: Scroll, style: FlowStyle, elastic: bool) -> i32:
+@requires(with)
+fn Ui.scroll(mut ui: Ui, mut s: Scroll):
+    set:
+        ..FlowStyle as style
+        elastic: bool = true
+    if s.slot < 0 || s.slot >= (ui.scroll_max.len as i32):
+        s.slot = ui.scroll_max.len as i32
+        ui.scroll_max.push(s.max_scroll)
+        ui.scroll_content_h.push(s.content_height)
+    else:
+        s.max_scroll = ui.scroll_max[s.slot]
+        s.content_height = ui.scroll_content_h[s.slot]
+
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
     view_b = if has_bounds:
         style.bounds
     else:
-        current_frame_bounds(ui)
+        ui.current_frame_bounds()
     scroll_step(ui, s, view_b, elastic)
-    return push_container(
+    push_container(
         ui,
         FlowDirection.Down,
         style,
         true,
         true,
         round(s.offset + s.stretch) as i32,
+        s.slot,
     )
 
-@requires(with)
-fn scroll(mut ui: Ui, mut s: Scroll) -> i32:
-    set:
-        ..FlowStyle as style
-        elastic: bool = true
-    return scroll_impl(ui, s, style, elastic)
-
-@requires(with)
-fn flow_scroll(mut ui: Ui, mut s: Scroll) -> i32:
-    set:
-        ..FlowStyle as style
-        elastic: bool = true
-    return scroll_impl(ui, s, style, elastic)
-
-fn gap(mut ui: Ui, size: i32):
+fn Ui.gap(mut ui: Ui, size: i32):
     advance_frame(ui, 0, 0, size)
 
 # ------------------------------------------------------------------------------
-# 8. Standard Widgets (Inline with Rust neoui: rect, text, circle, gradient)
+# 8. Standard Widgets (`Ui.rect`, `Ui.text`, `Ui.circle`)
 # ------------------------------------------------------------------------------
 
 fn next_utf8_char(s: str, pos: u64) -> u64:
@@ -1942,7 +1900,6 @@ fn wrap_text_lines(mut ui: Ui, txt: str, px_size: f32, max_w: f32, do_wrap: bool
             ph = txt[p_start..content_end].hash()
             pw = measure_text_width_h(ui, txt[p_start..content_end], px_size, ph)
             ui.wrap_lines.push(TextLine(start: p_start, end: content_end, width: pw, hash: ph))
-            # Fast check for multi-paragraph text: if this paragraph fits on one line, skip word-splitting.
         else:
             mut para_fits = false
             if p_start > 0 || content_end < n:
@@ -1954,7 +1911,6 @@ fn wrap_text_lines(mut ui: Ui, txt: str, px_size: f32, max_w: f32, do_wrap: bool
                     )
                     para_fits = true
             if !para_fits:
-                # Word-wrap paragraph to `max_w`, breaking mid-word via binary search if a single word exceeds `max_w`.
                 mut line_start = p_start
                 mut line_end = p_start
                 mut line_w: f32 = 0.0
@@ -2006,7 +1962,6 @@ fn wrap_text_lines(mut ui: Ui, txt: str, px_size: f32, max_w: f32, do_wrap: bool
                             line_end = word_end
                             line_w = ww
                             line_h = wh
-                            # Single word exceeds `max_w`: binary-search break points on UTF-8 boundaries.
                         else:
                             mut cs = word_start
                             loop cs < word_end:
@@ -2102,7 +2057,7 @@ fn emit_wrapped_text_lines(
                 ln.hash,
             )
 
-fn rect(mut ui: Ui) -> State:
+fn Ui.rect(mut ui: Ui) -> State:
     set ..RectStyle as style
     pl = resolve_edges(style.pad, style.padlr, style.padl)
     pr = resolve_edges(style.pad, style.padlr, style.padr)
@@ -2141,7 +2096,7 @@ fn rect(mut ui: Ui) -> State:
 
     bt = select(color_alpha(bcol) > 0, style.border_thickness as f32, 0.0)
     if color_alpha(col) > 0 || bt > 0.0:
-        push_rect(
+        _ = push_rect(
             ui,
             paint_b.x as f32,
             paint_b.y as f32,
@@ -2149,11 +2104,14 @@ fn rect(mut ui: Ui) -> State:
             paint_b.h as f32,
             col,
             style.rad as f32,
-        ).border_thickness(bt).border_color(bcol).border_sides(style.border_sides)
-            .depth(style.depth)
+            bt,
+            bcol,
+            style.border_sides,
+            style.depth,
+        )
     return st
 
-fn text(mut ui: Ui, txt: str) -> State:
+fn Ui.text(mut ui: Ui, txt: str) -> State:
     set ..TextStyle as style
     pl = resolve_edges(style.pad, style.padlr, style.padl)
     pr = resolve_edges(style.pad, style.padlr, style.padr)
@@ -2163,7 +2121,7 @@ fn text(mut ui: Ui, txt: str) -> State:
     eff_px = if style.font_size > 0.0:
         style.font_size
     else:
-        font_scale_to_px(ui, style.font_scale)
+        ui.font_config.base_size
 
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
     req_w = select(has_bounds, style.bounds.w, select(style.wh != 0, style.wh, style.w))
@@ -2172,27 +2130,27 @@ fn text(mut ui: Ui, txt: str) -> State:
     fh = style.fill_h || style.fill_wh
     al_x = anchor_x(style.align)
     al_y = anchor_y(style.align)
-    th = measure_text_height(ui, eff_px)
+    th = ui.measure_text_height(eff_px)
 
-    # Check if text contains a hard newline.
     mut has_nl = false
     loop ci in (0 as u64)..txt.len:
         if txt[ci] == '\n':
             has_nl = true
             break
 
-    # Determine available wrap width if width is constrained.
     mut wrap_max_w: f32 = 0.0
     if style.wrap:
         if has_bounds:
             wrap_max_w = max(0, style.bounds.w - pl - pr) as f32
         else if req_w > 0:
             wrap_max_w = max(0, req_w - pl - pr) as f32
+        else if req_w < 0:
+            avail_b = ui.current_frame_bounds()
+            wrap_max_w = max(0, avail_b.w + req_w - pl - pr) as f32
         else if fw:
-            avail_b = current_frame_bounds(ui)
+            avail_b = ui.current_frame_bounds()
             wrap_max_w = max(0, avail_b.w - pl - pr) as f32
 
-    # Fast path: single-line text without hard newlines that fits within `wrap_max_w` (if any).
     mut use_multiline = has_nl
     mut single_sh: u64 = 0
     mut single_tw: f32 = 0.0
@@ -2249,9 +2207,19 @@ fn text(mut ui: Ui, txt: str) -> State:
 
     bt = select(color_alpha(bcol) > 0, style.border_thickness as f32, 0.0)
     if color_alpha(col) > 0 || bt > 0.0:
-        push_rect(ui, b.x as f32, b.y as f32, b.w as f32, b.h as f32, col, style.rad as f32)
-            .border_thickness(bt).border_color(bcol).border_sides(style.border_sides)
-            .depth(style.depth)
+        _ = push_rect(
+            ui,
+            b.x as f32,
+            b.y as f32,
+            b.w as f32,
+            b.h as f32,
+            col,
+            style.rad as f32,
+            bt,
+            bcol,
+            style.border_sides,
+            style.depth,
+        )
 
     mut fcol = style.fg
     if style.is_selected && color_alpha(style.selected_fg) > 0:
@@ -2299,14 +2267,18 @@ fn text(mut ui: Ui, txt: str) -> State:
         emit_wrapped_text_lines(ui, txt, inner_b, al_x, ty_off, th, fcol, eff_px)
     return st
 
-fn circle(mut ui: Ui) -> State:
+fn Ui.circle(mut ui: Ui) -> State:
     set ..CircleStyle as style
-    req_w = select(style.wh != 0, style.wh, style.w)
-    req_h = select(style.wh != 0, style.wh, style.h)
+    has_bounds = style.bounds.w > 0 || style.bounds.h > 0
+    req_w = select(has_bounds, style.bounds.w, select(style.wh != 0, style.wh, style.w))
+    req_h = select(has_bounds, style.bounds.h, select(style.wh != 0, style.wh, style.h))
     fw = style.fill_w || style.fill_wh
     fh = style.fill_h || style.fill_wh
-    b = place_item(ui, req_w, req_h, fw, fh, 8, 8, style.x, style.y, true)
-    st = rect_state(ui, b)
+    b = if has_bounds:
+        style.bounds
+    else:
+        place_item(ui, req_w, req_h, fw, fh, 8, 8, style.x, style.y, true)
+    st = ui.hit(b)
     mut col = style.bg
     if style.is_selected && color_alpha(style.selected) > 0:
         col = style.selected
@@ -2316,89 +2288,8 @@ fn circle(mut ui: Ui) -> State:
     push_circle(ui, (b.x as f32) + (b.w as f32) * 0.5, (b.y as f32) + (b.h as f32) * 0.5, rad, col)
     return st
 
-fn paint_gradient_v3(mut ui: Ui, r: Rect, c0: u32, p0: f32, c1: u32, p1: f32, c2: u32, p2: f32):
-    z = current_depth(ui)
-    c = current_clip(ui)
-    g_idx = ui.grads.len as i32
-    ui.grads.push(
-        GradCmd(
-            stop_count: 3,
-            s0_pos: p0,
-            s1_pos: p1,
-            s2_pos: p2,
-            s0_col: c0,
-            s1_col: c1,
-            s2_col: c2,
-            ..default
-        )
-    )
-    r_idx = ui.rects.push(
-        RectCmd(
-            x0: r.x as f32,
-            y0: r.y as f32,
-            x1: (r.x + r.w) as f32,
-            y1: (r.y + r.h) as f32,
-            cx0: c.x0,
-            cy0: c.y0,
-            cx1: -c.nx1,
-            cy1: -c.ny1,
-            grad_idx: g_idx,
-            ..default
-        )
-    )
-    emit_draw_cmd(ui, (CMD_RECT << 30) | r_idx, z)
-
-fn paint_gradient_v5(
-    mut ui: Ui,
-    r: Rect,
-    c0: u32,
-    p0: f32,
-    c1: u32,
-    p1: f32,
-    c2: u32,
-    p2: f32,
-    c3: u32,
-    p3: f32,
-    c4: u32,
-    p4: f32,
-):
-    z = current_depth(ui)
-    c = current_clip(ui)
-    g_idx = ui.grads.len as i32
-    ui.grads.push(
-        GradCmd(
-            stop_count: 5,
-            s0_pos: p0,
-            s1_pos: p1,
-            s2_pos: p2,
-            s3_pos: p3,
-            s4_pos: p4,
-            s0_col: c0,
-            s1_col: c1,
-            s2_col: c2,
-            s3_col: c3,
-            s4_col: c4,
-            ..default
-        )
-    )
-    r_idx = ui.rects.push(
-        RectCmd(
-            x0: r.x as f32,
-            y0: r.y as f32,
-            x1: (r.x + r.w) as f32,
-            y1: (r.y + r.h) as f32,
-            cx0: c.x0,
-            cy0: c.y0,
-            cx1: -c.nx1,
-            cy1: -c.ny1,
-            grad_idx: g_idx,
-            ..default
-        )
-    )
-    emit_draw_cmd(ui, (CMD_RECT << 30) | r_idx, z)
-
 # ------------------------------------------------------------------------------
-# 9. Keyed Animations & Fixed-Point Blending
+# 9. Keyed Animations
 # ------------------------------------------------------------------------------
 
 @inline
@@ -2410,7 +2301,7 @@ fn ease_eval(t: f32, ease_type: Ease) -> f32:
         Ease.OutBack: 1.0 + 2.70158 * inv * inv * inv + 1.70158 * inv * inv
         _: t
 
-fn animate_f32(mut ui: Ui, id: u64, target: f32, duration: f32, ease_type: Ease) -> f32:
+fn Ui.animate_f32(mut ui: Ui, id: u64, target: f32, duration: f32, ease_type: Ease) -> f32:
     key = select(id == 0, 1 as u64, id)
     mut idx = ((key *% (0x9E3779B97F4A7C15 as u64)) >> 56) as i32
     mut found = -1
@@ -2468,919 +2359,14 @@ fn animate_f32(mut ui: Ui, id: u64, target: f32, duration: f32, ease_type: Ease)
 
         return a.current
 
-fn animate_i32(mut ui: Ui, id: u64, target: i32, duration: f32, ease_type: Ease) -> i32:
-    return round(animate_f32(ui, id, target as f32, duration, ease_type)) as i32
-
-# Branchless SWAR fixed-point blend (a in 0..256), vector-inlined inside `simd loop`
-@inline
-fn blend_u32_fast(fg: u32, bg: u32, a: u32) -> u32:
-    inv_a = (256 as u32) - a
-    rb = (((fg & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) >> 8
-    ag = ((((fg >> 8) & 0x00FF00FF) *% a) +% (((bg >> 8) & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
-    return (0xFF000000 as u32) | (rb & 0x00FF00FF) | (ag & 0x0000FF00)
-
-@inline
-fn alpha_to_256(a: u32) -> u32:
-    return a + (a >> 7)
-
-fn blend_color_rgba(fg: u32, bg: u32, alpha: f32) -> u32:
-    if alpha >= 1.0:
-        return fg
-    if alpha <= 0.0:
-        return bg
-    a = (alpha * 256.0) as u32
-    inv_a = (256 as u32) - a
-    rb = (((fg & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) >> 8
-    ag = ((((fg >> 8) & 0x00FF00FF) *% a) +% (((bg >> 8) & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
-    return (rb & 0x00FF00FF) | ag
+fn Ui.animate_i32(mut ui: Ui, id: u64, target: i32, duration: f32, ease_type: Ease) -> i32:
+    return round(ui.animate_f32(id, target as f32, duration, ease_type)) as i32
 
 # ------------------------------------------------------------------------------
-# 10. Vectorized Geometry Preparation (Pure SIMD Passes)
+# 10. Frame Presentation & Event Loop Integration
 # ------------------------------------------------------------------------------
 
-fn prep_rects_simd(mut rects: Table[RectCmd], scale: f32, fb_w: i32, fb_h: i32):
-    fw = fb_w as f32
-    fh = fb_h as f32
-    simd loop i in rects.rows:
-        rx0 = rects.x0[i]
-        ry0 = rects.y0[i]
-        rx1 = rects.x1[i]
-        ry1 = rects.y1[i]
-        w = max(0.0, rx1 - rx0)
-        h = max(0.0, ry1 - ry0)
-        rects.px0[i] = (rx0 * scale) as i32
-        rects.py0[i] = (ry0 * scale) as i32
-        rects.px1[i] = (rx1 * scale) as i32
-        rects.py1[i] = (ry1 * scale) as i32
-        rects.pradius[i] = min(rects.radius[i], min(w * 0.5, h * 0.5)) * scale
-        rects.pborder[i] = rects.border_thickness[i] * scale
-        col_a = (rects.color[i] >> 24) & (0xFF as u32)
-        b_a = (rects.border_color[i] >> 24) & (0xFF as u32)
-        vis = (col_a != (0 as u32) || rects.grad_idx[i] >= 0
-            || (rects.border_thickness[i] > 0.0 && b_a != (0 as u32)))
-        x0 = max(0.0, max(rx0, rects.cx0[i]) * scale)
-        y0 = max(0.0, max(ry0, rects.cy0[i]) * scale)
-        x1 = min(fw, min(rx1, rects.cx1[i]) * scale)
-        y1 = min(fh, min(ry1, rects.cy1[i]) * scale)
-        z: i32 = 0
-        rects.vx0[i] = select(vis, x0 as i32, z)
-        rects.vy0[i] = select(vis, y0 as i32, z)
-        rects.vx1[i] = select(vis, x1 as i32, z)
-        rects.vy1[i] = select(vis, y1 as i32, z)
-
-fn prep_circles_simd(mut circles: Table[CircleCmd], scale: f32, fb_w: i32, fb_h: i32):
-    fw = fb_w as f32
-    fh = fb_h as f32
-    simd loop i in circles.rows:
-        scx = circles.cx[i] * scale
-        scy = circles.cy[i] * scale
-        sr = circles.r[i] * scale
-        circles.scx[i] = scx
-        circles.scy[i] = scy
-        circles.sr[i] = sr
-        sc_x0 = max(0.0, circles.cx0[i] * scale)
-        sc_y0 = max(0.0, circles.cy0[i] * scale)
-        sc_x1 = min(fw, circles.cx1[i] * scale)
-        sc_y1 = min(fh, circles.cy1[i] * scale)
-        circles.vx0[i] = max(sc_x0, scx - sr - 1.0) as i32
-        circles.vy0[i] = max(sc_y0, scy - sr - 1.0) as i32
-        circles.vx1[i] = min(sc_x1, scx + sr + 2.0) as i32
-        circles.vy1[i] = min(sc_y1, scy + sr + 2.0) as i32
-
-fn prep_tris_simd(mut tris: Table[TriCmd], scale: f32, fb_w: i32, fb_h: i32):
-    fw = fb_w as f32
-    fh = fb_h as f32
-    zero: f32 = 0.0
-    half: f32 = 0.5
-    one: f32 = 1.0
-    simd loop i in tris.rows:
-        ax = tris.ax[i] * scale
-        ay = tris.ay[i] * scale
-        bx0 = tris.bx[i] * scale
-        by0 = tris.by[i] * scale
-        cx0 = tris.cx[i] * scale
-        cy0 = tris.cy[i] * scale
-        flip = ((bx0 - ax) * (cy0 - ay) - (by0 - ay) * (cx0 - ax)) < zero
-        bx = select(flip, cx0, bx0)
-        by = select(flip, cy0, by0)
-        cx = select(flip, bx0, cx0)
-        cy = select(flip, by0, cy0)
-
-        ex0 = bx - ax
-        ey0 = by - ay
-        ex1 = cx - bx
-        ey1 = cy - by
-        ex2 = ax - cx
-        ey2 = ay - cy
-        len0 = sqrt(fma(ex0, ex0, ey0 * ey0))
-        len1 = sqrt(fma(ex1, ex1, ey1 * ey1))
-        len2 = sqrt(fma(ex2, ex2, ey2 * ey2))
-        ok = len0 > zero && len1 > zero && len2 > zero
-        inv0 = select(ok, one / len0, zero)
-        inv1 = select(ok, one / len1, zero)
-        inv2 = select(ok, one / len2, zero)
-
-        dx0 = (zero - ey0) * inv0
-        dy0 = ex0 * inv0
-        dx1 = (zero - ey1) * inv1
-        dy1 = ex1 * inv1
-        dx2 = (zero - ey2) * inv2
-        dy2 = ex2 * inv2
-
-        tris.dx0[i] = dx0
-        tris.dy0[i] = dy0
-        tris.dx1[i] = dx1
-        tris.dy1[i] = dy1
-        tris.dx2[i] = dx2
-        tris.dy2[i] = dy2
-        tris.e0_origin[i] = fma(dx0, half - ax, fma(dy0, half - ay, half))
-        tris.e1_origin[i] = fma(dx1, half - bx, fma(dy1, half - by, half))
-        tris.e2_origin[i] = fma(dx2, half - cx, fma(dy2, half - cy, half))
-
-        sc_x0 = max(zero, tris.clip_x0[i] * scale)
-        sc_y0 = max(zero, tris.clip_y0[i] * scale)
-        sc_x1 = min(fw, tris.clip_x1[i] * scale)
-        sc_y1 = min(fh, tris.clip_y1[i] * scale)
-        min_x = min(ax, min(bx, cx))
-        min_y = min(ay, min(by, cy))
-        max_x = max(ax, max(bx, cx)) + one
-        max_y = max(ay, max(by, cy)) + one
-        z: i32 = 0
-        tris.vx0[i] = select(ok, max(sc_x0, min_x) as i32, z)
-        tris.vy0[i] = select(ok, max(sc_y0, min_y) as i32, z)
-        tris.vx1[i] = select(ok, min(sc_x1, max_x) as i32, z)
-        tris.vy1[i] = select(ok, min(sc_y1, max_y) as i32, z)
-
-fn prep_texts_simd(mut texts: Table[TextRunCmd], scale: f32, fb_w: i32, fb_h: i32):
-    fw = fb_w as f32
-    fh = fb_h as f32
-    pad: f32 = 2.0 * scale
-    simd loop i in texts.rows:
-        rx0 = texts.x[i] * scale - pad
-        ry0 = texts.y[i] * scale - pad
-        rx1 = (texts.x[i] + texts.w[i]) * scale + pad
-        ry1 = (texts.y[i] + texts.line_h[i]) * scale + pad
-        sc_x0 = max(0.0, texts.cx0[i] * scale)
-        sc_y0 = max(0.0, texts.cy0[i] * scale)
-        sc_x1 = min(fw, texts.cx1[i] * scale)
-        sc_y1 = min(fh, texts.cy1[i] * scale)
-        texts.vx0[i] = max(sc_x0, rx0) as i32
-        texts.vy0[i] = max(sc_y0, ry0) as i32
-        texts.vx1[i] = min(sc_x1, rx1) as i32
-        texts.vy1[i] = min(sc_y1, ry1) as i32
-
-# ------------------------------------------------------------------------------
-# 11. L1 Tile Rasterization Kernels (Alpha-Aware SIMD)
-# ------------------------------------------------------------------------------
-
-fn fb_fill_span(mut fb: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32):
-    a = color_alpha(col)
-    if a == 0 || x1 <= x0:
-        return
-    span_len = x1 - x0
-    base = row_off + x0
-    if a == 255:
-        simd loop x in (0 as i32)..span_len:
-            fb[base + x] = col
-    else:
-        a256 = alpha_to_256(a)
-        simd loop x in (0 as i32)..span_len:
-            fb[base + x] = blend_u32_fast(col, fb[base + x], a256)
-
-fn sample_grad(g: GradCmd, t: f32) -> u32:
-    sc = g.stop_count as i32
-    p0 = g.s0_pos
-    p1 = g.s1_pos
-    if t <= p0:
-        return g.s0_col
-    if t <= p1 || sc <= 2:
-        f = if p1 > p0:
-            ((t - p0) / (p1 - p0)).clamp(0.0, 1.0)
-        else:
-            1.0
-        return blend_color_rgba(g.s1_col, g.s0_col, f)
-    p2 = g.s2_pos
-    if t <= p2 || sc <= 3:
-        f = if p2 > p1:
-            ((t - p1) / (p2 - p1)).clamp(0.0, 1.0)
-        else:
-            1.0
-        return blend_color_rgba(g.s2_col, g.s1_col, f)
-    p3 = g.s3_pos
-    if t <= p3 || sc <= 4:
-        f = if p3 > p2:
-            ((t - p2) / (p3 - p2)).clamp(0.0, 1.0)
-        else:
-            1.0
-        return blend_color_rgba(g.s3_col, g.s2_col, f)
-    p4 = g.s4_pos
-    f = if p4 > p3:
-        ((t - p3) / (p4 - p3)).clamp(0.0, 1.0)
-    else:
-        1.0
-    return blend_color_rgba(g.s4_col, g.s3_col, f)
-
-fn raster_rect_fb(
-    mut fb: mut [u32],
-    fb_w: i32,
-    dx0: i32,
-    dy0: i32,
-    dx1: i32,
-    dy1: i32,
-    rects: Table[RectCmd],
-    grads: [GradCmd],
-    idx: i32,
-):
-    vx0 = max(rects.vx0[idx], dx0)
-    vy0 = max(rects.vy0[idx], dy0)
-    vx1 = min(rects.vx1[idx], dx1)
-    vy1 = min(rects.vy1[idx], dy1)
-    if vx1 <= vx0 || vy1 <= vy0:
-        return
-
-    col = rects.color[idx]
-    px0 = rects.px0[idx]
-    py0 = rects.py0[idx]
-    px1 = rects.px1[idx]
-    py1 = rects.py1[idx]
-
-    g_idx = rects.grad_idx[idx]
-    if g_idx >= 0:
-        g = grads[g_idx]
-        bh = max(1.0, (py1 - py0) as f32)
-        loop sy in vy0..vy1:
-            t = (((sy - py0) as f32) / bh).clamp(0.0, 1.0)
-            c = sample_grad(g, t)
-            fb_fill_span(fb, sy * fb_w, vx0, vx1, c)
-    else if color_alpha(col) > 0:
-        col_a = color_alpha(col)
-        cr_f = rects.pradius[idx]
-        cr = cr_f as i32
-        if cr <= 1:
-            span_len = vx1 - vx0
-            if col_a == 255:
-                loop sy in vy0..vy1:
-                    base = sy * fb_w + vx0
-                    simd loop x in (0 as i32)..span_len:
-                        fb[base + x] = col
-            else:
-                a256 = alpha_to_256(col_a)
-                loop sy in vy0..vy1:
-                    base = sy * fb_w + vx0
-                    simd loop x in (0 as i32)..span_len:
-                        fb[base + x] = blend_u32_fast(col, fb[base + x], a256)
-        else:
-            r_sq = cr_f * cr_f
-            top_lim = py0 + cr
-            bot_lim = py1 - cr
-            a_scale = (col_a as f32) / 255.0
-            a256 = alpha_to_256(col_a)
-            full_span = vx1 - vx0
-            loop sy in vy0..vy1:
-                row_off = sy * fb_w
-                if sy >= top_lim && sy < bot_lim:
-                    base = row_off + vx0
-                    if col_a == 255:
-                        simd loop x in (0 as i32)..full_span:
-                            fb[base + x] = col
-                    else:
-                        simd loop x in (0 as i32)..full_span:
-                            fb[base + x] = blend_u32_fast(col, fb[base + x], a256)
-                else:
-                    dy = select(
-                        sy < top_lim,
-                        (top_lim as f32) - ((sy as f32) + 0.5),
-                        ((sy as f32) + 0.5) - (bot_lim as f32),
-                    )
-                    dy2 = dy * dy
-                    if dy2 < (cr_f + 0.5) * (cr_f + 0.5):
-                        chord = if dy2 < r_sq:
-                            sqrt(r_sq - dy2)
-                        else:
-                            0.0
-                        inner_x0 = (px0 + cr) - (chord as i32)
-                        inner_x1 = (px1 - cr) + (chord as i32)
-                        sx0 = max(vx0, inner_x0)
-                        sx1 = min(vx1, inner_x1)
-                        if sx1 > sx0:
-                            span_len = sx1 - sx0
-                            base = row_off + sx0
-                            if col_a == 255:
-                                simd loop x in (0 as i32)..span_len:
-                                    fb[base + x] = col
-                            else:
-                                simd loop x in (0 as i32)..span_len:
-                                    fb[base + x] = blend_u32_fast(col, fb[base + x], a256)
-                        left_aa = inner_x0 - 1
-                        if left_aa >= vx0 && left_aa < vx1:
-                            dx = ((px0 + cr) as f32) - ((left_aa as f32) + 0.5)
-                            cov = (cr_f - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0) * a_scale
-                            if cov > 0.0:
-                                fb[row_off + left_aa] = blend_u32_fast(
-                                    col,
-                                    fb[row_off + left_aa],
-                                    (cov * 256.0) as u32,
-                                )
-                        right_aa = inner_x1
-                        if right_aa >= vx0 && right_aa < vx1:
-                            dx = ((right_aa as f32) + 0.5) - ((px1 - cr) as f32)
-                            cov = (cr_f - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0) * a_scale
-                            if cov > 0.0:
-                                fb[row_off + right_aa] = blend_u32_fast(
-                                    col,
-                                    fb[row_off + right_aa],
-                                    (cov * 256.0) as u32,
-                                )
-
-    b_thick = rects.pborder[idx]
-    b_col = rects.border_color[idx]
-    if b_thick > 0.0 && color_alpha(b_col) > 0:
-        sides = rects.border_sides[idx]
-        br_f = rects.pradius[idx]
-        if br_f > 1.0 && sides == (BorderSide.All as u8):
-            b_col_a = color_alpha(b_col)
-            b_a = (b_col_a as f32) / 255.0
-            b_a_256 = b_a * 256.0
-            b_a256 = b_a_256 as u32
-            bt_p05 = b_thick + 0.5
-            zero_f: f32 = 0.0
-            half_f: f32 = 0.5
-            one_f: f32 = 1.0
-            hw = ((px1 - px0) as f32) * 0.5
-            hh = ((py1 - py0) as f32) * 0.5
-            cx = (px0 as f32) + hw
-            cy = (py0 as f32) + hh
-            r_out = min(br_f, min(hw, hh))
-            bx_inner = hw - r_out
-            by_inner = hh - r_out
-            band = (max(r_out, bt_p05) as i32) + 1
-            b_int = b_thick as i32
-            frac_a = ((b_thick - (b_int as f32)) * b_a_256) as u32
-            top_end = min(vy1, max(vy0, py0 + band))
-            bot_start = max(top_end, min(vy1, py1 - band))
-            left_end = min(vx1, max(vx0, px0 + band))
-            right_start = max(left_end, min(vx1, px1 - band))
-            left_len = left_end - vx0
-            right_len = vx1 - right_start
-            l_x0 = (vx0 as f32) + 0.5 - cx
-            r_x0 = (right_start as f32) + 0.5 - cx
-            mid_ls1 = min(vx1, max(vx0, px0 + b_int))
-            mid_rs0 = max(mid_ls1, min(vx1, px1 - b_int))
-            li_x = px0 + b_int
-            ri_x = px1 - b_int - 1
-            has_li = frac_a > 0 && li_x >= vx0 && li_x < mid_rs0
-            has_ri = frac_a > 0 && ri_x >= mid_ls1 && ri_x < vx1 && ri_x != li_x
-            loop sy in vy0..vy1:
-                row_off = sy * fb_w
-                if sy >= top_end && sy < bot_start:
-                    if b_col_a == 255:
-                        loop sx in vx0..mid_ls1:
-                            fb[row_off + sx] = b_col
-                        loop sx in mid_rs0..vx1:
-                            fb[row_off + sx] = b_col
-                    else:
-                        loop sx in vx0..mid_ls1:
-                            fb[row_off + sx] = blend_u32_fast(b_col, fb[row_off + sx], b_a256)
-                        loop sx in mid_rs0..vx1:
-                            fb[row_off + sx] = blend_u32_fast(b_col, fb[row_off + sx], b_a256)
-                    if has_li:
-                        fb[row_off + li_x] = blend_u32_fast(b_col, fb[row_off + li_x], frac_a)
-                    if has_ri:
-                        fb[row_off + ri_x] = blend_u32_fast(b_col, fb[row_off + ri_x], frac_a)
-                else:
-                    qy = abs(((sy as f32) + 0.5) - cy) - by_inner
-                    qy_pos = max(qy, 0.0)
-                    qy_pos2 = qy_pos * qy_pos
-                    if left_len > 0:
-                        l_base = row_off + vx0
-                        simd loop x in (0 as i32)..left_len:
-                            qx = abs(l_x0 + (x as f32)) - bx_inner
-                            qx_pos = max(qx, zero_f)
-                            d_out = sqrt(
-                                qx_pos * qx_pos + qy_pos2
-                            ) + min(max(qx, qy), zero_f) - r_out
-                            a = (
-                                min(half_f - d_out, d_out + bt_p05).clamp(zero_f, one_f) * b_a_256
-                            ) as u32
-                            fb[l_base + x] = blend_u32_fast(b_col, fb[l_base + x], a)
-                    if right_start > left_end:
-                        d_mid = qy - r_out
-                        cov_mid = min(0.5 - d_mid, d_mid + bt_p05).clamp(0.0, 1.0) * b_a
-                        if cov_mid > 0.0:
-                            a256 = (cov_mid * 256.0) as u32
-                            span_len = right_start - left_end
-                            base = row_off + left_end
-                            if a256 >= 256:
-                                simd loop x in (0 as i32)..span_len:
-                                    fb[base + x] = b_col
-                            else:
-                                simd loop x in (0 as i32)..span_len:
-                                    fb[base + x] = blend_u32_fast(b_col, fb[base + x], a256)
-                    if right_len > 0:
-                        r_base = row_off + right_start
-                        simd loop x in (0 as i32)..right_len:
-                            qx = abs(r_x0 + (x as f32)) - bx_inner
-                            qx_pos = max(qx, zero_f)
-                            d_out = sqrt(
-                                qx_pos * qx_pos + qy_pos2
-                            ) + min(max(qx, qy), zero_f) - r_out
-                            a = (
-                                min(half_f - d_out, d_out + bt_p05).clamp(zero_f, one_f) * b_a_256
-                            ) as u32
-                            fb[r_base + x] = blend_u32_fast(b_col, fb[r_base + x], a)
-        else:
-            pt = max(1, b_thick as i32)
-            if (sides & (BorderSide.Top as u8)) != 0:
-                by1 = min(vy1, py0 + pt)
-                loop sy in vy0..by1:
-                    fb_fill_span(fb, sy * fb_w, vx0, vx1, b_col)
-            if (sides & (BorderSide.Bottom as u8)) != 0:
-                by0 = max(vy0, py1 - pt)
-                loop sy in by0..vy1:
-                    fb_fill_span(fb, sy * fb_w, vx0, vx1, b_col)
-            if (sides & (BorderSide.Left as u8)) != 0:
-                bx1 = min(vx1, px0 + pt)
-                loop sy in vy0..vy1:
-                    fb_fill_span(fb, sy * fb_w, vx0, bx1, b_col)
-            if (sides & (BorderSide.Right as u8)) != 0:
-                bx0 = max(vx0, px1 - pt)
-                loop sy in vy0..vy1:
-                    fb_fill_span(fb, sy * fb_w, bx0, vx1, b_col)
-
-fn raster_circle_fb(
-    mut fb: mut [u32],
-    fb_w: i32,
-    dx0: i32,
-    dy0: i32,
-    dx1: i32,
-    dy1: i32,
-    circles: Table[CircleCmd],
-    idx: i32,
-):
-    vx0 = max(circles.vx0[idx], dx0)
-    vy0 = max(circles.vy0[idx], dy0)
-    vx1 = min(circles.vx1[idx], dx1)
-    vy1 = min(circles.vy1[idx], dy1)
-    if vx1 <= vx0 || vy1 <= vy0:
-        return
-
-    cx = circles.scx[idx]
-    cy = circles.scy[idx]
-    r = circles.sr[idx]
-    col = circles.color[idx]
-    col_a = color_alpha(col)
-    if col_a == 0:
-        return
-    a_scale = (col_a as f32) / 255.0
-    r_sq = r * r
-    r_outer_sq = (r + 0.5) * (r + 0.5)
-
-    loop sy in vy0..vy1:
-        dy = (sy as f32) + 0.5 - cy
-        dy2 = dy * dy
-        if dy2 <= r_outer_sq:
-            row_off = sy * fb_w
-            chord = if dy2 < r_sq:
-                sqrt(r_sq - dy2)
-            else:
-                0.0
-            ix0 = ((cx - chord) as i32) + 1
-            ix1 = (cx + chord) as i32
-            sx0 = max(vx0, ix0)
-            sx1 = min(vx1, ix1)
-            fb_fill_span(fb, row_off, sx0, sx1, col)
-            loop ex in (ix0 - 2)..(ix0 + 1):
-                if ex >= vx0 && ex < vx1 && (ex < sx0 || ex >= sx1):
-                    dx = (ex as f32) + 0.5 - cx
-                    cov = (r - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0) * a_scale
-                    if cov > 0.0:
-                        fb[row_off + ex] = blend_u32_fast(
-                            col,
-                            fb[row_off + ex],
-                            (cov * 256.0) as u32,
-                        )
-            loop ex in ix1..(ix1 + 3):
-                if ex >= vx0 && ex < vx1 && (ex < sx0 || ex >= sx1):
-                    dx = (ex as f32) + 0.5 - cx
-                    cov = (r - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0) * a_scale
-                    if cov > 0.0:
-                        fb[row_off + ex] = blend_u32_fast(
-                            col,
-                            fb[row_off + ex],
-                            (cov * 256.0) as u32,
-                        )
-
-fn raster_tri_fb(
-    mut fb: mut [u32],
-    fb_w: i32,
-    dx0: i32,
-    dy0: i32,
-    dx1: i32,
-    dy1: i32,
-    tris: Table[TriCmd],
-    idx: i32,
-):
-    vx0 = max(tris.vx0[idx], dx0)
-    vy0 = max(tris.vy0[idx], dy0)
-    vx1 = min(tris.vx1[idx], dx1)
-    vy1 = min(tris.vy1[idx], dy1)
-    if vx1 <= vx0 || vy1 <= vy0:
-        return
-
-    col = tris.color[idx]
-    col_a = color_alpha(col)
-    if col_a == 0:
-        return
-    a_scale = (col_a as f32) * (256.0 / 255.0)
-    edx0 = tris.dx0[idx]
-    edy0 = tris.dy0[idx]
-    edx1 = tris.dx1[idx]
-    edy1 = tris.dy1[idx]
-    edx2 = tris.dx2[idx]
-    edy2 = tris.dy2[idx]
-    span_len = vx1 - vx0
-    txf = vx0 as f32
-    sy0 = vy0 as f32
-
-    mut r0 = fma(txf, edx0, fma(sy0, edy0, tris.e0_origin[idx]))
-    mut r1 = fma(txf, edx1, fma(sy0, edy1, tris.e1_origin[idx]))
-    mut r2 = fma(txf, edx2, fma(sy0, edy2, tris.e2_origin[idx]))
-
-    loop sy in vy0..vy1:
-        base = sy * fb_w + vx0
-        simd loop x in (0 as i32)..span_len:
-            xf = x as f32
-            c0 = fma(xf, edx0, r0).clamp(0.0, 1.0)
-            c1 = fma(xf, edx1, r1).clamp(0.0, 1.0)
-            c2 = fma(xf, edx2, r2).clamp(0.0, 1.0)
-            a = ((c0 * c1 * c2) * a_scale) as u32
-            bg = fb[base + x]
-            fb[base + x] = blend_u32_fast(col, bg, a)
-        r0 += edy0
-        r1 += edy1
-        r2 += edy2
-
-fn raster_text_fb(
-    mut fb: mut [u32],
-    fb_w: i32,
-    dx0: i32,
-    dy0: i32,
-    dx1: i32,
-    dy1: i32,
-    texts: Table[TextRunCmd],
-    mut r: FontRenderer,
-    win_scale: f32,
-    idx: i32,
-):
-    tvx0 = max(texts.vx0[idx], dx0)
-    tvy0 = max(texts.vy0[idx], dy0)
-    tvx1 = min(texts.vx1[idx], dx1)
-    tvy1 = min(texts.vy1[idx], dy1)
-    if tvx1 <= tvx0 || tvy1 <= tvy0:
-        return
-
-    col = texts.color[idx]
-    a_u = (col >> 24) & 255
-    if a_u == 0:
-        return
-
-    inv255: f32 = 1.0 / 255.0
-    fg_a = (a_u as f32) * inv255
-    fg_r = ((col >> 16) & 255) as f32
-    fg_g = ((col >> 8) & 255) as f32
-    fg_b = (col & 255) as f32
-    fr_n = fg_r * inv255
-    fg_n = fg_g * inv255
-    fb_n = fg_b * inv255
-    fr_lin = fr_n * fr_n
-    fg_lin = fg_n * fg_n
-    fb_lin = fb_n * fb_n
-    f_mode = r.subpixel_mode
-    f_gamma = r.gamma_correct
-
-    px_size = texts.px_size[idx]
-    phys_size = px_size * win_scale
-    size_q = ((phys_size * 4.0) + 0.5) as u32
-    scale_units = phys_size / (r.metrics.units_per_em as f32)
-    base_off = ((r.metrics.ascender as f32) + (r.metrics.line_gap as f32) * 0.5) * (
-        px_size / (r.metrics.units_per_em as f32)
-    )
-    base_y = floor((texts.y[idx] + base_off) * win_scale + 0.5) as i32
-    has_kern = r.has_kern
-    txt = texts.txt[idx]
-    tlen = txt.len as i32
-
-    mut pen_x = texts.x[idx] * win_scale
-    mut prev_ch: i32 = -1
-    mut prev_gid: u32 = 0
-    clip_x0_f = tvx0 as f32
-    clip_x1_f = tvx1 as f32
-
-    mut ci: i32 = 0
-    loop ci < tlen:
-        mut ch = txt[ci] as i32
-        mut gid: u32 = 0
-        if ch < 128:
-            unsafe:
-                gid = r.ascii_gid.get_unchecked(ch)
-            ci = ci +% 1
-        else:
-            cp, next_ci = utf8_decode_multibyte(txt, ci, tlen)
-            ch = cp as i32
-            ci = next_ci
-            gid = font_glyph_id(r.font, cp)
-        if has_kern && prev_gid != 0 && gid != 0:
-            kern = if prev_ch >= 0 && prev_ch < 128 && ch < 128:
-                unsafe:
-                    r.ascii_kern.get_unchecked((prev_ch << 7) | ch)
-            else:
-                font_kerning(r.font, prev_gid, gid)
-            if kern != 0:
-                pen_x += (kern as f32) * scale_units
-
-        adv_units = if ch < 128:
-            unsafe:
-                r.ascii_adv.get_unchecked(ch)
-        else:
-            font_glyph_metrics(r.font, gid).advance
-        adv_px = (adv_units as f32) * scale_units
-
-        if pen_x - phys_size >= clip_x1_f:
-            break
-        if ch != 32 && pen_x + adv_px + phys_size > clip_x0_f:
-            px_floor = floor(pen_x) as i32
-            frac = pen_x - (px_floor as f32)
-            mut phase = floor(frac * (SUBPIXEL_PHASES as f32)) as i32
-            if phase < 0:
-                phase = 0
-            if phase >= SUBPIXEL_PHASES:
-                phase = SUBPIXEL_PHASES - 1
-
-            key = glyph_cache_key(gid, size_q, phase)
-            mut g_idx = cache_lookup(r, key)
-            if g_idx < 0:
-                g_idx = rasterize_glyph(r, gid, phys_size, size_q, phase)
-
-            gw = r.glyphs.width[g_idx]
-            gh = r.glyphs.height[g_idx]
-            if gw > 0 && gh > 0:
-                gx = px_floor + r.glyphs.bearing_x[g_idx]
-                gy = base_y + r.glyphs.bearing_y[g_idx]
-                gvx0 = max(gx, tvx0)
-                gvy0 = max(gy, tvy0)
-                gvx1 = min(gx + gw, tvx1)
-                gvy1 = min(gy + gh, tvy1)
-                if gvx1 > gvx0 && gvy1 > gvy0:
-                    g_span = gvx1 - gvx0
-                    g_rows = gvy1 - gvy0
-                    g_tbase = gvy0 * fb_w + gvx0
-                    g_abase = (r.glyphs.atlas_y[g_idx] + (gvy0 - gy)) * ATLAS_W + (
-                        r.glyphs.atlas_x[g_idx] + (gvx0 - gx)
-                    )
-                    if f_gamma:
-                        if f_mode == SUBPIXEL_RGB:
-                            blit_glyph_rgb_gamma_simd(
-                                fb,
-                                g_tbase,
-                                fb_w,
-                                r.atlas.as_slice(),
-                                g_abase,
-                                ATLAS_W,
-                                g_span,
-                                g_rows,
-                                fr_lin,
-                                fg_lin,
-                                fb_lin,
-                                fg_a,
-                            )
-                        else if f_mode == SUBPIXEL_BGR:
-                            blit_glyph_bgr_gamma_simd(
-                                fb,
-                                g_tbase,
-                                fb_w,
-                                r.atlas.as_slice(),
-                                g_abase,
-                                ATLAS_W,
-                                g_span,
-                                g_rows,
-                                fr_lin,
-                                fg_lin,
-                                fb_lin,
-                                fg_a,
-                            )
-                        else:
-                            blit_glyph_gray_gamma_simd(
-                                fb,
-                                g_tbase,
-                                fb_w,
-                                r.atlas.as_slice(),
-                                g_abase,
-                                ATLAS_W,
-                                g_span,
-                                g_rows,
-                                fr_lin,
-                                fg_lin,
-                                fb_lin,
-                                fg_a,
-                            )
-                    else if f_mode == SUBPIXEL_RGB:
-                        blit_glyph_rgb_srgb_simd(
-                            fb,
-                            g_tbase,
-                            fb_w,
-                            r.atlas.as_slice(),
-                            g_abase,
-                            ATLAS_W,
-                            g_span,
-                            g_rows,
-                            fg_r,
-                            fg_g,
-                            fg_b,
-                            fg_a,
-                        )
-                    else if f_mode == SUBPIXEL_BGR:
-                        blit_glyph_bgr_srgb_simd(
-                            fb,
-                            g_tbase,
-                            fb_w,
-                            r.atlas.as_slice(),
-                            g_abase,
-                            ATLAS_W,
-                            g_span,
-                            g_rows,
-                            fg_r,
-                            fg_g,
-                            fg_b,
-                            fg_a,
-                        )
-                    else:
-                        blit_glyph_gray_srgb_simd(
-                            fb,
-                            g_tbase,
-                            fb_w,
-                            r.atlas.as_slice(),
-                            g_abase,
-                            ATLAS_W,
-                            g_span,
-                            g_rows,
-                            fg_r,
-                            fg_g,
-                            fg_b,
-                            fg_a,
-                        )
-        pen_x += adv_px
-        prev_ch = ch
-        prev_gid = gid
-
-# ------------------------------------------------------------------------------
-# 12. RenderCache & Frame Entry Point (Depth Sorting + Tile Hashes + Streaming)
-# ------------------------------------------------------------------------------
-
-struct RenderCache:
-    prev_hashes: Vec[u32]
-    curr_hashes: Vec[u32]
-    dirty_flags: Vec[u8]
-    tile_heat: Vec[u32]
-    sorted_cmds: Vec[u32]
-    damage_rects: Vec[DamageRect]
-    cols: i32 = 0
-    rows: i32 = 0
-    width: i32 = 0
-    height: i32 = 0
-    force_full: bool = true
-
-fn render_cache_create(size: i32) -> RenderCache:
-    mut prev_h = Vec[u32]()
-    mut curr_h = Vec[u32]()
-    mut d_flags = Vec[u8]()
-    if size > 0:
-        prev_h.resize(size as u64, 0)
-        curr_h.resize(size as u64, 0)
-        d_flags.resize(size as u64, 0)
-    return RenderCache(
-        prev_hashes: prev_h,
-        curr_hashes: curr_h,
-        dirty_flags: d_flags,
-        tile_heat: Vec[u32](),
-        sorted_cmds: Vec[u32](),
-        damage_rects: Vec[DamageRect](),
-        ..default
-    )
-
-# Debug damage heat map color (ARGB8888, translucent interior).
-# `heat` in 1..=255: cool cyan (low redraws) -> green -> yellow -> hot red (thrashing).
-@inline
-fn heat_map_color(heat: u32) -> u32:
-    if heat == 0:
-        return 0
-    mut h = heat
-    if h > 255:
-        h = 255
-    mut r: u32 = 0
-    mut g: u32 = 0
-    mut b: u32 = 0
-    if h <= 85:
-        t = h * 3
-        r = 0
-        g = (180 as u32) + (t * 75) / 255
-        b = (255 as u32) - t
-    else if h <= 170:
-        t = (h - 85) * 3
-        r = t
-        g = 255
-        b = 0
-    else:
-        t = (h - 170) * 3
-        r = 255
-        g = (255 as u32) - t
-        b = 0
-    a = (80 as u32) + (h * 80) / 255
-    return ((a & 0xFF) << 24) | ((r & 0xFF) << 16) | ((g & 0xFF) << 8) | (b & 0xFF)
-
-# Out-of-line per-tile debug damage heat map grid overlay (zero cost when `ui.debug_damage == false`).
-@cold
-fn overlay_debug_damage_grid(
-    mut fb: mut [u32],
-    fb_w: i32,
-    fb_h: i32,
-    cols: i32,
-    rows: i32,
-    heat: [u32],
-    dflags: [u8],
-):
-    loop ty in 0..rows:
-        y0 = ty << TILE_H_SHIFT
-        y1 = min(y0 + TILE_H, fb_h)
-        row_base = ty * cols
-        loop tx in 0..cols:
-            tidx = row_base + tx
-            if dflags[tidx] == 0:
-                continue
-            h = heat[tidx]
-            if h == 0:
-                continue
-            x0 = tx << TILE_W_SHIFT
-            x1 = min(x0 + TILE_W, fb_w)
-            w = x1 - x0
-            hcol = heat_map_color(h)
-            border_col = hcol | (0xFF000000 as u32)
-            a = ((hcol >> 24) & 255) + 1
-            inv = (256 as u32) - a
-            sr = ((hcol >> 16) & 255) * a
-            sg = ((hcol >> 8) & 255) * a
-            sb = (hcol & 255) * a
-            # Top 1px tile border
-            top_base = y0 * fb_w + x0
-            simd loop x in (0 as i32)..w:
-                fb[top_base + x] = border_col
-            # Interior translucent heat tint + left 1px border
-            loop sy in (y0 + 1)..y1:
-                row_off = sy * fb_w + x0
-                fb[row_off] = border_col
-                simd loop x in (1 as i32)..w:
-                    dst = fb[row_off + x]
-                    r = (sr + ((dst >> 16) & 255) * inv) >> 8
-                    g = (sg + ((dst >> 8) & 255) * inv) >> 8
-                    b = (sb + (dst & 255) * inv) >> 8
-                    fb[row_off + x] = (0xFF000000 as u32) | (r << 16) | (g << 8) | b
-
-fn init_tile_hashes_simd(mut curr: mut [u32], tile_count: i32, seed: u32):
-    simd loop t in (0 as i32)..tile_count:
-        curr[t] = seed
-
-fn diff_tile_hashes_simd(
-    curr: [u32],
-    mut prev: mut [u32],
-    mut dirty: mut [u8],
-    tile_count: i32,
-    force_all: u8,
-):
-    simd loop t in (0 as i32)..tile_count:
-        ch = curr[t]
-        changed: u8 = select(ch != prev[t], 1, 0)
-        dirty[t] = changed | force_all
-        prev[t] = ch
-
-fn sort_cmds_by_depth(mut ui: Ui):
-    n = ui.draw_cmds.len as i32
-    if (ui.cache.sorted_cmds.len as i32) < n:
-        ui.cache.sorted_cmds.resize(n as u64, 0)
-    mut counts: [i32, 16] = splat(0)
-    loop i in 0..n:
-        d = min(MAX_DEPTH - 1, ui.draw_depths[i] as i32)
-        counts[d] += 1
-    mut offsets: [i32, 16] = splat(0)
-    mut acc = 0
-    loop d in 0..MAX_DEPTH:
-        offsets[d] = acc
-        acc += counts[d]
-    loop i in 0..n:
-        d = min(MAX_DEPTH - 1, ui.draw_depths[i] as i32)
-        pos = offsets[d]
-        ui.cache.sorted_cmds[pos] = ui.draw_cmds[i]
-        offsets[d] = pos + 1
-
-fn render_ui_to_buffer(
+fn Ui.render_to_buffer(
     mut ui: Ui,
     mut fb: mut [u32],
     fb_w: i32,
@@ -3388,383 +2374,26 @@ fn render_ui_to_buffer(
     win_scale: i32,
     bg_color: u32,
 ) -> i32:
-    if fb_w <= 0 || fb_h <= 0:
-        return 0
-    s = win_scale as f32
-
-    cols = (fb_w + TILE_W - 1) >> TILE_W_SHIFT
-    rows = (fb_h + TILE_H - 1) >> TILE_H_SHIFT
-    tile_count = cols * rows
-
-    if (ui.cache.curr_hashes.len as i32) < tile_count:
-        ui.cache.prev_hashes.resize(tile_count as u64, 0)
-        ui.cache.curr_hashes.resize(tile_count as u64, 0)
-        ui.cache.dirty_flags.resize(tile_count as u64, 0)
-
-    if ui.cache.width != fb_w || ui.cache.height != fb_h:
-        ui.cache.width = fb_w
-        ui.cache.height = fb_h
-        ui.cache.cols = cols
-        ui.cache.rows = rows
-        ui.cache.force_full = true
-
-    # Step 1: Vectorized geometry prep (0 glyph cache lookups!)
-    prep_rects_simd(ui.rects, s, fb_w, fb_h)
-    prep_circles_simd(ui.circles, s, fb_w, fb_h)
-    prep_tris_simd(ui.tris, s, fb_w, fb_h)
-    if ui.has_font:
-        prep_texts_simd(ui.texts, s, fb_w, fb_h)
-
-    # Optional O(N) stable depth sort only when depth > 0 is used
-    use_sorted = ui.max_depth > 0
-    if use_sorted:
-        sort_cmds_by_depth(ui)
-
-    # Step 2: Order-shift-immune 64x32 tile hashing (immune to queue reordering / depth sorting)
-    seed: u32 = (bg_color ^ HASH_PRIME) *% HASH_PRIME
-    init_tile_hashes_simd(ui.cache.curr_hashes.as_mut_slice(), tile_count, seed)
-
-    mut font_cfg_hash: u32 = ui.font_renderer.subpixel_mode as u32
-    if ui.font_renderer.gamma_correct:
-        font_cfg_hash = font_cfg_hash | 8
-    font_cfg_hash = (
-        font_cfg_hash ^ ((ui.font_renderer.contrast * 1000.0) as u32) ^ (
-            ui.font_renderer.atlas_gen as u32
-        )
-    ) *% HASH_PRIME
-
-    r_vx0 = ui.rects.vx0.as_slice()
-    r_vy0 = ui.rects.vy0.as_slice()
-    r_vx1 = ui.rects.vx1.as_slice()
-    r_vy1 = ui.rects.vy1.as_slice()
-    r_col = ui.rects.color.as_slice()
-    r_bcol = ui.rects.border_color.as_slice()
-    r_prad = ui.rects.pradius.as_slice()
-    r_gidx = ui.rects.grad_idx.as_slice()
-    t_vx0 = ui.texts.vx0.as_slice()
-    t_vy0 = ui.texts.vy0.as_slice()
-    t_vx1 = ui.texts.vx1.as_slice()
-    t_vy1 = ui.texts.vy1.as_slice()
-    t_col = ui.texts.color.as_slice()
-    t_shash = ui.texts.str_hash.as_slice()
-    t_pxsz = ui.texts.px_size.as_slice()
-    t_x = ui.texts.x.as_slice()
-    t_y = ui.texts.y.as_slice()
-
-    cmd_count = ui.draw_cmds.len as i32
-    loop ci in 0..cmd_count:
-        tag = unsafe:
-            if use_sorted:
-                ui.cache.sorted_cmds.get_unchecked(ci)
-            else:
-                ui.draw_cmds.get_unchecked(ci)
-        kind = tag >> 30
-        idx = (tag & CMD_IDX_MASK) as i32
-        mut vx0 = 0
-        mut vy0 = 0
-        mut vx1 = 0
-        mut vy1 = 0
-        mut h: u32 = 0x811C9DC5
-        if kind == CMD_RECT:
-            unsafe:
-                vx0 = r_vx0.get_unchecked(idx)
-                vy0 = r_vy0.get_unchecked(idx)
-                vx1 = r_vx1.get_unchecked(idx)
-                vy1 = r_vy1.get_unchecked(idx)
-                h = (h ^ r_col.get_unchecked(idx)) *% HASH_PRIME
-                h = (h ^ r_bcol.get_unchecked(idx)) *% HASH_PRIME
-                h = (h ^ (r_prad.get_unchecked(idx) as u32)) *% HASH_PRIME
-                g_idx = r_gidx.get_unchecked(idx)
-                if g_idx >= 0:
-                    g = ui.grads.get_unchecked(g_idx)
-                    h = (h ^ g.s0_col ^ g.s2_col) *% HASH_PRIME
-        else if kind == CMD_CIRCLE:
-            vx0 = ui.circles.vx0[idx]
-            vy0 = ui.circles.vy0[idx]
-            vx1 = ui.circles.vx1[idx]
-            vy1 = ui.circles.vy1[idx]
-            h = (h ^ ui.circles.color[idx]) *% HASH_PRIME
-            h = (h ^ (ui.circles.sr[idx] as u32)) *% HASH_PRIME
-        else if kind == CMD_TRI:
-            vx0 = ui.tris.vx0[idx]
-            vy0 = ui.tris.vy0[idx]
-            vx1 = ui.tris.vx1[idx]
-            vy1 = ui.tris.vy1[idx]
-            h = (h ^ ui.tris.color[idx]) *% HASH_PRIME
-        else:
-            unsafe:
-                vx0 = t_vx0.get_unchecked(idx)
-                vy0 = t_vy0.get_unchecked(idx)
-                vx1 = t_vx1.get_unchecked(idx)
-                vy1 = t_vy1.get_unchecked(idx)
-                h = (h ^ t_col.get_unchecked(idx)) *% HASH_PRIME
-                h = (h ^ t_shash.get_unchecked(idx)) *% HASH_PRIME
-                h = (h ^ ((t_pxsz.get_unchecked(idx) * 16.0) as u32)) *% HASH_PRIME
-                h = (h ^ ((t_x.get_unchecked(idx) * 16.0) as u32)) *% HASH_PRIME
-                h = (h ^ ((t_y.get_unchecked(idx) * 16.0) as u32)) *% HASH_PRIME
-                h = (h ^ font_cfg_hash) *% HASH_PRIME
-
-        if vx1 > vx0 && vy1 > vy0:
-            h = (h ^ (vx0 as u32)) *% HASH_PRIME
-            h = (h ^ (vy0 as u32)) *% HASH_PRIME
-            h = (h ^ (vx1 as u32)) *% HASH_PRIME
-            h = (h ^ (vy1 as u32)) *% HASH_PRIME
-            tx0 = vx0 >> TILE_W_SHIFT
-            ty0 = vy0 >> TILE_H_SHIFT
-            tx1 = (vx1 - 1) >> TILE_W_SHIFT
-            ty1 = (vy1 - 1) >> TILE_H_SHIFT
-            loop ty in ty0..(ty1 + 1):
-                row_off = ty * cols
-                loop tx in tx0..(tx1 + 1):
-                    t_idx = row_off + tx
-                    unsafe:
-                        cur_h = ui.cache.curr_hashes.get_unchecked(t_idx)
-                        ui.cache.curr_hashes.set_unchecked(t_idx, (cur_h ^ h) *% HASH_PRIME)
-
-    # Step 3: Vectorized dirty-tile detection
-    force_u8: u8 = select(ui.cache.force_full, 1, 0)
-    diff_tile_hashes_simd(
-        ui.cache.curr_hashes.as_slice(),
-        ui.cache.prev_hashes.as_mut_slice(),
-        ui.cache.dirty_flags.as_mut_slice(),
-        tile_count,
-        force_u8,
+    dirty_count, any_hot = ui.cache.render_buffer(
+        ui.rects,
+        ui.grads.as_slice(),
+        ui.circles,
+        ui.tris,
+        ui.texts,
+        ui.draw_cmds.as_slice(),
+        ui.draw_depths.as_slice(),
+        ui.max_depth,
+        ui.font_renderer,
+        ui.has_font,
+        ui.debug_damage,
+        fb,
+        fb_w,
+        fb_h,
+        win_scale,
+        bg_color,
     )
-    ui.cache.force_full = false
-
-    # Optional per-tile debug damage heat map update (cool previous heat, bump freshly dirty tiles)
-    if ui.debug_damage:
-        if (ui.cache.tile_heat.len as i32) < tile_count:
-            ui.cache.tile_heat.resize(tile_count as u64, 0)
-        mut any_hot = false
-        loop t in 0..tile_count:
-            was_dirty = ui.cache.dirty_flags[t] != 0
-            mut h = ui.cache.tile_heat[t]
-            if h > 0:
-                if h > 12:
-                    h -= 12
-                else:
-                    h = 0
-                if !was_dirty:
-                    ui.cache.dirty_flags[t] = 1
-            if was_dirty:
-                h = min(h + 48, 255 as u32)
-            ui.cache.tile_heat[t] = h
-            if h > 0:
-                any_hot = true
-        if any_hot:
-            ui.animating = true
-
-    # Step 4: Build merged damage rects directly from dirty_flags
-    ui.cache.damage_rects.clear()
-    mut dirty_count = 0
-    if force_u8 != 0:
-        dirty_count = tile_count
-        ui.cache.damage_rects.push(DamageRect(x: 0, y: 0, w: fb_w, h: fb_h))
-    else:
-        dflags = ui.cache.dirty_flags.as_slice()
-        loop ty in 0..rows:
-            row_base = ty * cols
-            tile_y0 = ty << TILE_H_SHIFT
-            copy_h = min(TILE_H, fb_h - tile_y0)
-            mut tx = 0
-            loop tx < cols:
-                unsafe:
-                    if dflags.get_unchecked(row_base + tx) == 0:
-                        tx += 1
-                        continue
-                    start_tx = tx
-                    tx += 1
-                    loop tx < cols && dflags.get_unchecked(row_base + tx) != 0:
-                        tx += 1
-                    dirty_count += tx - start_tx
-                    px = start_tx << TILE_W_SHIFT
-                    rx1 = min(tx << TILE_W_SHIFT, fb_w)
-                    rw = rx1 - px
-                    mut merged = false
-                    mut mi = (ui.cache.damage_rects.len as i32) - 1
-                    loop mi >= 0:
-                        prev = ui.cache.damage_rects[mi]
-                        if prev.y + prev.h < tile_y0:
-                            break
-                        if prev.x == px && prev.w == rw && prev.y + prev.h == tile_y0:
-                            ui.cache.damage_rects[mi] = DamageRect(
-                                x: prev.x,
-                                y: prev.y,
-                                w: prev.w,
-                                h: prev.h + copy_h,
-                            )
-                            merged = true
-                            break
-                        mi -= 1
-                    if !merged:
-                        ui.cache.damage_rects.push(DamageRect(x: px, y: tile_y0, w: rw, h: copy_h))
-
-        if dirty_count == 0:
-            return 0
-        if dirty_count * 100 >= tile_count * 60 || (ui.cache.damage_rects.len as i32) > 64:
-            ui.cache.damage_rects.clear()
-            ui.cache.damage_rects.push(DamageRect(x: 0, y: 0, w: fb_w, h: fb_h))
-
-    # Step 5: Direct-to-framebuffer clear + single-pass damage-clipped rasterization
-    dr_len = ui.cache.damage_rects.len as i32
-    loop di in 0..dr_len:
-        dr = ui.cache.damage_rects[di]
-        if dr.x == 0 && dr.w == fb_w:
-            start_px = dr.y * fb_w
-            total_px = dr.h * fb_w
-            simd loop p in (0 as i32)..total_px:
-                fb[start_px + p] = bg_color
-        else:
-            dy1 = dr.y + dr.h
-            loop sy in dr.y..dy1:
-                base = sy * fb_w + dr.x
-                simd loop x in (0 as i32)..dr.w:
-                    fb[base + x] = bg_color
-
-    if dr_len == 1:
-        dr0 = ui.cache.damage_rects[0]
-        dx0 = dr0.x
-        dy0 = dr0.y
-        dx1 = dr0.x + dr0.w
-        dy1 = dr0.y + dr0.h
-        unsafe:
-            loop ci in 0..cmd_count:
-                tag = if use_sorted:
-                    ui.cache.sorted_cmds.get_unchecked(ci)
-                else:
-                    ui.draw_cmds.get_unchecked(ci)
-                kind = tag >> 30
-                idx = (tag & CMD_IDX_MASK) as i32
-                if kind == CMD_RECT:
-                    if ((r_vx0.get_unchecked(idx) < dx1 && r_vx1.get_unchecked(idx) > dx0
-                        && r_vy0.get_unchecked(idx) < dy1 && r_vy1.get_unchecked(idx) > dy0)):
-                        raster_rect_fb(
-                            fb,
-                            fb_w,
-                            dx0,
-                            dy0,
-                            dx1,
-                            dy1,
-                            ui.rects,
-                            ui.grads.as_slice(),
-                            idx,
-                        )
-                else if kind == CMD_TEXT:
-                    if ((t_vx0.get_unchecked(idx) < dx1 && t_vx1.get_unchecked(idx) > dx0
-                        && t_vy0.get_unchecked(idx) < dy1 && t_vy1.get_unchecked(idx) > dy0)):
-                        raster_text_fb(
-                            fb,
-                            fb_w,
-                            dx0,
-                            dy0,
-                            dx1,
-                            dy1,
-                            ui.texts,
-                            ui.font_renderer,
-                            s,
-                            idx,
-                        )
-                else if kind == CMD_CIRCLE:
-                    raster_circle_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.circles, idx)
-                else:
-                    raster_tri_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.tris, idx)
-    else:
-        unsafe:
-            loop ci in 0..cmd_count:
-                tag = if use_sorted:
-                    ui.cache.sorted_cmds.get_unchecked(ci)
-                else:
-                    ui.draw_cmds.get_unchecked(ci)
-                kind = tag >> 30
-                idx = (tag & CMD_IDX_MASK) as i32
-                vx0 = if kind == CMD_RECT:
-                    r_vx0.get_unchecked(idx)
-                else:
-                    if kind == CMD_TEXT:
-                        t_vx0.get_unchecked(idx)
-                    else:
-                        if kind == CMD_CIRCLE:
-                            ui.circles.vx0[idx]
-                        else:
-                            ui.tris.vx0[idx]
-                vy0 = if kind == CMD_RECT:
-                    r_vy0.get_unchecked(idx)
-                else:
-                    if kind == CMD_TEXT:
-                        t_vy0.get_unchecked(idx)
-                    else:
-                        if kind == CMD_CIRCLE:
-                            ui.circles.vy0[idx]
-                        else:
-                            ui.tris.vy0[idx]
-                vx1 = if kind == CMD_RECT:
-                    r_vx1.get_unchecked(idx)
-                else:
-                    if kind == CMD_TEXT:
-                        t_vx1.get_unchecked(idx)
-                    else:
-                        if kind == CMD_CIRCLE:
-                            ui.circles.vx1[idx]
-                        else:
-                            ui.tris.vx1[idx]
-                vy1 = if kind == CMD_RECT:
-                    r_vy1.get_unchecked(idx)
-                else:
-                    if kind == CMD_TEXT:
-                        t_vy1.get_unchecked(idx)
-                    else:
-                        if kind == CMD_CIRCLE:
-                            ui.circles.vy1[idx]
-                        else:
-                            ui.tris.vy1[idx]
-                if vx1 > vx0 && vy1 > vy0:
-                    loop di in 0..dr_len:
-                        dr = ui.cache.damage_rects[di]
-                        dx0 = dr.x
-                        dy0 = dr.y
-                        dx1 = dr.x + dr.w
-                        dy1 = dr.y + dr.h
-                        if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
-                            if kind == CMD_RECT:
-                                raster_rect_fb(
-                                    fb,
-                                    fb_w,
-                                    dx0,
-                                    dy0,
-                                    dx1,
-                                    dy1,
-                                    ui.rects,
-                                    ui.grads.as_slice(),
-                                    idx,
-                                )
-                            else if kind == CMD_TEXT:
-                                raster_text_fb(
-                                    fb,
-                                    fb_w,
-                                    dx0,
-                                    dy0,
-                                    dx1,
-                                    dy1,
-                                    ui.texts,
-                                    ui.font_renderer,
-                                    s,
-                                    idx,
-                                )
-                            else if kind == CMD_CIRCLE:
-                                raster_circle_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.circles, idx)
-                            else:
-                                raster_tri_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.tris, idx)
-    if ui.debug_damage:
-        overlay_debug_damage_grid(
-            fb,
-            fb_w,
-            fb_h,
-            cols,
-            rows,
-            ui.cache.tile_heat.as_slice(),
-            ui.cache.dirty_flags.as_slice(),
-        )
+    if any_hot:
+        ui.animating = true
     return dirty_count
 
 fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
@@ -3780,16 +2409,21 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
         if (fb_s.len as i64) < (fb_w as i64) * (fb_h as i64):
             ui.cache.force_full = true
             return false
-        dirty_count = render_ui_to_buffer(ui, fb_s, fb_w, fb_h, win_scale, bg_color)
+        dirty_count = ui.render_to_buffer(fb_s, fb_w, fb_h, win_scale, bg_color)
     if dirty_count > 0 && ui.cache.damage_rects.len > 0:
         ui.window.present_rects(ui.cache.damage_rects.as_slice())
         return true
     return false
 
-fn input_changed(ui: Ui) -> bool:
+fn Ui.input_changed(ui: Ui) -> bool:
     return ui.input_dirty || ui.animating || ui.cache.force_full
 
-fn draw(mut ui: Ui) -> bool:
+fn Ui.skip_frame(mut ui: Ui):
+    ui.last_rendered = false
+    ui.consec_renders = 0
+    ui.frame_begun = false
+
+fn Ui.draw(mut ui: Ui) -> bool:
     set bg: u32 = 0xFF000000
     ensure_frame(ui)
     rendered = render_ui_cached(ui, bg)
@@ -3806,9 +2440,7 @@ fn Ui.wait(mut ui: Ui):
     if ui.window.handle == 0 || !ui.window.is_open():
         return
     if ui.frame_begun:
-        ui.last_rendered = false
-        ui.consec_renders = 0
-        ui.frame_begun = false
+        ui.skip_frame()
     if ui.animating && ui.vsync:
         ui.window.wait_for_vsync()
     else if timeout_ms >= 0 && !ui.prev_had_action:

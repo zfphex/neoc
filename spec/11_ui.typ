@@ -19,8 +19,8 @@ layout trees, and zero UI-specific compiler intrinsics.
     `Rect`, performs clipped hit-testing, and emits homogeneous SoA draw commands (`Table[RectCmd]`,
     `Table[CircleCmd]`, `Table[TriCmd]`, `Table[TextRunCmd]`) immediately, returning a `State`
     value (`hovered`, `clicked`, `double_clicked`, `pressed`, `released`, `bounds`, `inner`).
-  - Deterministic single-pass proportional layouts use `split_h`, `split_v`, `split_hs3`,
-    `FILL` / negative `FillMinus` dimensions, and reverse flows (`flow_left`, `flow_up`).
+  - Deterministic single-pass proportional layouts use `split_h`, `split_v`, `Rect.split_h3`,
+    `fill_w` / `fill_h` / negative `FillMinus` dimensions, and reverse flows (`flow_left`, `flow_up`).
 ]
 
 == Geometric Safe-Area Idle Gate and Virtualization
@@ -37,9 +37,10 @@ layout trees, and zero UI-specific compiler intrinsics.
 ]
 
 #rule("ui.scroll.virtual")[
-  Scroll state (`Scroll`) is caller-owned (`scroll_sync(ui, mut s)` updates `max_scroll` and
-  `content_height` from `ui.last_scroll`). Large lists use `virtual_list_range(scroll, count,
-  row_h, viewport_h) -> VirtualRange` to emit only visible rows in $O("visible rows")$.
+  Scroll state (`Scroll`) is caller-owned and automatically synchronized by `with ui.scroll(s):`
+  on scope exit (`max_scroll` and `content_height`). Large lists use
+  `s.virtual_range(count, row_h, viewport_h) -> VirtualRange` to emit only visible rows in
+  $O("visible rows")$.
 ]
 
 == Per-Run Text and Dirty-Tile CPU SIMD Rasterization
@@ -47,7 +48,7 @@ layout trees, and zero UI-specific compiler intrinsics.
 #rule("ui.render.tiles")[
   Text stays as compact per-run `TextRunCmd` rows (width-cached and content-hashed) rather than
   eagerly expanding every character into individual primitives before damage detection:
-  - `render_ui_to_buffer` hashes draw commands into $64 times 32$ tiles, diffs against the
+  - `ui.render_to_buffer` (backed by `std/ui_render.neo`) hashes draw commands into $64 times 32$ tiles, diffs against the
     previous frame's tile hashes with SIMD, and rasterizes only dirty tiles directly into the
     framebuffer using L1-resident SIMD sweeps and subpixel TrueType rendering (`std.font_renderer`).
 ]

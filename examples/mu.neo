@@ -128,20 +128,19 @@ fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
     stroke = (2.0 * s).max(1.0)
     match kind:
         Icon.Panel:
-            push_rect(ui, rx + 2.0 * s, ry + 4.0 * s, 20.0 * s, 16.0 * s, fill, 1.0)
-            push_rect(ui, rx + 4.0 * s, ry + 6.0 * s, 16.0 * s, 12.0 * s, SIDEBAR, 1.0)
-            push_rect(ui, rx + 4.0 * s, ry + 6.0 * s, 5.0 * s, 12.0 * s, fill, 1.0)
+            ui.paint_rect_f(rx + 2.0 * s, ry + 4.0 * s, 20.0 * s, 16.0 * s).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 4.0 * s, ry + 6.0 * s, 16.0 * s, 12.0 * s).bg(SIDEBAR).rad(1)
+            ui.paint_rect_f(rx + 4.0 * s, ry + 6.0 * s, 5.0 * s, 12.0 * s).bg(fill).rad(1)
         Icon.Library:
-            push_rect(ui, rx + 3.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
-            push_rect(ui, rx + 9.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s, fill, 1.0)
-            push_rect(ui, rx + 15.0 * s, ry + 6.0 * s, 4.0 * s, 15.0 * s, fill, 1.0)
-            push_rect(ui, rx + 19.0 * s, ry + 7.0 * s, 3.0 * s, 14.0 * s, dim, 1.0)
+            ui.paint_rect_f(rx + 3.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 9.0 * s, ry + 4.0 * s, 4.0 * s, 17.0 * s).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 15.0 * s, ry + 6.0 * s, 4.0 * s, 15.0 * s).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 19.0 * s, ry + 7.0 * s, 3.0 * s, 14.0 * s).bg(dim).rad(1)
         Icon.Queue:
-            push_rect(ui, rx + 3.0 * s, ry + 6.0 * s, 12.0 * s, stroke, fill, 1.0)
-            push_rect(ui, rx + 3.0 * s, ry + 11.0 * s, 12.0 * s, stroke, fill, 1.0)
-            push_rect(ui, rx + 3.0 * s, ry + 16.0 * s, 8.0 * s, stroke, dim, 1.0)
-            push_tri(
-                ui,
+            ui.paint_rect_f(rx + 3.0 * s, ry + 6.0 * s, 12.0 * s, stroke).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 3.0 * s, ry + 11.0 * s, 12.0 * s, stroke).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 3.0 * s, ry + 16.0 * s, 8.0 * s, stroke).bg(dim).rad(1)
+            ui.paint_triangle(
                 rx + 15.0 * s,
                 ry + 11.0 * s,
                 rx + 15.0 * s,
@@ -151,23 +150,22 @@ fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
                 fill,
             )
         Icon.Playlist:
-            push_rect(ui, rx + 3.0 * s, ry + 6.0 * s, 15.0 * s, stroke, fill, 1.0)
-            push_rect(ui, rx + 3.0 * s, ry + 11.0 * s, 15.0 * s, stroke, fill, 1.0)
-            push_rect(ui, rx + 3.0 * s, ry + 16.0 * s, 9.0 * s, stroke, dim, 1.0)
-            push_rect(ui, rx + 15.0 * s, ry + 16.0 * s, 7.0 * s, stroke, fill, 1.0)
-            push_rect(ui, rx + 17.0 * s, ry + 14.0 * s, stroke, 7.0 * s, fill, 1.0)
+            ui.paint_rect_f(rx + 3.0 * s, ry + 6.0 * s, 15.0 * s, stroke).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 3.0 * s, ry + 11.0 * s, 15.0 * s, stroke).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 3.0 * s, ry + 16.0 * s, 9.0 * s, stroke).bg(dim).rad(1)
+            ui.paint_rect_f(rx + 15.0 * s, ry + 16.0 * s, 7.0 * s, stroke).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 17.0 * s, ry + 14.0 * s, stroke, 7.0 * s).bg(fill).rad(1)
         Icon.Settings:
-            push_rect(ui, rx + 5.0 * s, ry + 3.0 * s, stroke, 18.0 * s, dim, 1.0)
-            push_rect(ui, rx + 12.0 * s, ry + 3.0 * s, stroke, 18.0 * s, dim, 1.0)
-            push_rect(ui, rx + 19.0 * s, ry + 3.0 * s, stroke, 18.0 * s, dim, 1.0)
-            push_rect(ui, rx + 3.0 * s, ry + 7.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
-            push_rect(ui, rx + 10.0 * s, ry + 13.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
-            push_rect(ui, rx + 17.0 * s, ry + 6.0 * s, 6.0 * s, 3.0 * s, fill, 1.0)
+            ui.paint_rect_f(rx + 5.0 * s, ry + 3.0 * s, stroke, 18.0 * s).bg(dim).rad(1)
+            ui.paint_rect_f(rx + 12.0 * s, ry + 3.0 * s, stroke, 18.0 * s).bg(dim).rad(1)
+            ui.paint_rect_f(rx + 19.0 * s, ry + 3.0 * s, stroke, 18.0 * s).bg(dim).rad(1)
+            ui.paint_rect_f(rx + 3.0 * s, ry + 7.0 * s, 6.0 * s, 3.0 * s).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 10.0 * s, ry + 13.0 * s, 6.0 * s, 3.0 * s).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 17.0 * s, ry + 6.0 * s, 6.0 * s, 3.0 * s).bg(fill).rad(1)
         Icon.Shuffle:
-            push_rect(ui, rx + 4.0 * s, ry + 7.0 * s, 13.0 * s, stroke, fill, 1.0)
-            push_rect(ui, rx + 7.0 * s, ry + 15.0 * s, 13.0 * s, stroke, fill, 1.0)
-            push_tri(
-                ui,
+            ui.paint_rect_f(rx + 4.0 * s, ry + 7.0 * s, 13.0 * s, stroke).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 7.0 * s, ry + 15.0 * s, 13.0 * s, stroke).bg(fill).rad(1)
+            ui.paint_triangle(
                 rx + 16.0 * s,
                 ry + 4.0 * s,
                 rx + 16.0 * s,
@@ -176,8 +174,7 @@ fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
                 ry + 8.0 * s,
                 fill,
             )
-            push_tri(
-                ui,
+            ui.paint_triangle(
                 rx + 8.0 * s,
                 ry + 12.0 * s,
                 rx + 8.0 * s,
@@ -187,11 +184,10 @@ fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
                 fill,
             )
         Icon.Pause:
-            push_rect(ui, rx + 7.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
-            push_rect(ui, rx + 13.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s, fill, 1.0)
+            ui.paint_rect_f(rx + 7.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 13.0 * s, ry + 4.0 * s, 4.0 * s, 16.0 * s).bg(fill).rad(1)
         Icon.Play:
-            push_tri(
-                ui,
+            ui.paint_triangle(
                 rx + 6.0 * s,
                 ry + 3.0 * s,
                 rx + 6.0 * s,
@@ -201,8 +197,7 @@ fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
                 fill,
             )
         Icon.Rewind:
-            push_tri(
-                ui,
+            ui.paint_triangle(
                 rx + 11.0 * s,
                 ry + 3.0 * s,
                 rx + 11.0 * s,
@@ -211,8 +206,7 @@ fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
                 ry + 12.0 * s,
                 fill,
             )
-            push_tri(
-                ui,
+            ui.paint_triangle(
                 rx + 22.0 * s,
                 ry + 3.0 * s,
                 rx + 22.0 * s,
@@ -222,8 +216,7 @@ fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
                 fill,
             )
         Icon.Forward:
-            push_tri(
-                ui,
+            ui.paint_triangle(
                 rx + 13.0 * s,
                 ry + 3.0 * s,
                 rx + 13.0 * s,
@@ -232,8 +225,7 @@ fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
                 ry + 12.0 * s,
                 fill,
             )
-            push_tri(
-                ui,
+            ui.paint_triangle(
                 rx + 2.0 * s,
                 ry + 3.0 * s,
                 rx + 2.0 * s,
@@ -243,10 +235,9 @@ fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
                 fill,
             )
         Icon.Volume:
-            push_rect(ui, rx + 3.0 * s, ry + 9.0 * s, 4.0 * s, 6.0 * s, fill, 1.0)
-            push_rect(ui, rx + 14.0 * s, ry + 9.0 * s, stroke, 6.0 * s, dim, 1.0)
-            push_tri(
-                ui,
+            ui.paint_rect_f(rx + 3.0 * s, ry + 9.0 * s, 4.0 * s, 6.0 * s).bg(fill).rad(1)
+            ui.paint_rect_f(rx + 14.0 * s, ry + 9.0 * s, stroke, 6.0 * s).bg(dim).rad(1)
+            ui.paint_triangle(
                 rx + 11.0 * s,
                 ry + 3.0 * s,
                 rx + 11.0 * s,
@@ -265,7 +256,7 @@ fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
             bt = stroke as i32
             rr = (9.0 * s).max(1.0) as i32
             with ui.clipped(Rect(r.x, r.y, (12.0 * s) as i32, (24.0 * s) as i32)):
-                paint_rect(ui, ring).border(fill).border_thickness(bt).rad(rr)
+                ui.paint_rect(ring).border(fill).border_thickness(bt).rad(rr)
             with (ui.clipped(
                 Rect(
                     (rx + 12.0 * s) as i32,
@@ -274,9 +265,8 @@ fn draw_icon_in(mut ui: Ui, kind: Icon, r: Rect, fill: u32):
                     (15.0 * s) as i32,
                 )
             )):
-                paint_rect(ui, ring).border(fill).border_thickness(bt).rad(rr)
-            push_tri(
-                ui,
+                ui.paint_rect(ring).border(fill).border_thickness(bt).rad(rr)
+            ui.paint_triangle(
                 rx + 12.0 * s,
                 ry + 1.0 * s,
                 rx + 12.0 * s,
@@ -301,8 +291,8 @@ fn artwork(mut ui: Ui, size: i32, rad: i32, bg: u32, accent: u32) -> State:
     cx = (st.bounds.x as f32) + (st.bounds.w as f32) * 0.5
     cy = (st.bounds.y as f32) + (st.bounds.h as f32) * 0.5
     sf = size as f32
-    push_circle(ui, cx, cy, sf * 0.21, accent)
-    push_circle(ui, cx, cy, sf * 0.07, bg)
+    ui.paint_circle_at(cx, cy, sf * 0.21, accent)
+    ui.paint_circle_at(cx, cy, sf * 0.07, bg)
     return st
 
 # ------------------------------------------------------------------------------
@@ -670,12 +660,11 @@ fn draw_rail(mut ui: Ui, mut app: AppState, bounds: Rect):
         ui.rect().h(1).fill_w().bg(BORDER_DIM)
 
 fn draw_alpha_bar(mut ui: Ui, mut app: AppState, alpha_r: Rect, max_scroll: f32, cur_letter_b: u8):
-    paint_rect(ui, alpha_r).border(BORDER_DIM).border_sides(BorderSide.Left)
+    ui.paint_rect(alpha_r).border(BORDER_DIM).border_sides(BorderSide.Left)
 
-    raw_pct = ui.drag_percentage_y(alpha_r)
-    if raw_pct >= 0.0:
+    if ui.drag_percentage_y(alpha_r) is Some(raw_pct):
         pct = ((raw_pct - 0.03) / 0.90).clamp(0.0, 1.0)
-        scroll_jump(app.artist_scroll, pct * max_scroll)
+        app.artist_scroll.jump(pct * max_scroll)
 
     fade = ui.animate_f32(
         ANIM_ALPHA_FADE,
@@ -690,24 +679,14 @@ fn draw_alpha_bar(mut ui: Ui, mut app: AppState, alpha_r: Rect, max_scroll: f32,
         g2 = rgba(155, 132, 217, (0.30 * fade * 255.0) as u32)
         e1 = rgba(199, 183, 240, (0.75 * fade * 255.0) as u32)
         with ui.place_down().bounds(alpha_r).clip():
-            paint_gradient_v5(
-                ui,
+            ui.paint_gradient(
                 Rect(alpha_r.x, my - 55, alpha_r.w, 110),
-                g0,
-                0.0,
-                g1,
-                0.21,
-                g2,
-                0.5,
-                g1,
-                0.79,
-                g0,
-                1.0,
+                [(0.0, g0), (0.21, g1), (0.5, g2), (0.79, g1), (1.0, g0)],
             )
-            paint_gradient_v3(ui, Rect(alpha_r.x, my - 70, 1, 140), g0, 0.0, e1, 0.5, g0, 1.0)
+            ui.paint_gradient(Rect(alpha_r.x, my - 70, 1, 140), [(0.0, g0), (0.5, e1), (1.0, g0)])
 
     with ui.flow_down().bounds(alpha_r).align(Anchor.TopCenter):
-        step = (round(measure_text_height(ui, 10.0)) as i32).max(1)
+        step = (round(ui.measure_text_height(10.0)) as i32).max(1)
         top_pad = ((alpha_r.h - step * 26) / 2).max(8)
         ui.gap(top_pad)
         loop k in 0..26:
@@ -720,14 +699,14 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
         .selected(ROW_SELECTED).align(Anchor.CenterLeft)
     artist_row = text_style().padlr(12).padtb(8).rad(6).fill_w().hover(ROW_HOVER)
         .selected(ROW_SELECTED).fg(TEXT).selected_fg(TEXT).font_size(16.0)
-    ltr_h = (round(measure_text_height(ui, 12.0)) as i32) + 16
-    art_h = (round(measure_text_height(ui, 16.0)) as i32) + 16
+    ltr_h = (round(ui.measure_text_height(12.0)) as i32) + 16
+    art_h = (round(ui.measure_text_height(16.0)) as i32) + 16
 
     with (ui.flow_down().bounds(bounds).bg(SIDEBAR).border(BORDER_DIM)
             .border_sides(BorderSide.Right)):
         with ui.flow_right().padtb(10).padl(18).padr(10).h(48).fill_w().align(Anchor.CenterLeft):
             ui.text("mu").fg(TEXT).font_size(16.0)
-            ui.rect().w(max(0, ui.rem_w() - 30)).h(1)
+            ui.rect().w(-30).h(1)
             if icon(ui, Icon.Panel).wh(30).pad(5).rad(6).hover(ROW_HOVER).fg(TEXT_TERTIARY).clicked:
                 app.sidebar_active = false
 
@@ -781,12 +760,11 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                           .is_selected(app.selected_artist == i).clicked):
                         app.selected_artist = i
                         app.selected_mode = Mode.Library
-                        scroll_jump(app.library_scroll, 0.0)
+                        app.library_scroll.jump(0.0)
                 else:
                     ui.gap(art_h)
                 cur_y += art_h
 
-        scroll_sync(ui, app.artist_scroll)
         draw_alpha_bar(ui, app, alpha_r, ui.last_scroll.max_scroll, cur_letter_b)
 
 fn draw_library(
@@ -815,7 +793,7 @@ fn draw_library(
         ui.gap(12)
 
         lib_r = ui.current_frame_bounds()
-        title_h = round(measure_text_height(ui, 24.0)) as i32
+        title_h = round(ui.measure_text_height(24.0)) as i32
         with ui.scroll(app.library_scroll):
             lib_y0 = lib_r.y
             lib_y1 = lib_r.bottom()
@@ -879,7 +857,6 @@ fn draw_library(
                     else:
                         ui.gap(49)
                     cur_y += 49
-        scroll_sync(ui, app.library_scroll)
     if ui.mouse_pressed && !track_clicked:
         app.selected_song = -1
 
@@ -939,7 +916,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], songs: Table[S
         scroll_off = app.queue_scroll.offset + app.queue_scroll.stretch
         list_y0_i = list_r.y
         list_y1_i = list_r.bottom()
-        with ui.flow_scroll(app.queue_scroll).gap(ROW_GAP):
+        with ui.scroll(app.queue_scroll).gap(ROW_GAP):
             loop i in 0..(queue.len as i32):
                 sid = queue[i]
                 is_play = app.queue_playing_idx == i && app.playing_song == sid
@@ -959,8 +936,8 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], songs: Table[S
 
                 if is_drag:
                     with (ui.place_down().x(list_r.x)
-                            .y(round(list_y + (i as f32) * row_step_f - scroll_off) as i32)
-                            .w(max(0, ui.rem_w() - 36)).h(ROW_HEIGHT).rad(8).bg(SIDEBAR)):
+                            .y(round(list_y + (i as f32) * row_step_f - scroll_off) as i32).w(-36)
+                            .h(ROW_HEIGHT).rad(8).bg(SIDEBAR)):
                         ui.gap(0)
 
                 row_depth: u8 = select(is_drag, 1, 0)
@@ -968,12 +945,12 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], songs: Table[S
                         .align(Anchor.CenterLeft)):
                     row_bg: u32 = select(is_drag, ROW_SELECTED, 0)
                     row_hov: u32 = select(app.is_dragging, 0, ROW_HOVER)
-                    with (ui.flow_right().rad(8).gap(12).w(max(0, ui.rem_w() - 36)).h(ROW_HEIGHT)
-                            .padlr(12).bg(row_bg).hover(row_hov).selected(ROW_SELECTED)
+                    with (ui.flow_right().rad(8).gap(12).w(-36).h(ROW_HEIGHT).padlr(12).bg(row_bg)
+                            .hover(row_hov).selected(ROW_SELECTED)
                             .is_selected(!is_drag && (is_play || is_sel)).align(Anchor.CenterLeft)):
                         ui.text(songs.track_str[sid]).w(20).fg(select(is_play, ACCENT, TEXT_FAINT))
                         artwork(ui, 36, 4, songs.art_color[sid], songs.art_accent[sid])
-                        title_r, meta_r, _ = split_hs3(ui.current_frame_bounds(), 0.48, 0.38, 0.14)
+                        title_r, meta_r, _ = ui.current_frame_bounds().split_h3(0.48, 0.38, 0.14)
                         ui.text(songs.title[sid]).w(title_r.w).fg(TEXT).clip()
                         ui.text(songs.artist_album[sid]).w(meta_r.w).fg(TEXT_TERTIARY).clip()
                         ui.text(songs.dur_str[sid]).fill_w().fg(TEXT_MUTED)
@@ -982,13 +959,13 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], songs: Table[S
 
                     ui.gap(12)
 
-                    handle_st = ui.rect().w(7).h(12).hover(BORDER_DIM).rad(4).mar(6)
-                    hx = handle_st.bounds.x as f32
-                    hy = handle_st.bounds.y as f32
-                    loop dr in 0..3:
-                        dy = hy + ((dr * 5) as f32)
-                        push_rect(ui, hx, dy, 2.0, 2.0, TEXT_FAINT, 0.0)
-                        push_rect(ui, hx + 5.0, dy, 2.0, 2.0, TEXT_FAINT, 0.0)
+                    dot = circle_style().wh(2).bg(TEXT_FAINT)
+                    with ui.flow_down().h(12).gap(3).hover(BORDER_DIM).rad(4).mar(6):
+                        loop _ in 0..3:
+                            with ui.flow_right().gap(3):
+                                ui.circle().style(dot)
+                                ui.circle().style(dot)
+                    handle_st = ui.last
 
                     if !app.is_dragging:
                         if ui.dragged(handle_st.bounds):
@@ -1002,13 +979,12 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], songs: Table[S
                         else if row_st.clicked:
                             row_clicked = true
                             app.selected_song = sid
-        scroll_sync(ui, app.queue_scroll)
     if ui.mouse_pressed && !row_clicked && !app.is_dragging:
         app.selected_song = -1
 
 fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[Song], bounds: Rect):
-    paint_rect(ui, bounds).bg(SIDEBAR).border(BORDER_DIM).border_sides(BorderSide.Top)
-    info_r, center_r, extras_r = split_hs3(bounds, 0.28, 0.44, 0.28)
+    ui.paint_rect(bounds).bg(SIDEBAR).border(BORDER_DIM).border_sides(BorderSide.Top)
+    info_r, center_r, extras_r = bounds.split_h3(0.28, 0.44, 0.28)
 
     if app.playing_song >= 0 && app.playing_song < (songs.count as i32):
         sid = app.playing_song
@@ -1036,9 +1012,8 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
             el_s = app.elapsed.max(0.0) as i32
             ui.text(format("%02:%02", el_s / 60, el_s % 60)).w(36).font_size(13.0).fg(TEXT_MUTED)
               .align(Anchor.CenterRight)
-            track = ui.rect().w(max(0, ui.rem_w() - 46)).h(4).bg(TRACK_EMPTY).rad(2)
-            seek_pct = ui.drag_percentage_x(track.bounds.outer(0, 12))
-            if seek_pct >= 0.0:
+            track = ui.rect().w(-46).h(4).bg(TRACK_EMPTY).rad(2)
+            if ui.drag_percentage_x(track.bounds.outer(0, 12)) is Some(seek_pct):
                 app.is_seeking = true
                 app.elapsed = app.duration * seek_pct
             else if app.is_seeking && !ui.mouse_down:
@@ -1054,18 +1029,17 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
             else:
                 0.0
             if ratio > 0.0:
-                paint_rect(ui, track.bounds.with_w(((track.bounds.w as f32) * ratio) as i32))
-                    .bg(ACCENT).rad(2)
+                ui.paint_rect(track.bounds.with_w(((track.bounds.w as f32) * ratio) as i32))
+                  .bg(ACCENT).rad(2)
 
     with ui.flow_left().bounds(extras_r).padlr(16).gap(10).align(Anchor.CenterLeft).clip():
         ui.text(format("%", app.volume)).w(24).font_size(13.0).fg(TEXT_MUTED)
         slider = ui.rect().w(96).h(4).rad(2).bg(TRACK_EMPTY)
         vol_ratio = (app.volume as f32) / 100.0
         if vol_ratio > 0.0:
-            paint_rect(ui, slider.bounds.with_w(((slider.bounds.w as f32) * vol_ratio) as i32))
-                .bg(ACCENT).rad(2)
-        vol_pct = ui.drag_percentage_x(slider.bounds.outer(0, 12))
-        if vol_pct >= 0.0:
+            ui.paint_rect(slider.bounds.with_w(((slider.bounds.w as f32) * vol_ratio) as i32))
+              .bg(ACCENT).rad(2)
+        if ui.drag_percentage_x(slider.bounds.outer(0, 12)) is Some(vol_pct):
             set_app_volume(app, (vol_pct * 100.0) as i32)
         if icon(ui, Icon.Volume).clicked:
             if app.volume > 0:
@@ -1169,7 +1143,7 @@ fn main():
             app.playing_song = queue[0]
             app.duration = songs.duration[app.playing_song]
 
-    mut ui = ui_create("mu", 1200, 780)
+    mut ui = Ui.create("mu", 1200, 780)
     ui.set_base_font_size(16.0)
     load_mu_font(ui)
 
@@ -1227,9 +1201,7 @@ fn main():
 
             ui.draw().bg(BODY)
         else:
-            ui.last_rendered = false
-            ui.consec_renders = 0
-            ui.frame_begun = false
+            ui.skip_frame()
 
         if app.playing:
             bar_w = ((ui.win_w as f32) * 0.44 - 120.0).max(80.0)

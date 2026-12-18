@@ -10,7 +10,7 @@ const LONG: str = "Supercalifragilisticexpialidocious breaks mid-word when no sp
 
 @offthread
 fn main():
-    mut ui = ui_create("mu", 900, 700)
+    mut ui = Ui.create("mu", 900, 700)
     ui.set_base_font_size(15)
     ui.load_font("C:/Users/Bay/AppData/Local/Microsoft/Windows/Fonts/NeoGrotesque-Regular.ttf")
 

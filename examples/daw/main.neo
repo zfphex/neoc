@@ -250,7 +250,7 @@ fn main():
 
     eng_task = spawn audio_engine_thread(own eng_init, own cmd_rx, own telem_tx, own wake_bg)
 
-    mut ui = ui_create("neodaw", 1280, 760)
+    mut ui = Ui.create("neodaw", 1280, 760)
     ui.set_base_font_size(14.0)
     load_daw_font(ui)
 
@@ -315,9 +315,7 @@ fn main():
             draw_daw_frame(ui, st, cmd_tx, wake_epoch)
             ui.draw().bg(BODY)
         else:
-            ui.last_rendered = false
-            ui.consec_renders = 0
-            ui.frame_begun = false
+            ui.skip_frame()
 
         # Zero-Hz sleep when stopped; playhead-pixel-paced wake when playing (mu.neo style)
         if st.playing:
