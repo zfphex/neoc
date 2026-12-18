@@ -5026,22 +5026,25 @@ fn main():
 fn strided_rows_and_large_fill() {
     let src = r#"
 fn paint(dst: mut [u32], col: u32, rows: u32):
-    unsafe:
-        dst.as_mut_ptr().stream_fill_rows(col, 32, rows, 35)
-        simd_stream_fence()
+    fill = Block[u32, 32].splat(col)
+    loop row in dst.strided_blocks_mut[32](0, rows, 35):
+        row.stream_store(fill)
+    simd_stream_fence()
 
 fn main() -> i32:
     mut src: [u32, 70] = splat(0)
     mut dst: [u32, 72] = splat(9)
     mut wide: [f64, 1024] = splat(0.0)
     paint(src.as_mut_slice(), 7, 2)
-    unsafe:
-        d = dst.as_mut_slice().as_mut_ptr()
-        d.copy_rows_from(src.as_slice().as_ptr(), 32, 2, 36, 35)
-        d.fill_rows(1, 32, 0, 36)
-        d.fill_rows(1, 0, 2, 36)
-        wide.as_mut_slice().as_mut_ptr().fill(3.0, 1023)
-    assert(wide[0] == 3.0 && wide[700] == 3.0 && wide[1022] == 3.0 && wide[1023] == 0.0)
+    loop (d, s) in zip(dst.strided_blocks_mut[32](0, 2, 36), src.strided_blocks[32](0, 2, 35)):
+        d.store(s.load())
+    zero_fill = Block[u32, 32].splat(1)
+    loop row in dst.strided_blocks_mut[32](0, 0, 36):
+        row.store(zero_fill)
+    wfill = Block[f64, 16].splat(3.0)
+    loop row in wide.blocks_mut[16]():
+        row.store(wfill)
+    assert(wide[0] == 3.0 && wide[700] == 3.0 && wide[1023] == 3.0)
     assert(src[32] == 0 && src[67] == 0)
     assert(dst[0] == 7 && dst[31] == 7 && dst[32] == 9 && dst[35] == 9)
     assert(dst[36] == 7 && dst[67] == 7 && dst[68] == 9)
@@ -5051,20 +5054,20 @@ fn main() -> i32:
     for (target, width, store) in [
         (TargetArch::AArch64, 16, "stnp q"),
         (TargetArch::X86_64, 16, "movntdq"),
-        (TargetArch::X86_64, 32, "vmovntdq"),
     ] {
         let opts = CompileOptions { target, target_simd_bytes: width, emit_asm: true, ..CompileOptions::default() };
         let prog = compile_source("rows.neo", src, opts).unwrap();
         let (_, asm) = prog.asm_funcs.iter().find(|(name, _)| name == "paint").unwrap();
-        assert_eq!(asm.matches(store).count(), if width == 16 && target == TargetArch::X86_64 { 8 } else { 4 }, "{asm}");
+        assert_eq!(asm.matches(store).count(), if target == TargetArch::X86_64 { 8 } else { 4 }, "{asm}");
         if target == TargetArch::AArch64 {
-            let body = &asm[asm.find(store).unwrap()..asm.rfind("cbnz").unwrap()];
             assert_eq!(asm.matches("dup ").count(), 1);
-            assert!(!body.contains("[sp") && !body.contains("cmp "), "{asm}");
         } else {
             assert_eq!(asm.matches("sfence").count(), 1);
         }
     }
+    // Verify legacy raw Ptr arithmetic / fill_rows are rejected.
+    let bad = "fn main() -> i32:\n    mut a: [u32, 32] = splat(0)\n    unsafe:\n        a.as_mut_slice().as_mut_ptr().fill_rows(1, 32, 1, 32)\n    return 0\n";
+    assert!(compile_source("bad.neo", bad, CompileOptions::default()).is_err());
 }
 
 #[test]
@@ -5111,25 +5114,22 @@ fn test_bits(a64: u64, b32: u32, c16: u16, d8: u8) -> u32:
     return acc
 
 fn flush_unfenced(mut tbl: Table[Pix], mut out: mut [u32]):
-    # Table column streaming store (statically 16B-aligned, unfenced)
-    @stream(unfenced)
-    @simd_unroll(4)
+    # Table column streaming store (statically 16B-aligned)
+    @stream
     simd loop r in tbl.rows:
         tbl.val[r] = 7 as u32
 
-    # Slice streaming store across 2 rows (unfenced) + 1 explicit fence at end
+    # Slice streaming store across 2 rows using Block[u32, 16] + 1 explicit fence at end
     loop row in 0..2:
-        off = row * 16
-        @stream(unfenced)
-        @simd_unroll(2)
-        simd loop x in (0 as i32)..(16 as i32):
-            out[off + x] = (row as u32) + 1
+        off = (row * 16) as u64
+        b = Block[u32, 16].splat((row as u32) + 1)
+        loop cur in out.strided_blocks_mut[16](off, 1, 16):
+            cur.stream_store(b)
 
     simd_stream_fence()
 
 fn test_unroll_non_multiple() -> i32:
     mut arr: [i32, 23] = splat(0)
-    @simd_unroll(4)
     simd loop i in (0 as i32)..(23 as i32):
         arr[i] = i + 1
     mut s: i32 = 0
@@ -5168,8 +5168,8 @@ fn main() -> i32:
         .filter(|i| matches!(i.op, Op::StoreFence))
         .count();
     assert_eq!(
-        fence_count, 1,
-        "expected exactly 1 StoreFence from explicit simd_stream_fence(), got {fence_count}"
+        fence_count, 2,
+        "expected 2 StoreFences (1 from `@stream simd loop` + 1 from explicit `simd_stream_fence()`), got {fence_count}"
     );
     assert!(
         flush_fn
@@ -5873,11 +5873,10 @@ fn main() -> i32:
     soa_sum = (pixels[0].r as i32) + (pixels[2].r as i32)
 
     mut arr: [i32, 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-    @lanes(4), unroll(2)
+    @lanes(4)
     simd loop i in 0..16:
         arr[i] = arr[i] * 2
 
-    @unroll(2)
     simd loop i in 0..16:
         arr[i] = arr[i] + 1
 

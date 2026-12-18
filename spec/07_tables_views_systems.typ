@@ -94,6 +94,20 @@ Table[T]:
     and hazard checking in `loop`, `simd loop`, `par loop`, and `par simd loop`.
 ]
 
+#rule("data.table.rowid")[
+  `RowId[T]` is a zero-cost, lexically scoped verified row index into a specific `Table[T]`
+  instance (distinct from a generational `Handle[T]` and from the row value `T`):
+  - *Construction:* `t.row(idx: u64) -> Option[RowId[T]]` performs one bounds check
+    (`idx < t.count`), returning `Option.Some(r)` when in bounds and `Option.None` otherwise.
+    `t.row_assert(idx: u64) -> RowId[T]` performs the same check and traps on out-of-bounds.
+  - *Zero-overhead column access:* Indexing any column `t.col[r]` with `r: RowId[T]` bound
+    to `t` emits a direct indexed load/store with *no runtime bounds check*. Passing a
+    `RowId[T]` bound to a different table binding is a compile-time error.
+  - *Lexical lifetime:* While a `RowId[T]` is live, `t` is immutably borrowed against
+    structural mutations (`push`, `spawn`, `destroy`, `clear`, `reserve`, `append`), ensuring
+    `r` remains valid for the entire scope without `unsafe:` or `get_unchecked`.
+]
+
 #rule("data.table.borrowing")[
   Column slices borrow *only that column's bit*:
   - `t.col.as_slice() -> [T]` borrows `col` immutably.
@@ -231,24 +245,22 @@ SimdLoopStmt :
     uses unaligned SIMD loads/stores followed by a masked or scalar tail loop for any
     remaining `(end - start) % lanes` elements so live rows past `end` are never
     overwritten.
-  - *Non-temporal streaming stores (`@stream`, `@stream(unfenced)`, `simd_stream_fence()`):*
+  - *Non-temporal streaming stores (`@stream`, `simd_stream_fence()`):*
     Annotating a `simd loop` / `par simd loop` (all indexed stores in the loop) or an
     individual indexed assignment inside a `simd loop` with `@stream` lowers unmasked
     full-width writes to non-temporal streaming stores (`stnp` on AArch64; `movntdq` on
     x86-64—branchless for statically 16-byte-aligned `Table[T]` columns, and 16-byte
     alignment-guarded with a `movups` fallback for general slices—followed by a trailing
-    `sfence` on loop exit). Annotating a `simd loop` / `par simd loop` with
-    `@stream(unfenced)` omits the per-loop trailing `sfence`, allowing hot multi-row flush
-    loops to emit a single explicit `simd_stream_fence()` (`sfence` on x86-64, no-op on
-    AArch64) after all streaming writes complete. Masked lanes and scalar tails automatically
-    fall back to normal cached stores. Using `@stream` on an assignment outside a `simd loop`
-    or on a non-SIMD loop is a compile-time error.
-  - *Explicit execution shape attributes (`@lanes(W)`, `@unroll(U)`):* A `simd loop` or
-    `par simd loop` MAY be annotated with `@lanes(W)` (explicit vector lane width) and/or
-    `@unroll(U)` (`1`, `2`, or `4`), combinable as `@lanes(4), unroll(2)`. Bare `simd loop`
-    uses the target's native register width (`TARGET_SIMD_BYTES / size_of(elem)`) with 1x
-    unrolling and no hidden statement-count heuristics. Every scalar local inside an
-    annotated `simd loop` mechanically occupies `U` registers of `W` lanes.
+    `sfence` on loop exit). Masked lanes and scalar tails automatically fall back to normal
+    cached stores. Using `@stream` on an assignment outside a `simd loop` or on a non-SIMD
+    loop is a compile-time error. For unfenced multi-row streaming writes (e.g., tile flushes),
+    use `Block[T, N]` cursors with `.stream_store(...)` followed by a single explicit
+    `simd_stream_fence()` (`sfence` on x86-64, no-op on AArch64).
+  - *Explicit lane width (`@lanes(W)`):* A `simd loop` or `par simd loop` MAY be annotated
+    with `@lanes(W)` to request an explicit vector lane width. Bare `simd loop` uses the
+    target's native register width (`TARGET_SIMD_BYTES / size_of(elem)`) with no hidden
+    unrolling heuristics. For explicit multi-vector straight-line unrolling, use `Block[T, N]`
+    (`types.block.repr`).
   - *Strict lane independence:* `simd loop` bodies are strictly lane-independent (no
     cross-lane shuffles or neighbor-lane reads on loop variables). Algorithms requiring
     cross-lane permutes or sliding windows use explicit `@simd` types inside a regular

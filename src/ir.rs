@@ -240,10 +240,6 @@ pub enum Op {
     Clz(ValueId),
     /// Count set bits (`I32` or `I64` operand -> `I32` result).
     Popcnt(ValueId),
-    /// Widening unsigned 32×32 -> 64 multiply (`umull` on AArch64).
-    UMulWide(ValueId, ValueId),
-    /// Widening unsigned 32×32 + 32 -> 64 multiply-add (`umaddl` on AArch64).
-    UMaddWide(ValueId, ValueId, ValueId),
 
     // Float ALU
     FAdd(ValueId, ValueId),
@@ -306,36 +302,6 @@ pub enum Op {
         dst: ValueId,
         src: ValueId,
         size: u32,
-    },
-    /// Straight-line fixed-size vector/paired memory copy (`ldp q`/`stp q` or `stnp q` on AArch64; `vmovups`/`movups`/`movntdq` on x86-64).
-    MemCopyFixed {
-        dst: ValueId,
-        src: ValueId,
-        size: u32,
-        stream: bool,
-        vec_bytes: u8,
-    },
-    /// Straight-line fixed-size vector/paired memory fill (`dup` + `stp q`/`stnp q` on AArch64; broadcast + `vmovdqu`/`vmovntdq` on x86-64).
-    MemFillFixed {
-        dst: ValueId,
-        val: ValueId,
-        elem_size: u8,
-        count: u32,
-        stream: bool,
-        vec_bytes: u8,
-    },
-    /// Register-indexed scalar load `[base + index * scale]` (`ldr reg, [base, index, lsl #s]` on AArch64; SIB on x86-64).
-    LoadIdx {
-        base: ValueId,
-        index: ValueId,
-        scale: u8,
-    },
-    /// Register-indexed scalar store `[base + index * scale] = val`.
-    StoreIdx {
-        base: ValueId,
-        index: ValueId,
-        scale: u8,
-        val: ValueId,
     },
     MemZero {
         dst: ValueId,
@@ -813,7 +779,6 @@ impl IrFunc {
             Op::Add(a, b)
             | Op::Sub(a, b)
             | Op::Mul(a, b)
-            | Op::UMulWide(a, b)
             | Op::SAddTrap(a, b)
             | Op::UAddTrap(a, b)
             | Op::SSubTrap(a, b)
@@ -843,9 +808,6 @@ impl IrFunc {
             | Op::AtomicOrIfUnsetRelaxed64 { ptr: a, val: b, .. }
             | Op::AtomicSwapIfNonZeroRelaxed64 { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
-            | Op::MemCopyFixed { dst: a, src: b, .. }
-            | Op::MemFillFixed { dst: a, val: b, .. }
-            | Op::LoadIdx { base: a, index: b, .. }
             | Op::VStore { ptr: a, val: b, .. }
             | Op::VStreamStore { ptr: a, val: b, .. }
             | Op::VTruncStore { ptr: a, val: b, .. }
@@ -870,15 +832,7 @@ impl IrFunc {
                 f(a);
                 f(b);
             }
-            Op::FFma(a, b, c)
-            | Op::VFma(a, b, c)
-            | Op::UMaddWide(a, b, c)
-            | Op::StoreIdx {
-                base: a,
-                index: b,
-                val: c,
-                ..
-            } => {
+            Op::FFma(a, b, c) | Op::VFma(a, b, c) => {
                 f(a);
                 f(b);
                 f(c);
@@ -1671,24 +1625,9 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: store ptr must have type Ptr"));
             }
         }
-        Op::Memcpy { dst, src, .. } | Op::MemCopyFixed { dst, src, .. } => {
+        Op::Memcpy { dst, src, .. } => {
             if func.val_ty(dst) != IrType::Ptr || func.val_ty(src) != IrType::Ptr {
                 return Err(format!("bb{bi}: memcpy operands must have type Ptr"));
-            }
-        }
-        Op::MemFillFixed { dst, .. } => {
-            if func.val_ty(dst) != IrType::Ptr {
-                return Err(format!("bb{bi}: memfill dst must have type Ptr"));
-            }
-        }
-        Op::LoadIdx { base, .. } => {
-            if func.val_ty(base) != IrType::Ptr {
-                return Err(format!("bb{bi}: load_idx base must have type Ptr"));
-            }
-        }
-        Op::StoreIdx { base, .. } => {
-            if func.val_ty(base) != IrType::Ptr {
-                return Err(format!("bb{bi}: store_idx base must have type Ptr"));
             }
         }
         Op::MemZero { dst, .. } => {
@@ -2006,17 +1945,6 @@ fn interp_call(
                         };
                         r as i64
                     }
-                    Op::UMulWide(a, b) => {
-                        let va = (vals[a.0 as usize] as u32) as u64;
-                        let vb = (vals[b.0 as usize] as u32) as u64;
-                        va.wrapping_mul(vb) as i64
-                    }
-                    Op::UMaddWide(a, b, c) => {
-                        let va = (vals[a.0 as usize] as u32) as u64;
-                        let vb = (vals[b.0 as usize] as u32) as u64;
-                        let vc = (vals[c.0 as usize] as u32) as u64;
-                        va.wrapping_mul(vb).wrapping_add(vc) as i64
-                    }
                     Op::FAdd(a, b) => {
                         eval_fbin(vals[a.0 as usize], vals[b.0 as usize], inst.ty, |x, y| {
                             x + y
@@ -2244,63 +2172,12 @@ fn interp_call(
                             0
                         }
                     }
-                    Op::Memcpy { dst, src, size } | Op::MemCopyFixed { dst, src, size, .. } => {
+                    Op::Memcpy { dst, src, size } => {
                         let d = vals[dst.0 as usize] as usize;
                         let s = vals[src.0 as usize] as usize;
                         let n = size as usize;
                         let tmp = mem[s..s + n].to_vec();
                         mem[d..d + n].copy_from_slice(&tmp);
-                        0
-                    }
-                    Op::MemFillFixed {
-                        dst,
-                        val,
-                        elem_size,
-                        count,
-                        ..
-                    } => {
-                        let d = vals[dst.0 as usize] as usize;
-                        let esz = elem_size as usize;
-                        let scalar = match func.val_ty(val) {
-                            IrType::V128(_) | IrType::V256(_) => vecs[val.0 as usize][0] as i64,
-                            _ => vals[val.0 as usize],
-                        };
-                        let bytes = scalar.to_le_bytes();
-                        for k in 0..(count as usize) {
-                            let off = d + k * esz;
-                            if off + esz <= mem.len() {
-                                mem[off..off + esz].copy_from_slice(&bytes[..esz]);
-                            }
-                        }
-                        0
-                    }
-                    Op::LoadIdx { base, index, scale } => {
-                        let addr = (vals[base.0 as usize]
-                            + vals[index.0 as usize].wrapping_mul(scale as i64))
-                            as usize;
-                        let sz = inst.ty.byte_size() as usize;
-                        if addr + sz <= mem.len() {
-                            let mut buf = [0u8; 8];
-                            buf[..sz].copy_from_slice(&mem[addr..addr + sz]);
-                            i64::from_le_bytes(buf)
-                        } else {
-                            0
-                        }
-                    }
-                    Op::StoreIdx {
-                        base,
-                        index,
-                        scale,
-                        val,
-                    } => {
-                        let addr = (vals[base.0 as usize]
-                            + vals[index.0 as usize].wrapping_mul(scale as i64))
-                            as usize;
-                        let sz = func.val_ty(val).byte_size() as usize;
-                        let bytes = vals[val.0 as usize].to_le_bytes();
-                        if addr + sz <= mem.len() {
-                            mem[addr..addr + sz].copy_from_slice(&bytes[..sz]);
-                        }
                         0
                     }
                     Op::MemZero { dst, size } => {

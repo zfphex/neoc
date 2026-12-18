@@ -171,6 +171,24 @@ From highest to lowest precedence:
   indexing (including negative signed indices), integer division or modulo by zero, and
   signed `MIN / -1` or `MIN % -1` overflow trap cleanly (guaranteeing memory safety in
   both `sandbox` and `native` profiles).
+  - *Local non-zero narrowing:* After a dominating guard `if x == 0: return / continue / break`,
+    inside the `then` branch of `if x != 0:`, or after `assert(x != 0)` (until `x` is
+    reassigned), the compiler records `x` as statically non-zero in $O(1)$. Dividing or
+    taking modulo by a statically non-zero unsigned integer emits no zero-divisor trap, and
+    `loop _ in 0..x:` omits its empty-range entry branch.
+]
+
+#rule("expr.lowering.idioms")[
+  Target-specific scalar instruction idioms are selected deterministically during single-pass
+  codegen without exposing ISA-specific math builtins in the surface language:
+  - *Widening 32×32→64 multiply and multiply-add:* `(a as u64) * (b as u64)` (where `a, b: u32`)
+    lowers to `umull` on AArch64 (and 32×32→64 `mul` on x86-64);
+    `(a as u64) * (b as u64) + (c as u64)` lowers to `umaddl` on AArch64.
+  - *Paired division and remainder:* Adjacent `q = a / b` and `r = a % b` with identical
+    operands lower to `udiv` + `msub` on AArch64 and a single `div`/`idiv` on x86-64.
+  - *Scaled-index addressing:* Loads and stores at `base + (idx << k)` (where `1 << k`
+    matches the element byte size) fuse into `ldr`/`str [base, idx, lsl #k]` on AArch64 and
+    SIB addressing `[base + idx*scale]` on x86-64.
 ]
 
 #rule("expr.arith.overflow")[

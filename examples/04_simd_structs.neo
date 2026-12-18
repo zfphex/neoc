@@ -98,12 +98,11 @@ fn main() -> i32:
     block.store(pixels)
     assert(pixels[0].r == 70 && pixels[2].r == 255)
 
-    # 6. Explicit execution shape attributes on `simd loop`
+    # 6. Explicit lane width on `simd loop` and portable `Block[T, N]`
     mut samples: [i32, 16] = [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16]
-    @lanes(4), unroll(2)
+    @lanes(4)
     simd loop i in 0..16:
         samples[i] = samples[i] * 2
-    @unroll(2)
     simd loop i in 0..16:
         samples[i] = samples[i] + 1
     assert(samples[0] == 3 && samples[15] == 33)

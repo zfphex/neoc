@@ -183,18 +183,9 @@ UnsafeStmt :
 #rule("ffi.ptr.quarantine")[
   `Ptr[T]` (and opaque `Ptr[void]`) is an 8-byte raw pointer available *only* in the
   `native` profile for crossing FFI boundaries:
-  - Inside `unsafe:`, `ptr.add(n)` advances by elements and `ptr.byte_add(n)` by bytes.
-    `ptr.load_at(i)`, `ptr.store_at(i, value)` and `table.col.get_unchecked(i)` omit
-    bounds checks. The caller must validate the index and keep the storage live.
-  - `dst.fill_rows(value, width, rows, dst_stride)` and
-    `dst.copy_rows_from(src, width, rows, dst_stride, src_stride)` operate on scalar
-    elements inside `unsafe:`. Dimensions and strides are `u32` element counts; either
-    dimension may be zero, and no row padding is accessed. Non-streaming `Ptr[u32]` calls
-    accept a runtime `width`; all other forms require a compile-time constant `width`
-    covering at most 256 bytes. The caller guarantees valid rows, writable destinations,
-    and non-overlapping copy regions.
-    `stream_fill_rows` and `stream_copy_rows_from` request non-temporal stores without
-    an implicit fence. Each writer calls `simd_stream_fence()` before publishing data.
+  - Pointer arithmetic, raw pointer indexing, and bulk pointer fill/copy methods are NOT
+    supported (use `Block[T, N]`, `.strided_blocks_mut[N](...)`, and `RowId[T]` for safe,
+    zero-overhead memory kernels).
   - Invoking any `extern:` function, obtaining a raw pointer via `slice.as_ptr()` /
     `str.as_ptr()`, bridging a raw FFI buffer into a lexically scoped, bounds-checked
     slice via `slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]` /

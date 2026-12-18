@@ -2005,41 +2005,20 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     return Some(sid);
                 }
                 if attr_str == "stream" {
-                    let mut unfenced = false;
-                    if self.eat(TokKind::LParen) {
-                        if let Some((arg_sym, arg_span)) = self.expect_ident("data.simd-loop") {
-                            let arg_s = self.interner.resolve_sym(arg_sym);
-                            if arg_s == "unfenced" {
-                                unfenced = true;
-                            } else {
-                                self.diags.error(
-                                    arg_span,
-                                    "data.simd-loop",
-                                    format!("unsupported `@stream({arg_s})` argument (expected `unfenced`)"),
-                                );
-                            }
-                        }
-                        self.expect(TokKind::RParen, "data.simd-loop")?;
-                    }
                     while self.eat(TokKind::Newline) {}
                     let sid = self.parse_stmt()?;
                     match &mut self.arena.stmts[sid.0 as usize].kind {
                         StmtKind::LoopFor {
                             is_simd: true,
                             is_stream,
-                            stream_unfenced,
                             ..
                         }
                         | StmtKind::ParLoop {
                             is_simd: true,
                             is_stream,
-                            stream_unfenced,
                             ..
                         } => {
                             *is_stream = true;
-                            if unfenced {
-                                *stream_unfenced = true;
-                            }
                         }
                         StmtKind::Assign { is_stream, .. } => {
                             *is_stream = true;
@@ -2096,110 +2075,52 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     }
                     return Some(sid);
                 }
-                if attr_str == "nonzero" {
-                    while self.eat(TokKind::Newline) {}
-                    let sid = self.parse_stmt()?;
-                    match &mut self.arena.stmts[sid.0 as usize].kind {
-                        StmtKind::LoopFor { is_nonzero, .. } => {
-                            *is_nonzero = true;
-                        }
-                        _ => {
+                if attr_str == "lanes" {
+                    let mut width_opt: Option<u8> = None;
+                    self.expect(TokKind::LParen, "data.simd-loop")?;
+                    if self.peek() == TokKind::IntLit {
+                        let (_, tok_span) = self.bump();
+                        let s = &self.src[tok_span.start as usize..tok_span.end as usize];
+                        let n = s.parse::<u8>().unwrap_or(0);
+                        if n >= 2 && n.is_power_of_two() && n <= 64 {
+                            width_opt = Some(n);
+                        } else {
                             self.diags.error(
-                                aspan,
-                                "stmt.loop.unified",
-                                "`@nonzero` is only valid on `loop x in iter:` statements",
+                                tok_span,
+                                "data.simd-loop",
+                                "`@lanes(W)` requires a power-of-two lane count in `2..=64`",
                             );
                         }
+                    } else {
+                        self.diags.error(
+                            self.cur_span(),
+                            "data.simd-loop",
+                            "`@lanes(W)` expects an integer lane count",
+                        );
                     }
-                    return Some(sid);
-                }
-                if matches!(attr_str, "simd_unroll" | "unroll" | "lanes") {
-                    let mut width_opt: Option<u8> = None;
-                    let mut unroll_opt: Option<u8> = None;
-                    let mut is_lanes = attr_str == "lanes";
-                    loop {
-                        self.expect(TokKind::LParen, "data.simd-loop")?;
-                        if is_lanes {
-                            if self.peek() == TokKind::IntLit {
-                                let (_, tok_span) = self.bump();
-                                let s = &self.src[tok_span.start as usize..tok_span.end as usize];
-                                let n = s.parse::<u8>().unwrap_or(0);
-                                if n >= 2 && n.is_power_of_two() && n <= 64 {
-                                    width_opt = Some(n);
-                                } else {
-                                    self.diags.error(
-                                        tok_span,
-                                        "data.simd-loop",
-                                        "`@lanes(W)` requires a power-of-two lane count in `2..=64`",
-                                    );
-                                }
-                            } else {
-                                self.diags.error(
-                                    self.cur_span(),
-                                    "data.simd-loop",
-                                    "`@lanes(W)` expects an integer lane count",
-                                );
-                            }
-                        } else if self.peek() == TokKind::IntLit {
-                            let (_, tok_span) = self.bump();
-                            let s = &self.src[tok_span.start as usize..tok_span.end as usize];
-                            let n = s.parse::<u8>().unwrap_or(0);
-                            if matches!(n, 1 | 2 | 4) {
-                                unroll_opt = Some(n);
-                            } else {
-                                self.diags.error(
-                                    tok_span,
-                                    "data.simd-loop",
-                                    "`@unroll(N)` requires N to be 1, 2, or 4",
-                                );
-                            }
-                        } else if let Some((id_sym, id_span)) =
-                            self.expect_ident("data.simd-loop")
-                        {
-                            if self.interner.resolve_sym(id_sym) != "auto" {
-                                self.diags.error(
-                                    id_span,
-                                    "data.simd-loop",
-                                    "`@unroll(...)` expects 1, 2, or 4",
-                                );
-                            }
-                        }
-                        self.expect(TokKind::RParen, "data.simd-loop")?;
-                        if self.eat(TokKind::Comma) {
-                            if let Some((next_sym, _)) = self.expect_ident("data.simd-loop") {
-                                is_lanes = self.interner.resolve_sym(next_sym) == "lanes";
-                                continue;
-                            }
-                        }
-                        break;
-                    }
+                    self.expect(TokKind::RParen, "data.simd-loop")?;
                     while self.eat(TokKind::Newline) {}
                     let sid = self.parse_stmt()?;
                     match &mut self.arena.stmts[sid.0 as usize].kind {
                         StmtKind::LoopFor {
                             is_simd: true,
                             simd_width,
-                            simd_unroll,
                             ..
                         }
                         | StmtKind::ParLoop {
                             is_simd: true,
                             simd_width,
-                            simd_unroll,
                             ..
                         } => {
                             if let Some(w) = width_opt {
                                 *simd_width = w;
-                            }
-                            if let Some(u) = unroll_opt {
-                                *simd_unroll = u;
                             }
                         }
                         _ => {
                             self.diags.error(
                                 aspan,
                                 "data.simd-loop",
-                                "`@lanes` / `@unroll` is only valid on `simd loop` or `par simd loop`",
+                                "`@lanes` is only valid on `simd loop` or `par simd loop`",
                             );
                         }
                     }
@@ -2542,6 +2463,52 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     .alloc_stmt(StmtKind::LoopInfinite { body }, start.merge(end)),
             );
         }
+        // Destructuring lockstep iterator loop: `loop (a, b) in zip(...):`
+        if self.peek() == TokKind::LParen
+            && matches!(self.peek_at(1), TokKind::Ident | TokKind::Underscore)
+            && self.peek_at(2) == TokKind::Comma
+            && matches!(self.peek_at(3), TokKind::Ident | TokKind::Underscore)
+            && self.peek_at(4) == TokKind::RParen
+            && self.peek_at(5) == TokKind::KwIn
+        {
+            self.bump(); // `(`
+            let var = if self.eat(TokKind::Underscore) {
+                self.interner.intern_sym("_")
+            } else {
+                self.expect_ident("stmt.loop.unified")?.0
+            };
+            self.bump(); // `,`
+            let var2 = if self.eat(TokKind::Underscore) {
+                self.interner.intern_sym("_")
+            } else {
+                self.expect_ident("stmt.loop.unified")?.0
+            };
+            self.bump(); // `)`
+            self.bump(); // `in`
+            let iter = self.parse_expr(0)?;
+            let filter = if self.eat(TokKind::KwWhere) {
+                Some(self.parse_expr(0)?)
+            } else {
+                None
+            };
+            self.expect(TokKind::Colon, "stmt.loop.unified")?;
+            let body = self.parse_block()?;
+            let end = self.cur_span();
+            return Some(self.arena.alloc_stmt(
+                StmtKind::LoopFor {
+                    is_simd: false,
+                    is_stream: false,
+                    uniform_skip: false,
+                    simd_width: 0,
+                    var,
+                    var2: Some(var2),
+                    iter,
+                    filter,
+                    body,
+                },
+                start.merge(end),
+            ));
+        }
         // Iterator loop: `loop ident in expr (where expr)?:` (supports `_` wildcard)
         if matches!(self.peek(), TokKind::Ident | TokKind::Underscore)
             && self.peek_at(1) == TokKind::KwIn
@@ -2565,12 +2532,10 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 StmtKind::LoopFor {
                     is_simd: false,
                     is_stream: false,
-                    stream_unfenced: false,
                     uniform_skip: false,
-                    is_nonzero: false,
                     simd_width: 0,
-                    simd_unroll: 0,
                     var,
+                    var2: None,
                     iter,
                     filter,
                     body,
@@ -2611,12 +2576,10 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             StmtKind::LoopFor {
                 is_simd: true,
                 is_stream: false,
-                stream_unfenced: false,
                 uniform_skip: false,
-                is_nonzero: false,
                 simd_width: 0,
-                simd_unroll: 0,
                 var,
+                var2: None,
                 iter,
                 filter,
                 body,
@@ -2690,10 +2653,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             StmtKind::ParLoop {
                 is_simd,
                 is_stream: false,
-                stream_unfenced: false,
                 uniform_skip: false,
                 simd_width: 0,
-                simd_unroll: 0,
                 index_var,
                 var_mut,
                 var,
@@ -3029,9 +2990,10 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                             | "TripleBuffer"
                             | "GpuBuffer"
                             | "Soa"
+                            | "Block"
                     )
                 {
-                    let is_soa = txt == "Soa";
+                    let is_soa = matches!(txt, "Soa" | "Block");
                     let tr = self.parse_type_ref()?;
                     let tr_id = self.arena.alloc_type_ref(tr);
                     if is_soa && self.eat(TokKind::Dot) {

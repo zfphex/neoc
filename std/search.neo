@@ -4,11 +4,10 @@ fn lower_bound(values: [u32], key: u32) -> u64:
     mut lo: u64 = 0
     mut hi = values.len
     unsafe:
-        data = values.as_ptr()
         loop lo < hi:
             # lo <= mid < hi <= values.len; mid + 1 cannot overflow.
             mid = lo +% ((hi -% lo) >> 1)
-            below = data.load_at(mid) < key
+            below = values.get_unchecked(mid) < key
             lo = select(below, mid +% 1, lo)
             hi = select(below, hi, mid)
     return lo

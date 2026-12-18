@@ -1702,6 +1702,73 @@ pub fn emit_x64_with_mode(
                 }
             }
             let inst = func.insts[cur_ii];
+            // Single-pass paired `UDiv`/`SDiv` + `URem`/`SRem` -> single `div`/`idiv`.
+            if cfg.addr_folding && matches!(inst.op, Op::UDiv(..) | Op::SDiv(..)) {
+                let mut scan = ii;
+                while scan < range.end
+                    && (fused_skip[scan] || matches!(func.insts[scan].op, Op::Nop))
+                {
+                    scan += 1;
+                }
+                if scan < range.end {
+                    let next = func.insts[scan];
+                    let pair_match = match (inst.op, next.op) {
+                        (Op::UDiv(a1, b1), Op::URem(a2, b2)) => {
+                            a1 == a2 && b1 == b2 && inst.ty == next.ty
+                        }
+                        (Op::SDiv(a1, b1), Op::SRem(a2, b2)) => {
+                            a1 == a2 && b1 == b2 && inst.ty == next.ty
+                        }
+                        _ => false,
+                    };
+                    if pair_match {
+                        let (a, b) = match inst.op {
+                            Op::UDiv(a, b) | Op::SDiv(a, b) => (a, b),
+                            _ => unreachable!(),
+                        };
+                        let is_64 = inst.ty.is_64();
+                        let ra = x64_load_gp(cur_alloc.loc(a), XS0, is_64, frame, buf);
+                        let rb = x64_load_gp(cur_alloc.loc(b), XS1, is_64, frame, buf);
+                        {
+                            let mut e = X64Enc::new(buf);
+                            e.mov(is_64, XS1, rb);
+                            e.mov(is_64, XS0, ra);
+                            e.push(Gpr::RAX);
+                            e.push(Gpr::RDX);
+                            e.mov(is_64, Gpr::RAX, XS0);
+                            if matches!(inst.op, Op::SDiv(..)) {
+                                if is_64 {
+                                    e.cqo();
+                                } else {
+                                    e.cdq();
+                                }
+                                e.idiv(is_64, XS1);
+                            } else {
+                                e.xor(false, Gpr::RDX, Gpr::RDX);
+                                e.div(is_64, XS1);
+                            }
+                            e.mov(is_64, XS0, Gpr::RAX);
+                            e.mov(is_64, XS1, Gpr::RDX);
+                            e.pop(Gpr::RDX);
+                            e.pop(Gpr::RAX);
+                        }
+                        let q_loc = cur_alloc.loc(inst.dst);
+                        let r_loc = cur_alloc.loc(next.dst);
+                        let rq = x64_dst_gp(q_loc, XS0);
+                        if rq != XS0 {
+                            X64Enc::new(buf).mov(is_64, rq, XS0);
+                        }
+                        x64_store_if_spilled_gp(q_loc, rq, frame, buf);
+                        let rr = x64_dst_gp(r_loc, XS1);
+                        if rr != XS1 {
+                            X64Enc::new(buf).mov(is_64, rr, XS1);
+                        }
+                        x64_store_if_spilled_gp(r_loc, rr, frame, buf);
+                        ii = scan + 1;
+                        continue;
+                    }
+                }
+            }
             if matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. }) {
                 let mut scan = ii;
                 while scan < range.end && matches!(func.insts[scan].op, Op::Nop) {
@@ -2458,36 +2525,6 @@ fn emit_x64_inst(
             X64Enc::new(buf).popcnt(src_64, rd, ra);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::UMulWide(a, b) => {
-            let ra = x64_load_gp(alloc.loc(a), XS0, false, frame, buf);
-            let rb = x64_load_gp(alloc.loc(b), XS1, false, frame, buf);
-            let mut e = X64Enc::new(buf);
-            e.mov(false, XS0, ra); // zero-extend 32->64
-            e.mov(false, XS1, rb); // zero-extend 32->64
-            e.imul(true, XS0, XS1);
-            let rd = x64_dst_gp(dst_loc, XS0);
-            if rd != XS0 {
-                e.mov(true, rd, XS0);
-            }
-            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
-        }
-        Op::UMaddWide(a, b, c) => {
-            let ra = x64_load_gp(alloc.loc(a), XS0, false, frame, buf);
-            let rb = x64_load_gp(alloc.loc(b), XS1, false, frame, buf);
-            let mut e = X64Enc::new(buf);
-            e.mov(false, XS0, ra);
-            e.mov(false, XS1, rb);
-            e.imul(true, XS0, XS1);
-            let rc = x64_load_gp(alloc.loc(c), XS1, false, frame, buf);
-            let mut e = X64Enc::new(buf);
-            e.mov(false, XS1, rc); // zero-extend 32->64
-            e.add(true, XS0, XS1);
-            let rd = x64_dst_gp(dst_loc, XS0);
-            if rd != XS0 {
-                e.mov(true, rd, XS0);
-            }
-            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
-        }
         Op::FAdd(a, b) | Op::FSub(a, b) | Op::FMul(a, b) | Op::FDiv(a, b) => {
             let f64 = inst.ty == IrType::F64;
             let xa = x64_load_fp(alloc.loc(a), XFS0, f64, frame, buf);
@@ -2689,313 +2726,6 @@ fn emit_x64_inst(
                     IrType::I8 => X64Enc::new(buf).store_u8(mem, rv),
                     IrType::I16 => X64Enc::new(buf).store_u16(mem, rv),
                     _ => X64Enc::new(buf).store(vty.is_64(), mem, rv),
-                }
-            }
-        }
-        Op::MemCopyFixed { dst, src, size, stream, vec_bytes } => {
-            let rd = x64_load_gp(alloc.loc(dst), XS0, true, frame, buf);
-            let rs = x64_load_gp(alloc.loc(src), XS1, true, frame, buf);
-            let mut e = X64Enc::new(buf);
-            let p_dst = if rd == XS1 {
-                e.mov(true, XS0, rd);
-                XS0
-            } else {
-                rd
-            };
-            let p_src = if rs == p_dst { XS1 } else { rs };
-            let mut off = 0i32;
-            let sz = size as i32;
-            if vec_bytes >= 32 && sz >= 32 {
-                if stream {
-                    // Single 32-byte alignment check hoisted for the entire fixed block
-                    let unaligned_lbl = e.buf.new_label();
-                    let done_lbl = e.buf.new_label();
-                    e.emit_rex(false, false, false, p_dst.hi());
-                    e.buf.emit_u8(0xF7);
-                    e.emit_modrm(0b11, 0, p_dst.low3());
-                    e.buf.emit_u32(31);
-                    asm!(e, "test {}, 31", p_dst.name(false));
-                    e.jcc(Cond::Ne, unaligned_lbl);
-                    let mut aoff = 0i32;
-                    while aoff + 32 <= sz {
-                        e.vmovups256_load(XFS0, Mem::base_disp(p_src, aoff));
-                        // vmovntdq [p_dst + aoff], ymm14 (VEX.256.66.0F.WIG E7 /r)
-                        e.emit_vex3(1, 1, true, false, XFS0.hi(), false, p_dst.hi(), 0);
-                        e.buf.emit_u8(0xE7);
-                        e.emit_mem_modrm(XFS0.low3(), Mem::base_disp(p_dst, aoff));
-                        asm!(e, "vmovntdq [{} + {}], ymm{}", p_dst.name(true), aoff, XFS0.0);
-                        aoff += 32;
-                    }
-                    e.jmp(done_lbl);
-                    e.buf.bind_label(unaligned_lbl);
-                    while off + 32 <= sz {
-                        e.vmovups256_load(XFS0, Mem::base_disp(p_src, off));
-                        e.vmovups256_store(Mem::base_disp(p_dst, off), XFS0);
-                        off += 32;
-                    }
-                    e.buf.bind_label(done_lbl);
-                } else {
-                    while off + 32 <= sz {
-                        e.vmovups256_load(XFS0, Mem::base_disp(p_src, off));
-                        e.vmovups256_store(Mem::base_disp(p_dst, off), XFS0);
-                        off += 32;
-                    }
-                }
-            } else if stream && sz >= 16 {
-                let unaligned_lbl = e.buf.new_label();
-                let done_lbl = e.buf.new_label();
-                e.emit_rex(false, false, false, p_dst.hi());
-                e.buf.emit_u8(0xF7);
-                e.emit_modrm(0b11, 0, p_dst.low3());
-                e.buf.emit_u32(15);
-                asm!(e, "test {}, 15", p_dst.name(false));
-                e.jcc(Cond::Ne, unaligned_lbl);
-                let mut aoff = 0i32;
-                while aoff + 16 <= sz {
-                    e.movups_load(XFS0, Mem::base_disp(p_src, aoff));
-                    e.buf.emit_u8(0x66);
-                    e.emit_mem_op(false, &[0x0F, 0xE7], XFS0.low3(), XFS0.hi(), Mem::base_disp(p_dst, aoff));
-                    asm!(e, "movntdq [{} + {}], {}", p_dst.name(true), aoff, XFS0.name());
-                    aoff += 16;
-                }
-                e.jmp(done_lbl);
-                e.buf.bind_label(unaligned_lbl);
-                while off + 16 <= sz {
-                    e.movups_load(XFS0, Mem::base_disp(p_src, off));
-                    e.movups_store(Mem::base_disp(p_dst, off), XFS0);
-                    off += 16;
-                }
-                e.buf.bind_label(done_lbl);
-            }
-            while off + 16 <= sz {
-                e.movups_load(XFS0, Mem::base_disp(p_src, off));
-                e.movups_store(Mem::base_disp(p_dst, off), XFS0);
-                off += 16;
-            }
-            if off + 8 <= sz {
-                // 64-bit move via XMM low 64 bits (movsd) — zero GPR spills!
-                e.load_fp(true, XFS0, Mem::base_disp(p_src, off));
-                e.store_fp(true, Mem::base_disp(p_dst, off), XFS0);
-                off += 8;
-            }
-            if off + 4 <= sz {
-                e.load_fp(false, XFS0, Mem::base_disp(p_src, off));
-                e.store_fp(false, Mem::base_disp(p_dst, off), XFS0);
-                off += 4;
-            }
-            if off < sz {
-                let tmp = [Gpr::RAX, Gpr::RCX, Gpr::RDX].into_iter()
-                    .find(|&r| r != p_src && r != p_dst).unwrap();
-                e.push(tmp);
-                if off + 2 <= sz {
-                    e.load_u16(tmp, Mem::base_disp(p_src, off));
-                    e.store_u16(Mem::base_disp(p_dst, off), tmp);
-                    off += 2;
-                }
-                if off < sz {
-                    e.load_u8(tmp, Mem::base_disp(p_src, off));
-                    e.store_u8(Mem::base_disp(p_dst, off), tmp);
-                }
-                e.pop(tmp);
-            }
-        }
-        Op::MemFillFixed { dst, val, elem_size, count, stream, vec_bytes } => {
-            let rd = x64_load_gp(alloc.loc(dst), XS0, true, frame, buf);
-            let total_bytes = count.saturating_mul(elem_size as u32) as i32;
-            let vty = func.val_ty(val);
-            if total_bytes >= 8 && elem_size == 4 {
-                let mut vector = XFS0;
-                if matches!(vty, IrType::V256(_)) {
-                    vector = x64_load_v256(alloc.loc(val), XFS0, frame, buf);
-                } else if matches!(vty, IrType::V128(_)) {
-                    vector = x64_load_v128(alloc.loc(val), XFS0, frame, buf);
-                } else if vty.is_float() {
-                    let xv = x64_load_fp(alloc.loc(val), XFS0, false, frame, buf);
-                    let mut e = X64Enc::new(buf);
-                    if vec_bytes >= 32 && total_bytes >= 32 {
-                        e.vbroadcastss256(XFS0, xv);
-                    } else {
-                        e.buf.emit_u8(0x66);
-                        e.emit_rex(false, XFS0.hi(), false, xv.hi());
-                        e.buf.emit_u8(0x0F);
-                        e.buf.emit_u8(0x70);
-                        e.emit_modrm(0b11, XFS0.low3(), xv.low3());
-                        e.buf.emit_u8(0x00);
-                        asm!(e, "pshufd {}, {}, 0x0", XFS0.name(), xv.name());
-                    }
-                } else {
-                    let rv = x64_load_gp(alloc.loc(val), XS1, false, frame, buf);
-                    let mut e = X64Enc::new(buf);
-                    if vec_bytes >= 32 && total_bytes >= 32 {
-                        e.vmovq_gx(XFS0, rv);
-                        e.vbroadcastss256(XFS0, XFS0);
-                    } else {
-                        e.movq_gx(XFS0, rv);
-                        e.buf.emit_u8(0x66);
-                        e.emit_rex(false, XFS0.hi(), false, XFS0.hi());
-                        e.buf.emit_u8(0x0F);
-                        e.buf.emit_u8(0x70);
-                        e.emit_modrm(0b11, XFS0.low3(), XFS0.low3());
-                        e.buf.emit_u8(0x00);
-                        asm!(e, "pshufd {}, {}, 0x0", XFS0.name(), XFS0.name());
-                    }
-                }
-                let mut e = X64Enc::new(buf);
-                let mut off = 0i32;
-                if vec_bytes >= 32 && total_bytes >= 32 {
-                    if stream {
-                        let unaligned_lbl = e.buf.new_label();
-                        let done_lbl = e.buf.new_label();
-                        e.emit_rex(false, false, false, rd.hi());
-                        e.buf.emit_u8(0xF7);
-                        e.emit_modrm(0b11, 0, rd.low3());
-                        e.buf.emit_u32(31);
-                        asm!(e, "test {}, 31", rd.name(false));
-                        e.jcc(Cond::Ne, unaligned_lbl);
-                        let mut aoff = 0i32;
-                        while aoff + 32 <= total_bytes {
-                            e.emit_vex3(1, 1, true, false, vector.hi(), false, rd.hi(), 0);
-                            e.buf.emit_u8(0xE7);
-                            e.emit_mem_modrm(vector.low3(), Mem::base_disp(rd, aoff));
-                            asm!(e, "vmovntdq [{} + {}], ymm{}", rd.name(true), aoff, vector.0);
-                            aoff += 32;
-                        }
-                        e.jmp(done_lbl);
-                        e.buf.bind_label(unaligned_lbl);
-                        while off + 32 <= total_bytes {
-                            e.vmovups256_store(Mem::base_disp(rd, off), vector);
-                            off += 32;
-                        }
-                        e.buf.bind_label(done_lbl);
-                    } else {
-                        while off + 32 <= total_bytes {
-                            e.vmovups256_store(Mem::base_disp(rd, off), vector);
-                            off += 32;
-                        }
-                    }
-                } else if stream && total_bytes >= 16 {
-                    let unaligned_lbl = e.buf.new_label();
-                    let done_lbl = e.buf.new_label();
-                    e.emit_rex(false, false, false, rd.hi());
-                    e.buf.emit_u8(0xF7);
-                    e.emit_modrm(0b11, 0, rd.low3());
-                    e.buf.emit_u32(15);
-                    asm!(e, "test {}, 15", rd.name(false));
-                    e.jcc(Cond::Ne, unaligned_lbl);
-                    let mut aoff = 0i32;
-                    while aoff + 16 <= total_bytes {
-                        e.buf.emit_u8(0x66);
-                        e.emit_mem_op(false, &[0x0F, 0xE7], vector.low3(), vector.hi(), Mem::base_disp(rd, aoff));
-                        asm!(e, "movntdq [{} + {}], {}", rd.name(true), aoff, vector.name());
-                        aoff += 16;
-                    }
-                    e.jmp(done_lbl);
-                    e.buf.bind_label(unaligned_lbl);
-                    while off + 16 <= total_bytes {
-                        e.movups_store(Mem::base_disp(rd, off), vector);
-                        off += 16;
-                    }
-                    e.buf.bind_label(done_lbl);
-                }
-                while off + 16 <= total_bytes {
-                    e.movups_store(Mem::base_disp(rd, off), vector);
-                    off += 16;
-                }
-                if off + 8 <= total_bytes {
-                    e.store_fp(true, Mem::base_disp(rd, off), vector);
-                    off += 8;
-                }
-                if off + 4 <= total_bytes {
-                    e.store_fp(false, Mem::base_disp(rd, off), vector);
-                }
-            } else if vty.is_float() {
-                let xv = x64_load_fp(alloc.loc(val), XFS0, vty == IrType::F64, frame, buf);
-                let mut e = X64Enc::new(buf);
-                let mut off = 0i32;
-                for _ in 0..count {
-                    e.store_fp(vty == IrType::F64, Mem::base_disp(rd, off), xv);
-                    off += elem_size as i32;
-                }
-            } else {
-                let rv = x64_load_gp(alloc.loc(val), XS1, elem_size == 8, frame, buf);
-                let mut e = X64Enc::new(buf);
-                let mut off = 0i32;
-                for _ in 0..count {
-                    match elem_size {
-                        1 => e.store_u8(Mem::base_disp(rd, off), rv),
-                        2 => e.store_u16(Mem::base_disp(rd, off), rv),
-                        4 => e.store(false, Mem::base_disp(rd, off), rv),
-                        _ => e.store(true, Mem::base_disp(rd, off), rv),
-                    }
-                    off += elem_size as i32;
-                }
-            }
-        }
-        Op::LoadIdx { base, index, scale } => {
-            let rb = x64_load_gp(alloc.loc(base), XS0, true, frame, buf);
-            let ri = x64_load_gp(alloc.loc(index), XS1, true, frame, buf);
-            let mem = if ri == Gpr::RSP {
-                let mut e = X64Enc::new(buf);
-                e.mov(true, XS1, ri);
-                Mem::sib(rb, XS1, scale, 0)
-            } else {
-                Mem::sib(rb, ri, scale, 0)
-            };
-            if inst.ty.is_float() {
-                let xd = x64_dst_fp(dst_loc, XFS0);
-                X64Enc::new(buf).load_fp(inst.ty == IrType::F64, xd, mem);
-                x64_store_if_spilled_fp(dst_loc, xd, inst.ty == IrType::F64, frame, buf);
-            } else {
-                let rd = x64_dst_gp(dst_loc, XS0);
-                match inst.ty {
-                    IrType::I8 => X64Enc::new(buf).load_u8(rd, mem),
-                    IrType::I16 => X64Enc::new(buf).load_u16(rd, mem),
-                    _ => X64Enc::new(buf).load(is_64, rd, mem),
-                }
-                x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
-            }
-        }
-        Op::StoreIdx { base, index, scale, val } => {
-            let rb = x64_load_gp(alloc.loc(base), XS0, true, frame, buf);
-            let ri = x64_load_gp(alloc.loc(index), XS1, true, frame, buf);
-            let vty = func.val_ty(val);
-            if vty.is_float() {
-                let mem = if ri == Gpr::RSP {
-                    X64Enc::new(buf).mov(true, XS1, ri);
-                    Mem::sib(rb, XS1, scale, 0)
-                } else {
-                    Mem::sib(rb, ri, scale, 0)
-                };
-                let xv = x64_load_fp(alloc.loc(val), XFS0, vty == IrType::F64, frame, buf);
-                X64Enc::new(buf).store_fp(vty == IrType::F64, mem, xv);
-            } else if let Loc::Reg(rv_id) = alloc.loc(val) {
-                let mem = if ri == Gpr::RSP {
-                    X64Enc::new(buf).mov(true, XS1, ri);
-                    Mem::sib(rb, XS1, scale, 0)
-                } else {
-                    Mem::sib(rb, ri, scale, 0)
-                };
-                let rv = Gpr(rv_id.0);
-                match vty {
-                    IrType::I8 => X64Enc::new(buf).store_u8(mem, rv),
-                    IrType::I16 => X64Enc::new(buf).store_u16(mem, rv),
-                    _ => X64Enc::new(buf).store(vty.is_64(), mem, rv),
-                }
-            } else {
-                let mut e = X64Enc::new(buf);
-                let mem = if ri == Gpr::RSP {
-                    e.mov(true, XS1, ri);
-                    Mem::sib(rb, XS1, scale, 0)
-                } else {
-                    Mem::sib(rb, ri, scale, 0)
-                };
-                e.lea(XS0, mem);
-                let rv = x64_load_gp(alloc.loc(val), XS1, vty.is_64(), frame, buf);
-                let m0 = Mem::base_disp(XS0, 0);
-                match vty {
-                    IrType::I8 => X64Enc::new(buf).store_u8(m0, rv),
-                    IrType::I16 => X64Enc::new(buf).store_u16(m0, rv),
-                    _ => X64Enc::new(buf).store(vty.is_64(), m0, rv),
                 }
             }
         }

@@ -3,8 +3,8 @@
 
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicI32, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::{Condvar, Mutex, Once};
 use std::time::Duration;
 
 use crate::{Rect, ScrollEvent, ScrollPhase, SharedState};
@@ -148,8 +148,10 @@ unsafe extern "C" {
     fn pthread_join(thread: usize, retval: *mut *mut c_void) -> i32;
 }
 
-static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
 static APP_ID: AtomicUsize = AtomicUsize::new(0);
+static APP_LAUNCHED: Once = Once::new();
+static RUN_GEN: AtomicUsize = AtomicUsize::new(0);
+static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static VSYNC_SEQ: AtomicU32 = AtomicU32::new(0);
 static EVENT_WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 static VSYNC_WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
@@ -224,8 +226,11 @@ unsafe fn msg0_point(obj: Id, s: Sel) -> NSPoint {
     f(obj, s)
 }
 
-extern "C" fn stop_app_on_main(_: *mut c_void) {
+extern "C" fn stop_app_on_main(raw: *mut c_void) {
     unsafe {
+        if raw as usize != RUN_GEN.load(Ordering::Acquire) {
+            return;
+        }
         let app = APP_ID.load(Ordering::Acquire) as Id;
         if !app.is_null() {
             msg1_id(app, sel(b"stop:\0"), null_mut());
@@ -254,12 +259,21 @@ extern "C" fn stop_app_on_main(_: *mut c_void) {
     }
 }
 
+struct AppThreadCtx {
+    entry: extern "C" fn() -> i32,
+    exit_code: i32,
+    notify_main: bool,
+    run_gen: usize,
+}
+
 extern "C" fn app_thread_entry(arg: *mut c_void) -> *mut c_void {
     unsafe {
-        let entry: extern "C" fn() -> i32 = std::mem::transmute(arg);
-        let rc = entry();
-        EXIT_CODE.store(rc, Ordering::Release);
-        dispatch_sync_f(&_dispatch_main_q, null_mut(), stop_app_on_main);
+        let ctx = &mut *(arg as *mut AppThreadCtx);
+        ctx.exit_code = (ctx.entry)();
+        if ctx.notify_main {
+            STOP_REQUESTED.store(true, Ordering::Release);
+            dispatch_async_f(&_dispatch_main_q, ctx.run_gen as *mut c_void, stop_app_on_main);
+        }
     }
     null_mut()
 }
@@ -459,12 +473,51 @@ extern "C" fn on_window_resize(this: Id, _cmd: Sel, _notif: Id) {
     }
 }
 
+unsafe fn spawn_app_thread(ctx: &mut AppThreadCtx) -> usize {
+    let mut attr: PthreadAttr = std::mem::zeroed();
+    pthread_attr_init(&mut attr);
+    pthread_attr_setstacksize(&mut attr, 8 * 1024 * 1024);
+    // AppKit main thread stays USER_INTERACTIVE; UI layout/render worker starts on E-cluster
+    // (QOS_CLASS_UTILITY = 0x11) and escalates dynamically via `rt_ui_power_frame_report`.
+    const QOS_CLASS_UTILITY: u32 = 0x11;
+    pthread_attr_set_qos_class_np(&mut attr, QOS_CLASS_UTILITY, 0);
+    let mut tid: usize = 0;
+    let rc = pthread_create(
+        &mut tid,
+        &attr,
+        app_thread_entry,
+        ctx as *mut AppThreadCtx as *mut c_void,
+    );
+    pthread_attr_destroy(&mut attr);
+    assert_eq!(rc, 0, "neowin: failed to spawn macOS app thread");
+    tid
+}
+
 pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
     unsafe {
+        // AppKit hard-traps (`NSUpdateCycleInitialize() is called off the main thread`) if
+        // `-[NSApplication run]` is invoked off OS Thread 0 (e.g. inside `cargo test` worker
+        // threads). Run `entry` on the app pthread without initializing NSApplication.
+        if pthread_main_np() == 0 {
+            let mut ctx = AppThreadCtx {
+                entry,
+                exit_code: 0,
+                notify_main: false,
+                run_gen: 0,
+            };
+            let tid = spawn_app_thread(&mut ctx);
+            pthread_join(tid, null_mut());
+            return ctx.exit_code;
+        }
+
         let app = msg0(cls(b"NSApplication\0"), sel(b"sharedApplication\0"));
+        let run_gen = RUN_GEN.fetch_add(1, Ordering::AcqRel).wrapping_add(1);
+        STOP_REQUESTED.store(false, Ordering::Release);
         APP_ID.store(app as usize, Ordering::Release);
-        msg1_isize(app, sel(b"setActivationPolicy:\0"), 0);
-        msg0(app, sel(b"finishLaunching\0"));
+        APP_LAUNCHED.call_once(|| {
+            msg1_isize(app, sel(b"setActivationPolicy:\0"), 0);
+            msg0(app, sel(b"finishLaunching\0"));
+        });
 
         let mut dlink: *mut c_void = null_mut();
         if CVDisplayLinkCreateWithActiveCGDisplays(&mut dlink) == 0 && !dlink.is_null() {
@@ -472,27 +525,26 @@ pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
             CVDisplayLinkStart(dlink);
         }
 
-        let mut attr: PthreadAttr = std::mem::zeroed();
-        pthread_attr_init(&mut attr);
-        pthread_attr_setstacksize(&mut attr, 8 * 1024 * 1024);
-        // AppKit main thread stays USER_INTERACTIVE; UI layout/render worker starts on E-cluster
-        // (QOS_CLASS_UTILITY = 0x11) and escalates dynamically via `rt_ui_power_frame_report`.
-        const QOS_CLASS_UTILITY: u32 = 0x11;
-        pthread_attr_set_qos_class_np(&mut attr, QOS_CLASS_UTILITY, 0);
-        let mut tid: usize = 0;
-        let rc = pthread_create(&mut tid, &attr, app_thread_entry, entry as *mut c_void);
-        pthread_attr_destroy(&mut attr);
-        assert_eq!(rc, 0, "neowin: failed to spawn macOS app thread");
+        let mut ctx = AppThreadCtx {
+            entry,
+            exit_code: 0,
+            notify_main: true,
+            run_gen,
+        };
+        let tid = spawn_app_thread(&mut ctx);
 
-        msg0(app, sel(b"run\0"));
+        if !STOP_REQUESTED.load(Ordering::Acquire) {
+            msg0(app, sel(b"run\0"));
+        }
         pthread_join(tid, null_mut());
 
         if !dlink.is_null() {
             CVDisplayLinkStop(dlink);
             CVDisplayLinkRelease(dlink);
         }
+        RUN_GEN.fetch_add(1, Ordering::AcqRel);
         APP_ID.store(0, Ordering::Release);
-        EXIT_CODE.load(Ordering::Acquire)
+        ctx.exit_code
     }
 }
 
@@ -515,6 +567,10 @@ pub fn dispatch_main_sync(f: extern "C" fn(*mut u8), data: *mut u8) {
             f(data);
             return;
         }
+        assert!(
+            APP_ID.load(Ordering::Acquire) != 0,
+            "neowin: cannot dispatch to the macOS main thread without an active NSApplication event loop (run_main must be called on OS Thread 0)"
+        );
         let mut ctx = DispatchCtx { f, data };
         dispatch_sync_f(&_dispatch_main_q, &mut ctx as *mut DispatchCtx as *mut c_void, dispatch_trampoline);
     }

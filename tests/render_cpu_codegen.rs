@@ -233,7 +233,6 @@ fn main() -> i32:
         "{arm}"
     );
     assert!(asm(src, "kernel", TargetArch::X86_64).contains("pmullw"));
-    run(&src.replace("@lanes(4)", "@lanes(4), unroll(2)"));
     let wide = src.replace("    @lanes(4)\n", "");
     let opts = CompileOptions {
         target: TargetArch::X86_64,
@@ -255,39 +254,58 @@ fn main() -> i32:
 }
 
 #[test]
-fn dynamic_rows_cover_every_width_without_padding_writes() {
+fn block_views_rowid_nonzero_and_single_pass_idioms() {
     let src = r#"
-@requires(no_calls, no_spills, no_checks)
-fn rows(dst: mut [u32], src: [u32], w: u32, h: u32):
-    unsafe:
-        dp = dst.as_mut_ptr().add(1)
-        dp.fill_rows(0xFF1234AB, w, h, 71)
-        dp.add(213).copy_rows_from(src.as_ptr(), w, h, 71, 73)
+struct Item:
+    x: u32
+    y: u32
+
+fn paint_and_copy(dst: mut [u32], src: [u32], off: u64, rows: u32, stride: u32, col: u32):
+    fill = Block[u32, 32].splat(col)
+    loop row in dst.strided_blocks_mut[32](off, rows, stride):
+        row.stream_store(fill)
+    loop (d, s) in zip(dst.strided_blocks_mut[32](off, rows, stride), src.strided_blocks[32](0, rows, 32)):
+        d.stream_store(s.load())
+    simd_stream_fence()
+
+fn divmod_and_madd(n: u32, cols: u32, a: u32, b: u32, c: u32) -> u64:
+    if cols == 0:
+        return 0
+    q = n / cols
+    r = n % cols
+    return (c as u64) + (a as u64) * (b as u64) + (q as u64) + (r as u64)
+
+fn sum_row(t: Table[Item], idx: u64) -> u32:
+    r = t.row_assert(idx)
+    return t.x[r] +% t.y[r]
 
 fn main() -> i32:
-    mut a = Vec[u32]()
-    mut b = Vec[u32]()
-    b.resize(219, 0)
-    loop k in 0..219:
-        b[k] = (k as u32) + 1
-    loop w in 0..70:
-        loop h in 0..4:
-            a.clear()
-            a.resize(427, 0)
-            rows(a.as_mut_slice(), b.as_slice(), w as u32, h as u32)
-            assert(a[0] == 0)
-            loop i in 0..213:
-                x = i % 71
-                y = i / 71
-                if x < w && y < h:
-                    assert(a[i+1] == 0xFF1234AB)
-                    assert(a[i+214] == b[y*73+x])
-                else:
-                    assert(a[i+1] == 0 && a[i+214] == 0)
+    mut src: [u32, 64] = splat(0)
+    mut dst: [u32, 80] = splat(9)
+    loop i in 0..64:
+        src[i] = (i as u32) + 1
+    paint_and_copy(dst.as_mut_slice(), src.as_slice(), 1, 2, 36, 7)
+    assert(dst[0] == 9 && dst[1] == 1 && dst[32] == 32 && dst[33] == 9)
+    assert(dst[37] == 33 && dst[68] == 64 && dst[69] == 9)
+    assert(divmod_and_madd(17, 5, 100000, 100000, 7) == 10000000012)
+    mut t = Table[Item](cap: 4)
+    t.push(Item(x: 10, y: 20))
+    t.push(Item(x: 30, y: 40))
+    assert(sum_row(t, 1) == 70)
     return 0
 "#;
     run(src);
-    asm(src, "rows", TargetArch::X86_64);
+    let arm_paint = asm(src, "paint_and_copy", TargetArch::AArch64);
+    assert!(arm_paint.contains("stnp q"), "{arm_paint}");
+    assert!(arm_paint.contains("ldp q"), "{arm_paint}");
+    let arm_dm = asm(src, "divmod_and_madd", TargetArch::AArch64);
+    assert_eq!(arm_dm.matches("udiv").count(), 1, "{arm_dm}");
+    assert!(arm_dm.contains("msub"), "{arm_dm}");
+    assert!(arm_dm.contains("umaddl"), "{arm_dm}");
+    let arm_row = asm(src, "sum_row", TargetArch::AArch64);
+    assert_eq!(arm_row.matches("b.hs").count(), 1, "{arm_row}");
+    asm(src, "paint_and_copy", TargetArch::X86_64);
+    asm(src, "divmod_and_madd", TargetArch::X86_64);
 }
 
 #[test]

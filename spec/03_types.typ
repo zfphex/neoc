@@ -326,7 +326,12 @@ ArrayLiteral :
     built-in `splat(val)` intrinsic constructs a filled array of a `Copy` value, inferring
     the element type and length from the expected `[T, N]` target type.
   - *Indexing & length:* `a[i]` reads or (for `mut a`) mutates element `i` with bounds
-    checking against `N`. `a.len` (or `a.len()`) yields `N` as `u64`.
+    checking against `N`. When `N` is a compile-time power of two and `i` is statically
+    masked to `0..N` (e.g., `x & (N - 1)` or a `u8` index into `[T, 256]`), the runtime
+    bounds check is statically elided in $O(1)$. `a.len` (or `a.len()`) yields `N` as `u64`.
+  - *Block views:* When `T` is a numeric scalar and `N` is a compile-time multiple of a
+    valid block width `M`, `a.blocks[M]()` and `a.blocks_mut[M]()` yield zero-bounds-check
+    `Block[T, M]` cursor iterators over all `N / M` contiguous blocks.
   - *Slice coercion:* `a.as_slice()` borrows `[T, N]` as a lexically scoped `[T]` (or
     `mut [T]` for `mut a`). Fixed-size arrays also implicitly borrow as `[T]` (or `mut [T]`)
     when passed to a slice parameter, and support sub-slicing `a[start..end]`.
@@ -395,8 +400,56 @@ SliceType :
   - Table columns, fixed-size arrays `[T, N]`, and `Vec[T]` borrow as `[T]` via
     `.as_slice()` and as `mut [T]` via `.as_mut_slice()` (requiring a `mut` binding; on
     table columns this acquires a read or write borrow on that column's access bit).
+  - *Block & strided block views:* For numeric scalar slices `[T]` / `mut [T]` and valid
+    block width `N`:
+    - `s.blocks[N]()` / `s.blocks_mut[N]()` iterates over `s.len / N` contiguous `N`-element
+      blocks with zero per-iteration bounds checks (ignoring any trailing `< N` elements).
+    - `s.strided_blocks[N](off: u64, rows: u32, stride: u32)` and
+      `s.strided_blocks_mut[N](off: u64, rows: u32, stride: u32)` perform a *single* upfront
+      rectangle bounds check (`rows == 0 || off + (rows - 1) * stride + N <= s.len`), then
+      yield `rows` non-overlapping `N`-element block cursors spaced by `stride` elements with
+      zero bounds checks inside the loop.
+    - `zip(a, b)` iterates two block views in lockstep for `min(a.rows, b.rows)` steps.
   - Inside an `unsafe:` block, `.get_unchecked(idx)` reads an element and `.set_unchecked(idx, val)`
     writes an element (requiring `mut [T]` or a `mut Vec[T]`) without a runtime bounds check.
+]
+
+== Portable Vector Blocks (`Block[T, N]`) #status("Core v1")
+
+#syntax[
+```
+BlockType :
+    "Block" "[" Type "," ArrayLen "]"
+```
+]
+
+#rule("types.block.repr")[
+  `Block[T, N]` is a portable, register-backed fixed-width vector block of `N` elements of
+  scalar numeric type `T` (`i8`..`i64`, `u8`..`u64`, `f32`, `f64`), where:
+  - `N` is a compile-time power of two.
+  - `N * size_of(T)` is a multiple of 16 bytes and at most 256 bytes (1 to 16 128-bit vector
+    registers). Invalid `(T, N)` combinations are compile-time errors.
+  - `Block[T, N]` is `Copy` and lowers deterministically in $O(1)$ to
+    `(N * size_of(T)) / TARGET_VEC_BYTES` straight-line hardware vector registers (128-bit
+    NEON on AArch64, 256-bit AVX2 / 128-bit SSE2 on x86-64) with zero auto-vectorization
+    heuristics.
+]
+
+#rule("types.block.ops")[
+  - *Construction:* `Block[T, N].splat(val: T)` broadcasts `val` across all `N` lanes
+    (e.g., `dup` on AArch64, `vpbroadcast*` on x86-64).
+  - *Elementwise operations:* `Block[T, N]` values of identical type support elementwise
+    `+`, `-`, `*`, `+%`, `-%`, `*%`, `+|`, `-|`, `*|`, `&`, `|`, `^`, `~`, `<<`, `>>`, and
+    vector intrinsics `min`, `max`, `clamp`, `abs`, `fma`.
+  - *Block cursors:* Iterating `.blocks[N]()`, `.blocks_mut[N]()`, `.strided_blocks[N](...)`,
+    or `.strided_blocks_mut[N](...)` yields a lexically scoped block cursor supporting:
+    - `row.load() -> Block[T, N]`: straight-line vector loads (paired into `ldp q` on AArch64;
+      `vmovdqu`/`movups` on x86-64).
+    - `row.store(b: Block[T, N])`: straight-line cached vector stores (paired into `stp q` on
+      AArch64; `vmovdqu`/`movups` on x86-64).
+    - `row.stream_store(b: Block[T, N])`: straight-line non-temporal streaming stores without
+      an implicit fence (paired `stnp q` on AArch64; alignment-guarded `vmovntdq`/`movntdq`
+      on x86-64). Callers publish streaming writes with a single explicit `simd_stream_fence()`.
 ]
 
 #rule("types.slice.scope")[

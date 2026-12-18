@@ -1484,8 +1484,6 @@ fn layout_stack_slots(
                     }
                 }
                 Op::Store { val, .. }
-                | Op::StoreIdx { val, .. }
-                | Op::MemFillFixed { val, .. }
                 | Op::VStore { val, .. }
                 | Op::VStreamStore { val, .. }
                 | Op::VTruncStore { val, .. } => {
@@ -1497,10 +1495,8 @@ fn layout_stack_slots(
                     }
                 }
                 Op::Load { .. }
-                | Op::LoadIdx { .. }
                 | Op::VLoad { .. }
                 | Op::Memcpy { .. }
-                | Op::MemCopyFixed { .. }
                 | Op::MemZero { .. }
                 | Op::ICmp(_, _, _) => {}
                 Op::Call { .. } => {

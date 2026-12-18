@@ -1340,19 +1340,6 @@ fn hover_from_resolved_call(
         ResolvedCall::Reinterpret => Some(
             "```neolang\nreinterpret[T](value)\n```\nPreserve the bits of an equal-sized numeric scalar or SIMD value without numeric conversion.".into(),
         ),
-        ResolvedCall::MulWide => Some(
-            "```neolang\nfn mul_wide(a: u32, b: u32) -> u64\n```\nWidening unsigned 32×32 → 64 multiply (cannot overflow).".into(),
-        ),
-        ResolvedCall::MaddWide => Some(
-            "```neolang\nfn madd_wide(a: u32, b: u32, c: u32) -> u64\n```\nWidening unsigned 32×32 + 32 → 64 multiply-add.".into(),
-        ),
-        ResolvedCall::DivModUnchecked => Some(
-            "```neolang\nunsafe fn divmod_unchecked(n: u32, d: u32) -> (u32, u32)\n```\nReturns `(n / d, n % d)` with a single division and no zero check.".into(),
-        ),
-        ResolvedCall::PtrMethod { elem_ty, op, .. } => {
-            let t = format_type(index, Some(typed), elem_ty);
-            Some(format!("```neolang\nunsafe {}\n```", op.signature(&t)))
-        }
         ResolvedCall::SliceFromRawParts { is_mut } => Some(if is_mut {
             "```neolang\nunsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]\n```".into()
         } else {
@@ -1579,10 +1566,24 @@ fn hover_from_resolved_call(
             let et = format_type(index, Some(typed), elem_ty);
             Some(format!("```neolang\nfn Soa[{et}, {len}].store(self, dst: mut [{et}])\n```"))
         }
-        ResolvedCall::TableColAccess { col_ty, index: idx, .. } => {
-            let ct = format_type(index, Some(typed), col_ty);
-            let sig = if idx.is_some() { format!("get_unchecked(self, idx: u64) -> {ct}") } else { format!("as_ptr(self) -> Ptr[{ct}]") };
-            Some(format!("```neolang\nunsafe fn col.{sig}\n```"))
+        ResolvedCall::BlockSplat { elem_ty, len, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            Some(format!("```neolang\nfn Block[{et}, {len}].splat(val: {et}) -> Block[{et}, {len}]\n```"))
+        }
+        ResolvedCall::BlockViewInit { elem_ty, len, is_mut, is_strided, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            let m = if is_mut { "_mut" } else { "" };
+            let s = if is_strided { "strided_" } else { "" };
+            Some(format!("```neolang\nfn {s}blocks{m}[{len}](...) -> BlockView[{et}, {len}]\n```"))
+        }
+        ResolvedCall::BlockCursorOp { elem_ty, len, op, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            let sig = match op {
+                crate::sema::BlockCursorOp::Load => format!("load(self) -> Block[{et}, {len}]"),
+                crate::sema::BlockCursorOp::Store => format!("store(self, val: Block[{et}, {len}])"),
+                crate::sema::BlockCursorOp::StreamStore => format!("stream_store(self, val: Block[{et}, {len}])"),
+            };
+            Some(format!("```neolang\nfn BlockCursor[{et}, {len}].{sig}\n```"))
         }
     }
 }
@@ -1596,7 +1597,7 @@ fn hover_from_resolved_field(
     let index = &doc.index;
     let typed = &fa.typed;
     match rf {
-        ResolvedField::StrLines(_) | ResolvedField::StrChars(_) => None,
+        ResolvedField::StrLines(_) | ResolvedField::StrChars(_) | ResolvedField::BlockZipIter => None,
         ResolvedField::None => None,
         ResolvedField::GpuSlicePtr => Some("```neolang\n(property) ptr: Gpu[T]\n```".into()),
         ResolvedField::GpuBufferBlock => Some("```neolang\n(property) block: u32\n```".into()),
@@ -1729,19 +1730,17 @@ fn find_simd_loop_at_header(
                 is_simd: true,
                 is_stream,
                 simd_width,
-                simd_unroll,
                 ..
             } => {
-                best = Some((st.span, false, is_stream, simd_width, simd_unroll));
+                best = Some((st.span, false, is_stream, simd_width, 1));
             }
             StmtKind::ParLoop {
                 is_simd: true,
                 is_stream,
                 simd_width,
-                simd_unroll,
                 ..
             } => {
-                best = Some((st.span, true, is_stream, simd_width, simd_unroll));
+                best = Some((st.span, true, is_stream, simd_width, 1));
             }
             _ => {}
         }
