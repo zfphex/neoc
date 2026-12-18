@@ -34,13 +34,29 @@
     "strings": {
       "patterns": [
         {
+          "name": "string.quoted.double.raw.neo",
+          "begin": "r(#*)\"",
+          "end": "\"\\1"
+        },
+        {
           "name": "string.quoted.double.neo",
           "begin": "\"",
           "end": "\"",
           "patterns": [
             {
               "name": "constant.character.escape.neo",
-              "match": "\\\\."
+              "match": "\\\\(?:[nrt0\\\\\"'%]|x[0-9a-fA-F]{2}|u\\{[0-9a-fA-F]{1,6}\\})"
+            }
+          ]
+        },
+        {
+          "name": "string.quoted.single.neo",
+          "begin": "'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.neo",
+              "match": "\\\\(?:[nrt0\\\\\"']|x[0-9a-fA-F]{2})"
             }
           ]
         }

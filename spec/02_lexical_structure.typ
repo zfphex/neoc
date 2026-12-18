@@ -137,7 +137,13 @@ FloatLiteral :
     [0-9] [0-9_]* "." [0-9] [0-9_]* ([eE] [+-]? [0-9_]+)?
 
 StringLiteral :
-    '"' ( EscapeSeq | [^"\\] )* '"'
+      '"' ( EscapeSeq | [^"\\\n] )* '"'
+    | 'r' '#'* '"' .* '"' '#'*
+
+EscapeSeq :
+      '\n' | '\r' | '\t' | '\0' | '\\' | '\"' | "\'" | '\%'
+    | '\x' [0-7] [0-9a-fA-F]
+    | '\u{' [0-9a-fA-F]{1,6} '}'
 
 ByteLiteral :
     "'" ( ByteEscape | [\x00-\x7F] ) "'"
@@ -161,6 +167,14 @@ BoolLiteral :
   operations with a concrete float operand (e.g., `1.0 / x`), `if`/`match` branches where
   another branch has a concrete float type, and polymorphic math intrinsics (`min`, `max`,
   `clamp`)—and default to `f64` only when unconstrained.
+]
+
+#rule("lex.lit.str")[
+  Double-quoted string literals (`"..."`) are single-line UTF-8 strings supporting escape
+  sequences `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\%`, ASCII hex `\xHH` (`\x00`..`\x7F`),
+  and Unicode scalar escapes `\u{H..H}` (1–6 hex digits). Unknown or malformed escape sequences
+  are compile-time errors. Rust-style raw string literals (`r"..."`, `r#"..."#`, `r##"..."##`,
+  etc.) perform no escape processing and may span multiple lines.
 ]
 
 #rule("lex.lit.byte")[

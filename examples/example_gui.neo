@@ -21,44 +21,35 @@ fn main():
 
     mut width: i32 = 320
     loop ui.window.is_open():
-        mut pressed = false
         loop key in ui.window.pressed_keys():
-            pressed = true
             match key:
                 KeyCode.Escape: ui.window.close()
                 KeyCode.Left: width -= 4
                 KeyCode.Right: width += 4
                 _: continue
-            
+
         width = width.clamp(60, 800)
 
-        if ui.input_changed() || pressed:
-            # draw_body(ui)
-
-            with ui.flow_down().fillw().bg(bg).pad(20).gap(20):
+        if ui.input_changed():
+            with ui.flow_down().fill_wh().bg(bg).pad(20).gap(20):
                 ui.text("Left and right arrows resize the column").fg(dim).font_size(13)
 
                 with ui.flow_down().w(width + 24).bg(panel).pad(12).gap(8):
                     ui.text(BODY).w(width)
                     ui.text(HARD).w(width)
                     ui.text(LONG).w(width)
-                
+
                 with ui.flow_down().bg(panel).pad(12).gap(8):
                     ui.text("No width, so this run is as wide as its text").fg(dim)
 
-                # with ui.flow_right().fillw().gap(12):
-                #     loop label in [("left", BoxProps(..default)), ("center", BoxProps(..default))]:
-                #         debug(label.0)
-
-                label = "left"
-                ui.text(label).fg(dim).font_size(13)
-
-
+                with ui.flow_right().fill_w().gap(12):
+                    loop label, style in [
+                        ("left", text_style().align(Anchor.TopLeft)),
+                        ("center", text_style().align(Anchor.TopCenter)),
+                        ("right", text_style().align(Anchor.TopRight)),
+                    ]:
+                        ui.text(label).style(style).w(120).bg(panel).pad(8).fg(dim).font_size(13)
 
             ui.draw().bg(0)
-        else:
-            ui.last_rendered = false
-            ui.consec_renders = 0
-            ui.frame_begun = false
 
         ui.wait()

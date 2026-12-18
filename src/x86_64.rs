@@ -3087,9 +3087,6 @@ fn emit_x64_inst(
                 e.buf.bind_label(done);
             }
         }
-        Op::VZeroUpper => {
-            X64Enc::new(buf).vzeroupper();
-        }
         Op::StoreFence => {
             let e = X64Enc::new(buf);
             e.buf.emit_u8(0x0F);

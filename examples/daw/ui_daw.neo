@@ -229,7 +229,7 @@ fn draw_transport(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ring
     left_r, mid_r, right_r = split_hs3(bounds, 0.36, 0.30, 0.34)
 
     # Left: Brand + Play / Stop / Loop
-    with ui.flow_right().bounds(left_r).padlr(16).gap(8).children_center():
+    with ui.flow_right().bounds(left_r).padlr(16).gap(8).align(Anchor.CenterLeft):
         ui.text("neodaw").fg(TEXT).font_size(15.0)
         ui.gap(8)
         if ui.text(select(st.playing, "Pause", "Play"))
@@ -256,7 +256,7 @@ fn draw_transport(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ring
             send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_SET_LOOP, a: select(st.loop_enabled, 1, 0), u: st.loop_start, u2: st.loop_end, ..default))
 
     # Center: BPM + Bar.Beat.16th + Zoom
-    with ui.flow_right().bounds(mid_r).gap(8).children_center():
+    with ui.flow_right().bounds(mid_r).gap(8).align(Anchor.CenterLeft):
         ui.text(format("% BPM", st.bpm as i32).as_str())
             .padlr(10).padtb(5).rad(6).bg(BODY).border(BORDER_DIM)
             .fg(ACCENT).font_size(13.0)
@@ -271,7 +271,7 @@ fn draw_transport(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ring
             st.px_per_sec = (st.px_per_sec * 1.25).min(360.0)
 
     # Right (flow_left): Master meters + Master volume + Power-mode badge
-    with ui.flow_left().bounds(right_r).padlr(16).gap(12).children_center():
+    with ui.flow_left().bounds(right_r).padlr(16).gap(12).align(Anchor.CenterLeft):
         with ui.flow_down().w(84).gap(3):
             meter_h(ui, 84, 4, st.master_peak_l)
             meter_h(ui, 84, 4, st.master_peak_r)
@@ -307,7 +307,7 @@ fn draw_track_header(
         .fg(TEXT_MUTED)
         .selected_fg(BODY)
         .font_size(11.0)
-        .content_align(Align.Center)
+        .align(Anchor.Center)
 
     with ui.flow_right()
         .bounds(bounds)
@@ -316,15 +316,15 @@ fn draw_track_header(
         .border_sides(BorderSide.Bottom | BorderSide.Right):
         ui.rect().w(4).h(bounds.h).bg(tp.color)
 
-        with ui.flow_down().w(-30).h(bounds.h).padlr(10).padtb(8).gap(6):
+        with ui.flow_down().w(max(0, ui.rem_w() - 30)).h(bounds.h).padlr(10).padtb(8).gap(6):
             if ui.text(st.track_names.as_slice()[ti].as_str())
-                .fillw()
+                .fill_w()
                 .fg(select(is_sel, TEXT, TEXT_SECONDARY))
                 .font_size(13.0)
                 .clicked:
                 st.selected_track = ti as i32
 
-            with ui.flow_right().fillw().h(22).gap(6).children_center():
+            with ui.flow_right().fill_w().h(22).gap(6).align(Anchor.CenterLeft):
                 if ui.text("M").style(toggle_btn).selected(MUTE_AMBER).is_selected(tp.mute).clicked:
                     nm = !tp.mute
                     with st.tracks.as_mut_slice() as mut ts:
@@ -346,7 +346,7 @@ fn draw_track_header(
                         ts[ti].gain = ng
                     send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_TRACK_GAIN, a: ti as i32, f: ng, ..default))
 
-            with ui.flow_right().fillw().h(16).gap(8).children_center():
+            with ui.flow_right().fill_w().h(16).gap(8).align(Anchor.CenterLeft):
                 ui.text("PAN").fg(TEXT_FAINT).font_size(10.0).w(26)
                 p_pct = slider_h(ui, 144, (tp.pan + 1.0) * 0.5, TEXT_TERTIARY, true)
                 if p_pct >= 0.0:
@@ -356,7 +356,7 @@ fn draw_track_header(
                         ts[ti].pan = np
                     send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_TRACK_PAN, a: ti as i32, f: np, ..default))
 
-        with ui.flow_right().w(26).h(bounds.h).padtb(10).padlr(4).gap(3).children_center():
+        with ui.flow_right().w(26).h(bounds.h).padtb(10).padlr(4).gap(3).align(Anchor.CenterLeft):
             meter_v(ui, 6, bounds.h - 20, st.track_peak_l.as_slice()[ti])
             meter_v(ui, 6, bounds.h - 20, st.track_peak_r.as_slice()[ti])
 
@@ -424,7 +424,7 @@ fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ri
         .border(BORDER_DIM)
         .border_sides(BorderSide.Bottom | BorderSide.Right)
         .padlr(14)
-        .children_center():
+        .align(Anchor.CenterLeft):
         ui.text("ARRANGEMENT").fg(TEXT_FAINT).font_size(11.0)
 
     # Timeline ruler (click/drag anywhere to seek when not dragging a clip)
@@ -504,7 +504,7 @@ fn draw_arrangement(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ri
                             .clip():
                             if cl.asset_id >= 0 && (cl.asset_id as u64) < st.assets.len:
                                 aname = st.assets.as_slice()[cl.asset_id as u64].name.as_str()
-                                with ui.flow_right().fillw().h(19).bg(cl.color).padlr(7).children_center():
+                                with ui.flow_right().fill_w().h(19).bg(cl.color).padlr(7).align(Anchor.CenterLeft):
                                     ui.text(aname).fg(BODY).font_size(11.0).clip()
 
                                 wf_r = Rect(x: clip_r.x + 2, y: clip_r.y + 20, w: clip_r.w - 4, h: clip_r.h - 22)
@@ -558,11 +558,11 @@ fn draw_inspector(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ring
             if aid < st.assets.len:
                 asset = st.assets.as_slice()[aid]
                 dur_ms = ((cl.len_frames * 1000) / (SAMPLE_RATE as u64)) as i32
-                with ui.flow_right().fillw().h(20).gap(12).children_center():
+                with ui.flow_right().fill_w().h(20).gap(12).align(Anchor.CenterLeft):
                     ui.text(format("CLIP · %  (% ms · % Hz)", asset.name.as_str(), dur_ms, asset.sample_rate).as_str())
                         .fg(TEXT_MUTED)
                         .font_size(11.0)
-                    ui.rect().w(-210).h(1)
+                    ui.rect().w(max(0, ui.rem_w() - 210)).h(1)
                     ui.text("GAIN").fg(TEXT_MUTED).font_size(11.0)
                     gp = slider_h(ui, 150, cl.gain / 2.0, cl.color, false)
                     if gp >= 0.0:
@@ -571,7 +571,7 @@ fn draw_inspector(mut ui: Ui, mut st: DawUiState, bounds: Rect, mut cmd_tx: Ring
                             cs[ci].gain = ng
                         send_engine_cmd(cmd_tx, wake_epoch, EngineCmd(kind: CMD_CLIP_GAIN, a: ci as i32, f: ng, ..default))
 
-                wf_box = ui.rect().fillw().h(bounds.h - 48).rad(6).bg(BODY).border(BORDER_DIM)
+                wf_box = ui.rect().fill_w().h(bounds.h - 48).rad(6).bg(BODY).border(BORDER_DIM)
                 inner = wf_box.bounds.inset(4, 4, 4, 4)
                 draw_waveform_in(ui, asset, cl.offset_frames, cl.len_frames, inner, inner.x, inner.right(), cl.color)
 

@@ -1629,6 +1629,10 @@ pub extern "C" fn rt_print_i64(v: i64) {
     emit_print(format_args!("{v}"));
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_print_u64(v: u64) {
+    emit_print(format_args!("{v}"));
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_print_f64(v: f64) {
     emit_print(format_args!("{v}"));
 }
@@ -2086,6 +2090,8 @@ enum AssertTypeDesc {
     Enum { name: String, tag_size: u8, variants: Vec<(String, i64)> },
     Slice { elem_size: u32, elem: Box<AssertTypeDesc> },
     Array { len: u32, elem_size: u32, elem: Box<AssertTypeDesc> },
+    Tuple(Vec<(u32, AssertTypeDesc)>),
+    Ptr,
     Unknown { size: u32 },
 }
 
@@ -2125,39 +2131,48 @@ fn decode_type_desc(r: &mut MetaReader<'_>) -> AssertTypeDesc {
             elem_size: r.read_u32(),
             elem: Box::new(decode_type_desc(r)),
         },
+        17 => AssertTypeDesc::Tuple(
+            (0..r.read_u32())
+                .map(|_| (r.read_u32(), decode_type_desc(r)))
+                .collect(),
+        ),
+        18 => AssertTypeDesc::Ptr,
         _ => AssertTypeDesc::Unknown { size: r.read_u32() },
     }
 }
 
-unsafe fn format_seq_desc(
+unsafe fn fmt_seq_into(
     elem: &AssertTypeDesc,
     data: *const u8,
     len: usize,
     elem_size: u32,
-) -> String {
+    out: &mut String,
+) {
+    use std::fmt::Write;
     let show = len.min(8);
-    let mut out = String::from("[");
+    out.push('[');
     for i in 0..show {
         if i > 0 {
             out.push_str(", ");
         }
-        out.push_str(&unsafe { format_value_desc(elem, data.add(i * elem_size as usize)) });
+        unsafe { fmt_value_into(elem, data.add(i * elem_size as usize), out) };
     }
     if len > show {
-        out.push_str(&format!(", ... ({len} total)"));
+        let _ = write!(out, ", ... ({len} total)");
     }
     out.push(']');
-    out
 }
 
-unsafe fn format_value_desc(desc: &AssertTypeDesc, ptr: *const u8) -> String {
+unsafe fn fmt_value_into(desc: &AssertTypeDesc, ptr: *const u8, out: &mut String) {
+    use std::fmt::Write;
     if ptr.is_null() {
-        return "<null>".to_string();
+        out.push_str("<null>");
+        return;
     }
     macro_rules! fmt_scalar {
-        ($t:ty) => {
-            format!("{}", *(ptr as *const $t))
-        };
+        ($t:ty) => {{
+            let _ = write!(out, "{}", *(ptr as *const $t));
+        }};
     }
     unsafe {
         match desc {
@@ -2171,7 +2186,7 @@ unsafe fn format_value_desc(desc: &AssertTypeDesc, ptr: *const u8) -> String {
             AssertTypeDesc::U64 => fmt_scalar!(u64),
             AssertTypeDesc::F32 => fmt_scalar!(f32),
             AssertTypeDesc::F64 => fmt_scalar!(f64),
-            AssertTypeDesc::Bool => format!("{}", *ptr != 0),
+            AssertTypeDesc::Bool => out.push_str(if *ptr != 0 { "true" } else { "false" }),
             AssertTypeDesc::Str => {
                 let data = *(ptr as *const *const u8);
                 let len = *(ptr.add(8) as *const u64) as usize;
@@ -2180,7 +2195,9 @@ unsafe fn format_value_desc(desc: &AssertTypeDesc, ptr: *const u8) -> String {
                 } else {
                     std::str::from_utf8(std::slice::from_raw_parts(data, len)).unwrap_or("<utf8>")
                 };
-                format!("\"{s}\"")
+                out.push('"');
+                out.push_str(s);
+                out.push('"');
             }
             AssertTypeDesc::Enum {
                 name,
@@ -2194,36 +2211,62 @@ unsafe fn format_value_desc(desc: &AssertTypeDesc, ptr: *const u8) -> String {
                     _ => *(ptr as *const i64),
                 };
                 if let Some((vname, _)) = variants.iter().find(|(_, t)| *t == tag) {
-                    format!("{name}.{vname}")
+                    let _ = write!(out, "{name}.{vname}");
                 } else {
-                    format!("{name}({tag})")
+                    let _ = write!(out, "{name}({tag})");
                 }
             }
             AssertTypeDesc::Struct { name, fields } => {
-                let mut out = format!("{name}(");
+                out.push_str(name);
+                out.push('(');
                 for (i, (fname, off, fdesc)) in fields.iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
-                    let fv = format_value_desc(fdesc, ptr.add(*off as usize));
-                    out.push_str(&format!("{fname}: {fv}"));
+                    out.push_str(fname);
+                    out.push_str(": ");
+                    fmt_value_into(fdesc, ptr.add(*off as usize), out);
                 }
                 out.push(')');
-                out
             }
             AssertTypeDesc::Slice { elem_size, elem } => {
                 let data = *(ptr as *const *const u8);
                 let len = *(ptr.add(8) as *const u64) as usize;
-                format_seq_desc(elem, data, len, *elem_size)
+                fmt_seq_into(elem, data, len, *elem_size, out);
             }
             AssertTypeDesc::Array {
                 len,
                 elem_size,
                 elem,
-            } => format_seq_desc(elem, ptr, *len as usize, *elem_size),
-            AssertTypeDesc::Unknown { size } => format!("<value ({size} bytes)>"),
+            } => fmt_seq_into(elem, ptr, *len as usize, *elem_size, out),
+            AssertTypeDesc::Tuple(elems) => {
+                out.push('(');
+                for (i, (off, edesc)) in elems.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    fmt_value_into(edesc, ptr.add(*off as usize), out);
+                }
+                if elems.len() == 1 {
+                    out.push(',');
+                }
+                out.push(')');
+            }
+            AssertTypeDesc::Ptr => {
+                let addr = *(ptr as *const u64);
+                let _ = write!(out, "0x{addr:x}");
+            }
+            AssertTypeDesc::Unknown { size } => {
+                let _ = write!(out, "<value ({size} bytes)>");
+            }
         }
     }
+}
+
+unsafe fn format_value_desc(desc: &AssertTypeDesc, ptr: *const u8) -> String {
+    let mut out = String::new();
+    unsafe { fmt_value_into(desc, ptr, &mut out) };
+    out
 }
 
 unsafe fn read_numeric_diff(desc: &AssertTypeDesc, lp: *const u8, rp: *const u8) -> Option<String> {
@@ -2259,6 +2302,15 @@ pub extern "C" fn rt_debug_print(meta_ptr: *const u8, meta_len: u64, val_ptr: *c
     let desc = decode_type_desc(&mut r);
     let formatted = unsafe { format_value_desc(&desc, val_ptr) };
     eprintln!("[{loc}] {expr_src} = {formatted}");
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_print_debug_val(meta_ptr: *const u8, meta_len: u64, val_ptr: *const u8) {
+    let bytes = unsafe { std::slice::from_raw_parts(meta_ptr, meta_len as usize) };
+    let mut r = MetaReader(bytes);
+    let desc = decode_type_desc(&mut r);
+    let formatted = unsafe { format_value_desc(&desc, val_ptr) };
+    emit_print(format_args!("{formatted}"));
 }
 
 #[unsafe(no_mangle)]

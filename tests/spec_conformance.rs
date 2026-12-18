@@ -2872,16 +2872,8 @@ fn main() -> i32:
         target_simd_bytes: 32,
         ..CompileOptions::default()
     };
-    let (prog, ir_funcs) =
+    let (prog, _) =
         compile_source_with_ir("avx2_stripe.neo", src, opts).expect("compile nested fill");
-    assert!(
-        !ir_funcs.iter().any(|f| {
-            f.insts
-                .iter()
-                .any(|i| matches!(i.op, neoc::ir::Op::VZeroUpper))
-        }),
-        "avx_exit must not emit Op::VZeroUpper while V256 values may still be live"
-    );
     let jit = JitMemory::from_code(&prog.linked.code).unwrap();
     let entry_off = prog.linked.entry_offset.unwrap();
     let bad = jit.call_i32(entry_off);
@@ -7235,6 +7227,194 @@ fn main() -> i32:
     assert!(!sse_u32.contains("ymm"), "SSE2 target must not emit ymm:\n{sse_u32}");
     assert!(sse_u32.contains("movntdq"), "SSE2 target should emit movntdq:\n{sse_u32}");
 }
+
+#[test]
+fn test_requires_with_contract() {
+    let ok_src = r#"
+@scope_exit(pop)
+struct Ctx:
+    depth: i32
+
+struct Props:
+    w: i32 = 0
+
+fn pop(mut c: Ctx):
+    c.depth -= 1
+
+@requires(with)
+fn push_box(mut c: Ctx) -> i32:
+    set ..Props as p
+    c.depth += 1
+    return p.w
+
+@requires(with)
+fn push_wrapped(mut c: Ctx) -> i32:
+    return c.push_box()
+
+fn main() -> i32:
+    mut c = Ctx(depth: 0)
+    with c.push_box().w(10):
+        with c.push_wrapped():
+            pass_val = c.depth
+    return c.depth
+"#;
+    compile_source("requires_with_ok.neo", ok_src, CompileOptions::default())
+        .expect("valid @requires(with) usage should compile");
+
+    let bad_standalone = r#"
+@scope_exit(pop)
+struct Ctx:
+    depth: i32
+
+fn pop(mut c: Ctx):
+    c.depth -= 1
+
+@requires(with)
+fn push_box(mut c: Ctx) -> i32:
+    c.depth += 1
+    return c.depth
+
+fn main() -> i32:
+    mut c = Ctx(depth: 0)
+    c.push_box()
+    return c.depth
+"#;
+    let err = compile_source("requires_with_bad.neo", bad_standalone, CompileOptions::default())
+        .err()
+        .expect("expected compile error");
+    assert!(
+        err.has_rule("stmt.with.required"),
+        "expected stmt.with.required error, got: {err:?}"
+    );
+
+    let bad_arg = r#"
+@scope_exit(pop)
+struct Ctx:
+    depth: i32
+
+struct Props:
+    w: i32 = 0
+
+fn pop(mut c: Ctx):
+    c.depth -= 1
+
+@requires(with)
+fn push_box(mut c: Ctx) -> i32:
+    set ..Props as p
+    c.depth += 1
+    return p.w
+
+fn main() -> i32:
+    mut c = Ctx(depth: 0)
+    with c.push_box().w(c.push_box()):
+        x = c.depth
+    return c.depth
+"#;
+    let err2 = compile_source("requires_with_bad_arg.neo", bad_arg, CompileOptions::default())
+        .err()
+        .expect("expected compile error");
+    assert!(
+        err2.has_rule("stmt.with.required"),
+        "expected stmt.with.required for nested arg call, got: {err2:?}"
+    );
+}
+
+#[test]
+fn test_tuple_indexing_and_loop_destructuring() {
+    let src = r#"
+struct Pair:
+    x: i32 = 1
+    y: i32 = 2
+
+fn main() -> i32:
+    mut t = (10, (20, 30))
+    assert(t.0 == 10)
+    assert(t.1.0 == 20)
+    assert(t.1.1 == 30)
+    t.0 = 15
+    assert(t.0 == 15)
+
+    mut sum = 0
+    items = [("a", 10, Pair(x: 3, y: 4)), ("bb", 20, Pair(x: 5, y: 6))]
+    loop label, n, p in items:
+        sum += (label.len as i32) + n + p.x + p.y
+
+    mut sum2 = 0
+    loop (label, n, _) in items:
+        sum2 += (label.len as i32) + n
+
+    mut v = Vec[(i32, i32)]()
+    v.push((1, 2))
+    v.push((3, 4))
+    mut vsum = 0
+    loop a, b in v:
+        vsum += a * 10 + b
+
+    # sum = (1+10+3+4) + (2+20+5+6) = 18 + 33 = 51
+    # sum2 = (1+10) + (2+20) = 33
+    # vsum = 12 + 34 = 46
+    if sum == 51 && sum2 == 33 && vsum == 46:
+        return 0
+    return 1
+"#;
+    let prog = compile_source("tuple_destr.neo", src, CompileOptions::default())
+        .expect("tuple indexing & loop destructuring should compile");
+    let jit = JitMemory::from_code(&prog.linked.code).unwrap();
+    let entry_off = prog.linked.entry_offset.unwrap();
+    assert_eq!(jit.call_i32(entry_off), 0);
+
+    let bad_arity = r#"
+fn main() -> i32:
+    items = [(1, 2), (3, 4)]
+    loop a, b, c in items:
+        x = a + b + c
+    return 0
+"#;
+    let err = compile_source("tuple_bad_arity.neo", bad_arity, CompileOptions::default())
+        .err()
+        .expect("expected arity error");
+    assert!(
+        err.has_rule("stmt.loop.unified"),
+        "expected stmt.loop.unified error, got: {err:?}"
+    );
+}
+
+#[test]
+fn test_print_rejects_aggregates_and_debug_formats_tuples() {
+    let ok_src = r#"
+struct Pair:
+    x: i32
+    y: i32
+
+fn main() -> i32:
+    t = ("left", Pair(x: 1, y: 2))
+    s = format("%?", t)
+    assert(s.as_str() == "(\"left\", Pair(x: 1, y: 2))")
+    return 0
+"#;
+    let prog = compile_source("tuple_fmt_ok.neo", ok_src, CompileOptions::default())
+        .expect("format %? on tuple should compile");
+    let jit = JitMemory::from_code(&prog.linked.code).unwrap();
+    let entry_off = prog.linked.entry_offset.unwrap();
+    assert_eq!(jit.call_i32(entry_off), 0);
+
+    let bad_print = r#"
+fn main() -> i32:
+    t = ("left", 42)
+    print(t)
+    return 0
+"#;
+    let err = compile_source("tuple_print_bad.neo", bad_print, CompileOptions::default())
+        .err()
+        .expect("print(tuple) should fail");
+    assert!(
+        err.has_rule("builtins.print"),
+        "expected builtins.print error, got: {err:?}"
+    );
+}
+
+
+
 
 
 

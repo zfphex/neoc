@@ -432,7 +432,16 @@ fn collect_local_syms(
     for s in &ast.stmts {
         match &s.kind {
             StmtKind::VarDecl { name, .. } => record(*name),
-            StmtKind::LoopFor { var, .. } => record(*var),
+            StmtKind::LoopFor {
+                var, extra_vars, ..
+            } => {
+                record(*var);
+                for &v in &ast.loop_vars
+                    [extra_vars.start as usize..(extra_vars.start + extra_vars.len) as usize]
+                {
+                    record(v);
+                }
+            }
             StmtKind::ParLoop { index_var, var, .. } => {
                 if let Some(iv) = index_var {
                     record(*iv);
@@ -2418,14 +2427,23 @@ fn resolve_dot_receiver(
         return None;
     }
 
-    // 1. Check `fn_name(...)` for `set` builder chaining or function return type.
+    // 1. Check `fn_name(...)` or `recv.method(...)` for `set` builder chaining or method/fn return type.
     if trimmed.ends_with(')') {
-        // Walk backwards to matching '('
+        // Walk backwards to matching '(' (skipping quoted strings).
         let bytes = trimmed.as_bytes();
         let mut depth = 0i32;
+        let mut in_str = false;
         let mut open_pos = None;
         for i in (0..bytes.len()).rev() {
-            match bytes[i] {
+            let b = bytes[i];
+            if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+                in_str = !in_str;
+                continue;
+            }
+            if in_str {
+                continue;
+            }
+            match b {
                 b')' => depth += 1,
                 b'(' => {
                     depth -= 1;
@@ -2444,6 +2462,48 @@ fn resolve_dot_receiver(
                 .map(|i| i + 1)
                 .unwrap_or(0);
             let fn_name = &callee_part[ident_start..];
+            let prefix = callee_part[..ident_start].trim_end();
+
+            // 1a. Chained call: `<recv>.<method_or_set_field>(...)`
+            if let Some(recv_str) = prefix.strip_suffix('.') {
+                if let Some(prev_recv) = resolve_dot_receiver(doc, fa, recv_str, dot_offset) {
+                    let recv_ty = match prev_recv {
+                        DotReceiver::SetBuilderFn(fid) => {
+                            let sig = &doc.index.fns[fid.0 as usize];
+                            let is_set_param = sig.set_fields.iter().any(|sf| {
+                                doc.index.interner.resolve(sf.name) == fn_name
+                                    || sf.spread_alias.is_some_and(|a| {
+                                        doc.index.interner.resolve(a) == fn_name
+                                    })
+                            });
+                            if is_set_param {
+                                return Some(DotReceiver::SetBuilderFn(fid));
+                            }
+                            (sig.ret_ty != TypeId::VOID && sig.ret_ty != TypeId::ERROR)
+                                .then_some(sig.ret_ty)
+                        }
+                        DotReceiver::ValueType(ty) | DotReceiver::StaticType(ty) => Some(ty),
+                        DotReceiver::StaticBuiltin(_) => None,
+                    };
+                    if let Some(recv_ty) = recv_ty
+                        && let Some(sym) = doc.index.interner.lookup(fn_name)
+                        && let Some(mfid) = doc
+                            .index
+                            .get_method_fast(recv_ty, sym)
+                            .or_else(|| doc.index.fn_by_name.get(&sym).copied())
+                    {
+                        let msig = &doc.index.fns[mfid.0 as usize];
+                        if !msig.set_fields.is_empty() {
+                            return Some(DotReceiver::SetBuilderFn(mfid));
+                        }
+                        if msig.ret_ty != TypeId::VOID && msig.ret_ty != TypeId::ERROR {
+                            return Some(DotReceiver::ValueType(msig.ret_ty));
+                        }
+                    }
+                }
+            }
+
+            // 1b. Direct/UFCS function lookup fallback.
             if let Some(sym) = doc.index.interner.lookup(fn_name) {
                 if let Some(&fid) = doc.index.fn_by_name.get(&sym) {
                     let sig = &doc.index.fns[fid.0 as usize];
@@ -3373,28 +3433,81 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
             continue;
         };
 
-        let (start_line, start_col) = f.offset_to_lsp(&doc.combined_src, tok.start);
-        let (end_line, end_col) = f.offset_to_lsp(&doc.combined_src, tok.end);
-        // LSP semantic tokens must be single-line.
-        if end_line != start_line || end_col <= start_col {
-            continue;
-        }
-        let len = end_col - start_col;
-        let delta_line = start_line.saturating_sub(prev_line);
-        let delta_col = if delta_line == 0 {
-            start_col.saturating_sub(prev_col)
-        } else {
-            start_col
+        let mut emit_span = |s: u32, e: u32, tt: u32, tm: u32| {
+            if e <= s {
+                return;
+            }
+            let (start_line, start_col) = f.offset_to_lsp(&doc.combined_src, s);
+            let (end_line, end_col) = f.offset_to_lsp(&doc.combined_src, e);
+            if end_line != start_line || end_col <= start_col {
+                return;
+            }
+            let len = end_col - start_col;
+            let delta_line = start_line.saturating_sub(prev_line);
+            let delta_col = if delta_line == 0 {
+                start_col.saturating_sub(prev_col)
+            } else {
+                start_col
+            };
+            let _ = data.push(delta_line);
+            let _ = data.push(delta_col);
+            let _ = data.push(len);
+            let _ = data.push(tt);
+            let _ = data.push(tm);
+            prev_line = start_line;
+            prev_col = start_col;
         };
 
-        let _ = data.push(delta_line);
-        let _ = data.push(delta_col);
-        let _ = data.push(len);
-        let _ = data.push(token_type);
-        let _ = data.push(token_mods);
+        if matches!(tok.kind, TokKind::StrLit | TokKind::ByteLit) {
+            let slice = &src[tok.start as usize..tok.end as usize];
+            if tok.kind == TokKind::StrLit && slice.starts_with('r') {
+                // Raw string: no escapes; split by newline so multiline raw strings highlight per line.
+                let mut line_start = tok.start;
+                for (off, b) in slice.bytes().enumerate() {
+                    if b == b'\n' {
+                        let line_end = tok.start + off as u32;
+                        emit_span(line_start, line_end, ST_STRING, 0);
+                        line_start = line_end + 1;
+                    }
+                }
+                emit_span(line_start, tok.end, ST_STRING, 0);
+            } else if slice.as_bytes().contains(&b'\\') {
+                // Regular string / byte literal: split around valid escape sequences so
+                // VS Code's TextMate `constant.character.escape.neo` scope styles them.
+                let bytes = slice.as_bytes();
+                let mut seg_start = 0usize;
+                let mut j = 1usize; // skip opening quote
+                let limit = bytes.len().saturating_sub(1);
+                while j < limit {
+                    if bytes[j] == b'\\' && j + 1 < limit {
+                        let esc_len = match crate::lexer::parse_string_escape(&bytes[..limit], j) {
+                            crate::lexer::StringEscape::Char { len, .. } => Some(len),
+                            crate::lexer::StringEscape::Percent => Some(2),
+                            crate::lexer::StringEscape::Error { .. }
+                            | crate::lexer::StringEscape::Unknown { .. } => None,
+                        };
+                        if let Some(el) = esc_len {
+                            emit_span(
+                                tok.start + seg_start as u32,
+                                tok.start + j as u32,
+                                ST_STRING,
+                                0,
+                            );
+                            j += el;
+                            seg_start = j;
+                            continue;
+                        }
+                    }
+                    j += 1;
+                }
+                emit_span(tok.start + seg_start as u32, tok.end, ST_STRING, 0);
+            } else {
+                emit_span(tok.start, tok.end, ST_STRING, 0);
+            }
+            continue;
+        }
 
-        prev_line = start_line;
-        prev_col = start_col;
+        emit_span(tok.start, tok.end, token_type, token_mods);
     }
 
     object! { data: data }
@@ -6515,6 +6628,55 @@ fn step(v: PosView):
         let set_items = labels(&responses[3]);
         assert!(set_items.contains(&"pad".to_string()), "got: {set_items:?}");
         assert!(set_items.contains(&"border".to_string()), "got: {set_items:?}");
+    }
+
+    #[test]
+    fn lsp_chained_set_builder_completions() {
+        let src = r#"struct Ui:
+    dummy: i32
+
+struct BoxProps:
+    fg: u32 = 0
+    font_size: i32 = 14
+
+fn text(mut ui: Ui, s: str) -> i32:
+    set ..BoxProps as p
+    return p.font_size
+
+fn main() -> i32:
+    mut ui = Ui(dummy: 0)
+    dim: u32 = 150
+    ui.text("hello").fg(dim).font_size(13)
+    return 0
+"#;
+        let uri = "file:///chained_builder.neo";
+        let responses = run_session(&[
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, text: src } },
+            },
+            // Completion right after `ui.text("hello").fg(dim).` (line 14, col 29)
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "textDocument/completion",
+                params: { textDocument: { uri: uri }, position: { line: 14, character: 29 } },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+        let items: Vec<String> = responses[1]["result"]
+            .members()
+            .filter_map(|m| m["label"].as_str().map(String::from))
+            .collect();
+        assert!(
+            items.contains(&"font_size".to_string()),
+            "expected chained set-builder completion `font_size`, got: {items:?}"
+        );
+        assert!(
+            items.contains(&"fg".to_string()),
+            "expected chained set-builder completion `fg`, got: {items:?}"
+        );
     }
 
     #[test]

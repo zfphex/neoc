@@ -707,7 +707,7 @@ pub enum StmtKind {
         uniform_skip: bool,
         simd_width: u8,
         var: SymId,
-        var2: Option<SymId>,
+        extra_vars: IdRange, // into `loop_vars` (empty for single-var loops)
         iter: ExprId,
         filter: Option<ExprId>,
         body: IdRange,
@@ -767,6 +767,7 @@ pub struct AstArena {
     pub call_args: Vec<CallArg>,
     pub match_arms: Vec<MatchArm>,
     pub multi_targets: Vec<MultiTarget>,
+    pub loop_vars: Vec<SymId>,
     pub reductions: Vec<ReductionSpec>,
     pub set_params: Vec<SetParam>,
     pub loop_requirements: Vec<(StmtId, u8)>,
@@ -792,6 +793,7 @@ impl AstArena {
         self.call_args.clear();
         self.match_arms.clear();
         self.multi_targets.clear();
+        self.loop_vars.clear();
         self.reductions.clear();
         self.set_params.clear();
         self.loop_requirements.clear();

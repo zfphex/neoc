@@ -598,7 +598,7 @@ impl<'a> TokCursor<'a> {
         if self.eat(TokKind::LParen) {
             while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
                 match self.peek() {
-                    TokKind::Ident => {
+                    TokKind::Ident | TokKind::KwWith => {
                         let txt = self.cur_text();
                         self.bump();
                         let first_sym = self.interner.intern(txt);
@@ -2463,28 +2463,56 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     .alloc_stmt(StmtKind::LoopInfinite { body }, start.merge(end)),
             );
         }
-        // Destructuring lockstep iterator loop: `loop (a, b) in zip(...):`
-        if self.peek() == TokKind::LParen
-            && matches!(self.peek_at(1), TokKind::Ident | TokKind::Underscore)
-            && self.peek_at(2) == TokKind::Comma
-            && matches!(self.peek_at(3), TokKind::Ident | TokKind::Underscore)
-            && self.peek_at(4) == TokKind::RParen
-            && self.peek_at(5) == TokKind::KwIn
-        {
-            self.bump(); // `(`
+        // Destructuring iterator loop: `loop a, b, ... in expr:` or `loop (a, b, ...) in expr:`
+        let is_paren_destruct = self.peek() == TokKind::LParen;
+        let is_destruct = {
+            let mut k = usize::from(is_paren_destruct);
+            let mut count = 0usize;
+            loop {
+                if !matches!(self.peek_at(k), TokKind::Ident | TokKind::Underscore) {
+                    break false;
+                }
+                k += 1;
+                count += 1;
+                if self.peek_at(k) == TokKind::Comma {
+                    k += 1;
+                    if is_paren_destruct && self.peek_at(k) == TokKind::RParen {
+                        break count >= 2 && self.peek_at(k + 1) == TokKind::KwIn;
+                    }
+                } else if is_paren_destruct {
+                    break count >= 2
+                        && self.peek_at(k) == TokKind::RParen
+                        && self.peek_at(k + 1) == TokKind::KwIn;
+                } else {
+                    break count >= 2 && self.peek_at(k) == TokKind::KwIn;
+                }
+            }
+        };
+        if is_destruct {
+            if is_paren_destruct {
+                self.bump(); // `(`
+            }
             let var = if self.eat(TokKind::Underscore) {
                 self.interner.intern_sym("_")
             } else {
                 self.expect_ident("stmt.loop.unified")?.0
             };
-            self.bump(); // `,`
-            let var2 = if self.eat(TokKind::Underscore) {
-                self.interner.intern_sym("_")
-            } else {
-                self.expect_ident("stmt.loop.unified")?.0
-            };
-            self.bump(); // `)`
-            self.bump(); // `in`
+            let mut extras = Vec::new();
+            while self.eat(TokKind::Comma) {
+                if is_paren_destruct && self.peek() == TokKind::RParen {
+                    break;
+                }
+                let v = if self.eat(TokKind::Underscore) {
+                    self.interner.intern_sym("_")
+                } else {
+                    self.expect_ident("stmt.loop.unified")?.0
+                };
+                extras.push(v);
+            }
+            if is_paren_destruct {
+                self.expect(TokKind::RParen, "stmt.loop.unified")?;
+            }
+            self.expect(TokKind::KwIn, "stmt.loop.unified")?;
             let iter = self.parse_expr(0)?;
             let filter = if self.eat(TokKind::KwWhere) {
                 Some(self.parse_expr(0)?)
@@ -2494,6 +2522,12 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             self.expect(TokKind::Colon, "stmt.loop.unified")?;
             let body = self.parse_block()?;
             let end = self.cur_span();
+            let ev_start = self.arena.loop_vars.len() as u32;
+            self.arena.loop_vars.extend_from_slice(&extras);
+            let extra_vars = IdRange {
+                start: ev_start,
+                len: extras.len() as u32,
+            };
             return Some(self.arena.alloc_stmt(
                 StmtKind::LoopFor {
                     is_simd: false,
@@ -2501,7 +2535,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     uniform_skip: false,
                     simd_width: 0,
                     var,
-                    var2: Some(var2),
+                    extra_vars,
                     iter,
                     filter,
                     body,
@@ -2535,7 +2569,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     uniform_skip: false,
                     simd_width: 0,
                     var,
-                    var2: None,
+                    extra_vars: IdRange::EMPTY,
                     iter,
                     filter,
                     body,
@@ -2579,7 +2613,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 uniform_skip: false,
                 simd_width: 0,
                 var,
-                var2: None,
+                extra_vars: IdRange::EMPTY,
                 iter,
                 filter,
                 body,
@@ -2804,6 +2838,47 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 }
                 TokKind::Dot => {
                     self.bump();
+                    match self.peek() {
+                        TokKind::IntLit => {
+                            let txt = self.cur_text();
+                            let sp = self.bump().1;
+                            let sym = self.interner.intern_sym(txt);
+                            let lsp = self.arena.expr(lhs).span;
+                            lhs = self
+                                .arena
+                                .alloc_expr(ExprKind::Field(lhs, sym), lsp.merge(sp));
+                            continue;
+                        }
+                        TokKind::FloatLit => {
+                            let txt = self.cur_text();
+                            let sp = self.bump().1;
+                            if let Some((a, b)) = txt.split_once('.')
+                                && !a.is_empty()
+                                && !b.is_empty()
+                                && a.bytes().all(|c| c.is_ascii_digit())
+                                && b.bytes().all(|c| c.is_ascii_digit())
+                            {
+                                let s0 = self.interner.intern_sym(a);
+                                let s1 = self.interner.intern_sym(b);
+                                let mid = Span::new(sp.file, sp.start, sp.start + a.len() as u32);
+                                let lsp = self.arena.expr(lhs).span;
+                                lhs = self
+                                    .arena
+                                    .alloc_expr(ExprKind::Field(lhs, s0), lsp.merge(mid));
+                                lhs = self
+                                    .arena
+                                    .alloc_expr(ExprKind::Field(lhs, s1), lsp.merge(sp));
+                                continue;
+                            }
+                            self.diags.error(
+                                sp,
+                                "expr.field",
+                                "expected field name or tuple index after `.`",
+                            );
+                            return None;
+                        }
+                        _ => {}
+                    }
                     let (field, fsp) = match self.peek() {
                         TokKind::Ident
                         | TokKind::KwSpawn

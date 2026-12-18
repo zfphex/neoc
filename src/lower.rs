@@ -5497,7 +5497,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         self.clamp_nonneg_u64(end_raw, end_ty)
                     };
                     Some((start_u64, end_u64, false, None))
-                } else if let TypeKind::Slice { elem, .. } = self.tmeta(iter_ty).kind {
+                } else if let TypeKind::Slice { elem, .. } | TypeKind::Vec(elem) = self.tmeta(iter_ty).kind {
                     let sptr = self.lower_expr(iter);
                     let dptr = self.ir.push_inst(
                         self.cur_bb,
@@ -6515,9 +6515,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.lower_block_cursor_loop(var_lid, None, p0, s0, None, count, always_nonzero, body);
             return;
         }
-        let is_wildcard_var = match self.ast.stmt(sid).kind {
-            StmtKind::LoopFor { var, .. } => self.interner.resolve_sym(var) == "_",
-            _ => false,
+        let (is_wildcard_var, extra_var_count) = match self.ast.stmt(sid).kind {
+            StmtKind::LoopFor {
+                var, extra_vars, ..
+            } => (
+                extra_vars.len == 0 && self.interner.resolve_sym(var) == "_",
+                extra_vars.len as usize,
+            ),
+            _ => (false, 0),
         };
 
         // Fast path: bottom-tested countdown loop for `loop _ in 0..n:` (with optional `@nonzero`).
@@ -6688,7 +6693,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 } else {
                     return;
                 }
-            } else if let TypeKind::Slice { elem, .. } = self.tmeta(iter_ty).kind {
+            } else if let TypeKind::Slice { elem, .. } | TypeKind::Vec(elem) = self.tmeta(iter_ty).kind {
                 let sptr = self.lower_expr(iter);
                 let dptr = self.ir.push_inst(
                     self.cur_bb,
@@ -6831,19 +6836,54 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             next_pos
         } else {
             if let Some((elem_ty, esz)) = slice_ptr_opt {
-                let ev = if self.typed.is_scalar_ir(self.index, elem_ty) {
-                    self.ir.push_inst(
-                        self.cur_bb,
-                        self.scalar_ty(elem_ty),
-                        Op::Load {
-                            ptr: cur_idx,
-                            offset: 0,
-                        },
-                    )
+                if extra_var_count > 0
+                    && let TypeKind::Tuple(elems) = self.tmeta(elem_ty).kind.clone()
+                {
+                    let mut offset = 0u32;
+                    for (ti, &et) in elems.iter().enumerate() {
+                        let (e_align, e_size) = {
+                            let m = self.tmeta(et);
+                            (m.align, m.size)
+                        };
+                        offset = (offset + e_align - 1) & !(e_align - 1);
+                        let val = if self.typed.is_scalar_ir(self.index, et) {
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                self.scalar_ty(et),
+                                Op::Load {
+                                    ptr: cur_idx,
+                                    offset: offset as i32,
+                                },
+                            )
+                        } else if offset == 0 {
+                            cur_idx
+                        } else {
+                            let off_v = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I64,
+                                Op::ConstInt(offset as i64),
+                            );
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::Ptr, Op::Add(cur_idx, off_v))
+                        };
+                        self.local_vals[var_lid.0 as usize + ti] = val;
+                        offset += e_size;
+                    }
                 } else {
-                    cur_idx
-                };
-                self.local_vals[var_lid.0 as usize] = ev;
+                    let ev = if self.typed.is_scalar_ir(self.index, elem_ty) {
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            self.scalar_ty(elem_ty),
+                            Op::Load {
+                                ptr: cur_idx,
+                                offset: 0,
+                            },
+                        )
+                    } else {
+                        cur_idx
+                    };
+                    self.local_vals[var_lid.0 as usize] = ev;
+                }
                 let step = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
                 self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(cur_idx, step))
             } else if mask_indices {
@@ -9262,8 +9302,58 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn emit_print_val(&mut self, expr: ExprId, spec: &str) {
-        let at = self.typed.expr_types[expr.0 as usize];
+        let raw_ty = self.typed.expr_types[expr.0 as usize];
+        let at = if (raw_ty.0 as usize) < self.index.types.len() {
+            self.index.peel_distinct(raw_ty)
+        } else {
+            raw_ty
+        };
         let v = self.lower_expr(expr);
+        if spec == "?" {
+            let val_ptr = if self.typed.is_scalar_ir(self.index, raw_ty) {
+                let (sz, al) = {
+                    let m = self.tmeta(raw_ty);
+                    (m.size.max(8), m.align.max(8))
+                };
+                let slot = self.ir.new_slot(sz, al);
+                let sp = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: sp,
+                        offset: 0,
+                        val: v,
+                    },
+                );
+                sp
+            } else {
+                v
+            };
+            let mut meta = Vec::new();
+            self.encode_assert_type_desc(raw_ty, &mut meta);
+            let did = DataId(self.rodata.len() as u32);
+            let mlen = meta.len() as i64;
+            self.rodata.push(meta);
+            let mp = self
+                .ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(did));
+            let ml = self
+                .ir
+                .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(mlen));
+            let r = self.ir.push_args(&[mp, ml, val_ptr]);
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::CallRuntime {
+                    func: RuntimeFn::PrintDebugVal,
+                    args: r,
+                },
+            );
+            return;
+        }
         if at == TypeId::STR || at == TypeId::STRING {
             let p = self
                 .ir
@@ -9327,15 +9417,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             } else {
                 self.coerce_value(v, TypeId::I64)
             };
-            if spec.is_empty() || spec == "?" {
+            if spec.is_empty() {
                 let r = self.ir.push_args(&[v64]);
+                let func = if at == TypeId::U64 {
+                    RuntimeFn::PrintU64
+                } else {
+                    RuntimeFn::PrintI64
+                };
                 self.ir.push_inst(
                     self.cur_bb,
                     IrType::Void,
-                    Op::CallRuntime {
-                        func: RuntimeFn::PrintI64,
-                        args: r,
-                    },
+                    Op::CallRuntime { func, args: r },
                 );
             } else {
                 let did = DataId(self.rodata.len() as u32);
@@ -9376,9 +9468,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         if let Some(sp) = tmpl_span {
             let raw = &self.full_src[sp.start as usize..sp.end as usize];
             let tmpl = unescape_string_literal(raw);
-            let bytes = tmpl.as_bytes();
             let mut lit_buf = Vec::new();
-            let mut bi = 0usize;
             let mut arg_idx = 1usize;
             let emit_lit = |this: &mut Self, buf: &mut Vec<u8>| {
                 if buf.is_empty() {
@@ -9403,35 +9493,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     },
                 );
             };
-            while bi < bytes.len() {
-                if (bytes[bi] == b'\\' || bytes[bi] == b'%')
-                    && bi + 1 < bytes.len()
-                    && bytes[bi + 1] == b'%'
-                {
-                    lit_buf.push(b'%');
-                    bi += 2;
-                } else if bytes[bi] == b'%' {
+            crate::lexer::for_each_format_part(&tmpl, |part| match part {
+                crate::lexer::FormatPart::Lit(chunk) => lit_buf.extend_from_slice(chunk),
+                crate::lexer::FormatPart::Spec(spec) => {
                     emit_lit(self, &mut lit_buf);
-                    bi += 1;
-                    let spec_start = bi;
-                    while bi < bytes.len()
-                        && matches!(
-                            bytes[bi],
-                            b'x' | b'X' | b'b' | b'?' | b'.' | b'<' | b'>' | b'0'..=b'9'
-                        )
-                    {
-                        bi += 1;
-                    }
-                    let spec = &tmpl[spec_start..bi];
                     if let Some(arg) = call_args.get(arg_idx) {
                         arg_idx += 1;
                         self.emit_print_val(arg.expr, spec);
                     }
-                } else {
-                    lit_buf.push(bytes[bi]);
-                    bi += 1;
                 }
-            }
+            });
             emit_lit(self, &mut lit_buf);
         } else {
             for (i, a) in call_args.iter().enumerate() {
@@ -9531,6 +9602,24 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let esz = self.tmeta(*elem).size;
                         out.extend_from_slice(&esz.to_le_bytes());
                         self.encode_assert_type_desc(*elem, out);
+                    }
+                    TypeKind::Tuple(elems) => {
+                        out.push(17);
+                        out.extend_from_slice(&(elems.len() as u32).to_le_bytes());
+                        let mut offset = 0u32;
+                        for &et in elems {
+                            let em = self.tmeta(et);
+                            offset = (offset + em.align - 1) & !(em.align - 1);
+                            out.extend_from_slice(&offset.to_le_bytes());
+                            self.encode_assert_type_desc(et, out);
+                            offset += em.size;
+                        }
+                    }
+                    TypeKind::Flags(fm) => {
+                        self.encode_assert_type_desc(fm.repr_ty, out);
+                    }
+                    TypeKind::Ptr(_) => {
+                        out.push(18);
                     }
                     _ => {
                         out.push(16);
@@ -19316,7 +19405,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.lower_loop_for(sid, iter, filter, body);
                     return;
                 }
-            } else if let TypeKind::Slice { elem, .. } = self.tmeta(iter_ty).kind {
+            } else if let TypeKind::Slice { elem, .. } | TypeKind::Vec(elem) = self.tmeta(iter_ty).kind {
                 let sptr = self.lower_expr(iter);
                 let dptr = self.ir.push_inst(
                     self.cur_bb,

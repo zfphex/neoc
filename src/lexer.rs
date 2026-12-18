@@ -491,6 +491,42 @@ pub fn lex_slice(
                 }
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
+                // Rust-style raw string literal: `r"..."`, `r#"..."#`, `r##"..."##`, ...
+                if b == b'r' {
+                    let mut p = i + 1;
+                    while p < end && bytes[p] == b'#' {
+                        p += 1;
+                    }
+                    if p < end && bytes[p] == b'"' {
+                        let start = i;
+                        let hashes = p - (i + 1);
+                        i = p + 1;
+                        let mut closed = false;
+                        while i < end {
+                            if bytes[i] == b'"' {
+                                let mut h = 0;
+                                while h < hashes && i + 1 + h < end && bytes[i + 1 + h] == b'#' {
+                                    h += 1;
+                                }
+                                if h == hashes {
+                                    i += 1 + hashes;
+                                    closed = true;
+                                    break;
+                                }
+                            }
+                            i += 1;
+                        }
+                        if !closed {
+                            diags.error(
+                                Span::new(file, start as u32, i.min(end) as u32),
+                                "lex.lit.str",
+                                "unterminated raw string literal",
+                            );
+                        }
+                        out.push(TokKind::StrLit, start as u32, i.min(end) as u32);
+                        continue;
+                    }
+                }
                 let start = i;
                 i += 1;
                 while i < end && IDENT_CONT[bytes[i] as usize] {
@@ -585,7 +621,31 @@ pub fn lex_slice(
                 while i < end {
                     match bytes[i] {
                         b'\\' => {
-                            i += 2;
+                            let esc_start = i;
+                            if i + 1 >= end || bytes[i + 1] == b'\n' {
+                                i += 1;
+                                break;
+                            }
+                            match parse_string_escape(&bytes[..end], i) {
+                                StringEscape::Char { len, .. } => i += len,
+                                StringEscape::Percent => i += 2,
+                                StringEscape::Error { len, msg } => {
+                                    diags.error(
+                                        Span::new(file, esc_start as u32, (esc_start + len) as u32),
+                                        "lex.lit.str",
+                                        msg,
+                                    );
+                                    i += len;
+                                }
+                                StringEscape::Unknown { len, byte } => {
+                                    diags.error(
+                                        Span::new(file, esc_start as u32, (esc_start + len) as u32),
+                                        "lex.lit.str",
+                                        format!("unknown escape sequence `\\{}`", byte as char),
+                                    );
+                                    i += len;
+                                }
+                            }
                         }
                         b'"' => {
                             i += 1;
@@ -1017,35 +1077,205 @@ pub fn parse_float_literal(text: &str) -> Result<f64, &'static str> {
     }
 }
 
-/// Unescapes a Neolang string literal token slice (including surrounding `"`).
+#[inline]
+fn hex_val(b: u8) -> u8 {
+    match b {
+        b'0'..=b'9' => b - b'0',
+        b'a'..=b'f' => b - b'a' + 10,
+        b'A'..=b'F' => b - b'A' + 10,
+        _ => 0,
+    }
+}
+
+/// Result of parsing a single escape sequence starting at `bytes[i] == b'\\'`.
+pub enum StringEscape {
+    Char { len: usize, ch: char },
+    Percent,
+    Error { len: usize, msg: &'static str },
+    Unknown { len: usize, byte: u8 },
+}
+
+/// Parses a single Neolang string escape starting at `bytes[i]` (caller ensures `bytes[i] == b'\\'` and `i + 1 < bytes.len()`).
+pub fn parse_string_escape(bytes: &[u8], i: usize) -> StringEscape {
+    match bytes[i + 1] {
+        b'n' => StringEscape::Char { len: 2, ch: '\n' },
+        b'r' => StringEscape::Char { len: 2, ch: '\r' },
+        b't' => StringEscape::Char { len: 2, ch: '\t' },
+        b'0' => StringEscape::Char { len: 2, ch: '\0' },
+        b'\\' => StringEscape::Char { len: 2, ch: '\\' },
+        b'"' => StringEscape::Char { len: 2, ch: '"' },
+        b'\'' => StringEscape::Char { len: 2, ch: '\'' },
+        b'%' => StringEscape::Percent,
+        b'x' => {
+            if i + 3 < bytes.len()
+                && bytes[i + 2].is_ascii_hexdigit()
+                && bytes[i + 3].is_ascii_hexdigit()
+            {
+                let val = (hex_val(bytes[i + 2]) << 4) | hex_val(bytes[i + 3]);
+                if val <= 0x7F {
+                    StringEscape::Char {
+                        len: 4,
+                        ch: val as char,
+                    }
+                } else {
+                    StringEscape::Error {
+                        len: 4,
+                        msg: "hex escape in string literal must be ASCII (<= \\x7F); use \\u{...} for Unicode",
+                    }
+                }
+            } else {
+                StringEscape::Error {
+                    len: 2,
+                    msg: "expected two hex digits after `\\x`",
+                }
+            }
+        }
+        b'u' => {
+            if i + 2 < bytes.len() && bytes[i + 2] == b'{' {
+                let mut p = i + 3;
+                let mut val: u32 = 0;
+                let mut digits = 0usize;
+                while p < bytes.len() && bytes[p].is_ascii_hexdigit() {
+                    if digits < 6 {
+                        val = (val << 4) | (hex_val(bytes[p]) as u32);
+                    }
+                    digits += 1;
+                    p += 1;
+                }
+                if p < bytes.len() && bytes[p] == b'}' {
+                    let len = p + 1 - i;
+                    if (1..=6).contains(&digits) {
+                        if let Some(ch) = char::from_u32(val) {
+                            return StringEscape::Char { len, ch };
+                        }
+                    }
+                    StringEscape::Error {
+                        len,
+                        msg: "invalid Unicode scalar value in `\\u{...}` escape",
+                    }
+                } else {
+                    StringEscape::Error {
+                        len: p - i,
+                        msg: "unterminated `\\u{...}` Unicode escape",
+                    }
+                }
+            } else {
+                StringEscape::Error {
+                    len: 2,
+                    msg: "expected `{` after `\\u` in Unicode escape",
+                }
+            }
+        }
+        other => StringEscape::Unknown {
+            len: 2,
+            byte: other,
+        },
+    }
+}
+
+/// Unescapes a Neolang string literal token slice (regular `"..."` or raw `r#"..."#`).
 pub fn unescape_string_literal(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix('r') {
+        let hashes = rest.bytes().take_while(|&b| b == b'#').count();
+        let prefix_len = 1 + hashes + 1; // `r` + `#`* + `"`
+        let suffix_len = 1 + hashes; // `"` + `#`*
+        if raw.len() >= prefix_len + suffix_len
+            && raw.as_bytes()[prefix_len - 1] == b'"'
+            && raw.as_bytes()[raw.len() - suffix_len] == b'"'
+        {
+            return raw[prefix_len..raw.len() - suffix_len].to_string();
+        }
+        return raw.to_string();
+    }
     let inner = raw
         .strip_prefix('"')
         .and_then(|s| s.strip_suffix('"'))
         .unwrap_or(raw);
+    let bytes = inner.as_bytes();
+    if !bytes.contains(&b'\\') {
+        return inner.to_string();
+    }
     let mut out = String::with_capacity(inner.len());
-    let mut chars = inner.chars();
-    while let Some(c) = chars.next() {
-        if c == '\\' {
-            match chars.next() {
-                Some('n') => out.push('\n'),
-                Some('r') => out.push('\r'),
-                Some('t') => out.push('\t'),
-                Some('0') => out.push('\0'),
-                Some('\\') => out.push('\\'),
-                Some('"') => out.push('"'),
-                Some('%') => {
-                    out.push('\\');
-                    out.push('%');
-                }
-                Some(other) => out.push(other),
-                None => break,
+    let mut run_start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'\\' && i + 1 < bytes.len() {
+            if i > run_start {
+                out.push_str(&inner[run_start..i]);
             }
+            match parse_string_escape(bytes, i) {
+                StringEscape::Char { len, ch } => {
+                    out.push(ch);
+                    i += len;
+                }
+                StringEscape::Percent => {
+                    out.push_str("\\%");
+                    i += 2;
+                }
+                StringEscape::Unknown { len, byte } => {
+                    out.push(byte as char);
+                    i += len;
+                }
+                StringEscape::Error { len, .. } => {
+                    i += len;
+                }
+            }
+            run_start = i;
         } else {
-            out.push(c);
+            i += 1;
         }
     }
+    if run_start < inner.len() {
+        out.push_str(&inner[run_start..]);
+    }
     out
+}
+
+/// Segment of an unescaped `print`/`write`/`format` template string.
+pub enum FormatPart<'a> {
+    Lit(&'a [u8]),
+    Spec(&'a str),
+}
+
+/// Iterates literal byte chunks and `%...` format specifiers in an unescaped format template.
+pub fn for_each_format_part<'a>(tmpl: &'a str, mut f: impl FnMut(FormatPart<'a>)) {
+    let bytes = tmpl.as_bytes();
+    let mut bi = 0;
+    let mut lit_start = 0;
+    while bi < bytes.len() {
+        if (bytes[bi] == b'\\' || bytes[bi] == b'%')
+            && bi + 1 < bytes.len()
+            && bytes[bi + 1] == b'%'
+        {
+            if bi > lit_start {
+                f(FormatPart::Lit(&bytes[lit_start..bi]));
+            }
+            f(FormatPart::Lit(b"%"));
+            bi += 2;
+            lit_start = bi;
+        } else if bytes[bi] == b'%' {
+            if bi > lit_start {
+                f(FormatPart::Lit(&bytes[lit_start..bi]));
+            }
+            bi += 1;
+            let s0 = bi;
+            while bi < bytes.len()
+                && matches!(
+                    bytes[bi],
+                    b'x' | b'X' | b'b' | b'?' | b'.' | b'<' | b'>' | b'0'..=b'9'
+                )
+            {
+                bi += 1;
+            }
+            f(FormatPart::Spec(&tmpl[s0..bi]));
+            lit_start = bi;
+        } else {
+            bi += 1;
+        }
+    }
+    if lit_start < bytes.len() {
+        f(FormatPart::Lit(&bytes[lit_start..]));
+    }
 }
 
 /// Fast SWAR/slice newline finder starting from `pos`. Returns index of `\n` or `bytes.len()`.
@@ -1277,5 +1507,49 @@ mod tests {
         let body_start = src.find("    x = 1").unwrap();
         let next = skip_indented_body(b, body_start);
         assert!(src[next..].starts_with("fn b()"));
+    }
+
+    #[test]
+    fn lex_raw_strings_and_escapes() {
+        let src = "a = r\"C:\\Users\\Bay\\\"\nb = r#\"say \"hi\"\"#\nc = r##\"line1\nline2\"##\nd = \"a\\nb\\x41\\u{1F600}\"\n";
+        let mut toks = Tokens::new();
+        let mut diags = DiagBag::new();
+        lex_slice(src, 0, src.len() as u32, FileId(0), 0, &mut toks, &mut diags);
+        assert!(!diags.has_errors(), "unexpected diags: {diags:?}");
+        let strs: Vec<String> = toks
+            .items
+            .iter()
+            .filter(|t| t.kind == TokKind::StrLit)
+            .map(|t| unescape_string_literal(&src[t.start as usize..t.end as usize]))
+            .collect();
+        assert_eq!(
+            strs,
+            vec![
+                "C:\\Users\\Bay\\".to_string(),
+                "say \"hi\"".to_string(),
+                "line1\nline2".to_string(),
+                "a\nbA\u{1F600}".to_string(),
+            ]
+        );
+    }
+
+    #[test]
+    fn lex_invalid_string_escapes_error() {
+        for bad in [
+            "x = \"\\q\"\n",
+            "x = \"\\xFF\"\n",
+            "x = \"\\x1\"\n",
+            "x = \"\\u{}\"\n",
+            "x = \"\\u{D800}\"\n",
+            "x = r#\"unterminated\n",
+        ] {
+            let mut toks = Tokens::new();
+            let mut diags = DiagBag::new();
+            lex_slice(bad, 0, bad.len() as u32, FileId(0), 0, &mut toks, &mut diags);
+            assert!(
+                diags.has_rule("lex.lit.str"),
+                "expected lex.lit.str error for: {bad:?}"
+            );
+        }
     }
 }

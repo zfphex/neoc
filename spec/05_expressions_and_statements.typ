@@ -113,6 +113,13 @@ WithItem :
   3. Any other expression in `with` is a compile-time error.
 ]
 
+#rule("stmt.with.required")[
+  A function annotated with `@requires(with)` may only be called as the resource expression
+  (or root of a `set`-builder method chain) of a `with` statement, or from inside another
+  function annotated with `@requires(with)`. Calling it outside a `with` header is a
+  compile-time error.
+]
+
 === Loops #status("Core v1")
 
 #syntax[

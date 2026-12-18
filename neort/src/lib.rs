@@ -274,11 +274,13 @@ define_runtime_fns! {
 
     // I/O & Debug
     PrintI64            => rt_print_i64,
+    PrintU64            => rt_print_u64,
     PrintF64            => rt_print_f64,
     PrintBool           => rt_print_bool,
     PrintStr            => rt_print_str,
     PrintFormattedI64   => rt_print_fmt_i64,
     PrintFormattedF64   => rt_print_fmt_f64,
+    PrintDebugVal       => rt_print_debug_val,
     PrintNewline        => rt_print_newline,
     PrintSpace          => rt_print_space,
 

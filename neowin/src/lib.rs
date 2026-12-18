@@ -201,10 +201,8 @@ impl SharedState {
         let word = (vk >> 6) as usize;
         let bit = 1u64 << (vk & 63);
         if down {
-            let prev = self.key_down[word].fetch_or(bit, Ordering::Relaxed);
-            if (prev & bit) == 0 {
-                self.key_pressed[word].fetch_or(bit, Ordering::Relaxed);
-            }
+            self.key_down[word].fetch_or(bit, Ordering::Relaxed);
+            self.key_pressed[word].fetch_or(bit, Ordering::Relaxed);
         } else {
             self.key_down[word].fetch_and(!bit, Ordering::Relaxed);
             self.key_released[word].fetch_or(bit, Ordering::Relaxed);

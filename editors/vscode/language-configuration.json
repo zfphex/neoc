@@ -19,8 +19,18 @@
     ["(", ")"],
     ["\"", "\""]
   ],
+  "onEnterRules": [
+    {
+      "beforeText": "^\\s+$",
+      "action": { "indent": "none" }
+    },
+    {
+      "beforeText": "^[^#]*:\\s*(?:#.*)?$",
+      "action": { "indent": "indent" }
+    }
+  ],
   "indentationRules": {
-    "increaseIndentPattern": "^.*:\\s*$",
+    "increaseIndentPattern": "^[^#]*:\\s*(?:#.*)?$",
     "decreaseIndentPattern": "^\\s*(else|elif):\\s*$"
   }
 }

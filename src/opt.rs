@@ -2749,7 +2749,6 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::VStore { .. }
                     | Op::VStreamStore { .. }
                     | Op::StoreFence
-        | Op::VZeroUpper
                     | Op::VTruncStore { .. }
                     | Op::Memcpy { .. }
                     | Op::MemZero { .. }
@@ -2808,7 +2807,6 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
         | Op::RuntimeDataAddr(_)
         | Op::CallRet(_)
         | Op::StoreFence
-        | Op::VZeroUpper
         | Op::Trap => op,
         Op::Copy(a) => Op::Copy(r(a)),
         Op::Add(a, b) => Op::Add(r(a), r(b)),
@@ -3081,7 +3079,6 @@ fn clone_callee_op(
         | Op::RuntimeDataAddr(_)
         | Op::CallRet(_)
         | Op::StoreFence
-        | Op::VZeroUpper
         | Op::Trap => op,
         Op::SlotAddr(s) => Op::SlotAddr(SlotId(s.0 + slot_off)),
         Op::Copy(a) => Op::Copy(m(a)),

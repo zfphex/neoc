@@ -340,7 +340,6 @@ pub enum Op {
         aligned: bool,
     },
     /// Store fence for non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64).
-    VZeroUpper,
     StoreFence,
     /// Inline relaxed 64-bit atomic load from `[ptr + offset]` (`mov` / `ldr`).
     LoadRelaxed64 {
@@ -729,7 +728,6 @@ impl IrFunc {
             | Op::RuntimeDataAddr(_)
             | Op::CallRet(_)
             | Op::StoreFence
-            | Op::VZeroUpper
             | Op::Trap => {}
             Op::Copy(a)
             | Op::Neg(a)
@@ -2168,7 +2166,7 @@ fn interp_call(
                         }
                         0
                     }
-                    Op::StoreFence | Op::VZeroUpper => 0,
+                    Op::StoreFence => 0,
                     Op::VPermuteU8 { lut, idx, .. } => {
                         let la = vecs[lut.0 as usize];
                         let ia = vecs[idx.0 as usize];
@@ -3649,9 +3647,11 @@ fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, St
         RuntimeFn::TimerOverhead => crate::runtime::rt_timer_overhead() as i64,
         RuntimeFn::ProfileEnter | RuntimeFn::ProfileExit => 0,
         RuntimeFn::PrintI64
+        | RuntimeFn::PrintU64
         | RuntimeFn::PrintF64
         | RuntimeFn::PrintBool
         | RuntimeFn::PrintStr
+        | RuntimeFn::PrintDebugVal
         | RuntimeFn::PrintNewline
         | RuntimeFn::PrintSpace => 0,
         RuntimeFn::TrapBounds => return Err("trap: index out of bounds".into()),

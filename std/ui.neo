@@ -28,12 +28,10 @@ const CMD_IDX_MASK: u32 = 0x3FFFFFFF
 
 const HASH_PRIME: u32 = 0x9E3779B1
 
-# Size convention (pure i32 logical pixels):
-#   v > 0  => fixed pixels
-#   v == 0 => auto / fit content
-#   v == FILL => fill remaining space
-#   FILL < v < 0 => fill remaining space minus |v|
-const FILL: i32 = -1000000
+# Size convention (non-negative i32 logical pixels + explicit fill flags):
+#   fill_w / fill_h / fill_wh => fill remaining space on that axis
+#   w / h / wh > 0            => fixed pixels
+#   0 (default)               => auto / fit content
 
 const MAX_DEPTH: i32 = 16
 const MAX_ANIM_SLOTS: i32 = 256
@@ -58,6 +56,31 @@ enum Align:
     Start
     Center
     End
+
+enum Anchor:
+    TopLeft
+    TopCenter
+    TopRight
+    CenterLeft
+    Center
+    CenterRight
+    BottomLeft
+    BottomCenter
+    BottomRight
+
+@inline
+fn anchor_x(a: Anchor) -> Align:
+    return match a:
+        Anchor.TopCenter | Anchor.Center | Anchor.BottomCenter: Align.Center
+        Anchor.TopRight | Anchor.CenterRight | Anchor.BottomRight: Align.End
+        _: Align.Start
+
+@inline
+fn anchor_y(a: Anchor) -> Align:
+    return match a:
+        Anchor.CenterLeft | Anchor.Center | Anchor.CenterRight: Align.Center
+        Anchor.BottomLeft | Anchor.BottomCenter | Anchor.BottomRight: Align.End
+        _: Align.Start
 
 enum Ease:
     Linear
@@ -231,13 +254,15 @@ fn scroll_jump(mut s: Scroll, offset: f32):
     s.wheel_elapsed = 1000.0
     s.has_anchor = false
 
-struct BoxProps:
+struct FlowStyle:
     x: i32 = 0
     y: i32 = 0
     w: i32 = 0
     h: i32 = 0
     wh: i32 = 0
-    fillw: bool = false
+    fill_w: bool = false
+    fill_h: bool = false
+    fill_wh: bool = false
     bounds: Rect = Rect(..default)
     pad: i32 = 0
     padlr: i32 = 0
@@ -250,21 +275,10 @@ struct BoxProps:
     marlr: i32 = 0
     martb: i32 = 0
     gap: i32 = 0
-    align: Align = Align.Start
-    has_align: bool = false
-    children_align: Align = Align.Start
-    children_center: bool = false
-    content_align: Align = Align.Start
-    content_right: bool = false
+    align: Anchor = Anchor.TopLeft
     clip: bool = false
-    elastic: bool = true
     depth: u8 = 0
     bg: u32 = 0
-    fg: u32 = 0
-    hover_fg: u32 = 0
-    selected_fg: u32 = 0
-    font_scale: i32 = 1
-    font_size: f32 = 0.0
     rad: i32 = 0
     border: u32 = 0
     border_thickness: i32 = 1
@@ -275,6 +289,90 @@ struct BoxProps:
     selected_border: u32 = 0
     is_selected: bool = false
 
+struct RectStyle:
+    x: i32 = 0
+    y: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+    wh: i32 = 0
+    fill_w: bool = false
+    fill_h: bool = false
+    fill_wh: bool = false
+    bounds: Rect = Rect(..default)
+    pad: i32 = 0
+    padlr: i32 = 0
+    padtb: i32 = 0
+    padl: i32 = 0
+    padr: i32 = 0
+    padt: i32 = 0
+    padb: i32 = 0
+    mar: i32 = 0
+    marlr: i32 = 0
+    martb: i32 = 0
+    depth: u8 = 0
+    bg: u32 = 0
+    rad: i32 = 0
+    border: u32 = 0
+    border_thickness: i32 = 1
+    border_sides: BorderSide = BorderSide.All
+    hover: u32 = 0
+    hover_border: u32 = 0
+    selected: u32 = 0
+    selected_border: u32 = 0
+    is_selected: bool = false
+
+struct TextStyle:
+    x: i32 = 0
+    y: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+    wh: i32 = 0
+    fill_w: bool = false
+    fill_h: bool = false
+    fill_wh: bool = false
+    bounds: Rect = Rect(..default)
+    pad: i32 = 0
+    padlr: i32 = 0
+    padtb: i32 = 0
+    padl: i32 = 0
+    padr: i32 = 0
+    padt: i32 = 0
+    padb: i32 = 0
+    align: Anchor = Anchor.TopLeft
+    clip: bool = false
+    wrap: bool = true
+    depth: u8 = 0
+    fg: u32 = 0xFFEDE9E5
+    hover_fg: u32 = 0
+    selected_fg: u32 = 0
+    font_scale: i32 = 1
+    font_size: f32 = 0.0
+    bg: u32 = 0
+    rad: i32 = 0
+    border: u32 = 0
+    border_thickness: i32 = 1
+    border_sides: BorderSide = BorderSide.All
+    hover: u32 = 0
+    hover_border: u32 = 0
+    selected: u32 = 0
+    selected_border: u32 = 0
+    is_selected: bool = false
+
+struct CircleStyle:
+    x: i32 = 0
+    y: i32 = 0
+    w: i32 = 0
+    h: i32 = 0
+    wh: i32 = 0
+    fill_w: bool = false
+    fill_h: bool = false
+    fill_wh: bool = false
+    depth: u8 = 0
+    bg: u32 = 0
+    hover: u32 = 0
+    selected: u32 = 0
+    is_selected: bool = false
+
 struct PaintProps:
     bg: u32 = 0
     rad: i32 = 0
@@ -283,20 +381,20 @@ struct PaintProps:
     border_sides: BorderSide = BorderSide.All
     depth: u8 = 0
 
-fn box_style() -> BoxProps:
-    set ..BoxProps as style
+fn flow_style() -> FlowStyle:
+    set ..FlowStyle as style
     return style
 
-fn flow_style() -> BoxProps:
-    set ..BoxProps as style
+fn rect_style() -> RectStyle:
+    set ..RectStyle as style
     return style
 
-fn rect_style() -> BoxProps:
-    set ..BoxProps as style
+fn text_style() -> TextStyle:
+    set ..TextStyle as style
     return style
 
-fn text_style() -> BoxProps:
-    set ..BoxProps(fg: 0xFFEDE9E5, ..default) as style
+fn circle_style() -> CircleStyle:
+    set ..CircleStyle as style
     return style
 
 fn paint_style() -> PaintProps:
@@ -332,7 +430,7 @@ struct Frame:
     max_child_w: i32 = 0
     max_child_h: i32 = 0
     clip: Box4 = Box4(..default)
-    children_align: Align = Align.Start
+    align: Anchor = Anchor.TopLeft
     depth: u8 = 0
     advances_parent: bool = true
     bg: u32 = 0
@@ -462,6 +560,12 @@ struct TextRunCmd:
     vx1: i32 = 0
     vy1: i32 = 0
 
+struct TextLine:
+    start: u64
+    end: u64
+    width: f32
+    hash: u64
+
 # ------------------------------------------------------------------------------
 # 4. Ui Context & Input / Animation / Scroll State
 # ------------------------------------------------------------------------------
@@ -477,6 +581,7 @@ struct Ui:
     tris: Table[TriCmd]
     texts: Table[TextRunCmd]
     text_arena: Vec[u8]
+    wrap_lines: Vec[TextLine]
     draw_cmds: Vec[u32]
     draw_depths: Vec[u8]
     frames: [Frame, 32]
@@ -560,6 +665,7 @@ fn ui_create_with_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         tris: Table[TriCmd](cap: 64),
         texts: Table[TextRunCmd](cap: 256),
         text_arena: Vec[u8](),
+        wrap_lines: Vec[TextLine](),
         draw_cmds: Vec[u32](),
         draw_depths: Vec[u8](),
         frames: frames,
@@ -799,6 +905,8 @@ fn begin_frame_from_window(mut ui: Ui):
     if ev_len > 0 || ui.middle_down || ui.middle_pressed:
         ui.input_dirty = true
         ui.prev_had_action = true
+    if ui.window.pressed_keys().len > 0:
+        ui.input_dirty = true
     ui.frame_begun = true
 
 @inline
@@ -1060,13 +1168,11 @@ fn resolve_edges(all: i32, axis: i32, edge: i32) -> i32:
     return all
 
 @inline
-fn resolve_dim(req: i32, avail: i32, intrinsic: i32) -> i32:
+fn resolve_dim(req: i32, fill: bool, avail: i32, intrinsic: i32) -> i32:
+    if fill:
+        return max(0, avail)
     if req > 0:
         return req
-    if req == FILL:
-        return max(0, avail)
-    if req < 0:
-        return max(0, avail + req)
     return intrinsic
 
 fn current_frame_bounds(ui: Ui) -> Rect:
@@ -1106,6 +1212,14 @@ fn Ui.split_h(ui: Ui, size: i32) -> (Rect, Rect):
 fn Ui.split_v(ui: Ui, size: i32) -> (Rect, Rect):
     return Rect.split_v(current_frame_bounds(ui), size)
 
+@inline
+fn rem_w(ui: Ui) -> i32:
+    return current_frame_bounds(ui).w
+
+@inline
+fn rem_h(ui: Ui) -> i32:
+    return current_frame_bounds(ui).h
+
 fn split_hs3(r: Rect, w0: f32, w1: f32, w2: f32) -> (Rect, Rect, Rect):
     a_w = ((r.w as f32) * w0) as i32
     b_w = ((r.w as f32) * w1) as i32
@@ -1127,10 +1241,10 @@ fn advance_frame(mut ui: Ui, w: i32, h: i32, extra: i32):
             f.max_child_w += step
             f.max_child_h = max(f.max_child_h, h)
 
-fn place_item(mut ui: Ui, req_w: i32, req_h: i32, intrinsic_w: i32, intrinsic_h: i32, explicit_x: i32, explicit_y: i32, has_align: bool, item_align: Align, advance: bool) -> Rect:
+fn place_item(mut ui: Ui, req_w: i32, req_h: i32, fill_w: bool, fill_h: bool, intrinsic_w: i32, intrinsic_h: i32, explicit_x: i32, explicit_y: i32, advance: bool) -> Rect:
     if ui.depth <= 0:
-        w = resolve_dim(req_w, ui.win_w - explicit_x, intrinsic_w)
-        h = resolve_dim(req_h, ui.win_h - explicit_y, intrinsic_h)
+        w = resolve_dim(req_w, fill_w, ui.win_w - explicit_x, intrinsic_w)
+        h = resolve_dim(req_h, fill_h, ui.win_h - explicit_y, intrinsic_h)
         return Rect(explicit_x, explicit_y, w, h)
 
     mut rx: i32 = 0
@@ -1146,14 +1260,14 @@ fn place_item(mut ui: Ui, req_w: i32, req_h: i32, intrinsic_w: i32, intrinsic_h:
         inner_y = f.y + f.pt
         inner_w = max(0, base_w - f.pl - f.pr)
         inner_h = max(0, base_h - f.pt - f.pb)
-        al = select(has_align, item_align, f.children_align)
         f_gap = f.gap
 
         if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
             rem_h = select(f.flow == FlowDirection.Down, max(0, (inner_y + inner_h) - f.cursor_y), max(0, f.cursor_y - inner_y))
-            cw = resolve_dim(req_w, inner_w, intrinsic_w)
-            ch = resolve_dim(req_h, rem_h, intrinsic_h)
-            off_x: i32 = match al:
+            cw = resolve_dim(req_w, fill_w, inner_w, intrinsic_w)
+            ch = resolve_dim(req_h, fill_h, rem_h, intrinsic_h)
+            al_x = anchor_x(f.align)
+            off_x: i32 = match al_x:
                 Align.Center: max(0, (inner_w - cw) / 2)
                 Align.End: max(0, inner_w - cw)
                 _: 0
@@ -1161,10 +1275,11 @@ fn place_item(mut ui: Ui, req_w: i32, req_h: i32, intrinsic_w: i32, intrinsic_h:
             ry = select(explicit_y != 0, explicit_y, select(f.flow == FlowDirection.Down, f.cursor_y, f.cursor_y - ch))
         else:
             rem_w = select(f.flow == FlowDirection.Right, max(0, (inner_x + inner_w) - f.cursor_x), max(0, f.cursor_x - inner_x))
-            cw = resolve_dim(req_w, rem_w, intrinsic_w)
-            ch = resolve_dim(req_h, inner_h, intrinsic_h)
+            cw = resolve_dim(req_w, fill_w, rem_w, intrinsic_w)
+            ch = resolve_dim(req_h, fill_h, inner_h, intrinsic_h)
+            al_y = anchor_y(f.align)
             off_y: i32 = if f.h > 0:
-                match al:
+                match al_y:
                     Align.Center: max(0, (inner_h - ch) / 2)
                     Align.End: max(0, inner_h - ch)
                     _: 0
@@ -1249,7 +1364,7 @@ fn pop(mut ui: Ui):
     paint_y1 = f_y + final_h + f_mb
 
     # Fallback vertical centering only when horizontal container had auto height
-    if !is_vert && f_h == 0 && ui.frames[d].children_align == Align.Center:
+    if !is_vert && f_h == 0 && anchor_y(ui.frames[d].align) == Align.Center:
         center_row_primitives(ui, ui.frames[d].r_start, ui.frames[d].c_start, ui.frames[d].t_start, ui.frames[d].g_start, fitted_h as f32)
 
     # Clipped interaction on finalized bounds (in parent clip space)
@@ -1301,7 +1416,7 @@ fn pop(mut ui: Ui):
         parent_gap = ui.frames[ui.depth - 1].gap
         advance_frame(ui, final_w, final_h, parent_gap)
 
-fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_parent: bool, is_scroll: bool, scroll_y: i32) -> i32:
+fn push_container(mut ui: Ui, flow: FlowDirection, props: FlowStyle, advances_parent: bool, is_scroll: bool, scroll_y: i32) -> i32:
     ensure_frame(ui)
     pl = resolve_edges(props.pad, props.padlr, props.padl)
     pr = resolve_edges(props.pad, props.padlr, props.padr)
@@ -1313,21 +1428,16 @@ fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_par
     mb = resolve_edges(props.mar, props.martb, 0)
 
     has_bounds = props.bounds.w > 0 || props.bounds.h > 0
-    raw_w = select(props.fillw, FILL, props.w)
-    req_w = select(has_bounds, props.bounds.w, select(props.wh != 0, props.wh, raw_w))
+    req_w = select(has_bounds, props.bounds.w, select(props.wh != 0, props.wh, props.w))
     req_h = select(has_bounds, props.bounds.h, select(props.wh != 0, props.wh, props.h))
     exp_x = select(has_bounds, props.bounds.x, props.x)
     exp_y = select(has_bounds, props.bounds.y, props.y)
-    ch_align = select(props.children_center, Align.Center, props.children_align)
 
     # Root flow containers without explicit bounds/size fill the window by default;
     # scroll views also default to filling remaining parent bounds if size not given.
-    fill_root = ui.depth == 0 && !has_bounds && advances_parent && req_w == 0 && req_h == 0
-    eff_w = select((is_scroll || fill_root) && req_w == 0, FILL, req_w)
-    eff_h = select((is_scroll || fill_root) && req_h == 0, FILL, req_h)
-    # Reverse flows need a resolved axis size to start at the far edge
-    eff_w2 = select(flow == FlowDirection.Left && eff_w == 0, FILL, eff_w)
-    eff_h2 = select(flow == FlowDirection.Up && eff_h == 0, FILL, eff_h)
+    fill_root = ui.depth == 0 && !has_bounds && advances_parent && req_w == 0 && req_h == 0 && !props.fill_w && !props.fill_h && !props.fill_wh
+    eff_fill_w = props.fill_w || props.fill_wh || ((is_scroll || fill_root) && req_w == 0) || (flow == FlowDirection.Left && req_w == 0)
+    eff_fill_h = props.fill_h || props.fill_wh || ((is_scroll || fill_root) && req_h == 0) || (flow == FlowDirection.Up && req_h == 0)
 
     mut rx: i32 = exp_x
     mut ry: i32 = exp_y
@@ -1340,7 +1450,7 @@ fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_par
         rw = props.bounds.w
         rh = props.bounds.h
     else:
-        placed = place_item(ui, eff_w2, eff_h2, 0, 0, exp_x, exp_y, props.has_align, props.align, false)
+        placed = place_item(ui, req_w, req_h, eff_fill_w, eff_fill_h, 0, 0, exp_x, exp_y, false)
         rx = placed.x
         ry = placed.y
         rw = placed.w
@@ -1381,7 +1491,7 @@ fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_par
         cursor_y: cy,
         gap: props.gap,
         clip: clip,
-        children_align: ch_align,
+        align: props.align,
         depth: z,
         advances_parent: advances_parent,
         bg: props.bg,
@@ -1399,38 +1509,47 @@ fn push_container(mut ui: Ui, flow: FlowDirection, props: BoxProps, advances_par
     ui.depth += 1
     return idx
 
+@requires(with)
 fn flow_down(mut ui: Ui) -> i32:
-    set ..BoxProps as style
+    set ..FlowStyle as style
     return push_container(ui, FlowDirection.Down, style, true, false, 0)
 
+@requires(with)
 fn flow_right(mut ui: Ui) -> i32:
-    set ..BoxProps as style
+    set ..FlowStyle as style
     return push_container(ui, FlowDirection.Right, style, true, false, 0)
 
+@requires(with)
 fn flow_up(mut ui: Ui) -> i32:
-    set ..BoxProps as style
+    set ..FlowStyle as style
     return push_container(ui, FlowDirection.Up, style, true, false, 0)
 
+@requires(with)
 fn flow_left(mut ui: Ui) -> i32:
-    set ..BoxProps as style
+    set ..FlowStyle as style
     return push_container(ui, FlowDirection.Left, style, true, false, 0)
 
+@requires(with)
 fn place_down(mut ui: Ui) -> i32:
-    set ..BoxProps as style
+    set ..FlowStyle as style
     return push_container(ui, FlowDirection.Down, style, false, false, 0)
 
+@requires(with)
 fn place_right(mut ui: Ui) -> i32:
-    set ..BoxProps as style
+    set ..FlowStyle as style
     return push_container(ui, FlowDirection.Right, style, false, false, 0)
 
+@requires(with)
 fn place_up(mut ui: Ui) -> i32:
-    set ..BoxProps as style
+    set ..FlowStyle as style
     return push_container(ui, FlowDirection.Up, style, false, false, 0)
 
+@requires(with)
 fn place_left(mut ui: Ui) -> i32:
-    set ..BoxProps as style
+    set ..FlowStyle as style
     return push_container(ui, FlowDirection.Left, style, false, false, 0)
 
+@requires(with)
 fn clipped(mut ui: Ui, r: Rect) -> i32:
     p_clip = current_clip(ui)
     clip = Box4.from_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32).intersect(p_clip)
@@ -1587,25 +1706,26 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
     if s.gesture != ScrollGesture.Idle || s.wheel_elapsed < WHEEL_DURATION:
         ui.animating = true
 
-fn scroll(mut ui: Ui, mut s: Scroll) -> i32:
-    set ..BoxProps as style
+fn scroll_impl(mut ui: Ui, mut s: Scroll, style: FlowStyle, elastic: bool) -> i32:
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
     view_b = if has_bounds:
         style.bounds
     else:
         current_frame_bounds(ui)
-    scroll_step(ui, s, view_b, style.elastic)
+    scroll_step(ui, s, view_b, elastic)
     return push_container(ui, FlowDirection.Down, style, true, true, round(s.offset + s.stretch) as i32)
 
+@requires(with)
+fn scroll(mut ui: Ui, mut s: Scroll) -> i32:
+    set ..FlowStyle as style
+    set elastic: bool = true
+    return scroll_impl(ui, s, style, elastic)
+
+@requires(with)
 fn flow_scroll(mut ui: Ui, mut s: Scroll) -> i32:
-    set ..BoxProps as style
-    has_bounds = style.bounds.w > 0 || style.bounds.h > 0
-    view_b = if has_bounds:
-        style.bounds
-    else:
-        current_frame_bounds(ui)
-    scroll_step(ui, s, view_b, style.elastic)
-    return push_container(ui, FlowDirection.Down, style, true, true, round(s.offset + s.stretch) as i32)
+    set ..FlowStyle as style
+    set elastic: bool = true
+    return scroll_impl(ui, s, style, elastic)
 
 fn gap(mut ui: Ui, size: i32):
     advance_frame(ui, 0, 0, size)
@@ -1614,8 +1734,151 @@ fn gap(mut ui: Ui, size: i32):
 # 8. Standard Widgets (Inline with Rust neoui: rect, text, circle, gradient)
 # ------------------------------------------------------------------------------
 
+fn next_utf8_char(s: str, pos: u64) -> u64:
+    if pos >= s.len:
+        return s.len
+    mut p = pos + 1
+    loop p < s.len && (s[p] & 0xC0) == 0x80:
+        p += 1
+    return p
+
+fn wrap_text_lines(mut ui: Ui, txt: str, px_size: f32, max_w: f32, do_wrap: bool):
+    ui.wrap_lines.clear()
+    n = txt.len
+    mut p_start: u64 = 0
+    loop p_start <= n:
+        mut p_end = p_start
+        loop p_end < n && txt[p_end] != '\n':
+            p_end += 1
+        mut content_end = p_end
+        if content_end > p_start && txt[content_end - 1] == '\r':
+            content_end -= 1
+
+        if content_end == p_start:
+            ui.wrap_lines.push(TextLine(start: p_start, end: p_start, width: 0.0, hash: 0))
+        else if !do_wrap || max_w <= 0.0:
+            ph = txt[p_start..content_end].hash()
+            pw = measure_text_width_h(ui, txt[p_start..content_end], px_size, ph)
+            ui.wrap_lines.push(TextLine(start: p_start, end: content_end, width: pw, hash: ph))
+        else:
+            # Fast check for multi-paragraph text: if this paragraph fits on one line, skip word-splitting.
+            mut para_fits = false
+            if p_start > 0 || content_end < n:
+                ph = txt[p_start..content_end].hash()
+                pw = measure_text_width_h(ui, txt[p_start..content_end], px_size, ph)
+                if pw <= max_w:
+                    ui.wrap_lines.push(TextLine(start: p_start, end: content_end, width: pw, hash: ph))
+                    para_fits = true
+            if !para_fits:
+                # Word-wrap paragraph to `max_w`, breaking mid-word via binary search if a single word exceeds `max_w`.
+                mut line_start = p_start
+                mut line_end = p_start
+                mut line_w: f32 = 0.0
+                mut line_h: u64 = 0
+                mut cur = p_start
+                loop cur < content_end:
+                    ws_start = cur
+                    loop cur < content_end && txt[cur] == ' ':
+                        cur += 1
+                    word_start = cur
+                    loop cur < content_end && txt[cur] != ' ':
+                        cur += 1
+                    word_end = cur
+                    if word_start == word_end:
+                        if line_end == line_start:
+                            th = txt[ws_start..word_end].hash()
+                            tw = measure_text_width_h(ui, txt[ws_start..word_end], px_size, th)
+                            ui.wrap_lines.push(TextLine(start: ws_start, end: word_end, width: tw, hash: th))
+                        break
+
+                    cand_start = select(line_end > line_start, line_start, word_start)
+                    cand_h = txt[cand_start..word_end].hash()
+                    cand_w = measure_text_width_h(ui, txt[cand_start..word_end], px_size, cand_h)
+                    if cand_w <= max_w:
+                        line_start = cand_start
+                        line_end = word_end
+                        line_w = cand_w
+                        line_h = cand_h
+                    else:
+                        if line_end > line_start:
+                            ui.wrap_lines.push(TextLine(start: line_start, end: line_end, width: line_w, hash: line_h))
+                            line_start = word_start
+                            line_end = word_start
+                            line_w = 0.0
+                            line_h = 0
+                        wh = txt[word_start..word_end].hash()
+                        ww = measure_text_width_h(ui, txt[word_start..word_end], px_size, wh)
+                        if ww <= max_w:
+                            line_start = word_start
+                            line_end = word_end
+                            line_w = ww
+                            line_h = wh
+                        else:
+                            # Single word exceeds `max_w`: binary-search break points on UTF-8 boundaries.
+                            mut cs = word_start
+                            loop cs < word_end:
+                                if cs > word_start:
+                                    rem_h = txt[cs..word_end].hash()
+                                    rem_w = measure_text_width_h(ui, txt[cs..word_end], px_size, rem_h)
+                                    if rem_w <= max_w:
+                                        line_start = cs
+                                        line_end = word_end
+                                        line_w = rem_w
+                                        line_h = rem_h
+                                        break
+                                mut lo = next_utf8_char(txt, cs)
+                                mut hi = word_end
+                                mut best_e = lo
+                                mut best_h = txt[cs..lo].hash()
+                                mut best_w = measure_text_width_h(ui, txt[cs..lo], px_size, best_h)
+                                loop lo < hi:
+                                    mut mid = lo + (hi - lo) / 2
+                                    loop mid < hi && (txt[mid] & 0xC0) == 0x80:
+                                        mid += 1
+                                    if mid >= hi:
+                                        mid = lo + (hi - lo) / 2
+                                        loop mid > lo && (txt[mid] & 0xC0) == 0x80:
+                                            mid -= 1
+                                    if mid <= lo:
+                                        break
+                                    mh = txt[cs..mid].hash()
+                                    mw = measure_text_width_h(ui, txt[cs..mid], px_size, mh)
+                                    if mw <= max_w:
+                                        best_e = mid
+                                        best_w = mw
+                                        best_h = mh
+                                        lo = mid
+                                    else:
+                                        hi = mid
+                                if best_e < word_end:
+                                    ui.wrap_lines.push(TextLine(start: cs, end: best_e, width: best_w, hash: best_h))
+                                    cs = best_e
+                                else:
+                                    line_start = cs
+                                    line_end = best_e
+                                    line_w = best_w
+                                    line_h = best_h
+                                    cs = best_e
+                if line_end > line_start:
+                    ui.wrap_lines.push(TextLine(start: line_start, end: line_end, width: line_w, hash: line_h))
+
+        if p_end >= n:
+            break
+        p_start = p_end + 1
+
+fn emit_wrapped_text_lines(mut ui: Ui, txt: str, inner_b: Rect, al_x: Align, ty_off: f32, th: f32, fcol: u32, eff_px: f32):
+    loop li in (0 as u64)..ui.wrap_lines.len:
+        ln = ui.wrap_lines[li]
+        if ln.end > ln.start:
+            seg = txt[ln.start..ln.end]
+            tx_off: f32 = match al_x:
+                Align.Center: max(0.0, ((inner_b.w as f32) - ln.width) * 0.5)
+                Align.End: max(0.0, (inner_b.w as f32) - ln.width)
+                _: 0.0
+            push_text_px_wh(ui, (inner_b.x as f32) + tx_off, (inner_b.y as f32) + ty_off + (li as f32) * th, seg, fcol, eff_px, ln.width, ln.hash)
+
 fn rect(mut ui: Ui) -> State:
-    set ..BoxProps as style
+    set ..RectStyle as style
     pl = resolve_edges(style.pad, style.padlr, style.padl)
     pr = resolve_edges(style.pad, style.padlr, style.padr)
     pt = resolve_edges(style.pad, style.padtb, style.padt)
@@ -1626,13 +1889,14 @@ fn rect(mut ui: Ui) -> State:
     mb = resolve_edges(style.mar, style.martb, 0)
 
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
-    raw_w = select(style.fillw, FILL, style.w)
-    req_w = select(has_bounds, style.bounds.w, select(style.wh != 0, style.wh, raw_w))
+    req_w = select(has_bounds, style.bounds.w, select(style.wh != 0, style.wh, style.w))
     req_h = select(has_bounds, style.bounds.h, select(style.wh != 0, style.wh, style.h))
+    fw = style.fill_w || style.fill_wh
+    fh = style.fill_h || style.fill_wh
     b = if has_bounds:
         style.bounds
     else:
-        place_item(ui, req_w, req_h, pl + pr, pt + pb, style.x, style.y, style.has_align, style.align, true)
+        place_item(ui, req_w, req_h, fw, fh, pl + pr, pt + pb, style.x, style.y, true)
 
     paint_b = Rect(b.x - ml, b.y - mt, b.w + ml + mr, b.h + mt + mb)
     inner_b = b.inset(pl, pt, pr, pb)
@@ -1656,7 +1920,7 @@ fn rect(mut ui: Ui) -> State:
     return st
 
 fn text(mut ui: Ui, txt: str) -> State:
-    set ..BoxProps(fg: 0xFFEDE9E5, ..default) as style
+    set ..TextStyle as style
     pl = resolve_edges(style.pad, style.padlr, style.padl)
     pr = resolve_edges(style.pad, style.padlr, style.padr)
     pt = resolve_edges(style.pad, style.padtb, style.padt)
@@ -1668,24 +1932,61 @@ fn text(mut ui: Ui, txt: str) -> State:
         font_scale_to_px(ui, style.font_scale)
 
     has_bounds = style.bounds.w > 0 || style.bounds.h > 0
-    raw_w = select(style.fillw, FILL, style.w)
-    req_w = select(has_bounds, style.bounds.w, select(style.wh != 0, style.wh, raw_w))
+    req_w = select(has_bounds, style.bounds.w, select(style.wh != 0, style.wh, style.w))
     req_h = select(has_bounds, style.bounds.h, select(style.wh != 0, style.wh, style.h))
-    c_align = select(style.content_right, Align.End, style.content_align)
-    need_tw = req_w == 0 || c_align != Align.Start
-    sh = if need_tw && ui.has_font && (txt.len as i32) > 0:
-        txt.hash()
-    else:
-        0 as u64
-    tw = if need_tw:
-        measure_text_width_h(ui, txt, eff_px, sh)
-    else:
-        0.0
+    fw = style.fill_w || style.fill_wh
+    fh = style.fill_h || style.fill_wh
+    al_x = anchor_x(style.align)
+    al_y = anchor_y(style.align)
     th = measure_text_height(ui, eff_px)
+
+    # Check if text contains a hard newline.
+    mut has_nl = false
+    loop ci in (0 as u64)..txt.len:
+        if txt[ci] == '\n':
+            has_nl = true
+            break
+
+    # Determine available wrap width if width is constrained.
+    mut wrap_max_w: f32 = 0.0
+    if style.wrap:
+        if has_bounds:
+            wrap_max_w = max(0, style.bounds.w - pl - pr) as f32
+        else if req_w > 0:
+            wrap_max_w = max(0, req_w - pl - pr) as f32
+        else if fw:
+            avail_b = current_frame_bounds(ui)
+            wrap_max_w = max(0, avail_b.w - pl - pr) as f32
+
+    # Fast path: single-line text without hard newlines that fits within `wrap_max_w` (if any).
+    mut use_multiline = has_nl
+    mut single_sh: u64 = 0
+    mut single_tw: f32 = 0.0
+    mut content_w: f32 = 0.0
+    mut content_h: f32 = th
+    if !use_multiline:
+        need_tw = req_w == 0 || al_x != Align.Start || wrap_max_w > 0.0
+        if need_tw && ui.has_font && (txt.len as i32) > 0:
+            single_sh = txt.hash()
+            single_tw = measure_text_width_h(ui, txt, eff_px, single_sh)
+        if wrap_max_w > 0.0 && single_tw > wrap_max_w:
+            use_multiline = true
+        else:
+            content_w = single_tw
+
+    if use_multiline:
+        wrap_text_lines(ui, txt, eff_px, wrap_max_w, wrap_max_w > 0.0)
+        mut max_lw: f32 = 0.0
+        loop li in (0 as u64)..ui.wrap_lines.len:
+            if ui.wrap_lines[li].width > max_lw:
+                max_lw = ui.wrap_lines[li].width
+        content_w = max_lw
+        content_h = (ui.wrap_lines.len as f32) * th
+
     b = if has_bounds:
         style.bounds
     else:
-        place_item(ui, req_w, req_h, (ceil(tw) as i32) + pl + pr, (round(th) as i32) + pt + pb, style.x, style.y, style.has_align, style.align, true)
+        place_item(ui, req_w, req_h, fw, fh, (ceil(content_w) as i32) + pl + pr, (round(content_h) as i32) + pt + pb, style.x, style.y, true)
     inner_b = b.inset(pl, pt, pr, pb)
     st = rect_state_inner(ui, b, inner_b)
 
@@ -1711,25 +2012,36 @@ fn text(mut ui: Ui, txt: str) -> State:
     else if st.hovered && color_alpha(style.hover_fg) > 0:
         fcol = style.hover_fg
 
-    tx_off: f32 = match c_align:
-        Align.Center: max(0.0, ((inner_b.w as f32) - tw) * 0.5)
-        Align.End: max(0.0, (inner_b.w as f32) - tw)
+    ty_off: f32 = match al_y:
+        Align.Center: max(0.0, ((inner_b.h as f32) - content_h) * 0.5)
+        Align.End: max(0.0, (inner_b.h as f32) - content_h)
         _: 0.0
-    ty_off: f32 = max(0.0, ((inner_b.h as f32) - th) * 0.5)
 
-    if style.clip:
-        with ui.clipped(inner_b):
-            push_text_px_wh(ui, (inner_b.x as f32) + tx_off, (inner_b.y as f32) + ty_off, txt, fcol, eff_px, tw, sh)
+    if !use_multiline:
+        tx_off: f32 = match al_x:
+            Align.Center: max(0.0, ((inner_b.w as f32) - single_tw) * 0.5)
+            Align.End: max(0.0, (inner_b.w as f32) - single_tw)
+            _: 0.0
+        if style.clip:
+            with ui.clipped(inner_b):
+                push_text_px_wh(ui, (inner_b.x as f32) + tx_off, (inner_b.y as f32) + ty_off, txt, fcol, eff_px, single_tw, single_sh)
+        else:
+            push_text_px_wh(ui, (inner_b.x as f32) + tx_off, (inner_b.y as f32) + ty_off, txt, fcol, eff_px, single_tw, single_sh)
     else:
-        push_text_px_wh(ui, (inner_b.x as f32) + tx_off, (inner_b.y as f32) + ty_off, txt, fcol, eff_px, tw, sh)
+        if style.clip:
+            with ui.clipped(inner_b):
+                emit_wrapped_text_lines(ui, txt, inner_b, al_x, ty_off, th, fcol, eff_px)
+        else:
+            emit_wrapped_text_lines(ui, txt, inner_b, al_x, ty_off, th, fcol, eff_px)
     return st
 
 fn circle(mut ui: Ui) -> State:
-    set ..BoxProps as style
-    raw_w = select(style.fillw, FILL, style.w)
-    req_w = select(style.wh != 0, style.wh, raw_w)
+    set ..CircleStyle as style
+    req_w = select(style.wh != 0, style.wh, style.w)
     req_h = select(style.wh != 0, style.wh, style.h)
-    b = place_item(ui, req_w, req_h, 8, 8, style.x, style.y, style.has_align, style.align, true)
+    fw = style.fill_w || style.fill_wh
+    fh = style.fill_h || style.fill_wh
+    b = place_item(ui, req_w, req_h, fw, fh, 8, 8, style.x, style.y, true)
     st = rect_state(ui, b)
     mut col = style.bg
     if style.is_selected && color_alpha(style.selected) > 0:
@@ -2951,6 +3263,10 @@ fn Ui.wait(mut ui: Ui):
         timeout_ms: i32 = -1
     if ui.window.handle == 0 || !ui.window.is_open():
         return
+    if ui.frame_begun:
+        ui.last_rendered = false
+        ui.consec_renders = 0
+        ui.frame_begun = false
     if ui.animating && ui.vsync:
         ui.window.wait_for_vsync()
     else if timeout_ms >= 0 && !ui.prev_had_action:
