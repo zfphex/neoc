@@ -46,11 +46,12 @@ pub struct ElisionSummary {
 }
 
 impl ElisionSummary {
+    pub fn total(&self) -> u32 {
+        self.rowid_elisions + self.nonzero_elisions + self.lt_len_elisions
+    }
+
     pub fn is_empty(&self) -> bool {
-        self.block_views.is_empty()
-            && self.rowid_elisions == 0
-            && self.nonzero_elisions == 0
-            && self.lt_len_elisions == 0
+        self.block_views.is_empty() && self.total() == 0
     }
 }
 
@@ -697,6 +698,7 @@ pub fn format_audit(
             "size" | "bytes" => rb.code_bytes.cmp(&ra.code_bytes),
             "stack" => rb.stack_bytes.cmp(&ra.stack_bytes),
             "checks" => rb.check_insns().cmp(&ra.check_insns()),
+            "elided" => rb.elisions.total().cmp(&ra.elisions.total()),
             "insns" => rb.total_insns().cmp(&ra.total_insns()),
             "set" => rb.set_insns().cmp(&ra.set_insns()),
             "simd" => rb.simd_insns().cmp(&ra.simd_insns()),
@@ -723,16 +725,20 @@ pub fn format_audit(
     );
     let _ = writeln!(
         out,
-        "{:<34} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>6} {:>5}",
-        "function", "bytes", "insns", "simd", "spills", "stack", "checks", "set", "vec"
+        "{:<34} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>6} {:>6} {:>5}",
+        "function", "bytes", "insns", "simd", "spills", "stack", "checks", "elided", "set", "vec"
     );
-    let _ = writeln!(out, "{}", "-".repeat(92));
+    let _ = writeln!(out, "{}", "-".repeat(99));
 
     let mut tot_bytes = 0u64;
     let mut tot_insns = 0u64;
     let mut tot_simd = 0u64;
     let mut tot_spills = 0u64;
     let mut tot_checks = 0u64;
+    let mut tot_elided = 0u64;
+    let mut tot_rowid = 0u64;
+    let mut tot_nonzero = 0u64;
+    let mut tot_lt_len = 0u64;
     let mut tot_set = 0u64;
 
     for &idx in &order {
@@ -740,12 +746,17 @@ pub fn format_audit(
         let insns = r.total_insns();
         let simd = r.simd_insns();
         let checks = r.check_insns();
+        let elided = r.elisions.total();
         let set_ops = r.set_insns();
         tot_bytes += r.code_bytes as u64;
         tot_insns += insns as u64;
         tot_simd += simd as u64;
         tot_spills += r.num_spills as u64;
         tot_checks += checks as u64;
+        tot_elided += elided as u64;
+        tot_rowid += r.elisions.rowid_elisions as u64;
+        tot_nonzero += r.elisions.nonzero_elisions as u64;
+        tot_lt_len += r.elisions.lt_len_elisions as u64;
         tot_set += set_ops as u64;
 
         let name = if r.name.len() > 34 {
@@ -755,7 +766,7 @@ pub fn format_audit(
         };
         let _ = writeln!(
             out,
-            "{:<34} {:>6} {:>6} {:>6} {:>3}/{:<3} {:>6} {:>6} {:>6} {:>2}/{:<2}",
+            "{:<34} {:>6} {:>6} {:>6} {:>3}/{:<3} {:>6} {:>6} {:>6} {:>6} {:>2}/{:<2}",
             name,
             r.code_bytes,
             insns,
@@ -764,17 +775,24 @@ pub fn format_audit(
             r.spill_insns(),
             r.stack_bytes,
             checks,
+            elided,
             set_ops,
             r.peak_fp,
             r.avail_fp,
         );
     }
-    let _ = writeln!(out, "{}", "-".repeat(92));
+    let _ = writeln!(out, "{}", "-".repeat(99));
     let _ = writeln!(
         out,
-        "{:<34} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>6}",
-        "total (shown)", tot_bytes, tot_insns, tot_simd, tot_spills, "", tot_checks, tot_set
+        "{:<34} {:>6} {:>6} {:>6} {:>7} {:>6} {:>6} {:>6} {:>6}",
+        "total (shown)", tot_bytes, tot_insns, tot_simd, tot_spills, "", tot_checks, tot_elided, tot_set
     );
+    if tot_elided > 0 {
+        let _ = writeln!(
+            out,
+            "elided: {tot_elided} (RowId {tot_rowid}, NonZero {tot_nonzero}, <len {tot_lt_len})"
+        );
+    }
     out
 }
 
