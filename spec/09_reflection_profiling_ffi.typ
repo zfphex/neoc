@@ -89,8 +89,8 @@ ProfileStmt :
   returns a zero-copy read-only `[u8]` byte view of any POD value (primitives, payloadless
   enums, `flags`, distinct wrappers over POD types, fixed-size `[T, N]` arrays of POD, and
   structs whose fields are all POD and have no `@drop`), or of any slice `[T]` of a POD
-  element type:
-  - Calling `as_bytes` on a type containing heap handles, pointers, slices, `str`, or `@drop`
+  element type, or of the UTF-8 contents of a `str`:
+  - Calling `as_bytes` on a composite containing heap handles, pointers, slices, `str`, or `@drop`
     is a compile-time error.
   - Because the returned `[u8]` slice is read-only and bounds-checked, `as_bytes` is memory-safe
     and permitted in both `native` and `sandbox` profiles without `unsafe:`.

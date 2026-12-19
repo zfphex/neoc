@@ -15421,6 +15421,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 return recv_ty;
             }
             if mname == "as_bytes" && arg_list.is_empty() {
+                if recv_ty == TypeId::STR {
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
+                        recv: base,
+                        elem_ty: TypeId::U8,
+                        op: SliceOp::AsBytes,
+                    };
+                    return self.intern_local_slice(TypeId::U8, false);
+                }
                 if !self.is_pod_bytes_type(recv_ty) {
                     self.diags.error(
                         span,
@@ -15650,7 +15658,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if name == "as_bytes" && arg_list.len() == 1 {
                 let arg = arg_list[0].expr;
                 let t = self.check_expr(arg, None);
-                if let TypeKind::Slice { elem, .. } = self.tmeta(t).kind.clone() {
+                let slice_elem = match self.tmeta(t).kind {
+                    TypeKind::Slice { elem, .. } => Some(elem),
+                    TypeKind::Primitive if t == TypeId::STR => Some(TypeId::U8),
+                    _ => None,
+                };
+                if let Some(elem) = slice_elem {
                     if !self.is_pod_bytes_type(elem) {
                         self.diags.error(
                             span,

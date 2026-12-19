@@ -178,6 +178,10 @@ fn main() -> i32:
     arr: [u16, 2] = [0x0605, 0x0807]
     ab = as_bytes(arr)
     sb = arr.as_slice().as_bytes()
+    text = "é"
+    utf8 = as_bytes(text)
+    if utf8.len != 2 || utf8[0] != 0xC3 || text.as_bytes()[1] != 0xA9:
+        return -2
     if b.len != 4 || ab.len != 4 || sb.len != 4:
         return -1
     return (b[0] as i32) + (b[3] as i32) + (ab[0] as i32) + (sb[3] as i32)
