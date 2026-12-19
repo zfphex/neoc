@@ -244,10 +244,25 @@ mod imp {
     }
 }
 
-#[cfg(feature = "font")]
-pub use imp::*;
-
 #[cfg(not(feature = "font"))]
-pub fn resolve_font_symbol(_name: &str) -> Option<usize> {
-    None
+mod imp {
+    crate::export_rt! {
+        resolve_font_symbol;
+
+        fn neolang_font_load_file(_path_ptr: *const u8, _path_len: i64) -> i64 { 0 }
+        fn neolang_font_destroy(_handle: i64) {}
+        fn neolang_font_metrics(_handle: i64, _out_metrics: *mut i32) -> i32 { 0 }
+        fn neolang_font_glyph_id(_handle: i64, _codepoint: u32) -> u32 { 0 }
+        fn neolang_font_glyph_metrics(_handle: i64, _gid: u32, _out_metrics: *mut i32) -> i32 { 0 }
+        fn neolang_font_kerning(_handle: i64, _left_gid: u32, _right_gid: u32) -> i32 { 0 }
+        fn neolang_font_fill_ascii_gids(_handle: i64, _out_gids: *mut u32) -> i32 { 0 }
+        fn neolang_font_fill_ascii_kern(_handle: i64, _ascii_gids: *const u32, _out_kern: *mut i32) -> i32 { 0 }
+        fn neolang_font_glyph_outline(
+            _handle: i64, _gid: u32,
+            _x0: *mut f32, _y0: *mut f32, _cx: *mut f32, _cy: *mut f32, _x1: *mut f32, _y1: *mut f32,
+            _cap: i32,
+        ) -> i32 { 0 }
+    }
 }
+
+pub use imp::*;

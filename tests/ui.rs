@@ -8,7 +8,7 @@ use neoc::driver::compile_file;
 use neoc::link::jit::JitMemory;
 
 fn run_neo(src: &str, tag: &str) -> i32 {
-    let tmp = std::path::PathBuf::from(format!("examples/_tmp_test_{tag}.neo"));
+    let tmp = std::env::temp_dir().join(format!("neoc_ui_{}_{tag}.neo", std::process::id()));
     std::fs::write(&tmp, src).expect("write temp neo test");
     let opts = CompileOptions {
         profile: CompileProfile::Native,

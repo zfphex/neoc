@@ -3221,13 +3221,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     #[inline]
     fn simd_vty(&self, ty: TypeId, step: usize) -> IrType {
         if self.avx2_body {
-            let base = self.unwrap_distinct_ty(ty);
-            if matches!(self.simd_shape(ty), Some((TypeId::I16 | TypeId::U16, 2))) {
-                IrType::V256(V256Lane::I16x16)
-            } else if base == TypeId::F32 {
-                IrType::V256(V256Lane::F32x8)
-            } else {
-                IrType::V256(V256Lane::I32x8)
+            match self.simd_shape(ty) {
+                Some((TypeId::I8 | TypeId::U8, 4)) => IrType::V256(V256Lane::I8x32),
+                Some((TypeId::I16 | TypeId::U16, 2)) => IrType::V256(V256Lane::I16x16),
+                _ if self.unwrap_distinct_ty(ty) == TypeId::F32 => IrType::V256(V256Lane::F32x8),
+                _ => IrType::V256(V256Lane::I32x8),
             }
         } else {
             let vlane = self.simd_lane_for(ty, step).unwrap_or(Self::simd_int_lane(step));
@@ -3607,7 +3605,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         IrType::V128(V128Lane::I16x8) | IrType::V256(V256Lane::I16x16) => {
                             IrType::I16
                         }
-                        IrType::V128(V128Lane::I8x16) => IrType::I8,
+                        IrType::V128(V128Lane::I8x16) | IrType::V256(V256Lane::I8x32) => IrType::I8,
                         _ => IrType::I32,
                     };
                     self.ir.push_inst(self.cur_bb, s_ir, Op::ConstInt(n))

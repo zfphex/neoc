@@ -4318,10 +4318,10 @@ fn emit_x64_inst(
                         ICmpCond::Slt | ICmpCond::Ult => (xb, xa, false, false),
                         ICmpCond::Sge | ICmpCond::Uge => (xb, xa, false, true),
                     };
-                    let (eq_op, eq_mn, gt_op, gt_mn) = if lane == V256Lane::I16x16 {
-                        (0x75u8, "vpcmpeqw", 0x65u8, "vpcmpgtw")
-                    } else {
-                        (0x76u8, "vpcmpeqd", 0x66u8, "vpcmpgtd")
+                    let (eq_op, eq_mn, gt_op, gt_mn) = match lane {
+                        V256Lane::I8x32 => (0x74u8, "vpcmpeqb", 0x64u8, "vpcmpgtb"),
+                        V256Lane::I16x16 => (0x75u8, "vpcmpeqw", 0x65u8, "vpcmpgtw"),
+                        _ => (0x76u8, "vpcmpeqd", 0x66u8, "vpcmpgtd"),
                     };
                     if use_eq {
                         e.vex256_rrr(1, 1, eq_op, xd, lhs, rhs, eq_mn);
