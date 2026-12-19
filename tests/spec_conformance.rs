@@ -526,7 +526,7 @@ fn main() -> i32:
     v.push(40)
     mut sum: i32 = 0
     with v:
-        s = v.as_slice()
+        s = v[..]
         sub = s[1..3]
         loop x in sub:
             sum += x
@@ -558,7 +558,7 @@ fn main() -> i32:
 fn main() -> i32:
     mut v = Vec[i32]()
     v.push(1)
-    s = v.as_slice()
+    s = v[..]
     v.push(2)
     return s.len as i32
 "#,
@@ -1769,17 +1769,17 @@ fn phase7_expanded_spec_negative_diagnostics_02_to_09() {
         "data.table.pod",
     );
     expect_error_rule(
-        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    simd loop x in v.as_slice():\n        print(x)\n",
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    simd loop x in v[..]:\n        print(x)\n",
         "data.simd-loop",
     );
     expect_error_rule(
-        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    simd loop x in v.as_slice():\n        break\n",
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    simd loop x in v[..]:\n        break\n",
         "data.simd-loop",
     );
 
     // --- spec/08: Concurrency ---
     expect_error_rule(
-        "fn use_slice(s: [i32]) -> i32:\n    return s.len as i32\nfn main() -> i32:\n    mut v = Vec[i32]()\n    v.push(1)\n    t = spawn use_slice(v.as_slice())\n    return t.join()\n",
+        "fn use_slice(s: [i32]) -> i32:\n    return s.len as i32\nfn main() -> i32:\n    mut v = Vec[i32]()\n    v.push(1)\n    t = spawn use_slice(v[..])\n    return t.join()\n",
         "conc.spawn.owned",
     );
     expect_error_rule(
@@ -1955,7 +1955,7 @@ fn phase7_ptr_as_ptr_quarantine_and_live_ffi() {
         CompileProfile::Sandbox,
     );
     expect_error_rule_with_profile(
-        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    sl = v.as_slice()\n    _ = sl.as_ptr()\n",
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    sl = v[..]\n    _ = sl.as_ptr()\n",
         "ffi.profiles",
         CompileProfile::Sandbox,
     );
@@ -1967,7 +1967,7 @@ fn phase7_ptr_as_ptr_quarantine_and_live_ffi() {
         CompileProfile::Native,
     );
     expect_error_rule_with_profile(
-        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    sl = v.as_slice()\n    _ = sl.as_ptr()\n",
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    sl = v[..]\n    _ = sl.as_ptr()\n",
         "ffi.ptr.quarantine",
         CompileProfile::Native,
     );
@@ -1997,7 +1997,7 @@ fn main() -> i32:
     unsafe:
         eq_str = memcmp(s1.as_ptr(), s2.as_ptr(), 7)
         ne_str = memcmp(s1.as_ptr(), s3.as_ptr(), 7)
-        eq_slice = memcmp(v1.as_slice().as_ptr(), v2.as_slice().as_ptr(), 3)
+        eq_slice = memcmp(v1[..].as_ptr(), v2[..].as_ptr(), 3)
 
     if eq_str != 0 || ne_str == 0 || eq_slice != 0:
         return 1
@@ -2075,10 +2075,10 @@ fn main() -> i32:
     if loop_sum != 60:
         return 2
 
-    # Implicit borrow to [i32], explicit .as_slice(), and sub-slicing b[1..3]
+    # Implicit borrow to [i32], explicit [..], and sub-slicing b[1..3]
     if sum_slice(b) != 60:
         return 3
-    if sum_slice(b.as_slice()) != 60:
+    if sum_slice(b[..]) != 60:
         return 4
     sub = b[1..3]
     if sub.len != 2 || sum_slice(sub) != 45:
@@ -2664,19 +2664,19 @@ fn test_simd_loops() -> i32:
     # Vectorized `simd loop` over `[u8]` (19 elements = 16-lane NEON/SSE2 + 3 scalar tail)
     mut d_bytes: [u8, 19] = [200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200, 200]
     s_bytes: [u8, 19] = [100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100, 100]
-    blend_bytes(d_bytes.as_slice(), s_bytes.as_slice())
+    blend_bytes(d_bytes, s_bytes)
 
     # Vectorized `simd loop` over `[i16]` (10 elements = 8-lane NEON/SSE2 + 2 scalar tail)
     mut d_audio: [i16, 10] = [30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000, 30000]
     s_audio: [i16, 10] = [10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000, 10000]
-    blend_audio(d_audio.as_slice(), s_audio.as_slice())
+    blend_audio(d_audio, s_audio)
 
     # Vectorized `simd loop` over `[Rgba8]` (5 pixels = 4-pixel 16B NEON/SSE2 + 1 tail)
     p_d = Rgba8(200, 10, 250, 255)
     p_s = Rgba8(100, 20, 10, 5)
     mut d_px: [Rgba8, 5] = [p_d, p_d, p_d, p_d, p_d]
     s_px: [Rgba8, 5] = [p_s, p_s, p_s, p_s, p_s]
-    blend_rgba(d_px.as_slice(), s_px.as_slice())
+    blend_rgba(d_px, s_px)
 
     ok_b = select(d_bytes[0] == 255 && d_bytes[18] == 255, 10, 0)
     ok_a = select(d_audio[0] == 32767 && d_audio[9] == 32767, 100, 0)
@@ -2774,26 +2774,26 @@ fn high_pressure(mut a: mut [f32], b: [f32]):
 fn main() -> i32:
     # F64x2 loop (3 elements = 2-lane vector + 1 tail)
     mut d64: [f64, 3] = [2.0, 4.0, 6.0]
-    scale_f64(d64.as_slice(), 3.0)
+    scale_f64(d64, 3.0)
     # [7.0, 13.0, 19.0] -> sum = 39
     sum64 = (d64[0] + d64[1] + d64[2]) as i32
 
     # u8 -> f32 widening cast (5 elements = 4-lane vector + 1 tail)
     src8: [u8, 5] = [2, 4, 6, 8, 10]
     mut outf: [f32, 5] = [0.0, 0.0, 0.0, 0.0, 0.0]
-    widen_u8_to_f32(outf.as_slice(), src8.as_slice(), 0.5)
+    widen_u8_to_f32(outf, src8, 0.5)
     # [1, 2, 3, 4, 5] -> sum = 15
     sum_cast = (outf[0] + outf[1] + outf[2] + outf[3] + outf[4]) as i32
 
     # Negative upper bound `0..-5` must be a no-op (not trap!)
     mut arr: [i32, 4] = [1, 2, 3, 4]
-    neg_range_noop(arr.as_slice(), -5)
+    neg_range_noop(arr, -5)
     neg_ok = select(arr[0] == 1 && arr[3] == 4, 10, 0)
 
     # High V128 register pressure (exercises V128 spilling/reloading on AArch64 & x86-64)
     mut hp_a: [f32, 5] = [1.0, 2.0, 3.0, 4.0, 5.0]
     hp_b: [f32, 5] = [1.0, 1.0, 1.0, 1.0, 1.0]
-    high_pressure(hp_a.as_slice(), hp_b.as_slice())
+    high_pressure(hp_a, hp_b)
     # For a=1,b=1: v18 - v17 = v11 = 37; + v0(2) + v1(3) = 42!
     hp_ok = select((hp_a[0] as i32) == 42, 100, 0)
 
@@ -4022,7 +4022,7 @@ fn main() -> i32:
     assert_eq!(res, 135);
 
     expect_error_rule(
-        "fn main():\n    mut arr: [i32, 2] = [1, 2]\n    unsafe:\n        p = arr.as_slice().as_ptr()\n    _ = slice_from_raw_parts(p, 2)\n",
+        "fn main():\n    mut arr: [i32, 2] = [1, 2]\n    unsafe:\n        p = arr[..].as_ptr()\n    _ = slice_from_raw_parts(p, 2)\n",
         "ffi.ptr.quarantine",
     );
 }
@@ -4530,7 +4530,7 @@ fn main() -> i32:
 
 #[test]
 fn test_batch4_col_slices_reductions_and_simd() {
-    // 1. `t.col.as_slice()` / `t.col.as_mut_slice()` with disjoint column borrows.
+    // 1. `t.col[..]` / `t.col.as_mut_slice()` with disjoint column borrows.
     let col_slice_src = r#"
 struct Particle:
     x: i32
@@ -4546,7 +4546,7 @@ fn main() -> i32:
     t.push(Particle(10, 1, true))
     t.push(Particle(20, 2, false))
     t.push(Particle(30, 3, true))
-    add_slices(t.x.as_mut_slice(), t.y.as_slice())
+    add_slices(t.x.as_mut_slice(), t.y[..])
     s = t.x.sum()
     lo = t.x.min()
     hi = t.x.max()
@@ -4570,7 +4570,7 @@ fn main() -> i32:
     );
     // Structural mutation while column slice is live is rejected.
     expect_error_rule(
-        "struct P:\n    x: i32\nfn main():\n    mut t = Table[P]()\n    t.push(P(1))\n    s = t.x.as_slice()\n    t.push(P(2))\n    _ = s\n",
+        "struct P:\n    x: i32\nfn main():\n    mut t = Table[P]()\n    t.push(P(1))\n    s = t.x[..]\n    t.push(P(2))\n    _ = s\n",
         "mem.borrow.aliasing",
     );
 
@@ -5004,9 +5004,9 @@ fn main() -> i32:
     mut dst: [u32, 32] = splat(0)
     @align(64)
     mut scratch: [u32, 16] = splat(0)
-    stream_copy_slice(dst.as_mut_slice(), src.as_slice(), 0, 0)
-    stream_copy_slice(dst.as_mut_slice(), src.as_slice(), 1, 0)
-    stream_mixed_slice(scratch.as_mut_slice(), dst.as_mut_slice(), src.as_slice())
+    stream_copy_slice(dst.as_mut_slice(), src, 0, 0)
+    stream_copy_slice(dst.as_mut_slice(), src, 1, 0)
+    stream_mixed_slice(scratch.as_mut_slice(), dst.as_mut_slice(), src)
     s_sum = dst[0] + dst[16] + scratch[15]
 
     # 3. simd_movemask on f32x4, i32x4, f64x2
@@ -5507,7 +5507,7 @@ fn main() -> i32:
         a = s.get_unchecked(2)
         s.set_unchecked(3, 1)
         b = s.get_unchecked(3)
-    return a + b + sum_slice(arr.as_slice())
+    return a + b + sum_slice(arr[..])
 "#;
     // arr = [0, 10, 99, 1, 40, 50, 60, 70] -> sum = 330; a=99, b=1 -> 430
     verify_differential_i32(src, 430);
@@ -6608,7 +6608,7 @@ fn main() -> i32:
     loop i in 0..64:
         a.push(i as f32)
         dst.push(0.0)
-    fma_clamp_256b(a.as_slice(), dst.as_mut_slice(), 0.5)
+    fma_clamp_256b(a, dst.as_mut_slice(), 0.5)
     # dst[0] = 0*0.5 + 1 = 1.0; dst[4] = 4*0.5 + 1 = 3.0; dst[63] = min(32.5, 10.0) = 10.0
     assert(dst[0] == 1.0)
     assert(dst[4] == 3.0)
@@ -6630,7 +6630,7 @@ fn main() -> i32:
     loop i in 0..32:
         u8_src.push((i * 4) as u8)
         u8_dst.push(0)
-    int_bitwise_sat_u8(u8_src.as_slice(), u8_dst.as_mut_slice())
+    int_bitwise_sat_u8(u8_src, u8_dst.as_mut_slice())
     # i=0: ((0 & 0x7F) | 1) ^ 2 = 3; 3 +| 200 = 203
     assert(u8_dst[0] == 203)
     # i=31: 124 -> ((124 & 0x7F) | 1) ^ 2 = 127; 127 +| 200 = 255
@@ -6642,7 +6642,7 @@ fn main() -> i32:
     loop i in 0..16:
         u32_src.push(i as u32)
         u32_dst.push(0)
-    int_shift_wrap_u32(u32_src.as_slice(), u32_dst.as_mut_slice())
+    int_shift_wrap_u32(u32_src, u32_dst.as_mut_slice())
     # ((i << 2) >> 1) + 5 = 2*i + 5
     assert(u32_dst[0] == 5)
     assert(u32_dst[7] == 19)
@@ -6694,7 +6694,7 @@ fn main() -> i32:
     v.push(20)
     v.push(30)
     v.push(40)
-    s = v.as_slice()
+    s = v[..]
     assert(get_if(s, 2) == 30)
     assert(get_if(s, 9) == 0)
     assert(get_guard(s, 1) == 20)
@@ -7019,7 +7019,7 @@ fn main() -> i32:
     mut lim_out = Vec[f32]()
     loop i in 0..32:
         lim_out.push(0.0)
-    limiter_block32(out_l.as_slice(), lim_out.as_mut_slice(), 2.0, -2.5)
+    limiter_block32(out_l, lim_out.as_mut_slice(), 2.0, -2.5)
     # lim_out[0] = clamp(1.0*2 - 2.5, -1, 1) = -0.5; lim_out[8] = clamp(2.0*2 - 2.5, -1, 1) = 1.0
     assert(lim_out[0] == -0.5)
     assert(lim_out[8] == 1.0)
@@ -7040,7 +7040,7 @@ fn main() -> i32:
         fi.push(0.0)
     # wr = 0.0, wi = 1.0 => t_r = -4.0, t_i = 3.0 => out_r = -3.0, out_i = 5.0
     fft_butterfly_block16(
-        ar.as_slice(), ai.as_slice(), br.as_slice(), bi.as_slice(),
+        ar, ai, br, bi,
         fr.as_mut_slice(), fi.as_mut_slice(), 0.0, 1.0,
     )
     assert(fr[0] == -3.0)
@@ -7062,20 +7062,20 @@ fn main() -> i32:
     valid_utf8.push(0x9F)
     valid_utf8.push(0x98)
     valid_utf8.push(0x80)
-    assert(validate_utf8_safe(valid_utf8.as_slice()))
+    assert(validate_utf8_safe(valid_utf8))
 
     # Invalid: UTF-16 surrogate U+D800 (ED A0 80)
     mut bad_surrogate = Vec[u8]()
     bad_surrogate.push(0xED)
     bad_surrogate.push(0xA0)
     bad_surrogate.push(0x80)
-    assert(!validate_utf8_safe(bad_surrogate.as_slice()))
+    assert(!validate_utf8_safe(bad_surrogate))
 
     # Invalid: overlong 2-byte NUL (C0 80)
     mut bad_overlong = Vec[u8]()
     bad_overlong.push(0xC0)
     bad_overlong.push(0x80)
-    assert(!validate_utf8_safe(bad_overlong.as_slice()))
+    assert(!validate_utf8_safe(bad_overlong))
 
     # --- Test B.2: 32B XOR mask ---
     mut raw = Vec[u8]()
@@ -7083,7 +7083,7 @@ fn main() -> i32:
     loop i in 0..32:
         raw.push(i as u8)
         masked.push(0)
-    xor_mask_block32(raw.as_slice(), masked.as_mut_slice(), 0x5A)
+    xor_mask_block32(raw, masked.as_mut_slice(), 0x5A)
     assert(masked[0] == 0x5A)
     assert(masked[15] == (15 ^ 0x5A))
 
@@ -7096,7 +7096,7 @@ fn main() -> i32:
     sub_in.push(10)
     loop i in 0..4:
         sub_out.push(0)
-    png_unfilter_sub(sub_in.as_slice(), sub_out.as_mut_slice())
+    png_unfilter_sub(sub_in, sub_out.as_mut_slice())
     assert(sub_out[0] == 10)
     assert(sub_out[1] == 15)
     assert(sub_out[2] == 9)
@@ -7155,29 +7155,29 @@ fn add_abs_i64(a: [i64], dst: mut [i64], delta: i64):
 fn main() -> i32:
     mut u32_in: [u32, 32] = splat(10)
     mut u32_out: [u32, 32] = splat(0)
-    add_stream_u32(u32_in.as_slice(), u32_out.as_mut_slice(), 7)
+    add_stream_u32(u32_in, u32_out.as_mut_slice(), 7)
     assert(u32_out[0] == 17 && u32_out[31] == 17)
 
     mut f32_a: [f32, 16] = splat(4.0)
     mut f32_b: [f32, 16] = splat(0.0)
     mut f32_out: [f32, 16] = splat(0.0)
-    dsp_fma_f32(f32_a.as_slice(), f32_b.as_slice(), f32_out.as_mut_slice(), 4.0)
+    dsp_fma_f32(f32_a, f32_b, f32_out.as_mut_slice(), 4.0)
     assert(f32_out[0] == 4.0 && f32_out[15] == 4.0)
 
     mut f64_a: [f64, 8] = splat(-3.0)
     mut f64_out: [f64, 8] = splat(0.0)
-    dsp_fma_f64(f64_a.as_slice(), f64_out.as_mut_slice(), 2.0, -1.0)
+    dsp_fma_f64(f64_a, f64_out.as_mut_slice(), 2.0, -1.0)
     assert(f64_out[0] == 7.0 && f64_out[7] == 7.0)
 
     mut u8_in: [u8, 64] = splat(250)
     mut u8_out: [u8, 64] = splat(0)
-    sat_xor_u8(u8_in.as_slice(), u8_out.as_mut_slice(), 20, 0x0F)
+    sat_xor_u8(u8_in, u8_out.as_mut_slice(), 20, 0x0F)
     # 250 +| 20 = 255; 255 ^ 0x0F = 240
     assert(u8_out[0] == 240 && u8_out[63] == 240)
 
     mut i16_in: [i16, 32] = splat(-30000)
     mut i16_out: [i16, 32] = splat(0)
-    sat_shift_i16(i16_in.as_slice(), i16_out.as_mut_slice(), 10000)
+    sat_shift_i16(i16_in, i16_out.as_mut_slice(), 10000)
     # -30000 -| 10000 = -32768; -32768 >> 1 = -16384
     assert(i16_out[0] == -16384 && i16_out[31] == -16384)
     assert(i16_out[0] < 0 && i16_out[0] < -10000 && i16_out[0] > -20000)
@@ -7186,7 +7186,7 @@ fn main() -> i32:
 
     mut i64_in: [i64, 8] = splat(-100)
     mut i64_out: [i64, 8] = splat(0)
-    add_abs_i64(i64_in.as_slice(), i64_out.as_mut_slice(), 25)
+    add_abs_i64(i64_in, i64_out.as_mut_slice(), 25)
     assert(i64_out[0] == 75 && i64_out[7] == 75)
     return 77
 "#;
@@ -7603,10 +7603,18 @@ fn main() -> i32:
         "mem.borrow.aliasing",
     );
 
-    // Negative 8: non-call-site coercion (`let` binding) is rejected
+    // Negative 8: typed-binding coercion still rejects temporary Vec, aliasing, and immutable -> mut
     expect_error_rule(
-        "fn main():\n    v = Vec[i32]()\n    s: [i32] = v\n    _ = s.len\n",
-        "types.prim.widening",
+        "fn main():\n    s: [i32] = Vec[i32]()\n    _ = s.len\n",
+        "mem.borrow.origin",
+    );
+    expect_error_rule(
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    s: [i32] = v\n    v.push(2)\n    _ = s.len\n",
+        "mem.borrow.aliasing",
+    );
+    expect_error_rule(
+        "fn main():\n    v = Vec[i32]()\n    s: mut [i32] = v\n    _ = s.len\n",
+        "types.vec",
     );
 
     // Negative 9: argument-evaluation-order UAF (realloc in later arg of same call)
@@ -7985,7 +7993,7 @@ fn main() -> i32:
     v3.push(5)
     p3 = Packet(name: String.from("drop_me"), data: own v3, tag: 1)
     Packet(name: _, data: d3, tag: _) = p3
-    if d3.as_slice()[0] != 5:
+    if d3[0] != 5:
         return 5
 
     return 0
@@ -8076,7 +8084,7 @@ fn test_ownership_diagnostic_quality() {
     // 1. Indexed move on slice does NOT suggest `.pop()` / `.remove()`, and suggests `with`.
     let slice_err = compile_source(
         "err.neo",
-        "fn main():\n    mut v = Vec[String]()\n    v.push(String.from(\"hi\"))\n    s = v.as_slice()[0]\n    _ = s\n",
+        "fn main():\n    mut v = Vec[String]()\n    v.push(String.from(\"hi\"))\n    s = v[..][0]\n    _ = s\n",
         CompileOptions::default(),
     )
     .err()
@@ -8125,6 +8133,136 @@ fn test_ownership_diagnostic_quality() {
     let d = &is_err.items()[0];
     let help = d.helps.join("\n");
     assert!(help.contains("`match`"), "help: {help}");
+}
+
+#[test]
+fn test_open_slice_ranges_and_vec_coercion() {
+    let ok_src = r#"
+fn sum(xs: [i32]) -> i32:
+    mut acc: i32 = 0
+    loop i in 0..xs.len:
+        acc += xs[i]
+    return acc
+
+fn pick_cmds(use_sorted: bool, sorted: Vec[i32], fallback: [i32], n: u64) -> i32:
+    cmds = if use_sorted:
+        sorted[..n]
+    else:
+        fallback
+    return sum(cmds)
+
+fn pick_full(use_vec: bool, v: Vec[i32], fallback: [i32]) -> i32:
+    xs = if use_vec:
+        v
+    else:
+        fallback
+    return sum(xs)
+
+fn pick_two_vecs(use_a: bool, a: Vec[i32], b: Vec[i32]) -> i32:
+    xs: [i32] = if use_a:
+        a
+    else:
+        b
+    return sum(xs)
+
+fn tail_from(xs: [i32], start: u64) -> [i32] from xs:
+    return xs[start..]
+
+fn main() -> i32:
+    mut v = Vec[i32]()
+    v.push(10)
+    v.push(20)
+    v.push(30)
+    v.push(40)
+
+    # 1. Open-ended slice ranges on Vec: [..n], [i..], [..]
+    assert(sum(v[..2]) == 30)
+    assert(sum(v[2..]) == 70)
+    assert(sum(v[..]) == 100)
+
+    # 2. Open-ended slice ranges on Slice, Array, str, String
+    arr: [i32, 4] = [1, 2, 3, 4]
+    assert(sum(arr[..3]) == 6)
+    assert(sum(arr[1..]) == 9)
+    assert(sum(arr[..]) == 10)
+
+    sl = arr[..]
+    assert(sum(sl[..2]) == 3)
+    assert(sum(sl[2..]) == 7)
+    assert(sum(tail_from(sl, 1)) == 9)
+
+    s: str = "abcdef"
+    assert(s[..3] == "abc")
+    assert(s[3..] == "def")
+    assert(s[..] == "abcdef")
+
+    own_s = String.from("hello!")
+    assert(own_s[..5] == "hello")
+    assert(own_s[5..] == "!")
+    assert(own_s[..] == "hello!")
+
+    # 3. Scoped lexical borrow on direct Vec slicing releases after block
+    if true:
+        head = v[..2]
+        assert(head[0] == 10)
+        assert(head[1] == 20)
+    v.push(50)
+    assert(v.len == 5)
+
+    # 4. Typed binding Vec -> [T] and mut [T] coercion (borrows, does not move)
+    if true:
+        s_ro: [i32] = v
+        assert(sum(s_ro) == 150)
+    if true:
+        mut s_rw: mut [i32] = v
+        s_rw[0] = 15
+    assert(v[0] == 15)
+
+    # 5. if/else branch coercion (Vec vs Slice, and Vec vs Vec with expected [T])
+    assert(pick_cmds(true, v, arr[..], 3) == 65)
+    assert(pick_cmds(false, v, arr[..], 3) == 10)
+    assert(pick_full(true, v, arr[..]) == 155)
+    assert(pick_full(false, v, arr[..]) == 10)
+
+    mut v2 = Vec[i32]()
+    v2.push(7)
+    v2.push(8)
+    assert(pick_two_vecs(true, v, v2) == 155)
+    assert(pick_two_vecs(false, v, v2) == 15)
+
+    return sum(v[..3])
+"#;
+    assert_eq!(run_jit_i32(ok_src, CompileOptions::default()).unwrap(), 65);
+
+    // Negative 1: structural mutation of Vec while direct `v[..n]` slice is live
+    expect_error_rule(
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    s = v[..1]\n    v.push(2)\n    _ = s[0]\n",
+        "mem.borrow.aliasing",
+    );
+
+    // Negative 2: structural mutation of Vec while direct `v[0..n]` slice is live
+    expect_error_rule(
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    s = v[0..1]\n    v.push(2)\n    _ = s[0]\n",
+        "mem.borrow.aliasing",
+    );
+
+    // Negative 3: slicing a temporary Vec is rejected
+    expect_error_rule(
+        "fn mk() -> Vec[i32]:\n    mut v = Vec[i32]()\n    v.push(1)\n    return v\nfn main():\n    s = mk()[..1]\n    _ = s[0]\n",
+        "mem.borrow.origin",
+    );
+
+    // Negative 4: mutating Vec while borrowed by if/else coercion
+    expect_error_rule(
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    arr: [i32, 1] = [2]\n    s = if true:\n        v\n    else:\n        arr[..]\n    v.push(3)\n    _ = s[0]\n",
+        "mem.borrow.aliasing",
+    );
+
+    // Negative 5: mutating String while sliced with `s[..n]`
+    expect_error_rule(
+        "fn main():\n    mut s = String.from(\"hi\")\n    sub = s[..1]\n    s.push_str(\"!\")\n    _ = sub\n",
+        "mem.borrow.aliasing",
+    );
 }
 
 

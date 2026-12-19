@@ -462,8 +462,8 @@ fn decode_flac(data: [u8], name: str) -> Result[AudioAsset, String]:
 
         # Stereo decorrelation + float normalization
         scale = 1.0 / ((1 as u64 << (frame_bps - 1)) as f32)
-        s0 = ch0_buf.as_slice()
-        s1 = ch1_buf.as_slice()
+        s0 = ch0_buf[..]
+        s1 = ch1_buf[..]
         mut i: u64 = 0
         loop i < bs_u64:
             mut l_i: i32 = s0[i]
@@ -615,8 +615,8 @@ fn test_flac_verbatim_roundtrip():
         l.push(sin(t * 6.2831853) * 0.5)
         r.push(cos(t * 6.2831853) * 0.4)
         i += 1
-    encoded = encode_flac_verbatim_i16(l.as_slice(), r.as_slice(), 48000)
-    asset = match decode_flac(encoded.as_slice(), "test.flac"):
+    encoded = encode_flac_verbatim_i16(l, r, 48000)
+    asset = match decode_flac(encoded, "test.flac"):
         Result.Ok(a): a
         Result.Err(e):
             print("FLAC error: %", e)
@@ -624,10 +624,10 @@ fn test_flac_verbatim_roundtrip():
             return
     assert(asset.sample_rate == 48000)
     assert(asset.num_frames == 300)
-    al = asset.left.as_slice()
-    ar = asset.right.as_slice()
-    ll = l.as_slice()
-    rr = r.as_slice()
+    al = asset.left[..]
+    ar = asset.right[..]
+    ll = l[..]
+    rr = r[..]
     assert(abs(al[0] - ll[0]) < 0.001)
     assert(abs(al[75] - ll[75]) < 0.001)
     assert(abs(ar[150] - rr[150]) < 0.001)

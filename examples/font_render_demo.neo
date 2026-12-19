@@ -144,7 +144,7 @@ fn verify_renderer(mut r: FontRenderer) -> bool:
         0.0,
         0.0,
     ]
-    fir5_row_simd(raw.as_slice(), out.as_slice(), 2, 2, 12)
+    fir5_row_simd(raw, out, 2, 2, 12)
     mut sum_raw: f32 = 0.0
     mut sum_out: f32 = 0.0
     loop i in 2..14:
@@ -180,7 +180,7 @@ fn verify_renderer(mut r: FontRenderer) -> bool:
         fb_test.as_mut_slice(),
         0,
         4,
-        cov_test.as_slice(),
+        cov_test,
         0,
         4,
         4,

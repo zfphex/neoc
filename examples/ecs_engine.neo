@@ -258,26 +258,26 @@ fn step_world(mut world: World, dt: f32) -> f32:
     mut bounds = Bounds(..default)
     parallel:
         frame_hits = detect_hits(
-            world.actors.pos_x.as_slice(),
-            world.actors.pos_y.as_slice(),
-            world.actors.team.as_slice(),
-            world.actors.alive.as_slice(),
+            world.actors.pos_x[..],
+            world.actors.pos_y[..],
+            world.actors.team[..],
+            world.actors.alive[..],
             world.actors.damage_taken.as_mut_slice(),
-            world.projectiles.pos_x.as_slice(),
-            world.projectiles.pos_y.as_slice(),
-            world.projectiles.radius.as_slice(),
-            world.projectiles.damage.as_slice(),
-            world.projectiles.team.as_slice(),
+            world.projectiles.pos_x[..],
+            world.projectiles.pos_y[..],
+            world.projectiles.radius[..],
+            world.projectiles.damage[..],
+            world.projectiles.team[..],
             world.projectiles.active.as_mut_slice(),
         )
         centroid_x = compute_centroid_x(
-            world.actors.pos_x.as_slice(),
-            world.actors.alive.as_slice(),
+            world.actors.pos_x[..],
+            world.actors.alive[..],
         )
         bounds = compute_bounds(
-            world.actors.pos_x.as_slice(),
-            world.actors.pos_y.as_slice(),
-            world.actors.alive.as_slice(),
+            world.actors.pos_x[..],
+            world.actors.pos_y[..],
+            world.actors.alive[..],
         )
     assert(bounds.max_x > bounds.min_x)
     assert(bounds.max_y > bounds.min_y)

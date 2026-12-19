@@ -86,9 +86,9 @@ fn make_audio_asset(
     own right: Vec[f32],
 ) -> AudioAsset:
     n = left.len
-    p0 = build_peaks_mip0(left.as_slice(), right.as_slice())
-    p1 = downsample_peaks_8x(p0.as_slice())
-    p2 = downsample_peaks_8x(p1.as_slice())
+    p0 = build_peaks_mip0(left, right)
+    p1 = downsample_peaks_8x(p0)
+    p2 = downsample_peaks_8x(p1)
     return AudioAsset(
         name: own name,
         sample_rate: sr,
@@ -149,8 +149,8 @@ fn resample_asset(own asset: AudioAsset, target_sr: u32) -> AudioAsset:
     if asset.sample_rate == target_sr || target_sr == 0:
         return asset
     else:
-        new_l = resample_channel_hermite(asset.left.as_slice(), asset.sample_rate, target_sr)
-        new_r = resample_channel_hermite(asset.right.as_slice(), asset.sample_rate, target_sr)
+        new_l = resample_channel_hermite(asset.left, asset.sample_rate, target_sr)
+        new_r = resample_channel_hermite(asset.right, asset.sample_rate, target_sr)
         AudioAsset(name, ..) = asset
         return make_audio_asset(own name, target_sr, own new_l, own new_r)
 
@@ -158,9 +158,9 @@ fn resample_asset(own asset: AudioAsset, target_sr: u32) -> AudioAsset:
 fn test_hermite_resampler():
     mut src = Vec[f32]()
     src.resize(441, 0.5)
-    dst = resample_channel_hermite(src.as_slice(), 44100, 48000)
+    dst = resample_channel_hermite(src, 44100, 48000)
     assert(dst.len == 480)
-    sl = dst.as_slice()
+    sl = dst[..]
     assert(abs(sl[0] - 0.5) < 0.001)
     assert(abs(sl[240] - 0.5) < 0.001)
     assert(abs(sl[479] - 0.5) < 0.001)
@@ -181,6 +181,6 @@ fn test_peak_pyramid():
     assert(asset.peaks_lo.len == 16 * 2)
     assert(asset.peaks_mid.len == 2 * 2)
     assert(asset.peaks_hi.len == 1 * 2)
-    hi = asset.peaks_hi.as_slice()
+    hi = asset.peaks_hi[..]
     assert(abs(hi[0] - (-0.6)) < 0.001)
     assert(abs(hi[1] - 0.8) < 0.001)

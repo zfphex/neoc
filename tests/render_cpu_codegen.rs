@@ -125,12 +125,12 @@ fn main() -> i32:
     mut b = Vec[u32]()
     a.resize(17, 0x0002FFFF)
     b.resize(17, 0)
-    square(b.as_mut_slice(), a.as_slice(), 17)
+    square(b.as_mut_slice(), a, 17)
     loop j in 0..17:
         assert(b[j] == 0x00060000)
     a.clear()
     a.resize(17, 0x80018001)
-    add_bytes(b.as_mut_slice(), a.as_slice(), 17)
+    add_bytes(b.as_mut_slice(), a, 17)
     loop j in 0..17:
         assert(b[j] == 0x00020002)
     return 0
@@ -188,7 +188,7 @@ fn main() -> i32:
     loop i in 0..259:
         a[i] = (i as u32) *% 0x763CBA19
     loop n in 0..260:
-        kernel(b.as_mut_slice(), a.as_slice(), n)
+        kernel(b.as_mut_slice(), a, n)
         coords(f.as_mut_slice(), n)
         loop i in 0..n:
             if i >= 3:
@@ -262,7 +262,7 @@ fn main() -> i32:
     mut dst: [u32, 80] = splat(9)
     loop i in 0..64:
         src[i] = (i as u32) + 1
-    paint_and_copy(dst.as_mut_slice(), src.as_slice(), 1, 2, 36, 7)
+    paint_and_copy(dst.as_mut_slice(), src, 1, 2, 36, 7)
     assert(dst[0] == 9 && dst[1] == 1 && dst[32] == 32 && dst[33] == 9)
     assert(dst[37] == 33 && dst[68] == 64 && dst[69] == 9)
     assert(divmod_and_madd(17, 5, 100000, 100000, 7) == 10000000012)
@@ -293,9 +293,9 @@ fn sorted_search_reuses_the_same_flags() {
         r#"
 fn main() -> i32:
     ids: [u32, 5] = [2, 4, 4, 7, 9]
-    assert(lower_bound(ids.as_slice(), 4) == 1)
-    assert(lower_bound(ids.as_slice(), 10) == 5)
-    assert(lower_bound(ids.as_slice()[0..0], 3) == 0)
+    assert(lower_bound(ids, 4) == 1)
+    assert(lower_bound(ids, 10) == 5)
+    assert(lower_bound(ids[..0], 3) == 0)
     return 0
 "#
     );
@@ -417,7 +417,7 @@ fn main() -> i32:
     assert(px[0] == px[7] && px[7] == px[12])
     mut out: [f32, 11] = splat(-1.0)
     src: [f32, 11] = [-2.0, 1.5, 0.0, 3.0, -5.0, 4.0, 2.5, -1.0, 6.0, 0.5, -3.0]
-    clamp_pos_where(out.as_mut_slice(), src.as_slice())
+    clamp_pos_where(out.as_mut_slice(), src)
     assert(out[0] == -1.0 && out[1] == 3.0 && out[2] == -1.0 && out[3] == 6.0)
     assert(out[8] == 12.0 && out[9] == 1.0 && out[10] == -1.0)
     return 0
@@ -481,14 +481,14 @@ fn check_unsigned_cmp(a: [u32], b: [u32]) -> i32:
 fn main() -> i32:
     a: [u32, 16] = splat(0x11223344)
     mut b: [u32, 16] = splat(0x11223344)
-    assert(!tiles_differ(a.as_slice(), b.as_slice()))
+    assert(!tiles_differ(a, b))
     b[13] = 0x55667788
-    assert(tiles_differ(a.as_slice(), b.as_slice()))
+    assert(tiles_differ(a, b))
 
     fa: [f32, 8] = [-1.0, 2.5, 3.0, 4.2, 0.0, 1.5, 5.0, 2.0]
     fb: [f32, 8] = [5.0, 2.5, 2.0, 6.8, 1.0, 3.5, 5.0, 1.0]
     mut out: [i32, 8] = splat(0)
-    block_cast_and_select(out.as_mut_slice(), fa.as_slice(), fb.as_slice())
+    block_cast_and_select(out.as_mut_slice(), fa, fb)
     assert(out[0] == -1)
     assert(out[1] == 5)
     assert(out[2] == -1)
@@ -505,8 +505,8 @@ fn main() -> i32:
     # Unsigned comparison with high bit set (0x80000000 > 1u32, whereas signed would be <)
     ua: [u32, 8] = splat(1)
     ub: [u32, 8] = splat(0x80000000)
-    assert(check_unsigned_cmp(ua.as_slice(), ub.as_slice()) == 6) # all_le + none_eq
-    assert(check_unsigned_cmp(ub.as_slice(), ua.as_slice()) == 5) # any_gt + none_eq
+    assert(check_unsigned_cmp(ua, ub) == 6) # all_le + none_eq
+    assert(check_unsigned_cmp(ub, ua) == 5) # any_gt + none_eq
     return 0
 "#;
     run(src);

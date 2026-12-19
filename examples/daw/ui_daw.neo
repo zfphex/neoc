@@ -84,13 +84,13 @@ struct DawUiState:
 # ------------------------------------------------------------------------------
 
 fn get_track(tracks: Vec[TrackParam], idx: u64) -> TrackParam:
-    return tracks.as_slice()[idx]
+    return tracks[idx]
 
 fn get_clip(clips: Vec[ClipData], idx: u64) -> ClipData:
-    return clips.as_slice()[idx]
+    return clips[idx]
 
 fn get_bool(v: Vec[bool], idx: u64) -> bool:
-    return v.as_slice()[idx]
+    return v[idx]
 
 fn fmt2(v: i32) -> String:
     if v < 10:
@@ -250,8 +250,8 @@ fn draw_waveform_in(
 
     peaks = select(
         mip == 2,
-        asset.peaks_hi.as_slice(),
-        select(mip == 1, asset.peaks_mid.as_slice(), asset.peaks_lo.as_slice()),
+        asset.peaks_hi[..],
+        select(mip == 1, asset.peaks_mid[..], asset.peaks_lo[..]),
     )
     num_bins = peaks.len / 2
     if num_bins == 0:
@@ -500,7 +500,7 @@ fn draw_sidebar(
 
                 # Track name + M / S / O
                 with ui.flow_down().w(108).fill_h().padl(10).padtb(14).gap(12):
-                    if (ui.text(st.track_names.as_slice()[ti].as_str()).fill_w().fg(TEXT)
+                    if (ui.text(st.track_names[ti].as_str()).fill_w().fg(TEXT)
                           .font_size(13.0).clicked):
                         st.selected_track = ti as i32
 
@@ -569,8 +569,8 @@ fn draw_sidebar(
 
                 # Stereo vertical meters
                 with ui.flow_right().fill_w().fill_h().padlr(10).padtb(14).gap(3).align(Anchor.Center):
-                    meter_v(ui, 5, TRACK_H - 28, st.track_peak_l.as_slice()[ti])
-                    meter_v(ui, 5, TRACK_H - 28, st.track_peak_r.as_slice()[ti])
+                    meter_v(ui, 5, TRACK_H - 28, st.track_peak_l[ti])
+                    meter_v(ui, 5, TRACK_H - 28, st.track_peak_r[ti])
 
             ti += 1
 
@@ -690,7 +690,7 @@ fn draw_timeline(
             # Track Lanes
             mut ti: u64 = 0
             loop ti < st.tracks.len:
-                is_midi = st.track_is_midi.as_slice()[ti]
+                is_midi = st.track_is_midi[ti]
                 with (ui.flow_down().fill_w().h(TRACK_H).bg(LANE_BG).border(BORDER)
                         .border_sides(BorderSide.Bottom).clip()):
                     lane_r = ui.current_frame_bounds()
@@ -751,7 +751,7 @@ fn draw_timeline(
                                                     ui.rect().w(1).h(8).bg(CLIP_INK)
                                                     ui.rect().w(1).h(5).bg(CLIP_INK)
                                                     ui.rect().w(1).h(7).bg(CLIP_INK)
-                                            cname = st.clip_names.as_slice()[ci].as_str()
+                                            cname = st.clip_names[ci].as_str()
                                             ui.text(cname).fg(CLIP_INK).font_size(11.0).clip()
 
                                         # Waveform or MIDI note preview
@@ -775,7 +775,7 @@ fn draw_timeline(
                                                 && (cl.asset_id as u64) < st.assets.len):
                                                 draw_waveform_in(
                                                     ui,
-                                                    st.assets.as_slice()[cl.asset_id as u64],
+                                                    st.assets[cl.asset_id as u64],
                                                     cl.offset_frames,
                                                     cl.len_frames,
                                                     content_r,

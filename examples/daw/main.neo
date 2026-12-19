@@ -19,7 +19,7 @@ fn load_audio_file(path: str) -> Option[AudioAsset]:
     bytes = match read_bytes(path):
         Result.Ok(b): b
         Result.Err(_): return Option.None
-    sl = bytes.as_slice()
+    sl = bytes[..]
     if sl.len < 4:
         return Option.None
     # Detect magic: "fLaC" vs "RIFF"
@@ -332,7 +332,7 @@ fn main():
         if telem_rx.swap():
             telem_dirty = true
             with telem_rx.front() as buf:
-                s = buf.as_slice()
+                s = buf[..]
                 if s.len >= TELEM_HEADER:
                     if !ui.mouse_down:
                         st.playhead_frame = decode_playhead_from_telem(s)

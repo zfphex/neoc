@@ -221,16 +221,16 @@ fn test_wav_i16_roundtrip():
     r.push(-0.25)
     r.push(0.75)
     r.push(-0.75)
-    encoded = encode_wav_i16(l.as_slice(), r.as_slice(), 48000)
-    asset = match decode_wav(encoded.as_slice(), "roundtrip.wav"):
+    encoded = encode_wav_i16(l, r, 48000)
+    asset = match decode_wav(encoded, "roundtrip.wav"):
         Result.Ok(a): a
         Result.Err(_):
             assert(false)
             return
     assert(asset.sample_rate == 48000)
     assert(asset.num_frames == 4)
-    al = asset.left.as_slice()
-    ar = asset.right.as_slice()
+    al = asset.left[..]
+    ar = asset.right[..]
     assert(abs(al[1] - 0.5) < 0.001)
     assert(abs(al[2] - (-0.5)) < 0.001)
     assert(abs(ar[2] - 0.75) < 0.001)

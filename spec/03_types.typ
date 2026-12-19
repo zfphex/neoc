@@ -332,9 +332,11 @@ ArrayLiteral :
   - *Block views:* When `T` is a numeric scalar and `N` is a compile-time multiple of a
     valid block width `M`, `a.blocks[M]()` and `a.blocks_mut[M]()` yield zero-bounds-check
     `Block[T, M]` cursor iterators over all `N / M` contiguous blocks.
-  - *Slice coercion:* `a.as_slice()` borrows `[T, N]` as a lexically scoped `[T]` (or
-    `mut [T]` for `mut a`). Fixed-size arrays also implicitly borrow as `[T]` (or `mut [T]`)
-    when passed to a slice parameter, and support sub-slicing `a[start..end]`.
+  - *Slice coercion:* `a[..]` borrows `[T, N]` as a lexically scoped `[T]` (and
+    `a.as_mut_slice()` borrows `mut a` as `mut [T]`). Fixed-size arrays also implicitly
+    borrow as `[T]` (or `mut [T]`) when passed to a slice parameter or bound to a typed
+    slice variable, and support sub-slicing `a[start..end]`, `a[..end]`, `a[start..]`, and
+    `a[..]`.
   - *Iteration & equality:* `loop x in a:` iterates over elements `0..N` in order. Values
     of the same `[T, N]` type support element-wise `==` and `!=` when `T` supports
     equality.
@@ -393,13 +395,15 @@ SliceType :
 ]
 
 #rule("types.slice.ops")[
-  - Sub-slicing `s[start..end]` produces a new `[T]` by pointer offset and length
-    subtraction without allocation, with bounds checks.
+  - Sub-slicing `s[start..end]`, `s[..end]`, `s[start..]`, and `s[..]` produces a new `[T]`
+    by pointer offset and length subtraction without allocation, with bounds checks.
   - `s.split_at(idx)` partitions a `mut [T]` into two provably disjoint mutable slices
     `(mut [T], mut [T])` safe for concurrent use in `parallel:` blocks.
-  - Table columns, fixed-size arrays `[T, N]`, and `Vec[T]` borrow as `[T]` via
-    `.as_slice()` and as `mut [T]` via `.as_mut_slice()` (requiring a `mut` binding; on
-    table columns this acquires a read or write borrow on that column's access bit).
+  - Table columns, fixed-size arrays `[T, N]`, and `Vec[T]` borrow as `[T]` via `[..]`
+    (and `Vec[T]` / `[T, N]` also implicitly coerce to `[T]` at call sites, typed bindings,
+    and `if`/`else` branches), and as `mut [T]` via `.as_mut_slice()` (requiring a `mut`
+    binding; on table columns this acquires a read or write borrow on that column's access
+    bit).
   - *Block & strided block views:* For numeric scalar slices `[T]` / `mut [T]` and valid
     block width `N`:
     - `s.blocks[N]()` / `s.blocks_mut[N]()` iterates over `s.len / N` contiguous `N`-element
@@ -527,10 +531,11 @@ BlockType :
     `reserve(cap: u64)`, `resize(len: u64, val: T)` (which extends with copies of `val` or
     truncates to `len`), and `sort_by(cmp: fn(T, T) -> bool)` (in-place sort using a
     non-null comparator function pointer).
-  - `Vec[T]` borrows as a lexically scoped slice `[T]` via `.as_slice()` and as `mut [T]`
-    via `.as_mut_slice()` (requiring a `mut` binding); mutating capacity or length (`push`,
-    `pop`, `reserve`, `resize`, `sort_by`, `clear`) is a compile-time error while a slice
-    borrow is live.
+  - `Vec[T]` borrows as a lexically scoped slice `[T]` via `[..]` (or sub-slicing
+    `v[a..b]`, `v[..b]`, `v[a..]`, and implicit coercion at call sites, typed bindings, and
+    `if`/`else` branches) and as `mut [T]` via `.as_mut_slice()` (requiring a `mut` binding);
+    mutating capacity or length (`push`, `pop`, `reserve`, `resize`, `sort_by`, `clear`) is a
+    compile-time error while a slice borrow is live.
 ]
 
 #rule("types.table")[

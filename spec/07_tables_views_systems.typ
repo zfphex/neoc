@@ -110,11 +110,11 @@ Table[T]:
 
 #rule("data.table.borrowing")[
   Column slices borrow *only that column's bit*:
-  - `t.col.as_slice() -> [T]` borrows `col` immutably.
+  - `t.col[..] -> [T]` (and `t.col[a..b]`, `t.col[..b]`, `t.col[a..]`) borrows `col` immutably.
   - `t.col.as_mut_slice() -> mut [T]` borrows `col` mutably (requiring a `mut` table
     binding).
   Disjoint columns of the same table (e.g., `t.pos.x.as_mut_slice()` and
-  `t.vel.x.as_slice()`) MAY be borrowed simultaneously. Structural mutations (`push`,
+  `t.vel.x[..]`) MAY be borrowed simultaneously. Structural mutations (`push`,
   `spawn`, `destroy`, `clear`, `reserve`, `append`) are compile-time errors while any
   column slice or `view` borrow is live.
 ]
@@ -298,7 +298,7 @@ SimdLoopStmt :
   each statement without scanning callee function bodies:
   - *`fn` calls with `view` parameters:* Each `mut` field in the `view` sets both
     `read_mask` and `write_mask` bits; each non-`mut` field sets its `read_mask` bit.
-  - *`fn` calls with column slices (`t.col.as_slice()` / `t.col.as_mut_slice()`):* Sets
+  - *`fn` calls with column slices (`t.col[..]` / `t.col.as_mut_slice()`):* Sets
     that column's bit in `read_mask` (and `write_mask` for `as_mut_slice()`).
   - *`fn` calls with whole `Table[T]` parameters:* Immutable `t: Table[T]` sets
     `read_mask = u64::MAX`, `write_mask = 0`; mutable `mut t: Table[T]` sets

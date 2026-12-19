@@ -65,7 +65,7 @@ fn main() -> i32:
         Result.Ok(fh):
             mut f = fh
             extra: [u8, 3] = [97, 98, 99]
-            match f.file_write(extra.as_slice()):
+            match f.file_write(extra):
                 Result.Ok(n): f_ok = n == 3
                 Result.Err(_): f_ok = false
         Result.Err(_):

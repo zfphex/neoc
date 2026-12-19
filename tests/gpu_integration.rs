@@ -80,8 +80,8 @@ fn main() -> i32:
     buf.read_bytes(0, mut out)
 
     # element 5 should be (5 + 10) * 2 = 30, element 11 should be (11 + 10) * 2 = 42
-    v5 = read_u32(out.as_slice(), 5 * 4)
-    v11 = read_u32(out.as_slice(), 11 * 4)
+    v5 = read_u32(out, 5 * 4)
+    v11 = read_u32(out, 11 * 4)
 
     g.free_buffer(buf)
     g.wait_idle()
@@ -110,7 +110,7 @@ fn main() -> i32:
 
     with g.submit_scope():
         with g.render_texture(tex, 0.0, 0.0, 0.0, 1.0):
-            g.draw(vs, fs, DRAW_OPAQUE, empty.as_slice(), 0, 3)
+            g.draw(vs, fs, DRAW_OPAQUE, empty, 0, 3)
 
     g.wait_last()
 
@@ -177,7 +177,7 @@ fn main() -> i32:
     b = p.as_bytes()
     arr: [u16, 2] = [0x0605, 0x0807]
     ab = as_bytes(arr)
-    sb = arr.as_slice().as_bytes()
+    sb = arr[..].as_bytes()
     text = "é"
     utf8 = as_bytes(text)
     if utf8.len != 2 || utf8[0] != 0xC3 || text.as_bytes()[1] != 0xA9:

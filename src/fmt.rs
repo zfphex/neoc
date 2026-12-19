@@ -2575,6 +2575,41 @@ impl<'a> FileFormatter<'a> {
                 let c = self.doc.text("]");
                 self.doc.concat_all(&[b, o, i, c])
             }
+            ExprKind::SliceRange { lo, hi } => {
+                let dd = self.doc.text("..");
+                match (lo, hi) {
+                    (None, None) => dd,
+                    (Some(l), None) => {
+                        let ld = if flat {
+                            self.lower_expr_flat(arena, *l, 10)
+                        } else {
+                            self.lower_expr(arena, *l, 10)
+                        };
+                        self.doc.concat_all(&[ld, dd])
+                    }
+                    (None, Some(h)) => {
+                        let hd = if flat {
+                            self.lower_expr_flat(arena, *h, 10)
+                        } else {
+                            self.lower_expr(arena, *h, 10)
+                        };
+                        self.doc.concat_all(&[dd, hd])
+                    }
+                    (Some(l), Some(h)) => {
+                        let ld = if flat {
+                            self.lower_expr_flat(arena, *l, 10)
+                        } else {
+                            self.lower_expr(arena, *l, 10)
+                        };
+                        let hd = if flat {
+                            self.lower_expr_flat(arena, *h, 10)
+                        } else {
+                            self.lower_expr(arena, *h, 10)
+                        };
+                        self.doc.concat_all(&[ld, dd, hd])
+                    }
+                }
+            }
             ExprKind::Cast(inner, tr_id, kind) => {
                 let e = if flat {
                     self.lower_expr_flat(arena, *inner, 80)

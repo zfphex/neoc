@@ -58,7 +58,7 @@ fn font_destroy(f: Font):
 fn font_metrics(f: Font) -> FontMetrics:
     mut m: [i32, 4] = [1000, 800, -200, 0]
     unsafe:
-        neolang_font_metrics(f.handle, m.as_slice().as_ptr())
+        neolang_font_metrics(f.handle, m[..].as_ptr())
     return FontMetrics(units_per_em: m[0], ascender: m[1], descender: m[2], line_gap: m[3])
 
 fn font_glyph_id(f: Font, codepoint: u32) -> u32:
@@ -71,7 +71,7 @@ fn font_glyph_metrics(f: Font, gid: u32) -> GlyphMetrics:
     mut m: [i32, 6] = [0, 0, 0, 0, 0, 0]
     mut has: i32 = 0
     unsafe:
-        has = neolang_font_glyph_metrics(f.handle, gid, m.as_slice().as_ptr())
+        has = neolang_font_glyph_metrics(f.handle, gid, m[..].as_ptr())
     return GlyphMetrics(
         advance: m[0],
         lsb: m[1],

@@ -895,7 +895,7 @@ fn raster_text_fb(
         mut gid: u32 = 0
         if ch < 128:
             ch_u = ch as u64
-            ag = r.ascii_gid.as_slice()
+            ag = r.ascii_gid[..]
             if ch_u < ag.len:
                 gid = ag[ch_u]
             ci = ci +% 1
@@ -908,7 +908,7 @@ fn raster_text_fb(
             mut kern: i32 = 0
             if prev_ch >= 0 && prev_ch < 128 && ch >= 0 && ch < 128:
                 k_idx = (((prev_ch as u64) << 7) | (ch as u64))
-                ak = r.ascii_kern.as_slice()
+                ak = r.ascii_kern[..]
                 if k_idx < ak.len:
                     kern = ak[k_idx]
             else:
@@ -919,7 +919,7 @@ fn raster_text_fb(
         mut adv_units: i32 = 0
         if ch >= 0 && ch < 128:
             ch_u = ch as u64
-            aa = r.ascii_adv.as_slice()
+            aa = r.ascii_adv[..]
             if ch_u < aa.len:
                 adv_units = aa[ch_u]
         else:
@@ -956,7 +956,7 @@ fn raster_text_fb(
                         r.glyphs.atlas_x[g_row] +% (gvx0 -% gx)
                     )
                     font_blit_glyph_pre(
-                        r.atlas.as_slice(),
+                        r.atlas,
                         f_mode,
                         f_gamma,
                         fb,
@@ -1155,7 +1155,7 @@ fn RenderCache.render_buffer(
     ) *% HASH_PRIME
 
     cmds = if use_sorted:
-        cache.sorted_cmds.as_slice()[0..draw_cmds.len]
+        cache.sorted_cmds[..draw_cmds.len]
     else:
         draw_cmds
     mut ci: u64 = 0
@@ -1353,7 +1353,7 @@ fn RenderCache.render_buffer(
             cache.damage_rects.clear()
             cache.damage_rects.push(DamageRect(x: 0, y: 0, w: fb_w, h: fb_h))
 
-    dr_slice = cache.damage_rects.as_slice()
+    dr_slice = cache.damage_rects[..]
     bg_blk16 = Block[u32, 16].splat(bg_color)
     bg_blk8 = Block[u32, 8].splat(bg_color)
     mut di: u64 = 0
@@ -1489,7 +1489,7 @@ fn RenderCache.render_buffer(
             fb_h,
             cols,
             rows,
-            cache.tile_heat.as_slice(),
+            cache.tile_heat,
             d_flags,
         )
     return dirty_count, any_hot

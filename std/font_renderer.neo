@@ -568,7 +568,7 @@ fn font_blit_glyph(
         c1 = fg_n * fg_n
         c2 = fb_n * fb_n
     font_blit_glyph_pre(
-        r.atlas.as_slice(),
+        r.atlas,
         r.subpixel_mode,
         f_gamma,
         dst,
@@ -638,7 +638,7 @@ fn font_renderer_create(f: Font) -> FontRenderer:
         ascii_kern.reserve(16384)
         loop i in 0..16384:
             ascii_kern.push(0)
-        font_fill_ascii_kern(f, ascii_gid.as_slice(), ascii_kern.as_mut_slice())
+        font_fill_ascii_kern(f, ascii_gid, ascii_kern.as_mut_slice())
 
     mut atlas = Vec[u32]()
     atlas.reserve(ATLAS_PIXELS as u64)
@@ -1027,7 +1027,7 @@ fn rasterize_glyph(mut r: FontRenderer, gid: u32, px_size: f32, size_q: u32, pha
             r.cov_raw[SUBPIXEL_PAD + sx_i] = acc
         clamp_cov_row_simd(r.cov_raw.as_mut_slice(), SUBPIXEL_PAD, sub_w)
         fir5_row_simd(
-            r.cov_raw.as_slice(),
+            r.cov_raw,
             r.cov_fir.as_mut_slice(),
             SUBPIXEL_PAD,
             SUBPIXEL_PAD,
@@ -1269,7 +1269,7 @@ fn font_flush(r: FontRenderer, mut fb: mut [u32], fb_w: i32, fb_h: i32):
                     fb,
                     fb_base,
                     fb_w,
-                    r.atlas.as_slice(),
+                    r.atlas,
                     at_base,
                     ATLAS_W,
                     span_w,
@@ -1284,7 +1284,7 @@ fn font_flush(r: FontRenderer, mut fb: mut [u32], fb_w: i32, fb_h: i32):
                     fb,
                     fb_base,
                     fb_w,
-                    r.atlas.as_slice(),
+                    r.atlas,
                     at_base,
                     ATLAS_W,
                     span_w,
@@ -1299,7 +1299,7 @@ fn font_flush(r: FontRenderer, mut fb: mut [u32], fb_w: i32, fb_h: i32):
                     fb,
                     fb_base,
                     fb_w,
-                    r.atlas.as_slice(),
+                    r.atlas,
                     at_base,
                     ATLAS_W,
                     span_w,
@@ -1314,7 +1314,7 @@ fn font_flush(r: FontRenderer, mut fb: mut [u32], fb_w: i32, fb_h: i32):
                 fb,
                 fb_base,
                 fb_w,
-                r.atlas.as_slice(),
+                r.atlas,
                 at_base,
                 ATLAS_W,
                 span_w,
@@ -1329,7 +1329,7 @@ fn font_flush(r: FontRenderer, mut fb: mut [u32], fb_w: i32, fb_h: i32):
                 fb,
                 fb_base,
                 fb_w,
-                r.atlas.as_slice(),
+                r.atlas,
                 at_base,
                 ATLAS_W,
                 span_w,
@@ -1344,7 +1344,7 @@ fn font_flush(r: FontRenderer, mut fb: mut [u32], fb_w: i32, fb_h: i32):
                 fb,
                 fb_base,
                 fb_w,
-                r.atlas.as_slice(),
+                r.atlas,
                 at_base,
                 ATLAS_W,
                 span_w,

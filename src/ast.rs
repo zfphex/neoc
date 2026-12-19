@@ -562,6 +562,11 @@ pub enum ExprKind {
     Paren(ExprId),
     Field(ExprId, SymId),
     Index(ExprId, ExprId),
+    /// Half-open or full slice range inside `[...]`: `[..hi]`, `[lo..]`, `[..]`.
+    SliceRange {
+        lo: Option<ExprId>,
+        hi: Option<ExprId>,
+    },
     Cast(ExprId, TypeRefId, CastKind),
     Try(ExprId),
     Coalesce(ExprId, ExprId),
@@ -903,6 +908,15 @@ impl AstArena {
     #[inline]
     pub fn expr(&self, id: ExprId) -> &Expr {
         &self.exprs[id.0 as usize]
+    }
+
+    #[inline]
+    pub fn as_slice_range(&self, id: ExprId) -> Option<(Option<ExprId>, Option<ExprId>)> {
+        match self.expr(id).kind {
+            ExprKind::Binary(BinOp::Range, lo, hi) => Some((Some(lo), Some(hi))),
+            ExprKind::SliceRange { lo, hi } => Some((lo, hi)),
+            _ => None,
+        }
     }
 
     #[inline]

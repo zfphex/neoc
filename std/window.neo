@@ -187,7 +187,7 @@ fn poll_events(win: Window):
 fn poll_frame(win: Window) -> FrameInput:
     mut buf: [FrameInput, 1] = [FrameInput()]
     unsafe:
-        neowin_poll(win.handle, buf.as_slice().as_ptr())
+        neowin_poll(win.handle, buf[..].as_ptr())
     return buf[0]
 
 fn present(win: Window):
@@ -198,7 +198,7 @@ fn present_rect(win: Window, x: i32, y: i32, w: i32, h: i32):
     if w > 0 && h > 0:
         rects: [DamageRect, 1] = [DamageRect(x: x, y: y, w: w, h: h)]
         unsafe:
-            neowin_present(win.handle, rects.as_slice().as_ptr(), 1)
+            neowin_present(win.handle, rects[..].as_ptr(), 1)
 
 fn present_rects(win: Window, rects: [DamageRect]):
     if rects.len == 0:
@@ -334,7 +334,7 @@ fn is_key_released(win: Window, key: KeyCode) -> bool:
 fn pressed_keys(win: Window) -> [KeyCode] from win:
     mut len_buf: [i64, 1] = [0]
     unsafe:
-        ptr = neowin_pressed_keys(win.handle, len_buf.as_slice().as_ptr())
+        ptr = neowin_pressed_keys(win.handle, len_buf[..].as_ptr())
         len = len_buf[0]
         count: u64 = select(len > 0, len as u64, 0)
         return slice_from_raw_parts(ptr, count)
@@ -342,7 +342,7 @@ fn pressed_keys(win: Window) -> [KeyCode] from win:
 fn scroll_events(win: Window) -> [ScrollEvent] from win:
     mut len_buf: [i64, 1] = [0]
     unsafe:
-        ptr = neowin_scroll_events(win.handle, len_buf.as_slice().as_ptr())
+        ptr = neowin_scroll_events(win.handle, len_buf[..].as_ptr())
         len = len_buf[0]
         count: u64 = select(len > 0, len as u64, 0)
         return slice_from_raw_parts(ptr, count)

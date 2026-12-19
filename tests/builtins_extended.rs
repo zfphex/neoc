@@ -159,7 +159,7 @@ fn vec_and_slice_insert_remove_find() {
     assert(none_ok)
 
     # index_of and contains on slice
-    sl = v.as_slice()
+    sl = v[..]
     assert(sl.contains(20))
     assert(!sl.contains(123))
     sl_idx_ok = match sl.index_of(20):

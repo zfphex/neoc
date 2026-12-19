@@ -2357,12 +2357,12 @@ fn Ui.render_to_buffer(
 ) -> i32:
     dirty_count, any_hot = ui.cache.render_buffer(
         ui.rects,
-        ui.grads.as_slice(),
+        ui.grads,
         ui.circles,
         ui.tris,
         ui.texts,
-        ui.draw_cmds.as_slice(),
-        ui.draw_depths.as_slice(),
+        ui.draw_cmds,
+        ui.draw_depths,
         ui.max_depth,
         ui.font_renderer,
         ui.has_font,
@@ -2392,7 +2392,7 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
             return false
         dirty_count = ui.render_to_buffer(fb_s, fb_w, fb_h, win_scale, bg_color)
     if dirty_count > 0 && ui.cache.damage_rects.len > 0:
-        ui.window.present_rects(ui.cache.damage_rects.as_slice())
+        ui.window.present_rects(ui.cache.damage_rects)
         return true
     return false
 

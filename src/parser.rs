@@ -3038,7 +3038,38 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 }
                 TokKind::LBracket => {
                     self.bump();
-                    let idx = self.parse_expr(0)?;
+                    let idx = if self.peek() == TokKind::DotDot {
+                        let dd_sp = self.bump().1;
+                        if self.peek() == TokKind::RBracket {
+                            self.arena.alloc_expr(
+                                ExprKind::SliceRange { lo: None, hi: None },
+                                dd_sp,
+                            )
+                        } else {
+                            let hi = self.parse_expr(0)?;
+                            if matches!(
+                                self.arena.expr(hi).kind,
+                                ExprKind::Binary(BinOp::Range, _, _)
+                                    | ExprKind::SliceRange { .. }
+                            ) {
+                                self.diags.error(
+                                    dd_sp,
+                                    "expr.precedence",
+                                    "range operator `..` is non-associative",
+                                );
+                            }
+                            let sp = dd_sp.merge(self.arena.expr(hi).span);
+                            self.arena.alloc_expr(
+                                ExprKind::SliceRange {
+                                    lo: None,
+                                    hi: Some(hi),
+                                },
+                                sp,
+                            )
+                        }
+                    } else {
+                        self.parse_expr(0)?
+                    };
                     let rb = self.expect(TokKind::RBracket, "expr.index")?;
                     let sp = self.arena.expr(lhs).span.merge(rb);
                     lhs = self.arena.alloc_expr(ExprKind::Index(lhs, idx), sp);
@@ -3123,13 +3154,27 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             }
             let op_sp = self.bump().1;
             if op == BinOp::Range
-                && matches!(self.arena.expr(lhs).kind, ExprKind::Binary(BinOp::Range, _, _))
+                && matches!(
+                    self.arena.expr(lhs).kind,
+                    ExprKind::Binary(BinOp::Range, _, _) | ExprKind::SliceRange { .. }
+                )
             {
                 self.diags.error(
                     op_sp,
                     "expr.precedence",
                     "range operator `..` is non-associative",
                 );
+            }
+            if op == BinOp::Range && self.peek() == TokKind::RBracket {
+                let sp = self.arena.expr(lhs).span.merge(op_sp);
+                lhs = self.arena.alloc_expr(
+                    ExprKind::SliceRange {
+                        lo: Some(lhs),
+                        hi: None,
+                    },
+                    sp,
+                );
+                break;
             }
             let rhs = self.parse_expr(r_bp)?;
             let sp = self.arena.expr(lhs).span.merge(self.arena.expr(rhs).span);

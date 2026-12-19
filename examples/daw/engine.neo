@@ -210,8 +210,8 @@ fn render_one_block(
                         track_active = true
                         ov_start = select(b_start > c_start, b_start, c_start)
                         ov_end = select(b_end < c_end, b_end, c_end)
-                        al = assets[c.asset_id as u64].left.as_slice()
-                        ar = assets[c.asset_id as u64].right.as_slice()
+                        al = assets[c.asset_id as u64].left[..]
+                        ar = assets[c.asset_id as u64].right[..]
                         alen = assets[c.asset_id as u64].num_frames
                         fi = c.fade_in as u64
                         fo = c.fade_out as u64
@@ -326,7 +326,7 @@ fn audio_engine_thread(
     mut runtimes = Vec[TrackRuntime]()
     mut ti: u64 = 0
     loop ti < tracks.len:
-        tp = tracks.as_slice()[ti]
+        tp = tracks[ti]
         (pl, pr) = pan_gains(tp.pan)
         runtimes.push(TrackRuntime(cur_gl: tp.gain * pl, cur_gr: tp.gain * pr, ..default))
         ti += 1
@@ -352,7 +352,7 @@ fn audio_engine_thread(
     mut master_peak_r: f32 = 0.0
     mut running = true
 
-    publish_telemetry(telem_tx, playhead, playing, PWR_IDLE, 0.0, 0.0, runtimes.as_slice())
+    publish_telemetry(telem_tx, playhead, playing, PWR_IDLE, 0.0, 0.0, runtimes)
 
     loop running:
         # Step 1 (Proof 2): Read epoch BEFORE draining commands
@@ -454,7 +454,7 @@ fn audio_engine_thread(
                     rs[r_i].peak_l = 0.0
                     rs[r_i].peak_r = 0.0
                     r_i += 1
-            publish_telemetry(telem_tx, playhead, false, PWR_IDLE, 0.0, 0.0, runtimes.as_slice())
+            publish_telemetry(telem_tx, playhead, false, PWR_IDLE, 0.0, 0.0, runtimes)
             out.set_paused(true)
             out_paused = true
             wake_epoch.wait(epoch_before)
@@ -505,7 +505,7 @@ fn audio_engine_thread(
                 pwr_mode,
                 master_peak_l,
                 master_peak_r,
-                runtimes.as_slice(),
+                runtimes,
             )
 
         # Single coalesced sleep until ring drains to low_wm (32 ms in ECO, 10.7 ms in LIVE)
@@ -573,8 +573,8 @@ fn synth_drums_asset(bpm: f32) -> AudioAsset:
                 rs[i] = sig_r.clamp(-0.95, 0.95)
                 i += 1
 
-    wav_bytes = encode_wav_i16(l.as_slice(), r.as_slice(), SAMPLE_RATE)
-    return match decode_wav(wav_bytes.as_slice(), "Drums_120.wav"):
+    wav_bytes = encode_wav_i16(l, r, SAMPLE_RATE)
+    return match decode_wav(wav_bytes, "Drums_120.wav"):
         Result.Ok(a): a
         Result.Err(_): make_audio_asset(String.from("Drums_120.wav"), SAMPLE_RATE, own l, own r)
 
@@ -615,8 +615,8 @@ fn synth_bass_asset(bpm: f32) -> AudioAsset:
                 rs[i] = s
                 i += 1
 
-    flac_bytes = encode_flac_verbatim_i16(l.as_slice(), r.as_slice(), SAMPLE_RATE)
-    return match decode_flac(flac_bytes.as_slice(), "SubBass.flac"):
+    flac_bytes = encode_flac_verbatim_i16(l, r, SAMPLE_RATE)
+    return match decode_flac(flac_bytes, "SubBass.flac"):
         Result.Ok(a): a
         Result.Err(_): make_audio_asset(String.from("SubBass.flac"), SAMPLE_RATE, own l, own r)
 
@@ -672,8 +672,8 @@ fn synth_chords_asset(bpm: f32) -> AudioAsset:
                 rs[i] = (ch * trem_r) as f32
                 i += 1
 
-    flac_bytes = encode_flac_verbatim_i16(l.as_slice(), r.as_slice(), SAMPLE_RATE)
-    return match decode_flac(flac_bytes.as_slice(), "WarmPad.flac"):
+    flac_bytes = encode_flac_verbatim_i16(l, r, SAMPLE_RATE)
+    return match decode_flac(flac_bytes, "WarmPad.flac"):
         Result.Ok(a): a
         Result.Err(_): make_audio_asset(String.from("WarmPad.flac"), SAMPLE_RATE, own l, own r)
 
@@ -728,7 +728,7 @@ fn synth_arp_asset(bpm: f32) -> AudioAsset:
                 rs[i] = (v * pan_r) as f32
                 i += 1
 
-    wav_bytes = encode_wav_i16(l.as_slice(), r.as_slice(), SAMPLE_RATE)
-    return match decode_wav(wav_bytes.as_slice(), "PluckArp.wav"):
+    wav_bytes = encode_wav_i16(l, r, SAMPLE_RATE)
+    return match decode_wav(wav_bytes, "PluckArp.wav"):
         Result.Ok(a): a
         Result.Err(_): make_audio_asset(String.from("PluckArp.wav"), SAMPLE_RATE, own l, own r)

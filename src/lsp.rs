@@ -1138,7 +1138,7 @@ fn builtin_hover(name: &str) -> Option<&'static str> {
         "print" => "```neolang\nfn print(args...)\n```\nFormats and prints arguments to stdout followed by a newline.",
         "write" => "```neolang\nfn write(args...)\n```\nFormats and writes arguments to stdout without a trailing newline.",
         "debug" => "```neolang\nfn debug(val)\n```\nPrints debug representation of a value (also available via UFCS `x.debug()`).",
-        "Vec" => "```neolang\nVec[T]\n```\nOwned, dynamically resizable contiguous array (`push`, `pop`, `len`, `clear`, `reserve`, `as_slice`).",
+        "Vec" => "```neolang\nVec[T]\n```\nOwned, dynamically resizable contiguous array (`push`, `pop`, `len`, `clear`, `reserve`, `as_mut_slice`).",
         "Map" => "```neolang\nMap[K, V]\n```\nOwned hash map (`insert`, `get`, `contains`, `remove`, `len`).",
         "Table" => "```neolang\nTable[T]\n```\nOwned 64B-aligned SIMD-padded SoA table (`push`, `spawn`, `destroy`, `get`, `set`, `clear`, `reserve`, `append`, `count`, `rows`).",
         "Soa" => "```neolang\nSoa[T, N]\n```\nStack/register-resident Structure-of-Arrays block of `N` structs (`Soa[T, N].load(slice)`, `block.store(mut_slice)`).",
@@ -1336,14 +1336,9 @@ fn hover_from_resolved_call(
         | ResolvedCall::SimdLoad(tid) => {
             Some(format_type_hover(index, tid))
         }
-        ResolvedCall::ArrayAsSlice { elem_ty, is_mut, .. } => {
+        ResolvedCall::ArrayAsSlice { elem_ty, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            let st = if is_mut {
-                format!("mut [{et}]")
-            } else {
-                format!("[{et}]")
-            };
-            Some(format!("```neolang\nfn as_slice() -> {st}\n```"))
+            Some(format!("```neolang\nfn as_mut_slice() -> mut [{et}]\n```"))
         }
         ResolvedCall::ArrayLen(n) => {
             Some(format!("```neolang\nfn len() -> u64  // = {n}\n```"))
@@ -1543,7 +1538,7 @@ fn hover_from_resolved_call(
         ResolvedCall::TableColAsSlice { col_ty, .. } => {
             let ct = format_type(index, Some(typed), col_ty);
             Some(format!(
-                "```neolang\nfn as_slice(col) -> [{ct}]\n```\nBorrows a single `Table`/`view` column as a contiguous slice (`data.table.borrowing`)."
+                "```neolang\nfn as_mut_slice(col) -> mut [{ct}]\n```\nBorrows a single `Table`/`view` column as a contiguous mutable slice (`data.table.borrowing`)."
             ))
         }
         ResolvedCall::IndirectFn { fn_ty, .. } => {
@@ -2857,9 +2852,9 @@ fn push_dot_completions(
                     out.push("clear", completion_item_kind::METHOD, "fn()");
                     out.push("reserve", completion_item_kind::METHOD, "fn(cap: i64)");
                     out.push(
-                        "as_slice",
+                        "as_mut_slice",
                         completion_item_kind::METHOD,
-                        format!("fn() -> [{t}]"),
+                        format!("fn() -> mut [{t}]"),
                     );
                 }
                 TypeKind::Map(k, v) => {
