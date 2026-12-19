@@ -7873,6 +7873,75 @@ fn main() -> i32:
     assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
 }
 
+#[test]
+fn test_is_pattern_non_copy_conditional_drops() {
+    let src = r#"
+fn maybe_str(ok: bool) -> Option[String]:
+    if ok:
+        return Some(String.from("hello"))
+    return None
+
+fn countdown_str(n: i32) -> Option[String]:
+    if n > 0:
+        return Some(String.from("item"))
+    return None
+
+fn helper_early_return(ok: bool) -> i32:
+    if maybe_str(ok) is Some(s) && s == "hello":
+        return 10
+    return 20
+
+fn main() -> i32:
+    mut acc = 0
+
+    # 1. `is Some(s)` when None in `if` with early return / fallthrough (regression for mu.neo crash)
+    acc += helper_early_return(false)
+    acc += helper_early_return(true)
+
+    # 2. Nested `if` expression with `is Some(s)` where outer is None
+    picked = if maybe_str(false) is Some(a):
+        a
+    else:
+        if maybe_str(true) is Some(b):
+            b
+        else:
+            String.from("fallback")
+    if picked != "hello":
+        return 1
+
+    # 3. Chained `&&` where LHS matches and RHS is None (must drop `a`, skip `b`)
+    if maybe_str(true) is Some(a) && maybe_str(false) is Some(b):
+        if a == b:
+            acc += 100
+    else:
+        acc += 3
+
+    # 4. Short-circuit `false && (maybe_str(true) is Some(s))` (must skip dropping `s`)
+    if false && maybe_str(true) is Some(s):
+        if s == "hello":
+            acc += 100
+    else:
+        acc += 4
+
+    # 5. `loop` condition with non-Copy `is Some(s)` (exits on None, plus break path)
+    mut i = 3
+    loop countdown_str(i) is Some(s):
+        if s == "item":
+            acc += 4
+        i -= 1
+    mut j = 3
+    loop countdown_str(j) is Some(s):
+        if s == "item":
+            acc += 4
+        break
+
+    # 20 + 10 + 3 + 4 + 12 + 4 = 53
+    return acc
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 53);
+}
+
+
 
 
 

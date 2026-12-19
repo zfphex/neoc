@@ -714,19 +714,60 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
+    fn ensure_drop_flag_zero(&mut self, lid: LocalId) {
+        let info = self.typed.locals[lid.0 as usize];
+        if info.is_borrowed || self.tmeta(info.ty).is_copy {
+            return;
+        }
+        let prev_orig = self.ir.cur_origin;
+        if self.ir.record_meta {
+            self.ir.cur_origin = crate::link::OriginTag::DropFlag;
+        }
+        let slot = match self.drop_flag_slots[lid.0 as usize] {
+            Some(s) => s,
+            None => {
+                let s = self.ir.new_slot(1, 1);
+                self.drop_flag_slots[lid.0 as usize] = Some(s);
+                s
+            }
+        };
+        let fptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+        let zero = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::Store {
+                ptr: fptr,
+                offset: 0,
+                val: zero,
+            },
+        );
+        self.ir.cur_origin = prev_orig;
+    }
+
     fn register_local_drop(&mut self, lid: LocalId) {
         let info = self.typed.locals[lid.0 as usize];
         if self.tmeta(info.ty).is_copy {
             return;
         }
-        let needs_flag =
-            info.needs_drop_flag || matches!(self.tmeta(info.ty).kind, TypeKind::Task(_));
-        if needs_flag && self.drop_flag_slots[lid.0 as usize].is_none() {
+        let needs_flag = info.needs_drop_flag
+            || matches!(self.tmeta(info.ty).kind, TypeKind::Task(_))
+            || self.drop_flag_slots[lid.0 as usize].is_some();
+        if needs_flag {
             let prev_orig = self.ir.cur_origin;
             if self.ir.record_meta {
                 self.ir.cur_origin = crate::link::OriginTag::DropFlag;
             }
-            let slot = self.ir.new_slot(1, 1);
+            let slot = match self.drop_flag_slots[lid.0 as usize] {
+                Some(s) => s,
+                None => {
+                    let s = self.ir.new_slot(1, 1);
+                    self.drop_flag_slots[lid.0 as usize] = Some(s);
+                    s
+                }
+            };
             let fptr = self
                 .ir
                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -741,7 +782,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 },
             );
             self.ir.cur_origin = prev_orig;
-            self.drop_flag_slots[lid.0 as usize] = Some(slot);
         }
         self.cleanups.push(CleanupEntry::DropValue { lid });
     }
@@ -7083,6 +7123,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.local_vals[lid.0 as usize] = self.ir.block_param(header_bb, idx);
         }
 
+        let cond_cleanup_depth = self.cleanups.len();
         if let Some(cond_expr) = cond {
             let cv = self.lower_expr(cond_expr);
             let vm = self.vals_buf.len();
@@ -7092,16 +7133,41 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             let exit_args = self.ir.push_args(&self.vals_buf[vm..]);
             self.vals_buf.truncate(vm);
-            self.ir.set_term(
-                self.cur_bb,
-                Term::BrIf {
-                    cond: cv,
-                    then_bb: body_bb,
-                    then_args: ArgRange::EMPTY,
-                    else_bb: exit_bb,
-                    else_args: exit_args,
-                },
-            );
+            if self.cleanups.len() > cond_cleanup_depth {
+                let cond_false_bb = self.ir.create_block(&[]);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: cv,
+                        then_bb: body_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: cond_false_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+                self.cur_bb = cond_false_bb;
+                self.terminated = false;
+                self.ir.begin_block(cond_false_bb);
+                self.emit_cleanups_to(cond_cleanup_depth);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: exit_bb,
+                        args: exit_args,
+                    },
+                );
+            } else {
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: cv,
+                        then_bb: body_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: exit_bb,
+                        else_args: exit_args,
+                    },
+                );
+            }
         } else {
             self.ir.set_term(
                 self.cur_bb,
@@ -7119,7 +7185,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 mut_start: mut_mark,
                 mut_end,
                 for_step: None,
-                cleanup_depth: self.cleanups.len(),
+                cleanup_depth: cond_cleanup_depth,
             });
         }
         self.cur_bb = body_bb;
@@ -7127,6 +7193,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.ir.begin_block(body_bb);
         self.lower_block(body, false);
         if !self.terminated {
+            if self.cleanups.len() > cond_cleanup_depth {
+                self.emit_cleanups_to(cond_cleanup_depth);
+            }
             let vm = self.vals_buf.len();
             for i in mut_mark..mut_end {
                 let lid = self.mutated_buf[i];
@@ -7145,6 +7214,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         if has_break_or_cont {
             self.loop_stack.pop();
         }
+        self.cleanups.truncate(cond_cleanup_depth);
 
         self.cur_bb = exit_bb;
         self.terminated = false;
@@ -17532,6 +17602,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             return cond;
         }
 
+        for &lid in &bound {
+            self.ensure_drop_flag_zero(lid);
+        }
+
         let bind_bb = self.ir.create_block(&[]);
         let mut join_tys = Vec::with_capacity(1 + bound.len());
         join_tys.push(IrType::I8);
@@ -18318,6 +18392,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let mut rhs_bound = Vec::new();
         if is_and {
             self.collect_expr_is_locals(rhs, &mut rhs_bound);
+            for &lid in &rhs_bound {
+                self.ensure_drop_flag_zero(lid);
+            }
         }
         let rhs_bb = self.ir.create_block(&[]);
         let mut join_tys = Vec::with_capacity(1 + rhs_bound.len());
@@ -18362,7 +18439,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.cur_bb = rhs_bb;
         self.terminated = false;
         self.ir.begin_block(rhs_bb);
+        let rhs_cleanup = self.cleanups.len();
         let rv = self.lower_expr(rhs);
+        if !is_and && self.cleanups.len() > rhs_cleanup {
+            self.emit_cleanups_to(rhs_cleanup);
+            self.cleanups.truncate(rhs_cleanup);
+        }
         let mut r_vals = Vec::with_capacity(1 + rhs_bound.len());
         r_vals.push(rv);
         for &lid in &rhs_bound {
@@ -18393,6 +18475,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         else_stmts: IdRange,
         result_ty: TypeId,
     ) -> ValueId {
+        let cond_cleanup_depth = self.cleanups.len();
         let cv = self.lower_expr(cond);
         let save_mark = self.saved_locals_stack.len();
         self.saved_locals_stack.extend_from_slice(self.local_vals);
@@ -18448,6 +18531,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             None
         };
         if then_fell_through {
+            if self.cleanups.len() > cond_cleanup_depth {
+                self.emit_cleanups_to(cond_cleanup_depth);
+            }
             let vm = self.vals_buf.len();
             for i in mut_mark..mut_end {
                 let lid = self.mutated_buf[i];
@@ -18478,6 +18564,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.cur_bb = else_bb;
         self.terminated = false;
         self.ir.begin_block(else_bb);
+        if self.cleanups.len() > cond_cleanup_depth {
+            self.emit_cleanups_to(cond_cleanup_depth);
+            self.cleanups.truncate(cond_cleanup_depth);
+        }
         let else_val = if else_stmts.len > 0 {
             self.lower_block(else_stmts, false)
         } else {
