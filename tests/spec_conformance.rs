@@ -7794,7 +7794,7 @@ fn test_soundness_audit_fixes() {
         "mem.own.affine",
     );
     expect_error_rule(
-        "fn main():\n    mut m = Map[i32, String]()\n    _ = m.len()\n",
+        "fn main():\n    mut m = Map[i32, Vec[i32]]()\n    _ = m.len()\n",
         "mem.own.affine",
     );
     expect_error_rule(
@@ -8262,6 +8262,87 @@ fn main() -> i32:
     expect_error_rule(
         "fn main():\n    mut s = String.from(\"hi\")\n    sub = s[..1]\n    s.push_str(\"!\")\n    _ = sub\n",
         "mem.borrow.aliasing",
+    );
+}
+
+#[test]
+fn test_ch3_types_sync() {
+    // 1. Compact-Index + Dense SoA Map[String, i32], Map[i32, String], Map[String, String], m[k], transparent str lookup
+    let src = r#"
+const BLOCK_W = 4
+
+fn main() -> i32:
+    mut m1 = Map[String, i32]()
+    m1.insert("alpha", 10)
+    m1.insert(String.from("beta"), 20)
+    m1.insert("alpha", 15)
+    mut score: i32 = 0
+    if m1["alpha"] is Option.Some(v):
+        score += v
+    if m1.get("beta") is Option.Some(v):
+        score += v
+    if m1.contains("beta") && m1.len() == 2:
+        score += 100
+    if m1.remove("alpha") && !m1.contains("alpha") && m1.len() == 1:
+        score += 1000
+    if m1["beta"] is Option.Some(v):
+        score += v * 10
+
+    mut m2 = Map[i32, String]()
+    m2.insert(1, String.from("hello"))
+    m2.insert(2, String.from("world"))
+    m2.insert(1, String.from("hi"))
+    if m2[1] is Option.Some(s):
+        if s == "hi":
+            score += 10000
+    if m2.remove(2) && m2.len() == 1:
+        score += 100000
+
+    # Utf8Error return type on String.from_utf8
+    mut bad = Vec[u8]()
+    bad.push(255)
+    r: Result[String, Utf8Error] = String.from_utf8(bad)
+    if r is Result.Err(_):
+        score += 1000000
+
+    # .blocks_mut[CONST]() with const identifier
+    mut arr: [f32, 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    loop blk in arr.blocks_mut[BLOCK_W]():
+        v = blk.load()
+        blk.store(v * 2.0)
+    if arr[0] == 2.0 && arr[7] == 16.0:
+        score += 10000000
+
+    return score
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("ch3 types sync jit");
+    // 15 + 20 + 100 + 1000 + 200 + 10000 + 100000 + 1000000 + 10000000 = 11111335
+    assert_eq!(res, 11111335);
+
+    // 2. Non-null fn(...) rejected under ..default
+    expect_error_rule(
+        "struct Cb:\n    f: fn(i32) -> i32\nfn main():\n    _ = Cb(..default)\n",
+        "types.struct.construct",
+    );
+
+    // 3. Soa[T, N] rejects heterogeneous fields
+    expect_error_rule(
+        "struct Mixed:\n    a: f32\n    b: u8\nfn main():\n    mut s: Soa[Mixed, 4] = Mixed(1.0, 2)\n",
+        "types.simd.soa",
+    );
+
+    // 4. enum / flags reject non-int repr_ty and payload enum repr_ty
+    expect_error_rule(
+        "enum Bad: f32:\n    A = 1\nfn main():\n    return\n",
+        "types.enum.repr",
+    );
+    expect_error_rule(
+        "enum BadPayload: u8:\n    A(i32)\nfn main():\n    return\n",
+        "types.enum.repr",
+    );
+    expect_error_rule(
+        "flags BadFlags: f32:\n    A = 1\nfn main():\n    return\n",
+        "types.flags.values",
     );
 }
 

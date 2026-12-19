@@ -28,7 +28,10 @@ ArrayLen :
     IntLiteral | Identifier
 
 TypeList :
-    Type ( "," Type )* ","?
+    TypeArg ( "," TypeArg )* ","?
+
+TypeArg :
+    Type | IntLiteral
 ```
 ]
 
@@ -42,7 +45,7 @@ TypeList :
   [`void`], [0], [1], [Unit / absence of return value.],
   [`bool`], [1], [1], [Boolean (`0` = `false`, `1` = `true`).],
   [`i8`, `i16`, `i32`, `i64`], [1, 2, 4, 8], [1, 2, 4, 8], [Two's-complement signed integers.],
-  [`u8`, `u16`, `u32`, `u64`], [1, 2, 4, 8], [1, 2, 4, 8], [Unsigned integers.],
+  [`u8`, `u16`, `u32`, `u64`], [1, 2, 4, 8], [1, 2, 4, 8], [Unsigned integers (`u8` also provides `.to_ascii_lower() -> u8` and `.to_ascii_upper() -> u8`).],
   [`f32`, `f64`], [4, 8], [4, 8], [IEEE-754 single and double precision floats.],
   [`str`], [16], [8], [Immutable UTF-8 string slice `{ ptr: *u8, len: u64 }`.],
 )
@@ -93,7 +96,10 @@ StructField :
   - *Default-fill (`..default`):* `..default` is contextual default-fill syntax (never
     resolving to a local variable named `default`) and MUST appear *last* when combined
     with named arguments. Any omitted field MUST have a default value or be
-    zero-initialized under `..default`.
+    zero-initialized under `..default`. Types with non-zero invariants or runtime handles
+    (`Table`, `Map`, `Region`, `Atomic`, `Task`, `RingTx`, `RingRx`, `TripleWriter`,
+    `TripleReader`, and `fn(...)` function pointers, or aggregates containing them without
+    explicit defaults) CANNOT be zero-initialized under `..default`.
   - *Struct update (`..base`):* `..base` MUST appear *first*, followed by one or more
     named field overrides (`T(..base, x: 10)`), where `base` has the exact same struct
     type `T`. Mixing positional arguments with `..base`, specifying more than one `..`
@@ -229,6 +235,7 @@ StructField :
 #syntax[
 ```
 EnumDecl :
+    Attribute*
     "enum" Identifier ( ":" Type )? ":" NEWLINE
     INDENT EnumVariant+ DEDENT
 
@@ -269,6 +276,7 @@ EnumVariant :
 #syntax[
 ```
 FlagsDecl :
+    Attribute*
     "flags" Identifier ( ":" Type )? ":" NEWLINE
     INDENT FlagVariant+ DEDENT
 
@@ -397,15 +405,20 @@ SliceType :
 #rule("types.slice.ops")[
   - Sub-slicing `s[start..end]`, `s[..end]`, `s[start..]`, and `s[..]` produces a new `[T]`
     by pointer offset and length subtraction without allocation, with bounds checks.
-  - `s.split_at(idx)` partitions a `mut [T]` into two provably disjoint mutable slices
-    `(mut [T], mut [T])` safe for concurrent use in `parallel:` blocks.
+  - `s.split_at(idx)` partitions a slice `[T]` into `([T], [T])` or a `mut [T]` into two
+    provably disjoint mutable slices `(mut [T], mut [T])` safe for concurrent use in
+    `parallel:` blocks.
+  - Built-in slice methods include `.len() -> u64`, `.index_of(val: T) -> Option[u64]`,
+    `.contains(val: T) -> bool`, `.as_bytes() -> [u8]` (for POD `T`), `.as_ptr() -> Ptr[T]`,
+    and on `mut [T]`: `.fill(val: T)`, `.copy_from(src: [T])`, `.as_mut_ptr() -> Ptr[T]`.
   - Table columns, fixed-size arrays `[T, N]`, and `Vec[T]` borrow as `[T]` via `[..]`
     (and `Vec[T]` / `[T, N]` also implicitly coerce to `[T]` at call sites, typed bindings,
     and `if`/`else` branches), and as `mut [T]` via `.as_mut_slice()` (requiring a `mut`
     binding; on table columns this acquires a read or write borrow on that column's access
     bit).
-  - *Block & strided block views:* For numeric scalar slices `[T]` / `mut [T]` and valid
-    block width `N`:
+  - *Block & strided block views:* For numeric scalar slices `[T]` / `mut [T]`, fixed-size
+    arrays `[T, L]`, `Vec[T]`, and `Table`/`view` columns with valid compile-time block width
+    `N` (integer literal or `const` identifier):
     - `s.blocks[N]()` / `s.blocks_mut[N]()` iterates over `s.len / N` contiguous `N`-element
       blocks with zero per-iteration bounds checks (ignoring any trailing `< N` elements).
     - `s.strided_blocks[N](off: u64, rows: u32, stride: u32)` and
@@ -446,10 +459,12 @@ BlockType :
     for `T ∈ {i32, u32, i64, u64, f32}`.
   - *Elementwise operations, casts, & scalar broadcast:* `Block[T, N]` values of identical type
     (and mixed `Block[T, N]` + scalar `T`, which implicitly broadcasts the scalar once per block
-    expression) support elementwise `+`, `-`, `*`, `/`, `+%`, `-%`, `*%`, `+|`, `-|`, `&`,
-    `|`, `^`, `<<`, `>>`, unary `-` and `~`, lane-wise methods `.fma(b, c)`, `.min(b)`,
-    `.max(b)`, `.abs()`, `.sqrt()`, and same-width lane-wise casts `.cast[U]()` (e.g.,
-    `f32 <-> i32/u32` and same-width signed/unsigned integer casts).
+    expression) support elementwise `+`, `-`, `*` for all numeric `T`; `/` for floating-point
+    `T` (integer SIMD division is intentionally disallowed); `+%`, `-%`, `*%`, `+|`, `-|`, `&`,
+    `|`, `^` for integer `T`; `<<`, `>>` for integer `T` with `Block[T, N]` on the left-hand
+    side; unary `-` and `~`, lane-wise methods `.fma(b, c)`, `.min(b)`, `.max(b)`, `.abs()`,
+    `.sqrt()`, and same-width lane-wise casts `.cast[U]()` (e.g., `f32 <-> i32/u32` and
+    same-width signed/unsigned integer casts).
   - *Comparisons, lane masks, & `select`:* Elementwise `==`, `!=`, `<`, `<=`, `>`, `>=` on
     `Block[T, N]` (with optional scalar broadcast) return a register-backed `BlockMask[N]` of
     matching lane width. Masks support `&`/`&&`, `|`/`||`, `^`, unary `!`/`~`, boolean
@@ -515,9 +530,13 @@ BlockType :
     implicitly borrows as `str` when passed to a `str` parameter) and as `[u8]` via
     `.as_bytes()`. Mutating a `String` while a `str` or `[u8]` borrow is live is a
     compile-time error.
-  - *Comparison & line iteration:* `str` and `String` support bytewise lexicographical
-    comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`) and zero-copy line iteration via
-    `loop line in s.lines():` (yielding `str` slices with trailing `\r` stripped).
+  - *Inspection, comparison, & iteration:* `str` and `String` support `.len() -> u64`,
+    `.is_empty() -> bool`, `.hash() -> u64`, `.cmp_ignore_ascii_case(other: str) -> i32`,
+    `.eq_ignore_ascii_case(other: str) -> bool`, `.as_ptr() -> Ptr[u8]`, sub-slicing
+    `s[lo..hi] -> str`, bytewise lexicographical comparison (`==`, `!=`, `<`, `<=`, `>`,
+    `>=`), Unicode scalar iteration via `loop ch in s.chars():` (yielding `u32`), and
+    zero-copy line iteration via `loop line in s.lines():` (yielding `str` slices with
+    trailing `\r` stripped). `String` additionally exposes `.cap() -> u64`.
 ]
 
 #rule("types.vec")[
@@ -527,10 +546,12 @@ BlockType :
   queues `Vec[Handle[T]]`) where SoA layout is unnecessary.
   - `Vec[T]` follows affine ownership and frees its backing buffer automatically on scope
     exit (`Drop`).
-  - `Vec[T]` supports `push(val)`, `pop() -> Option[T]`, `len() -> u64`, `clear()`,
-    `reserve(cap: u64)`, `resize(len: u64, val: T)` (which extends with copies of `val` or
-    truncates to `len`), and `sort_by(cmp: fn(T, T) -> bool)` (in-place sort using a
-    non-null comparator function pointer).
+  - `Vec[T]` supports `push(val)`, `pop() -> Option[T]`, `insert(idx: u64, val: T)`,
+    `remove(idx: u64) -> T`, `len() -> u64`, `index_of(val: T) -> Option[u64]`,
+    `contains(val: T) -> bool`, `clear()`, `reserve(cap: u64)`, `resize(len: u64, val: T)`
+    (which extends with copies of `val` or truncates to `len`), `sort_by(cmp: fn(T, T) -> bool)`
+    (in-place sort using a non-null comparator function pointer), `as_ptr() -> Ptr[T]`, and
+    `as_mut_ptr() -> Ptr[T]`.
   - `Vec[T]` borrows as a lexically scoped slice `[T]` via `[..]` (or sub-slicing
     `v[a..b]`, `v[..b]`, `v[a..]`, and implicit coercion at call sites, typed bindings, and
     `if`/`else` branches) and as `mut [T]` via `.as_mut_slice()` (requiring a `mut` binding);
@@ -548,13 +569,28 @@ BlockType :
 
 #rule("types.map")[
   `Map[K, V]` is a compiler built-in, owned hash map for associative lookups (e.g., widget
-  state caches, glyph atlases, asset tables).
-  - Key type `K` MUST be a hashable POD type (integers, `bool`, `flags`, `Handle[T]`,
-    `@simd` structs, or POD structs) or `String`.
-  - `Map[String, V]` supports transparent lookup with borrowed `str` keys (e.g.,
-    `m["panel"]` or `if v in m[key_slice]:`) without allocating a `String`.
-  - `Map[K, V]` follows affine ownership and frees its storage automatically on scope
-    exit (`Drop`). Lookup returns `Option[V]` (or a scoped borrow via `if v in m[k]:`).
+  state caches, glyph atlases, asset tables), backed by a cache-friendly Compact-Index +
+  Dense SoA layout (open-addressed `u8` H2 control tags + `u32` dense slot indices indexing
+  into contiguous dense key/value buffers and a contiguous string-key arena).
+  - Key type `K` and value type `V` MUST each be a `Copy` type (integers, `bool`, `flags`,
+    `Handle[T]`, `@simd` structs, POD structs) or `String`.
+  - `Map[String, V]` supports transparent lookup, membership test, removal, and insertion
+    with borrowed `str` keys (e.g., `m["panel"]`, `m.get(key_slice)`, `m.contains("panel")`)
+    without allocating a `String`.
+  - `Map[K, V]` follows affine ownership and frees its storage (including owned `String`
+    values) automatically on scope exit (`Drop`).
+  - Methods: `m.insert(k, v)`, `m.get(k)` / `m[k]` (returning `Option[V]` for `Copy` `V`,
+    or `Option[str]` borrowed from `m` for `Map[K, String]`), `m.contains(k) -> bool`,
+    `m.remove(k) -> bool`, and `m.len() -> u64`.
+]
+
+== Tuples #status("Core v1")
+
+#rule("types.tuple")[
+  A tuple type `(T1, T2, ...)` is an anonymous structural product type laid out in field
+  order with natural alignment. A tuple is `Copy` if and only if all of its element types
+  are `Copy`. Tuple elements are accessed by zero-based index (`t.0`, `t.1`) or via
+  multi-assignment / loop destructuring (`(a, b) = t`).
 ]
 
 == Function Pointers (`fn(...)`) #status("Core v1")
@@ -595,7 +631,9 @@ FnParamType :
   - Function pointer types CANNOT declare `from` return origins.
   - Calling a function pointer inside a `simd loop` or `@gpu` function is a compile-time error.
   - Function pointers are NOT permitted in `as_bytes` (preventing address disclosure in
-    `sandbox` builds) and CANNOT be cast to or from integers in safe code.
+    `sandbox` builds) and CANNOT be cast to or from integers (even inside `unsafe:`). In
+    the `native` profile inside an `unsafe:` block, a function pointer MAY be cast one-way
+    to `Ptr[void]` (`cb as Ptr[void]`) for C FFI interop.
   - `extern fn(...) -> Ret` is restricted to the `native` profile, accepts only C-ABI-compatible
     parameter and return types, is valid in `@repr(c)` structs and `extern:` signatures, and
     requires an `unsafe:` block to call. Plain `fn(...) -> Ret` is memory-safe in both

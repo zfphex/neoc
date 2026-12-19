@@ -327,21 +327,169 @@ pub extern "C" fn rt_vec_drop(v: *mut NeoVec, elem_size: u64) {
 }
 
 // ---------------------------------------------------------------------------
-// 2. Map[K, V] (Byte-keyed open-addressed hash map, supports POD & str keys)
+// 2. Map[K, V] (Compact-Index + Dense SoA hash map; supports POD & String keys/values)
 // ---------------------------------------------------------------------------
+
+const MAP_FLAG_KEY_STRING: u64 = 1;
+const MAP_FLAG_VAL_STRING: u64 = 2;
+
+const CTRL_EMPTY: u8 = 0x00;
+const CTRL_DELETED: u8 = 0x01;
+
+#[inline]
+fn map_hash_bytes(bytes: &[u8]) -> u64 {
+    // FNV-1a 64-bit followed by Murmur3 finalizer avalanche for strong H1/H2 separation.
+    let mut h: u64 = 0xcbf29ce484222325;
+    for &b in bytes {
+        h ^= b as u64;
+        h = h.wrapping_mul(0x100000001b3);
+    }
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h ^= h >> 33;
+    h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
+    h ^ (h >> 33)
+}
+
+#[inline]
+fn map_h2(hash: u64) -> u8 {
+    0x80 | ((hash >> 57) as u8 & 0x7F)
+}
+
+#[inline]
+unsafe fn map_key_slice<'a>(key_ptr: *const u8, key_size: usize, key_is_string: bool) -> &'a [u8] {
+    unsafe {
+        if key_is_string {
+            // Both `str` ({ ptr, len }) and `String`/`NeoVec` ({ ptr, len, cap }) have ptr@0, len@8.
+            let p = *(key_ptr as *const *const u8);
+            let len = *(key_ptr.add(8) as *const u64) as usize;
+            if len == 0 || p.is_null() {
+                &[]
+            } else {
+                std::slice::from_raw_parts(p, len)
+            }
+        } else {
+            std::slice::from_raw_parts(key_ptr, key_size)
+        }
+    }
+}
 
 struct NeoMapImpl {
     key_size: usize,
     val_size: usize,
-    entries: rustc_hash::FxHashMap<Vec<u8>, Vec<u8>>,
+    key_is_string: bool,
+    val_is_string: bool,
+    // Open-addressed hash index (power-of-two capacity when non-empty):
+    ctrl: Vec<u8>,
+    slots: Vec<u32>,
+    tombstones: usize,
+    len: usize,
+    // Dense SoA key storage:
+    keys: Vec<u8>,               // used when !key_is_string (len * key_size)
+    str_arena: Vec<u8>,          // used when key_is_string
+    str_spans: Vec<(u32, u32)>,  // used when key_is_string (offset, len) per dense entry
+    // Dense SoA value storage (len * val_size):
+    vals: Vec<u8>,
+}
+
+impl NeoMapImpl {
+    #[inline]
+    fn dense_key_bytes(&self, dense_idx: usize) -> &[u8] {
+        if self.key_is_string {
+            let (off, len) = self.str_spans[dense_idx];
+            &self.str_arena[off as usize..(off as usize + len as usize)]
+        } else {
+            let start = dense_idx * self.key_size;
+            &self.keys[start..start + self.key_size]
+        }
+    }
+
+    fn find_bucket(&self, key: &[u8], hash: u64) -> Option<usize> {
+        let cap = self.ctrl.len();
+        if cap == 0 {
+            return None;
+        }
+        let mask = cap - 1;
+        let tag = map_h2(hash);
+        let mut idx = (hash as usize) & mask;
+        let mut step = 1usize;
+        loop {
+            let c = self.ctrl[idx];
+            if c == CTRL_EMPTY {
+                return None;
+            }
+            if c == tag {
+                let dense = self.slots[idx] as usize;
+                if self.dense_key_bytes(dense) == key {
+                    return Some(idx);
+                }
+            }
+            idx = (idx + step) & mask;
+            step += 1;
+        }
+    }
+
+    fn rehash(&mut self, new_cap: usize) {
+        let new_cap = new_cap.max(16).next_power_of_two();
+        let mask = new_cap - 1;
+        let mut new_ctrl = vec![CTRL_EMPTY; new_cap];
+        let mut new_slots = vec![0u32; new_cap];
+        for dense in 0..self.len {
+            let kb = self.dense_key_bytes(dense);
+            let h = map_hash_bytes(kb);
+            let tag = map_h2(h);
+            let mut idx = (h as usize) & mask;
+            let mut step = 1usize;
+            while new_ctrl[idx] != CTRL_EMPTY {
+                idx = (idx + step) & mask;
+                step += 1;
+            }
+            new_ctrl[idx] = tag;
+            new_slots[idx] = dense as u32;
+        }
+        self.ctrl = new_ctrl;
+        self.slots = new_slots;
+        self.tombstones = 0;
+    }
+
+    fn ensure_capacity_for_insert(&mut self) {
+        let cap = self.ctrl.len();
+        if cap == 0 {
+            self.rehash(16);
+        } else if (self.len + self.tombstones + 1) * 8 >= cap * 7 {
+            let target = if (self.len + 1) * 2 > cap { cap * 2 } else { cap };
+            self.rehash(target);
+        }
+    }
+}
+
+impl Drop for NeoMapImpl {
+    fn drop(&mut self) {
+        if self.val_is_string {
+            for dense in 0..self.len {
+                let off = dense * self.val_size;
+                let ptr = unsafe { self.vals.as_mut_ptr().add(off) as *mut NeoVec };
+                rt_vec_drop(ptr, 1);
+            }
+        }
+    }
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_map_new(key_size: u64, val_size: u64) -> *mut u8 {
+pub extern "C" fn rt_map_new(key_size: u64, val_size: u64, flags: u64) -> *mut u8 {
     let m = Box::new(NeoMapImpl {
-        key_size: key_size as usize,
-        val_size: val_size as usize,
-        entries: rustc_hash::FxHashMap::default(),
+        key_size: (key_size as usize).max(1),
+        val_size: (val_size as usize).max(1),
+        key_is_string: (flags & MAP_FLAG_KEY_STRING) != 0,
+        val_is_string: (flags & MAP_FLAG_VAL_STRING) != 0,
+        ctrl: Vec::new(),
+        slots: Vec::new(),
+        tombstones: 0,
+        len: 0,
+        keys: Vec::new(),
+        str_arena: Vec::new(),
+        str_spans: Vec::new(),
+        vals: Vec::new(),
     });
     Box::into_raw(m) as *mut u8
 }
@@ -350,9 +498,47 @@ pub extern "C" fn rt_map_new(key_size: u64, val_size: u64) -> *mut u8 {
 pub extern "C" fn rt_map_insert(map: *mut u8, key_ptr: *const u8, val_ptr: *const u8) {
     unsafe {
         let m = &mut *(map as *mut NeoMapImpl);
-        let k = std::slice::from_raw_parts(key_ptr, m.key_size).to_vec();
-        let v = std::slice::from_raw_parts(val_ptr, m.val_size).to_vec();
-        m.entries.insert(k, v);
+        let key = map_key_slice(key_ptr, m.key_size, m.key_is_string);
+        let hash = map_hash_bytes(key);
+        if let Some(bucket) = m.find_bucket(key, hash) {
+            let dense = m.slots[bucket] as usize;
+            let voff = dense * m.val_size;
+            if m.val_is_string {
+                rt_vec_drop(m.vals.as_mut_ptr().add(voff) as *mut NeoVec, 1);
+            }
+            std::ptr::copy_nonoverlapping(val_ptr, m.vals.as_mut_ptr().add(voff), m.val_size);
+            return;
+        }
+        m.ensure_capacity_for_insert();
+        let cap = m.ctrl.len();
+        let mask = cap - 1;
+        let tag = map_h2(hash);
+        let mut idx = (hash as usize) & mask;
+        let mut step = 1usize;
+        loop {
+            let c = m.ctrl[idx];
+            if c == CTRL_EMPTY || c == CTRL_DELETED {
+                if c == CTRL_DELETED {
+                    m.tombstones -= 1;
+                }
+                let dense = m.len;
+                if m.key_is_string {
+                    let off = m.str_arena.len() as u32;
+                    m.str_arena.extend_from_slice(key);
+                    m.str_spans.push((off, key.len() as u32));
+                } else {
+                    m.keys.extend_from_slice(key);
+                }
+                let vbytes = std::slice::from_raw_parts(val_ptr, m.val_size);
+                m.vals.extend_from_slice(vbytes);
+                m.ctrl[idx] = tag;
+                m.slots[idx] = dense as u32;
+                m.len += 1;
+                return;
+            }
+            idx = (idx + step) & mask;
+            step += 1;
+        }
     }
 }
 
@@ -360,9 +546,19 @@ pub extern "C" fn rt_map_insert(map: *mut u8, key_ptr: *const u8, val_ptr: *cons
 pub extern "C" fn rt_map_get(map: *mut u8, key_ptr: *const u8, out_val: *mut u8) -> u8 {
     unsafe {
         let m = &*(map as *const NeoMapImpl);
-        let k = std::slice::from_raw_parts(key_ptr, m.key_size);
-        if let Some(v) = m.entries.get(k) {
-            std::ptr::copy_nonoverlapping(v.as_ptr(), out_val, m.val_size);
+        let key = map_key_slice(key_ptr, m.key_size, m.key_is_string);
+        let hash = map_hash_bytes(key);
+        if let Some(bucket) = m.find_bucket(key, hash) {
+            let dense = m.slots[bucket] as usize;
+            let voff = dense * m.val_size;
+            if m.val_is_string {
+                // Return borrowed `str` ({ ptr, len }, 16 bytes) pointing into the owned NeoVec.
+                let nv = &*(m.vals.as_ptr().add(voff) as *const NeoVec);
+                *(out_val as *mut *const u8) = nv.ptr as *const u8;
+                *(out_val.add(8) as *mut u64) = nv.len;
+            } else {
+                std::ptr::copy_nonoverlapping(m.vals.as_ptr().add(voff), out_val, m.val_size);
+            }
             1
         } else {
             0
@@ -374,8 +570,9 @@ pub extern "C" fn rt_map_get(map: *mut u8, key_ptr: *const u8, out_val: *mut u8)
 pub extern "C" fn rt_map_contains(map: *mut u8, key_ptr: *const u8) -> u8 {
     unsafe {
         let m = &*(map as *const NeoMapImpl);
-        let k = std::slice::from_raw_parts(key_ptr, m.key_size);
-        m.entries.contains_key(k) as u8
+        let key = map_key_slice(key_ptr, m.key_size, m.key_is_string);
+        let hash = map_hash_bytes(key);
+        m.find_bucket(key, hash).is_some() as u8
     }
 }
 
@@ -383,8 +580,57 @@ pub extern "C" fn rt_map_contains(map: *mut u8, key_ptr: *const u8) -> u8 {
 pub extern "C" fn rt_map_remove(map: *mut u8, key_ptr: *const u8) -> u8 {
     unsafe {
         let m = &mut *(map as *mut NeoMapImpl);
-        let k = std::slice::from_raw_parts(key_ptr, m.key_size);
-        m.entries.remove(k).is_some() as u8
+        let key = map_key_slice(key_ptr, m.key_size, m.key_is_string);
+        let hash = map_hash_bytes(key);
+        let Some(bucket) = m.find_bucket(key, hash) else {
+            return 0;
+        };
+        let dense = m.slots[bucket] as usize;
+        let last = m.len - 1;
+        m.ctrl[bucket] = CTRL_DELETED;
+        m.tombstones += 1;
+
+        if m.val_is_string {
+            rt_vec_drop(m.vals.as_mut_ptr().add(dense * m.val_size) as *mut NeoVec, 1);
+        }
+
+        if dense != last {
+            // Update hash index bucket for the moved `last` dense entry.
+            let last_hash = map_hash_bytes(m.dense_key_bytes(last));
+            if let Some(last_bucket) = m.find_bucket(m.dense_key_bytes(last), last_hash) {
+                m.slots[last_bucket] = dense as u32;
+            }
+            if m.key_is_string {
+                m.str_spans[dense] = m.str_spans[last];
+            } else {
+                let dst = dense * m.key_size;
+                let src = last * m.key_size;
+                std::ptr::copy_nonoverlapping(
+                    m.keys.as_ptr().add(src),
+                    m.keys.as_mut_ptr().add(dst),
+                    m.key_size,
+                );
+            }
+            let vdst = dense * m.val_size;
+            let vsrc = last * m.val_size;
+            std::ptr::copy_nonoverlapping(
+                m.vals.as_ptr().add(vsrc),
+                m.vals.as_mut_ptr().add(vdst),
+                m.val_size,
+            );
+        }
+
+        m.len -= 1;
+        if m.key_is_string {
+            m.str_spans.pop();
+            if m.len == 0 {
+                m.str_arena.clear();
+            }
+        } else {
+            m.keys.truncate(m.len * m.key_size);
+        }
+        m.vals.truncate(m.len * m.val_size);
+        1
     }
 }
 
@@ -392,7 +638,7 @@ pub extern "C" fn rt_map_remove(map: *mut u8, key_ptr: *const u8) -> u8 {
 pub extern "C" fn rt_map_len(map: *mut u8) -> u64 {
     unsafe {
         let m = &*(map as *const NeoMapImpl);
-        m.entries.len() as u64
+        m.len as u64
     }
 }
 

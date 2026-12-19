@@ -44,6 +44,7 @@ impl TypeId {
     pub const NEVER: Self = Self(15);
     pub const STRING: Self = Self(16);
     pub const ORDERING: Self = Self(17);
+    pub const UTF8_ERROR: Self = Self(18);
 
     #[inline]
     pub const fn is_signed_int(self) -> bool {
@@ -148,6 +149,7 @@ pub enum TypeKind {
     TripleWriter(TypeId),
     TripleReader(TypeId),
     Ordering,
+    Utf8Error,
     Ptr(TypeId),
     GpuPtr { elem: TypeId, is_rw: bool },
     GpuSlice { elem: TypeId, is_rw: bool },
@@ -433,7 +435,7 @@ impl ProgramIndex {
         let mut type_by_name = FxHashMap::default();
         let target_simd_bytes = target_simd_bytes.max(16);
 
-        let builtins: [(&str, u32, u32, bool, TypeKind); 18] = [
+        let builtins: [(&str, u32, u32, bool, TypeKind); 19] = [
             ("void", 0, 1, true, TypeKind::Primitive),
             ("bool", 1, 1, true, TypeKind::Primitive),
             ("i8", 1, 1, true, TypeKind::Primitive),
@@ -452,6 +454,7 @@ impl ProgramIndex {
             ("<never>", 0, 1, true, TypeKind::Never),
             ("String", 24, 8, false, TypeKind::String),
             ("Ordering", 1, 1, true, TypeKind::Ordering),
+            ("Utf8Error", 4, 4, true, TypeKind::Utf8Error),
         ];
 
         for (i, (name, size, align, is_copy, kind)) in builtins.into_iter().enumerate() {
@@ -463,7 +466,7 @@ impl ProgramIndex {
                 is_copy,
                 kind,
             });
-            if i < 14 || i == 16 || i == 17 {
+            if i != 14 && i != 15 {
                 type_by_name.insert(sym, TypeId(i as u32));
             }
         }
@@ -611,7 +614,7 @@ impl ProgramIndex {
         self.type_by_name
             .get(&sym)
             .copied()
-            .filter(|t| t.0 <= TypeId::ORDERING.0)
+            .filter(|t| t.0 <= TypeId::UTF8_ERROR.0)
     }
 
     pub fn resolve_qualified_type(
@@ -740,6 +743,7 @@ impl ProgramIndex {
             | TypeKind::Region
             | TypeKind::String
             | TypeKind::Ordering
+            | TypeKind::Utf8Error
             | TypeKind::Struct(_)
             | TypeKind::Enum(_)
             | TypeKind::Flags(_)
@@ -1112,7 +1116,8 @@ impl ProgramIndex {
             | TypeKind::RingTx(_)
             | TypeKind::RingRx(_)
             | TypeKind::TripleWriter(_)
-            | TypeKind::TripleReader(_) => Some(ty),
+            | TypeKind::TripleReader(_)
+            | TypeKind::FnPtr(_) => Some(ty),
             TypeKind::Struct(nsm) => {
                 for nf in &nsm.fields {
                     if nf.default_val.is_none() {
@@ -1145,6 +1150,7 @@ impl ProgramIndex {
             || ty == TypeId::VOID
             || ty == TypeId::REGION
             || ty == TypeId::ORDERING
+            || ty == TypeId::UTF8_ERROR
         {
             return true;
         }
@@ -2111,11 +2117,29 @@ impl ProgramIndex {
         let tid = self
             .resolve_type_in_file(e.span.file, e.name)
             .unwrap_or(TypeId::ERROR);
-        let repr_ty = e
-            .repr_ty
-            .as_ref()
-            .map(|tr| self.resolve_type_ref(tr, diags))
-            .unwrap_or(TypeId::I32);
+        let has_payload = e.variants.iter().any(|v| !v.payload.is_empty());
+        let repr_ty = if let Some(tr) = e.repr_ty.as_ref() {
+            let rt = self.resolve_type_ref(tr, diags);
+            if has_payload {
+                diags.error(
+                    tr.span,
+                    "types.enum.repr",
+                    "explicit underlying integer type is only permitted on fieldless enums",
+                );
+                TypeId::I32
+            } else if rt != TypeId::ERROR && !rt.is_int() {
+                diags.error(
+                    tr.span,
+                    "types.enum.repr",
+                    "enum underlying type must be a primitive integer type",
+                );
+                TypeId::I32
+            } else {
+                rt
+            }
+        } else {
+            TypeId::I32
+        };
         let any_explicit = e.variants.iter().any(|v| v.explicit_value_span.is_some());
         let all_explicit = e.variants.iter().all(|v| v.explicit_value_span.is_some());
         if any_explicit && !all_explicit {
@@ -2125,7 +2149,6 @@ impl ProgramIndex {
                 "if any enum variant has an explicit `= Expr` discriminant, every variant must specify one",
             );
         }
-        let has_payload = e.variants.iter().any(|v| !v.payload.is_empty());
         if any_explicit && has_payload {
             diags.error(
                 e.span,
@@ -2233,11 +2256,21 @@ impl ProgramIndex {
         let tid = self
             .resolve_type_in_file(f.span.file, f.name)
             .unwrap_or(TypeId::ERROR);
-        let repr_ty = f
-            .repr_ty
-            .as_ref()
-            .map(|tr| self.resolve_type_ref(tr, diags))
-            .unwrap_or(TypeId::I32);
+        let repr_ty = if let Some(tr) = f.repr_ty.as_ref() {
+            let rt = self.resolve_type_ref(tr, diags);
+            if rt != TypeId::ERROR && !rt.is_int() {
+                diags.error(
+                    tr.span,
+                    "types.flags.values",
+                    "flags underlying type must be a primitive integer type",
+                );
+                TypeId::I32
+            } else {
+                rt
+            }
+        } else {
+            TypeId::I32
+        };
         let mut variants = Vec::with_capacity(f.variants.len());
         let mut prev_vals: FxHashMap<SymId, ConstVal> = FxHashMap::default();
         let mut next_bit = 0u32;
@@ -3339,28 +3372,28 @@ impl ProgramIndex {
                         return TypeId::ERROR;
                     };
                     let mut total_sz = 0u32;
-                    let valid_struct = match &self.type_meta(elem).kind {
-                        TypeKind::Struct(sm)
-                            if (2..=4).contains(&sm.fields.len())
-                                && sm.fields.iter().all(|f| f.ty.is_numeric()) =>
-                        {
-                            for f in &sm.fields {
-                                let fsz = self.type_meta(f.ty).size;
-                                if lanes * fsz > 64 {
-                                    total_sz = 0;
-                                    break;
+                    let elem_meta = self.type_meta(elem);
+                    let valid_struct = elem_meta.is_copy
+                        && match &elem_meta.kind {
+                            TypeKind::Struct(sm)
+                                if sm.drop_fn.is_none()
+                                    && (2..=4).contains(&sm.fields.len())
+                                    && sm.fields.iter().all(|f| f.ty.is_numeric())
+                                    && sm.fields.iter().all(|f| f.ty == sm.fields[0].ty) =>
+                            {
+                                let fsz = self.type_meta(sm.fields[0].ty).size;
+                                if lanes * fsz <= 64 {
+                                    total_sz = (sm.fields.len() as u32) * lanes * fsz;
                                 }
-                                total_sz += lanes * fsz;
+                                total_sz > 0
                             }
-                            total_sz > 0
-                        }
-                        _ => false,
-                    };
+                            _ => false,
+                        };
                     if elem != TypeId::ERROR && !valid_struct {
                         diags.error(
                             tr.span,
                             "types.simd.soa",
-                            "`Soa[T, N]` requires a POD struct `T` with 2..=4 numeric scalar fields (each channel <= 64 bytes)",
+                            "`Soa[T, N]` requires a POD struct `T` with 2..=4 homogeneous numeric scalar fields (each channel <= 64 bytes)",
                         );
                         return TypeId::ERROR;
                     }
@@ -3483,13 +3516,17 @@ impl ProgramIndex {
                                 "types.slice.scope",
                                 "lexically borrowed slice `[T]` cannot be stored in `Map[K, V]`",
                             );
-                        } else if (arg_tids[0] != TypeId::ERROR && !self.type_meta(arg_tids[0]).is_copy)
-                            || (arg_tids[1] != TypeId::ERROR && !self.type_meta(arg_tids[1]).is_copy)
+                        } else if (arg_tids[0] != TypeId::ERROR
+                            && arg_tids[0] != TypeId::STRING
+                            && !self.type_meta(arg_tids[0]).is_copy)
+                            || (arg_tids[1] != TypeId::ERROR
+                                && arg_tids[1] != TypeId::STRING
+                                && !self.type_meta(arg_tids[1]).is_copy)
                         {
                             diags.error(
                                 tr.span,
                                 "mem.own.affine",
-                                "`Map[K, V]` requires `Copy` key and value types",
+                                "`Map[K, V]` requires `Copy` or `String` key and value types",
                             );
                         }
                         let k = CompositeKey::Map(arg_tids[0], arg_tids[1]);
@@ -4112,7 +4149,12 @@ fn eval_const_expr_inner<I: SymInterner>(
             if expected.is_some_and(|t| t.is_float()) {
                 Some((expected.unwrap(), ConstVal::Float(*v as f64)))
             } else {
-                Some((expected.unwrap_or(TypeId::I32), ConstVal::Int(*v as i64)))
+                let default_ty = if *v >= i32::MIN as i128 && *v <= i32::MAX as i128 {
+                    TypeId::I32
+                } else {
+                    TypeId::I64
+                };
+                Some((expected.unwrap_or(default_ty), ConstVal::Int(*v as i64)))
             }
         }
         ExprKind::Float(v) => Some((expected.unwrap_or(TypeId::F64), ConstVal::Float(*v))),
@@ -8055,28 +8097,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return TypeId::ERROR;
                     };
                     let mut total_sz = 0u32;
-                    let valid_struct = match &self.tmeta(elem).kind {
-                        TypeKind::Struct(sm)
-                            if (2..=4).contains(&sm.fields.len())
-                                && sm.fields.iter().all(|f| f.ty.is_numeric()) =>
-                        {
-                            for f in &sm.fields {
-                                let fsz = self.tmeta(f.ty).size;
-                                if lanes * fsz > 64 {
-                                    total_sz = 0;
-                                    break;
+                    let elem_meta = self.tmeta(elem);
+                    let valid_struct = elem_meta.is_copy
+                        && match &elem_meta.kind {
+                            TypeKind::Struct(sm)
+                                if sm.drop_fn.is_none()
+                                    && (2..=4).contains(&sm.fields.len())
+                                    && sm.fields.iter().all(|f| f.ty.is_numeric())
+                                    && sm.fields.iter().all(|f| f.ty == sm.fields[0].ty) =>
+                            {
+                                let fsz = self.tmeta(sm.fields[0].ty).size;
+                                if lanes * fsz <= 64 {
+                                    total_sz = (sm.fields.len() as u32) * lanes * fsz;
                                 }
-                                total_sz += lanes * fsz;
+                                total_sz > 0
                             }
-                            total_sz > 0
-                        }
-                        _ => false,
-                    };
+                            _ => false,
+                        };
                     if elem != TypeId::ERROR && !valid_struct {
                         self.diags.error(
                             tr.span,
                             "types.simd.soa",
-                            "`Soa[T, N]` requires a POD struct `T` with 2..=4 numeric scalar fields (each channel <= 64 bytes)",
+                            "`Soa[T, N]` requires a POD struct `T` with 2..=4 homogeneous numeric scalar fields (each channel <= 64 bytes)",
                         );
                         return TypeId::ERROR;
                     }
@@ -8156,13 +8198,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         {
                             return t;
                         }
-                        if (arg_tids[0] != TypeId::ERROR && !self.tmeta(arg_tids[0]).is_copy)
-                            || (arg_tids[1] != TypeId::ERROR && !self.tmeta(arg_tids[1]).is_copy)
+                        if (arg_tids[0] != TypeId::ERROR
+                            && arg_tids[0] != TypeId::STRING
+                            && !self.tmeta(arg_tids[0]).is_copy)
+                            || (arg_tids[1] != TypeId::ERROR
+                                && arg_tids[1] != TypeId::STRING
+                                && !self.tmeta(arg_tids[1]).is_copy)
                         {
                             self.diags.error(
                                 tr.span,
                                 "mem.own.affine",
-                                "`Map[K, V]` requires `Copy` key and value types",
+                                "`Map[K, V]` requires `Copy` or `String` key and value types",
                             );
                         }
                         self.intern_local_type(TypeKind::Map(arg_tids[0], arg_tids[1]), 8, 8, false)
@@ -11831,6 +11877,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 }
                                 self.intern_local_option(tm.row_ty)
                             }
+                        } else if let TypeKind::Map(key_ty, val_ty) = self.tmeta(bty).kind {
+                            let expected_key = if key_ty == TypeId::STRING {
+                                None
+                            } else {
+                                Some(key_ty)
+                            };
+                            let kt = self.check_expr(*idx, expected_key);
+                            let key_ok = if key_ty == TypeId::STRING {
+                                kt == TypeId::STRING || kt == TypeId::STR || kt == TypeId::ERROR
+                            } else {
+                                self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
+                            };
+                            if !key_ok {
+                                self.diags.error(
+                                    span,
+                                    "types.map",
+                                    "`Map` index key type does not match map key type",
+                                );
+                            }
+                            let ret_inner = if val_ty == TypeId::STRING {
+                                TypeId::STR
+                            } else {
+                                val_ty
+                            };
+                            self.intern_local_option(ret_inner)
                         } else if matches!(self.tmeta(bty).kind, TypeKind::View(_)) {
                             self.check_expr(*idx, None);
                             self.diags.error(
@@ -13410,6 +13481,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let rty = self.check_expr(recv, None);
                 let n_val = match self.ast.expr(n_expr).kind {
                     ExprKind::Int(v) if v > 0 && v <= 256 => v as u32,
+                    ExprKind::Ident(sym) => match self.index.consts.get(&sym) {
+                        Some((_, ConstVal::Int(v))) if *v > 0 && *v <= 256 => *v as u32,
+                        _ => 0,
+                    },
                     _ => 0,
                 };
                 let recv_local_mut = self
@@ -13576,7 +13651,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.out.call_targets[eid.0 as usize] =
                             ResolvedCall::StringStatic(StringOp::FromUtf8);
                         return self.intern_local_type(
-                            TypeKind::Result(TypeId::STRING, TypeId::I32),
+                            TypeKind::Result(TypeId::STRING, TypeId::UTF8_ERROR),
                             32,
                             8,
                             false,
@@ -14466,9 +14541,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         };
                         self.out.call_targets[eid.0 as usize] = call;
                         if self.check_builtin_arity(span, recv_ty, "insert", 2, arg_list.len(), call) {
-                            self.check_expr(arg_list[0].expr, Some(key_ty));
-                            self.consume_expr(arg_list[0].expr);
-                            self.check_expr(arg_list[1].expr, Some(val_ty));
+                            let expected_key = if key_ty == TypeId::STRING { None } else { Some(key_ty) };
+                            let kt = self.check_expr(arg_list[0].expr, expected_key);
+                            let key_ok = if key_ty == TypeId::STRING {
+                                kt == TypeId::STRING || kt == TypeId::STR || kt == TypeId::ERROR
+                            } else {
+                                self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
+                            };
+                            if !key_ok {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.map",
+                                    "`Map.insert` key type does not match map key type",
+                                );
+                            }
+                            if kt == TypeId::STRING {
+                                self.consume_expr(arg_list[0].expr);
+                            }
+                            let vt = self.check_expr(arg_list[1].expr, Some(val_ty));
+                            if !self.types_compatible(vt, val_ty) && vt != TypeId::ERROR {
+                                self.diags.error(
+                                    arg_list[1].span,
+                                    "types.map",
+                                    "`Map.insert` value type does not match map value type",
+                                );
+                            }
                             self.consume_expr(arg_list[1].expr);
                         }
                         return TypeId::VOID;
@@ -14482,9 +14579,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         };
                         self.out.call_targets[eid.0 as usize] = call;
                         if self.check_builtin_arity(span, recv_ty, "get", 1, arg_list.len(), call) {
-                            self.check_expr(arg_list[0].expr, Some(key_ty));
+                            let expected_key = if key_ty == TypeId::STRING { None } else { Some(key_ty) };
+                            let kt = self.check_expr(arg_list[0].expr, expected_key);
+                            let key_ok = if key_ty == TypeId::STRING {
+                                kt == TypeId::STRING || kt == TypeId::STR || kt == TypeId::ERROR
+                            } else {
+                                self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
+                            };
+                            if !key_ok {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.map",
+                                    "`Map.get` key type does not match map key type",
+                                );
+                            }
                         }
-                        return self.intern_local_option(val_ty);
+                        let ret_inner = if val_ty == TypeId::STRING { TypeId::STR } else { val_ty };
+                        return self.intern_local_option(ret_inner);
                     }
                     "contains" => {
                         let call = ResolvedCall::MapMethod {
@@ -14495,7 +14606,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         };
                         self.out.call_targets[eid.0 as usize] = call;
                         if self.check_builtin_arity(span, recv_ty, "contains", 1, arg_list.len(), call) {
-                            self.check_expr(arg_list[0].expr, Some(key_ty));
+                            let expected_key = if key_ty == TypeId::STRING { None } else { Some(key_ty) };
+                            let kt = self.check_expr(arg_list[0].expr, expected_key);
+                            let key_ok = if key_ty == TypeId::STRING {
+                                kt == TypeId::STRING || kt == TypeId::STR || kt == TypeId::ERROR
+                            } else {
+                                self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
+                            };
+                            if !key_ok {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.map",
+                                    "`Map.contains` key type does not match map key type",
+                                );
+                            }
                         }
                         return TypeId::BOOL;
                     }
@@ -14508,7 +14632,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         };
                         self.out.call_targets[eid.0 as usize] = call;
                         if self.check_builtin_arity(span, recv_ty, "remove", 1, arg_list.len(), call) {
-                            self.check_expr(arg_list[0].expr, Some(key_ty));
+                            let expected_key = if key_ty == TypeId::STRING { None } else { Some(key_ty) };
+                            let kt = self.check_expr(arg_list[0].expr, expected_key);
+                            let key_ok = if key_ty == TypeId::STRING {
+                                kt == TypeId::STRING || kt == TypeId::STR || kt == TypeId::ERROR
+                            } else {
+                                self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
+                            };
+                            if !key_ok {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.map",
+                                    "`Map.remove` key type does not match map key type",
+                                );
+                            }
                         }
                         return TypeId::BOOL;
                     }

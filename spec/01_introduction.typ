@@ -67,11 +67,12 @@ Rust Reference:
 
 #rule("intro.compile.two-phase")[
   A Neolang translation unit is compiled in two lightweight phases (a "1.5-pass" architecture):
-  1. *Pass 1 (Declaration & Layout Scan):* Scans all top-level declarations (`struct`, `enum`,
-     `flags`, `view`, `const`, and `fn` signatures) into a
-     read-only symbol and layout table. Function bodies are captured as lazy token spans
-     (`LazyTokens`) without constructing a persistent AST.
-  2. *Pass 1.5 (Parallel Body Compilation):* Each function body is
+  1. *Pass 1 (Declaration & Layout Scan):* Scans all top-level declarations (`use`, `struct`,
+     `enum`, `flags`, `type`, `view`, `const`, `extern`, `static_assert`, `@` attributes,
+     and `fn` signatures) into a read-only symbol and layout table. Function bodies are
+     skipped at the raw byte level and recorded as source spans (`body_span`) without
+     lexing or constructing a persistent AST.
+  2. *Pass 1.5 (Parallel Body Compilation):* Each function body is lexed and
      parsed into a reusable scratch arena, type-checked, and lowered directly to native
      machine code (or JIT buffer) in parallel across worker threads.
 ]

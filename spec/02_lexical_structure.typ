@@ -10,8 +10,8 @@
 ]
 
 #rule("lex.newline")[
-  Line endings are `\n` (LF) or `\r\n` (CRLF). A logical line ends at a `NEWLINE` token
-  unless inside unclosed delimiters `( )`, `[ ]`, or `{ }`.
+  Line endings are `\n` (LF), `\r\n` (CRLF), or standalone `\r` (CR). A logical line ends
+  at a `NEWLINE` token unless inside unclosed delimiters `( )`, `[ ]`, or `{ }`.
 ]
 
 == Off-Side Indentation
@@ -24,9 +24,10 @@ Block :
 ]
 
 #rule("lex.indent.stack")[
-  The lexer maintains a dynamically sized indentation stack initialized to `[0]`. At the
-  start of each non-empty, non-comment logical line (when delimiter nesting depth is
-  zero):
+  The lexer maintains a dynamically sized indentation stack initialized to `[0]`. Leading
+  indentation is measured in columns where each space adds 1 column and each horizontal tab
+  (`\t`) adds 4 columns. At the start of each non-empty, non-comment logical line (when
+  delimiter nesting depth is zero):
   - If the leading column count exceeds the top of the stack, it is pushed and one
     `INDENT` token is emitted.
   - If it equals the top of the stack, no layout token is emitted.
@@ -86,10 +87,14 @@ Identifier :
 
 #rule("lex.ident")[
   An identifier begins with an ASCII letter or underscore `_` followed by zero or more
-  ASCII letters, digits, or underscores, and MUST NOT be a reserved keyword (except in
-  method/member position immediately following `.` for built-in methods such as `.set`,
-  `.spawn`, and `.from`). A lone `_` is tokenized as `Underscore` and serves as a wildcard
-  pattern or discarded assignment target.
+  ASCII letters, digits, or underscores, and MUST NOT be a reserved keyword, except in the
+  following syntactic positions:
+  - Immediately following `.` for built-in methods and member access (`.spawn`, `.set`,
+    `.from`, `.in`, `.where`, `.profile`, `.match`).
+  - Immediately following `@` as an attribute name (any reserved keyword is permitted).
+  - Inside attribute argument lists where `with` is accepted (e.g. `@requires(with)`).
+  `static_assert` is a contextual keyword recognized at top-level column 0. A lone `_` is
+  tokenized as `Underscore` and serves as a wildcard pattern or discarded assignment target.
 ]
 
 == Keywords
@@ -129,12 +134,12 @@ Literal :
 
 IntLiteral :
       [0-9] [0-9_]*
-    | "0x" [0-9a-fA-F_]+
-    | "0b" [01_]+
-    | "0o" [0-7_]+
+    | ("0x" | "0X") [0-9a-fA-F_]* [0-9a-fA-F] [0-9a-fA-F_]*
+    | ("0b" | "0B") [01_]* [01] [01_]*
+    | ("0o" | "0O") [0-7_]* [0-7] [0-7_]*
 
 FloatLiteral :
-    [0-9] [0-9_]* "." [0-9] [0-9_]* ([eE] [+-]? [0-9_]+)?
+    [0-9] [0-9_]* "." [0-9] [0-9_]* ([eE] [+-]? [0-9_]* [0-9] [0-9_]*)?
 
 StringLiteral :
       '"' ( EscapeSeq | [^"\\\n] )* '"'
@@ -145,8 +150,12 @@ EscapeSeq :
     | '\x' [0-7] [0-9a-fA-F]
     | '\u{' [0-9a-fA-F]{1,6} '}'
 
+ByteEscape :
+      '\n' | '\r' | '\t' | '\0' | '\\' | "\'" | '\"'
+    | '\x' [0-9a-fA-F] [0-9a-fA-F]
+
 ByteLiteral :
-    "'" ( ByteEscape | [\x00-\x7F] ) "'"
+    "'" ( ByteEscape | ([\x00-\x7F] - ['\\\n]) ) "'"
 
 BoolLiteral :
     "true" | "false"
@@ -157,7 +166,7 @@ BoolLiteral :
   Integer literals are parsed up to 128-bit precision (`i128` in the AST) and typed via
   contextual inference, defaulting to `i32` (or `i64` if out of `i32` range). When an
   integer literal appears in a float-typed context (e.g., `mut x: f32 = 0` or
-  `draw_offset(42)`), it is contextually typed as that float type if representable.
+  `draw_offset(42)`), it is contextually typed and converted to that float type.
 ]
 
 #rule("lex.lit.float")[
@@ -171,16 +180,21 @@ BoolLiteral :
 
 #rule("lex.lit.str")[
   Double-quoted string literals (`"..."`) are single-line UTF-8 strings supporting escape
-  sequences `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\%`, ASCII hex `\xHH` (`\x00`..`\x7F`),
-  and Unicode scalar escapes `\u{H..H}` (1–6 hex digits). Unknown or malformed escape sequences
-  are compile-time errors. Rust-style raw string literals (`r"..."`, `r#"..."#`, `r##"..."##`,
-  etc.) perform no escape processing and may span multiple lines.
+  sequences `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, ASCII hex `\xHH` (`\x00`..`\x7F`),
+  and Unicode scalar escapes `\u{H..H}` (1–6 hex digits). The format-template escape `\%`
+  is also accepted by the lexer and preserved verbatim in ordinary string values, where
+  format builtins (`print`, `format`, etc.) interpret `\%` (or `%%`) as a literal `%`.
+  Unknown or malformed escape sequences are compile-time errors. Rust-style raw string
+  literals (`r"..."`, `r#"..."#`, `r##"..."##`, etc.) perform no escape processing and may
+  span multiple lines.
 ]
 
 #rule("lex.lit.byte")[
   Single-quoted byte literals (`'A'`, `'0'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'`, `'\''`,
-  `'\"'`, `'\xHH'`) evaluate to a single ASCII byte with concrete type `u8`. Empty literals
-  and non-ASCII or multi-byte characters inside single quotes are compile-time errors.
+  `'\"'`, `'\xHH'`) evaluate to a single byte with concrete type `u8`. Unescaped characters
+  MUST be single ASCII bytes (`\x00`..`\x7F`), while `'\xHH'` accepts any byte value
+  (`\x00`..`\xFF`). Empty literals and non-ASCII or multi-byte unescaped characters inside
+  single quotes are compile-time errors.
 ]
 
 == Operators and Punctuation
@@ -195,5 +209,5 @@ BoolLiteral :
   [Logical], [`&&`, `||`, `!`],
   [Comparison], [`==`, `!=`, `<`, `<=`, `>`, `>=`],
   [Assignment], [`=`, `+=`, `-=`, `*=`, `/=`, `+=%`, `-=%`, `*=%`, `+=|`, `-=|`, `*=|`],
-  [Delimiters & Structural], [`(`, `)`, `[`, `]`, `{`, `}`, `:`, `,`, `.`, `..`, `->`, `?`, `@`, `_`],
+  [Delimiters & Structural], [`(`, `)`, `[`, `]`, `{`, `}`, `:`, `,`, `.`, `..`, `->`, `?`, `??`, `@`, `_`],
 )

@@ -21,7 +21,7 @@ pub fn lower_scalar_type(index: &ProgramIndex, ty: TypeId) -> IrType {
         TypeId::VOID | TypeId::NEVER | TypeId::ERROR => IrType::Void,
         TypeId::BOOL | TypeId::I8 | TypeId::U8 | TypeId::ORDERING => IrType::I8,
         TypeId::I16 | TypeId::U16 => IrType::I16,
-        TypeId::I32 | TypeId::U32 => IrType::I32,
+        TypeId::I32 | TypeId::U32 | TypeId::UTF8_ERROR => IrType::I32,
         TypeId::I64 | TypeId::U64 => IrType::I64,
         TypeId::F32 => IrType::F32,
         TypeId::F64 => IrType::F64,
@@ -10917,6 +10917,50 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
 
         let bty = self.typed.expr_types[base.0 as usize];
+        // Map lookup `m[k]` -> `Option[V]` (or `Option[str]` for `Map[K, String]`).
+        if let TypeKind::Map(key_ty, _val_ty) = self.tmeta(bty).kind {
+            let mp = self.lower_expr(base);
+            let arg_ty = self.typed.expr_types[idx.0 as usize];
+            let eff_key_ty = if key_ty == TypeId::STRING && arg_ty == TypeId::STR {
+                TypeId::STR
+            } else {
+                key_ty
+            };
+            let kv = self.lower_expr(idx);
+            let kv = self.coerce_value(kv, eff_key_ty);
+            let kp = self.spill_scalar_to_temp(kv, eff_key_ty);
+            let om = self.tmeta(result_ty).clone();
+            let slot = self.ir.new_slot(om.size.max(1), om.align);
+            let opt_ptr = self
+                .ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+            let p_off = align_up(1, om.align) as i64;
+            let off_v = self
+                .ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(p_off));
+            let out_p = self
+                .ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::Add(opt_ptr, off_v));
+            let r = self.ir.push_args(&[mp, kp, out_p]);
+            let tag = self.ir.push_inst(
+                self.cur_bb,
+                IrType::I8,
+                Op::CallRuntime {
+                    func: RuntimeFn::MapGet,
+                    args: r,
+                },
+            );
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::Store {
+                    ptr: opt_ptr,
+                    offset: 0,
+                    val: tag,
+                },
+            );
+            return opt_ptr;
+        }
         // Handle lookup `t[h]` -> `Option[Row]`!
         if let TypeKind::Table(tm) = self.tmeta(bty).kind.clone() {
             let tbl_ptr = self.lower_expr(base);
@@ -13981,7 +14025,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         IrType::I64,
                         Op::ConstInt(self.tmeta(vty).size.max(1) as i64),
                     );
-                    let r = self.ir.push_args(&[ks, vs]);
+                    let flags_bits = (if kty == TypeId::STRING { 1i64 } else { 0i64 })
+                        | (if vty == TypeId::STRING { 2i64 } else { 0i64 });
+                    let flags = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(flags_bits));
+                    let r = self.ir.push_args(&[ks, vs, flags]);
                     self.ir.push_inst(
                         self.cur_bb,
                         IrType::Ptr,
@@ -14685,9 +14734,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let mp = self.lower_expr(recv);
                 match op {
                     MapOp::Insert => {
+                        let arg0_ty = self.typed.expr_types[call_args[0].expr.0 as usize];
+                        let eff_key_ty = if key_ty == TypeId::STRING && arg0_ty == TypeId::STR {
+                            TypeId::STR
+                        } else {
+                            key_ty
+                        };
                         let kv = self.lower_expr(call_args[0].expr);
-                        let kv = self.coerce_value(kv, key_ty);
-                        let kp = self.spill_scalar_to_temp(kv, key_ty);
+                        let kv = self.coerce_value(kv, eff_key_ty);
+                        let kp = self.spill_scalar_to_temp(kv, eff_key_ty);
                         let vv = self.lower_expr(call_args[1].expr);
                         let vv = self.coerce_value(vv, val_ty);
                         let vp = self.spill_scalar_to_temp(vv, val_ty);
@@ -14700,12 +14755,31 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 args: r,
                             },
                         );
+                        if key_ty == TypeId::STRING && arg0_ty == TypeId::STRING {
+                            // Key bytes were copied into the map's string arena; release the moved String buffer.
+                            let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                            let rd = self.ir.push_args(&[kp, one]);
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::CallRuntime {
+                                    func: RuntimeFn::VecDrop,
+                                    args: rd,
+                                },
+                            );
+                        }
                         ValueId::NONE
                     }
                     MapOp::Get => {
+                        let arg0_ty = self.typed.expr_types[call_args[0].expr.0 as usize];
+                        let eff_key_ty = if key_ty == TypeId::STRING && arg0_ty == TypeId::STR {
+                            TypeId::STR
+                        } else {
+                            key_ty
+                        };
                         let kv = self.lower_expr(call_args[0].expr);
-                        let kv = self.coerce_value(kv, key_ty);
-                        let kp = self.spill_scalar_to_temp(kv, key_ty);
+                        let kv = self.coerce_value(kv, eff_key_ty);
+                        let kp = self.spill_scalar_to_temp(kv, eff_key_ty);
                         let om = self.tmeta(ty).clone();
                         let slot = self.ir.new_slot(om.size.max(1), om.align);
                         let opt_ptr =
@@ -14739,9 +14813,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         opt_ptr
                     }
                     MapOp::Contains => {
+                        let arg0_ty = self.typed.expr_types[call_args[0].expr.0 as usize];
+                        let eff_key_ty = if key_ty == TypeId::STRING && arg0_ty == TypeId::STR {
+                            TypeId::STR
+                        } else {
+                            key_ty
+                        };
                         let kv = self.lower_expr(call_args[0].expr);
-                        let kv = self.coerce_value(kv, key_ty);
-                        let kp = self.spill_scalar_to_temp(kv, key_ty);
+                        let kv = self.coerce_value(kv, eff_key_ty);
+                        let kp = self.spill_scalar_to_temp(kv, eff_key_ty);
                         let r = self.ir.push_args(&[mp, kp]);
                         self.ir.push_inst(
                             self.cur_bb,
@@ -14753,9 +14833,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         )
                     }
                     MapOp::Remove => {
+                        let arg0_ty = self.typed.expr_types[call_args[0].expr.0 as usize];
+                        let eff_key_ty = if key_ty == TypeId::STRING && arg0_ty == TypeId::STR {
+                            TypeId::STR
+                        } else {
+                            key_ty
+                        };
                         let kv = self.lower_expr(call_args[0].expr);
-                        let kv = self.coerce_value(kv, key_ty);
-                        let kp = self.spill_scalar_to_temp(kv, key_ty);
+                        let kv = self.coerce_value(kv, eff_key_ty);
+                        let kp = self.spill_scalar_to_temp(kv, eff_key_ty);
                         let r = self.ir.push_args(&[mp, kp]);
                         self.ir.push_inst(
                             self.cur_bb,
