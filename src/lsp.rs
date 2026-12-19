@@ -1599,6 +1599,38 @@ fn hover_from_resolved_call(
                 ", register-resident splat",
             ))
         }
+        ResolvedCall::BlockRamp { elem_ty, len, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            Some(format_block_hover(
+                index,
+                typed,
+                elem_ty,
+                len,
+                &format!("fn Block[{et}, {len}].ramp(start: {et}) -> Block[{et}, {len}]"),
+                ", lane ramp [start, start+1, ...]",
+            ))
+        }
+        ResolvedCall::BlockCast { src_elem, dst_elem, len, .. } => {
+            let st = format_type(index, Some(typed), src_elem);
+            let dt = format_type(index, Some(typed), dst_elem);
+            Some(format_block_hover(
+                index,
+                typed,
+                dst_elem,
+                len,
+                &format!("fn Block[{st}, {len}].cast[{dt}](self) -> Block[{dt}, {len}]"),
+                ", lane-wise cast",
+            ))
+        }
+        ResolvedCall::BlockMaskOp { len, op, .. } => {
+            let sig = match op {
+                crate::sema::BlockMaskOp::Any => format!("fn BlockMask[{len}].any(self) -> bool"),
+                crate::sema::BlockMaskOp::All => format!("fn BlockMask[{len}].all(self) -> bool"),
+                crate::sema::BlockMaskOp::None => format!("fn BlockMask[{len}].none(self) -> bool"),
+                crate::sema::BlockMaskOp::Select => format!("fn BlockMask[{len}].select(self, a: Block[T, {len}], b: Block[T, {len}]) -> Block[T, {len}]"),
+            };
+            Some(format!("```neo\n{sig}\n```"))
+        }
         ResolvedCall::BlockViewInit { elem_ty, len, is_mut, is_strided, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
             let m = if is_mut { "_mut" } else { "" };

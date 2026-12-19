@@ -555,6 +555,7 @@ pub enum ExprKind {
     /// Generic built-in container constructor: `Vec[T]()`, `Map[K, V]()`, `Table[T]()`, `Channel[T]()`.
     GenericInit {
         type_ref: TypeRefId,
+        method: Option<SymId>,
         args: IdRange, // into `call_args`
     },
     /// Explicit parenthesized expression `(expr)` — forces `set` builder finalization (`items.fn.set.finalize`).

@@ -128,6 +128,8 @@ pub enum TypeKind {
     Soa { elem: TypeId, len: u8 },
     /// Portable fixed-width vector block `Block[T, N]` (`types.block.repr`).
     Block { elem: TypeId, len: u16 },
+    /// Portable fixed-width vector lane mask produced by `Block[T, N]` comparisons.
+    BlockMask { lane_bytes: u8, len: u16 },
     /// Lexically scoped pointer cursor yielding `Block[T, N]` load/store/stream_store.
     BlockCursor { elem: TypeId, len: u16, is_mut: bool },
     /// Iterator view produced by `.blocks[N]()` / `.strided_blocks[N](...)`.
@@ -778,6 +780,7 @@ impl ProgramIndex {
             TypeKind::Block { elem, len } => {
                 format!("Block[{}, {len}]", self.format_type(typed, *elem))
             }
+            TypeKind::BlockMask { len, .. } => format!("BlockMask[{len}]"),
             TypeKind::BlockCursor { elem, len, is_mut } => {
                 let m = if *is_mut { "mut " } else { "" };
                 format!("{m}BlockCursor[{}, {len}]", self.format_type(typed, *elem))
@@ -1161,6 +1164,7 @@ impl ProgramIndex {
             | TypeKind::Handle(_)
             | TypeKind::RowId(_)
             | TypeKind::BlockCursor { .. }
+            | TypeKind::BlockMask { .. }
             | TypeKind::Ptr(_)
             | TypeKind::FnPtr(_)
             | TypeKind::GpuPtr { .. }
@@ -5187,6 +5191,23 @@ pub enum ResolvedCall {
         elem_ty: TypeId,
         len: u16,
     },
+    BlockRamp {
+        block_ty: TypeId,
+        elem_ty: TypeId,
+        len: u16,
+    },
+    BlockCast {
+        recv: ExprId,
+        src_elem: TypeId,
+        dst_elem: TypeId,
+        len: u16,
+    },
+    BlockMaskOp {
+        recv: ExprId,
+        lane_bytes: u8,
+        len: u16,
+        op: BlockMaskOp,
+    },
     BlockViewInit {
         recv: ExprId,
         elem_ty: TypeId,
@@ -5439,6 +5460,14 @@ pub enum MaskOp {
     Any,
     All,
     Count,
+    Select,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BlockMaskOp {
+    Any,
+    All,
+    None,
     Select,
 }
 
@@ -5881,6 +5910,7 @@ impl TypedBody {
                 TypeKind::Handle(_)
                     | TypeKind::RowId(_)
                     | TypeKind::BlockCursor { .. }
+            | TypeKind::BlockMask { .. }
                     | TypeKind::Mask(_)
                     | TypeKind::Table(_)
                     | TypeKind::Map(..)
@@ -6242,6 +6272,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Block { elem: e2, len: l2 },
             ) => l1 == l2 && self.types_exact_eq(*e1, *e2),
             (
+                TypeKind::BlockMask { lane_bytes: b1, len: l1 },
+                TypeKind::BlockMask { lane_bytes: b2, len: l2 },
+            ) => b1 == b2 && l1 == l2,
+            (
                 TypeKind::BlockCursor { elem: e1, len: l1, is_mut: m1 },
                 TypeKind::BlockCursor { elem: e2, len: l2, is_mut: m2 },
             ) => l1 == l2 && m1 == m2 && self.types_exact_eq(*e1, *e2),
@@ -6311,6 +6345,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Block { elem: e1, len: l1 },
                 TypeKind::Block { elem: e2, len: l2 },
             ) => l1 == l2 && self.types_exact_eq(*e1, *e2),
+            (
+                TypeKind::BlockMask { lane_bytes: b1, len: l1 },
+                TypeKind::BlockMask { lane_bytes: b2, len: l2 },
+            ) => b1 == b2 && l1 == l2,
             (
                 TypeKind::BlockCursor { elem: e1, len: l1, is_mut: m1 },
                 TypeKind::BlockCursor { elem: e2, len: l2, is_mut: m2 },
@@ -7558,15 +7596,39 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         rt: TypeId,
         span: Span,
     ) -> Option<TypeId> {
-        let (block_ty, elem, other_e, other_ty, block_on_lhs) =
-            if let TypeKind::Block { elem, .. } = self.tmeta(lt).kind {
-                (lt, elem, rhs, rt, true)
-            } else if let TypeKind::Block { elem, .. } = self.tmeta(rt).kind {
-                (rt, elem, lhs, lt, false)
+        // Check `BlockMask` bitwise/logical ops (`&`, `|`, `^`, `&&`, `||`)
+        if let TypeKind::BlockMask { lane_bytes, len } = self.tmeta(lt).kind {
+            if matches!(
+                op,
+                BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::And | BinOp::Or
+            ) && self.types_exact_eq(lt, rt)
+            {
+                return Some(lt);
+            }
+            if rt != TypeId::ERROR {
+                self.diags.error(
+                    span,
+                    "types.block.ops",
+                    format!(
+                        "invalid `BlockMask[{len}]` binary operator or mismatched mask operands ({lane_bytes}-byte lanes)"
+                    ),
+                );
+            }
+            return Some(TypeId::ERROR);
+        }
+        let (block_ty, elem, len, other_e, other_ty, block_on_lhs) =
+            if let TypeKind::Block { elem, len } = self.tmeta(lt).kind {
+                (lt, elem, len, rhs, rt, true)
+            } else if let TypeKind::Block { elem, len } = self.tmeta(rt).kind {
+                (rt, elem, len, lhs, lt, false)
             } else {
                 return None;
             };
         let is_bitwise = matches!(op, BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor);
+        let is_cmp = matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        );
         let mut other_eff = other_ty;
         let can_retype = if is_bitwise {
             self.is_untyped_int_lit(other_e)
@@ -7582,6 +7644,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let op_ok = match op {
             BinOp::Add | BinOp::Sub | BinOp::Mul => elem.is_numeric(),
             BinOp::Div => elem.is_float(),
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
+                elem.is_numeric()
+            }
             BinOp::BitAnd
             | BinOp::BitOr
             | BinOp::BitXor
@@ -7601,6 +7666,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             other_eff == elem
         };
         if op_ok && other_ok {
+            if is_cmp {
+                let lane_bytes = self.tmeta(elem).size as u8;
+                let total_bytes = (lane_bytes as u32).saturating_mul(len as u32).max(16);
+                return Some(self.intern_local_type(
+                    TypeKind::BlockMask { lane_bytes, len },
+                    total_bytes,
+                    16,
+                    true,
+                ));
+            }
             return Some(block_ty);
         }
         if other_eff != TypeId::ERROR {
@@ -7611,6 +7686,61 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             );
         }
         Some(TypeId::ERROR)
+    }
+
+    fn check_block_mask_select(
+        &mut self,
+        mask_expr: ExprId,
+        lane_bytes: u8,
+        len: u16,
+        a_arg: CallArg,
+        b_arg: CallArg,
+        expected: Option<TypeId>,
+        span: Span,
+        eid: ExprId,
+        label: &str,
+    ) -> TypeId {
+        self.out.call_targets[eid.0 as usize] = ResolvedCall::BlockMaskOp {
+            recv: mask_expr,
+            lane_bytes,
+            len,
+            op: BlockMaskOp::Select,
+        };
+        let ta = self.check_expr(a_arg.expr, expected);
+        if let TypeKind::Block { elem, len: blen } = self.tmeta(ta).kind {
+            let exp_b = if matches!(self.ast.expr(b_arg.expr).kind, ExprKind::Int(_) | ExprKind::Float(_)) {
+                Some(elem)
+            } else {
+                Some(ta)
+            };
+            let tb = self.check_expr(b_arg.expr, exp_b);
+            if blen != len || self.tmeta(elem).size as u8 != lane_bytes {
+                self.diags.error(span, "types.block.ops", format!("{label} requires matching block lane count and lane width"));
+            }
+            if tb != TypeId::ERROR && !self.types_exact_eq(tb, ta) && tb != elem {
+                self.diags.error(b_arg.span, "types.block.ops", "expected matching `Block[T, N]` or scalar `T` argument");
+            }
+            ta
+        } else {
+            let tb = self.check_expr(b_arg.expr, expected);
+            if let TypeKind::Block { elem, len: blen } = self.tmeta(tb).kind {
+                let ta2 = if matches!(self.ast.expr(a_arg.expr).kind, ExprKind::Int(_) | ExprKind::Float(_)) {
+                    self.check_expr(a_arg.expr, Some(elem))
+                } else {
+                    ta
+                };
+                if blen != len || self.tmeta(elem).size as u8 != lane_bytes {
+                    self.diags.error(span, "types.block.ops", format!("{label} requires matching block lane count and lane width"));
+                }
+                if ta2 != TypeId::ERROR && ta2 != elem {
+                    self.diags.error(a_arg.span, "types.block.ops", "expected matching `Block[T, N]` or scalar `T` argument");
+                }
+                tb
+            } else {
+                self.diags.error(span, "types.block.ops", format!("{label} requires at least one `Block[T, N]` operand"));
+                TypeId::ERROR
+            }
+        }
     }
 
     #[inline]
@@ -9668,35 +9798,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                 }
-                let mut block_zip_elem_tys: Option<(TypeId, TypeId)> = None;
-                if extra_vars.len == 1
+                let mut block_zip_elem_tys: Option<Vec<TypeId>> = None;
+                if extra_vars.len >= 1
                     && let ExprKind::Call { callee, args, .. } = self.ast.expr(*iter).kind
                     && let ExprKind::Ident(zsym) = self.ast.expr(callee).kind
                     && self.interner.resolve_sym(zsym) == "zip"
-                    && args.len == 2
+                    && args.len as usize == 1 + extra_vars.len as usize
                 {
-                    let a0 = self.ast.call_args[args.start as usize].expr;
-                    let a1 = self.ast.call_args[args.start as usize + 1].expr;
-                    let t0 = self.check_expr(a0, None);
-                    let t1 = self.check_expr(a1, None);
-                    if let (
-                        TypeKind::BlockView { elem: e0, len: l0, is_mut: m0 },
-                        TypeKind::BlockView { elem: e1, len: l1, is_mut: m1 },
-                    ) = (self.tmeta(t0).kind.clone(), self.tmeta(t1).kind.clone())
-                    {
-                        let c0 = self.intern_local_type(
-                            TypeKind::BlockCursor { elem: e0, len: l0, is_mut: m0 },
-                            8,
-                            8,
-                            true,
-                        );
-                        let c1 = self.intern_local_type(
-                            TypeKind::BlockCursor { elem: e1, len: l1, is_mut: m1 },
-                            8,
-                            8,
-                            true,
-                        );
-                        block_zip_elem_tys = Some((c0, c1));
+                    let mut cursor_tys = Vec::with_capacity(args.len as usize);
+                    let mut all_block_views = true;
+                    for ai in args.as_usize() {
+                        let ae = self.ast.call_args[ai].expr;
+                        let at = self.check_expr(ae, None);
+                        if let TypeKind::BlockView { elem, len, is_mut } = self.tmeta(at).kind.clone() {
+                            let cty = self.intern_local_type(
+                                TypeKind::BlockCursor { elem, len, is_mut },
+                                8,
+                                8,
+                                true,
+                            );
+                            cursor_tys.push(cty);
+                        } else {
+                            all_block_views = false;
+                            break;
+                        }
+                    }
+                    if all_block_views {
+                        block_zip_elem_tys = Some(cursor_tys);
                         self.out.field_targets[iter.0 as usize] = ResolvedField::BlockZipIter;
                         self.out.expr_types[iter.0 as usize] = TypeId::VOID;
                     }
@@ -9726,8 +9854,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "`simd loop` must iterate over `Table.rows`, `view.rows`, row sub-ranges, `zip(...)`, or a slice",
                     );
                 }
-                let elem_ty = if let Some((c0, _)) = block_zip_elem_tys {
-                    c0
+                let elem_ty = if let Some(ref ctys) = block_zip_elem_tys {
+                    ctys[0]
                 } else if is_str_lines {
                     TypeId::STR
                 } else if is_str_chars || is_mask_indices {
@@ -9765,8 +9893,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     [extra_vars.start as usize..(extra_vars.start + extra_vars.len) as usize]
                     .to_vec();
                 let (first_var_ty, extra_var_tys): (TypeId, Vec<TypeId>) =
-                    if let Some((c0, c1)) = block_zip_elem_tys {
-                        (c0, vec![c1])
+                    if let Some(ctys) = block_zip_elem_tys {
+                        (ctys[0], ctys[1..].to_vec())
                     } else if !extra_slice.is_empty() {
                         let expected_arity = 1 + extra_slice.len();
                         match self.tmeta(elem_ty).kind.clone() {
@@ -10859,6 +10987,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                 }
+                if matches!(self.tmeta(it).kind, TypeKind::BlockMask { .. }) {
+                    match op {
+                        UnOp::Not | UnOp::BitNot => return it,
+                        _ => {
+                            self.diags.error(
+                                span,
+                                "types.block.ops",
+                                "unsupported unary operator for `BlockMask[N]`",
+                            );
+                            return TypeId::ERROR;
+                        }
+                    }
+                }
                 if let TypeKind::Block { elem, .. } = self.tmeta(it).kind {
                     match op {
                         UnOp::Neg if elem.is_float() || elem.is_signed_int() => return it,
@@ -10924,33 +11065,63 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 res
             }
             ExprKind::Paren(inner) => self.check_expr(*inner, expected),
-            ExprKind::GenericInit { type_ref, args } => {
+            ExprKind::GenericInit { type_ref, method, args } => {
                 let tid = self.resolve_local_type_ref(*type_ref);
                 if let TypeKind::Block { elem, len } = self.tmeta(tid).kind {
-                    let astart = args.start as usize;
-                    let alen = args.len as usize;
-                    if alen != 1 {
+                    let mname = method
+                        .map(|s| self.interner.resolve_sym(s))
+                        .unwrap_or("splat");
+                    let call = match mname {
+                        "splat" => ResolvedCall::BlockSplat {
+                            block_ty: tid,
+                            elem_ty: elem,
+                            len,
+                        },
+                        "ramp" => {
+                            if !matches!(
+                                elem,
+                                TypeId::I32 | TypeId::U32 | TypeId::I64 | TypeId::U64 | TypeId::F32
+                            ) {
+                                self.diags.error(
+                                    span,
+                                    "types.block.ops",
+                                    "`Block[T, N].ramp(start)` requires `i32`, `u32`, `i64`, `u64`, or `f32` element type",
+                                );
+                            }
+                            ResolvedCall::BlockRamp {
+                                block_ty: tid,
+                                elem_ty: elem,
+                                len,
+                            }
+                        }
+                        _ => {
+                            self.diags.error(
+                                span,
+                                "types.block.ops",
+                                format!("unknown `Block[T, N]` constructor `.{mname}(...)`; expected `.splat(val)` or `.ramp(start)`"),
+                            );
+                            return TypeId::ERROR;
+                        }
+                    };
+                    if args.len != 1 {
                         self.diags.error(
                             span,
                             "types.block.ops",
-                            "`Block[T, N].splat(val)` expects exactly 1 argument",
+                            format!("`Block[T, N].{mname}(...)` expects exactly 1 argument"),
                         );
                     } else {
-                        let a = self.ast.call_args[astart];
+                        let a = self.ast.call_args[args.start as usize];
                         let at = self.check_expr(a.expr, Some(elem));
                         if !self.types_compatible(at, elem) {
                             self.diags.error(
                                 a.span,
                                 "types.block.ops",
-                                "`Block[T, N].splat(val)` argument must match element type `T`",
+                                format!("`Block[T, N].{mname}(...)` argument must match element type `T`"),
                             );
                         }
                     }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::BlockSplat {
-                        block_ty: tid,
-                        elem_ty: elem,
-                        len,
-                    };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    self.out.expr_types[eid.0 as usize] = tid;
                     return tid;
                 }
                 if let TypeKind::Soa { elem, len } = self.tmeta(tid).kind {
@@ -11822,6 +11993,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.scope_depth += 1;
                 let mark = self.scopes.len();
                 self.check_cond_expr(lhs);
+                let lt = self.out.expr_types[lhs.0 as usize];
+                if matches!(self.tmeta(lt).kind, TypeKind::BlockMask { .. }) {
+                    let rt = self.check_expr(rhs, Some(lt));
+                    self.scopes.truncate(mark);
+                    self.scope_depth -= 1;
+                    return self
+                        .check_block_binary_op(op, lhs, lt, rhs, rt, span)
+                        .unwrap_or(TypeId::ERROR);
+                }
                 if self.has_non_copy {
                     let saved = self.move_states.clone();
                     self.check_expr(rhs, Some(TypeId::BOOL));
@@ -11839,7 +12019,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::BOOL
             }
             BinOp::Or => {
-                self.check_expr(lhs, Some(TypeId::BOOL));
+                let lt = self.check_expr(lhs, None);
+                if matches!(self.tmeta(lt).kind, TypeKind::BlockMask { .. }) {
+                    let rt = self.check_expr(rhs, Some(lt));
+                    return self
+                        .check_block_binary_op(op, lhs, lt, rhs, rt, span)
+                        .unwrap_or(TypeId::ERROR);
+                }
                 if self.has_non_copy {
                     let saved = self.move_states.clone();
                     self.check_expr(rhs, Some(TypeId::BOOL));
@@ -11879,6 +12065,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
                     return rty;
+                }
+                if let Some(ty) = self.check_block_binary_op(op, lhs, lt, rhs, rt, span) {
+                    return ty;
                 }
                 // `@simd` lane-wise comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) return `Mask[N]`,
                 // supporting both vector-vector and scalar broadcast (`chunk == '"'`, `v < 0.0`).
@@ -11992,6 +12181,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
                     return rty;
+                }
+                if let Some(ty) = self.check_block_binary_op(op, lhs, lt, rhs, rt, span) {
+                    return ty;
                 }
                 if let Some((lane, _)) = self.simd_shape(lt) {
                     if lt == rt && lane.is_int() {
@@ -12728,6 +12920,62 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             && let ExprKind::Field(recv, msym) = self.ast.expr(base).kind
         {
             let mname = self.interner.resolve_sym(msym);
+            if mname == "cast" {
+                let rty = self.check_expr(recv, None);
+                if let TypeKind::Block { elem: src_elem, len } = self.tmeta(rty).kind {
+                    let dst_elem = match self.ast.expr(n_expr).kind {
+                        ExprKind::Ident(sym) => match self.interner.resolve_sym(sym) {
+                            "i8" => TypeId::I8,
+                            "i16" => TypeId::I16,
+                            "i32" => TypeId::I32,
+                            "i64" => TypeId::I64,
+                            "u8" => TypeId::U8,
+                            "u16" => TypeId::U16,
+                            "u32" => TypeId::U32,
+                            "u64" => TypeId::U64,
+                            "f32" => TypeId::F32,
+                            "f64" => TypeId::F64,
+                            _ => TypeId::ERROR,
+                        },
+                        _ => TypeId::ERROR,
+                    };
+                    if !arg_list.is_empty() {
+                        self.diags.error(
+                            span,
+                            "types.block.ops",
+                            "`Block[T, N].cast[U]()` expects 0 arguments",
+                        );
+                    }
+                    let src_sz = self.tmeta(src_elem).size;
+                    let dst_sz = self.tmeta(dst_elem).size;
+                    let float_int_ok = if src_elem.is_float() != dst_elem.is_float() {
+                        src_sz == 4 && dst_sz == 4
+                    } else {
+                        src_sz == dst_sz
+                    };
+                    if dst_elem == TypeId::ERROR || !dst_elem.is_numeric() || !float_int_ok {
+                        self.diags.error(
+                            span,
+                            "types.block.ops",
+                            "`Block[T, N].cast[U]()` requires same-width numeric types (`f32 <-> i32/u32` or same-width integer casts)",
+                        );
+                        return TypeId::ERROR;
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::BlockCast {
+                        recv,
+                        src_elem,
+                        dst_elem,
+                        len,
+                    };
+                    let total_bytes = dst_sz.saturating_mul(len as u32).max(16);
+                    return self.intern_local_type(
+                        TypeKind::Block { elem: dst_elem, len },
+                        total_bytes,
+                        16,
+                        true,
+                    );
+                }
+            }
             if matches!(mname, "blocks" | "blocks_mut" | "strided_blocks" | "strided_blocks_mut") {
                 let is_mut = mname.ends_with("_mut");
                 let is_strided = mname.starts_with("strided_");
@@ -14355,6 +14603,47 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     _ => {}
                 },
+                TypeKind::BlockMask { lane_bytes, len } => match mname {
+                    "any" | "all" | "none" => {
+                        let mop = match mname {
+                            "any" => BlockMaskOp::Any,
+                            "all" => BlockMaskOp::All,
+                            _ => BlockMaskOp::None,
+                        };
+                        let call = ResolvedCall::BlockMaskOp {
+                            recv: base,
+                            lane_bytes,
+                            len,
+                            op: mop,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                        return TypeId::BOOL;
+                    }
+                    "select" => {
+                        let call = ResolvedCall::BlockMaskOp {
+                            recv: base,
+                            lane_bytes,
+                            len,
+                            op: BlockMaskOp::Select,
+                        };
+                        if !self.check_builtin_arity(span, recv_ty, "select", 2, arg_list.len(), call) {
+                            return TypeId::ERROR;
+                        }
+                        return self.check_block_mask_select(
+                            base,
+                            lane_bytes,
+                            len,
+                            arg_list[0],
+                            arg_list[1],
+                            expected,
+                            span,
+                            eid,
+                            "`BlockMask.select(a, b)`",
+                        );
+                    }
+                    _ => {}
+                },
                 TypeKind::Block { elem, len } => {
                     let check_block_or_scalar = |this: &mut Self, arg: CallArg| {
                         let exp = if matches!(
@@ -15805,7 +16094,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                     return TypeId::ERROR;
                 }
-                let ct = self.check_expr(arg_list[0].expr, Some(TypeId::BOOL));
+                let ct = self.check_expr(arg_list[0].expr, None);
+                if let TypeKind::BlockMask { lane_bytes, len } = self.tmeta(ct).kind {
+                    return self.check_block_mask_select(
+                        arg_list[0].expr,
+                        lane_bytes,
+                        len,
+                        arg_list[1],
+                        arg_list[2],
+                        expected,
+                        span,
+                        eid,
+                        "`select(mask, a, b)`",
+                    );
+                }
                 if ct != TypeId::BOOL && ct != TypeId::ERROR {
                     self.diags.error(
                         self.ast.expr(arg_list[0].expr).span,

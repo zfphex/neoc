@@ -1230,6 +1230,7 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                 | Op::VShlImm(a, _)
                 | Op::VLShrImm(a, _)
                 | Op::VAShrImm(a, _)
+                | Op::VStep(a)
                 | Op::VCast { val: a, .. } => hoisted_splats < MAX_HOISTED_SPLATS * 2 && inv(a),
                 Op::VPermuteU8 { lut: a, idx: b, .. } => {
                     hoisted_splats < MAX_HOISTED_SPLATS * 2 && inv(a) && inv(b)

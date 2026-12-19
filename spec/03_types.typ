@@ -438,20 +438,31 @@ BlockType :
 #rule("types.block.ops")[
   - *Construction:* `Block[T, N].splat(val: T)` broadcasts `val` across all `N` lanes
     (e.g., `dup` on AArch64, `vpbroadcastb`/`w`/`d`/`q` or `vbroadcastss`/`sd` on x86-64 AVX2).
-  - *Elementwise operations & scalar broadcast:* `Block[T, N]` values of identical type (and
-    mixed `Block[T, N]` + scalar `T`, which implicitly broadcasts the scalar once per block
+    `Block[T, N].ramp(start: T)` constructs the lane ramp `[start, start + 1, ..., start + N - 1]`
+    for `T ∈ {i32, u32, i64, u64, f32}`.
+  - *Elementwise operations, casts, & scalar broadcast:* `Block[T, N]` values of identical type
+    (and mixed `Block[T, N]` + scalar `T`, which implicitly broadcasts the scalar once per block
     expression) support elementwise `+`, `-`, `*`, `/`, `+%`, `-%`, `*%`, `+|`, `-|`, `&`,
-    `|`, `^`, `<<`, `>>`, unary `-` and `~`, and lane-wise methods `.fma(b, c)`, `.min(b)`,
-    `.max(b)`, `.abs()`, and `.sqrt()`.
+    `|`, `^`, `<<`, `>>`, unary `-` and `~`, lane-wise methods `.fma(b, c)`, `.min(b)`,
+    `.max(b)`, `.abs()`, `.sqrt()`, and same-width lane-wise casts `.cast[U]()` (e.g.,
+    `f32 <-> i32/u32` and same-width signed/unsigned integer casts).
+  - *Comparisons, lane masks, & `select`:* Elementwise `==`, `!=`, `<`, `<=`, `>`, `>=` on
+    `Block[T, N]` (with optional scalar broadcast) return a register-backed `BlockMask[N]` of
+    matching lane width. Masks support `&`/`&&`, `|`/`||`, `^`, unary `!`/`~`, boolean
+    reductions `.any() -> bool`, `.all() -> bool`, `.none() -> bool`, and lane-wise blending
+    via either `select(mask, a, b)` or `mask.select(a, b)` (supporting `Block[U, N]` operands
+    of matching lane width and count, with optional scalar broadcast).
   - *Deterministic target lowering:* When targeting x86-64 with AVX2 (`target_simd_bytes == 32`,
     e.g., `--target x86_64-avx2`) and `N * size_of(T) >= 32`, `Block[T, N]` lowers directly
     to 256-bit `V256` instructions (`vmovdqu`/`vmovups`, `vpadd*`, `vfmadd213ps`/`pd`,
-    `vmovntdq`, with automatic `vzeroupper` hygiene) across `i8`/`u8`, `i16`/`u16`, `i32`/`u32`,
-    `i64`/`u64`, `f32`, and `f64` lanes, falling back cleanly to 128-bit chunks for
-    16-byte blocks or ops without a direct AVX2 encoding. On AArch64, paired chunk-interleaved
-    lowering emits `ldp q`/`stp q`/`stnp q` over 128-bit NEON registers.
-  - *Block cursors:* Iterating `.blocks[N]()`, `.blocks_mut[N]()`, `.strided_blocks[N](...)`,
-    or `.strided_blocks_mut[N](...)` yields a lexically scoped block cursor supporting:
+    `vcvtdq2ps`/`vcvttps2dq`, `vblendvps`, `vmovmskps`/`vpmovmskb`, `vmovntdq`, with
+    automatic `vzeroupper` hygiene) across `i8`/`u8`, `i16`/`u16`, `i32`/`u32`, `i64`/`u64`,
+    `f32`, and `f64` lanes, falling back cleanly to 128-bit chunks for 16-byte blocks or ops
+    without a direct AVX2 encoding. On AArch64, paired chunk-interleaved lowering emits
+    `ldp q`/`stp q`/`stnp q` over 128-bit NEON registers.
+  - *Block cursors & N-way `zip`:* Iterating `.blocks[N]()`, `.blocks_mut[N]()`,
+    `.strided_blocks[N](...)`, `.strided_blocks_mut[N](...)`, or `zip(v1, v2, ...)` over two
+    or more block views yields lexically scoped block cursors supporting:
     - `row.load() -> Block[T, N]`: straight-line vector loads (paired into `ldp q` on AArch64;
       `vmovdqu`/`vmovups` on x86-64 AVX2 or `movups` on SSE2).
     - `row.store(b: Block[T, N])`: straight-line cached vector stores (paired into `stp q` on

@@ -21,6 +21,7 @@ pub enum RegClass {
 pub enum RematOp {
     ConstInt(i64),
     ConstFloatZero(bool), // true = f64, false = f32
+    VZero,
     SlotAddr(SlotId, i32),
     DataAddr(DataId),
 }
@@ -728,6 +729,16 @@ fn remat_op_for(func: &IrFunc, val_def: &[u32], v: ValueId) -> Option<RematOp> {
         Op::ConstInt(c) if (-65536..=65535).contains(&c) => Some(RematOp::ConstInt(c)),
         Op::ConstFloat(0) if matches!(inst.ty, IrType::F32 | IrType::F64) => {
             Some(RematOp::ConstFloatZero(inst.ty == IrType::F64))
+        }
+        Op::VSplat(s) if matches!(inst.ty, IrType::V128(_) | IrType::V256(_)) => {
+            let si = val_def[s.0 as usize];
+            if si == u32::MAX {
+                return None;
+            }
+            match func.insts[si as usize].op {
+                Op::ConstInt(0) | Op::ConstFloat(0) => Some(RematOp::VZero),
+                _ => None,
+            }
         }
         Op::SlotAddr(sid) => Some(RematOp::SlotAddr(sid, 0)),
         Op::DataAddr(did) => Some(RematOp::DataAddr(did)),

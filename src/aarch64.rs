@@ -5044,6 +5044,17 @@ fn emit_arm64_move(
                 emit_arm64_ldr_q_sp(&mut e, FS1, soff, S1);
                 emit_arm64_str_q_sp(&mut e, FS1, doff, S1);
             }
+            (Loc::Reg(d), Loc::Remat(idx)) => {
+                if let RematOp::VZero = frame.remats[idx as usize] {
+                    e.eor_16b(Fpr(d.0), Fpr(d.0), Fpr(d.0));
+                }
+            }
+            (Loc::Spill(slot), Loc::Remat(idx)) => {
+                if let RematOp::VZero = frame.remats[idx as usize] {
+                    e.eor_16b(FS1, FS1, FS1);
+                    emit_arm64_str_q_sp(&mut e, FS1, arm64_spill_off(frame, slot), S1);
+                }
+            }
             _ => {}
         }
         return;
@@ -5133,7 +5144,7 @@ fn emit_arm64_remat_gp(e: &mut Arm64Enc<'_>, rd: Gpr, rop: RematOp, frame: &Fram
             }
         }
         RematOp::DataAddr(did) => e.adr_data_reloc(rd, did.0),
-        RematOp::ConstFloatZero(_) => e.mov_imm64(rd, 0),
+        RematOp::ConstFloatZero(_) | RematOp::VZero => e.mov_imm64(rd, 0),
     }
 }
 
@@ -5209,7 +5220,13 @@ fn load_v128_reg(loc: Loc, scratch: Fpr, frame: &FramePlan, buf: &mut CodeBuf) -
             buf.pop_origin(prev);
             scratch
         }
-        Loc::None | Loc::Remat(_) => scratch,
+        Loc::Remat(idx) => {
+            if let RematOp::VZero = frame.remats[idx as usize] {
+                Arm64Enc::new(buf).eor_16b(scratch, scratch, scratch);
+            }
+            scratch
+        }
+        Loc::None => scratch,
     }
 }
 

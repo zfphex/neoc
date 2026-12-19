@@ -3071,9 +3071,11 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     let is_soa = matches!(txt, "Soa" | "Block");
                     let tr = self.parse_type_ref()?;
                     let tr_id = self.arena.alloc_type_ref(tr);
-                    if is_soa && self.eat(TokKind::Dot) {
-                        let _ = self.expect_ident("types.simd.soa");
-                    }
+                    let method = if is_soa && self.eat(TokKind::Dot) {
+                        self.expect_ident("types.simd.soa").map(|(s, _)| s)
+                    } else {
+                        None
+                    };
                     self.expect(TokKind::LParen, "items.generics.builtins")?;
                     let mark = self.scratch.arg_buf.len();
                     while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
@@ -3111,6 +3113,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     return Some(self.arena.alloc_expr(
                         ExprKind::GenericInit {
                             type_ref: tr_id,
+                            method,
                             args: range,
                         },
                         start.merge(rp),

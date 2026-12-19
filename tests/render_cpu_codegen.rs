@@ -380,3 +380,140 @@ fn main() -> i32:
     assert!(x86.contains("pmulld"), "{x86}");
     assert!(!x86.contains("pmovzxdq"), "{x86}");
 }
+
+fn asm_avx2(src: &str, name: &str) -> String {
+    let opts = CompileOptions {
+        target: TargetArch::X86_64,
+        target_simd_bytes: 32,
+        emit_asm: true,
+        ..Default::default()
+    };
+    let p = compile_source("kernel.neo", src, opts).unwrap_or_else(|e| panic!("{e}"));
+    p.asm_funcs.into_iter().find(|(n, _)| n == name).unwrap().1
+}
+
+#[test]
+fn avx2_simd_loop_single_vector_loop_and_where_filter() {
+    let src = r#"
+fn blend_span_simd(mut dst: mut [u32], col: u32, a256: u32):
+    inv_a = (256 as u32) -% a256
+    sr_b = (col & 0x00FF00FF) *% a256
+    sg = (col & 0x0000FF00) *% a256
+    n = dst.len as i32
+    simd loop i in (0 as i32)..n:
+        bg = dst[i]
+        rb = (sr_b +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+        g = (sg +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+        dst[i] = (0xFF000000 as u32) | ((rb | g) >> 8)
+
+fn clamp_pos_where(mut dst: mut [f32], src: [f32]):
+    n = dst.len as i32
+    simd loop i in (0 as i32)..n where src[i] > 0.0:
+        dst[i] = src[i] * 2.0
+
+fn main() -> i32:
+    mut px: [u32, 13] = splat(0xFF102030)
+    blend_span_simd(px.as_mut_slice(), 0xFF804020, 128)
+    assert(px[0] == px[7] && px[7] == px[12])
+    mut out: [f32, 11] = splat(-1.0)
+    src: [f32, 11] = [-2.0, 1.5, 0.0, 3.0, -5.0, 4.0, 2.5, -1.0, 6.0, 0.5, -3.0]
+    clamp_pos_where(out.as_mut_slice(), src.as_slice())
+    assert(out[0] == -1.0 && out[1] == 3.0 && out[2] == -1.0 && out[3] == 6.0)
+    assert(out[8] == 12.0 && out[9] == 1.0 && out[10] == -1.0)
+    return 0
+"#;
+    run(src);
+    let blend_x86 = asm_avx2(src, "blend_span_simd");
+    assert!(blend_x86.contains("ymm"), "expected AVX2 ymm codegen:\n{blend_x86}");
+    // Verify the middle 4-lane SSE fallback loop is gone (no legacy SSE movups/pmulld).
+    assert!(
+        !blend_x86.contains("\n    movups ") && !blend_x86.contains("\n    pmulld "),
+        "unexpected legacy 128-bit SSE loop in AVX2 simd loop:\n{blend_x86}"
+    );
+    let where_x86 = asm_avx2(src, "clamp_pos_where");
+    assert!(where_x86.contains("ymm"), "expected AVX2 ymm codegen for where-filtered simd loop:\n{where_x86}");
+    assert!(
+        !where_x86.contains("\n    mulps "),
+        "unexpected legacy 128-bit SSE loop in AVX2 where-filtered simd loop:\n{where_x86}"
+    );
+}
+
+#[test]
+fn block_casts_cmp_select_masks_ramp_and_nway_zip() {
+    let src = r#"
+fn tiles_differ(a: [u32], b: [u32]) -> bool:
+    @requires(no_calls, no_checks, no_spills)
+    loop (ca, cb) in zip(a.blocks[8](), b.blocks[8]()):
+        if (ca.load() != cb.load()).any():
+            return true
+    return false
+
+fn block_cast_and_select(mut out: mut [i32], a: [f32], b: [f32]):
+    loop (dst, sa, sb) in zip(out.blocks_mut[8](), a.blocks[8](), b.blocks[8]()):
+        va = sa.load()
+        vb = sb.load()
+        m = (va > 0.0) && (vb >= va)
+        chosen = select(m, (va + vb).cast[i32](), 0)
+        chosen2 = m.select(chosen, -1)
+        dst.store(chosen2)
+
+fn fill_ramp_f32(mut out: mut [f32], start: f32):
+    mut cur = start
+    loop dst in out.blocks_mut[16]():
+        dst.store(Block[f32, 16].ramp(cur))
+        cur = cur + 16.0
+
+fn check_unsigned_cmp(a: [u32], b: [u32]) -> i32:
+    mut any_gt = false
+    mut all_le = true
+    mut none_eq = true
+    loop (ca, cb) in zip(a.blocks[8](), b.blocks[8]()):
+        va = ca.load()
+        vb = cb.load()
+        if (va > vb).any():
+            any_gt = true
+        if !(va <= vb).all():
+            all_le = false
+        if !(va == vb).none():
+            none_eq = false
+    return select(any_gt, 1, 0) + select(all_le, 2, 0) + select(none_eq, 4, 0)
+
+fn main() -> i32:
+    a: [u32, 16] = splat(0x11223344)
+    mut b: [u32, 16] = splat(0x11223344)
+    assert(!tiles_differ(a.as_slice(), b.as_slice()))
+    b[13] = 0x55667788
+    assert(tiles_differ(a.as_slice(), b.as_slice()))
+
+    fa: [f32, 8] = [-1.0, 2.5, 3.0, 4.2, 0.0, 1.5, 5.0, 2.0]
+    fb: [f32, 8] = [5.0, 2.5, 2.0, 6.8, 1.0, 3.5, 5.0, 1.0]
+    mut out: [i32, 8] = splat(0)
+    block_cast_and_select(out.as_mut_slice(), fa.as_slice(), fb.as_slice())
+    assert(out[0] == -1)
+    assert(out[1] == 5)
+    assert(out[2] == -1)
+    assert(out[3] == 11)
+    assert(out[4] == -1)
+    assert(out[5] == 5)
+    assert(out[6] == 10)
+    assert(out[7] == -1)
+
+    mut ramp: [f32, 32] = splat(0.0)
+    fill_ramp_f32(ramp.as_mut_slice(), 1.5)
+    assert(ramp[0] == 1.5 && ramp[7] == 8.5 && ramp[15] == 16.5 && ramp[31] == 32.5)
+
+    # Unsigned comparison with high bit set (0x80000000 > 1u32, whereas signed would be <)
+    ua: [u32, 8] = splat(1)
+    ub: [u32, 8] = splat(0x80000000)
+    assert(check_unsigned_cmp(ua.as_slice(), ub.as_slice()) == 6) # all_le + none_eq
+    assert(check_unsigned_cmp(ub.as_slice(), ua.as_slice()) == 5) # any_gt + none_eq
+    return 0
+"#;
+    run(src);
+    let diff_x86 = asm_avx2(src, "tiles_differ");
+    assert!(diff_x86.contains("vmovmskps"), "expected AVX2 vmovmskps:\n{diff_x86}");
+    let cast_x86 = asm_avx2(src, "block_cast_and_select");
+    assert!(cast_x86.contains("vcvttps2dq"), "expected AVX2 vcvttps2dq:\n{cast_x86}");
+    let cast_arm = asm(src, "block_cast_and_select", TargetArch::AArch64);
+    assert!(cast_arm.contains("fcvtzs"), "expected AArch64 fcvtzs:\n{cast_arm}");
+}

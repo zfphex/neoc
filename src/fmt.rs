@@ -2442,7 +2442,7 @@ impl<'a> FileFormatter<'a> {
                 let a = self.lower_arg_list(arena, *args, *spread, flat);
                 self.doc.concat(c, a)
             }
-            ExprKind::GenericInit { type_ref, args } => {
+            ExprKind::GenericInit { type_ref, args, .. } => {
                 let tr = arena.type_ref(*type_ref);
                 let mut ts = String::new();
                 self.write_type_ref(tr, &mut ts);
