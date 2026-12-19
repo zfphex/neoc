@@ -220,7 +220,7 @@ fn main() -> i32:
         got_pct = p
     assert(got_pct > 0.49 && got_pct < 0.51)
 
-    # Hit-test + gradient paint
+    # Hit-test + gradient paint (verifies tuple-slice destructuring & stop hashing)
     st = ui.hit(Rect(0, 0, 100, 20))
     assert(st.clicked && st.hovered)
     ui.paint_gradient(
@@ -229,6 +229,23 @@ fn main() -> i32:
     )
     dirty = ui.render_to_buffer(fb.as_mut_slice(), 320, 200, 1, bg)
     assert(dirty > 0)
+    assert(fb[0] == rgb(255, 0, 0))
+    assert(fb[32 * 320] == rgb(0, 255, 0))
+    assert(fb[63 * 320] != bg && fb[63 * 320] != rgb(255, 0, 0))
+
+    ui.begin_raw(320, 200, 50.0, 10.0, false, false, 0, 0.016, 0.032)
+    ui.paint_gradient(
+        Rect(0, 0, 64, 64),
+        [(0.0, rgb(255, 0, 0)), (0.5, rgb(0, 255, 0)), (1.0, rgb(0, 0, 255))],
+    )
+    assert(ui.render_to_buffer(fb.as_mut_slice(), 320, 200, 1, bg) == 0)
+
+    ui.begin_raw(320, 200, 50.0, 10.0, false, false, 0, 0.016, 0.048)
+    ui.paint_gradient(
+        Rect(0, 0, 64, 64),
+        [(0.0, rgb(255, 0, 0)), (0.5, rgb(255, 255, 0)), (1.0, rgb(0, 0, 255))],
+    )
+    assert(ui.render_to_buffer(fb.as_mut_slice(), 320, 200, 1, bg) > 0)
 
     # Caller-owned Anim (no IDs): snaps on first frame, then interpolates toward new target
     mut a = Anim(..default)

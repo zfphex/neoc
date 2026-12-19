@@ -493,6 +493,48 @@ fn blit_glyph_gray_srgb_simd(
         fb_off += fb_stride
         at_off += at_stride
 
+# Dispatch a single glyph blit from pre-sliced atlas & pre-converted color channels
+fn font_blit_glyph_pre(
+    atlas: [u32],
+    f_mode: i32,
+    f_gamma: bool,
+    mut dst: mut [u32],
+    dst_base: i32,
+    dst_stride: i32,
+    at_base: i32,
+    span_w: i32,
+    rows: i32,
+    c0: f32,
+    c1: f32,
+    c2: f32,
+    fg_a: f32,
+):
+    if f_gamma:
+        if f_mode == SUBPIXEL_RGB:
+            blit_glyph_rgb_gamma_simd(
+                dst, dst_base, dst_stride, atlas, at_base, ATLAS_W, span_w, rows, c0, c1, c2, fg_a,
+            )
+        else if f_mode == SUBPIXEL_BGR:
+            blit_glyph_bgr_gamma_simd(
+                dst, dst_base, dst_stride, atlas, at_base, ATLAS_W, span_w, rows, c0, c1, c2, fg_a,
+            )
+        else:
+            blit_glyph_gray_gamma_simd(
+                dst, dst_base, dst_stride, atlas, at_base, ATLAS_W, span_w, rows, c0, c1, c2, fg_a,
+            )
+    else if f_mode == SUBPIXEL_RGB:
+        blit_glyph_rgb_srgb_simd(
+            dst, dst_base, dst_stride, atlas, at_base, ATLAS_W, span_w, rows, c0, c1, c2, fg_a,
+        )
+    else if f_mode == SUBPIXEL_BGR:
+        blit_glyph_bgr_srgb_simd(
+            dst, dst_base, dst_stride, atlas, at_base, ATLAS_W, span_w, rows, c0, c1, c2, fg_a,
+        )
+    else:
+        blit_glyph_gray_srgb_simd(
+            dst, dst_base, dst_stride, atlas, at_base, ATLAS_W, span_w, rows, c0, c1, c2, fg_a,
+        )
+
 # Dispatch a single glyph blit into any 0xAARRGGBB destination buffer (framebuffer or L1 tile)
 fn font_blit_glyph(
     r: FontRenderer,
@@ -514,105 +556,32 @@ fn font_blit_glyph(
     fg_r = ((color >> 16) & 255) as f32
     fg_g = ((color >> 8) & 255) as f32
     fg_b = (color & 255) as f32
-    mode = r.subpixel_mode
-    if !r.gamma_correct:
-        if mode == SUBPIXEL_RGB:
-            blit_glyph_rgb_srgb_simd(
-                dst,
-                dst_base,
-                dst_stride,
-                r.atlas.as_slice(),
-                at_base,
-                ATLAS_W,
-                span_w,
-                rows,
-                fg_r,
-                fg_g,
-                fg_b,
-                fg_a,
-            )
-        else if mode == SUBPIXEL_BGR:
-            blit_glyph_bgr_srgb_simd(
-                dst,
-                dst_base,
-                dst_stride,
-                r.atlas.as_slice(),
-                at_base,
-                ATLAS_W,
-                span_w,
-                rows,
-                fg_r,
-                fg_g,
-                fg_b,
-                fg_a,
-            )
-        else:
-            blit_glyph_gray_srgb_simd(
-                dst,
-                dst_base,
-                dst_stride,
-                r.atlas.as_slice(),
-                at_base,
-                ATLAS_W,
-                span_w,
-                rows,
-                fg_r,
-                fg_g,
-                fg_b,
-                fg_a,
-            )
-    else:
+    f_gamma = r.gamma_correct
+    mut c0 = fg_r
+    mut c1 = fg_g
+    mut c2 = fg_b
+    if f_gamma:
         fr_n = fg_r * inv255
         fg_n = fg_g * inv255
         fb_n = fg_b * inv255
-        fr_lin = fr_n * fr_n
-        fg_lin = fg_n * fg_n
-        fb_lin = fb_n * fb_n
-        if mode == SUBPIXEL_RGB:
-            blit_glyph_rgb_gamma_simd(
-                dst,
-                dst_base,
-                dst_stride,
-                r.atlas.as_slice(),
-                at_base,
-                ATLAS_W,
-                span_w,
-                rows,
-                fr_lin,
-                fg_lin,
-                fb_lin,
-                fg_a,
-            )
-        else if mode == SUBPIXEL_BGR:
-            blit_glyph_bgr_gamma_simd(
-                dst,
-                dst_base,
-                dst_stride,
-                r.atlas.as_slice(),
-                at_base,
-                ATLAS_W,
-                span_w,
-                rows,
-                fr_lin,
-                fg_lin,
-                fb_lin,
-                fg_a,
-            )
-        else:
-            blit_glyph_gray_gamma_simd(
-                dst,
-                dst_base,
-                dst_stride,
-                r.atlas.as_slice(),
-                at_base,
-                ATLAS_W,
-                span_w,
-                rows,
-                fr_lin,
-                fg_lin,
-                fb_lin,
-                fg_a,
-            )
+        c0 = fr_n * fr_n
+        c1 = fg_n * fg_n
+        c2 = fb_n * fb_n
+    font_blit_glyph_pre(
+        r.atlas.as_slice(),
+        r.subpixel_mode,
+        f_gamma,
+        dst,
+        dst_base,
+        dst_stride,
+        at_base,
+        span_w,
+        rows,
+        c0,
+        c1,
+        c2,
+        fg_a,
+    )
 
 # ------------------------------------------------------------------------------
 # 3. Renderer Lifecycle, Atlas Cache & Glyph Rasterizer
@@ -620,31 +589,8 @@ fn font_blit_glyph(
 
 fn font_renderer_empty() -> FontRenderer:
     return FontRenderer(
-        font: Font(handle: 0),
-        metrics: FontMetrics(..default),
-        ascii_gid: Vec[u32](),
-        ascii_adv: Vec[i32](),
-        ascii_kern: Vec[i32](),
-        has_kern: false,
-        atlas: Vec[u32](),
-        glyphs: Table[AtlasGlyph](),
-        cache_keys: Vec[u64](),
-        cache_vals: Vec[i32](),
-        q_x0: Vec[f32](),
-        q_y0: Vec[f32](),
-        q_cx: Vec[f32](),
-        q_cy: Vec[f32](),
-        q_x1: Vec[f32](),
-        q_y1: Vec[f32](),
-        q_segs: Vec[i32](),
-        e_ax: Vec[f32](),
-        e_ay: Vec[f32](),
-        e_bx: Vec[f32](),
-        e_by: Vec[f32](),
-        deltas: Vec[f32](),
-        cov_raw: Vec[f32](),
-        cov_fir: Vec[f32](),
-        draws: Table[GlyphDraw](),
+        glyphs: Table[AtlasGlyph](cap: 0),
+        draws: Table[GlyphDraw](cap: 0),
         ..default
     )
 

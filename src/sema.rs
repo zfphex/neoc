@@ -1108,6 +1108,41 @@ impl ProgramIndex {
         ty
     }
 
+    pub fn find_unzeroable_type(&self, ty: TypeId) -> Option<TypeId> {
+        match &self.type_meta(ty).kind {
+            TypeKind::Table(_)
+            | TypeKind::Map(_, _)
+            | TypeKind::Region
+            | TypeKind::Atomic(_)
+            | TypeKind::Task(_)
+            | TypeKind::RingTx(_)
+            | TypeKind::RingRx(_)
+            | TypeKind::TripleWriter(_)
+            | TypeKind::TripleReader(_) => Some(ty),
+            TypeKind::Struct(nsm) => {
+                for nf in &nsm.fields {
+                    if nf.default_val.is_none() {
+                        if let Some(bt) = self.find_unzeroable_type(nf.ty) {
+                            return Some(bt);
+                        }
+                    }
+                }
+                None
+            }
+            TypeKind::Array { elem, .. } => self.find_unzeroable_type(*elem),
+            TypeKind::Tuple(elems) => {
+                for &et in elems {
+                    if let Some(bt) = self.find_unzeroable_type(et) {
+                        return Some(bt);
+                    }
+                }
+                None
+            }
+            TypeKind::Distinct { underlying, .. } => self.find_unzeroable_type(*underlying),
+            _ => None,
+        }
+    }
+
     /// True if `ty` lives in a single scalar SSA register (no `StackSlot` needed).
     pub fn is_scalar_ir(&self, ty: TypeId) -> bool {
         let ty = self.peel_distinct(ty);
@@ -11309,8 +11344,25 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 res
             }
             ExprKind::Cast(inner, tr, _kind) => {
-                let src_ty = self.check_expr(*inner, None);
                 let dst_ty = self.resolve_local_type_ref(*tr);
+                let inner_expected = match self.ast.expr(*inner).kind {
+                    ExprKind::Int(v) if dst_ty.is_int() => {
+                        let fits = match dst_ty {
+                            TypeId::I8 => (i8::MIN as i128..=i8::MAX as i128).contains(&v),
+                            TypeId::U8 => (0..=u8::MAX as i128).contains(&v),
+                            TypeId::I16 => (i16::MIN as i128..=i16::MAX as i128).contains(&v),
+                            TypeId::U16 => (0..=u16::MAX as i128).contains(&v),
+                            TypeId::I32 => (i32::MIN as i128..=i32::MAX as i128).contains(&v),
+                            TypeId::U32 => (0..=u32::MAX as i128).contains(&v),
+                            TypeId::I64 => (i64::MIN as i128..=i64::MAX as i128).contains(&v),
+                            TypeId::U64 => (0..=u64::MAX as i128).contains(&v),
+                            _ => false,
+                        };
+                        fits.then_some(dst_ty)
+                    }
+                    _ => None,
+                };
+                let src_ty = self.check_expr(*inner, inner_expected);
                 // `types.enum.cast`: check enum cast rules strictly!
                 if let TypeKind::Enum(em) = &self.tmeta(src_ty).kind {
                     if !em.has_explicit_discriminants || em.has_payload {
@@ -16280,7 +16332,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         self.consume_expr(base_expr);
                     }
-                    if spread.is_none() {
+                    let is_default_spread = matches!(spread, Some(StructSpread::Default));
+                    if spread.is_none() || is_default_spread {
                         for f in &sm.fields {
                             let provided = if named {
                                 seen_fields.contains(&f.name)
@@ -16288,19 +16341,36 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 (f.decl_index as usize) < arg_list.len()
                             };
                             if !provided && f.default_val.is_none() {
-                                let fname = self.index.interner.resolve(f.name);
-                                let sname = self.fmt_ty(tid);
-                                self.diags.emit(
-                                    Diagnostic::error(
-                                        span,
-                                        format!("missing field `{fname}` in initializer of `{sname}`"),
-                                    )
-                                    .with_rule("types.struct.construct")
-                                    .with_primary_label(format!("missing `{fname}`"))
-                                    .with_help(format!(
-                                        "provide `{fname}: ...` or add `..default` if a default value is defined"
-                                    )),
-                                );
+                                if !is_default_spread {
+                                    let fname = self.index.interner.resolve(f.name);
+                                    let sname = self.fmt_ty(tid);
+                                    self.diags.emit(
+                                        Diagnostic::error(
+                                            span,
+                                            format!("missing field `{fname}` in initializer of `{sname}`"),
+                                        )
+                                        .with_rule("types.struct.construct")
+                                        .with_primary_label(format!("missing `{fname}`"))
+                                        .with_help(format!(
+                                            "provide `{fname}: ...` or add `..default` if a default value is defined"
+                                        )),
+                                    );
+                                } else if let Some(bt) = self.index.find_unzeroable_type(f.ty) {
+                                    let fname = self.index.interner.resolve(f.name);
+                                    let sname = self.fmt_ty(tid);
+                                    let bname = self.fmt_ty(bt);
+                                    self.diags.emit(
+                                        Diagnostic::error(
+                                            span,
+                                            format!("field `{fname}` of `{sname}` cannot be zero-initialized under `..default`"),
+                                        )
+                                        .with_rule("types.struct.construct")
+                                        .with_primary_label(format!("contains `{bname}`, which requires explicit initialization"))
+                                        .with_help(format!(
+                                            "provide `{fname}: ...` explicitly"
+                                        )),
+                                    );
+                                }
                             }
                         }
                     }

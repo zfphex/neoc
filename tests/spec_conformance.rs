@@ -2301,6 +2301,63 @@ fn main() -> i32:
         "struct A:\n    x: i32\nstruct B:\n    x: i32\nfn main():\n    b = B(1)\n    _ = A(..b, x: 2)\n",
         "types.struct.construct",
     );
+
+    // Nested struct defaults are preserved under `..default` (both small and pre-zeroed >= 32B structs).
+    let nested_src = r#"
+struct Inner:
+    a: i32 = 1000
+    b: i32 = 800
+    c: i32 = -200
+    d: i32 = 0
+
+struct SmallOuter:
+    inner: Inner
+    x: i32 = 5
+
+struct BigOuter:
+    inner: Inner
+    v0: i64
+    v1: i64
+    v2: i64
+    v3: i64
+    v4: i64
+    flag: bool = true
+
+fn main() -> i32:
+    s = SmallOuter(..default)
+    b = BigOuter(..default)
+    if !b.flag:
+        return -1
+    return (s.inner.a + s.inner.b + s.inner.c + s.inner.d + s.x) + (b.inner.a + b.inner.b + b.inner.c + b.inner.d + (b.v0 as i32))
+"#;
+    let nested_res =
+        run_jit_i32(nested_src, CompileOptions::default()).expect("JIT nested ..default");
+    assert_eq!(nested_res, 3205);
+
+    // `..default` rejects omitted non-zeroable handle fields directly and in nested structs.
+    expect_error_rule(
+        "struct Row:\n    x: i32 = 0\nstruct Bad:\n    t: Table[Row]\n    x: i32 = 0\nfn main():\n    _ = Bad(..default)\n",
+        "types.struct.construct",
+    );
+    expect_error_rule(
+        "struct Row:\n    x: i32 = 0\nstruct Inner:\n    t: Table[Row]\nstruct Outer:\n    inner: Inner\n    x: i32 = 0\nfn main():\n    _ = Outer(..default)\n",
+        "types.struct.construct",
+    );
+    // Explicitly providing `Table` while omitting `Vec` succeeds under `..default`.
+    let ok_vec_table = r#"
+struct Row:
+    x: i32 = 0
+struct Holder:
+    xs: Vec[i32]
+    rows: Table[Row]
+    n: i32 = 7
+fn main() -> i32:
+    h = Holder(rows: Table[Row](cap: 0), ..default)
+    return h.n + (h.xs.len as i32) + (h.rows.count as i32)
+"#;
+    let ok_res =
+        run_jit_i32(ok_vec_table, CompileOptions::default()).expect("JIT Vec + explicit Table");
+    assert_eq!(ok_res, 7);
 }
 
 #[test]

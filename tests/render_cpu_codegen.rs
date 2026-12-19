@@ -349,3 +349,34 @@ fn main() -> i32:
         assert!(!x86.contains("sub rsp"), "{func} (x86_64) allocated stack:\n{x86}");
     }
 }
+
+#[test]
+fn simd_cast_const_and_tuple_slice_destructure() {
+    let src = r#"
+const HASH_PRIME: u32 = 0x9E3779B1
+
+fn mix_const_and_mask(mut buf: mut [u32], n: i32, a: u32):
+    simd loop i in (0 as i32)..n:
+        x = (buf[i] & 0x00FF00FF) *% a
+        buf[i] = ((0xFF000000 as u32) | ((x ^ HASH_PRIME) >> 8))
+
+fn unpack_pair(items: [(f32, u32)]) -> (f32, u32, f32, u32):
+    p0, c0 = items[0]
+    p1, c1 = items[1]
+    return (p0, c0, p1, c1)
+
+fn main() -> i32:
+    mut buf: [u32, 8] = splat(0x11223344)
+    mix_const_and_mask(buf.as_mut_slice(), 8, 3)
+    expected = (0xFF000000 as u32) | ((((0x00220044 as u32) *% (3 as u32)) ^ HASH_PRIME) >> 8)
+    assert(buf[0] == expected && buf[7] == expected)
+    p0, c0, p1, c1 = unpack_pair([(0.25, 0x11223344 as u32), (0.75, 0x55667788 as u32)])
+    assert(p0 == 0.25 && c0 == 0x11223344)
+    assert(p1 == 0.75 && c1 == 0x55667788)
+    return 0
+"#;
+    run(src);
+    let x86 = asm(src, "mix_const_and_mask", TargetArch::X86_64);
+    assert!(x86.contains("pmulld"), "{x86}");
+    assert!(!x86.contains("pmovzxdq"), "{x86}");
+}

@@ -12,7 +12,6 @@ const TILE_W: i32 = 64
 const TILE_H: i32 = 32
 const TILE_W_SHIFT: i32 = 6
 const TILE_H_SHIFT: i32 = 5
-const TILE_PIXELS: i32 = 2048
 
 const CMD_RECT: u32 = 0
 const CMD_CIRCLE: u32 = 1
@@ -58,12 +57,6 @@ struct RectCmd:
     border_color: u32 = 0
     border_sides: u8 = 0
     # Prepared screen-space fields (written by `prep_rects_simd`)
-    px0: i32 = 0
-    py0: i32 = 0
-    px1: i32 = 0
-    py1: i32 = 0
-    pradius: f32 = 0.0
-    pborder: f32 = 0.0
     vx0: i32 = 0
     vy0: i32 = 0
     vx1: i32 = 0
@@ -79,9 +72,6 @@ struct CircleCmd:
     cy1: f32 = 10000.0
     color: u32 = 0
     # Prepared screen-space fields (written by `prep_circles_simd`)
-    scx: f32 = 0.0
-    scy: f32 = 0.0
-    sr: f32 = 0.0
     vx0: i32 = 0
     vy0: i32 = 0
     vx1: i32 = 0
@@ -99,16 +89,7 @@ struct TriCmd:
     clip_x1: f32 = 10000.0
     clip_y1: f32 = 10000.0
     color: u32 = 0
-    # Prepared screen-space Pineda edge equations (written by `prep_tris_simd`)
-    e0_origin: f32 = 0.0
-    e1_origin: f32 = 0.0
-    e2_origin: f32 = 0.0
-    dx0: f32 = 0.0
-    dy0: f32 = 0.0
-    dx1: f32 = 0.0
-    dy1: f32 = 0.0
-    dx2: f32 = 0.0
-    dy2: f32 = 0.0
+    # Prepared screen-space fields (written by `prep_tris_simd`)
     vx0: i32 = 0
     vy0: i32 = 0
     vx1: i32 = 0
@@ -176,9 +157,9 @@ fn col_alpha(col: u32) -> u32:
 @inline
 fn blend_u32_fast(fg: u32, bg: u32, a: u32) -> u32:
     inv_a = (256 as u32) - a
-    rb = (((fg & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) >> 8
-    ag = ((((fg >> 8) & 0x00FF00FF) *% a) +% (((bg >> 8) & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
-    return (0xFF000000 as u32) | (rb & 0x00FF00FF) | (ag & 0x0000FF00)
+    rb = (((fg & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+    g = (((fg & 0x0000FF00) *% a) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+    return (0xFF000000 as u32) | ((rb | g) >> 8)
 
 @inline
 fn alpha_to_256(a: u32) -> u32:
@@ -202,19 +183,12 @@ fn blend_color_rgba(fg: u32, bg: u32, alpha: f32) -> u32:
 fn prep_rects_simd(mut rects: Table[RectCmd], scale: f32, fb_w: i32, fb_h: i32):
     fw = fb_w as f32
     fh = fb_h as f32
+    z: i32 = 0
     simd loop i in rects.rows:
         rx0 = rects.x0[i]
         ry0 = rects.y0[i]
         rx1 = rects.x1[i]
         ry1 = rects.y1[i]
-        w = max(0.0, rx1 - rx0)
-        h = max(0.0, ry1 - ry0)
-        rects.px0[i] = (rx0 * scale) as i32
-        rects.py0[i] = (ry0 * scale) as i32
-        rects.px1[i] = (rx1 * scale) as i32
-        rects.py1[i] = (ry1 * scale) as i32
-        rects.pradius[i] = min(rects.radius[i], min(w * 0.5, h * 0.5)) * scale
-        rects.pborder[i] = rects.border_thickness[i] * scale
         col_a = (rects.color[i] >> 24) & (0xFF as u32)
         b_a = (rects.border_color[i] >> 24) & (0xFF as u32)
         vis = (col_a != (0 as u32) || rects.grad_idx[i] >= 0
@@ -223,7 +197,6 @@ fn prep_rects_simd(mut rects: Table[RectCmd], scale: f32, fb_w: i32, fb_h: i32):
         y0 = max(0.0, max(ry0, rects.cy0[i]) * scale)
         x1 = min(fw, min(rx1, rects.cx1[i]) * scale)
         y1 = min(fh, min(ry1, rects.cy1[i]) * scale)
-        z: i32 = 0
         rects.vx0[i] = select(vis, x0 as i32, z)
         rects.vy0[i] = select(vis, y0 as i32, z)
         rects.vx1[i] = select(vis, x1 as i32, z)
@@ -232,72 +205,38 @@ fn prep_rects_simd(mut rects: Table[RectCmd], scale: f32, fb_w: i32, fb_h: i32):
 fn prep_circles_simd(mut circles: Table[CircleCmd], scale: f32, fb_w: i32, fb_h: i32):
     fw = fb_w as f32
     fh = fb_h as f32
+    z: i32 = 0
     simd loop i in circles.rows:
         scx = circles.cx[i] * scale
         scy = circles.cy[i] * scale
         sr = circles.r[i] * scale
-        circles.scx[i] = scx
-        circles.scy[i] = scy
-        circles.sr[i] = sr
+        col_a = (circles.color[i] >> 24) & (0xFF as u32)
+        vis = col_a != (0 as u32) && sr > 0.0
         sc_x0 = max(0.0, circles.cx0[i] * scale)
         sc_y0 = max(0.0, circles.cy0[i] * scale)
         sc_x1 = min(fw, circles.cx1[i] * scale)
         sc_y1 = min(fh, circles.cy1[i] * scale)
-        circles.vx0[i] = max(sc_x0, scx - sr - 1.0) as i32
-        circles.vy0[i] = max(sc_y0, scy - sr - 1.0) as i32
-        circles.vx1[i] = min(sc_x1, scx + sr + 2.0) as i32
-        circles.vy1[i] = min(sc_y1, scy + sr + 2.0) as i32
+        circles.vx0[i] = select(vis, max(sc_x0, scx - sr - 1.0) as i32, z)
+        circles.vy0[i] = select(vis, max(sc_y0, scy - sr - 1.0) as i32, z)
+        circles.vx1[i] = select(vis, min(sc_x1, scx + sr + 2.0) as i32, z)
+        circles.vy1[i] = select(vis, min(sc_y1, scy + sr + 2.0) as i32, z)
 
 fn prep_tris_simd(mut tris: Table[TriCmd], scale: f32, fb_w: i32, fb_h: i32):
     fw = fb_w as f32
     fh = fb_h as f32
     zero: f32 = 0.0
-    half: f32 = 0.5
     one: f32 = 1.0
+    z: i32 = 0
     simd loop i in tris.rows:
         ax = tris.ax[i] * scale
         ay = tris.ay[i] * scale
-        bx0 = tris.bx[i] * scale
-        by0 = tris.by[i] * scale
-        cx0 = tris.cx[i] * scale
-        cy0 = tris.cy[i] * scale
-        flip = ((bx0 - ax) * (cy0 - ay) - (by0 - ay) * (cx0 - ax)) < zero
-        bx = select(flip, cx0, bx0)
-        by = select(flip, cy0, by0)
-        cx = select(flip, bx0, cx0)
-        cy = select(flip, by0, cy0)
-
-        ex0 = bx - ax
-        ey0 = by - ay
-        ex1 = cx - bx
-        ey1 = cy - by
-        ex2 = ax - cx
-        ey2 = ay - cy
-        len0 = sqrt(fma(ex0, ex0, ey0 * ey0))
-        len1 = sqrt(fma(ex1, ex1, ey1 * ey1))
-        len2 = sqrt(fma(ex2, ex2, ey2 * ey2))
-        ok = len0 > zero && len1 > zero && len2 > zero
-        inv0 = select(ok, one / len0, zero)
-        inv1 = select(ok, one / len1, zero)
-        inv2 = select(ok, one / len2, zero)
-
-        dx0 = (zero - ey0) * inv0
-        dy0 = ex0 * inv0
-        dx1 = (zero - ey1) * inv1
-        dy1 = ex1 * inv1
-        dx2 = (zero - ey2) * inv2
-        dy2 = ex2 * inv2
-
-        tris.dx0[i] = dx0
-        tris.dy0[i] = dy0
-        tris.dx1[i] = dx1
-        tris.dy1[i] = dy1
-        tris.dx2[i] = dx2
-        tris.dy2[i] = dy2
-        tris.e0_origin[i] = fma(dx0, half - ax, fma(dy0, half - ay, half))
-        tris.e1_origin[i] = fma(dx1, half - bx, fma(dy1, half - by, half))
-        tris.e2_origin[i] = fma(dx2, half - cx, fma(dy2, half - cy, half))
-
+        bx = tris.bx[i] * scale
+        by = tris.by[i] * scale
+        cx = tris.cx[i] * scale
+        cy = tris.cy[i] * scale
+        area2 = (bx - ax) * (cy - ay) - (by - ay) * (cx - ax)
+        col_a = (tris.color[i] >> 24) & (0xFF as u32)
+        ok = col_a != (0 as u32) && area2 != zero
         sc_x0 = max(zero, tris.clip_x0[i] * scale)
         sc_y0 = max(zero, tris.clip_y0[i] * scale)
         sc_x1 = min(fw, tris.clip_x1[i] * scale)
@@ -306,7 +245,6 @@ fn prep_tris_simd(mut tris: Table[TriCmd], scale: f32, fb_w: i32, fb_h: i32):
         min_y = min(ay, min(by, cy))
         max_x = max(ax, max(bx, cx)) + one
         max_y = max(ay, max(by, cy)) + one
-        z: i32 = 0
         tris.vx0[i] = select(ok, max(sc_x0, min_x) as i32, z)
         tris.vy0[i] = select(ok, max(sc_y0, min_y) as i32, z)
         tris.vx1[i] = select(ok, min(sc_x1, max_x) as i32, z)
@@ -334,19 +272,50 @@ fn prep_texts_simd(mut texts: Table[TextRunCmd], scale: f32, fb_w: i32, fb_h: i3
 # L1 Tile Rasterization Kernels (Alpha-Aware SIMD)
 # ------------------------------------------------------------------------------
 
-fn fb_fill_span(mut fb: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32):
-    a = col_alpha(col)
-    if a == 0 || x1 <= x0:
+fn fb_fill_span_a(mut fb: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32, a256: u32):
+    if a256 == 0 || x1 <= x0:
         return
     span_len = x1 - x0
     base = row_off + x0
-    if a == 255:
+    if a256 >= 256:
         simd loop x in (0 as i32)..span_len:
             fb[base + x] = col
     else:
-        a256 = alpha_to_256(a)
+        inv_a = (256 as u32) - a256
+        sr_b = (col & 0x00FF00FF) *% a256
+        sg = (col & 0x0000FF00) *% a256
         simd loop x in (0 as i32)..span_len:
-            fb[base + x] = blend_u32_fast(col, fb[base + x], a256)
+            bg = fb[base + x]
+            rb = (sr_b +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+            g = (sg +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+            fb[base + x] = (0xFF000000 as u32) | ((rb | g) >> 8)
+
+@inline
+fn fb_fill_span(mut fb: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32):
+    fb_fill_span_a(fb, row_off, x0, x1, col, alpha_to_256(col_alpha(col)))
+
+fn fb_fill_rect(mut fb: mut [u32], fb_w: i32, x0: i32, y0: i32, x1: i32, y1: i32, col: u32):
+    a = col_alpha(col)
+    if a == 0 || x1 <= x0 || y1 <= y0:
+        return
+    a256 = alpha_to_256(a)
+    span_len = x1 - x0
+    if a256 >= 256:
+        loop sy in y0..y1:
+            base = sy * fb_w + x0
+            simd loop x in (0 as i32)..span_len:
+                fb[base + x] = col
+    else:
+        inv_a = (256 as u32) - a256
+        sr_b = (col & 0x00FF00FF) *% a256
+        sg = (col & 0x0000FF00) *% a256
+        loop sy in y0..y1:
+            base = sy * fb_w + x0
+            simd loop x in (0 as i32)..span_len:
+                bg = fb[base + x]
+                rb = (sr_b +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+                g = (sg +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+                fb[base + x] = (0xFF000000 as u32) | ((rb | g) >> 8)
 
 fn sample_grad(g: GradCmd, t: f32) -> u32:
     sc = g.stop_count as i32
@@ -381,6 +350,58 @@ fn sample_grad(g: GradCmd, t: f32) -> u32:
         1.0
     return blend_color_rgba(g.s4_col, g.s3_col, f)
 
+@inline
+fn floor_i32_r(x: f32) -> i32:
+    i = x as i32
+    return select((i as f32) > x, i - 1, i)
+
+fn raster_corner_span(
+    mut fb: mut [u32],
+    base: i32,
+    len: i32,
+    x_rel0: f32,
+    bx_inner: f32,
+    qy: f32,
+    qy_pos2: f32,
+    r_out: f32,
+    bt_p05: f32,
+    col: u32,
+    f_a_256: f32,
+    b_col: u32,
+    b_a_256: f32,
+    do_fill: bool,
+    do_border: bool,
+):
+    if len <= 0:
+        return
+    zero_f: f32 = 0.0
+    half_f: f32 = 0.5
+    one_f: f32 = 1.0
+    f_s = select(do_fill, f_a_256, zero_f)
+    b_s = select(do_border, b_a_256, zero_f)
+    if len < 8:
+        loop x in (0 as i32)..len:
+            qx = abs(x_rel0 + (x as f32)) - bx_inner
+            qx_pos = max(qx, zero_f)
+            d_out = sqrt(qx_pos * qx_pos + qy_pos2) + min(max(qx, qy), zero_f) - r_out
+            mut px = fb[base + x]
+            fa = ((half_f - d_out).clamp(zero_f, one_f) * f_s) as u32
+            if fa > 0:
+                px = blend_u32_fast(col, px, fa)
+            ba = (min(half_f - d_out, d_out + bt_p05).clamp(zero_f, one_f) * b_s) as u32
+            if ba > 0:
+                px = blend_u32_fast(b_col, px, ba)
+            fb[base + x] = px
+        return
+    simd loop x in (0 as i32)..len:
+        qx = abs(x_rel0 + (x as f32)) - bx_inner
+        qx_pos = max(qx, zero_f)
+        d_out = sqrt(qx_pos * qx_pos + qy_pos2) + min(max(qx, qy), zero_f) - r_out
+        fa = ((half_f - d_out).clamp(zero_f, one_f) * f_s) as u32
+        ba = (min(half_f - d_out, d_out + bt_p05).clamp(zero_f, one_f) * b_s) as u32
+        px_f = blend_u32_fast(col, fb[base + x], fa)
+        fb[base + x] = blend_u32_fast(b_col, px_f, ba)
+
 fn raster_rect_fb(
     mut fb: mut [u32],
     fb_w: i32,
@@ -390,6 +411,7 @@ fn raster_rect_fb(
     dy1: i32,
     rects: Table[RectCmd],
     grads: [GradCmd],
+    win_scale: f32,
     idx: i32,
 ):
     vx0 = max(rects.vx0[idx], dx0)
@@ -399,214 +421,168 @@ fn raster_rect_fb(
     if vx1 <= vx0 || vy1 <= vy0:
         return
 
-    col = rects.color[idx]
-    px0 = rects.px0[idx]
-    py0 = rects.py0[idx]
-    px1 = rects.px1[idx]
-    py1 = rects.py1[idx]
+    rx0 = rects.x0[idx]
+    ry0 = rects.y0[idx]
+    rx1 = rects.x1[idx]
+    ry1 = rects.y1[idx]
+    px0 = (rx0 * win_scale) as i32
+    py0 = (ry0 * win_scale) as i32
+    px1 = (rx1 * win_scale) as i32
+    py1 = (ry1 * win_scale) as i32
+    w = max(0.0, rx1 - rx0)
+    h = max(0.0, ry1 - ry0)
+    pradius = min(rects.radius[idx], min(w * 0.5, h * 0.5)) * win_scale
+    b_thick = rects.border_thickness[idx] * win_scale
+    is_rounded = pradius > 1.0
 
+    col = rects.color[idx]
+    col_a = col_alpha(col)
     g_idx = rects.grad_idx[idx]
+    b_col = rects.border_color[idx]
+    b_col_a = col_alpha(b_col)
+    sides = rects.border_sides[idx]
+    has_fill = col_a > 0 && g_idx < 0
+    has_border = b_thick > 0.0 && b_col_a > 0 && sides != 0
+
     if g_idx >= 0:
         g = grads[g_idx]
-        bh = max(1.0, (py1 - py0) as f32)
+        inv_bh = 1.0 / max(1.0, (py1 - py0) as f32)
         loop sy in vy0..vy1:
-            t = (((sy - py0) as f32) / bh).clamp(0.0, 1.0)
-            c = sample_grad(g, t)
-            fb_fill_span(fb, sy * fb_w, vx0, vx1, c)
-    else if col_alpha(col) > 0:
-        col_a = col_alpha(col)
-        cr_f = rects.pradius[idx]
-        cr = cr_f as i32
-        if cr <= 1:
-            span_len = vx1 - vx0
-            if col_a == 255:
-                loop sy in vy0..vy1:
-                    base = sy * fb_w + vx0
-                    simd loop x in (0 as i32)..span_len:
-                        fb[base + x] = col
-            else:
-                a256 = alpha_to_256(col_a)
-                loop sy in vy0..vy1:
-                    base = sy * fb_w + vx0
-                    simd loop x in (0 as i32)..span_len:
-                        fb[base + x] = blend_u32_fast(col, fb[base + x], a256)
-        else:
-            r_sq = cr_f * cr_f
-            top_lim = py0 + cr
-            bot_lim = py1 - cr
-            a_scale = (col_a as f32) / 255.0
-            a256 = alpha_to_256(col_a)
-            full_span = vx1 - vx0
-            loop sy in vy0..vy1:
-                row_off = sy * fb_w
-                if sy >= top_lim && sy < bot_lim:
-                    base = row_off + vx0
-                    if col_a == 255:
-                        simd loop x in (0 as i32)..full_span:
-                            fb[base + x] = col
-                    else:
-                        simd loop x in (0 as i32)..full_span:
-                            fb[base + x] = blend_u32_fast(col, fb[base + x], a256)
-                else:
-                    dy = select(
-                        sy < top_lim,
-                        (top_lim as f32) - ((sy as f32) + 0.5),
-                        ((sy as f32) + 0.5) - (bot_lim as f32),
-                    )
-                    dy2 = dy * dy
-                    if dy2 < (cr_f + 0.5) * (cr_f + 0.5):
-                        chord = if dy2 < r_sq:
-                            sqrt(r_sq - dy2)
-                        else:
-                            0.0
-                        inner_x0 = (px0 + cr) - (chord as i32)
-                        inner_x1 = (px1 - cr) + (chord as i32)
-                        sx0 = max(vx0, inner_x0)
-                        sx1 = min(vx1, inner_x1)
-                        if sx1 > sx0:
-                            span_len = sx1 - sx0
-                            base = row_off + sx0
-                            if col_a == 255:
-                                simd loop x in (0 as i32)..span_len:
-                                    fb[base + x] = col
-                            else:
-                                simd loop x in (0 as i32)..span_len:
-                                    fb[base + x] = blend_u32_fast(col, fb[base + x], a256)
-                        left_aa = inner_x0 - 1
-                        if left_aa >= vx0 && left_aa < vx1:
-                            dx = ((px0 + cr) as f32) - ((left_aa as f32) + 0.5)
-                            cov = (cr_f - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0) * a_scale
-                            if cov > 0.0:
-                                fb[row_off + left_aa] = blend_u32_fast(
-                                    col,
-                                    fb[row_off + left_aa],
-                                    (cov * 256.0) as u32,
-                                )
-                        right_aa = inner_x1
-                        if right_aa >= vx0 && right_aa < vx1:
-                            dx = ((right_aa as f32) + 0.5) - ((px1 - cr) as f32)
-                            cov = (cr_f - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0) * a_scale
-                            if cov > 0.0:
-                                fb[row_off + right_aa] = blend_u32_fast(
-                                    col,
-                                    fb[row_off + right_aa],
-                                    (cov * 256.0) as u32,
-                                )
+            t = (((sy - py0) as f32) * inv_bh).clamp(0.0, 1.0)
+            fb_fill_span(fb, sy * fb_w, vx0, vx1, sample_grad(g, t))
+    else if !is_rounded && has_fill:
+        fb_fill_rect(fb, fb_w, vx0, vy0, vx1, vy1, col)
 
-    b_thick = rects.pborder[idx]
-    b_col = rects.border_color[idx]
-    if b_thick > 0.0 && col_alpha(b_col) > 0:
-        sides = rects.border_sides[idx]
-        br_f = rects.pradius[idx]
-        if br_f > 1.0 && sides == BORDER_MASK_ALL:
-            b_col_a = col_alpha(b_col)
-            b_a = (b_col_a as f32) / 255.0
-            b_a_256 = b_a * 256.0
-            b_a256 = b_a_256 as u32
-            bt_p05 = b_thick + 0.5
-            zero_f: f32 = 0.0
-            half_f: f32 = 0.5
-            one_f: f32 = 1.0
-            hw = ((px1 - px0) as f32) * 0.5
-            hh = ((py1 - py0) as f32) * 0.5
-            cx = (px0 as f32) + hw
-            cy = (py0 as f32) + hh
-            r_out = min(br_f, min(hw, hh))
-            bx_inner = hw - r_out
-            by_inner = hh - r_out
-            band = (max(r_out, bt_p05) as i32) + 1
-            b_int = b_thick as i32
-            frac_a = ((b_thick - (b_int as f32)) * b_a_256) as u32
-            top_end = min(vy1, max(vy0, py0 + band))
-            bot_start = max(top_end, min(vy1, py1 - band))
-            left_end = min(vx1, max(vx0, px0 + band))
-            right_start = max(left_end, min(vx1, px1 - band))
-            left_len = left_end - vx0
-            right_len = vx1 - right_start
-            l_x0 = (vx0 as f32) + 0.5 - cx
-            r_x0 = (right_start as f32) + 0.5 - cx
-            mid_ls1 = min(vx1, max(vx0, px0 + b_int))
-            mid_rs0 = max(mid_ls1, min(vx1, px1 - b_int))
-            li_x = px0 + b_int
-            ri_x = px1 - b_int - 1
-            has_li = frac_a > 0 && li_x >= vx0 && li_x < mid_rs0
-            has_ri = frac_a > 0 && ri_x >= mid_ls1 && ri_x < vx1 && ri_x != li_x
-            loop sy in vy0..vy1:
-                row_off = sy * fb_w
-                if sy >= top_end && sy < bot_start:
-                    if b_col_a == 255:
-                        loop sx in vx0..mid_ls1:
-                            fb[row_off + sx] = b_col
-                        loop sx in mid_rs0..vx1:
-                            fb[row_off + sx] = b_col
-                    else:
-                        loop sx in vx0..mid_ls1:
-                            fb[row_off + sx] = blend_u32_fast(b_col, fb[row_off + sx], b_a256)
-                        loop sx in mid_rs0..vx1:
-                            fb[row_off + sx] = blend_u32_fast(b_col, fb[row_off + sx], b_a256)
-                    if has_li:
-                        fb[row_off + li_x] = blend_u32_fast(b_col, fb[row_off + li_x], frac_a)
-                    if has_ri:
-                        fb[row_off + ri_x] = blend_u32_fast(b_col, fb[row_off + ri_x], frac_a)
-                else:
-                    qy = abs(((sy as f32) + 0.5) - cy) - by_inner
-                    qy_pos = max(qy, 0.0)
-                    qy_pos2 = qy_pos * qy_pos
-                    if left_len > 0:
-                        l_base = row_off + vx0
-                        simd loop x in (0 as i32)..left_len:
-                            qx = abs(l_x0 + (x as f32)) - bx_inner
-                            qx_pos = max(qx, zero_f)
-                            d_out = sqrt(
-                                qx_pos * qx_pos + qy_pos2
-                            ) + min(max(qx, qy), zero_f) - r_out
-                            a = (
-                                min(half_f - d_out, d_out + bt_p05).clamp(zero_f, one_f) * b_a_256
-                            ) as u32
-                            fb[l_base + x] = blend_u32_fast(b_col, fb[l_base + x], a)
-                    if right_start > left_end:
-                        d_mid = qy - r_out
-                        cov_mid = min(0.5 - d_mid, d_mid + bt_p05).clamp(0.0, 1.0) * b_a
-                        if cov_mid > 0.0:
-                            a256 = (cov_mid * 256.0) as u32
-                            span_len = right_start - left_end
-                            base = row_off + left_end
-                            if a256 >= 256:
-                                simd loop x in (0 as i32)..span_len:
-                                    fb[base + x] = b_col
-                            else:
-                                simd loop x in (0 as i32)..span_len:
-                                    fb[base + x] = blend_u32_fast(b_col, fb[base + x], a256)
-                    if right_len > 0:
-                        r_base = row_off + right_start
-                        simd loop x in (0 as i32)..right_len:
-                            qx = abs(r_x0 + (x as f32)) - bx_inner
-                            qx_pos = max(qx, zero_f)
-                            d_out = sqrt(
-                                qx_pos * qx_pos + qy_pos2
-                            ) + min(max(qx, qy), zero_f) - r_out
-                            a = (
-                                min(half_f - d_out, d_out + bt_p05).clamp(zero_f, one_f) * b_a_256
-                            ) as u32
-                            fb[r_base + x] = blend_u32_fast(b_col, fb[r_base + x], a)
+    do_r_fill = is_rounded && has_fill
+    do_r_border = is_rounded && has_border && sides == BORDER_MASK_ALL
+    if do_r_fill || do_r_border:
+        hw = ((px1 - px0) as f32) * 0.5
+        hh = ((py1 - py0) as f32) * 0.5
+        cx = (px0 as f32) + hw
+        cy = (py0 as f32) + hh
+        r_out = min(pradius, min(hw, hh))
+        r_pad = r_out + 0.5
+        r_pad2 = r_pad * r_pad
+        bx_inner = hw - r_out
+        by_inner = hh - r_out
+        bt_p05 = b_thick + 0.5
+        f_a_256 = alpha_to_256(col_a) as f32
+        b_a_256 = alpha_to_256(b_col_a) as f32
+        band = if do_r_border:
+            (max(r_out, bt_p05) as i32) + 1
         else:
-            pt = max(1, b_thick as i32)
-            if (sides & BORDER_MASK_TOP) != 0:
-                by1 = min(vy1, py0 + pt)
-                loop sy in vy0..by1:
-                    fb_fill_span(fb, sy * fb_w, vx0, vx1, b_col)
-            if (sides & BORDER_MASK_BOTTOM) != 0:
-                by0 = max(vy0, py1 - pt)
-                loop sy in by0..vy1:
-                    fb_fill_span(fb, sy * fb_w, vx0, vx1, b_col)
-            if (sides & BORDER_MASK_LEFT) != 0:
-                bx1 = min(vx1, px0 + pt)
-                loop sy in vy0..vy1:
-                    fb_fill_span(fb, sy * fb_w, vx0, bx1, b_col)
+            (r_out as i32) + 1
+        top_end = min(vy1, max(vy0, py0 + band))
+        bot_start = max(top_end, min(vy1, py1 - band))
+        left_end = min(vx1, max(vx0, px0 + band))
+        right_start = max(left_end, min(vx1, px1 - band))
+
+        # Middle band (disjoint from corners: zero per-row branch)
+        if top_end < bot_start:
+            if do_r_border:
+                b_int = b_thick as i32
+                frac_a = ((b_thick - (b_int as f32)) * b_a_256) as u32
+                mid_ls1 = min(vx1, max(vx0, px0 + b_int))
+                mid_rs0 = max(mid_ls1, min(vx1, px1 - b_int))
+                li_x = px0 + b_int
+                ri_x = px1 - b_int - 1
+                has_li = frac_a > 0 && li_x >= vx0 && li_x < mid_rs0
+                has_ri = frac_a > 0 && ri_x >= mid_ls1 && ri_x < vx1 && ri_x != li_x
+                if do_r_fill:
+                    if b_col_a == 255:
+                        fb_fill_rect(fb, fb_w, mid_ls1, top_end, mid_rs0, bot_start, col)
+                    else:
+                        fb_fill_rect(fb, fb_w, vx0, top_end, vx1, bot_start, col)
+                fb_fill_rect(fb, fb_w, vx0, top_end, mid_ls1, bot_start, b_col)
+                fb_fill_rect(fb, fb_w, mid_rs0, top_end, vx1, bot_start, b_col)
+                if has_li:
+                    loop sy in top_end..bot_start:
+                        p_idx = sy * fb_w + li_x
+                        fb[p_idx] = blend_u32_fast(b_col, fb[p_idx], frac_a)
+                if has_ri:
+                    loop sy in top_end..bot_start:
+                        p_idx = sy * fb_w + ri_x
+                        fb[p_idx] = blend_u32_fast(b_col, fb[p_idx], frac_a)
+            else:
+                fb_fill_rect(fb, fb_w, vx0, top_end, vx1, bot_start, col)
+
+        # Top & bottom corner bands (trim both exterior and interior past the ring)
+        r_in = r_out - select(do_r_border, bt_p05, 0.5)
+        r_in2 = select(r_in > 0.0, r_in * r_in, 0.0)
+        f_a256_u = alpha_to_256(col_a)
+        px0_f = px0 as f32
+        px1_f = px1 as f32
+        loop band_i in 0..2:
+            y_a = select(band_i == 0, vy0, bot_start)
+            y_b = select(band_i == 0, top_end, vy1)
+            loop sy in y_a..y_b:
+                qy = abs(((sy as f32) + 0.5) - cy) - by_inner
+                qy_pos = max(qy, 0.0)
+                qy_pos2 = qy_pos * qy_pos
+                if qy_pos2 >= r_pad2:
+                    continue
+                mut lx0 = vx0
+                mut rx1_c = vx1
+                if qy > 0.0:
+                    max_qx = sqrt(r_pad2 - qy_pos2)
+                    lx0 = max(vx0, floor_i32_r(px0_f + r_out - max_qx))
+                    rx1_c = min(vx1, floor_i32_r(px1_f - r_out + max_qx) + 1)
+                row_off = sy * fb_w
+                l_start = min(left_end, lx0)
+                r_end = max(right_start, rx1_c)
+                trim_in = r_in > 0.0 && qy < r_in
+                mut l_in = left_end
+                mut r_in_x = right_start
+                if trim_in:
+                    in_qx = if qy > 0.0:
+                        sqrt(r_in2 - qy_pos2)
+                    else:
+                        r_in
+                    l_in = max(l_start, min(left_end, floor_i32_r(px0_f + r_out - in_qx - 0.5) + 1))
+                    r_in_x = min(r_end, max(right_start, floor_i32_r(px1_f - r_out + in_qx - 0.5) + 1))
+                raster_corner_span(
+                    fb, row_off + l_start, l_in - l_start, (l_start as f32) + 0.5 - cx,
+                    bx_inner, qy, qy_pos2, r_out, bt_p05, col, f_a_256, b_col, b_a_256, do_r_fill, do_r_border,
+                )
+                if trim_in:
+                    if do_r_fill:
+                        fb_fill_span_a(fb, row_off, l_in, r_in_x, col, f_a256_u)
+                else if right_start > left_end:
+                    d_mid = qy - r_out
+                    ba256 = select(
+                        do_r_border,
+                        (min(0.5 - d_mid, d_mid + bt_p05).clamp(0.0, 1.0) * b_a_256) as u32,
+                        0 as u32,
+                    )
+                    if do_r_fill && ba256 < 256:
+                        fb_fill_span_a(fb, row_off, left_end, right_start, col, ((0.5 - d_mid).clamp(0.0, 1.0) * f_a_256) as u32)
+                    if do_r_border:
+                        fb_fill_span_a(fb, row_off, left_end, right_start, b_col, ba256)
+                raster_corner_span(
+                    fb, row_off + r_in_x, r_end - r_in_x, (r_in_x as f32) + 0.5 - cx,
+                    bx_inner, qy, qy_pos2, r_out, bt_p05, col, f_a_256, b_col, b_a_256, do_r_fill, do_r_border,
+                )
+
+    if has_border && (!is_rounded || sides != BORDER_MASK_ALL):
+        pt = max(1, b_thick as i32)
+        has_top = (sides & BORDER_MASK_TOP) != 0
+        has_bot = (sides & BORDER_MASK_BOTTOM) != 0
+        by_top = max(vy0, min(vy1, py0 + pt))
+        side_y0 = select(has_top, by_top, vy0)
+        by_bot = max(side_y0, min(vy1, py1 - pt))
+        side_y1 = select(has_bot, by_bot, vy1)
+        if has_top:
+            fb_fill_rect(fb, fb_w, vx0, vy0, vx1, by_top, b_col)
+        if has_bot:
+            fb_fill_rect(fb, fb_w, vx0, by_bot, vx1, vy1, b_col)
+        if side_y1 > side_y0:
+            has_left = (sides & BORDER_MASK_LEFT) != 0
+            bx1 = min(vx1, px0 + pt)
+            if has_left:
+                fb_fill_rect(fb, fb_w, vx0, side_y0, bx1, side_y1, b_col)
             if (sides & BORDER_MASK_RIGHT) != 0:
-                bx0 = max(vx0, px1 - pt)
-                loop sy in vy0..vy1:
-                    fb_fill_span(fb, sy * fb_w, bx0, vx1, b_col)
+                bx0 = max(select(has_left, bx1, vx0), px1 - pt)
+                fb_fill_rect(fb, fb_w, bx0, side_y0, vx1, side_y1, b_col)
 
 fn raster_circle_fb(
     mut fb: mut [u32],
@@ -616,6 +592,7 @@ fn raster_circle_fb(
     dx1: i32,
     dy1: i32,
     circles: Table[CircleCmd],
+    win_scale: f32,
     idx: i32,
 ):
     vx0 = max(circles.vx0[idx], dx0)
@@ -625,51 +602,50 @@ fn raster_circle_fb(
     if vx1 <= vx0 || vy1 <= vy0:
         return
 
-    cx = circles.scx[idx]
-    cy = circles.scy[idx]
-    r = circles.sr[idx]
     col = circles.color[idx]
     col_a = col_alpha(col)
     if col_a == 0:
         return
-    a_scale = (col_a as f32) / 255.0
-    r_sq = r * r
-    r_outer_sq = (r + 0.5) * (r + 0.5)
+    cx = circles.cx[idx] * win_scale
+    cy = circles.cy[idx] * win_scale
+    r = circles.r[idx] * win_scale
+    a256 = alpha_to_256(col_a)
+    a_scale = a256 as f32
+    r_in = max(0.0, r - 0.5)
+    r_in_sq = r_in * r_in
+    r_outer = r + 0.5
+    r_outer_sq = r_outer * r_outer
 
     loop sy in vy0..vy1:
         dy = (sy as f32) + 0.5 - cy
         dy2 = dy * dy
         if dy2 <= r_outer_sq:
             row_off = sy * fb_w
-            chord = if dy2 < r_sq:
-                sqrt(r_sq - dy2)
-            else:
-                0.0
-            ix0 = ((cx - chord) as i32) + 1
-            ix1 = (cx + chord) as i32
-            sx0 = max(vx0, ix0)
-            sx1 = min(vx1, ix1)
-            fb_fill_span(fb, row_off, sx0, sx1, col)
-            loop ex in (ix0 - 2)..(ix0 + 1):
-                if ex >= vx0 && ex < vx1 && (ex < sx0 || ex >= sx1):
-                    dx = (ex as f32) + 0.5 - cx
-                    cov = (r - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0) * a_scale
-                    if cov > 0.0:
-                        fb[row_off + ex] = blend_u32_fast(
-                            col,
-                            fb[row_off + ex],
-                            (cov * 256.0) as u32,
-                        )
-            loop ex in ix1..(ix1 + 3):
-                if ex >= vx0 && ex < vx1 && (ex < sx0 || ex >= sx1):
-                    dx = (ex as f32) + 0.5 - cx
-                    cov = (r - sqrt(dx * dx + dy2) + 0.5).clamp(0.0, 1.0) * a_scale
-                    if cov > 0.0:
-                        fb[row_off + ex] = blend_u32_fast(
-                            col,
-                            fb[row_off + ex],
-                            (cov * 256.0) as u32,
-                        )
+            outer_chord = sqrt(r_outer_sq - dy2)
+            ox0 = max(vx0, floor_i32_r(cx - outer_chord))
+            ox1 = min(vx1, floor_i32_r(cx + outer_chord) + 1)
+            if dy2 < r_in_sq:
+                inner_chord = sqrt(r_in_sq - dy2)
+                sx0 = max(ox0, floor_i32_r(cx - inner_chord - 0.5) + 1)
+                sx1 = min(ox1, floor_i32_r(cx + inner_chord - 0.5) + 1)
+                if sx1 > sx0:
+                    fb_fill_span_a(fb, row_off, sx0, sx1, col, a256)
+                    loop ex in ox0..sx0:
+                        dx = (ex as f32) + 0.5 - cx
+                        a_p = ((r_outer - sqrt(dx * dx + dy2)).clamp(0.0, 1.0) * a_scale) as u32
+                        if a_p > 0:
+                            fb[row_off + ex] = blend_u32_fast(col, fb[row_off + ex], a_p)
+                    loop ex in sx1..ox1:
+                        dx = (ex as f32) + 0.5 - cx
+                        a_p = ((r_outer - sqrt(dx * dx + dy2)).clamp(0.0, 1.0) * a_scale) as u32
+                        if a_p > 0:
+                            fb[row_off + ex] = blend_u32_fast(col, fb[row_off + ex], a_p)
+                    continue
+            loop ex in ox0..ox1:
+                dx = (ex as f32) + 0.5 - cx
+                a_p = ((r_outer - sqrt(dx * dx + dy2)).clamp(0.0, 1.0) * a_scale) as u32
+                if a_p > 0:
+                    fb[row_off + ex] = blend_u32_fast(col, fb[row_off + ex], a_p)
 
 fn raster_tri_fb(
     mut fb: mut [u32],
@@ -679,6 +655,7 @@ fn raster_tri_fb(
     dx1: i32,
     dy1: i32,
     tris: Table[TriCmd],
+    win_scale: f32,
     idx: i32,
 ):
     vx0 = max(tris.vx0[idx], dx0)
@@ -692,20 +669,51 @@ fn raster_tri_fb(
     col_a = col_alpha(col)
     if col_a == 0:
         return
-    a_scale = (col_a as f32) * (256.0 / 255.0)
-    edx0 = tris.dx0[idx]
-    edy0 = tris.dy0[idx]
-    edx1 = tris.dx1[idx]
-    edy1 = tris.dy1[idx]
-    edx2 = tris.dx2[idx]
-    edy2 = tris.dy2[idx]
+
+    ax = tris.ax[idx] * win_scale
+    ay = tris.ay[idx] * win_scale
+    bx0 = tris.bx[idx] * win_scale
+    by0 = tris.by[idx] * win_scale
+    cx0 = tris.cx[idx] * win_scale
+    cy0 = tris.cy[idx] * win_scale
+    flip = ((bx0 - ax) * (cy0 - ay) - (by0 - ay) * (cx0 - ax)) < 0.0
+    bx = select(flip, cx0, bx0)
+    by = select(flip, cy0, by0)
+    cx = select(flip, bx0, cx0)
+    cy = select(flip, by0, cy0)
+
+    ex0 = bx - ax
+    ey0 = by - ay
+    ex1 = cx - bx
+    ey1 = cy - by
+    ex2 = ax - cx
+    ey2 = ay - cy
+    len0 = sqrt(fma(ex0, ex0, ey0 * ey0))
+    len1 = sqrt(fma(ex1, ex1, ey1 * ey1))
+    len2 = sqrt(fma(ex2, ex2, ey2 * ey2))
+    if len0 <= 0.0 || len1 <= 0.0 || len2 <= 0.0:
+        return
+    inv0 = 1.0 / len0
+    inv1 = 1.0 / len1
+    inv2 = 1.0 / len2
+    edx0 = -ey0 * inv0
+    edy0 = ex0 * inv0
+    edx1 = -ey1 * inv1
+    edy1 = ex1 * inv1
+    edx2 = -ey2 * inv2
+    edy2 = ex2 * inv2
+    e0_origin = fma(edx0, 0.5 - ax, fma(edy0, 0.5 - ay, 0.5))
+    e1_origin = fma(edx1, 0.5 - bx, fma(edy1, 0.5 - by, 0.5))
+    e2_origin = fma(edx2, 0.5 - cx, fma(edy2, 0.5 - cy, 0.5))
+
+    a_scale = alpha_to_256(col_a) as f32
     span_len = vx1 - vx0
     txf = vx0 as f32
     sy0 = vy0 as f32
 
-    mut r0 = fma(txf, edx0, fma(sy0, edy0, tris.e0_origin[idx]))
-    mut r1 = fma(txf, edx1, fma(sy0, edy1, tris.e1_origin[idx]))
-    mut r2 = fma(txf, edx2, fma(sy0, edy2, tris.e2_origin[idx]))
+    mut r0 = fma(txf, edx0, fma(sy0, edy0, e0_origin))
+    mut r1 = fma(txf, edx1, fma(sy0, edy1, e1_origin))
+    mut r2 = fma(txf, edx2, fma(sy0, edy2, e2_origin))
 
     loop sy in vy0..vy1:
         base = sy * fb_w + vx0
@@ -750,23 +758,25 @@ fn raster_text_fb(
     fg_r = ((col >> 16) & 255) as f32
     fg_g = ((col >> 8) & 255) as f32
     fg_b = (col & 255) as f32
-    fr_n = fg_r * inv255
-    fg_n = fg_g * inv255
-    fb_n = fg_b * inv255
-    fr_lin = fr_n * fr_n
-    fg_lin = fg_n * fg_n
-    fb_lin = fb_n * fb_n
     f_mode = r.subpixel_mode
     f_gamma = r.gamma_correct
+    mut c0 = fg_r
+    mut c1 = fg_g
+    mut c2 = fg_b
+    if f_gamma:
+        fr_n = fg_r * inv255
+        fg_n = fg_g * inv255
+        fb_n = fg_b * inv255
+        c0 = fr_n * fr_n
+        c1 = fg_n * fg_n
+        c2 = fb_n * fb_n
 
     px_size = texts.px_size[idx]
     phys_size = px_size * win_scale
     size_q = ((phys_size * 4.0) + 0.5) as u32
     scale_units = phys_size / (r.metrics.units_per_em as f32)
-    base_off = ((r.metrics.ascender as f32) + (r.metrics.line_gap as f32) * 0.5) * (
-        px_size / (r.metrics.units_per_em as f32)
-    )
-    base_y = floor((texts.y[idx] + base_off) * win_scale + 0.5) as i32
+    base_off = ((r.metrics.ascender as f32) + (r.metrics.line_gap as f32) * 0.5) * scale_units
+    base_y = floor(texts.y[idx] * win_scale + base_off + 0.5) as i32
     has_kern = r.has_kern
     txt = texts.txt[idx]
     tlen = txt.len as i32
@@ -811,11 +821,7 @@ fn raster_text_fb(
         if ch != 32 && pen_x + adv_px + phys_size > clip_x0_f:
             px_floor = floor(pen_x) as i32
             frac = pen_x - (px_floor as f32)
-            mut phase = floor(frac * (SUBPIXEL_PHASES as f32)) as i32
-            if phase < 0:
-                phase = 0
-            if phase >= SUBPIXEL_PHASES:
-                phase = SUBPIXEL_PHASES - 1
+            phase = min(SUBPIXEL_PHASES - 1, (frac * (SUBPIXEL_PHASES as f32)) as i32)
 
             key = glyph_cache_key(gid, size_q, phase)
             mut g_idx = cache_lookup(r, key)
@@ -838,97 +844,21 @@ fn raster_text_fb(
                     g_abase = (r.glyphs.atlas_y[g_idx] + (gvy0 - gy)) * ATLAS_W + (
                         r.glyphs.atlas_x[g_idx] + (gvx0 - gx)
                     )
-                    if f_gamma:
-                        if f_mode == SUBPIXEL_RGB:
-                            blit_glyph_rgb_gamma_simd(
-                                fb,
-                                g_tbase,
-                                fb_w,
-                                r.atlas.as_slice(),
-                                g_abase,
-                                ATLAS_W,
-                                g_span,
-                                g_rows,
-                                fr_lin,
-                                fg_lin,
-                                fb_lin,
-                                fg_a,
-                            )
-                        else if f_mode == SUBPIXEL_BGR:
-                            blit_glyph_bgr_gamma_simd(
-                                fb,
-                                g_tbase,
-                                fb_w,
-                                r.atlas.as_slice(),
-                                g_abase,
-                                ATLAS_W,
-                                g_span,
-                                g_rows,
-                                fr_lin,
-                                fg_lin,
-                                fb_lin,
-                                fg_a,
-                            )
-                        else:
-                            blit_glyph_gray_gamma_simd(
-                                fb,
-                                g_tbase,
-                                fb_w,
-                                r.atlas.as_slice(),
-                                g_abase,
-                                ATLAS_W,
-                                g_span,
-                                g_rows,
-                                fr_lin,
-                                fg_lin,
-                                fb_lin,
-                                fg_a,
-                            )
-                    else if f_mode == SUBPIXEL_RGB:
-                        blit_glyph_rgb_srgb_simd(
-                            fb,
-                            g_tbase,
-                            fb_w,
-                            r.atlas.as_slice(),
-                            g_abase,
-                            ATLAS_W,
-                            g_span,
-                            g_rows,
-                            fg_r,
-                            fg_g,
-                            fg_b,
-                            fg_a,
-                        )
-                    else if f_mode == SUBPIXEL_BGR:
-                        blit_glyph_bgr_srgb_simd(
-                            fb,
-                            g_tbase,
-                            fb_w,
-                            r.atlas.as_slice(),
-                            g_abase,
-                            ATLAS_W,
-                            g_span,
-                            g_rows,
-                            fg_r,
-                            fg_g,
-                            fg_b,
-                            fg_a,
-                        )
-                    else:
-                        blit_glyph_gray_srgb_simd(
-                            fb,
-                            g_tbase,
-                            fb_w,
-                            r.atlas.as_slice(),
-                            g_abase,
-                            ATLAS_W,
-                            g_span,
-                            g_rows,
-                            fg_r,
-                            fg_g,
-                            fg_b,
-                            fg_a,
-                        )
+                    font_blit_glyph_pre(
+                        r.atlas.as_slice(),
+                        f_mode,
+                        f_gamma,
+                        fb,
+                        g_tbase,
+                        fb_w,
+                        g_abase,
+                        g_span,
+                        g_rows,
+                        c0,
+                        c1,
+                        c2,
+                        fg_a,
+                    )
         pen_x += adv_px
         prev_ch = ch
         prev_gid = gid
@@ -992,39 +922,13 @@ fn overlay_debug_damage_grid(
             hcol = heat_map_color(h)
             border_col = hcol | (0xFF000000 as u32)
             a = ((hcol >> 24) & 255) + 1
-            inv = (256 as u32) - a
-            sr = ((hcol >> 16) & 255) * a
-            sg = ((hcol >> 8) & 255) * a
-            sb = (hcol & 255) * a
             top_base = y0 * fb_w + x0
             simd loop x in (0 as i32)..w:
                 fb[top_base + x] = border_col
             loop sy in (y0 + 1)..y1:
-                row_off = sy * fb_w + x0
-                fb[row_off] = border_col
-                simd loop x in (1 as i32)..w:
-                    dst = fb[row_off + x]
-                    r = (sr + ((dst >> 16) & 255) * inv) >> 8
-                    g = (sg + ((dst >> 8) & 255) * inv) >> 8
-                    b = (sb + (dst & 255) * inv) >> 8
-                    fb[row_off + x] = (0xFF000000 as u32) | (r << 16) | (g << 8) | b
-
-fn init_tile_hashes_simd(mut curr: mut [u32], tile_count: i32, seed: u32):
-    simd loop t in (0 as i32)..tile_count:
-        curr[t] = seed
-
-fn diff_tile_hashes_simd(
-    curr: [u32],
-    mut prev: mut [u32],
-    mut dirty: mut [u8],
-    tile_count: i32,
-    force_all: u8,
-):
-    simd loop t in (0 as i32)..tile_count:
-        ch = curr[t]
-        changed: u8 = select(ch != prev[t], 1, 0)
-        dirty[t] = changed | force_all
-        prev[t] = ch
+                row_off = sy * fb_w
+                fb[row_off + x0] = border_col
+                fb_fill_span_a(fb, row_off, x0 + 1, x1, hcol, a)
 
 fn sort_cmds_by_depth(mut cache: RenderCache, draw_cmds: [u32], draw_depths: [u8]):
     n = draw_cmds.len as i32
@@ -1094,8 +998,10 @@ fn RenderCache.render_buffer(
     if use_sorted:
         sort_cmds_by_depth(cache, draw_cmds, draw_depths)
 
-    seed: u32 = (bg_color ^ HASH_PRIME) *% HASH_PRIME
-    init_tile_hashes_simd(cache.curr_hashes.as_mut_slice(), tile_count, seed)
+    curr_h = cache.curr_hashes.as_mut_slice()
+    seed: u32 = (bg_color ^ (win_scale as u32) ^ HASH_PRIME) *% HASH_PRIME
+    simd loop t in (0 as i32)..tile_count:
+        curr_h[t] = seed
 
     mut font_cfg_hash: u32 = font_renderer.subpixel_mode as u32
     if font_renderer.gamma_correct:
@@ -1110,10 +1016,38 @@ fn RenderCache.render_buffer(
     r_vy0 = rects.vy0.as_slice()
     r_vx1 = rects.vx1.as_slice()
     r_vy1 = rects.vy1.as_slice()
+    r_x0 = rects.x0.as_slice()
+    r_y0 = rects.y0.as_slice()
+    r_x1 = rects.x1.as_slice()
+    r_y1 = rects.y1.as_slice()
     r_col = rects.color.as_slice()
     r_bcol = rects.border_color.as_slice()
-    r_prad = rects.pradius.as_slice()
+    r_bthick = rects.border_thickness.as_slice()
+    r_bsides = rects.border_sides.as_slice()
+    r_rad = rects.radius.as_slice()
     r_gidx = rects.grad_idx.as_slice()
+
+    c_vx0 = circles.vx0.as_slice()
+    c_vy0 = circles.vy0.as_slice()
+    c_vx1 = circles.vx1.as_slice()
+    c_vy1 = circles.vy1.as_slice()
+    c_col = circles.color.as_slice()
+    c_cx = circles.cx.as_slice()
+    c_cy = circles.cy.as_slice()
+    c_r = circles.r.as_slice()
+
+    tri_vx0 = tris.vx0.as_slice()
+    tri_vy0 = tris.vy0.as_slice()
+    tri_vx1 = tris.vx1.as_slice()
+    tri_vy1 = tris.vy1.as_slice()
+    tri_col = tris.color.as_slice()
+    tri_ax = tris.ax.as_slice()
+    tri_ay = tris.ay.as_slice()
+    tri_bx = tris.bx.as_slice()
+    tri_by = tris.by.as_slice()
+    tri_cx = tris.cx.as_slice()
+    tri_cy = tris.cy.as_slice()
+
     t_vx0 = texts.vx0.as_slice()
     t_vy0 = texts.vy0.as_slice()
     t_vx1 = texts.vx1.as_slice()
@@ -1144,64 +1078,103 @@ fn RenderCache.render_buffer(
                 vy0 = r_vy0.get_unchecked(idx)
                 vx1 = r_vx1.get_unchecked(idx)
                 vy1 = r_vy1.get_unchecked(idx)
+                if vx1 <= vx0 || vy1 <= vy0:
+                    continue
+                bt_q = (r_bthick.get_unchecked(idx) * 16.0) as i32 as u32
+                rad_q = (r_rad.get_unchecked(idx) * 16.0) as i32 as u32
+                x0_q = (r_x0.get_unchecked(idx) * 16.0) as i32 as u32
+                y0_q = (r_y0.get_unchecked(idx) * 16.0) as i32 as u32
+                x1_q = (r_x1.get_unchecked(idx) * 16.0) as i32 as u32
+                y1_q = (r_y1.get_unchecked(idx) * 16.0) as i32 as u32
                 h = (h ^ r_col.get_unchecked(idx)) *% HASH_PRIME
-                h = (h ^ r_bcol.get_unchecked(idx)) *% HASH_PRIME
-                h = (h ^ (r_prad.get_unchecked(idx) as u32)) *% HASH_PRIME
+                h = (
+                    h ^ r_bcol.get_unchecked(idx) ^ ((r_bsides.get_unchecked(idx) as u32) << 24)
+                ) *% HASH_PRIME
+                h = (h ^ bt_q ^ (rad_q << 16) ^ (rad_q >> 16)) *% HASH_PRIME
+                h = (h ^ x0_q ^ (y0_q << 16) ^ (y0_q >> 16)) *% HASH_PRIME
+                h = (h ^ x1_q ^ (y1_q << 16) ^ (y1_q >> 16)) *% HASH_PRIME
                 g_idx = r_gidx.get_unchecked(idx)
                 if g_idx >= 0:
                     g = grads.get_unchecked(g_idx)
-                    h = (h ^ g.s0_col ^ g.s2_col) *% HASH_PRIME
+                    sc = g.stop_count as i32
+                    h = (h ^ (sc as u32)) *% HASH_PRIME
+                    h = (h ^ g.s0_col ^ reinterpret[u32](g.s0_pos)) *% HASH_PRIME
+                    h = (h ^ g.s1_col ^ reinterpret[u32](g.s1_pos)) *% HASH_PRIME
+                    if sc >= 3:
+                        h = (h ^ g.s2_col ^ reinterpret[u32](g.s2_pos)) *% HASH_PRIME
+                    if sc >= 4:
+                        h = (h ^ g.s3_col ^ reinterpret[u32](g.s3_pos)) *% HASH_PRIME
+                    if sc >= 5:
+                        h = (h ^ g.s4_col ^ reinterpret[u32](g.s4_pos)) *% HASH_PRIME
         else if kind == CMD_CIRCLE:
-            vx0 = circles.vx0[idx]
-            vy0 = circles.vy0[idx]
-            vx1 = circles.vx1[idx]
-            vy1 = circles.vy1[idx]
-            h = (h ^ circles.color[idx]) *% HASH_PRIME
-            h = (h ^ (circles.sr[idx] as u32)) *% HASH_PRIME
+            unsafe:
+                vx0 = c_vx0.get_unchecked(idx)
+                vy0 = c_vy0.get_unchecked(idx)
+                vx1 = c_vx1.get_unchecked(idx)
+                vy1 = c_vy1.get_unchecked(idx)
+                if vx1 <= vx0 || vy1 <= vy0:
+                    continue
+                cx_q = (c_cx.get_unchecked(idx) * 16.0) as i32 as u32
+                cy_q = (c_cy.get_unchecked(idx) * 16.0) as i32 as u32
+                r_q = (c_r.get_unchecked(idx) * 16.0) as i32 as u32
+                h = (h ^ c_col.get_unchecked(idx)) *% HASH_PRIME
+                h = (h ^ cx_q ^ (cy_q << 16) ^ (cy_q >> 16)) *% HASH_PRIME
+                h = (h ^ r_q) *% HASH_PRIME
         else if kind == CMD_TRI:
-            vx0 = tris.vx0[idx]
-            vy0 = tris.vy0[idx]
-            vx1 = tris.vx1[idx]
-            vy1 = tris.vy1[idx]
-            h = (h ^ tris.color[idx]) *% HASH_PRIME
+            unsafe:
+                vx0 = tri_vx0.get_unchecked(idx)
+                vy0 = tri_vy0.get_unchecked(idx)
+                vx1 = tri_vx1.get_unchecked(idx)
+                vy1 = tri_vy1.get_unchecked(idx)
+                if vx1 <= vx0 || vy1 <= vy0:
+                    continue
+                ax_q = (tri_ax.get_unchecked(idx) * 16.0) as i32 as u32
+                ay_q = (tri_ay.get_unchecked(idx) * 16.0) as i32 as u32
+                bx_q = (tri_bx.get_unchecked(idx) * 16.0) as i32 as u32
+                by_q = (tri_by.get_unchecked(idx) * 16.0) as i32 as u32
+                cx_q = (tri_cx.get_unchecked(idx) * 16.0) as i32 as u32
+                cy_q = (tri_cy.get_unchecked(idx) * 16.0) as i32 as u32
+                h = (h ^ tri_col.get_unchecked(idx)) *% HASH_PRIME
+                h = (h ^ ax_q ^ (ay_q << 16) ^ (ay_q >> 16)) *% HASH_PRIME
+                h = (h ^ bx_q ^ (by_q << 16) ^ (by_q >> 16)) *% HASH_PRIME
+                h = (h ^ cx_q ^ (cy_q << 16) ^ (cy_q >> 16)) *% HASH_PRIME
         else:
             unsafe:
                 vx0 = t_vx0.get_unchecked(idx)
                 vy0 = t_vy0.get_unchecked(idx)
                 vx1 = t_vx1.get_unchecked(idx)
                 vy1 = t_vy1.get_unchecked(idx)
+                if vx1 <= vx0 || vy1 <= vy0:
+                    continue
                 h = (h ^ t_col.get_unchecked(idx)) *% HASH_PRIME
                 h = (h ^ t_shash.get_unchecked(idx)) *% HASH_PRIME
-                h = (h ^ ((t_pxsz.get_unchecked(idx) * 16.0) as u32)) *% HASH_PRIME
-                h = (h ^ ((t_x.get_unchecked(idx) * 16.0) as u32)) *% HASH_PRIME
-                h = (h ^ ((t_y.get_unchecked(idx) * 16.0) as u32)) *% HASH_PRIME
+                h = (h ^ ((t_pxsz.get_unchecked(idx) * 16.0) as i32 as u32)) *% HASH_PRIME
+                h = (h ^ ((t_x.get_unchecked(idx) * 16.0) as i32 as u32)) *% HASH_PRIME
+                h = (h ^ ((t_y.get_unchecked(idx) * 16.0) as i32 as u32)) *% HASH_PRIME
                 h = (h ^ font_cfg_hash) *% HASH_PRIME
 
-        if vx1 > vx0 && vy1 > vy0:
-            h = (h ^ (vx0 as u32)) *% HASH_PRIME
-            h = (h ^ (vy0 as u32)) *% HASH_PRIME
-            h = (h ^ (vx1 as u32)) *% HASH_PRIME
-            h = (h ^ (vy1 as u32)) *% HASH_PRIME
-            tx0 = vx0 >> TILE_W_SHIFT
-            ty0 = vy0 >> TILE_H_SHIFT
-            tx1 = (vx1 - 1) >> TILE_W_SHIFT
-            ty1 = (vy1 - 1) >> TILE_H_SHIFT
-            loop ty in ty0..(ty1 + 1):
-                row_off = ty * cols
-                loop tx in tx0..(tx1 + 1):
-                    t_idx = row_off + tx
-                    unsafe:
-                        cur_h = cache.curr_hashes.get_unchecked(t_idx)
-                        cache.curr_hashes.set_unchecked(t_idx, (cur_h ^ h) *% HASH_PRIME)
+        h = (h ^ ((vx0 as u32) | ((vy0 as u32) << 16))) *% HASH_PRIME
+        h = (h ^ ((vx1 as u32) | ((vy1 as u32) << 16))) *% HASH_PRIME
+        tx0 = vx0 >> TILE_W_SHIFT
+        ty0 = vy0 >> TILE_H_SHIFT
+        tx1 = (vx1 - 1) >> TILE_W_SHIFT
+        ty1 = (vy1 - 1) >> TILE_H_SHIFT
+        loop ty in ty0..(ty1 + 1):
+            row_off = ty * cols
+            loop tx in tx0..(tx1 + 1):
+                t_idx = row_off + tx
+                unsafe:
+                    cur_h = curr_h.get_unchecked(t_idx)
+                    curr_h.set_unchecked(t_idx, (cur_h ^ h) *% HASH_PRIME)
 
     force_u8: u8 = select(cache.force_full, 1, 0)
-    diff_tile_hashes_simd(
-        cache.curr_hashes.as_slice(),
-        cache.prev_hashes.as_mut_slice(),
-        cache.dirty_flags.as_mut_slice(),
-        tile_count,
-        force_u8,
-    )
+    prev_h = cache.prev_hashes.as_mut_slice()
+    d_flags = cache.dirty_flags.as_mut_slice()
+    simd loop t in (0 as i32)..tile_count:
+        ch = curr_h[t]
+        changed: u8 = select(ch != prev_h[t], 1, 0)
+        d_flags[t] = changed | force_u8
+        prev_h[t] = ch
     cache.force_full = false
 
     mut any_hot = false
@@ -1209,7 +1182,7 @@ fn RenderCache.render_buffer(
         if (cache.tile_heat.len as i32) < tile_count:
             cache.tile_heat.resize(tile_count as u64, 0)
         loop t in 0..tile_count:
-            was_dirty = cache.dirty_flags[t] != 0
+            was_dirty = d_flags[t] != 0
             mut h = cache.tile_heat[t]
             if h > 0:
                 if h > 12:
@@ -1217,7 +1190,7 @@ fn RenderCache.render_buffer(
                 else:
                     h = 0
                 if !was_dirty:
-                    cache.dirty_flags[t] = 1
+                    d_flags[t] = 1
             if was_dirty:
                 h = min(h + 48, 255 as u32)
             cache.tile_heat[t] = h
@@ -1230,7 +1203,6 @@ fn RenderCache.render_buffer(
         dirty_count = tile_count
         cache.damage_rects.push(DamageRect(x: 0, y: 0, w: fb_w, h: fb_h))
     else:
-        dflags = cache.dirty_flags.as_slice()
         loop ty in 0..rows:
             row_base = ty * cols
             tile_y0 = ty << TILE_H_SHIFT
@@ -1238,12 +1210,12 @@ fn RenderCache.render_buffer(
             mut tx = 0
             loop tx < cols:
                 unsafe:
-                    if dflags.get_unchecked(row_base + tx) == 0:
+                    if d_flags.get_unchecked(row_base + tx) == 0:
                         tx += 1
                         continue
                     start_tx = tx
                     tx += 1
-                    loop tx < cols && dflags.get_unchecked(row_base + tx) != 0:
+                    loop tx < cols && d_flags.get_unchecked(row_base + tx) != 0:
                         tx += 1
                     dirty_count += tx - start_tx
                     px = start_tx << TILE_W_SHIFT
@@ -1289,108 +1261,85 @@ fn RenderCache.render_buffer(
                 simd loop x in (0 as i32)..dr.w:
                     fb[base + x] = bg_color
 
-    if dr_len == 1:
-        dr0 = cache.damage_rects[0]
-        dx0 = dr0.x
-        dy0 = dr0.y
-        dx1 = dr0.x + dr0.w
-        dy1 = dr0.y + dr0.h
-        unsafe:
-            loop ci in 0..cmd_count:
-                tag = if use_sorted:
-                    cache.sorted_cmds.get_unchecked(ci)
-                else:
-                    draw_cmds.get_unchecked(ci)
-                kind = tag >> 30
-                idx = (tag & CMD_IDX_MASK) as i32
-                if kind == CMD_RECT:
-                    if ((r_vx0.get_unchecked(idx) < dx1 && r_vx1.get_unchecked(idx) > dx0
-                        && r_vy0.get_unchecked(idx) < dy1 && r_vy1.get_unchecked(idx) > dy0)):
-                        raster_rect_fb(fb, fb_w, dx0, dy0, dx1, dy1, rects, grads, idx)
-                else if kind == CMD_TEXT:
-                    if ((t_vx0.get_unchecked(idx) < dx1 && t_vx1.get_unchecked(idx) > dx0
-                        && t_vy0.get_unchecked(idx) < dy1 && t_vy1.get_unchecked(idx) > dy0)):
+    mut ux0 = fb_w
+    mut uy0 = fb_h
+    mut ux1 = 0
+    mut uy1 = 0
+    loop di in 0..dr_len:
+        dr = cache.damage_rects[di]
+        ux0 = min(ux0, dr.x)
+        uy0 = min(uy0, dr.y)
+        ux1 = max(ux1, dr.x + dr.w)
+        uy1 = max(uy1, dr.y + dr.h)
+
+    unsafe:
+        loop ci in 0..cmd_count:
+            tag = if use_sorted:
+                cache.sorted_cmds.get_unchecked(ci)
+            else:
+                draw_cmds.get_unchecked(ci)
+            kind = tag >> 30
+            idx = (tag & CMD_IDX_MASK) as i32
+            if kind == CMD_RECT:
+                vx0 = r_vx0.get_unchecked(idx)
+                vy0 = r_vy0.get_unchecked(idx)
+                vx1 = r_vx1.get_unchecked(idx)
+                vy1 = r_vy1.get_unchecked(idx)
+                if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                    continue
+                loop di in 0..dr_len:
+                    dr = cache.damage_rects[di]
+                    dx0 = dr.x
+                    dy0 = dr.y
+                    dx1 = dr.x + dr.w
+                    dy1 = dr.y + dr.h
+                    if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                        raster_rect_fb(fb, fb_w, dx0, dy0, dx1, dy1, rects, grads, s, idx)
+            else if kind == CMD_TEXT:
+                vx0 = t_vx0.get_unchecked(idx)
+                vy0 = t_vy0.get_unchecked(idx)
+                vx1 = t_vx1.get_unchecked(idx)
+                vy1 = t_vy1.get_unchecked(idx)
+                if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                    continue
+                loop di in 0..dr_len:
+                    dr = cache.damage_rects[di]
+                    dx0 = dr.x
+                    dy0 = dr.y
+                    dx1 = dr.x + dr.w
+                    dy1 = dr.y + dr.h
+                    if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
                         raster_text_fb(fb, fb_w, dx0, dy0, dx1, dy1, texts, font_renderer, s, idx)
-                else if kind == CMD_CIRCLE:
-                    raster_circle_fb(fb, fb_w, dx0, dy0, dx1, dy1, circles, idx)
-                else:
-                    raster_tri_fb(fb, fb_w, dx0, dy0, dx1, dy1, tris, idx)
-    else:
-        unsafe:
-            loop ci in 0..cmd_count:
-                tag = if use_sorted:
-                    cache.sorted_cmds.get_unchecked(ci)
-                else:
-                    draw_cmds.get_unchecked(ci)
-                kind = tag >> 30
-                idx = (tag & CMD_IDX_MASK) as i32
-                vx0 = if kind == CMD_RECT:
-                    r_vx0.get_unchecked(idx)
-                else:
-                    if kind == CMD_TEXT:
-                        t_vx0.get_unchecked(idx)
-                    else:
-                        if kind == CMD_CIRCLE:
-                            circles.vx0[idx]
-                        else:
-                            tris.vx0[idx]
-                vy0 = if kind == CMD_RECT:
-                    r_vy0.get_unchecked(idx)
-                else:
-                    if kind == CMD_TEXT:
-                        t_vy0.get_unchecked(idx)
-                    else:
-                        if kind == CMD_CIRCLE:
-                            circles.vy0[idx]
-                        else:
-                            tris.vy0[idx]
-                vx1 = if kind == CMD_RECT:
-                    r_vx1.get_unchecked(idx)
-                else:
-                    if kind == CMD_TEXT:
-                        t_vx1.get_unchecked(idx)
-                    else:
-                        if kind == CMD_CIRCLE:
-                            circles.vx1[idx]
-                        else:
-                            tris.vx1[idx]
-                vy1 = if kind == CMD_RECT:
-                    r_vy1.get_unchecked(idx)
-                else:
-                    if kind == CMD_TEXT:
-                        t_vy1.get_unchecked(idx)
-                    else:
-                        if kind == CMD_CIRCLE:
-                            circles.vy1[idx]
-                        else:
-                            tris.vy1[idx]
-                if vx1 > vx0 && vy1 > vy0:
-                    loop di in 0..dr_len:
-                        dr = cache.damage_rects[di]
-                        dx0 = dr.x
-                        dy0 = dr.y
-                        dx1 = dr.x + dr.w
-                        dy1 = dr.y + dr.h
-                        if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
-                            if kind == CMD_RECT:
-                                raster_rect_fb(fb, fb_w, dx0, dy0, dx1, dy1, rects, grads, idx)
-                            else if kind == CMD_TEXT:
-                                raster_text_fb(
-                                    fb,
-                                    fb_w,
-                                    dx0,
-                                    dy0,
-                                    dx1,
-                                    dy1,
-                                    texts,
-                                    font_renderer,
-                                    s,
-                                    idx,
-                                )
-                            else if kind == CMD_CIRCLE:
-                                raster_circle_fb(fb, fb_w, dx0, dy0, dx1, dy1, circles, idx)
-                            else:
-                                raster_tri_fb(fb, fb_w, dx0, dy0, dx1, dy1, tris, idx)
+            else if kind == CMD_CIRCLE:
+                vx0 = c_vx0.get_unchecked(idx)
+                vy0 = c_vy0.get_unchecked(idx)
+                vx1 = c_vx1.get_unchecked(idx)
+                vy1 = c_vy1.get_unchecked(idx)
+                if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                    continue
+                loop di in 0..dr_len:
+                    dr = cache.damage_rects[di]
+                    dx0 = dr.x
+                    dy0 = dr.y
+                    dx1 = dr.x + dr.w
+                    dy1 = dr.y + dr.h
+                    if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                        raster_circle_fb(fb, fb_w, dx0, dy0, dx1, dy1, circles, s, idx)
+            else:
+                vx0 = tri_vx0.get_unchecked(idx)
+                vy0 = tri_vy0.get_unchecked(idx)
+                vx1 = tri_vx1.get_unchecked(idx)
+                vy1 = tri_vy1.get_unchecked(idx)
+                if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                    continue
+                loop di in 0..dr_len:
+                    dr = cache.damage_rects[di]
+                    dx0 = dr.x
+                    dy0 = dr.y
+                    dx1 = dr.x + dr.w
+                    dy1 = dr.y + dr.h
+                    if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                        raster_tri_fb(fb, fb_w, dx0, dy0, dx1, dy1, tris, s, idx)
     if debug_damage:
         overlay_debug_damage_grid(
             fb,
@@ -1399,6 +1348,6 @@ fn RenderCache.render_buffer(
             cols,
             rows,
             cache.tile_heat.as_slice(),
-            cache.dirty_flags.as_slice(),
+            d_flags,
         )
     return dirty_count, any_hot
