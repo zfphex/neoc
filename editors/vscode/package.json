@@ -61,12 +61,24 @@
         "title": "Neolang: Run @test (JIT)"
       }
     ],
+    "semanticTokenModifiers": [
+      {
+        "id": "controlFlow",
+        "description": "Control flow keywords"
+      }
+    ],
     "semanticTokenScopes": [
       {
         "language": "neolang",
         "scopes": {
           "variable.readonly": [
             "variable.other.constant"
+          ],
+          "keyword": [
+            "keyword.other"
+          ],
+          "keyword.controlFlow": [
+            "keyword.control"
           ]
         }
       }

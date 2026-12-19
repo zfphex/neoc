@@ -344,15 +344,15 @@ fn safe_div(a: i32, b: i32) -> Result[i32, i32]:
 
 fn compute(a: i32, b: i32) -> Result[i32, i32]:
     x = safe_div(a, b)?
-    y = safe_div(x, 2) ?? return Err(77)
+    y = safe_div(x, 2) or return Err(77)
     return Result.Ok(y + 1)
 
 fn main() -> i32:
-    ok_v = compute(40, 4) ?? 0
+    ok_v = compute(40, 4) or 0
     err_v = match compute(40, 0):
         Result.Ok(v): v
         Result.Err(e): e
-    fb = safe_div(10, 0) ?? 42
+    fb = safe_div(10, 0) or 42
     return ok_v + err_v + fb
 "#;
     // ok_v = 40/4/2 + 1 = 6; err_v = 99; fb = 42 -> 147
@@ -530,13 +530,13 @@ fn main() -> i32:
         sub = s[1..3]
         loop x in sub:
             sum += x
-    popped = v.pop() ?? 0
+    popped = v.pop() or 0
     v.clear()
 
     mut m = Map[i32, i32]()
     m.insert(7, 100)
     m.insert(8, 200)
-    got = m.get(7) ?? 0
+    got = m.get(7) or 0
     has8 = m.contains(8)
     m.remove(8)
     mlen = m.len() as i32
@@ -2416,35 +2416,35 @@ fn maybe_val(i: i32) -> Option[i32]:
     return Option.None
 
 fn lookup_positive(i: i32) -> Result[i32, MyErr]:
-    v = maybe_val(i) ?? return Err(MyErr.Missing)
+    v = maybe_val(i) or return Err(MyErr.Missing)
     if v < 0:
         return Err(MyErr.Negative)
     return Ok(v + 1)
 
 fn early_exit_fn(x: i32) -> i32:
-    v = maybe_val(x) ?? return 77
+    v = maybe_val(x) or return 77
     return v + 3
 
 fn main() -> i32:
-    # 1. Single-line diverging `?? continue` inside loop
+    # 1. Single-line diverging `or continue` inside loop
     mut sum = 0
     loop i in 0..6:
-        v = maybe_val(i) ?? continue
+        v = maybe_val(i) or continue
         sum += v
     # even i in 0..6: 0, 2, 4 => 0 + 20 + 40 = 60
 
-    # 2. Multi-line `??:` block that mutates then yields a fallback value
+    # 2. Multi-line `or:` block that mutates then yields a fallback value
     mut misses = 0
-    fb = maybe_val(3) ??:
+    fb = maybe_val(3) or:
         misses += 1
         5
     # fb = 5, misses = 1
 
-    # 3. Single-line `?? return ...`
+    # 3. Single-line `or return ...`
     r1 = early_exit_fn(1) # 77
     r2 = early_exit_fn(2) # 23
 
-    # 4. Option -> Result bridging via `?? return Err(MyErr.Missing)`
+    # 4. Option -> Result bridging via `or return Err(MyErr.Missing)`
     b1 = match lookup_positive(4):
         Ok(v): v
         Err(e): e as i32
@@ -2459,10 +2459,10 @@ fn main() -> i32:
     return sum + fb + misses + r1 + r2 + b1 + b2
 "#;
     let res =
-        run_jit_i32(src, CompileOptions::default()).expect("JIT diverging ?? + bridging");
+        run_jit_i32(src, CompileOptions::default()).expect("JIT diverging or + bridging");
     assert_eq!(res, 217);
 
-    // Bare `opt?` in a Result-returning function must fail (must use `?? return Err(...)`).
+    // Bare `opt?` in a Result-returning function must fail (must use `or return Err(...)`).
     expect_error_rule(
         "fn f(o: Option[i32]) -> Result[i32, i32]:\n    v = o?\n    return Ok(v)\nfn main():\n    _ = f(None)\n",
         "expr.error.propagate",
@@ -2472,9 +2472,9 @@ fn main() -> i32:
         "fn f(r: Result[i32, i32]) -> Option[i32]:\n    v = r?\n    return Some(v)\nfn main():\n    _ = f(Ok(1))\n",
         "expr.error.propagate",
     );
-    // Inline `??: expr` is rejected (must use `?? expr` or indented block after `??:`).
+    // Inline `or: expr` is rejected (must use `or expr` or indented block after `or:`).
     expect_error_rule(
-        "fn f(o: Option[i32]) -> i32:\n    return o ??: 0\nfn main():\n    _ = f(None)\n",
+        "fn f(o: Option[i32]) -> i32:\n    return o or: 0\nfn main():\n    _ = f(None)\n",
         "expr.error.propagate",
     );
 }
@@ -4391,7 +4391,7 @@ fn run() -> Option[i32]:
         out = out + 5
     return Some(out)
 fn main() -> i32:
-    return run() ?? 0
+    return run() or 0
 "#;
     assert_eq!(
         run_jit_i32(or_ret_stop_src, CompileOptions::default()).unwrap(),
@@ -6302,13 +6302,13 @@ fn main() -> i32:
         i -= 1
     # 30 + 20 + 10 = 60
 
-    # 4. `??`, `?? continue`, `?? break`, `??:` block
+    # 4. `or`, `or continue`, `or break`, `or:` block
     mut fb_sum = 0
     loop j in 0..4:
-        val = maybe_num(j) ?? continue
+        val = maybe_num(j) or continue
         fb_sum += val
     # j=1,2,3 => 10 + 20 + 30 = 60
-    blk = maybe_num(0) ??:
+    blk = maybe_num(0) or:
         acc += 2
         7
     assert(blk == 7)
@@ -6322,7 +6322,7 @@ fn main() -> i32:
     return acc + fb_sum + s
 "#;
     assert_eq!(
-        run_jit_i32(src, CompileOptions::default()).expect("unified is/??/select"),
+        run_jit_i32(src, CompileOptions::default()).expect("unified is/or/select"),
         313
     );
 
@@ -8344,6 +8344,32 @@ fn main() -> i32:
         "flags BadFlags: f32:\n    A = 1\nfn main():\n    return\n",
         "types.flags.values",
     );
+}
+
+#[test]
+fn test_bare_none_return_with_borrow_origin() {
+    let src = r#"
+fn split_once_bare(s: str, sep: str) -> Option[(str, str)] from s:
+    if sep.len == 0 || sep.len > s.len:
+        return None
+    loop i in (0 as u64)..(s.len - sep.len + 1):
+        if s[i..(i + sep.len)] == sep:
+            return Some((s[(0 as u64)..i], s[(i + sep.len)..s.len]))
+    return None
+
+fn main() -> i32:
+    a, b = split_once_bare("hi=there", "=") or ("", "")
+    mut score = 0
+    if a == "hi" && b == "there":
+        score += 1
+    if split_once_bare("nope", "=") is None:
+        score += 2
+    if split_once_bare("nope", "") is None:
+        score += 4
+    return score
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("bare None with from s");
+    assert_eq!(res, 7);
 }
 
 

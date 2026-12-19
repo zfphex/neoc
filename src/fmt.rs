@@ -2641,7 +2641,7 @@ impl<'a> FileFormatter<'a> {
                 } else {
                     self.lower_expr(arena, *lhs, 15)
                 };
-                let op = self.doc.text(" ?? ");
+                let op = self.doc.text(" or ");
                 let r = if flat {
                     self.lower_expr_flat(arena, *rhs, 15)
                 } else {
@@ -2654,11 +2654,11 @@ impl<'a> FileFormatter<'a> {
                 let body_ids: Vec<StmtId> = arena.stmt_ids[stmts.as_usize()].to_vec();
                 if body_ids.len() == 1 {
                     if let Some(inline) = self.try_lower_inline_stmt(arena, body_ids[0]) {
-                        let op = self.doc.text(" ?? ");
+                        let op = self.doc.text(" or ");
                         return self.doc.concat_all(&[l, op, inline]);
                     }
                 }
-                let op = self.doc.text(" ??:");
+                let op = self.doc.text(" or:");
                 let mut inner = self.doc.empty();
                 for sid in body_ids {
                     let hl = self.doc.hardline();

@@ -196,7 +196,7 @@ From highest to lowest precedence:
   [10], [Comparison / pattern test: `==`, `!=`, `<`, `<=`, `>`, `>=`, `is`], [Left],
   [11], [Logical AND: `&&`], [Left],
   [12], [Logical OR: `||`], [Left],
-  [13], [Fallback / unwrap: `??`, `??:`], [Left],
+  [13], [Fallback / unwrap: `or`, `or:`], [Left],
 )
 
 #rule("expr.eval.order")[
@@ -326,7 +326,7 @@ UnsafeExpr :
 
 #rule("expr.control.value")[
   `if`, `match`, and `unsafe:` MAY be used in expression position. `:` always introduces
-  an indented block on the next line (`if cond:`, `else:`, `unsafe:`, `??:`); inline `if`
+  an indented block on the next line (`if cond:`, `else:`, `unsafe:`, `or:`); inline `if`
   is not supported. For inline value selection, use the built-in `select(cond, a, b)`
   intrinsic (which also lowers to vector blend inside `simd loop`). Single-line `match`
   arms accept any single-line statement (expression, assignment, `return`, `break`, or
@@ -344,13 +344,13 @@ UnsafeExpr :
   all other enum variants remain explicitly qualified (`EnumName.Variant`).
 ]
 
-=== Error Propagation (`?`, `??`) #status("Core v1")
+=== Error Propagation (`?`, `or`) #status("Core v1")
 
 #syntax[
 ```
 ErrorExpr :
       Expr "?"
-    | Expr "??" ( DivergeStmt | Expr | ":" Block )
+    | Expr "or" ( DivergeStmt | Expr | ":" Block )
 
 DivergeStmt :
       "break"
@@ -367,15 +367,15 @@ DivergeStmt :
       LIFO order and returns `Err(err)` on `Err(err)`.
     - When `e: Option[T]` in a function returning `Option[U]`, evaluates to `v: T` on
       `Some(v)`, or runs LIFO cleanups and returns `None` on `None`.
-  - *Fallback & diverging `??`:*
-    - `e ?? fallback` evaluates to `v: T` on `Ok(v)` / `Some(v)` without evaluating
+  - *Fallback & diverging `or`:*
+    - `e or fallback` evaluates to `v: T` on `Ok(v)` / `Some(v)` without evaluating
       `fallback` (short-circuiting), and evaluates and yields `fallback: T` on `Err(_)` /
       `None`.
-    - `e ?? return ...`, `e ?? break`, and `e ?? continue` execute the diverging
+    - `e or return ...`, `e or break`, and `e or continue` execute the diverging
       statement on `Err(_)` / `None` (running all active LIFO cleanups in exited scopes),
       also serving for error conversion and `Option` $->$ `Result` bridging
-      (`e ?? return Err(my_err)`).
-    - `e ??:` followed by an indented `Block` yields a fallback value of type `T` or
+      (`e or return Err(my_err)`).
+    - `e or:` followed by an indented `Block` yields a fallback value of type `T` or
       diverges via `return`, `break`, or `continue`.
   - Any mismatched operand/return-type combination (such as bare `opt?` in a
     `Result`-returning function) is a compile-time error.

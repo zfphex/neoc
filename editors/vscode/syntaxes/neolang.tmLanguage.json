@@ -109,11 +109,11 @@
         },
         {
           "name": "keyword.control.neo",
-          "match": "\\b(if|then|else|match|loop|in|return|break|continue|defer|with|where|unsafe|parallel|par|simd|spawn|profile|or_return|or_else)\\b"
+          "match": "\\b(if|else|match|loop|in|return|break|continue|defer|with|spawn|parallel|par)\\b"
         },
         {
           "name": "keyword.other.neo",
-          "match": "\\b(as[%|]?|from|set)\\b"
+          "match": "\\b(as[%|]?|from|set|or|is|where|unsafe|simd|profile)\\b"
         },
         {
           "name": "storage.modifier.neo",

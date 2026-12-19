@@ -344,27 +344,28 @@ fn parse_mu_db(text: str) -> Vec[RawSong]:
     loop line in text.lines():
         if line.len == 0:
             continue
-        title, r1 = line.split_once("\t") ?? continue
-        album, r2 = r1.split_once("\t") ?? continue
-        artist, r3 = r2.split_once("\t") ?? continue
-        disc, r4 = r3.split_once("\t") ?? continue
-        track, r5 = r4.split_once("\t") ?? continue
-        path, r6 = r5.split_once("\t") ?? continue
-        gain_s, r7 = r6.split_once("\t") ?? ("", "")
-        year, dur = r7.split_once("\t") ?? (r7, "")
-        parsed_gain = parse_f32(gain_s) ?? 1.0
+
+        title, r1 = line.split_once("\t") or continue
+        album, r2 = r1.split_once("\t") or continue
+        artist, r3 = r2.split_once("\t") or continue
+        disc, r4 = r3.split_once("\t") or continue
+        track, r5 = r4.split_once("\t") or continue
+        path, r6 = r5.split_once("\t") or continue
+        gain_s, r7 = r6.split_once("\t") or ("", "")
+        year, dur = r7.split_once("\t") or (r7, "")
+        parsed_gain = gain_s.parse_f32() or 1.0
         gain = select(parsed_gain > 0.0, parsed_gain, 1.0)
         raw.push(
             RawSong(
                 title: title,
                 album: album,
                 artist: artist,
-                disc: parse_i32(disc) ?? 0,
-                track: parse_i32(track) ?? 0,
+                disc: disc.parse_i32() or 0,
+                track: track.parse_i32() or 0,
                 path: path,
                 gain: gain,
-                year: parse_i32(year) ?? 0,
-                duration: parse_f32(dur) ?? 0.0,
+                year: year.parse_i32() or 0,
+                duration: dur.parse_f32() or 0.0,
             )
         )
     raw.sort_by(song_less)
@@ -1137,7 +1138,7 @@ fn main():
         else:
             String.from("mu.db")
 
-    db_text = read_string(db_path) ?? String()
+    db_text = read_string(db_path) or String()
     load_mu_db(db_text, str_arena, artists, albums, songs)
 
     mut queue = Vec[i32]()

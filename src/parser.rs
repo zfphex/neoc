@@ -3106,15 +3106,15 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                         .alloc_expr(ExprKind::Is { scrutinee: lhs, pat }, sp);
                     continue;
                 }
-                // Level 13: `??` / `??:` (lowest infix precedence: bp = 1)
-                TokKind::QuestionQuestion if 1 >= min_bp => {
+                // Level 13: `or` / `or:` (lowest infix precedence: bp = 1)
+                TokKind::KwOr if 1 >= min_bp => {
                     self.bump();
                     if self.eat(TokKind::Colon) {
                         if self.peek() != TokKind::Newline {
                             self.diags.error(
                                 self.cur_span(),
                                 "expr.error.propagate",
-                                "inline `??:` is not supported; use `e ?? expr` or `e ?? return`, or start an indented block after `??:`",
+                                "inline `or:` is not supported; use `e or expr` or `e or return`, or start an indented block after `or:`",
                             );
                             return None;
                         }
@@ -3768,7 +3768,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
 }
 
 /// Precedence table directly matching `spec/05_expressions_and_statements.typ`:
-/// Level 13: `??`, `??:` (bp 1)
+/// Level 13: `or`, `or:` (bp 1)
 /// Level 12: `||` (bp 3, 4)
 /// Level 11: `&&` (bp 5, 6)
 /// Level 10: `== != < <= > >=`, `is Pat` (bp 7, 8)

@@ -1,21 +1,21 @@
-# Minimal Safe String Helpers (pure Neolang, zero allocations)
+# Minimal Safe String Helpers
 
 enum ParseError: i32:
     Empty = 1
     Invalid = 2
     Overflow = 3
 
-fn split_once(s: str, sep: str) -> Option[(str, str)] from s:
+fn str.split_once(s: str, sep: str) -> Option[(str, str)] from s:
     if sep.len == 0 || sep.len > s.len:
-        return Option.None
+        return None
     loop i in (0 as u64)..(s.len - sep.len + 1):
         if s[i..(i + sep.len)] == sep:
-            return Option.Some((s[(0 as u64)..i], s[(i + sep.len)..s.len]))
-    return Option.None
+            return Some((s[(0 as u64)..i], s[(i + sep.len)..s.len]))
+    return None
 
-fn parse_i32(s: str) -> Result[i32, ParseError]:
+fn str.parse_i32(s: str) -> Result[i32, ParseError]:
     if s.len == 0:
-        return Result.Err(ParseError.Empty)
+        return Err(ParseError.Empty)
     mut i: u64 = 0
     mut neg = false
     if s[0] == '-':
@@ -24,22 +24,22 @@ fn parse_i32(s: str) -> Result[i32, ParseError]:
     else if s[0] == '+':
         i = 1
     if i == s.len:
-        return Result.Err(ParseError.Invalid)
+        return Err(ParseError.Invalid)
     limit: i64 = select(neg, 2147483648, 2147483647)
     mut v: i64 = 0
     loop i < s.len:
         c = s[i]
         if c < '0' || c > '9':
-            return Result.Err(ParseError.Invalid)
+            return Err(ParseError.Invalid)
         v = v * 10 + ((c - '0') as i64)
         if v > limit:
-            return Result.Err(ParseError.Overflow)
+            return Err(ParseError.Overflow)
         i += 1
-    return Result.Ok(select(neg, -v, v) as i32)
+    return Ok(select(neg, -v, v) as i32)
 
-fn parse_f32(s: str) -> Result[f32, ParseError]:
+fn str.parse_f32(s: str) -> Result[f32, ParseError]:
     if s.len == 0:
-        return Result.Err(ParseError.Empty)
+        return Err(ParseError.Empty)
     mut i: u64 = 0
     mut neg = false
     if s[0] == '-':
@@ -63,6 +63,6 @@ fn parse_f32(s: str) -> Result[f32, ParseError]:
             digits += 1
             i += 1
     if digits == 0 || i != s.len:
-        return Result.Err(ParseError.Invalid)
+        return Err(ParseError.Invalid)
     res = whole + frac / div
-    return Result.Ok(select(neg, -res, res) as f32)
+    return Ok(select(neg, -res, res) as f32)

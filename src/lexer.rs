@@ -38,6 +38,7 @@ pub enum TokKind {
     // Keywords: Control Flow
     KwIf,
     KwElse,
+    KwOr,
     KwIs,
     KwMatch,
     KwLoop,
@@ -124,7 +125,6 @@ pub enum TokKind {
     DotDot,
     Arrow,
     Question,
-    QuestionQuestion,
     At,
 }
 
@@ -153,6 +153,7 @@ impl TokKind {
             TokKind::KwExtern => "keyword `extern`",
             TokKind::KwIf => "keyword `if`",
             TokKind::KwElse => "keyword `else`",
+            TokKind::KwOr => "keyword `or`",
             TokKind::KwIs => "keyword `is`",
             TokKind::KwMatch => "keyword `match`",
             TokKind::KwLoop => "keyword `loop`",
@@ -225,7 +226,6 @@ impl TokKind {
             TokKind::DotDot => "`..`",
             TokKind::Arrow => "`->`",
             TokKind::Question => "`?`",
-            TokKind::QuestionQuestion => "`??`",
             TokKind::At => "`@`",
         }
     }
@@ -729,13 +729,8 @@ pub fn lex_slice(
                 i += 1;
             }
             b'?' => {
-                if i + 1 < bytes.len() && bytes[i + 1] == b'?' {
-                    out.push(TokKind::QuestionQuestion, i as u32, (i + 2) as u32);
-                    i += 2;
-                } else {
-                    out.push(TokKind::Question, i as u32, (i + 1) as u32);
-                    i += 1;
-                }
+                out.push(TokKind::Question, i as u32, (i + 1) as u32);
+                i += 1;
             }
             b'@' => {
                 out.push(TokKind::At, i as u32, (i + 1) as u32);
@@ -950,6 +945,7 @@ fn classify_ident(w: &[u8]) -> TokKind {
             b"if" => TokKind::KwIf,
             b"in" => TokKind::KwIn,
             b"is" => TokKind::KwIs,
+            b"or" => TokKind::KwOr,
             b"as" => TokKind::KwAs,
             _ => TokKind::Ident,
         },

@@ -144,21 +144,21 @@ fn main() -> i32:
     db_path = match env_var("APPDATA"):
         Some(d): format("%/mu/mu.db", d)
         None: return 1
-    text = read_string(db_path) ?? return 2
+    text = read_string(db_path) or return 2
     if text.len() == 0:
         return 3
     mut raw = Vec[RawSong]()
     loop line in text.lines():
         if line.len == 0:
             continue
-        title, r1 = line.split_once("\t") ?? continue
-        album, r2 = r1.split_once("\t") ?? continue
-        artist, r3 = r2.split_once("\t") ?? continue
-        disc, r4 = r3.split_once("\t") ?? continue
-        track, _ = r4.split_once("\t") ?? continue
+        title, r1 = line.split_once("\t") or continue
+        album, r2 = r1.split_once("\t") or continue
+        artist, r3 = r2.split_once("\t") or continue
+        disc, r4 = r3.split_once("\t") or continue
+        track, _ = r4.split_once("\t") or continue
         raw.push(RawSong(
             title: title, album: album, artist: artist,
-            disc: parse_i32(disc) ?? 0, track: parse_i32(track) ?? 0,
+            disc: parse_i32(disc) or 0, track: parse_i32(track) or 0,
         ))
     if raw.len < 1:
         return 4
@@ -221,16 +221,16 @@ fn main() -> i32:
     assert(is_digit)
 
     # std/str.neo helpers
-    assert((parse_i32("-42") ?? 0) == -42)
-    assert((parse_i32("+17") ?? 0) == 17)
-    assert((parse_i32("-2147483648") ?? 0) == -2147483647 - 1)
+    assert((parse_i32("-42") or 0) == -42)
+    assert((parse_i32("+17") or 0) == 17)
+    assert((parse_i32("-2147483648") or 0) == -2147483647 - 1)
     assert(parse_i32("") is Err(ParseError.Empty))
     assert(parse_i32("238.5") is Err(ParseError.Invalid))
     assert(parse_i32("9999999999") is Err(ParseError.Overflow))
-    f = parse_f32("1.5") ?? 0.0
+    f = parse_f32("1.5") or 0.0
     assert(f > 1.4 && f < 1.6)
     assert(parse_f32(".") is Err(ParseError.Invalid))
-    h, t = "a=b=c".split_once("=") ?? ("", "")
+    h, t = "a=b=c".split_once("=") or ("", "")
     assert(h == "a" && t == "b=c")
     assert("abc".split_once("=") is None)
 

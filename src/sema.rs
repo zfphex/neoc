@@ -895,11 +895,11 @@ impl ProgramIndex {
                     MapOp::Len => format!("fn Map[{k}, {v}].len(self) -> u64"),
                 })
             }
-            ResolvedCall::StringMethod { op, .. } => Some(match op {
+            ResolvedCall::StringMethod { op, .. } | ResolvedCall::StringStatic(op) => Some(match op {
                 StringOp::New => "fn String.new() -> String".to_string(),
                 StringOp::WithCapacity => "fn String.with_capacity(cap: u64) -> String".to_string(),
-                StringOp::FromStr => "fn String.from_str(s: str) -> String".to_string(),
-                StringOp::FromUtf8 => "fn String.from_utf8(bytes: [u8]) -> Result[String, Utf8Error]".to_string(),
+                StringOp::FromStr => "fn String.from(s: str) -> String".to_string(),
+                StringOp::FromUtf8 => "fn String.from_utf8(own bytes: Vec[u8]) -> Result[String, Utf8Error]".to_string(),
                 StringOp::Len => "fn String.len(self) -> u64".to_string(),
                 StringOp::Cap => "fn String.cap(self) -> u64".to_string(),
                 StringOp::IsEmpty => "fn String.is_empty(self) -> bool".to_string(),
@@ -11127,6 +11127,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             // String literals have static storage duration and outlive all lexical scopes.
             ExprKind::Str(_) => (Some(0), 0),
             ExprKind::Ident(sym) => {
+                if matches!(
+                    self.out.field_targets[eid.0 as usize],
+                    ResolvedField::OptionNone(_) | ResolvedField::EnumUnitVariant { .. }
+                ) {
+                    return (Some(0), 0);
+                }
                 let Some(lid) = self.lookup_local(sym) else {
                     return (None, 0);
                 };
@@ -11141,7 +11147,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 (loc.slice_origin, depth)
             }
             ExprKind::Field(inner, _) => {
-                if matches!(self.out.field_targets[eid.0 as usize], ResolvedField::OptionNone(_)) {
+                if matches!(
+                    self.out.field_targets[eid.0 as usize],
+                    ResolvedField::OptionNone(_) | ResolvedField::EnumUnitVariant { .. }
+                ) {
                     (Some(0), 0)
                 } else {
                     self.infer_slice_provenance(inner)
@@ -12113,7 +12122,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.diags.error(
                             span,
                             "expr.error.propagate",
-                            "`??` requires an `Option[T]` or `Result[T, E]` operand",
+                            "`or` requires an `Option[T]` or `Result[T, E]` operand",
                         );
                         TypeId::ERROR
                     }
@@ -12124,7 +12133,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.diags.error(
                         span,
                         "expr.error.propagate",
-                        "`??` fallback type must match success payload type",
+                        "`or` fallback type must match success payload type",
                     );
                 }
                 ok_ty
@@ -12138,7 +12147,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.diags.error(
                             span,
                             "expr.error.propagate",
-                            "`??` requires an `Option[T]` or `Result[T, E]` operand",
+                            "`or` requires an `Option[T]` or `Result[T, E]` operand",
                         );
                         TypeId::ERROR
                     }
@@ -12167,7 +12176,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.diags.error(
                         span,
                         "expr.error.propagate",
-                        "`??:` block must either yield the success payload type or diverge (`break`, `continue`, `return`)",
+                        "`or:` block must either yield the success payload type or diverge (`break`, `continue`, `return`)",
                     );
                 }
                 ok_ty

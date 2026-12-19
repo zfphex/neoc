@@ -28,8 +28,11 @@ use crate::lexer::{TokKind, Tokens, lex_slice};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
-    BitOp, ConstVal, FnId, FnSig, LocalId, LocalInfo, PolyMathOp, ProgramIndex, ResolvedCall,
-    ResolvedField, SemaScratch, TypeId, TypeKind, TypedBody, check_body_with_scratch,
+    AsciiOp, AtomicOp, BitOp, BlockCursorOp, BlockMaskOp, BlockOp, ColReduceOp, ConstVal, FnId,
+    FnSig, GpuBufferOp, GpuIntrinsicOp, GpuPtrOp, GpuSliceOp, GpuTexOp, LocalId, LocalInfo, MapOp,
+    MaskOp, PolyMathOp, ProgramIndex, RegionOp, ResolvedCall, ResolvedField, RingOp, SemaScratch,
+    SimdMethodOp, SliceOp, StrOp, StringOp, TableOp, TripleOp, TypeId, TypeKind, TypedBody, VecOp,
+    check_body_with_scratch,
 };
 use crate::span::{DiagBag, FileId, Interner, LocalInterner, Severity, Span, SymId};
 use jzon::{JsonValue, array, object};
@@ -87,8 +90,9 @@ pub const LEGEND_TYPES: &[&str] = &[
 ];
 
 pub const LEGEND_MODIFIERS: &[&str] = &[
-    "readonly", // bit 0 (1)
-    "static",   // bit 1 (2)
+    "readonly",    // bit 0 (1)
+    "static",      // bit 1 (2)
+    "controlFlow", // bit 2 (4)
 ];
 
 const ST_KEYWORD: u32 = 0;
@@ -104,6 +108,7 @@ const ST_OPERATOR: u32 = 9;
 
 const MOD_READONLY: u32 = 1 << 0;
 const MOD_STATIC: u32 = 1 << 1;
+const MOD_CONTROL_FLOW: u32 = 1 << 2;
 
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let stripped = uri.strip_prefix("file://")?;
@@ -1135,50 +1140,119 @@ fn format_type_hover(index: &ProgramIndex, tid: TypeId) -> String {
 
 fn builtin_hover(name: &str) -> Option<&'static str> {
     let doc = match name {
-        "print" => "```neolang\nfn print(args...)\n```\nFormats and prints arguments to stdout followed by a newline.",
-        "write" => "```neolang\nfn write(args...)\n```\nFormats and writes arguments to stdout without a trailing newline.",
-        "debug" => "```neolang\nfn debug(val)\n```\nPrints debug representation of a value (also available via UFCS `x.debug()`).",
-        "Vec" => "```neolang\nVec[T]\n```\nOwned, dynamically resizable contiguous array (`push`, `pop`, `len`, `clear`, `reserve`, `as_mut_slice`).",
-        "Map" => "```neolang\nMap[K, V]\n```\nOwned hash map (`insert`, `get`, `contains`, `remove`, `len`).",
-        "Table" => "```neolang\nTable[T]\n```\nOwned 64B-aligned SIMD-padded SoA table (`push`, `spawn`, `destroy`, `get`, `set`, `clear`, `reserve`, `append`, `count`, `rows`).",
-        "Soa" => "```neolang\nSoa[T, N]\n```\nStack/register-resident Structure-of-Arrays block of `N` structs (`Soa[T, N].load(slice)`, `block.store(mut_slice)`).",
-        "Mask" => "```neolang\nMask[N]\n```\nBuilt-in `N`-lane SIMD predicate mask (`.select(a, b)`, `.bits()`, `.any()`, `.all()`, `.count()`, `.indices()`).",
-        "Region" => "```neolang\nRegion(cap_bytes: i64)\n```\nLinear bump allocator arena with `checkpoint()` and `with` scope rollback.",
-        "Option" => "```neolang\nOption[T]\n```\nOptional value: `Some(val)` or `None` (also `Option.Some` / `Option.None`). Supports `?`, `??`, and `is`.",
-        "Result" => "```neolang\nResult[T, E]\n```\nFallible result: `Ok(val)` or `Err(err)` (also `Result.Ok` / `Result.Err`). Supports `?`, `??`, and `is`.",
-        "Handle" => "```neolang\nHandle[T]\n```\nGenerational slot-map handle referencing a row inside a `Table[T]`.",
-        "Task" => "```neolang\nTask[T]\n```\nAsynchronous task returned by `spawn`; await result with `.join()` or poll with `.try_take()`.",
-        "Atomic" => "```neolang\nAtomic[T](init)\n```\nLock-free scalar atomic (`i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `bool`) with explicit `Ordering`, `.share()`, and `wait`/`notify_*` on `Atomic[u32]`.",
-        "Ordering" => "```neolang\nOrdering.{Relaxed | Acquire | Release | AcqRel | SeqCst}\n```\nExplicit atomic memory ordering.",
-        "RingBuffer" => "```neolang\n(tx, rx) = RingBuffer[T](cap: N)\n```\nCache-line-padded bounded SPSC ring buffer for `Copy` types returning `(RingTx[T], RingRx[T])` with contiguous `with ... as mut dst:` / `as src:` slice access.",
-        "RingTx" => "```neolang\nRingTx[T]\n```\nAffine producer endpoint of a `RingBuffer[T]` (`write_slice`, `commit`, `available_write`, `capacity`).",
-        "RingRx" => "```neolang\nRingRx[T]\n```\nAffine consumer endpoint of a `RingBuffer[T]` (`read_slice`, `consume`, `available_read`, `capacity`).",
-        "TripleBuffer" => "```neolang\n(writer, reader) = TripleBuffer[Vec[T] | Table[T]]()\n```\nWait-free triple-buffered container swap returning `(TripleWriter[C], TripleReader[C])`.",
-        "TripleWriter" => "```neolang\nTripleWriter[C]\n```\nAffine producer endpoint of a `TripleBuffer[C]` (`back`, `publish`).",
-        "TripleReader" => "```neolang\nTripleReader[C]\n```\nAffine consumer endpoint of a `TripleBuffer[C]` (`front`, `swap`).",
-        "Ptr" => "```neolang\nPtr[T]\n```\nRaw pointer type for C-ABI FFI (`--profile=native` + `unsafe:` blocks).",
-        "sin" | "cos" | "tan" | "asin" | "acos" | "atan" | "sqrt" | "floor" | "ceil" | "round"
-        | "exp" | "ln" | "log2" | "log10" | "abs" => {
-            return Some("```neolang\nfn math_intrinsic(x: f64) -> f64\n```\nBuilt-in scalar math intrinsic.");
-        }
-        "atan2" | "pow" | "min" | "max" => {
-            return Some("```neolang\nfn math_intrinsic(a: f64, b: f64) -> f64\n```\nBuilt-in binary math intrinsic.");
-        }
-        "clamp" => "```neolang\nfn clamp(x, lo, hi)\n```\nClamps `x` to the inclusive range `[lo, hi]`.",
-        "fma" => "```neolang\nfn fma(a, b, c)\n```\nFused multiply-add `a * b + c`.",
-        "sincos" => "```neolang\nfn sincos(x: f64) -> (f64, f64)\n```\nComputes `(sin(x), cos(x))` simultaneously.",
-        "size_of" => "```neolang\ncomptime fn size_of(T) -> i64\n```\nCompile-time size of type `T` in bytes.",
-        "align_of" => "```neolang\ncomptime fn align_of(T) -> i64\n```\nCompile-time alignment of type `T` in bytes.",
-        "field_count" => "```neolang\ncomptime fn field_count(T) -> i64\n```\nCompile-time number of fields in struct `T`.",
-        "variant_count" => "```neolang\ncomptime fn variant_count(T) -> i64\n```\nCompile-time number of variants in enum/flags `T`.",
-        "type_name" => "```neolang\ncomptime fn type_name(T) -> str\n```\nCompile-time name of type `T`.",
+        "print" => "```neolang\nfn print(args...)\n```\n*(builtin)* Formats and prints arguments to stdout followed by a newline.",
+        "write" => "```neolang\nfn write(args...)\n```\n*(builtin)* Formats and writes arguments to stdout without a trailing newline.",
+        "format" => "```neolang\nfn format(template: str, args...) -> String\n```\n*(builtin)* Formats `template` with `args` into a newly allocated owned `String`.",
+        "debug" => "```neolang\nfn debug(val: T) -> T\n```\n*(builtin)* Prints the debug representation of `val` and returns it (also callable via UFCS `x.debug()`).",
+        "assert" => "```neolang\nfn assert(cond: bool, msg...)\n```\n*(builtin)* Traps if `cond` is false, printing comparison values on failure.",
+        "static_assert" => "```neolang\ncomptime fn static_assert(cond: bool, msg?)\n```\n*(builtin)* Fails compilation if `cond` evaluates to false at compile time.",
+        "as_bytes" => "```neolang\nfn as_bytes(val: T) -> [u8]\n```\n*(builtin)* Returns a zero-copy read-only byte slice viewing a POD value.",
+        "select" => "```neolang\nfn select(cond: bool, a: T, b: T) -> T\n```\n*(builtin)* Returns `a` if `cond` is true, otherwise `b`, evaluated inline.",
+        "splat" => "```neolang\nfn splat(val: T) -> [T, N]\n```\n*(builtin)* Creates a fixed-size array with every element set to `val`.",
+        "uninit" => "```neolang\nunsafe fn uninit() -> T\n```\n*(builtin)* Allocates uninitialized storage for a `Copy` type without zeroing.",
+        "reinterpret" => "```neolang\nfn reinterpret[T](val) -> T\n```\n*(builtin)* Reinterprets the raw bits of an equal-sized numeric scalar or SIMD value as type `T`.",
+        "simd_movemask" => "```neolang\nfn simd_movemask(v: Simd) -> u32\n```\n*(builtin)* Extracts the sign bit (MSB) of each lane of a `@simd` value into a `u32` bitmask.",
+        "simd_stream_fence" => "```neolang\nfn simd_stream_fence()\n```\n*(builtin)* Emits a store fence for prior `@stream(unfenced)` streaming stores (`sfence` on x86-64, no-op on AArch64).",
+        "ctz" => "```neolang\nfn ctz(x: Int) -> u32\n```\n*(builtin)* Counts trailing zero bits in `x` (returns bit-width for `0`).",
+        "clz" => "```neolang\nfn clz(x: Int) -> u32\n```\n*(builtin)* Counts leading zero bits in `x` (returns bit-width for `0`).",
+        "popcnt" => "```neolang\nfn popcnt(x: Int) -> u32\n```\n*(builtin)* Counts the number of set (`1`) bits in `x`.",
+        "slice_from_raw_parts" => "```neolang\nunsafe fn slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]\n```\n*(builtin)* Creates a read-only slice of `len` elements starting at raw pointer `ptr`.",
+        "slice_from_raw_parts_mut" => "```neolang\nunsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]\n```\n*(builtin)* Creates a mutable slice of `len` elements starting at raw pointer `ptr`.",
+        "String" => "```neolang\nString\n```\n*(builtin)* Owned, growable heap-allocated UTF-8 string (`with_capacity`, `from`, `from_utf8`, `push_str`, `push_fmt`, `as_str`).",
+        "Vec" => "```neolang\nVec[T]\n```\n*(builtin)* Owned, dynamically resizable contiguous array (`push`, `pop`, `insert`, `remove`, `len`, `clear`, `reserve`, `resize`, `as_mut_slice`).",
+        "Map" => "```neolang\nMap[K, V]\n```\n*(builtin)* Owned hash map (`insert`, `get`, `contains`, `remove`, `len`).",
+        "Table" => "```neolang\nTable[T]\n```\n*(builtin)* Owned 64B-aligned SIMD-padded SoA table (`push`, `spawn`, `destroy`, `get`, `set`, `row`, `row_assert`, `clear`, `reserve`, `append`, `count`, `rows`).",
+        "RowId" => "```neolang\nRowId[T]\n```\n*(builtin)* Zero-cost, lexically scoped verified row index into a `Table[T]` for bounds-check-free column access.",
+        "Soa" => "```neolang\nSoa[T, N]\n```\n*(builtin)* Register-resident Structure-of-Arrays block of `N` structs (`Soa[T, N].load(slice)`, `block.store(mut_slice)`).",
+        "Block" => "```neolang\nBlock[T, N]\n```\n*(builtin)* Register-resident SIMD vector block of `N` lanes of `T` (`splat`, `ramp`, `cast`, `fma`, `min`, `max`, `abs`, `sqrt`).",
+        "BlockMask" => "```neolang\nBlockMask[N]\n```\n*(builtin)* Lane mask for `Block[T, N]` comparisons (`any`, `all`, `none`, `select`).",
+        "Mask" => "```neolang\nMask[N]\n```\n*(builtin)* `N`-lane SIMD predicate mask (`select`, `bits`, `any`, `all`, `count`, `indices`).",
+        "Region" => "```neolang\nRegion(cap_bytes: u64)\n```\n*(builtin)* Linear bump allocator arena with `checkpoint()`, `format()`, and `with` scope rollback.",
+        "Option" => "```neolang\nOption[T]\n```\n*(builtin)* Optional value: `Some(val)` or `None` (also `Option.Some` / `Option.None`). Supports `?`, `or`, and `is`.",
+        "Result" => "```neolang\nResult[T, E]\n```\n*(builtin)* Fallible result: `Ok(val)` or `Err(err)` (also `Result.Ok` / `Result.Err`). Supports `?`, `or`, and `is`.",
+        "Handle" => "```neolang\nHandle[T]\n```\n*(builtin)* Generational slot-map handle referencing a row inside a `Table[T]`.",
+        "Task" => "```neolang\nTask[T]\n```\n*(builtin)* Asynchronous task returned by `spawn`; await with `.join()`, poll with `.try_take()`, or cancel with `.cancel()`.",
+        "Atomic" => "```neolang\nAtomic[T](init)\n```\n*(builtin)* Lock-free scalar atomic (`i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `bool`) with explicit `Ordering`, `.share()`, and `wait`/`notify_*` on `Atomic[u32]`.",
+        "Ordering" => "```neolang\nOrdering.{Relaxed | Acquire | Release | AcqRel | SeqCst}\n```\n*(builtin)* Explicit atomic memory ordering.",
+        "RingBuffer" => "```neolang\n(tx, rx) = RingBuffer[T](cap: u64)\n```\n*(builtin)* Cache-line-padded bounded lock-free SPSC ring buffer returning `(RingTx[T], RingRx[T])`.",
+        "RingTx" => "```neolang\nRingTx[T]\n```\n*(builtin)* Affine producer endpoint of a `RingBuffer[T]` (`write_slice`, `commit`, `available_write`, `capacity`).",
+        "RingRx" => "```neolang\nRingRx[T]\n```\n*(builtin)* Affine consumer endpoint of a `RingBuffer[T]` (`read_slice`, `consume`, `available_read`, `capacity`).",
+        "TripleBuffer" => "```neolang\n(writer, reader) = TripleBuffer[Vec[T] | Table[T]]()\n```\n*(builtin)* Wait-free triple-buffered container swap returning `(TripleWriter[C], TripleReader[C])`.",
+        "TripleWriter" => "```neolang\nTripleWriter[C]\n```\n*(builtin)* Affine producer endpoint of a `TripleBuffer[C]` (`back`, `publish`).",
+        "TripleReader" => "```neolang\nTripleReader[C]\n```\n*(builtin)* Affine consumer endpoint of a `TripleBuffer[C]` (`front`, `swap`).",
+        "Ptr" => "```neolang\nPtr[T]\n```\n*(builtin)* Raw pointer type for C-ABI FFI (`--profile=native` + `unsafe:` blocks).",
+        "sin" => "```neolang\nfn sin(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the sine of `x` in radians.",
+        "cos" => "```neolang\nfn cos(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the cosine of `x` in radians.",
+        "tan" => "```neolang\nfn tan(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the tangent of `x` in radians.",
+        "asin" => "```neolang\nfn asin(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the arcsine of `x` in radians.",
+        "acos" => "```neolang\nfn acos(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the arccosine of `x` in radians.",
+        "atan" => "```neolang\nfn atan(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the arctangent of `x` in radians.",
+        "atan2" => "```neolang\nfn atan2(y: f64 | f32, x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the four-quadrant arctangent of `y / x` in radians.",
+        "sqrt" => "```neolang\nfn sqrt(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the square root of `x`.",
+        "pow" => "```neolang\nfn pow(base: f64 | f32, exp: f64 | f32) -> f64 | f32\n```\n*(builtin)* Raises `base` to the power `exp`.",
+        "floor" => "```neolang\nfn floor(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Rounds `x` down to the nearest integer value.",
+        "ceil" => "```neolang\nfn ceil(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Rounds `x` up to the nearest integer value.",
+        "round" => "```neolang\nfn round(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Rounds `x` to the nearest integer value.",
+        "trunc" => "```neolang\nfn trunc(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Truncates the fractional part of `x` toward zero.",
+        "exp" => "```neolang\nfn exp(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes `e^x`.",
+        "abs" => "```neolang\nfn abs(x: T) -> T\n```\n*(builtin)* Returns the absolute value of `x`.",
+        "min" => "```neolang\nfn min(a: T, b: T) -> T\n```\n*(builtin)* Returns the smaller of `a` and `b`.",
+        "max" => "```neolang\nfn max(a: T, b: T) -> T\n```\n*(builtin)* Returns the larger of `a` and `b`.",
+        "clamp" => "```neolang\nfn clamp(x: T, lo: T, hi: T) -> T\n```\n*(builtin)* Clamps `x` to the inclusive range `[lo, hi]`.",
+        "fma" => "```neolang\nfn fma(a: T, b: T, c: T) -> T\n```\n*(builtin)* Computes fused multiply-add `a * b + c`.",
+        "lerp" => "```neolang\nfn lerp(a: T, b: T, t: T) -> T\n```\n*(builtin)* Linearly interpolates between `a` and `b` by factor `t`.",
+        "sign" => "```neolang\nfn sign(x: T) -> T\n```\n*(builtin)* Returns `-1`, `0`, or `1` matching the sign of `x`.",
+        "sincos" => "```neolang\nfn sincos(x: f64 | f32) -> (f64 | f32, f64 | f32)\n```\n*(builtin)* Computes `(sin(x), cos(x))` simultaneously.",
+        "clock_cycles" => "```neolang\nfn clock_cycles() -> u64\n```\n*(builtin)* Reads the hardware CPU cycle counter.",
+        "clock_nanos" => "```neolang\nfn clock_nanos() -> u64\n```\n*(builtin)* Reads the monotonic clock in nanoseconds.",
+        "clock_seconds" => "```neolang\nfn clock_seconds() -> f64\n```\n*(builtin)* Reads the monotonic clock in seconds.",
+        "clock_frequency" => "```neolang\nfn clock_frequency() -> u64\n```\n*(builtin)* Returns the hardware cycle counter frequency in Hz.",
+        "timer_overhead" => "```neolang\nfn timer_overhead() -> u64\n```\n*(builtin)* Returns the measured cycle overhead of reading `clock_cycles()`.",
+        "size_of" => "```neolang\ncomptime fn size_of(T) -> u64\n```\n*(builtin)* Compile-time size of type `T` in bytes.",
+        "align_of" => "```neolang\ncomptime fn align_of(T) -> u64\n```\n*(builtin)* Compile-time alignment of type `T` in bytes.",
+        "type_id" => "```neolang\ncomptime fn type_id(T) -> u32\n```\n*(builtin)* Compile-time numeric ID of type `T`.",
+        "simd_lanes" => "```neolang\ncomptime fn simd_lanes(T) -> u32\n```\n*(builtin)* Compile-time lane count of `@simd` type `T`.",
+        "simd_registers" => "```neolang\ncomptime fn simd_registers(T) -> u32\n```\n*(builtin)* Compile-time SIMD register count needed for `@simd` type `T`.",
+        "field_count" => "```neolang\ncomptime fn field_count(T) -> u64\n```\n*(builtin)* Compile-time number of fields in struct `T`.",
+        "field_offset" => "```neolang\ncomptime fn field_offset(T, idx: u64) -> u64\n```\n*(builtin)* Compile-time byte offset of field `idx` in struct `T`.",
+        "field_name" => "```neolang\ncomptime fn field_name(T, idx: u64) -> str\n```\n*(builtin)* Compile-time name of field `idx` in struct `T`.",
+        "column_count" => "```neolang\ncomptime fn column_count(T) -> u64\n```\n*(builtin)* Compile-time number of flattened SoA columns in struct or `Table` type `T`.",
+        "column_name" => "```neolang\ncomptime fn column_name(T, idx: u64) -> str\n```\n*(builtin)* Compile-time name of flattened SoA column `idx` in struct or `Table` type `T`.",
+        "variant_count" => "```neolang\ncomptime fn variant_count(T) -> u64\n```\n*(builtin)* Compile-time number of variants in enum or flags type `T`.",
+        "variant_value" => "```neolang\ncomptime fn variant_value(T, idx: u64) -> u64\n```\n*(builtin)* Compile-time discriminant or bit value of variant `idx` in enum or flags type `T`.",
+        "variant_name" => "```neolang\ncomptime fn variant_name(T, idx: u64) -> str\n```\n*(builtin)* Compile-time name of variant `idx` in enum or flags type `T`.",
+        "type_name" => "```neolang\ncomptime fn type_name(T) -> str\n```\n*(builtin)* Compile-time name of type `T`.",
         _ => return None,
     };
     Some(doc)
 }
 
 fn format_runtime_fn(rf: RuntimeFn) -> String {
-    format!("```neolang\n(intrinsic) {:?}\n```", rf)
+    let name = match rf {
+        RuntimeFn::MathSin => "sin",
+        RuntimeFn::MathCos => "cos",
+        RuntimeFn::MathTan => "tan",
+        RuntimeFn::MathAsin => "asin",
+        RuntimeFn::MathAcos => "acos",
+        RuntimeFn::MathAtan => "atan",
+        RuntimeFn::MathAtan2 => "atan2",
+        RuntimeFn::MathSqrt => "sqrt",
+        RuntimeFn::MathPow => "pow",
+        RuntimeFn::MathFloor => "floor",
+        RuntimeFn::MathCeil => "ceil",
+        RuntimeFn::MathRound => "round",
+        RuntimeFn::MathTrunc => "trunc",
+        RuntimeFn::MathExp => "exp",
+        RuntimeFn::ClockCycles => "clock_cycles",
+        RuntimeFn::ClockNanos => "clock_nanos",
+        RuntimeFn::ClockSeconds => "clock_seconds",
+        RuntimeFn::ClockFrequency => "clock_frequency",
+        RuntimeFn::TimerOverhead => "timer_overhead",
+        _ => return format!("```neolang\n(builtin) {:?}\n```\n*(builtin)* Runtime intrinsic.", rf),
+    };
+    builtin_hover(name)
+        .map(String::from)
+        .unwrap_or_else(|| format!("```neolang\n(builtin) {:?}\n```\n*(builtin)* Runtime intrinsic.", rf))
 }
 
 // ---------------------------------------------------------------------------
@@ -1332,31 +1406,38 @@ fn hover_from_resolved_call(
         }
         ResolvedCall::StructInit(tid)
         | ResolvedCall::DistinctInit(tid)
-        | ResolvedCall::SimdSplat(tid)
-        | ResolvedCall::SimdLoad(tid) => {
+        | ResolvedCall::SimdSplat(tid) => {
             Some(format_type_hover(index, tid))
+        }
+        ResolvedCall::SimdLoad(tid) => {
+            let st = format_type(index, Some(typed), tid);
+            Some(format!(
+                "```neolang\nfn {st}.load(src: [Scalar]) -> {st}\n```\n*(builtin)* Loads lanes from a slice or array into a `@simd` value."
+            ))
         }
         ResolvedCall::ArrayAsSlice { elem_ty, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            Some(format!("```neolang\nfn as_mut_slice() -> mut [{et}]\n```"))
+            Some(format!(
+                "```neolang\nfn as_mut_slice(mut self) -> mut [{et}]\n```\n*(builtin)* Borrows the fixed-size array as a contiguous mutable slice."
+            ))
         }
-        ResolvedCall::ArrayLen(n) => {
-            Some(format!("```neolang\nfn len() -> u64  // = {n}\n```"))
-        }
+        ResolvedCall::ArrayLen(n) => Some(format!(
+            "```neolang\nfn len(self) -> u64  // = {n}\n```\n*(builtin)* Returns the fixed compile-time element count (`{n}`)."
+        )),
         ResolvedCall::ArraySplat(arr_ty) => Some(format!(
-            "```neolang\nfn splat(val) -> {}\n```",
+            "```neolang\nfn splat(val) -> {}\n```\n*(builtin)* Creates a fixed-size array with every element set to `val`.",
             format_type(index, Some(typed), arr_ty)
         )),
         ResolvedCall::Uninit(ty) => Some(format!(
-            "```neolang\nunsafe fn uninit() -> {}\n```\nAllocates uninitialized storage for a `Copy` type without zeroing.",
+            "```neolang\nunsafe fn uninit() -> {}\n```\n*(builtin)* Allocates uninitialized storage for a `Copy` type without zeroing.",
             format_type(index, Some(typed), ty)
         )),
         ResolvedCall::SimdMoveMask(vty) => Some(format!(
-            "```neolang\nfn simd_movemask(v: {}) -> u32\n```\nExtracts the sign bit (MSB) of each lane of a `@simd` struct into a `u32` bitmask.",
+            "```neolang\nfn simd_movemask(v: {}) -> u32\n```\n*(builtin)* Extracts the sign bit (MSB) of each lane of a `@simd` value into a `u32` bitmask.",
             format_type(index, Some(typed), vty)
         )),
         ResolvedCall::SimdStreamFence => Some(
-            "```neolang\nfn simd_stream_fence()\n```\nEmits a store fence for prior `@stream(unfenced)` non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64)."
+            "```neolang\nfn simd_stream_fence()\n```\n*(builtin)* Emits a store fence for prior `@stream(unfenced)` non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64)."
                 .into(),
         ),
         ResolvedCall::BitIntrinsic { op, arg_ty } => {
@@ -1366,17 +1447,17 @@ fn hover_from_resolved_call(
                 BitOp::Popcnt => ("popcnt", "Counts the number of set (`1`) bits."),
             };
             Some(format!(
-                "```neolang\nfn {name}(x: {}) -> u32\n```\n{desc}",
+                "```neolang\nfn {name}(x: {}) -> u32\n```\n*(builtin)* {desc}",
                 format_type(index, Some(typed), arg_ty)
             ))
         }
         ResolvedCall::Reinterpret => Some(
-            "```neolang\nreinterpret[T](value)\n```\nPreserve the bits of an equal-sized numeric scalar or SIMD value without numeric conversion.".into(),
+            "```neolang\nfn reinterpret[T](value) -> T\n```\n*(builtin)* Preserves the raw bits of an equal-sized numeric scalar or SIMD value without numeric conversion.".into(),
         ),
         ResolvedCall::SliceFromRawParts { is_mut } => Some(if is_mut {
-            "```neolang\nunsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]\n```".into()
+            "```neolang\nunsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]\n```\n*(builtin)* Creates a mutable slice of `len` elements starting at raw pointer `ptr`.".into()
         } else {
-            "```neolang\nunsafe fn slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]\n```".into()
+            "```neolang\nunsafe fn slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]\n```\n*(builtin)* Creates a read-only slice of `len` elements starting at raw pointer `ptr`.".into()
         }),
         ResolvedCall::EnumInit {
             enum_ty,
@@ -1404,16 +1485,27 @@ fn hover_from_resolved_call(
         ResolvedCall::EnumFromInt(tid) => {
             let ename = format_type(index, Some(typed), tid);
             Some(format!(
-                "```neolang\nfn {ename}.from_int(val: i64) -> Option[{ename}]\n```"
+                "```neolang\nfn {ename}.from_int(val: i64) -> Option[{ename}]\n```\n*(builtin)* Converts an integer discriminant to `Option.Some(variant)`, or `Option.None` if invalid."
             ))
         }
-        ResolvedCall::ContainerInit(tid) => Some(format!(
-            "```neolang\n{}\n```",
-            format_type(index, Some(typed), tid)
-        )),
+        ResolvedCall::ContainerInit(tid) => {
+            let desc = match typed.type_meta(index, tid).kind {
+                TypeKind::Vec(_) => "Creates an empty heap-allocated `Vec`.",
+                TypeKind::Map(_, _) => "Creates an empty heap-allocated `Map`.",
+                TypeKind::Table(_) => "Creates an empty 64B-aligned SoA `Table`.",
+                TypeKind::Region => "Allocates a linear bump-allocator `Region` of `cap` bytes.",
+                TypeKind::Atomic(_) => "Creates a lock-free `Atomic` initialized with the given value.",
+                _ => "Constructs a built-in container.",
+            };
+            Some(format!(
+                "```neolang\n{}\n```\n*(builtin)* {desc}",
+                format_type(index, Some(typed), tid)
+            ))
+        }
         ResolvedCall::VecMethod { .. }
         | ResolvedCall::MapMethod { .. }
         | ResolvedCall::StringMethod { .. }
+        | ResolvedCall::StringStatic(_)
         | ResolvedCall::StrMethod { .. }
         | ResolvedCall::AsciiMethod { .. }
         | ResolvedCall::RegionMethod { .. }
@@ -1433,18 +1525,157 @@ fn hover_from_resolved_call(
         | ResolvedCall::FlagsBits(_)
         | ResolvedCall::FlagsHas(_) => {
             let sig = index.format_resolved_call_sig(typed, call)?;
-            Some(format!("```neolang\n{sig}\n```"))
+            let desc = match call {
+                ResolvedCall::VecMethod { op, .. } => match op {
+                    VecOp::Push => "Appends `val` to the end of the vector, growing capacity if needed.",
+                    VecOp::Pop => "Removes and returns the last element, or `Option.None` if empty.",
+                    VecOp::Insert => "Inserts `val` at `idx`, shifting later elements right. Traps if `idx > len`.",
+                    VecOp::Remove => "Removes and returns the element at `idx`, shifting later elements left. Traps if out of bounds.",
+                    VecOp::IndexOf => "Returns the index of the first element equal to `val`, or `Option.None`.",
+                    VecOp::Contains => "Returns `true` if any element equals `val`.",
+                    VecOp::Len => "Returns the number of elements in the vector.",
+                    VecOp::Clear => "Removes all elements without freeing allocated capacity.",
+                    VecOp::Reserve => "Ensures capacity for at least `cap` total elements.",
+                    VecOp::Resize => "Resizes the vector to `len`, filling new slots with `val` or truncating excess elements.",
+                    VecOp::SortBy => "Sorts elements in place using `cmp(a, b)` returning `true` when `a < b`.",
+                    VecOp::AsSlice => "Borrows all elements as a contiguous mutable slice.",
+                    VecOp::AsPtr => "Returns a raw read-only pointer to the backing buffer (requires `unsafe:`).",
+                    VecOp::AsMutPtr => "Returns a raw mutable pointer to the backing buffer (requires `unsafe:`).",
+                    VecOp::GetUnchecked => "Reads the element at `idx` without a bounds check (requires `unsafe:`).",
+                    VecOp::SetUnchecked => "Writes `val` at `idx` without a bounds check (requires `unsafe:`).",
+                },
+                ResolvedCall::MapMethod { op, .. } => match op {
+                    MapOp::Insert => "Inserts or overwrites the value stored for `key`.",
+                    MapOp::Get => "Returns a copy of the value for `key`, or `Option.None` if absent.",
+                    MapOp::Contains => "Returns `true` if `key` is present in the map.",
+                    MapOp::Remove => "Removes `key` from the map and returns `true` if it was present.",
+                    MapOp::Len => "Returns the number of entries in the map.",
+                },
+                ResolvedCall::StringMethod { op, .. } | ResolvedCall::StringStatic(op) => match op {
+                    StringOp::New => "Creates an empty heap-allocated UTF-8 `String`.",
+                    StringOp::WithCapacity => "Creates an empty `String` with capacity for at least `cap` bytes.",
+                    StringOp::FromStr => "Copies a `str` slice into a newly allocated owned `String`.",
+                    StringOp::FromUtf8 => "Validates UTF-8 bytes and converts `Vec[u8]` into an owned `String` without copying, or returns `Utf8Error`.",
+                    StringOp::Len => "Returns the byte length of the string.",
+                    StringOp::Cap => "Returns the allocated byte capacity of the string.",
+                    StringOp::IsEmpty => "Returns `true` if the string has zero bytes.",
+                    StringOp::PushStr => "Appends a `str` slice to the end of the string.",
+                    StringOp::PushFmt => "Formats `template` with `args` and appends the result to the string.",
+                    StringOp::Reserve => "Ensures capacity for at least `cap` total bytes.",
+                    StringOp::Clear => "Clears the string to empty without freeing its buffer.",
+                    StringOp::AsStr => "Borrows the string contents as a read-only `str` slice.",
+                    StringOp::AsBytes => "Borrows the UTF-8 bytes of the string as a `[u8]` slice.",
+                    StringOp::IntoBytes => "Consumes the `String` and returns its backing `Vec[u8]` without copying.",
+                },
+                ResolvedCall::StrMethod { op, .. } => match op {
+                    StrOp::Hash => "Computes a 64-bit hash of the string bytes.",
+                    StrOp::CmpIgnoreAsciiCase => "Compares two strings ignoring ASCII case (`< 0`, `0`, or `> 0`).",
+                    StrOp::EqIgnoreAsciiCase => "Returns `true` if two strings are equal ignoring ASCII case.",
+                },
+                ResolvedCall::AsciiMethod { op, .. } => match op {
+                    AsciiOp::ToAsciiLower => "Converts an ASCII uppercase byte (`'A'..'Z'`) to lowercase; leaves other bytes unchanged.",
+                    AsciiOp::ToAsciiUpper => "Converts an ASCII lowercase byte (`'a'..'z'`) to uppercase; leaves other bytes unchanged.",
+                },
+                ResolvedCall::RegionMethod { op, .. } => match op {
+                    RegionOp::Checkpoint => "Saves the current bump offset so the region can be rolled back later.",
+                    RegionOp::Format => "Formats `template` with `args` into the region arena and returns a `str` slice.",
+                },
+                ResolvedCall::SliceMethod { op, .. } => match op {
+                    SliceOp::Len => "Returns the number of elements in the slice.",
+                    SliceOp::AsPtr => "Returns a raw read-only pointer to the first element (requires `unsafe:`).",
+                    SliceOp::AsMutPtr => "Returns a raw mutable pointer to the first element (requires `unsafe:`).",
+                    SliceOp::SplitAt => "Splits the slice into two slices at index `mid`. Traps if `mid > len`.",
+                    SliceOp::Fill => "Sets every element in the slice to `val`.",
+                    SliceOp::CopyFrom => "Copies all elements from `src` into `self`. Traps if lengths differ.",
+                    SliceOp::AsBytes => "Reinterprets a slice of POD values as a read-only `[u8]` byte slice without copying.",
+                    SliceOp::GetUnchecked => "Reads the element at `idx` without a bounds check (requires `unsafe:`).",
+                    SliceOp::SetUnchecked => "Writes `val` at `idx` without a bounds check (requires `unsafe:`).",
+                    SliceOp::IndexOf => "Returns the index of the first element equal to `val`, or `Option.None`.",
+                    SliceOp::Contains => "Returns `true` if any element equals `val`.",
+                },
+                ResolvedCall::GpuPtrMethod { op, .. } => match op {
+                    GpuPtrOp::Addr => "Returns the 64-bit GPU device address of this pointer.",
+                    GpuPtrOp::Add => "Offsets the GPU pointer forward by `offset` elements.",
+                    GpuPtrOp::AsRw => "Converts a read-only GPU pointer into a read-write `GpuRw` pointer.",
+                    GpuPtrOp::AsRo => "Converts a read-write GPU pointer into a read-only `Gpu` pointer.",
+                },
+                ResolvedCall::GpuSliceMethod { op, .. } => match op {
+                    GpuSliceOp::AsRo => "Converts a read-write GPU slice into a read-only `GpuSlice`.",
+                },
+                ResolvedCall::GpuBufferMethod { op, .. } => match op {
+                    GpuBufferOp::Ptr => "Returns a read-only `Gpu[T]` device pointer to the start of the buffer.",
+                    GpuBufferOp::PtrRw => "Returns a read-write `GpuRw[T]` device pointer to the start of the buffer.",
+                    GpuBufferOp::Slice => "Returns a read-only `GpuSlice[T]` covering the whole buffer.",
+                    GpuBufferOp::SliceRw => "Returns a read-write `GpuSliceRw[T]` covering the whole buffer.",
+                    GpuBufferOp::Write => "Uploads `data` from CPU memory into the GPU buffer starting at element `offset`.",
+                    GpuBufferOp::Read => "Copies the GPU buffer contents back to CPU memory as a `Vec[T]`.",
+                    GpuBufferOp::Free => "Releases the GPU buffer allocation on `ctx`.",
+                },
+                ResolvedCall::TableMethod { op, .. } => match op {
+                    TableOp::Push => "Appends `row` to the table's SoA columns and returns its dense row index.",
+                    TableOp::Spawn => "Appends `row`, allocates a generational slot, and returns a `Handle` to it.",
+                    TableOp::Destroy => "Invalidates `handle` and swap-removes its row. Returns `true` if the handle was live.",
+                    TableOp::Clear => "Removes all rows from the table without freeing column capacity.",
+                    TableOp::Reserve => "Ensures column capacity for at least `cap` total rows.",
+                    TableOp::Append => "Bulk-copies all rows from `other` into the end of `self`.",
+                    TableOp::Get => "Gathers all columns at dense row index `idx` into a `T` value. Traps if out of bounds.",
+                    TableOp::Set => "Scatters `row` across all columns at dense row index `idx`. Traps if out of bounds.",
+                    TableOp::Count => "Returns the number of live rows in the table.",
+                    TableOp::Row => "Bounds-checks `idx` against `self.count` and returns `Option.Some(RowId)` for bounds-check-free column indexing, or `Option.None` if out of bounds.",
+                    TableOp::RowAssert => "Bounds-checks `idx` against `self.count` and returns a verified `RowId` for bounds-check-free column indexing. Traps if out of bounds.",
+                },
+                ResolvedCall::AtomicMethod { op, .. } => match op {
+                    AtomicOp::Load => "Atomically reads the current value with memory ordering `ord`.",
+                    AtomicOp::Store => "Atomically writes `val` with memory ordering `ord`.",
+                    AtomicOp::Swap => "Atomically replaces the value with `val` and returns the previous value.",
+                    AtomicOp::FetchAdd => "Atomically adds `delta` and returns the previous value.",
+                    AtomicOp::FetchSub => "Atomically subtracts `delta` and returns the previous value.",
+                    AtomicOp::CompareExchange => "Atomically replaces `expected` with `new` if equal; returns `true` on success.",
+                    AtomicOp::Share => "Returns a shared handle to the same atomic cell for cross-thread access.",
+                    AtomicOp::Wait => "Blocks the calling thread while the atomic value equals `expected` (futex wait).",
+                    AtomicOp::NotifyOne => "Wakes one thread blocked in `wait()` on this atomic.",
+                    AtomicOp::NotifyAll => "Wakes all threads blocked in `wait()` on this atomic.",
+                },
+                ResolvedCall::RingBufferInit { .. } => {
+                    "Allocates a bounded lock-free SPSC ring buffer of `cap` elements and returns its `(RingTx, RingRx)` pair."
+                }
+                ResolvedCall::RingMethod { op, .. } => match op {
+                    RingOp::WriteSlice => "Borrows up to `max` contiguous writable slots from the ring buffer.",
+                    RingOp::Commit => "Publishes `count` written elements to the consumer.",
+                    RingOp::AvailableWrite => "Returns the number of free slots available to write.",
+                    RingOp::ReadSlice => "Borrows up to `max` contiguous readable elements from the ring buffer.",
+                    RingOp::Consume => "Releases `count` read elements back to the producer.",
+                    RingOp::AvailableRead => "Returns the number of committed elements available to read.",
+                    RingOp::Capacity => "Returns the total slot capacity of the ring buffer.",
+                },
+                ResolvedCall::TripleBufferInit { .. } => {
+                    "Allocates a wait-free triple-buffered container and returns its `(TripleWriter, TripleReader)` pair."
+                }
+                ResolvedCall::TripleMethod { op, .. } => match op {
+                    TripleOp::Back => "Returns a mutable reference to the writer's private back buffer.",
+                    TripleOp::Publish => "Atomically publishes the back buffer for the reader to pick up on its next `swap()`.",
+                    TripleOp::Front => "Returns a read-only reference to the reader's current front buffer.",
+                    TripleOp::Swap => "Swaps in the latest published buffer if newer data is available; returns `true` if swapped.",
+                },
+                ResolvedCall::TaskJoin(_) => "Blocks until the task finishes and returns its result.",
+                ResolvedCall::TaskTryTake(_) => "Non-blocking poll; returns `Option.Some(result)` if finished, else `Option.None`.",
+                ResolvedCall::TaskCancel(_) => "Signals the task to cancel (cooperative; checked via `Task.is_cancelled()`).",
+                ResolvedCall::FlagsBits(_) => "Returns the underlying integer bitmask of the flags value.",
+                ResolvedCall::FlagsHas(_) => "Returns `true` if all bits in `flag` are set in `self`.",
+                _ => "",
+            };
+            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
         }
         ResolvedCall::OptionSome(ty) => Some(format!(
-            "```neolang\nOption.Some(val) -> {}\n```",
+            "```neolang\nOption.Some(val) -> {}\n```\n*(builtin)* Wraps a value in `Option.Some`.",
             format_type(index, Some(typed), ty)
         )),
         ResolvedCall::ResultOk(ty) => Some(format!(
-            "```neolang\nResult.Ok(val) -> {}\n```",
+            "```neolang\nResult.Ok(val) -> {}\n```\n*(builtin)* Wraps a success value in `Result.Ok`.",
             format_type(index, Some(typed), ty)
         )),
         ResolvedCall::ResultErr(ty) => Some(format!(
-            "```neolang\nResult.Err(err) -> {}\n```",
+            "```neolang\nResult.Err(err) -> {}\n```\n*(builtin)* Wraps an error value in `Result.Err`.",
             format_type(index, Some(typed), ty)
         )),
         ResolvedCall::Runtime(rf) | ResolvedCall::UfcsRuntime { func: rf, .. } => {
@@ -1455,23 +1686,42 @@ fn hover_from_resolved_call(
         }
         ResolvedCall::PolyMath { op, ty, .. } => {
             let t = format_type(index, Some(typed), ty);
-            let sig = match op {
-                PolyMathOp::Min => format!("fn min(a: {t}, b: {t}) -> {t}"),
-                PolyMathOp::Max => format!("fn max(a: {t}, b: {t}) -> {t}"),
-                PolyMathOp::Abs => format!("fn abs(x: {t}) -> {t}"),
-                PolyMathOp::Clamp => format!("fn clamp(x: {t}, lo: {t}, hi: {t}) -> {t}"),
-                PolyMathOp::Fma => format!("fn fma(a: {t}, b: {t}, c: {t}) -> {t}"),
-                PolyMathOp::Lerp => format!("fn lerp(a: {t}, b: {t}, t: {t}) -> {t}"),
-                PolyMathOp::Sign => format!("fn sign(x: {t}) -> {t}"),
+            let (sig, desc) = match op {
+                PolyMathOp::Min => (
+                    format!("fn min(a: {t}, b: {t}) -> {t}"),
+                    "Returns the smaller of `a` and `b`.",
+                ),
+                PolyMathOp::Max => (
+                    format!("fn max(a: {t}, b: {t}) -> {t}"),
+                    "Returns the larger of `a` and `b`.",
+                ),
+                PolyMathOp::Abs => (
+                    format!("fn abs(x: {t}) -> {t}"),
+                    "Returns the absolute value of `x`.",
+                ),
+                PolyMathOp::Clamp => (
+                    format!("fn clamp(x: {t}, lo: {t}, hi: {t}) -> {t}"),
+                    "Clamps `x` to the inclusive range `[lo, hi]`.",
+                ),
+                PolyMathOp::Fma => (
+                    format!("fn fma(a: {t}, b: {t}, c: {t}) -> {t}"),
+                    "Computes fused multiply-add `a * b + c`.",
+                ),
+                PolyMathOp::Lerp => (
+                    format!("fn lerp(a: {t}, b: {t}, t: {t}) -> {t}"),
+                    "Linearly interpolates between `a` and `b` by factor `t`.",
+                ),
+                PolyMathOp::Sign => (
+                    format!("fn sign(x: {t}) -> {t}"),
+                    "Returns `-1`, `0`, or `1` matching the sign of `x`.",
+                ),
             };
-            Some(format!(
-                "```neolang\n{sig}\n```\nBuilt-in polymorphic math intrinsic (callable free or via UFCS)."
-            ))
+            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
         }
         ResolvedCall::Select(ty) => {
             let t = format_type(index, Some(typed), ty);
             Some(format!(
-                "```neolang\nfn select(cond: bool, a: {t}, b: {t}) -> {t}\n```\nBuilt-in inline value selector."
+                "```neolang\nfn select(cond: bool, a: {t}, b: {t}) -> {t}\n```\n*(builtin)* Returns `a` if `cond` is true, otherwise `b`, evaluated inline."
             ))
         }
         ResolvedCall::BuiltinPrint { newline } => {
@@ -1480,7 +1730,9 @@ fn hover_from_resolved_call(
         ResolvedCall::BuiltinDebug | ResolvedCall::UfcsDebug(_) => {
             builtin_hover("debug").map(String::from)
         }
-        ResolvedCall::ComptimeInt(v) => Some(format!("```neolang\ncomptime -> {v}\n```")),
+        ResolvedCall::ComptimeInt(v) => Some(format!(
+            "```neolang\ncomptime -> {v}\n```\n*(builtin)* Compile-time reflection constant."
+        )),
         ResolvedCall::TaskJoinAll { elem_ty } => {
             let sig = if elem_ty == TypeId::VOID {
                 "fn Task.join_all(own tasks: Vec[Task[void]])"
@@ -1488,43 +1740,88 @@ fn hover_from_resolved_call(
                 "fn Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]"
             };
             Some(format!(
-                "```neolang\n{sig}\n```\nBlocks until every task completes and returns their results in original order (`conc.task.ops`)."
+                "```neolang\n{sig}\n```\n*(builtin)* Blocks until every task completes and returns their results in original order."
             ))
         }
         ResolvedCall::TaskIsCancelled => Some(
-            "```neolang\nfn Task.is_cancelled() -> bool\n```\nReturns `true` if the currently executing background `Task` has been cancelled (`conc.task.ops`)."
+            "```neolang\nfn Task.is_cancelled() -> bool\n```\n*(builtin)* Returns `true` if the currently executing background `Task` has been cancelled."
                 .to_string(),
         ),
         ResolvedCall::BuiltinAssert => Some(
-            "```neolang\nfn assert(expr: bool, msg...)\n```\nBuilt-in smart assertion with comparison diffing (`test.assert`)."
+            "```neolang\nfn assert(cond: bool, msg...)\n```\n*(builtin)* Traps if `cond` is false, printing comparison values on failure."
                 .to_string(),
         ),
         ResolvedCall::Noop => Some(
-            "```neolang\ncomptime fn static_assert(cond: bool, msg?)\n```\nCompile-time assertion (`test.assert`)."
+            "```neolang\ncomptime fn static_assert(cond: bool, msg?)\n```\n*(builtin)* Fails compilation if `cond` evaluates to false at compile time."
                 .to_string(),
         ),
         ResolvedCall::AsBytes { .. } => Some(
-            "```neolang\nfn as_bytes(val: T) -> [u8]\n```\nZero-copy read-only byte view of a POD value (`builtins.as_bytes`)."
+            "```neolang\nfn as_bytes(val: T) -> [u8]\n```\n*(builtin)* Returns a zero-copy read-only byte slice viewing a POD value."
                 .to_string(),
         ),
-        ResolvedCall::GpuIntrinsic(op) => Some(format!(
-            "```neolang\ngpu.{op:?}()\n```\nBuilt-in GPU shader intrinsic (`gpu.intrinsics`)."
-        )),
-        ResolvedCall::GpuTexMethod { op, .. } => Some(format!(
-            "```neolang\nTex2d.{op:?}(...)\n```\nBindless GPU texture operation (`gpu.intrinsics`)."
-        )),
+        ResolvedCall::GpuIntrinsic(op) => {
+            let (sig, desc) = match op {
+                GpuIntrinsicOp::VertexId => (
+                    "fn gpu.vertex_id() -> u32",
+                    "Current vertex index in a `@gpu(vertex)` shader.",
+                ),
+                GpuIntrinsicOp::InstanceId => (
+                    "fn gpu.instance_id() -> u32",
+                    "Current instance index in a `@gpu(vertex)` shader.",
+                ),
+                GpuIntrinsicOp::BaseInstance => (
+                    "fn gpu.base_instance() -> u32",
+                    "Base instance offset of the current draw call.",
+                ),
+                GpuIntrinsicOp::FragCoord => (
+                    "fn gpu.frag_coord() -> f32x4",
+                    "Window-space fragment coordinates `(x, y, z, 1/w)` in a `@gpu(fragment)` shader.",
+                ),
+                GpuIntrinsicOp::ThreadId => (
+                    "fn gpu.thread_id() -> u32x3",
+                    "Global compute thread ID `(x, y, z)` across the dispatch grid.",
+                ),
+                GpuIntrinsicOp::GroupId => (
+                    "fn gpu.group_id() -> u32x3",
+                    "Workgroup ID `(x, y, z)` within the dispatch grid.",
+                ),
+                GpuIntrinsicOp::LocalId => (
+                    "fn gpu.local_id() -> u32x3",
+                    "Thread ID `(x, y, z)` local to its workgroup.",
+                ),
+                GpuIntrinsicOp::GroupBarrier => (
+                    "fn gpu.group_barrier()",
+                    "Synchronizes all threads and shared memory accesses within the current workgroup.",
+                ),
+            };
+            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
+        }
+        ResolvedCall::GpuTexMethod { op, .. } => {
+            let (sig, desc) = match op {
+                GpuTexOp::Sample => (
+                    "fn Tex2d.sample(self, sampler: Sampler, uv: f32x2) -> f32x4",
+                    "Samples a 2D texture at normalized UV coordinates using `sampler`.",
+                ),
+                GpuTexOp::Read => (
+                    "fn Tex2dRw.read(self, coord: u32x2) -> f32x4",
+                    "Reads a texel from a read-write 2D texture at integer pixel coordinates.",
+                ),
+                GpuTexOp::Write => (
+                    "fn Tex2dRw.write(self, coord: u32x2, color: f32x4)",
+                    "Writes a texel to a read-write 2D texture at integer pixel coordinates.",
+                ),
+            };
+            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
+        }
         ResolvedCall::GpuShaderCompile { fn_id, .. } => {
             let name = index.interner.resolve(index.fns[fn_id.0 as usize].name);
             Some(format!(
-                "```neolang\nfn shader(gpu: Gpu, entry: {name}) -> GpuShader\n```\nLoads the compiler-generated MSL shader for `@gpu` entry point `{name}` (`gpu.compile.direct`)."
+                "```neolang\nfn shader(gpu: Gpu, entry: {name}) -> GpuShader\n```\n*(builtin)* Loads the compiler-generated shader for `@gpu` entry point `{name}`."
             ))
         }
         ResolvedCall::BuiltinFormat => Some(
-            "```neolang\nfn format(template: str, args...) -> String\n```\nFormats into a newly allocated owned `String` (`builtins.io`).".to_string(),
+            "```neolang\nfn format(template: str, args...) -> String\n```\n*(builtin)* Formats `template` with `args` into a newly allocated owned `String`.".to_string(),
         ),
-        ResolvedCall::StringStatic(op) => Some(format!(
-            "```neolang\nString.{op:?}(...)\n```\nBuilt-in owned UTF-8 `String` constructor (`types.string`)."
-        )),
         ResolvedCall::ComptimeStr(idx) => {
             let s = typed
                 .comptime_strs
@@ -1532,13 +1829,13 @@ fn hover_from_resolved_call(
                 .map(|s| s.as_str())
                 .unwrap_or("");
             Some(format!(
-                "```neolang\n\"{s}\": str\n```\nCompile-time reflection string constant (`refl.comptime`)."
+                "```neolang\n\"{s}\": str\n```\n*(builtin)* Compile-time reflection string constant."
             ))
         }
         ResolvedCall::TableColAsSlice { col_ty, .. } => {
             let ct = format_type(index, Some(typed), col_ty);
             Some(format!(
-                "```neolang\nfn as_mut_slice(col) -> mut [{ct}]\n```\nBorrows a single `Table`/`view` column as a contiguous mutable slice (`data.table.borrowing`)."
+                "```neolang\nfn as_mut_slice(col) -> mut [{ct}]\n```\n*(builtin)* Borrows a single `Table`/`view` column as a contiguous mutable slice."
             ))
         }
         ResolvedCall::IndirectFn { fn_ty, .. } => {
@@ -1547,57 +1844,102 @@ fn hover_from_resolved_call(
         }
         ResolvedCall::ColReduce { col_ty, op, .. } => {
             let ct = format_type(index, Some(typed), col_ty);
-            let mname = match op {
-                crate::sema::ColReduceOp::Sum => "sum",
-                crate::sema::ColReduceOp::Min => "min",
-                crate::sema::ColReduceOp::Max => "max",
-                crate::sema::ColReduceOp::Any => "any",
-                crate::sema::ColReduceOp::All => "all",
+            let (mname, desc) = match op {
+                ColReduceOp::Sum => ("sum", "Computes the deterministic sum of all elements in the column."),
+                ColReduceOp::Min => ("min", "Returns the minimum element in the column."),
+                ColReduceOp::Max => ("max", "Returns the maximum element in the column."),
+                ColReduceOp::Any => ("any", "Returns `true` if any element in the boolean column is true."),
+                ColReduceOp::All => ("all", "Returns `true` if every element in the boolean column is true."),
             };
             Some(format!(
-                "```neolang\nfn {mname}(col) -> {ct}\n```\nDeterministic column reduction (`data.simd-loop.reductions`)."
+                "```neolang\nfn {mname}(col) -> {ct}\n```\n*(builtin)* {desc}"
             ))
         }
         ResolvedCall::SimdStore { ty, .. } => {
             let st = format_type(index, Some(typed), ty);
             Some(format!(
-                "```neolang\nfn {st}.store(self, dst: mut [Scalar])\n```\nStore `@simd` lanes to slice or array (`types.struct.simd`)."
+                "```neolang\nfn {st}.store(self, dst: mut [Scalar])\n```\n*(builtin)* Stores `@simd` lanes into a mutable slice or array."
             ))
         }
         ResolvedCall::MaskMethod { lanes, op, .. } => {
-            let (m, ret) = match op {
-                crate::sema::MaskOp::Bits => ("bits", if lanes > 32 { "u64" } else { "u32" }),
-                crate::sema::MaskOp::Any => ("any", "bool"),
-                crate::sema::MaskOp::All => ("all", "bool"),
-                crate::sema::MaskOp::Count => ("count", "u32"),
-                crate::sema::MaskOp::Select => ("select", "T"),
+            let (sig, desc) = match op {
+                MaskOp::Bits => {
+                    let ret = if lanes > 32 { "u64" } else { "u32" };
+                    (
+                        format!("fn Mask[{lanes}].bits(self) -> {ret}"),
+                        "Packs the mask lanes into an integer bitmask (one bit per lane).",
+                    )
+                }
+                MaskOp::Any => (
+                    format!("fn Mask[{lanes}].any(self) -> bool"),
+                    "Returns `true` if at least one lane in the mask is active.",
+                ),
+                MaskOp::All => (
+                    format!("fn Mask[{lanes}].all(self) -> bool"),
+                    "Returns `true` if every lane in the mask is active.",
+                ),
+                MaskOp::Count => (
+                    format!("fn Mask[{lanes}].count(self) -> u32"),
+                    "Returns the number of active lanes in the mask.",
+                ),
+                MaskOp::Select => (
+                    format!("fn Mask[{lanes}].select(self, a: T, b: T) -> T"),
+                    "Selects lane-by-lane from `a` where the mask is true, otherwise from `b`.",
+                ),
             };
-            Some(format!("```neolang\nfn Mask[{lanes}].{m}(self) -> {ret}\n```"))
+            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
         }
         ResolvedCall::SimdCompact { ty, lanes, .. } => {
             let st = format_type(index, Some(typed), ty);
-            Some(format!("```neolang\nfn {st}.compact(self, mask: Mask[{lanes}]) -> ({st}, u32)\n```"))
+            Some(format!(
+                "```neolang\nfn {st}.compact(self, mask: Mask[{lanes}]) -> ({st}, u32)\n```\n*(builtin)* Packs active lanes selected by `mask` into the front of the result and returns `(compacted, active_count)`."
+            ))
         }
         ResolvedCall::SimdMethod { ty, op, .. } => {
             let st = format_type(index, Some(typed), ty);
-            let m = match op {
-                crate::sema::SimdMethodOp::Dot => "dot(self, other)",
-                crate::sema::SimdMethodOp::Avg => "avg(self, other)",
-                crate::sema::SimdMethodOp::RcpApprox => "rcp_approx(self)",
-                crate::sema::SimdMethodOp::RsqrtApprox => "rsqrt_approx(self)",
-                crate::sema::SimdMethodOp::Lookup => "lookup(self, idx)",
-                crate::sema::SimdMethodOp::Slide => "slide(self, next, k)",
-                crate::sema::SimdMethodOp::Shuffle => "shuffle(self, i0, ...)",
+            let (m, desc) = match op {
+                SimdMethodOp::Dot => (
+                    "dot(self, other)",
+                    "Computes the dot product of two `@simd` vectors.",
+                ),
+                SimdMethodOp::Avg => (
+                    "avg(self, other)",
+                    "Computes the lane-wise rounding average `(a + b + 1) >> 1` of two integer `@simd` vectors.",
+                ),
+                SimdMethodOp::RcpApprox => (
+                    "rcp_approx(self)",
+                    "Computes a fast hardware lane-wise reciprocal approximation `1 / x`.",
+                ),
+                SimdMethodOp::RsqrtApprox => (
+                    "rsqrt_approx(self)",
+                    "Computes a fast hardware lane-wise reciprocal square root approximation `1 / sqrt(x)`.",
+                ),
+                SimdMethodOp::Lookup => (
+                    "lookup(self, idx)",
+                    "Performs a lane-wise byte table lookup using `idx` as indices into `self`.",
+                ),
+                SimdMethodOp::Slide => (
+                    "slide(self, next, k)",
+                    "Concatenates `self` and `next` and extracts lanes starting at constant offset `k`.",
+                ),
+                SimdMethodOp::Shuffle => (
+                    "shuffle(self, i0, ...)",
+                    "Permutes lanes of `self` according to compile-time constant lane indices.",
+                ),
             };
-            Some(format!("```neolang\nfn {st}.{m}\n```"))
+            Some(format!("```neolang\nfn {st}.{m}\n```\n*(builtin)* {desc}"))
         }
         ResolvedCall::SoaLoad { elem_ty, len, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            Some(format!("```neolang\nfn Soa[{et}, {len}].load(src: [{et}]) -> Soa[{et}, {len}]\n```"))
+            Some(format!(
+                "```neolang\nfn Soa[{et}, {len}].load(src: [{et}]) -> Soa[{et}, {len}]\n```\n*(builtin)* Loads and deinterleaves `{len}` structs from `src` into a register-resident SoA block."
+            ))
         }
         ResolvedCall::SoaStore { elem_ty, len, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            Some(format!("```neolang\nfn Soa[{et}, {len}].store(self, dst: mut [{et}])\n```"))
+            Some(format!(
+                "```neolang\nfn Soa[{et}, {len}].store(self, dst: mut [{et}])\n```\n*(builtin)* Interleaves and stores `{len}` structs from the SoA block into `dst`."
+            ))
         }
         ResolvedCall::BlockSplat { elem_ty, len, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
@@ -1607,7 +1949,7 @@ fn hover_from_resolved_call(
                 elem_ty,
                 len,
                 &format!("fn Block[{et}, {len}].splat(val: {et}) -> Block[{et}, {len}]"),
-                ", register-resident splat",
+                "Broadcasts `val` across all lanes of a register-resident `Block`.",
             ))
         }
         ResolvedCall::BlockRamp { elem_ty, len, .. } => {
@@ -1618,7 +1960,7 @@ fn hover_from_resolved_call(
                 elem_ty,
                 len,
                 &format!("fn Block[{et}, {len}].ramp(start: {et}) -> Block[{et}, {len}]"),
-                ", lane ramp [start, start+1, ...]",
+                "Creates a `Block` with sequential lanes `[start, start + 1, ...]`.",
             ))
         }
         ResolvedCall::BlockCast { src_elem, dst_elem, len, .. } => {
@@ -1630,37 +1972,63 @@ fn hover_from_resolved_call(
                 dst_elem,
                 len,
                 &format!("fn Block[{st}, {len}].cast[{dt}](self) -> Block[{dt}, {len}]"),
-                ", lane-wise cast",
+                "Converts every lane of the `Block` to the target element type.",
             ))
         }
         ResolvedCall::BlockMaskOp { len, op, .. } => {
-            let sig = match op {
-                crate::sema::BlockMaskOp::Any => format!("fn BlockMask[{len}].any(self) -> bool"),
-                crate::sema::BlockMaskOp::All => format!("fn BlockMask[{len}].all(self) -> bool"),
-                crate::sema::BlockMaskOp::None => format!("fn BlockMask[{len}].none(self) -> bool"),
-                crate::sema::BlockMaskOp::Select => format!("fn BlockMask[{len}].select(self, a: Block[T, {len}], b: Block[T, {len}]) -> Block[T, {len}]"),
+            let (sig, desc) = match op {
+                BlockMaskOp::Any => (
+                    format!("fn BlockMask[{len}].any(self) -> bool"),
+                    "Returns `true` if any lane in the block mask is true.",
+                ),
+                BlockMaskOp::All => (
+                    format!("fn BlockMask[{len}].all(self) -> bool"),
+                    "Returns `true` if every lane in the block mask is true.",
+                ),
+                BlockMaskOp::None => (
+                    format!("fn BlockMask[{len}].none(self) -> bool"),
+                    "Returns `true` if no lane in the block mask is true.",
+                ),
+                BlockMaskOp::Select => (
+                    format!("fn BlockMask[{len}].select(self, a: Block[T, {len}], b: Block[T, {len}]) -> Block[T, {len}]"),
+                    "Selects lane-by-lane from `a` where the mask is true, otherwise from `b`.",
+                ),
             };
-            Some(format!("```neo\n{sig}\n```"))
+            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
         }
         ResolvedCall::BlockViewInit { elem_ty, len, is_mut, is_strided, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
             let m = if is_mut { "_mut" } else { "" };
             let s = if is_strided { "strided_" } else { "" };
+            let desc = if is_strided {
+                "Creates a strided `BlockView` cursor over fixed-width SIMD chunks."
+            } else {
+                "Creates a contiguous `BlockView` cursor over fixed-width SIMD chunks."
+            };
             Some(format_block_hover(
                 index,
                 typed,
                 elem_ty,
                 len,
                 &format!("fn {s}blocks{m}[{len}](...) -> BlockView[{et}, {len}]"),
-                ", paired chunk-interleaved",
+                desc,
             ))
         }
         ResolvedCall::BlockCursorOp { elem_ty, len, op, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            let sig = match op {
-                crate::sema::BlockCursorOp::Load => format!("load(self) -> Block[{et}, {len}]"),
-                crate::sema::BlockCursorOp::Store => format!("store(self, val: Block[{et}, {len}])"),
-                crate::sema::BlockCursorOp::StreamStore => format!("stream_store(self, val: Block[{et}, {len}])"),
+            let (sig, desc) = match op {
+                BlockCursorOp::Load => (
+                    format!("load(self) -> Block[{et}, {len}]"),
+                    "Loads one SIMD block from the cursor's current chunk.",
+                ),
+                BlockCursorOp::Store => (
+                    format!("store(self, val: Block[{et}, {len}])"),
+                    "Stores a SIMD block to the cursor's current chunk.",
+                ),
+                BlockCursorOp::StreamStore => (
+                    format!("stream_store(self, val: Block[{et}, {len}])"),
+                    "Stores a SIMD block using non-temporal streaming writes that bypass cache.",
+                ),
             };
             Some(format_block_hover(
                 index,
@@ -1668,17 +2036,32 @@ fn hover_from_resolved_call(
                 elem_ty,
                 len,
                 &format!("fn BlockCursor[{et}, {len}].{sig}"),
-                "",
+                desc,
             ))
         }
         ResolvedCall::BlockOp { elem_ty, len, op, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            let sig = match op {
-                crate::sema::BlockOp::Fma => format!("fma(self, b: Block[{et}, {len}], c: Block[{et}, {len}]) -> Block[{et}, {len}]"),
-                crate::sema::BlockOp::Min => format!("min(self, b: Block[{et}, {len}]) -> Block[{et}, {len}]"),
-                crate::sema::BlockOp::Max => format!("max(self, b: Block[{et}, {len}]) -> Block[{et}, {len}]"),
-                crate::sema::BlockOp::Abs => format!("abs(self) -> Block[{et}, {len}]"),
-                crate::sema::BlockOp::Sqrt => format!("sqrt(self) -> Block[{et}, {len}]"),
+            let (sig, desc) = match op {
+                BlockOp::Fma => (
+                    format!("fma(self, b: Block[{et}, {len}], c: Block[{et}, {len}]) -> Block[{et}, {len}]"),
+                    "Computes lane-wise fused multiply-add `self * b + c`.",
+                ),
+                BlockOp::Min => (
+                    format!("min(self, b: Block[{et}, {len}]) -> Block[{et}, {len}]"),
+                    "Computes the lane-wise minimum of `self` and `b`.",
+                ),
+                BlockOp::Max => (
+                    format!("max(self, b: Block[{et}, {len}]) -> Block[{et}, {len}]"),
+                    "Computes the lane-wise maximum of `self` and `b`.",
+                ),
+                BlockOp::Abs => (
+                    format!("abs(self) -> Block[{et}, {len}]"),
+                    "Computes the lane-wise absolute value.",
+                ),
+                BlockOp::Sqrt => (
+                    format!("sqrt(self) -> Block[{et}, {len}]"),
+                    "Computes the lane-wise square root.",
+                ),
             };
             Some(format_block_hover(
                 index,
@@ -1686,7 +2069,7 @@ fn hover_from_resolved_call(
                 elem_ty,
                 len,
                 &format!("fn Block[{et}, {len}].{sig}"),
-                "",
+                desc,
             ))
         }
     }
@@ -1698,13 +2081,13 @@ fn format_block_hover(
     elem_ty: TypeId,
     len: u16,
     sig: &str,
-    note: &str,
+    desc: &str,
 ) -> String {
     let et = format_type(index, Some(typed), elem_ty);
     let bytes = typed.type_meta(index, elem_ty).size.max(1) * (len as u32);
     let chunks = (bytes / 16).max(1);
     format!(
-        "```neolang\n{sig}\n```\n\nVector chunking: `{len} × {et}` ({bytes} B → `{chunks} × 128-bit` SIMD chunks{note})"
+        "```neolang\n{sig}\n```\n*(builtin)* {desc}\n\nVector chunking: `{len} × {et}` ({bytes} B → `{chunks} × 128-bit` SIMD chunks)"
     )
 }
 
@@ -1785,7 +2168,7 @@ fn hover_from_resolved_field(
             format_type(index, Some(typed), field_ty)
         )),
         ResolvedField::MaskIndices { lanes, .. } => Some(format!(
-            "```neolang\nfn Mask[{lanes}].indices(self) -> iter u32\n```"
+            "```neolang\nfn Mask[{lanes}].indices(self) -> iter u32\n```\n*(builtin)* Yields the lane index of each active bit in the mask."
         )),
         ResolvedField::OrderingConst(v) => {
             let name = match v {
@@ -2800,9 +3183,9 @@ fn push_dot_completions(
                 }
                 TypeKind::Table(tm) => {
                     let r = format_type(index, typed, tm.row_ty);
-                    out.push("count", completion_item_kind::FIELD, "i64");
-                    out.push("rows", completion_item_kind::FIELD, "Range[i64]");
-                    out.push("push", completion_item_kind::METHOD, format!("fn(row: {r})"));
+                    out.push("count", completion_item_kind::FIELD, "u32");
+                    out.push("rows", completion_item_kind::FIELD, "Range[u32]");
+                    out.push("push", completion_item_kind::METHOD, format!("fn(row: {r}) -> u32"));
                     out.push(
                         "spawn",
                         completion_item_kind::METHOD,
@@ -2811,20 +3194,30 @@ fn push_dot_completions(
                     out.push(
                         "destroy",
                         completion_item_kind::METHOD,
-                        format!("fn(handle: Handle[{r}])"),
+                        format!("fn(handle: Handle[{r}]) -> bool"),
                     );
                     out.push(
                         "get",
                         completion_item_kind::METHOD,
-                        format!("fn(handle: Handle[{r}]) -> Option[{r}]"),
+                        format!("fn(idx: u32) -> {r}"),
                     );
                     out.push(
                         "set",
                         completion_item_kind::METHOD,
-                        format!("fn(handle: Handle[{r}], row: {r})"),
+                        format!("fn(idx: u32, row: {r})"),
+                    );
+                    out.push(
+                        "row",
+                        completion_item_kind::METHOD,
+                        format!("fn(idx: u64) -> Option[RowId[{r}]]"),
+                    );
+                    out.push(
+                        "row_assert",
+                        completion_item_kind::METHOD,
+                        format!("fn(idx: u64) -> RowId[{r}]"),
                     );
                     out.push("clear", completion_item_kind::METHOD, "fn()");
-                    out.push("reserve", completion_item_kind::METHOD, "fn(cap: i64)");
+                    out.push("reserve", completion_item_kind::METHOD, "fn(cap: u32)");
                     out.push(
                         "append",
                         completion_item_kind::METHOD,
@@ -3374,6 +3767,7 @@ fn is_keyword_tok(kind: TokKind) -> bool {
             | TokKind::KwExtern
             | TokKind::KwIf
             | TokKind::KwElse
+            | TokKind::KwOr
             | TokKind::KwIs
             | TokKind::KwMatch
             | TokKind::KwLoop
@@ -3446,13 +3840,36 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
     let mut prev_col = 0u32;
 
     let mut prev_sig_kind = TokKind::Newline;
+    let mut in_attr_line = false;
+    let mut attr_paren_depth = 0u32;
     let items = &toks.items;
 
     for (i, tok) in items.iter().enumerate() {
+        if matches!(tok.kind, TokKind::Newline | TokKind::Eof) {
+            in_attr_line = false;
+            attr_paren_depth = 0;
+        }
         if tok.end <= tok.start {
             continue;
         }
         let next_kind = items.get(i + 1).map(|t| t.kind).unwrap_or(TokKind::Eof);
+
+        if tok.kind == TokKind::At {
+            in_attr_line = true;
+            attr_paren_depth = 0;
+        } else if in_attr_line {
+            if tok.kind == TokKind::LParen {
+                attr_paren_depth += 1;
+            } else if tok.kind == TokKind::RParen {
+                attr_paren_depth = attr_paren_depth.saturating_sub(1);
+            } else if attr_paren_depth == 0
+                && tok.kind != TokKind::Comma
+                && !((tok.kind == TokKind::Ident || is_keyword_tok(tok.kind))
+                    && matches!(prev_sig_kind, TokKind::At | TokKind::Comma))
+            {
+                in_attr_line = false;
+            }
+        }
 
         let classified: Option<(u32, u32)> = if prev_sig_kind == TokKind::Dot
             && (tok.kind == TokKind::Ident || is_keyword_tok(tok.kind))
@@ -3463,8 +3880,34 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
             } else {
                 Some((ST_PROPERTY, 0))
             }
+        } else if in_attr_line
+            && attr_paren_depth == 0
+            && (tok.kind == TokKind::Ident || is_keyword_tok(tok.kind))
+            && matches!(prev_sig_kind, TokKind::At | TokKind::Comma)
+        {
+            Some((ST_KEYWORD, MOD_CONTROL_FLOW))
         } else if is_keyword_tok(tok.kind) {
-            Some((ST_KEYWORD, 0))
+            let mods = if matches!(
+                tok.kind,
+                TokKind::KwIf
+                    | TokKind::KwElse
+                    | TokKind::KwMatch
+                    | TokKind::KwLoop
+                    | TokKind::KwIn
+                    | TokKind::KwBreak
+                    | TokKind::KwContinue
+                    | TokKind::KwReturn
+                    | TokKind::KwDefer
+                    | TokKind::KwWith
+                    | TokKind::KwSpawn
+                    | TokKind::KwParallel
+                    | TokKind::KwPar
+            ) {
+                MOD_CONTROL_FLOW
+            } else {
+                0
+            };
+            Some((ST_KEYWORD, mods))
         } else if matches!(tok.kind, TokKind::IntLit | TokKind::FloatLit) {
             Some((ST_NUMBER, 0))
         } else if matches!(tok.kind, TokKind::StrLit | TokKind::ByteLit) {
@@ -3576,10 +4019,6 @@ fn classify_ident_token(
     prev_kind: TokKind,
     next_kind: TokKind,
 ) -> Option<(u32, u32)> {
-    // Attributes `@repr`, `@simd`, `@drop`...
-    if prev_kind == TokKind::At {
-        return Some((ST_KEYWORD, 0));
-    }
     // Declaration headers
     match prev_kind {
         TokKind::KwStruct | TokKind::KwView => return Some((ST_STRUCT, 0)),
@@ -7013,6 +7452,65 @@ fn make() -> State:
         assert_eq!(arg_sd.3, ST_PROPERTY);
     }
 
+    #[test]
+    fn lsp_semantic_tokens_comma_separated_attributes() {
+        let src = "\
+@simd, swizzle
+struct u32x3:
+    x: u32
+    y: u32
+    z: u32
+
+@op(*, u32x3.mul), op(+, u32x3.add)
+struct Pair:
+    a: u32
+";
+        let uri = "file:///tmp/neoc_lsp_test/sem_attrs.neo";
+        let responses = run_session(&[
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, text: src } },
+            },
+            object! {
+                jsonrpc: "2.0",
+                id: 44,
+                method: "textDocument/semanticTokens/full",
+                params: { textDocument: { uri: uri } },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        let data: Vec<u32> = responses[1]["result"]["data"]
+            .members()
+            .map(|v| v.as_u32().unwrap())
+            .collect();
+        let mut decoded = Vec::new();
+        let (mut l, mut c) = (0u32, 0u32);
+        for chunk in data.chunks_exact(5) {
+            l += chunk[0];
+            c = if chunk[0] == 0 { c + chunk[1] } else { chunk[1] };
+            decoded.push((l, c, chunk[2], chunk[3], chunk[4]));
+        }
+
+        // Line 0: `@simd, swizzle` -> `simd` (col 1) and `swizzle` (col 7) are ST_KEYWORD
+        let attr_simd = decoded.iter().find(|t| t.0 == 0 && t.1 == 1).unwrap();
+        assert_eq!(attr_simd.3, ST_KEYWORD);
+        let attr_swizzle = decoded.iter().find(|t| t.0 == 0 && t.1 == 7).unwrap();
+        assert_eq!(attr_swizzle.3, ST_KEYWORD);
+
+        // Line 6: `@op(*, u32x3.mul), op(+, u32x3.add)`
+        // Both `op` tokens (col 1, col 19) -> ST_KEYWORD; `u32x3` inside parens (col 7, col 25) -> ST_STRUCT
+        let attr_op1 = decoded.iter().find(|t| t.0 == 6 && t.1 == 1).unwrap();
+        assert_eq!(attr_op1.3, ST_KEYWORD);
+        let arg_ty1 = decoded.iter().find(|t| t.0 == 6 && t.1 == 7).unwrap();
+        assert_eq!(arg_ty1.3, ST_STRUCT);
+        let attr_op2 = decoded.iter().find(|t| t.0 == 6 && t.1 == 19).unwrap();
+        assert_eq!(attr_op2.3, ST_KEYWORD);
+        let arg_ty2 = decoded.iter().find(|t| t.0 == 6 && t.1 == 25).unwrap();
+        assert_eq!(arg_ty2.3, ST_STRUCT);
+    }
+
     fn apply_text_edits(src: &str, edits: &JsonValue) -> String {
         let idx = IndexedFile::new("file:///tmp/apply.neo".into(), 0, src);
         let mut ranges: Vec<(usize, usize, &str)> = edits
@@ -7803,5 +8301,84 @@ fn run_extra() -> i64:
         assert!(uris_no_decl.contains(&app_uri.as_str()));
         assert!(uris_no_decl.contains(&extra_uri.as_str()));
         assert!(!uris_no_decl.contains(&defs_uri.as_str()));
+    }
+
+    #[test]
+    fn lsp_builtin_hovers_include_builtin_tag_and_descriptions() {
+        let src = "\
+struct Item:
+    x: f32
+
+fn main():
+    mut t = Table[Item]()
+    _ = t.push(Item(1.0))
+    r = t.row_assert(0)
+    _ = t.x[r]
+    mut v = Vec[i64]()
+    v.push(42)
+    s = String.from(\"hi\")
+    _ = s.len()
+    a = sin(1.0)
+    b = clock_nanos()
+    c = ctz(8 as u64)
+    _ = a
+    _ = b
+    _ = c
+";
+        let uri = "file:///tmp/builtin_hovers.neo";
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, languageId: "neolang", version: 1, text: src } },
+            },
+            // line 6: `    r = t.row_assert(0)` -> col 12 (`row_assert`)
+            object! { jsonrpc: "2.0", id: 2, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 6, character: 12 } } },
+            // line 5: `    _ = t.push(Item(1.0))` -> col 11 (`push`)
+            object! { jsonrpc: "2.0", id: 3, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 5, character: 11 } } },
+            // line 9: `    v.push(42)` -> col 7 (`push`)
+            object! { jsonrpc: "2.0", id: 4, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 9, character: 7 } } },
+            // line 10: `    s = String.from("hi")` -> col 16 (`from`)
+            object! { jsonrpc: "2.0", id: 5, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 10, character: 16 } } },
+            // line 12: `    a = sin(1.0)` -> col 9 (`sin`)
+            object! { jsonrpc: "2.0", id: 6, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 12, character: 9 } } },
+            // line 13: `    b = clock_nanos()` -> col 10 (`clock_nanos`)
+            object! { jsonrpc: "2.0", id: 7, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 13, character: 10 } } },
+            // line 14: `    c = ctz(8 as u64)` -> col 9 (`ctz`)
+            object! { jsonrpc: "2.0", id: 8, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 14, character: 9 } } },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        let hover_val = |id: i32| -> &str {
+            let resp = responses
+                .iter()
+                .find(|r| r["id"].as_i32() == Some(id))
+                .unwrap();
+            resp["result"]["contents"]["value"]
+                .as_str()
+                .unwrap_or_else(|| panic!("id {id} hover missing: {resp}"))
+        };
+
+        let h_row_assert = hover_val(2);
+        assert!(h_row_assert.contains("row_assert") && h_row_assert.contains("*(builtin)*") && h_row_assert.contains("Traps if out of bounds"), "row_assert hover: {h_row_assert}");
+
+        let h_tbl_push = hover_val(3);
+        assert!(h_tbl_push.contains("Table[Item].push") && h_tbl_push.contains("*(builtin)*"), "table push hover: {h_tbl_push}");
+
+        let h_vec_push = hover_val(4);
+        assert!(h_vec_push.contains("Vec[i64].push") && h_vec_push.contains("*(builtin)*"), "vec push hover: {h_vec_push}");
+
+        let h_from_str = hover_val(5);
+        assert!(h_from_str.contains("String.from(") && h_from_str.contains("*(builtin)*"), "from hover: {h_from_str}");
+
+        let h_sin = hover_val(6);
+        assert!(h_sin.contains("fn sin(") && h_sin.contains("*(builtin)*") && h_sin.contains("sine"), "sin hover: {h_sin}");
+
+        let h_clock = hover_val(7);
+        assert!(h_clock.contains("fn clock_nanos()") && h_clock.contains("*(builtin)*") && h_clock.contains("nanoseconds"), "clock_nanos hover: {h_clock}");
+
+        let h_ctz = hover_val(8);
+        assert!(h_ctz.contains("fn ctz(") && h_ctz.contains("*(builtin)*") && h_ctz.contains("trailing zero"), "ctz hover: {h_ctz}");
     }
 }
