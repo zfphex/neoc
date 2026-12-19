@@ -10,12 +10,16 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
 
 #rule("mem.own.affine")[
   Every non-Copy value has a single owner. Consuming a non-Copy binding — by passing it
-  to an `own` parameter, binding or reassigning it to another variable, returning it,
-  moving it into a struct/tuple/array/enum constructor (including `..base` spreads), or
-  inserting it into a container (`Vec.push`, `Map.insert`, `spawn`, etc.) — moves
-  ownership to the destination and invalidates the source binding. Using a moved binding
-  is a compile-time error unless it is first reassigned. Moving out of a borrowed
-  parameter (`x: T` or `mut x: T`) is a compile-time error; parameters that transfer
+  to an `own` parameter, binding or reassigning it to another variable, destructuring it
+  into its fields (`S(a, b, ..) = s`), returning it, moving it into a
+  struct/tuple/array/enum constructor (including `..base` spreads), or inserting it into
+  a container (`Vec.push`, `Map.insert`, `spawn`, etc.) — moves ownership to the
+  destination and invalidates the source binding. Using a moved binding is a compile-time
+  error unless it is first reassigned. Partial moves of individual non-Copy fields
+  (`s.field`) or indexed container elements (`v[i]`) are not permitted; use struct
+  destructuring to move fields out of a struct, or `.pop()` / `.remove()` on `Vec`.
+  Moving out of a borrowed parameter (`x: T` or `mut x: T`), lexical `with` alias, `is`
+  pattern binding, or loop element is a compile-time error; parameters that transfer
   ownership MUST be declared `own`.
 ]
 

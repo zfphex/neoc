@@ -4952,13 +4952,22 @@ pub enum MoveState {
     MaybeMoved,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum BorrowOrigin {
+    None,
+    Param,
+    IsPattern,
+    WithAlias,
+    LoopItem,
+}
+
 #[derive(Clone, Copy, Debug)]
 pub struct LocalInfo {
     pub name: SymId,
     pub ty: TypeId,
     pub is_mut: bool,
     pub is_param: bool,
-    pub is_borrowed: bool,
+    pub borrow_origin: BorrowOrigin,
     pub needs_drop_flag: bool,
     /// Optional origin param index if this local holds a borrowed slice (`from param`).
     pub slice_origin: Option<u64>,
@@ -4967,6 +4976,13 @@ pub struct LocalInfo {
     /// Deepest lexical scope depth of any local borrowed by this slice-containing local.
     pub borrow_depth: u32,
     pub span: Span,
+}
+
+impl LocalInfo {
+    #[inline]
+    pub fn is_borrowed(&self) -> bool {
+        self.borrow_origin != BorrowOrigin::None
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5787,6 +5803,7 @@ pub struct TypedBody {
     pub field_targets: Vec<ResolvedField>,
     pub stmt_locals: Vec<Option<LocalId>>,
     pub multi_target_locals: Vec<Option<LocalId>>,
+    pub struct_target_locals: Vec<Option<(LocalId, u32)>>,
     pub locals: Vec<LocalInfo>,
     /// Body-local composite types synthesized without mutating `ProgramIndex`.
     pub extra_types: Vec<TypeMeta>,
@@ -5815,6 +5832,7 @@ impl TypedBody {
         self.field_targets.clear();
         self.stmt_locals.clear();
         self.multi_target_locals.clear();
+        self.struct_target_locals.clear();
         self.locals.clear();
         self.extra_types.clear();
         self.simd_plans.clear();
@@ -6019,6 +6037,8 @@ pub fn check_body_with_scratch<I: SymInterner>(
         .resize(ast.exprs.len(), ResolvedField::None);
     out.stmt_locals.resize(ast.stmts.len(), None);
     out.multi_target_locals.resize(ast.multi_targets.len(), None);
+    out.struct_target_locals
+        .resize(ast.struct_targets.len(), None);
 
     let sig = &index.fns[fn_id.0 as usize];
 
@@ -6033,7 +6053,11 @@ pub fn check_body_with_scratch<I: SymInterner>(
             ty: p.ty,
             is_mut: p.mode == ParamMode::Mut || p.mode == ParamMode::Own,
             is_param: true,
-            is_borrowed: p.mode != ParamMode::Own,
+            borrow_origin: if p.mode != ParamMode::Own {
+                BorrowOrigin::Param
+            } else {
+                BorrowOrigin::None
+            },
             needs_drop_flag: false,
             slice_origin: if pi < 64 { Some(1u64 << pi) } else { None },
             scope_depth: 0,
@@ -6056,7 +6080,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
             ty: sf.ty,
             is_mut: false,
             is_param: true,
-            is_borrowed: true,
+            borrow_origin: BorrowOrigin::Param,
             needs_drop_flag: false,
             slice_origin: None,
             scope_depth: 0,
@@ -6082,7 +6106,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
             ty: stid,
             is_mut: false,
             is_param: false,
-            is_borrowed: true,
+            borrow_origin: BorrowOrigin::Param,
             needs_drop_flag: false,
             slice_origin: None,
             scope_depth: 0,
@@ -6463,8 +6487,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 .with_label(loc.span, format!("parameter `{lname}` is borrowed here"))
                 .with_help(format!("declare parameter `{lname}` as `own` to take ownership")),
             );
-        } else if loc.is_borrowed {
+        } else if loc.is_borrowed() {
             let lname = self.interner.resolve_sym(loc.name).to_string();
+            let help = match loc.borrow_origin {
+                BorrowOrigin::IsPattern => format!(
+                    "pattern bindings in `is` borrow from the scrutinee; use `match` to move `{lname}`, or pass `{lname}` by borrow"
+                ),
+                BorrowOrigin::WithAlias => format!(
+                    "`with ... as {lname}:` creates a lexical borrow; move the original value after the `with` block or pass `{lname}` by borrow"
+                ),
+                BorrowOrigin::LoopItem => format!(
+                    "loop iteration borrows each element; pass `{lname}` by borrow or copy its contents"
+                ),
+                BorrowOrigin::Param | BorrowOrigin::None => {
+                    format!("pass `{lname}` by borrow or copy its contents")
+                }
+            };
             self.diags.emit(
                 Diagnostic::error(
                     span,
@@ -6472,7 +6510,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 )
                 .with_rule("mem.own.affine")
                 .with_primary_label("move occurs here")
-                .with_label(loc.span, format!("`{lname}` is borrowed here")),
+                .with_label(loc.span, format!("`{lname}` is borrowed here"))
+                .with_help(help),
             );
         }
         if let Some(active) = self.borrows.iter().find(|b| b.local == lid) {
@@ -6531,13 +6570,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 self.out.expr_moves[eid.0 as usize] = true;
             }
-        } else if matches!(self.ast.expr(eid).kind, ExprKind::Field(..)) {
+        } else if let ExprKind::Field(_, field_sym) = self.ast.expr(eid).kind {
             let ty = self.out.expr_types[eid.0 as usize];
             if !self.tmeta(ty).is_copy {
                 let span = self.ast.expr(eid).span;
                 if let Some((lid, field)) = self.resolve_place(eid) {
                     let loc = self.out.locals[lid.0 as usize];
                     let lname = self.interner.resolve_sym(loc.name).to_string();
+                    let fname = self.interner.resolve_sym(field_sym).to_string();
+                    let ty_s = self.fmt_ty(ty);
                     if let Some(active) = self
                         .borrows
                         .iter()
@@ -6557,10 +6598,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.diags.emit(
                             Diagnostic::error(
                                 span,
-                                format!("cannot move non-Copy field out of `{lname}`"),
+                                format!(
+                                    "cannot move non-Copy field `{fname}` (type `{ty_s}`) out of `{lname}`"
+                                ),
                             )
                             .with_rule("mem.own.affine")
-                            .with_primary_label("partial move out of composite is not permitted"),
+                            .with_primary_label("partial move out of composite is not permitted")
+                            .with_help(format!(
+                                "destructure `{lname}` to move its fields, borrow with `with {lname}.{fname} as ...:`, or copy its contents"
+                            )),
                         );
                     }
                 }
@@ -6569,20 +6615,30 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 self.out.expr_moves[eid.0 as usize] = true;
             }
-        } else if let ExprKind::Index(_, idx_e) = self.ast.expr(eid).kind {
+        } else if let ExprKind::Index(base_e, idx_e) = self.ast.expr(eid).kind {
             let ty = self.out.expr_types[eid.0 as usize];
             if !self.tmeta(ty).is_copy
                 && !matches!(self.ast.expr(idx_e).kind, ExprKind::Binary(BinOp::Range, ..))
                 && !matches!(self.tmeta(ty).kind, TypeKind::Slice { .. })
             {
                 let span = self.ast.expr(eid).span;
+                let ty_s = self.fmt_ty(ty);
+                let base_ty = self.out.expr_types[base_e.0 as usize];
+                let help = if matches!(self.tmeta(base_ty).kind, TypeKind::Vec(_)) {
+                    "borrow the element with `with <expr> as <name>:`, or remove it with `.pop()` / `.remove()`"
+                } else {
+                    "borrow the element with `with <expr> as <name>:`, or copy its contents"
+                };
                 self.diags.emit(
                     Diagnostic::error(
                         span,
-                        "cannot move non-Copy element out of indexed container",
+                        format!(
+                            "cannot move non-Copy element of type `{ty_s}` out of indexed container"
+                        ),
                     )
                     .with_rule("mem.own.affine")
-                    .with_primary_label("indexed move is not permitted; use `.pop()` or `.remove()`"),
+                    .with_primary_label("indexed move is not permitted")
+                    .with_help(help),
                 );
             }
         }
@@ -7483,6 +7539,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                 }
+                StmtKind::StructDestruct { targets, value, .. } => {
+                    for t in &self.ast.struct_targets[targets.as_usize()] {
+                        if !t.is_wildcard && (t.binding == hi_sym || t.binding == seq_sym) {
+                            return true;
+                        }
+                    }
+                    if self.ast_expr_may_modify_syms(*value, hi_sym, seq_sym) {
+                        return true;
+                    }
+                }
                 StmtKind::VarDecl { init, .. } | StmtKind::Expr(init) | StmtKind::Defer(init) => {
                     if self.ast_expr_may_modify_syms(*init, hi_sym, seq_sym) {
                         return true;
@@ -7562,6 +7628,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let ve = self.ast.expr_ids[vstart + j];
                         self.invalidate_bounds_in_expr(ve);
                     }
+                }
+                StmtKind::StructDestruct { value, .. } => {
+                    self.invalidate_bounds_in_expr(value);
                 }
                 StmtKind::VarDecl { init, .. } | StmtKind::Expr(init) | StmtKind::Defer(init) => {
                     self.invalidate_bounds_in_expr(init);
@@ -8323,6 +8392,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.check_collect_uses_expr(e, collects);
                     }
                 }
+                StmtKind::StructDestruct { value, .. } => {
+                    self.check_collect_uses_expr(value, collects);
+                }
                 StmtKind::LoopInfinite { body } | StmtKind::Unsafe { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
                     self.check_collect_uses_stmts(body, collects);
                 }
@@ -8520,6 +8592,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let ve = self.ast.expr_ids[vstart + j];
                         self.check_par_loop_expr_mutations(ve, outer_local_limit, red_ops, collect_locals);
                     }
+                }
+                StmtKind::StructDestruct { value, .. } => {
+                    self.check_par_loop_expr_mutations(value, outer_local_limit, red_ops, collect_locals);
                 }
                 StmtKind::VarDecl { init, .. } | StmtKind::Expr(init) | StmtKind::Defer(init) => {
                     self.check_par_loop_expr_mutations(init, outer_local_limit, red_ops, collect_locals);
@@ -9258,7 +9333,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ty: final_ty,
                     is_mut: *is_mut,
                     is_param: false,
-                    is_borrowed: false,
+                    borrow_origin: BorrowOrigin::None,
                     needs_drop_flag: false,
                     slice_origin,
                     scope_depth: self.scope_depth as u32,
@@ -9306,7 +9381,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 ty: val_ty,
                                 is_mut: false,
                                 is_param: false,
-                                is_borrowed: false,
+                                borrow_origin: BorrowOrigin::None,
                                 needs_drop_flag: false,
                                 slice_origin,
                                 scope_depth: self.scope_depth as u32,
@@ -9546,7 +9621,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ty: final_ty,
                         is_mut: t.is_mut,
                         is_param: false,
-                        is_borrowed: false,
+                        borrow_origin: BorrowOrigin::None,
                         needs_drop_flag: false,
                         slice_origin,
                         scope_depth: self.scope_depth as u32,
@@ -9556,6 +9631,214 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.move_states.push(MoveState::Live);
                     self.out.multi_target_locals[targets.start as usize + i] = Some(lid);
                     self.scopes.push((t.name, lid));
+                }
+                TypeId::VOID
+            }
+            StmtKind::StructDestruct {
+                pkg_alias,
+                struct_name,
+                targets,
+                has_rest,
+                value,
+            } => {
+                let rhs_borrow_mark = self.borrows.len();
+                let val_ty = self.check_expr(*value, None);
+                self.consume_expr(*value);
+                if val_ty == TypeId::ERROR {
+                    return TypeId::VOID;
+                }
+                let (actual_sym, drop_fn, n_fields) = {
+                    let tm = self.tmeta(val_ty);
+                    match &tm.kind {
+                        TypeKind::Struct(sm) => (tm.name, sm.drop_fn, sm.fields.len()),
+                        _ => {
+                            let ty_s = self.fmt_ty(val_ty);
+                            let given_short = self.interner.resolve_sym(*struct_name);
+                            let msg = if let Some(pkg) = pkg_alias {
+                                format!(
+                                    "cannot destructure non-struct type `{ty_s}` as `{}.{given_short}`",
+                                    self.interner.resolve_sym(*pkg)
+                                )
+                            } else {
+                                format!(
+                                    "cannot destructure non-struct type `{ty_s}` as `{given_short}`"
+                                )
+                            };
+                            self.diags.error(span, "mem.own.affine", msg);
+                            return TypeId::VOID;
+                        }
+                    }
+                };
+                let resolved_expected = if let Some(pkg) = pkg_alias {
+                    self.index
+                        .resolve_qualified_type(span.file, *pkg, *struct_name)
+                } else {
+                    self.index.resolve_type_in_file(span.file, *struct_name)
+                };
+                let name_matches = match resolved_expected {
+                    Some(etid) => {
+                        etid == val_ty || {
+                            let given_short = self.interner.resolve_sym(*struct_name);
+                            let actual_name = self.interner.resolve_sym(actual_sym);
+                            actual_name
+                                .strip_prefix(given_short)
+                                .is_some_and(|rest| rest.starts_with('['))
+                        }
+                    }
+                    None => false,
+                };
+                if !name_matches {
+                    let given_short = self.interner.resolve_sym(*struct_name);
+                    let actual_name = self.interner.resolve_sym(actual_sym);
+                    let msg = if let Some(pkg) = pkg_alias {
+                        format!(
+                            "struct destructuring mismatch: expected `{}.{given_short}`, found `{actual_name}`",
+                            self.interner.resolve_sym(*pkg)
+                        )
+                    } else {
+                        format!(
+                            "struct destructuring mismatch: expected `{given_short}`, found `{actual_name}`"
+                        )
+                    };
+                    self.diags.error(span, "mem.own.affine", msg);
+                    return TypeId::VOID;
+                }
+                if drop_fn.is_some() {
+                    let actual_name = self.interner.resolve_sym(actual_sym);
+                    self.diags.emit(
+                        Diagnostic::error(
+                            span,
+                            format!(
+                                "cannot destructure struct `{actual_name}` because it defines `@drop(...)`"
+                            ),
+                        )
+                        .with_rule("mem.own.affine")
+                        .with_primary_label("destructuring a `@drop` struct is not permitted")
+                        .with_help("`@drop` destructors require all struct fields to remain intact"),
+                    );
+                    return TypeId::VOID;
+                }
+                let mut seen_mask = 0u64;
+                let mut seen_extra: Vec<bool> = if n_fields > 64 {
+                    vec![false; n_fields]
+                } else {
+                    Vec::new()
+                };
+                for (i, t) in self.ast.struct_targets[targets.as_usize()]
+                    .iter()
+                    .enumerate()
+                {
+                    let found = match &self.tmeta(val_ty).kind {
+                        TypeKind::Struct(sm) => sm
+                            .fields
+                            .iter()
+                            .enumerate()
+                            .find(|(_, f)| f.name == t.field)
+                            .map(|(fi, f)| (fi, f.ty)),
+                        _ => None,
+                    };
+                    let Some((fi, fty)) = found else {
+                        let actual_name = self.interner.resolve_sym(actual_sym);
+                        let fname = self.interner.resolve_sym(t.field);
+                        self.diags.error(
+                            t.span,
+                            "types.struct.field",
+                            format!("struct `{actual_name}` has no field `{fname}`"),
+                        );
+                        continue;
+                    };
+                    let already_seen = if fi < 64 {
+                        let bit = 1u64 << fi;
+                        let was = (seen_mask & bit) != 0;
+                        seen_mask |= bit;
+                        was
+                    } else {
+                        let was = seen_extra[fi];
+                        seen_extra[fi] = true;
+                        was
+                    };
+                    if already_seen {
+                        let fname = self.interner.resolve_sym(t.field);
+                        self.diags.error(
+                            t.span,
+                            "types.struct.field",
+                            format!("field `{fname}` specified more than once in destructuring"),
+                        );
+                        continue;
+                    }
+                    if t.is_wildcard {
+                        continue;
+                    }
+                    if !self.tmeta(fty).is_copy {
+                        self.has_non_copy = true;
+                    }
+                    let (slice_origin, bdepth) = if self.local_type_contains_borrow(fty) {
+                        self.infer_slice_provenance_with_borrows(*value, rhs_borrow_mark)
+                    } else {
+                        (None, 0)
+                    };
+                    let lid = LocalId(self.out.locals.len() as u32);
+                    self.out.locals.push(LocalInfo {
+                        name: t.binding,
+                        ty: fty,
+                        is_mut: t.is_mut,
+                        is_param: false,
+                        borrow_origin: BorrowOrigin::None,
+                        needs_drop_flag: false,
+                        slice_origin,
+                        scope_depth: self.scope_depth as u32,
+                        borrow_depth: bdepth,
+                        span: t.span,
+                    });
+                    self.move_states.push(MoveState::Live);
+                    self.out.struct_target_locals[targets.start as usize + i] =
+                        Some((lid, fi as u32));
+                    self.scopes.push((t.binding, lid));
+                }
+                if !*has_rest {
+                    let all_seen = if n_fields <= 64 {
+                        let expected_mask = if n_fields == 64 {
+                            u64::MAX
+                        } else {
+                            (1u64 << n_fields) - 1
+                        };
+                        seen_mask == expected_mask
+                    } else {
+                        seen_mask == u64::MAX && seen_extra[64..].iter().all(|&s| s)
+                    };
+                    if !all_seen {
+                        let actual_name = self.interner.resolve_sym(actual_sym);
+                        let missing: Vec<String> = match &self.tmeta(val_ty).kind {
+                            TypeKind::Struct(sm) => sm
+                                .fields
+                                .iter()
+                                .enumerate()
+                                .filter(|&(fi, _)| {
+                                    if fi < 64 {
+                                        (seen_mask & (1u64 << fi)) == 0
+                                    } else {
+                                        !seen_extra[fi]
+                                    }
+                                })
+                                .map(|(_, f)| format!("`{}`", self.interner.resolve_sym(f.name)))
+                                .collect(),
+                            _ => Vec::new(),
+                        };
+                        self.diags.emit(
+                            Diagnostic::error(
+                                span,
+                                format!(
+                                    "destructuring of `{actual_name}` does not cover field(s): {}",
+                                    missing.join(", ")
+                                ),
+                            )
+                            .with_rule("mem.own.affine")
+                            .with_primary_label("missing fields")
+                            .with_help(
+                                "list all fields or add `..` to drop the remaining fields",
+                            ),
+                        );
+                    }
                 }
                 TypeId::VOID
             }
@@ -9936,7 +10219,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ty: first_var_ty,
                     is_mut: false,
                     is_param: false,
-                    is_borrowed: !self.tmeta(first_var_ty).is_copy,
+                    borrow_origin: if !self.tmeta(first_var_ty).is_copy {
+                        BorrowOrigin::LoopItem
+                    } else {
+                        BorrowOrigin::None
+                    },
                     needs_drop_flag: false,
                     slice_origin: None,
                     scope_depth: self.scope_depth as u32,
@@ -9955,7 +10242,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ty: v_ty,
                         is_mut: false,
                         is_param: false,
-                        is_borrowed: !self.tmeta(v_ty).is_copy,
+                        borrow_origin: if !self.tmeta(v_ty).is_copy {
+                            BorrowOrigin::LoopItem
+                        } else {
+                            BorrowOrigin::None
+                        },
                         needs_drop_flag: false,
                         slice_origin: None,
                         scope_depth: self.scope_depth as u32,
@@ -10033,7 +10324,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             ty: place_ty,
                             is_mut: *is_mut,
                             is_param: false,
-                            is_borrowed: true,
+                            borrow_origin: BorrowOrigin::WithAlias,
                             needs_drop_flag: false,
                             slice_origin: None,
                             scope_depth: self.scope_depth as u32,
@@ -10088,7 +10379,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             ty: ret_ty,
                             is_mut: *is_mut || allows_mut_alias,
                             is_param: false,
-                            is_borrowed: false,
+                            borrow_origin: BorrowOrigin::None,
                             needs_drop_flag: false,
                             slice_origin: None,
                             scope_depth: self.scope_depth as u32,
@@ -10287,7 +10578,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ty: TypeId::U64,
                         is_mut: false,
                         is_param: false,
-                        is_borrowed: false,
+                        borrow_origin: BorrowOrigin::None,
                         needs_drop_flag: false,
                         slice_origin: None,
                         scope_depth: self.scope_depth as u32,
@@ -10303,7 +10594,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ty: elem_ty,
                     is_mut: *var_mut,
                     is_param: false,
-                    is_borrowed: !self.tmeta(elem_ty).is_copy,
+                    borrow_origin: if !self.tmeta(elem_ty).is_copy {
+                        BorrowOrigin::LoopItem
+                    } else {
+                        BorrowOrigin::None
+                    },
                     needs_drop_flag: false,
                     slice_origin: None,
                     scope_depth: self.scope_depth as u32,
@@ -17812,7 +18107,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ty: scrutinee_ty,
                     is_mut: false,
                     is_param: false,
-                    is_borrowed: scrutinee_is_place && !self.tmeta(scrutinee_ty).is_copy,
+                    borrow_origin: if scrutinee_is_place && !self.tmeta(scrutinee_ty).is_copy {
+                        BorrowOrigin::IsPattern
+                    } else {
+                        BorrowOrigin::None
+                    },
                     needs_drop_flag: false,
                     slice_origin: None,
                     scope_depth: self.scope_depth as u32,

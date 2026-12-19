@@ -632,6 +632,15 @@ pub struct MultiTarget {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct StructFieldTarget {
+    pub field: SymId,
+    pub binding: SymId,
+    pub is_mut: bool,
+    pub is_wildcard: bool,
+    pub span: Span,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ReduceOp {
     Sum,
@@ -693,6 +702,13 @@ pub enum StmtKind {
     MultiAssign {
         targets: IdRange, // into `multi_targets`
         values: IdRange,  // into `expr_ids`
+    },
+    StructDestruct {
+        pkg_alias: Option<SymId>,
+        struct_name: SymId,
+        targets: IdRange, // into `struct_targets`
+        has_rest: bool,
+        value: ExprId,
     },
     Return(IdRange), // 0, 1, or N values into `expr_ids`
     LoopInfinite {
@@ -768,6 +784,7 @@ pub struct AstArena {
     pub call_args: Vec<CallArg>,
     pub match_arms: Vec<MatchArm>,
     pub multi_targets: Vec<MultiTarget>,
+    pub struct_targets: Vec<StructFieldTarget>,
     pub loop_vars: Vec<SymId>,
     pub reductions: Vec<ReductionSpec>,
     pub set_params: Vec<SetParam>,
@@ -794,6 +811,7 @@ impl AstArena {
         self.call_args.clear();
         self.match_arms.clear();
         self.multi_targets.clear();
+        self.struct_targets.clear();
         self.loop_vars.clear();
         self.reductions.clear();
         self.set_params.clear();
@@ -861,6 +879,12 @@ impl AstArena {
     pub fn push_multi_targets(&mut self, targets: &[MultiTarget]) -> IdRange {
         let start = self.multi_targets.len() as u32;
         self.multi_targets.extend_from_slice(targets);
+        IdRange::new(start, targets.len() as u32)
+    }
+
+    pub fn push_struct_targets(&mut self, targets: &[StructFieldTarget]) -> IdRange {
+        let start = self.struct_targets.len() as u32;
+        self.struct_targets.extend_from_slice(targets);
         IdRange::new(start, targets.len() as u32)
     }
 

@@ -635,41 +635,41 @@ fn draw_inspector(
             cl = get_clip(st.clips, ci)
             aid = cl.asset_id as u64
             if aid < st.assets.len:
-                asset = st.assets.as_slice()[aid]
-                dur_ms = ((cl.len_frames * 1000) / (SAMPLE_RATE as u64)) as i32
-                with ui.flow_right().fill_w().h(20).gap(12).align(Anchor.CenterLeft):
-                    ui.text(
-                          format(
-                              "CLIP · %  (% ms · % Hz)",
-                              asset.name.as_str(),
-                              dur_ms,
-                              asset.sample_rate,
-                          ).as_str()
-                      ).fg(TEXT_MUTED).font_size(11.0)
-                    ui.rect().w(-210).h(1)
-                    ui.text("GAIN").fg(TEXT_MUTED).font_size(11.0)
-                    if slider_h(ui, 150, cl.gain / 2.0, cl.color, false) is Some(gp):
-                        ng = (gp * 2.0).clamp(0.0, 2.0)
-                        with mut st.clips.as_mut_slice() as cs:
-                            cs[ci].gain = ng
-                        send_engine_cmd(
-                            cmd_tx,
-                            wake_epoch,
-                            EngineCmd(kind: CMD_CLIP_GAIN, a: ci as i32, f: ng, ..default),
-                        )
+                with st.assets.as_slice()[aid] as asset:
+                    dur_ms = ((cl.len_frames * 1000) / (SAMPLE_RATE as u64)) as i32
+                    with ui.flow_right().fill_w().h(20).gap(12).align(Anchor.CenterLeft):
+                        ui.text(
+                              format(
+                                  "CLIP · %  (% ms · % Hz)",
+                                  asset.name.as_str(),
+                                  dur_ms,
+                                  asset.sample_rate,
+                              ).as_str()
+                          ).fg(TEXT_MUTED).font_size(11.0)
+                        ui.rect().w(-210).h(1)
+                        ui.text("GAIN").fg(TEXT_MUTED).font_size(11.0)
+                        if slider_h(ui, 150, cl.gain / 2.0, cl.color, false) is Some(gp):
+                            ng = (gp * 2.0).clamp(0.0, 2.0)
+                            with mut st.clips.as_mut_slice() as cs:
+                                cs[ci].gain = ng
+                            send_engine_cmd(
+                                cmd_tx,
+                                wake_epoch,
+                                EngineCmd(kind: CMD_CLIP_GAIN, a: ci as i32, f: ng, ..default),
+                            )
 
-                wf_box = ui.rect().fill_w().h(bounds.h - 48).rad(6).bg(BODY).border(BORDER_DIM)
-                inner = wf_box.bounds.inset(4, 4, 4, 4)
-                draw_waveform_in(
-                    ui,
-                    asset,
-                    cl.offset_frames,
-                    cl.len_frames,
-                    inner,
-                    inner.x,
-                    inner.right(),
-                    cl.color,
-                )
+                    wf_box = ui.rect().fill_w().h(bounds.h - 48).rad(6).bg(BODY).border(BORDER_DIM)
+                    inner = wf_box.bounds.inset(4, 4, 4, 4)
+                    draw_waveform_in(
+                        ui,
+                        asset,
+                        cl.offset_frames,
+                        cl.len_frames,
+                        inner,
+                        inner.x,
+                        inner.right(),
+                        cl.color,
+                    )
 
 fn draw_daw_frame(
     mut ui: Ui,

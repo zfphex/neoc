@@ -103,16 +103,15 @@ struct EngineInit:
     loop_end: u64 = 384000
 
 fn split_asset_for_threads(own a: AudioAsset) -> (EngineAsset, UiAssetView):
-    nf = a.num_frames
-    sr = a.sample_rate
-    ea = EngineAsset(num_frames: nf, left: own a.left, right: own a.right)
+    AudioAsset(name, sample_rate, num_frames, left, right, peaks_lo, peaks_mid, peaks_hi) = a
+    ea = EngineAsset(num_frames: num_frames, left: own left, right: own right)
     uv = UiAssetView(
-        name: own a.name,
-        sample_rate: sr,
-        num_frames: nf,
-        peaks_lo: own a.peaks_lo,
-        peaks_mid: own a.peaks_mid,
-        peaks_hi: own a.peaks_hi,
+        name: own name,
+        sample_rate: sample_rate,
+        num_frames: num_frames,
+        peaks_lo: own peaks_lo,
+        peaks_mid: own peaks_mid,
+        peaks_hi: own peaks_hi,
     )
     return (ea, uv)
 
@@ -314,12 +313,15 @@ fn audio_engine_thread(
     out.set_volume(0.85)
     out.set_paused(true)
 
-    mut assets = init.assets
-    mut tracks = init.tracks
-    mut clips = init.clips
-    mut loop_enabled = init.loop_enabled
-    mut loop_start = init.loop_start
-    mut loop_end = init.loop_end
+    EngineInit(
+        mut assets,
+        mut tracks,
+        mut clips,
+        mut loop_enabled,
+        mut loop_start,
+        mut loop_end,
+        ..,
+    ) = init
 
     mut runtimes = Vec[TrackRuntime]()
     mut ti: u64 = 0

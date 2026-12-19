@@ -1260,6 +1260,7 @@ pub struct ParserScratch {
     arg_buf: Vec<CallArg>,
     arm_buf: Vec<MatchArm>,
     target_buf: Vec<MultiTarget>,
+    struct_target_buf: Vec<StructFieldTarget>,
     pat_buf: Vec<PatId>,
     set_buf: Vec<SetParam>,
     with_buf: Vec<(bool, ExprId, Option<SymId>, Span)>,
@@ -1276,6 +1277,7 @@ impl ParserScratch {
         self.arg_buf.clear();
         self.arm_buf.clear();
         self.target_buf.clear();
+        self.struct_target_buf.clear();
         self.pat_buf.clear();
         self.set_buf.clear();
         self.with_buf.clear();
@@ -2182,6 +2184,9 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             TokKind::Ident => {
                 let next = self.peek_at(1);
                 match next {
+                    TokKind::LParen | TokKind::Dot if self.looks_like_struct_destruct() => {
+                        self.parse_struct_destruct()
+                    }
                     TokKind::Colon | TokKind::Comma => self.parse_var_or_multi_assign(),
                     TokKind::Eq
                     | TokKind::PlusEq
@@ -2239,6 +2244,139 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             let sp = self.arena.expr(lhs).span;
             Some(self.arena.alloc_stmt(StmtKind::Expr(lhs), sp))
         }
+    }
+
+    fn looks_like_struct_destruct(&self) -> bool {
+        let lparen_idx = if self.peek_at(1) == TokKind::LParen {
+            self.pos + 1
+        } else if self.peek_at(1) == TokKind::Dot
+            && self.peek_at(2) == TokKind::Ident
+            && self.peek_at(3) == TokKind::LParen
+        {
+            self.pos + 3
+        } else {
+            return false;
+        };
+        let mut i = lparen_idx + 1;
+        while i < self.toks.len() {
+            match self.toks.kind(i) {
+                TokKind::RParen => return self.toks.get_kind(i + 1) == TokKind::Eq,
+                TokKind::Ident
+                | TokKind::KwMut
+                | TokKind::Colon
+                | TokKind::Underscore
+                | TokKind::Comma
+                | TokKind::DotDot
+                | TokKind::Newline => i += 1,
+                _ => return false,
+            }
+        }
+        false
+    }
+
+    fn parse_struct_destruct(&mut self) -> Option<StmtId> {
+        let start = self.cur_span();
+        let (first_ident, _) = self.expect_ident("mem.own.affine")?;
+        let (pkg_alias, struct_name) = if self.eat(TokKind::Dot) {
+            let (sname, _) = self.expect_ident("mem.own.affine")?;
+            (Some(first_ident), sname)
+        } else {
+            (None, first_ident)
+        };
+        self.expect(TokKind::LParen, "mem.own.affine")?;
+        let tmark = self.scratch.struct_target_buf.len();
+        let mut has_rest = false;
+        loop {
+            while self.eat(TokKind::Newline) {}
+            if self.peek() == TokKind::RParen {
+                break;
+            }
+            if self.eat(TokKind::DotDot) {
+                has_rest = true;
+                while self.eat(TokKind::Newline) {}
+                self.eat(TokKind::Comma);
+                while self.eat(TokKind::Newline) {}
+                break;
+            }
+            let tstart = self.cur_span();
+            let prefix_mut = self.eat(TokKind::KwMut);
+            let mut is_mut = prefix_mut;
+            let Some((field, mut tend)) = self.expect_ident("mem.own.affine") else {
+                self.scratch.struct_target_buf.truncate(tmark);
+                return None;
+            };
+            let (binding, is_wildcard) = if self.eat(TokKind::Colon) {
+                if self.eat(TokKind::Underscore) {
+                    tend = self.toks.span(self.pos - 1, self.file);
+                    if prefix_mut {
+                        self.diags.error(
+                            tstart.merge(tend),
+                            "mem.own.affine",
+                            "cannot use `mut` with wildcard `_` in struct destructuring",
+                        );
+                    }
+                    is_mut = false;
+                    (SymId::INVALID, true)
+                } else {
+                    if prefix_mut {
+                        self.diags.error(
+                            tstart.merge(tend),
+                            "mem.own.affine",
+                            "place `mut` after `:` when renaming a destructured field (e.g. `field: mut alias`)",
+                        );
+                    }
+                    if self.eat(TokKind::KwMut) {
+                        is_mut = true;
+                    }
+                    let Some((alias, aend)) = self.expect_ident("mem.own.affine") else {
+                        self.scratch.struct_target_buf.truncate(tmark);
+                        return None;
+                    };
+                    tend = aend;
+                    (alias, false)
+                }
+            } else {
+                (field, false)
+            };
+            self.scratch.struct_target_buf.push(StructFieldTarget {
+                field,
+                binding,
+                is_mut,
+                is_wildcard,
+                span: tstart.merge(tend),
+            });
+            while self.eat(TokKind::Newline) {}
+            if !self.eat(TokKind::Comma) {
+                break;
+            }
+        }
+        if self.expect(TokKind::RParen, "mem.own.affine").is_none() {
+            self.scratch.struct_target_buf.truncate(tmark);
+            return None;
+        }
+        if self.expect(TokKind::Eq, "mem.own.affine").is_none() {
+            self.scratch.struct_target_buf.truncate(tmark);
+            return None;
+        }
+        let Some(value) = self.parse_expr(0) else {
+            self.scratch.struct_target_buf.truncate(tmark);
+            return None;
+        };
+        let end = self.arena.expr(value).span;
+        let tr = self
+            .arena
+            .push_struct_targets(&self.scratch.struct_target_buf[tmark..]);
+        self.scratch.struct_target_buf.truncate(tmark);
+        Some(self.arena.alloc_stmt(
+            StmtKind::StructDestruct {
+                pkg_alias,
+                struct_name,
+                targets: tr,
+                has_rest,
+                value,
+            },
+            start.merge(end),
+        ))
     }
 
     fn looks_like_paren_multi_assign(&self) -> bool {

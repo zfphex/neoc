@@ -1414,6 +1414,95 @@ impl<'a> FileFormatter<'a> {
                 );
                 self.out.push('\n');
             }
+            StmtKind::StructDestruct {
+                pkg_alias,
+                struct_name,
+                targets,
+                has_rest,
+                value,
+            } => {
+                self.push_indent(indent);
+                let t_slice = &arena.struct_targets[targets.as_usize()];
+                let n_items = t_slice.len() + usize::from(*has_rest);
+                let mut buf = String::new();
+                if let Some(pkg) = pkg_alias {
+                    buf.push_str(self.interner.resolve(*pkg));
+                    buf.push('.');
+                }
+                buf.push_str(self.interner.resolve(*struct_name));
+                buf.push('(');
+                let lhs_doc = if n_items == 0 {
+                    buf.push_str(") = ");
+                    self.doc.text(&buf)
+                } else {
+                    let open = self.doc.text(&buf);
+                    let mut inner = self.doc.empty();
+                    let is_single = n_items == 1;
+                    for (idx, t) in t_slice.iter().enumerate() {
+                        if idx > 0 {
+                            buf.push_str(", ");
+                        }
+                        let item_start = buf.len();
+                        if t.is_wildcard {
+                            buf.push_str(self.interner.resolve(t.field));
+                            buf.push_str(": _");
+                        } else if t.binding == t.field {
+                            if t.is_mut {
+                                buf.push_str("mut ");
+                            }
+                            buf.push_str(self.interner.resolve(t.field));
+                        } else {
+                            buf.push_str(self.interner.resolve(t.field));
+                            buf.push_str(": ");
+                            if t.is_mut {
+                                buf.push_str("mut ");
+                            }
+                            buf.push_str(self.interner.resolve(t.binding));
+                        }
+                        let hl = self.doc.hardline();
+                        let id = self.doc.text(&buf[item_start..]);
+                        if is_single {
+                            inner = self.doc.concat_all(&[inner, hl, id]);
+                        } else {
+                            let comma = self.doc.text(",");
+                            inner = self.doc.concat_all(&[inner, hl, id, comma]);
+                        }
+                    }
+                    if *has_rest {
+                        if !t_slice.is_empty() {
+                            buf.push_str(", ");
+                        }
+                        buf.push_str("..");
+                        let hl = self.doc.hardline();
+                        let id = self.doc.text("..");
+                        if is_single {
+                            inner = self.doc.concat_all(&[inner, hl, id]);
+                        } else {
+                            let comma = self.doc.text(",");
+                            inner = self.doc.concat_all(&[inner, hl, id, comma]);
+                        }
+                    }
+                    buf.push_str(") = ");
+                    let flat = self.doc.text(&buf);
+                    let nested = self.doc.nest(self.cfg.indent_width as i32, inner);
+                    let close_hl = self.doc.hardline();
+                    let close = self.doc.text(") = ");
+                    let multi = self.doc.concat_all(&[open, nested, close_hl, close]);
+                    let multi = if is_single {
+                        self.doc.penalize(3, multi)
+                    } else {
+                        multi
+                    };
+                    self.doc.choice(flat, multi)
+                };
+                let rhs = self.lower_expr(arena, *value, 0);
+                let full = self.doc.concat_all(&[lhs_doc, rhs]);
+                self.render_doc(full, indent);
+                self.emit_trailing_comment_on_line(
+                    self.trivia.line_of(stmt.span.end.saturating_sub(1)),
+                );
+                self.out.push('\n');
+            }
             StmtKind::MultiAssign { targets, values } => {
                 self.push_indent(indent);
                 let t_slice: Vec<MultiTarget> = arena.multi_targets[targets.as_usize()].to_vec();

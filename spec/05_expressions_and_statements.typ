@@ -10,6 +10,7 @@ Statement :
       VarDeclStmt
     | AssignStmt
     | MultiAssignStmt
+    | StructDestructStmt
     | ReturnStmt
     | LoopStmt
     | ParallelLoopStmt
@@ -42,6 +43,17 @@ MultiAssignStmt :
 MultiTarget :
       "_"
     | "mut"? Identifier ( ":" Type )?
+
+StructDestructStmt :
+    ( Identifier "." )? Identifier "(" StructFieldTargetList? ")" "=" Expr NEWLINE
+
+StructFieldTargetList :
+      ".." ","?
+    | StructFieldTarget ( "," StructFieldTarget )* ( "," ".." )? ","?
+
+StructFieldTarget :
+      "mut"? Identifier
+    | Identifier ":" ( "_" | "mut"? Identifier )
 ```
 ]
 
@@ -54,6 +66,22 @@ MultiTarget :
   Assigning to an undeclared identifier introduces a new immutable local binding in the
   current lexical scope. Assigning to an already declared `mut` binding updates it in
   place. Attempting to assign to an immutable binding is a compile-time error.
+]
+
+#rule("stmt.destruct.struct")[
+  A struct destructuring statement `S(a, mut b, c: alias, d: _, ..) = expr` (or
+  package-qualified `pkg.S(...) = expr`) consumes `expr` and binds its fields into new
+  local variables in the current scope:
+  - The named struct MUST resolve in the current file (or imported package) to the type
+    of `expr`.
+  - Each field target uses shorthand (`field` or `mut field`), explicit rename
+    (`field: alias` or `field: mut alias`), or wildcard discard (`field: _`). Duplicate
+    or unknown fields are compile-time errors.
+  - All fields of the struct MUST be listed unless `..` is present. Any omitted or
+    wildcard-discarded non-Copy fields are dropped immediately.
+  - Destructuring a non-Copy struct moves `expr` as a whole (see `mem.own.affine`).
+    Destructuring a struct annotated with `@drop(...)` is a compile-time error because
+    its destructor requires all fields to remain intact.
 ]
 
 === `defer` Statements #status("Core v1")

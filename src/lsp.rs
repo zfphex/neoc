@@ -451,6 +451,16 @@ fn collect_local_syms(
                 record(*var);
             }
             StmtKind::With { alias: Some(a), .. } => record(*a),
+            StmtKind::StructDestruct {
+                pkg_alias,
+                struct_name,
+                ..
+            } => {
+                if let Some(pkg) = pkg_alias {
+                    record(*pkg);
+                }
+                record(*struct_name);
+            }
             _ => {}
         }
     }
@@ -477,6 +487,12 @@ fn collect_local_syms(
     }
     for mt in &ast.multi_targets {
         record(mt.name);
+    }
+    for st in &ast.struct_targets {
+        record(st.field);
+        if !st.is_wildcard {
+            record(st.binding);
+        }
     }
     for r in &ast.reductions {
         record(r.var);

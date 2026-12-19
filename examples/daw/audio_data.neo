@@ -151,7 +151,8 @@ fn resample_asset(own asset: AudioAsset, target_sr: u32) -> AudioAsset:
     else:
         new_l = resample_channel_hermite(asset.left.as_slice(), asset.sample_rate, target_sr)
         new_r = resample_channel_hermite(asset.right.as_slice(), asset.sample_rate, target_sr)
-        return make_audio_asset(own asset.name, target_sr, own new_l, own new_r)
+        AudioAsset(name, ..) = asset
+        return make_audio_asset(own name, target_sr, own new_l, own new_r)
 
 @test("hermite_resampler_preserves_dc_and_length")
 fn test_hermite_resampler():

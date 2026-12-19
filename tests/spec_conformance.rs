@@ -7941,6 +7941,192 @@ fn main() -> i32:
     assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 53);
 }
 
+#[test]
+fn test_struct_destructuring_runtime_and_errors() {
+    // 1. Runtime JIT: full destructuring, renaming, mut bindings, wildcards, `..` rest drops,
+    //    and reassigning the moved struct without clobbering extracted fields.
+    let src = r#"
+struct Packet:
+    name: String
+    data: Vec[i32]
+    tag: i32
+
+fn consume_str(own s: String) -> i64:
+    return s.len() as i64
+
+fn main() -> i32:
+    mut v = Vec[i32]()
+    v.push(10)
+    v.push(20)
+    mut p = Packet(name: String.from("hello"), data: own v, tag: 7)
+
+    # Full destructuring with rename + mut
+    Packet(name: label, mut data, tag) = p
+    if label != "hello" || tag != 7 || data.len != 2:
+        return 1
+    data.push(30)
+    if data.len != 3:
+        return 2
+
+    # Reassigning `p` after destructuring must not clobber `label` or `data`
+    mut v2 = Vec[i32]()
+    v2.push(99)
+    p = Packet(name: String.from("world!"), data: own v2, tag: 42)
+    if label != "hello" || data.len != 3:
+        return 3
+
+    # Partial destructuring with `..` drops omitted non-Copy `data` cleanly
+    Packet(name: n2, ..) = p
+    if consume_str(own n2) != 6:
+        return 4
+
+    # Wildcard field drops omitted non-Copy `name` cleanly
+    mut v3 = Vec[i32]()
+    v3.push(5)
+    p3 = Packet(name: String.from("drop_me"), data: own v3, tag: 1)
+    Packet(name: _, data: d3, tag: _) = p3
+    if d3.as_slice()[0] != 5:
+        return 5
+
+    return 0
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+
+    // 2. Use-after-move of destructured struct is rejected.
+    expect_error_rule(
+        "struct S:\n    a: String\n    b: i32\nfn main():\n    s = S(a: String.from(\"hi\"), b: 1)\n    S(a, b) = s\n    _ = s.b\n    _ = a\n    _ = b\n",
+        "mem.own.affine",
+    );
+
+    // 3. Destructuring a `@drop` struct is rejected.
+    expect_error_rule(
+        "@drop(drop_r)\nstruct Res:\n    x: i32\nfn drop_r(mut r: Res):\n    r.x = 0\nfn main():\n    r = Res(x: 1)\n    Res(x) = r\n    _ = x\n",
+        "mem.own.affine",
+    );
+
+    // 4. Missing fields without `..` is rejected.
+    expect_error_rule(
+        "struct S:\n    a: i32\n    b: i32\nfn main():\n    s = S(a: 1, b: 2)\n    S(a) = s\n    _ = a\n",
+        "mem.own.affine",
+    );
+
+    // 5. Unknown field and duplicate field are rejected.
+    expect_error_rule(
+        "struct S:\n    a: i32\nfn main():\n    s = S(a: 1)\n    S(nope, ..) = s\n    _ = nope\n",
+        "types.struct.field",
+    );
+    expect_error_rule(
+        "struct S:\n    a: i32\nfn main():\n    s = S(a: 1)\n    S(a, a: a2) = s\n    _ = a\n    _ = a2\n",
+        "types.struct.field",
+    );
+
+    // 6. Struct name mismatch is rejected.
+    expect_error_rule(
+        "struct A:\n    x: i32\nstruct B:\n    x: i32\nfn main():\n    a = A(x: 1)\n    B(x) = a\n    _ = x\n",
+        "mem.own.affine",
+    );
+
+    // 7. `mut` before rename or wildcard is rejected.
+    expect_error_rule(
+        "struct S:\n    a: i32\nfn main():\n    s = S(a: 1)\n    S(mut a: b) = s\n    _ = b\n",
+        "mem.own.affine",
+    );
+    expect_error_rule(
+        "struct S:\n    a: i32\nfn main():\n    s = S(a: 1)\n    S(mut a: _) = s\n",
+        "mem.own.affine",
+    );
+
+    // 8. Copy struct destructuring with `field: mut alias` leaves the source usable.
+    let copy_src = r#"
+struct Pair:
+    first: i32
+    second: i32
+
+fn main() -> i32:
+    p = Pair(first: 19, second: 23)
+    Pair(first, second: mut s) = p
+    s += first
+    if p.first != 19:
+        return 1
+    return s
+"#;
+    assert_eq!(run_jit_i32(copy_src, CompileOptions::default()).unwrap(), 42);
+
+    // 9. Formatter keeps short destructuring single-line, wraps long destructuring,
+    //    and preserves module-qualified struct names.
+    let fmt_src = r#"fn f():
+    Point(x, y) = pt
+    audio.AudioAsset(name, ..) = asset
+    EngineInit(mut assets, mut tracks, mut clips, mut loop_enabled, mut loop_start, mut loop_end, ..) = init
+"#;
+    let formatted = neoc::fmt::format_source(fmt_src, neoc::fmt::FmtConfig::default()).unwrap();
+    assert!(formatted.contains("    Point(x, y) = pt\n"), "short should stay flat:\n{formatted}");
+    assert!(
+        formatted.contains("    audio.AudioAsset(name, ..) = asset\n"),
+        "qualified name should be preserved:\n{formatted}"
+    );
+    assert!(
+        formatted.contains("    EngineInit(\n        mut assets,\n"),
+        "long destructuring should wrap across lines:\n{formatted}"
+    );
+}
+
+#[test]
+fn test_ownership_diagnostic_quality() {
+    // 1. Indexed move on slice does NOT suggest `.pop()` / `.remove()`, and suggests `with`.
+    let slice_err = compile_source(
+        "err.neo",
+        "fn main():\n    mut v = Vec[String]()\n    v.push(String.from(\"hi\"))\n    s = v.as_slice()[0]\n    _ = s\n",
+        CompileOptions::default(),
+    )
+    .err()
+    .unwrap();
+    let d = &slice_err.items()[0];
+    assert!(d.message.contains("String"), "msg: {}", d.message);
+    let help = d.helps.join("\n");
+    assert!(help.contains("with <expr> as <name>:"), "help: {help}");
+    assert!(!help.contains(".pop()"), "slice help should not suggest .pop(): {help}");
+
+    // 2. Indexed move on Vec suggests both `with` and `.pop()` / `.remove()`.
+    let vec_err = compile_source(
+        "err.neo",
+        "fn main():\n    mut v = Vec[String]()\n    v.push(String.from(\"hi\"))\n    s = v[0]\n    _ = s\n",
+        CompileOptions::default(),
+    )
+    .err()
+    .unwrap();
+    let d = &vec_err.items()[0];
+    let help = d.helps.join("\n");
+    assert!(help.contains("with <expr> as <name>:"), "help: {help}");
+    assert!(help.contains(".pop()"), "vec help should mention .pop(): {help}");
+
+    // 3. Partial move names the field, type, and suggests destructuring.
+    let partial_err = compile_source(
+        "err.neo",
+        "struct BoxS:\n    label: String\nfn main():\n    b = BoxS(label: String.from(\"hi\"))\n    x = b.label\n    _ = x\n",
+        CompileOptions::default(),
+    )
+    .err()
+    .unwrap();
+    let d = &partial_err.items()[0];
+    assert!(d.message.contains("`label`"), "msg: {}", d.message);
+    assert!(d.message.contains("`String`"), "msg: {}", d.message);
+    let help = d.helps.join("\n");
+    assert!(help.contains("destructure `b`"), "help: {help}");
+
+    // 4. Move out of `if opt is Some(v):` suggests `match`.
+    let is_err = compile_source(
+        "err.neo",
+        "fn take(own s: String):\n    return\nfn main():\n    opt: Option[String] = Option.Some(String.from(\"hi\"))\n    if opt is Some(s):\n        take(own s)\n",
+        CompileOptions::default(),
+    )
+    .err()
+    .unwrap();
+    let d = &is_err.items()[0];
+    let help = d.helps.join("\n");
+    assert!(help.contains("`match`"), "help: {help}");
+}
+
 
 
 

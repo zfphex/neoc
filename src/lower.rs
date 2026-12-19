@@ -716,7 +716,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn ensure_drop_flag_zero(&mut self, lid: LocalId) {
         let info = self.typed.locals[lid.0 as usize];
-        if info.is_borrowed || self.tmeta(info.ty).is_copy {
+        if info.is_borrowed() || self.tmeta(info.ty).is_copy {
             return;
         }
         let prev_orig = self.ir.cur_origin;
@@ -1933,7 +1933,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     )
                 };
                 if !is_new && *op == AssignOp::Assign && !self.tmeta(dst_ty).is_copy {
-                    if self.typed.locals[lid.0 as usize].is_borrowed
+                    if self.typed.locals[lid.0 as usize].is_borrowed()
                         && !self.typed.is_scalar_ir(self.index, dst_ty)
                     {
                         // Reassigning a `with mut` alias or `mut` aggregate parameter:
@@ -2123,6 +2123,98 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     val: one,
                                 },
                             );
+                        }
+                    }
+                }
+                None
+            }
+            StmtKind::StructDestruct {
+                targets, value, ..
+            } => {
+                let val_ptr = self.lower_expr(*value);
+                let val_ty = self.typed.expr_types[value.0 as usize];
+                let (val_is_copy, n_fields) = {
+                    let tm = self.tmeta(val_ty);
+                    match &tm.kind {
+                        TypeKind::Struct(sm) => (tm.is_copy, sm.fields.len()),
+                        _ => return None,
+                    }
+                };
+                let mut bound_mask = 0u64;
+                let mut bound_extra: Vec<bool> = if n_fields > 64 {
+                    vec![false; n_fields]
+                } else {
+                    Vec::new()
+                };
+                let tstart = targets.start as usize;
+                let tlen = targets.len as usize;
+                for i in 0..tlen {
+                    let Some((lid, fi_u32)) = self.typed.struct_target_locals[tstart + i] else {
+                        continue;
+                    };
+                    let fi = fi_u32 as usize;
+                    if fi < 64 {
+                        bound_mask |= 1u64 << fi;
+                    } else {
+                        bound_extra[fi] = true;
+                    }
+                    let (fty, foff) = match &self.tmeta(val_ty).kind {
+                        TypeKind::Struct(sm) => {
+                            let f = &sm.fields[fi];
+                            (f.ty, f.offset)
+                        }
+                        _ => continue,
+                    };
+                    let fval = self.load_field_val(val_ptr, foff as i32, fty);
+                    let v = if val_is_copy && !self.typed.is_scalar_ir(self.index, fty) {
+                        let (sz, al) = {
+                            let fm = self.tmeta(fty);
+                            (fm.size, fm.align.max(1))
+                        };
+                        let slot = self.ir.new_slot(sz.max(1), al);
+                        let dst_p =
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        if fval != ValueId::NONE && sz > 0 {
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Void,
+                                Op::Memcpy {
+                                    dst: dst_p,
+                                    src: fval,
+                                    size: sz,
+                                },
+                            );
+                        }
+                        dst_p
+                    } else {
+                        fval
+                    };
+                    let idx = lid.0 as usize;
+                    self.local_vals[idx] = v;
+                    self.local_live[idx] = true;
+                    self.register_local_drop(lid);
+                }
+                if !val_is_copy {
+                    for fi in 0..n_fields {
+                        let is_bound = if fi < 64 {
+                            (bound_mask & (1u64 << fi)) != 0
+                        } else {
+                            bound_extra[fi]
+                        };
+                        if is_bound {
+                            continue;
+                        }
+                        let (fty, foff) = match &self.tmeta(val_ty).kind {
+                            TypeKind::Struct(sm) => {
+                                let f = &sm.fields[fi];
+                                (f.ty, f.offset)
+                            }
+                            _ => continue,
+                        };
+                        if !self.tmeta(fty).is_copy {
+                            let fval = self.load_field_val(val_ptr, foff as i32, fty);
+                            self.emit_drop_value(fval, fty);
                         }
                     }
                 }
@@ -18034,7 +18126,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 {
                     self.local_vals[idx] = sval;
                     self.local_live[idx] = true;
-                    if !loc.is_borrowed && !self.tmeta(loc.ty).is_copy {
+                    if !loc.is_borrowed() && !self.tmeta(loc.ty).is_copy {
                         self.register_local_drop(LocalId(idx as u32));
                     }
                 }
@@ -18093,6 +18185,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     offset,
                 },
             )
+        } else if offset == 0 {
+            base_ptr
         } else {
             let off_v = self
                 .ir
@@ -18880,6 +18974,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                     }
                 }
+                StmtKind::StructDestruct { targets, .. } => {
+                    for &slid in &self.typed.struct_target_locals[targets.as_usize()] {
+                        if let Some((lid, _)) = slid {
+                            if lid.0 < 64 {
+                                *mask |= 1u64 << lid.0;
+                            } else {
+                                self.mutated_buf.push(lid);
+                            }
+                        }
+                    }
+                }
                 StmtKind::LoopInfinite { body }
                 | StmtKind::LoopCond { body, .. }
                 | StmtKind::LoopFor { body, .. } => {
@@ -19221,6 +19326,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.collect_expr_locals(e, out);
                 }
             }
+            StmtKind::StructDestruct { value, .. } => self.collect_expr_locals(*value, out),
             StmtKind::Assign { target, value, .. } => {
                 self.collect_expr_locals(*target, out);
                 self.collect_expr_locals(*value, out);
@@ -19269,6 +19375,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             StmtKind::MultiAssign { targets, .. } => {
                 for &mlid in &self.typed.multi_target_locals[targets.as_usize()] {
                     if let Some(lid) = mlid {
+                        out.push(lid);
+                    }
+                }
+            }
+            StmtKind::StructDestruct { targets, .. } => {
+                for &slid in &self.typed.struct_target_locals[targets.as_usize()] {
+                    if let Some((lid, _)) = slid {
                         out.push(lid);
                     }
                 }

@@ -53,30 +53,33 @@ fn build_demo_project(bpm: f32) -> (EngineInit, DawUiState):
             path_opt = arg(a_i)
             if path_opt is Some(p):
                 loaded = load_audio_file(p.as_str())
-                if loaded is Some(asset):
-                    nf = asset.num_frames
-                    (ea, uv) = split_asset_for_threads(own asset)
-                    col = colors[(tid as u64) & 3]
-                    eng_assets.push(own ea)
-                    ui_assets.push(own uv)
-                    track_names.push(format("Track %", tid + 1))
-                    tp = TrackParam(gain: 0.85, pan: 0.0, color: col, ..default)
-                    eng_tracks.push(tp)
-                    ui_tracks.push(tp)
-                    cl = ClipData(
-                        track_id: tid,
-                        asset_id: tid,
-                        start_frame: 0,
-                        len_frames: nf,
-                        offset_frames: 0,
-                        gain: 1.0,
-                        fade_in: 64,
-                        fade_out: 64,
-                        color: col,
-                    )
-                    eng_clips.push(cl)
-                    ui_clips.push(cl)
-                    tid += 1
+                match loaded:
+                    Option.Some(asset):
+                        nf = asset.num_frames
+                        (ea, uv) = split_asset_for_threads(own asset)
+                        col = colors[(tid as u64) & 3]
+                        eng_assets.push(own ea)
+                        ui_assets.push(own uv)
+                        track_names.push(format("Track %", tid + 1))
+                        tp = TrackParam(gain: 0.85, pan: 0.0, color: col, ..default)
+                        eng_tracks.push(tp)
+                        ui_tracks.push(tp)
+                        cl = ClipData(
+                            track_id: tid,
+                            asset_id: tid,
+                            start_frame: 0,
+                            len_frames: nf,
+                            offset_frames: 0,
+                            gain: 1.0,
+                            fade_in: 64,
+                            fade_out: 64,
+                            color: col,
+                        )
+                        eng_clips.push(cl)
+                        ui_clips.push(cl)
+                        tid += 1
+                    Option.None:
+                        _ = 0
             a_i += 1
 
     # Default 4-track musical arrangement (WAV + FLAC decoded on startup)
