@@ -1662,6 +1662,32 @@ pub extern "C" fn rt_trap_bounds() -> ! {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_trap_bounds_at(
+    loc_ptr: *const u8,
+    loc_len: u64,
+    idx: i64,
+    len: i64,
+) -> ! {
+    let loc = if !loc_ptr.is_null() && loc_len > 0 {
+        let bytes = unsafe { std::slice::from_raw_parts(loc_ptr, loc_len as usize) };
+        std::str::from_utf8(bytes).unwrap_or("")
+    } else {
+        ""
+    };
+    let msg = match (!loc.is_empty(), len >= 0) {
+        (true, true) => {
+            format!("neolang runtime trap [{loc}]: index out of bounds (index {idx}, len {len})")
+        }
+        (true, false) => format!("neolang runtime trap [{loc}]: index out of bounds"),
+        (false, true) => {
+            format!("neolang runtime trap: index out of bounds (index {idx}, len {len})")
+        }
+        (false, false) => "neolang runtime trap: index out of bounds".to_string(),
+    };
+    fail_active_test_or_panic(msg);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_div_zero() -> ! {
     fail_active_test_or_panic(
         "neolang runtime trap: integer division or modulo by zero".to_string(),
@@ -1995,7 +2021,7 @@ fn fail_active_test_or_panic(msg: String) -> ! {
         }
     }
     eprintln!("{msg}");
-    panic!("{msg}");
+    std::process::exit(1);
 }
 
 /// Executes a zero-argument JIT `@test` function (`fn()` or `fn() -> Result[void, E]`),

@@ -220,8 +220,8 @@ fn render_one_block(
                         mut f = ov_start
                         loop f < ov_end:
                             rel = f - c_start
-                            src_idx = c.offset_frames + rel
-                            if src_idx < alen:
+                            if alen > 0:
+                                src_idx = (c.offset_frames + rel) % alen
                                 mut env: f32 = cgain
                                 if fi > 0 && rel < fi:
                                     env = env * ((rel as f32) / (fi as f32))

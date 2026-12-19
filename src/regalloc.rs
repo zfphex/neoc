@@ -486,6 +486,7 @@ fn compute_liveness(
                     inst.op,
                     Op::CallRuntime {
                         func: crate::runtime::RuntimeFn::TrapBounds
+                            | crate::runtime::RuntimeFn::TrapBoundsAt
                             | crate::runtime::RuntimeFn::TrapDivZero
                             | crate::runtime::RuntimeFn::TrapOverflow,
                         ..

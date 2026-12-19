@@ -318,7 +318,6 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         extra_fn_base,
         extra_funcs,
         enable_outlining,
-        bounds_trap_bb: None,
         trap_bb: None,
         block_local_chunks: &mut scratch.block_local_chunks,
         block_expr_cache: &mut scratch.block_expr_cache,
@@ -488,7 +487,6 @@ struct Lowerer<'a, I: SymInterner> {
     extra_fn_base: u32,
     extra_funcs: &'a mut Vec<IrFunc>,
     enable_outlining: bool,
-    bounds_trap_bb: Option<BlockId>,
     trap_bb: Option<BlockId>,
     /// Register-resident SSA vector chunks for immutable `Block[T, N]` locals (zero stack traffic).
     block_local_chunks: &'a mut Vec<(u32, [ValueId; 4], u8)>,
@@ -501,15 +499,52 @@ struct Lowerer<'a, I: SymInterner> {
 }
 
 impl<'a, I: SymInterner> Lowerer<'a, I> {
+    fn emit_bounds_trap_block(&mut self, has_vals: bool) -> BlockId {
+        let bb = if has_vals {
+            self.ir.create_block(&[IrType::I64, IrType::I64])
+        } else {
+            self.ir.create_block(&[])
+        };
+        self.ir.blocks[bb.0 as usize].is_cold = true;
+        self.ir.begin_block(bb);
+        let loc_str = self.format_span_loc(self.ir.cur_span);
+        let loc_bytes = loc_str.into_bytes();
+        let loc_len = loc_bytes.len() as i64;
+        let did = DataId(self.rodata.len() as u32);
+        self.rodata.push(loc_bytes);
+        let lp = self.ir.push_inst(bb, IrType::Ptr, Op::DataAddr(did));
+        let ll = self.ir.push_inst(bb, IrType::I64, Op::ConstInt(loc_len));
+        let (iv, lv) = if has_vals {
+            (self.ir.block_param(bb, 0), self.ir.block_param(bb, 1))
+        } else {
+            (
+                self.ir.push_inst(bb, IrType::I64, Op::ConstInt(0)),
+                self.ir.push_inst(bb, IrType::I64, Op::ConstInt(-1)),
+            )
+        };
+        let args = self.ir.push_args(&[lp, ll, iv, lv]);
+        self.ir.push_inst(
+            bb,
+            IrType::Void,
+            Op::CallRuntime {
+                func: RuntimeFn::TrapBoundsAt,
+                args,
+            },
+        );
+        self.ir.set_term(bb, Term::Unreachable);
+        bb
+    }
+
     #[inline]
     fn get_bounds_trap_bb(&mut self) -> BlockId {
-        if let Some(bb) = self.bounds_trap_bb {
-            bb
-        } else {
-            let bb = self.ir.create_block(&[]);
-            self.bounds_trap_bb = Some(bb);
-            bb
-        }
+        self.emit_bounds_trap_block(false)
+    }
+
+    #[inline]
+    fn get_bounds_trap_bb_vals(&mut self, idx: ValueId, len: ValueId) -> (BlockId, ArgRange) {
+        let bb = self.emit_bounds_trap_block(true);
+        let args = self.ir.push_args(&[idx, len]);
+        (bb, args)
     }
 
     #[inline]
@@ -524,18 +559,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn finalize_trap_blocks(&mut self) {
-        if let Some(bb) = self.bounds_trap_bb {
-            self.ir.begin_block(bb);
-            self.ir.push_inst(
-                bb,
-                IrType::Void,
-                Op::CallRuntime {
-                    func: RuntimeFn::TrapBounds,
-                    args: ArgRange::EMPTY,
-                },
-            );
-            self.ir.set_term(bb, Term::Unreachable);
-        }
         if let Some(bb) = self.trap_bb {
             self.ir.begin_block(bb);
             self.ir.push_inst(bb, IrType::Void, Op::Trap);
@@ -1399,9 +1422,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         if stmt_is_cold {
             self.ir.blocks[self.cur_bb.0 as usize].is_cold = true;
         }
-        if self.ir.record_meta {
-            self.ir.cur_span = stmt.span;
-        }
+        self.ir.cur_span = stmt.span;
         let res = self.lower_stmt_inner(sid);
         if stmt_is_cold {
             for bi in cold_start_bb..self.ir.blocks.len() {
@@ -7801,9 +7822,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     fn lower_expr(&mut self, eid: ExprId) -> ValueId {
         let dest = self.pending_dest.take();
         let expr = self.ast.expr(eid);
-        if self.ir.record_meta {
-            self.ir.cur_span = expr.span;
-        }
+        self.ir.cur_span = expr.span;
         let ty = self.typed.expr_types[eid.0 as usize];
         let ir_ty = self.scalar_ty(ty);
 
@@ -8806,7 +8825,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             Op::ICmp(ICmpCond::Ult, idx_u64, cnt64),
         );
         let ok_bb = self.ir.create_block(&[]);
-        let trap_bb = self.get_bounds_trap_bb();
+        let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(idx_u64, cnt64);
         self.ir.set_term(
             self.cur_bb,
             Term::BrIf {
@@ -8814,7 +8833,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 then_bb: ok_bb,
                 then_args: ArgRange::EMPTY,
                 else_bb: trap_bb,
-                else_args: ArgRange::EMPTY,
+                else_args: trap_args,
             },
         );
         self.cur_bb = ok_bb;
@@ -8921,7 +8940,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             );
             self.ir.cur_origin = prev_orig;
             let ok_bb = self.ir.create_block(&[]);
-            let trap_bb = self.get_bounds_trap_bb();
+            let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(idx_u64, len);
             self.ir.set_term(
                 self.cur_bb,
                 Term::BrIf {
@@ -8929,7 +8948,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     then_bb: ok_bb,
                     then_args: ArgRange::EMPTY,
                     else_bb: trap_bb,
-                    else_args: ArgRange::EMPTY,
+                    else_args: trap_args,
                 },
             );
 
@@ -8961,7 +8980,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 Op::ICmp(ICmpCond::Ult, idx_u64, len),
             );
             let ok_bb = self.ir.create_block(&[]);
-            let trap_bb = self.get_bounds_trap_bb();
+            let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(idx_u64, len);
             self.ir.set_term(
                 self.cur_bb,
                 Term::BrIf {
@@ -8969,7 +8988,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     then_bb: ok_bb,
                     then_args: ArgRange::EMPTY,
                     else_bb: trap_bb,
-                    else_args: ArgRange::EMPTY,
+                    else_args: trap_args,
                 },
             );
 
@@ -10918,7 +10937,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 .ir
                 .push_inst(self.cur_bb, IrType::I8, Op::And(ok1, ok2));
             let ok_bb = self.ir.create_block(&[]);
-            let trap_bb = self.get_bounds_trap_bb();
+            let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(rv64, len);
             self.ir.set_term(
                 self.cur_bb,
                 Term::BrIf {
@@ -10926,7 +10945,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     then_bb: ok_bb,
                     then_args: ArgRange::EMPTY,
                     else_bb: trap_bb,
-                    else_args: ArgRange::EMPTY,
+                    else_args: trap_args,
                 },
             );
 
@@ -15439,14 +15458,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             IrType::I8,
                             Op::ICmp(ICmpCond::Ugt, mid, len),
                         );
-                        let trap_bb = self.get_bounds_trap_bb();
+                        let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(mid, len);
                         let ok_bb = self.ir.create_block(&[]);
                         self.ir.set_term(
                             self.cur_bb,
                             Term::BrIf {
                                 cond: oob,
                                 then_bb: trap_bb,
-                                then_args: ArgRange::EMPTY,
+                                then_args: trap_args,
                                 else_bb: ok_bb,
                                 else_args: ArgRange::EMPTY,
                             },
@@ -19145,7 +19164,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 extra_fn_base: self.extra_fn_base,
                 extra_funcs: self.extra_funcs,
                 enable_outlining: self.enable_outlining,
-                bounds_trap_bb: None,
                 trap_bb: None,
                 block_local_chunks: &mut sub_scratch.block_local_chunks,
                 block_expr_cache: &mut sub_scratch.block_expr_cache,

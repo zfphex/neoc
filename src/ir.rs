@@ -683,7 +683,8 @@ impl IrFunc {
                 | Op::SMulTrap(..)
                 | Op::UMulTrap(..) => OriginTag::OverflowTrap,
                 Op::CallRuntime {
-                    func: crate::runtime::RuntimeFn::TrapBounds,
+                    func: crate::runtime::RuntimeFn::TrapBounds
+                        | crate::runtime::RuntimeFn::TrapBoundsAt,
                     ..
                 } => OriginTag::BoundsCheck,
                 Op::CallRuntime {
@@ -3654,7 +3655,9 @@ fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, St
         | RuntimeFn::PrintDebugVal
         | RuntimeFn::PrintNewline
         | RuntimeFn::PrintSpace => 0,
-        RuntimeFn::TrapBounds => return Err("trap: index out of bounds".into()),
+        RuntimeFn::TrapBounds | RuntimeFn::TrapBoundsAt => {
+            return Err("trap: index out of bounds".into())
+        }
         RuntimeFn::TrapDivZero => return Err("trap: division by zero".into()),
         RuntimeFn::TrapOverflow => return Err("trap: integer overflow".into()),
         _ => return Err(format!("runtime fn {rt:?} requires native execution")),

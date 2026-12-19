@@ -1155,7 +1155,7 @@ fn RenderCache.render_buffer(
     ) *% HASH_PRIME
 
     cmds = if use_sorted:
-        cache.sorted_cmds.as_slice()
+        cache.sorted_cmds.as_slice()[0..draw_cmds.len]
     else:
         draw_cmds
     mut ci: u64 = 0
