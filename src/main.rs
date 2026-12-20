@@ -15,14 +15,15 @@ use neoc::lsp::LspServer;
 use std::env;
 use std::fs;
 use std::io::{self, BufWriter, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process;
+use std::time::Instant;
 
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "Usage: neoc [run|build|check|test|bench|asm|inspect|audit|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|aarch64-neon|x86_64|x86_64-sse|x86_64-avx2|x86_64-avx512] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--load=PATH] [--fn=NAME] [--layout=TYPE] [--regs] [--sort=spills|size|stack|checks|insns|set|simd] [--top=N] [-o OUT]"
+            "Usage: neoc [run|build|check|test|bench|asm|inspect|audit|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|aarch64-neon|x86_64|x86_64-sse|x86_64-avx2|x86_64-avx512] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--load=PATH] [--timings] [--fn=NAME] [--layout=TYPE] [--regs] [--sort=spills|size|stack|checks|insns|set|simd] [--top=N] [-o OUT]"
         );
         process::exit(1);
     }
@@ -53,6 +54,7 @@ fn main() {
     let mut fn_filter: Option<String> = None;
     let mut layout_filter: Option<String> = None;
     let mut show_regs = false;
+    let mut show_timings = false;
     let mut sort_by = String::from("spills");
     let mut top_n: Option<usize> = None;
     let mut bench_save: Option<String> = None;
@@ -60,6 +62,10 @@ fn main() {
     let mut bench_threshold = 5.0f64;
     let mut bench_fail_on_reg = false;
     let mut opts = CompileOptions::default();
+    let mut cli_opt = false;
+    let mut cli_profile = false;
+    let mut cli_overflow = false;
+    let mut cli_target = false;
     if cmd == "build" {
         opts.aot = true;
     } else if cmd == "test" {
@@ -81,6 +87,7 @@ fn main() {
                 eprintln!("error: {e}");
                 process::exit(1);
             }
+            cli_opt = true;
         } else if let Some(prof) = a.strip_prefix("--profile=") {
             opts.profile = match prof {
                 "sandbox" => CompileProfile::Sandbox,
@@ -90,6 +97,7 @@ fn main() {
                     process::exit(1);
                 }
             };
+            cli_profile = true;
         } else if a == "--enable-profiling" {
             opts.enable_profiling = true;
         } else if let Some(ovf) = a.strip_prefix("--overflow-checks=") {
@@ -101,6 +109,7 @@ fn main() {
                     process::exit(1);
                 }
             };
+            cli_overflow = true;
         } else if let Some(tgt) = a
             .strip_prefix("--target=")
             .or_else(|| (a == "--target" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
@@ -115,6 +124,7 @@ fn main() {
                     process::exit(1);
                 }
             }
+            cli_target = true;
         } else if let Some(fmt) = a.strip_prefix("--format=") {
             format_override = Some(fmt.to_string());
         } else if let Some(sub) = a.strip_prefix("--subsystem=") {
@@ -145,6 +155,8 @@ fn main() {
             layout_filter = Some(l.to_string());
         } else if a == "--regs" {
             show_regs = true;
+        } else if a == "--timings" {
+            show_timings = true;
         } else if let Some(s) = a
             .strip_prefix("--sort=")
             .or_else(|| (a == "--sort" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
@@ -188,8 +200,158 @@ fn main() {
         i += 1;
     }
 
+    if file_path.is_none() {
+        let mut cfg_dir: Option<PathBuf> = None;
+        if let Ok(cwd) = env::current_dir() {
+            let mut cur = Some(cwd.as_path());
+            while let Some(dir) = cur {
+                if dir.join("neo.cfg").is_file() {
+                    cfg_dir = Some(dir.to_path_buf());
+                    break;
+                }
+                cur = dir.parent();
+            }
+        }
+        if let Some(dir) = &cfg_dir {
+            let cfg_path = dir.join("neo.cfg");
+            let text = fs::read_to_string(&cfg_path).unwrap_or_else(|e| {
+                eprintln!("error reading `{}`: {e}", cfg_path.display());
+                process::exit(1);
+            });
+            let mut cfg_loads: Vec<String> = Vec::new();
+            for (line_idx, raw) in text.lines().enumerate() {
+                let line = raw.split('#').next().unwrap_or("").trim();
+                if line.is_empty() {
+                    continue;
+                }
+                let Some((k, v)) = line.split_once('=') else {
+                    eprintln!("error: neo.cfg:{}: expected `key = value`", line_idx + 1);
+                    process::exit(1);
+                };
+                let k = k.trim();
+                let v = v.trim();
+                let v = if v.len() >= 2
+                    && ((v.starts_with('"') && v.ends_with('"'))
+                        || (v.starts_with('\'') && v.ends_with('\'')))
+                {
+                    &v[1..v.len() - 1]
+                } else {
+                    v
+                };
+                match k {
+                    "entry" => {
+                        file_path = Some(dir.join(v).to_string_lossy().into_owned());
+                    }
+                    "load" => {
+                        cfg_loads.push(dir.join(v).to_string_lossy().into_owned());
+                    }
+                    "out" => {
+                        if out_path.is_none() {
+                            out_path = Some(dir.join(v).to_string_lossy().into_owned());
+                        }
+                    }
+                    "profile" => {
+                        if !cli_profile {
+                            opts.profile = match v {
+                                "sandbox" => CompileProfile::Sandbox,
+                                "native" => CompileProfile::Native,
+                                other => {
+                                    eprintln!("error: neo.cfg:{}: unknown profile `{other}`", line_idx + 1);
+                                    process::exit(1);
+                                }
+                            };
+                        }
+                    }
+                    "opt" => {
+                        if !cli_opt {
+                            if let Err(e) = opts.opt.apply_flags(v) {
+                                eprintln!("error: neo.cfg:{}: {e}", line_idx + 1);
+                                process::exit(1);
+                            }
+                        }
+                    }
+                    "overflow-checks" => {
+                        if !cli_overflow {
+                            opts.check_overflow = match v {
+                                "on" | "true" | "1" => true,
+                                "off" | "false" | "0" => false,
+                                other => {
+                                    eprintln!(
+                                        "error: neo.cfg:{}: unknown overflow-checks `{other}` (expected `on` or `off`)",
+                                        line_idx + 1
+                                    );
+                                    process::exit(1);
+                                }
+                            };
+                        }
+                    }
+                    "target" => {
+                        if !cli_target {
+                            match TargetArch::parse_spec(v) {
+                                Some((arch, simd_bytes)) => {
+                                    opts.target = arch;
+                                    opts.target_simd_bytes = simd_bytes;
+                                }
+                                None => {
+                                    eprintln!("error: neo.cfg:{}: unknown target `{v}`", line_idx + 1);
+                                    process::exit(1);
+                                }
+                            }
+                        }
+                    }
+                    "format" => {
+                        if format_override.is_none() {
+                            format_override = Some(v.to_string());
+                        }
+                    }
+                    "subsystem" => {
+                        if subsystem_override.is_none() {
+                            subsystem_override = Some(match v {
+                                "console" => PE_SUBSYSTEM_CONSOLE,
+                                "windows" | "gui" => PE_SUBSYSTEM_WINDOWS,
+                                other => {
+                                    eprintln!(
+                                        "error: neo.cfg:{}: unknown subsystem `{other}` (expected `console` or `windows`)",
+                                        line_idx + 1
+                                    );
+                                    process::exit(1);
+                                }
+                            });
+                        }
+                    }
+                    "runtime-lib" => {
+                        if runtime_lib_override.is_none() {
+                            runtime_lib_override = Some(dir.join(v).to_string_lossy().into_owned());
+                        }
+                    }
+                    other => {
+                        eprintln!("error: neo.cfg:{}: unknown key `{other}`", line_idx + 1);
+                        process::exit(1);
+                    }
+                }
+            }
+            if !cfg_loads.is_empty() {
+                cfg_loads.extend(load_libs);
+                load_libs = cfg_loads;
+            }
+        }
+        if file_path.is_none() {
+            let base = cfg_dir.as_deref().unwrap_or(Path::new("."));
+            for cand in ["src/main.neo", "main.neo"] {
+                let p = base.join(cand);
+                if p.is_file() {
+                    file_path = Some(p.to_string_lossy().into_owned());
+                    break;
+                }
+            }
+        }
+    }
+
     let path = file_path.unwrap_or_else(|| {
-        eprintln!("{}", format_cli_error("missing input `.neo` file"));
+        eprintln!(
+            "{}",
+            format_cli_error("missing input `.neo` file (no `neo.cfg`, `src/main.neo`, or `main.neo` found)")
+        );
         process::exit(1);
     });
 
@@ -203,6 +365,7 @@ fn main() {
         }
     }
 
+    let t_compile = Instant::now();
     let prog = match compile_file(Path::new(&path), opts) {
         Ok(p) => {
             if !p.diags.items().is_empty() {
@@ -215,21 +378,163 @@ fn main() {
             process::exit(1);
         }
     };
+    let compile_wall = t_compile.elapsed();
 
-    match cmd {
-        "check" => {
-            println!(
-                "ok: {} structs/types, {} fns, {} bytes",
-                prog.index.types.len(),
-                prog.index.fns.len(),
-                prog.linked.code.len()
+    let cwd = env::current_dir().ok();
+    let disp_path = match &cwd {
+        Some(c) => Path::new(&path)
+            .strip_prefix(c)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.clone()),
+        None => path.clone(),
+    };
+
+    if matches!(cmd, "check" | "run" | "build") || show_timings {
+        const BOLD: &str = "\x1b[1m";
+        const DIM: &str = "\x1b[2m";
+        const GREEN: &str = "\x1b[1;32m";
+        const CYAN: &str = "\x1b[1;36m";
+        const RESET: &str = "\x1b[0m";
+
+        let mut total_lines = 0usize;
+        for sf in prog.sources.files() {
+            if !sf.text.is_empty() {
+                total_lines += 1;
+                for &b in sf.text.as_bytes() {
+                    if b == b'\n' {
+                        total_lines += 1;
+                    }
+                }
+            }
+        }
+        let n_files = prog.sources.files().len();
+        let wall_s = compile_wall.as_secs_f64();
+        let wall_ms = wall_s * 1000.0;
+        let loc_s = total_lines as f64 / wall_s.max(1e-9);
+        let loc_str = if loc_s >= 1_000_000.0 {
+            format!("{:.2}M LOC/s", loc_s / 1_000_000.0)
+        } else if loc_s >= 1_000.0 {
+            format!("{:.0}k LOC/s", loc_s / 1_000.0)
+        } else {
+            format!("{:.0} LOC/s", loc_s)
+        };
+        let wall_str = if wall_ms < 1.0 {
+            format!("{:.0}us", wall_ms * 1000.0)
+        } else if wall_ms < 1000.0 {
+            format!("{:.1}ms", wall_ms)
+        } else {
+            format!("{:.2}s", wall_s)
+        };
+        let scan_ms = prog.timings.pass1_scan.as_secs_f64() * 1000.0;
+        let sema_ms = prog.timings.pass1_sema.as_secs_f64() * 1000.0;
+        let cg_ms = prog.timings.pass15_codegen.as_secs_f64() * 1000.0;
+        let link_ms = prog.timings.link.as_secs_f64() * 1000.0;
+        let code_len = prog.linked.code.len();
+        let code_str = if code_len < 1024 {
+            format!("{code_len} B")
+        } else if code_len < 1024 * 1024 {
+            format!("{:.1} KB", code_len as f64 / 1024.0)
+        } else {
+            format!("{:.2} MB", code_len as f64 / (1024.0 * 1024.0))
+        };
+
+        eprintln!(
+            "{GREEN}{:>10}{RESET} {BOLD}{disp_path}{RESET} in {CYAN}{wall_str}{RESET} {DIM}({n_files} {}, {total_lines} lines, {loc_str}){RESET}",
+            "Compiled",
+            if n_files == 1 { "file" } else { "files" },
+        );
+        if !show_timings {
+            eprintln!(
+                "           {DIM}scan {scan_ms:.1}ms  sema {sema_ms:.1}ms  codegen {cg_ms:.1}ms  link {link_ms:.1}ms{RESET}"
             );
         }
+        if matches!(cmd, "check" | "build") || show_timings {
+            eprintln!(
+                "           {DIM}{} fns  {} types  {code_str} code  {} spills{RESET}",
+                prog.index.fns.len(),
+                prog.index.types.len(),
+                prog.total_spills,
+            );
+        }
+        if show_timings {
+            let io_ms = (wall_ms - (scan_ms + sema_ms + cg_ms + link_ms)).max(0.0);
+            let phases = [
+                ("io/load", io_ms),
+                ("scan", scan_ms),
+                ("sema", sema_ms),
+                ("codegen", cg_ms),
+                ("link", link_ms),
+            ];
+            let denom = wall_ms.max(1e-6);
+            for (idx, (label, ms)) in phases.into_iter().enumerate() {
+                let pct = (ms / denom * 100.0).min(100.0);
+                let filled = ((pct / 100.0) * 20.0).round() as usize;
+                let mut bar = String::with_capacity(20);
+                for k in 0..20 {
+                    bar.push(if k < filled { '#' } else { '.' });
+                }
+                if idx == 0 {
+                    eprintln!(
+                        "{CYAN}{:>10}{RESET} {label:<8} {CYAN}{}{RESET}{DIM}{}{RESET} {:>6.2}ms {DIM}({:>4.1}%){RESET}",
+                        "Timings",
+                        &bar[..filled],
+                        &bar[filled..],
+                        ms,
+                        pct
+                    );
+                } else {
+                    eprintln!(
+                        "           {label:<8} {CYAN}{}{RESET}{DIM}{}{RESET} {:>6.2}ms {DIM}({:>4.1}%){RESET}",
+                        &bar[..filled],
+                        &bar[filled..],
+                        ms,
+                        pct
+                    );
+                }
+            }
+            let sub = prog.timings.p15_sub;
+            let sub_sum_ms: f64 = sub.iter().map(|d| d.as_secs_f64() * 1000.0).sum();
+            if sub_sum_ms > 0.0 {
+                let names = ["parse", "sema", "lower", "opt", "regalloc", "emit"];
+                for (idx, (label, dur)) in names.iter().zip(sub.iter()).enumerate() {
+                    let ms = dur.as_secs_f64() * 1000.0;
+                    let pct = (ms / sub_sum_ms * 100.0).min(100.0);
+                    let filled = ((pct / 100.0) * 20.0).round() as usize;
+                    let mut bar = String::with_capacity(20);
+                    for k in 0..20 {
+                        bar.push(if k < filled { '#' } else { '.' });
+                    }
+                    if idx == 0 {
+                        eprintln!(
+                            "{CYAN}{:>10}{RESET} {label:<8} {CYAN}{}{RESET}{DIM}{}{RESET} {:>6.2}ms {DIM}({:>4.1}%){RESET}",
+                            "Codegen",
+                            &bar[..filled],
+                            &bar[filled..],
+                            ms,
+                            pct
+                        );
+                    } else {
+                        eprintln!(
+                            "           {label:<8} {CYAN}{}{RESET}{DIM}{}{RESET} {:>6.2}ms {DIM}({:>4.1}%){RESET}",
+                            &bar[..filled],
+                            &bar[filled..],
+                            ms,
+                            pct
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    match cmd {
+        "check" => {}
         "run" => {
             let entry = prog.linked.entry_offset.unwrap_or_else(|| {
                 eprintln!("error: no `fn main` found");
                 process::exit(1);
             });
+            eprintln!("\x1b[1;32m{:>10}\x1b[0m \x1b[1m{disp_path}\x1b[0m", "Running");
             let mut full_args = Vec::with_capacity(1 + prog_args.len());
             full_args.push(path.clone());
             full_args.extend(prog_args);
@@ -369,19 +674,23 @@ fn main() {
                     BuildFmt::Pe => format!("{stem}.exe"),
                 }
             });
-            match fmt {
+            if let Some(parent) = Path::new(&out_file).parent() {
+                if !parent.as_os_str().is_empty() {
+                    if let Err(e) = fs::create_dir_all(parent) {
+                        eprintln!("error creating `{}`: {e}", parent.display());
+                        process::exit(1);
+                    }
+                }
+            }
+            let t_emit = Instant::now();
+            let (total_bytes, mode_tag): (u64, &str) = match fmt {
                 BuildFmt::Obj => {
                     let obj = emit_macho_object(&prog.linked);
                     fs::write(&out_file, &obj).unwrap_or_else(|e| {
                         eprintln!("error writing `{out_file}`: {e}");
                         process::exit(1);
                     });
-                    println!(
-                        "wrote `{out_file}` ({} code bytes, {} imports, {} total bytes)",
-                        prog.linked.code.len(),
-                        prog.linked.imports.len(),
-                        obj.len()
-                    );
+                    (obj.len() as u64, "object")
                 }
                 BuildFmt::MachO => {
                     if prog.linked.imports.is_empty()
@@ -399,11 +708,7 @@ fn main() {
                             use std::os::unix::fs::PermissionsExt;
                             let _ = fs::set_permissions(&out_file, fs::Permissions::from_mode(0o755));
                         }
-                        println!(
-                            "wrote `{out_file}` ({} code bytes, 0 imports, {} total bytes, direct)",
-                            prog.linked.code.len(),
-                            bin.len()
-                        );
+                        (bin.len() as u64, "direct")
                     } else {
                         let rt_staticlib = runtime_lib_override
                             .map(std::path::PathBuf::from)
@@ -437,12 +742,7 @@ fn main() {
                             process::exit(1);
                         }
                         let total_bytes = fs::metadata(&out_file).map(|m| m.len()).unwrap_or(0);
-                        println!(
-                            "wrote `{out_file}` ({} code bytes, {} imports, {} total bytes, static)",
-                            prog.linked.code.len(),
-                            prog.linked.imports.len(),
-                            total_bytes
-                        );
+                        (total_bytes, "static")
                     }
                 }
                 BuildFmt::Pe => {
@@ -465,11 +765,7 @@ fn main() {
                             eprintln!("error writing `{out_file}`: {e}");
                             process::exit(1);
                         });
-                        println!(
-                            "wrote `{out_file}` ({} code bytes, 0 imports, {} total bytes, direct)",
-                            prog.linked.code.len(),
-                            bin.len()
-                        );
+                        (bin.len() as u64, "direct")
                     } else {
                         let stub_path = runtime_lib_override
                             .map(std::path::PathBuf::from)
@@ -504,15 +800,30 @@ fn main() {
                             eprintln!("error: {e}");
                             process::exit(1);
                         });
-                        println!(
-                            "wrote `{out_file}` ({} code bytes, {} imports, {} total bytes, standalone)",
-                            prog.linked.code.len(),
-                            prog.linked.imports.len(),
-                            total_bytes
-                        );
+                        (total_bytes as u64, "standalone")
                     }
                 }
-            }
+            };
+            let emit_ms = t_emit.elapsed().as_secs_f64() * 1000.0;
+            let disp_out = match &cwd {
+                Some(c) => Path::new(&out_file)
+                    .strip_prefix(c)
+                    .map(|p| p.to_string_lossy().into_owned())
+                    .unwrap_or_else(|_| out_file.clone()),
+                None => out_file.clone(),
+            };
+            let sz_str = if total_bytes < 1024 {
+                format!("{total_bytes} B")
+            } else if total_bytes < 1024 * 1024 {
+                format!("{:.1} KB", total_bytes as f64 / 1024.0)
+            } else {
+                format!("{:.2} MB", total_bytes as f64 / (1024.0 * 1024.0))
+            };
+            eprintln!(
+                "\x1b[1;32m{:>10}\x1b[0m \x1b[1m{disp_out}\x1b[0m \x1b[2m({sz_str}, {mode_tag}, {} imports)\x1b[0m in \x1b[1;36m{emit_ms:.1}ms\x1b[0m",
+                "Wrote",
+                prog.linked.imports.len(),
+            );
         }
         "asm" => {
             let write_all = |w: &mut dyn Write| -> io::Result<()> {
