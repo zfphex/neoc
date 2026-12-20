@@ -834,6 +834,19 @@ pub mod jit {
         ) -> *const u8;
         fn UnmapViewOfFile(base: *const u8) -> i32;
         fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+        fn AddVectoredExceptionHandler(
+            first: u32,
+            handler: unsafe extern "system" fn(*const ExceptionPointers) -> i32,
+        ) -> *mut core::ffi::c_void;
+        fn GetStdHandle(std_handle: u32) -> *mut core::ffi::c_void;
+        fn WriteFile(
+            file: *mut core::ffi::c_void,
+            buf: *const u8,
+            len: u32,
+            written: *mut u32,
+            overlapped: *mut core::ffi::c_void,
+        ) -> i32;
+        fn ExitProcess(code: u32) -> !;
     }
 
     #[cfg(unix)]
@@ -1342,6 +1355,350 @@ pub mod jit {
         pub fn fn_ptr(&self, offset: usize) -> usize {
             assert!(offset < self.code_len, "JIT function offset out of bounds");
             unsafe { self.ptr.add(offset) as usize }
+        }
+
+        #[inline]
+        pub fn base_addr(&self) -> usize {
+            self.ptr as usize
+        }
+
+        #[inline]
+        pub fn code_len(&self) -> usize {
+            self.code_len
+        }
+    }
+
+    #[derive(Clone, Copy)]
+    pub struct CrashSym<'a> {
+        pub name: &'a str,
+        pub file: &'a str,
+        pub line: u32,
+        pub fn_offset: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    struct RawCrashSym {
+        name_ptr: *const u8,
+        name_len: usize,
+        file_ptr: *const u8,
+        file_len: usize,
+        line: u32,
+        fn_offset: usize,
+    }
+
+    #[derive(Clone, Copy)]
+    struct CrashCtx {
+        base: usize,
+        len: usize,
+        ctx: *const (),
+        lookup_fn: *const (),
+        trampoline: Option<unsafe fn(*const (), *const (), usize) -> Option<RawCrashSym>>,
+    }
+
+    impl CrashCtx {
+        const EMPTY: Self = Self {
+            base: 0,
+            len: 0,
+            ctx: ptr::null(),
+            lookup_fn: ptr::null(),
+            trampoline: None,
+        };
+    }
+
+    thread_local! {
+        static ACTIVE_CRASH_CTX: core::cell::Cell<CrashCtx> = const {
+            core::cell::Cell::new(CrashCtx::EMPTY)
+        };
+    }
+    static CRASH_HANDLER_INSTALLED: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
+
+    /// Zero-allocation RAII guard that registers a JIT image with the OS crash handler
+    /// on the current thread and restores the previous context on drop.
+    pub struct CrashGuard<'a> {
+        prev: CrashCtx,
+        _borrow: core::marker::PhantomData<&'a ()>,
+    }
+
+    impl<'a> CrashGuard<'a> {
+        /// Installs the platform crash handler (once) and activates lazy symbol lookup
+        /// for the JIT image `[base, base + code_len)`.
+        pub fn install<T>(
+            base: usize,
+            code_len: usize,
+            ctx: &'a T,
+            lookup: fn(&T, usize) -> Option<CrashSym<'_>>,
+        ) -> Self {
+            unsafe fn trampoline<T>(
+                ctx: *const (),
+                lookup_fn: *const (),
+                rel_pc: usize,
+            ) -> Option<RawCrashSym> {
+                let f: fn(&T, usize) -> Option<CrashSym<'_>> =
+                    unsafe { core::mem::transmute(lookup_fn) };
+                let sym = f(unsafe { &*(ctx as *const T) }, rel_pc)?;
+                Some(RawCrashSym {
+                    name_ptr: sym.name.as_ptr(),
+                    name_len: sym.name.len(),
+                    file_ptr: sym.file.as_ptr(),
+                    file_len: sym.file.len(),
+                    line: sym.line,
+                    fn_offset: sym.fn_offset,
+                })
+            }
+            install_os_crash_handler();
+            let prev = ACTIVE_CRASH_CTX.with(|c| {
+                c.replace(CrashCtx {
+                    base,
+                    len: code_len,
+                    ctx: ctx as *const T as *const (),
+                    lookup_fn: lookup as *const (),
+                    trampoline: Some(trampoline::<T>),
+                })
+            });
+            Self {
+                prev,
+                _borrow: core::marker::PhantomData,
+            }
+        }
+    }
+
+    impl Drop for CrashGuard<'_> {
+        fn drop(&mut self) {
+            ACTIVE_CRASH_CTX.with(|c| c.set(self.prev));
+        }
+    }
+
+    #[inline]
+    fn push_bytes(dst: &mut [u8; 512], p: &mut usize, src: &[u8]) {
+        let take = src.len().min(dst.len().saturating_sub(*p));
+        dst[*p..*p + take].copy_from_slice(&src[..take]);
+        *p += take;
+    }
+
+    fn push_hex(dst: &mut [u8; 512], p: &mut usize, mut v: u64) {
+        const HEX: &[u8; 16] = b"0123456789abcdef";
+        let mut tmp = [0u8; 16];
+        let mut n = 0usize;
+        while v != 0 || n == 0 {
+            tmp[n] = HEX[(v & 0xF) as usize];
+            v >>= 4;
+            n += 1;
+            if n == 16 {
+                break;
+            }
+        }
+        while n > 0 {
+            n -= 1;
+            if *p < dst.len() {
+                dst[*p] = tmp[n];
+                *p += 1;
+            }
+        }
+    }
+
+    /// Formats a crash report into a fixed stack buffer (zero heap allocations, signal-safe).
+    unsafe fn format_crash_msg(
+        buf: &mut [u8; 512],
+        reason: &[u8],
+        code: u32,
+        pc: usize,
+        is_trap: bool,
+        c: CrashCtx,
+    ) -> usize {
+        let mut pos = 0usize;
+        push_bytes(buf, &mut pos, b"neo runtime crash: ");
+        push_bytes(buf, &mut pos, reason);
+        push_bytes(buf, &mut pos, b" (0x");
+        push_hex(buf, &mut pos, code as u64);
+        push_bytes(buf, &mut pos, b")");
+
+        let mut matched = false;
+        if let Some(trampoline) = c.trampoline
+            && pc >= c.base
+            && pc < c.base.saturating_add(c.len)
+            && let Some(sym) = unsafe { trampoline(c.ctx, c.lookup_fn, pc - c.base) }
+        {
+            matched = true;
+            push_bytes(buf, &mut pos, b" in `");
+            push_bytes(buf, &mut pos, unsafe {
+                core::slice::from_raw_parts(sym.name_ptr, sym.name_len)
+            });
+            push_bytes(buf, &mut pos, b"` (+0x");
+            push_hex(buf, &mut pos, (pc - c.base - sym.fn_offset) as u64);
+            push_bytes(buf, &mut pos, b")");
+            if sym.file_len > 0 {
+                push_bytes(buf, &mut pos, b" at ");
+                push_bytes(buf, &mut pos, unsafe {
+                    core::slice::from_raw_parts(sym.file_ptr, sym.file_len)
+                });
+                if sym.line > 0 {
+                    push_bytes(buf, &mut pos, b":");
+                    let mut tmp = [0u8; 10];
+                    let mut n = 0usize;
+                    let mut v = sym.line;
+                    while v != 0 {
+                        tmp[n] = b'0' + (v % 10) as u8;
+                        v /= 10;
+                        n += 1;
+                    }
+                    while n > 0 {
+                        n -= 1;
+                        if pos < buf.len() {
+                            buf[pos] = tmp[n];
+                            pos += 1;
+                        }
+                    }
+                }
+            }
+        }
+        if !matched {
+            push_bytes(buf, &mut pos, b" at 0x");
+            push_hex(buf, &mut pos, pc as u64);
+            push_bytes(buf, &mut pos, b" (outside JIT image)");
+        }
+        push_bytes(buf, &mut pos, b"\n");
+        if is_trap {
+            push_bytes(
+                buf,
+                &mut pos,
+                b"  note: hit trap instruction (integer overflow, division by zero, or unreachable)\n",
+            );
+        }
+        pos
+    }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct ExceptionRecord {
+        code: u32,
+        flags: u32,
+        record: *const ExceptionRecord,
+        address: usize,
+        num_params: u32,
+    }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct ExceptionPointers {
+        record: *const ExceptionRecord,
+        context: *const u8,
+    }
+
+    #[cfg(windows)]
+    unsafe extern "system" fn windows_veh_handler(ep: *const ExceptionPointers) -> i32 {
+        let c = ACTIVE_CRASH_CTX.with(|cell| cell.get());
+        if c.trampoline.is_none() || ep.is_null() {
+            return 0; // EXCEPTION_CONTINUE_SEARCH
+        }
+        let rec = unsafe { &*(*ep).record };
+        let (reason, is_trap): (&[u8], bool) = match rec.code {
+            0xC000_001D => (b"illegal instruction / trap", true),
+            0xC000_0005 => (b"access violation (segfault)", false),
+            0xC000_0094 => (b"integer division by zero", false),
+            0xC000_0095 => (b"integer overflow", false),
+            0xC000_00FD => (b"stack overflow", false),
+            0x8000_0003 => (b"breakpoint trap", true),
+            _ => return 0, // Let Rust/C++/debugger SEH handle non-fatal exceptions
+        };
+        let mut buf = [0u8; 512];
+        let len = unsafe { format_crash_msg(&mut buf, reason, rec.code, rec.address, is_trap, c) };
+        unsafe {
+            let stderr = GetStdHandle((-12i32) as u32);
+            let mut written: u32 = 0;
+            WriteFile(stderr, buf.as_ptr(), len as u32, &mut written, ptr::null_mut());
+            ExitProcess(rec.code);
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    struct SigAction {
+        sa_sigaction: usize,
+        sa_mask: u32,
+        sa_flags: i32,
+    }
+
+    #[cfg(target_os = "macos")]
+    #[repr(C)]
+    struct StackT {
+        ss_sp: *mut u8,
+        ss_size: usize,
+        ss_flags: i32,
+    }
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" {
+        fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
+        fn sigaltstack(ss: *const StackT, oss: *mut StackT) -> i32;
+        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+        fn _exit(status: i32) -> !;
+    }
+
+    #[cfg(target_os = "macos")]
+    static mut ALT_STACK: [u8; 65536] = [0u8; 65536];
+
+    #[cfg(target_os = "macos")]
+    unsafe extern "C" fn macos_sig_handler(sig: i32, _info: *const u8, uctx: *const u8) {
+        let c = ACTIVE_CRASH_CTX.with(|cell| cell.get());
+        let mut pc: usize = 0;
+        if !uctx.is_null() {
+            // 64-bit Darwin ucontext_t: uc_mcontext pointer is at byte offset 48.
+            let mctx = unsafe { *(uctx.add(48) as *const *const u8) };
+            if !mctx.is_null() {
+                #[cfg(target_arch = "aarch64")]
+                {
+                    // __darwin_mcontext64: __es (16B) + __ss (x[29], fp, lr, sp = 256B) -> pc at 272.
+                    pc = unsafe { *(mctx.add(272) as *const usize) };
+                }
+                #[cfg(target_arch = "x86_64")]
+                {
+                    // __darwin_mcontext64: __es (16B) + __ss (16 GPRs = 128B) -> rip at 144.
+                    pc = unsafe { *(mctx.add(144) as *const usize) };
+                }
+            }
+        }
+        let (reason, is_trap): (&[u8], bool) = match sig {
+            4 => (b"SIGILL (illegal instruction / trap)", true),
+            5 => (b"SIGTRAP (trap)", true),
+            8 => (b"SIGFPE (arithmetic exception)", false),
+            10 => (b"SIGBUS (bus error)", false),
+            11 => (b"SIGSEGV (segmentation fault)", false),
+            _ => (b"fatal signal", false),
+        };
+        let mut buf = [0u8; 512];
+        let len = unsafe { format_crash_msg(&mut buf, reason, sig as u32, pc, is_trap, c) };
+        unsafe {
+            let _ = write(2, buf.as_ptr(), len);
+            _exit(128 + sig);
+        }
+    }
+
+    fn install_os_crash_handler() {
+        if CRASH_HANDLER_INSTALLED.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            return;
+        }
+        #[cfg(windows)]
+        unsafe {
+            AddVectoredExceptionHandler(1, windows_veh_handler);
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            let ss = StackT {
+                ss_sp: core::ptr::addr_of_mut!(ALT_STACK) as *mut u8,
+                ss_size: 65536,
+                ss_flags: 0,
+            };
+            let _ = sigaltstack(&ss, ptr::null_mut());
+            // SA_ONSTACK (0x0001) | SA_SIGINFO (0x0040)
+            let act = SigAction {
+                sa_sigaction: macos_sig_handler as *const () as usize,
+                sa_mask: 0,
+                sa_flags: 0x0041,
+            };
+            for sig in [4, 5, 8, 10, 11] {
+                let _ = sigaction(sig, &act, ptr::null_mut());
+            }
         }
     }
 

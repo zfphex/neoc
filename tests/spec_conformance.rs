@@ -8372,6 +8372,61 @@ fn main() -> i32:
     assert_eq!(res, 7);
 }
 
+#[test]
+fn test_loop_noncopy_struct_reassign_no_slot_alias() {
+    let src = r#"
+struct Holder:
+    num: u64 = 0
+    v: Vec[f32]
+
+fn mk_holder(n: u64, val: f32) -> (Holder, u64):
+    mut v = Vec[f32]()
+    v.resize(n, val)
+    return Holder(num: n, v: own v), n
+
+fn main() -> i32:
+    # 1. Reassign from loop-local variable inside conditional
+    mut h = Holder(num: 0, v: Vec[f32]())
+    mut i: u64 = 0
+    loop i < 4:
+        mut c = Vec[f32]()
+        c.resize(10 + i, (i as f32) + 1.0)
+        tmp = Holder(num: 10 + i, v: own c)
+        if true:
+            h = tmp
+        if h.num != 10 + i || h.v.len() != 10 + i || h.v[0] != (i as f32) + 1.0:
+            return 1
+        i += 1
+
+    # 2. Reassign directly from struct literal inside loop
+    mut h2 = Holder(num: 0, v: Vec[f32]())
+    mut j: u64 = 0
+    loop j < 4:
+        mut c = Vec[f32]()
+        c.resize(6 + j, 2.5)
+        h2 = Holder(num: 6 + j, v: own c)
+        if h2.num != 6 + j || h2.v.len() != 6 + j || h2.v[0] != 2.5:
+            return 2
+        j += 1
+
+    # 3. Reassign via MultiAssign inside loop
+    mut h3 = Holder(num: 0, v: Vec[f32]())
+    mut tag: u64 = 0
+    mut k: u64 = 0
+    loop k < 4:
+        h3, tag = mk_holder(4 + k, 3.0)
+        if tag != 4 + k || h3.v.len() != 4 + k || h3.v[0] != 3.0:
+            return 3
+        k += 1
+
+    return 0
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("loop non-copy struct reassign"),
+        0
+    );
+}
+
 
 
 

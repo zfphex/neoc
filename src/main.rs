@@ -194,6 +194,7 @@ fn main() {
     });
 
     if matches!(cmd, "run" | "test" | "bench") {
+        opts.require_externs = true;
         for dll in &load_libs {
             if let Err(e) = neort::load_dynamic_library(dll) {
                 eprintln!("error: {e}");
@@ -237,6 +238,7 @@ fn main() {
                 eprintln!("jit error: {e}");
                 process::exit(1);
             });
+            let _crash_guard = prog.install_crash_guard(&jit);
             let code = jit.call_i32(entry);
             process::exit(code);
         }

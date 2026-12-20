@@ -1878,16 +1878,32 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.lower_block_local_init(lid, dst_ty, elem, len, *value, is_new, None);
                     return None;
                 }
-                let copy_agg = *op == AssignOp::Assign
+                let is_agg_assign = *op == AssignOp::Assign
                     && !self.typed.is_scalar_ir(self.index, dst_ty)
-                    && self.tmeta(dst_ty).is_copy;
-                let copy_agg = copy_agg
                     && !(is_new
                         && matches!(
                             self.typed.call_targets[value.0 as usize],
                             ResolvedCall::BlockSplat { .. }
                         ));
-                let dst_slot_p = if copy_agg {
+                let copy_agg = is_agg_assign && self.tmeta(dst_ty).is_copy;
+                let mut rhs_root = *value;
+                while let ExprKind::Paren(e) | ExprKind::Field(e, _) =
+                    &self.ast.exprs[rhs_root.0 as usize].kind
+                {
+                    rhs_root = *e;
+                }
+                let src_is_mut = matches!(
+                    self.typed.expr_locals[rhs_root.0 as usize],
+                    Some(slid) if self.typed.locals[slid.0 as usize].is_mut
+                );
+                let owned_noncopy_agg = is_agg_assign
+                    && !self.tmeta(dst_ty).is_copy
+                    && (self.typed.locals[lid.0 as usize].is_mut || src_is_mut)
+                    && !self.typed.locals[lid.0 as usize].is_borrowed();
+                // Copy aggregates always copy into their dedicated slot; mutable owned
+                // non-Copy aggregates allocate a dedicated slot on init (`is_new`) and
+                // drop-then-copy on reassignment so they never alias loop-reused temp slots.
+                let dst_slot_p = if copy_agg || (owned_noncopy_agg && is_new) {
                     let (sz, al) = {
                         let dm = self.tmeta(dst_ty);
                         (dm.size, dm.align.max(1))
@@ -1946,32 +1962,41 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         self.const_int_expr(*value),
                     )
                 };
+                let mut stored_val = new_val;
                 if !is_new && *op == AssignOp::Assign && !self.tmeta(dst_ty).is_copy {
-                    if self.typed.locals[lid.0 as usize].is_borrowed()
-                        && !self.typed.is_scalar_ir(self.index, dst_ty)
-                    {
-                        // Reassigning a `with mut` alias or `mut` aggregate parameter:
-                        // drop old value and overwrite the original storage in-place.
+                    let is_borrowed_agg = self.typed.locals[lid.0 as usize].is_borrowed()
+                        && !self.typed.is_scalar_ir(self.index, dst_ty);
+                    if is_borrowed_agg || owned_noncopy_agg {
                         let old_ptr = self.local_vals[lid.0 as usize];
-                        self.emit_drop_value(old_ptr, dst_ty);
-                        let sz = self.tmeta(dst_ty).size;
-                        if new_val != old_ptr && new_val != ValueId::NONE && sz > 0 {
-                            self.ir.push_inst(
-                                self.cur_bb,
-                                IrType::Void,
-                                Op::Memcpy {
-                                    dst: old_ptr,
-                                    src: new_val,
-                                    size: sz,
-                                },
-                            );
+                        if new_val != old_ptr {
+                            if is_borrowed_agg {
+                                self.emit_drop_value(old_ptr, dst_ty);
+                            } else {
+                                self.emit_drop_local(lid);
+                            }
+                            let sz = self.tmeta(dst_ty).size;
+                            if new_val != ValueId::NONE && sz > 0 {
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Void,
+                                    Op::Memcpy {
+                                        dst: old_ptr,
+                                        src: new_val,
+                                        size: sz,
+                                    },
+                                );
+                            }
                         }
-                        return None;
+                        if is_borrowed_agg {
+                            return None;
+                        }
+                        stored_val = old_ptr;
+                    } else {
+                        // Drop the previous live value before overwriting it.
+                        self.emit_drop_local(lid);
                     }
-                    // Drop the previous live value before overwriting it.
-                    self.emit_drop_local(lid);
                 }
-                self.local_vals[lid.0 as usize] = new_val;
+                self.local_vals[lid.0 as usize] = stored_val;
                 self.local_live[lid.0 as usize] = true;
                 if is_new {
                     self.register_local_drop(lid);
@@ -2116,10 +2141,55 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let dst_ty = self.typed.locals[idx].ty;
                         let is_new = self.local_vals[idx] == ValueId::NONE;
                         let v = self.coerce_value(v, dst_ty);
-                        if !is_new && !self.tmeta(dst_ty).is_copy {
+                        let is_owned_noncopy_agg = !self.tmeta(dst_ty).is_copy
+                            && !self.typed.is_scalar_ir(self.index, dst_ty)
+                            && self.typed.locals[idx].is_mut
+                            && !self.typed.locals[idx].is_borrowed();
+                        let mut stored = v;
+                        if is_owned_noncopy_agg {
+                            let (sz, al) = {
+                                let dm = self.tmeta(dst_ty);
+                                (dm.size, dm.align.max(1))
+                            };
+                            if is_new {
+                                let slot = self.ir.new_slot(sz.max(1), al);
+                                let dp =
+                                    self.ir
+                                        .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                                if v != dp && v != ValueId::NONE && sz > 0 {
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Void,
+                                        Op::Memcpy {
+                                            dst: dp,
+                                            src: v,
+                                            size: sz,
+                                        },
+                                    );
+                                }
+                                stored = dp;
+                            } else {
+                                let old_ptr = self.local_vals[idx];
+                                if v != old_ptr {
+                                    self.emit_drop_local(lid);
+                                    if v != ValueId::NONE && sz > 0 {
+                                        self.ir.push_inst(
+                                            self.cur_bb,
+                                            IrType::Void,
+                                            Op::Memcpy {
+                                                dst: old_ptr,
+                                                src: v,
+                                                size: sz,
+                                            },
+                                        );
+                                    }
+                                }
+                                stored = old_ptr;
+                            }
+                        } else if !is_new && !self.tmeta(dst_ty).is_copy {
                             self.emit_drop_local(lid);
                         }
-                        self.local_vals[idx] = v;
+                        self.local_vals[idx] = stored;
                         self.local_live[idx] = true;
                         if is_new {
                             self.register_local_drop(lid);
@@ -2160,6 +2230,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 } else {
                     Vec::new()
                 };
+                let mut val_root = *value;
+                while let ExprKind::Paren(e) | ExprKind::Field(e, _) =
+                    &self.ast.exprs[val_root.0 as usize].kind
+                {
+                    val_root = *e;
+                }
+                let src_is_mut = matches!(
+                    self.typed.expr_locals[val_root.0 as usize],
+                    Some(slid) if self.typed.locals[slid.0 as usize].is_mut
+                );
                 let tstart = targets.start as usize;
                 let tlen = targets.len as usize;
                 for i in 0..tlen {
@@ -2180,7 +2260,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         _ => continue,
                     };
                     let fval = self.load_field_val(val_ptr, foff as i32, fty);
-                    let v = if val_is_copy && !self.typed.is_scalar_ir(self.index, fty) {
+                    let v = if (val_is_copy
+                        || src_is_mut
+                        || self.typed.locals[lid.0 as usize].is_mut)
+                        && !self.typed.is_scalar_ir(self.index, fty)
+                    {
                         let (sz, al) = {
                             let fm = self.tmeta(fty);
                             (fm.size, fm.align.max(1))

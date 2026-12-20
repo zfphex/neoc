@@ -203,7 +203,8 @@ fn precompile_inline_irs(
 }
 
 /// Emits a zero-frame tail-branch trampoline stub for an `extern:` function in JIT mode.
-fn emit_jit_extern_trampoline(arch: TargetArch, sym_name: &str, buf: &mut CodeBuf) {
+/// Returns `true` if `sym_name` resolved, `false` if unresolved.
+fn emit_jit_extern_trampoline(arch: TargetArch, sym_name: &str, buf: &mut CodeBuf) -> bool {
     buf.clear();
     if let Some(addr) = crate::runtime::resolve_extern_symbol(sym_name) {
         match arch {
@@ -218,11 +219,13 @@ fn emit_jit_extern_trampoline(arch: TargetArch, sym_name: &str, buf: &mut CodeBu
                 e.jmp_reg(X64Gpr::R11);
             }
         }
+        true
     } else {
         match arch {
             TargetArch::AArch64 => Arm64Enc::new(buf).brk(0xFFF0),
             TargetArch::X86_64 => X64Enc::new(buf).ud2(),
         }
+        false
     }
 }
 
@@ -290,6 +293,36 @@ pub struct CompiledProgram {
     pub total_spills: usize,
     pub timings: CompileTimings,
     pub diags: DiagBag,
+}
+
+impl CompiledProgram {
+    /// Registers this compiled JIT image with the OS crash handler (Windows VEH / macOS signals).
+    pub fn install_crash_guard(&self, jit: &JitMemory) -> crate::link::jit::CrashGuard<'_> {
+        fn lookup(prog: &CompiledProgram, rel_pc: usize) -> Option<crate::link::jit::CrashSym<'_>> {
+            let mut best_fi: Option<usize> = None;
+            let mut best_off: usize = 0;
+            for (fi, &off) in prog.linked.fn_offsets.iter().enumerate() {
+                if off <= rel_pc && (best_fi.is_none() || off >= best_off) {
+                    best_fi = Some(fi);
+                    best_off = off;
+                }
+            }
+            let fi = best_fi?;
+            let sig = prog.index.fns.get(fi)?;
+            let name = prog.index.interner.resolve(sig.name);
+            let (file, line) = match prog.sources.line_col(sig.header_span) {
+                Some((sf, lc)) => (sf, lc.line),
+                None => ("", 0),
+            };
+            Some(crate::link::jit::CrashSym {
+                name,
+                file,
+                line,
+                fn_offset: best_off,
+            })
+        }
+        crate::link::jit::CrashGuard::install(jit.base_addr(), jit.code_len(), self, lookup)
+    }
 }
 
 /// Resolves `@fn#<id>` placeholders emitted by `Arm64Enc` / `X64Enc` into function names.
@@ -665,7 +698,8 @@ fn compile_parallel_chunks(
     let next_ref = &next_fn;
     let inline_irs_ref = &inline_irs;
 
-    let worker_outputs: Vec<(WorkerCodeChunk, DiagBag, [Duration; 6])> = std::thread::scope(|s| {
+    let worker_outputs: Vec<(WorkerCodeChunk, DiagBag, [Duration; 6], Vec<usize>)> =
+        std::thread::scope(|s| {
         let handles: Vec<_> = (0..workers)
             .map(|w| {
                 s.spawn(move || {
@@ -683,6 +717,7 @@ fn compile_parallel_chunks(
                     };
                     let mut worker_thunks: Vec<IrFunc> = Vec::new();
                     let mut w_diags = DiagBag::new();
+                    let mut unresolved_externs: Vec<usize> = Vec::new();
                     let mut sub = [Duration::ZERO; 6];
                     let sample_worker = w == 0;
 
@@ -723,11 +758,14 @@ fn compile_parallel_chunks(
                                 chunk.fn_offsets.push((fi, chunk.code.len()));
                                 if !opts.aot {
                                     let sym_name = index_ref.interner.resolve(sig.name);
-                                    emit_jit_extern_trampoline(
+                                    if !emit_jit_extern_trampoline(
                                         opts.target,
                                         sym_name,
                                         &mut scratch.code,
-                                    );
+                                    ) && opts.require_externs
+                                    {
+                                        unresolved_externs.push(fi);
+                                    }
                                     chunk.code.extend_from_slice(scratch.code.bytes());
                                 }
                                 continue;
@@ -990,7 +1028,7 @@ fn compile_parallel_chunks(
                         }
                     }
 
-                    (chunk, w_diags, sub)
+                    (chunk, w_diags, sub, unresolved_externs)
                 })
             })
             .collect();
@@ -999,11 +1037,31 @@ fn compile_parallel_chunks(
 
     let mut chunks = Vec::with_capacity(worker_outputs.len());
     let mut total_spills = 0usize;
+    let mut unresolved_externs: Vec<usize> = Vec::new();
     let p15_sub = worker_outputs.first().map(|x| x.2).unwrap_or_default();
-    for (c, wd, _) in worker_outputs {
+    for (c, wd, _, uext) in worker_outputs {
         diags.extend(wd);
         total_spills += c.total_spills;
+        unresolved_externs.extend(uext);
         chunks.push(c);
+    }
+    if !unresolved_externs.is_empty() {
+        for fi in unresolved_externs {
+            let fid = fi as u32;
+            let reachable = index.entry_fn.map(|e| e.0) == Some(fid)
+                || chunks.iter().any(|c| c.relocs.iter().any(|r| r.1 == fid));
+            if reachable {
+                let sig = &index.fns[fi];
+                let sym_name = index.interner.resolve(sig.name);
+                diags.error(
+                    sig.header_span,
+                    "link",
+                    format!(
+                        "unresolved extern symbol `{sym_name}` (pass `--load=<lib>` or check the exported name)"
+                    ),
+                );
+            }
+        }
     }
     let pass15_codegen = t_cg.elapsed();
     if diags.has_errors() {
@@ -1068,6 +1126,7 @@ fn compile_source_single(
     let mut total_spills = 0usize;
     let num_user_fns = index.fns.len() as u32;
     let mut extra_funcs: Vec<IrFunc> = Vec::new();
+    let mut unresolved_externs: Vec<usize> = Vec::new();
     let inline_irs = precompile_inline_irs(&index, &[src], opts, &mut rodata, true);
 
     for fi in 0..index.fns.len() {
@@ -1087,7 +1146,11 @@ fn compile_source_single(
             let mut ext_buf = CodeBuf::new();
             if !opts.aot {
                 let sym_name = index.interner.resolve(index.fns[fi].name);
-                emit_jit_extern_trampoline(opts.target, sym_name, &mut ext_buf);
+                if !emit_jit_extern_trampoline(opts.target, sym_name, &mut ext_buf)
+                    && opts.require_externs
+                {
+                    unresolved_externs.push(fi);
+                }
             }
             fn_bufs.push(ext_buf);
             if keep_ir {
@@ -1320,6 +1383,24 @@ fn compile_source_single(
 
     let t_link = Instant::now();
     strip_unreachable_fns(&index, &mut fn_bufs, opts.test_mode, opts.bench_mode);
+    if !unresolved_externs.is_empty() {
+        for fi in unresolved_externs {
+            if !fn_bufs[fi].bytes().is_empty() {
+                let sig = &index.fns[fi];
+                let sym_name = index.interner.resolve(sig.name);
+                diags.error(
+                    sig.header_span,
+                    "link",
+                    format!(
+                        "unresolved extern symbol `{sym_name}` (pass `--load=<lib>` or check the exported name)"
+                    ),
+                );
+            }
+        }
+        if diags.has_errors() {
+            return Err(CompileError::new(sources, diags));
+        }
+    }
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
     let extern_fn_names: Vec<Option<String>> = index
         .fns
@@ -1405,6 +1486,7 @@ pub fn run_jit_i32(src: &str, opts: CompileOptions) -> Result<i32, String> {
         .entry_offset
         .ok_or_else(|| "no `main` function found".to_string())?;
     let jit = JitMemory::from_code(&compiled.linked.code)?;
+    let _guard = compiled.install_crash_guard(&jit);
     Ok(jit.call_i32(entry))
 }
 
@@ -1416,6 +1498,7 @@ pub fn run_jit_i64(src: &str, opts: CompileOptions) -> Result<i64, String> {
         .entry_offset
         .ok_or_else(|| "no `main` function found".to_string())?;
     let jit = JitMemory::from_code(&compiled.linked.code)?;
+    let _guard = compiled.install_crash_guard(&jit);
     Ok(jit.call_i64(entry))
 }
 
@@ -1466,6 +1549,7 @@ pub fn run_compiled_tests_filtered(
         });
     }
     let jit = JitMemory::from_code(&prog.linked.code)?;
+    let _guard = prog.install_crash_guard(&jit);
     let mut results = Vec::with_capacity(prog.index.test_fns.len());
     for (fid, tname) in &prog.index.test_fns {
         if let Some(f) = fn_filter {
@@ -1562,6 +1646,7 @@ pub fn run_compiled_benches(
         });
     }
     let jit = JitMemory::from_code(&prog.linked.code)?;
+    let _guard = prog.install_crash_guard(&jit);
     let mut results = Vec::with_capacity(prog.index.bench_fns.len());
     for (fid, bname) in &prog.index.bench_fns {
         let fn_name = prog
@@ -1917,6 +2002,7 @@ fn compile_multi_files(
     let mut total_spills = 0usize;
     let num_user_fns = index.fns.len() as u32;
     let mut extra_funcs: Vec<IrFunc> = Vec::new();
+    let mut unresolved_externs: Vec<usize> = Vec::new();
     let inline_irs = precompile_inline_irs(&index, &file_srcs, opts, &mut rodata, true);
 
     for fi in 0..index.fns.len() {
@@ -1937,7 +2023,11 @@ fn compile_multi_files(
             let mut ext_buf = CodeBuf::new();
             if !opts.aot {
                 let sym_name = index.interner.resolve(index.fns[fi].name);
-                emit_jit_extern_trampoline(opts.target, sym_name, &mut ext_buf);
+                if !emit_jit_extern_trampoline(opts.target, sym_name, &mut ext_buf)
+                    && opts.require_externs
+                {
+                    unresolved_externs.push(fi);
+                }
             }
             fn_bufs.push(ext_buf);
             continue;
@@ -2060,6 +2150,24 @@ fn compile_multi_files(
 
     let t_link = Instant::now();
     strip_unreachable_fns(&index, &mut fn_bufs, opts.test_mode, opts.bench_mode);
+    if !unresolved_externs.is_empty() {
+        for fi in unresolved_externs {
+            if !fn_bufs[fi].bytes().is_empty() {
+                let sig = &index.fns[fi];
+                let sym_name = index.interner.resolve(sig.name);
+                diags.error(
+                    sig.header_span,
+                    "link",
+                    format!(
+                        "unresolved extern symbol `{sym_name}` (pass `--load=<lib>` or check the exported name)"
+                    ),
+                );
+            }
+        }
+        if diags.has_errors() {
+            return Err(CompileError::new(sources, diags));
+        }
+    }
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
     let extern_fn_names: Vec<Option<String>> = index
         .fns

@@ -252,6 +252,8 @@ pub struct CompileOptions {
     pub emit_asm: bool,
     /// When `true`, records tagged lowering telemetry (`FnLoweringReport`) during codegen.
     pub inspect: bool,
+    /// When `true`, unresolved reachable `extern:` symbols fail compilation in JIT mode.
+    pub require_externs: bool,
     /// Target hardware SIMD vector width in bytes (`16`, `32`, or `64`).
     /// Drives `TARGET_SIMD_BYTES`, `simd_registers(T)`, and AVX2/NEON vector lowering.
     pub target_simd_bytes: u32,
@@ -283,6 +285,7 @@ impl Default for CompileOptions {
             bench_mode: false,
             emit_asm: false,
             inspect: false,
+            require_externs: false,
             target_simd_bytes: target.default_simd_bytes(),
         }
     }
