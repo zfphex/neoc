@@ -8,9 +8,89 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::process;
+#[cfg(all(windows, target_arch = "x86_64"))]
+use std::sync::atomic::{AtomicU8, Ordering};
+#[cfg(all(windows, target_arch = "x86_64"))]
+use std::sync::OnceLock;
 
 const FOOTER_SIZE: usize = 28;
 const MAGIC: &[u8; 4] = b"NEO2";
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+struct LazyTable {
+    libs: Vec<String>,
+    slots: Vec<(String, *mut usize)>,
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe impl Send for LazyTable {}
+#[cfg(all(windows, target_arch = "x86_64"))]
+unsafe impl Sync for LazyTable {}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+static LAZY_TABLE: OnceLock<LazyTable> = OnceLock::new();
+#[cfg(all(windows, target_arch = "x86_64"))]
+static LAZY_STATE: AtomicU8 = AtomicU8::new(0); // 0=unloaded, 1=loading, 2=loaded
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+extern "C" fn lazy_resolve_import(idx: u32) -> usize {
+    let table = LAZY_TABLE.get().expect("neort_stub: missing lazy table");
+    if LAZY_STATE.load(Ordering::Acquire) != 2 {
+        if LAZY_STATE
+            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            for lib in &table.libs {
+                if let Err(e) = neort::load_dynamic_library(lib) {
+                    eprintln!("neort_stub: {e}");
+                    process::exit(1);
+                }
+            }
+            for (name, slot_ptr) in &table.slots {
+                let addr = neort::resolve_extern_symbol(name).unwrap_or_else(|| {
+                    eprintln!("neort_stub: unresolved runtime symbol `{name}`");
+                    process::exit(1);
+                });
+                unsafe { std::ptr::write_volatile(*slot_ptr, addr) };
+            }
+            LAZY_STATE.store(2, Ordering::Release);
+        } else {
+            while LAZY_STATE.load(Ordering::Acquire) != 2 {
+                std::hint::spin_loop();
+            }
+        }
+    }
+    unsafe { std::ptr::read_volatile(table.slots[idx as usize].1) }
+}
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+const COMMON_RESOLVER: [u8; 110] = [
+    0x48, 0x81, 0xEC, 0x88, 0x00, 0x00, 0x00, // sub rsp, 0x88
+    0x48, 0x89, 0x4C, 0x24, 0x20,             // mov [rsp+0x20], rcx
+    0x48, 0x89, 0x54, 0x24, 0x28,             // mov [rsp+0x28], rdx
+    0x4C, 0x89, 0x44, 0x24, 0x30,             // mov [rsp+0x30], r8
+    0x4C, 0x89, 0x4C, 0x24, 0x38,             // mov [rsp+0x38], r9
+    0x0F, 0x29, 0x44, 0x24, 0x40,             // movaps [rsp+0x40], xmm0
+    0x0F, 0x29, 0x4C, 0x24, 0x50,             // movaps [rsp+0x50], xmm1
+    0x0F, 0x29, 0x54, 0x24, 0x60,             // movaps [rsp+0x60], xmm2
+    0x0F, 0x29, 0x5C, 0x24, 0x70,             // movaps [rsp+0x70], xmm3
+    0x89, 0xC1,                               // mov ecx, eax
+    0x48, 0xB8, 0, 0, 0, 0, 0, 0, 0, 0,       // mov rax, imm64 (patched at offset 51)
+    0xFF, 0xD0,                               // call rax
+    0x0F, 0x28, 0x5C, 0x24, 0x70,             // movaps xmm3, [rsp+0x70]
+    0x0F, 0x28, 0x54, 0x24, 0x60,             // movaps xmm2, [rsp+0x60]
+    0x0F, 0x28, 0x4C, 0x24, 0x50,             // movaps xmm1, [rsp+0x50]
+    0x0F, 0x28, 0x44, 0x24, 0x40,             // movaps xmm0, [rsp+0x40]
+    0x4C, 0x8B, 0x4C, 0x24, 0x38,             // mov r9, [rsp+0x38]
+    0x4C, 0x8B, 0x44, 0x24, 0x30,             // mov r8, [rsp+0x30]
+    0x48, 0x8B, 0x54, 0x24, 0x28,             // mov rdx, [rsp+0x28]
+    0x48, 0x8B, 0x4C, 0x24, 0x20,             // mov rcx, [rsp+0x20]
+    0x48, 0x81, 0xC4, 0x88, 0x00, 0x00, 0x00, // add rsp, 0x88
+    0xFF, 0xE0,                               // jmp rax
+];
+
+#[cfg(all(windows, target_arch = "x86_64"))]
+const COMMON_RESOLVER_IMM_OFF: usize = 51;
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -77,7 +157,22 @@ fn main() {
     }
 
     let code_aligned = (code_len + 7) & !7;
-    let total_exec = (code_aligned + import_count * 8).max(4096);
+    // Reserve space for optional lazy-PLT trampolines on Win64 + page-aligned RW GOT.
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let (rx_size, got_base_off, total_exec) = if lib_count > 0 {
+        let tramp_cap = COMMON_RESOLVER.len() + import_count * 10;
+        let rx = ((code_aligned + tramp_cap + 4095) & !4095).max(4096);
+        let got_size = ((import_count * 8 + 4095) & !4095).max(4096);
+        (rx, rx, rx + got_size)
+    } else {
+        let tot = (code_aligned + import_count * 8).max(4096);
+        (tot, code_aligned, tot)
+    };
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    let (rx_size, got_base_off, total_exec) = {
+        let tot = (code_aligned + import_count * 8).max(4096);
+        (tot, code_aligned, tot)
+    };
 
     #[cfg(windows)]
     let mem = {
@@ -111,7 +206,7 @@ fn main() {
         process::exit(1);
     });
 
-    let code_buf = unsafe { std::slice::from_raw_parts_mut(mem, code_aligned + import_count * 8) };
+    let code_buf = unsafe { std::slice::from_raw_parts_mut(mem, total_exec) };
     file.read_exact(&mut code_buf[..code_len]).unwrap_or_else(|e| {
         eprintln!("neort_stub: failed to read code section: {e}");
         process::exit(1);
@@ -125,6 +220,7 @@ fn main() {
     });
 
     let mut pos = 0usize;
+    let mut lib_paths = Vec::with_capacity(lib_count);
     for _ in 0..lib_count {
         if pos + 2 > imp_bytes.len() {
             eprintln!("neort_stub: truncated loaded library table");
@@ -138,11 +234,31 @@ fn main() {
         }
         let lib_path = std::str::from_utf8(&imp_bytes[pos..pos + path_len]).unwrap_or("");
         pos += path_len;
+        lib_paths.push(lib_path.to_string());
+    }
+
+    #[cfg(not(all(windows, target_arch = "x86_64")))]
+    for lib_path in &lib_paths {
         if let Err(e) = neort::load_dynamic_library(lib_path) {
             eprintln!("neort_stub: {e}");
             process::exit(1);
         }
     }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    let (mut libs_loaded_eagerly, mut lazy_slots, mut next_tramp_off) = {
+        let mut next = code_aligned;
+        if lib_count > 0 {
+            code_buf[code_aligned..code_aligned + COMMON_RESOLVER.len()]
+                .copy_from_slice(&COMMON_RESOLVER);
+            let imm_off = code_aligned + COMMON_RESOLVER_IMM_OFF;
+            code_buf[imm_off..imm_off + 8]
+                .copy_from_slice(&(lazy_resolve_import as *const () as usize as u64).to_le_bytes());
+            next = code_aligned + COMMON_RESOLVER.len();
+        }
+        (false, Vec::<(String, *mut usize)>::new(), next)
+    };
+
     for i in 0..import_count {
         if pos + 6 > imp_bytes.len() {
             eprintln!("neort_stub: truncated import table");
@@ -160,12 +276,55 @@ fn main() {
         let name = std::str::from_utf8(&imp_bytes[pos..pos + name_len]).unwrap_or("");
         pos += name_len;
 
-        let addr = neort::resolve_extern_symbol(name).unwrap_or_else(|| {
-            eprintln!("neort_stub: unresolved runtime symbol `{name}`");
-            process::exit(1);
-        });
+        let slot_off = got_base_off + i * 8;
+        let addr = match neort::resolve_extern_symbol(name) {
+            Some(a) => a,
+            None => {
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                {
+                    if !is_data_got && lib_count > 0 && !libs_loaded_eagerly {
+                        let lazy_idx = lazy_slots.len() as u32;
+                        let entry_off = next_tramp_off;
+                        code_buf[entry_off] = 0xB8; // mov eax, imm32
+                        code_buf[entry_off + 1..entry_off + 5].copy_from_slice(&lazy_idx.to_le_bytes());
+                        code_buf[entry_off + 5] = 0xE9; // jmp rel32
+                        let rel = (code_aligned as i64 - (entry_off as i64 + 10)) as i32;
+                        code_buf[entry_off + 6..entry_off + 10].copy_from_slice(&rel.to_le_bytes());
+                        next_tramp_off += 10;
+                        let slot_ptr = unsafe { mem.add(slot_off) as *mut usize };
+                        lazy_slots.push((name.to_string(), slot_ptr));
+                        unsafe { mem.add(entry_off) as usize }
+                    } else {
+                        if !libs_loaded_eagerly {
+                            libs_loaded_eagerly = true;
+                            for lib_path in &lib_paths {
+                                if let Err(e) = neort::load_dynamic_library(lib_path) {
+                                    eprintln!("neort_stub: {e}");
+                                    process::exit(1);
+                                }
+                            }
+                            for (lazy_name, lazy_slot) in lazy_slots.drain(..) {
+                                let resolved = neort::resolve_extern_symbol(&lazy_name).unwrap_or_else(|| {
+                                    eprintln!("neort_stub: unresolved runtime symbol `{lazy_name}`");
+                                    process::exit(1);
+                                });
+                                unsafe { std::ptr::write(lazy_slot, resolved) };
+                            }
+                        }
+                        neort::resolve_extern_symbol(name).unwrap_or_else(|| {
+                            eprintln!("neort_stub: unresolved runtime symbol `{name}`");
+                            process::exit(1);
+                        })
+                    }
+                }
+                #[cfg(not(all(windows, target_arch = "x86_64")))]
+                {
+                    eprintln!("neort_stub: unresolved runtime symbol `{name}`");
+                    process::exit(1);
+                }
+            }
+        };
 
-        let slot_off = code_aligned + i * 8;
         code_buf[slot_off..slot_off + 8].copy_from_slice(&(addr as u64).to_le_bytes());
 
         #[cfg(target_arch = "x86_64")]
@@ -210,11 +369,16 @@ fn main() {
         }
     }
 
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    if !lazy_slots.is_empty() {
+        let _ = LAZY_TABLE.set(LazyTable { libs: lib_paths, slots: lazy_slots });
+    }
+
     #[cfg(windows)]
     {
         const PAGE_EXECUTE_READ: u32 = 0x20;
         let mut old_prot = 0u32;
-        if unsafe { VirtualProtect(mem, total_exec, PAGE_EXECUTE_READ, &mut old_prot) } == 0 {
+        if unsafe { VirtualProtect(mem, rx_size, PAGE_EXECUTE_READ, &mut old_prot) } == 0 {
             eprintln!("neort_stub: VirtualProtect RX failed");
             process::exit(1);
         }

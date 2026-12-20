@@ -592,6 +592,7 @@ struct Ui:
     font_renderer: FontRenderer
     has_font: bool = false
     owns_font: bool = false
+    font_attempted: bool = false
     debug_damage: bool = false
     font_config: FontConfig = FontConfig(..default)
 
@@ -646,7 +647,6 @@ fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         font_renderer: font_renderer_empty(),
         ..default
     )
-    ui.load_system_font()
     if ui.window.handle != (0 as Ptr[u8]):
         begin_frame_from_window(ui)
     return ui
@@ -660,6 +660,7 @@ fn Ui.headless(win_w: i32, win_h: i32) -> Ui:
     return Ui.from_window(Window(handle: 0 as Ptr[u8]), win_w, win_h)
 
 fn Ui.set_font(mut ui: Ui, f: Font):
+    ui.font_attempted = true
     if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
         font_destroy(ui.font_renderer.font)
     clear_tw_cache(ui)
@@ -677,6 +678,7 @@ fn Ui.load_font(mut ui: Ui, path: str) -> bool:
     f = font_load(path)
     if !font_is_valid(f):
         return false
+    ui.font_attempted = true
     if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
         font_destroy(ui.font_renderer.font)
     clear_tw_cache(ui)
@@ -687,6 +689,7 @@ fn Ui.load_font(mut ui: Ui, path: str) -> bool:
     return true
 
 fn Ui.load_system_font(mut ui: Ui) -> bool:
+    ui.font_attempted = true
     f = font_load_default_system()
     if !font_is_valid(f):
         return false
@@ -748,6 +751,8 @@ fn measure_text_width_h(mut ui: Ui, txt: str, px_size: f32, sh: u64) -> f32:
     return w
 
 fn Ui.measure_text_width(mut ui: Ui, txt: str, px_size: f32) -> f32:
+    if !ui.font_attempted:
+        _ = ui.load_system_font()
     if !ui.has_font || (txt.len() as i32) <= 0:
         return 0.0
     return measure_text_width_h(ui, txt, px_size, txt.hash())
@@ -1023,6 +1028,8 @@ fn push_text_px_wh(
     sh_hint: u64,
 ):
     tlen = txt.len() as i32
+    if !ui.font_attempted:
+        _ = ui.load_system_font()
     if !ui.has_font || tlen <= 0 || color_alpha(color) == 0 || px_size <= 0.0:
         return
     c = current_clip(ui)
@@ -2276,6 +2283,8 @@ fn Ui.text(mut ui: Ui, txt: str) -> State:
     fh = style.fill_h || style.fill_wh
     al_x = anchor_x(style.align)
     al_y = anchor_y(style.align)
+    if !ui.font_attempted:
+        _ = ui.load_system_font()
     th = ui.measure_text_height(eff_px)
 
     mut has_nl = false
@@ -2482,6 +2491,8 @@ fn Ui.text_input(
     push_rect(ui, b.x as f32, b.y as f32, b.w as f32, b.h as f32, bg, style.rad as f32, bt, bcol, style.border_sides, style.depth)
 
     eff_px = select(style.font_size > 0.0, style.font_size, ui.font_config.base_size)
+    if !ui.font_attempted:
+        _ = ui.load_system_font()
     lh = ui.measure_text_height(eff_px)
     inner_b = Rect(
         x: b.x + style.padlr,

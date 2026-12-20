@@ -2,7 +2,7 @@
 
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
 
 use crate::{pack_xy, Rect, ScrollEvent, ScrollPhase, SharedState};
 
@@ -61,7 +61,6 @@ const DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2: *mut c_void = (-4isize) as *mu
 const SRCCOPY: u32 = 0x00CC_0020;
 const DIB_RGB_COLORS: u32 = 0;
 const BI_RGB: u32 = 0;
-const COINIT_MULTITHREADED: u32 = 0x0;
 const S_OK: i32 = 0;
 const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
 const CF_HDROP: u16 = 15;
@@ -227,8 +226,6 @@ unsafe extern "system" {
 
 #[link(name = "ole32")]
 unsafe extern "system" {
-    fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
-    fn CoUninitialize();
     fn OleInitialize(reserved: *mut c_void) -> i32;
     fn OleUninitialize();
     fn RegisterDragDrop(hwnd: Hwnd, drop_target: *mut c_void) -> i32;
@@ -255,6 +252,7 @@ unsafe extern "system" {
 static MAIN_THREAD_ID: AtomicU32 = AtomicU32::new(0);
 static COORD_HWND: AtomicIsize = AtomicIsize::new(0);
 static EXIT_CODE: AtomicI32 = AtomicI32::new(0);
+static OLE_INITIALIZED: AtomicBool = AtomicBool::new(false);
 
 const CLASS_NAME: [u16; 12] = [
     b'N' as u16, b'e' as u16, b'o' as u16, b'W' as u16, b'i' as u16, b'n' as u16,
@@ -488,7 +486,6 @@ static DROP_VTBL: IDropTargetVtbl = IDropTargetVtbl {
 pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        OleInitialize(null_mut());
         MAIN_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
 
         let hinst = GetModuleHandleW(null());
@@ -530,11 +527,9 @@ pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
             .name("neolang-main".to_string())
             .stack_size(8 * 1024 * 1024)
             .spawn(move || {
-                CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
                 let f: extern "C" fn() -> i32 = std::mem::transmute(entry_addr);
                 let rc = f();
                 EXIT_CODE.store(rc, Ordering::Release);
-                CoUninitialize();
                 PostMessageW(coord_addr as Hwnd, WM_APP_EXIT, 0, 0);
             })
             .expect("neowin: failed to spawn app thread");
@@ -549,7 +544,9 @@ pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
         DestroyWindow(coord);
         COORD_HWND.store(0, Ordering::Release);
         MAIN_THREAD_ID.store(0, Ordering::Release);
-        OleUninitialize();
+        if OLE_INITIALIZED.swap(false, Ordering::AcqRel) {
+            OleUninitialize();
+        }
         EXIT_CODE.load(Ordering::Acquire)
     }
 }
@@ -802,6 +799,7 @@ pub(crate) struct PlatformWindow {
     hwnd: Hwnd,
     shared: Box<SharedState>,
     gpu: bool,
+    drop_registered: bool,
     mem_dc: Hdc,
     dib: Hbitmap,
     fb_ptr: *mut u32,
@@ -862,15 +860,6 @@ extern "C" fn create_on_main(raw: *mut u8) {
             }
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, args.shared as isize);
-        let target = Box::into_raw(Box::new(DropTarget {
-            vtbl: &DROP_VTBL,
-            refs: AtomicU32::new(1),
-            hwnd,
-            shared: args.shared,
-            valid: false,
-        }));
-        let _ = RegisterDragDrop(hwnd, target as *mut c_void);
-        drop_release(target);
         ShowWindow(hwnd, SW_SHOW);
         let mut crc = WinRect { left: 0, top: 0, right: args.width, bottom: args.height };
         GetClientRect(hwnd, &mut crc);
@@ -881,11 +870,38 @@ extern "C" fn create_on_main(raw: *mut u8) {
     }
 }
 
+extern "C" fn register_drop_on_main(raw: *mut u8) {
+    unsafe {
+        let hwnd = raw as Hwnd;
+        if hwnd.is_null() {
+            return;
+        }
+        let shared = GetWindowLongPtrW(hwnd, GWLP_USERDATA) as *const SharedState;
+        if shared.is_null() {
+            return;
+        }
+        if !OLE_INITIALIZED.swap(true, Ordering::AcqRel) {
+            OleInitialize(null_mut());
+        }
+        let target = Box::into_raw(Box::new(DropTarget {
+            vtbl: &DROP_VTBL,
+            refs: AtomicU32::new(1),
+            hwnd,
+            shared,
+            valid: false,
+        }));
+        let _ = RegisterDragDrop(hwnd, target as *mut c_void);
+        drop_release(target);
+    }
+}
+
 extern "C" fn destroy_on_main(raw: *mut u8) {
     unsafe {
         let hwnd = *(raw as *const Hwnd);
         if !hwnd.is_null() {
-            let _ = RevokeDragDrop(hwnd);
+            if OLE_INITIALIZED.load(Ordering::Acquire) {
+                let _ = RevokeDragDrop(hwnd);
+            }
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);
         }
@@ -931,6 +947,7 @@ impl PlatformWindow {
             hwnd: args.out_hwnd,
             shared,
             gpu,
+            drop_registered: false,
             mem_dc: null_mut(),
             dib: null_mut(),
             fb_ptr: null_mut(),
@@ -939,6 +956,9 @@ impl PlatformWindow {
         };
         if !gpu {
             win.sync_framebuffer(args.out_sw, args.out_sh);
+        } else if !win.hwnd.is_null() {
+            win.drop_registered = true;
+            dispatch_main_async(register_drop_on_main, win.hwnd as *mut u8);
         }
         win
     }
@@ -1015,6 +1035,10 @@ impl PlatformWindow {
                 }
             }
             ReleaseDC(self.hwnd, hdc);
+        }
+        if !self.drop_registered {
+            self.drop_registered = true;
+            dispatch_main_async(register_drop_on_main, self.hwnd as *mut u8);
         }
     }
 
