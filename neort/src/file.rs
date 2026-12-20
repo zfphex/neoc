@@ -298,4 +298,14 @@ crate::export_rt! {
 
         i32::from(std::fs::write(path, png).is_ok())
     }
+
+    fn neolang_dir_create_all(path_ptr: *const u8, path_len: i64) -> i64 {
+        let Some(path) = (unsafe { str_arg(path_ptr, path_len) }) else {
+            return ERR_IO;
+        };
+        match std::fs::create_dir_all(path) {
+            Ok(()) => 0,
+            Err(e) => io_err(e),
+        }
+    }
 }

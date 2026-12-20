@@ -46,6 +46,7 @@ const WM_APP_EXIT: u32 = 0x8002;
 const WM_APP_CMD_ASYNC: u32 = 0x8003;
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+const WS_CLIPCHILDREN: u32 = 0x0200_0000;
 const SW_SHOW: i32 = 5;
 const SWP_NOMOVE: u32 = 0x0002;
 const SWP_NOZORDER: u32 = 0x0004;
@@ -53,7 +54,6 @@ const SWP_NOACTIVATE: u32 = 0x0010;
 const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
 const DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19;
 const CW_USEDEFAULT: i32 = -0x8000_0000;
-const CS_OWNDC: u32 = 0x0020;
 const GWLP_USERDATA: i32 = -21;
 const IDC_ARROW: *const u16 = 32512 as *const u16;
 const HWND_MESSAGE: Hwnd = (-3isize) as Hwnd;
@@ -62,6 +62,7 @@ const SRCCOPY: u32 = 0x00CC_0020;
 const DIB_RGB_COLORS: u32 = 0;
 const BI_RGB: u32 = 0;
 const COINIT_MULTITHREADED: u32 = 0x0;
+const COINIT_APARTMENTTHREADED: u32 = 0x2;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const QS_SENDMESSAGE: u32 = 0x0040;
 const PM_NOREMOVE: u32 = 0x0000;
@@ -252,13 +253,13 @@ struct MainCmd {
 pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        CoInitializeEx(null_mut(), COINIT_MULTITHREADED);
+        CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
         MAIN_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
 
         let hinst = GetModuleHandleW(null());
         let wc = WndClassExW {
             cb_size: std::mem::size_of::<WndClassExW>() as u32,
-            style: CS_OWNDC,
+            style: 0,
             lpfn_wnd_proc: wnd_proc,
             cb_cls_extra: 0,
             cb_wnd_extra: 0,
@@ -332,6 +333,20 @@ pub fn dispatch_main_sync(f: extern "C" fn(*mut u8), data: *mut u8) {
         }
         let mut cmd = MainCmd { f, data };
         SendMessageW(coord, WM_APP_CMD, 0, &mut cmd as *mut MainCmd as Lparam);
+    }
+}
+
+pub fn dispatch_main_async(f: extern "C" fn(*mut u8), data: *mut u8) {
+    unsafe {
+        let coord = COORD_HWND.load(Ordering::Acquire) as Hwnd;
+        if coord.is_null() {
+            f(data);
+            return;
+        }
+        let cmd = Box::into_raw(Box::new(MainCmd { f, data }));
+        if PostMessageW(coord, WM_APP_CMD_ASYNC, 0, cmd as Lparam) == 0 {
+            drop(Box::from_raw(cmd));
+        }
     }
 }
 
@@ -575,7 +590,7 @@ extern "C" fn create_on_main(raw: *mut u8) {
     unsafe {
         let args = &mut *(raw as *mut CreateArgs);
         let hinst = GetModuleHandleW(null());
-        let style = WS_OVERLAPPEDWINDOW;
+        let style = WS_OVERLAPPEDWINDOW | WS_CLIPCHILDREN;
         let mut rc = WinRect { left: 0, top: 0, right: args.width, bottom: args.height };
         AdjustWindowRectEx(&mut rc, style, 0, 0);
         let hwnd = CreateWindowExW(

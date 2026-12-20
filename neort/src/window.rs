@@ -154,6 +154,14 @@ mod imp {
             static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
             START.get_or_init(std::time::Instant::now).elapsed().as_micros() as i64
         }
+
+        fn neowin_dispatch_main_sync(f: extern "C" fn(*mut u8), data: *mut u8) {
+            neowin::dispatch_main_sync(f, data);
+        }
+
+        fn neowin_dispatch_main_async(f: extern "C" fn(*mut u8), data: *mut u8) {
+            neowin::dispatch_main_async(f, data);
+        }
     }
 }
 

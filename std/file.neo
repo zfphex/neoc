@@ -42,6 +42,7 @@ extern:
     fn neolang_args_get(idx: i64, dst_ptr: Ptr[u8], dst_cap: u64) -> i64
     fn neolang_dir_walk(path_ptr: Ptr[u8], path_len: i64, depth: u64, out_entries: Ptr[u64], out_len: Ptr[u64]) -> Ptr[u8]
     fn neolang_dir_destroy(handle: Ptr[u8])
+    fn neolang_dir_create_all(path_ptr: Ptr[u8], path_len: i64) -> i64
 
 fn file_err(code: i64) -> FileError:
     return match code:
@@ -146,6 +147,14 @@ fn file_exists(path: str) -> bool:
     unsafe:
         ok = neolang_file_exists(path.as_ptr(), path.len() as i64)
     return ok != 0
+
+fn create_dir_all(path: str) -> Result[bool, FileError]:
+    mut rc: i64 = 0
+    unsafe:
+        rc = neolang_dir_create_all(path.as_ptr(), path.len() as i64)
+    if rc < 0:
+        return Result.Err(file_err(rc))
+    return Result.Ok(true)
 
 fn env_var(name: str) -> Option[String]:
     mut dummy: [u8, 1] = [0]

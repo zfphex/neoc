@@ -350,6 +350,15 @@ pub fn dispatch_main_sync(f: extern "C" fn(*mut u8), data: *mut u8) {
     platform::dispatch_main_sync(f, data);
 }
 
+/// Posts `f` asynchronously to Thread 0.
+#[inline]
+pub fn dispatch_main_async(f: extern "C" fn(*mut u8), data: *mut u8) {
+    #[cfg(target_os = "windows")]
+    platform::dispatch_main_async(f, data);
+    #[cfg(not(target_os = "windows"))]
+    platform::dispatch_main_sync(f, data);
+}
+
 /// App-thread handle to a native OS window.
 /// `state` is placed at offset 0 (`#[repr(C)]`) so `std/window.neo` can read frame fields
 /// directly from the window handle pointer with zero FFI overhead.

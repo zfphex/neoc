@@ -1,0 +1,56 @@
+# Cryptographic BLAKE3 Hashing (pure-Rust via neort)
+
+extern:
+    fn neolang_blake3_hash(data_ptr: Ptr[u8], data_len: u64, out32: Ptr[u8])
+    fn neolang_blake3_hex(data_ptr: Ptr[u8], data_len: u64, out64: Ptr[u8])
+    fn neolang_blake3_keyed(key32: Ptr[u8], data_ptr: Ptr[u8], data_len: u64, out32: Ptr[u8])
+    fn neolang_blake3_derive_key(
+        ctx_ptr: Ptr[u8],
+        ctx_len: u64,
+        mat_ptr: Ptr[u8],
+        mat_len: u64,
+        out32: Ptr[u8],
+    )
+
+fn blake3(data: [u8]) -> [u8, 32]:
+    mut out: [u8, 32] = splat(0)
+    unsafe:
+        neolang_blake3_hash(data.as_ptr(), data.len(), out.as_mut_slice().as_ptr())
+    return out
+
+fn blake3_hex(data: [u8]) -> String:
+    mut buf = Vec[u8]()
+    buf.resize(64, 0)
+    unsafe:
+        neolang_blake3_hex(data.as_ptr(), data.len(), buf.as_mut_slice().as_ptr())
+    return match String.from_utf8(buf):
+        Result.Ok(s): s
+        Result.Err(_): String.from("")
+
+fn blake3_str_hex(s: str) -> String:
+    mut buf = Vec[u8]()
+    buf.resize(64, 0)
+    unsafe:
+        neolang_blake3_hex(s.as_ptr(), s.len(), buf.as_mut_slice().as_ptr())
+    return match String.from_utf8(buf):
+        Result.Ok(h): h
+        Result.Err(_): String.from("")
+
+fn blake3_keyed(key: [u8, 32], data: [u8]) -> [u8, 32]:
+    mut out: [u8, 32] = splat(0)
+    ksl = key[..]
+    unsafe:
+        neolang_blake3_keyed(ksl.as_ptr(), data.as_ptr(), data.len(), out.as_mut_slice().as_ptr())
+    return out
+
+fn blake3_derive_key(context: str, material: [u8]) -> [u8, 32]:
+    mut out: [u8, 32] = splat(0)
+    unsafe:
+        neolang_blake3_derive_key(
+            context.as_ptr(),
+            context.len(),
+            material.as_ptr(),
+            material.len(),
+            out.as_mut_slice().as_ptr(),
+        )
+    return out

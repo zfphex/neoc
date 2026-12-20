@@ -36,6 +36,7 @@ pub mod core;
 pub mod file;
 pub mod font;
 pub mod gpu;
+pub mod hash;
 pub mod ui_perf;
 pub mod walk;
 pub mod window;
@@ -382,6 +383,35 @@ pub fn load_dynamic_library(path: &str) -> Result<(), String> {
     let idx = LOADED_LIB_COUNT.fetch_add(1, Ordering::AcqRel);
     if idx < MAX_LOADED_LIBS {
         LOADED_LIBS[idx].store(h as usize, Ordering::Release);
+        #[cfg(feature = "window")]
+        {
+            type SetHostDispatchFn = extern "C" fn(
+                extern "C" fn(extern "C" fn(*mut u8), *mut u8),
+                extern "C" fn(extern "C" fn(*mut u8), *mut u8),
+            );
+            #[cfg(windows)]
+            let init_ptr = {
+                #[link(name = "kernel32")]
+                unsafe extern "system" {
+                    fn GetProcAddress(
+                        module: *mut ::core::ffi::c_void,
+                        proc_name: *const i8,
+                    ) -> *mut ::core::ffi::c_void;
+                }
+                unsafe { GetProcAddress(h, c"neowin_set_host_dispatch".as_ptr()) }
+            };
+            #[cfg(unix)]
+            let init_ptr = {
+                unsafe extern "C" {
+                    fn dlsym(handle: *mut ::core::ffi::c_void, symbol: *const i8) -> *mut ::core::ffi::c_void;
+                }
+                unsafe { dlsym(h, c"neowin_set_host_dispatch".as_ptr()) }
+            };
+            if !init_ptr.is_null() {
+                let f: SetHostDispatchFn = unsafe { std::mem::transmute(init_ptr) };
+                f(window::neowin_dispatch_main_sync, window::neowin_dispatch_main_async);
+            }
+        }
         Ok(())
     } else {
         Err(format!("too many loaded libraries (max {MAX_LOADED_LIBS})"))
@@ -404,6 +434,9 @@ pub fn resolve_extern_symbol(name: &str) -> Option<usize> {
         return Some(addr);
     }
     if let Some(addr) = gpu::resolve_gpu_symbol(name) {
+        return Some(addr);
+    }
+    if let Some(addr) = hash::resolve_hash_symbol(name) {
         return Some(addr);
     }
     if let Some(addr) = ui_perf::resolve_ui_perf_symbol(name) {

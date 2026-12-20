@@ -558,6 +558,7 @@ struct Ui:
     mouse_released: bool = false
     middle_down: bool = false
     middle_pressed: bool = false
+    prev_mouse_buttons: i32 = 0
     drag_start_x: f32 = -10000.0
     drag_start_y: f32 = -10000.0
     has_drag_start: bool = false
@@ -871,7 +872,9 @@ fn begin_frame_from_window(mut ui: Ui):
     ev_len = evs.len() as i32
     loop i in 0..ev_len:
         ui.scroll_events.push(evs[i])
-    if ev_len > 0 || ui.middle_down || ui.middle_pressed:
+    other_btn = (fi.mouse_down >> 1) != 0 || (fi.mouse_pressed >> 1) != 0 || fi.mouse_down != ui.prev_mouse_buttons
+    ui.prev_mouse_buttons = fi.mouse_down
+    if ev_len > 0 || other_btn:
         ui.input_dirty = true
         ui.prev_had_action = true
     if ui.window.pressed_keys().len() > 0 || ui.window.typed_chars().len() > 0:
