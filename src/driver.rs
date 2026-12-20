@@ -1895,7 +1895,6 @@ pub fn compile_package(
     compile_multi_files(
         sources,
         index,
-        &file_srcs_owned,
         &all_items,
         opts,
         pass1_scan,
@@ -1962,13 +1961,12 @@ fn emit_scratch_ir(
 fn compile_multi_files(
     sources: SourceMap,
     mut index: ProgramIndex,
-    file_srcs_owned: &[String],
     all_items: &[TopItem],
     opts: CompileOptions,
     pass1_scan: Duration,
     mut diags: DiagBag,
 ) -> Result<CompiledProgram, CompileError> {
-    let file_srcs: Vec<&str> = file_srcs_owned.iter().map(|s| s.as_str()).collect();
+    let file_srcs: Vec<&str> = sources.files().iter().map(|f| f.text.as_str()).collect();
     index.file_names = sources.files().iter().map(|f| f.name.clone()).collect();
     index.std_files = sources
         .files()
@@ -2553,174 +2551,287 @@ pub fn compile_file(
     entry_path: &std::path::Path,
     opts: CompileOptions,
 ) -> Result<CompiledProgram, CompileError> {
-    use rustc_hash::FxHashSet;
+    use rustc_hash::{FxHashMap, FxHashSet};
+    use std::ffi::OsString;
+    use std::path::{Path, PathBuf};
+
     let mut diags = DiagBag::new();
-    let mut visited_raw: FxHashSet<std::path::PathBuf> = FxHashSet::default();
-    let mut visited_canon: FxHashSet<std::path::PathBuf> = FxHashSet::default();
-    let mut seen_imports: FxHashSet<(std::path::PathBuf, String)> = FxHashSet::default();
-    let mut modules: Vec<(String, String)> = Vec::new();
-    let base_dir = entry_path
-        .parent()
-        .unwrap_or_else(|| std::path::Path::new("."))
-        .to_path_buf();
-
-    let mut std_dirs: Vec<std::path::PathBuf> = Vec::new();
-    let mut std_cands = vec![
-        base_dir.join("std"),
-        base_dir.parent().unwrap_or(&base_dir).join("std"),
-        std::path::PathBuf::from("std"),
-    ];
-    if let Ok(exe) = std::env::current_exe() {
-        let mut dir_opt = exe.parent();
-        for _ in 0..3 {
-            if let Some(d) = dir_opt {
-                std_cands.push(d.join("std"));
-                dir_opt = d.parent();
-            } else {
-                break;
-            }
-        }
-    }
-    for d in std_cands {
-        if d.is_dir() && !std_dirs.contains(&d) {
-            std_dirs.push(d);
-        }
-    }
-
-    fn load_file_rec(
-        fpath: &std::path::Path,
-        base_dir: &std::path::Path,
-        std_dirs: &[std::path::PathBuf],
-        visited_raw: &mut FxHashSet<std::path::PathBuf>,
-        visited_canon: &mut FxHashSet<std::path::PathBuf>,
-        seen_imports: &mut FxHashSet<(std::path::PathBuf, String)>,
-        modules: &mut Vec<(String, String)>,
-        diags: &mut DiagBag,
-    ) {
-        if !visited_raw.insert(fpath.to_path_buf()) {
-            return;
-        }
-        let canon = fpath.canonicalize().unwrap_or_else(|_| fpath.to_path_buf());
-        if !visited_canon.insert(canon) {
-            return;
-        }
-        let Ok(text) = std::fs::read_to_string(fpath) else {
+    let entry_text = match std::fs::read_to_string(entry_path) {
+        Ok(t) => t,
+        Err(_) => {
             diags.error(
                 Span::DUMMY,
                 "items.use.package",
-                format!("cannot read `{}`", fpath.display()),
+                format!("cannot read `{}`", entry_path.display()),
             );
-            return;
-        };
-        let cur_dir = fpath.parent().unwrap_or(base_dir);
+            return Err(CompileError::new(SourceMap::new(), diags));
+        }
+    };
+
+    let base_dir = entry_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."))
+        .to_path_buf();
+
+    let mut visited: FxHashSet<PathBuf> = FxHashSet::default();
+    visited.insert(entry_path.to_path_buf());
+    let mut seen_imports: FxHashSet<(PathBuf, String)> = FxHashSet::default();
+    let mut dir_cache: FxHashMap<PathBuf, Option<FxHashMap<OsString, bool>>> = FxHashMap::default();
+    let mut std_dirs: Option<Vec<PathBuf>> = None;
+
+    fn lookup_dir_entry(
+        dir_cache: &mut FxHashMap<PathBuf, Option<FxHashMap<OsString, bool>>>,
+        dir: &Path,
+        name: &std::ffi::OsStr,
+    ) -> Option<bool> {
+        let entry = dir_cache.entry(dir.to_path_buf()).or_insert_with(|| {
+            let rd = std::fs::read_dir(dir).ok()?;
+            let mut map = FxHashMap::default();
+            for e in rd.flatten() {
+                if let Ok(ft) = e.file_type() {
+                    map.insert(e.file_name(), ft.is_dir());
+                }
+            }
+            Some(map)
+        });
+        entry.as_ref().and_then(|m| m.get(name).copied())
+    }
+
+    fn collect_imports(
+        fpath: &Path,
+        text: &str,
+        base_dir: &Path,
+        std_dirs: &mut Option<Vec<PathBuf>>,
+        dir_cache: &mut FxHashMap<PathBuf, Option<FxHashMap<OsString, bool>>>,
+        visited: &mut FxHashSet<PathBuf>,
+        seen_imports: &mut FxHashSet<(PathBuf, String)>,
+        next_wave: &mut Vec<PathBuf>,
+    ) {
+        let cur_dir = fpath
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or(base_dir);
         for line in text.lines() {
             let trimmed = line.trim();
-            if let Some(rest) = trimmed.strip_prefix("use ") {
-                let path_part = rest
-                    .trim()
-                    .strip_suffix(".*")
-                    .unwrap_or_else(|| rest.split(" as ").next().unwrap_or(rest))
-                    .trim();
-                if path_part.is_empty() {
-                    continue;
-                }
-                if !seen_imports.insert((cur_dir.to_path_buf(), path_part.to_string())) {
-                    continue;
-                }
-                let mut rel = std::path::PathBuf::new();
-                for s in path_part.split('.') {
-                    let s = s.trim();
-                    if !s.is_empty() {
-                        rel.push(s);
+            let Some(rest) = trimmed.strip_prefix("use ") else {
+                continue;
+            };
+            let path_part = rest
+                .trim()
+                .strip_suffix(".*")
+                .unwrap_or_else(|| rest.split(" as ").next().unwrap_or(rest))
+                .trim();
+            if path_part.is_empty() {
+                continue;
+            }
+            if !seen_imports.insert((cur_dir.to_path_buf(), path_part.to_string())) {
+                continue;
+            }
+            let sdirs = std_dirs.get_or_insert_with(|| {
+                let mut out = Vec::new();
+                let mut seen_canon: FxHashSet<PathBuf> = FxHashSet::default();
+                let mut cands = vec![
+                    base_dir.join("std"),
+                    base_dir.parent().unwrap_or(base_dir).join("std"),
+                    PathBuf::from("std"),
+                ];
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut dir_opt = exe.parent();
+                    for _ in 0..3 {
+                        if let Some(d) = dir_opt {
+                            cands.push(d.join("std"));
+                            dir_opt = d.parent();
+                        } else {
+                            break;
+                        }
                     }
                 }
-                if rel.as_os_str().is_empty() {
+                for d in cands {
+                    if let Ok(rd) = std::fs::read_dir(&d) {
+                        let canon = d.canonicalize().unwrap_or_else(|_| d.clone());
+                        if seen_canon.insert(canon) {
+                            let mut map = FxHashMap::default();
+                            for e in rd.flatten() {
+                                if let Ok(ft) = e.file_type() {
+                                    map.insert(e.file_name(), ft.is_dir());
+                                }
+                            }
+                            dir_cache.insert(d.clone(), Some(map));
+                            out.push(d);
+                        }
+                    }
+                }
+                out
+            });
+
+            let mut rel = PathBuf::new();
+            for s in path_part.split('.') {
+                let s = s.trim();
+                if !s.is_empty() {
+                    rel.push(s);
+                }
+            }
+            if rel.as_os_str().is_empty() {
+                continue;
+            }
+            let rel_neo = rel.with_extension("neo");
+            let mut candidates = Vec::with_capacity(3 + sdirs.len());
+            candidates.push(cur_dir.join(&rel_neo));
+            if base_dir != cur_dir {
+                candidates.push(base_dir.join(&rel_neo));
+            }
+            candidates.push(cur_dir.join(&rel));
+            for sd in sdirs.iter() {
+                candidates.push(sd.join(&rel_neo));
+            }
+            for cand in candidates {
+                let (Some(parent), Some(name)) = (cand.parent(), cand.file_name()) else {
                     continue;
-                }
-                let rel_neo = rel.with_extension("neo");
-                let mut candidates = Vec::with_capacity(3 + std_dirs.len());
-                candidates.push(cur_dir.join(&rel_neo));
-                if base_dir != cur_dir {
-                    candidates.push(base_dir.join(&rel_neo));
-                }
-                candidates.push(cur_dir.join(&rel));
-                for sd in std_dirs {
-                    candidates.push(sd.join(&rel_neo));
-                }
-                for cand in &candidates {
-                    let Ok(meta) = std::fs::metadata(cand) else {
-                        continue;
-                    };
-                    if meta.is_file() {
-                        load_file_rec(
-                            cand,
-                            base_dir,
-                            std_dirs,
-                            visited_raw,
-                            visited_canon,
-                            seen_imports,
-                            modules,
-                            diags,
-                        );
+                };
+                let parent = if parent.as_os_str().is_empty() {
+                    Path::new(".")
+                } else {
+                    parent
+                };
+                match lookup_dir_entry(dir_cache, parent, name) {
+                    Some(false) => {
+                        if visited.insert(cand.clone()) {
+                            next_wave.push(cand);
+                        }
                         break;
-                    } else if meta.is_dir() {
-                        if let Ok(rd) = std::fs::read_dir(cand) {
-                            let mut sub_files: Vec<std::path::PathBuf> = rd
-                                .filter_map(|e| e.ok().map(|e| e.path()))
-                                .filter(|p| p.extension().and_then(|s| s.to_str()) == Some("neo"))
+                    }
+                    Some(true) => {
+                        let _ = lookup_dir_entry(dir_cache, &cand, std::ffi::OsStr::new(""));
+                        if let Some(Some(map)) = dir_cache.get(&cand) {
+                            let mut sub_files: Vec<PathBuf> = map
+                                .iter()
+                                .filter(|(k, is_dir)| {
+                                    !**is_dir
+                                        && Path::new(k).extension().and_then(|s| s.to_str())
+                                            == Some("neo")
+                                })
+                                .map(|(k, _)| cand.join(k))
                                 .collect();
                             sub_files.sort();
                             for sf in sub_files {
-                                load_file_rec(
-                                    &sf,
-                                    base_dir,
-                                    std_dirs,
-                                    visited_raw,
-                                    visited_canon,
-                                    seen_imports,
-                                    modules,
-                                    diags,
-                                );
+                                if visited.insert(sf.clone()) {
+                                    next_wave.push(sf);
+                                }
                             }
                         }
                         break;
                     }
+                    None => {}
                 }
             }
         }
-        modules.push((fpath.display().to_string(), text));
     }
 
-    load_file_rec(
+    let mut modules: Vec<(PathBuf, String)> = Vec::new();
+    let mut wave: Vec<PathBuf> = Vec::new();
+    collect_imports(
         entry_path,
+        &entry_text,
         &base_dir,
-        &std_dirs,
-        &mut visited_raw,
-        &mut visited_canon,
+        &mut std_dirs,
+        &mut dir_cache,
+        &mut visited,
         &mut seen_imports,
-        &mut modules,
-        &mut diags,
+        &mut wave,
     );
+    modules.push((entry_path.to_path_buf(), entry_text));
+
+    let max_io_threads = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(4)
+        .min(8);
+
+    while !wave.is_empty() {
+        let loaded: Vec<(PathBuf, std::io::Result<String>)> =
+            if wave.len() < 4 || max_io_threads <= 1 {
+                wave.into_iter()
+                    .map(|p| {
+                        let res = std::fs::read_to_string(&p);
+                        (p, res)
+                    })
+                    .collect()
+            } else {
+                let n_threads = max_io_threads.min(wave.len());
+                let chunk_size = wave.len().div_ceil(n_threads);
+                let mut results: Vec<(PathBuf, std::io::Result<String>)> =
+                    Vec::with_capacity(wave.len());
+                std::thread::scope(|s| {
+                    let mut chunks = wave.chunks(chunk_size);
+                    let first_chunk = chunks.next().unwrap_or(&[]);
+                    let handles: Vec<_> = chunks
+                        .map(|ch| {
+                            s.spawn(move || {
+                                let mut out = Vec::with_capacity(ch.len());
+                                for p in ch {
+                                    out.push((p.clone(), std::fs::read_to_string(p)));
+                                }
+                                out
+                            })
+                        })
+                        .collect();
+                    for p in first_chunk {
+                        results.push((p.clone(), std::fs::read_to_string(p)));
+                    }
+                    for h in handles {
+                        results.extend(h.join().unwrap());
+                    }
+                });
+                results
+            };
+
+        let mut next_wave: Vec<PathBuf> = Vec::new();
+        for (p, res) in loaded {
+            match res {
+                Ok(text) => {
+                    collect_imports(
+                        &p,
+                        &text,
+                        &base_dir,
+                        &mut std_dirs,
+                        &mut dir_cache,
+                        &mut visited,
+                        &mut seen_imports,
+                        &mut next_wave,
+                    );
+                    modules.push((p, text));
+                }
+                Err(_) => {
+                    diags.error(
+                        Span::DUMMY,
+                        "items.use.package",
+                        format!("cannot read `{}`", p.display()),
+                    );
+                }
+            }
+        }
+        wave = next_wave;
+    }
+
     if diags.has_errors() {
         return Err(CompileError::new(SourceMap::new(), diags));
     }
     if modules.len() == 1 {
-        let (name, text) = modules.into_iter().next().unwrap();
-        return compile_source(&name, &text, opts);
+        let (path, text) = modules.into_iter().next().unwrap();
+        return compile_source(&path.display().to_string(), &text, opts);
     }
 
     // Multi-file flat compilation with exact per-file SourceMap spans.
     let mut sources = SourceMap::new();
     let mut interner = Interner::with_capacity(512);
     let mut all_items: Vec<TopItem> = Vec::new();
-    let mut file_srcs_owned: Vec<String> = Vec::with_capacity(modules.len());
 
     let t_p1 = Instant::now();
-    for (name, text) in modules {
-        let fid = sources.add_file(name, &text);
-        let items = scan_top_level(&text, 0, text.len(), fid, &mut interner, &mut diags);
+    for (path, text) in modules {
+        let fid = sources.add_file(path.display().to_string(), text);
+        let src_ref = sources.files()[fid.0 as usize].text.as_str();
+        let items = scan_top_level(src_ref, 0, src_ref.len(), fid, &mut interner, &mut diags);
         all_items.extend(items);
-        file_srcs_owned.push(text);
     }
     let pass1_scan = t_p1.elapsed();
     if diags.has_errors() {
@@ -2731,7 +2842,6 @@ pub fn compile_file(
     compile_multi_files(
         sources,
         index,
-        &file_srcs_owned,
         &all_items,
         opts,
         pass1_scan,
