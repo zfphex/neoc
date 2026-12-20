@@ -355,6 +355,7 @@ pub struct FnSig {
     pub contracts: CodegenContracts,
     pub gpu_stage: Option<GpuStage>,
     pub allow_set_collision: bool,
+    pub allow_unused: bool,
     pub header_span: Span,
     pub body_span: Span,
 }
@@ -1688,6 +1689,8 @@ impl ProgramIndex {
                     }
                     let allow_set_collision =
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
+                    let allow_unused =
+                        has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("unused"));
                     let is_inline_always =
                         has_attr_arg(&hdr.attrs, &self.interner, "inline", None);
                     let is_offthread =
@@ -1845,6 +1848,7 @@ impl ProgramIndex {
                         contracts,
                         gpu_stage,
                         allow_set_collision,
+                        allow_unused,
                         header_span: hdr.header_span,
                         body_span: hdr.body_span,
                     });
@@ -1877,15 +1881,33 @@ impl ProgramIndex {
                         }
                     } else {
                         let pkg = self.file_pkg(hdr.header_span.file);
-                        if self.multi_package {
+                        let is_entry = if self.multi_package {
                             self.pkg_fns.insert((pkg, hdr.name), fid);
-                            if main_sym == Some(hdr.name) && pkg == PackageId(0) {
-                                self.entry_fn = Some(fid);
-                            }
+                            main_sym == Some(hdr.name) && pkg == PackageId(0)
                         } else {
                             self.fn_by_name.insert(hdr.name, fid);
-                            if main_sym == Some(hdr.name) {
-                                self.entry_fn = Some(fid);
+                            main_sym == Some(hdr.name)
+                        };
+                        if is_entry {
+                            self.entry_fn = Some(fid);
+                            let sig = &self.fns[fid.0 as usize];
+                            if !sig.params.is_empty() {
+                                diags.error(
+                                    hdr.header_span,
+                                    "items.fn.main",
+                                    "`fn main` must not take parameters",
+                                );
+                            }
+                            if sig.ret_ty != TypeId::VOID
+                                && sig.ret_ty != TypeId::I32
+                                && sig.ret_ty != TypeId::I64
+                                && sig.ret_ty != TypeId::ERROR
+                            {
+                                diags.error(
+                                    hdr.header_span,
+                                    "items.fn.main",
+                                    "`fn main` must return `void`, `i32`, or `i64`",
+                                );
                             }
                         }
                     }
@@ -1958,6 +1980,7 @@ impl ProgramIndex {
                             contracts: CodegenContracts::default(),
                             gpu_stage: None,
                             allow_set_collision: false,
+                            allow_unused: true,
                             header_span: ef.span,
                             body_span: Span::DUMMY,
                         });
@@ -1994,6 +2017,7 @@ impl ProgramIndex {
                         } else if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
                             sm.drop_fn = Some(fid);
                             self.types[tid.0 as usize].is_copy = false;
+                            self.fns[fid.0 as usize].allow_unused = true;
                         }
                     } else {
                         diags.error(
@@ -2005,8 +2029,20 @@ impl ProgramIndex {
                 }
                 if let Some(exit_sym) = find_attr_ident(&s.attrs, &self.interner, "scope_exit") {
                     if let Some(fid) = self.resolve_fn_in_file(s.span.file, exit_sym) {
-                        if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
+                        let sig = &self.fns[fid.0 as usize];
+                        let ok = (sig.params.len() == 1 || sig.params.len() == 2)
+                            && sig.params[0].mode == ParamMode::Mut
+                            && sig.params[0].ty == tid
+                            && sig.ret_ty == TypeId::VOID;
+                        if !ok {
+                            diags.error(
+                                s.span,
+                                "items.hooks.scope",
+                                "@scope_exit function must have signature `fn(mut x: T)` or `fn(mut x: T, s: S)`",
+                            );
+                        } else if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
                             sm.scope_exit_fn = Some(fid);
+                            self.fns[fid.0 as usize].allow_unused = true;
                         }
                     } else {
                         diags.error(
@@ -2098,6 +2134,7 @@ impl ProgramIndex {
                                 fn_id: fid,
                                 span: attr.span,
                             });
+                            self.fns[fid.0 as usize].allow_unused = true;
                         }
                     }
                 }
@@ -4796,7 +4833,7 @@ fn extract_bench_spec(
                         diags.error(
                             a.span,
                             "bench.attr",
-                            "unsupported `@bench` argument; expected a string name or `iters: N`",
+                            "unsupported `@bench` argument; expected a string name or `iters(N)`",
                         );
                     }
                 }
@@ -5057,7 +5094,7 @@ fn extract_codegen_contracts(
                                     diags.error(
                                         a.span,
                                         "codegen.contract",
-                                        "`@requires(max_bytes: N)` requires a non-negative byte limit",
+                                        "`@requires(max_bytes(N))` requires a non-negative byte limit",
                                     );
                                 }
                             }
@@ -6037,6 +6074,8 @@ pub struct TypedBody {
     pub comptime_strs: Vec<String>,
     /// Static unrolling plans for `loop field in fields_of(...):` (`refl.unroll`).
     pub fields_of_plans: Vec<FieldsOfPlan>,
+    /// Sparse list of functions referenced (called or taken as fn pointers) in this body.
+    pub used_fns: Vec<FnId>,
 }
 
 impl TypedBody {
@@ -6063,6 +6102,7 @@ impl TypedBody {
         self.simd_plans.clear();
         self.comptime_strs.clear();
         self.fields_of_plans.clear();
+        self.used_fns.clear();
     }
 
     #[inline]
@@ -11622,6 +11662,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     TypeId::VOID
                 } else if let Some(fid) = self.index.resolve_fn_in_file(cur_file, *sym) {
                     self.out.expr_fn_refs[eid.0 as usize] = Some(fid);
+                    self.out.used_fns.push(fid);
                     self.fn_ptr_type_for_fn(fid, span)
                 } else {
                     let ident_name = self.interner.resolve_sym(*sym).to_string();
@@ -11663,6 +11704,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let fid = b.fn_id;
                             let rty = b.ret_ty;
                             self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
+                            self.out.used_fns.push(fid);
                             return rty;
                         }
                     }
@@ -12836,6 +12878,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
+                    self.out.used_fns.push(fid);
                     return rty;
                 }
                 if let Some(ty) = self.check_block_binary_op(op, lhs, lt, rhs, rt, span) {
@@ -12952,6 +12995,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
+                    self.out.used_fns.push(fid);
                     return rty;
                 }
                 if let Some(ty) = self.check_block_binary_op(op, lhs, lt, rhs, rt, span) {
@@ -13089,6 +13133,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     TypeId::ERROR
                 } else if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
+                    self.out.used_fns.push(fid);
                     rty
                 } else if let Some((lane, _)) = self.simd_shape(lt) {
                     let lane_ok = !is_int_only_simd_op || lane.is_int();
@@ -13299,12 +13344,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             if let Some(fid) = self.index.resolve_qualified_fn(cur_file, bsym, field_sym) {
                 self.out.expr_fn_refs[eid.0 as usize] = Some(fid);
+                self.out.used_fns.push(fid);
                 return self.fn_ptr_type_for_fn(fid, span);
             }
             // Check `EnumName.Variant`, `FlagsName.Bit`, or `Type.method` function pointer
             if let Some(tid) = self.index.resolve_type_in_file(cur_file, bsym) {
                 if let Some(&fid) = self.index.method_by_key.get(&(tid, field_sym)) {
                     self.out.expr_fn_refs[eid.0 as usize] = Some(fid);
+                    self.out.used_fns.push(fid);
                     return self.fn_ptr_type_for_fn(fid, span);
                 }
                 match &self.index.type_meta(tid).kind {
@@ -14159,6 +14206,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             recv: base,
                             fn_id: fid,
                         };
+                        self.out.used_fns.push(fid);
                         return self
                             .index
                             .lookup_type_by_str("GpuShader")
@@ -18166,6 +18214,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             Some(r) => ResolvedCall::UfcsFn { fid, receiver: r },
             None => ResolvedCall::DirectFn(fid),
         };
+        self.out.used_fns.push(fid);
 
         let total_args = args.len() + usize::from(ufcs_recv.is_some());
         if total_args != target_sig.params.len() {
@@ -19136,5 +19185,76 @@ fn common_numeric(a: TypeId, b: TypeId) -> Option<TypeId> {
         Some(a)
     } else {
         None
+    }
+}
+
+/// Records all functions referenced (called or taken as function pointers) by `typed`.
+#[inline]
+pub fn collect_used_fns(typed: &TypedBody, used: &mut [bool]) {
+    for &fid in &typed.used_fns {
+        if let Some(slot) = used.get_mut(fid.0 as usize) {
+            *slot = true;
+        }
+    }
+}
+
+/// Thread-safe variant of `collect_used_fns` for parallel Pass 1.5 workers.
+#[inline]
+pub fn collect_used_fns_atomic(typed: &TypedBody, used: &[std::sync::atomic::AtomicBool]) {
+    use std::sync::atomic::Ordering;
+    for &fid in &typed.used_fns {
+        if let Some(slot) = used.get(fid.0 as usize) {
+            if !slot.load(Ordering::Relaxed) {
+                slot.store(true, Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Emits `items.lint.unused` warnings for unreferenced non-entry functions.
+/// Suppressed via `@allow(unused)` or a leading `_` in the function name.
+pub fn emit_unused_fn_warnings(
+    index: &ProgramIndex,
+    is_used: impl Fn(usize) -> bool,
+    only_file: Option<FileId>,
+    diags: &mut DiagBag,
+) {
+    let has_entry = index.entry_fn.is_some()
+        || (only_file.is_none() && (!index.test_fns.is_empty() || !index.bench_fns.is_empty()))
+        || index.fns.iter().any(|s| {
+            only_file.is_none_or(|f| s.header_span.file == f)
+                && (s.test_name.is_some() || s.bench_name.is_some() || s.gpu_stage.is_some())
+        });
+    if !has_entry {
+        return;
+    }
+
+    for (fi, sig) in index.fns.iter().enumerate() {
+        if sig.is_extern
+            || sig.is_c_abi
+            || sig.allow_unused
+            || sig.test_name.is_some()
+            || sig.bench_name.is_some()
+            || sig.gpu_stage.is_some()
+            || index.entry_fn == Some(sig.id)
+            || index.is_std_file(sig.header_span.file)
+            || is_used(fi)
+        {
+            continue;
+        }
+        if let Some(f) = only_file {
+            if sig.header_span.file != f {
+                continue;
+            }
+        }
+        let name = index.interner.resolve(sig.name);
+        if name.starts_with('_') {
+            continue;
+        }
+        diags.warning(
+            sig.header_span,
+            "items.lint.unused",
+            format!("function `{name}` is never used (annotate with `@allow(unused)` to silence)"),
+        );
     }
 }

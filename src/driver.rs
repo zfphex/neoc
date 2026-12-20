@@ -18,7 +18,10 @@ use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::regalloc::{
     FramePlan, RegAllocScratch, RegAllocation, TargetDesc, allocate_regs, plan_frame_into,
 };
-use crate::sema::{FnId, ProgramIndex, SemaScratch, TypedBody, check_body_with_scratch};
+use crate::sema::{
+    FnId, ProgramIndex, SemaScratch, TypedBody, check_body_with_scratch, collect_used_fns,
+    collect_used_fns_atomic, emit_unused_fn_warnings,
+};
 use crate::span::{DiagBag, FileId, Interner, LocalInterner, SourceMap, Span};
 use crate::x86_64::{Gpr as X64Gpr, X64Enc, emit_x64_with_mode};
 use std::time::{Duration, Instant};
@@ -794,6 +797,10 @@ fn compile_parallel_chunks(
     let index_ref = &index;
     let next_ref = &next_fn;
     let inline_irs_ref = &inline_irs;
+    let used_fns: Vec<std::sync::atomic::AtomicBool> = (0..num_fns)
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect();
+    let used_ref = &used_fns;
 
     let worker_outputs: Vec<(WorkerCodeChunk, DiagBag, [Duration; 6], Vec<usize>)> =
         std::thread::scope(|s| {
@@ -904,6 +911,7 @@ fn compile_parallel_chunks(
                                 &mut scratch.typed,
                                 &mut scratch.diags,
                             );
+                            collect_used_fns_atomic(&scratch.typed, used_ref);
                             if let Some(t) = t1 {
                                 sub[1] += t.elapsed() * 16;
                             }
@@ -1162,6 +1170,12 @@ fn compile_parallel_chunks(
     if diags.has_errors() {
         return Err(diags);
     }
+    emit_unused_fn_warnings(
+        &index,
+        |i| used_fns[i].load(std::sync::atomic::Ordering::Relaxed),
+        None,
+        &mut diags,
+    );
 
     Ok((
         index,
@@ -1224,6 +1238,7 @@ fn compile_source_single(
     let mut unresolved_externs: Vec<usize> = Vec::new();
     let inline_irs = precompile_inline_irs(&index, &[src], opts, &mut rodata, true);
 
+    let mut used_fns = vec![false; index.fns.len()];
     for fi in 0..index.fns.len() {
         let fid = FnId(fi as u32);
         let body_span = index.fns[fi].body_span;
@@ -1284,6 +1299,7 @@ fn compile_source_single(
             &mut scratch.typed,
             &mut scratch.diags,
         );
+        collect_used_fns(&scratch.typed, &mut used_fns);
         if scratch.diags.has_errors() {
             diags.extend(std::mem::take(&mut scratch.diags));
             continue;
@@ -1473,6 +1489,7 @@ fn compile_source_single(
     if diags.has_errors() {
         return Err(CompileError::new(sources, diags));
     }
+    emit_unused_fn_warnings(&index, |i| used_fns[i], None, &mut diags);
 
     let t_link = Instant::now();
     strip_unreachable_fns(&index, &mut fn_bufs, opts.test_mode, opts.bench_mode);
@@ -2116,6 +2133,10 @@ fn compile_multi_files(
     let file_srcs_ref = &file_srcs;
     let inline_irs_ref = &inline_irs;
     let next_ref = &next_fn;
+    let used_fns: Vec<std::sync::atomic::AtomicBool> = (0..num_fns)
+        .map(|_| std::sync::atomic::AtomicBool::new(false))
+        .collect();
+    let used_ref = &used_fns;
 
     #[allow(clippy::too_many_arguments, clippy::type_complexity)]
     fn run_multi_worker(
@@ -2129,6 +2150,7 @@ fn compile_multi_files(
         inline_irs_ref: &[Option<IrFunc>],
         fn_order_ref: &[usize],
         next_ref: &std::sync::atomic::AtomicUsize,
+        used_ref: &[std::sync::atomic::AtomicBool],
     ) -> (
         Vec<(usize, CodeBuf, (u32, u16))>,
         Vec<CodeBuf>,
@@ -2224,6 +2246,7 @@ fn compile_multi_files(
                                 &mut scratch.typed,
                                 &mut scratch.diags,
                             );
+                            collect_used_fns_atomic(&scratch.typed, used_ref);
                             if let Some(t) = t1 {
                                 sub[1] += t.elapsed();
                             }
@@ -2433,6 +2456,7 @@ fn compile_multi_files(
             inline_irs_ref,
             fn_order_ref,
             next_ref,
+            used_ref,
         )]
     } else {
         std::thread::scope(|s| {
@@ -2450,6 +2474,7 @@ fn compile_multi_files(
                             inline_irs_ref,
                             fn_order_ref,
                             next_ref,
+                            used_ref,
                         )
                     })
                 })
@@ -2465,6 +2490,7 @@ fn compile_multi_files(
                 inline_irs_ref,
                 fn_order_ref,
                 next_ref,
+                used_ref,
             );
             let mut out = Vec::with_capacity(workers);
             out.push(first);
@@ -2543,6 +2569,12 @@ fn compile_multi_files(
     if diags.has_errors() {
         return Err(CompileError::new(sources, diags));
     }
+    emit_unused_fn_warnings(
+        &index,
+        |i| used_fns[i].load(std::sync::atomic::Ordering::Relaxed),
+        None,
+        &mut diags,
+    );
 
     let t_link = Instant::now();
     strip_unreachable_fns(&index, &mut fn_bufs, opts.test_mode, opts.bench_mode);

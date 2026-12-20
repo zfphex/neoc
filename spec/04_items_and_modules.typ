@@ -10,9 +10,9 @@ SourceFile :
     TopLevelItem* EOF
 
 TopLevelItem :
-    Attribute*
-    ( UseDecl | ConstDecl | DistinctTypeDecl | StructDecl | EnumDecl | FlagsDecl
-    | FunctionDecl | ViewDecl | ExternDecl | StaticAssertDecl )
+      Attribute* ( ConstDecl | DistinctTypeDecl | StructDecl | EnumDecl | FlagsDecl
+                 | FunctionDecl | ViewDecl )
+    | UseDecl | ExternDecl | StaticAssertDecl
 
 Attribute :
     "@" AttrItem ( "," AttrItem )* ","? NEWLINE
@@ -24,7 +24,12 @@ AttrName :
     Identifier | Keyword
 
 AttrArg :
-    Identifier ( "." Identifier )* | StringLiteral | IntLiteral | OperatorToken
+      Identifier "(" IntLiteral ")"
+    | Identifier ( "." Identifier )*
+    | "with"
+    | StringLiteral
+    | IntLiteral
+    | OperatorToken
 ```
 ]
 
@@ -57,54 +62,67 @@ AttrArg :
   - `@test` / `@test("name")` — marks a zero-parameter function (`fn()` or
     `fn() -> Result[void, E]`) as a unit test executed by `neoc test` via the JIT;
     skipped completely in normal builds (zero codegen overhead).
-  - `@allow(lint, ...)` — suppresses specified compiler warnings (such as
-    `@allow(set_collision)` or `@allow(unused)`) within the annotated item or scope.
+  - `@bench` / `@bench("name")` / `@bench(N)` / `@bench(iters(N))` — marks a
+    zero-parameter function as a microbenchmark executed by `neoc bench`.
+  - `@allow(lint, ...)` — suppresses specified compiler warnings on a function, including
+    `@allow(set_collision)` (on the callee) and `@allow(unused)` (silencing the
+    `items.lint.unused` warning for unreferenced functions).
   - `@inline` — marks a `fn` for mandatory inlining at call sites, including lane-wise
     vector inlining of pure leaf functions inside `simd loop` bodies (`data.simd-loop`).
     With inlining enabled, any surviving direct CPU call to an `@inline` function
     (including tuple-returning functions) is a compilation error.
-  - `@requires(...)` — enforces code-generation assertions on a `fn` (`no_calls`,
-    `no_checks`, `no_spills`, `no_tail`, `max_bytes(N)`) or a `loop` / `simd loop`
-    (`no_calls`, `no_checks`, `no_spills`). `no_calls` forbids direct, indirect,
-    runtime, and tail calls; `no_checks` forbids surviving bounds and overflow checks;
-    `no_spills` forbids register spills. These are compile-time assertions, not
-    directives to elide safety checks.
+  - `@cold` — hints that a `fn` or statement branch is unlikely to execute, guiding
+    code layout and register allocation.
+  - `@requires(...)` — enforces compile-time contracts on a `fn` (`no_calls`,
+    `no_checks`, `no_spills`, `no_tail`, `max_bytes(N)`, `offthread`, `with`) or a
+    `loop` / `simd loop` (`no_calls`, `no_checks`, `no_spills`). `no_calls` forbids
+    direct, indirect, runtime, and tail calls; `no_checks` forbids surviving bounds and
+    overflow checks; `no_spills` forbids register spills; `offthread` requires being called
+    from an `@offthread` context; `with` requires the call to appear as a `with` statement
+    resource. These are compile-time assertions, not directives to elide safety checks.
+  - `@offthread` — marks a top-level zero-parameter `fn main` (returning `void` or `i32`)
+    to run off the OS main thread (useful for UI/window event-loop integration).
+  - `@gpu` / `@gpu(vertex)` / `@gpu(fragment)` / `@gpu(compute)` / `@gpu(compute, x, y, z)`
+    — marks a function as a GPU shader or helper (Chapter 10).
   - `@align(N)` — requests power-of-two byte alignment (`N <= 4096`, e.g., `@align(64)`) on
     a local stack binding or fixed-size array (`@align(64) mut tile: [u32, 1024]`).
-  - `@lanes(W)` / `@unroll(U)` — sets explicit vector lane width (`W`) and unroll factor
-    (`1`, `2`, or `4`) on a `simd loop` or `par simd loop` (combinable as
-    `@lanes(4), unroll(2)`).
+  - `@lanes(W)` — requests a power-of-two vector lane width (`2..=64`) on a `simd loop` or
+    `par simd loop` (for explicit multi-register unrolling, use `Block[T, N]`).
+  - `@stream` — marks a `simd loop`, `par simd loop`, or assignment inside a `simd loop`
+    to emit non-temporal streaming stores.
+  - `@uniform_skip` — marks an `if`, `simd loop`, or `par simd loop` for uniform
+    all-inactive lane skipping (Chapter 7 / Chapter 11).
   - `@extern` — marks a top-level `fn` (in the `native` profile, with C-ABI-compatible
     parameters and return type) to use the platform C ABI so it may be passed as an
     `extern fn(...)` callback across FFI boundaries.
 ]
 
-== Packages and Imports (`use`) #status("Core v1")
+== Imports (`use`) #status("Core v1")
 
 #syntax[
 ```
 UseDecl :
-    "use" PackagePath ( "as" Identifier )? NEWLINE
+    "use" ImportPath ( "as" Identifier )? NEWLINE
 
-PackagePath :
+ImportPath :
     Identifier ( "." Identifier )*
 ```
 ]
 
 #rule("items.use.package")[
-  Neolang uses a *directory-as-package* model with no module manifest files (`mod.rs`) and
-  no visibility modifiers (`pub`/`priv`). All `.neo` files in the same directory belong to
-  the same package and share a single top-level namespace. Every top-level declaration and
-  struct field is public.
+  Neolang programs are compiled from an entry `.neo` file (e.g., `neoc run main.neo`) with
+  no module manifest files (`mod.rs`) and no visibility modifiers (`pub`/`priv`). Every
+  top-level declaration and struct field is public.
 ]
 
 #rule("items.use.forms")[
-  A `use` declaration imports another package (Go-style, per-file scoped, with no glob
-  imports) in one of two forms:
-  - `use std.math` — binds the package under its final segment (`math.sin(x)`, `math.Vec2`).
-  - `use std.math as m` — binds the package under an explicit alias (`m.sin(x)`, `m.Vec2`).
-  Glob imports (`use pkg.*`) are intentionally disallowed so every cross-package reference
-  remains explicit and unambiguous.
+  A `use` declaration imports another `.neo` source file (resolved relative to the entry
+  file's directory or the standard library `std/`):
+  - `use math` / `use dsp` — imports the target `.neo` file's top-level declarations into
+    the translation unit.
+  - `use pkg as alias` — binds an imported package under an explicit namespace alias
+    (`alias.sin(x)`, `alias.Vec2`) in multi-package compilation.
+  Glob imports (`use pkg.*`) are intentionally disallowed.
 ]
 
 #rule("items.use.ufcs-pkg")[
@@ -138,7 +156,7 @@ FunctionDecl :
     INDENT SetParam* Statement+ DEDENT
 
 FromClause :
-    "from" ( Identifier | "(" Identifier ( "," Identifier )+ ","? ")" )
+    "from" ( Identifier | "(" Identifier ( "," Identifier )* ","? ")" )
 
 Param :
     ( "own" | "mut" )? Identifier ":" Type
@@ -164,8 +182,9 @@ SetSpreadArgs :
 === Program Entry Point (`main`)
 
 #rule("items.fn.main")[
-  An executable Neolang program begins execution at a top-level `fn main()` (implicitly
-  exiting with status `0`) or `fn main() -> i32` (exiting with the returned status code).
+  An executable Neolang program begins execution at a top-level zero-parameter `fn main()`
+  (implicitly exiting with status `0`), or `fn main() -> i32` / `fn main() -> i64` (exiting
+  with the returned status code).
 ]
 
 === Uniform Function Call Syntax (UFCS) and Type-Qualified Namespaces
@@ -202,14 +221,17 @@ SetSpreadArgs :
 === Origin Tracking (`from`)
 
 #rule("items.fn.from")[
-  A function returning a non-owning view or slice (`str`, `[T]`, `mut [T]`, `view`, or a
+  A function returning a non-owning view or slice (`[T]`, `mut [T]`, `view`, or a
   composite such as `Option`, `Result`, or a tuple containing them) MUST declare its
   memory origin(s) with `-> ReturnType from param_name` or
-  `-> ReturnType from (p1, p2, ...)`. The compiler binds the returned borrow's lifetime to
-  the shortest enclosing lexical scope among the caller's corresponding arguments,
-  preventing dangling returns without lifetime parameters. Every identifier in `from` MUST
-  name a distinct parameter of the function, and every return path MUST originate from one
-  of the listed parameters or from static storage (such as a string literal).
+  `-> ReturnType from (p1, p2, ...)`. Functions returning `str` without `from` are
+  permitted when every return path evaluates to a static string literal; returning a
+  borrowed `str` derived from a parameter requires `from`. The compiler binds the returned
+  borrow's lifetime to the shortest enclosing lexical scope among the caller's
+  corresponding arguments, preventing dangling returns without lifetime parameters. Every
+  identifier in `from` MUST name a distinct parameter of the function, and every return
+  path MUST originate from one of the listed parameters or from static storage (such as a
+  string literal).
 ]
 
 === Fluent Builder Parameters (`set`) #status("Core v1")
@@ -248,15 +270,17 @@ SetSpreadArgs :
 #rule("items.fn.set.finalize")[
   On each `.name` following a pending `set` call:
   - If followed by `(` and `name` matches a `set` parameter (including fields exposed by
-    `set ..Struct`), the call remains pending and the slot is written.
+    `set ..Struct`, or the struct alias `as alias` for a whole-struct override
+    `.alias(struct_val)`), the call remains pending and the slot(s) are written.
   - Otherwise—on a field access `.field` without `(`, on a `.method(...)` whose name is
     not a `set` parameter, or on any non-`.` token—the compiler *auto-finalizes* the
     pending call, emits `call f`, and applies any remaining postfix operations to the
     return value.
-  - If a `set` parameter shares a name with a UFCS function on the return type, the `set`
-    parameter takes precedence inside the chain and the compiler emits a `set_collision`
-    warning (suppressible via `@allow(set_collision)`). Parenthesizing `(f(...)).name()`
-    forces immediate finalization to invoke the return type's method.
+  - If a `set` parameter shares a name with a type-qualified method `ReturnType.name` on
+    the return type, the `set` parameter takes precedence inside the chain and the compiler
+    emits a `set_collision` warning (suppressible via `@allow(set_collision)` on the
+    callee). Parenthesizing `(f(...)).name()` forces immediate finalization to invoke the
+    return type's method.
 ]
 
 #rule("items.fn.set.errors")[
@@ -285,8 +309,10 @@ SetSpreadArgs :
 #rule("items.generics.builtins")[
   Type parameterization `[T]` is restricted to the compiler's built-in generic types:
   `[T]`, `Vec[T]`, `Table[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]`, `Handle[T]`,
-  `Task[T]`, `Atomic[T]`, `RingBuffer[T]` (`RingTx[T]` / `RingRx[T]`), and
-  `TripleBuffer[C]` (`TripleWriter[C]` / `TripleReader[C]`). Common polymorphic operations
+  `RowId[T]`, `Mask[N]`, `Soa[T, N]`, `Block[T, N]`, `Ptr[T]`, `Task[T]`, `Atomic[T]`,
+  `RingTx[T]`, `RingRx[T]`, `TripleWriter[C]`, `TripleReader[C]`, `Gpu[T]`, `GpuRw[T]`,
+  `GpuSlice[T]`, `GpuSliceRw[T]`, and `GpuBuffer[T]` (with `RingBuffer[T](cap)` and
+  `TripleBuffer[C]()` as built-in pair constructors). Common polymorphic operations
   (`min`, `max`, `clamp`, `splat`, slice `.fill`, `.copy_from`, `.split_at`, and table
   column reductions) are provided as compiler built-in intrinsics.
 ]

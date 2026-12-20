@@ -1,6 +1,6 @@
 # Control Flow: if, else, and Expression if (spec/05)
 
-fn clamp(x: i32, lo: i32, hi: i32) -> i32:
+fn clamp_i32(x: i32, lo: i32, hi: i32) -> i32:
     if x < lo:
         return lo
     else if x > hi:
@@ -9,9 +9,9 @@ fn clamp(x: i32, lo: i32, hi: i32) -> i32:
         return x
 
 fn main() -> i32:
-    assert(clamp(-5, 0, 10) == 0)
-    assert(clamp(42, 0, 10) == 10)
-    assert(clamp(7, 0, 10) == 7)
+    assert(clamp_i32(-5, 0, 10) == 0)
+    assert(clamp_i32(42, 0, 10) == 10)
+    assert(clamp_i32(7, 0, 10) == 7)
 
     # Inline value selection with `select(cond, a, b)`
     score = 85

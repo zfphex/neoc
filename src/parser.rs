@@ -180,6 +180,9 @@ pub fn scan_top_level(
                         }
                     }
                     b"extern" => {
+                        for a in &attrs {
+                            p.diags.error(a.span, "items.attr", "attributes are not supported on `extern:` blocks");
+                        }
                         if let Some((fns, sp)) = p.parse_extern_decl() {
                             items.push(TopItem::ExternBlock(fns, sp));
                         }
@@ -225,6 +228,9 @@ pub fn scan_top_level(
                 pos = if nl < end { nl + 1 } else { end };
             }
             b"use" => {
+                for a in &attrs {
+                    diags.error(a.span, "items.attr", "attributes are not supported on `use` declarations");
+                }
                 let nl = find_newline(bytes, pos);
                 let line_end = nl.min(end);
                 lex_slice(
@@ -243,6 +249,9 @@ pub fn scan_top_level(
                 pos = if nl < end { nl + 1 } else { end };
             }
             b"static_assert" => {
+                for a in &attrs {
+                    diags.error(a.span, "items.attr", "attributes are not supported on `static_assert` declarations");
+                }
                 // Support single-line or multi-line `static_assert(...)` at top level.
                 let mut scan = kw_end;
                 let mut depth = 0i32;
@@ -612,7 +621,7 @@ impl<'a> TokCursor<'a> {
                                 }
                             }
                             args.push(AttrArg::Path(segs));
-                        } else if self.eat(TokKind::Colon) {
+                        } else if self.eat(TokKind::LParen) {
                             if self.peek() == TokKind::IntLit {
                                 let itxt = self.cur_text();
                                 self.bump();
@@ -623,9 +632,10 @@ impl<'a> TokCursor<'a> {
                                 self.diags.error(
                                     sp,
                                     "items.attr",
-                                    "expected integer value after `:` in attribute argument",
+                                    "expected integer value inside attribute argument `name(N)`",
                                 );
                             }
+                            self.expect(TokKind::RParen, "items.attr");
                         } else {
                             args.push(AttrArg::Ident(first_sym));
                         }
@@ -1955,24 +1965,149 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 )
             }
             TokKind::At => {
-                // Local statement attributes: `@align(N)` on bindings, `@stream` on `simd loop` / assignments
-                self.bump();
-                let (aname, aspan) = self.expect_ident("items.attr")?;
-                let attr_str = self.interner.resolve_sym(aname);
-                if attr_str == "uniform_skip" {
-                    if self.eat(TokKind::LParen) {
-                        self.diags.error(
-                            aspan,
-                            "ui.attr.uniform_skip",
-                            "`@uniform_skip` does not accept arguments",
-                        );
-                        while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
-                            self.bump();
+                use crate::ast::{LOOP_REQ_NO_CALLS, LOOP_REQ_NO_CHECKS, LOOP_REQ_NO_SPILLS};
+                let mut uniform_skip_sp: Option<Span> = None;
+                let mut stream_sp: Option<Span> = None;
+                let mut is_cold = false;
+                let mut req_info: Option<(Span, u8)> = None;
+                let mut lanes_info: Option<(Span, Option<u8>)> = None;
+                let mut align_val: Option<(Span, Option<u32>)> = None;
+
+                // Support comma-separated (`@lanes(4), stream`) and multi-line statement attributes.
+                loop {
+                    self.bump(); // consume `@`
+                    loop {
+                        let (aname, aspan) = self.expect_ident("items.attr")?;
+                        let attr_str = self.interner.resolve_sym(aname);
+                        match attr_str {
+                            "uniform_skip" => {
+                                if self.eat(TokKind::LParen) {
+                                    self.diags.error(
+                                        aspan,
+                                        "ui.attr.uniform_skip",
+                                        "`@uniform_skip` does not accept arguments",
+                                    );
+                                    while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                                        self.bump();
+                                    }
+                                    self.eat(TokKind::RParen);
+                                }
+                                uniform_skip_sp = Some(aspan);
+                            }
+                            "stream" => {
+                                stream_sp = Some(aspan);
+                            }
+                            "cold" => {
+                                is_cold = true;
+                            }
+                            "requires" => {
+                                self.expect(TokKind::LParen, "codegen.contract")?;
+                                let mut mask: u8 = req_info.map(|(_, m)| m).unwrap_or(0);
+                                loop {
+                                    let (name, span) = self.expect_ident("codegen.contract")?;
+                                    match self.interner.resolve_sym(name) {
+                                        "no_calls" => mask |= LOOP_REQ_NO_CALLS,
+                                        "no_checks" => mask |= LOOP_REQ_NO_CHECKS,
+                                        "no_spills" => mask |= LOOP_REQ_NO_SPILLS,
+                                        _ => self.diags.error(
+                                            span,
+                                            "codegen.contract",
+                                            "expected no_calls, no_checks or no_spills on a loop",
+                                        ),
+                                    }
+                                    if !self.eat(TokKind::Comma) {
+                                        break;
+                                    }
+                                }
+                                self.expect(TokKind::RParen, "codegen.contract")?;
+                                req_info = Some((aspan, mask));
+                            }
+                            "lanes" => {
+                                let mut width_opt: Option<u8> = None;
+                                self.expect(TokKind::LParen, "data.simd-loop")?;
+                                if self.peek() == TokKind::IntLit {
+                                    let (_, tok_span) = self.bump();
+                                    let s = &self.src[tok_span.start as usize..tok_span.end as usize];
+                                    let n = s.parse::<u8>().unwrap_or(0);
+                                    if n >= 2 && n.is_power_of_two() && n <= 64 {
+                                        width_opt = Some(n);
+                                    } else {
+                                        self.diags.error(
+                                            tok_span,
+                                            "data.simd-loop",
+                                            "`@lanes(W)` requires a power-of-two lane count in `2..=64`",
+                                        );
+                                    }
+                                } else {
+                                    self.diags.error(
+                                        self.cur_span(),
+                                        "data.simd-loop",
+                                        "`@lanes(W)` expects an integer lane count",
+                                    );
+                                }
+                                self.expect(TokKind::RParen, "data.simd-loop")?;
+                                lanes_info = Some((aspan, width_opt));
+                            }
+                            "align" => {
+                                let mut av: Option<u32> = None;
+                                self.expect(TokKind::LParen, "items.attr")?;
+                                if self.peek() == TokKind::IntLit {
+                                    let (_, tok_span) = self.bump();
+                                    let s = &self.src[tok_span.start as usize..tok_span.end as usize];
+                                    let n = s.parse::<u32>().unwrap_or(0);
+                                    if n.is_power_of_two() && n <= 4096 {
+                                        av = Some(n);
+                                    } else {
+                                        self.diags.error(
+                                            tok_span,
+                                            "items.attr",
+                                            "`@align(N)` requires a power-of-two alignment up to 4096",
+                                        );
+                                    }
+                                } else {
+                                    self.diags.error(
+                                        self.cur_span(),
+                                        "items.attr",
+                                        "`@align(N)` expects an integer alignment argument",
+                                    );
+                                }
+                                self.expect(TokKind::RParen, "items.attr")?;
+                                align_val = Some((aspan, av));
+                            }
+                            _ => {
+                                self.diags.error(
+                                    aspan,
+                                    "items.attr",
+                                    format!(
+                                        "unsupported statement attribute `@{}` (expected `@align(N)`, `@lanes(W)`, `@requires(...)`, `@stream`, `@cold`, or `@uniform_skip`)",
+                                        attr_str
+                                    ),
+                                );
+                                if self.eat(TokKind::LParen) {
+                                    while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                                        self.bump();
+                                    }
+                                    self.eat(TokKind::RParen);
+                                }
+                            }
                         }
-                        self.eat(TokKind::RParen);
+                        if !self.eat(TokKind::Comma)
+                            || matches!(self.peek(), TokKind::Newline | TokKind::Eof)
+                        {
+                            break;
+                        }
                     }
                     while self.eat(TokKind::Newline) {}
-                    let sid = self.parse_stmt()?;
+                    if self.peek() != TokKind::At {
+                        break;
+                    }
+                }
+
+                let sid = self.parse_stmt()?;
+                if is_cold {
+                    self.arena.stmts[sid.0 as usize].is_cold = true;
+                }
+                if let Some(aspan) = uniform_skip_sp {
                     let mut applied = false;
                     match &mut self.arena.stmts[sid.0 as usize].kind {
                         StmtKind::LoopFor {
@@ -2004,11 +2139,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                             "`@uniform_skip` is only valid on `if`, `simd loop`, or `par simd loop` statements",
                         );
                     }
-                    return Some(sid);
                 }
-                if attr_str == "stream" {
-                    while self.eat(TokKind::Newline) {}
-                    let sid = self.parse_stmt()?;
+                if let Some(aspan) = stream_sp {
                     match &mut self.arena.stmts[sid.0 as usize].kind {
                         StmtKind::LoopFor {
                             is_simd: true,
@@ -2033,37 +2165,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                             );
                         }
                     }
-                    return Some(sid);
                 }
-                if attr_str == "cold" {
-                    while self.eat(TokKind::Newline) {}
-                    let sid = self.parse_stmt()?;
-                    self.arena.stmts[sid.0 as usize].is_cold = true;
-                    return Some(sid);
-                }
-                if attr_str == "requires" {
-                    use crate::ast::{LOOP_REQ_NO_CALLS, LOOP_REQ_NO_CHECKS, LOOP_REQ_NO_SPILLS};
-                    self.expect(TokKind::LParen, "codegen.contract")?;
-                    let mut mask: u8 = 0;
-                    loop {
-                        let (name, span) = self.expect_ident("codegen.contract")?;
-                        match self.interner.resolve_sym(name) {
-                            "no_calls" => mask |= LOOP_REQ_NO_CALLS,
-                            "no_checks" => mask |= LOOP_REQ_NO_CHECKS,
-                            "no_spills" => mask |= LOOP_REQ_NO_SPILLS,
-                            _ => self.diags.error(
-                                span,
-                                "codegen.contract",
-                                "expected no_calls, no_checks or no_spills on a loop",
-                            ),
-                        }
-                        if !self.eat(TokKind::Comma) {
-                            break;
-                        }
-                    }
-                    self.expect(TokKind::RParen, "codegen.contract")?;
-                    while self.eat(TokKind::Newline) {}
-                    let sid = self.parse_stmt()?;
+                if let Some((aspan, mask)) = req_info {
                     if !matches!(
                         self.arena.stmt(sid).kind,
                         StmtKind::LoopFor { .. }
@@ -2075,34 +2178,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     } else if mask != 0 {
                         self.arena.loop_requirements.push((sid, mask));
                     }
-                    return Some(sid);
                 }
-                if attr_str == "lanes" {
-                    let mut width_opt: Option<u8> = None;
-                    self.expect(TokKind::LParen, "data.simd-loop")?;
-                    if self.peek() == TokKind::IntLit {
-                        let (_, tok_span) = self.bump();
-                        let s = &self.src[tok_span.start as usize..tok_span.end as usize];
-                        let n = s.parse::<u8>().unwrap_or(0);
-                        if n >= 2 && n.is_power_of_two() && n <= 64 {
-                            width_opt = Some(n);
-                        } else {
-                            self.diags.error(
-                                tok_span,
-                                "data.simd-loop",
-                                "`@lanes(W)` requires a power-of-two lane count in `2..=64`",
-                            );
-                        }
-                    } else {
-                        self.diags.error(
-                            self.cur_span(),
-                            "data.simd-loop",
-                            "`@lanes(W)` expects an integer lane count",
-                        );
-                    }
-                    self.expect(TokKind::RParen, "data.simd-loop")?;
-                    while self.eat(TokKind::Newline) {}
-                    let sid = self.parse_stmt()?;
+                if let Some((aspan, width_opt)) = lanes_info {
                     match &mut self.arena.stmts[sid.0 as usize].kind {
                         StmtKind::LoopFor {
                             is_simd: true,
@@ -2126,53 +2203,18 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                             );
                         }
                     }
-                    return Some(sid);
                 }
-                let mut align_val: Option<u32> = None;
-                if attr_str == "align" {
-                    self.expect(TokKind::LParen, "items.attr")?;
-                    if self.peek() == TokKind::IntLit {
-                        let (_, tok_span) = self.bump();
-                        let s = &self.src[tok_span.start as usize..tok_span.end as usize];
-                        let n = s.parse::<u32>().unwrap_or(0);
-                        if n.is_power_of_two() && n <= 4096 {
-                            align_val = Some(n);
-                        } else {
-                            self.diags.error(
-                                tok_span,
-                                "items.attr",
-                                "`@align(N)` requires a power-of-two alignment up to 4096",
-                            );
+                if let Some((aspan, a_opt)) = align_val {
+                    if let StmtKind::VarDecl { align, .. } = &mut self.arena.stmts[sid.0 as usize].kind {
+                        if let Some(a) = a_opt {
+                            *align = Some(a);
                         }
                     } else {
                         self.diags.error(
-                            self.cur_span(),
+                            aspan,
                             "items.attr",
-                            "`@align(N)` expects an integer alignment argument",
+                            "`@align(N)` is only valid on variable bindings",
                         );
-                    }
-                    self.expect(TokKind::RParen, "items.attr")?;
-                } else {
-                    self.diags.error(
-                        aspan,
-                        "items.attr",
-                        format!(
-                            "unsupported statement attribute `@{}` (expected `@align(N)`, `@stream`, or `@uniform_skip`)",
-                            attr_str
-                        ),
-                    );
-                    if self.eat(TokKind::LParen) {
-                        while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
-                            self.bump();
-                        }
-                        self.eat(TokKind::RParen);
-                    }
-                }
-                while self.eat(TokKind::Newline) {}
-                let sid = self.parse_var_or_multi_assign()?;
-                if let Some(a) = align_val {
-                    if let StmtKind::VarDecl { align, .. } = &mut self.arena.stmts[sid.0 as usize].kind {
-                        *align = Some(a);
                     }
                 }
                 Some(sid)

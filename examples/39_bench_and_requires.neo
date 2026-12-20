@@ -6,7 +6,7 @@ const N: i32 = 1024
 fn add_wrap(a: i32, b: i32) -> i32:
     return a +% b
 
-@requires(no_spills, max_bytes: 512)
+@requires(no_spills, max_bytes(512))
 fn saxpy_simd(mut dst: mut [f32], src: [f32], a: f32):
     n = dst.len()
     simd loop i in 0..n:

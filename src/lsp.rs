@@ -32,7 +32,7 @@ use crate::sema::{
     FnSig, GpuBufferOp, GpuIntrinsicOp, GpuPtrOp, GpuSliceOp, GpuTexOp, LocalId, LocalInfo, MapOp,
     MaskOp, PolyMathOp, ProgramIndex, RegionOp, ResolvedCall, ResolvedField, RingOp, SemaScratch,
     SimdMethodOp, SliceOp, StrOp, StringOp, TableOp, TripleOp, TypeId, TypeKind, TypedBody, VecOp,
-    check_body_with_scratch,
+    check_body_with_scratch, collect_used_fns, emit_unused_fn_warnings,
 };
 use crate::span::{DiagBag, FileId, Interner, LocalInterner, Severity, Span, SymId};
 use jzon::{JsonValue, array, object};
@@ -865,6 +865,11 @@ fn analyze_document(
 
     let mut inline_irs: Vec<Option<IrFunc>> = Vec::new();
     let mut inspect_scratch: Option<InspectScratch> = None;
+    let mut used_fns = if body_filter.is_none() {
+        vec![false; index.fns.len()]
+    } else {
+        Vec::new()
+    };
     for (fi, sig) in index.fns.iter().enumerate() {
         if sig.is_extern || sig.header_span.file != FileId(0) {
             continue;
@@ -905,6 +910,9 @@ fn analyze_document(
             &mut typed,
             &mut sema_diags,
         );
+        if body_filter.is_none() {
+            collect_used_fns(&typed, &mut used_fns);
+        }
         let had_fn_err = fn_diags.has_errors() || sema_diags.has_errors();
         if fn_diags.has_errors() {
             diags.extend(fn_diags);
@@ -943,6 +951,9 @@ fn analyze_document(
             typed,
             local_syms,
         });
+    }
+    if body_filter.is_none() && !diags.has_errors() {
+        emit_unused_fn_warnings(&index, |i| used_fns[i], Some(FileId(0)), &mut diags);
     }
 
     DocAnalysis {
@@ -8024,7 +8035,7 @@ fn scale_items(mut dst: mut [f32], src: [f32], k: f32):
 fn ok_add(a: i32, b: i32) -> i32:
     return a +% b
 
-@requires(max_bytes: 4)
+@requires(max_bytes(4))
 fn too_big(a: i32, b: i32) -> i32:
     return a +% b +% 1 +% 2
 
@@ -8052,7 +8063,7 @@ fn bench_add() -> i64:
             object! { jsonrpc: "2.0", method: "exit" },
         ]);
 
-        // Verify `@requires(max_bytes: 4)` triggered a live `codegen.contract` diagnostic.
+        // Verify `@requires(max_bytes(4))` triggered a live `codegen.contract` diagnostic.
         let diags = responses
             .iter()
             .find(|r| r["method"].as_str() == Some("textDocument/publishDiagnostics"))
@@ -8062,7 +8073,7 @@ fn bench_add() -> i64:
                 && d["message"]
                     .as_str()
                     .unwrap_or("")
-                    .contains("@requires(max_bytes: 4)")
+                    .contains("@requires(max_bytes(4))")
         });
         assert!(has_contract_err, "expected codegen.contract diag, got: {diags}");
 

@@ -8369,6 +8369,88 @@ fn main() -> i32:
 }
 
 #[test]
+fn test_ch4_items_sync() {
+    // 1. Call-style attribute args `max_bytes(N)` and `iters(N)`, comma-separated stmt attrs, `@allow(unused)`.
+    let src = r#"
+@requires(no_spills, max_bytes(256))
+fn add_fast(a: i32, b: i32) -> i32:
+    return a +% b
+
+@bench(iters(10))
+fn bench_fast() -> i32:
+    return add_fast(1, 2)
+
+@allow(unused)
+fn silenced_helper() -> i32:
+    return 99
+
+fn unused_helper() -> i32:
+    return 1
+
+fn main() -> i32:
+    mut xs: [i32, 4] = [1, 2, 3, 4]
+    @lanes(4), stream
+    simd loop i in 0..4:
+        xs[i] = xs[i] +% 1
+    return add_fast(xs[0], xs[3])
+"#;
+    let prog = compile_source("ch4.neo", src, CompileOptions::default()).expect("ch4 compile");
+    // Expect exactly 1 unused warning for `unused_helper`, none for `silenced_helper`.
+    let unused_warns: Vec<_> = prog
+        .diags
+        .items()
+        .iter()
+        .filter(|d| d.rule == Some("items.lint.unused"))
+        .collect();
+    assert_eq!(unused_warns.len(), 1, "expected 1 unused warning, got: {:?}", unused_warns);
+    assert!(unused_warns[0].message.contains("unused_helper"));
+
+    // 2. Colon syntax in attributes is rejected.
+    expect_error_rule(
+        "@requires(max_bytes: 256)\nfn f() -> i32:\n    return 1\nfn main():\n    _ = f()\n",
+        "items.attr",
+    );
+
+    // 3. Attributes on `use`, `extern:`, `static_assert` are rejected.
+    expect_error_rule(
+        "@cold\nstatic_assert(1 == 1)\nfn main():\n    return\n",
+        "items.attr",
+    );
+
+    // 4. `fn main` signature validation.
+    expect_error_rule(
+        "fn main(x: i32):\n    _ = x\n",
+        "items.fn.main",
+    );
+    expect_error_rule(
+        "fn main() -> f32:\n    return 1.0\n",
+        "items.fn.main",
+    );
+
+    // 5. `@scope_exit` signature validation.
+    expect_error_rule(
+        "@scope_exit(bad_exit)\nstruct Sc:\n    x: i32\nfn bad_exit(x: Sc):\n    _ = x\nfn main():\n    return\n",
+        "items.hooks.scope",
+    );
+
+    // 6. `@align(N)` on non-binding statement is rejected; trailing comma in stmt attrs works.
+    expect_error_rule(
+        "fn main():\n    @align(16)\n    return\n",
+        "items.attr",
+    );
+    let trailing_comma_src = r#"
+fn main() -> i32:
+    mut xs: [i32, 4] = [1, 2, 3, 4]
+    @lanes(4),
+    simd loop i in 0..4:
+        xs[i] = xs[i] +% 1
+    return xs[0]
+"#;
+    compile_source("ch4_trailing.neo", trailing_comma_src, CompileOptions::default())
+        .expect("trailing comma in stmt attr should compile");
+}
+
+#[test]
 fn test_bare_none_return_with_borrow_origin() {
     let src = r#"
 fn split_once_bare(s: str, sep: str) -> Option[(str, str)] from s:
@@ -8586,8 +8668,6 @@ fn main() -> i32:
 "#;
     assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
 }
-
-
 
 
 

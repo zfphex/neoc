@@ -838,7 +838,7 @@ impl<'a> FileFormatter<'a> {
                             let _ = write!(self.out, "{n}");
                         }
                         AttrArg::KeyInt(k, n) => {
-                            let _ = write!(self.out, "{}: {n}", self.interner.resolve(*k));
+                            let _ = write!(self.out, "{}({n})", self.interner.resolve(*k));
                         }
                     }
                 }

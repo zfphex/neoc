@@ -1797,7 +1797,7 @@ pub fn check_codegen_contracts_fast(
                 sig.header_span,
                 "codegen.contract",
                 format!(
-                    "`@requires(max_bytes: {limit})` violated in `{fn_name}`: emitted {code_bytes} bytes"
+                    "`@requires(max_bytes({limit}))` violated in `{fn_name}`: emitted {code_bytes} bytes"
                 ),
             );
         }
@@ -1862,7 +1862,7 @@ pub fn check_codegen_contracts(sig: &FnSig, r: &FnLoweringReport, diags: &mut Di
                 sig.header_span,
                 "codegen.contract",
                 format!(
-                    "`@requires(max_bytes: {limit})` violated in `{}`: emitted {} bytes",
+                    "`@requires(max_bytes({limit}))` violated in `{}`: emitted {} bytes",
                     r.name, r.code_bytes
                 ),
             );
