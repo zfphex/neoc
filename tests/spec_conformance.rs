@@ -1290,7 +1290,7 @@ fn main() -> i32:
             assert!(rt_prog.linked.imports.iter().any(|i| i.name == "rt_vec_push"));
 
             let tmp_rt = std::env::temp_dir().join("neoc_test_rt_extern_arm64");
-            link_macho_static(&rt_prog.linked, &rt_staticlib, &tmp_rt)
+            link_macho_static(&rt_prog.linked, &rt_staticlib, &tmp_rt, &[])
                 .expect("static link runtime+extern Mach-O");
             let otool = Command::new("otool")
                 .args(["-L"])
@@ -1452,17 +1452,17 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
         // Live JIT execution of `extern:` calls to `neowin_*` with null handle (headless-safe).
         let null_handle_src = r#"
 extern:
-    fn neowin_native_handle(handle: i64) -> i64
-    fn neowin_key_state(handle: i64, key: i32, kind: i32) -> i32
+    fn neowin_native_handle(handle: Ptr[u8]) -> Ptr[u8]
+    fn neowin_key_state(handle: Ptr[u8], key: i32, kind: i32) -> i32
     fn neowin_clock_us() -> i64
 
 fn main() -> i32:
-    mut h: i64 = 0
+    mut h: Ptr[u8] = 0 as Ptr[u8]
     mut k: i32 = 0
     mut t: i64 = 0
     unsafe:
-        h = neowin_native_handle(0)
-        k = neowin_key_state(0, 0x1B, 0)
+        h = neowin_native_handle(0 as Ptr[u8])
+        k = neowin_key_state(0 as Ptr[u8], 0x1B, 0)
         t = neowin_clock_us()
     return (h as i32) + k + select(t >= 0, 11, 0)
 "#;
@@ -2031,7 +2031,7 @@ fn main() -> i32:
         .expect("AOT compile as_ptr");
         assert!(prog.linked.imports.iter().any(|i| i.name == "memcmp"));
         let tmp = std::env::temp_dir().join("neoc_test_as_ptr_arm64");
-        link_macho_static(&prog.linked, &rt_staticlib, &tmp)
+        link_macho_static(&prog.linked, &rt_staticlib, &tmp, &[])
             .expect("static link as_ptr Mach-O");
         let status = Command::new(&tmp).status().expect("run as_ptr Mach-O");
         let _ = std::fs::remove_file(&tmp);

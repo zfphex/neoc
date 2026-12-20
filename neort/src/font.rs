@@ -22,11 +22,11 @@ mod imp {
     }
 
     #[inline(always)]
-    fn with_face<T>(handle: i64, default: T, f: impl FnOnce(&Face<'_>) -> T) -> T {
-        if handle == 0 {
+    fn with_face<T>(handle: *mut u8, default: T, f: impl FnOnce(&Face<'_>) -> T) -> T {
+        if handle.is_null() {
             return default;
         }
-        let font = unsafe { &*(handle as usize as *const FontData) };
+        let font = unsafe { &*handle.cast::<FontData>() };
         Face::parse(&font.bytes, font.face_index).map(|face| f(&face)).unwrap_or(default)
     }
 
@@ -124,11 +124,11 @@ mod imp {
     crate::export_rt! {
         resolve_font_symbol;
 
-        fn neolang_font_load_file(path_ptr: *const u8, path_len: i64) -> i64 {
-            if path_ptr.is_null() || path_len <= 0 { return 0; }
-            let Ok(path_str) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(path_ptr, path_len as usize) }) else { return 0; };
-            let Ok(bytes) = std::fs::read(path_str).map(Vec::into_boxed_slice) else { return 0; };
-            let Ok(face) = Face::parse(&bytes, 0) else { return 0; };
+        fn neolang_font_load_file(path_ptr: *const u8, path_len: i64) -> *mut u8 {
+            if path_ptr.is_null() || path_len <= 0 { return std::ptr::null_mut(); }
+            let Ok(path_str) = std::str::from_utf8(unsafe { std::slice::from_raw_parts(path_ptr, path_len as usize) }) else { return std::ptr::null_mut(); };
+            let Ok(bytes) = std::fs::read(path_str).map(Vec::into_boxed_slice) else { return std::ptr::null_mut(); };
+            let Ok(face) = Face::parse(&bytes, 0) else { return std::ptr::null_mut(); };
             let data = Box::new(FontData {
                 units_per_em: face.units_per_em() as i32,
                 ascender: face.ascender() as i32,
@@ -137,16 +137,16 @@ mod imp {
                 bytes,
                 face_index: 0,
             });
-            Box::into_raw(data) as usize as i64
+            Box::into_raw(data).cast()
         }
-        fn neolang_font_destroy(handle: i64) {
-            if handle != 0 {
-                drop(unsafe { Box::from_raw(handle as usize as *mut FontData) });
+        fn neolang_font_destroy(handle: *mut u8) {
+            if !handle.is_null() {
+                drop(unsafe { Box::from_raw(handle.cast::<FontData>()) });
             }
         }
-        fn neolang_font_metrics(handle: i64, out_metrics: *mut i32) -> i32 {
-            if handle == 0 || out_metrics.is_null() { return 0; }
-            let font = unsafe { &*(handle as usize as *const FontData) };
+        fn neolang_font_metrics(handle: *mut u8, out_metrics: *mut i32) -> i32 {
+            if handle.is_null() || out_metrics.is_null() { return 0; }
+            let font = unsafe { &*handle.cast::<FontData>() };
             unsafe {
                 out_metrics.add(0).write(font.units_per_em);
                 out_metrics.add(1).write(font.ascender);
@@ -155,11 +155,11 @@ mod imp {
             }
             1
         }
-        fn neolang_font_glyph_id(handle: i64, codepoint: u32) -> u32 {
+        fn neolang_font_glyph_id(handle: *mut u8, codepoint: u32) -> u32 {
             let Some(ch) = char::from_u32(codepoint) else { return 0; };
             with_face(handle, 0, |face| face.glyph_index(ch).map(|g| g.0 as u32).unwrap_or(0))
         }
-        fn neolang_font_glyph_metrics(handle: i64, gid: u32, out_metrics: *mut i32) -> i32 {
+        fn neolang_font_glyph_metrics(handle: *mut u8, gid: u32, out_metrics: *mut i32) -> i32 {
             if out_metrics.is_null() { return 0; }
             with_face(handle, 0, |face| {
                 let glyph = GlyphId(gid as u16);
@@ -176,7 +176,7 @@ mod imp {
                 has_outline
             })
         }
-        fn neolang_font_kerning(handle: i64, left_gid: u32, right_gid: u32) -> i32 {
+        fn neolang_font_kerning(handle: *mut u8, left_gid: u32, right_gid: u32) -> i32 {
             with_face(handle, 0, |face| {
                 let Some(kern) = face.tables().kern else { return 0; };
                 let (l, r) = (GlyphId(left_gid as u16), GlyphId(right_gid as u16));
@@ -189,7 +189,7 @@ mod imp {
         }
         /// Populates `out_gids[0..128]` for ASCII codepoints in a single `Face::parse`.
         /// Returns 1 if the font has a horizontal non-variable `kern` table, else 0.
-        fn neolang_font_fill_ascii_gids(handle: i64, out_gids: *mut u32) -> i32 {
+        fn neolang_font_fill_ascii_gids(handle: *mut u8, out_gids: *mut u32) -> i32 {
             if out_gids.is_null() { return 0; }
             with_face(handle, 0, |face| {
                 for cp in 0u32..128u32 {
@@ -200,7 +200,7 @@ mod imp {
             })
         }
         /// Populates a flat `128 * 128` `i32` kerning table for ASCII glyph IDs in one `Face::parse`.
-        fn neolang_font_fill_ascii_kern(handle: i64, ascii_gids: *const u32, out_kern: *mut i32) -> i32 {
+        fn neolang_font_fill_ascii_kern(handle: *mut u8, ascii_gids: *const u32, out_kern: *mut i32) -> i32 {
             if ascii_gids.is_null() || out_kern.is_null() { return 0; }
             with_face(handle, 0, |face| {
                 let Some(kern) = face.tables().kern else { return 0; };
@@ -223,7 +223,7 @@ mod imp {
             })
         }
         fn neolang_font_glyph_outline(
-            handle: i64, gid: u32,
+            handle: *mut u8, gid: u32,
             x0: *mut f32, y0: *mut f32, cx: *mut f32, cy: *mut f32, x1: *mut f32, y1: *mut f32,
             cap: i32,
         ) -> i32 {
@@ -249,16 +249,16 @@ mod imp {
     crate::export_rt! {
         resolve_font_symbol;
 
-        fn neolang_font_load_file(_path_ptr: *const u8, _path_len: i64) -> i64 { 0 }
-        fn neolang_font_destroy(_handle: i64) {}
-        fn neolang_font_metrics(_handle: i64, _out_metrics: *mut i32) -> i32 { 0 }
-        fn neolang_font_glyph_id(_handle: i64, _codepoint: u32) -> u32 { 0 }
-        fn neolang_font_glyph_metrics(_handle: i64, _gid: u32, _out_metrics: *mut i32) -> i32 { 0 }
-        fn neolang_font_kerning(_handle: i64, _left_gid: u32, _right_gid: u32) -> i32 { 0 }
-        fn neolang_font_fill_ascii_gids(_handle: i64, _out_gids: *mut u32) -> i32 { 0 }
-        fn neolang_font_fill_ascii_kern(_handle: i64, _ascii_gids: *const u32, _out_kern: *mut i32) -> i32 { 0 }
+        fn neolang_font_load_file(_path_ptr: *const u8, _path_len: i64) -> *mut u8 { std::ptr::null_mut() }
+        fn neolang_font_destroy(_handle: *mut u8) {}
+        fn neolang_font_metrics(_handle: *mut u8, _out_metrics: *mut i32) -> i32 { 0 }
+        fn neolang_font_glyph_id(_handle: *mut u8, _codepoint: u32) -> u32 { 0 }
+        fn neolang_font_glyph_metrics(_handle: *mut u8, _gid: u32, _out_metrics: *mut i32) -> i32 { 0 }
+        fn neolang_font_kerning(_handle: *mut u8, _left_gid: u32, _right_gid: u32) -> i32 { 0 }
+        fn neolang_font_fill_ascii_gids(_handle: *mut u8, _out_gids: *mut u32) -> i32 { 0 }
+        fn neolang_font_fill_ascii_kern(_handle: *mut u8, _ascii_gids: *const u32, _out_kern: *mut i32) -> i32 { 0 }
         fn neolang_font_glyph_outline(
-            _handle: i64, _gid: u32,
+            _handle: *mut u8, _gid: u32,
             _x0: *mut f32, _y0: *mut f32, _cx: *mut f32, _cy: *mut f32, _x1: *mut f32, _y1: *mut f32,
             _cap: i32,
         ) -> i32 { 0 }

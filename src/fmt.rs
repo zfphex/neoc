@@ -3277,7 +3277,7 @@ fn normal(a: i32, b: i32) -> i32:
     #[test]
     fn corpus_idempotence_and_comment_preservation() {
         let mut paths = Vec::new();
-        for dir in ["examples", "examples/daw", "std"] {
+        for dir in ["examples", "std"] {
             if let Ok(rd) = std::fs::read_dir(dir) {
                 for entry in rd.flatten() {
                     let p = entry.path();

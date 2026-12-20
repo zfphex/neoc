@@ -37,6 +37,7 @@ pub mod file;
 pub mod font;
 pub mod gpu;
 pub mod ui_perf;
+pub mod walk;
 pub mod window;
 
 pub use crate::core::*;
@@ -330,8 +331,65 @@ define_runtime_fns! {
     GpuShaderSpirv      => neolang_gpu_shader_spirv      : gpu_addr!(neolang_gpu_shader_spirv),
 }
 
+const MAX_LOADED_LIBS: usize = 32;
+static LOADED_LIBS: [std::sync::atomic::AtomicUsize; MAX_LOADED_LIBS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; MAX_LOADED_LIBS];
+static LOADED_LIB_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+
+/// Loads an external C-ABI shared library (`.dll` / `.dylib` / `.so`) so `extern:` symbols
+/// exported by it resolve automatically in JIT mode and `neort_stub` executables.
+pub fn load_dynamic_library(path: &str) -> Result<(), String> {
+    use std::sync::atomic::Ordering;
+    let slot = LOADED_LIB_COUNT.load(Ordering::Acquire);
+    if slot >= MAX_LOADED_LIBS {
+        return Err(format!("too many loaded libraries (max {MAX_LOADED_LIBS})"));
+    }
+    #[cfg(windows)]
+    let h = {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn LoadLibraryW(name: *const u16) -> *mut ::core::ffi::c_void;
+            fn GetLastError() -> u32;
+        }
+        let wide: Vec<u16> = path.encode_utf16().chain(std::iter::once(0)).collect();
+        let h = unsafe { LoadLibraryW(wide.as_ptr()) };
+        if h.is_null() {
+            let err = unsafe { GetLastError() };
+            return Err(format!("LoadLibraryW failed for `{path}` (error {err})"));
+        }
+        h
+    };
+    #[cfg(unix)]
+    let h = {
+        use std::ffi::{CStr, CString};
+        unsafe extern "C" {
+            fn dlopen(filename: *const i8, flag: i32) -> *mut ::core::ffi::c_void;
+            fn dlerror() -> *const i8;
+        }
+        let cpath = CString::new(path).map_err(|_| format!("invalid path `{path}`"))?;
+        let h = unsafe { dlopen(cpath.as_ptr(), 0x2) }; // RTLD_NOW
+        if h.is_null() {
+            let err = unsafe { dlerror() };
+            let msg = if err.is_null() {
+                "unknown error".to_string()
+            } else {
+                unsafe { CStr::from_ptr(err) }.to_string_lossy().into_owned()
+            };
+            return Err(format!("dlopen failed for `{path}`: {msg}"));
+        }
+        h
+    };
+    let idx = LOADED_LIB_COUNT.fetch_add(1, Ordering::AcqRel);
+    if idx < MAX_LOADED_LIBS {
+        LOADED_LIBS[idx].store(h as usize, Ordering::Release);
+        Ok(())
+    } else {
+        Err(format!("too many loaded libraries (max {MAX_LOADED_LIBS})"))
+    }
+}
+
 /// Resolves an `extern:` C-ABI symbol address for JIT execution.
-/// Checks built-in `neort` bindings (`window`, `font`, `gpu`, `core`) and OS dynamic libraries (`dlsym`).
+/// Checks built-in `neort` bindings (`window`, `font`, `gpu`, `core`), `--load` DLLs, and OS libraries.
 pub fn resolve_extern_symbol(name: &str) -> Option<usize> {
     if let Some(addr) = window::resolve_window_symbol(name) {
         return Some(addr);
@@ -368,6 +426,18 @@ pub fn resolve_extern_symbol(name: &str) -> Option<usize> {
         #[cfg(not(target_os = "macos"))]
         const RTLD_DEFAULT: *mut ::core::ffi::c_void = std::ptr::null_mut();
         if let Ok(cname) = CString::new(name) {
+            let n_loaded = LOADED_LIB_COUNT
+                .load(std::sync::atomic::Ordering::Acquire)
+                .min(MAX_LOADED_LIBS);
+            for slot in &LOADED_LIBS[..n_loaded] {
+                let h = slot.load(std::sync::atomic::Ordering::Acquire) as *mut ::core::ffi::c_void;
+                if !h.is_null() {
+                    let ptr = unsafe { dlsym(h, cname.as_ptr()) };
+                    if !ptr.is_null() {
+                        return Some(ptr as usize);
+                    }
+                }
+            }
             let ptr = unsafe { dlsym(RTLD_DEFAULT, cname.as_ptr()) };
             if !ptr.is_null() {
                 return Some(ptr as usize);
@@ -386,6 +456,18 @@ pub fn resolve_extern_symbol(name: &str) -> Option<usize> {
             ) -> *mut ::core::ffi::c_void;
         }
         if let Ok(cname) = CString::new(name) {
+            let n_loaded = LOADED_LIB_COUNT
+                .load(std::sync::atomic::Ordering::Acquire)
+                .min(MAX_LOADED_LIBS);
+            for slot in &LOADED_LIBS[..n_loaded] {
+                let h = slot.load(std::sync::atomic::Ordering::Acquire) as *mut ::core::ffi::c_void;
+                if !h.is_null() {
+                    let p = unsafe { GetProcAddress(h, cname.as_ptr()) };
+                    if !p.is_null() {
+                        return Some(p as usize);
+                    }
+                }
+            }
             for dll in [None, Some("kernel32.dll\0"), Some("ucrtbase.dll\0"), Some("msvcrt.dll\0")] {
                 let h = unsafe {
                     match dll {

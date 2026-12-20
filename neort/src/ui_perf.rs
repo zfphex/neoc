@@ -844,7 +844,7 @@ impl UiPerfSession {
 
     pub fn frame_end(
         &mut self,
-        win_handle: i64,
+        win_handle: *mut u8,
         dirty_tiles: u32,
         backend: i32,
         gpu_submit_us: u32,
@@ -882,7 +882,7 @@ impl UiPerfSession {
     /// Called when the host is quiescent/idle.
     /// Returns `0` when the host can enter true infinite sleep, or the remaining
     /// milliseconds (`> 0`) to sleep until the one-shot idle flush is due.
-    pub fn idle_tick(&mut self, win_handle: i64) -> i32 {
+    pub fn idle_tick(&mut self, win_handle: *mut u8) -> i32 {
         if !self.needs_telemetry() || self.idle_title_flushed {
             return 0;
         }
@@ -907,7 +907,7 @@ impl UiPerfSession {
         self.forced_backend
     }
 
-    fn flush_window(&mut self, now: Instant, win_handle: i64, is_idle: bool) {
+    fn flush_window(&mut self, now: Instant, win_handle: *mut u8, is_idle: bool) {
         let wall_s = now.duration_since(self.window_start).as_secs_f64().max(1e-6);
         let raw = self.collector.as_mut().map_or_else(RawSample::default, |c| c.sample());
 
@@ -963,7 +963,7 @@ impl UiPerfSession {
             dirty_tiles_avg: dirty_avg,
         };
 
-        if self.title_enabled && win_handle != 0 {
+        if self.title_enabled && !win_handle.is_null() {
             format_title_into(&mut self.scratch, &self.base_title, &self.stats);
             set_window_title(win_handle, &self.scratch);
         }
@@ -1146,7 +1146,7 @@ fn format_sample_json_into(buf: &mut String, s: &WindowStats) {
     let _ = write!(buf, "\"mem_mb\":{:.1},\"dirty_tiles\":{:.1}}}", s.mem_mb, s.dirty_tiles_avg);
 }
 
-fn set_window_title(win_handle: i64, title: &str) {
+fn set_window_title(win_handle: *mut u8, title: &str) {
     #[cfg(feature = "window")]
     {
         crate::window::neowin_set_title(win_handle, title.as_ptr(), title.len() as i64);
@@ -1158,18 +1158,18 @@ fn set_window_title(win_handle: i64, title: &str) {
 }
 
 #[inline(always)]
-fn as_perf<'a>(handle: i64) -> Option<&'a mut UiPerfSession> {
-    if handle == 0 {
+fn as_perf<'a>(handle: *mut u8) -> Option<&'a mut UiPerfSession> {
+    if handle.is_null() {
         None
     } else {
-        Some(unsafe { &mut *(handle as usize as *mut UiPerfSession) })
+        Some(unsafe { &mut *handle.cast::<UiPerfSession>() })
     }
 }
 
 crate::export_rt! {
     resolve_ui_perf_symbol;
 
-    fn neort_ui_perf_create(title_ptr: *const u8, title_len: i64, default_title: i32) -> i64 {
+    fn neort_ui_perf_create(title_ptr: *const u8, title_len: i64, default_title: i32) -> *mut u8 {
         let title = if title_ptr.is_null() || title_len <= 0 {
             "Neolang"
         } else {
@@ -1179,26 +1179,26 @@ crate::export_rt! {
             }
         };
         match UiPerfSession::try_from_env(title, default_title != 0) {
-            Some(session) => Box::into_raw(Box::new(session)) as usize as i64,
-            None => 0,
+            Some(session) => Box::into_raw(Box::new(session)).cast(),
+            None => std::ptr::null_mut(),
         }
     }
 
-    fn neort_ui_perf_destroy(handle: i64) {
-        if handle != 0 {
-            drop(unsafe { Box::from_raw(handle as usize as *mut UiPerfSession) });
+    fn neort_ui_perf_destroy(handle: *mut u8) {
+        if !handle.is_null() {
+            drop(unsafe { Box::from_raw(handle.cast::<UiPerfSession>()) });
         }
     }
 
-    fn neort_ui_perf_frame_begin(handle: i64) {
+    fn neort_ui_perf_frame_begin(handle: *mut u8) {
         if let Some(p) = as_perf(handle) {
             p.frame_begin();
         }
     }
 
     fn neort_ui_perf_frame_end(
-        handle: i64,
-        win_handle: i64,
+        handle: *mut u8,
+        win_handle: *mut u8,
         dirty_tiles: u32,
         backend: i32,
         gpu_submit_us: u32,
@@ -1207,15 +1207,15 @@ crate::export_rt! {
             .map_or(0, |p| i32::from(p.frame_end(win_handle, dirty_tiles, backend, gpu_submit_us)))
     }
 
-    fn neort_ui_perf_idle_tick(handle: i64, win_handle: i64) -> i32 {
+    fn neort_ui_perf_idle_tick(handle: *mut u8, win_handle: *mut u8) -> i32 {
         as_perf(handle).map_or(0, |p| p.idle_tick(win_handle))
     }
 
-    fn neort_ui_perf_stress_mode(handle: i64) -> i32 {
+    fn neort_ui_perf_stress_mode(handle: *mut u8) -> i32 {
         as_perf(handle).map_or(0, |p| i32::from(p.stress_mode()))
     }
 
-    fn neort_ui_perf_forced_backend(handle: i64) -> i32 {
+    fn neort_ui_perf_forced_backend(handle: *mut u8) -> i32 {
         as_perf(handle).map_or(0, |p| p.forced_backend())
     }
 }
@@ -1258,7 +1258,7 @@ mod tests {
             }
             std::hint::black_box(acc);
             std::thread::sleep(Duration::from_millis(4));
-            let _ = session.frame_end(0, 12, 1, 0);
+            let _ = session.frame_end(std::ptr::null_mut(), 12, 1, 0);
         }
 
         let snap = session.stats;

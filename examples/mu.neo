@@ -106,8 +106,8 @@ struct AppState:
     is_dragging: bool = false
     drag_idx: i32 = 0
     drag_grab: f32 = 0.0
-    out: AudioOutput = AudioOutput(handle: 0)
-    dec: AudioDecoder = AudioDecoder(handle: 0)
+    out: AudioOutput = AudioOutput(handle: 0 as Ptr[u8])
+    dec: AudioDecoder = AudioDecoder(handle: 0 as Ptr[u8])
     pcm: Vec[f32] = Vec[f32]()
     out_sr: u32 = 0
     out_ch: u32 = 0
@@ -492,7 +492,7 @@ fn load_artist_queue(
     app.playing_artist = artist_idx
 
 fn pump_audio(mut app: AppState, max_chunks: i32, force: bool):
-    if app.dec.handle == 0 || app.out.handle == 0 || app.eof || app.pcm.len == 0:
+    if app.dec.handle == (0 as Ptr[u8]) || app.out.handle == (0 as Ptr[u8]) || app.eof || app.pcm.len == 0:
         return
     chunk = app.pcm.len
     target = (app.out_sr as u64) * (app.out_ch as u64)
@@ -521,7 +521,7 @@ fn start_song(mut app: AppState, songs: Table[Song], song_id: i32):
     match AudioDecoder.open(songs.path[song_id]):
         Some(new_dec): app.dec = new_dec
         None:
-            if app.out.handle != 0:
+            if app.out.handle != (0 as Ptr[u8]):
                 app.out.flush()
                 app.out.set_paused(true)
             return
@@ -532,7 +532,7 @@ fn start_song(mut app: AppState, songs: Table[Song], song_id: i32):
     if d > 0.0:
         app.duration = d as f32
 
-    if app.out.handle == 0 || app.out_sr != sr || app.out_ch != ch:
+    if app.out.handle == (0 as Ptr[u8]) || app.out_sr != sr || app.out_ch != ch:
         audio_destroy(app.out)
         match audio_open("", sr, ch, 65536):
             Some(new_out):
@@ -540,7 +540,7 @@ fn start_song(mut app: AppState, songs: Table[Song], song_id: i32):
                 app.out_sr = sr
                 app.out_ch = ch
             None:
-                app.out = AudioOutput(handle: 0)
+                app.out = AudioOutput(handle: 0 as Ptr[u8])
                 app.out_sr = 0
                 app.out_ch = 0
                 return
@@ -573,11 +573,11 @@ fn toggle_playback(mut app: AppState, songs: Table[Song]):
         return
     if app.playing:
         app.playing = false
-        if app.out.handle != 0:
+        if app.out.handle != (0 as Ptr[u8]):
             app.out.set_paused(true)
     else if app.loaded_song != app.playing_song:
         start_song(app, songs, app.playing_song)
-    else if app.out.handle != 0:
+    else if app.out.handle != (0 as Ptr[u8]):
         app.out.set_paused(false)
         app.playing = true
 
@@ -586,13 +586,13 @@ fn set_app_volume(mut app: AppState, vol: i32):
     if v == app.volume:
         return
     app.volume = v
-    if app.out.handle != 0:
+    if app.out.handle != (0 as Ptr[u8]):
         app.out.set_volume(((v as f32) / 100.0) * app.track_gain)
 
 fn seek_to(mut app: AppState, secs: f32):
     target = secs.clamp(0.0, app.duration.max(0.0))
     app.elapsed = target
-    if app.dec.handle == 0 || app.out.handle == 0 || !app.dec.seek(target as f64):
+    if app.dec.handle == (0 as Ptr[u8]) || app.out.handle == (0 as Ptr[u8]) || !app.dec.seek(target as f64):
         return
     app.out.flush()
     app.out.reset_played_frames()
@@ -621,7 +621,7 @@ fn queue_prev(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
     start_song(app, songs, queue[prev_idx])
 
 fn tick_playback(mut app: AppState, queue: Vec[i32], songs: Table[Song]):
-    if !app.playing || app.dec.handle == 0 || app.out.handle == 0:
+    if !app.playing || app.dec.handle == (0 as Ptr[u8]) || app.out.handle == (0 as Ptr[u8]):
         return
     pump_audio(app, 12, false)
     if !app.is_seeking && app.out_sr > 0:

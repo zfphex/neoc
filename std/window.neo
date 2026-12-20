@@ -3,7 +3,7 @@
 @repr(c)
 @drop(destroy)
 struct Window:
-    handle: i64
+    handle: Ptr[u8]
 
 @repr(c)
 struct DamageRect:
@@ -135,42 +135,42 @@ enum MouseButton: i32:
     Forward = 4
 
 extern:
-    fn neowin_create(title_ptr: Ptr[u8], title_len: i64, width: i32, height: i32, gpu: i32) -> i64
-    fn neowin_destroy(handle: i64)
-    fn neowin_close(handle: i64)
-    fn neowin_set_title(handle: i64, title_ptr: Ptr[u8], title_len: i64)
-    fn neowin_native_handle(handle: i64) -> i64
-    fn neowin_poll(handle: i64, out: Ptr[FrameInput])
-    fn neowin_key_state(handle: i64, key: i32, kind: i32) -> i32
-    fn neowin_pressed_keys(handle: i64, out_len: Ptr[i64]) -> Ptr[KeyCode]
-    fn neowin_scroll_events(handle: i64, out_len: Ptr[i64]) -> Ptr[ScrollEvent]
-    fn neowin_framebuffer(handle: i64) -> Ptr[u32]
-    fn neowin_present(handle: i64, rects_ptr: Ptr[DamageRect], count: i64)
-    fn neowin_mark_presented(handle: i64, width: i32, height: i32)
-    fn neowin_wait(handle: i64, mode: i32, timeout_ms: i32)
+    fn neowin_create(title_ptr: Ptr[u8], title_len: i64, width: i32, height: i32, gpu: i32) -> Ptr[u8]
+    fn neowin_destroy(handle: Ptr[u8])
+    fn neowin_close(handle: Ptr[u8])
+    fn neowin_set_title(handle: Ptr[u8], title_ptr: Ptr[u8], title_len: i64)
+    fn neowin_native_handle(handle: Ptr[u8]) -> Ptr[u8]
+    fn neowin_poll(handle: Ptr[u8], out: Ptr[FrameInput])
+    fn neowin_key_state(handle: Ptr[u8], key: i32, kind: i32) -> i32
+    fn neowin_pressed_keys(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[KeyCode]
+    fn neowin_scroll_events(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[ScrollEvent]
+    fn neowin_framebuffer(handle: Ptr[u8]) -> Ptr[u32]
+    fn neowin_present(handle: Ptr[u8], rects_ptr: Ptr[DamageRect], count: i64)
+    fn neowin_mark_presented(handle: Ptr[u8], width: i32, height: i32)
+    fn neowin_wait(handle: Ptr[u8], mode: i32, timeout_ms: i32)
     fn neowin_clock_us() -> i64
 
 @requires(offthread)
 fn window_create(title: str, width: i32, height: i32) -> Window:
-    mut h: i64 = 0
+    mut h: Ptr[u8] = 0 as Ptr[u8]
     unsafe:
         h = neowin_create(title.as_ptr(), title.len as i64, width, height, 0)
     return Window(handle: h)
 
 @requires(offthread)
 fn window_create_gpu(title: str, width: i32, height: i32) -> Window:
-    mut h: i64 = 0
+    mut h: Ptr[u8] = 0 as Ptr[u8]
     unsafe:
         h = neowin_create(title.as_ptr(), title.len as i64, width, height, 1)
     return Window(handle: h)
 
-fn native_handle(win: Window) -> i64:
+fn native_handle(win: Window) -> Ptr[u8]:
     unsafe:
         return neowin_native_handle(win.handle)
 
 @inline
 fn state_i32(win: Window, idx: u64, fallback: i32) -> i32:
-    if win.handle == 0:
+    if win.handle == (0 as Ptr[u8]):
         return fallback
     unsafe:
         s = slice_from_raw_parts(win.handle as Ptr[i32], 12)
@@ -388,7 +388,7 @@ fn close(win: Window):
         neowin_close(win.handle)
 
 fn destroy(mut win: Window):
-    if win.handle != 0:
+    if win.handle != (0 as Ptr[u8]):
         unsafe:
             neowin_destroy(win.handle)
-        win.handle = 0
+        win.handle = 0 as Ptr[u8]

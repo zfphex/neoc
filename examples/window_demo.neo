@@ -5,7 +5,7 @@ use window
 @offthread
 fn main() -> i32:
     win = window_create("Neolang Window Demo", 400, 300)
-    print(win.handle)
+    print(win.handle as u64)
 
     win.poll_events()
     open_status = win.is_open()

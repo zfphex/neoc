@@ -9,8 +9,8 @@ use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::process;
 
-const FOOTER_SIZE: usize = 24;
-const MAGIC: &[u8; 4] = b"NEO1";
+const FOOTER_SIZE: usize = 28;
+const MAGIC: &[u8; 4] = b"NEO2";
 
 #[cfg(windows)]
 #[link(name = "kernel32")]
@@ -60,7 +60,7 @@ fn main() {
             eprintln!("neort_stub: failed to read payload footer: {e}");
             process::exit(1);
         });
-    if &footer[20..24] != MAGIC {
+    if &footer[24..28] != MAGIC {
         eprintln!("neort_stub: no bundled Neo payload found");
         process::exit(1);
     }
@@ -69,6 +69,7 @@ fn main() {
     let code_len = u32::from_le_bytes(footer[8..12].try_into().unwrap()) as usize;
     let entry_off = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as usize;
     let import_count = u32::from_le_bytes(footer[16..20].try_into().unwrap()) as usize;
+    let lib_count = u32::from_le_bytes(footer[20..24].try_into().unwrap()) as usize;
     let payload_end = file_len - FOOTER_SIZE as u64;
     if payload_off > payload_end || (payload_end - payload_off) < code_len as u64 {
         eprintln!("neort_stub: corrupt payload header");
@@ -124,6 +125,24 @@ fn main() {
     });
 
     let mut pos = 0usize;
+    for _ in 0..lib_count {
+        if pos + 2 > imp_bytes.len() {
+            eprintln!("neort_stub: truncated loaded library table");
+            process::exit(1);
+        }
+        let path_len = u16::from_le_bytes(imp_bytes[pos..pos + 2].try_into().unwrap()) as usize;
+        pos += 2;
+        if pos + path_len > imp_bytes.len() {
+            eprintln!("neort_stub: truncated loaded library path");
+            process::exit(1);
+        }
+        let lib_path = std::str::from_utf8(&imp_bytes[pos..pos + path_len]).unwrap_or("");
+        pos += path_len;
+        if let Err(e) = neort::load_dynamic_library(lib_path) {
+            eprintln!("neort_stub: {e}");
+            process::exit(1);
+        }
+    }
     for i in 0..import_count {
         if pos + 6 > imp_bytes.len() {
             eprintln!("neort_stub: truncated import table");

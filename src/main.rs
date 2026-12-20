@@ -22,7 +22,7 @@ fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
         eprintln!(
-            "Usage: neoc [run|build|check|test|bench|asm|inspect|audit|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|aarch64-neon|x86_64|x86_64-sse|x86_64-avx2|x86_64-avx512] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--fn=NAME] [--layout=TYPE] [--regs] [--sort=spills|size|stack|checks|insns|set|simd] [--top=N] [-o OUT]"
+            "Usage: neoc [run|build|check|test|bench|asm|inspect|audit|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|aarch64-neon|x86_64|x86_64-sse|x86_64-avx2|x86_64-avx512] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--load=PATH] [--fn=NAME] [--layout=TYPE] [--regs] [--sort=spills|size|stack|checks|insns|set|simd] [--top=N] [-o OUT]"
         );
         process::exit(1);
     }
@@ -49,6 +49,7 @@ fn main() {
     let mut format_override: Option<String> = None;
     let mut subsystem_override: Option<u16> = None;
     let mut runtime_lib_override: Option<String> = None;
+    let mut load_libs: Vec<String> = Vec::new();
     let mut fn_filter: Option<String> = None;
     let mut layout_filter: Option<String> = None;
     let mut show_regs = false;
@@ -127,6 +128,11 @@ fn main() {
             });
         } else if let Some(rt) = a.strip_prefix("--runtime-lib=") {
             runtime_lib_override = Some(rt.to_string());
+        } else if let Some(dll) = a
+            .strip_prefix("--load=")
+            .or_else(|| (a == "--load" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            load_libs.push(dll.to_string());
         } else if let Some(f) = a
             .strip_prefix("--fn=")
             .or_else(|| (a == "--fn" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
@@ -186,6 +192,15 @@ fn main() {
         eprintln!("{}", format_cli_error("missing input `.neo` file"));
         process::exit(1);
     });
+
+    if matches!(cmd, "run" | "test" | "bench") {
+        for dll in &load_libs {
+            if let Err(e) = neort::load_dynamic_library(dll) {
+                eprintln!("error: {e}");
+                process::exit(1);
+            }
+        }
+    }
 
     let prog = match compile_file(Path::new(&path), opts) {
         Ok(p) => {
@@ -367,7 +382,10 @@ fn main() {
                     );
                 }
                 BuildFmt::MachO => {
-                    if prog.linked.imports.is_empty() && runtime_lib_override.is_none() {
+                    if prog.linked.imports.is_empty()
+                        && runtime_lib_override.is_none()
+                        && load_libs.is_empty()
+                    {
                         // Zero-linker fast path for pure-Neo binaries with no runtime imports.
                         let bin = emit_macho_64(&prog.linked);
                         fs::write(&out_file, &bin).unwrap_or_else(|e| {
@@ -407,9 +425,12 @@ fn main() {
                                 );
                                 process::exit(1);
                             });
-                        if let Err(e) =
-                            link_macho_static(&prog.linked, &rt_staticlib, Path::new(&out_file))
-                        {
+                        if let Err(e) = link_macho_static(
+                            &prog.linked,
+                            &rt_staticlib,
+                            Path::new(&out_file),
+                            &load_libs,
+                        ) {
                             eprintln!("error: {e}");
                             process::exit(1);
                         }
@@ -432,7 +453,10 @@ fn main() {
                             PE_SUBSYSTEM_CONSOLE
                         }
                     });
-                    if prog.linked.imports.is_empty() && runtime_lib_override.is_none() {
+                    if prog.linked.imports.is_empty()
+                        && runtime_lib_override.is_none()
+                        && load_libs.is_empty()
+                    {
                         let mut bin = emit_pe_64(&prog.linked);
                         patch_pe_subsystem(&mut bin, subsystem);
                         fs::write(&out_file, &bin).unwrap_or_else(|e| {
@@ -472,6 +496,7 @@ fn main() {
                             &stub_path,
                             Path::new(&out_file),
                             subsystem,
+                            &load_libs,
                         )
                         .unwrap_or_else(|e| {
                             eprintln!("error: {e}");

@@ -10,6 +10,9 @@ use font
 use font_renderer
 use ui_render
 
+extern:
+    fn neolang_write_png(path_ptr: Ptr[u8], path_len: i64, pixels: Ptr[u32], width: i32, height: i32) -> i32
+
 # ------------------------------------------------------------------------------
 # 1. Constants, Enums, Color Helpers & Geometry
 # ------------------------------------------------------------------------------
@@ -602,7 +605,7 @@ fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         ..default
     )
     ui.load_system_font()
-    if ui.window.handle != 0:
+    if ui.window.handle != (0 as Ptr[u8]):
         begin_frame_from_window(ui)
     return ui
 
@@ -612,7 +615,7 @@ fn Ui.create(title: str, width: i32, height: i32) -> Ui:
     return Ui.from_window(win, width, height)
 
 fn Ui.headless(win_w: i32, win_h: i32) -> Ui:
-    return Ui.from_window(Window(handle: 0), win_w, win_h)
+    return Ui.from_window(Window(handle: 0 as Ptr[u8]), win_w, win_h)
 
 fn Ui.set_font(mut ui: Ui, f: Font):
     if ui.has_font && ui.owns_font && font_is_valid(ui.font_renderer.font):
@@ -776,7 +779,7 @@ fn Ui.begin_raw(
     ui.middle_pressed = false
     ui.scroll_dy = s_dy
     ui.scroll_events.clear()
-    if ui.window.handle == 0 && s_dy != 0:
+    if ui.window.handle == (0 as Ptr[u8]) && s_dy != 0:
         ui.scroll_events.push(
             ScrollEvent(
                 delta_x: 0.0,
@@ -843,7 +846,7 @@ fn begin_frame_from_window(mut ui: Ui):
 
 @inline
 fn ensure_frame(mut ui: Ui):
-    if !ui.frame_begun && ui.window.handle != 0:
+    if !ui.frame_begun && ui.window.handle != (0 as Ptr[u8]):
         begin_frame_from_window(ui)
 
 # ------------------------------------------------------------------------------
@@ -2416,9 +2419,44 @@ fn Ui.draw(mut ui: Ui) -> bool:
     ui.frame_begun = false
     return rendered
 
+# Writes an ARGB (0xAARRGGBB) pixel buffer to a PNG file.
+fn write_argb_png(path: str, pixels: [u32], width: i32, height: i32) -> bool:
+    if width <= 0 || height <= 0 || (pixels.len as i64) < (width as i64) * (height as i64):
+        return false
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_write_png(path.as_ptr(), path.len as i64, pixels.as_ptr(), width, height)
+    return ok != 0
+
+# Dumps the current UI frame to a PNG file. Works for both live windows and `Ui.headless(...)`.
+fn Ui.dump_png(mut ui: Ui, path: str) -> bool:
+    set bg: u32 = 0xFF000000
+    if ui.window.handle != (0 as Ptr[u8]) && !ui.frame_begun:
+        fb_w = select(ui.win_fb_w > 0, ui.win_fb_w, ui.window.scaled_width())
+        fb_h = select(ui.win_fb_h > 0, ui.win_fb_h, ui.window.scaled_height())
+        if fb_w <= 0 || fb_h <= 0:
+            return false
+        mut ok = false
+        with ui.window.framebuffer_slice() as fb:
+            ok = write_argb_png(path, fb, fb_w, fb_h)
+        return ok
+    ensure_frame(ui)
+    win_scale = max(1, ui.win_scale)
+    fb_w = select(ui.win_fb_w > 0, ui.win_fb_w, ui.win_w * win_scale)
+    fb_h = select(ui.win_fb_h > 0, ui.win_fb_h, ui.win_h * win_scale)
+    if fb_w <= 0 || fb_h <= 0:
+        return false
+    mut buf = Vec[u32]()
+    buf.resize(((fb_w as i64) * (fb_h as i64)) as u64, bg)
+    ui.cache.force_full = true
+    with mut buf.as_mut_slice() as fb_s:
+        _ = ui.render_to_buffer(fb_s, fb_w, fb_h, win_scale, bg)
+    ui.frame_begun = false
+    return write_argb_png(path, buf[..], fb_w, fb_h)
+
 fn Ui.wait(mut ui: Ui):
     set timeout_ms: i32 = -1
-    if ui.window.handle == 0 || !ui.window.is_open():
+    if ui.window.handle == (0 as Ptr[u8]) || !ui.window.is_open():
         return
     if ui.frame_begun:
         ui.skip_frame()

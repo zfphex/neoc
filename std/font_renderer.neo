@@ -615,7 +615,7 @@ fn font_load_default_system() -> Font:
             if gm.has_outline:
                 return f
             font_destroy(f)
-    return Font(handle: 0)
+    return Font(handle: 0 as Ptr[u8])
 
 fn font_renderer_create(f: Font) -> FontRenderer:
     m = font_metrics(f)

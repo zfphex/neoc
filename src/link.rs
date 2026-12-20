@@ -2647,6 +2647,7 @@ pub fn link_macho_static(
     prog: &LinkedProgram,
     rt_staticlib: &std::path::Path,
     out_path: &std::path::Path,
+    extra_libs: &[String],
 ) -> Result<(), String> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -2682,6 +2683,9 @@ pub fn link_macho_static(
         cmd.arg(&tmp_obj)
             .arg(rt_staticlib)
             .arg("-Wl,-dead_strip");
+        for lib in extra_libs {
+            cmd.arg(lib);
+        }
 
         if needs_window || needs_gpu {
             cmd.arg("-lobjc")
@@ -2990,6 +2994,7 @@ pub fn emit_stub_bundle(
     stub_path: &std::path::Path,
     out_path: &std::path::Path,
     subsystem: u16,
+    load_libs: &[String],
 ) -> Result<usize, String> {
     let mut out = std::fs::read(stub_path)
         .map_err(|e| format!("failed to read runtime stub `{}`: {e}", stub_path.display()))?;
@@ -3002,8 +3007,17 @@ pub fn emit_stub_bundle(
     let fn_import_count = prog.imports.iter().filter(|i| !i.is_data).count();
     let import_count = u32::try_from(fn_import_count + prog.data_got_relocs.len())
         .map_err(|_| "import count exceeds u32".to_string())?;
+    let lib_count = u32::try_from(load_libs.len())
+        .map_err(|_| "loaded library count exceeds u32".to_string())?;
 
     out.extend_from_slice(&prog.code);
+    for lib in load_libs {
+        let path_bytes = lib.as_bytes();
+        let path_len = u16::try_from(path_bytes.len())
+            .map_err(|_| format!("loaded library path too long: `{lib}`"))?;
+        out.extend_from_slice(&path_len.to_le_bytes());
+        out.extend_from_slice(path_bytes);
+    }
     for imp in &prog.imports {
         if imp.is_data {
             continue;
@@ -3036,7 +3050,8 @@ pub fn emit_stub_bundle(
     out.extend_from_slice(&code_len.to_le_bytes());
     out.extend_from_slice(&entry_off.to_le_bytes());
     out.extend_from_slice(&import_count.to_le_bytes());
-    out.extend_from_slice(b"NEO1");
+    out.extend_from_slice(&lib_count.to_le_bytes());
+    out.extend_from_slice(b"NEO2");
 
     std::fs::write(out_path, &out)
         .map_err(|e| format!("error writing `{}`: {e}", out_path.display()))?;

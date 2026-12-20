@@ -2185,7 +2185,7 @@ pub fn compile_file(
                 for s in &segs {
                     rel.push(s);
                 }
-                let candidates = [
+                let mut candidates = vec![
                     cur_dir.join(&rel).with_extension("neo"),
                     base_dir.join(&rel).with_extension("neo"),
                     cur_dir.join(&rel),
@@ -2200,6 +2200,17 @@ pub fn compile_file(
                         .join(&rel)
                         .with_extension("neo"),
                 ];
+                if let Ok(exe) = std::env::current_exe() {
+                    let mut dir_opt = exe.parent();
+                    for _ in 0..3 {
+                        if let Some(d) = dir_opt {
+                            candidates.push(d.join("std").join(&rel).with_extension("neo"));
+                            dir_opt = d.parent();
+                        } else {
+                            break;
+                        }
+                    }
+                }
                 for cand in &candidates {
                     if cand.is_file() {
                         load_file_rec(cand, base_dir, visited, modules, diags);

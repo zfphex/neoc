@@ -7,18 +7,18 @@ mod imp {
     use neowin::{FrameState, Rect, ScrollEvent, Window};
 
     #[inline(always)]
-    fn as_win<'a>(handle: i64) -> Option<&'a mut Window> {
-        if handle == 0 {
+    fn as_win<'a>(handle: *mut u8) -> Option<&'a mut Window> {
+        if handle.is_null() {
             None
         } else {
-            Some(unsafe { &mut *(handle as usize as *mut Window) })
+            Some(unsafe { &mut *handle.cast::<Window>() })
         }
     }
 
     crate::export_rt! {
         resolve_window_symbol;
 
-        fn neowin_create(title_ptr: *const u8, title_len: i64, width: i32, height: i32, gpu: i32) -> i64 {
+        fn neowin_create(title_ptr: *const u8, title_len: i64, width: i32, height: i32, gpu: i32) -> *mut u8 {
             if !neowin::is_offthread_active() {
                 eprintln!("neowin error: window creation requires `@offthread` on `fn main`");
                 std::process::exit(1);
@@ -31,22 +31,22 @@ mod imp {
                     std::str::from_utf8(bytes).unwrap_or("Neolang")
                 }
             };
-            Box::into_raw(Box::new(Window::create(title, width, height, gpu != 0))) as usize as i64
+            Box::into_raw(Box::new(Window::create(title, width, height, gpu != 0))).cast()
         }
 
-        fn neowin_destroy(handle: i64) {
-            if handle != 0 {
-                drop(unsafe { Box::from_raw(handle as usize as *mut Window) });
+        fn neowin_destroy(handle: *mut u8) {
+            if !handle.is_null() {
+                drop(unsafe { Box::from_raw(handle.cast::<Window>()) });
             }
         }
 
-        fn neowin_close(handle: i64) {
+        fn neowin_close(handle: *mut u8) {
             if let Some(w) = as_win(handle) {
                 w.close();
             }
         }
 
-        fn neowin_set_title(handle: i64, title_ptr: *const u8, title_len: i64) {
+        fn neowin_set_title(handle: *mut u8, title_ptr: *const u8, title_len: i64) {
             if let Some(w) = as_win(handle) {
                 if !title_ptr.is_null() && title_len >= 0 {
                     let bytes = unsafe { std::slice::from_raw_parts(title_ptr, title_len as usize) };
@@ -57,11 +57,11 @@ mod imp {
             }
         }
 
-        fn neowin_native_handle(handle: i64) -> i64 {
-            as_win(handle).map_or(0, |w| w.native_handle() as i64)
+        fn neowin_native_handle(handle: *mut u8) -> *mut u8 {
+            as_win(handle).map_or(std::ptr::null_mut(), |w| w.native_handle() as usize as *mut u8)
         }
 
-        fn neowin_poll(handle: i64, out: *mut FrameState) {
+        fn neowin_poll(handle: *mut u8, out: *mut FrameState) {
             if let Some(w) = as_win(handle) {
                 let st = w.poll();
                 if !out.is_null() {
@@ -70,11 +70,11 @@ mod imp {
             }
         }
 
-        fn neowin_key_state(handle: i64, key: i32, kind: i32) -> i32 {
+        fn neowin_key_state(handle: *mut u8, key: i32, kind: i32) -> i32 {
             as_win(handle).map_or(0, |w| i32::from(w.key_state(key, kind)))
         }
 
-        fn neowin_pressed_keys(handle: i64, out_len: *mut i64) -> *const i32 {
+        fn neowin_pressed_keys(handle: *mut u8, out_len: *mut i64) -> *const i32 {
             if let Some(w) = as_win(handle) {
                 let keys = w.pressed_keys();
                 if !out_len.is_null() {
@@ -89,7 +89,7 @@ mod imp {
             }
         }
 
-        fn neowin_scroll_events(handle: i64, out_len: *mut i64) -> *const ScrollEvent {
+        fn neowin_scroll_events(handle: *mut u8, out_len: *mut i64) -> *const ScrollEvent {
             if let Some(w) = as_win(handle) {
                 let evs = w.scroll_events();
                 if !out_len.is_null() {
@@ -104,11 +104,11 @@ mod imp {
             }
         }
 
-        fn neowin_framebuffer(handle: i64) -> *mut u32 {
+        fn neowin_framebuffer(handle: *mut u8) -> *mut u32 {
             as_win(handle).map_or(std::ptr::null_mut(), |w| w.framebuffer_mut())
         }
 
-        fn neowin_present(handle: i64, rects_ptr: *const Rect, count: i64) {
+        fn neowin_present(handle: *mut u8, rects_ptr: *const Rect, count: i64) {
             if let Some(w) = as_win(handle) {
                 if rects_ptr.is_null() || count <= 0 {
                     w.present(&[]);
@@ -119,13 +119,13 @@ mod imp {
             }
         }
 
-        fn neowin_mark_presented(handle: i64, width: i32, height: i32) {
+        fn neowin_mark_presented(handle: *mut u8, width: i32, height: i32) {
             if let Some(w) = as_win(handle) {
                 w.mark_presented(width, height);
             }
         }
 
-        fn neowin_wait(handle: i64, mode: i32, timeout_ms: i32) {
+        fn neowin_wait(handle: *mut u8, mode: i32, timeout_ms: i32) {
             if let Some(w) = as_win(handle) {
                 if mode == 1 {
                     w.wait_for_vsync();

@@ -2,7 +2,7 @@
 
 @repr(c)
 struct Font:
-    handle: i64
+    handle: Ptr[u8]
 
 @repr(c)
 struct FontMetrics:
@@ -22,16 +22,16 @@ struct GlyphMetrics:
     has_outline: bool = false
 
 extern:
-    fn neolang_font_load_file(path_ptr: Ptr[u8], path_len: i64) -> i64
-    fn neolang_font_destroy(handle: i64)
-    fn neolang_font_metrics(handle: i64, out_metrics: Ptr[i32]) -> i32
-    fn neolang_font_glyph_id(handle: i64, codepoint: u32) -> u32
-    fn neolang_font_glyph_metrics(handle: i64, gid: u32, out_metrics: Ptr[i32]) -> i32
-    fn neolang_font_kerning(handle: i64, left_gid: u32, right_gid: u32) -> i32
-    fn neolang_font_fill_ascii_gids(handle: i64, out_gids: Ptr[u32]) -> i32
-    fn neolang_font_fill_ascii_kern(handle: i64, ascii_gids: Ptr[u32], out_kern: Ptr[i32]) -> i32
+    fn neolang_font_load_file(path_ptr: Ptr[u8], path_len: i64) -> Ptr[u8]
+    fn neolang_font_destroy(handle: Ptr[u8])
+    fn neolang_font_metrics(handle: Ptr[u8], out_metrics: Ptr[i32]) -> i32
+    fn neolang_font_glyph_id(handle: Ptr[u8], codepoint: u32) -> u32
+    fn neolang_font_glyph_metrics(handle: Ptr[u8], gid: u32, out_metrics: Ptr[i32]) -> i32
+    fn neolang_font_kerning(handle: Ptr[u8], left_gid: u32, right_gid: u32) -> i32
+    fn neolang_font_fill_ascii_gids(handle: Ptr[u8], out_gids: Ptr[u32]) -> i32
+    fn neolang_font_fill_ascii_kern(handle: Ptr[u8], ascii_gids: Ptr[u32], out_kern: Ptr[i32]) -> i32
     fn neolang_font_glyph_outline(
-        handle: i64,
+        handle: Ptr[u8],
         gid: u32,
         x0: Ptr[f32],
         y0: Ptr[f32],
@@ -43,13 +43,13 @@ extern:
     ) -> i32
 
 fn font_load(path: str) -> Font:
-    mut h: i64 = 0
+    mut h: Ptr[u8] = 0 as Ptr[u8]
     unsafe:
         h = neolang_font_load_file(path.as_ptr(), path.len as i64)
     return Font(handle: h)
 
 fn font_is_valid(f: Font) -> bool:
-    return f.handle != 0
+    return f.handle != (0 as Ptr[u8])
 
 fn font_destroy(f: Font):
     unsafe:
