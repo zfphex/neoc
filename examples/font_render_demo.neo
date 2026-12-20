@@ -430,6 +430,6 @@ fn main() -> i32:
 
         win.wait_for_vsync()
 
-    print("Last frame render time (us):", last_us, "Cached glyphs:", renderer.glyphs.count)
+    print("Last frame render time (us):", last_us, "Cached glyphs:", renderer.glyphs.len())
     font_destroy(f)
     return 0

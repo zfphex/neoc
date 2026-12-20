@@ -105,7 +105,7 @@ fn audio_open(
 ) -> Option[AudioOutput]:
     mut h: Ptr[u8] = 0 as Ptr[u8]
     unsafe:
-        h = neoaudio_open(device.as_ptr(), device.len as i64, sample_rate, channels, buffer_frames)
+        h = neoaudio_open(device.as_ptr(), device.len() as i64, sample_rate, channels, buffer_frames)
     if h == (0 as Ptr[u8]):
         return Option.None
     return Option.Some(AudioOutput(handle: h))
@@ -114,10 +114,10 @@ fn audio_open_default(sample_rate: u32, channels: u32) -> Option[AudioOutput]:
     return audio_open("", sample_rate, channels, 0)
 
 fn write(out: AudioOutput, samples: [f32]) -> u64:
-    if samples.len == 0:
+    if samples.len() == 0:
         return 0
     unsafe:
-        return neoaudio_write(out.handle, samples.as_ptr(), samples.len)
+        return neoaudio_write(out.handle, samples.as_ptr(), samples.len())
 
 fn writable(out: AudioOutput) -> u64:
     unsafe:
@@ -154,7 +154,7 @@ fn volume(out: AudioOutput) -> f32:
 # Hot-switches to `device` by name, or back to automatic default-device following if `""`.
 fn select_device(out: AudioOutput, device: str):
     unsafe:
-        neoaudio_select_device(out.handle, device.as_ptr(), device.len as i64)
+        neoaudio_select_device(out.handle, device.as_ptr(), device.len() as i64)
 
 fn device_name(out: AudioOutput) -> String:
     mut dummy: [u8, 1] = [0]
@@ -201,7 +201,7 @@ fn audio_destroy(mut out: AudioOutput):
 fn AudioDecoder.open(path: str) -> Option[AudioDecoder]:
     mut h: Ptr[u8] = 0 as Ptr[u8]
     unsafe:
-        h = neoaudio_decoder_open(path.as_ptr(), path.len as i64)
+        h = neoaudio_decoder_open(path.as_ptr(), path.len() as i64)
     if h == (0 as Ptr[u8]):
         return Option.None
     return Option.Some(AudioDecoder(handle: h))
@@ -221,10 +221,10 @@ fn AudioDecoder.duration_secs(dec: AudioDecoder) -> f64:
 
 # Decodes interleaved f32 samples into `out`, returning sample count written (0 at EOF).
 fn AudioDecoder.read(mut dec: AudioDecoder, mut out: mut [f32]) -> u64:
-    if out.len == 0:
+    if out.len() == 0:
         return 0
     unsafe:
-        return neoaudio_decoder_read(dec.handle, out.as_ptr(), out.len)
+        return neoaudio_decoder_read(dec.handle, out.as_ptr(), out.len())
 
 fn AudioDecoder.seek(mut dec: AudioDecoder, seconds: f64) -> bool:
     unsafe:

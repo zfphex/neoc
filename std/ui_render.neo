@@ -255,7 +255,7 @@ fn fb_fill_span_a(mut fb: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32, a
         return
     start = (row_off +% x0) as u64
     end = (row_off +% x1) as u64
-    if end > fb.len:
+    if end > fb.len():
         return
     mut span = fb[start..end]
     if a256 >= 256:
@@ -263,9 +263,9 @@ fn fb_fill_span_a(mut fb: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32, a
         @requires(no_calls, no_checks, no_spills)
         loop dst in span.blocks_mut[8]():
             dst.store(fill)
-        mut i: u64 = span.len -% (span.len & 7)
+        mut i: u64 = span.len() -% (span.len() & 7)
         @requires(no_calls, no_checks, no_spills)
-        loop i < span.len:
+        loop i < span.len():
             span[i] = col
             i = i +% 1
     else:
@@ -286,8 +286,8 @@ fn fb_fill_span_a(mut fb: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32, a
             rb = (v_sr_b +% ((bg & v_m_rb) *% v_inv_a)) & v_m_rb_hi
             g = (v_sg +% ((bg & v_m_g) *% v_inv_a)) & v_m_g_hi
             dst.store(v_a_ff | ((rb | g) >> 8))
-        mut i: u64 = span.len -% (span.len & 7)
-        loop i < span.len:
+        mut i: u64 = span.len() -% (span.len() & 7)
+        loop i < span.len():
             bg = span[i]
             rb = (sr_b +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
             g = (sg +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
@@ -358,7 +358,7 @@ fn raster_corner_fill_simd(
     col: u32,
     f_a_256: f32,
 ):
-    n = span.len as i32
+    n = span.len() as i32
     zero_f: f32 = 0.0
     half_f: f32 = 0.5
     one_f: f32 = 1.0
@@ -380,7 +380,7 @@ fn raster_corner_border_simd(
     b_col: u32,
     b_a_256: f32,
 ):
-    n = span.len as i32
+    n = span.len() as i32
     zero_f: f32 = 0.0
     half_f: f32 = 0.5
     one_f: f32 = 1.0
@@ -412,17 +412,17 @@ fn raster_corner_span(
         return
     start = base as u64
     end = start +% (len as u64)
-    if end > fb.len:
+    if end > fb.len():
         return
     mut span = fb[start..end]
-    if span.len < 8:
+    if span.len() < 8:
         zero_f: f32 = 0.0
         half_f: f32 = 0.5
         one_f: f32 = 1.0
         f_s = select(do_fill, f_a_256, zero_f)
         b_s = select(do_border, b_a_256, zero_f)
         mut x: u64 = 0
-        loop x < span.len:
+        loop x < span.len():
             qx = abs(x_rel0 + (x as f32)) - bx_inner
             qx_pos = max(qx, zero_f)
             d_out = sqrt(qx_pos * qx_pos + qy_pos2) + min(max(qx, qy), zero_f) - r_out
@@ -503,12 +503,12 @@ fn raster_rounded_rect_fb(
             if has_li:
                 loop sy in top_end..bot_start:
                     p_idx = ((sy *% fb_w) +% li_x) as u64
-                    if p_idx < fb.len:
+                    if p_idx < fb.len():
                         fb[p_idx] = blend_u32_fast(b_col, fb[p_idx], frac_a)
             if has_ri:
                 loop sy in top_end..bot_start:
                     p_idx = ((sy *% fb_w) +% ri_x) as u64
-                    if p_idx < fb.len:
+                    if p_idx < fb.len():
                         fb[p_idx] = blend_u32_fast(b_col, fb[p_idx], frac_a)
         else:
             fb_fill_rect(fb, fb_w, vx0, top_end, vx1, bot_start, col)
@@ -614,7 +614,7 @@ fn raster_rect_fb(
 
     if g_idx >= 0:
         g_u = g_idx as u64
-        if g_u < grads.len:
+        if g_u < grads.len():
             g = grads[g_u]
             inv_bh = 1.0 / max(1.0, (py1 -% py0) as f32)
             loop sy in vy0..vy1:
@@ -708,7 +708,7 @@ fn raster_circle_fb(
                         a_p = ((r_outer - sqrt(dx * dx + dy2)).clamp(0.0, 1.0) * a_scale) as u32
                         if a_p > 0:
                             p_u = row_off_u +% (ex as u64)
-                            if p_u < fb.len:
+                            if p_u < fb.len():
                                 fb[p_u] = blend_u32_fast(col, fb[p_u], a_p)
                         ex = ex +% 1
                     ex = sx1
@@ -717,7 +717,7 @@ fn raster_circle_fb(
                         a_p = ((r_outer - sqrt(dx * dx + dy2)).clamp(0.0, 1.0) * a_scale) as u32
                         if a_p > 0:
                             p_u = row_off_u +% (ex as u64)
-                            if p_u < fb.len:
+                            if p_u < fb.len():
                                 fb[p_u] = blend_u32_fast(col, fb[p_u], a_p)
                         ex = ex +% 1
                     continue
@@ -727,7 +727,7 @@ fn raster_circle_fb(
                 a_p = ((r_outer - sqrt(dx * dx + dy2)).clamp(0.0, 1.0) * a_scale) as u32
                 if a_p > 0:
                     p_u = row_off_u +% (ex as u64)
-                    if p_u < fb.len:
+                    if p_u < fb.len():
                         fb[p_u] = blend_u32_fast(col, fb[p_u], a_p)
                 ex = ex +% 1
 
@@ -803,7 +803,7 @@ fn raster_tri_fb(
 
     loop sy in vy0..vy1:
         end = base +% span_u
-        if end <= fb.len:
+        if end <= fb.len():
             raster_tri_span(fb[base..end], r0, r1, r2, edx0, edx1, edx2, col, a_scale)
         base = base +% fb_w_u
         r0 += edy0
@@ -821,7 +821,7 @@ fn raster_tri_span(
     col: u32,
     a_scale: f32,
 ):
-    n = span.len as i32
+    n = span.len() as i32
     simd loop x in (0 as i32)..n:
         xf = x as f32
         c0 = fma(xf, edx0, r0).clamp(0.0, 1.0)
@@ -881,7 +881,7 @@ fn raster_text_fb(
     base_y = floor(texts.y[row] * win_scale + base_off + 0.5) as i32
     has_kern = r.has_kern
     txt = texts.txt[row]
-    tlen_i = txt.len as i32
+    tlen_i = txt.len() as i32
 
     mut pen_x = texts.x[row] * win_scale
     mut prev_ch: i32 = -1
@@ -890,13 +890,13 @@ fn raster_text_fb(
     clip_x1_f = tvx1 as f32
 
     mut ci: u64 = 0
-    loop ci < txt.len:
+    loop ci < txt.len():
         mut ch = txt[ci] as i32
         mut gid: u32 = 0
         if ch < 128:
             ch_u = ch as u64
             ag = r.ascii_gid[..]
-            if ch_u < ag.len:
+            if ch_u < ag.len():
                 gid = ag[ch_u]
             ci = ci +% 1
         else:
@@ -909,7 +909,7 @@ fn raster_text_fb(
             if prev_ch >= 0 && prev_ch < 128 && ch >= 0 && ch < 128:
                 k_idx = (((prev_ch as u64) << 7) | (ch as u64))
                 ak = r.ascii_kern[..]
-                if k_idx < ak.len:
+                if k_idx < ak.len():
                     kern = ak[k_idx]
             else:
                 kern = font_kerning(r.font, prev_gid, gid)
@@ -920,7 +920,7 @@ fn raster_text_fb(
         if ch >= 0 && ch < 128:
             ch_u = ch as u64
             aa = r.ascii_adv[..]
-            if ch_u < aa.len:
+            if ch_u < aa.len():
                 adv_units = aa[ch_u]
         else:
             adv_units = font_glyph_metrics(r.font, gid).advance
@@ -1026,7 +1026,7 @@ fn overlay_debug_damage_grid(
         row_base = (ty as u64) *% cols_u
         loop tx in 0..cols:
             tidx = row_base +% (tx as u64)
-            if tidx >= dflags.len || tidx >= heat.len:
+            if tidx >= dflags.len() || tidx >= heat.len():
                 continue
             if dflags[tidx] == 0:
                 continue
@@ -1042,38 +1042,38 @@ fn overlay_debug_damage_grid(
             loop sy in (y0 +% 1)..y1:
                 row_off = sy *% fb_w
                 p_u = (sy as u64) *% fb_w_u +% (x0 as u64)
-                if p_u < fb.len:
+                if p_u < fb.len():
                     fb[p_u] = border_col
                 fb_fill_span_a(fb, row_off, x0 +% 1, x1, hcol, a)
 
 fn sort_cmds_by_depth(mut cache: RenderCache, draw_cmds: [u32], draw_depths: [u8]):
-    n = draw_cmds.len
-    if cache.sorted_cmds.len < n:
+    n = draw_cmds.len()
+    if cache.sorted_cmds.len() < n:
         cache.sorted_cmds.resize(n, 0)
     mut counts: [i32, 16] = splat(0)
     mut i: u64 = 0
-    loop i < draw_depths.len:
+    loop i < draw_depths.len():
         d = min(15 as u64, draw_depths[i] as u64)
-        if d < counts.len:
+        if d < counts.len():
             counts[d] = counts[d] +% 1
         i = i +% 1
     mut offsets: [i32, 16] = splat(0)
     mut acc = 0
     mut d: u64 = 0
-    loop d < offsets.len:
+    loop d < offsets.len():
         offsets[d] = acc
-        if d < counts.len:
+        if d < counts.len():
             acc = acc +% counts[d]
         d = d +% 1
     mut out = cache.sorted_cmds.as_mut_slice()
     i = 0
-    loop i < draw_cmds.len:
-        if i < draw_depths.len:
+    loop i < draw_cmds.len():
+        if i < draw_depths.len():
             du = min(15 as u64, draw_depths[i] as u64)
-            if du < offsets.len:
+            if du < offsets.len():
                 pos = offsets[du]
                 pos_u = pos as u64
-                if pos_u < out.len:
+                if pos_u < out.len():
                     out[pos_u] = draw_cmds[i]
                 offsets[du] = pos +% 1
         i = i +% 1
@@ -1108,7 +1108,7 @@ fn RenderCache.render_buffer(
     cols_u = cols as u64
     fb_w_u = fb_w as u64
 
-    if cache.curr_hashes.len < tile_count_u:
+    if cache.curr_hashes.len() < tile_count_u:
         cache.prev_hashes.resize(tile_count_u, 0)
         cache.curr_hashes.resize(tile_count_u, 0)
         cache.dirty_flags.resize(tile_count_u, 0)
@@ -1131,7 +1131,7 @@ fn RenderCache.render_buffer(
         sort_cmds_by_depth(cache, draw_cmds, draw_depths)
 
     mut curr_h_full = cache.curr_hashes.as_mut_slice()
-    if tile_count_u > curr_h_full.len:
+    if tile_count_u > curr_h_full.len():
         return 0, false
     mut curr_h = curr_h_full[0..tile_count_u]
     seed: u32 = (bg_color ^ (win_scale as u32) ^ HASH_PRIME) *% HASH_PRIME
@@ -1141,7 +1141,7 @@ fn RenderCache.render_buffer(
         b.store(seed_blk)
     mut ti: u64 = tile_count_u -% (tile_count_u & 7)
     @requires(no_calls, no_checks, no_spills)
-    loop ti < curr_h.len:
+    loop ti < curr_h.len():
         curr_h[ti] = seed
         ti = ti +% 1
 
@@ -1155,11 +1155,11 @@ fn RenderCache.render_buffer(
     ) *% HASH_PRIME
 
     cmds = if use_sorted:
-        cache.sorted_cmds[..draw_cmds.len]
+        cache.sorted_cmds[..draw_cmds.len()]
     else:
         draw_cmds
     mut ci: u64 = 0
-    loop ci < cmds.len:
+    loop ci < cmds.len():
         tag = cmds[ci]
         ci = ci +% 1
         kind = tag >> 30
@@ -1191,7 +1191,7 @@ fn RenderCache.render_buffer(
             g_idx = rects.grad_idx[r]
             if g_idx >= 0:
                 g_u = g_idx as u64
-                if g_u < grads.len:
+                if g_u < grads.len():
                     g = grads[g_u]
                     sc = g.stop_count as i32
                     h = (h ^ (sc as u32)) *% HASH_PRIME
@@ -1262,7 +1262,7 @@ fn RenderCache.render_buffer(
             mut tx = tx0_u
             loop tx <= tx1_u:
                 t_idx = row_off +% tx
-                if t_idx < curr_h.len:
+                if t_idx < curr_h.len():
                     curr_h[t_idx] = (curr_h[t_idx] ^ h) *% HASH_PRIME
                 tx = tx +% 1
             ty = ty +% 1
@@ -1279,12 +1279,12 @@ fn RenderCache.render_buffer(
 
     mut any_hot = false
     if debug_damage:
-        if cache.tile_heat.len < tile_count_u:
+        if cache.tile_heat.len() < tile_count_u:
             cache.tile_heat.resize(tile_count_u, 0)
         mut heat_s = cache.tile_heat.as_mut_slice()
         mut t: u64 = 0
         loop t < tile_count_u:
-            if t < d_flags.len && t < heat_s.len:
+            if t < d_flags.len() && t < heat_s.len():
                 was_dirty = d_flags[t] != 0
                 mut h = heat_s[t]
                 if h > 0:
@@ -1310,26 +1310,26 @@ fn RenderCache.render_buffer(
         loop ty in 0..rows:
             row_base = (ty as u64) *% cols_u
             row_end = row_base +% cols_u
-            if row_end > d_flags.len:
+            if row_end > d_flags.len():
                 break
             row_flags = d_flags[row_base..row_end]
             tile_y0 = ty << TILE_H_SHIFT
             copy_h = min(TILE_H, fb_h -% tile_y0)
             mut tx: u64 = 0
-            loop tx < row_flags.len:
+            loop tx < row_flags.len():
                 if row_flags[tx] == 0:
                     tx = tx +% 1
                     continue
                 start_tx = tx
                 tx = tx +% 1
-                loop tx < row_flags.len && row_flags[tx] != 0:
+                loop tx < row_flags.len() && row_flags[tx] != 0:
                     tx = tx +% 1
                 dirty_count = dirty_count +% ((tx -% start_tx) as i32)
                 px = (start_tx as i32) << TILE_W_SHIFT
                 rx1 = min((tx as i32) << TILE_W_SHIFT, fb_w)
                 rw = rx1 -% px
                 mut merged = false
-                mut mi = (cache.damage_rects.len as i32) -% 1
+                mut mi = (cache.damage_rects.len() as i32) -% 1
                 loop mi >= 0:
                     prev = cache.damage_rects[mi]
                     if prev.y +% prev.h < tile_y0:
@@ -1349,7 +1349,7 @@ fn RenderCache.render_buffer(
 
         if dirty_count == 0:
             return 0, any_hot
-        if dirty_count *% 100 >= tile_count *% 60 || (cache.damage_rects.len as i32) > 64:
+        if dirty_count *% 100 >= tile_count *% 60 || (cache.damage_rects.len() as i32) > 64:
             cache.damage_rects.clear()
             cache.damage_rects.push(DamageRect(x: 0, y: 0, w: fb_w, h: fb_h))
 
@@ -1357,19 +1357,19 @@ fn RenderCache.render_buffer(
     bg_blk16 = Block[u32, 16].splat(bg_color)
     bg_blk8 = Block[u32, 8].splat(bg_color)
     mut di: u64 = 0
-    loop di < dr_slice.len:
+    loop di < dr_slice.len():
         dr = dr_slice[di]
         if dr.x == 0 && dr.w == fb_w:
             start_px = (dr.y as u64) *% fb_w_u
             end_px = start_px +% ((dr.h as u64) *% fb_w_u)
-            if end_px <= fb.len:
+            if end_px <= fb.len():
                 mut span = fb[start_px..end_px]
                 @requires(no_calls, no_checks, no_spills)
                 loop b in span.blocks_mut[16]():
                     b.store(bg_blk16)
-                mut p: u64 = span.len -% (span.len & 15)
+                mut p: u64 = span.len() -% (span.len() & 15)
                 @requires(no_calls, no_checks, no_spills)
-                loop p < span.len:
+                loop p < span.len():
                     span[p] = bg_color
                     p = p +% 1
         else if dr.w > 0 && dr.h > 0:
@@ -1378,14 +1378,14 @@ fn RenderCache.render_buffer(
             mut base = (dr.y as u64) *% fb_w_u +% (dr.x as u64)
             loop sy in dr.y..dy1:
                 end = base +% w_u
-                if end <= fb.len:
+                if end <= fb.len():
                     mut span = fb[base..end]
                     @requires(no_calls, no_checks, no_spills)
                     loop b in span.blocks_mut[8]():
                         b.store(bg_blk8)
-                    mut p: u64 = span.len -% (span.len & 7)
+                    mut p: u64 = span.len() -% (span.len() & 7)
                     @requires(no_calls, no_checks, no_spills)
-                    loop p < span.len:
+                    loop p < span.len():
                         span[p] = bg_color
                         p = p +% 1
                 base = base +% fb_w_u
@@ -1396,7 +1396,7 @@ fn RenderCache.render_buffer(
     mut ux1 = 0
     mut uy1 = 0
     di = 0
-    loop di < dr_slice.len:
+    loop di < dr_slice.len():
         dr = dr_slice[di]
         ux0 = min(ux0, dr.x)
         uy0 = min(uy0, dr.y)
@@ -1405,7 +1405,7 @@ fn RenderCache.render_buffer(
         di = di +% 1
 
     ci = 0
-    loop ci < cmds.len:
+    loop ci < cmds.len():
         tag = cmds[ci]
         ci = ci +% 1
         kind = tag >> 30
@@ -1419,7 +1419,7 @@ fn RenderCache.render_buffer(
             if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
                 continue
             di = 0
-            loop di < dr_slice.len:
+            loop di < dr_slice.len():
                 dr = dr_slice[di]
                 dx0 = dr.x
                 dy0 = dr.y
@@ -1437,7 +1437,7 @@ fn RenderCache.render_buffer(
             if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
                 continue
             di = 0
-            loop di < dr_slice.len:
+            loop di < dr_slice.len():
                 dr = dr_slice[di]
                 dx0 = dr.x
                 dy0 = dr.y
@@ -1455,7 +1455,7 @@ fn RenderCache.render_buffer(
             if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
                 continue
             di = 0
-            loop di < dr_slice.len:
+            loop di < dr_slice.len():
                 dr = dr_slice[di]
                 dx0 = dr.x
                 dy0 = dr.y
@@ -1473,7 +1473,7 @@ fn RenderCache.render_buffer(
             if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
                 continue
             di = 0
-            loop di < dr_slice.len:
+            loop di < dr_slice.len():
                 dr = dr_slice[di]
                 dx0 = dr.x
                 dy0 = dr.y

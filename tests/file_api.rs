@@ -44,7 +44,7 @@ fn main() -> i32:
     written = match write_string(path, payload):
         Result.Ok(n): n
         Result.Err(_): 0
-    assert(written == payload.len)
+    assert(written == payload.len())
     assert(file_exists(path))
 
     loaded = match read_string(path):
@@ -56,7 +56,7 @@ fn main() -> i32:
     bytes = match read_bytes(path):
         Result.Ok(b): b
         Result.Err(_): Vec[u8]()
-    assert(bytes.len == payload.len)
+    assert(bytes.len() == payload.len())
     assert(bytes[0] == 78)  # 'N'
 
     # Handle-based FileMode.Append + @drop auto-close
@@ -75,8 +75,8 @@ fn main() -> i32:
     after = match read_bytes(path):
         Result.Ok(b): b
         Result.Err(_): Vec[u8]()
-    assert(after.len == payload.len + 3)
-    assert(after[payload.len] == 97)
+    assert(after.len() == payload.len() + 3)
+    assert(after[payload.len()] == 97)
 
     # env_var check (PATH exists on Windows and Unix)
     has_path = match env_var("PATH"):
@@ -149,7 +149,7 @@ fn main() -> i32:
         return 3
     mut raw = Vec[RawSong]()
     loop line in text.lines():
-        if line.len == 0:
+        if line.len() == 0:
             continue
         title, r1 = line.split_once("\t") or continue
         album, r2 = r1.split_once("\t") or continue
@@ -158,13 +158,13 @@ fn main() -> i32:
         track, _ = r4.split_once("\t") or continue
         raw.push(RawSong(
             title: title, album: album, artist: artist,
-            disc: parse_i32(disc) or 0, track: parse_i32(track) or 0,
+            disc: disc.parse_i32() or 0, track: track.parse_i32() or 0,
         ))
-    if raw.len < 1:
+    if raw.len() < 1:
         return 4
     raw.sort_by(song_less)
     # Verify sorted order
-    loop i in 1..(raw.len as i32):
+    loop i in 1..(raw.len() as i32):
         if song_less(raw[i], raw[i - 1]):
             return 5
     return 0
@@ -221,15 +221,15 @@ fn main() -> i32:
     assert(is_digit)
 
     # std/str.neo helpers
-    assert((parse_i32("-42") or 0) == -42)
-    assert((parse_i32("+17") or 0) == 17)
-    assert((parse_i32("-2147483648") or 0) == -2147483647 - 1)
-    assert(parse_i32("") is Err(ParseError.Empty))
-    assert(parse_i32("238.5") is Err(ParseError.Invalid))
-    assert(parse_i32("9999999999") is Err(ParseError.Overflow))
-    f = parse_f32("1.5") or 0.0
+    assert(("-42".parse_i32() or 0) == -42)
+    assert(("+17".parse_i32() or 0) == 17)
+    assert(("-2147483648".parse_i32() or 0) == -2147483647 - 1)
+    assert("".parse_i32() is Err(ParseError.Empty))
+    assert("238.5".parse_i32() is Err(ParseError.Invalid))
+    assert("9999999999".parse_i32() is Err(ParseError.Overflow))
+    f = "1.5".parse_f32() or 0.0
     assert(f > 1.4 && f < 1.6)
-    assert(parse_f32(".") is Err(ParseError.Invalid))
+    assert(".".parse_f32() is Err(ParseError.Invalid))
     h, t = "a=b=c".split_once("=") or ("", "")
     assert(h == "a" && t == "b=c")
     assert("abc".split_once("=") is None)

@@ -80,12 +80,12 @@ fn main() -> i32:
     # Push ~60ms of trailing silence so the fade-out clears the OS/hardware buffer before stop
     mut dst = chunk.as_mut_slice()
     mut s: u64 = 0
-    loop s < dst.len:
+    loop s < dst.len():
         dst[s] = 0.0
         s += 1
     mut tail: u64 = 0
     loop tail < 6:
-        if out.wait_writable(dst.len, 200):
+        if out.wait_writable(dst.len(), 200):
             out.write(dst)
             tail += 1
 

@@ -3713,6 +3713,36 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 };
                 Some(self.arena.alloc_pat(PatKind::Int(lo, hi), start.merge(end)))
             }
+            TokKind::LParen => {
+                self.bump();
+                let mark = self.scratch.pat_buf.len();
+                let mut had_comma = false;
+                while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                    let Some(p) = self.parse_pat() else {
+                        self.scratch.pat_buf.truncate(mark);
+                        return None;
+                    };
+                    self.scratch.pat_buf.push(p);
+                    if self.eat(TokKind::Comma) {
+                        had_comma = true;
+                    } else {
+                        break;
+                    }
+                }
+                let Some(rp) = self.expect(TokKind::RParen, "pat.exhaustiveness") else {
+                    self.scratch.pat_buf.truncate(mark);
+                    return None;
+                };
+                let count = self.scratch.pat_buf.len() - mark;
+                if count == 1 && !had_comma {
+                    let inner = self.scratch.pat_buf[mark];
+                    self.scratch.pat_buf.truncate(mark);
+                    return Some(inner);
+                }
+                let range = self.arena.push_pat_ids(&self.scratch.pat_buf[mark..]);
+                self.scratch.pat_buf.truncate(mark);
+                Some(self.arena.alloc_pat(PatKind::Tuple(range), start.merge(rp)))
+            }
             TokKind::Ident => {
                 let (first, mut end) = self.expect_ident("pat.exhaustiveness")?;
                 let second = if self.eat(TokKind::Dot) {

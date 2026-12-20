@@ -360,6 +360,24 @@ extern "C" fn on_key_down(this: Id, _cmd: Sel, ev: Id) {
     unsafe {
         if let Some(s) = view_shared(this) {
             s.set_key(mac_keycode_to_vk(msg0_u16(ev, sel(b"keyCode\0"))), true);
+            let mods = msg0_usize(ev, sel(b"modifierFlags\0"));
+            // Skip Control (1<<18) and Command (1<<20) shortcuts so Cmd+C / Ctrl+A don't emit chars.
+            if (mods & ((1 << 18) | (1 << 20))) == 0 {
+                let chars = msg0(ev, sel(b"characters\0"));
+                if !chars.is_null() {
+                    let utf8 = msg0(chars, sel(b"UTF8String\0")) as *const c_char;
+                    if !utf8.is_null() {
+                        if let Ok(txt) = std::ffi::CStr::from_ptr(utf8).to_str() {
+                            for ch in txt.chars() {
+                                let cp = ch as u32;
+                                if cp >= 0x20 && cp != 0x7F && !(0xF700..=0xF8FF).contains(&cp) {
+                                    s.push_char(cp);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 }

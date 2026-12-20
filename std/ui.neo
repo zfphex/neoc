@@ -5,6 +5,7 @@
 # ==============================================================================
 
 use math
+use str
 use window
 use font
 use font_renderer
@@ -187,6 +188,14 @@ struct State:
     hovered: bool = false
     bounds: Rect = Rect(..default)
     inner: Rect = Rect(..default)
+
+struct TextInputState:
+    bounds: Rect = Rect(..default)
+    hovered: bool = false
+    focused: bool = false
+    changed: bool = false
+    submitted: bool = false
+    cancelled: bool = false
 
 enum ScrollGesture:
     Idle
@@ -383,6 +392,31 @@ struct CircleStyle:
     hover: u32 = 0
     selected: u32 = 0
     is_selected: bool = false
+
+struct TextInputStyle:
+    x: i32 = 0
+    y: i32 = 0
+    w: i32 = 180
+    h: i32 = 28
+    wh: i32 = 0
+    fill_w: bool = false
+    fill_h: bool = false
+    fill_wh: bool = false
+    bounds: Rect = Rect(..default)
+    padlr: i32 = 8
+    padtb: i32 = 4
+    depth: u8 = 0
+    font_size: f32 = 0.0
+    bg: u32 = 0xFF1E1E22
+    hover: u32 = 0xFF24242A
+    rad: i32 = 4
+    border: u32 = 0xFF3A3A42
+    border_thickness: i32 = 1
+    border_sides: BorderSide = BorderSide.All
+    focus_border: u32 = 0xFF5B9BFF
+    fg: u32 = 0xFFEDE9E5
+    placeholder_fg: u32 = 0xFF7A7A86
+    caret: u32 = 0xFFEDE9E5
 
 struct PaintProps:
     bg: u32 = 0
@@ -691,7 +725,7 @@ fn Ui.set_debug_damage(mut ui: Ui, on: bool):
 
 @inline
 fn measure_text_width_h(mut ui: Ui, txt: str, px_size: f32, sh: u64) -> f32:
-    tlen = txt.len as i32
+    tlen = txt.len() as i32
     if !ui.has_font || tlen <= 0:
         return 0.0
     sz_q = ((px_size * 16.0) + 0.5) as u64
@@ -706,7 +740,7 @@ fn measure_text_width_h(mut ui: Ui, txt: str, px_size: f32, sh: u64) -> f32:
     return w
 
 fn Ui.measure_text_width(mut ui: Ui, txt: str, px_size: f32) -> f32:
-    if !ui.has_font || (txt.len as i32) <= 0:
+    if !ui.has_font || (txt.len() as i32) <= 0:
         return 0.0
     return measure_text_width_h(ui, txt, px_size, txt.hash())
 
@@ -834,13 +868,13 @@ fn begin_frame_from_window(mut ui: Ui):
     ui.middle_down = (fi.mouse_down & 4) != 0
     ui.middle_pressed = (fi.mouse_pressed & 4) != 0
     evs = ui.window.scroll_events()
-    ev_len = evs.len as i32
+    ev_len = evs.len() as i32
     loop i in 0..ev_len:
         ui.scroll_events.push(evs[i])
     if ev_len > 0 || ui.middle_down || ui.middle_pressed:
         ui.input_dirty = true
         ui.prev_had_action = true
-    if ui.window.pressed_keys().len > 0:
+    if ui.window.pressed_keys().len() > 0 || ui.window.typed_chars().len() > 0:
         ui.input_dirty = true
     ui.frame_begun = true
 
@@ -961,7 +995,7 @@ fn push_text_px_wh(
     tw_hint: f32,
     sh_hint: u64,
 ):
-    tlen = txt.len as i32
+    tlen = txt.len() as i32
     if !ui.has_font || tlen <= 0 || color_alpha(color) == 0 || px_size <= 0.0:
         return
     c = current_clip(ui)
@@ -1052,11 +1086,73 @@ fn Ui.paint_circle_at(mut ui: Ui, cx: f32, cy: f32, r: f32, color: u32):
 fn Ui.paint_triangle(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: u32):
     push_tri(ui, ax, ay, bx, by, cx, cy, color)
 
+fn Ui.paint_line(mut ui: Ui, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: u32):
+    dx = x1 - x0
+    dy = y1 - y0
+    d2 = dx * dx + dy * dy
+    if d2 <= 0.0001 || thickness <= 0.0:
+        return
+    inv = (thickness * 0.5) / d2.sqrt()
+    nx = -dy * inv
+    ny = dx * inv
+    push_tri(ui, x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, color)
+    push_tri(ui, x0 + nx, y0 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny, color)
+
+fn Ui.paint_polyline(mut ui: Ui, pts: [(f32, f32)], thickness: f32, color: u32):
+    n = pts.len() as i32
+    if n < 2 || thickness <= 0.0:
+        return
+    loop i in 0..(n - 1):
+        ax, ay = pts[i as u64]
+        bx, by = pts[(i + 1) as u64]
+        ui.paint_line(ax, ay, bx, by, thickness, color)
+
+fn Ui.paint_arc(
+    mut ui: Ui,
+    cx: f32,
+    cy: f32,
+    r: f32,
+    start_angle: f32,
+    end_angle: f32,
+    thickness: f32,
+    segments: i32,
+    color: u32,
+):
+    if r <= 0.0 || thickness <= 0.0 || segments <= 0:
+        return
+    step = (end_angle - start_angle) / (segments as f32)
+    cs = step.cos()
+    sn = step.sin()
+    half_t = thickness * 0.5
+    r_in = max(0.0, r - half_t)
+    r_out = r + half_t
+    mut ux = start_angle.cos()
+    mut uy = start_angle.sin()
+    mut ix0 = cx + ux * r_in
+    mut iy0 = cy + uy * r_in
+    mut ox0 = cx + ux * r_out
+    mut oy0 = cy + uy * r_out
+    loop _ in 0..segments:
+        nx = ux * cs - uy * sn
+        ny = ux * sn + uy * cs
+        ux = nx
+        uy = ny
+        ix1 = cx + ux * r_in
+        iy1 = cy + uy * r_in
+        ox1 = cx + ux * r_out
+        oy1 = cy + uy * r_out
+        push_tri(ui, ox0, oy0, ox1, oy1, ix1, iy1, color)
+        push_tri(ui, ox0, oy0, ix1, iy1, ix0, iy0, color)
+        ix0 = ix1
+        iy0 = iy1
+        ox0 = ox1
+        oy0 = oy1
+
 fn Ui.paint_text(mut ui: Ui, x: f32, y: f32, txt: str, color: u32, px_size: f32):
     push_text_px_wh(ui, x, y, txt, color, px_size, 0.0, 0)
 
 fn Ui.paint_gradient(mut ui: Ui, r: Rect, stops: [(f32, u32)]):
-    n = stops.len as i32
+    n = stops.len() as i32
     if n < 2:
         return
     sc = min(n, 5)
@@ -1082,7 +1178,7 @@ fn Ui.paint_gradient(mut ui: Ui, r: Rect, stops: [(f32, u32)]):
 
     z = current_depth(ui)
     c = current_clip(ui)
-    g_idx = ui.grads.len as i32
+    g_idx = ui.grads.len() as i32
     ui.grads.push(cmd)
     r_idx = ui.rects.push(
         RectCmd(
@@ -1129,7 +1225,7 @@ fn ui_idle_check(mut ui: Ui, mx: f32, my: f32, mclick: bool) -> bool:
     mut right = ui.win_w as f32
     mut bottom = ui.win_h as f32
     mut i: u64 = 0
-    loop i < ui.hit_rects.len:
+    loop i < ui.hit_rects.len():
         r = ui.hit_rects[i]
         x0 = r.x as f32
         y0 = r.y as f32
@@ -1377,20 +1473,20 @@ fn center_row_primitives(
     g_start: u32,
     fitted_h: f32,
 ):
-    r_end = ui.rects.count
+    r_end = ui.rects.len()
     if r_start < r_end:
         simd loop k in ui.rects.rows[r_start..r_end]:
             ch_h = ui.rects.y1[k] - ui.rects.y0[k]
             dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
             ui.rects.y0[k] += dy
             ui.rects.y1[k] += dy
-    c_end = ui.circles.count
+    c_end = ui.circles.len()
     if c_start < c_end:
         simd loop k in ui.circles.rows[c_start..c_end]:
             ch_h = ui.circles.r[k] * 2.0
             dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
             ui.circles.cy[k] += dy
-    t_end = ui.tris.count
+    t_end = ui.tris.len()
     if t_start < t_end:
         simd loop k in ui.tris.rows[t_start..t_end]:
             miny = min(ui.tris.ay[k], min(ui.tris.by[k], ui.tris.cy[k]))
@@ -1400,7 +1496,7 @@ fn center_row_primitives(
             ui.tris.ay[k] += dy
             ui.tris.by[k] += dy
             ui.tris.cy[k] += dy
-    g_end = ui.texts.count
+    g_end = ui.texts.len()
     if g_start < g_end:
         simd loop k in ui.texts.rows[g_start..g_end]:
             ch_h = ui.texts.line_h[k]
@@ -1489,7 +1585,7 @@ fn ui_pop(mut ui: Ui):
         inner_h = max(0, final_h - f_pt - f_pb) as f32
         fitted_hf = fitted_h as f32
         max_s = max(0.0, fitted_hf - inner_h)
-        ev_cnt = ui.scroll_events.len as i32
+        ev_cnt = ui.scroll_events.len() as i32
         mut dir: i32 = 0
         if st.hovered && ev_cnt > 0:
             last_dy = ui.scroll_events[ev_cnt - 1].delta_y
@@ -1504,7 +1600,7 @@ fn ui_pop(mut ui: Ui):
             direction: dir,
         )
         slot = ui.frames[d].scroll_slot
-        if slot >= 0 && slot < (ui.scroll_max.len as i32):
+        if slot >= 0 && slot < (ui.scroll_max.len() as i32):
             ui.scroll_max[slot] = max_s
             ui.scroll_content_h[slot] = fitted_hf
 
@@ -1595,10 +1691,10 @@ fn push_container(
 
     ui.frames[ui.depth] = Frame(
         rect_idx: idx,
-        r_start: ui.rects.count,
-        c_start: ui.circles.count,
-        t_start: ui.tris.count,
-        g_start: ui.texts.count,
+        r_start: ui.rects.len(),
+        c_start: ui.circles.len(),
+        t_start: ui.tris.len(),
+        g_start: ui.texts.len(),
         flow: flow,
         x: rx,
         y: ry,
@@ -1717,7 +1813,7 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
             s.wheel_elapsed = 1000.0
         ui.animating = true
 
-    ev_len = ui.scroll_events.len as i32
+    ev_len = ui.scroll_events.len() as i32
     if !elastic:
         if is_hovered:
             loop i in 0..ev_len:
@@ -1842,8 +1938,8 @@ fn Ui.scroll(mut ui: Ui, mut s: Scroll):
     set:
         ..FlowStyle as style
         elastic: bool = true
-    if s.slot < 0 || s.slot >= (ui.scroll_max.len as i32):
-        s.slot = ui.scroll_max.len as i32
+    if s.slot < 0 || s.slot >= (ui.scroll_max.len() as i32):
+        s.slot = ui.scroll_max.len() as i32
         ui.scroll_max.push(s.max_scroll)
         ui.scroll_content_h.push(s.content_height)
     else:
@@ -1874,16 +1970,16 @@ fn Ui.gap(mut ui: Ui, size: i32):
 # ------------------------------------------------------------------------------
 
 fn next_utf8_char(s: str, pos: u64) -> u64:
-    if pos >= s.len:
-        return s.len
+    if pos >= s.len():
+        return s.len()
     mut p = pos + 1
-    loop p < s.len && (s[p] & 0xC0) == 0x80:
+    loop p < s.len() && (s[p] & 0xC0) == 0x80:
         p += 1
     return p
 
 fn wrap_text_lines(mut ui: Ui, txt: str, px_size: f32, max_w: f32, do_wrap: bool):
     ui.wrap_lines.clear()
-    n = txt.len
+    n = txt.len()
     mut p_start: u64 = 0
     loop p_start <= n:
         mut p_end = p_start
@@ -2037,7 +2133,7 @@ fn emit_wrapped_text_lines(
     fcol: u32,
     eff_px: f32,
 ):
-    loop li in (0 as u64)..ui.wrap_lines.len:
+    loop li in (0 as u64)..ui.wrap_lines.len():
         ln = ui.wrap_lines[li]
         if ln.end > ln.start:
             seg = txt[ln.start..ln.end]
@@ -2132,7 +2228,7 @@ fn Ui.text(mut ui: Ui, txt: str) -> State:
     th = ui.measure_text_height(eff_px)
 
     mut has_nl = false
-    loop ci in (0 as u64)..txt.len:
+    loop ci in (0 as u64)..txt.len():
         if txt[ci] == '\n':
             has_nl = true
             break
@@ -2157,7 +2253,7 @@ fn Ui.text(mut ui: Ui, txt: str) -> State:
     mut content_h: f32 = th
     if !use_multiline:
         need_tw = req_w == 0 || al_x != Align.Start || wrap_max_w > 0.0
-        if need_tw && ui.has_font && (txt.len as i32) > 0:
+        if need_tw && ui.has_font && (txt.len() as i32) > 0:
             single_sh = txt.hash()
             single_tw = measure_text_width_h(ui, txt, eff_px, single_sh)
         if wrap_max_w > 0.0 && single_tw > wrap_max_w:
@@ -2168,11 +2264,11 @@ fn Ui.text(mut ui: Ui, txt: str) -> State:
     if use_multiline:
         wrap_text_lines(ui, txt, eff_px, wrap_max_w, wrap_max_w > 0.0)
         mut max_lw: f32 = 0.0
-        loop li in (0 as u64)..ui.wrap_lines.len:
+        loop li in (0 as u64)..ui.wrap_lines.len():
             if ui.wrap_lines[li].width > max_lw:
                 max_lw = ui.wrap_lines[li].width
         content_w = max_lw
-        content_h = (ui.wrap_lines.len as f32) * th
+        content_h = (ui.wrap_lines.len() as f32) * th
 
     b = if has_bounds:
         style.bounds
@@ -2287,6 +2383,87 @@ fn Ui.circle(mut ui: Ui) -> State:
     push_circle(ui, (b.x as f32) + (b.w as f32) * 0.5, (b.y as f32) + (b.h as f32) * 0.5, rad, col)
     return st
 
+fn Ui.text_input(
+    mut ui: Ui,
+    mut buf: String,
+    focused: bool,
+    placeholder: str,
+) -> TextInputState:
+    set ..TextInputStyle as style
+    has_bounds = style.bounds.w > 0 || style.bounds.h > 0
+    req_w = select(has_bounds, style.bounds.w, select(style.wh != 0, style.wh, style.w))
+    req_h = select(has_bounds, style.bounds.h, select(style.wh != 0, style.wh, style.h))
+    fw = style.fill_w || style.fill_wh
+    fh = style.fill_h || style.fill_wh
+    b = if has_bounds:
+        style.bounds
+    else:
+        place_item(ui, req_w, req_h, fw, fh, 180, 28, style.x, style.y, true)
+    st = ui.hit(b)
+
+    mut is_focused = focused
+    if st.clicked:
+        is_focused = true
+    else if ui.mouse_pressed && !st.hovered:
+        is_focused = false
+
+    mut changed = false
+    mut submitted = false
+    mut cancelled = false
+    if is_focused && ui.window.handle != (0 as Ptr[u8]):
+        chars = ui.window.typed_chars()
+        clen = chars.len() as i32
+        loop i in 0..clen:
+            buf.push_char(chars[i as u64])
+            changed = true
+        if ui.window.is_key_pressed(KeyCode.Backspace):
+            if buf.pop_char():
+                changed = true
+        if ui.window.is_key_pressed(KeyCode.Enter):
+            submitted = true
+        if ui.window.is_key_pressed(KeyCode.Escape):
+            is_focused = false
+            cancelled = true
+
+    bg = select(st.hovered && !is_focused && color_alpha(style.hover) > 0, style.hover, style.bg)
+    bcol = select(is_focused && color_alpha(style.focus_border) > 0, style.focus_border, style.border)
+    bt = select(color_alpha(bcol) > 0, style.border_thickness as f32, 0.0)
+    push_rect(ui, b.x as f32, b.y as f32, b.w as f32, b.h as f32, bg, style.rad as f32, bt, bcol, style.border_sides, style.depth)
+
+    eff_px = select(style.font_size > 0.0, style.font_size, ui.font_config.base_size)
+    lh = ui.measure_text_height(eff_px)
+    inner_b = Rect(
+        x: b.x + style.padlr,
+        y: b.y,
+        w: max(0, b.w - style.padlr * 2),
+        h: b.h,
+    )
+    tx = inner_b.x as f32
+    ty = (b.y as f32) + max(0.0, ((b.h as f32) - lh) * 0.5)
+    mut tw: f32 = 0.0
+    with ui.clipped(inner_b):
+        if style.depth > 0:
+            ui.frames[ui.depth - 1].depth = style.depth
+        if buf.len() > 0:
+            s = buf.as_str()
+            sh = s.hash()
+            tw = measure_text_width_h(ui, s, eff_px, sh)
+            push_text_px_wh(ui, tx, ty, s, style.fg, eff_px, tw, sh)
+        else if placeholder.len() > 0:
+            push_text_px_wh(ui, tx, ty, placeholder, style.placeholder_fg, eff_px, 0.0, 0)
+        if is_focused:
+            caret_h = max(1, (lh + 0.5) as i32)
+            push_rect(ui, tx + tw, ty, 1.0, caret_h as f32, style.caret, 0.0, 0.0, 0, BorderSide.All, style.depth)
+
+    return TextInputState(
+        bounds: b,
+        hovered: st.hovered,
+        focused: is_focused,
+        changed: changed,
+        submitted: submitted,
+        cancelled: cancelled,
+    )
+
 # ------------------------------------------------------------------------------
 # 9. Caller-Owned Animations (Zero IDs)
 # ------------------------------------------------------------------------------
@@ -2390,11 +2567,11 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
     mut dirty_count = 0
     with ui.window.framebuffer_slice() as fb:
         mut fb_s = fb
-        if (fb_s.len as i64) < (fb_w as i64) * (fb_h as i64):
+        if (fb_s.len() as i64) < (fb_w as i64) * (fb_h as i64):
             ui.cache.force_full = true
             return false
         dirty_count = ui.render_to_buffer(fb_s, fb_w, fb_h, win_scale, bg_color)
-    if dirty_count > 0 && ui.cache.damage_rects.len > 0:
+    if dirty_count > 0 && ui.cache.damage_rects.len() > 0:
         ui.window.present_rects(ui.cache.damage_rects)
         return true
     return false
@@ -2421,11 +2598,11 @@ fn Ui.draw(mut ui: Ui) -> bool:
 
 # Writes an ARGB (0xAARRGGBB) pixel buffer to a PNG file.
 fn write_argb_png(path: str, pixels: [u32], width: i32, height: i32) -> bool:
-    if width <= 0 || height <= 0 || (pixels.len as i64) < (width as i64) * (height as i64):
+    if width <= 0 || height <= 0 || (pixels.len() as i64) < (width as i64) * (height as i64):
         return false
     mut ok: i32 = 0
     unsafe:
-        ok = neolang_write_png(path.as_ptr(), path.len as i64, pixels.as_ptr(), width, height)
+        ok = neolang_write_png(path.as_ptr(), path.len() as i64, pixels.as_ptr(), width, height)
     return ok != 0
 
 # Dumps the current UI frame to a PNG file. Works for both live windows and `Ui.headless(...)`.

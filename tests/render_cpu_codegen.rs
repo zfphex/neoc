@@ -399,7 +399,7 @@ fn blend_span_simd(mut dst: mut [u32], col: u32, a256: u32):
     inv_a = (256 as u32) -% a256
     sr_b = (col & 0x00FF00FF) *% a256
     sg = (col & 0x0000FF00) *% a256
-    n = dst.len as i32
+    n = dst.len() as i32
     simd loop i in (0 as i32)..n:
         bg = dst[i]
         rb = (sr_b +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
@@ -407,7 +407,7 @@ fn blend_span_simd(mut dst: mut [u32], col: u32, a256: u32):
         dst[i] = (0xFF000000 as u32) | ((rb | g) >> 8)
 
 fn clamp_pos_where(mut dst: mut [f32], src: [f32]):
-    n = dst.len as i32
+    n = dst.len() as i32
     simd loop i in (0 as i32)..n where src[i] > 0.0:
         dst[i] = src[i] * 2.0
 
@@ -425,9 +425,13 @@ fn main() -> i32:
     run(src);
     let blend_x86 = asm_avx2(src, "blend_span_simd");
     assert!(blend_x86.contains("ymm"), "expected AVX2 ymm codegen:\n{blend_x86}");
-    // Verify the middle 4-lane SSE fallback loop is gone (no legacy SSE movups/pmulld).
+    // Verify the middle 4-lane SSE fallback loop is gone (no legacy SSE movups/pmulld;
+    // ignore Windows x64 ABI callee-saved xmm6/xmm7 prologue/epilogue [rsp] spills).
+    let has_sse_loop = blend_x86.lines().any(|l| {
+        (l.starts_with("    movups ") && !l.contains("[rsp")) || l.starts_with("    pmulld ")
+    });
     assert!(
-        !blend_x86.contains("\n    movups ") && !blend_x86.contains("\n    pmulld "),
+        !has_sse_loop,
         "unexpected legacy 128-bit SSE loop in AVX2 simd loop:\n{blend_x86}"
     );
     let where_x86 = asm_avx2(src, "clamp_pos_where");

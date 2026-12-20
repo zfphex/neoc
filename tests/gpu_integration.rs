@@ -180,9 +180,9 @@ fn main() -> i32:
     sb = arr[..].as_bytes()
     text = "é"
     utf8 = as_bytes(text)
-    if utf8.len != 2 || utf8[0] != 0xC3 || text.as_bytes()[1] != 0xA9:
+    if utf8.len() != 2 || utf8[0] != 0xC3 || text.as_bytes()[1] != 0xA9:
         return -2
-    if b.len != 4 || ab.len != 4 || sb.len != 4:
+    if b.len() != 4 || ab.len() != 4 || sb.len() != 4:
         return -1
     return (b[0] as i32) + (b[3] as i32) + (ab[0] as i32) + (sb[3] as i32)
 "#;
@@ -238,7 +238,7 @@ fn main() -> i32:
     out_buf = GpuBuffer[u32](g, 8)
     root = SliceComputeRoot(input: in_buf.slice(), output: out_buf.slice_rw())
 
-    if root.as_bytes().len != 32 || in_buf.len != 8 || root.input.len != 8:
+    if root.as_bytes().len() != 32 || in_buf.len() != 8 || root.input.len() != 8:
         return -1
 
     with g.submit_scope():
@@ -328,7 +328,7 @@ struct GpuLayoutCheck:
     s: GpuSlice[f32]
 
 fn check_size(x: GpuLayoutCheck) -> u64:
-    return x.as_bytes().len
+    return x.as_bytes().len()
 "#;
     let prog = compile_source("<test>", layout_src, native_opts())
         .expect("GpuLayoutCheck must compile");
@@ -364,7 +364,7 @@ fn scale_add(x: u32) -> u32:
 @gpu(compute, 64, 1, 1)
 fn run_kernel(root: Gpu[ComputeRoot]):
     gid = gpu.thread_id().x
-    if (gid as u64) < root.input.len:
+    if (gid as u64) < root.input.len():
         root.output[gid] = scale_add(root.input[gid])
 
 fn main() -> i32:
@@ -487,7 +487,7 @@ struct Root:
 @gpu(compute)
 fn paint(root: Gpu[Root]):
     mut color: u32 = 0
-    if root.pixels.len > 0:
+    if root.pixels.len() > 0:
         sample_color = root.pixels[0]
         color = sample_color
         root.pixels[0] = color
@@ -740,7 +740,7 @@ fn helper(x: u32) -> u32:
 @gpu(compute, 64, 1, 1)
 fn comp_main(r: Gpu[Root]):
     gid = gpu.thread_id().x
-    if (gid as u64) < r.out_vals.len:
+    if (gid as u64) < r.out_vals.len():
         r.out_vals[gid] = helper(gid)
     gpu.group_barrier()
 
@@ -805,7 +805,7 @@ struct Root:
 @gpu(compute, 64, 1, 1)
 fn scale_kernel(r: Gpu[Root]):
     i = gpu.thread_id().x
-    if i < r.data.len as u32:
+    if i < r.data.len() as u32:
         r.data[i] = geom.double_val(r.data[i])
 
 fn main() -> i32:

@@ -58,7 +58,6 @@ dependencies = [
  "neoaudio",
  "neowin",
  "noapi",
- "rustc-hash",
  "ttf-parser",
 ]
 

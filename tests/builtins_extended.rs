@@ -114,7 +114,7 @@ fn string_hash_case_and_utf8_chars() {
     mut cps = Vec[u32]()
     loop cp in utf.chars():
         cps.push(cp)
-    assert(cps.len == 4)
+    assert(cps.len() == 4)
     assert(cps[0] == 0x41)
     assert(cps[1] == 0xE9)
     assert(cps[2] == 0xB7)
@@ -137,14 +137,14 @@ fn vec_and_slice_insert_remove_find() {
     # remove + insert (drag-and-drop reorder)
     moved = v.remove(1)
     assert(moved == 20)
-    assert(v.len == 3)
+    assert(v.len() == 3)
     v.insert(3, moved)
-    assert(v.len == 4)
+    assert(v.len() == 4)
     assert(v[0] == 10 && v[1] == 30 && v[2] == 40 && v[3] == 20)
 
     # insert at front
     v.insert(0, 5)
-    assert(v.len == 5 && v[0] == 5 && v[1] == 10)
+    assert(v.len() == 5 && v[0] == 5 && v[1] == 10)
 
     # index_of and contains on Vec
     assert(v.contains(30))
@@ -215,4 +215,102 @@ fn main() -> i32:
     return 0
 "#;
     assert_eq!(run_neo("clock_seconds_and_std_rand", src), 0);
+}
+
+#[test]
+fn const_match_tuple_patterns_borrow_origin_and_string_edit() {
+    let src = r#"use str
+
+const OP_ADD: i32 = 1
+const OP_SUB: i32 = 2
+const OP_MUL: i32 = 3
+
+fn eval_op(op: i32) -> i32:
+    return match op:
+        OP_ADD | OP_SUB: 10
+        (OP_MUL): 30
+        _: 0
+
+fn extract_val(line: str) -> Option[str] from line:
+    if line.split_once(";") is Some((tok, _)):
+        if tok.split_once("=") is Some((k, v)):
+            if k == "key":
+                return Some(v)
+    return None
+
+fn main() -> i32:
+    assert(eval_op(OP_ADD) == 10)
+    assert(eval_op(OP_SUB) == 10)
+    assert(eval_op(OP_MUL) == 30)
+    assert(eval_op(99) == 0)
+
+    if extract_val("key=hello;rest") is Some(v):
+        assert(v == "hello")
+    else:
+        assert(false)
+    assert(extract_val("other=1;rest") is None)
+
+    mut s = String.from("hi")
+    s.push('!')
+    assert(s.len() == 3 && s == "hi!")
+    assert(s.pop() is Some('!'))
+    assert(s.len() == 2 && s == "hi")
+    s.push_char(0x00E9)
+    assert(s.len() == 4)
+    assert(s.pop_char())
+    assert(s.len() == 2 && s == "hi")
+    s.truncate(1)
+    assert(s.len() == 1 && s == "h")
+    s.truncate(99)
+    assert(s.len() == 1)
+    return 0
+"#;
+    assert_eq!(run_neo("const_match_tuple_borrow_string", src), 0);
+
+    // Verify raw `.len` field on built-in types is rejected with `.len()` hint.
+    let bad = r#"fn main() -> u64:
+    s = "abc"
+    return s.len
+"#;
+    let dir = std::env::temp_dir().join("neolang_builtins_extended_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("reject_raw_len.neo");
+    std::fs::write(&path, bad).unwrap();
+    let opts = CompileOptions {
+        profile: CompileProfile::Native,
+        ..CompileOptions::default()
+    };
+    let err = match compile_file(&path, opts) {
+        Err(e) => e,
+        Ok(_) => panic!("raw .len on str must fail"),
+    };
+    let rendered = err.render();
+    assert!(rendered.contains("use `.len()` instead"), "got:\n{rendered}");
+
+    // Verify tuple arity mismatch, non-scalar const pattern, and String.truncate arg type fail.
+    for (name, code, expect) in [
+        (
+            "tuple_arity.neo",
+            "fn main() -> i32:\n    t = (1, 2)\n    return match t:\n        (a, b, c): a + b + c\n        _: 0\n",
+            "tuple pattern has 3 elements, expected 2",
+        ),
+        (
+            "str_const_pat.neo",
+            "const TAG: str = \"ok\"\nfn main() -> i32:\n    s = \"no\"\n    return match s:\n        TAG: 1\n        _: 0\n",
+            "only scalar constants",
+        ),
+        (
+            "truncate_bad_arg.neo",
+            "fn main():\n    mut s = String.from(\"hi\")\n    s.truncate(\"bad\")\n",
+            "`String.truncate` expects `u64`",
+        ),
+    ] {
+        let p = dir.join(name);
+        std::fs::write(&p, code).unwrap();
+        let e = match compile_file(&p, opts.clone()) {
+            Err(e) => e.render(),
+            Ok(_) => panic!("{name} must fail"),
+        };
+        assert!(e.contains(expect), "{name}: expected `{expect}`, got:\n{e}");
+    }
 }

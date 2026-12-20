@@ -94,7 +94,7 @@ fn fade_particles(p: ParticleFade, dt: f32):
         p.alpha[i] = p.life[i]
 
 fn tick_ttl(mut ttl: mut [f32], mut active: mut [i32], dt: f32):
-    loop i in 0..ttl.len:
+    loop i in 0..ttl.len():
         if active[i] != 0:
             ttl[i] -= dt
             if ttl[i] <= 0.0:
@@ -114,11 +114,11 @@ fn detect_hits(
     mut pactive: mut [i32],
 ) -> i32:
     mut hits = 0
-    loop j in 0..px.len:
+    loop j in 0..px.len():
         if pactive[j] == 0:
             continue
         r2 = prad[j] * prad[j]
-        loop i in 0..ax.len:
+        loop i in 0..ax.len():
             if aalive[i] == 0 || ateam[i] == pteam[j]:
                 continue
             dx = ax[i] - px[j]
@@ -135,7 +135,7 @@ fn compute_bounds(xs: [f32], ys: [f32], alive: [i32]) -> Bounds:
     mut max_x: f32 = -1000000.0
     mut min_y: f32 = 1000000.0
     mut max_y: f32 = -1000000.0
-    loop i in 0..xs.len:
+    loop i in 0..xs.len():
         if alive[i] != 0:
             if xs[i] < min_x:
                 min_x = xs[i]
@@ -150,7 +150,7 @@ fn compute_bounds(xs: [f32], ys: [f32], alive: [i32]) -> Bounds:
 fn compute_centroid_x(xs: [f32], alive: [i32]) -> f32:
     mut sum: f32 = 0.0
     mut cnt = 0
-    loop i in 0..xs.len:
+    loop i in 0..xs.len():
         if alive[i] != 0:
             sum += xs[i]
             cnt += 1
@@ -315,12 +315,12 @@ fn main() -> i32:
 
     assert(world.frame == 60)
     assert(world.total_hits > 0)
-    assert(world.particles.count > 64)
+    assert(world.particles.len() > 64)
     print(
         "ECS 60 frames complete: hits =",
         world.total_hits,
         "particles =",
-        world.particles.count,
+        world.particles.len(),
         "centroid_x =",
         last_centroid,
     )

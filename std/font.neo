@@ -45,7 +45,7 @@ extern:
 fn font_load(path: str) -> Font:
     mut h: Ptr[u8] = 0 as Ptr[u8]
     unsafe:
-        h = neolang_font_load_file(path.as_ptr(), path.len as i64)
+        h = neolang_font_load_file(path.as_ptr(), path.len() as i64)
     return Font(handle: h)
 
 fn font_is_valid(f: Font) -> bool:

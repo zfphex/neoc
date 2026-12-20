@@ -53,7 +53,7 @@ fn file_open(path: str, mode: FileMode) -> Result[File, FileError]:
     mut err_buf: [i64, 1] = [0]
     mut h: Ptr[u8] = 0 as Ptr[u8]
     unsafe:
-        h = neolang_file_open(path.as_ptr(), path.len as i64, mode as i32, err_buf.as_mut_slice().as_ptr())
+        h = neolang_file_open(path.as_ptr(), path.len() as i64, mode as i32, err_buf.as_mut_slice().as_ptr())
     if h == (0 as Ptr[u8]):
         return Result.Err(file_err(err_buf[0]))
     return Result.Ok(File(handle: h))
@@ -73,21 +73,21 @@ fn file_size(f: File) -> Result[u64, FileError]:
     return Result.Ok(sz as u64)
 
 fn file_read(mut f: File, mut buf: mut [u8]) -> Result[u64, FileError]:
-    if buf.len == 0:
+    if buf.len() == 0:
         return Result.Ok(0)
     mut n: i64 = 0
     unsafe:
-        n = neolang_file_read(f.handle, buf.as_ptr(), buf.len)
+        n = neolang_file_read(f.handle, buf.as_ptr(), buf.len())
     if n < 0:
         return Result.Err(file_err(n))
     return Result.Ok(n as u64)
 
 fn file_write(mut f: File, data: [u8]) -> Result[u64, FileError]:
-    if data.len == 0:
+    if data.len() == 0:
         return Result.Ok(0)
     mut n: i64 = 0
     unsafe:
-        n = neolang_file_write(f.handle, data.as_ptr(), data.len)
+        n = neolang_file_write(f.handle, data.as_ptr(), data.len())
     if n < 0:
         return Result.Err(file_err(n))
     return Result.Ok(n as u64)
@@ -119,8 +119,8 @@ fn read_string(path: str) -> Result[String, FileError]:
 fn write_bytes(path: str, data: [u8]) -> Result[u64, FileError]:
     mut f = file_open(path, FileMode.Write)?
     mut pos: u64 = 0
-    loop pos < data.len:
-        n = f.file_write(data[pos..data.len])?
+    loop pos < data.len():
+        n = f.file_write(data[pos..data.len()])?
         if n == 0:
             return Result.Err(FileError.Io)
         pos += n
@@ -129,11 +129,11 @@ fn write_bytes(path: str, data: [u8]) -> Result[u64, FileError]:
 fn write_string(path: str, text: str) -> Result[u64, FileError]:
     mut f = file_open(path, FileMode.Write)?
     mut pos: u64 = 0
-    loop pos < text.len:
-        sub = text[pos..text.len]
+    loop pos < text.len():
+        sub = text[pos..text.len()]
         mut n: i64 = 0
         unsafe:
-            n = neolang_file_write(f.handle, sub.as_ptr(), sub.len)
+            n = neolang_file_write(f.handle, sub.as_ptr(), sub.len())
         if n < 0:
             return Result.Err(file_err(n))
         if n == 0:
@@ -144,21 +144,21 @@ fn write_string(path: str, text: str) -> Result[u64, FileError]:
 fn file_exists(path: str) -> bool:
     mut ok: i32 = 0
     unsafe:
-        ok = neolang_file_exists(path.as_ptr(), path.len as i64)
+        ok = neolang_file_exists(path.as_ptr(), path.len() as i64)
     return ok != 0
 
 fn env_var(name: str) -> Option[String]:
     mut dummy: [u8, 1] = [0]
     mut n: i64 = 0
     unsafe:
-        n = neolang_env_get(name.as_ptr(), name.len as i64, dummy.as_mut_slice().as_ptr(), 0)
+        n = neolang_env_get(name.as_ptr(), name.len() as i64, dummy.as_mut_slice().as_ptr(), 0)
     if n < 0:
         return Option.None
     mut buf = Vec[u8]()
     if n > 0:
         buf.resize(n as u64, 0)
         unsafe:
-            neolang_env_get(name.as_ptr(), name.len as i64, buf.as_mut_slice().as_ptr(), n as u64)
+            neolang_env_get(name.as_ptr(), name.len() as i64, buf.as_mut_slice().as_ptr(), n as u64)
     return match String.from_utf8(buf):
         Result.Ok(s): Option.Some(s)
         Result.Err(_): Option.None
@@ -191,7 +191,7 @@ fn walk_dir(path: str, depth: u64) -> DirList:
     unsafe:
         h = neolang_dir_walk(
             path.as_ptr(),
-            path.len as i64,
+            path.len() as i64,
             depth,
             ptr_buf.as_mut_slice().as_ptr(),
             len_buf.as_mut_slice().as_ptr(),

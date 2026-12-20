@@ -1,10 +1,10 @@
-# First index with values[index] >= key, or values.len. Input is sorted ascending.
+# First index with values[index] >= key, or values.len(). Input is sorted ascending.
 @requires(no_calls, no_checks, no_spills)
 fn lower_bound(values: [u32], key: u32) -> u64:
     mut lo: u64 = 0
-    mut hi = values.len
+    mut hi = values.len()
     loop lo < hi:
-        # lo <= mid < hi <= values.len; mid + 1 cannot overflow.
+        # lo <= mid < hi <= values.len(); mid + 1 cannot overflow.
         mid = lo +% ((hi -% lo) >> 1)
         below = values[mid] < key
         lo = select(below, mid +% 1, lo)

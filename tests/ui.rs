@@ -277,3 +277,33 @@ fn examples_compile_with_std_ui() {
         }
     }
 }
+
+#[test]
+fn paint_line_arc_polyline_and_text_input() {
+    let src = r#"use ui
+
+fn main() -> i32:
+    mut ui = Ui.headless(240, 120)
+    mut buf = String.from("abc")
+    mut focused = false
+    mut fb = Vec[u32]()
+    fb.resize(240 * 120, 0xFF000000)
+
+    ui.begin_raw(240, 120, 40.0, 20.0, true, true, 0, 0.016, 0.016)
+    ui.paint_line(10.0, 80.0, 100.0, 90.0, 2.0, 0xFFFF0000)
+    ui.paint_polyline([(10.0, 100.0), (50.0, 110.0), (90.0, 100.0)], 2.0, 0xFF00FF00)
+    pts: [(f32, f32), 3] = [(15.0, 95.0), (55.0, 105.0), (95.0, 95.0)]
+    ui.paint_polyline(pts[..], 2.0, 0xFF00FFFF)
+    ui.paint_arc(180.0, 70.0, 24.0, 0.0, 3.14, 3.0, 12, 0xFF0000FF)
+    ti = ui.text_input(buf, focused, "Search...").x(10).y(10).w(120).h(28).depth(2)
+    focused = ti.focused
+    assert(focused)
+    dirty = ui.render_to_buffer(fb.as_mut_slice(), 240, 120, 1, 0xFF000000)
+    assert(dirty > 0)
+    assert(ui.tris.len() > 20)
+    assert(ui.rects.len() >= 2)
+    assert(ui.max_depth >= 2)
+    return 0
+"#;
+    assert_eq!(run_neo(src, "paint_line_arc_text_input"), 0);
+}

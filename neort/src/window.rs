@@ -89,6 +89,21 @@ mod imp {
             }
         }
 
+        fn neowin_typed_chars(handle: *mut u8, out_len: *mut i64) -> *const u32 {
+            if let Some(w) = as_win(handle) {
+                let chars = w.typed_chars();
+                if !out_len.is_null() {
+                    unsafe { out_len.write(chars.len() as i64); }
+                }
+                chars.as_ptr()
+            } else {
+                if !out_len.is_null() {
+                    unsafe { out_len.write(0); }
+                }
+                std::ptr::null()
+            }
+        }
+
         fn neowin_scroll_events(handle: *mut u8, out_len: *mut i64) -> *const ScrollEvent {
             if let Some(w) = as_win(handle) {
                 let evs = w.scroll_events();

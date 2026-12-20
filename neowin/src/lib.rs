@@ -131,6 +131,53 @@ impl ScrollRing {
     }
 }
 
+const CHAR_RING_CAP: usize = 64;
+const CHAR_RING_MASK: usize = CHAR_RING_CAP - 1;
+
+/// Lock-free SPSC ring buffer for typed Unicode codepoints (Thread 0 produces, app thread drains).
+pub(crate) struct CharRing {
+    buf: [UnsafeCell<u32>; CHAR_RING_CAP],
+    head: AtomicUsize,
+    tail: AtomicUsize,
+}
+
+unsafe impl Sync for CharRing {}
+
+impl CharRing {
+    pub fn new() -> Self {
+        Self {
+            buf: std::array::from_fn(|_| UnsafeCell::new(0)),
+            head: AtomicUsize::new(0),
+            tail: AtomicUsize::new(0),
+        }
+    }
+
+    #[inline]
+    pub fn push(&self, cp: u32) {
+        let tail = self.tail.load(Ordering::Relaxed);
+        let head = self.head.load(Ordering::Acquire);
+        if tail.wrapping_sub(head) >= CHAR_RING_CAP {
+            return;
+        }
+        unsafe {
+            *self.buf[tail & CHAR_RING_MASK].get() = cp;
+        }
+        self.tail.store(tail.wrapping_add(1), Ordering::Release);
+    }
+
+    #[inline]
+    pub fn drain(&self, out: &mut Vec<u32>) {
+        let mut head = self.head.load(Ordering::Relaxed);
+        let tail = self.tail.load(Ordering::Acquire);
+        while head != tail {
+            let cp = unsafe { *self.buf[head & CHAR_RING_MASK].get() };
+            out.push(cp);
+            head = head.wrapping_add(1);
+        }
+        self.head.store(head, Ordering::Release);
+    }
+}
+
 /// Lock-free shared state written by Thread 0 and drained by the app thread.
 pub(crate) struct SharedState {
     pub open: AtomicBool,
@@ -146,6 +193,7 @@ pub(crate) struct SharedState {
     pub scroll_dx: AtomicI32,
     pub scroll_dy: AtomicI32,
     pub scroll_events: ScrollRing,
+    pub typed_chars: CharRing,
     pub key_down: [AtomicU64; 4],
     pub key_pressed: [AtomicU64; 4],
     pub key_released: [AtomicU64; 4],
@@ -171,6 +219,7 @@ impl SharedState {
             scroll_dx: AtomicI32::new(0),
             scroll_dy: AtomicI32::new(0),
             scroll_events: ScrollRing::new(),
+            typed_chars: CharRing::new(),
             key_down: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -207,6 +256,12 @@ impl SharedState {
             self.key_down[word].fetch_and(!bit, Ordering::Relaxed);
             self.key_released[word].fetch_or(bit, Ordering::Relaxed);
         }
+        self.bump_event();
+    }
+
+    #[inline]
+    pub fn push_char(&self, cp: u32) {
+        self.typed_chars.push(cp);
         self.bump_event();
     }
 
@@ -306,6 +361,7 @@ pub struct Window {
     key_pressed: [u64; 4],
     key_released: [u64; 4],
     pressed_list: Vec<i32>,
+    typed_chars: Vec<u32>,
     scroll_events: Vec<ScrollEvent>,
     last_event_seq: u32,
 }
@@ -338,6 +394,7 @@ impl Window {
             key_pressed: [0; 4],
             key_released: [0; 4],
             pressed_list: Vec::new(),
+            typed_chars: Vec::new(),
             scroll_events: Vec::new(),
             last_event_seq: 0,
         }
@@ -360,6 +417,8 @@ impl Window {
         let scroll_dy = shared.scroll_dy.swap(0, Ordering::Relaxed);
         self.scroll_events.clear();
         shared.scroll_events.drain(&mut self.scroll_events);
+        self.typed_chars.clear();
+        shared.typed_chars.drain(&mut self.typed_chars);
 
         self.pressed_list.clear();
         for i in 0..4 {
@@ -447,6 +506,11 @@ impl Window {
     #[inline]
     pub fn pressed_keys(&self) -> &[i32] {
         &self.pressed_list
+    }
+
+    #[inline]
+    pub fn typed_chars(&self) -> &[u32] {
+        &self.typed_chars
     }
 
     #[inline]

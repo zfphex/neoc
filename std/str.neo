@@ -6,15 +6,15 @@ enum ParseError: i32:
     Overflow = 3
 
 fn str.split_once(s: str, sep: str) -> Option[(str, str)] from s:
-    if sep.len == 0 || sep.len > s.len:
+    if sep.len() == 0 || sep.len() > s.len():
         return None
-    loop i in (0 as u64)..(s.len - sep.len + 1):
-        if s[i..(i + sep.len)] == sep:
-            return Some((s[(0 as u64)..i], s[(i + sep.len)..s.len]))
+    loop i in (0 as u64)..(s.len() - sep.len() + 1):
+        if s[i..(i + sep.len())] == sep:
+            return Some((s[(0 as u64)..i], s[(i + sep.len())..s.len()]))
     return None
 
 fn str.parse_i32(s: str) -> Result[i32, ParseError]:
-    if s.len == 0:
+    if s.len() == 0:
         return Err(ParseError.Empty)
     mut i: u64 = 0
     mut neg = false
@@ -23,11 +23,11 @@ fn str.parse_i32(s: str) -> Result[i32, ParseError]:
         i = 1
     else if s[0] == '+':
         i = 1
-    if i == s.len:
+    if i == s.len():
         return Err(ParseError.Invalid)
     limit: i64 = select(neg, 2147483648, 2147483647)
     mut v: i64 = 0
-    loop i < s.len:
+    loop i < s.len():
         c = s[i]
         if c < '0' || c > '9':
             return Err(ParseError.Invalid)
@@ -38,7 +38,7 @@ fn str.parse_i32(s: str) -> Result[i32, ParseError]:
     return Ok(select(neg, -v, v) as i32)
 
 fn str.parse_f32(s: str) -> Result[f32, ParseError]:
-    if s.len == 0:
+    if s.len() == 0:
         return Err(ParseError.Empty)
     mut i: u64 = 0
     mut neg = false
@@ -49,20 +49,47 @@ fn str.parse_f32(s: str) -> Result[f32, ParseError]:
         i = 1
     mut whole: f64 = 0.0
     mut digits = 0
-    loop i < s.len && s[i] >= '0' && s[i] <= '9':
+    loop i < s.len() && s[i] >= '0' && s[i] <= '9':
         whole = whole * 10.0 + ((s[i] - '0') as f64)
         digits += 1
         i += 1
     mut frac: f64 = 0.0
     mut div: f64 = 1.0
-    if i < s.len && s[i] == '.':
+    if i < s.len() && s[i] == '.':
         i += 1
-        loop i < s.len && s[i] >= '0' && s[i] <= '9':
+        loop i < s.len() && s[i] >= '0' && s[i] <= '9':
             frac = frac * 10.0 + ((s[i] - '0') as f64)
             div *= 10.0
             digits += 1
             i += 1
-    if digits == 0 || i != s.len:
+    if digits == 0 || i != s.len():
         return Err(ParseError.Invalid)
     res = whole + frac / div
     return Ok(select(neg, -res, res) as f32)
+
+fn String.push_char(mut s: String, cp: u32):
+    if cp < 0x80:
+        s.push(cp as u8)
+    else if cp < 0x800:
+        s.push((0xC0 | (cp >> 6)) as u8)
+        s.push((0x80 | (cp & 0x3F)) as u8)
+    else if cp < 0x10000:
+        s.push((0xE0 | (cp >> 12)) as u8)
+        s.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+        s.push((0x80 | (cp & 0x3F)) as u8)
+    else if cp <= 0x10FFFF:
+        s.push((0xF0 | (cp >> 18)) as u8)
+        s.push((0x80 | ((cp >> 12) & 0x3F)) as u8)
+        s.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
+        s.push((0x80 | (cp & 0x3F)) as u8)
+
+fn String.pop_char(mut s: String) -> bool:
+    if s.len() == 0:
+        return false
+    loop s.len() > 0:
+        if s.pop() is Some(b):
+            if (b & 0xC0) != 0x80:
+                return true
+        else:
+            return false
+    return true

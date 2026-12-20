@@ -219,9 +219,9 @@ fn shader_compute(gpu: Gpu, entry: str, msl: str, wg_x: u32, wg_y: u32, wg_z: u3
         id = neolang_gpu_shader_msl(
             gpu.handle,
             entry.as_ptr(),
-            entry.len as i64,
+            entry.len() as i64,
             msl.as_ptr(),
-            msl.len as i64,
+            msl.len() as i64,
             packed,
         )
     return GpuShader(id: id as u32)
@@ -233,9 +233,9 @@ fn shader_vertex(gpu: Gpu, entry: str, msl: str) -> GpuShader:
         id = neolang_gpu_shader_msl(
             gpu.handle,
             entry.as_ptr(),
-            entry.len as i64,
+            entry.len() as i64,
             msl.as_ptr(),
-            msl.len as i64,
+            msl.len() as i64,
             packed,
         )
     return GpuShader(id: id as u32)
@@ -247,9 +247,9 @@ fn shader_fragment(gpu: Gpu, entry: str, msl: str) -> GpuShader:
         id = neolang_gpu_shader_msl(
             gpu.handle,
             entry.as_ptr(),
-            entry.len as i64,
+            entry.len() as i64,
             msl.as_ptr(),
-            msl.len as i64,
+            msl.len() as i64,
             packed,
         )
     return GpuShader(id: id as u32)
@@ -268,9 +268,9 @@ fn shader_compute_spirv(
         id = neolang_gpu_shader_spirv(
             gpu.handle,
             entry.as_ptr(),
-            entry.len as i64,
+            entry.len() as i64,
             spv.as_ptr(),
-            spv.len as i64,
+            spv.len() as i64,
             packed,
         )
     return GpuShader(id: id as u32)
@@ -282,9 +282,9 @@ fn shader_vertex_spirv(gpu: Gpu, entry: str, spv: [u8]) -> GpuShader:
         id = neolang_gpu_shader_spirv(
             gpu.handle,
             entry.as_ptr(),
-            entry.len as i64,
+            entry.len() as i64,
             spv.as_ptr(),
-            spv.len as i64,
+            spv.len() as i64,
             packed,
         )
     return GpuShader(id: id as u32)
@@ -296,9 +296,9 @@ fn shader_fragment_spirv(gpu: Gpu, entry: str, spv: [u8]) -> GpuShader:
         id = neolang_gpu_shader_spirv(
             gpu.handle,
             entry.as_ptr(),
-            entry.len as i64,
+            entry.len() as i64,
             spv.as_ptr(),
-            spv.len as i64,
+            spv.len() as i64,
             packed,
         )
     return GpuShader(id: id as u32)
@@ -327,25 +327,25 @@ fn buffer_from_bytes(gpu: Gpu, data: [u8], align: u64) -> GpuBuffer:
     unsafe:
         neolang_gpu_buffer_alloc_init(
             gpu.handle,
-            data.len as u64,
+            data.len() as u64,
             align,
             data.as_ptr(),
             meta[..].as_ptr(),
         )
     return GpuBuffer(
         block: meta[0] as u32,
-        byte_len: data.len as u64,
+        byte_len: data.len() as u64,
         gpu_addr: meta[1],
         cpu_addr: meta[2],
     )
 
 fn write_bytes(buf: GpuBuffer, byte_offset: u64, data: [u8]):
     unsafe:
-        neolang_gpu_buffer_write(buf.cpu_addr, byte_offset, data.as_ptr(), data.len as u64)
+        neolang_gpu_buffer_write(buf.cpu_addr, byte_offset, data.as_ptr(), data.len() as u64)
 
 fn read_bytes(buf: GpuBuffer, byte_offset: u64, mut dst: Vec[u8]):
     unsafe:
-        neolang_gpu_buffer_read(buf.cpu_addr, byte_offset, dst[..].as_ptr(), dst.len as u64)
+        neolang_gpu_buffer_read(buf.cpu_addr, byte_offset, dst[..].as_ptr(), dst.len() as u64)
 
 fn free_buffer(gpu: Gpu, buf: GpuBuffer):
     unsafe:
@@ -393,7 +393,7 @@ fn texture_create_init(
             format,
             usage,
             data.as_ptr(),
-            data.len as u64,
+            data.len() as u64,
             slot[..].as_ptr(),
         )
     return GpuTexture(
@@ -423,7 +423,7 @@ fn texture_create_init_u32(
             format,
             usage,
             data.as_ptr() as Ptr[u8],
-            (data.len as u64) * 4,
+            (data.len() as u64) * 4,
             slot[..].as_ptr(),
         )
     return GpuTexture(
@@ -437,7 +437,7 @@ fn texture_create_init_u32(
 fn texture_write(gpu: Gpu, tex: GpuTexture, data: [u8]) -> bool:
     mut ok: i32 = 0
     unsafe:
-        ok = neolang_gpu_texture_write(gpu.handle, tex.id, data.as_ptr(), data.len as u64)
+        ok = neolang_gpu_texture_write(gpu.handle, tex.id, data.as_ptr(), data.len() as u64)
     return ok != 0
 
 fn texture_write_u32(gpu: Gpu, tex: GpuTexture, data: [u32]) -> bool:
@@ -447,14 +447,14 @@ fn texture_write_u32(gpu: Gpu, tex: GpuTexture, data: [u32]) -> bool:
             gpu.handle,
             tex.id,
             data.as_ptr() as Ptr[u8],
-            (data.len as u64) * 4,
+            (data.len() as u64) * 4,
         )
     return ok != 0
 
 fn texture_read(gpu: Gpu, tex: GpuTexture, mut dst: Vec[u8]) -> bool:
     mut ok: i32 = 0
     unsafe:
-        ok = neolang_gpu_texture_read(gpu.handle, tex.id, dst[..].as_ptr(), dst.len as u64)
+        ok = neolang_gpu_texture_read(gpu.handle, tex.id, dst[..].as_ptr(), dst.len() as u64)
     return ok != 0
 
 fn free_texture(gpu: Gpu, tex: GpuTexture):
@@ -546,7 +546,7 @@ fn dispatch(gpu: Gpu, cs: GpuShader, root_bytes: [u8], tx: u32, ty: u32, tz: u32
             gpu.handle,
             cs.id,
             root_bytes.as_ptr(),
-            root_bytes.len as u64,
+            root_bytes.len() as u64,
             tx,
             ty,
             tz,
@@ -572,7 +572,7 @@ fn draw(
             fs.id,
             state_bits,
             root_bytes.as_ptr(),
-            root_bytes.len as u64,
+            root_bytes.len() as u64,
             first_vertex,
             vertex_count,
         )

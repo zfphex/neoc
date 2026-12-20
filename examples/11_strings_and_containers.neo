@@ -17,6 +17,6 @@ fn main() -> i32:
     nums.push(10)
     nums.push(20)
     nums.push(30)
-    assert(nums.len == 3)
+    assert(nums.len() == 3)
     assert(nums[1] == 20)
     return 0

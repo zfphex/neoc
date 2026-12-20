@@ -22,6 +22,6 @@ fn run_scope(mut log: Vec[i32]):
 fn main() -> i32:
     mut log = Vec[i32]()
     run_scope(log)
-    assert(log.len == 3)
+    assert(log.len() == 3)
     assert(log[0] == 0 && log[1] == 2 && log[2] == 1)
     return 0

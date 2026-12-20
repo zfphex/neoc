@@ -2988,6 +2988,17 @@ impl<'a> FileFormatter<'a> {
                 }
                 out.push(')');
             }
+            PatKind::Tuple(range) => {
+                out.push('(');
+                let subs = &arena.pat_ids[range.as_usize()];
+                for (i, &sp) in subs.iter().enumerate() {
+                    if i > 0 {
+                        out.push_str(", ");
+                    }
+                    self.write_pat(arena, sp, out);
+                }
+                out.push(')');
+            }
             PatKind::Or(range) => {
                 let subs = &arena.pat_ids[range.as_usize()];
                 for (i, &sp) in subs.iter().enumerate() {

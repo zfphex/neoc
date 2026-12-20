@@ -582,6 +582,38 @@ fn find_use_files(
         bases.push(ws.to_path_buf());
         bases.push(ws.join("std"));
     }
+    static STD_BASES: std::sync::OnceLock<Vec<PathBuf>> = std::sync::OnceLock::new();
+    let std_bases = STD_BASES.get_or_init(|| {
+        let mut v = Vec::new();
+        if let Some(std_dir) = std::env::var_os("NEOC_STD_DIR") {
+            let p = PathBuf::from(std_dir);
+            if p.is_dir() {
+                v.push(p);
+            }
+        }
+        if let Ok(exe) = std::env::current_exe() {
+            let mut dir_opt = exe.parent();
+            for _ in 0..8 {
+                if let Some(d) = dir_opt {
+                    let p = d.join("std");
+                    if p.is_dir() {
+                        v.push(p);
+                    }
+                    dir_opt = d.parent();
+                } else {
+                    break;
+                }
+            }
+        }
+        if let Some(manifest_dir) = option_env!("CARGO_MANIFEST_DIR") {
+            let p = Path::new(manifest_dir).join("std");
+            if p.is_dir() {
+                v.push(p);
+            }
+        }
+        v
+    });
+    bases.extend(std_bases.iter().cloned());
 
     for base in bases {
         let mut candidate = base;
@@ -720,11 +752,15 @@ fn analyze_document(
         }
     }
 
-    // Append sibling & imported files to `combined_src` and scan their top-level items.
+    // Append sibling & imported files to `combined_src` and scan their top-level items,
+    // following transitive `use` imports.
     // Place imported items BEFORE `active_items` when registering so declarations in
     // the active file (`FileId(0)`) always take precedence if names ever collide.
     let mut items: Vec<TopItem> = Vec::new();
-    for path in extra_paths {
+    let mut idx = 0;
+    while idx < extra_paths.len() {
+        let path = extra_paths[idx].clone();
+        idx += 1;
         let Some((file_uri, content)) = read_path(&path) else {
             continue;
         };
@@ -745,11 +781,28 @@ fn analyze_document(
             &mut interner,
             &mut import_diags,
         );
+        let path_dir = path.parent();
+        for item in &extra_items {
+            if let TopItem::Use(u) = item {
+                let segs: Vec<String> = u
+                    .path
+                    .iter()
+                    .map(|&s| interner.resolve(s).to_string())
+                    .collect();
+                for p in find_use_files(&segs, path_dir, workspace_root) {
+                    let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
+                    if visited_paths.insert(canon) {
+                        extra_paths.push(p);
+                    }
+                }
+            }
+        }
         items.extend(extra_items);
     }
     items.extend(active_items);
 
     let mut index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
+    index.std_files = files.iter().map(|f| f.uri.contains("/std/")).collect();
     index.register_items(&combined_src, &items, &mut diags);
 
     // Record declaration spans for go-to-definition.
@@ -1560,6 +1613,9 @@ fn hover_from_resolved_call(
                     StringOp::Cap => "Returns the allocated byte capacity of the string.",
                     StringOp::IsEmpty => "Returns `true` if the string has zero bytes.",
                     StringOp::PushStr => "Appends a `str` slice to the end of the string.",
+                    StringOp::Push => "Appends a single byte (`u8`) to the end of the string.",
+                    StringOp::Pop => "Removes and returns the last byte (`u8`), or `None` if empty.",
+                    StringOp::Truncate => "Shortens the string to at most `new_len` bytes.",
                     StringOp::PushFmt => "Formats `template` with `args` and appends the result to the string.",
                     StringOp::Reserve => "Ensures capacity for at least `cap` total bytes.",
                     StringOp::Clear => "Clears the string to empty without freeing its buffer.",
@@ -1601,12 +1657,16 @@ fn hover_from_resolved_call(
                 },
                 ResolvedCall::GpuSliceMethod { op, .. } => match op {
                     GpuSliceOp::AsRo => "Converts a read-write GPU slice into a read-only `GpuSlice`.",
+                    GpuSliceOp::Len => "Returns the number of elements in the GPU slice.",
+                    GpuSliceOp::Ptr => "Returns the base GPU pointer of the slice.",
                 },
                 ResolvedCall::GpuBufferMethod { op, .. } => match op {
                     GpuBufferOp::Ptr => "Returns a read-only `Gpu[T]` device pointer to the start of the buffer.",
                     GpuBufferOp::PtrRw => "Returns a read-write `GpuRw[T]` device pointer to the start of the buffer.",
                     GpuBufferOp::Slice => "Returns a read-only `GpuSlice[T]` covering the whole buffer.",
                     GpuBufferOp::SliceRw => "Returns a read-write `GpuSliceRw[T]` covering the whole buffer.",
+                    GpuBufferOp::Len => "Returns the number of elements in the GPU buffer.",
+                    GpuBufferOp::Block => "Returns the backing GPU block handle of the buffer.",
                     GpuBufferOp::Write => "Uploads `data` from CPU memory into the GPU buffer starting at element `offset`.",
                     GpuBufferOp::Read => "Copies the GPU buffer contents back to CPU memory as a `Vec[T]`.",
                     GpuBufferOp::Free => "Releases the GPU buffer allocation on `ctx`.",
@@ -2102,8 +2162,6 @@ fn hover_from_resolved_field(
     match rf {
         ResolvedField::StrLines(_) | ResolvedField::StrChars(_) | ResolvedField::BlockZipIter => None,
         ResolvedField::None => None,
-        ResolvedField::GpuSlicePtr => Some("```neolang\n(property) ptr: Gpu[T]\n```".into()),
-        ResolvedField::GpuBufferBlock => Some("```neolang\n(property) block: u32\n```".into()),
         ResolvedField::StructField { offset, field_ty } => Some(format!(
             "```neolang\n(field) {field_name}: {}\n```\n*Offset: {offset} bytes*",
             format_type(index, Some(typed), field_ty)
@@ -2124,9 +2182,6 @@ fn hover_from_resolved_field(
             "```neolang\nOption.None: {}\n```",
             format_type(index, Some(typed), ty)
         )),
-        ResolvedField::SliceLen => Some("```neolang\n(property) len: u64\n```".into()),
-        ResolvedField::ArrayLen(n) => Some(format!("```neolang\n(property) len: u64  // = {n}\n```")),
-        ResolvedField::TableCount => Some("```neolang\n(property) count: i64\n```".into()),
         ResolvedField::TableRows | ResolvedField::TableRowSlice | ResolvedField::ZipIter => {
             Some("```neolang\n(property) rows: Range[i64]\n```".into())
         }
@@ -7824,7 +7879,7 @@ view ItemView:
     y: f32
 
 fn scale_items(mut dst: mut [f32], src: [f32], k: f32):
-    n = dst.len
+    n = dst.len()
     simd loop i in 0..n:
         dst[i] = src[i] * k
 ";
@@ -7909,7 +7964,7 @@ fn scale_items(mut dst: mut [f32], src: [f32], k: f32):
     fn lsp_inspect_function_and_perf_markers() {
         let src = "\
 fn scale_items(mut dst: mut [f32], src: [f32], k: f32):
-    n = dst.len
+    n = dst.len()
     simd loop i in 0..n:
         dst[i] = src[i] * k
 ";
@@ -8380,5 +8435,41 @@ fn main():
 
         let h_ctz = hover_val(8);
         assert!(h_ctz.contains("fn ctz(") && h_ctz.contains("*(builtin)*") && h_ctz.contains("trailing zero"), "ctz hover: {h_ctz}");
+    }
+
+    #[test]
+    fn lsp_external_project_resolves_std_and_transitive_uses() {
+        let ext_dir = std::env::temp_dir().join("neoc_lsp_ext_std_test");
+        let _ = std::fs::remove_dir_all(&ext_dir);
+        std::fs::create_dir_all(&ext_dir).unwrap();
+        let file_path = ext_dir.join("app.neo");
+        let src = "\
+use ui
+
+fn draw(mut ui: Ui):
+    with ui.flow_down().w(92).align(Anchor.Center):
+        ui.text(\"ok\").fg(0xFFFFFFFF).font_size(11.0)
+";
+        std::fs::write(&file_path, src).unwrap();
+
+        let root_uri = path_to_uri(&ext_dir);
+        let file_uri = path_to_uri(&file_path);
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: { rootUri: root_uri } },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: file_uri, languageId: "neolang", version: 1, text: src } },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+        let _ = std::fs::remove_dir_all(&ext_dir);
+
+        let diag_msg = responses
+            .iter()
+            .find(|r| r["method"].as_str() == Some("textDocument/publishDiagnostics"))
+            .expect("publishDiagnostics missing");
+        let diags = &diag_msg["params"]["diagnostics"];
+        assert!(diags.is_empty(), "expected 0 diagnostics for external std use, got: {diags}");
     }
 }

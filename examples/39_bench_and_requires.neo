@@ -8,12 +8,12 @@ fn add_wrap(a: i32, b: i32) -> i32:
 
 @requires(no_spills, max_bytes: 512)
 fn saxpy_simd(mut dst: mut [f32], src: [f32], a: f32):
-    n = dst.len
+    n = dst.len()
     simd loop i in 0..n:
         dst[i] = dst[i] + src[i] * a
 
 fn saxpy_scalar(mut dst: mut [f32], src: [f32], a: f32):
-    n = dst.len
+    n = dst.len()
     loop i in 0..n:
         dst[i] = dst[i] + src[i] * a
 

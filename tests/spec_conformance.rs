@@ -365,7 +365,7 @@ fn phase2_strings_and_math_intrinsics() {
 fn main() -> i32:
     s = "hello world"
     r = sqrt(81.0) as i32
-    return (s.len as i32) + r
+    return (s.len() as i32) + r
 "#;
     verify_differential_i32(src, 20);
 }
@@ -560,7 +560,7 @@ fn main() -> i32:
     v.push(1)
     s = v[..]
     v.push(2)
-    return s.len as i32
+    return s.len() as i32
 "#,
         "mem.borrow.aliasing",
     );
@@ -1779,7 +1779,7 @@ fn phase7_expanded_spec_negative_diagnostics_02_to_09() {
 
     // --- spec/08: Concurrency ---
     expect_error_rule(
-        "fn use_slice(s: [i32]) -> i32:\n    return s.len as i32\nfn main() -> i32:\n    mut v = Vec[i32]()\n    v.push(1)\n    t = spawn use_slice(v[..])\n    return t.join()\n",
+        "fn use_slice(s: [i32]) -> i32:\n    return s.len() as i32\nfn main() -> i32:\n    mut v = Vec[i32]()\n    v.push(1)\n    t = spawn use_slice(v[..])\n    return t.join()\n",
         "conc.spawn.owned",
     );
     expect_error_rule(
@@ -2042,7 +2042,7 @@ fn main() -> i32:
 #[test]
 fn test_fixed_size_arrays() {
     // 1. Live JIT execution covering [T, N], const lengths, [e1, e2], [val: N], [val, ..],
-    //    indexing, mutation, .len/.len(), as_slice, implicit slice coercion, sub-slicing,
+    //    indexing, mutation, .len(), as_slice, implicit slice coercion, sub-slicing,
     //    loop iteration, == / !=, and inline @repr(c) struct fields!
     let src = r#"
 const BUF_LEN = 32
@@ -2060,7 +2060,7 @@ fn sum_slice(xs: [i32]) -> i32:
 fn main() -> i32:
     # Element list literal & contextual typing
     a: [u32, 2] = [2, 2]
-    if a[0] != 2 || a[1] != 2 || a.len != 2 || a.len() != 2:
+    if a[0] != 2 || a[1] != 2 || a.len() != 2:
         return 1
 
     # Target-typed splat(val) and mutation
@@ -2081,12 +2081,12 @@ fn main() -> i32:
     if sum_slice(b[..]) != 60:
         return 4
     sub = b[1..3]
-    if sub.len != 2 || sum_slice(sub) != 45:
+    if sub.len() != 2 || sum_slice(sub) != 45:
         return 5
 
     # Target-typed splat(val) with const length > 16 (loop-initialized)
     big: [i32, BUF_LEN] = splat(3)
-    if big.len != 32 || big[0] != 3 || big[31] != 3:
+    if big.len() != 32 || big[0] != 3 || big[31] != 3:
         return 6
 
     # Element-wise == and !=
@@ -2353,7 +2353,7 @@ struct Holder:
     n: i32 = 7
 fn main() -> i32:
     h = Holder(rows: Table[Row](cap: 0), ..default)
-    return h.n + (h.xs.len as i32) + (h.rows.count as i32)
+    return h.n + (h.xs.len() as i32) + (h.rows.len() as i32)
 "#;
     let ok_res =
         run_jit_i32(ok_vec_table, CompileOptions::default()).expect("JIT Vec + explicit Table");
@@ -2364,7 +2364,7 @@ fn main() -> i32:
 fn test_multi_origin_from_tracking() {
     let src = r#"
 fn pick_label(primary: str, fallback: str) -> str from (primary, fallback):
-    if primary.len > 0:
+    if primary.len() > 0:
         primary
     else:
         fallback
@@ -2372,7 +2372,7 @@ fn pick_label(primary: str, fallback: str) -> str from (primary, fallback):
 fn pick_or_static(primary: str, fallback: str, use_default: bool) -> str from (primary, fallback):
     if use_default:
         return "static_ok"
-    if primary.len > 0:
+    if primary.len() > 0:
         return primary
     return fallback
 
@@ -2381,7 +2381,7 @@ fn main() -> i32:
     b = pick_label("world!", "ignored")
     c = pick_or_static("hi", "no", true)
     # 5 + 6 + 9 = 20
-    return (a.len + b.len + c.len) as i32
+    return (a.len() + b.len() + c.len()) as i32
 "#;
     let res = run_jit_i32(src, CompileOptions::default()).expect("JIT multi-origin from");
     assert_eq!(res, 20);
@@ -2633,15 +2633,15 @@ struct Rgba8:
 type Score = u8
 
 fn blend_bytes(mut dst: mut [u8], src: [u8]):
-    simd loop i in 0..dst.len:
+    simd loop i in 0..dst.len():
         dst[i] = dst[i] +| src[i]
 
 fn blend_audio(mut dst: mut [i16], src: [i16]):
-    simd loop i in 0..dst.len:
+    simd loop i in 0..dst.len():
         dst[i] +=| src[i]
 
 fn blend_rgba(mut dst: mut [Rgba8], src: [Rgba8]):
-    simd loop i in 0..dst.len:
+    simd loop i in 0..dst.len():
         dst[i] = dst[i] +| src[i]
 
 fn test_scalars() -> i32:
@@ -2737,11 +2737,11 @@ fn test_feature_complete_simd_loops() {
     //    F64x2, u8->f32 widening cast, negative range `0..-5`, and high V128 register pressure (spills)!
     let slice_src = r#"
 fn scale_f64(mut dst: mut [f64], factor: f64):
-    simd loop i in 0..dst.len:
+    simd loop i in 0..dst.len():
         dst[i] = dst[i] * factor + 1.0
 
 fn widen_u8_to_f32(mut out: mut [f32], src: [u8], scale: f32):
-    simd loop i in 0..out.len:
+    simd loop i in 0..out.len():
         out[i] = (src[i] as f32) * scale
 
 fn neg_range_noop(mut dst: mut [i32], n: i32):
@@ -2749,7 +2749,7 @@ fn neg_range_noop(mut dst: mut [i32], n: i32):
         dst[i] = dst[i] + 999
 
 fn high_pressure(mut a: mut [f32], b: [f32]):
-    simd loop i in 0..a.len:
+    simd loop i in 0..a.len():
         v0 = a[i] + 1.0
         v1 = b[i] + 2.0
         v2 = v0 + v1
@@ -3010,12 +3010,12 @@ fn main() -> i32:
         i += 1
     results = Task.join_all(tasks)
     # Verify exact original order: [1, 4, 9, 16, 25, 36] -> sum = 91
-    assert(results.len == 6)
+    assert(results.len() == 6)
     assert(results[0] == 1)
     assert(results[5] == 36)
     mut sum: i32 = 0
     mut j: u64 = 0
-    loop j < results.len:
+    loop j < results.len():
         sum += results[j]
         j += 1
     return sum
@@ -3357,7 +3357,7 @@ fn main() -> i32:
             matches!(
                 inst.op,
                 Op::CallRuntime {
-                    func: RuntimeFn::TrapBounds,
+                    func: RuntimeFn::TrapBounds | RuntimeFn::TrapBoundsAt,
                     ..
                 }
             )
@@ -3703,7 +3703,7 @@ fn main() -> i32:
     mut vsum = 0
     mut ordered = 1
     mut prev = -1
-    loop k in 0..out_vec.len:
+    loop k in 0..out_vec.len():
         cur = out_vec[k]
         if cur <= prev:
             ordered = 0
@@ -3721,9 +3721,9 @@ fn main() -> i32:
     // even 0..64: 2 * (31*32/2) = 992; mult of 4 0..64: 4 * (15*16/2) = 480; ordered = 1 => 1473
     assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 992 + 480 + 1);
 
-    // Reading out.len inside par loop with collect(out) must fail
+    // Reading out.len() inside par loop with collect(out) must fail
     expect_error_rule(
-        "fn main():\n    mut out = Vec[i32]()\n    par loop i in 0..10 with collect(out):\n        n = out.len\n        out.push(n as i32)\n",
+        "fn main():\n    mut out = Vec[i32]()\n    par loop i in 0..10 with collect(out):\n        n = out.len()\n        out.push(n as i32)\n",
         "conc.parloop.collect",
     );
     // Non-Vec/Table collect target must fail
@@ -3737,7 +3737,7 @@ fn main() -> i32:
 fn test_float_literal_context_math_and_as_mut_slice() {
     let src = r#"
 fn fill_slice(mut s: mut [i32]):
-    loop i in 0..s.len:
+    loop i in 0..s.len():
         s[i] = (i as i32) * 10
 
 fn main() -> i32:
@@ -4047,10 +4047,10 @@ fn widget() -> i32:
         pos: Vec2 = Vec2(10.0)
         weights: [i32, 3] = [1, 2, 3]
         ..Style(pad: 6, ..default) as st
-    return (title.len as i32) + (st.label.len as i32) + st.pad + (st.offset.x as i32) + (st.offset.y as i32) + (pos.x as i32) + (pos.y as i32) + weights[0] + weights[1] + weights[2]
+    return (title.len() as i32) + (st.label.len() as i32) + st.pad + (st.offset.x as i32) + (st.offset.y as i32) + (pos.x as i32) + (pos.y as i32) + weights[0] + weights[1] + weights[2]
 
 fn main() -> i32:
-    # default: title.len=5, st.label.len=5, st.pad=6, offset=(2,3), pos=(10,10), weights=1+2+3=6 => 47
+    # default: title.len()=5, st.label.len()=5, st.pad=6, offset=(2,3), pos=(10,10), weights=1+2+3=6 => 47
     a = widget()
     # override title="ok"(2) and pad=10 => 47 - 5 + 2 - 6 + 10 = 48
     b = widget().title("ok").pad(10)
@@ -5492,7 +5492,7 @@ fn test_unchecked_indexing_and_loop_bce() {
     let src = r#"
 fn sum_slice(s: [i32]) -> i32:
     mut acc = 0
-    n = s.len as i32
+    n = s.len() as i32
     loop i in 0..n:
         acc += s[i]
     return acc
@@ -5705,7 +5705,7 @@ fn inc(x: i32) -> i32:
 fn main() -> i32:
     f: fn(i32) -> i32 = inc
     b = as_bytes(f)
-    return b.len as i32
+    return b.len() as i32
 "#,
         "builtins.as_bytes",
     );
@@ -6093,14 +6093,14 @@ fn ring_producer(own tx: RingTx[f32], own done: Atomic[u32]):
     mut sent: u64 = 0
     loop sent < 100:
         with tx.write_slice(16) as mut dst:
-            if dst.len > 0:
-                mut n: u64 = dst.len
+            if dst.len() > 0:
+                mut n: u64 = dst.len()
                 if sent + n > 100:
                     n = 100 - sent
                     tx.commit(n)
                 loop i in 0..n:
                     dst[i] = (sent + (i as u64) + 1) as f32
-                simd loop i in 0..dst.len:
+                simd loop i in 0..dst.len():
                     dst[i] = dst[i] * 2.0
                 sent += n
     done.store(1, Ordering.Release)
@@ -6115,10 +6115,10 @@ fn main() -> i32:
     mut got: u64 = 0
     loop got < 100:
         with rx.read_slice(16) as src:
-            if src.len > 0:
-                loop i in 0..src.len:
+            if src.len() > 0:
+                loop i in 0..src.len():
                     total += src[i]
-                got += src.len
+                got += src.len()
     t.join()
     # Sum 2 * (1..=100) = 10100
     return total as i32
@@ -6158,7 +6158,7 @@ fn main() -> i32:
     assert(vr.swap())
     mut vsum: i32 = 0
     with vr.front() as vbuf:
-        loop i in 0..vbuf.len:
+        loop i in 0..vbuf.len():
             vsum += vbuf[i]
     tv.join()
 
@@ -6221,7 +6221,7 @@ fn main() -> i32:
 
         tv = spawn fill_vec(own vec, b)
         vec = tv.join()
-        loop i in 0..vec.len:
+        loop i in 0..vec.len():
             total += vec[i]
         vec.clear()
 
@@ -6356,13 +6356,13 @@ fn main() -> i32:
         15
     );
 
-    // 2. Bounds-check & overflow-check elimination on `0..a.len.min(b.len)`,
+    // 2. Bounds-check & overflow-check elimination on `0..a.len().min(b.len())`,
     //    constant-length array loop `0..3`, and constant string indexing/slicing.
     let src_bce = r#"
 const ALPHABET: str = "ABCDEFGHIJKLMNOPQRSTUVWXYZ"
 
 fn str_cmp_ci(a: str, b: str) -> i32:
-    n = a.len.min(b.len)
+    n = a.len().min(b.len())
     loop i in 0..n:
         a_ch = a[i]
         b_ch = b[i]
@@ -6370,13 +6370,13 @@ fn str_cmp_ci(a: str, b: str) -> i32:
         cb = select(b_ch >= 'A' && b_ch <= 'Z', b_ch | 32, b_ch)
         if ca != cb:
             return (ca as i32) - (cb as i32)
-    return (a.len as i32) - (b.len as i32)
+    return (a.len() as i32) - (b.len() as i32)
 
 fn sum_arr3(xs: [i32, 3], ys: [str, 3]) -> i32:
     mut acc = 0
     loop i in 0..3:
         acc += xs[i]
-        acc += ys[i].len as i32
+        acc += ys[i].len() as i32
     return acc
 
 fn count_alpha(target: u8) -> i32:
@@ -6384,7 +6384,7 @@ fn count_alpha(target: u8) -> i32:
     loop k in 0..26:
         ch = ALPHABET[k]
         s = ALPHABET[(k as u64)..((k + 1) as u64)]
-        if ch == target && s.len == 1:
+        if ch == target && s.len() == 1:
             hits += 1
     return hits
 
@@ -6658,13 +6658,13 @@ fn test_local_lt_len_narrowing_and_soundness() {
     let src_ok = r#"
 @requires(no_calls, no_checks, no_spills)
 fn get_if(s: [u32], i: u64) -> u32:
-    if i < s.len:
+    if i < s.len():
         return s[i]
     return 0
 
 @requires(no_calls, no_checks, no_spills)
 fn get_guard(s: [u32], i: u64) -> u32:
-    if i >= s.len:
+    if i >= s.len():
         return 0
     return s[i]
 
@@ -6672,7 +6672,7 @@ fn get_guard(s: [u32], i: u64) -> u32:
 fn sum_while_lt(s: [u32]) -> u32:
     mut acc: u32 = 0
     mut i: u64 = 0
-    loop i < s.len:
+    loop i < s.len():
         acc = acc +% s[i]
         i = i +% 1
     return acc
@@ -6680,7 +6680,7 @@ fn sum_while_lt(s: [u32]) -> u32:
 @requires(no_calls, no_checks, no_spills)
 fn binsearch_safe(values: [u32], key: u32) -> u64:
     mut lo: u64 = 0
-    mut hi = values.len
+    mut hi = values.len()
     loop lo < hi:
         mid = lo +% ((hi -% lo) >> 1)
         below = values[mid] < key
@@ -6714,7 +6714,7 @@ fn main() -> i32:
     let bad_mut_idx = r#"
 @requires(no_checks)
 fn bad(s: [u32], mut i: u64) -> u32:
-    if i < s.len:
+    if i < s.len():
         i = i +% 1
         return s[i]
     return 0
@@ -6730,7 +6730,7 @@ fn main() -> i32:
     let bad_shrink = r#"
 @requires(no_checks)
 fn bad(mut v: Vec[u32], i: u64) -> u32:
-    if i < v.len:
+    if i < v.len():
         _ = v.pop()
         return v[i]
     return 0
@@ -6747,7 +6747,7 @@ fn main() -> i32:
 @requires(no_checks)
 fn bad(s: [u32]) -> u32:
     mut lo: u64 = 0
-    mut hi = s.len
+    mut hi = s.len()
     mut acc: u32 = 0
     loop lo < hi:
         acc = acc +% s[lo]
@@ -6773,7 +6773,7 @@ fn inspect_target(t: Table[Item], r: RowId[Item], s: [u32], i: u64, d: u32, a: [
     mut acc: u32 = t.v[r]
     if d != 0:
         acc = acc +% (100 / d)
-    if i < s.len:
+    if i < s.len():
         acc = acc +% s[i]
     loop (ba, bd) in zip(a.blocks[16](), dst.blocks_mut[16]()):
         bd.store(ba.load() * 2.0)
@@ -6937,14 +6937,14 @@ fn fft_butterfly_block16(
 @requires(no_calls, no_checks, no_spills)
 fn validate_utf8_safe(bytes: [u8]) -> bool:
     mut i: u64 = 0
-    n = bytes.len
-    loop i < bytes.len:
+    n = bytes.len()
+    loop i < bytes.len():
         b0 = bytes[i]
         if (b0 & 0x80) == 0:
             i = i +% 1
         else if (b0 & 0xE0) == 0xC0:
             i1 = i +% 1
-            if i1 >= bytes.len:
+            if i1 >= bytes.len():
                 return false
             b1 = bytes[i1]
             if b0 < 0xC2 || (b1 & 0xC0) != 0x80:
@@ -6953,7 +6953,7 @@ fn validate_utf8_safe(bytes: [u8]) -> bool:
         else if (b0 & 0xF0) == 0xE0:
             i1 = i +% 1
             i2 = i +% 2
-            if i1 >= bytes.len || i2 >= bytes.len:
+            if i1 >= bytes.len() || i2 >= bytes.len():
                 return false
             b1 = bytes[i1]
             b2 = bytes[i2]
@@ -6966,7 +6966,7 @@ fn validate_utf8_safe(bytes: [u8]) -> bool:
             i1 = i +% 1
             i2 = i +% 2
             i3 = i +% 3
-            if i1 >= bytes.len || i2 >= bytes.len || i3 >= bytes.len:
+            if i1 >= bytes.len() || i2 >= bytes.len() || i3 >= bytes.len():
                 return false
             b1 = bytes[i1]
             b2 = bytes[i2]
@@ -6992,8 +6992,8 @@ fn xor_mask_block32(src: [u8], mut dst: mut [u8], key: u8):
 fn png_unfilter_sub(raw: [u8], mut out: mut [u8]):
     mut prev: u8 = 0
     mut i: u64 = 0
-    loop i < raw.len:
-        if i >= out.len:
+    loop i < raw.len():
+        if i >= out.len():
             return
         cur = raw[i] +% prev
         out[i] = cur
@@ -7394,11 +7394,11 @@ fn main() -> i32:
     mut sum = 0
     items = [("a", 10, Pair(x: 3, y: 4)), ("bb", 20, Pair(x: 5, y: 6))]
     loop label, n, p in items:
-        sum += (label.len as i32) + n + p.x + p.y
+        sum += (label.len() as i32) + n + p.x + p.y
 
     mut sum2 = 0
     loop (label, n, _) in items:
-        sum2 += (label.len as i32) + n
+        sum2 += (label.len() as i32) + n
 
     mut v = Vec[(i32, i32)]()
     v.push((1, 2))
@@ -7479,20 +7479,20 @@ struct Bufs:
 
 fn sum_slice(xs: [i32]) -> i32:
     mut acc: i32 = 0
-    loop i in 0..xs.len:
+    loop i in 0..xs.len():
         acc += xs[i]
     return acc
 
 fn scale_and_rebind(mut xs: mut [i32], k: i32):
-    loop i in 0..xs.len:
+    loop i in 0..xs.len():
         xs[i] = xs[i] * k
     # Rebinding the slice header must NOT corrupt the caller's Vec header!
-    if xs.len > 1:
-        xs = xs[1..xs.len]
+    if xs.len() > 1:
+        xs = xs[1..xs.len()]
         xs[0] = xs[0] + 1
 
 fn add_pairs(mut a: mut [i32], mut b: mut [i32]):
-    loop i in 0..a.len:
+    loop i in 0..a.len():
         a[i] = a[i] + b[i]
         b[i] = b[i] * 2
 
@@ -7514,7 +7514,7 @@ fn main() -> i32:
     assert(s0 == 10)
     scale_and_rebind(v, 10)
     # v is now [10, 21, 30, 40] and still has len == 4
-    assert(v.len == 4)
+    assert(v.len() == 4)
     assert(sum_slice(v) == 101)
 
     # 2. Indirect function pointer call coercion
@@ -7527,7 +7527,7 @@ fn main() -> i32:
         h[0] = h[0] + 5
     # Borrow ended: structural mutation is valid again
     v.push(50)
-    assert(v.len == 5)
+    assert(v.len() == 5)
     assert(v[0] == 15)
 
     # 4. Disjoint `split_at` tuple return from coerced Vec
@@ -7605,15 +7605,15 @@ fn main() -> i32:
 
     // Negative 8: typed-binding coercion still rejects temporary Vec, aliasing, and immutable -> mut
     expect_error_rule(
-        "fn main():\n    s: [i32] = Vec[i32]()\n    _ = s.len\n",
+        "fn main():\n    s: [i32] = Vec[i32]()\n    _ = s.len()\n",
         "mem.borrow.origin",
     );
     expect_error_rule(
-        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    s: [i32] = v\n    v.push(2)\n    _ = s.len\n",
+        "fn main():\n    mut v = Vec[i32]()\n    v.push(1)\n    s: [i32] = v\n    v.push(2)\n    _ = s.len()\n",
         "mem.borrow.aliasing",
     );
     expect_error_rule(
-        "fn main():\n    v = Vec[i32]()\n    s: mut [i32] = v\n    _ = s.len\n",
+        "fn main():\n    v = Vec[i32]()\n    s: mut [i32] = v\n    _ = s.len()\n",
         "types.vec",
     );
 
@@ -7625,7 +7625,7 @@ fn main() -> i32:
 
     // Negative 10: argument-evaluation-order UAF (move/drop in later arg of same call)
     expect_error_rule(
-        "fn f(xs: [i32], y: i32) -> i32:\n    return xs[0] + y\nfn drop_v(own v: Vec[i32]) -> i32:\n    return v.len as i32\nfn main() -> i32:\n    mut v = Vec[i32]()\n    v.push(1)\n    return f(v, drop_v(v))\n",
+        "fn f(xs: [i32], y: i32) -> i32:\n    return xs[0] + y\nfn drop_v(own v: Vec[i32]) -> i32:\n    return v.len() as i32\nfn main() -> i32:\n    mut v = Vec[i32]()\n    v.push(1)\n    return f(v, drop_v(v))\n",
         "mem.borrow.aliasing",
     );
 
@@ -7859,7 +7859,7 @@ fn main() -> i32:
     if vs[0] != "c":
         return 3
     vs.clear()
-    if vs.len != 0:
+    if vs.len() != 0:
         return 4
 
     # MultiAssign wildcard drops discarded String
@@ -7970,17 +7970,17 @@ fn main() -> i32:
 
     # Full destructuring with rename + mut
     Packet(name: label, mut data, tag) = p
-    if label != "hello" || tag != 7 || data.len != 2:
+    if label != "hello" || tag != 7 || data.len() != 2:
         return 1
     data.push(30)
-    if data.len != 3:
+    if data.len() != 3:
         return 2
 
     # Reassigning `p` after destructuring must not clobber `label` or `data`
     mut v2 = Vec[i32]()
     v2.push(99)
     p = Packet(name: String.from("world!"), data: own v2, tag: 42)
-    if label != "hello" || data.len != 3:
+    if label != "hello" || data.len() != 3:
         return 3
 
     # Partial destructuring with `..` drops omitted non-Copy `data` cleanly
@@ -8140,7 +8140,7 @@ fn test_open_slice_ranges_and_vec_coercion() {
     let ok_src = r#"
 fn sum(xs: [i32]) -> i32:
     mut acc: i32 = 0
-    loop i in 0..xs.len:
+    loop i in 0..xs.len():
         acc += xs[i]
     return acc
 
@@ -8207,7 +8207,7 @@ fn main() -> i32:
         assert(head[0] == 10)
         assert(head[1] == 20)
     v.push(50)
-    assert(v.len == 5)
+    assert(v.len() == 5)
 
     # 4. Typed binding Vec -> [T] and mut [T] coercion (borrows, does not move)
     if true:
@@ -8350,11 +8350,11 @@ fn main() -> i32:
 fn test_bare_none_return_with_borrow_origin() {
     let src = r#"
 fn split_once_bare(s: str, sep: str) -> Option[(str, str)] from s:
-    if sep.len == 0 || sep.len > s.len:
+    if sep.len() == 0 || sep.len() > s.len():
         return None
-    loop i in (0 as u64)..(s.len - sep.len + 1):
-        if s[i..(i + sep.len)] == sep:
-            return Some((s[(0 as u64)..i], s[(i + sep.len)..s.len]))
+    loop i in (0 as u64)..(s.len() - sep.len() + 1):
+        if s[i..(i + sep.len())] == sep:
+            return Some((s[(0 as u64)..i], s[(i + sep.len())..s.len()]))
     return None
 
 fn main() -> i32:

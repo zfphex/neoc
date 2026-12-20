@@ -143,6 +143,7 @@ extern:
     fn neowin_poll(handle: Ptr[u8], out: Ptr[FrameInput])
     fn neowin_key_state(handle: Ptr[u8], key: i32, kind: i32) -> i32
     fn neowin_pressed_keys(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[KeyCode]
+    fn neowin_typed_chars(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[u32]
     fn neowin_scroll_events(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[ScrollEvent]
     fn neowin_framebuffer(handle: Ptr[u8]) -> Ptr[u32]
     fn neowin_present(handle: Ptr[u8], rects_ptr: Ptr[DamageRect], count: i64)
@@ -154,14 +155,14 @@ extern:
 fn window_create(title: str, width: i32, height: i32) -> Window:
     mut h: Ptr[u8] = 0 as Ptr[u8]
     unsafe:
-        h = neowin_create(title.as_ptr(), title.len as i64, width, height, 0)
+        h = neowin_create(title.as_ptr(), title.len() as i64, width, height, 0)
     return Window(handle: h)
 
 @requires(offthread)
 fn window_create_gpu(title: str, width: i32, height: i32) -> Window:
     mut h: Ptr[u8] = 0 as Ptr[u8]
     unsafe:
-        h = neowin_create(title.as_ptr(), title.len as i64, width, height, 1)
+        h = neowin_create(title.as_ptr(), title.len() as i64, width, height, 1)
     return Window(handle: h)
 
 fn native_handle(win: Window) -> Ptr[u8]:
@@ -201,10 +202,10 @@ fn present_rect(win: Window, x: i32, y: i32, w: i32, h: i32):
             neowin_present(win.handle, rects[..].as_ptr(), 1)
 
 fn present_rects(win: Window, rects: [DamageRect]):
-    if rects.len == 0:
+    if rects.len() == 0:
         return
     unsafe:
-        neowin_present(win.handle, rects.as_ptr(), rects.len as i64)
+        neowin_present(win.handle, rects.as_ptr(), rects.len() as i64)
 
 fn mark_presented(win: Window, width: i32, height: i32):
     unsafe:
@@ -339,6 +340,14 @@ fn pressed_keys(win: Window) -> [KeyCode] from win:
         count: u64 = select(len > 0, len as u64, 0)
         return slice_from_raw_parts(ptr, count)
 
+fn typed_chars(win: Window) -> [u32] from win:
+    mut len_buf: [i64, 1] = [0]
+    unsafe:
+        ptr = neowin_typed_chars(win.handle, len_buf[..].as_ptr())
+        len = len_buf[0]
+        count: u64 = select(len > 0, len as u64, 0)
+        return slice_from_raw_parts(ptr, count)
+
 fn scroll_events(win: Window) -> [ScrollEvent] from win:
     mut len_buf: [i64, 1] = [0]
     unsafe:
@@ -381,7 +390,7 @@ fn scroll_dy(win: Window) -> i32:
 
 fn set_title(win: Window, title: str):
     unsafe:
-        neowin_set_title(win.handle, title.as_ptr(), title.len as i64)
+        neowin_set_title(win.handle, title.as_ptr(), title.len() as i64)
 
 fn close(win: Window):
     unsafe:

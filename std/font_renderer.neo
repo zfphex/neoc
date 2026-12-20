@@ -735,11 +735,11 @@ fn cache_insert(mut r: FontRenderer, key: u64, val: i32):
         slot = (slot + 1) & CACHE_MASK
 
 fn ensure_f32_len(mut v: Vec[f32], needed: i32):
-    loop (v.len as i32) < needed:
+    loop (v.len() as i32) < needed:
         v.push(0.0)
 
 fn ensure_i32_len(mut v: Vec[i32], needed: i32):
-    loop (v.len as i32) < needed:
+    loop (v.len() as i32) < needed:
         v.push(0)
 
 # Rasterize a single glyph at (px_size, subpixel phase) into the atlas and return its table index
@@ -753,7 +753,7 @@ fn rasterize_glyph(mut r: FontRenderer, gid: u32, px_size: f32, size_q: u32, pha
         return existing
 
     # Guard hash table load factor <= ~68% for guaranteed O(1) probing
-    if (r.glyphs.count as i32) >= CACHE_MAX_LOAD:
+    if (r.glyphs.len() as i32) >= CACHE_MAX_LOAD:
         font_renderer_reset_atlas(r)
 
     gm = font_glyph_metrics(r.font, gid)
@@ -806,7 +806,7 @@ fn rasterize_glyph(mut r: FontRenderer, gid: u32, px_size: f32, size_q: u32, pha
         return idx
 
     # Extract flat SoA quadratic curves from ttf-parser
-    mut cap = r.q_x0.len as i32
+    mut cap = r.q_x0.len() as i32
     mut q_count = font_glyph_outline(
         r.font,
         gid,
@@ -1103,7 +1103,7 @@ fn utf8_decode_multibyte(text: str, i: i32, tlen: i32) -> (u32, i32):
 
 # Measure horizontal text width in pixels (0 FFI calls in steady state for ASCII)
 fn font_measure_width(r: FontRenderer, text: str, px_size: f32) -> f32:
-    tlen = text.len as i32
+    tlen = text.len() as i32
     if tlen <= 0:
         return 0.0
     scale = px_size / (r.metrics.units_per_em as f32)
@@ -1158,7 +1158,7 @@ fn font_push_text(
     base_y = floor_i32(baseline_y + 0.5)
     mut prev_ch: i32 = -1
     mut prev_gid: u32 = 0
-    tlen = text.len as i32
+    tlen = text.len() as i32
     mut i: i32 = 0
     loop i < tlen:
         mut ch = text[i] as i32
@@ -1215,7 +1215,7 @@ fn font_push_text(
 
 # Flush all queued glyphs directly into a 0xAARRGGBB framebuffer using hoisted SIMD blending
 fn font_flush(r: FontRenderer, mut fb: mut [u32], fb_w: i32, fb_h: i32):
-    count = r.draws.count as i32
+    count = r.draws.len() as i32
     if count <= 0:
         return
     mode = r.subpixel_mode

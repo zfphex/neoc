@@ -8577,43 +8577,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
                 ptr
             }
-            ResolvedField::GpuSlicePtr => {
-                let bptr = self.lower_expr(base);
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::I64,
-                    Op::Load {
-                        ptr: bptr,
-                        offset: 0,
-                    },
-                )
-            }
-            ResolvedField::GpuBufferBlock => {
-                let bptr = self.lower_expr(base);
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::I32,
-                    Op::Load {
-                        ptr: bptr,
-                        offset: 0,
-                    },
-                )
-            }
-            ResolvedField::SliceLen => {
-                let bptr = self.lower_expr(base);
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::I64,
-                    Op::Load {
-                        ptr: bptr,
-                        offset: 8,
-                    },
-                )
-            }
-            ResolvedField::ArrayLen(n) => {
-                self.ir
-                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(n as i64))
-            }
             ResolvedField::StructField { offset, field_ty } => {
                 let bptr = self.lower_expr(base);
                 let is_move_non_copy =
@@ -8677,17 +8640,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         src_ptr
                     }
                 }
-            }
-            ResolvedField::TableCount => {
-                let bptr = self.lower_expr(base);
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::I32,
-                    Op::Load {
-                        ptr: bptr,
-                        offset: 0,
-                    },
-                )
             }
             ResolvedField::FieldsOfName(idx) => {
                 let s = self
@@ -13898,6 +13850,81 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         ValueId::NONE
                     }
+                    StringOp::Push => {
+                        let ev = self.lower_expr(call_args[0].expr);
+                        let ev = self.coerce_value(ev, TypeId::U8);
+                        let ep = self.spill_scalar_to_temp(ev, TypeId::U8);
+                        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                        let r = self.ir.push_args(&[sp, one, ep]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecPush,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    StringOp::Pop => {
+                        let om = self.tmeta(ty).clone();
+                        let slot = self.ir.new_slot(om.size.max(1), om.align);
+                        let opt_ptr =
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let p_off = align_up(1, om.align) as i64;
+                        let off_v =
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(p_off));
+                        let out_p =
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::Ptr, Op::Add(opt_ptr, off_v));
+                        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                        let r = self.ir.push_args(&[sp, one, out_p]);
+                        let tag = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecPop,
+                                args: r,
+                            },
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: opt_ptr,
+                                offset: 0,
+                                val: tag,
+                            },
+                        );
+                        opt_ptr
+                    }
+                    StringOp::Truncate => {
+                        let n = self.lower_expr(call_args[0].expr);
+                        let n64 = self.coerce_value(n, TypeId::U64);
+                        let cur_len = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load { ptr: sp, offset: 8 },
+                        );
+                        let lt = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::ICmp(ICmpCond::Ult, n64, cur_len),
+                        );
+                        let new_len = self.emit_select(lt, n64, cur_len, IrType::I64);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: sp,
+                                offset: 8,
+                                val: new_len,
+                            },
+                        );
+                        ValueId::NONE
+                    }
                     StringOp::PushFmt => {
                         self.ir.push_inst(
                             self.cur_bb,
@@ -14963,6 +14990,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         out
                     }
+                    GpuSliceOp::Len => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load { ptr: sp, offset: 8 },
+                    ),
+                    GpuSliceOp::Ptr => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load { ptr: sp, offset: 0 },
+                    ),
                 }
             }
             ResolvedCall::GpuBufferMethod { recv, elem_ty, op } => {
@@ -14976,6 +15013,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             ptr: bp,
                             offset: 16,
                         },
+                    ),
+                    GpuBufferOp::Len => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load { ptr: bp, offset: 8 },
+                    ),
+                    GpuBufferOp::Block => self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I32,
+                        Op::Load { ptr: bp, offset: 0 },
                     ),
                     GpuBufferOp::Slice | GpuBufferOp::SliceRw => {
                         let slot = self.ir.new_slot(16, 8);
@@ -17792,7 +17839,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let pat = self.ast.pat(pid);
         match pat.kind {
             PatKind::Ident(sym) => {
-                if self.interner.resolve_sym(sym) == "None" {
+                if self.interner.resolve_sym(sym) == "None"
+                    || self.typed.pat_consts[pid.0 as usize].is_some()
+                {
                     return;
                 }
                 if let Some((idx, _)) = self
@@ -17806,7 +17855,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     out.push(LocalId(idx as u32));
                 }
             }
-            PatKind::Call(_, _, sub_range) => {
+            PatKind::Call(_, _, sub_range) | PatKind::Tuple(sub_range) => {
                 let sstart = sub_range.start as usize;
                 let slen = sub_range.len as usize;
                 for i in 0..slen {
@@ -18064,7 +18113,50 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
+    fn pat_needs_cond(&self, pid: PatId) -> bool {
+        if self.typed.pat_consts[pid.0 as usize].is_some() {
+            return true;
+        }
+        match self.ast.pat(pid).kind {
+            PatKind::Wildcard => false,
+            PatKind::Ident(sym) => self.interner.resolve_sym(sym) == "None",
+            PatKind::Tuple(sub_range) => self.ast.pat_ids[sub_range.as_usize()]
+                .iter()
+                .any(|&sp| self.pat_needs_cond(sp)),
+            _ => true,
+        }
+    }
+
     fn emit_pat_cond(&mut self, pid: PatId, sval: ValueId, sty: TypeId) -> ValueId {
+        if let Some(cv) = self.typed.pat_consts[pid.0 as usize] {
+            return match cv {
+                ConstVal::Int(v) => {
+                    let s_ir = lower_scalar_type(self.index, sty);
+                    let c = self.ir.push_inst(self.cur_bb, s_ir, Op::ConstInt(v));
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, sval, c))
+                }
+                ConstVal::Bool(b) => {
+                    let c = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(b as i64));
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, sval, c))
+                }
+                ConstVal::Float(f) => {
+                    let s_ir = lower_scalar_type(self.index, sty);
+                    let bits = if s_ir == IrType::F32 {
+                        (f as f32).to_bits() as u64
+                    } else {
+                        f.to_bits()
+                    };
+                    let c = self.ir.push_inst(self.cur_bb, s_ir, Op::ConstFloat(bits));
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::I8, Op::FCmp(FCmpCond::Eq, sval, c))
+                }
+                _ => self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1)),
+            };
+        }
         let pat = self.ast.pat(pid).clone();
         match pat.kind {
             PatKind::Wildcard => {
@@ -18114,14 +18206,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let tag_ok = self.emit_variant_tag_check(vname, sval, sty);
                 let sstart = sub_range.start as usize;
                 let slen = sub_range.len as usize;
-                let has_sub_check = (0..slen).any(|i| {
-                    let sp = self.ast.pat(self.ast.pat_ids[sstart + i]);
-                    match sp.kind {
-                        PatKind::Wildcard => false,
-                        PatKind::Ident(sym) => self.interner.resolve_sym(sym) == "None",
-                        _ => true,
-                    }
-                });
+                let has_sub_check = (0..slen).any(|i| self.pat_needs_cond(self.ast.pat_ids[sstart + i]));
                 if !has_sub_check {
                     return tag_ok;
                 }
@@ -18191,6 +18276,36 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.terminated = false;
                 self.ir.begin_block(join_bb);
                 self.ir.block_param(join_bb, 0)
+            }
+            PatKind::Tuple(sub_range) => {
+                let sstart = sub_range.start as usize;
+                let slen = sub_range.len as usize;
+                let mut fields_arr = [(0i32, TypeId::ERROR); 16];
+                let mut fields_len = 0usize;
+                if let TypeKind::Tuple(elems) = &self.tmeta(sty).kind {
+                    let mut off = 0u32;
+                    let n = elems.len().min(slen).min(16);
+                    let mut elem_tys = [TypeId::ERROR; 16];
+                    elem_tys[..n].copy_from_slice(&elems[..n]);
+                    for i in 0..n {
+                        let m = self.tmeta(elem_tys[i]);
+                        off = align_up(off, m.align);
+                        fields_arr[i] = (off as i32, elem_tys[i]);
+                        off += m.size;
+                    }
+                    fields_len = n;
+                }
+                let mut acc = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+                for i in 0..fields_len {
+                    let sp = self.ast.pat_ids[sstart + i];
+                    if self.pat_needs_cond(sp) {
+                        let (off, pt) = fields_arr[i];
+                        let pv = self.load_field_val(sval, off, pt);
+                        let sc = self.emit_pat_cond(sp, pv, pt);
+                        acc = self.ir.push_inst(self.cur_bb, IrType::I8, Op::And(acc, sc));
+                    }
+                }
+                acc
             }
             PatKind::Or(alts) => {
                 let alt_ids: Vec<PatId> = self.ast.pat_ids[alts.as_usize()].to_vec();
@@ -18275,6 +18390,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let pat = self.ast.pat(pid).clone();
         match pat.kind {
             PatKind::Ident(sym) => {
+                if self.typed.pat_consts[pid.0 as usize].is_some() {
+                    return;
+                }
                 if let Some((idx, loc)) = self
                     .typed
                     .locals
@@ -18288,6 +18406,31 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     if !loc.is_borrowed() && !self.tmeta(loc.ty).is_copy {
                         self.register_local_drop(LocalId(idx as u32));
                     }
+                }
+            }
+            PatKind::Tuple(sub_range) => {
+                let sstart = sub_range.start as usize;
+                let slen = sub_range.len as usize;
+                let mut fields_arr = [(0i32, TypeId::ERROR); 16];
+                let mut fields_len = 0usize;
+                if let TypeKind::Tuple(elems) = &self.tmeta(sty).kind {
+                    let mut off = 0u32;
+                    let n = elems.len().min(slen).min(16);
+                    let mut elem_tys = [TypeId::ERROR; 16];
+                    elem_tys[..n].copy_from_slice(&elems[..n]);
+                    for i in 0..n {
+                        let m = self.tmeta(elem_tys[i]);
+                        off = align_up(off, m.align);
+                        fields_arr[i] = (off as i32, elem_tys[i]);
+                        off += m.size;
+                    }
+                    fields_len = n;
+                }
+                for i in 0..fields_len {
+                    let sp = self.ast.pat_ids[sstart + i];
+                    let (off, pt) = fields_arr[i];
+                    let pv = self.load_field_val(sval, off, pt);
+                    self.emit_pat_bindings(sp, pv, pt);
                 }
             }
             PatKind::Call(first, second, sub_range) => {

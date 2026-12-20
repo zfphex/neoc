@@ -25,6 +25,7 @@ const WM_CLOSE: u32 = 0x0010;
 const WM_ERASEBKGND: u32 = 0x0014;
 const WM_KEYDOWN: u32 = 0x0100;
 const WM_KEYUP: u32 = 0x0101;
+const WM_CHAR: u32 = 0x0102;
 const WM_SYSKEYDOWN: u32 = 0x0104;
 const WM_SYSKEYUP: u32 = 0x0105;
 const WM_MOUSEMOVE: u32 = 0x0200;
@@ -450,6 +451,28 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam:
         }
         WM_KEYUP | WM_SYSKEYUP => {
             shared.set_key((wparam & 0xFF) as i32, false);
+            0
+        }
+        WM_CHAR => {
+            use std::cell::Cell;
+            thread_local! {
+                static HIGH_SURROGATE: Cell<u16> = const { Cell::new(0) };
+            }
+            let unit = (wparam & 0xFFFF) as u16;
+            if (0xD800..=0xDBFF).contains(&unit) {
+                HIGH_SURROGATE.with(|c| c.set(unit));
+            } else if (0xDC00..=0xDFFF).contains(&unit) {
+                let hi = HIGH_SURROGATE.with(|c| c.replace(0));
+                if hi != 0 {
+                    let cp = 0x10000 + (((hi as u32 - 0xD800) << 10) | (unit as u32 - 0xDC00));
+                    shared.push_char(cp);
+                }
+            } else {
+                HIGH_SURROGATE.with(|c| c.set(0));
+                if unit >= 0x20 && unit != 0x7F {
+                    shared.push_char(unit as u32);
+                }
+            }
             0
         }
         WM_MOUSEMOVE => {

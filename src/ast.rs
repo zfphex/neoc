@@ -625,6 +625,7 @@ pub enum PatKind {
     Ident(SymId),
     Qualified(SymId, SymId),
     Call(SymId, Option<SymId>, IdRange), // `Name(pats...)` or `Enum.Variant(pats...)`
+    Tuple(IdRange),                      // `(p1, p2, ...)` into `pat_ids`
     Or(IdRange),                         // into `pat_ids`
 }
 

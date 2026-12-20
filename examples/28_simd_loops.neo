@@ -5,7 +5,7 @@ fn main() -> i32:
     b: [i32, 8] = [10, 10, 10, 10, 10, 10, 10, 10]
 
     # Guaranteed vectorized element-wise loop
-    simd loop i in 0..a.len:
+    simd loop i in 0..a.len():
         a[i] = a[i] + b[i]
     assert(a[0] == 11 && a[7] == 18)
 
@@ -13,7 +13,7 @@ fn main() -> i32:
     mut total = 0
     mut lo = 999
     mut hi = -999
-    loop i in 0..a.len:
+    loop i in 0..a.len():
         v = a[i]
         total += v
         if v < lo:

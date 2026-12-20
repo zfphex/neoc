@@ -29,7 +29,7 @@ fn main() -> i32:
 
     mut total: i32 = 0
     with rx.read_slice(8) as src:
-        loop i in 0..src.len:
+        loop i in 0..src.len():
             total += src[i]
     assert(total == 16)
 
@@ -42,7 +42,7 @@ fn main() -> i32:
 
     mut frame_sum: i32 = 0
     with reader.front() as buf:
-        loop i in 0..buf.len:
+        loop i in 0..buf.len():
             frame_sum += buf[i]
     tf.join()
     assert(frame_sum == 60)

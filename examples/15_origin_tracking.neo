@@ -1,7 +1,7 @@
 # Origin Tracking with from (spec/04)
 
 fn pick_label(primary: str, fallback: str) -> str from (primary, fallback):
-    if primary.len > 0:
+    if primary.len() > 0:
         return primary
     return fallback
 
