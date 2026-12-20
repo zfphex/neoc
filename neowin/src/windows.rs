@@ -62,7 +62,13 @@ const SRCCOPY: u32 = 0x00CC_0020;
 const DIB_RGB_COLORS: u32 = 0;
 const BI_RGB: u32 = 0;
 const COINIT_MULTITHREADED: u32 = 0x0;
-const COINIT_APARTMENTTHREADED: u32 = 0x2;
+const S_OK: i32 = 0;
+const E_NOINTERFACE: i32 = 0x8000_4002u32 as i32;
+const CF_HDROP: u16 = 15;
+const DVASPECT_CONTENT: u32 = 1;
+const TYMED_HGLOBAL: u32 = 1;
+const DROPEFFECT_NONE: u32 = 0;
+const DROPEFFECT_COPY: u32 = 1;
 const INFINITE: u32 = 0xFFFF_FFFF;
 const QS_SENDMESSAGE: u32 = 0x0040;
 const PM_NOREMOVE: u32 = 0x0000;
@@ -183,6 +189,7 @@ unsafe extern "system" {
     fn SetCapture(hwnd: Hwnd) -> Hwnd;
     fn ReleaseCapture() -> i32;
     fn SetWindowTextW(hwnd: Hwnd, text: *const u16) -> i32;
+    fn ScreenToClient(hwnd: Hwnd, pt: *mut Point) -> i32;
 }
 
 #[link(name = "gdi32")]
@@ -222,6 +229,16 @@ unsafe extern "system" {
 unsafe extern "system" {
     fn CoInitializeEx(reserved: *mut c_void, coinit: u32) -> i32;
     fn CoUninitialize();
+    fn OleInitialize(reserved: *mut c_void) -> i32;
+    fn OleUninitialize();
+    fn RegisterDragDrop(hwnd: Hwnd, drop_target: *mut c_void) -> i32;
+    fn RevokeDragDrop(hwnd: Hwnd) -> i32;
+    fn ReleaseStgMedium(medium: *mut StgMedium);
+}
+
+#[link(name = "shell32")]
+unsafe extern "system" {
+    fn DragQueryFileW(hdrop: *mut c_void, idx: u32, buf: *mut u16, cch: u32) -> u32;
 }
 
 #[link(name = "synchronization")]
@@ -250,10 +267,218 @@ struct MainCmd {
     data: *mut u8,
 }
 
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Guid {
+    d1: u32,
+    d2: u16,
+    d3: u16,
+    d4: [u8; 8],
+}
+
+const IID_IUNKNOWN: Guid = Guid { d1: 0, d2: 0, d3: 0, d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
+const IID_IDROPTARGET: Guid = Guid { d1: 0x0122, d2: 0, d3: 0, d4: [0xC0, 0, 0, 0, 0, 0, 0, 0x46] };
+
+#[repr(C)]
+struct FormatEtc {
+    cf_format: u16,
+    ptd: *mut c_void,
+    dw_aspect: u32,
+    lindex: i32,
+    tymed: u32,
+}
+
+#[repr(C)]
+struct StgMedium {
+    tymed: u32,
+    hglobal: *mut c_void,
+    unk_for_release: *mut c_void,
+}
+
+#[repr(C)]
+struct IDataObjectVtbl {
+    query_interface: usize,
+    add_ref: usize,
+    release: usize,
+    get_data: unsafe extern "system" fn(*mut IDataObject, *const FormatEtc, *mut StgMedium) -> i32,
+}
+
+#[repr(C)]
+struct IDataObject {
+    vtbl: *const IDataObjectVtbl,
+}
+
+#[repr(C)]
+struct IDropTargetVtbl {
+    query_interface: unsafe extern "system" fn(*mut DropTarget, *const Guid, *mut *mut c_void) -> i32,
+    add_ref: unsafe extern "system" fn(*mut DropTarget) -> u32,
+    release: unsafe extern "system" fn(*mut DropTarget) -> u32,
+    drag_enter: unsafe extern "system" fn(*mut DropTarget, *mut IDataObject, u32, Point, *mut u32) -> i32,
+    drag_over: unsafe extern "system" fn(*mut DropTarget, u32, Point, *mut u32) -> i32,
+    drag_leave: unsafe extern "system" fn(*mut DropTarget) -> i32,
+    drop: unsafe extern "system" fn(*mut DropTarget, *mut IDataObject, u32, Point, *mut u32) -> i32,
+}
+
+#[repr(C)]
+struct DropTarget {
+    vtbl: *const IDropTargetVtbl,
+    refs: AtomicU32,
+    hwnd: Hwnd,
+    shared: *const SharedState,
+    valid: bool,
+}
+
+unsafe fn extract_hdrop_paths(data_obj: *mut IDataObject) -> Vec<String> {
+    let mut out = Vec::new();
+    if data_obj.is_null() {
+        return out;
+    }
+    let fmt = FormatEtc {
+        cf_format: CF_HDROP,
+        ptd: null_mut(),
+        dw_aspect: DVASPECT_CONTENT,
+        lindex: -1,
+        tymed: TYMED_HGLOBAL,
+    };
+    let mut med = StgMedium { tymed: 0, hglobal: null_mut(), unk_for_release: null_mut() };
+    let hr = unsafe { ((*(*data_obj).vtbl).get_data)(data_obj, &fmt, &mut med) };
+    if hr != S_OK {
+        return out;
+    }
+    if med.tymed == TYMED_HGLOBAL && !med.hglobal.is_null() {
+        let count = unsafe { DragQueryFileW(med.hglobal, 0xFFFF_FFFF, null_mut(), 0) };
+        let mut buf: Vec<u16> = Vec::new();
+        for i in 0..count {
+            let len = unsafe { DragQueryFileW(med.hglobal, i, null_mut(), 0) };
+            if len == 0 {
+                continue;
+            }
+            buf.resize(len as usize + 1, 0);
+            let got = unsafe { DragQueryFileW(med.hglobal, i, buf.as_mut_ptr(), len + 1) };
+            if got > 0 {
+                out.push(String::from_utf16_lossy(&buf[..got as usize]));
+            }
+        }
+    }
+    unsafe { ReleaseStgMedium(&mut med) };
+    out
+}
+
+unsafe extern "system" fn drop_qi(this: *mut DropTarget, riid: *const Guid, ppv: *mut *mut c_void) -> i32 {
+    if riid.is_null() || ppv.is_null() {
+        return E_NOINTERFACE;
+    }
+    let id = unsafe { *riid };
+    if id == IID_IUNKNOWN || id == IID_IDROPTARGET {
+        unsafe {
+            (*this).refs.fetch_add(1, Ordering::Relaxed);
+            *ppv = this as *mut c_void;
+        }
+        return S_OK;
+    }
+    unsafe { *ppv = null_mut() };
+    E_NOINTERFACE
+}
+
+unsafe extern "system" fn drop_add_ref(this: *mut DropTarget) -> u32 {
+    unsafe { (*this).refs.fetch_add(1, Ordering::Relaxed) + 1 }
+}
+
+unsafe extern "system" fn drop_release(this: *mut DropTarget) -> u32 {
+    let prev = unsafe { (*this).refs.fetch_sub(1, Ordering::AcqRel) };
+    if prev == 1 {
+        unsafe { drop(Box::from_raw(this)) };
+        return 0;
+    }
+    prev - 1
+}
+
+unsafe extern "system" fn drop_drag_enter(
+    this: *mut DropTarget,
+    data_obj: *mut IDataObject,
+    _key_state: u32,
+    mut pt: Point,
+    effect: *mut u32,
+) -> i32 {
+    let paths = unsafe { extract_hdrop_paths(data_obj) };
+    let valid = !paths.is_empty();
+    unsafe { (*this).valid = valid };
+    if valid {
+        let hwnd = unsafe { (*this).hwnd };
+        let shared = unsafe { &*(*this).shared };
+        unsafe { ScreenToClient(hwnd, &mut pt) };
+        let scale = shared.scale.load(Ordering::Relaxed).max(1);
+        shared.set_drop_hover(pt.x / scale, pt.y / scale, paths);
+        unsafe { *effect = DROPEFFECT_COPY };
+    } else {
+        unsafe { *effect = DROPEFFECT_NONE };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn drop_drag_over(
+    this: *mut DropTarget,
+    _key_state: u32,
+    mut pt: Point,
+    effect: *mut u32,
+) -> i32 {
+    if unsafe { (*this).valid } {
+        let hwnd = unsafe { (*this).hwnd };
+        let shared = unsafe { &*(*this).shared };
+        unsafe { ScreenToClient(hwnd, &mut pt) };
+        let scale = shared.scale.load(Ordering::Relaxed).max(1);
+        shared.update_drop_hover(pt.x / scale, pt.y / scale);
+        unsafe { *effect = DROPEFFECT_COPY };
+    } else {
+        unsafe { *effect = DROPEFFECT_NONE };
+    }
+    S_OK
+}
+
+unsafe extern "system" fn drop_drag_leave(this: *mut DropTarget) -> i32 {
+    unsafe { (*this).valid = false };
+    let shared = unsafe { &*(*this).shared };
+    shared.clear_drop_hover();
+    S_OK
+}
+
+unsafe extern "system" fn drop_on_drop(
+    this: *mut DropTarget,
+    data_obj: *mut IDataObject,
+    _key_state: u32,
+    mut pt: Point,
+    effect: *mut u32,
+) -> i32 {
+    let hwnd = unsafe { (*this).hwnd };
+    let shared = unsafe { &*(*this).shared };
+    unsafe { (*this).valid = false };
+    let paths = unsafe { extract_hdrop_paths(data_obj) };
+    if paths.is_empty() {
+        shared.clear_drop_hover();
+        unsafe { *effect = DROPEFFECT_NONE };
+        return S_OK;
+    }
+    unsafe { ScreenToClient(hwnd, &mut pt) };
+    let scale = shared.scale.load(Ordering::Relaxed).max(1);
+    shared.push_drop(pt.x / scale, pt.y / scale, paths);
+    unsafe { *effect = DROPEFFECT_COPY };
+    S_OK
+}
+
+static DROP_VTBL: IDropTargetVtbl = IDropTargetVtbl {
+    query_interface: drop_qi,
+    add_ref: drop_add_ref,
+    release: drop_release,
+    drag_enter: drop_drag_enter,
+    drag_over: drop_drag_over,
+    drag_leave: drop_drag_leave,
+    drop: drop_on_drop,
+};
+
 pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
     unsafe {
         SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        CoInitializeEx(null_mut(), COINIT_APARTMENTTHREADED);
+        OleInitialize(null_mut());
         MAIN_THREAD_ID.store(GetCurrentThreadId(), Ordering::Release);
 
         let hinst = GetModuleHandleW(null());
@@ -314,7 +539,7 @@ pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
         DestroyWindow(coord);
         COORD_HWND.store(0, Ordering::Release);
         MAIN_THREAD_ID.store(0, Ordering::Release);
-        CoUninitialize();
+        OleUninitialize();
         EXIT_CODE.load(Ordering::Acquire)
     }
 }
@@ -627,6 +852,15 @@ extern "C" fn create_on_main(raw: *mut u8) {
             }
         }
         SetWindowLongPtrW(hwnd, GWLP_USERDATA, args.shared as isize);
+        let target = Box::into_raw(Box::new(DropTarget {
+            vtbl: &DROP_VTBL,
+            refs: AtomicU32::new(1),
+            hwnd,
+            shared: args.shared,
+            valid: false,
+        }));
+        let _ = RegisterDragDrop(hwnd, target as *mut c_void);
+        drop_release(target);
         ShowWindow(hwnd, SW_SHOW);
         let mut crc = WinRect { left: 0, top: 0, right: args.width, bottom: args.height };
         GetClientRect(hwnd, &mut crc);
@@ -641,6 +875,7 @@ extern "C" fn destroy_on_main(raw: *mut u8) {
     unsafe {
         let hwnd = *(raw as *const Hwnd);
         if !hwnd.is_null() {
+            let _ = RevokeDragDrop(hwnd);
             SetWindowLongPtrW(hwnd, GWLP_USERDATA, 0);
             DestroyWindow(hwnd);
         }

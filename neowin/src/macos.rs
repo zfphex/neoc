@@ -323,6 +323,10 @@ fn ensure_view_class() -> Class {
         class_addMethod(view_cls, sel(b"windowShouldClose:\0"), on_window_should_close as *const c_void, b"c@:@\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"windowDidResize:\0"), on_window_resize as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"windowDidChangeBackingProperties:\0"), on_window_resize as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"draggingEntered:\0"), on_drag_entered as *const c_void, b"Q@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"draggingUpdated:\0"), on_drag_updated as *const c_void, b"Q@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"draggingExited:\0"), on_drag_exited as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"performDragOperation:\0"), on_perform_drag as *const c_void, b"c@:@\0".as_ptr() as *const c_char);
         objc_registerClassPair(view_cls);
         view_cls
     }
@@ -462,6 +466,113 @@ extern "C" fn on_scroll(this: Id, _cmd: Sel, ev: Id) {
             });
         }
     }
+}
+
+const NS_DRAG_OPERATION_NONE: usize = 0;
+const NS_DRAG_OPERATION_COPY: usize = 1;
+
+unsafe fn extract_drag_paths(sender: Id) -> Vec<String> {
+    let mut out = Vec::new();
+    let pb = msg0(sender, sel(b"draggingPasteboard\0"));
+    if pb.is_null() {
+        return out;
+    }
+    let items = msg0(pb, sel(b"pasteboardItems\0"));
+    if items.is_null() {
+        return out;
+    }
+    let ns_str_f: unsafe extern "C" fn(Class, Sel, *const c_char) -> Id =
+        std::mem::transmute(objc_msgSend as *const c_void);
+    let file_url_type = ns_str_f(
+        cls(b"NSString\0"),
+        sel(b"stringWithUTF8String:\0"),
+        b"public.file-url\0".as_ptr() as *const c_char,
+    );
+    let url_cls = cls(b"NSURL\0");
+    let count = msg0_usize(items, sel(b"count\0"));
+    for i in 0..count {
+        let item = msg1_isize(items, sel(b"objectAtIndex:\0"), i as isize);
+        if item.is_null() {
+            continue;
+        }
+        let url_str = msg1_id(item, sel(b"stringForType:\0"), file_url_type);
+        if url_str.is_null() {
+            continue;
+        }
+        let url = msg1_id(url_cls, sel(b"URLWithString:\0"), url_str);
+        if url.is_null() {
+            continue;
+        }
+        let resolved = msg0(url, sel(b"filePathURL\0"));
+        let target = if resolved.is_null() { url } else { resolved };
+        let path_ns = msg0(target, sel(b"path\0"));
+        if path_ns.is_null() {
+            continue;
+        }
+        let utf8 = msg0(path_ns, sel(b"UTF8String\0")) as *const c_char;
+        if !utf8.is_null() {
+            if let Ok(s) = CStr::from_ptr(utf8).to_str() {
+                out.push(s.to_string());
+            }
+        }
+    }
+    out
+}
+
+unsafe fn drag_point(this: Id, sender: Id) -> (i32, i32) {
+    let pt = msg0_point(sender, sel(b"draggingLocation\0"));
+    let bounds = msg0_rect(this, sel(b"bounds\0"));
+    (pt.x.round() as i32, (bounds.size.height - pt.y).round() as i32)
+}
+
+extern "C" fn on_drag_entered(this: Id, _cmd: Sel, sender: Id) -> usize {
+    unsafe {
+        if let Some(s) = view_shared(this) {
+            let paths = extract_drag_paths(sender);
+            if !paths.is_empty() {
+                let (x, y) = drag_point(this, sender);
+                s.set_drop_hover(x, y, paths);
+                return NS_DRAG_OPERATION_COPY;
+            }
+        }
+    }
+    NS_DRAG_OPERATION_NONE
+}
+
+extern "C" fn on_drag_updated(this: Id, _cmd: Sel, sender: Id) -> usize {
+    unsafe {
+        if let Some(s) = view_shared(this) {
+            if s.drop.hover_active.load(Ordering::Acquire) {
+                let (x, y) = drag_point(this, sender);
+                s.update_drop_hover(x, y);
+                return NS_DRAG_OPERATION_COPY;
+            }
+        }
+    }
+    NS_DRAG_OPERATION_NONE
+}
+
+extern "C" fn on_drag_exited(this: Id, _cmd: Sel, _sender: Id) {
+    unsafe {
+        if let Some(s) = view_shared(this) {
+            s.clear_drop_hover();
+        }
+    }
+}
+
+extern "C" fn on_perform_drag(this: Id, _cmd: Sel, sender: Id) -> Bool {
+    unsafe {
+        if let Some(s) = view_shared(this) {
+            let paths = extract_drag_paths(sender);
+            if !paths.is_empty() {
+                let (x, y) = drag_point(this, sender);
+                s.push_drop(x, y, paths);
+                return 1;
+            }
+            s.clear_drop_hover();
+        }
+    }
+    0
 }
 
 extern "C" fn on_window_should_close(this: Id, _cmd: Sel, _sender: Id) -> Bool {
@@ -723,6 +834,13 @@ extern "C" fn create_on_main(raw: *mut u8) {
         msg1_bool(view, sel(b"setWantsLayer:\0"), 1);
         // NSViewLayerContentsPlacementTopLeft = 11: avoid stretching stale frames during resize
         msg1_isize(view, sel(b"setLayerContentsPlacement:\0"), 11);
+        let file_url_type = ns_str_f(
+            cls(b"NSString\0"),
+            sel(b"stringWithUTF8String:\0"),
+            b"public.file-url\0".as_ptr() as *const c_char,
+        );
+        let drag_types = msg1_id(cls(b"NSArray\0"), sel(b"arrayWithObject:\0"), file_url_type);
+        msg1_id(view, sel(b"registerForDraggedTypes:\0"), drag_types);
 
         msg1_id(win, sel(b"setContentView:\0"), view);
         msg1_id(win, sel(b"setDelegate:\0"), view);
@@ -823,6 +941,7 @@ extern "C" fn destroy_on_main(raw: *mut u8) {
     unsafe {
         let args = &*(raw as *const DestroyArgs);
         if !args.view.is_null() {
+            msg0(args.view, sel(b"unregisterDraggedTypes\0"));
             object_setInstanceVariable(args.view, b"_neowin_shared\0".as_ptr() as *const c_char, null_mut());
         }
         if !args.win.is_null() {

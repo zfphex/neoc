@@ -61,6 +61,14 @@ pub struct ScrollEvent {
     pub timestamp: f64,
 }
 
+/// Flat UTF-8 byte slice matching Neolang's `str` ABI (`{ ptr, len }`).
+#[repr(C)]
+#[derive(Clone, Copy, Debug)]
+pub struct DropPath {
+    pub ptr: *const u8,
+    pub len: u64,
+}
+
 /// Per-frame window and pointer snapshot written by `Window::poll`.
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default)]
@@ -77,6 +85,9 @@ pub struct FrameState {
     pub mouse_pressed: i32,
     pub scroll_dx: i32,
     pub scroll_dy: i32,
+    pub drop_flags: i32,
+    pub drop_x: i32,
+    pub drop_y: i32,
 }
 
 const SCROLL_RING_CAP: usize = 128;
@@ -178,6 +189,48 @@ impl CharRing {
     }
 }
 
+pub(crate) struct DropQueue {
+    lock: AtomicBool,
+    pub hover_active: AtomicBool,
+    pub hover_xy: AtomicU64,
+    pub hover_dirty: AtomicBool,
+    pub hover_paths: UnsafeCell<Vec<String>>,
+    pub drop_pending: AtomicBool,
+    pub drop_xy: AtomicU64,
+    pub drop_paths: UnsafeCell<Vec<String>>,
+}
+
+unsafe impl Sync for DropQueue {}
+
+impl DropQueue {
+    pub fn new() -> Self {
+        Self {
+            lock: AtomicBool::new(false),
+            hover_active: AtomicBool::new(false),
+            hover_xy: AtomicU64::new(pack_xy(-1, -1)),
+            hover_dirty: AtomicBool::new(false),
+            hover_paths: UnsafeCell::new(Vec::new()),
+            drop_pending: AtomicBool::new(false),
+            drop_xy: AtomicU64::new(pack_xy(-1, -1)),
+            drop_paths: UnsafeCell::new(Vec::new()),
+        }
+    }
+
+    #[inline]
+    pub fn lock(&self) {
+        while self.lock.swap(true, Ordering::Acquire) {
+            while self.lock.load(Ordering::Relaxed) {
+                std::hint::spin_loop();
+            }
+        }
+    }
+
+    #[inline]
+    pub fn unlock(&self) {
+        self.lock.store(false, Ordering::Release);
+    }
+}
+
 /// Lock-free shared state written by Thread 0 and drained by the app thread.
 pub(crate) struct SharedState {
     pub open: AtomicBool,
@@ -194,6 +247,7 @@ pub(crate) struct SharedState {
     pub scroll_dy: AtomicI32,
     pub scroll_events: ScrollRing,
     pub typed_chars: CharRing,
+    pub drop: DropQueue,
     pub key_down: [AtomicU64; 4],
     pub key_pressed: [AtomicU64; 4],
     pub key_released: [AtomicU64; 4],
@@ -220,6 +274,7 @@ impl SharedState {
             scroll_dy: AtomicI32::new(0),
             scroll_events: ScrollRing::new(),
             typed_chars: CharRing::new(),
+            drop: DropQueue::new(),
             key_down: [
                 AtomicU64::new(0),
                 AtomicU64::new(0),
@@ -313,6 +368,48 @@ impl SharedState {
     }
 
     #[inline]
+    pub fn set_drop_hover(&self, x: i32, y: i32, paths: Vec<String>) {
+        self.drop.hover_xy.store(pack_xy(x, y), Ordering::Relaxed);
+        self.drop.lock();
+        unsafe { *self.drop.hover_paths.get() = paths };
+        self.drop.hover_active.store(true, Ordering::Release);
+        self.drop.hover_dirty.store(true, Ordering::Release);
+        self.drop.unlock();
+        self.set_mouse_pos(x, y);
+    }
+
+    #[inline]
+    pub fn update_drop_hover(&self, x: i32, y: i32) {
+        self.drop.hover_xy.store(pack_xy(x, y), Ordering::Relaxed);
+        self.set_mouse_pos(x, y);
+    }
+
+    #[inline]
+    pub fn clear_drop_hover(&self) {
+        self.drop.lock();
+        self.drop.hover_active.store(false, Ordering::Release);
+        unsafe { (*self.drop.hover_paths.get()).clear() };
+        self.drop.hover_dirty.store(true, Ordering::Release);
+        self.drop.unlock();
+        self.bump_event();
+    }
+
+    #[inline]
+    pub fn push_drop(&self, x: i32, y: i32, paths: Vec<String>) {
+        self.drop.lock();
+        self.drop.hover_active.store(false, Ordering::Release);
+        unsafe {
+            (*self.drop.hover_paths.get()).clear();
+            *self.drop.drop_paths.get() = paths;
+        }
+        self.drop.hover_dirty.store(true, Ordering::Release);
+        self.drop.drop_xy.store(pack_xy(x, y), Ordering::Relaxed);
+        self.drop.drop_pending.store(true, Ordering::Release);
+        self.drop.unlock();
+        self.set_mouse_pos(x, y);
+    }
+
+    #[inline]
     pub fn bump_event(&self) {
         self.event_seq.fetch_add(1, Ordering::Release);
         platform::wake_event_waiters(&self.event_seq);
@@ -372,6 +469,10 @@ pub struct Window {
     pressed_list: Vec<i32>,
     typed_chars: Vec<u32>,
     scroll_events: Vec<ScrollEvent>,
+    hovered_strings: Vec<String>,
+    hovered_files: Vec<DropPath>,
+    dropped_strings: Vec<String>,
+    dropped_files: Vec<DropPath>,
     last_event_seq: u32,
 }
 
@@ -398,6 +499,9 @@ impl Window {
                 mouse_pressed: 0,
                 scroll_dx: 0,
                 scroll_dy: 0,
+                drop_flags: 0,
+                drop_x: -1,
+                drop_y: -1,
             },
             key_down: [0; 4],
             key_pressed: [0; 4],
@@ -405,6 +509,10 @@ impl Window {
             pressed_list: Vec::new(),
             typed_chars: Vec::new(),
             scroll_events: Vec::new(),
+            hovered_strings: Vec::new(),
+            hovered_files: Vec::new(),
+            dropped_strings: Vec::new(),
+            dropped_files: Vec::new(),
             last_event_seq: 0,
         }
     }
@@ -428,6 +536,51 @@ impl Window {
         shared.scroll_events.drain(&mut self.scroll_events);
         self.typed_chars.clear();
         shared.typed_chars.drain(&mut self.typed_chars);
+
+        let drop_hover = if shared.drop.hover_dirty.swap(false, Ordering::AcqRel) {
+            shared.drop.lock();
+            let active = shared.drop.hover_active.load(Ordering::Relaxed);
+            let hp = unsafe { std::mem::take(&mut *shared.drop.hover_paths.get()) };
+            shared.drop.unlock();
+            self.hovered_strings = hp;
+            self.hovered_files.clear();
+            if active {
+                self.hovered_files.reserve(self.hovered_strings.len());
+                for s in &self.hovered_strings {
+                    self.hovered_files.push(DropPath { ptr: s.as_ptr(), len: s.len() as u64 });
+                }
+            } else {
+                self.hovered_strings.clear();
+            }
+            active
+        } else {
+            let active = shared.drop.hover_active.load(Ordering::Acquire);
+            if !active && !self.hovered_files.is_empty() {
+                self.hovered_files.clear();
+                self.hovered_strings.clear();
+            }
+            active
+        };
+
+        self.dropped_files.clear();
+        self.dropped_strings.clear();
+        let mut drop_x = -1;
+        let mut drop_y = -1;
+        if shared.drop.drop_pending.swap(false, Ordering::AcqRel) {
+            shared.drop.lock();
+            let dp = unsafe { std::mem::take(&mut *shared.drop.drop_paths.get()) };
+            let xy = shared.drop.drop_xy.load(Ordering::Relaxed);
+            shared.drop.unlock();
+            self.dropped_strings = dp;
+            self.dropped_files.reserve(self.dropped_strings.len());
+            for s in &self.dropped_strings {
+                self.dropped_files.push(DropPath { ptr: s.as_ptr(), len: s.len() as u64 });
+            }
+            (drop_x, drop_y) = unpack_xy(xy);
+        } else if drop_hover {
+            (drop_x, drop_y) = unpack_xy(shared.drop.hover_xy.load(Ordering::Relaxed));
+        }
+        let drop_flags = i32::from(drop_hover) | (i32::from(!self.dropped_files.is_empty()) << 1);
 
         self.pressed_list.clear();
         for i in 0..4 {
@@ -456,6 +609,9 @@ impl Window {
             mouse_pressed,
             scroll_dx,
             scroll_dy,
+            drop_flags,
+            drop_x,
+            drop_y,
         };
         self.state
     }
@@ -528,6 +684,16 @@ impl Window {
     }
 
     #[inline]
+    pub fn hovered_files(&self) -> &[DropPath] {
+        &self.hovered_files
+    }
+
+    #[inline]
+    pub fn dropped_files(&self) -> &[DropPath] {
+        &self.dropped_files
+    }
+
+    #[inline]
     pub fn set_title(&mut self, title: &str) {
         self.inner.set_title(title);
     }
@@ -588,5 +754,40 @@ mod tests {
         ring.drain(&mut out);
         assert_eq!(out.len(), 10);
         assert_eq!(out[9].delta_y, 10.0);
+    }
+
+    #[test]
+    fn drop_queue_hover_and_drop_lifecycle() {
+        let shared = SharedState::new(800, 600, 1);
+        shared.set_drop_hover(120, 240, vec!["/a/one.wav".into(), "/b/two.txt".into()]);
+        assert!(shared.drop.hover_active.load(Ordering::Acquire));
+        assert_eq!(unpack_xy(shared.drop.hover_xy.load(Ordering::Relaxed)), (120, 240));
+
+        assert!(shared.drop.hover_dirty.swap(false, Ordering::AcqRel));
+        shared.drop.lock();
+        let hp = unsafe { std::mem::take(&mut *shared.drop.hover_paths.get()) };
+        shared.drop.unlock();
+        let slices: Vec<DropPath> = hp.iter().map(|s| DropPath { ptr: s.as_ptr(), len: s.len() as u64 }).collect();
+        assert_eq!(slices.len(), 2);
+        let s0 = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(slices[0].ptr, slices[0].len as usize)) };
+        let s1 = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(slices[1].ptr, slices[1].len as usize)) };
+        assert_eq!(s0, "/a/one.wav");
+        assert_eq!(s1, "/b/two.txt");
+
+        shared.update_drop_hover(300, 400);
+        assert_eq!(unpack_xy(shared.drop.hover_xy.load(Ordering::Relaxed)), (300, 400));
+
+        shared.push_drop(310, 410, vec!["/c/dropped.flac".into()]);
+        assert!(!shared.drop.hover_active.load(Ordering::Acquire));
+        assert!(shared.drop.drop_pending.swap(false, Ordering::AcqRel));
+        shared.drop.lock();
+        let dp = unsafe { std::mem::take(&mut *shared.drop.drop_paths.get()) };
+        let xy = shared.drop.drop_xy.load(Ordering::Relaxed);
+        shared.drop.unlock();
+        assert_eq!(unpack_xy(xy), (310, 410));
+        let dslices: Vec<DropPath> = dp.iter().map(|s| DropPath { ptr: s.as_ptr(), len: s.len() as u64 }).collect();
+        assert_eq!(dslices.len(), 1);
+        let d0 = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(dslices[0].ptr, dslices[0].len as usize)) };
+        assert_eq!(d0, "/c/dropped.flac");
     }
 }

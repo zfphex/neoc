@@ -4,7 +4,7 @@
 
 #[cfg(feature = "window")]
 mod imp {
-    use neowin::{FrameState, Rect, ScrollEvent, Window};
+    use neowin::{DropPath, FrameState, Rect, ScrollEvent, Window};
 
     #[inline(always)]
     fn as_win<'a>(handle: *mut u8) -> Option<&'a mut Window> {
@@ -111,6 +111,36 @@ mod imp {
                     unsafe { out_len.write(evs.len() as i64); }
                 }
                 evs.as_ptr()
+            } else {
+                if !out_len.is_null() {
+                    unsafe { out_len.write(0); }
+                }
+                std::ptr::null()
+            }
+        }
+
+        fn neowin_hovered_files(handle: *mut u8, out_len: *mut i64) -> *const DropPath {
+            if let Some(w) = as_win(handle) {
+                let paths = w.hovered_files();
+                if !out_len.is_null() {
+                    unsafe { out_len.write(paths.len() as i64); }
+                }
+                paths.as_ptr()
+            } else {
+                if !out_len.is_null() {
+                    unsafe { out_len.write(0); }
+                }
+                std::ptr::null()
+            }
+        }
+
+        fn neowin_dropped_files(handle: *mut u8, out_len: *mut i64) -> *const DropPath {
+            if let Some(w) = as_win(handle) {
+                let paths = w.dropped_files();
+                if !out_len.is_null() {
+                    unsafe { out_len.write(paths.len() as i64); }
+                }
+                paths.as_ptr()
             } else {
                 if !out_len.is_null() {
                     unsafe { out_len.write(0); }

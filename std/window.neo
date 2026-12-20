@@ -43,6 +43,9 @@ struct FrameInput:
     mouse_pressed: i32 = 0
     scroll_dx: i32 = 0
     scroll_dy: i32 = 0
+    drop_flags: i32 = 0
+    drop_x: i32 = -1
+    drop_y: i32 = -1
 
 enum KeyCode: i32:
     Backspace = 0x08
@@ -145,6 +148,8 @@ extern:
     fn neowin_pressed_keys(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[KeyCode]
     fn neowin_typed_chars(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[u32]
     fn neowin_scroll_events(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[ScrollEvent]
+    fn neowin_hovered_files(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[str]
+    fn neowin_dropped_files(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[str]
     fn neowin_framebuffer(handle: Ptr[u8]) -> Ptr[u32]
     fn neowin_present(handle: Ptr[u8], rects_ptr: Ptr[DamageRect], count: i64)
     fn neowin_mark_presented(handle: Ptr[u8], width: i32, height: i32)
@@ -174,7 +179,7 @@ fn state_i32(win: Window, idx: u64, fallback: i32) -> i32:
     if win.handle == (0 as Ptr[u8]):
         return fallback
     unsafe:
-        s = slice_from_raw_parts(win.handle as Ptr[i32], 12)
+        s = slice_from_raw_parts(win.handle as Ptr[i32], 15)
         return s[idx]
 
 @inline
@@ -356,6 +361,22 @@ fn scroll_events(win: Window) -> [ScrollEvent] from win:
         count: u64 = select(len > 0, len as u64, 0)
         return slice_from_raw_parts(ptr, count)
 
+fn hovered_files(win: Window) -> [str] from win:
+    mut len_buf: [i64, 1] = [0]
+    unsafe:
+        ptr = neowin_hovered_files(win.handle, len_buf[..].as_ptr())
+        len = len_buf[0]
+        count: u64 = select(len > 0, len as u64, 0)
+        return slice_from_raw_parts(ptr, count)
+
+fn dropped_files(win: Window) -> [str] from win:
+    mut len_buf: [i64, 1] = [0]
+    unsafe:
+        ptr = neowin_dropped_files(win.handle, len_buf[..].as_ptr())
+        len = len_buf[0]
+        count: u64 = select(len > 0, len as u64, 0)
+        return slice_from_raw_parts(ptr, count)
+
 fn is_escape_pressed(win: Window) -> bool:
     return win.is_key_pressed(KeyCode.Escape)
 
@@ -387,6 +408,22 @@ fn scroll_dx(win: Window) -> i32:
 @inline
 fn scroll_dy(win: Window) -> i32:
     return win.state_i32(11, 0)
+
+@inline
+fn is_file_hovered(win: Window) -> bool:
+    return (win.state_i32(12, 0) & 1) != 0
+
+@inline
+fn has_dropped_files(win: Window) -> bool:
+    return (win.state_i32(12, 0) & 2) != 0
+
+@inline
+fn drop_x(win: Window) -> i32:
+    return win.state_i32(13, -1)
+
+@inline
+fn drop_y(win: Window) -> i32:
+    return win.state_i32(14, -1)
 
 fn set_title(win: Window, title: str):
     unsafe:

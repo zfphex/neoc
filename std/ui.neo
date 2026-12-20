@@ -568,6 +568,10 @@ struct Ui:
     double_click_active: bool = false
     scroll_dy: i32 = 0
     scroll_events: Vec[ScrollEvent]
+    drop_hover: bool = false
+    has_drop: bool = false
+    drop_x: f32 = -1.0
+    drop_y: f32 = -1.0
     scroll_max: Vec[f32]
     scroll_content_h: Vec[f32]
     last: State = State(..default)
@@ -879,6 +883,17 @@ fn begin_frame_from_window(mut ui: Ui):
         ui.prev_had_action = true
     if ui.window.pressed_keys().len() > 0 || ui.window.typed_chars().len() > 0:
         ui.input_dirty = true
+    cur_drop_hover = (fi.drop_flags & 1) != 0
+    cur_has_drop = (fi.drop_flags & 2) != 0
+    cur_drop_x = fi.drop_x as f32
+    cur_drop_y = fi.drop_y as f32
+    if cur_drop_hover != ui.drop_hover || (cur_drop_hover && (cur_drop_x != ui.drop_x || cur_drop_y != ui.drop_y)) || cur_has_drop:
+        ui.input_dirty = true
+        ui.prev_had_action = true
+    ui.drop_hover = cur_drop_hover
+    ui.has_drop = cur_has_drop
+    ui.drop_x = cur_drop_x
+    ui.drop_y = cur_drop_y
     ui.frame_begun = true
 
 @inline
@@ -1304,6 +1319,30 @@ fn Ui.dragged(ui: Ui, r: Rect) -> bool:
 @inline
 fn Ui.released_in(ui: Ui, r: Rect) -> bool:
     return ui.mouse_released && point_in_clipped(ui, ui.mouse_x, ui.mouse_y, r)
+
+@inline
+fn Ui.is_file_hovered(ui: Ui) -> bool:
+    return ui.drop_hover
+
+@inline
+fn Ui.file_hovered_in(ui: Ui, r: Rect) -> bool:
+    return ui.drop_hover && point_in_clipped(ui, ui.drop_x, ui.drop_y, r)
+
+@inline
+fn Ui.file_dropped_in(ui: Ui, r: Rect) -> bool:
+    return ui.has_drop && point_in_clipped(ui, ui.drop_x, ui.drop_y, r)
+
+fn Ui.hovered_files(ui: Ui) -> [str] from ui:
+    if ui.window.handle == (0 as Ptr[u8]):
+        unsafe:
+            return slice_from_raw_parts(0 as Ptr[str], 0)
+    return ui.window.hovered_files()
+
+fn Ui.dropped_files(ui: Ui) -> [str] from ui:
+    if ui.window.handle == (0 as Ptr[u8]):
+        unsafe:
+            return slice_from_raw_parts(0 as Ptr[str], 0)
+    return ui.window.dropped_files()
 
 fn Ui.drag_percentage_x(ui: Ui, r: Rect) -> Option[f32]:
     if !ui.dragged(r) || r.w <= 0:
