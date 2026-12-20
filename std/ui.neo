@@ -570,6 +570,9 @@ struct Ui:
     scroll_events: Vec[ScrollEvent]
     drop_hover: bool = false
     has_drop: bool = false
+    drop_shift: bool = false
+    drop_ctrl: bool = false
+    drop_alt: bool = false
     drop_x: f32 = -1.0
     drop_y: f32 = -1.0
     scroll_max: Vec[f32]
@@ -885,13 +888,19 @@ fn begin_frame_from_window(mut ui: Ui):
         ui.input_dirty = true
     cur_drop_hover = (fi.drop_flags & 1) != 0
     cur_has_drop = (fi.drop_flags & 2) != 0
+    cur_drop_shift = (fi.drop_flags & 4) != 0
+    cur_drop_ctrl = (fi.drop_flags & 8) != 0
+    cur_drop_alt = (fi.drop_flags & 16) != 0
     cur_drop_x = fi.drop_x as f32
     cur_drop_y = fi.drop_y as f32
-    if cur_drop_hover != ui.drop_hover || (cur_drop_hover && (cur_drop_x != ui.drop_x || cur_drop_y != ui.drop_y)) || cur_has_drop:
+    if cur_drop_hover != ui.drop_hover || (cur_drop_hover && (cur_drop_x != ui.drop_x || cur_drop_y != ui.drop_y || cur_drop_shift != ui.drop_shift || cur_drop_ctrl != ui.drop_ctrl || cur_drop_alt != ui.drop_alt)) || cur_has_drop:
         ui.input_dirty = true
         ui.prev_had_action = true
     ui.drop_hover = cur_drop_hover
     ui.has_drop = cur_has_drop
+    ui.drop_shift = cur_drop_shift
+    ui.drop_ctrl = cur_drop_ctrl
+    ui.drop_alt = cur_drop_alt
     ui.drop_x = cur_drop_x
     ui.drop_y = cur_drop_y
     ui.frame_begun = true

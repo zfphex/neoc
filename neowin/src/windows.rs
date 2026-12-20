@@ -393,10 +393,20 @@ unsafe extern "system" fn drop_release(this: *mut DropTarget) -> u32 {
     prev - 1
 }
 
+#[inline]
+fn ole_drop_mods(key_state: u32) -> u32 {
+    const MK_SHIFT: u32 = 0x0004;
+    const MK_CONTROL: u32 = 0x0008;
+    const MK_ALT: u32 = 0x0020;
+    u32::from((key_state & MK_SHIFT) != 0)
+        | (u32::from((key_state & MK_CONTROL) != 0) << 1)
+        | (u32::from((key_state & MK_ALT) != 0) << 2)
+}
+
 unsafe extern "system" fn drop_drag_enter(
     this: *mut DropTarget,
     data_obj: *mut IDataObject,
-    _key_state: u32,
+    key_state: u32,
     mut pt: Point,
     effect: *mut u32,
 ) -> i32 {
@@ -408,7 +418,7 @@ unsafe extern "system" fn drop_drag_enter(
         let shared = unsafe { &*(*this).shared };
         unsafe { ScreenToClient(hwnd, &mut pt) };
         let scale = shared.scale.load(Ordering::Relaxed).max(1);
-        shared.set_drop_hover(pt.x / scale, pt.y / scale, paths);
+        shared.set_drop_hover(pt.x / scale, pt.y / scale, ole_drop_mods(key_state), paths);
         unsafe { *effect = DROPEFFECT_COPY };
     } else {
         unsafe { *effect = DROPEFFECT_NONE };
@@ -418,7 +428,7 @@ unsafe extern "system" fn drop_drag_enter(
 
 unsafe extern "system" fn drop_drag_over(
     this: *mut DropTarget,
-    _key_state: u32,
+    key_state: u32,
     mut pt: Point,
     effect: *mut u32,
 ) -> i32 {
@@ -427,7 +437,7 @@ unsafe extern "system" fn drop_drag_over(
         let shared = unsafe { &*(*this).shared };
         unsafe { ScreenToClient(hwnd, &mut pt) };
         let scale = shared.scale.load(Ordering::Relaxed).max(1);
-        shared.update_drop_hover(pt.x / scale, pt.y / scale);
+        shared.update_drop_hover(pt.x / scale, pt.y / scale, ole_drop_mods(key_state));
         unsafe { *effect = DROPEFFECT_COPY };
     } else {
         unsafe { *effect = DROPEFFECT_NONE };
@@ -445,7 +455,7 @@ unsafe extern "system" fn drop_drag_leave(this: *mut DropTarget) -> i32 {
 unsafe extern "system" fn drop_on_drop(
     this: *mut DropTarget,
     data_obj: *mut IDataObject,
-    _key_state: u32,
+    key_state: u32,
     mut pt: Point,
     effect: *mut u32,
 ) -> i32 {
@@ -460,7 +470,7 @@ unsafe extern "system" fn drop_on_drop(
     }
     unsafe { ScreenToClient(hwnd, &mut pt) };
     let scale = shared.scale.load(Ordering::Relaxed).max(1);
-    shared.push_drop(pt.x / scale, pt.y / scale, paths);
+    shared.push_drop(pt.x / scale, pt.y / scale, ole_drop_mods(key_state), paths);
     unsafe { *effect = DROPEFFECT_COPY };
     S_OK
 }

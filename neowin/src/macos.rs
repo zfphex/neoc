@@ -531,7 +531,7 @@ extern "C" fn on_drag_entered(this: Id, _cmd: Sel, sender: Id) -> usize {
             let paths = extract_drag_paths(sender);
             if !paths.is_empty() {
                 let (x, y) = drag_point(this, sender);
-                s.set_drop_hover(x, y, paths);
+                s.set_drop_hover(x, y, 0, paths);
                 return NS_DRAG_OPERATION_COPY;
             }
         }
@@ -544,7 +544,7 @@ extern "C" fn on_drag_updated(this: Id, _cmd: Sel, sender: Id) -> usize {
         if let Some(s) = view_shared(this) {
             if s.drop.hover_active.load(Ordering::Acquire) {
                 let (x, y) = drag_point(this, sender);
-                s.update_drop_hover(x, y);
+                s.update_drop_hover(x, y, 0);
                 return NS_DRAG_OPERATION_COPY;
             }
         }
@@ -566,7 +566,7 @@ extern "C" fn on_perform_drag(this: Id, _cmd: Sel, sender: Id) -> Bool {
             let paths = extract_drag_paths(sender);
             if !paths.is_empty() {
                 let (x, y) = drag_point(this, sender);
-                s.push_drop(x, y, paths);
+                s.push_drop(x, y, 0, paths);
                 return 1;
             }
             s.clear_drop_hover();

@@ -193,10 +193,12 @@ pub(crate) struct DropQueue {
     lock: AtomicBool,
     pub hover_active: AtomicBool,
     pub hover_xy: AtomicU64,
+    pub hover_mods: AtomicU32,
     pub hover_dirty: AtomicBool,
     pub hover_paths: UnsafeCell<Vec<String>>,
     pub drop_pending: AtomicBool,
     pub drop_xy: AtomicU64,
+    pub drop_mods: AtomicU32,
     pub drop_paths: UnsafeCell<Vec<String>>,
 }
 
@@ -208,10 +210,12 @@ impl DropQueue {
             lock: AtomicBool::new(false),
             hover_active: AtomicBool::new(false),
             hover_xy: AtomicU64::new(pack_xy(-1, -1)),
+            hover_mods: AtomicU32::new(0),
             hover_dirty: AtomicBool::new(false),
             hover_paths: UnsafeCell::new(Vec::new()),
             drop_pending: AtomicBool::new(false),
             drop_xy: AtomicU64::new(pack_xy(-1, -1)),
+            drop_mods: AtomicU32::new(0),
             drop_paths: UnsafeCell::new(Vec::new()),
         }
     }
@@ -368,8 +372,9 @@ impl SharedState {
     }
 
     #[inline]
-    pub fn set_drop_hover(&self, x: i32, y: i32, paths: Vec<String>) {
+    pub fn set_drop_hover(&self, x: i32, y: i32, mods: u32, paths: Vec<String>) {
         self.drop.hover_xy.store(pack_xy(x, y), Ordering::Relaxed);
+        self.drop.hover_mods.store(mods, Ordering::Relaxed);
         self.drop.lock();
         unsafe { *self.drop.hover_paths.get() = paths };
         self.drop.hover_active.store(true, Ordering::Release);
@@ -379,8 +384,9 @@ impl SharedState {
     }
 
     #[inline]
-    pub fn update_drop_hover(&self, x: i32, y: i32) {
+    pub fn update_drop_hover(&self, x: i32, y: i32, mods: u32) {
         self.drop.hover_xy.store(pack_xy(x, y), Ordering::Relaxed);
+        self.drop.hover_mods.store(mods, Ordering::Relaxed);
         self.set_mouse_pos(x, y);
     }
 
@@ -388,6 +394,7 @@ impl SharedState {
     pub fn clear_drop_hover(&self) {
         self.drop.lock();
         self.drop.hover_active.store(false, Ordering::Release);
+        self.drop.hover_mods.store(0, Ordering::Relaxed);
         unsafe { (*self.drop.hover_paths.get()).clear() };
         self.drop.hover_dirty.store(true, Ordering::Release);
         self.drop.unlock();
@@ -395,15 +402,17 @@ impl SharedState {
     }
 
     #[inline]
-    pub fn push_drop(&self, x: i32, y: i32, paths: Vec<String>) {
+    pub fn push_drop(&self, x: i32, y: i32, mods: u32, paths: Vec<String>) {
         self.drop.lock();
         self.drop.hover_active.store(false, Ordering::Release);
+        self.drop.hover_mods.store(0, Ordering::Relaxed);
         unsafe {
             (*self.drop.hover_paths.get()).clear();
             *self.drop.drop_paths.get() = paths;
         }
         self.drop.hover_dirty.store(true, Ordering::Release);
         self.drop.drop_xy.store(pack_xy(x, y), Ordering::Relaxed);
+        self.drop.drop_mods.store(mods, Ordering::Relaxed);
         self.drop.drop_pending.store(true, Ordering::Release);
         self.drop.unlock();
         self.set_mouse_pos(x, y);
@@ -566,10 +575,12 @@ impl Window {
         self.dropped_strings.clear();
         let mut drop_x = -1;
         let mut drop_y = -1;
+        let mut drop_mods = 0u32;
         if shared.drop.drop_pending.swap(false, Ordering::AcqRel) {
             shared.drop.lock();
             let dp = unsafe { std::mem::take(&mut *shared.drop.drop_paths.get()) };
             let xy = shared.drop.drop_xy.load(Ordering::Relaxed);
+            drop_mods = shared.drop.drop_mods.load(Ordering::Relaxed);
             shared.drop.unlock();
             self.dropped_strings = dp;
             self.dropped_files.reserve(self.dropped_strings.len());
@@ -579,8 +590,11 @@ impl Window {
             (drop_x, drop_y) = unpack_xy(xy);
         } else if drop_hover {
             (drop_x, drop_y) = unpack_xy(shared.drop.hover_xy.load(Ordering::Relaxed));
+            drop_mods = shared.drop.hover_mods.load(Ordering::Relaxed);
         }
-        let drop_flags = i32::from(drop_hover) | (i32::from(!self.dropped_files.is_empty()) << 1);
+        let drop_flags = i32::from(drop_hover)
+            | (i32::from(!self.dropped_files.is_empty()) << 1)
+            | (((drop_mods & 0x7) as i32) << 2);
 
         self.pressed_list.clear();
         for i in 0..4 {
@@ -759,9 +773,10 @@ mod tests {
     #[test]
     fn drop_queue_hover_and_drop_lifecycle() {
         let shared = SharedState::new(800, 600, 1);
-        shared.set_drop_hover(120, 240, vec!["/a/one.wav".into(), "/b/two.txt".into()]);
+        shared.set_drop_hover(120, 240, 1, vec!["/a/one.wav".into(), "/b/two.txt".into()]);
         assert!(shared.drop.hover_active.load(Ordering::Acquire));
         assert_eq!(unpack_xy(shared.drop.hover_xy.load(Ordering::Relaxed)), (120, 240));
+        assert_eq!(shared.drop.hover_mods.load(Ordering::Relaxed), 1);
 
         assert!(shared.drop.hover_dirty.swap(false, Ordering::AcqRel));
         shared.drop.lock();
@@ -774,17 +789,20 @@ mod tests {
         assert_eq!(s0, "/a/one.wav");
         assert_eq!(s1, "/b/two.txt");
 
-        shared.update_drop_hover(300, 400);
+        shared.update_drop_hover(300, 400, 5);
         assert_eq!(unpack_xy(shared.drop.hover_xy.load(Ordering::Relaxed)), (300, 400));
+        assert_eq!(shared.drop.hover_mods.load(Ordering::Relaxed), 5);
 
-        shared.push_drop(310, 410, vec!["/c/dropped.flac".into()]);
+        shared.push_drop(310, 410, 1, vec!["/c/dropped.flac".into()]);
         assert!(!shared.drop.hover_active.load(Ordering::Acquire));
         assert!(shared.drop.drop_pending.swap(false, Ordering::AcqRel));
         shared.drop.lock();
         let dp = unsafe { std::mem::take(&mut *shared.drop.drop_paths.get()) };
         let xy = shared.drop.drop_xy.load(Ordering::Relaxed);
+        let dm = shared.drop.drop_mods.load(Ordering::Relaxed);
         shared.drop.unlock();
         assert_eq!(unpack_xy(xy), (310, 410));
+        assert_eq!(dm, 1);
         let dslices: Vec<DropPath> = dp.iter().map(|s| DropPath { ptr: s.as_ptr(), len: s.len() as u64 }).collect();
         assert_eq!(dslices.len(), 1);
         let d0 = unsafe { std::str::from_utf8_unchecked(std::slice::from_raw_parts(dslices[0].ptr, dslices[0].len as usize)) };

@@ -418,6 +418,18 @@ fn has_dropped_files(win: Window) -> bool:
     return (win.state_i32(12, 0) & 2) != 0
 
 @inline
+fn drop_shift(win: Window) -> bool:
+    return (win.state_i32(12, 0) & 4) != 0
+
+@inline
+fn drop_ctrl(win: Window) -> bool:
+    return (win.state_i32(12, 0) & 8) != 0
+
+@inline
+fn drop_alt(win: Window) -> bool:
+    return (win.state_i32(12, 0) & 16) != 0
+
+@inline
 fn drop_x(win: Window) -> i32:
     return win.state_i32(13, -1)
 
