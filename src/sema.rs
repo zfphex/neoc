@@ -391,6 +391,8 @@ pub struct ProgramIndex {
     /// Dense O(1) lookup tables indexed by `SymId.0` (`u32::MAX` = absent), built at end of Pass 1.
     type_by_sym: Vec<u32>,
     fn_by_sym: Vec<u32>,
+    /// Precomputed `BorrowPresence` (mut_only = false) indexed by global `TypeId.0`.
+    borrow_presence: Vec<u8>,
     pub entry_fn: Option<FnId>,
     pub test_fns: Vec<(FnId, String)>,
     pub bench_fns: Vec<(FnId, String)>,
@@ -501,6 +503,7 @@ impl ProgramIndex {
             pkg_consts: FxHashMap::default(),
             type_by_sym: Vec::new(),
             fn_by_sym: Vec::new(),
+            borrow_presence: Vec::new(),
             entry_fn: None,
             test_fns: Vec::new(),
             bench_fns: Vec::new(),
@@ -2117,6 +2120,81 @@ impl ProgramIndex {
                 self.fn_by_sym[sym.0 as usize] = fid.0;
             }
         }
+        // Precompute `BorrowPresence` for all global types once (O(N), cycle-safe).
+        let ntypes = self.types.len();
+        let mut bp = vec![0xFFu8; ntypes];
+        fn fill_bp(tid: TypeId, types: &[TypeMeta], bp: &mut [u8]) -> u8 {
+            let idx = tid.0 as usize;
+            if idx >= types.len() {
+                return 0;
+            }
+            let cur = bp[idx];
+            if cur < 3 {
+                return cur;
+            }
+            if cur == 0xFE {
+                return 0; // Recursive back-edge
+            }
+            bp[idx] = 0xFE;
+            let res = if tid == TypeId::STR {
+                1
+            } else {
+                match &types[idx].kind {
+                    TypeKind::Slice { .. } | TypeKind::View(_) => 2,
+                    TypeKind::Array { elem, .. }
+                    | TypeKind::Option(elem)
+                    | TypeKind::Vec(elem) => fill_bp(*elem, types, bp),
+                    TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
+                        fill_bp(*underlying, types, bp)
+                    }
+                    TypeKind::Table(tm) => fill_bp(tm.row_ty, types, bp),
+                    TypeKind::Map(a, b) | TypeKind::Result(a, b) => {
+                        fill_bp(*a, types, bp).max(fill_bp(*b, types, bp))
+                    }
+                    TypeKind::Tuple(elems) => {
+                        let mut acc = 0u8;
+                        for &e in elems {
+                            acc = acc.max(fill_bp(e, types, bp));
+                            if acc == 2 {
+                                break;
+                            }
+                        }
+                        acc
+                    }
+                    TypeKind::Struct(sm) => {
+                        let mut acc = 0u8;
+                        for f in &sm.fields {
+                            acc = acc.max(fill_bp(f.ty, types, bp));
+                            if acc == 2 {
+                                break;
+                            }
+                        }
+                        acc
+                    }
+                    TypeKind::Enum(em) => {
+                        let mut acc = 0u8;
+                        'variants: for v in &em.variants {
+                            for &p in &v.payload {
+                                acc = acc.max(fill_bp(p, types, bp));
+                                if acc == 2 {
+                                    break 'variants;
+                                }
+                            }
+                        }
+                        acc
+                    }
+                    _ => 0,
+                }
+            };
+            bp[idx] = res;
+            res
+        }
+        for i in 0..ntypes {
+            if bp[i] == 0xFF {
+                fill_bp(TypeId(i as u32), &self.types, &mut bp);
+            }
+        }
+        self.borrow_presence = bp;
     }
 
     fn finish_enum(
@@ -4733,47 +4811,136 @@ fn extract_bench_spec(
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
 enum BorrowPresence {
-    None,
-    StrOnly,
-    SliceOrView,
+    None = 0,
+    StrOnly = 1,
+    SliceOrView = 2,
+}
+
+impl BorrowPresence {
+    #[inline]
+    fn from_u8(v: u8) -> Self {
+        match v {
+            1 => Self::StrOnly,
+            2 => Self::SliceOrView,
+            _ => Self::None,
+        }
+    }
+
+    #[inline]
+    fn max(self, other: Self) -> Self {
+        if (self as u8) >= (other as u8) {
+            self
+        } else {
+            other
+        }
+    }
 }
 
 fn type_borrow_presence_with<'a>(
     ty: TypeId,
     mut_only: bool,
+    cached: &[u8],
     meta: &impl Fn(TypeId) -> &'a TypeMeta,
 ) -> BorrowPresence {
-    if !mut_only && ty == TypeId::STR {
-        return BorrowPresence::StrOnly;
+    let mut visiting = [TypeId::ERROR; 32];
+    type_borrow_presence_rec(ty, mut_only, cached, meta, &mut visiting, 0)
+}
+
+fn type_borrow_presence_rec<'a>(
+    ty: TypeId,
+    mut_only: bool,
+    cached: &[u8],
+    meta: &impl Fn(TypeId) -> &'a TypeMeta,
+    visiting: &mut [TypeId; 32],
+    depth: usize,
+) -> BorrowPresence {
+    if !mut_only {
+        if let Some(&v) = cached.get(ty.0 as usize) {
+            return BorrowPresence::from_u8(v);
+        }
+        if ty == TypeId::STR {
+            return BorrowPresence::StrOnly;
+        }
     }
     match &meta(ty).kind {
         TypeKind::Slice { is_mut, .. } if !mut_only || *is_mut => BorrowPresence::SliceOrView,
         TypeKind::View(vm) if !mut_only || vm.has_mut() => BorrowPresence::SliceOrView,
-        TypeKind::Array { elem, .. } => type_borrow_presence_with(*elem, mut_only, meta),
+        TypeKind::Array { elem, .. } | TypeKind::Option(elem) | TypeKind::Vec(elem) => {
+            type_borrow_presence_rec(*elem, mut_only, cached, meta, visiting, depth)
+        }
         TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
-            type_borrow_presence_with(*underlying, mut_only, meta)
+            type_borrow_presence_rec(*underlying, mut_only, cached, meta, visiting, depth)
+        }
+        TypeKind::Table(tm) => {
+            type_borrow_presence_rec(tm.row_ty, mut_only, cached, meta, visiting, depth)
+        }
+        TypeKind::Map(a, b) | TypeKind::Result(a, b) => {
+            let pa = type_borrow_presence_rec(*a, mut_only, cached, meta, visiting, depth);
+            if pa == BorrowPresence::SliceOrView {
+                return pa;
+            }
+            pa.max(type_borrow_presence_rec(
+                *b, mut_only, cached, meta, visiting, depth,
+            ))
         }
         TypeKind::Tuple(elems) => {
             let mut acc = BorrowPresence::None;
             for &e in elems {
-                match type_borrow_presence_with(e, mut_only, meta) {
-                    BorrowPresence::SliceOrView => return BorrowPresence::SliceOrView,
-                    BorrowPresence::StrOnly => acc = BorrowPresence::StrOnly,
-                    BorrowPresence::None => {}
+                acc = acc.max(type_borrow_presence_rec(
+                    e, mut_only, cached, meta, visiting, depth,
+                ));
+                if acc == BorrowPresence::SliceOrView {
+                    return acc;
                 }
             }
             acc
         }
-        TypeKind::Option(t) => type_borrow_presence_with(*t, mut_only, meta),
-        TypeKind::Result(t, e) => match type_borrow_presence_with(*t, mut_only, meta) {
-            BorrowPresence::SliceOrView => BorrowPresence::SliceOrView,
-            BorrowPresence::StrOnly => match type_borrow_presence_with(*e, mut_only, meta) {
-                BorrowPresence::SliceOrView => BorrowPresence::SliceOrView,
-                _ => BorrowPresence::StrOnly,
-            },
-            BorrowPresence::None => type_borrow_presence_with(*e, mut_only, meta),
-        },
+        TypeKind::Struct(sm) => {
+            if depth >= visiting.len() || visiting[..depth].contains(&ty) {
+                return BorrowPresence::None;
+            }
+            visiting[depth] = ty;
+            let mut acc = BorrowPresence::None;
+            for f in &sm.fields {
+                acc = acc.max(type_borrow_presence_rec(
+                    f.ty,
+                    mut_only,
+                    cached,
+                    meta,
+                    visiting,
+                    depth + 1,
+                ));
+                if acc == BorrowPresence::SliceOrView {
+                    return acc;
+                }
+            }
+            acc
+        }
+        TypeKind::Enum(em) => {
+            if depth >= visiting.len() || visiting[..depth].contains(&ty) {
+                return BorrowPresence::None;
+            }
+            visiting[depth] = ty;
+            let mut acc = BorrowPresence::None;
+            for v in &em.variants {
+                for &p in &v.payload {
+                    acc = acc.max(type_borrow_presence_rec(
+                        p,
+                        mut_only,
+                        cached,
+                        meta,
+                        visiting,
+                        depth + 1,
+                    ));
+                    if acc == BorrowPresence::SliceOrView {
+                        return acc;
+                    }
+                }
+            }
+            acc
+        }
         _ => BorrowPresence::None,
     }
 }
@@ -4783,7 +4950,7 @@ fn type_contains_slice_with<'a>(
     mut_only: bool,
     meta: &impl Fn(TypeId) -> &'a TypeMeta,
 ) -> bool {
-    type_borrow_presence_with(ty, mut_only, meta) == BorrowPresence::SliceOrView
+    type_borrow_presence_with(ty, mut_only, &[], meta) == BorrowPresence::SliceOrView
 }
 
 #[derive(Clone, Copy)]
@@ -11049,8 +11216,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
+    #[inline]
+    fn local_borrow_presence(&self, ty: TypeId) -> BorrowPresence {
+        if let Some(&v) = self.index.borrow_presence.get(ty.0 as usize) {
+            return BorrowPresence::from_u8(v);
+        }
+        type_borrow_presence_with(ty, false, &self.index.borrow_presence, &|t| self.tmeta(t))
+    }
+
+    #[inline]
     fn local_type_contains_borrow(&self, ty: TypeId) -> bool {
-        type_borrow_presence_with(ty, false, &|t| self.tmeta(t)) != BorrowPresence::None
+        self.local_borrow_presence(ty) != BorrowPresence::None
     }
 
     fn type_owns_buffer(&self, ty: TypeId) -> bool {
@@ -11230,10 +11406,26 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 acc
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { args, spread, .. } => {
                 let arg_list = &self.ast.call_args[args.as_usize()];
                 match self.out.call_targets[eid.0 as usize] {
                     ResolvedCall::SliceFromRawParts { .. } => (Some(0), 0),
+                    ResolvedCall::StructInit(_) | ResolvedCall::EnumInit { .. } => {
+                        let mut acc = (Some(0u64), 0u32);
+                        for a in arg_list {
+                            let aty = self.out.expr_types[a.expr.0 as usize];
+                            if self.local_type_contains_borrow(aty) {
+                                acc = Self::merge_provenance(acc, self.infer_slice_provenance(a.expr));
+                            }
+                        }
+                        if let Some(StructSpread::Base(base_e)) = spread {
+                            let bty = self.out.expr_types[base_e.0 as usize];
+                            if self.local_type_contains_borrow(bty) {
+                                acc = Self::merge_provenance(acc, self.infer_slice_provenance(base_e));
+                            }
+                        }
+                        acc
+                    }
                     ResolvedCall::DirectFn(fid) => {
                         let tsig = &self.index.fns[fid.0 as usize];
                         if tsig.origin_params.is_empty() {
@@ -11308,10 +11500,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         rhs_borrow_mark: usize,
         span: Span,
     ) {
-        let target_depth = self.out.locals[target_lid.0 as usize].scope_depth;
+        let target_loc = self.out.locals[target_lid.0 as usize];
+        let target_depth = target_loc.scope_depth;
         let (new_orig, rhs_depth) =
             self.infer_slice_provenance_with_borrows(rhs_expr, rhs_borrow_mark);
-        if rhs_depth > target_depth {
+        let is_mut_param_place = target_loc.is_mut
+            && (target_loc.borrow_origin == BorrowOrigin::Param
+                || (target_loc.borrow_origin == BorrowOrigin::WithAlias
+                    && target_loc.slice_origin.is_some_and(|m| m != 0)));
+        if is_mut_param_place {
+            let same_param_or_static = match (new_orig, target_loc.slice_origin) {
+                (Some(0), _) => rhs_depth == 0,
+                (Some(m), Some(tm)) => rhs_depth == 0 && (m & !tm) == 0,
+                _ => false,
+            };
+            if !same_param_or_static {
+                self.diags.error(
+                    span,
+                    "mem.borrow.origin",
+                    "cannot store borrowed value in `mut` parameter without a lifetime link",
+                );
+            }
+        } else if rhs_depth > target_depth {
             self.diags.error(
                 span,
                 "mem.borrow.origin",
@@ -11329,6 +11539,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (Some(old), Some(m)) if self.scope_depth > (loc.scope_depth as usize) => Some(old | m),
             (_, Some(m)) => Some(m),
         };
+    }
+
+    fn check_container_store_borrow(
+        &mut self,
+        recv: ExprId,
+        val_expr: ExprId,
+        val_ty: TypeId,
+        val_borrow_mark: usize,
+        span: Span,
+    ) {
+        if self.local_type_contains_borrow(val_ty) {
+            if let Some((lid, _)) = self.resolve_place(recv) {
+                self.check_slice_assign_escape(lid, val_expr, val_borrow_mark, span);
+            }
+        }
     }
 
     fn check_expr(&mut self, eid: ExprId, expected: Option<TypeId>) -> TypeId {
@@ -12388,7 +12613,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let span = self.ast.expr(eid).span;
         let ty = self.out.expr_types[eid.0 as usize];
         if ty != TypeId::ERROR {
-            let bad_borrow = match type_borrow_presence_with(ty, false, &|t| self.tmeta(t)) {
+            let bad_borrow = match self.local_borrow_presence(ty) {
                 BorrowPresence::SliceOrView => true,
                 BorrowPresence::StrOnly => !matches!(self.infer_slice_provenance(eid), (Some(0), 0)),
                 BorrowPresence::None => false,
@@ -14275,7 +14500,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             };
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "push", 1, arg_list.len(), call) {
+                                let vmark = self.borrows.len();
                                 let at = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                                self.check_container_store_borrow(base, arg_list[0].expr, elem_ty, vmark, arg_list[0].span);
                                 self.consume_expr(arg_list[0].expr);
                                 if !self.types_compatible(at, elem_ty) {
                                     let elem_s = self.fmt_ty(elem_ty);
@@ -14311,7 +14538,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 if !it.is_int() && it != TypeId::ERROR {
                                     self.diags.error(arg_list[0].span, "types.index", "index must be an integer");
                                 }
+                                let vmark = self.borrows.len();
                                 let at = self.check_expr(arg_list[1].expr, Some(elem_ty));
+                                self.check_container_store_borrow(base, arg_list[1].expr, elem_ty, vmark, arg_list[1].span);
                                 self.consume_expr(arg_list[1].expr);
                                 if !self.types_compatible(at, elem_ty) {
                                     let elem_s = self.fmt_ty(elem_ty);
@@ -14430,7 +14659,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                             if self.check_builtin_arity(span, recv_ty, "resize", 2, arg_list.len(), call) {
                                 self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                                let vmark = self.borrows.len();
                                 let vt = self.check_expr(arg_list[1].expr, Some(elem_ty));
+                                self.check_container_store_borrow(base, arg_list[1].expr, elem_ty, vmark, arg_list[1].span);
                                 if !self.types_compatible(vt, elem_ty) {
                                     let elem_s = self.fmt_ty(elem_ty);
                                     let got_s = self.fmt_ty(vt);
@@ -14581,7 +14812,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 if !it.is_int() && it != TypeId::ERROR {
                                     self.diags.error(span, "types.index", "index must be an integer");
                                 }
+                                let vmark = self.borrows.len();
                                 self.check_expr(arg_list[1].expr, Some(elem_ty));
+                                self.check_container_store_borrow(base, arg_list[1].expr, elem_ty, vmark, arg_list[1].span);
                             }
                             return TypeId::VOID;
                         }
@@ -14612,7 +14845,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.out.call_targets[eid.0 as usize] = call;
                         if self.check_builtin_arity(span, recv_ty, "insert", 2, arg_list.len(), call) {
                             let expected_key = if key_ty == TypeId::STRING { None } else { Some(key_ty) };
+                            let kmark = self.borrows.len();
                             let kt = self.check_expr(arg_list[0].expr, expected_key);
+                            if key_ty != TypeId::STRING {
+                                self.check_container_store_borrow(base, arg_list[0].expr, key_ty, kmark, arg_list[0].span);
+                            }
                             let key_ok = if key_ty == TypeId::STRING {
                                 kt == TypeId::STRING || kt == TypeId::STR || kt == TypeId::ERROR
                             } else {
@@ -14628,7 +14865,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if kt == TypeId::STRING {
                                 self.consume_expr(arg_list[0].expr);
                             }
+                            let vmark = self.borrows.len();
                             let vt = self.check_expr(arg_list[1].expr, Some(val_ty));
+                            self.check_container_store_borrow(base, arg_list[1].expr, val_ty, vmark, arg_list[1].span);
                             if !self.types_compatible(vt, val_ty) && vt != TypeId::ERROR {
                                 self.diags.error(
                                     arg_list[1].span,
@@ -15871,7 +16110,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Push };
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "push", 1, arg_list.len(), call) {
+                                let vmark = self.borrows.len();
                                 self.check_expr(arg_list[0].expr, Some(tm.row_ty));
+                                self.check_container_store_borrow(base, arg_list[0].expr, tm.row_ty, vmark, arg_list[0].span);
                                 self.consume_expr(arg_list[0].expr);
                             }
                             return TypeId::U32;
@@ -15880,7 +16121,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Spawn };
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "spawn", 1, arg_list.len(), call) {
+                                let vmark = self.borrows.len();
                                 self.check_expr(arg_list[0].expr, Some(tm.row_ty));
+                                self.check_container_store_borrow(base, arg_list[0].expr, tm.row_ty, vmark, arg_list[0].span);
                                 self.consume_expr(arg_list[0].expr);
                             }
                             return self.intern_local_handle(tm.row_ty);
@@ -15921,7 +16164,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Append };
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "append", 1, arg_list.len(), call) {
+                                let vmark = self.borrows.len();
                                 self.check_expr(arg_list[0].expr, Some(recv_ty));
+                                self.check_container_store_borrow(base, arg_list[0].expr, tm.row_ty, vmark, arg_list[0].span);
                             }
                             return TypeId::VOID;
                         }
@@ -15938,7 +16183,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "set", 2, arg_list.len(), call) {
                                 self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                                let vmark = self.borrows.len();
                                 self.check_expr(arg_list[1].expr, Some(tm.row_ty));
+                                self.check_container_store_borrow(base, arg_list[1].expr, tm.row_ty, vmark, arg_list[1].span);
                             }
                             return TypeId::VOID;
                         }

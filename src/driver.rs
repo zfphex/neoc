@@ -5,9 +5,7 @@ use crate::aarch64::{Arm64EmitScratch, Arm64Enc, Gpr as ArmGpr, emit_arm64_with_
 use crate::ast::{AstArena, TopItem, remap_top_item};
 use crate::config::{CompileOptions, TargetArch};
 use crate::diag::render_diagnostics;
-use crate::ir::IrFunc;
-#[cfg(any(debug_assertions, test))]
-use crate::ir::verify_ir;
+use crate::ir::{IrFunc, VerifyScratch, verify_ir_with};
 use crate::lexer::{Tokens, split_top_level_chunks};
 use crate::link::{
     CodeBuf, LineEntry, LinkedProgram, RelocKind, WORKER_THUNK_TAG, WorkerCodeChunk,
@@ -337,6 +335,7 @@ pub struct WorkerScratch {
     pub typed: TypedBody,
     pub lower: LowerScratch,
     pub ir: IrFunc,
+    pub verify: VerifyScratch,
     pub opt: OptScratch,
     pub ra_scratch: RegAllocScratch,
     pub alloc: RegAllocation,
@@ -943,8 +942,7 @@ fn compile_parallel_chunks(
                                 sub[2] += t.elapsed() * 16;
                             }
 
-                            #[cfg(any(debug_assertions, test))]
-                            if let Err(e) = verify_ir(&scratch.ir) {
+                            if let Err(e) = verify_ir_with(&scratch.ir, &mut scratch.verify) {
                                 panic!("IR verifier failed fn #{fi}: {e}\n{}", scratch.ir.dump());
                             }
 
@@ -1050,8 +1048,7 @@ fn compile_parallel_chunks(
                             // parent function so PC-relative relocs stay local and Pass 1.5
                             // remains 100% lock-free and parallel!
                             for mut thunk_ir in worker_thunks.drain(..) {
-                                #[cfg(any(debug_assertions, test))]
-                                if let Err(e) = verify_ir(&thunk_ir) {
+                                if let Err(e) = verify_ir_with(&thunk_ir, &mut scratch.verify) {
                                     panic!(
                                         "IR verifier failed on worker thunk for fn #{fi}: {e}\n{}",
                                         thunk_ir.dump()
@@ -1316,8 +1313,7 @@ fn compile_source_single(
             &mut scratch.ir,
         );
 
-        #[cfg(any(debug_assertions, test))]
-        if let Err(e) = verify_ir(&scratch.ir) {
+        if let Err(e) = verify_ir_with(&scratch.ir, &mut scratch.verify) {
             panic!(
                 "IR verifier failed after lowering fn #{fi}: {e}\n{}",
                 scratch.ir.dump()
@@ -1413,8 +1409,7 @@ fn compile_source_single(
 
     // Compile any outlined concurrency thunks (`spawn`, `parallel:`, `par loop`) appended to `extra_funcs`.
     for (_ei, mut thunk_ir) in extra_funcs.into_iter().enumerate() {
-        #[cfg(any(debug_assertions, test))]
-        if let Err(e) = verify_ir(&thunk_ir) {
+        if let Err(e) = verify_ir_with(&thunk_ir, &mut scratch.verify) {
             panic!(
                 "IR verifier failed after outlining thunk #{_ei}: {e}\n{}",
                 thunk_ir.dump()
@@ -2278,8 +2273,7 @@ fn compile_multi_files(
                                     &mut w_diags,
                                 );
                             }
-                            #[cfg(any(debug_assertions, test))]
-                            if let Err(e) = verify_ir(&scratch.ir) {
+                            if let Err(e) = verify_ir_with(&scratch.ir, &mut scratch.verify) {
                                 panic!(
                                     "IR verifier failed fn #{fi}: {e}\n{}",
                                     scratch.ir.dump()

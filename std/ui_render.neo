@@ -106,7 +106,8 @@ struct TextRunCmd:
     cy1: f32 = 10000.0
     px_size: f32 = 13.0
     color: u32 = 0xFFFFFFFF
-    txt: str = ""
+    text_off: u32 = 0
+    text_len: u32 = 0
     str_hash: u32 = 0
     # Prepared screen-space fields (written by `prep_texts_simd`)
     vx0: i32 = 0
@@ -839,6 +840,7 @@ fn raster_text_fb(
     dx1: i32,
     dy1: i32,
     texts: Table[TextRunCmd],
+    text_arena: str,
     mut r: FontRenderer,
     win_scale: f32,
     row: RowId[TextRunCmd],
@@ -880,8 +882,12 @@ fn raster_text_fb(
     base_off = ((r.metrics.ascender as f32) + (r.metrics.line_gap as f32) * 0.5) * scale_units
     base_y = floor(texts.y[row] * win_scale + base_off + 0.5) as i32
     has_kern = r.has_kern
-    txt = texts.txt[row]
-    tlen_i = txt.len() as i32
+    toff = texts.text_off[row] as u64
+    tlen = texts.text_len[row] as u64
+    if toff + tlen > text_arena.len():
+        return
+    txt = text_arena[toff..(toff + tlen)]
+    tlen_i = tlen as i32
 
     mut pen_x = texts.x[row] * win_scale
     mut prev_ch: i32 = -1
@@ -1085,6 +1091,7 @@ fn RenderCache.render_buffer(
     mut circles: Table[CircleCmd],
     mut tris: Table[TriCmd],
     mut texts: Table[TextRunCmd],
+    text_arena: str,
     draw_cmds: [u32],
     draw_depths: [u8],
     max_depth: u8,
@@ -1444,7 +1451,7 @@ fn RenderCache.render_buffer(
                 dx1 = dr.x +% dr.w
                 dy1 = dr.y +% dr.h
                 if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
-                    raster_text_fb(fb, fb_w, dx0, dy0, dx1, dy1, texts, font_renderer, s, r)
+                    raster_text_fb(fb, fb_w, dx0, dy0, dx1, dy1, texts, text_arena, font_renderer, s, r)
                 di = di +% 1
         else if kind == CMD_CIRCLE:
             r = circles.row_assert(idx_u)

@@ -525,7 +525,7 @@ struct Ui:
     circles: Table[CircleCmd]
     tris: Table[TriCmd]
     texts: Table[TextRunCmd]
-    text_arena: Vec[u8]
+    text_arena: String
     wrap_lines: Vec[TextLine]
     draw_cmds: Vec[u32]
     draw_depths: Vec[u8]
@@ -634,7 +634,7 @@ fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         circles: Table[CircleCmd](cap: 64),
         tris: Table[TriCmd](cap: 64),
         texts: Table[TextRunCmd](cap: 256),
-        text_arena: Vec[u8](),
+        text_arena: String.from(""),
         wrap_lines: Vec[TextLine](),
         draw_cmds: Vec[u32](),
         draw_depths: Vec[u8](),
@@ -1057,6 +1057,8 @@ fn push_text_px_wh(
         return
     z = current_depth(ui)
     h: u32 = ((sh ^ (sh >> 32)) as u32)
+    text_off = ui.text_arena.len() as u32
+    ui.text_arena.push_str(txt)
     t_idx = ui.texts.push(
         TextRunCmd(
             x: tx,
@@ -1069,7 +1071,8 @@ fn push_text_px_wh(
             cy1: cy1,
             px_size: px_size,
             color: color,
-            txt: txt,
+            text_off: text_off,
+            text_len: tlen as u32,
             str_hash: h,
             ..default
         )
@@ -2883,6 +2886,7 @@ fn Ui.render_to_buffer(
         ui.circles,
         ui.tris,
         ui.texts,
+        ui.text_arena.as_str(),
         ui.draw_cmds,
         ui.draw_depths,
         ui.max_depth,

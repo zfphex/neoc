@@ -907,14 +907,30 @@ impl IrFunc {
 // Firewall #1: Mandatory IR Verifier (`verify_ir`)
 // ---------------------------------------------------------------------------
 
+/// Reusable scratch buffers for `verify_ir_with` (zero per-call heap allocations once warmed).
+#[derive(Debug, Default)]
+pub struct VerifyScratch {
+    pub def_block: Vec<u32>,
+    pub def_pos: Vec<u32>,
+    pub dom: DomEulerScratch,
+}
+
 /// Verifies structural, type, and SSA invariants of `func`.
-/// Runs in debug/test builds after lowering AND after every IR optimization pass.
 pub fn verify_ir(func: &IrFunc) -> Result<(), String> {
+    let mut sc = VerifyScratch::default();
+    verify_ir_with(func, &mut sc)
+}
+
+/// Zero-allocation (once warmed) IR verifier reusing `VerifyScratch`.
+pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), String> {
     if func.blocks.is_empty() {
         return Err("IrFunc has no entry block".into());
     }
     let nvals = func.value_types.len();
-    let mut def_count = vec![0u32; nvals];
+    sc.def_block.clear();
+    sc.def_block.resize(nvals, u32::MAX);
+    sc.def_pos.clear();
+    sc.def_pos.resize(nvals, 0);
 
     // Check entry block params match function signature.
     let entry = &func.blocks[0];
@@ -926,42 +942,182 @@ pub fn verify_ir(func: &IrFunc) -> Result<(), String> {
         ));
     }
     for (i, &v) in func.block_params[entry.params_range()].iter().enumerate() {
+        if (v.0 as usize) >= nvals {
+            return Err(format!("bb0: param v{} out of range", v.0));
+        }
         if func.val_ty(v) != func.param_types[i] {
             return Err(format!("entry param {i} type mismatch"));
         }
     }
 
-    // Track single definition for every SSA value.
+    // Fast path for single-block functions: skip dominator tree and verify in one pass.
+    if func.blocks.len() == 1 {
+        let b = &func.blocks[0];
+        for &v in &func.block_params[b.params_range()] {
+            let idx = v.0 as usize;
+            if sc.def_block[idx] != u32::MAX {
+                return Err(format!("SSA violation: v{} defined more than once", v.0));
+            }
+            sc.def_block[idx] = 0;
+            sc.def_pos[idx] = 0;
+        }
+        let end = (b.insts_start as usize) + (b.insts_len as usize);
+        if end > func.insts.len() {
+            return Err("bb0: inst slice out of bounds".into());
+        }
+        for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
+            let mut bad_use = ValueId::NONE;
+            let mut bad_kind: u8 = 0; // 1 = OOB, 2 = undef / use-before-def
+            func.for_each_op_use(inst.op, |u| {
+                if bad_kind == 0 {
+                    let idx = u.0 as usize;
+                    if idx >= nvals {
+                        bad_use = u;
+                        bad_kind = 1;
+                    } else if sc.def_block[idx] == u32::MAX {
+                        bad_use = u;
+                        bad_kind = 2;
+                    }
+                }
+            });
+            if bad_kind == 1 {
+                return Err(format!("bb0: use of out-of-range v{}", bad_use.0));
+            } else if bad_kind == 2 {
+                return Err(format!("bb0: use of undefined/uninitialized v{}", bad_use.0));
+            }
+            verify_inst_types(func, 0, inst)?;
+            if inst.dst != ValueId::NONE {
+                let idx = inst.dst.0 as usize;
+                if idx >= nvals {
+                    return Err(format!("bb0: dst v{} out of range", inst.dst.0));
+                }
+                if func.val_ty(inst.dst) != inst.ty {
+                    return Err(format!("bb0: dst v{} type mismatch", inst.dst.0));
+                }
+                if sc.def_block[idx] != u32::MAX {
+                    return Err(format!("SSA violation: v{} defined more than once", inst.dst.0));
+                }
+                sc.def_block[idx] = 0;
+                sc.def_pos[idx] = (ii as u32) + 1;
+            }
+        }
+        match b.term {
+            Term::None => return Err("bb0: missing terminator".into()),
+            Term::Unreachable => {}
+            Term::Ret(args) => {
+                let rvals = &func.args[args.as_usize()];
+                if rvals.len() != func.ret_types.len() {
+                    return Err(format!(
+                        "bb0: ret arity {} != expected {}",
+                        rvals.len(),
+                        func.ret_types.len()
+                    ));
+                }
+                for (i, (&v, &rt)) in rvals.iter().zip(&func.ret_types).enumerate() {
+                    let idx = v.0 as usize;
+                    if idx >= nvals || sc.def_block[idx] == u32::MAX {
+                        return Err(format!("bb0: ret[{i}] uses undefined v{}", v.0));
+                    }
+                    if func.val_ty(v) != rt {
+                        return Err(format!(
+                            "bb0: ret[{i}] v{} has type {:?}, expected {:?}",
+                            v.0,
+                            func.val_ty(v),
+                            rt
+                        ));
+                    }
+                }
+            }
+            Term::Br { target, args } => {
+                verify_edge(func, 0, target, args)?;
+                for &v in &func.args[args.as_usize()] {
+                    if sc.def_block[v.0 as usize] == u32::MAX {
+                        return Err(format!("bb0: br arg uses undefined v{}", v.0));
+                    }
+                }
+            }
+            Term::BrIf {
+                cond,
+                then_bb,
+                then_args,
+                else_bb,
+                else_args,
+            } => {
+                let cidx = cond.0 as usize;
+                if cidx >= nvals || sc.def_block[cidx] == u32::MAX {
+                    return Err(format!("bb0: br_if cond uses undefined v{}", cond.0));
+                }
+                if !func.val_ty(cond).is_int() {
+                    return Err(format!("bb0: br_if cond v{} must be integer/bool", cond.0));
+                }
+                verify_edge(func, 0, then_bb, then_args)?;
+                verify_edge(func, 0, else_bb, else_args)?;
+                for &v in &func.args[then_args.as_usize()] {
+                    if sc.def_block[v.0 as usize] == u32::MAX {
+                        return Err(format!("bb0: br_if then arg uses undefined v{}", v.0));
+                    }
+                }
+                for &v in &func.args[else_args.as_usize()] {
+                    if sc.def_block[v.0 as usize] == u32::MAX {
+                        return Err(format!("bb0: br_if else arg uses undefined v{}", v.0));
+                    }
+                }
+            }
+            Term::TailCall { args, .. } => {
+                for &a in &func.args[args.as_usize()] {
+                    let idx = a.0 as usize;
+                    if idx >= nvals {
+                        return Err(format!("bb0: tail_call arg v{} out of range", a.0));
+                    }
+                    if sc.def_block[idx] == u32::MAX {
+                        return Err(format!("bb0: tail_call arg uses undefined v{}", a.0));
+                    }
+                }
+            }
+        }
+        return Ok(());
+    }
+
+    // Pass 1: single-definition tracking, bounds checks, instruction types, and terminators.
     for (bi, b) in func.blocks.iter().enumerate() {
         for &v in &func.block_params[b.params_range()] {
-            if (v.0 as usize) >= nvals {
+            let idx = v.0 as usize;
+            if idx >= nvals {
                 return Err(format!("bb{bi}: param v{} out of range", v.0));
             }
-            def_count[v.0 as usize] += 1;
+            if sc.def_block[idx] != u32::MAX {
+                return Err(format!("SSA violation: v{} defined more than once", v.0));
+            }
+            sc.def_block[idx] = bi as u32;
+            sc.def_pos[idx] = 0;
         }
         let end = (b.insts_start as usize) + (b.insts_len as usize);
         if end > func.insts.len() {
             return Err(format!("bb{bi}: inst slice out of bounds"));
         }
-        for inst in &func.insts[b.insts_range()] {
+        for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
             if inst.dst != ValueId::NONE {
-                if (inst.dst.0 as usize) >= nvals {
+                let idx = inst.dst.0 as usize;
+                if idx >= nvals {
                     return Err(format!("bb{bi}: dst v{} out of range", inst.dst.0));
                 }
                 if func.val_ty(inst.dst) != inst.ty {
                     return Err(format!("bb{bi}: dst v{} type mismatch", inst.dst.0));
                 }
-                def_count[inst.dst.0 as usize] += 1;
+                if sc.def_block[idx] != u32::MAX {
+                    return Err(format!("SSA violation: v{} defined more than once", inst.dst.0));
+                }
+                sc.def_block[idx] = bi as u32;
+                sc.def_pos[idx] = (ii as u32) + 1;
             }
-            // Validate operand types & existence.
-            let mut err: Option<String> = None;
+            let mut oob_use = ValueId::NONE;
             func.for_each_op_use(inst.op, |u| {
-                if (u.0 as usize) >= nvals {
-                    err = Some(format!("bb{bi}: use of out-of-range v{}", u.0));
+                if oob_use == ValueId::NONE && (u.0 as usize) >= nvals {
+                    oob_use = u;
                 }
             });
-            if let Some(e) = err {
-                return Err(e);
+            if oob_use != ValueId::NONE {
+                return Err(format!("bb{bi}: use of out-of-range v{}", oob_use.0));
             }
             verify_inst_types(func, bi, inst)?;
         }
@@ -980,6 +1136,9 @@ pub fn verify_ir(func: &IrFunc) -> Result<(), String> {
                     ));
                 }
                 for (i, (&v, &rt)) in rvals.iter().zip(&func.ret_types).enumerate() {
+                    if (v.0 as usize) >= nvals {
+                        return Err(format!("bb{bi}: ret[{i}] v{} out of range", v.0));
+                    }
                     if func.val_ty(v) != rt {
                         return Err(format!(
                             "bb{bi}: ret[{i}] v{} has type {:?}, expected {:?}",
@@ -998,6 +1157,9 @@ pub fn verify_ir(func: &IrFunc) -> Result<(), String> {
                 else_bb,
                 else_args,
             } => {
+                if (cond.0 as usize) >= nvals {
+                    return Err(format!("bb{bi}: br_if cond v{} out of range", cond.0));
+                }
                 if !func.val_ty(cond).is_int() {
                     return Err(format!(
                         "bb{bi}: br_if cond v{} must be integer/bool",
@@ -1017,15 +1179,100 @@ pub fn verify_ir(func: &IrFunc) -> Result<(), String> {
         }
     }
 
-    for (vi, &cnt) in def_count.iter().enumerate() {
-        if cnt > 1 {
-            return Err(format!("SSA violation: v{vi} defined {cnt} times"));
+    // Pass 2: compute dominators into reusable scratch and verify SSA dominance
+    // over reachable blocks.
+    compute_dom_euler(func, &mut sc.dom);
+    let def_block = &sc.def_block;
+    let def_pos = &sc.def_pos;
+    let dom = &sc.dom;
+
+    for &bi in &dom.rpo {
+        let b = &func.blocks[bi];
+        for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
+            let pos = (ii as u32) + 1;
+            let mut bad_use = ValueId::NONE;
+            let mut bad_kind: u8 = 0; // 1 = undef, 2 = same-block before def, 3 = non-dom
+            let mut bad_db: u32 = 0;
+            func.for_each_op_use(inst.op, |u| {
+                if bad_kind == 0 {
+                    let db = def_block[u.0 as usize];
+                    if db == u32::MAX {
+                        bad_use = u;
+                        bad_kind = 1;
+                    } else if db as usize == bi {
+                        if def_pos[u.0 as usize] >= pos {
+                            bad_use = u;
+                            bad_kind = 2;
+                        }
+                    } else if !dom.dominates(db as usize, bi) {
+                        bad_use = u;
+                        bad_db = db;
+                        bad_kind = 3;
+                    }
+                }
+            });
+            match bad_kind {
+                1 => return Err(format!("bb{bi}: use of undefined v{}", bad_use.0)),
+                2 => {
+                    return Err(format!(
+                        "bb{bi}: v{} used before definition in same block",
+                        bad_use.0
+                    ));
+                }
+                3 => {
+                    return Err(format!(
+                        "bb{bi}: use of v{} defined in non-dominating bb{bad_db}",
+                        bad_use.0
+                    ));
+                }
+                _ => {}
+            }
+        }
+        let term_pos = b.insts_len + 1;
+        let check_term_use = |v: ValueId| -> Result<(), String> {
+            let db = def_block[v.0 as usize];
+            if db == u32::MAX {
+                return Err(format!("bb{bi}: use of undefined v{}", v.0));
+            }
+            let dbi = db as usize;
+            if dbi == bi {
+                if def_pos[v.0 as usize] >= term_pos {
+                    return Err(format!(
+                        "bb{bi}: v{} used before definition in same block",
+                        v.0
+                    ));
+                }
+            } else if !dom.dominates(dbi, bi) {
+                return Err(format!(
+                    "bb{bi}: use of v{} defined in non-dominating bb{dbi}",
+                    v.0
+                ));
+            }
+            Ok(())
+        };
+        match b.term {
+            Term::Ret(args) | Term::TailCall { args, .. } | Term::Br { args, .. } => {
+                for &v in &func.args[args.as_usize()] {
+                    check_term_use(v)?;
+                }
+            }
+            Term::BrIf {
+                cond,
+                then_args,
+                else_args,
+                ..
+            } => {
+                check_term_use(cond)?;
+                for &v in &func.args[then_args.as_usize()] {
+                    check_term_use(v)?;
+                }
+                for &v in &func.args[else_args.as_usize()] {
+                    check_term_use(v)?;
+                }
+            }
+            Term::None | Term::Unreachable => {}
         }
     }
-
-    // Verify SSA dominance: every value used in a reachable block must be defined
-    // earlier in the same block or in a strictly dominating block.
-    verify_ssa_dominance(func)?;
 
     Ok(())
 }
@@ -1247,270 +1494,6 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
             child = sc.dom_next_sib[c];
         }
     }
-}
-
-fn verify_ssa_dominance(func: &IrFunc) -> Result<(), String> {
-    let nblocks = func.blocks.len();
-    let nvals = func.value_types.len();
-
-    // 1. Record defining (block, position) for every value (block params have pos = 0, insts have pos = idx + 1).
-    let mut def_block = vec![u32::MAX; nvals];
-    let mut def_pos = vec![0u32; nvals];
-    for (bi, b) in func.blocks.iter().enumerate() {
-        for &v in &func.block_params[b.params_range()] {
-            def_block[v.0 as usize] = bi as u32;
-            def_pos[v.0 as usize] = 0;
-        }
-        for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
-            if inst.dst != ValueId::NONE {
-                def_block[inst.dst.0 as usize] = bi as u32;
-                def_pos[inst.dst.0 as usize] = (ii as u32) + 1;
-            }
-        }
-    }
-
-    // 2. Compute RPO + predecessor lists over reachable blocks from bb0.
-    let mut visited = vec![false; nblocks];
-    let mut postorder = Vec::with_capacity(nblocks);
-    let mut dfs_stack: Vec<(usize, u8)> = vec![(0, 0)];
-    visited[0] = true;
-    while let Some((bi, state)) = dfs_stack.pop() {
-        if state == 1 {
-            postorder.push(bi);
-            continue;
-        }
-        dfs_stack.push((bi, 1));
-        match func.blocks[bi].term {
-            Term::Br { target, .. } => {
-                let t = target.0 as usize;
-                if t < nblocks && !visited[t] {
-                    visited[t] = true;
-                    dfs_stack.push((t, 0));
-                }
-            }
-            Term::BrIf {
-                then_bb, else_bb, ..
-            } => {
-                for target in [else_bb, then_bb] {
-                    let t = target.0 as usize;
-                    if t < nblocks && !visited[t] {
-                        visited[t] = true;
-                        dfs_stack.push((t, 0));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    postorder.reverse(); // Now RPO
-    let mut rpo_idx = vec![usize::MAX; nblocks];
-    for (i, &bi) in postorder.iter().enumerate() {
-        rpo_idx[bi] = i;
-    }
-
-    // Build flat CSR predecessor lists (2 allocations instead of `nblocks`).
-    let mut pred_counts = vec![0u32; nblocks];
-    for &bi in &postorder {
-        match func.blocks[bi].term {
-            Term::Br { target, .. } => {
-                let t = target.0 as usize;
-                if t < nblocks && rpo_idx[t] != usize::MAX {
-                    pred_counts[t] += 1;
-                }
-            }
-            Term::BrIf {
-                then_bb, else_bb, ..
-            } => {
-                let t1 = then_bb.0 as usize;
-                let t2 = else_bb.0 as usize;
-                if t1 < nblocks && rpo_idx[t1] != usize::MAX {
-                    pred_counts[t1] += 1;
-                }
-                if t2 < nblocks && rpo_idx[t2] != usize::MAX && t2 != t1 {
-                    pred_counts[t2] += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    let mut pred_offsets = vec![0u32; nblocks + 1];
-    for i in 0..nblocks {
-        pred_offsets[i + 1] = pred_offsets[i] + pred_counts[i];
-    }
-    let mut pred_data = vec![0u32; pred_offsets[nblocks] as usize];
-    let mut pred_cursor = pred_offsets[..nblocks].to_vec();
-    for &bi in &postorder {
-        match func.blocks[bi].term {
-            Term::Br { target, .. } => {
-                let t = target.0 as usize;
-                if t < nblocks && rpo_idx[t] != usize::MAX {
-                    pred_data[pred_cursor[t] as usize] = bi as u32;
-                    pred_cursor[t] += 1;
-                }
-            }
-            Term::BrIf {
-                then_bb, else_bb, ..
-            } => {
-                let t1 = then_bb.0 as usize;
-                let t2 = else_bb.0 as usize;
-                if t1 < nblocks && rpo_idx[t1] != usize::MAX {
-                    pred_data[pred_cursor[t1] as usize] = bi as u32;
-                    pred_cursor[t1] += 1;
-                }
-                if t2 < nblocks && rpo_idx[t2] != usize::MAX && t2 != t1 {
-                    pred_data[pred_cursor[t2] as usize] = bi as u32;
-                    pred_cursor[t2] += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // 3. Cooper-Harvey-Kennedy iterative immediate dominators.
-    let mut idom = vec![usize::MAX; nblocks];
-    idom[0] = 0;
-    let intersect = |mut a: usize, mut b: usize, idom: &[usize], rpo_idx: &[usize]| -> usize {
-        while a != b {
-            while rpo_idx[a] > rpo_idx[b] {
-                a = idom[a];
-            }
-            while rpo_idx[b] > rpo_idx[a] {
-                b = idom[b];
-            }
-        }
-        a
-    };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for &bi in postorder.iter().skip(1) {
-            let mut new_idom = usize::MAX;
-            let pstart = pred_offsets[bi] as usize;
-            let pend = pred_offsets[bi + 1] as usize;
-            for &p32 in &pred_data[pstart..pend] {
-                let p = p32 as usize;
-                if idom[p] != usize::MAX {
-                    new_idom = if new_idom == usize::MAX {
-                        p
-                    } else {
-                        intersect(p, new_idom, &idom, &rpo_idx)
-                    };
-                }
-            }
-            if new_idom != usize::MAX && idom[bi] != new_idom {
-                idom[bi] = new_idom;
-                changed = true;
-            }
-        }
-    }
-
-    // Build dominator-tree linked lists and compute Euler (dom_in, dom_out) timestamps
-    // in O(B) so every dominance query is O(1).
-    let mut dom_first_child = vec![u32::MAX; nblocks];
-    let mut dom_next_sib = vec![u32::MAX; nblocks];
-    for &bi in postorder.iter().skip(1) {
-        let p = idom[bi];
-        if p != usize::MAX {
-            dom_next_sib[bi] = dom_first_child[p];
-            dom_first_child[p] = bi as u32;
-        }
-    }
-    let mut dom_in = vec![0u32; nblocks];
-    let mut dom_out = vec![0u32; nblocks];
-    let mut timer = 0u32;
-    dfs_stack.clear();
-    dfs_stack.push((0, 0));
-    while let Some((bi, state)) = dfs_stack.pop() {
-        if state == 1 {
-            dom_out[bi] = timer;
-            continue;
-        }
-        timer += 1;
-        dom_in[bi] = timer;
-        dfs_stack.push((bi, 1));
-        let mut child = dom_first_child[bi];
-        while child != u32::MAX {
-            let c = child as usize;
-            dfs_stack.push((c, 0));
-            child = dom_next_sib[c];
-        }
-    }
-
-    let dominates = |a: usize, b: usize| -> bool {
-        dom_in[a] != 0 && dom_in[a] <= dom_in[b] && dom_out[b] <= dom_out[a]
-    };
-
-    // 4. Verify every operand use in reachable blocks is dominated by its definition.
-    let check_use = |use_bb: usize, use_pos: u32, v: ValueId| -> Result<(), String> {
-        let db = def_block[v.0 as usize];
-        if db == u32::MAX {
-            return Err(format!("bb{use_bb}: use of undefined v{}", v.0));
-        }
-        let dbi = db as usize;
-        if dbi == use_bb {
-            if def_pos[v.0 as usize] >= use_pos {
-                return Err(format!(
-                    "bb{use_bb}: v{} used before definition in same block",
-                    v.0
-                ));
-            }
-        } else if !dominates(dbi, use_bb) {
-            return Err(format!(
-                "bb{use_bb}: use of v{} defined in non-dominating bb{dbi}",
-                v.0
-            ));
-        }
-        Ok(())
-    };
-
-    for &bi in &postorder {
-        let b = &func.blocks[bi];
-        for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
-            let pos = (ii as u32) + 1;
-            let mut err: Option<String> = None;
-            func.for_each_op_use(inst.op, |u| {
-                if err.is_none() {
-                    if let Err(e) = check_use(bi, pos, u) {
-                        err = Some(e);
-                    }
-                }
-            });
-            if let Some(e) = err {
-                return Err(e);
-            }
-        }
-        let term_pos = b.insts_len + 1;
-        match b.term {
-            Term::Ret(args) | Term::TailCall { args, .. } => {
-                for &v in &func.args[args.as_usize()] {
-                    check_use(bi, term_pos, v)?;
-                }
-            }
-            Term::Br { args, .. } => {
-                for &v in &func.args[args.as_usize()] {
-                    check_use(bi, term_pos, v)?;
-                }
-            }
-            Term::BrIf {
-                cond,
-                then_args,
-                else_args,
-                ..
-            } => {
-                check_use(bi, term_pos, cond)?;
-                for &v in &func.args[then_args.as_usize()] {
-                    check_use(bi, term_pos, v)?;
-                }
-                for &v in &func.args[else_args.as_usize()] {
-                    check_use(bi, term_pos, v)?;
-                }
-            }
-            Term::None | Term::Unreachable => {}
-        }
-    }
-
-    Ok(())
 }
 
 fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String> {

@@ -9,7 +9,7 @@ use neoc::inspect::{
 };
 use neoc::link::{
     PE_SUBSYSTEM_CONSOLE, PE_SUBSYSTEM_WINDOWS, emit_macho_64, emit_macho_object, emit_pe_64,
-    emit_stub_bundle, jit::JitMemory, link_macho_static, patch_pe_subsystem,
+    emit_stub_bundle, jit::JitMemory, link_macho_static, patch_pe_subsystem, StubSym,
 };
 use neoc::lsp::LspServer;
 use std::env;
@@ -797,12 +797,56 @@ fn main() {
                                 );
                                 process::exit(1);
                             });
+                        let mut stub_syms: Vec<StubSym<'_>> =
+                            Vec::with_capacity(prog.linked.fn_offsets.len());
+                        for (fi, &off) in prog.linked.fn_offsets.iter().enumerate() {
+                            if off >= prog.linked.code.len() {
+                                continue;
+                            }
+                            if let Some(sig) = prog.index.fns.get(fi) {
+                                if sig.is_extern {
+                                    continue;
+                                }
+                                let name = prog.index.interner.resolve(sig.name);
+                                let (file, line) = match prog.sources.line_col(sig.header_span) {
+                                    Some((sf, lc)) => (sf, lc.line),
+                                    None => ("", 0),
+                                };
+                                stub_syms.push(StubSym {
+                                    fn_off: off as u32,
+                                    line,
+                                    name,
+                                    file,
+                                });
+                            } else if off > 0 {
+                                stub_syms.push(StubSym {
+                                    fn_off: off as u32,
+                                    line: 0,
+                                    name: "__thunk",
+                                    file: "",
+                                });
+                            }
+                        }
+                        stub_syms.sort_by_key(|s| s.fn_off);
+                        let mut write = 0usize;
+                        for read in 0..stub_syms.len() {
+                            if write > 0 && stub_syms[write - 1].fn_off == stub_syms[read].fn_off {
+                                stub_syms.swap(write - 1, read);
+                            } else {
+                                if write != read {
+                                    stub_syms.swap(write, read);
+                                }
+                                write += 1;
+                            }
+                        }
+                        stub_syms.truncate(write);
                         let total_bytes = emit_stub_bundle(
                             &prog.linked,
                             &stub_path,
                             Path::new(&out_file),
                             subsystem,
                             &load_libs,
+                            &stub_syms,
                         )
                         .unwrap_or_else(|e| {
                             eprintln!("error: {e}");

@@ -8,13 +8,146 @@
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::process;
+use std::sync::atomic::{AtomicBool, AtomicPtr, AtomicUsize, Ordering};
 #[cfg(all(windows, target_arch = "x86_64"))]
-use std::sync::atomic::{AtomicU8, Ordering};
+use std::sync::atomic::AtomicU8;
 #[cfg(all(windows, target_arch = "x86_64"))]
 use std::sync::OnceLock;
 
-const FOOTER_SIZE: usize = 28;
-const MAGIC: &[u8; 4] = b"NEO2";
+const FOOTER_SIZE: usize = 32;
+const MAGIC: &[u8; 4] = b"NEO3";
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct SymEntry {
+    fn_off: u32,
+    line: u32,
+    name_off: u32,
+    file_off: u32,
+    name_len: u16,
+    file_len: u16,
+}
+
+static CRASH_CODE_BASE: AtomicUsize = AtomicUsize::new(0);
+static CRASH_CODE_LEN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static CRASH_SYMS_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+#[cfg(windows)]
+static CRASH_SYMS_LEN: AtomicUsize = AtomicUsize::new(0);
+#[cfg(windows)]
+static CRASH_STRS_PTR: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+#[cfg(windows)]
+static CRASH_STRS_LEN: AtomicUsize = AtomicUsize::new(0);
+static CRASH_IN_PROGRESS: AtomicBool = AtomicBool::new(false);
+#[cfg(windows)]
+static CRASH_LOG_W: AtomicPtr<u16> = AtomicPtr::new(std::ptr::null_mut());
+#[cfg(windows)]
+static CRASH_DMP_W: AtomicPtr<u16> = AtomicPtr::new(std::ptr::null_mut());
+#[cfg(unix)]
+static CRASH_LOG_U: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+
+#[inline]
+fn buf_push(dst: &mut [u8], pos: &mut usize, src: &[u8]) {
+    let take = src.len().min(dst.len().saturating_sub(*pos));
+    dst[*pos..*pos + take].copy_from_slice(&src[..take]);
+    *pos += take;
+}
+
+fn buf_push_hex(dst: &mut [u8], pos: &mut usize, mut v: u64) {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut tmp = [0u8; 16];
+    let mut n = 0usize;
+    while v != 0 || n == 0 {
+        tmp[n] = HEX[(v & 0xF) as usize];
+        v >>= 4;
+        n += 1;
+        if n == 16 {
+            break;
+        }
+    }
+    while n > 0 {
+        n -= 1;
+        if *pos < dst.len() {
+            dst[*pos] = tmp[n];
+            *pos += 1;
+        }
+    }
+}
+
+fn buf_push_dec(dst: &mut [u8], pos: &mut usize, mut v: u32) {
+    let mut tmp = [0u8; 10];
+    let mut n = 0usize;
+    while v != 0 || n == 0 {
+        tmp[n] = b'0' + (v % 10) as u8;
+        v /= 10;
+        n += 1;
+    }
+    while n > 0 {
+        n -= 1;
+        if *pos < dst.len() {
+            dst[*pos] = tmp[n];
+            *pos += 1;
+        }
+    }
+}
+
+#[cfg(windows)]
+unsafe fn lookup_sym(rel_pc: usize) -> Option<SymEntry> {
+    let ptr = CRASH_SYMS_PTR.load(Ordering::Acquire);
+    let len = CRASH_SYMS_LEN.load(Ordering::Acquire);
+    if ptr.is_null() || len == 0 {
+        return None;
+    }
+    let stride = std::mem::size_of::<SymEntry>();
+    let target = rel_pc as u32;
+    let mut lo = 0usize;
+    let mut hi = len;
+    while lo < hi {
+        let mid = lo + (hi - lo) / 2;
+        let entry = unsafe { std::ptr::read_unaligned(ptr.add(mid * stride) as *const SymEntry) };
+        if entry.fn_off <= target {
+            lo = mid + 1;
+        } else {
+            hi = mid;
+        }
+    }
+    if lo == 0 {
+        None
+    } else {
+        Some(unsafe { std::ptr::read_unaligned(ptr.add((lo - 1) * stride) as *const SymEntry) })
+    }
+}
+
+#[cfg(windows)]
+unsafe fn format_sym(dst: &mut [u8], pos: &mut usize, rel_pc: usize) -> bool {
+    let Some(s) = (unsafe { lookup_sym(rel_pc) }) else {
+        return false;
+    };
+    let sptr = CRASH_STRS_PTR.load(Ordering::Acquire);
+    let slen = CRASH_STRS_LEN.load(Ordering::Acquire);
+    if sptr.is_null() {
+        return false;
+    }
+    let strs = unsafe { std::slice::from_raw_parts(sptr, slen) };
+    let ns = s.name_off as usize;
+    let ne = (ns + s.name_len as usize).min(slen);
+    buf_push(dst, pos, b"`");
+    buf_push(dst, pos, &strs[ns..ne]);
+    buf_push(dst, pos, b"` (+0x");
+    buf_push_hex(dst, pos, rel_pc.saturating_sub(s.fn_off as usize) as u64);
+    buf_push(dst, pos, b")");
+    if s.file_len > 0 {
+        let fs = s.file_off as usize;
+        let fe = (fs + s.file_len as usize).min(slen);
+        buf_push(dst, pos, b" at ");
+        buf_push(dst, pos, &strs[fs..fe]);
+        if s.line > 0 {
+            buf_push(dst, pos, b":");
+            buf_push_dec(dst, pos, s.line);
+        }
+    }
+    true
+}
 
 #[cfg(all(windows, target_arch = "x86_64"))]
 struct LazyTable {
@@ -93,10 +226,290 @@ const COMMON_RESOLVER: [u8; 110] = [
 const COMMON_RESOLVER_IMM_OFF: usize = 51;
 
 #[cfg(windows)]
+#[repr(C)]
+struct WinExceptionRecord {
+    code: u32,
+    flags: u32,
+    record: *const WinExceptionRecord,
+    address: usize,
+    num_params: u32,
+    _pad: u32,
+    info: [usize; 15],
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinExceptionPointers {
+    record: *const WinExceptionRecord,
+    context: *const u8,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct WinMemBasicInfo {
+    base_address: usize,
+    allocation_base: usize,
+    allocation_protect: u32,
+    partition_id: u16,
+    _pad: u16,
+    region_size: usize,
+    state: u32,
+    protect: u32,
+    mem_type: u32,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+struct MiniDumpExceptionInfo {
+    thread_id: u32,
+    exception_pointers: *const WinExceptionPointers,
+    client_pointers: i32,
+}
+
+#[cfg(windows)]
 #[link(name = "kernel32")]
 unsafe extern "system" {
     fn VirtualAlloc(addr: *mut u8, size: usize, alloc_type: u32, protect: u32) -> *mut u8;
     fn VirtualProtect(addr: *mut u8, size: usize, new_protect: u32, old_protect: *mut u32) -> i32;
+    fn VirtualQuery(addr: *const u8, buf: *mut WinMemBasicInfo, len: usize) -> usize;
+    fn SetUnhandledExceptionFilter(
+        filter: unsafe extern "system" fn(*const WinExceptionPointers) -> i32,
+    ) -> usize;
+    fn AddVectoredExceptionHandler(
+        first: u32,
+        handler: unsafe extern "system" fn(*const WinExceptionPointers) -> i32,
+    ) -> *mut std::ffi::c_void;
+    fn SetThreadStackGuarantee(stack_size_in_bytes: *mut u32) -> i32;
+    fn GetStdHandle(n_std_handle: u32) -> *mut std::ffi::c_void;
+    fn CreateFileW(
+        name: *const u16,
+        access: u32,
+        share: u32,
+        sec: *mut std::ffi::c_void,
+        disp: u32,
+        flags: u32,
+        tmpl: *mut std::ffi::c_void,
+    ) -> *mut std::ffi::c_void;
+    fn WriteFile(
+        handle: *mut std::ffi::c_void,
+        buf: *const u8,
+        len: u32,
+        written: *mut u32,
+        overlapped: *mut std::ffi::c_void,
+    ) -> i32;
+    fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
+    fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn GetCurrentProcessId() -> u32;
+    fn GetCurrentThreadId() -> u32;
+    fn LoadLibraryA(name: *const u8) -> *mut std::ffi::c_void;
+    fn GetProcAddress(module: *mut std::ffi::c_void, proc_name: *const u8) -> *const std::ffi::c_void;
+    fn ExitProcess(code: u32) -> !;
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn stub_veh_handler(ep: *const WinExceptionPointers) -> i32 {
+    if ep.is_null() {
+        return 0;
+    }
+    let rec = unsafe { &*(*ep).record };
+    let is_fatal = matches!(
+        rec.code,
+        0xC000_0005 | 0xC000_001D | 0xC000_0094 | 0xC000_0095 | 0xC000_00FD | 0x8000_0003
+    );
+    if !is_fatal {
+        return 0;
+    }
+    let base = CRASH_CODE_BASE.load(Ordering::Acquire);
+    let clen = CRASH_CODE_LEN.load(Ordering::Acquire);
+    // Neo RX code has no Windows SEH handlers and no `.pdata` unwind tables, so
+    // handle fatal hardware faults inside the Neo image here before RtlDispatchException
+    // aborts on missing unwind info. Leave exceptions outside Neo code to normal SEH
+    // (and `SetUnhandledExceptionFilter` if truly unhandled).
+    if base != 0 && rec.address >= base && rec.address < base.saturating_add(clen) {
+        return unsafe { stub_exception_filter(ep) };
+    }
+    0
+}
+
+#[cfg(windows)]
+unsafe extern "system" fn stub_exception_filter(ep: *const WinExceptionPointers) -> i32 {
+    if ep.is_null() {
+        return 0;
+    }
+    let rec = unsafe { &*(*ep).record };
+    if CRASH_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+        unsafe { ExitProcess(rec.code) };
+    }
+    let (reason, is_trap): (&[u8], bool) = match rec.code {
+        0xC000_0005 => (b"access violation", false),
+        0xC000_001D => (b"illegal instruction / trap", true),
+        0xC000_0094 => (b"integer division by zero", false),
+        0xC000_0095 => (b"integer overflow", false),
+        0xC000_00FD => (b"stack overflow", false),
+        0x8000_0003 => (b"breakpoint trap", true),
+        _ => (b"unhandled exception", false),
+    };
+    let base = CRASH_CODE_BASE.load(Ordering::Acquire);
+    let clen = CRASH_CODE_LEN.load(Ordering::Acquire);
+    let mut buf = [0u8; 4096];
+    let mut pos = 0usize;
+    buf_push(&mut buf, &mut pos, b"neo runtime crash: ");
+    buf_push(&mut buf, &mut pos, reason);
+    buf_push(&mut buf, &mut pos, b" (0x");
+    buf_push_hex(&mut buf, &mut pos, rec.code as u64);
+    buf_push(&mut buf, &mut pos, b")");
+    if rec.code == 0xC000_0005 && rec.num_params >= 2 {
+        let rw: &[u8] = match rec.info[0] {
+            0 => b" [read 0x",
+            1 => b" [write 0x",
+            8 => b" [exec 0x",
+            _ => b" [addr 0x",
+        };
+        buf_push(&mut buf, &mut pos, rw);
+        buf_push_hex(&mut buf, &mut pos, rec.info[1] as u64);
+        buf_push(&mut buf, &mut pos, b"]");
+    }
+    let pc = rec.address;
+    if base != 0 && pc >= base && pc < base.saturating_add(clen) {
+        buf_push(&mut buf, &mut pos, b" in ");
+        if !unsafe { format_sym(&mut buf, &mut pos, pc - base) } {
+            buf_push(&mut buf, &mut pos, b"0x");
+            buf_push_hex(&mut buf, &mut pos, (pc - base) as u64);
+        }
+    } else {
+        buf_push(&mut buf, &mut pos, b" at 0x");
+        buf_push_hex(&mut buf, &mut pos, pc as u64);
+        buf_push(&mut buf, &mut pos, b" (outside Neo image)");
+    }
+    buf_push(&mut buf, &mut pos, b"\n");
+    if is_trap {
+        buf_push(
+            &mut buf,
+            &mut pos,
+            b"  note: hit trap instruction (overflow, div-by-zero, bounds, or unreachable)\n",
+        );
+    }
+
+    #[cfg(target_arch = "x86_64")]
+    if !unsafe { (*ep).context.is_null() } && base != 0 && clen > 8 {
+        // CONTEXT.Rsp is at byte offset 0x98 on Win64 x86_64.
+        let rsp = unsafe { *(((*ep).context).add(0x98) as *const usize) };
+        let mut mbi = std::mem::MaybeUninit::<WinMemBasicInfo>::zeroed();
+        let q = unsafe {
+            VirtualQuery(
+                rsp as *const u8,
+                mbi.as_mut_ptr(),
+                std::mem::size_of::<WinMemBasicInfo>(),
+            )
+        };
+        if q != 0 {
+            let mbi = unsafe { mbi.assume_init() };
+            let readable = mbi.state == 0x1000 && (mbi.protect & 0x66) != 0 && (mbi.protect & 0x100) == 0;
+            if readable {
+                let region_end = mbi.base_address.saturating_add(mbi.region_size);
+                let scan_end = rsp.saturating_add(4096).min(region_end);
+                let mut cur = (rsp + 7) & !7;
+                let mut frames = 0u32;
+                while cur + 8 <= scan_end && frames < 16 {
+                    let cand = unsafe { *(cur as *const usize) };
+                    cur += 8;
+                    if cand >= base + 6 && cand < base + clen {
+                        let b5 = unsafe { *((cand - 5) as *const u8) };
+                        let b2 = unsafe { *((cand - 2) as *const u8) };
+                        let b3 = unsafe { *((cand - 3) as *const u8) };
+                        let b6 = unsafe { *((cand - 6) as *const u8) };
+                        let looks_call = b5 == 0xE8 || b2 == 0xFF || b3 == 0xFF || b6 == 0xFF;
+                        if looks_call {
+                            buf_push(&mut buf, &mut pos, b"  #");
+                            buf_push_dec(&mut buf, &mut pos, frames);
+                            buf_push(&mut buf, &mut pos, b" ");
+                            if !unsafe { format_sym(&mut buf, &mut pos, cand - base) } {
+                                buf_push(&mut buf, &mut pos, b"0x");
+                                buf_push_hex(&mut buf, &mut pos, (cand - base) as u64);
+                            }
+                            buf_push(&mut buf, &mut pos, b"\n");
+                            frames += 1;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    unsafe {
+        let stderr = GetStdHandle((-12i32) as u32);
+        if !stderr.is_null() && stderr as isize != -1 {
+            let mut written: u32 = 0;
+            WriteFile(stderr, buf.as_ptr(), pos as u32, &mut written, std::ptr::null_mut());
+        }
+        let log_w = CRASH_LOG_W.load(Ordering::Acquire);
+        if !log_w.is_null() {
+            const GENERIC_WRITE: u32 = 0x4000_0000;
+            const FILE_SHARE_READ: u32 = 1;
+            const CREATE_ALWAYS: u32 = 2;
+            const FILE_ATTRIBUTE_NORMAL: u32 = 0x80;
+            let hf = CreateFileW(
+                log_w,
+                GENERIC_WRITE,
+                FILE_SHARE_READ,
+                std::ptr::null_mut(),
+                CREATE_ALWAYS,
+                FILE_ATTRIBUTE_NORMAL,
+                std::ptr::null_mut(),
+            );
+            if !hf.is_null() && hf as isize != -1 {
+                let mut written: u32 = 0;
+                WriteFile(hf, buf.as_ptr(), pos as u32, &mut written, std::ptr::null_mut());
+                CloseHandle(hf);
+            }
+        }
+        let dmp_w = CRASH_DMP_W.load(Ordering::Acquire);
+        if !dmp_w.is_null() {
+            let dbg = LoadLibraryA(b"dbghelp.dll\0".as_ptr());
+            if !dbg.is_null() {
+                let sym = GetProcAddress(dbg, b"MiniDumpWriteDump\0".as_ptr());
+                if !sym.is_null() {
+                    type WriteDumpFn = unsafe extern "system" fn(
+                        *mut std::ffi::c_void,
+                        u32,
+                        *mut std::ffi::c_void,
+                        u32,
+                        *const MiniDumpExceptionInfo,
+                        *const std::ffi::c_void,
+                        *const std::ffi::c_void,
+                    ) -> i32;
+                    let write_dump: WriteDumpFn = std::mem::transmute(sym);
+                    let hf = CreateFileW(
+                        dmp_w,
+                        0x4000_0000,
+                        1,
+                        std::ptr::null_mut(),
+                        2,
+                        0x80,
+                        std::ptr::null_mut(),
+                    );
+                    if !hf.is_null() && hf as isize != -1 {
+                        let mei = MiniDumpExceptionInfo {
+                            thread_id: GetCurrentThreadId(),
+                            exception_pointers: ep,
+                            client_pointers: 0,
+                        };
+                        let _ = write_dump(
+                            GetCurrentProcess(),
+                            GetCurrentProcessId(),
+                            hf,
+                            0, // MiniDumpNormal
+                            &mei,
+                            std::ptr::null(),
+                            std::ptr::null(),
+                        );
+                        CloseHandle(hf);
+                    }
+                }
+            }
+        }
+        ExitProcess(rec.code);
+    }
 }
 
 #[cfg(unix)]
@@ -110,6 +523,42 @@ unsafe extern "C" {
         offset: isize,
     ) -> *mut u8;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+    fn open(path: *const u8, flags: i32, mode: u32) -> i32;
+    fn close(fd: i32) -> i32;
+    fn _exit(status: i32) -> !;
+}
+
+#[cfg(unix)]
+unsafe extern "C" fn unix_sig_handler(sig: i32) {
+    if CRASH_IN_PROGRESS.swap(true, Ordering::AcqRel) {
+        unsafe { _exit(128 + sig) };
+    }
+    let reason: &[u8] = match sig {
+        4 => b"SIGILL",
+        5 => b"SIGTRAP",
+        8 => b"SIGFPE",
+        10 => b"SIGBUS",
+        11 => b"SIGSEGV",
+        _ => b"fatal signal",
+    };
+    let mut buf = [0u8; 512];
+    let mut pos = 0usize;
+    buf_push(&mut buf, &mut pos, b"neo runtime crash: ");
+    buf_push(&mut buf, &mut pos, reason);
+    buf_push(&mut buf, &mut pos, b"\n");
+    unsafe {
+        let _ = write(2, buf.as_ptr(), pos);
+        let p = CRASH_LOG_U.load(Ordering::Acquire);
+        if !p.is_null() {
+            let fd = open(p, 0x241, 0o644);
+            if fd >= 0 {
+                let _ = write(fd, buf.as_ptr(), pos);
+                let _ = close(fd);
+            }
+        }
+        _exit(128 + sig);
+    }
 }
 
 fn main() {
@@ -140,7 +589,7 @@ fn main() {
             eprintln!("neort_stub: failed to read payload footer: {e}");
             process::exit(1);
         });
-    if &footer[24..28] != MAGIC {
+    if &footer[28..32] != MAGIC {
         eprintln!("neort_stub: no bundled Neo payload found");
         process::exit(1);
     }
@@ -150,6 +599,7 @@ fn main() {
     let entry_off = u32::from_le_bytes(footer[12..16].try_into().unwrap()) as usize;
     let import_count = u32::from_le_bytes(footer[16..20].try_into().unwrap()) as usize;
     let lib_count = u32::from_le_bytes(footer[20..24].try_into().unwrap()) as usize;
+    let sym_count = u32::from_le_bytes(footer[24..28].try_into().unwrap()) as usize;
     let payload_end = file_len - FOOTER_SIZE as u64;
     if payload_off > payload_end || (payload_end - payload_off) < code_len as u64 {
         eprintln!("neort_stub: corrupt payload header");
@@ -366,6 +816,62 @@ fn main() {
                 code_buf[stub_off + 4..stub_off + 8].copy_from_slice(&ldr.to_le_bytes());
                 code_buf[stub_off + 8..stub_off + 12].copy_from_slice(&0xD61F_0200u32.to_le_bytes());
             }
+        }
+    }
+
+    CRASH_CODE_BASE.store(mem as usize, Ordering::Release);
+    CRASH_CODE_LEN.store(code_len, Ordering::Release);
+    #[cfg(windows)]
+    {
+        let sym_bytes = sym_count.saturating_mul(std::mem::size_of::<SymEntry>());
+        if sym_count > 0 && pos + sym_bytes <= imp_bytes.len() {
+            let str_off = pos + sym_bytes;
+            let str_len = imp_bytes.len() - str_off;
+            let raw = Box::into_raw(imp_bytes.into_boxed_slice()) as *mut u8;
+            CRASH_SYMS_PTR.store(unsafe { raw.add(pos) }, Ordering::Release);
+            CRASH_SYMS_LEN.store(sym_count, Ordering::Release);
+            CRASH_STRS_PTR.store(unsafe { raw.add(str_off) }, Ordering::Release);
+            CRASH_STRS_LEN.store(str_len, Ordering::Release);
+        }
+    }
+    #[cfg(not(windows))]
+    let _ = sym_count;
+
+    let stem = exe_path
+        .file_stem()
+        .and_then(|s| s.to_str())
+        .unwrap_or("neo");
+    let log_path = exe_path.with_file_name(format!("{stem}_crash.log"));
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+        let mut lw: Vec<u16> = log_path.as_os_str().encode_wide().collect();
+        lw.push(0);
+        CRASH_LOG_W.store(Box::into_raw(lw.into_boxed_slice()) as *mut u16, Ordering::Release);
+        if std::env::var("NEO_CRASH_DUMP").is_ok_and(|v| v == "1") {
+            let dmp_path = exe_path.with_file_name(format!("{stem}_crash.dmp"));
+            let mut dw: Vec<u16> = dmp_path.as_os_str().encode_wide().collect();
+            dw.push(0);
+            CRASH_DMP_W.store(Box::into_raw(dw.into_boxed_slice()) as *mut u16, Ordering::Release);
+        }
+        unsafe {
+            let mut guarantee: u32 = 16384;
+            SetThreadStackGuarantee(&mut guarantee);
+            AddVectoredExceptionHandler(0, stub_veh_handler);
+            SetUnhandledExceptionFilter(stub_exception_filter);
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let mut lu = log_path.as_os_str().as_bytes().to_vec();
+        lu.push(0);
+        CRASH_LOG_U.store(Box::into_raw(lu.into_boxed_slice()) as *mut u8, Ordering::Release);
+        unsafe extern "C" {
+            fn signal(sig: i32, handler: unsafe extern "C" fn(i32)) -> usize;
+        }
+        for sig in [4, 5, 8, 10, 11] {
+            unsafe { signal(sig, unix_sig_handler) };
         }
     }
 

@@ -1415,13 +1415,31 @@ pub mod jit {
             core::cell::Cell::new(CrashCtx::EMPTY)
         };
     }
+    static GLOBAL_CRASH_CTX: std::sync::atomic::AtomicPtr<CrashCtx> =
+        std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
     static CRASH_HANDLER_INSTALLED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
-    /// Zero-allocation RAII guard that registers a JIT image with the OS crash handler
-    /// on the current thread and restores the previous context on drop.
+    #[inline]
+    fn load_active_crash_ctx() -> CrashCtx {
+        let local = ACTIVE_CRASH_CTX.with(|cell| cell.get());
+        if local.trampoline.is_some() {
+            return local;
+        }
+        let ptr = GLOBAL_CRASH_CTX.load(std::sync::atomic::Ordering::Acquire);
+        if ptr.is_null() {
+            return CrashCtx::EMPTY;
+        }
+        unsafe { *ptr }
+    }
+
+    /// RAII guard that registers a JIT image with the OS crash handler on the current
+    /// thread (plus process-global fallback for `@offthread` and `spawn` worker threads)
+    /// and restores the previous context on drop.
     pub struct CrashGuard<'a> {
         prev: CrashCtx,
+        prev_global: *mut CrashCtx,
+        boxed: *mut CrashCtx,
         _borrow: core::marker::PhantomData<&'a ()>,
     }
 
@@ -1452,17 +1470,20 @@ pub mod jit {
                 })
             }
             install_os_crash_handler();
-            let prev = ACTIVE_CRASH_CTX.with(|c| {
-                c.replace(CrashCtx {
-                    base,
-                    len: code_len,
-                    ctx: ctx as *const T as *const (),
-                    lookup_fn: lookup as *const (),
-                    trampoline: Some(trampoline::<T>),
-                })
-            });
+            let cur = CrashCtx {
+                base,
+                len: code_len,
+                ctx: ctx as *const T as *const (),
+                lookup_fn: lookup as *const (),
+                trampoline: Some(trampoline::<T>),
+            };
+            let prev = ACTIVE_CRASH_CTX.with(|c| c.replace(cur));
+            let boxed = Box::into_raw(Box::new(cur));
+            let prev_global = GLOBAL_CRASH_CTX.swap(boxed, std::sync::atomic::Ordering::AcqRel);
             Self {
                 prev,
+                prev_global,
+                boxed,
                 _borrow: core::marker::PhantomData,
             }
         }
@@ -1471,6 +1492,8 @@ pub mod jit {
     impl Drop for CrashGuard<'_> {
         fn drop(&mut self) {
             ACTIVE_CRASH_CTX.with(|c| c.set(self.prev));
+            GLOBAL_CRASH_CTX.store(self.prev_global, std::sync::atomic::Ordering::Release);
+            unsafe { drop(Box::from_raw(self.boxed)) };
         }
     }
 
@@ -1592,7 +1615,7 @@ pub mod jit {
 
     #[cfg(windows)]
     unsafe extern "system" fn windows_veh_handler(ep: *const ExceptionPointers) -> i32 {
-        let c = ACTIVE_CRASH_CTX.with(|cell| cell.get());
+        let c = load_active_crash_ctx();
         if c.trampoline.is_none() || ep.is_null() {
             return 0; // EXCEPTION_CONTINUE_SEARCH
         }
@@ -1645,7 +1668,7 @@ pub mod jit {
 
     #[cfg(target_os = "macos")]
     unsafe extern "C" fn macos_sig_handler(sig: i32, _info: *const u8, uctx: *const u8) {
-        let c = ACTIVE_CRASH_CTX.with(|cell| cell.get());
+        let c = load_active_crash_ctx();
         let mut pc: usize = 0;
         if !uctx.is_null() {
             // 64-bit Darwin ucontext_t: uc_mcontext pointer is at byte offset 48.
@@ -3349,6 +3372,14 @@ pub fn patch_pe_subsystem(pe: &mut [u8], subsystem: u16) {
     }
 }
 
+/// Compact function symbol entry embedded in `neort_stub` bundles for crash reporting.
+pub struct StubSym<'a> {
+    pub fn_off: u32,
+    pub line: u32,
+    pub name: &'a str,
+    pub file: &'a str,
+}
+
 /// Bundles a compiled `LinkedProgram` onto a pre-built `neort_stub` executable
 /// with zero external linker invocation.
 pub fn emit_stub_bundle(
@@ -3357,6 +3388,7 @@ pub fn emit_stub_bundle(
     out_path: &std::path::Path,
     subsystem: u16,
     load_libs: &[String],
+    syms: &[StubSym<'_>],
 ) -> Result<usize, String> {
     let mut out = std::fs::read(stub_path)
         .map_err(|e| format!("failed to read runtime stub `{}`: {e}", stub_path.display()))?;
@@ -3371,6 +3403,25 @@ pub fn emit_stub_bundle(
         .map_err(|_| "import count exceeds u32".to_string())?;
     let lib_count = u32::try_from(load_libs.len())
         .map_err(|_| "loaded library count exceeds u32".to_string())?;
+    let sym_count = u32::try_from(syms.len())
+        .map_err(|_| "symbol count exceeds u32".to_string())?;
+
+    let mut extra_cap = prog.code.len() + 32 + syms.len() * 20;
+    for lib in load_libs {
+        extra_cap += 2 + lib.len();
+    }
+    for imp in &prog.imports {
+        if !imp.is_data {
+            extra_cap += 6 + imp.name.len();
+        }
+    }
+    for rel in &prog.data_got_relocs {
+        extra_cap += 6 + prog.imports[rel.import_idx].name.len();
+    }
+    for s in syms {
+        extra_cap += s.name.len().min(u16::MAX as usize) + s.file.len().min(u16::MAX as usize);
+    }
+    out.reserve(extra_cap);
 
     out.extend_from_slice(&prog.code);
     for lib in load_libs {
@@ -3407,13 +3458,35 @@ pub fn emit_stub_bundle(
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(name_bytes);
     }
+    let mut str_off = 0u32;
+    for s in syms {
+        let nlen = s.name.len().min(u16::MAX as usize) as u16;
+        let flen = s.file.len().min(u16::MAX as usize) as u16;
+        let name_off = str_off;
+        str_off = str_off.wrapping_add(nlen as u32);
+        let file_off = str_off;
+        str_off = str_off.wrapping_add(flen as u32);
+        out.extend_from_slice(&s.fn_off.to_le_bytes());
+        out.extend_from_slice(&s.line.to_le_bytes());
+        out.extend_from_slice(&name_off.to_le_bytes());
+        out.extend_from_slice(&file_off.to_le_bytes());
+        out.extend_from_slice(&nlen.to_le_bytes());
+        out.extend_from_slice(&flen.to_le_bytes());
+    }
+    for s in syms {
+        let nb = s.name.as_bytes();
+        let fb = s.file.as_bytes();
+        out.extend_from_slice(&nb[..nb.len().min(u16::MAX as usize)]);
+        out.extend_from_slice(&fb[..fb.len().min(u16::MAX as usize)]);
+    }
 
     out.extend_from_slice(&payload_off.to_le_bytes());
     out.extend_from_slice(&code_len.to_le_bytes());
     out.extend_from_slice(&entry_off.to_le_bytes());
     out.extend_from_slice(&import_count.to_le_bytes());
     out.extend_from_slice(&lib_count.to_le_bytes());
-    out.extend_from_slice(b"NEO2");
+    out.extend_from_slice(&sym_count.to_le_bytes());
+    out.extend_from_slice(b"NEO3");
 
     std::fs::write(out_path, &out)
         .map_err(|e| format!("error writing `{}`: {e}", out_path.display()))?;

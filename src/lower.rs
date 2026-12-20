@@ -374,6 +374,25 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
                 .push_inst(lowerer.cur_bb, IrType::I32, Op::ConstInt(0));
             let r = lowerer.ir.push_args(&[zero]);
             lowerer.ir.set_term(lowerer.cur_bb, Term::Ret(r));
+        } else if lowerer.ir.ret_types.len() > 1 {
+            let elem_tys = match &index.type_meta(sig.ret_ty).kind {
+                TypeKind::Tuple(es) => es.as_slice(),
+                _ => &[],
+            };
+            let mut ret_arr = [ValueId::NONE; 4];
+            let ret_count = if let Some(v0) = tail {
+                lowerer.unpack_scalar_tuple_ret(v0, elem_tys, &mut ret_arr)
+            } else {
+                let nret = lowerer.ir.ret_types.len().min(4);
+                for i in 0..nret {
+                    let rt = lowerer.ir.ret_types[i];
+                    ret_arr[i] = lowerer.ir.push_inst(lowerer.cur_bb, rt, Op::ConstInt(0));
+                }
+                nret
+            };
+            lowerer.emit_cleanups_to(0);
+            let r = lowerer.ir.push_args(&ret_arr[..ret_count]);
+            lowerer.ir.set_term(lowerer.cur_bb, Term::Ret(r));
         } else {
             let v = tail.unwrap_or_else(|| {
                 let rt = lowerer.ir.ret_types[0];
@@ -499,6 +518,55 @@ struct Lowerer<'a, I: SymInterner> {
 }
 
 impl<'a, I: SymInterner> Lowerer<'a, I> {
+    fn unpack_scalar_tuple_ret(
+        &mut self,
+        v0: ValueId,
+        elem_tys: &[TypeId],
+        ret_arr: &mut [ValueId; 4],
+    ) -> usize {
+        let br = self.ir.blocks[self.cur_bb.0 as usize].insts_range();
+        let is_reg_call = self.ir.insts[br].last().is_some_and(|inst| {
+            inst.dst == v0 && matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. })
+        });
+        let mut ret_count = 0usize;
+        if is_reg_call {
+            ret_arr[0] = v0;
+            ret_count = 1;
+            for (k, &et) in elem_tys.iter().enumerate().skip(1).take(3) {
+                ret_arr[ret_count] =
+                    self.ir
+                        .push_inst(self.cur_bb, self.scalar_ty(et), Op::CallRet(k as u8));
+                ret_count += 1;
+            }
+            for i in 0..ret_count {
+                if let Some(&et) = elem_tys.get(i) {
+                    ret_arr[i] = self.coerce_value(ret_arr[i], et);
+                }
+            }
+        } else {
+            let mut off = 0u32;
+            for (i, &et) in elem_tys.iter().take(4).enumerate() {
+                let (em_align, em_size) = {
+                    let em = self.tmeta(et);
+                    (em.align, em.size)
+                };
+                off = align_up(off, em_align);
+                let ir_ty = self.ir.ret_types[i];
+                ret_arr[ret_count] = self.ir.push_inst(
+                    self.cur_bb,
+                    ir_ty,
+                    Op::Load {
+                        ptr: v0,
+                        offset: off as i32,
+                    },
+                );
+                ret_count += 1;
+                off += em_size;
+            }
+        }
+        ret_count
+    }
+
     fn emit_bounds_trap_block(&mut self, has_vals: bool) -> BlockId {
         let bb = if has_vals {
             self.ir.create_block(&[IrType::I64, IrType::I64])
@@ -2396,11 +2464,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 } else if vlen == 1 {
                     let e0 = self.ast.expr_ids[vstart];
                     if self.ir.ret_types.len() > 1 {
-                        let elem_tys: Vec<TypeId> = match &self.index.type_meta(sig.ret_ty).kind {
-                            TypeKind::Tuple(es) => es.clone(),
-                            _ => Vec::new(),
+                        let elem_tys = match &self.index.type_meta(sig.ret_ty).kind {
+                            TypeKind::Tuple(es) => es.as_slice(),
+                            _ => &[],
                         };
-                        if let ExprKind::Tuple(elems) = self.ast.expr(e0).kind {
+                        let mut inner_e = e0;
+                        while let ExprKind::Paren(inner) = self.ast.expr(inner_e).kind {
+                            inner_e = inner;
+                        }
+                        if let ExprKind::Tuple(elems) = self.ast.expr(inner_e).kind {
                             let estart = elems.start as usize;
                             let elen = (elems.len as usize).min(4);
                             for i in 0..elen {
@@ -2414,27 +2486,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 ret_count += 1;
                             }
                         } else {
-                            let ptr = self.lower_expr(e0);
-                            let mut off = 0u32;
-                            for (i, &et) in elem_tys.iter().take(4).enumerate() {
-                                let (em_align, em_size) = {
-                                    let em = self.tmeta(et);
-                                    (em.align, em.size)
-                                };
-                                off = align_up(off, em_align);
-                                let ir_ty = self.ir.ret_types[i];
-                                let v = self.ir.push_inst(
-                                    self.cur_bb,
-                                    ir_ty,
-                                    Op::Load {
-                                        ptr,
-                                        offset: off as i32,
-                                    },
-                                );
-                                ret_arr[ret_count] = v;
-                                ret_count += 1;
-                                off += em_size;
-                            }
+                            let v0 = self.lower_expr(inner_e);
+                            ret_count = self.unpack_scalar_tuple_ret(v0, elem_tys, &mut ret_arr);
                         }
                     } else {
                         let v = self.lower_expr(e0);

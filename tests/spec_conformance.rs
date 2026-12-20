@@ -7697,6 +7697,28 @@ fn main() -> i32:
         "mem.borrow.call-scoped",
     );
 
+    // Negative 20b: storing a borrowed `str` parameter into a `mut` parameter field escapes borrow
+    expect_error_rule(
+        "struct Holder:\n    s: str = \"\"\nfn stash(mut h: Holder, txt: str):\n    h.s = txt\nfn main():\n    return\n",
+        "mem.borrow.origin",
+    );
+
+    // Negative 20c: pushing a borrowed `str` (or struct with `str`) into a `mut` parameter's Vec/Table escapes borrow
+    expect_error_rule(
+        "struct Cmd:\n    txt: str = \"\"\nstruct UiLike:\n    cmds: Table[Cmd]\nfn push_cmd(mut u: UiLike, txt: str):\n    _ = u.cmds.push(Cmd(txt: txt))\nfn main():\n    return\n",
+        "mem.borrow.origin",
+    );
+    expect_error_rule(
+        "fn push_str(mut out: Vec[str], txt: str):\n    out.push(txt)\nfn main():\n    return\n",
+        "mem.borrow.origin",
+    );
+
+    // Negative 20d: pushing an inner-scope borrow into an outer `Vec[str]`
+    expect_error_rule(
+        "fn main() -> u64:\n    mut out = Vec[str]()\n    if true:\n        s = String.from(\"hi\")\n        out.push(s.as_str())\n    return out.len()\n",
+        "mem.borrow.origin",
+    );
+
     // Negative 21: >16 arguments aliasing is still caught (no 16-slot cap)
     expect_error_rule(
         "fn f18(a0: [i32], a1: [i32], a2: [i32], a3: [i32], a4: [i32], a5: [i32], a6: [i32], a7: [i32], a8: [i32], a9: [i32], a10: [i32], a11: [i32], a12: [i32], a13: [i32], a14: [i32], a15: [i32], mut m1: mut [i32], mut m2: mut [i32]):\n    m1[0] = m2[0]\nfn main():\n    mut d = Vec[i32]()\n    mut v = Vec[i32]()\n    v.push(1)\n    f18(d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, d, v, v)\n",
@@ -8510,6 +8532,61 @@ fn main() -> i32:
         err2.render()
     );
 }
+
+#[test]
+fn test_direct_return_scalar_tuple_call() {
+    let src = r#"
+fn maybe_path(ok: bool) -> Option[String]:
+    if ok:
+        return Option.Some(String.from("test1.dawn"))
+    return Option.None
+
+fn inner_pair(path: str, cur: u64) -> (bool, u64):
+    if path.len() > 0:
+        return (true, cur + path.len())
+    return (false, cur)
+
+fn forward_pair(ok: bool, cur: u64) -> (bool, u64):
+    if maybe_path(ok) is Some(picked):
+        return inner_pair(picked.as_str(), cur)
+    return (false, cur)
+
+fn forward_pair_paren(cur: u64) -> (bool, u64):
+    return (inner_pair("abc", cur))
+
+fn inner_triple(x: i64) -> (bool, i64, f64):
+    return (x > 0, x * 2, (x as f64) + 0.5)
+
+fn forward_triple(x: i64) -> (bool, i64, f64):
+    return inner_triple(x)
+
+fn inner_quad(a: i32) -> (i32, u64, f32, bool):
+    return (a + 1, (a as u64) * 10, (a as f32) * 2.0, a % 2 == 0)
+
+fn forward_quad(a: i32) -> (i32, u64, f32, bool):
+    return inner_quad(a)
+
+fn main() -> i32:
+    ok1, v1 = forward_pair(true, 5)
+    if !ok1 || v1 != 15:
+        return 1
+    ok2, v2 = forward_pair(false, 9)
+    if ok2 || v2 != 9:
+        return 2
+    ok3, v3 = forward_pair_paren(7)
+    if !ok3 || v3 != 10:
+        return 3
+    t0, t1, t2 = forward_triple(4)
+    if !t0 || t1 != 8 || t2 < 4.4 || t2 > 4.6:
+        return 4
+    q0, q1, q2, q3 = forward_quad(6)
+    if q0 != 7 || q1 != 60 || q2 < 11.5 || q2 > 12.5 || !q3:
+        return 5
+    return 0
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+}
+
 
 
 
