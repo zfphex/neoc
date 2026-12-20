@@ -496,7 +496,7 @@ pub fn compile_source_parallel_jit(
     opts: CompileOptions,
 ) -> Result<CompiledJitProgram, CompileError> {
     let (index, chunks, total_spills, pass1_scan, pass1_sema, pass15_codegen, p15_sub, mut diags) =
-        compile_parallel_chunks(src, opts)
+        compile_parallel_chunks("<input>", src, opts)
             .map_err(|d| CompileError::from_source("<input>", src, d))?;
     let t_link = Instant::now();
     let num_fns = index.fns.len();
@@ -532,7 +532,7 @@ pub fn compile_source_parallel(
     opts: CompileOptions,
 ) -> Result<CompiledProgram, CompileError> {
     let (index, chunks, total_spills, pass1_scan, pass1_sema, pass15_codegen, p15_sub, mut diags) =
-        compile_parallel_chunks(src, opts).map_err(|d| CompileError::from_source(name, src, d))?;
+        compile_parallel_chunks(name, src, opts).map_err(|d| CompileError::from_source(name, src, d))?;
 
     // --- Linear Link ---
     let t_link = Instant::now();
@@ -573,6 +573,7 @@ pub fn compile_source_parallel(
 
 #[allow(clippy::type_complexity)]
 fn compile_parallel_chunks(
+    name: &str,
     src: &str,
     opts: CompileOptions,
 ) -> Result<
@@ -638,6 +639,7 @@ fn compile_parallel_chunks(
     // --- Pass 1 Sema: Immutable ProgramIndex (TypeMeta + FnSigs) ---
     let t_sema = Instant::now();
     let mut index = ProgramIndex::new(master_interner, opts.profile, opts.target_simd_bytes);
+    index.file_names.push(name.to_string());
     index.register_items(src, &all_items, &mut diags);
     drop(all_items); // Release Pass 1 header AST immediately to keep Peak RSS low!
     if !diags.has_errors() && index.has_gpu_fns {
@@ -1040,6 +1042,7 @@ fn compile_source_single(
 
     let t_sema = Instant::now();
     let mut index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
+    index.file_names.push(name.to_string());
     index.register_items(src, &items, &mut diags);
     if !diags.has_errors() && index.has_gpu_fns {
         crate::gpu_msl::compile_all_gpu_shaders(&mut index, src, &mut diags);
@@ -1881,6 +1884,7 @@ fn compile_multi_files(
     mut diags: DiagBag,
 ) -> Result<CompiledProgram, CompileError> {
     let file_srcs: Vec<&str> = file_srcs_owned.iter().map(|s| s.as_str()).collect();
+    index.file_names = sources.files().iter().map(|f| f.name.clone()).collect();
     index.std_files = sources
         .files()
         .iter()

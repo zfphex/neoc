@@ -1902,9 +1902,35 @@ pub extern "C" fn rt_print_space() {
     emit_print(format_args!(" "));
 }
 
+fn trap_runtime(code: &str, loc: &str, detail: &str) -> ! {
+    use std::io::IsTerminal;
+    let plain = if loc.is_empty() {
+        format!("error[{code}]: {detail}")
+    } else {
+        format!("error[{code}]: {detail}\n  --> {loc}")
+    };
+    let jmp = TEST_JMP_BUF.with(|c| c.get());
+    if !jmp.is_null() {
+        fail_active_test_or_panic(plain);
+    }
+    let use_color = std::io::stderr().is_terminal() && std::env::var_os("NO_COLOR").is_none();
+    if use_color {
+        if loc.is_empty() {
+            eprintln!("\x1b[1;31merror[{code}]\x1b[0m\x1b[1m: {detail}\x1b[0m");
+        } else {
+            eprintln!(
+                "\x1b[1;31merror[{code}]\x1b[0m\x1b[1m: {detail}\x1b[0m\n  \x1b[1;34m-->\x1b[0m {loc}"
+            );
+        }
+    } else {
+        eprintln!("{plain}");
+    }
+    std::process::exit(1);
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_bounds() -> ! {
-    fail_active_test_or_panic("neolang runtime trap: index out of bounds".to_string());
+    trap_runtime("runtime.bounds", "", "index out of bounds");
 }
 
 #[unsafe(no_mangle)]
@@ -1920,29 +1946,22 @@ pub extern "C" fn rt_trap_bounds_at(
     } else {
         ""
     };
-    let msg = match (!loc.is_empty(), len >= 0) {
-        (true, true) => {
-            format!("neolang runtime trap [{loc}]: index out of bounds (index {idx}, len {len})")
-        }
-        (true, false) => format!("neolang runtime trap [{loc}]: index out of bounds"),
-        (false, true) => {
-            format!("neolang runtime trap: index out of bounds (index {idx}, len {len})")
-        }
-        (false, false) => "neolang runtime trap: index out of bounds".to_string(),
+    let detail = if len >= 0 {
+        format!("index out of bounds: the len is {len} but the index is {idx}")
+    } else {
+        "index out of bounds".to_string()
     };
-    fail_active_test_or_panic(msg);
+    trap_runtime("runtime.bounds", loc, &detail);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_div_zero() -> ! {
-    fail_active_test_or_panic(
-        "neolang runtime trap: integer division or modulo by zero".to_string(),
-    );
+    trap_runtime("runtime.div_zero", "", "integer division or modulo by zero");
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_overflow() -> ! {
-    fail_active_test_or_panic("neolang runtime trap: integer arithmetic overflow".to_string());
+    trap_runtime("runtime.overflow", "", "integer arithmetic overflow");
 }
 
 // ---------------------------------------------------------------------------

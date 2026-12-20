@@ -10094,7 +10094,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let prefix = &self.full_src[..start];
         let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
         let col = prefix.rfind('\n').map(|p| start - p).unwrap_or(start + 1);
-        format!("line {line}:{col}")
+        if let Some(name) = self.index.file_names.get(span.file.0 as usize)
+            && !name.is_empty()
+        {
+            format!("{name}:{line}:{col}")
+        } else {
+            format!("line {line}:{col}")
+        }
     }
 
     fn emit_debug_expr(&mut self, expr: ExprId, call_span: Span) -> ValueId {
