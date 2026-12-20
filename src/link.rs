@@ -356,6 +356,11 @@ impl CodeBuf {
     }
 
     #[inline]
+    pub fn relocs_mut(&mut self) -> &mut [Reloc] {
+        &mut self.relocs
+    }
+
+    #[inline]
     pub fn emit_u8(&mut self, b: u8) {
         self.bytes.push(b);
     }
