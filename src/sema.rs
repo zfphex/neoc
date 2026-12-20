@@ -12811,7 +12811,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     && self.is_untyped_float_lit(lhs)
                 {
                     lt = self.check_expr(lhs, Some(TypeId::F32));
-                } else if expected.is_none() && rt.is_float() && self.is_untyped_int_lit(lhs) {
+                } else if expected.is_none()
+                    && (rt.is_float() || (rt.is_int() && lt != rt))
+                    && self.is_untyped_int_lit(lhs)
+                {
                     lt = self.check_expr(lhs, Some(rt));
                 }
                 // Re-type untyped literal on RHS for `@simd` scalar broadcast (`v * 2.0`, `v + 1.0`).
@@ -18319,11 +18322,32 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
         if let Some(then_moves) = then_moves_opt {
-            // Merge move states (`mem.own.drop-flags`): moved on one path -> `MaybeMoved` + drop flag!
-            for i in 0..then_moves.len().min(self.move_states.len()) {
-                if then_moves[i] != self.move_states[i] {
-                    self.move_states[i] = MoveState::MaybeMoved;
-                    self.out.locals[i].needs_drop_flag = true;
+            let then_diverges = tt == TypeId::NEVER || self.block_diverges(then_stmts);
+            let else_diverges = else_stmts.len > 0
+                && (et == TypeId::NEVER || self.block_diverges(else_stmts));
+            if then_diverges && !else_diverges {
+                // `then` never reaches the join point; keep `else`/fallthrough move states.
+                // Still arm drop flags if a diverging path (e.g. `break`) moved an outer local.
+                for i in 0..then_moves.len().min(self.move_states.len()) {
+                    if then_moves[i] != self.move_states[i] {
+                        self.out.locals[i].needs_drop_flag = true;
+                    }
+                }
+            } else if else_diverges && !then_diverges {
+                // `else` never reaches the join point; restore `then` move states.
+                for i in 0..then_moves.len().min(self.move_states.len()) {
+                    if then_moves[i] != self.move_states[i] {
+                        self.out.locals[i].needs_drop_flag = true;
+                    }
+                    self.move_states[i] = then_moves[i];
+                }
+            } else {
+                // Merge move states (`mem.own.drop-flags`): moved on one path -> `MaybeMoved` + drop flag!
+                for i in 0..then_moves.len().min(self.move_states.len()) {
+                    if then_moves[i] != self.move_states[i] {
+                        self.move_states[i] = MoveState::MaybeMoved;
+                        self.out.locals[i].needs_drop_flag = true;
+                    }
                 }
             }
         }

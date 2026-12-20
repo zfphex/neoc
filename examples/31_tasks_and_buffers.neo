@@ -24,7 +24,7 @@ fn main() -> i32:
     assert(t1.join() + t2.join() == 50)
 
     (tx, rx) = RingBuffer[i32](cap: 8)
-    tp = spawn produce_ring(own tx)
+    tp = spawn produce_ring(tx)
     tp.join()
 
     mut total: i32 = 0
@@ -36,7 +36,7 @@ fn main() -> i32:
     (writer, reader) = TripleBuffer[Vec[i32]]()
     ready = Atomic[u32](0)
     ready_bg = ready.share()
-    tf = spawn produce_frame(own writer, own ready_bg)
+    tf = spawn produce_frame(writer, ready_bg)
     ready.wait(0)
     assert(reader.swap())
 

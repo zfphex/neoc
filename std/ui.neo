@@ -39,6 +39,7 @@ enum FlowDirection:
     Right
     Up
     Left
+    Overlay
 
 enum Align:
     Start
@@ -417,6 +418,8 @@ struct TextInputStyle:
     fg: u32 = 0xFFEDE9E5
     placeholder_fg: u32 = 0xFF7A7A86
     caret: u32 = 0xFFEDE9E5
+    selection: u32 = 0x665B9BFF
+    select_all: bool = false
 
 struct PaintProps:
     bg: u32 = 0
@@ -595,6 +598,11 @@ struct Ui:
     font_attempted: bool = false
     debug_damage: bool = false
     font_config: FontConfig = FontConfig(..default)
+    ti_focus_key: u64 = 0
+    ti_caret: u64 = 0
+    ti_anchor: u64 = 0
+    ti_dragging: bool = false
+    ti_seen_frame: bool = false
 
 fn apply_font_config(mut ui: Ui):
     ui.font_renderer.subpixel_mode = ui.font_config.subpixel_layout as i32
@@ -1402,7 +1410,9 @@ fn Ui.current_frame_bounds(ui: Ui) -> Rect:
         inner_y = f.y + f.pt
         inner_w = max(0, base_w - f.pl - f.pr)
         inner_h = max(0, base_h - f.pt - f.pb)
-        if f.flow == FlowDirection.Down:
+        if f.flow == FlowDirection.Overlay:
+            return Rect(inner_x, inner_y, inner_w, inner_h)
+        else if f.flow == FlowDirection.Down:
             rem_h = max(0, (inner_y + inner_h) - f.cursor_y)
             return Rect(inner_x, f.cursor_y, inner_w, rem_h)
         else if f.flow == FlowDirection.Right:
@@ -1433,7 +1443,10 @@ fn advance_frame(mut ui: Ui, w: i32, h: i32, extra: i32):
     if ui.depth <= 0:
         return
     with mut ui.frames[ui.depth - 1] as f:
-        if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
+        if f.flow == FlowDirection.Overlay:
+            f.max_child_w = max(f.max_child_w, w)
+            f.max_child_h = max(f.max_child_h, h)
+        else if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
             step = h + extra
             f.cursor_y += select(f.flow == FlowDirection.Down, step, -step)
             f.max_child_w = max(f.max_child_w, w)
@@ -1476,7 +1489,26 @@ fn place_item(
         inner_h = max(0, base_h - f.pt - f.pb)
         f_gap = f.gap
 
-        if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
+        if f.flow == FlowDirection.Overlay:
+            cw = resolve_dim(req_w, fill_w, inner_w, intrinsic_w)
+            ch = resolve_dim(req_h, fill_h, inner_h, intrinsic_h)
+            off_x: i32 = if f.w > 0:
+                match anchor_x(f.align):
+                    Align.Center: max(0, (inner_w - cw) / 2)
+                    Align.End: max(0, inner_w - cw)
+                    _: 0
+            else:
+                0
+            off_y: i32 = if f.h > 0:
+                match anchor_y(f.align):
+                    Align.Center: max(0, (inner_h - ch) / 2)
+                    Align.End: max(0, inner_h - ch)
+                    _: 0
+            else:
+                0
+            rx = select(explicit_x != 0, explicit_x, inner_x + off_x)
+            ry = select(explicit_y != 0, explicit_y, inner_y + off_y)
+        else if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
             rem_h = select(
                 f.flow == FlowDirection.Down,
                 max(0, (inner_y + inner_h) - f.cursor_y),
@@ -1589,7 +1621,8 @@ fn ui_pop(mut ui: Ui):
     f_mch = ui.frames[d].max_child_h
 
     is_vert = f_flow == FlowDirection.Down || f_flow == FlowDirection.Up
-    fitted_w = select(!is_vert && f_mcw > f_gap && f_gap > 0, f_mcw - f_gap, f_mcw)
+    is_horiz = f_flow == FlowDirection.Right || f_flow == FlowDirection.Left
+    fitted_w = select(is_horiz && f_mcw > f_gap && f_gap > 0, f_mcw - f_gap, f_mcw)
     fitted_h = select(is_vert && f_mch > f_gap && f_gap > 0, f_mch - f_gap, f_mch)
 
     final_w = select(f_w > 0, f_w, fitted_w + f_pl + f_pr)
@@ -1600,7 +1633,7 @@ fn ui_pop(mut ui: Ui):
     paint_x1 = f_x + final_w + f_mr
     paint_y1 = f_y + final_h + f_mb
 
-    if !is_vert && f_h == 0 && anchor_y(ui.frames[d].align) == Align.Center:
+    if is_horiz && f_h == 0 && anchor_y(ui.frames[d].align) == Align.Center:
         center_row_primitives(
             ui,
             ui.frames[d].r_start,
@@ -1787,6 +1820,11 @@ fn push_container(
         ..default
     )
     ui.depth += 1
+
+@requires(with)
+fn Ui.box(mut ui: Ui):
+    set ..FlowStyle as style
+    push_container(ui, FlowDirection.Overlay, style, true, false, 0, -1)
 
 @requires(with)
 fn Ui.flow_down(mut ui: Ui):
@@ -2443,6 +2481,59 @@ fn Ui.circle(mut ui: Ui) -> State:
     push_circle(ui, (b.x as f32) + (b.w as f32) * 0.5, (b.y as f32) + (b.h as f32) * 0.5, rad, col)
     return st
 
+@inline
+fn ti_is_word(c: u8) -> bool:
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80
+
+fn ti_prev_cp(s: str, pos: u64) -> u64:
+    if pos == 0:
+        return 0
+    mut p = min(pos, s.len()) - 1
+    loop p > 0 && (s[p] & 0xC0) == 0x80:
+        p -= 1
+    return p
+
+fn ti_next_cp(s: str, pos: u64) -> u64:
+    n = s.len()
+    if pos >= n:
+        return n
+    mut p = pos + 1
+    loop p < n && (s[p] & 0xC0) == 0x80:
+        p += 1
+    return p
+
+fn ti_prev_word(s: str, pos: u64) -> u64:
+    mut p = min(pos, s.len())
+    loop p > 0 && !ti_is_word(s[ti_prev_cp(s, p)]):
+        p = ti_prev_cp(s, p)
+    loop p > 0 && ti_is_word(s[ti_prev_cp(s, p)]):
+        p = ti_prev_cp(s, p)
+    return p
+
+fn ti_next_word(s: str, pos: u64) -> u64:
+    n = s.len()
+    mut p = min(pos, n)
+    loop p < n && ti_is_word(s[p]):
+        p = ti_next_cp(s, p)
+    loop p < n && !ti_is_word(s[p]):
+        p = ti_next_cp(s, p)
+    return p
+
+fn ti_hit_offset(mut ui: Ui, s: str, rel_x: f32, eff_px: f32) -> u64:
+    if rel_x <= 0.0 || s.len() == 0:
+        return 0
+    mut p: u64 = 0
+    mut prev_w: f32 = 0.0
+    loop p < s.len():
+        np = ti_next_cp(s, p)
+        sub = s[(0 as u64)..np]
+        w = measure_text_width_h(ui, sub, eff_px, sub.hash())
+        if rel_x < (prev_w + w) * 0.5:
+            return p
+        prev_w = w
+        p = np
+    return s.len()
+
 fn Ui.text_input(
     mut ui: Ui,
     mut buf: String,
@@ -2467,29 +2558,6 @@ fn Ui.text_input(
     else if ui.mouse_pressed && !st.hovered:
         is_focused = false
 
-    mut changed = false
-    mut submitted = false
-    mut cancelled = false
-    if is_focused && ui.window.handle != (0 as Ptr[u8]):
-        chars = ui.window.typed_chars()
-        clen = chars.len() as i32
-        loop i in 0..clen:
-            buf.push_char(chars[i as u64])
-            changed = true
-        if ui.window.is_key_pressed(KeyCode.Backspace):
-            if buf.pop_char():
-                changed = true
-        if ui.window.is_key_pressed(KeyCode.Enter):
-            submitted = true
-        if ui.window.is_key_pressed(KeyCode.Escape):
-            is_focused = false
-            cancelled = true
-
-    bg = select(st.hovered && !is_focused && color_alpha(style.hover) > 0, style.hover, style.bg)
-    bcol = select(is_focused && color_alpha(style.focus_border) > 0, style.focus_border, style.border)
-    bt = select(color_alpha(bcol) > 0, style.border_thickness as f32, 0.0)
-    push_rect(ui, b.x as f32, b.y as f32, b.w as f32, b.h as f32, bg, style.rad as f32, bt, bcol, style.border_sides, style.depth)
-
     eff_px = select(style.font_size > 0.0, style.font_size, ui.font_config.base_size)
     if !ui.font_attempted:
         _ = ui.load_system_font()
@@ -2500,22 +2568,228 @@ fn Ui.text_input(
         w: max(0, b.w - style.padlr * 2),
         h: b.h,
     )
-    tx = inner_b.x as f32
+
+    mut changed = false
+    mut submitted = false
+    mut cancelled = false
+    focus_key = (((b.x as u64) & 0xFFFF) << 32) | (((b.y as u64) & 0xFFFF) << 16) | ((b.w as u64) & 0xFFFF) | 1
+
+    if is_focused:
+        ui.ti_seen_frame = true
+        if ui.ti_focus_key != focus_key:
+            ui.ti_focus_key = focus_key
+            ui.ti_caret = buf.len()
+            ui.ti_anchor = select(style.select_all, 0 as u64, buf.len())
+            ui.ti_dragging = false
+        if ui.ti_caret > buf.len():
+            ui.ti_caret = buf.len()
+        if ui.ti_anchor > buf.len():
+            ui.ti_anchor = buf.len()
+
+        if ui.window.handle != (0 as Ptr[u8]):
+            ctrl = ui.window.is_key_down(KeyCode.Control)
+            shift = ui.window.is_key_down(KeyCode.Shift)
+
+            # Compute current scroll for accurate mouse hit-testing
+            mut pre_cx: f32 = 0.0
+            if ui.ti_caret > 0 && buf.len() > 0:
+                with buf.as_str() as bs0:
+                    sub0 = bs0[(0 as u64)..ui.ti_caret]
+                    pre_cx = measure_text_width_h(ui, sub0, eff_px, sub0.hash())
+            pre_scroll = max(0.0, pre_cx - (inner_b.w as f32) + 2.0)
+
+            # Mouse caret placement, double-click word select, drag select
+            if st.double_clicked && buf.len() > 0:
+                mut hit_p: u64 = 0
+                with buf.as_str() as bsm:
+                    hit_p = ti_hit_offset(ui, bsm, (ui.mouse_x - (inner_b.x as f32)) + pre_scroll, eff_px)
+                    mut lo = hit_p
+                    mut hi = hit_p
+                    if hit_p < bsm.len() && ti_is_word(bsm[hit_p]):
+                        loop lo > 0 && ti_is_word(bsm[ti_prev_cp(bsm, lo)]):
+                            lo = ti_prev_cp(bsm, lo)
+                        loop hi < bsm.len() && ti_is_word(bsm[hi]):
+                            hi = ti_next_cp(bsm, hi)
+                    else:
+                        lo = 0
+                        hi = bsm.len()
+                    ui.ti_anchor = lo
+                    ui.ti_caret = hi
+                ui.ti_dragging = false
+            else if st.clicked:
+                mut hit_p: u64 = 0
+                with buf.as_str() as bsm:
+                    hit_p = ti_hit_offset(ui, bsm, (ui.mouse_x - (inner_b.x as f32)) + pre_scroll, eff_px)
+                ui.ti_caret = hit_p
+                if !shift:
+                    ui.ti_anchor = hit_p
+                ui.ti_dragging = true
+            else if ui.ti_dragging && ui.mouse_down:
+                mut hit_p: u64 = 0
+                with buf.as_str() as bsm:
+                    hit_p = ti_hit_offset(ui, bsm, (ui.mouse_x - (inner_b.x as f32)) + pre_scroll, eff_px)
+                ui.ti_caret = hit_p
+            else if !ui.mouse_down:
+                ui.ti_dragging = false
+
+            # Keyboard shortcuts: Ctrl+A, navigation, word jump, Backspace/Delete
+            if ctrl && ui.window.is_key_pressed(KeyCode.A):
+                ui.ti_anchor = 0
+                ui.ti_caret = buf.len()
+
+            if ui.window.is_key_pressed(KeyCode.Left):
+                if !shift && ui.ti_caret != ui.ti_anchor:
+                    ui.ti_caret = min(ui.ti_caret, ui.ti_anchor)
+                    ui.ti_anchor = ui.ti_caret
+                else:
+                    with buf.as_str() as bsl:
+                        ui.ti_caret = select(ctrl, ti_prev_word(bsl, ui.ti_caret), ti_prev_cp(bsl, ui.ti_caret))
+                    if !shift:
+                        ui.ti_anchor = ui.ti_caret
+
+            if ui.window.is_key_pressed(KeyCode.Right):
+                if !shift && ui.ti_caret != ui.ti_anchor:
+                    ui.ti_caret = max(ui.ti_caret, ui.ti_anchor)
+                    ui.ti_anchor = ui.ti_caret
+                else:
+                    with buf.as_str() as bsr:
+                        ui.ti_caret = select(ctrl, ti_next_word(bsr, ui.ti_caret), ti_next_cp(bsr, ui.ti_caret))
+                    if !shift:
+                        ui.ti_anchor = ui.ti_caret
+
+            if ui.window.is_key_pressed(KeyCode.Home):
+                ui.ti_caret = 0
+                if !shift:
+                    ui.ti_anchor = 0
+
+            if ui.window.is_key_pressed(KeyCode.End):
+                ui.ti_caret = buf.len()
+                if !shift:
+                    ui.ti_anchor = buf.len()
+
+            if ui.window.is_key_pressed(KeyCode.Backspace):
+                mut d_lo = min(ui.ti_caret, ui.ti_anchor)
+                mut d_hi = max(ui.ti_caret, ui.ti_anchor)
+                if d_lo == d_hi && ui.ti_caret > 0:
+                    with buf.as_str() as bsb:
+                        d_lo = select(ctrl, ti_prev_word(bsb, ui.ti_caret), ti_prev_cp(bsb, ui.ti_caret))
+                    d_hi = ui.ti_caret
+                if d_hi > d_lo:
+                    mut nb = String.from("")
+                    with buf.as_str() as bsb:
+                        mut i: u64 = 0
+                        loop i < d_lo:
+                            nb.push(bsb[i])
+                            i += 1
+                        mut j = d_hi
+                        loop j < bsb.len():
+                            nb.push(bsb[j])
+                            j += 1
+                    buf = nb
+                    ui.ti_caret = d_lo
+                    ui.ti_anchor = d_lo
+                    changed = true
+
+            if ui.window.is_key_pressed(KeyCode.Delete):
+                mut d_lo = min(ui.ti_caret, ui.ti_anchor)
+                mut d_hi = max(ui.ti_caret, ui.ti_anchor)
+                if d_lo == d_hi && ui.ti_caret < buf.len():
+                    d_lo = ui.ti_caret
+                    with buf.as_str() as bsd:
+                        d_hi = select(ctrl, ti_next_word(bsd, ui.ti_caret), ti_next_cp(bsd, ui.ti_caret))
+                if d_hi > d_lo:
+                    mut nb = String.from("")
+                    with buf.as_str() as bsd:
+                        mut i: u64 = 0
+                        loop i < d_lo:
+                            nb.push(bsd[i])
+                            i += 1
+                        mut j = d_hi
+                        loop j < bsd.len():
+                            nb.push(bsd[j])
+                            j += 1
+                    buf = nb
+                    ui.ti_caret = d_lo
+                    ui.ti_anchor = d_lo
+                    changed = true
+
+            # Typed characters (ignore control codes and Ctrl-modified shortcuts)
+            if !ctrl:
+                chars = ui.window.typed_chars()
+                clen = chars.len() as i32
+                loop ci in 0..clen:
+                    cp = chars[ci as u64]
+                    if cp >= 0x20 && cp != 0x7F:
+                        d_lo = min(ui.ti_caret, ui.ti_anchor)
+                        d_hi = max(ui.ti_caret, ui.ti_anchor)
+                        mut nb = String.from("")
+                        mut new_pos: u64 = 0
+                        with buf.as_str() as bst:
+                            mut i: u64 = 0
+                            loop i < d_lo:
+                                nb.push(bst[i])
+                                i += 1
+                            nb.push_char(cp)
+                            new_pos = nb.len()
+                            mut j = d_hi
+                            loop j < bst.len():
+                                nb.push(bst[j])
+                                j += 1
+                        buf = nb
+                        ui.ti_caret = new_pos
+                        ui.ti_anchor = new_pos
+                        changed = true
+
+            if ui.window.is_key_pressed(KeyCode.Enter):
+                submitted = true
+                ui.ti_focus_key = 0
+                ui.ti_dragging = false
+            if ui.window.is_key_pressed(KeyCode.Escape):
+                is_focused = false
+                cancelled = true
+                ui.ti_focus_key = 0
+                ui.ti_dragging = false
+
+    bg = select(st.hovered && !is_focused && color_alpha(style.hover) > 0, style.hover, style.bg)
+    bcol = select(is_focused && color_alpha(style.focus_border) > 0, style.focus_border, style.border)
+    bt = select(color_alpha(bcol) > 0, style.border_thickness as f32, 0.0)
+    push_rect(ui, b.x as f32, b.y as f32, b.w as f32, b.h as f32, bg, style.rad as f32, bt, bcol, style.border_sides, style.depth)
+
+    mut caret_x: f32 = 0.0
+    if is_focused && ui.ti_caret > 0 && buf.len() > 0:
+        with buf.as_str() as bsc:
+            subc = bsc[(0 as u64)..min(ui.ti_caret, bsc.len())]
+            caret_x = measure_text_width_h(ui, subc, eff_px, subc.hash())
+    scroll_x = select(is_focused, max(0.0, caret_x - (inner_b.w as f32) + 2.0), 0.0)
+    tx = (inner_b.x as f32) - scroll_x
     ty = (b.y as f32) + max(0.0, ((b.h as f32) - lh) * 0.5)
-    mut tw: f32 = 0.0
+    caret_h = max(1, (lh + 0.5) as i32)
+
     with ui.clipped(inner_b):
         if style.depth > 0:
             ui.frames[ui.depth - 1].depth = style.depth
+        if is_focused && ui.ti_caret != ui.ti_anchor && buf.len() > 0:
+            s_lo = min(ui.ti_caret, ui.ti_anchor)
+            s_hi = min(max(ui.ti_caret, ui.ti_anchor), buf.len())
+            mut sx0: f32 = 0.0
+            mut sx1: f32 = 0.0
+            with buf.as_str() as bss:
+                if s_lo > 0:
+                    sub0 = bss[(0 as u64)..s_lo]
+                    sx0 = measure_text_width_h(ui, sub0, eff_px, sub0.hash())
+                sub1 = bss[(0 as u64)..s_hi]
+                sx1 = measure_text_width_h(ui, sub1, eff_px, sub1.hash())
+            if sx1 > sx0:
+                push_rect(ui, tx + sx0, ty, sx1 - sx0, caret_h as f32, style.selection, 2.0, 0.0, 0, BorderSide.All, style.depth)
         if buf.len() > 0:
             s = buf.as_str()
             sh = s.hash()
             tw = measure_text_width_h(ui, s, eff_px, sh)
             push_text_px_wh(ui, tx, ty, s, style.fg, eff_px, tw, sh)
         else if placeholder.len() > 0:
-            push_text_px_wh(ui, tx, ty, placeholder, style.placeholder_fg, eff_px, 0.0, 0)
+            push_text_px_wh(ui, inner_b.x as f32, ty, placeholder, style.placeholder_fg, eff_px, 0.0, 0)
         if is_focused:
-            caret_h = max(1, (lh + 0.5) as i32)
-            push_rect(ui, tx + tw, ty, 1.0, caret_h as f32, style.caret, 0.0, 0.0, 0, BorderSide.All, style.depth)
+            push_rect(ui, tx + caret_x, ty, 1.0, caret_h as f32, style.caret, 0.0, 0.0, 0, BorderSide.All, style.depth)
 
     return TextInputState(
         bounds: b,
@@ -2655,6 +2929,10 @@ fn Ui.draw(mut ui: Ui) -> bool:
         ui.consec_renders += 1
     else:
         ui.consec_renders = 0
+    if !ui.ti_seen_frame:
+        ui.ti_focus_key = 0
+        ui.ti_dragging = false
+    ui.ti_seen_frame = false
     ui.frame_begun = false
     return rendered
 

@@ -13412,13 +13412,73 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.emit_tagged_value(res_ty, 1, call_args[0].expr, err_ty)
             }
             ResolvedCall::Select(sel_ty) => {
-                let cv = self.lower_expr(call_args[0].expr);
-                let av = self.lower_expr(call_args[1].expr);
-                let av = self.coerce_value(av, sel_ty);
-                let bv = self.lower_expr(call_args[2].expr);
-                let bv = self.coerce_value(bv, sel_ty);
                 let s_ir = self.scalar_ty(sel_ty);
-                self.emit_select(cv, av, bv, s_ir)
+                let can_cmov = matches!(
+                    s_ir,
+                    IrType::I8 | IrType::I16 | IrType::I32 | IrType::I64 | IrType::Ptr
+                ) && self.is_speculatable(call_args[1].expr)
+                    && self.is_speculatable(call_args[2].expr);
+                let cv = self.lower_expr(call_args[0].expr);
+                if can_cmov {
+                    let av = self.lower_expr(call_args[1].expr);
+                    let av = self.coerce_value(av, sel_ty);
+                    let bv = self.lower_expr(call_args[2].expr);
+                    let bv = self.coerce_value(bv, sel_ty);
+                    self.emit_select(cv, av, bv, s_ir)
+                } else {
+                    let then_bb = self.ir.create_block(&[]);
+                    let else_bb = self.ir.create_block(&[]);
+                    let join_bb = self.ir.create_block(&[s_ir]);
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::BrIf {
+                            cond: cv,
+                            then_bb,
+                            then_args: ArgRange::EMPTY,
+                            else_bb,
+                            else_args: ArgRange::EMPTY,
+                        },
+                    );
+
+                    self.cur_bb = then_bb;
+                    self.terminated = false;
+                    self.ir.begin_block(then_bb);
+                    let av = self.lower_expr(call_args[1].expr);
+                    let av = self.coerce_value(av, sel_ty);
+                    let then_live = !self.terminated;
+                    if then_live {
+                        let ta = self.ir.push_args(&[av]);
+                        self.ir.set_term(
+                            self.cur_bb,
+                            Term::Br {
+                                target: join_bb,
+                                args: ta,
+                            },
+                        );
+                    }
+
+                    self.cur_bb = else_bb;
+                    self.terminated = false;
+                    self.ir.begin_block(else_bb);
+                    let bv = self.lower_expr(call_args[2].expr);
+                    let bv = self.coerce_value(bv, sel_ty);
+                    let else_live = !self.terminated;
+                    if else_live {
+                        let ea = self.ir.push_args(&[bv]);
+                        self.ir.set_term(
+                            self.cur_bb,
+                            Term::Br {
+                                target: join_bb,
+                                args: ea,
+                            },
+                        );
+                    }
+
+                    self.cur_bb = join_bb;
+                    self.terminated = !(then_live || else_live);
+                    self.ir.begin_block(join_bb);
+                    self.ir.block_param(join_bb, 0)
+                }
             }
             ResolvedCall::PolyMath { op, ty, receiver } => {
                 let mut exprs: Vec<ExprId> = Vec::with_capacity(call_args.len() + 1);
@@ -18598,6 +18658,58 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(offset as i64));
             self.ir
                 .push_inst(self.cur_bb, IrType::Ptr, Op::Add(base_ptr, off_v))
+        }
+    }
+
+    /// Returns true if `expr` is pure and cannot trap (safe to evaluate eagerly for branchless CMOV).
+    fn is_speculatable(&self, expr: ExprId) -> bool {
+        match &self.ast.expr(expr).kind {
+            ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Byte(_)
+            | ExprKind::Str(_)
+            | ExprKind::Ident(_) => true,
+            ExprKind::Paren(inner) | ExprKind::Cast(inner, _, _) => self.is_speculatable(*inner),
+            ExprKind::Field(base, _) => {
+                let bty = self.typed.expr_types[base.0 as usize];
+                !matches!(self.tmeta(bty).kind, TypeKind::Ptr(_)) && self.is_speculatable(*base)
+            }
+            ExprKind::Unary(op, inner) => {
+                let safe_op = match op {
+                    UnOp::Not | UnOp::BitNot => true,
+                    UnOp::Neg => {
+                        let ty = self.typed.expr_types[expr.0 as usize];
+                        ty.is_float() || !self.check_overflow
+                    }
+                };
+                safe_op && self.is_speculatable(*inner)
+            }
+            ExprKind::Binary(op, l, r) => {
+                let ty = self.typed.expr_types[expr.0 as usize];
+                let safe_op = match op {
+                    BinOp::BitAnd
+                    | BinOp::BitOr
+                    | BinOp::BitXor
+                    | BinOp::Eq
+                    | BinOp::Ne
+                    | BinOp::Lt
+                    | BinOp::Le
+                    | BinOp::Gt
+                    | BinOp::Ge
+                    | BinOp::WrappingAdd
+                    | BinOp::WrappingSub
+                    | BinOp::WrappingMul
+                    | BinOp::SaturatingAdd
+                    | BinOp::SaturatingSub
+                    | BinOp::SaturatingMul => true,
+                    BinOp::Add | BinOp::Sub | BinOp::Mul => ty.is_float() || !self.check_overflow,
+                    BinOp::Div => ty.is_float(),
+                    _ => false,
+                };
+                safe_op && self.is_speculatable(*l) && self.is_speculatable(*r)
+            }
+            _ => false,
         }
     }
 

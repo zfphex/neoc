@@ -67,7 +67,7 @@ SpawnExpr :
     order (or returns `void` when `T` is `void`, complementing `parallel:` when the task
     count is dynamic).
   Dropping an unconsumed `Task[T]` automatically cancels/cleans it up. Pre-allocated
-  `Table[T]` and `Vec[T]` buffers MAY be moved into `spawn` by value (`own buf`) and
+  `Table[T]` and `Vec[T]` buffers MAY be moved into `spawn` by value and
   returned inside `Task[T]` upon completion; combined with `try_take()` and `.clear()`,
   multi-frame streaming pipelines circulate a fixed pool of heap buffers with zero
   per-batch allocations.

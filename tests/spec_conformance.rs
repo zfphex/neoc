@@ -1646,7 +1646,7 @@ fn main() -> i32:
     (tx, rx) = RingBuffer[i32](cap: 8)
     sig = Atomic[u32](0)
     sig_bg = sig.share()
-    t_bg = spawn worker(own tx, own sig_bg, 100)
+    t_bg = spawn worker(tx, sig_bg, 100)
     sig.wait(0)
     mut v1: i32 = 0
     mut v2: i32 = 0
@@ -3039,9 +3039,9 @@ fn main() -> i32:
     a1 = acc.share()
     a2 = acc.share()
     a3 = acc.share()
-    tasks.push(spawn add_val(own a1, 10))
-    tasks.push(spawn add_val(own a2, 20))
-    tasks.push(spawn add_val(own a3, 30))
+    tasks.push(spawn add_val(a1, 10))
+    tasks.push(spawn add_val(a2, 20))
+    tasks.push(spawn add_val(a3, 30))
     Task.join_all(tasks)
     return acc.load(Ordering.Acquire)
 "#;
@@ -3069,7 +3069,7 @@ fn main() -> i32:
     done = Atomic[u32](0)
     r_bg = ready.share()
     d_bg = done.share()
-    t = spawn wait_for_cancel(own r_bg, own d_bg)
+    t = spawn wait_for_cancel(r_bg, d_bg)
     ready.wait(0)
     t.cancel()
     done.wait(0)
@@ -6109,7 +6109,7 @@ fn main() -> i32:
     (tx, rx) = RingBuffer[f32](cap: 16)
     done = Atomic[u32](0)
     done_bg = done.share()
-    t = spawn ring_producer(own tx, own done_bg)
+    t = spawn ring_producer(tx, done_bg)
 
     mut total: f32 = 0.0
     mut got: u64 = 0
@@ -6153,7 +6153,7 @@ fn main() -> i32:
     (vw, vr) = TripleBuffer[Vec[i32]]()
     vsig = Atomic[u32](0)
     vsig_bg = vsig.share()
-    tv = spawn vec_producer(own vw, own vsig_bg)
+    tv = spawn vec_producer(vw, vsig_bg)
     vsig.wait(0)
     assert(vr.swap())
     mut vsum: i32 = 0
@@ -6165,7 +6165,7 @@ fn main() -> i32:
     (tw, tr) = TripleBuffer[Table[Item]]()
     tsig = Atomic[u32](0)
     tsig_bg = tsig.share()
-    tt = spawn table_producer(own tw, own tsig_bg)
+    tt = spawn table_producer(tw, tsig_bg)
     tsig.wait(0)
     assert(tr.swap())
     mut tsum: i32 = 0
@@ -6204,7 +6204,7 @@ fn main() -> i32:
     loop b in 1..4:
         match pool.pop():
             Some(buf):
-                tt = spawn fill_table(own buf, b)
+                tt = spawn fill_table(buf, b)
                 loop:
                     match tt.try_take():
                         Some(done_tbl):
@@ -6219,7 +6219,7 @@ fn main() -> i32:
             None:
                 _ = 0
 
-        tv = spawn fill_vec(own vec, b)
+        tv = spawn fill_vec(vec, b)
         vec = tv.join()
         loop i in 0..vec.len():
             total += vec[i]
@@ -7966,7 +7966,7 @@ fn main() -> i32:
     mut v = Vec[i32]()
     v.push(10)
     v.push(20)
-    mut p = Packet(name: String.from("hello"), data: own v, tag: 7)
+    mut p = Packet(name: String.from("hello"), data: v, tag: 7)
 
     # Full destructuring with rename + mut
     Packet(name: label, mut data, tag) = p
@@ -7979,19 +7979,19 @@ fn main() -> i32:
     # Reassigning `p` after destructuring must not clobber `label` or `data`
     mut v2 = Vec[i32]()
     v2.push(99)
-    p = Packet(name: String.from("world!"), data: own v2, tag: 42)
+    p = Packet(name: String.from("world!"), data: v2, tag: 42)
     if label != "hello" || data.len() != 3:
         return 3
 
     # Partial destructuring with `..` drops omitted non-Copy `data` cleanly
     Packet(name: n2, ..) = p
-    if consume_str(own n2) != 6:
+    if consume_str(n2) != 6:
         return 4
 
     # Wildcard field drops omitted non-Copy `name` cleanly
     mut v3 = Vec[i32]()
     v3.push(5)
-    p3 = Packet(name: String.from("drop_me"), data: own v3, tag: 1)
+    p3 = Packet(name: String.from("drop_me"), data: v3, tag: 1)
     Packet(name: _, data: d3, tag: _) = p3
     if d3[0] != 5:
         return 5
@@ -8125,7 +8125,7 @@ fn test_ownership_diagnostic_quality() {
     // 4. Move out of `if opt is Some(v):` suggests `match`.
     let is_err = compile_source(
         "err.neo",
-        "fn take(own s: String):\n    return\nfn main():\n    opt: Option[String] = Option.Some(String.from(\"hi\"))\n    if opt is Some(s):\n        take(own s)\n",
+        "fn take(own s: String):\n    return\nfn main():\n    opt: Option[String] = Option.Some(String.from(\"hi\"))\n    if opt is Some(s):\n        take(s)\n",
         CompileOptions::default(),
     )
     .err()
@@ -8382,7 +8382,7 @@ struct Holder:
 fn mk_holder(n: u64, val: f32) -> (Holder, u64):
     mut v = Vec[f32]()
     v.resize(n, val)
-    return Holder(num: n, v: own v), n
+    return Holder(num: n, v: v), n
 
 fn main() -> i32:
     # 1. Reassign from loop-local variable inside conditional
@@ -8391,7 +8391,7 @@ fn main() -> i32:
     loop i < 4:
         mut c = Vec[f32]()
         c.resize(10 + i, (i as f32) + 1.0)
-        tmp = Holder(num: 10 + i, v: own c)
+        tmp = Holder(num: 10 + i, v: c)
         if true:
             h = tmp
         if h.num != 10 + i || h.v.len() != 10 + i || h.v[0] != (i as f32) + 1.0:
@@ -8404,7 +8404,7 @@ fn main() -> i32:
     loop j < 4:
         mut c = Vec[f32]()
         c.resize(6 + j, 2.5)
-        h2 = Holder(num: 6 + j, v: own c)
+        h2 = Holder(num: 6 + j, v: c)
         if h2.num != 6 + j || h2.v.len() != 6 + j || h2.v[0] != 2.5:
             return 2
         j += 1
@@ -8424,6 +8424,90 @@ fn main() -> i32:
     assert_eq!(
         run_jit_i32(src, CompileOptions::default()).expect("loop non-copy struct reassign"),
         0
+    );
+}
+
+#[test]
+fn test_diverging_if_return_does_not_poison_affine_move_state() {
+    let src = r#"
+fn take_vec(own v: Vec[i32]) -> i32:
+    return v.len() as i32
+
+fn choose(early: bool) -> i32:
+    mut v = Vec[i32]()
+    v.push(10)
+    v.push(20)
+    if early:
+        return take_vec(v)
+    v.push(30)
+    return take_vec(v)
+
+fn main() -> i32:
+    if choose(true) != 2:
+        return 1
+    if choose(false) != 3:
+        return 2
+    return 0
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("diverging if affine move"),
+        0
+    );
+}
+
+#[test]
+fn test_lhs_untyped_int_literal_infers_rhs_int_type() {
+    let src = r#"
+fn main() -> i32:
+    nf: u64 = 100
+    need = 3 + nf * 2
+    if need != 203:
+        return 1
+    if 3 + nf * 2 != 203:
+        return 2
+    return 0
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("lhs int literal inference"),
+        0
+    );
+}
+
+#[test]
+fn test_own_disallowed_at_call_sites_and_constructors() {
+    let call_src = r#"
+fn take(own v: Vec[i32]) -> i32:
+    return v.len() as i32
+
+fn main() -> i32:
+    v = Vec[i32]()
+    return take(own v)
+"#;
+    let Err(err) = compile_source("call_own.neo", call_src, CompileOptions::default()) else {
+        panic!("call-site own should be rejected");
+    };
+    assert!(
+        err.render().contains("only allowed on function parameter declarations"),
+        "unexpected error: {}",
+        err.render()
+    );
+
+    let ctor_src = r#"
+struct Boxed:
+    v: Vec[i32]
+
+fn main() -> i32:
+    v = Vec[i32]()
+    b = Boxed(v: own v)
+    return b.v.len() as i32
+"#;
+    let Err(err2) = compile_source("ctor_own.neo", ctor_src, CompileOptions::default()) else {
+        panic!("constructor own should be rejected");
+    };
+    assert!(
+        err2.render().contains("only allowed on function parameter declarations"),
+        "unexpected error: {}",
+        err2.render()
     );
 }
 

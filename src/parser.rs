@@ -3462,8 +3462,15 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             };
             let mode = if self.eat(TokKind::KwMut) {
                 ParamMode::Mut
-            } else if self.eat(TokKind::KwOwn) {
-                ParamMode::Own
+            } else if self.peek() == TokKind::KwOwn {
+                let osp = self.cur_span();
+                self.bump();
+                self.diags.error(
+                    osp,
+                    "mem.own.affine",
+                    "`own` is only allowed on function parameter declarations, not at call sites or constructors",
+                );
+                ParamMode::Borrow
             } else {
                 ParamMode::Borrow
             };
