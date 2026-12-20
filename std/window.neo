@@ -155,6 +155,8 @@ extern:
     fn neowin_mark_presented(handle: Ptr[u8], width: i32, height: i32)
     fn neowin_wait(handle: Ptr[u8], mode: i32, timeout_ms: i32)
     fn neowin_clock_us() -> i64
+    fn neowin_clipboard_get(out_len: Ptr[i64]) -> Ptr[u8]
+    fn neowin_clipboard_set(ptr: Ptr[u8], len: i64) -> i32
 
 @requires(offthread)
 fn window_create(title: str, width: i32, height: i32) -> Window:
@@ -450,3 +452,26 @@ fn destroy(mut win: Window):
         unsafe:
             neowin_destroy(win.handle)
         win.handle = 0 as Ptr[u8]
+
+fn clipboard_get() -> String:
+    mut len_buf: [i64, 1] = [0]
+    mut ptr: Ptr[u8] = 0 as Ptr[u8]
+    unsafe:
+        ptr = neowin_clipboard_get(len_buf[..].as_ptr())
+    len = len_buf[0]
+    if ptr == (0 as Ptr[u8]) || len <= 0:
+        return String.from("")
+    mut out = String.with_capacity(len as u64)
+    unsafe:
+        bytes = slice_from_raw_parts(ptr, len as u64)
+        mut i: u64 = 0
+        loop i < (len as u64):
+            out.push(bytes[i])
+            i += 1
+    return out
+
+fn clipboard_set(text: str) -> bool:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neowin_clipboard_set(text.as_ptr(), text.len() as i64)
+    return ok != 0

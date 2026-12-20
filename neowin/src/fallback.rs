@@ -13,6 +13,8 @@ pub fn dispatch_main_sync(f: extern "C" fn(*mut u8), data: *mut u8) {
 
 pub fn wake_event_waiters(_seq: &AtomicU32) {}
 pub fn wait_event(_seq: &AtomicU32, _expected: u32, _timeout_ms: i32) {}
+pub fn clipboard_get() -> String { String::new() }
+pub fn clipboard_set(_text: &str) -> bool { false }
 
 pub(crate) struct PlatformWindow {
     shared: Box<SharedState>,

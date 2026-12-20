@@ -93,3 +93,51 @@ fn String.pop_char(mut s: String) -> bool:
         else:
             return false
     return true
+
+fn String.remove_range(mut s: String, lo: u64, hi: u64):
+    n = s.len()
+    a = select(lo < n, lo, n)
+    b = select(hi < n, hi, n)
+    if b <= a:
+        return
+    mut out = String.with_capacity(n - (b - a))
+    with s.as_str() as raw:
+        if a > 0:
+            out.push_str(raw[(0 as u64)..a])
+        if b < n:
+            out.push_str(raw[b..n])
+    s = out
+
+fn String.replace_range(mut s: String, lo: u64, hi: u64, part: str) -> u64:
+    n = s.len()
+    a = select(lo < n, lo, n)
+    b = select(hi < n, hi, n)
+    b_clamped = select(b < a, a, b)
+    mut out = String.with_capacity(n - (b_clamped - a) + part.len())
+    with s.as_str() as raw:
+        if a > 0:
+            out.push_str(raw[(0 as u64)..a])
+        if part.len() > 0:
+            out.push_str(part)
+        if b_clamped < n:
+            out.push_str(raw[b_clamped..n])
+    s = out
+    return a + part.len()
+
+fn String.insert_str(mut s: String, pos: u64, part: str) -> u64:
+    return s.replace_range(pos, pos, part)
+
+fn String.insert_char(mut s: String, pos: u64, cp: u32) -> u64:
+    n = s.len()
+    a = select(pos < n, pos, n)
+    mut out = String.with_capacity(n + 4)
+    mut new_pos: u64 = a
+    with s.as_str() as raw:
+        if a > 0:
+            out.push_str(raw[(0 as u64)..a])
+        out.push_char(cp)
+        new_pos = out.len()
+        if a < n:
+            out.push_str(raw[a..n])
+    s = out
+    return new_pos

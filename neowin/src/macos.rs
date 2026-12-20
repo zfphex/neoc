@@ -309,6 +309,7 @@ fn ensure_view_class() -> Class {
         class_addMethod(view_cls, sel(b"acceptsFirstResponder\0"), accepts_first_responder as *const c_void, b"c@:\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"keyDown:\0"), on_key_down as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"keyUp:\0"), on_key_up as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"flagsChanged:\0"), on_flags_changed as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"mouseMoved:\0"), on_mouse_move as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"mouseDragged:\0"), on_mouse_move as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"rightMouseDragged:\0"), on_mouse_move as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
@@ -390,6 +391,17 @@ extern "C" fn on_key_up(this: Id, _cmd: Sel, ev: Id) {
     unsafe {
         if let Some(s) = view_shared(this) {
             s.set_key(mac_keycode_to_vk(msg0_u16(ev, sel(b"keyCode\0"))), false);
+        }
+    }
+}
+
+extern "C" fn on_flags_changed(this: Id, _cmd: Sel, ev: Id) {
+    unsafe {
+        if let Some(s) = view_shared(this) {
+            let mods = msg0_usize(ev, sel(b"modifierFlags\0"));
+            s.set_key(0x10, (mods & (1 << 17)) != 0); // Shift
+            s.set_key(0x11, (mods & ((1 << 18) | (1 << 20))) != 0); // Control or Command
+            s.set_key(0x12, (mods & (1 << 19)) != 0); // Option (Alt)
         }
     }
 }
@@ -1132,5 +1144,68 @@ impl Drop for PlatformWindow {
             self.io_surface = null_mut();
             self.io_base = null_mut();
         }
+    }
+}
+
+pub fn clipboard_get() -> String {
+    unsafe {
+        let pool = msg0(msg0(cls(b"NSAutoreleasePool\0"), sel(b"alloc\0")), sel(b"init\0"));
+        let mut out = String::new();
+        let pb = msg0(cls(b"NSPasteboard\0"), sel(b"generalPasteboard\0"));
+        if !pb.is_null() {
+            let ptype = msg1_id(
+                cls(b"NSString\0"),
+                sel(b"stringWithUTF8String:\0"),
+                b"public.utf8-plain-text\0".as_ptr() as Id,
+            );
+            let ns = msg1_id(pb, sel(b"stringForType:\0"), ptype);
+            if !ns.is_null() {
+                let utf8 = msg0(ns, sel(b"UTF8String\0")) as *const c_char;
+                if !utf8.is_null() {
+                    out = CStr::from_ptr(utf8).to_string_lossy().into_owned();
+                }
+            }
+        }
+        if !pool.is_null() {
+            msg0(pool, sel(b"drain\0"));
+        }
+        out
+    }
+}
+
+pub fn clipboard_set(text: &str) -> bool {
+    unsafe {
+        const NS_UTF8_STRING_ENCODING: usize = 4;
+        let pool = msg0(msg0(cls(b"NSAutoreleasePool\0"), sel(b"alloc\0")), sel(b"init\0"));
+        let mut ok = false;
+        let pb = msg0(cls(b"NSPasteboard\0"), sel(b"generalPasteboard\0"));
+        if !pb.is_null() {
+            let _ = msg0(pb, sel(b"clearContents\0"));
+            let alloc = msg0(cls(b"NSString\0"), sel(b"alloc\0"));
+            let init_f: unsafe extern "C" fn(Id, Sel, *const c_void, usize, usize) -> Id =
+                std::mem::transmute(objc_msgSend as *const c_void);
+            let ns = init_f(
+                alloc,
+                sel(b"initWithBytes:length:encoding:\0"),
+                text.as_ptr() as *const c_void,
+                text.len(),
+                NS_UTF8_STRING_ENCODING,
+            );
+            if !ns.is_null() {
+                let ptype = msg1_id(
+                    cls(b"NSString\0"),
+                    sel(b"stringWithUTF8String:\0"),
+                    b"public.utf8-plain-text\0".as_ptr() as Id,
+                );
+                let set_f: unsafe extern "C" fn(Id, Sel, Id, Id) -> Bool =
+                    std::mem::transmute(objc_msgSend as *const c_void);
+                ok = set_f(pb, sel(b"setString:forType:\0"), ns, ptype) != 0;
+                msg0(ns, sel(b"release\0"));
+            }
+        }
+        if !pool.is_null() {
+            msg0(pool, sel(b"drain\0"));
+        }
+        ok
     }
 }

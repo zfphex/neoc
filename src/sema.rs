@@ -9408,6 +9408,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let (slice_origin, bdepth) = if self.local_type_contains_borrow(final_ty) {
                     self.infer_slice_provenance_with_borrows(*init, borrow_mark)
                 } else {
+                    self.borrows.truncate(borrow_mark);
                     (None, 0)
                 };
                 let lid = LocalId(self.out.locals.len() as u32);
@@ -9456,6 +9457,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let (slice_origin, bdepth) = if self.local_type_contains_borrow(val_ty) {
                                 self.infer_slice_provenance_with_borrows(*value, borrow_mark)
                             } else {
+                                self.borrows.truncate(borrow_mark);
                                 (None, 0)
                             };
                             let lid = LocalId(self.out.locals.len() as u32);
@@ -9573,6 +9575,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 } else if let Some(lid) = self.out.expr_locals[target.0 as usize] {
                     self.out.stmt_locals[sid.0 as usize] = Some(lid);
+                }
+                if !self.local_type_contains_borrow(lhs_ty) {
+                    self.borrows.truncate(rhs_borrow_mark);
                 }
                 TypeId::VOID
             }
@@ -10740,7 +10745,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 TypeId::NEVER
             }
-            StmtKind::Expr(e) => self.check_expr(*e, expected_tail),
+            StmtKind::Expr(e) => {
+                let borrow_mark = self.borrows.len();
+                let ety = self.check_expr(*e, expected_tail);
+                if expected_tail.is_none() || !self.local_type_contains_borrow(ety) {
+                    self.borrows.truncate(borrow_mark);
+                }
+                ety
+            }
         };
         if self.active_simd.is_some() {
             self.record_simd_stmt(sid);
@@ -18185,7 +18197,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::BOOL
             }
             ExprKind::Paren(inner) => self.check_cond_expr(*inner),
-            _ => return self.check_expr(eid, Some(TypeId::BOOL)),
+            _ => {
+                let borrow_mark = self.borrows.len();
+                let t = self.check_expr(eid, Some(TypeId::BOOL));
+                self.borrows.truncate(borrow_mark);
+                return t;
+            }
         };
         self.out.expr_types[eid.0 as usize] = ty;
         ty

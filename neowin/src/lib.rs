@@ -450,6 +450,14 @@ pub fn is_offthread_active() -> bool {
     OFFTHREAD_ACTIVE.load(Ordering::Acquire)
 }
 
+pub fn clipboard_get() -> String {
+    platform::clipboard_get()
+}
+
+pub fn clipboard_set(text: &str) -> bool {
+    platform::clipboard_set(text)
+}
+
 /// Executes `f` synchronously on Thread 0.
 #[inline]
 pub fn dispatch_main_sync(f: extern "C" fn(*mut u8), data: *mut u8) {

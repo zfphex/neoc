@@ -184,7 +184,7 @@ fn Box4.intersect(a: Box4, b: Box4) -> Box4:
 struct State:
     clicked: bool = false
     double_clicked: bool = false
-    pressed: bool = false
+    down: bool = false
     released: bool = false
     hovered: bool = false
     bounds: Rect = Rect(..default)
@@ -1320,7 +1320,7 @@ fn rect_state_inner(mut ui: Ui, b: Rect, inner: Rect) -> State:
     return State(
         clicked: h && ui.mouse_pressed,
         double_clicked: h && ui.double_click_active,
-        pressed: h && ui.mouse_down,
+        down: h && ui.mouse_down,
         released: rel,
         hovered: h,
         bounds: b,
@@ -2632,10 +2632,47 @@ fn Ui.text_input(
             else if !ui.mouse_down:
                 ui.ti_dragging = false
 
-            # Keyboard shortcuts: Ctrl+A, navigation, word jump, Backspace/Delete
+            # Keyboard shortcuts: Ctrl+A/C/X/V, navigation, word jump, Backspace/Delete
             if ctrl && ui.window.is_key_pressed(KeyCode.A):
                 ui.ti_anchor = 0
                 ui.ti_caret = buf.len()
+
+            if ctrl && ui.window.is_key_pressed(KeyCode.C):
+                s_lo = min(ui.ti_caret, ui.ti_anchor)
+                s_hi = max(ui.ti_caret, ui.ti_anchor)
+                if s_hi > s_lo:
+                    with buf.as_str() as bsc:
+                        _ = clipboard_set(bsc[s_lo..s_hi])
+
+            if ctrl && ui.window.is_key_pressed(KeyCode.X):
+                s_lo = min(ui.ti_caret, ui.ti_anchor)
+                s_hi = max(ui.ti_caret, ui.ti_anchor)
+                if s_hi > s_lo:
+                    with buf.as_str() as bsx:
+                        _ = clipboard_set(bsx[s_lo..s_hi])
+                    buf.remove_range(s_lo, s_hi)
+                    ui.ti_caret = s_lo
+                    ui.ti_anchor = s_lo
+                    changed = true
+
+            if ctrl && ui.window.is_key_pressed(KeyCode.V):
+                clip = clipboard_get()
+                if clip.len() > 0:
+                    mut clean = String.with_capacity(clip.len())
+                    with clip.as_str() as cs:
+                        mut ci: u64 = 0
+                        loop ci < cs.len():
+                            bch = cs[ci]
+                            if bch != '\r' && bch != '\n':
+                                clean.push(bch)
+                            ci += 1
+                    if clean.len() > 0:
+                        d_lo = min(ui.ti_caret, ui.ti_anchor)
+                        d_hi = max(ui.ti_caret, ui.ti_anchor)
+                        new_pos = buf.replace_range(d_lo, d_hi, clean.as_str())
+                        ui.ti_caret = new_pos
+                        ui.ti_anchor = new_pos
+                        changed = true
 
             if ui.window.is_key_pressed(KeyCode.Left):
                 if !shift && ui.ti_caret != ui.ti_anchor:
@@ -2675,17 +2712,7 @@ fn Ui.text_input(
                         d_lo = select(ctrl, ti_prev_word(bsb, ui.ti_caret), ti_prev_cp(bsb, ui.ti_caret))
                     d_hi = ui.ti_caret
                 if d_hi > d_lo:
-                    mut nb = String.from("")
-                    with buf.as_str() as bsb:
-                        mut i: u64 = 0
-                        loop i < d_lo:
-                            nb.push(bsb[i])
-                            i += 1
-                        mut j = d_hi
-                        loop j < bsb.len():
-                            nb.push(bsb[j])
-                            j += 1
-                    buf = nb
+                    buf.remove_range(d_lo, d_hi)
                     ui.ti_caret = d_lo
                     ui.ti_anchor = d_lo
                     changed = true
@@ -2698,17 +2725,7 @@ fn Ui.text_input(
                     with buf.as_str() as bsd:
                         d_hi = select(ctrl, ti_next_word(bsd, ui.ti_caret), ti_next_cp(bsd, ui.ti_caret))
                 if d_hi > d_lo:
-                    mut nb = String.from("")
-                    with buf.as_str() as bsd:
-                        mut i: u64 = 0
-                        loop i < d_lo:
-                            nb.push(bsd[i])
-                            i += 1
-                        mut j = d_hi
-                        loop j < bsd.len():
-                            nb.push(bsd[j])
-                            j += 1
-                    buf = nb
+                    buf.remove_range(d_lo, d_hi)
                     ui.ti_caret = d_lo
                     ui.ti_anchor = d_lo
                     changed = true
@@ -2722,20 +2739,9 @@ fn Ui.text_input(
                     if cp >= 0x20 && cp != 0x7F:
                         d_lo = min(ui.ti_caret, ui.ti_anchor)
                         d_hi = max(ui.ti_caret, ui.ti_anchor)
-                        mut nb = String.from("")
-                        mut new_pos: u64 = 0
-                        with buf.as_str() as bst:
-                            mut i: u64 = 0
-                            loop i < d_lo:
-                                nb.push(bst[i])
-                                i += 1
-                            nb.push_char(cp)
-                            new_pos = nb.len()
-                            mut j = d_hi
-                            loop j < bst.len():
-                                nb.push(bst[j])
-                                j += 1
-                        buf = nb
+                        if d_hi > d_lo:
+                            buf.remove_range(d_lo, d_hi)
+                        new_pos = buf.insert_char(d_lo, cp)
                         ui.ti_caret = new_pos
                         ui.ti_anchor = new_pos
                         changed = true

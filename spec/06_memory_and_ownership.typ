@@ -73,7 +73,11 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
   headers such as `with ui.panel().pad(8), mut state.selection as sel:`). When `with mut
   place as alias:` targets a local, struct field, or indexed element of an array, slice,
   or `Vec[T]`, `alias` binds directly to `place`'s storage so mutations through `alias`
-  update `place` in-place for both aggregate and scalar types.
+  update `place` in-place for both aggregate and scalar types. Temporary borrows created
+  within a statement whose result contains no borrow (discarded expression statements,
+  bindings or assignments of non-borrowed types, and non-`is` boolean conditions) are
+  released at the end of that statement rather than persisting to the end of the enclosing
+  block.
 ]
 
 #rule("mem.borrow.origin")[

@@ -19,13 +19,17 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
+const USAGE: &str = "Usage: neoc [run|build|check|test|bench|asm|inspect|audit|lsp|fmt|help] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|aarch64-neon|x86_64|x86_64-sse|x86_64-avx2|x86_64-avx512] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--load=PATH] [--timings] [--fn=NAME] [--layout=TYPE] [--regs] [--sort=spills|size|stack|checks|insns|set|simd] [--top=N] [-o OUT]";
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!(
-            "Usage: neoc [run|build|check|test|bench|asm|inspect|audit|lsp] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|aarch64-neon|x86_64|x86_64-sse|x86_64-avx2|x86_64-avx512] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--load=PATH] [--timings] [--fn=NAME] [--layout=TYPE] [--regs] [--sort=spills|size|stack|checks|insns|set|simd] [--top=N] [-o OUT]"
-        );
+        eprintln!("{USAGE}");
         process::exit(1);
+    }
+    if matches!(args[0].as_str(), "-h" | "--help" | "help") {
+        println!("{USAGE}");
+        return;
     }
 
     let (cmd, mut i) = match args[0].as_str() {
@@ -82,6 +86,10 @@ fn main() {
 
     while i < args.len() {
         let a = args[i].as_str();
+        if a == "-h" || a == "--help" {
+            println!("{USAGE}");
+            return;
+        }
         if let Some(flags) = a.strip_prefix("--opt=") {
             if let Err(e) = opts.opt.apply_flags(flags) {
                 eprintln!("error: {e}");

@@ -192,6 +192,32 @@ mod imp {
         fn neowin_dispatch_main_async(f: extern "C" fn(*mut u8), data: *mut u8) {
             neowin::dispatch_main_async(f, data);
         }
+
+        fn neowin_clipboard_get(out_len: *mut i64) -> *const u8 {
+            thread_local! {
+                static CLIP_BUF: std::cell::UnsafeCell<String> = const { std::cell::UnsafeCell::new(String::new()) };
+            }
+            let text = neowin::clipboard_get();
+            CLIP_BUF.with(|cell| unsafe {
+                let s = &mut *cell.get();
+                *s = text;
+                if !out_len.is_null() {
+                    out_len.write(s.len() as i64);
+                }
+                s.as_ptr()
+            })
+        }
+
+        fn neowin_clipboard_set(ptr: *const u8, len: i64) -> i32 {
+            if ptr.is_null() || len < 0 {
+                return i32::from(neowin::clipboard_set(""));
+            }
+            let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+            match std::str::from_utf8(bytes) {
+                Ok(s) => i32::from(neowin::clipboard_set(s)),
+                Err(_) => 0,
+            }
+        }
     }
 }
 

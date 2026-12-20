@@ -1117,3 +1117,78 @@ impl Drop for PlatformWindow {
         }
     }
 }
+
+const CF_UNICODETEXT: u32 = 13;
+const GMEM_MOVEABLE: u32 = 0x0002;
+
+#[link(name = "user32")]
+unsafe extern "system" {
+    fn OpenClipboard(h_wnd_new_owner: Hwnd) -> i32;
+    fn CloseClipboard() -> i32;
+    fn EmptyClipboard() -> i32;
+    fn GetClipboardData(u_format: u32) -> *mut c_void;
+    fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
+}
+
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
+    fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+    fn GlobalUnlock(h_mem: *mut c_void) -> i32;
+    fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
+}
+
+pub fn clipboard_get() -> String {
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return String::new();
+        }
+        let mut out = String::new();
+        let h = GetClipboardData(CF_UNICODETEXT);
+        if !h.is_null() {
+            let p = GlobalLock(h) as *const u16;
+            if !p.is_null() {
+                let mut len = 0usize;
+                while *p.add(len) != 0 {
+                    len += 1;
+                }
+                let slice = std::slice::from_raw_parts(p, len);
+                out = String::from_utf16_lossy(slice);
+                GlobalUnlock(h);
+            }
+        }
+        CloseClipboard();
+        out
+    }
+}
+
+pub fn clipboard_set(text: &str) -> bool {
+    unsafe {
+        if OpenClipboard(null_mut()) == 0 {
+            return false;
+        }
+        EmptyClipboard();
+        let mut wide: Vec<u16> = text.encode_utf16().collect();
+        wide.push(0);
+        let bytes = wide.len() * std::mem::size_of::<u16>();
+        let h = GlobalAlloc(GMEM_MOVEABLE, bytes);
+        if h.is_null() {
+            CloseClipboard();
+            return false;
+        }
+        let dst = GlobalLock(h) as *mut u16;
+        if dst.is_null() {
+            GlobalFree(h);
+            CloseClipboard();
+            return false;
+        }
+        std::ptr::copy_nonoverlapping(wide.as_ptr(), dst, wide.len());
+        GlobalUnlock(h);
+        let ok = !SetClipboardData(CF_UNICODETEXT, h).is_null();
+        if !ok {
+            GlobalFree(h);
+        }
+        CloseClipboard();
+        ok
+    }
+}

@@ -18,7 +18,14 @@ layout trees, and zero UI-specific compiler intrinsics.
   - Every leaf primitive (`ui.rect()`, `ui.text(...)`, `ui.circle()`) resolves its final screen
     `Rect`, performs clipped hit-testing, and emits homogeneous SoA draw commands (`Table[RectCmd]`,
     `Table[CircleCmd]`, `Table[TriCmd]`, `Table[TextRunCmd]`) immediately, returning a `State`
-    value (`hovered`, `clicked`, `double_clicked`, `pressed`, `released`, `bounds`, `inner`).
+    value (`hovered`, `clicked`, `double_clicked`, `down`, `released`, `bounds`, `inner`).
+    `clicked` is the single-frame press edge matching `ui.mouse_pressed`; `down` tracks the
+    held button matching `ui.mouse_down`.
+  - `ui.text_input(buf, focused, placeholder)` supports caret navigation (`Left`/`Right`/`Home`/`End`,
+    `Ctrl` word jumps, `Shift` selection), `Ctrl+A`/`C`/`X`/`V` (via `std.window`'s
+    `clipboard_get` / `clipboard_set`), `Backspace`/`Delete` (with `Ctrl` word delete),
+    mouse caret placement, drag-to-select, double-click word selection, and `.select_all(bool)`
+    on initial focus.
   - Deterministic single-pass proportional layouts use `split_h`, `split_v`, `Rect.split_h3`,
     `fill_w` / `fill_h` / negative `FillMinus` dimensions, and reverse flows (`flow_left`, `flow_up`).
 ]

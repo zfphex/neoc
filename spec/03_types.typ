@@ -525,7 +525,10 @@ BlockType :
     Result[String, Utf8Error]`, and `s.into_bytes() -> Vec[u8]` (zero-copy ownership
     transfer).
   - *Mutation:* `s.push_str(text: str)`, `s.push_fmt(template, args...)`, `s.reserve(n)`,
-    and `s.clear()` mutate the buffer in place while preserving UTF-8 validity.
+    and `s.clear()` mutate the buffer in place while preserving UTF-8 validity. `std.str`
+    also provides UTF-8 edit helpers: `s.push_char(cp: u32)`, `s.pop_char() -> bool`,
+    `s.remove_range(lo, hi)`, `s.replace_range(lo, hi, part) -> u64`,
+    `s.insert_str(pos, part) -> u64`, and `s.insert_char(pos, cp) -> u64`.
   - *Borrowing:* `String` borrows as a lexically scoped `str` via `.as_str()` (and
     implicitly borrows as `str` when passed to a `str` parameter) and as `[u8]` via
     `.as_bytes()`. Mutating a `String` while a `str` or `[u8]` borrow is live is a
