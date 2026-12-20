@@ -86,6 +86,11 @@ impl SourceFile {
         }
     }
 
+    #[inline]
+    pub fn line_starts(&self) -> &[u32] {
+        &self.line_starts
+    }
+
     /// Byte range `[start, end)` for a 1-based line number, excluding trailing `\r`/`\n`.
     pub fn line_range(&self, line_1based: u32) -> (u32, u32) {
         if self.line_starts.is_empty() {

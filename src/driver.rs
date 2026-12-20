@@ -67,130 +67,228 @@ fn precompile_inline_irs(
     rodata: &mut Vec<Vec<u8>>,
     allow_rodata: bool,
 ) -> Vec<Option<IrFunc>> {
-    if !opts.opt.inline
-        || !index
-            .fns
-            .iter()
-            .any(|f| f.is_inline_always && !f.is_extern && f.gpu_stage.is_none())
-    {
+    if !opts.opt.inline {
         return Vec::new();
     }
-    let mut out: Vec<Option<IrFunc>> = vec![None; index.fns.len()];
-    let mut scratch = WorkerScratch::new();
-    let mut local_interner = LocalInterner::new(&index.interner);
-    let mut extra_thunks: Vec<IrFunc> = Vec::new();
+    let inline_fns: Vec<usize> = (0..index.fns.len())
+        .filter(|&fi| {
+            let sig = &index.fns[fi];
+            sig.is_inline_always
+                && !sig.is_extern
+                && sig.gpu_stage.is_none()
+                && !(sig.test_name.is_some() && !opts.test_mode)
+                && !(sig.bench_name.is_some() && !opts.bench_mode)
+        })
+        .collect();
+    if inline_fns.is_empty() {
+        return Vec::new();
+    }
+
     let mut inline_opt = opts.opt;
     inline_opt.tail_call = false;
 
-    for fi in 0..index.fns.len() {
-        let sig = &index.fns[fi];
-        if !sig.is_inline_always
-            || sig.is_extern
-            || sig.gpu_stage.is_some()
-            || (sig.test_name.is_some() && !opts.test_mode)
-            || (sig.bench_name.is_some() && !opts.bench_mode)
-        {
-            continue;
+    fn run_inline_chunk(
+        chunk: &[usize],
+        index: &ProgramIndex,
+        file_srcs: &[&str],
+        opts: CompileOptions,
+        inline_opt: crate::config::OptConfig,
+        allow_rodata: bool,
+    ) -> (Vec<(usize, IrFunc)>, Vec<Vec<u8>>) {
+        let mut scratch = WorkerScratch::new();
+        let mut local_interner = LocalInterner::new(&index.interner);
+        let mut extra_thunks: Vec<IrFunc> = Vec::new();
+        let mut w_rodata: Vec<Vec<u8>> = Vec::new();
+        let mut w_out: Vec<(usize, IrFunc)> = Vec::with_capacity(chunk.len());
+
+        for &fi in chunk {
+            let sig = &index.fns[fi];
+            let fsrc = file_srcs
+                .get(sig.header_span.file.0 as usize)
+                .copied()
+                .unwrap_or("");
+            scratch.clear();
+            local_interner.clear();
+            extra_thunks.clear();
+            let parsed = parse_body_with_scratch(
+                fsrc,
+                sig.body_span,
+                &mut scratch.tokens,
+                &mut scratch.ast,
+                &mut scratch.parser,
+                &mut local_interner,
+                &mut scratch.diags,
+            );
+            if scratch.diags.has_errors() {
+                continue;
+            }
+            let fid = FnId(fi as u32);
+            check_body_with_scratch(
+                fsrc,
+                index,
+                &local_interner,
+                fid,
+                &scratch.ast,
+                parsed,
+                &mut scratch.sema,
+                &mut scratch.typed,
+                &mut scratch.diags,
+            );
+            if scratch.diags.has_errors() {
+                continue;
+            }
+            let ro_before = w_rodata.len();
+            scratch.lower.enable_avx2 = opts.use_avx2();
+            lower_fn_with_outlining(
+                fsrc,
+                index,
+                &local_interner,
+                fid,
+                &scratch.ast,
+                parsed,
+                &mut scratch.typed,
+                &mut scratch.lower,
+                opts.enable_profiling,
+                opts.overflow_checks_enabled(),
+                &mut w_rodata,
+                index.fns.len() as u32,
+                &mut extra_thunks,
+                true,
+                &mut scratch.ir,
+            );
+            if !extra_thunks.is_empty() {
+                w_rodata.truncate(ro_before);
+                continue;
+            }
+            if !allow_rodata
+                && (w_rodata.len() != ro_before
+                    || scratch
+                        .ir
+                        .insts
+                        .iter()
+                        .any(|i| matches!(i.op, crate::ir::Op::DataAddr(_))))
+            {
+                w_rodata.truncate(ro_before);
+                continue;
+            }
+            let entry_is_target = scratch.ir.blocks.iter().any(|b| match b.term {
+                crate::ir::Term::Br { target, .. } => target.0 == 0,
+                crate::ir::Term::BrIf {
+                    then_bb, else_bb, ..
+                } => then_bb.0 == 0 || else_bb.0 == 0,
+                _ => false,
+            });
+            if entry_is_target {
+                w_rodata.truncate(ro_before);
+                continue;
+            }
+            run_ir_opts(&mut scratch.ir, &inline_opt, &mut scratch.opt);
+            if scratch
+                .ir
+                .blocks
+                .iter()
+                .any(|b| matches!(b.term, crate::ir::Term::TailCall { .. }))
+            {
+                w_rodata.truncate(ro_before);
+                continue;
+            }
+            w_out.push((fi, scratch.ir.clone()));
         }
-        let fsrc = file_srcs
-            .get(sig.header_span.file.0 as usize)
-            .copied()
-            .unwrap_or("");
-        scratch.clear();
-        local_interner.clear();
-        extra_thunks.clear();
-        let parsed = parse_body_with_scratch(
-            fsrc,
-            sig.body_span,
-            &mut scratch.tokens,
-            &mut scratch.ast,
-            &mut scratch.parser,
-            &mut local_interner,
-            &mut scratch.diags,
-        );
-        if scratch.diags.has_errors() {
-            continue;
-        }
-        let fid = FnId(fi as u32);
-        check_body_with_scratch(
-            fsrc,
+        (w_out, w_rodata)
+    }
+
+    let workers = if inline_fns.len() < 8 {
+        1
+    } else {
+        std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(inline_fns.len().div_ceil(4))
+            .max(1)
+    };
+
+    let worker_results: Vec<(Vec<(usize, IrFunc)>, Vec<Vec<u8>>)> = if workers == 1 {
+        vec![run_inline_chunk(
+            &inline_fns,
             index,
-            &local_interner,
-            fid,
-            &scratch.ast,
-            parsed,
-            &mut scratch.sema,
-            &mut scratch.typed,
-            &mut scratch.diags,
-        );
-        if scratch.diags.has_errors() {
-            continue;
+            file_srcs,
+            opts,
+            inline_opt,
+            allow_rodata,
+        )]
+    } else {
+        let chunk_size = inline_fns.len().div_ceil(workers);
+        std::thread::scope(|s| {
+            let mut chunks = inline_fns.chunks(chunk_size);
+            let first_chunk = chunks.next().unwrap_or(&[]);
+            let handles: Vec<_> = chunks
+                .map(|ch| {
+                    s.spawn(move || {
+                        run_inline_chunk(ch, index, file_srcs, opts, inline_opt, allow_rodata)
+                    })
+                })
+                .collect();
+            let mut res = Vec::with_capacity(workers);
+            res.push(run_inline_chunk(
+                first_chunk,
+                index,
+                file_srcs,
+                opts,
+                inline_opt,
+                allow_rodata,
+            ));
+            for h in handles {
+                res.push(h.join().unwrap());
+            }
+            res
+        })
+    };
+
+    let mut out: Vec<Option<IrFunc>> = vec![None; index.fns.len()];
+    for (w_out, w_rodata) in worker_results {
+        let ro_base = rodata.len() as u32;
+        if ro_base != 0 && !w_rodata.is_empty() {
+            for (fi, mut ir) in w_out {
+                for inst in &mut ir.insts {
+                    if let crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d)) = inst.op {
+                        *d += ro_base;
+                    }
+                }
+                out[fi] = Some(ir);
+            }
+        } else {
+            for (fi, ir) in w_out {
+                out[fi] = Some(ir);
+            }
         }
-        let ro_before = rodata.len();
-        scratch.lower.enable_avx2 = opts.use_avx2();
-        lower_fn_with_outlining(
-            fsrc,
-            index,
-            &local_interner,
-            fid,
-            &scratch.ast,
-            parsed,
-            &mut scratch.typed,
-            &mut scratch.lower,
-            opts.enable_profiling,
-            opts.overflow_checks_enabled(),
-            rodata,
-            index.fns.len() as u32,
-            &mut extra_thunks,
-            true,
-            &mut scratch.ir,
-        );
-        if !extra_thunks.is_empty() {
-            continue;
-        }
-        if !allow_rodata
-            && (rodata.len() != ro_before
-                || scratch
-                    .ir
-                    .insts
-                    .iter()
-                    .any(|i| matches!(i.op, crate::ir::Op::DataAddr(_))))
-        {
-            rodata.truncate(ro_before);
-            continue;
-        }
-        let entry_is_target = scratch.ir.blocks.iter().any(|b| match b.term {
-            crate::ir::Term::Br { target, .. } => target.0 == 0,
-            crate::ir::Term::BrIf {
-                then_bb, else_bb, ..
-            } => then_bb.0 == 0 || else_bb.0 == 0,
-            _ => false,
-        });
-        if entry_is_target {
-            continue;
-        }
-        run_ir_opts(&mut scratch.ir, &inline_opt, &mut scratch.opt);
-        if scratch
-            .ir
-            .blocks
-            .iter()
-            .any(|b| matches!(b.term, crate::ir::Term::TailCall { .. }))
-        {
-            continue;
-        }
-        out[fi] = Some(scratch.ir.clone());
+        rodata.extend(w_rodata);
     }
 
     // Flatten nested `@inline` calls (e.g., rect_state -> rect_state_inner -> point_in_clipped).
+    let mut opt_scratch = OptScratch::new();
     for _ in 0..3 {
+        let needs_flatten = inline_fns.iter().any(|&fi| {
+            out[fi].as_ref().is_some_and(|ir| {
+                ir.insts.iter().any(|inst| {
+                    matches!(
+                        inst.op,
+                        crate::ir::Op::Call { target_fn, .. }
+                            if out.get(target_fn as usize).is_some_and(|s| s.is_some())
+                    )
+                })
+            })
+        });
+        if !needs_flatten {
+            break;
+        }
         let snap = out.clone();
         let mut any = false;
-        for slot in &mut out {
-            if let Some(ir) = slot.as_mut() {
+        for &fi in &inline_fns {
+            if let Some(ir) = out[fi].as_mut() {
                 let before = ir.blocks.len() + ir.insts.len();
                 pass_inline(ir, &snap);
                 if ir.blocks.len() + ir.insts.len() != before {
-                    run_ir_opts(ir, &inline_opt, &mut scratch.opt);
+                    run_ir_opts(ir, &inline_opt, &mut opt_scratch);
                     any = true;
                 }
             }
@@ -1968,6 +2066,11 @@ fn compile_multi_files(
 ) -> Result<CompiledProgram, CompileError> {
     let file_srcs: Vec<&str> = sources.files().iter().map(|f| f.text.as_str()).collect();
     index.file_names = sources.files().iter().map(|f| f.name.clone()).collect();
+    index.file_line_starts = sources
+        .files()
+        .iter()
+        .map(|f| f.line_starts().to_vec())
+        .collect();
     index.std_files = sources
         .files()
         .iter()

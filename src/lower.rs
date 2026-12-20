@@ -10175,9 +10175,22 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn format_span_loc(&self, span: Span) -> String {
         let start = (span.start as usize).min(self.full_src.len());
-        let prefix = &self.full_src[..start];
-        let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
-        let col = prefix.rfind('\n').map(|p| start - p).unwrap_or(start + 1);
+        let (line, col) = if let Some(starts) = self.index.file_line_starts.get(span.file.0 as usize)
+            && !starts.is_empty()
+        {
+            let target = start as u32;
+            let idx = match starts.binary_search(&target) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            let line_start = starts[idx] as usize;
+            (idx + 1, start.saturating_sub(line_start) + 1)
+        } else {
+            let prefix = &self.full_src[..start];
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let col = prefix.rfind('\n').map(|p| start - p).unwrap_or(start + 1);
+            (line, col)
+        };
         if let Some(name) = self.index.file_names.get(span.file.0 as usize)
             && !name.is_empty()
         {
