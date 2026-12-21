@@ -177,15 +177,13 @@ LoopVarElem :
     when `false`.
   - *Iterator loop:* `loop var in expr (where cond)?:` iterates over ranges (`0..n`),
     fixed-size arrays (`[T, N]`), slices (`[T]`), `Vec[T]`, `str`/`String` `.lines()` and
-    `.chars()`, `Mask[N].indices()`, `BlockView` (from `.blocks[N]()` /
-    `.strided_blocks[N](...)` / `zip(...)`), table/view row ranges (`p.rows`,
+    `.chars()`, `Mask[N].indices()`, table/view row ranges (`p.rows`,
     `p.rows[start..end]`), or compile-time reflection iterators (`fields_of(t)`).
-    Tuple elements and `zip(...)` iterators support multi-variable destructuring
+    Tuple elements support multi-variable destructuring
     (`loop a, b in ...:` or `loop (a, b) in ...:`), and `_` discards unused loop
-    variables. Prefixing with `simd` (`simd loop`) requires guaranteed SIMD vectorization
-    (supporting `Table`/`view` rows, slices, integer ranges, and `zip(...)`, with `where`
-    lowered to a SIMD lane mask) and emits a compile-time error if the loop cannot
-    vectorize.
+    variables. Prefixing with `simd` (`simd loop`) requires guaranteed 128-bit SIMD
+    vectorization over straight-line element-wise arithmetic and emits a compile-time error
+    if the loop cannot vectorize.
 ]
 
 == Expressions

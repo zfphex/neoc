@@ -251,6 +251,124 @@ fn prep_texts_simd(mut texts: Table[TextRunCmd], scale: f32, fb_w: i32, fb_h: i3
 # L1 Tile Rasterization Kernels (Alpha-Aware SIMD)
 # ------------------------------------------------------------------------------
 
+kernel fill_span_u32(mut span: mut [u32], col: u32):
+    loop i in 0..span.len():
+        span[i] = col
+
+@requires(no_calls, no_checks, no_spills)
+asm arm64.fill_span_u32(mut span: mut [u32], col: u32):
+    v = neon.dup_u32(col)
+    mut cur = span.cursor()
+    loop cur.remaining >= 8:
+        neon.stnp_u32(cur, 0, v, v)
+        cur.advance(8)
+    loop cur.remaining >= 4:
+        neon.st1_u32(cur, 0, v)
+        cur.advance(4)
+    loop cur.remaining >= 1:
+        arm64.str_u32(cur, 0, col)
+        cur.advance(1)
+
+@requires(no_calls, no_checks, no_spills)
+asm avx2.fill_span_u32(mut span: mut [u32], col: u32):
+    v = avx2.vpbroadcastd(col)
+    mut cur = span.cursor()
+    loop cur.remaining >= 8:
+        avx2.vmovdqu_store_u32(cur, 0, v)
+        cur.advance(8)
+    loop cur.remaining >= 1:
+        x64.str_u32(cur, 0, col)
+        cur.advance(1)
+
+@requires(no_calls, no_checks, no_spills)
+asm x64.fill_span_u32(mut span: mut [u32], col: u32):
+    v = sse.set1_u32(col)
+    mut cur = span.cursor()
+    loop cur.remaining >= 4:
+        sse.movdqu_store_u32(cur, 0, v)
+        cur.advance(4)
+    loop cur.remaining >= 1:
+        x64.str_u32(cur, 0, col)
+        cur.advance(1)
+
+kernel blend_span_u32(mut span: mut [u32], col: u32, a256: u32):
+    inv_a = (256 as u32) -% a256
+    sr_b = (col & 0x00FF00FF) *% a256
+    sg = (col & 0x0000FF00) *% a256
+    loop i in 0..span.len():
+        bg = span[i]
+        rb = (sr_b +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+        g = (sg +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+        span[i] = (0xFF000000 as u32) | ((rb | g) >> 8)
+
+@requires(no_calls, no_checks, no_spills)
+asm arm64.blend_span_u32(mut span: mut [u32], col: u32, a256: u32):
+    inv_a = (256 as u32) - a256
+    sr = (col & 0xFF) * a256
+    sg = ((col >> 8) & 0xFF) * a256
+    sb = ((col >> 16) & 0xFF) * a256
+    v_sr = neon.dup_u16(sr as u16)
+    v_sg = neon.dup_u16(sg as u16)
+    v_sb = neon.dup_u16(sb as u16)
+    v_inv = neon.dup_u8(inv_a as u8)
+    v_ff = neon.dup_u8(255 as u8)
+
+    mut cur = span.cursor()
+    loop cur.remaining >= 16:
+        (r, g, b, _) = neon.ld4_u8(cur, 0)
+        r_lo = neon.umlal_lo_u8(v_sr, r, v_inv)
+        r_hi = neon.umlal_hi_u8(v_sr, r, v_inv)
+        r_out = neon.shrn_hi_u16(neon.shrn_lo_u16(r_lo, 8), r_hi, 8)
+
+        g_lo = neon.umlal_lo_u8(v_sg, g, v_inv)
+        g_hi = neon.umlal_hi_u8(v_sg, g, v_inv)
+        g_out = neon.shrn_hi_u16(neon.shrn_lo_u16(g_lo, 8), g_hi, 8)
+
+        b_lo = neon.umlal_lo_u8(v_sb, b, v_inv)
+        b_hi = neon.umlal_hi_u8(v_sb, b, v_inv)
+        b_out = neon.shrn_hi_u16(neon.shrn_lo_u16(b_lo, 8), b_hi, 8)
+
+        neon.st4_u8(cur, 0, r_out, g_out, b_out, v_ff)
+        cur.advance(16)
+
+    sr_b = (col & 0x00FF00FF) * a256
+    sg_sw = (col & 0x0000FF00) * a256
+    loop cur.remaining >= 1:
+        bg = arm64.ldr_u32(cur, 0)
+        rb = (sr_b + ((bg & 0x00FF00FF) * inv_a)) & 0xFF00FF00
+        g = (sg_sw + ((bg & 0x0000FF00) * inv_a)) & 0x00FF0000
+        arm64.str_u32(cur, 0, (0xFF000000 as u32) | ((rb | g) >> 8))
+        cur.advance(1)
+
+@requires(no_calls, no_checks, no_spills)
+asm avx2.blend_span_u32(mut span: mut [u32], col: u32, a256: u32):
+    inv_a = (256 as u32) - a256
+    sr_b = (col & 0x00FF00FF) * a256
+    sg = (col & 0x0000FF00) * a256
+    v_inv_a = avx2.vpbroadcastd(inv_a)
+    v_sr_b = avx2.vpbroadcastd(sr_b)
+    v_sg = avx2.vpbroadcastd(sg)
+    v_m_rb = avx2.vpbroadcastd(0x00FF00FF)
+    v_m_g = avx2.vpbroadcastd(0x0000FF00)
+    v_m_rb_hi = avx2.vpbroadcastd(0xFF00FF00)
+    v_m_g_hi = avx2.vpbroadcastd(0x00FF0000)
+    v_a_ff = avx2.vpbroadcastd(0xFF000000)
+
+    mut cur = span.cursor()
+    loop cur.remaining >= 8:
+        bg = avx2.vmovdqu_load_u32(cur, 0)
+        rb = avx2.vpand(avx2.vpaddd(v_sr_b, avx2.vpmulld(avx2.vpand(bg, v_m_rb), v_inv_a)), v_m_rb_hi)
+        g = avx2.vpand(avx2.vpaddd(v_sg, avx2.vpmulld(avx2.vpand(bg, v_m_g), v_inv_a)), v_m_g_hi)
+        avx2.vmovdqu_store_u32(cur, 0, avx2.vpor(v_a_ff, avx2.vpsrld_imm(avx2.vpor(rb, g), 8)))
+        cur.advance(8)
+
+    loop cur.remaining >= 1:
+        bg = x64.ldr_u32(cur, 0)
+        rb = (sr_b + ((bg & 0x00FF00FF) * inv_a)) & 0xFF00FF00
+        g = (sg + ((bg & 0x0000FF00) * inv_a)) & 0x00FF0000
+        x64.str_u32(cur, 0, (0xFF000000 as u32) | ((rb | g) >> 8))
+        cur.advance(1)
+
 fn fb_fill_span_a(mut fb: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32, a256: u32):
     if a256 == 0 || x1 <= x0 || row_off < 0 || x0 < 0:
         return
@@ -260,40 +378,9 @@ fn fb_fill_span_a(mut fb: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32, a
         return
     mut span = fb[start..end]
     if a256 >= 256:
-        fill = Block[u32, 8].splat(col)
-        @requires(no_calls, no_checks, no_spills)
-        loop dst in span.blocks_mut[8]():
-            dst.store(fill)
-        mut i: u64 = span.len() -% (span.len() & 7)
-        @requires(no_calls, no_checks, no_spills)
-        loop i < span.len():
-            span[i] = col
-            i = i +% 1
+        fill_span_u32(span, col)
     else:
-        inv_a = (256 as u32) -% a256
-        sr_b = (col & 0x00FF00FF) *% a256
-        sg = (col & 0x0000FF00) *% a256
-        v_inv_a = Block[u32, 8].splat(inv_a)
-        v_sr_b = Block[u32, 8].splat(sr_b)
-        v_sg = Block[u32, 8].splat(sg)
-        v_m_rb = Block[u32, 8].splat(0x00FF00FF)
-        v_m_g = Block[u32, 8].splat(0x0000FF00)
-        v_m_rb_hi = Block[u32, 8].splat(0xFF00FF00)
-        v_m_g_hi = Block[u32, 8].splat(0x00FF0000)
-        v_a_ff = Block[u32, 8].splat(0xFF000000)
-        @requires(no_calls, no_checks, no_spills)
-        loop dst in span.blocks_mut[8]():
-            bg = dst.load()
-            rb = (v_sr_b +% ((bg & v_m_rb) *% v_inv_a)) & v_m_rb_hi
-            g = (v_sg +% ((bg & v_m_g) *% v_inv_a)) & v_m_g_hi
-            dst.store(v_a_ff | ((rb | g) >> 8))
-        mut i: u64 = span.len() -% (span.len() & 7)
-        loop i < span.len():
-            bg = span[i]
-            rb = (sr_b +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
-            g = (sg +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
-            span[i] = (0xFF000000 as u32) | ((rb | g) >> 8)
-            i = i +% 1
+        blend_span_u32(span, col, a256)
 
 @inline
 fn fb_fill_span(mut fb: mut [u32], row_off: i32, x0: i32, x1: i32, col: u32):
@@ -368,7 +455,11 @@ fn raster_corner_fill_simd(
         qx_pos = max(qx, zero_f)
         d_out = sqrt(qx_pos * qx_pos + qy_pos2) + min(max(qx, qy), zero_f) - r_out
         fa = ((half_f - d_out).clamp(zero_f, one_f) * f_a_256) as u32
-        span[x] = blend_u32_fast(col, span[x], fa)
+        bg = span[x]
+        inv_a = (256 as u32) -% fa
+        rb = (((col & 0x00FF00FF) *% fa) +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+        g = (((col & 0x0000FF00) *% fa) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+        span[x] = (0xFF000000 as u32) | ((rb | g) >> 8)
 
 fn raster_corner_border_simd(
     mut span: mut [u32],
@@ -390,7 +481,11 @@ fn raster_corner_border_simd(
         qx_pos = max(qx, zero_f)
         d_out = sqrt(qx_pos * qx_pos + qy_pos2) + min(max(qx, qy), zero_f) - r_out
         ba = (min(half_f - d_out, d_out + bt_p05).clamp(zero_f, one_f) * b_a_256) as u32
-        span[x] = blend_u32_fast(b_col, span[x], ba)
+        bg = span[x]
+        inv_a = (256 as u32) -% ba
+        rb = (((b_col & 0x00FF00FF) *% ba) +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+        g = (((b_col & 0x0000FF00) *% ba) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+        span[x] = (0xFF000000 as u32) | ((rb | g) >> 8)
 
 fn raster_corner_span(
     mut fb: mut [u32],
@@ -830,7 +925,10 @@ fn raster_tri_span(
         c2 = fma(xf, edx2, r2).clamp(0.0, 1.0)
         a = ((c0 * c1 * c2) * a_scale) as u32
         bg = span[x]
-        span[x] = blend_u32_fast(col, bg, a)
+        inv_a = (256 as u32) -% a
+        rb = (((col & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+        g = (((col & 0x0000FF00) *% a) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+        span[x] = (0xFF000000 as u32) | ((rb | g) >> 8)
 
 fn raster_text_fb(
     mut fb: mut [u32],
@@ -1142,15 +1240,7 @@ fn RenderCache.render_buffer(
         return 0, false
     mut curr_h = curr_h_full[0..tile_count_u]
     seed: u32 = (bg_color ^ (win_scale as u32) ^ HASH_PRIME) *% HASH_PRIME
-    seed_blk = Block[u32, 8].splat(seed)
-    @requires(no_calls, no_checks, no_spills)
-    loop b in curr_h.blocks_mut[8]():
-        b.store(seed_blk)
-    mut ti: u64 = tile_count_u -% (tile_count_u & 7)
-    @requires(no_calls, no_checks, no_spills)
-    loop ti < curr_h.len():
-        curr_h[ti] = seed
-        ti = ti +% 1
+    fill_span_u32(curr_h, seed)
 
     mut font_cfg_hash: u32 = font_renderer.subpixel_mode as u32
     if font_renderer.gamma_correct:
@@ -1361,8 +1451,6 @@ fn RenderCache.render_buffer(
             cache.damage_rects.push(DamageRect(x: 0, y: 0, w: fb_w, h: fb_h))
 
     dr_slice = cache.damage_rects[..]
-    bg_blk16 = Block[u32, 16].splat(bg_color)
-    bg_blk8 = Block[u32, 8].splat(bg_color)
     mut di: u64 = 0
     loop di < dr_slice.len():
         dr = dr_slice[di]
@@ -1370,15 +1458,7 @@ fn RenderCache.render_buffer(
             start_px = (dr.y as u64) *% fb_w_u
             end_px = start_px +% ((dr.h as u64) *% fb_w_u)
             if end_px <= fb.len():
-                mut span = fb[start_px..end_px]
-                @requires(no_calls, no_checks, no_spills)
-                loop b in span.blocks_mut[16]():
-                    b.store(bg_blk16)
-                mut p: u64 = span.len() -% (span.len() & 15)
-                @requires(no_calls, no_checks, no_spills)
-                loop p < span.len():
-                    span[p] = bg_color
-                    p = p +% 1
+                fill_span_u32(fb[start_px..end_px], bg_color)
         else if dr.w > 0 && dr.h > 0:
             dy1 = dr.y +% dr.h
             w_u = dr.w as u64
@@ -1386,15 +1466,7 @@ fn RenderCache.render_buffer(
             loop sy in dr.y..dy1:
                 end = base +% w_u
                 if end <= fb.len():
-                    mut span = fb[base..end]
-                    @requires(no_calls, no_checks, no_spills)
-                    loop b in span.blocks_mut[8]():
-                        b.store(bg_blk8)
-                    mut p: u64 = span.len() -% (span.len() & 7)
-                    @requires(no_calls, no_checks, no_spills)
-                    loop p < span.len():
-                        span[p] = bg_color
-                        p = p +% 1
+                    fill_span_u32(fb[base..end], bg_color)
                 base = base +% fb_w_u
         di = di +% 1
 

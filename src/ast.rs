@@ -141,10 +141,45 @@ pub enum LeadingSetHint {
     Complex,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum AsmTarget {
+    Arm64,
+    X64,
+    Avx2,
+}
+
+impl AsmTarget {
+    pub fn from_str(s: &str) -> Option<Self> {
+        match s {
+            "arm64" => Some(Self::Arm64),
+            "x64" => Some(Self::X64),
+            "avx2" => Some(Self::Avx2),
+            _ => None,
+        }
+    }
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Arm64 => "arm64",
+            Self::X64 => "x64",
+            Self::Avx2 => "avx2",
+        }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub enum FnKind {
+    #[default]
+    Normal,
+    Kernel,
+    Asm(AsmTarget),
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct FnHeader {
+    pub kind: FnKind,
     pub attrs: Vec<Attr>,
-    /// Optional `Type` in `fn Type.name(...)`.
+    /// Optional `Type` in `fn Type.name(...)`, or target namespace in `asm arm64.name(...)`.
     pub owner_type: Option<SymId>,
     pub name: SymId,
     pub params: Vec<ParamDecl>,

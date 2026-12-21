@@ -3129,6 +3129,15 @@ fn emit_x64_inst(
             e.emit_mem_op(true, &[0x09], rv.low3(), rv.hi(), mem);
             asm!(e, "lock or [{} + {}], {}", rp.name(true), offset, rv.name(true));
         }
+        Op::Arm64UmlalLoU8 { .. }
+        | Op::Arm64UmlalHiU8 { .. }
+        | Op::Arm64ShrnLoU16 { .. }
+        | Op::Arm64ShrnHiU16 { .. }
+        | Op::Arm64Ld4U8 { .. }
+        | Op::Arm64Ld4Lane { .. }
+        | Op::Arm64St4U8 { .. } => {
+            unreachable!("AArch64-only op reached x86-64 backend")
+        }
         Op::VPermuteU8 { lut, idx, bounded } => {
             let xlut = x64_load_v128(alloc.loc(lut), XFS0, frame, buf);
             let xidx = x64_load_v128(alloc.loc(idx), XFS1, frame, buf);

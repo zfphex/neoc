@@ -29,7 +29,7 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
   pass/assignment without invalidating the source binding:
   - Primitives (`i8`..`u64`, `f32`, `f64`, `bool`, `str`, `Ordering`, `Utf8Error`),
     `flags`, `fn(...)` function pointers, `Handle[T]`, `RowId[T]`, `Ptr[T]`, `Mask[N]`,
-    `Soa[T, N]`, `Block[T, N]`, `Gpu[T]`/`GpuRw[T]`, `GpuSlice[T]`/`GpuSliceRw[T]`,
+    `Soa[T, N]`, `Gpu[T]`/`GpuRw[T]`, `GpuSlice[T]`/`GpuSliceRw[T]`,
     immutable slices `[T]`, and read-only `view`s (with no `mut` columns).
   - `@simd` structs, POD `struct`s (all `Copy` fields and no `@drop`), `enum`s with
     all-`Copy` payloads, tuples of `Copy` elements, `Option[T]` / `Result[T, E]` of `Copy`

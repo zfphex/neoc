@@ -1511,6 +1511,8 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         | Op::VStore { .. }
                         | Op::VStreamStore { .. }
                         | Op::VTruncStore { .. }
+                        | Op::Arm64Ld4U8 { .. }
+                        | Op::Arm64St4U8 { .. }
                         | Op::Call { .. }
                         | Op::CallIndirect { .. }
                         | Op::CallRuntime { .. }
@@ -2751,6 +2753,8 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::VStreamStore { .. }
                     | Op::StoreFence
                     | Op::VTruncStore { .. }
+                    | Op::Arm64Ld4U8 { .. }
+                    | Op::Arm64St4U8 { .. }
                     | Op::Memcpy { .. }
                     | Op::MemZero { .. }
                     | Op::Trap
@@ -2919,6 +2923,41 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
             lut: r(lut),
             idx: r(idx),
             bounded,
+        },
+        Op::Arm64UmlalLoU8 { acc, a, b } => Op::Arm64UmlalLoU8 {
+            acc: r(acc),
+            a: r(a),
+            b: r(b),
+        },
+        Op::Arm64UmlalHiU8 { acc, a, b } => Op::Arm64UmlalHiU8 {
+            acc: r(acc),
+            a: r(a),
+            b: r(b),
+        },
+        Op::Arm64ShrnLoU16 { src, shift } => Op::Arm64ShrnLoU16 {
+            src: r(src),
+            shift,
+        },
+        Op::Arm64ShrnHiU16 { lo, src, shift } => Op::Arm64ShrnHiU16 {
+            lo: r(lo),
+            src: r(src),
+            shift,
+        },
+        Op::Arm64Ld4U8 { ptr, offset } => Op::Arm64Ld4U8 {
+            ptr: r(ptr),
+            offset,
+        },
+        Op::Arm64Ld4Lane { ld4, lane } => Op::Arm64Ld4Lane {
+            ld4: r(ld4),
+            lane,
+        },
+        Op::Arm64St4U8 { ptr, offset, v0, v1, v2, v3 } => Op::Arm64St4U8 {
+            ptr: r(ptr),
+            offset,
+            v0: r(v0),
+            v1: r(v1),
+            v2: r(v2),
+            v3: r(v3),
         },
         Op::VSplat(a) => Op::VSplat(r(a)),
         Op::VAdd(a, b) => Op::VAdd(r(a), r(b)),
@@ -3192,6 +3231,41 @@ fn clone_callee_op(
             lut: m(lut),
             idx: m(idx),
             bounded,
+        },
+        Op::Arm64UmlalLoU8 { acc, a, b } => Op::Arm64UmlalLoU8 {
+            acc: m(acc),
+            a: m(a),
+            b: m(b),
+        },
+        Op::Arm64UmlalHiU8 { acc, a, b } => Op::Arm64UmlalHiU8 {
+            acc: m(acc),
+            a: m(a),
+            b: m(b),
+        },
+        Op::Arm64ShrnLoU16 { src, shift } => Op::Arm64ShrnLoU16 {
+            src: m(src),
+            shift,
+        },
+        Op::Arm64ShrnHiU16 { lo, src, shift } => Op::Arm64ShrnHiU16 {
+            lo: m(lo),
+            src: m(src),
+            shift,
+        },
+        Op::Arm64Ld4U8 { ptr, offset } => Op::Arm64Ld4U8 {
+            ptr: m(ptr),
+            offset,
+        },
+        Op::Arm64Ld4Lane { ld4, lane } => Op::Arm64Ld4Lane {
+            ld4: m(ld4),
+            lane,
+        },
+        Op::Arm64St4U8 { ptr, offset, v0, v1, v2, v3 } => Op::Arm64St4U8 {
+            ptr: m(ptr),
+            offset,
+            v0: m(v0),
+            v1: m(v1),
+            v2: m(v2),
+            v3: m(v3),
         },
         Op::VSplat(a) => Op::VSplat(m(a)),
         Op::VAdd(a, b) => Op::VAdd(m(a), m(b)),

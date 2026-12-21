@@ -222,76 +222,82 @@ SimdLoopStmt :
 ]
 
 #rule("data.simd-loop")[
-  A `simd loop` is a guaranteed data-parallel vector loop that MAY appear inside any
-  regular `fn` (with no separate function kind or function coloring). It
-  iterates over `Table[T].rows`, `view.rows`, contiguous row sub-ranges
-  (`t.rows[start..end]`, `v.rows[start..end]`), scalar slices (`[T]` / `mut [T]`),
-  integer coordinate ranges (`start..end`), or the `zip(s1, s2, ...)` lockstep iterator
-  special form (`simd loop i in zip(a.rows, b.rows):`):
-  - Normal control flow, early returns, allocations, and structural table mutations remain
-    legal in the enclosing `fn` before and after the loop.
+  A `simd loop` is a lightweight, guaranteed 128-bit data-parallel vector loop (`V128` +
+  scalar tail) that MAY appear inside any regular `fn` (with no separate function kind or
+  function coloring). It is intentionally scoped to straight-line element-wise arithmetic
+  over `Table[T].rows`, `view.rows`, contiguous row sub-ranges (`t.rows[start..end]`,
+  `v.rows[start..end]`), scalar slices (`[T]` / `mut [T]`), or integer coordinate ranges
+  (`start..end`):
   - Inside a `simd loop` body, the following are compile-time errors: allocations, I/O,
     structural table mutations, handle lookups (`t[h]`), raw pointers, `unsafe:` blocks,
-    non-inlinable calls (calls to functions not marked `@inline` and not built-in
-    vector math intrinsics `min`, `max`, `clamp`, `abs`, `sqrt`, `fma`), early exits
-    (`break`, `continue`, `return`), nested loops, statement-level branching (`if`/`match`
-    blocks with side effects), and data-dependent indirect indexing (gather/scatter such as
-    `t.x[t.idx[i]]`). Loop-invariant affine slice/array indexing (`buf[base + i]`, where
-    `buf` is `[T]`, `mut [T]`, or `[T, N]` and `base` does not depend on `i`) IS permitted
-    and hoists both pointer adjustment and bounds checking outside the vector loop.
-  - `simd loop i in t.rows where cond:` and `select(cond, a, b)` (as well as pure
-    block-form `if`/`else` expressions) compile to SIMD lane masks and vector selects
-    (masked-out lanes are left untouched), not control-flow branches.
+    user function calls (only built-in vector math intrinsics `min`, `max`, `clamp`, `abs`,
+    `sqrt`, `fma`, and `select` are permitted), early exits (`break`, `continue`, `return`),
+    nested loops, statement-level branching (`if`/`match` blocks with side effects), and
+    data-dependent indirect indexing (gather/scatter).
   - Explicit wrapping (`+%`, `-%`, `*%`), saturating (`+|`, `-|`, `*|`), bitwise (`&`, `|`,
-    `^`, `~`), and shift (`<<`, `>>`) integer operations, as well as vector math intrinsics
-    (`min`, `max`, `clamp`, `abs`, `sqrt`, `fma`), lower directly to trap-free hardware SIMD
-    instructions across the target CPU's native vector width.
-  - For full `Table[T].rows` and `view.rows` columns, buffers are cache-line-aligned
-    (64-byte on x86-64, 128-byte on AArch64) and SIMD-padded past `count`, so `simd loop`
-    emits a pure vector loop with no scalar tail.
-  - For contiguous row sub-ranges (`t.rows[start..end]`, `v.rows[start..end]`), the
-    compiler emits a single pre-loop bounds check (`start <= end && end <= count`) and
-    uses unaligned SIMD loads/stores followed by a masked or scalar tail loop for any
-    remaining `(end - start) % lanes` elements so live rows past `end` are never
-    overwritten.
-  - *Non-temporal streaming stores (`@stream`, `simd_stream_fence()`):*
-    Annotating a `simd loop` / `par simd loop` (all indexed stores in the loop) or an
-    individual indexed assignment inside a `simd loop` with `@stream` lowers unmasked
-    full-width writes to non-temporal streaming stores (`stnp` on AArch64; `movntdq` on
-    x86-64—branchless for statically 16-byte-aligned `Table[T]` columns, and 16-byte
-    alignment-guarded with a `movups` fallback for general slices—followed by a trailing
-    `sfence` on loop exit). Masked lanes and scalar tails automatically fall back to normal
-    cached stores. Using `@stream` on an assignment outside a `simd loop` or on a non-SIMD
-    loop is a compile-time error. For unfenced multi-row streaming writes (e.g., tile flushes),
-    use `Block[T, N]` cursors with `.stream_store(...)` followed by a single explicit
-    `simd_stream_fence()` (`sfence` on x86-64, no-op on AArch64).
-  - *Explicit lane width (`@lanes(W)`):* A `simd loop` or `par simd loop` MAY be annotated
-    with `@lanes(W)` (power-of-two `W` in `2..=64`) as a width hint (on x86-64 AVX2,
-    controlling 8-wide 256-bit vs 4-wide 128-bit lowering). Bare `simd loop` uses the
-    target's native register width (`TARGET_SIMD_BYTES / size_of(elem)`) with no hidden
-    unrolling heuristics. For explicit multi-vector straight-line unrolling, use `Block[T, N]`
-    (`types.block.repr`).
-  - *Strict lane independence:* `simd loop` bodies are strictly lane-independent (no
-    cross-lane shuffles or neighbor-lane reads on loop variables). Algorithms requiring
-    cross-lane permutes or sliding windows use explicit `@simd` types inside a regular
-    `loop`.
-  - For `[T]` and `mut [T]` slice parameters, fixed-size arrays `[T, N]`, and integer
-    ranges `start..end`, non-aliasing is guaranteed by Neolang's lexical `mut` borrow
-    rules; `simd loop` emits unaligned SIMD loads/stores followed by a scalar/masked tail
-    loop for any remaining `len % lanes` elements. When `(end - start)` is a compile-time
-    constant multiple of the hardware SIMD lane width (e.g., `simd loop x in 0..64:`), the
-    scalar tail loop is elided completely; when a fixed-size array `[T, N]` is indexed with
-    a compile-time constant end `<= N`, the hoisted pre-loop bounds check is statically
-    elided as well.
-  - For `zip(s1, s2, ...)` (a loop-iterator special form taking two or more SIMD sources,
-    valid only in the `in` position of `simd loop` or `par simd loop`), the compiler emits
-    a single pre-loop length-equality check across all sources (trapping if lengths differ),
-    eliminating per-iteration bounds checks across every participating table, view, or
-    slice while checking column access masks and non-aliasing across all sources.
+    `^`, `~`), and shift (`<<`, `>>`) integer operations, as well as `select(cond, a, b)` and
+    vector math intrinsics (`min`, `max`, `clamp`, `abs`, `sqrt`, `fma`), lower directly to
+    trap-free 128-bit hardware SIMD instructions.
+  - For full `Table[T].rows` and `view.rows` columns, buffers are cache-line-aligned and
+    SIMD-padded past `count`, so `simd loop` emits a pure vector loop with no scalar tail.
+    For row sub-ranges and slices, `simd loop` emits a 128-bit vector loop followed by a
+    scalar tail loop for remaining elements.
   - If the compiler cannot vectorize a `simd loop`, it MUST emit a compile-time error
-    rather than silently falling back to scalar code.
-  - Prefixing with `par` (`par simd loop`) additionally distributes SIMD-aligned row or
-    slice chunks across the runtime work-stealing thread pool (`conc.parloop.disjoint`).
+    rather than silently falling back to scalar code. For custom vector widths (e.g., 256-bit
+    AVX2), streaming stores, byte/RGBA de-interleaving, or multi-pass fusion, use a
+    verified structured-asm kernel (`data.asm-kernels`).
+  - Prefixing with `par` (`par simd loop`) distributes SIMD-aligned row or slice chunks
+    across the runtime work-stealing thread pool (`conc.parloop.disjoint`).
+]
+
+== Verified Structured-Asm Kernels (`kernel` and `asm`) #status("Core v1")
+
+#syntax[
+```
+KernelDecl :
+    "kernel" Identifier "(" ParamList? ")" ( "->" Type )? ":" NEWLINE
+    INDENT Statement+ DEDENT
+
+AsmDecl :
+    "asm" AsmTarget "." Identifier "(" ParamList? ")" ( "->" Type )? ":" NEWLINE
+    INDENT Statement+ DEDENT
+
+AsmTarget :
+    "arm64" | "x64" | "avx2"
+```
+]
+
+#rule("data.asm-kernels")[
+  A `kernel` declaration defines a portable scalar reference implementation and dispatch
+  entry point. Target-specific structured-assembly implementations are declared using the
+  target namespace (`asm arm64.<name>`, `asm x64.<name>`, `asm avx2.<name>`):
+  - *Signature matching (`asm.sig.mismatch`):* Every `asm <target>.<name>` MUST correspond
+    to a `kernel <name>` in the same module with an identical parameter list (modes and types)
+    and return type. Every target specialization has a unique symbol name and MAY also be
+    invoked directly (e.g., `arm64.blend_span_u32(...)`) in tests and benchmarks.
+  - *Automatic target dispatch:* Calling `<name>(...)` dispatches to the best matching
+    `asm <target>.<name>` for the active build target (`arm64` on AArch64; `avx2` then
+    `x64` on x86-64), falling back transparently to the portable `kernel` body if no
+    specialization exists.
+  - *1-to-1 ISA intrinsics (`asm.target`, `asm.intrinsic`):* Inside an `asm <target>.<name>`
+    body, integer `+`, `-`, `*` wrap without overflow traps, and target-scoped hardware
+    namespaces (`arm64.*`, `neon.*` on `arm64`; `x64.*`, `sse.*` on `x64`/`avx2`;
+    `avx2.*` on `avx2`) map 1-to-1 to native instructions (including multi-output hardware
+    ops such as `(r, g, b, a) = neon.ld4_u8(cur, 0)` and widening ops such as
+    `neon.umlal_lo_u8` / `neon.shrn_lo_u16`). Using an intrinsic unavailable on `<target>`
+    is a compile-time error.
+  - *Cross-platform compile-time memory safety (`asm.safety`):* Every `asm <target>.<name>`
+    body is type-checked and verified on *all* host platforms (even when compiling for a
+    different CPU architecture) by a fast abstract-interpretation cursor verifier:
+    - Slice parameters create typed cursors via `mut cur = slice.cursor()`.
+    - Memory intrinsics take `(cur, byte_offset, ...)` with a compile-time constant
+      `byte_offset >= 0`. The verifier statically proves
+      `byte_offset + access_bytes <= cur.min_remaining * size_of(T)` from enclosing
+      `loop cur.remaining >= N:` or `if cur.remaining >= N:` guards, and rejects stores
+      through immutable cursors.
+    - Every cursor-guarded loop MUST advance its guard cursor via `cur.advance(K)`
+      (`0 < K <= cur.min_remaining`), guaranteeing forward progress and zero out-of-bounds
+      accesses with zero runtime checks.
 ]
 
 #rule("data.simd-loop.reductions")[

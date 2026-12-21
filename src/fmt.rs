@@ -1122,7 +1122,12 @@ impl<'a> FileFormatter<'a> {
     fn format_fn(&mut self, f: &FnHeader) -> Result<(), FmtError> {
         self.emit_attrs(&f.attrs, 0);
 
-        let mut head = String::from("fn ");
+        let kw_prefix = match f.kind {
+            crate::ast::FnKind::Normal => "fn ",
+            crate::ast::FnKind::Kernel => "kernel ",
+            crate::ast::FnKind::Asm(_) => "asm ",
+        };
+        let mut head = String::from(kw_prefix);
         if let Some(owner) = f.owner_type {
             head.push_str(self.interner.resolve(owner));
             head.push('.');

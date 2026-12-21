@@ -108,7 +108,7 @@ Identifier :
   inset: 5pt,
   stroke: 0.5pt + luma(210),
   [*Category*], [*Keywords*],
-  [Declarations], [`use`, `fn`, `const`, `type`, `struct`, `enum`, `flags`, `view`, `extern`],
+  [Declarations], [`use`, `fn`, `kernel`, `asm`, `const`, `type`, `struct`, `enum`, `flags`, `view`, `extern`],
   [Control Flow], [`if`, `else`, `or`, `is`, `match`, `loop`, `in`, `break`, `continue`, `return`, `defer`, `with`, `unsafe`],
   [Ownership & Views], [`mut`, `own`, `from`, `as`, `set`],
   [Data & Concurrency], [`where`, `simd`, `spawn`, `parallel`, `par`],

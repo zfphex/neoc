@@ -28,7 +28,7 @@ use crate::lexer::{TokKind, Tokens, lex_slice};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
-    AsciiOp, AtomicOp, BitOp, BlockCursorOp, BlockMaskOp, BlockOp, ColReduceOp, ConstVal, FnId,
+    AsciiOp, AtomicOp, BitOp, ColReduceOp, ConstVal, FnId,
     FnSig, GpuBufferOp, GpuIntrinsicOp, GpuPtrOp, GpuSliceOp, GpuTexOp, LocalId, LocalInfo, MapOp,
     MaskOp, PolyMathOp, ProgramIndex, RegionOp, ResolvedCall, ResolvedField, RingOp, SemaScratch,
     SimdMethodOp, SliceOp, StrOp, StringOp, TableOp, TripleOp, TypeId, TypeKind, TypedBody, VecOp,
@@ -1228,8 +1228,6 @@ fn builtin_hover(name: &str) -> Option<&'static str> {
         "Table" => "```neolang\nTable[T]\n```\n*(builtin)* Owned 64B-aligned SIMD-padded SoA table (`push`, `spawn`, `destroy`, `get`, `set`, `row`, `row_assert`, `clear`, `reserve`, `append`, `count`, `rows`).",
         "RowId" => "```neolang\nRowId[T]\n```\n*(builtin)* Zero-cost, lexically scoped verified row index into a `Table[T]` for bounds-check-free column access.",
         "Soa" => "```neolang\nSoa[T, N]\n```\n*(builtin)* Register-resident Structure-of-Arrays block of `N` structs (`Soa[T, N].load(slice)`, `block.store(mut_slice)`).",
-        "Block" => "```neolang\nBlock[T, N]\n```\n*(builtin)* Register-resident SIMD vector block of `N` lanes of `T` (`splat`, `ramp`, `cast`, `fma`, `min`, `max`, `abs`, `sqrt`).",
-        "BlockMask" => "```neolang\nBlockMask[N]\n```\n*(builtin)* Lane mask for `Block[T, N]` comparisons (`any`, `all`, `none`, `select`).",
         "Mask" => "```neolang\nMask[N]\n```\n*(builtin)* `N`-lane SIMD predicate mask (`select`, `bits`, `any`, `all`, `count`, `indices`).",
         "Region" => "```neolang\nRegion(cap_bytes: u64)\n```\n*(builtin)* Linear bump allocator arena with `checkpoint()`, `format()`, and `with` scope rollback.",
         "Option" => "```neolang\nOption[T]\n```\n*(builtin)* Optional value: `Some(val)` or `None` (also `Option.Some` / `Option.None`). Supports `?`, `or`, and `is`.",
@@ -2034,160 +2032,29 @@ fn hover_from_resolved_call(
                 "```neolang\nfn Soa[{et}, {len}].store(self, dst: mut [{et}])\n```\n*(builtin)* Interleaves and stores `{len}` structs from the SoA block into `dst`."
             ))
         }
-        ResolvedCall::BlockSplat { elem_ty, len, .. } => {
-            let et = format_type(index, Some(typed), elem_ty);
-            Some(format_block_hover(
-                index,
-                typed,
-                elem_ty,
-                len,
-                &format!("fn Block[{et}, {len}].splat(val: {et}) -> Block[{et}, {len}]"),
-                "Broadcasts `val` across all lanes of a register-resident `Block`.",
-            ))
-        }
-        ResolvedCall::BlockRamp { elem_ty, len, .. } => {
-            let et = format_type(index, Some(typed), elem_ty);
-            Some(format_block_hover(
-                index,
-                typed,
-                elem_ty,
-                len,
-                &format!("fn Block[{et}, {len}].ramp(start: {et}) -> Block[{et}, {len}]"),
-                "Creates a `Block` with sequential lanes `[start, start + 1, ...]`.",
-            ))
-        }
-        ResolvedCall::BlockCast { src_elem, dst_elem, len, .. } => {
-            let st = format_type(index, Some(typed), src_elem);
-            let dt = format_type(index, Some(typed), dst_elem);
-            Some(format_block_hover(
-                index,
-                typed,
-                dst_elem,
-                len,
-                &format!("fn Block[{st}, {len}].cast[{dt}](self) -> Block[{dt}, {len}]"),
-                "Converts every lane of the `Block` to the target element type.",
-            ))
-        }
-        ResolvedCall::BlockMaskOp { len, op, .. } => {
-            let (sig, desc) = match op {
-                BlockMaskOp::Any => (
-                    format!("fn BlockMask[{len}].any(self) -> bool"),
-                    "Returns `true` if any lane in the block mask is true.",
-                ),
-                BlockMaskOp::All => (
-                    format!("fn BlockMask[{len}].all(self) -> bool"),
-                    "Returns `true` if every lane in the block mask is true.",
-                ),
-                BlockMaskOp::None => (
-                    format!("fn BlockMask[{len}].none(self) -> bool"),
-                    "Returns `true` if no lane in the block mask is true.",
-                ),
-                BlockMaskOp::Select => (
-                    format!("fn BlockMask[{len}].select(self, a: Block[T, {len}], b: Block[T, {len}]) -> Block[T, {len}]"),
-                    "Selects lane-by-lane from `a` where the mask is true, otherwise from `b`.",
-                ),
-            };
-            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
-        }
-        ResolvedCall::BlockViewInit { elem_ty, len, is_mut, is_strided, .. } => {
-            let et = format_type(index, Some(typed), elem_ty);
-            let m = if is_mut { "_mut" } else { "" };
-            let s = if is_strided { "strided_" } else { "" };
-            let desc = if is_strided {
-                "Creates a strided `BlockView` cursor over fixed-width SIMD chunks."
-            } else {
-                "Creates a contiguous `BlockView` cursor over fixed-width SIMD chunks."
-            };
-            Some(format_block_hover(
-                index,
-                typed,
-                elem_ty,
-                len,
-                &format!("fn {s}blocks{m}[{len}](...) -> BlockView[{et}, {len}]"),
-                desc,
-            ))
-        }
-        ResolvedCall::BlockCursorOp { elem_ty, len, op, .. } => {
-            let et = format_type(index, Some(typed), elem_ty);
-            let (sig, desc) = match op {
-                BlockCursorOp::Load => (
-                    format!("load(self) -> Block[{et}, {len}]"),
-                    "Loads one SIMD block from the cursor's current chunk.",
-                ),
-                BlockCursorOp::Store => (
-                    format!("store(self, val: Block[{et}, {len}])"),
-                    "Stores a SIMD block to the cursor's current chunk.",
-                ),
-                BlockCursorOp::StreamStore => (
-                    format!("stream_store(self, val: Block[{et}, {len}])"),
-                    "Stores a SIMD block using non-temporal streaming writes that bypass cache.",
-                ),
-            };
-            Some(format_block_hover(
-                index,
-                typed,
-                elem_ty,
-                len,
-                &format!("fn BlockCursor[{et}, {len}].{sig}"),
-                desc,
-            ))
-        }
-        ResolvedCall::BlockOp { elem_ty, len, op, .. } => {
-            let et = format_type(index, Some(typed), elem_ty);
-            let (sig, desc) = match op {
-                BlockOp::Fma => (
-                    format!("fma(self, b: Block[{et}, {len}], c: Block[{et}, {len}]) -> Block[{et}, {len}]"),
-                    "Computes lane-wise fused multiply-add `self * b + c`.",
-                ),
-                BlockOp::Min => (
-                    format!("min(self, b: Block[{et}, {len}]) -> Block[{et}, {len}]"),
-                    "Computes the lane-wise minimum of `self` and `b`.",
-                ),
-                BlockOp::Max => (
-                    format!("max(self, b: Block[{et}, {len}]) -> Block[{et}, {len}]"),
-                    "Computes the lane-wise maximum of `self` and `b`.",
-                ),
-                BlockOp::Abs => (
-                    format!("abs(self) -> Block[{et}, {len}]"),
-                    "Computes the lane-wise absolute value.",
-                ),
-                BlockOp::Sqrt => (
-                    format!("sqrt(self) -> Block[{et}, {len}]"),
-                    "Computes the lane-wise square root.",
-                ),
-            };
-            Some(format_block_hover(
-                index,
-                typed,
-                elem_ty,
-                len,
-                &format!("fn Block[{et}, {len}].{sig}"),
-                desc,
-            ))
-        }
         ResolvedCall::RowsMut { elem_ty, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
             Some(format!(
                 "```neolang\n(builtin) fn rows_mut(mut self, width: u64) -> mut [{et}]\n```\n\nYields disjoint mutable row slices of length `width` for 2D `par loop (y, mut row)` iteration."
             ))
         }
+        ResolvedCall::CursorInit { elem_ty, is_mut, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            let m = if is_mut { "mut " } else { "" };
+            Some(format!(
+                "```neolang\nfn [{et}].cursor(self) -> {m}Cursor[{et}]\n```\n*(asm)* Creates a statically verified memory cursor."
+            ))
+        }
+        ResolvedCall::CursorAdvance { elem_ty, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            Some(format!(
+                "```neolang\nfn Cursor[{et}].advance(mut self, n: u64)\n```\n*(asm)* Advances cursor pointer by `n` elements and decrements `.remaining`."
+            ))
+        }
+        ResolvedCall::AsmIntrinsic(op) => Some(format!(
+            "```neolang\n(asm intrinsic) {op:?}\n```\n1-to-1 hardware instruction."
+        )),
     }
-}
-
-fn format_block_hover(
-    index: &ProgramIndex,
-    typed: &TypedBody,
-    elem_ty: TypeId,
-    len: u16,
-    sig: &str,
-    desc: &str,
-) -> String {
-    let et = format_type(index, Some(typed), elem_ty);
-    let bytes = typed.type_meta(index, elem_ty).size.max(1) * (len as u32);
-    let chunks = (bytes / 16).max(1);
-    format!(
-        "```neolang\n{sig}\n```\n*(builtin)* {desc}\n\nVector chunking: `{len} × {et}` ({bytes} B → `{chunks} × 128-bit` SIMD chunks)"
-    )
 }
 
 fn hover_from_resolved_field(
@@ -2199,7 +2066,7 @@ fn hover_from_resolved_field(
     let index = &doc.index;
     let typed = &fa.typed;
     match rf {
-        ResolvedField::StrLines(_) | ResolvedField::StrChars(_) | ResolvedField::BlockZipIter => None,
+        ResolvedField::StrLines(_) | ResolvedField::StrChars(_) => None,
         ResolvedField::None => None,
         ResolvedField::StructField { offset, field_ty } => Some(format!(
             "```neolang\n(field) {field_name}: {}\n```\n*Offset: {offset} bytes*",
@@ -2274,6 +2141,9 @@ fn hover_from_resolved_field(
             };
             Some(format!("```neolang\nOrdering.{name}\n```\nAtomic memory ordering."))
         }
+        ResolvedField::CursorRemaining => Some(
+            "```neolang\n(asm cursor) remaining: u64\n```\nRemaining element count tracked by the compile-time cursor verifier.".to_string(),
+        ),
     }
 }
 
@@ -3852,6 +3722,8 @@ fn is_keyword_tok(kind: TokKind) -> bool {
         kind,
         TokKind::KwUse
             | TokKind::KwFn
+            | TokKind::KwKernel
+            | TokKind::KwAsm
             | TokKind::KwConst
             | TokKind::KwStruct
             | TokKind::KwEnum

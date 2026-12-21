@@ -451,6 +451,50 @@ pub enum Op {
         unsigned: bool,
     },
 
+    // Target-specific AArch64 NEON ops (for `asm arm64.*` kernels)
+    /// `umlal vD.8h, vA.8b, vB.8b`: widening unsigned multiply-add of low 8 bytes into `acc`.
+    Arm64UmlalLoU8 {
+        acc: ValueId,
+        a: ValueId,
+        b: ValueId,
+    },
+    /// `umlal2 vD.8h, vA.16b, vB.16b`: widening unsigned multiply-add of high 8 bytes into `acc`.
+    Arm64UmlalHiU8 {
+        acc: ValueId,
+        a: ValueId,
+        b: ValueId,
+    },
+    /// `shrn vD.8b, vS.8h, #shift`: narrowing right shift into low 8 bytes.
+    Arm64ShrnLoU16 {
+        src: ValueId,
+        shift: u8,
+    },
+    /// `shrn2 vD.16b, vS.8h, #shift`: narrowing right shift into high 8 bytes, preserving `lo`.
+    Arm64ShrnHiU16 {
+        lo: ValueId,
+        src: ValueId,
+        shift: u8,
+    },
+    /// `ld4 {vT.16b-vT+3.16b}, [ptr + offset]`: loads 64B interleaved RGBA; returns channel 0 (`vT`).
+    Arm64Ld4U8 {
+        ptr: ValueId,
+        offset: i32,
+    },
+    /// Extracts channel `lane` (`1..=3`) from a preceding `Arm64Ld4U8` (`vT + lane`, zero instructions).
+    Arm64Ld4Lane {
+        ld4: ValueId,
+        lane: u8,
+    },
+    /// `st4 {vT.16b-vT+3.16b}, [ptr + offset]`: stores 4 vectors interleaved to `[ptr + offset]`.
+    Arm64St4U8 {
+        ptr: ValueId,
+        offset: i32,
+        v0: ValueId,
+        v1: ValueId,
+        v2: ValueId,
+        v3: ValueId,
+    },
+
     // Calls, Multi-Return Reads & Traps
     Call {
         target_fn: u32,
@@ -766,10 +810,24 @@ impl IrFunc {
             | Op::VCast { val: a, .. }
             | Op::VReduceAdd(a)
             | Op::VMoveMask(a)
-            | Op::VReduce { val: a, .. } => f(a),
+            | Op::VReduce { val: a, .. }
+            | Op::Arm64ShrnLoU16 { src: a, .. }
+            | Op::Arm64Ld4U8 { ptr: a, .. }
+            | Op::Arm64Ld4Lane { ld4: a, .. } => f(a),
             Op::VPermuteU8 { lut, idx, .. } => {
                 f(lut);
                 f(idx);
+            }
+            Op::Arm64ShrnHiU16 { lo: a, src: b, .. } => {
+                f(a);
+                f(b);
+            }
+            Op::Arm64St4U8 { ptr, v0, v1, v2, v3, .. } => {
+                f(ptr);
+                f(v0);
+                f(v1);
+                f(v2);
+                f(v3);
             }
             Op::Add(a, b)
             | Op::Sub(a, b)
@@ -825,7 +883,10 @@ impl IrFunc {
                 f(a);
                 f(b);
             }
-            Op::FFma(a, b, c) | Op::VFma(a, b, c) => {
+            Op::FFma(a, b, c)
+            | Op::VFma(a, b, c)
+            | Op::Arm64UmlalLoU8 { acc: a, a: b, b: c }
+            | Op::Arm64UmlalHiU8 { acc: a, a: b, b: c } => {
                 f(a);
                 f(b);
                 f(c);
@@ -2151,6 +2212,110 @@ fn interp_call(
                         0
                     }
                     Op::StoreFence => 0,
+                    Op::Arm64UmlalLoU8 { acc, a, b } | Op::Arm64UmlalHiU8 { acc, a, b } => {
+                        let is_hi = matches!(inst.op, Op::Arm64UmlalHiU8 { .. });
+                        let acc_v = vecs[acc.0 as usize];
+                        let av = vecs[a.0 as usize];
+                        let bv = vecs[b.0 as usize];
+                        let mut ab = [0u8; 16];
+                        let mut bb = [0u8; 16];
+                        let mut acc_h = [0u16; 8];
+                        for k in 0..4 {
+                            ab[k * 4..k * 4 + 4].copy_from_slice(&av[k].to_le_bytes());
+                            bb[k * 4..k * 4 + 4].copy_from_slice(&bv[k].to_le_bytes());
+                            let w = acc_v[k];
+                            acc_h[k * 2] = (w & 0xFFFF) as u16;
+                            acc_h[k * 2 + 1] = (w >> 16) as u16;
+                        }
+                        let base = if is_hi { 8 } else { 0 };
+                        for i in 0..8 {
+                            acc_h[i] = acc_h[i].wrapping_add((ab[base + i] as u16) * (bb[base + i] as u16));
+                        }
+                        let mut ov = [0u32; 8];
+                        for k in 0..4 {
+                            ov[k] = (acc_h[k * 2] as u32) | ((acc_h[k * 2 + 1] as u32) << 16);
+                        }
+                        vecs[inst.dst.0 as usize] = ov;
+                        0
+                    }
+                    Op::Arm64ShrnLoU16 { src, shift } => {
+                        let sv = vecs[src.0 as usize];
+                        let mut out = [0u8; 16];
+                        for k in 0..4 {
+                            let w = sv[k];
+                            out[k * 2] = ((w & 0xFFFF) >> shift) as u8;
+                            out[k * 2 + 1] = ((w >> 16) >> shift) as u8;
+                        }
+                        let mut ov = [0u32; 8];
+                        for k in 0..4 {
+                            ov[k] = u32::from_le_bytes(out[k * 4..k * 4 + 4].try_into().unwrap());
+                        }
+                        vecs[inst.dst.0 as usize] = ov;
+                        0
+                    }
+                    Op::Arm64ShrnHiU16 { lo, src, shift } => {
+                        let lv = vecs[lo.0 as usize];
+                        let sv = vecs[src.0 as usize];
+                        let mut out = [0u8; 16];
+                        for k in 0..2 {
+                            out[k * 4..k * 4 + 4].copy_from_slice(&lv[k].to_le_bytes());
+                        }
+                        for k in 0..4 {
+                            let w = sv[k];
+                            out[8 + k * 2] = ((w & 0xFFFF) >> shift) as u8;
+                            out[8 + k * 2 + 1] = ((w >> 16) >> shift) as u8;
+                        }
+                        let mut ov = [0u32; 8];
+                        for k in 0..4 {
+                            ov[k] = u32::from_le_bytes(out[k * 4..k * 4 + 4].try_into().unwrap());
+                        }
+                        vecs[inst.dst.0 as usize] = ov;
+                        0
+                    }
+                    Op::Arm64Ld4U8 { ptr, offset } => {
+                        let src = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let mut ch0 = [0u8; 16];
+                        for i in 0..16 {
+                            ch0[i] = mem[src + i * 4];
+                        }
+                        let mut ov = [0u32; 8];
+                        for k in 0..4 {
+                            ov[k] = u32::from_le_bytes(ch0[k * 4..k * 4 + 4].try_into().unwrap());
+                        }
+                        vecs[inst.dst.0 as usize] = ov;
+                        vals[inst.dst.0 as usize] = src as i64;
+                        0
+                    }
+                    Op::Arm64Ld4Lane { ld4, lane } => {
+                        let src = vals[ld4.0 as usize] as usize;
+                        let mut ch = [0u8; 16];
+                        for i in 0..16 {
+                            ch[i] = mem[src + i * 4 + (lane as usize)];
+                        }
+                        let mut ov = [0u32; 8];
+                        for k in 0..4 {
+                            ov[k] = u32::from_le_bytes(ch[k * 4..k * 4 + 4].try_into().unwrap());
+                        }
+                        vecs[inst.dst.0 as usize] = ov;
+                        0
+                    }
+                    Op::Arm64St4U8 { ptr, offset, v0, v1, v2, v3 } => {
+                        let dst = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let chs = [v0, v1, v2, v3].map(|v| {
+                            let words = vecs[v.0 as usize];
+                            let mut bytes = [0u8; 16];
+                            for k in 0..4 {
+                                bytes[k * 4..k * 4 + 4].copy_from_slice(&words[k].to_le_bytes());
+                            }
+                            bytes
+                        });
+                        for i in 0..16 {
+                            for ch in 0..4 {
+                                mem[dst + i * 4 + ch] = chs[ch][i];
+                            }
+                        }
+                        0
+                    }
                     Op::VPermuteU8 { lut, idx, .. } => {
                         let la = vecs[lut.0 as usize];
                         let ia = vecs[idx.0 as usize];

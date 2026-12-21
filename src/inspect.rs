@@ -35,8 +35,6 @@ pub struct ReportInsn {
 
 #[derive(Clone, Debug, Default)]
 pub struct ElisionSummary {
-    /// `(elem_type_name, lanes, v128_chunks, is_strided)` for each `BlockViewInit` in the function.
-    pub block_views: Vec<(String, u16, u16, bool)>,
     /// Number of `RowId[T]` bounds-check-free table/view column accesses.
     pub rowid_elisions: u32,
     /// Number of `NonZero` / narrowed div-by-zero check elisions.
@@ -51,7 +49,7 @@ impl ElisionSummary {
     }
 
     pub fn is_empty(&self) -> bool {
-        self.block_views.is_empty() && self.total() == 0
+        self.total() == 0
     }
 }
 
@@ -83,23 +81,6 @@ pub fn collect_elision_summary(
     typed: &TypedBody,
 ) -> ElisionSummary {
     let mut sum = ElisionSummary::default();
-    for rc in &typed.call_targets {
-        if let crate::sema::ResolvedCall::BlockViewInit {
-            elem_ty,
-            len,
-            is_strided,
-            ..
-        } = *rc
-        {
-            let elem_sz = typed.type_meta(index, elem_ty).size.max(1);
-            let chunks = ((elem_sz * (len as u32)) / 16).max(1) as u16;
-            let et = index.format_type(Some(typed), elem_ty);
-            let entry = (et, len, chunks, is_strided);
-            if !sum.block_views.contains(&entry) {
-                sum.block_views.push(entry);
-            }
-        }
-    }
     for &b in &typed.expr_nonzero {
         if b {
             sum.nonzero_elisions += 1;
@@ -578,24 +559,13 @@ pub fn format_fn_inspect(
         r.origin_counts[OriginTag::PrologueEpilogue.idx()],
     );
     if !r.elisions.is_empty() {
-        let _ = write!(
+        let _ = writeln!(
             out,
             "  elide:  RowId {}  |  NonZero {}  |  <len {}",
             r.elisions.rowid_elisions,
             r.elisions.nonzero_elisions,
             r.elisions.lt_len_elisions,
         );
-        if !r.elisions.block_views.is_empty() {
-            out.push_str("  |  blocks: ");
-            for (bi, (et, len, chunks, strided)) in r.elisions.block_views.iter().enumerate() {
-                if bi > 0 {
-                    out.push_str(", ");
-                }
-                let kind = if *strided { "strided " } else { "" };
-                let _ = write!(out, "{kind}Block[{et}, {len}] ({chunks}x128b)");
-            }
-        }
-        out.push('\n');
     }
 
     let vec_w = match target {
@@ -1800,6 +1770,44 @@ pub fn check_codegen_contracts_fast(
                     "`@requires(max_bytes({limit}))` violated in `{fn_name}`: emitted {code_bytes} bytes"
                 ),
             );
+        }
+    }
+    if c.max_live_gp.is_some() || c.max_live_vec.is_some() {
+        let mut gp_mask = 0u64;
+        let mut fp_mask = 0u64;
+        for (vi, &loc) in alloc.locs.iter().enumerate() {
+            if let Loc::Reg(p) = loc {
+                let ty = func.value_types.get(vi).copied().unwrap_or(crate::ir::IrType::Void);
+                if ty.is_float() || matches!(ty, crate::ir::IrType::V128(_) | crate::ir::IrType::V256(_)) {
+                    fp_mask |= 1u64 << (p.0 as u32 & 63);
+                } else if ty != crate::ir::IrType::Void {
+                    gp_mask |= 1u64 << (p.0 as u32 & 63);
+                }
+            }
+        }
+        if let Some(limit) = c.max_live_gp {
+            let used = gp_mask.count_ones();
+            if used > limit {
+                diags.error(
+                    sig.header_span,
+                    "codegen.contract",
+                    format!(
+                        "`@requires(max_live_gp({limit}))` violated in `{fn_name}`: used {used} GP registers"
+                    ),
+                );
+            }
+        }
+        if let Some(limit) = c.max_live_vec {
+            let used = fp_mask.count_ones();
+            if used > limit {
+                diags.error(
+                    sig.header_span,
+                    "codegen.contract",
+                    format!(
+                        "`@requires(max_live_vec({limit}))` violated in `{fn_name}`: used {used} vector/FP registers"
+                    ),
+                );
+            }
         }
     }
 }

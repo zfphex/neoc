@@ -188,7 +188,7 @@ UnsafeStmt :
   `Ptr[T]` (and opaque `Ptr[void]`) is an 8-byte raw pointer available *only* in the
   `native` profile for crossing FFI boundaries:
   - Pointer arithmetic, raw pointer indexing, and bulk pointer fill/copy methods are NOT
-    supported (use `Block[T, N]`, `.strided_blocks_mut[N](...)`, and `RowId[T]` for safe,
+    supported (use `kernel` + `asm <target>.<name>` with `Cursor[T]`, or `RowId[T]`, for safe,
     zero-overhead memory kernels).
   - Invoking any `extern:` function, obtaining a raw pointer via `slice.as_ptr()` /
     `str.as_ptr()`, bridging a raw FFI buffer into a lexically scoped, bounds-checked
