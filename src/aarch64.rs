@@ -2778,7 +2778,7 @@ fn emit_arm64_inst(
             if cfg.addr_folding {
                 let bi = b.0 as usize;
                 if let Some(c) = const_ints[bi] {
-                    if (0..4096).contains(&c) && use_counts[bi] == 1 && def_block[bi] == cur_bi {
+                    if (0..4096).contains(&c) {
                         let ra = load_gp_reg(loc_of(a), S0, is_64, frame, buf);
                         Arm64Enc::new(buf).sub_imm(is_64, rd, ra, c as u16, false);
                         store_if_spilled_gp(dst_loc, rd, frame, buf);
@@ -3883,6 +3883,166 @@ fn emit_arm64_inst(
             let insn = 0x4E00_0000u32 | ((fidx.0 as u32) << 16) | ((flut.0 as u32) << 5) | (fd.0 as u32);
             e.buf.emit_u32(insn);
             store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::Arm64UmlalLoU8 { acc, a, b } | Op::Arm64UmlalHiU8 { acc, a, b } => {
+            let is_hi = matches!(inst.op, Op::Arm64UmlalHiU8 { .. });
+            let mut fa = load_v128_reg(loc_of(a), FS0, frame, buf);
+            let mut fb = load_v128_reg(loc_of(b), FS1, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            if fd == fa && fa != FS0 {
+                e.mov_v128(FS0, fa);
+                fa = FS0;
+            }
+            if fd == fb && fb != FS1 {
+                e.mov_v128(FS1, fb);
+                fb = FS1;
+            }
+            let facc = load_v128_reg(loc_of(acc), fd, frame, e.buf);
+            if fd != facc {
+                e.mov_v128(fd, facc);
+            }
+            // `umlal vd.8h, vn.8b, vm.8b` (0x2E20_8000) / `umlal2 vd.8h, vn.16b, vm.16b` (0x6E20_8000)
+            let base = if is_hi { 0x6E20_8000u32 } else { 0x2E20_8000u32 };
+            let insn = base | ((fb.0 as u32) << 16) | ((fa.0 as u32) << 5) | (fd.0 as u32);
+            e.buf.emit_u32(insn);
+            asm!(
+                e,
+                "{} v{}.8h, v{}.{}, v{}.{}",
+                if is_hi { "umlal2" } else { "umlal" },
+                fd.0,
+                fa.0,
+                if is_hi { "16b" } else { "8b" },
+                fb.0,
+                if is_hi { "16b" } else { "8b" }
+            );
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::Arm64ShrnLoU16 { src, shift } => {
+            let fsrc = load_v128_reg(loc_of(src), FS0, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let e = Arm64Enc::new(buf);
+            let imm7 = (16u8.saturating_sub(shift).clamp(8, 15)) as u32;
+            let insn = 0x0F00_8400u32 | (imm7 << 16) | ((fsrc.0 as u32) << 5) | (fd.0 as u32);
+            e.buf.emit_u32(insn);
+            asm!(e, "shrn v{}.8b, v{}.8h, #{}", fd.0, fsrc.0, shift);
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::Arm64ShrnHiU16 { lo, src, shift } => {
+            let mut fsrc = load_v128_reg(loc_of(src), FS0, frame, buf);
+            let flo = load_v128_reg(loc_of(lo), FS1, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            if fd == fsrc && fsrc != FS0 {
+                e.mov_v128(FS0, fsrc);
+                fsrc = FS0;
+            }
+            if fd != flo {
+                e.mov_v128(fd, flo);
+            }
+            let imm7 = (16u8.saturating_sub(shift).clamp(8, 15)) as u32;
+            let insn = 0x4F00_8400u32 | (imm7 << 16) | ((fsrc.0 as u32) << 5) | (fd.0 as u32);
+            e.buf.emit_u32(insn);
+            asm!(e, "shrn2 v{}.16b, v{}.8h, #{}", fd.0, fsrc.0, shift);
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::Arm64Ld4U8 { ptr, offset } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            let base = if offset == 0 {
+                rp
+            } else if offset > 0 && offset < 4096 {
+                e.add_imm(true, S0, rp, offset as u16, false);
+                S0
+            } else {
+                e.mov_imm64(S0, offset as i64 as u64);
+                e.add(true, S0, rp, S0);
+                S0
+            };
+            let rt = fd.0 as u32;
+            e.buf.emit_u32(0x4C40_0000 | ((base.enc() as u32) << 5) | rt);
+            asm!(
+                e,
+                "ld4 {{v{}.16b, v{}.16b, v{}.16b, v{}.16b}}, [{}]",
+                rt,
+                (rt + 1) & 31,
+                (rt + 2) & 31,
+                (rt + 3) & 31,
+                base.name(true)
+            );
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::Arm64Ld4Lane { ld4, lane } => {
+            let fd = dst_fp_reg(dst_loc, FS0);
+            if let Loc::Reg(PReg(base_r)) = loc_of(ld4) {
+                let src_r = Fpr((base_r + lane) & 31);
+                if fd != src_r {
+                    Arm64Enc::new(buf).mov_v128(fd, src_r);
+                }
+            }
+            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        }
+        Op::Arm64St4U8 { ptr, offset, v0, v1, v2, v3 } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            let base = if offset == 0 {
+                rp
+            } else if offset > 0 && offset < 4096 {
+                e.add_imm(true, S0, rp, offset as u16, false);
+                S0
+            } else {
+                e.mov_imm64(S0, offset as i64 as u64);
+                e.add(true, S0, rp, S0);
+                S0
+            };
+            // Fast path: if v0..v3 are already in 4 consecutive registers, emit a single `st4` directly!
+            if let (Loc::Reg(PReg(r0)), Loc::Reg(PReg(r1)), Loc::Reg(PReg(r2)), Loc::Reg(PReg(r3))) =
+                (loc_of(v0), loc_of(v1), loc_of(v2), loc_of(v3))
+                && r1 == ((r0 + 1) & 31)
+                && r2 == ((r0 + 2) & 31)
+                && r3 == ((r0 + 3) & 31)
+            {
+                let rt = r0 as u32;
+                e.buf.emit_u32(0x4C00_0000 | ((base.enc() as u32) << 5) | rt);
+                asm!(
+                    e,
+                    "st4 {{v{}.16b, v{}.16b, v{}.16b, v{}.16b}}, [{}]",
+                    r0,
+                    r1,
+                    r2,
+                    r3,
+                    base.name(true)
+                );
+            } else {
+                // Fallback: save q18, q19 on stack, move v0..v3 into q16..q19, execute `st4`, restore q18, q19.
+                e.buf.emit_u32(0xADBF_4FF2); // stp q18, q19, [sp, #-32]!
+                let srcs = [v0, v1, v2, v3];
+                for (idx, &sv) in srcs.iter().enumerate() {
+                    let dst_r = Fpr(16 + idx as u8);
+                    match loc_of(sv) {
+                        Loc::Reg(p) => {
+                            let pr = p.0;
+                            if pr == 18 {
+                                e.buf.emit_u32(0x3DC0_03E0 | (dst_r.0 as u32));
+                            } else if pr == 19 {
+                                e.buf.emit_u32(0x3DC0_07E0 | (dst_r.0 as u32));
+                            } else if pr != dst_r.0 {
+                                e.mov_v128(dst_r, Fpr(pr));
+                            }
+                        }
+                        other => {
+                            let r = load_v128_reg(other, dst_r, frame, e.buf);
+                            if r != dst_r {
+                                e.mov_v128(dst_r, r);
+                            }
+                        }
+                    }
+                }
+                e.buf.emit_u32(0x4C00_0000 | ((base.enc() as u32) << 5) | 16);
+                asm!(e, "st4 {{v16.16b, v17.16b, v18.16b, v19.16b}}, [{}]", base.name(true));
+                e.buf.emit_u32(0xACC1_4FF2); // ldp q18, q19, [sp], #32
+            }
         }
         Op::VMoveMask(a) => {
             let fa = load_v128_reg(loc_of(a), FS0, frame, buf);

@@ -122,7 +122,7 @@ pub fn scan_top_level(
         let attrs = std::mem::take(&mut pending_attrs);
 
         match kw {
-            b"fn" => {
+            b"fn" | b"kernel" | b"asm" => {
                 // Header may span multiple lines inside `(...)` before `:`.
                 let hdr_end = find_header_colon_eol(bytes, pos, end);
                 let body_start = hdr_end;
@@ -844,15 +844,44 @@ impl<'a> TokCursor<'a> {
 
     fn parse_callable_header(&mut self, attrs: Vec<Attr>) -> Option<FnHeader> {
         let (kw, start) = self.bump();
-        if kw != TokKind::KwFn {
+        if !matches!(kw, TokKind::KwFn | TokKind::KwKernel | TokKind::KwAsm) {
             return None;
         }
-        let (first, _) = self.expect_ident("items.fn")?;
-        let (owner_type, name) = if self.eat(TokKind::Dot) {
-            let (method, _) = self.expect_ident("items.fn.qualified")?;
-            (Some(first), method)
-        } else {
-            (None, first)
+        let (first, first_sp) = self.expect_ident("items.fn")?;
+        let (kind, owner_type, name) = match kw {
+            TokKind::KwFn => {
+                if self.eat(TokKind::Dot) {
+                    let (method, _) = self.expect_ident("items.fn.qualified")?;
+                    (FnKind::Normal, Some(first), method)
+                } else {
+                    (FnKind::Normal, None, first)
+                }
+            }
+            TokKind::KwKernel => {
+                if self.eat(TokKind::Dot) {
+                    let (method, _) = self.expect_ident("items.fn.qualified")?;
+                    (FnKind::Kernel, Some(first), method)
+                } else {
+                    (FnKind::Kernel, None, first)
+                }
+            }
+            TokKind::KwAsm => {
+                let target_str = self.interner.resolve(first);
+                let Some(target) = AsmTarget::from_str(target_str) else {
+                    self.diags.error(
+                        first_sp,
+                        "asm.target",
+                        format!(
+                            "unknown asm target `{target_str}` (expected `arm64`, `x64`, or `avx2`)"
+                        ),
+                    );
+                    return None;
+                };
+                self.expect(TokKind::Dot, "asm.target")?;
+                let (kname, _) = self.expect_ident("asm.target")?;
+                (FnKind::Asm(target), Some(first), kname)
+            }
+            _ => unreachable!(),
         };
         let params = self.parse_param_list()?;
         let mut ret_ty = None;
@@ -884,6 +913,7 @@ impl<'a> TokCursor<'a> {
         }
         let colon = self.expect(TokKind::Colon, "items.fn")?;
         Some(FnHeader {
+            kind,
             attrs,
             owner_type,
             name,

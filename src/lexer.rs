@@ -27,6 +27,8 @@ pub enum TokKind {
     // Keywords: Declarations
     KwUse,
     KwFn,
+    KwKernel,
+    KwAsm,
     KwConst,
     KwType,
     KwStruct,
@@ -144,6 +146,8 @@ impl TokKind {
             TokKind::ByteLit => "byte literal",
             TokKind::KwUse => "keyword `use`",
             TokKind::KwFn => "keyword `fn`",
+            TokKind::KwKernel => "keyword `kernel`",
+            TokKind::KwAsm => "keyword `asm`",
             TokKind::KwConst => "keyword `const`",
             TokKind::KwType => "keyword `type`",
             TokKind::KwStruct => "keyword `struct`",
@@ -955,6 +959,7 @@ fn classify_ident(w: &[u8]) -> TokKind {
             b"own" => TokKind::KwOwn,
             b"set" => TokKind::KwSet,
             b"par" => TokKind::KwPar,
+            b"asm" => TokKind::KwAsm,
             _ => TokKind::Ident,
         },
         4 => match w {
@@ -985,6 +990,7 @@ fn classify_ident(w: &[u8]) -> TokKind {
             b"struct" => TokKind::KwStruct,
             b"extern" => TokKind::KwExtern,
             b"unsafe" => TokKind::KwUnsafe,
+            b"kernel" => TokKind::KwKernel,
             _ => TokKind::Ident,
         },
         7 => match w {

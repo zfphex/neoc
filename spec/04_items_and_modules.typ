@@ -67,29 +67,26 @@ AttrArg :
   - `@allow(lint, ...)` — suppresses specified compiler warnings on a function, including
     `@allow(set_collision)` (on the callee) and `@allow(unused)` (silencing the
     `items.lint.unused` warning for unreferenced functions).
-  - `@inline` — marks a `fn` for mandatory inlining at call sites, including lane-wise
-    vector inlining of pure leaf functions inside `simd loop` bodies (`data.simd-loop`).
+  - `@inline` — marks a `fn` for mandatory inlining at call sites.
     With inlining enabled, any surviving direct CPU call to an `@inline` function
     (including tuple-returning functions) is a compilation error.
   - `@cold` — hints that a `fn` or statement branch is unlikely to execute, guiding
     code layout and register allocation.
-  - `@requires(...)` — enforces compile-time contracts on a `fn` (`no_calls`,
-    `no_checks`, `no_spills`, `no_tail`, `max_bytes(N)`, `offthread`, `with`) or a
-    `loop` / `simd loop` (`no_calls`, `no_checks`, `no_spills`). `no_calls` forbids
-    direct, indirect, runtime, and tail calls; `no_checks` forbids surviving bounds and
-    overflow checks; `no_spills` forbids register spills; `offthread` requires being called
-    from an `@offthread` context; `with` requires the call to appear as a `with` statement
-    resource. These are compile-time assertions, not directives to elide safety checks.
+  - `@requires(...)` — enforces compile-time contracts on a `fn` / `kernel` / `asm`
+    (`no_calls`, `no_checks`, `no_spills`, `no_tail`, `max_bytes(N)`, `max_live_gp(N)`,
+    `max_live_vec(N)`, `offthread`, `with`) or a `loop` / `simd loop` (`no_calls`,
+    `no_checks`, `no_spills`). `no_calls` forbids direct, indirect, runtime, and tail calls;
+    `no_checks` forbids surviving bounds and overflow checks; `no_spills` forbids register
+    spills; `max_live_gp(N)` and `max_live_vec(N)` bound allocated GP and vector registers;
+    `offthread` requires being called from an `@offthread` context; `with` requires the call
+    to appear as a `with` statement resource. These are compile-time assertions, not directives
+    to elide safety checks.
   - `@offthread` — marks a top-level zero-parameter `fn main` (returning `void` or `i32`)
     to run off the OS main thread (useful for UI/window event-loop integration).
   - `@gpu` / `@gpu(vertex)` / `@gpu(fragment)` / `@gpu(compute)` / `@gpu(compute, x, y, z)`
     — marks a function as a GPU shader or helper (Chapter 10).
   - `@align(N)` — requests power-of-two byte alignment (`N <= 4096`, e.g., `@align(64)`) on
     a local stack binding or fixed-size array (`@align(64) mut tile: [u32, 1024]`).
-  - `@lanes(W)` — requests a power-of-two vector lane width (`2..=64`) on a `simd loop` or
-    `par simd loop` (for explicit multi-register unrolling, use `Block[T, N]`).
-  - `@stream` — marks a `simd loop`, `par simd loop`, or assignment inside a `simd loop`
-    to emit non-temporal streaming stores.
   - `@uniform_skip` — marks an `if`, `simd loop`, or `par simd loop` for uniform
     all-inactive lane skipping (Chapter 7 / Chapter 11).
   - `@extern` — marks a top-level `fn` (in the `native` profile, with C-ABI-compatible
@@ -309,7 +306,7 @@ SetSpreadArgs :
 #rule("items.generics.builtins")[
   Type parameterization `[T]` is restricted to the compiler's built-in generic types:
   `[T]`, `Vec[T]`, `Table[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]`, `Handle[T]`,
-  `RowId[T]`, `Mask[N]`, `Soa[T, N]`, `Block[T, N]`, `Ptr[T]`, `Task[T]`, `Atomic[T]`,
+  `RowId[T]`, `Mask[N]`, `Soa[T, N]`, `Cursor[T]`, `Ptr[T]`, `Task[T]`, `Atomic[T]`,
   `RingTx[T]`, `RingRx[T]`, `TripleWriter[C]`, `TripleReader[C]`, `Gpu[T]`, `GpuRw[T]`,
   `GpuSlice[T]`, `GpuSliceRw[T]`, and `GpuBuffer[T]` (with `RingBuffer[T](cap)` and
   `TripleBuffer[C]()` as built-in pair constructors). Common polymorphic operations

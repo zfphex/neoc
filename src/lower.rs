@@ -32,7 +32,6 @@ pub fn lower_scalar_type(index: &ProgramIndex, ty: TypeId) -> IrType {
             TypeKind::Flags(fm) => lower_scalar_type(index, fm.repr_ty),
             TypeKind::Mask(_) => IrType::I64,
             TypeKind::Handle(_) | TypeKind::RowId(_) | TypeKind::GpuPtr { .. } => IrType::I64,
-            TypeKind::BlockCursor { .. } => IrType::Ptr,
             _ => IrType::Ptr,
         },
     }
@@ -83,6 +82,7 @@ pub fn fn_uses_sret(index: &ProgramIndex, ret_ty: TypeId) -> bool {
 #[derive(Debug, Default)]
 pub struct LowerScratch {
     local_vals: Vec<ValueId>,
+    cursor_rems: Vec<ValueId>,
     local_live: Vec<bool>,
     drop_flag_slots: Vec<Option<SlotId>>,
     cleanups: Vec<CleanupEntry>,
@@ -91,9 +91,8 @@ pub struct LowerScratch {
     mutated_buf: Vec<LocalId>,
     tys_buf: Vec<IrType>,
     vals_buf: Vec<ValueId>,
-    block_local_chunks: Vec<(u32, [ValueId; 4], u8)>,
-    block_expr_cache: Vec<(ExprId, ValueId)>,
     pub enable_avx2: bool,
+    pub target_arch: Option<crate::config::TargetArch>,
 }
 
 impl LowerScratch {
@@ -103,6 +102,7 @@ impl LowerScratch {
 
     pub fn clear(&mut self) {
         self.local_vals.clear();
+        self.cursor_rems.clear();
         self.local_live.clear();
         self.drop_flag_slots.clear();
         self.cleanups.clear();
@@ -111,8 +111,6 @@ impl LowerScratch {
         self.mutated_buf.clear();
         self.tys_buf.clear();
         self.vals_buf.clear();
-        self.block_local_chunks.clear();
-        self.block_expr_cache.clear();
     }
 }
 
@@ -256,6 +254,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
     let param_offset = usize::from(uses_sret);
 
     scratch.local_vals.resize(typed.locals.len(), ValueId::NONE);
+    scratch.cursor_rems.resize(typed.locals.len(), ValueId::NONE);
     scratch.local_live.resize(typed.locals.len(), true);
     scratch.drop_flag_slots.resize(typed.locals.len(), None);
     for i in 0..sig.params.len() {
@@ -305,6 +304,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         sret_ptr,
         pending_dest: None,
         local_vals: &mut scratch.local_vals,
+        cursor_rems: &mut scratch.cursor_rems,
         local_live: &mut scratch.local_live,
         drop_flag_slots: &mut scratch.drop_flag_slots,
         cleanups: &mut scratch.cleanups,
@@ -314,16 +314,15 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         tys_buf: &mut scratch.tys_buf,
         vals_buf: &mut scratch.vals_buf,
         enable_profiling,
-        check_overflow,
+        check_overflow: check_overflow && !matches!(sig.kind, crate::ast::FnKind::Asm(_)),
         extra_fn_base,
         extra_funcs,
         enable_outlining,
         trap_bb: None,
-        block_local_chunks: &mut scratch.block_local_chunks,
-        block_expr_cache: &mut scratch.block_expr_cache,
         fields_of_targets: Vec::new(),
         in_validated_simd_tail: false,
         enable_avx2: scratch.enable_avx2,
+        target_arch: scratch.target_arch.unwrap_or_else(crate::config::TargetArch::host),
         avx2_body: false,
     };
 
@@ -493,6 +492,7 @@ struct Lowerer<'a, I: SymInterner> {
     sret_ptr: Option<ValueId>,
     pending_dest: Option<(ValueId, TypeId)>,
     local_vals: &'a mut Vec<ValueId>,
+    cursor_rems: &'a mut Vec<ValueId>,
     local_live: &'a mut Vec<bool>,
     drop_flag_slots: &'a mut Vec<Option<SlotId>>,
     cleanups: &'a mut Vec<CleanupEntry>,
@@ -507,13 +507,10 @@ struct Lowerer<'a, I: SymInterner> {
     extra_funcs: &'a mut Vec<IrFunc>,
     enable_outlining: bool,
     trap_bb: Option<BlockId>,
-    /// Register-resident SSA vector chunks for immutable `Block[T, N]` locals (zero stack traffic).
-    block_local_chunks: &'a mut Vec<(u32, [ValueId; 4], u8)>,
-    /// Reusable cache for subexpressions evaluated once per block operation.
-    block_expr_cache: &'a mut Vec<(ExprId, ValueId)>,
     fields_of_targets: Vec<(u32, ValueId)>,
     in_validated_simd_tail: bool,
     enable_avx2: bool,
+    target_arch: crate::config::TargetArch,
     avx2_body: bool,
 }
 
@@ -798,7 +795,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         } else {
             match self.tmeta(tid).kind {
                 TypeKind::Handle(_) | TypeKind::RowId(_) | TypeKind::Mask(_) | TypeKind::GpuPtr { .. } => IrType::I64,
-                TypeKind::BlockCursor { .. } => IrType::Ptr,
+                TypeKind::AsmVec(it) => it,
                 TypeKind::Task(_) => IrType::Ptr,
                 _ => IrType::Ptr,
             }
@@ -1507,17 +1504,24 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let lid = self.typed.stmt_locals[sid.0 as usize].expect("var local");
                 let dst_ty = self.typed.locals[lid.0 as usize].ty;
                 let init_ty = self.typed.expr_types[init.0 as usize];
-                if let Some((elem, len)) = self.block_or_mask_shape(dst_ty) {
-                    self.lower_block_local_init(lid, dst_ty, elem, len, *init, true, *align);
+                if let ResolvedCall::CursorInit { recv, .. } = self.typed.call_targets[init.0 as usize] {
+                    let sptr = self.lower_expr(recv);
+                    let dptr = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Ptr,
+                        Op::Load { ptr: sptr, offset: 0 },
+                    );
+                    let len = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load { ptr: sptr, offset: 8 },
+                    );
+                    self.local_vals[lid.0 as usize] = dptr;
+                    self.cursor_rems[lid.0 as usize] = len;
                     return None;
                 }
                 let copy_agg = !self.typed.is_scalar_ir(self.index, dst_ty)
                     && self.tmeta(dst_ty).is_copy;
-                let copy_agg = copy_agg
-                    && !matches!(
-                        self.typed.call_targets[init.0 as usize],
-                        ResolvedCall::BlockSplat { .. }
-                    );
                 let dst_slot_p = if copy_agg {
                     let (sz, al) = {
                         let dm = self.tmeta(dst_ty);
@@ -1940,19 +1944,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let lid = self.typed.stmt_locals[sid.0 as usize].expect("assign local");
                 let dst_ty = self.typed.locals[lid.0 as usize].ty;
                 let is_new = self.local_vals[lid.0 as usize] == ValueId::NONE;
-                if *op == AssignOp::Assign
-                    && let Some((elem, len)) = self.block_or_mask_shape(dst_ty)
-                {
-                    self.lower_block_local_init(lid, dst_ty, elem, len, *value, is_new, None);
-                    return None;
-                }
                 let is_agg_assign = *op == AssignOp::Assign
-                    && !self.typed.is_scalar_ir(self.index, dst_ty)
-                    && !(is_new
-                        && matches!(
-                            self.typed.call_targets[value.0 as usize],
-                            ResolvedCall::BlockSplat { .. }
-                        ));
+                    && !self.typed.is_scalar_ir(self.index, dst_ty);
                 let copy_agg = is_agg_assign && self.tmeta(dst_ty).is_copy;
                 let mut rhs_root = *value;
                 while let ExprKind::Paren(e) | ExprKind::Field(e, _) =
@@ -2141,6 +2134,28 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         rhs.push((sv, sc_ty));
                         rhs.push((cv, sc_ty));
                     } else {
+                        let is_ld4 = matches!(
+                            self.typed.call_targets[vlist[0].0 as usize],
+                            ResolvedCall::AsmIntrinsic(crate::asm_verify::AsmIntrinsic::NeonLd4U8)
+                        );
+                        if is_ld4 {
+                            let v0 = self.lower_expr(vlist[0]);
+                            let vt = self.typed.expr_types[vlist[0].0 as usize];
+                            if let TypeKind::Tuple(elems) = self.tmeta(vt).kind.clone() {
+                                rhs.push((v0, elems[0]));
+                                for (k, &et) in elems.iter().enumerate().skip(1) {
+                                    let vk = self.ir.push_inst(
+                                        self.cur_bb,
+                                        self.scalar_ty(et),
+                                        Op::Arm64Ld4Lane {
+                                            ld4: v0,
+                                            lane: k as u8,
+                                        },
+                                    );
+                                    rhs.push((vk, et));
+                                }
+                            }
+                        } else {
                         let v0 = self.lower_expr(vlist[0]);
                         let vt = self.typed.expr_types[vlist[0].0 as usize];
                         if let TypeKind::Tuple(elems) = self.tmeta(vt).kind.clone() {
@@ -2152,7 +2167,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 self.ast.expr(rhs_e).kind,
                                 ExprKind::Call { .. }
                             );
+                            let is_asm_intrinsic = matches!(
+                                self.typed.call_targets[rhs_e.0 as usize],
+                                ResolvedCall::AsmIntrinsic(_)
+                            );
                             let sret_tuple = !is_call
+                                || is_asm_intrinsic
                                 || elems.len() > 4
                                 || !elems
                                     .iter()
@@ -2166,7 +2186,19 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                         (em.size, em.align)
                                     };
                                     off = align_up(off, ealign);
-                                    let ev = self.load_field_val(v0, off as i32, et);
+                                    let st = self.scalar_ty(et);
+                                    let ev = if matches!(st, IrType::V128(_) | IrType::V256(_)) {
+                                        self.ir.push_inst(
+                                            self.cur_bb,
+                                            st,
+                                            Op::VLoad {
+                                                ptr: v0,
+                                                offset: off as i32,
+                                            },
+                                        )
+                                    } else {
+                                        self.load_field_val(v0, off as i32, et)
+                                    };
                                     rhs.push((ev, et));
                                     off += esize;
                                 }
@@ -2183,6 +2215,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             }
                         } else {
                             rhs.push((v0, vt));
+                        }
                         }
                     }
                 } else {
@@ -2780,6 +2813,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     for i in ms..me {
                         let l = self.mutated_buf[i];
                         self.vals_buf.push(self.local_vals[l.0 as usize]);
+                        if self.is_cursor_local(l) {
+                            self.vals_buf.push(self.cursor_rems[l.0 as usize]);
+                        }
                     }
                     let args = self.ir.push_args(&self.vals_buf[vm..]);
                     self.vals_buf.truncate(vm);
@@ -2809,6 +2845,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     for i in ms..me {
                         let l = self.mutated_buf[i];
                         self.vals_buf.push(self.local_vals[l.0 as usize]);
+                        if self.is_cursor_local(l) {
+                            self.vals_buf.push(self.cursor_rems[l.0 as usize]);
+                        }
                     }
                     let args = self.ir.push_args(&self.vals_buf[vm..]);
                     self.vals_buf.truncate(vm);
@@ -4298,40 +4337,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         self.ir.push_inst(self.cur_bb, vty, Op::VSqrt(av))
                     }
-                    ResolvedCall::DirectFn(fid) => {
-                        let sig = &self.index.fns[fid.0 as usize];
-                        if sig.inline_body.is_some() {
-                            let mut vargs = Vec::with_capacity(call_args.len());
-                            for a in call_args {
-                                vargs.push(self.lower_simd_expr(
-                                    a.expr, step, var_lid, vi, slice_iter, col_ptrs, slice_ptrs,
-                                    vlocals,
-                                ));
-                            }
-                            self.lower_inline_simd_fn(fid, &vargs, step, vty)
-                        } else {
-                            ValueId::NONE
-                        }
-                    }
-                    ResolvedCall::UfcsFn { fid, receiver } => {
-                        let sig = &self.index.fns[fid.0 as usize];
-                        if sig.inline_body.is_some() {
-                            let mut vargs = Vec::with_capacity(call_args.len() + 1);
-                            vargs.push(self.lower_simd_expr(
-                                receiver, step, var_lid, vi, slice_iter, col_ptrs, slice_ptrs,
-                                vlocals,
-                            ));
-                            for a in call_args {
-                                vargs.push(self.lower_simd_expr(
-                                    a.expr, step, var_lid, vi, slice_iter, col_ptrs, slice_ptrs,
-                                    vlocals,
-                                ));
-                            }
-                            self.lower_inline_simd_fn(fid, &vargs, step, vty)
-                        } else {
-                            ValueId::NONE
-                        }
-                    }
+                    ResolvedCall::DirectFn(_) | ResolvedCall::UfcsFn { .. } => ValueId::NONE,
                     _ => ValueId::NONE,
                 }
             }
@@ -4394,409 +4400,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     /// Vector-inlines a pure `@inline` leaf function inside a `simd loop`.
-    fn lower_inline_simd_fn(
-        &mut self,
-        fid: FnId,
-        vargs: &[ValueId],
-        step: usize,
-        ret_vty: IrType,
-    ) -> ValueId {
-        let sig = &self.index.fns[fid.0 as usize];
-        let Some(ibody) = sig.inline_body.as_deref() else {
-            return ValueId::NONE;
-        };
-        let iast = &ibody.ast;
-        let mut env: Vec<(SymId, ValueId, TypeId)> = Vec::with_capacity(sig.params.len() + 8);
-        for (p, &va) in sig.params.iter().zip(vargs.iter()) {
-            env.push((p.name, va, p.ty));
-        }
-        let ret_ty = sig.ret_ty;
-        let s_start = ibody.body.start as usize;
-        let s_len = ibody.body.len as usize;
-        for si in 0..s_len {
-            let sid = iast.stmt_ids[s_start + si];
-            match iast.stmt(sid).kind {
-                StmtKind::VarDecl { name, ty, init, .. } => {
-                    let hint_ty = ty
-                        .and_then(|te| self.resolve_inline_prim_ty(iast, te))
-                        .unwrap_or(ret_ty);
-                    let (vv, v_ty) = self.lower_inline_simd_expr(iast, init, &env, step, hint_ty);
-                    env.push((name, vv, v_ty));
-                }
-                StmtKind::Assign {
-                    op, target, value, ..
-                } => {
-                    if let ExprKind::Ident(sym) = iast.expr(target).kind {
-                        if let Some(pos) = env.iter().rposition(|x| x.0 == sym) {
-                            let (_, cur, cur_ty) = env[pos];
-                            let (rhs, _) =
-                                self.lower_inline_simd_expr(iast, value, &env, step, cur_ty);
-                            let vty = self.ir.val_ty(cur);
-                            let unsigned = self.simd_is_unsigned(cur_ty);
-                            let updated = if op == AssignOp::Assign {
-                                rhs
-                            } else {
-                                let vop = Self::simd_assign_op(op, cur, rhs, unsigned);
-                                self.ir.push_inst(self.cur_bb, vty, vop)
-                            };
-                            env[pos].1 = updated;
-                        } else if op == AssignOp::Assign {
-                            let (rhs, rhs_ty) =
-                                self.lower_inline_simd_expr(iast, value, &env, step, ret_ty);
-                            env.push((sym, rhs, rhs_ty));
-                        }
-                    }
-                }
-                StmtKind::Return(vals) => {
-                    if vals.len >= 1 {
-                        let e = iast.expr_ids[vals.start as usize];
-                        let (vv, _) = self.lower_inline_simd_expr(iast, e, &env, step, ret_ty);
-                        return vv;
-                    }
-                }
-                StmtKind::Expr(e) if si + 1 == s_len => {
-                    let (vv, _) = self.lower_inline_simd_expr(iast, e, &env, step, ret_ty);
-                    return vv;
-                }
-                _ => {}
-            }
-        }
-        let z = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0));
-        self.ir.push_inst(self.cur_bb, ret_vty, Op::VSplat(z))
-    }
-
-    fn resolve_inline_prim_ty(&self, iast: &AstArena, te: TypeRefId) -> Option<TypeId> {
-        if let TypeRefKind::Named(sym) = iast.type_ref(te).kind {
-            return match self.index.interner.resolve(sym) {
-                "f32" => Some(TypeId::F32),
-                "f64" => Some(TypeId::F64),
-                "i32" => Some(TypeId::I32),
-                "u32" => Some(TypeId::U32),
-                "i64" => Some(TypeId::I64),
-                "u64" => Some(TypeId::U64),
-                "i16" => Some(TypeId::I16),
-                "u16" => Some(TypeId::U16),
-                "i8" => Some(TypeId::I8),
-                "u8" => Some(TypeId::U8),
-                "bool" => Some(TypeId::BOOL),
-                _ => None,
-            };
-        }
-        None
-    }
-
-    fn lower_inline_simd_expr(
-        &mut self,
-        iast: &AstArena,
-        eid: ExprId,
-        env: &[(SymId, ValueId, TypeId)],
-        step: usize,
-        hint_ty: TypeId,
-    ) -> (ValueId, TypeId) {
-        let vlane = self
-            .simd_lane_for(hint_ty, step)
-            .unwrap_or(Self::simd_int_lane(step));
-        let vty = self.simd_vty(hint_ty, step);
-        match iast.expr(eid).kind {
-            ExprKind::Int(n) => {
-                let s_ir = match vty {
-                    IrType::V128(V128Lane::I64x2) => IrType::I64,
-                    IrType::V128(V128Lane::I16x8) => IrType::I16,
-                    IrType::V128(V128Lane::I8x16) => IrType::I8,
-                    _ => IrType::I32,
-                };
-                let c = self.ir.push_inst(self.cur_bb, s_ir, Op::ConstInt(n as i64));
-                (self.ir.push_inst(self.cur_bb, vty, Op::VSplat(c)), hint_ty)
-            }
-            ExprKind::Float(f) => {
-                let (s_ir, bits) = if vlane == V128Lane::F64x2 {
-                    (IrType::F64, f.to_bits())
-                } else {
-                    (IrType::F32, (f as f32).to_bits() as u64)
-                };
-                let c = self.ir.push_inst(self.cur_bb, s_ir, Op::ConstFloat(bits));
-                (self.ir.push_inst(self.cur_bb, vty, Op::VSplat(c)), hint_ty)
-            }
-            ExprKind::Bool(b) => {
-                let c = self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::I32,
-                    Op::ConstInt(if b { -1 } else { 0 }),
-                );
-                (
-                    self.ir.push_inst(self.cur_bb, vty, Op::VSplat(c)),
-                    TypeId::BOOL,
-                )
-            }
-            ExprKind::Byte(b) => {
-                let c = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(b as i64));
-                (self.ir.push_inst(self.cur_bb, vty, Op::VSplat(c)), TypeId::U8)
-            }
-            ExprKind::Ident(sym) => {
-                if let Some(&(_, vv, ty)) = env.iter().rev().find(|x| x.0 == sym) {
-                    return (vv, ty);
-                }
-                if let Some(&(cty, cval)) = self.index.consts.get(&sym) {
-                    let clane = self.simd_lane_for(cty, step).unwrap_or(vlane);
-                    let cvty = self.simd_vty(cty, step);
-                    let sc = match cval {
-                        crate::sema::ConstVal::Int(n) => {
-                            let s_ir = if clane == V128Lane::I64x2 {
-                                IrType::I64
-                            } else {
-                                IrType::I32
-                            };
-                            self.ir.push_inst(self.cur_bb, s_ir, Op::ConstInt(n))
-                        }
-                        crate::sema::ConstVal::Float(f) => {
-                            let (s_ir, bits) = if clane == V128Lane::F64x2 {
-                                (IrType::F64, f.to_bits())
-                            } else {
-                                (IrType::F32, (f as f32).to_bits() as u64)
-                            };
-                            self.ir.push_inst(self.cur_bb, s_ir, Op::ConstFloat(bits))
-                        }
-                        crate::sema::ConstVal::Bool(b) => self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::I32,
-                            Op::ConstInt(if b { -1 } else { 0 }),
-                        ),
-                        _ => self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0)),
-                    };
-                    return (self.ir.push_inst(self.cur_bb, cvty, Op::VSplat(sc)), cty);
-                }
-                (ValueId::NONE, hint_ty)
-            }
-            ExprKind::Paren(inner) => self.lower_inline_simd_expr(iast, inner, env, step, hint_ty),
-            ExprKind::Unary(op, inner) => {
-                let (iv, ity) = self.lower_inline_simd_expr(iast, inner, env, step, hint_ty);
-                let ivty = self.ir.val_ty(iv);
-                let res = match op {
-                    UnOp::Neg => self.ir.push_inst(self.cur_bb, ivty, Op::VNeg(iv)),
-                    UnOp::Not | UnOp::BitNot => self.ir.push_inst(self.cur_bb, ivty, Op::VNot(iv)),
-                };
-                (res, ity)
-            }
-            ExprKind::Binary(op, l, r) => {
-                // Infer operand type from non-literal side if available
-                let (lv, lty) = self.lower_inline_simd_expr(iast, l, env, step, hint_ty);
-                let (rv, _) = self.lower_inline_simd_expr(iast, r, env, step, lty);
-                let op_vty = self.ir.val_ty(lv);
-                let unsigned = self.simd_is_unsigned(lty);
-                match op {
-                    BinOp::And | BinOp::Or => {
-                        let mty = self.simd_int_vty(step);
-                        let vop = if op == BinOp::And {
-                            Op::VAnd(lv, rv)
-                        } else {
-                            Op::VOr(lv, rv)
-                        };
-                        (self.ir.push_inst(self.cur_bb, mty, vop), TypeId::BOOL)
-                    }
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
-                        let cc = match (op, unsigned) {
-                            (BinOp::Eq, _) => ICmpCond::Eq,
-                            (BinOp::Ne, _) => ICmpCond::Ne,
-                            (BinOp::Lt, true) => ICmpCond::Ult,
-                            (BinOp::Lt, false) => ICmpCond::Slt,
-                            (BinOp::Le, true) => ICmpCond::Ule,
-                            (BinOp::Le, false) => ICmpCond::Sle,
-                            (BinOp::Gt, true) => ICmpCond::Ugt,
-                            (BinOp::Gt, false) => ICmpCond::Sgt,
-                            (BinOp::Ge, true) => ICmpCond::Uge,
-                            (BinOp::Ge, false) => ICmpCond::Sge,
-                            _ => unreachable!(),
-                        };
-                        let mty = self.simd_int_vty(step);
-                        (
-                            self.ir.push_inst(self.cur_bb, mty, Op::VCmp(cc, lv, rv)),
-                            TypeId::BOOL,
-                        )
-                    }
-                    _ => {
-                        let vop = match (op, unsigned) {
-                            (BinOp::Add | BinOp::WrappingAdd, _) => Op::VAdd(lv, rv),
-                            (BinOp::Sub | BinOp::WrappingSub, _) => Op::VSub(lv, rv),
-                            (BinOp::Mul | BinOp::WrappingMul, _) => Op::VMul(lv, rv),
-                            (BinOp::Div, _) => Op::VDiv(lv, rv),
-                            (BinOp::SaturatingAdd, true) => Op::VUAddSat(lv, rv),
-                            (BinOp::SaturatingAdd, false) => Op::VSAddSat(lv, rv),
-                            (BinOp::SaturatingSub, true) => Op::VUSubSat(lv, rv),
-                            (BinOp::SaturatingSub, false) => Op::VSSubSat(lv, rv),
-                            (BinOp::BitAnd, _) => Op::VAnd(lv, rv),
-                            (BinOp::BitOr, _) => Op::VOr(lv, rv),
-                            (BinOp::BitXor, _) => Op::VXor(lv, rv),
-                            (BinOp::Shl, _) => Op::VShl(lv, rv),
-                            (BinOp::Shr, true) => Op::VLShr(lv, rv),
-                            (BinOp::Shr, false) => Op::VAShr(lv, rv),
-                            _ => Op::VAdd(lv, rv),
-                        };
-                        (self.ir.push_inst(self.cur_bb, op_vty, vop), lty)
-                    }
-                }
-            }
-            ExprKind::Cast(inner, te, _) => {
-                let dst_ty = self.resolve_inline_prim_ty(iast, te).unwrap_or(hint_ty);
-                let (iv, src_ty) = self.lower_inline_simd_expr(iast, inner, env, step, dst_ty);
-                let dst_vty = self.simd_vty(dst_ty, step);
-                if self.ir.val_ty(iv) == dst_vty {
-                    (iv, dst_ty)
-                } else {
-                    let signed =
-                        !self.simd_is_unsigned(if src_ty.is_float() { dst_ty } else { src_ty });
-                    (
-                        self.ir
-                            .push_inst(self.cur_bb, dst_vty, Op::VCast { val: iv, signed }),
-                        dst_ty,
-                    )
-                }
-            }
-            ExprKind::If {
-                cond,
-                then_stmts,
-                else_stmts,
-                ..
-            } => {
-                let (mask, _) = self.lower_inline_simd_expr(iast, cond, env, step, TypeId::BOOL);
-                let StmtKind::Expr(te) = iast.stmt(iast.stmt_ids[then_stmts.as_usize()][0]).kind
-                else {
-                    return (ValueId::NONE, hint_ty);
-                };
-                let StmtKind::Expr(ee) = iast.stmt(iast.stmt_ids[else_stmts.as_usize()][0]).kind
-                else {
-                    return (ValueId::NONE, hint_ty);
-                };
-                let (tv, tty) = self.lower_inline_simd_expr(iast, te, env, step, hint_ty);
-                let (ev, _) = self.lower_inline_simd_expr(iast, ee, env, step, tty);
-                let rvty = self.ir.val_ty(tv);
-                (
-                    self.ir
-                        .push_inst(self.cur_bb, rvty, Op::VSelect { mask, a: tv, b: ev }),
-                    tty,
-                )
-            }
-            ExprKind::Call { callee, args, .. } => {
-                if let ExprKind::Index(base, target) = iast.expr(callee).kind
-                    && let ExprKind::Ident(name) = iast.expr(base).kind
-                    && self.index.interner.resolve(name) == "reinterpret"
-                    && args.len == 1
-                    && let Some(dst) = self.index.reinterpret_target(iast, target)
-                {
-                    let input = iast.call_args[args.start as usize].expr;
-                    let (v, _) = self.lower_inline_simd_expr(iast, input, env, step, hint_ty);
-                    return (self.reinterpret_vector(v, self.simd_vty(dst, step)), dst);
-                }
-                if let ExprKind::Ident(sym) = iast.expr(callee).kind {
-                    let name = self.index.interner.resolve(sym);
-                    let cargs = &iast.call_args[args.as_usize()];
-                    if name == "select" && cargs.len() == 3 {
-                        let (mask, _) =
-                            self.lower_inline_simd_expr(iast, cargs[0].expr, env, step, TypeId::BOOL);
-                        let (tv, tty) =
-                            self.lower_inline_simd_expr(iast, cargs[1].expr, env, step, hint_ty);
-                        let (ev, _) =
-                            self.lower_inline_simd_expr(iast, cargs[2].expr, env, step, tty);
-                        let rvty = self.ir.val_ty(tv);
-                        return (
-                            self.ir
-                                .push_inst(self.cur_bb, rvty, Op::VSelect { mask, a: tv, b: ev }),
-                            tty,
-                        );
-                    }
-                    let mut vargs = Vec::with_capacity(cargs.len());
-                    let mut arg_ty = hint_ty;
-                    for (i, a) in cargs.iter().enumerate() {
-                        let (vv, t) = self.lower_inline_simd_expr(iast, a.expr, env, step, arg_ty);
-                        if i == 0 {
-                            arg_ty = t;
-                        }
-                        vargs.push(vv);
-                    }
-                    let avty = if !vargs.is_empty() {
-                        self.ir.val_ty(vargs[0])
-                    } else {
-                        vty
-                    };
-                    let unsigned = self.simd_is_unsigned(arg_ty);
-                    match name {
-                        "min" if vargs.len() == 2 => {
-                            return (
-                                self.ir.push_inst(
-                                    self.cur_bb,
-                                    avty,
-                                    Op::VMin(vargs[0], vargs[1], unsigned),
-                                ),
-                                arg_ty,
-                            );
-                        }
-                        "max" if vargs.len() == 2 => {
-                            return (
-                                self.ir.push_inst(
-                                    self.cur_bb,
-                                    avty,
-                                    Op::VMax(vargs[0], vargs[1], unsigned),
-                                ),
-                                arg_ty,
-                            );
-                        }
-                        "abs" if vargs.len() == 1 => {
-                            return (
-                                self.ir.push_inst(self.cur_bb, avty, Op::VAbs(vargs[0])),
-                                arg_ty,
-                            );
-                        }
-                        "clamp" if vargs.len() == 3 => {
-                            let lo = self.ir.push_inst(
-                                self.cur_bb,
-                                avty,
-                                Op::VMax(vargs[0], vargs[1], unsigned),
-                            );
-                            return (
-                                self.ir.push_inst(
-                                    self.cur_bb,
-                                    avty,
-                                    Op::VMin(lo, vargs[2], unsigned),
-                                ),
-                                arg_ty,
-                            );
-                        }
-                        "fma" if vargs.len() == 3 => {
-                            return (
-                                self.ir.push_inst(
-                                    self.cur_bb,
-                                    avty,
-                                    Op::VFma(vargs[0], vargs[1], vargs[2]),
-                                ),
-                                arg_ty,
-                            );
-                        }
-                        "sqrt" if vargs.len() == 1 => {
-                            return (
-                                self.ir.push_inst(self.cur_bb, avty, Op::VSqrt(vargs[0])),
-                                arg_ty,
-                            );
-                        }
-                        _ => {
-                            if let Some(&fid) = self.index.fn_by_name.get(&sym) {
-                                if self.index.fns[fid.0 as usize].inline_body.is_some() {
-                                    let rty = self.index.fns[fid.0 as usize].ret_ty;
-                                    let rvty = self.simd_vty(rty, step);
-                                    return (
-                                        self.lower_inline_simd_fn(fid, &vargs, step, rvty),
-                                        rty,
-                                    );
-                                }
-                            }
-                        }
-                    }
-                }
-                (ValueId::NONE, hint_ty)
-            }
-            _ => (ValueId::NONE, hint_ty),
-        }
-    }
-
-    /// Lowers all statements of a vectorized `simd loop` body in `self.cur_bb`.
     fn lower_simd_body_stmts(
         &mut self,
         body: IdRange,
@@ -5008,30 +4611,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 _ => None,
             }
         };
-        let allow_wide = simd_width == 0 || simd_width as usize > step;
-        let can_avx2 = self.enable_avx2
-            && allow_wide
-            && step == 4
-            && !matches!(const_bounds, Some(len) if len < 8)
-            && reds.is_empty()
-            && slice_iter.map_or(true, |(_, selem)| {
-                matches!(
-                    self.unwrap_distinct_ty(selem),
-                    TypeId::F32 | TypeId::I32 | TypeId::U32
-                )
-            })
-            && plan.cols.iter().all(|c| {
-                matches!(
-                    self.unwrap_distinct_ty(c.3),
-                    TypeId::F32 | TypeId::I32 | TypeId::U32
-                )
-            })
-            && plan.slices.iter().all(|s| {
-                matches!(
-                    self.unwrap_distinct_ty(s.elem_ty),
-                    TypeId::F32 | TypeId::I32 | TypeId::U32
-                )
-            });
+        // Simplified `simd loop`: uniform 128-bit `V128` vector loop + scalar tail.
+        // Use `kernel` + `asm avx2.<name>` for explicit 256-bit AVX2 vectorization.
+        let _ = simd_width;
+        let can_avx2 = false;
         let effective_step = if can_avx2 { 8 } else { step };
         let exact_multiple = matches!(const_bounds, Some(len) if len % effective_step == 0);
         // Carry consecutive integer indices through the vector loop. Convert to
@@ -5987,923 +5570,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
-    #[inline]
-    fn block_v128_lane(elem: TypeId) -> V128Lane {
-        match elem {
-            TypeId::I8 | TypeId::U8 => V128Lane::I8x16,
-            TypeId::I16 | TypeId::U16 => V128Lane::I16x8,
-            TypeId::I64 | TypeId::U64 => V128Lane::I64x2,
-            TypeId::F32 => V128Lane::F32x4,
-            TypeId::F64 => V128Lane::F64x2,
-            _ => V128Lane::I32x4,
-        }
-    }
-
-    #[inline]
-    fn block_v256_lane(elem: TypeId) -> V256Lane {
-        match elem {
-            TypeId::I8 | TypeId::U8 => V256Lane::I8x32,
-            TypeId::I16 | TypeId::U16 => V256Lane::I16x16,
-            TypeId::I64 | TypeId::U64 => V256Lane::I64x4,
-            TypeId::F32 => V256Lane::F32x8,
-            TypeId::F64 => V256Lane::F64x4,
-            _ => V256Lane::I32x8,
-        }
-    }
-
-    #[inline]
-    fn block_mask_elem_ty(lane_bytes: u8) -> TypeId {
-        match lane_bytes {
-            1 => TypeId::U8,
-            2 => TypeId::U16,
-            8 => TypeId::U64,
-            _ => TypeId::U32,
-        }
-    }
-
-    #[inline]
-    fn block_or_mask_shape(&self, ty: TypeId) -> Option<(TypeId, u16)> {
-        match self.tmeta(ty).kind {
-            TypeKind::Block { elem, len } => Some((elem, len)),
-            TypeKind::BlockMask { lane_bytes, len } => {
-                Some((Self::block_mask_elem_ty(lane_bytes), len))
-            }
-            _ => None,
-        }
-    }
-
-    /// Returns true if `expr` (of type `Block[elem_ty, N]` or `BlockMask[N]`) can be lowered
-    /// natively in 256-bit AVX2 (`V256`) ops without hitting any unimplemented x86-64 V256 instruction.
-    fn block_expr_supports_v256(&self, expr: ExprId, elem_ty: TypeId) -> bool {
-        let ety = self.typed.expr_types[expr.0 as usize];
-        if self.block_or_mask_shape(ety).is_none() {
-            return true;
-        }
-        if let ExprKind::Paren(inner) = self.ast.expr(expr).kind {
-            return self.block_expr_supports_v256(inner, elem_ty);
-        }
-        match self.typed.call_targets[expr.0 as usize] {
-            ResolvedCall::BlockCursorOp {
-                op: BlockCursorOp::Load,
-                ..
-            }
-            | ResolvedCall::BlockSplat { .. } => return true,
-            ResolvedCall::BlockRamp { elem_ty: ie, .. } => {
-                return matches!(ie, TypeId::I32 | TypeId::U32 | TypeId::F32);
-            }
-            ResolvedCall::BlockCast { recv, src_elem, .. } => {
-                return self.block_expr_supports_v256(recv, src_elem);
-            }
-            ResolvedCall::BlockMaskOp {
-                recv,
-                lane_bytes,
-                op: BlockMaskOp::Select,
-                ..
-            } => {
-                let args = match self.ast.expr(expr).kind {
-                    ExprKind::Call { args, .. } => args,
-                    _ => IdRange::EMPTY,
-                };
-                let mask_elem = Self::block_mask_elem_ty(lane_bytes);
-                if !self.block_expr_supports_v256(recv, mask_elem) {
-                    return false;
-                }
-                let (a_idx, b_idx) = if args.len == 3 { (1usize, 2usize) } else { (0usize, 1usize) };
-                let a_e = self.ast.call_args[args.start as usize + a_idx].expr;
-                let b_e = self.ast.call_args[args.start as usize + b_idx].expr;
-                return self.block_expr_supports_v256(a_e, elem_ty)
-                    && self.block_expr_supports_v256(b_e, elem_ty);
-            }
-            ResolvedCall::BlockOp { recv, op, .. } => {
-                let args = match self.ast.expr(expr).kind {
-                    ExprKind::Call { args, .. } => args,
-                    _ => IdRange::EMPTY,
-                };
-                let ok_op = match op {
-                    BlockOp::Fma | BlockOp::Sqrt => matches!(elem_ty, TypeId::F32 | TypeId::F64),
-                    BlockOp::Min | BlockOp::Max => !matches!(elem_ty, TypeId::I64 | TypeId::U64),
-                    BlockOp::Abs => true,
-                };
-                if !ok_op || !self.block_expr_supports_v256(recv, elem_ty) {
-                    return false;
-                }
-                for a in &self.ast.call_args[args.as_usize()] {
-                    if !self.block_expr_supports_v256(a.expr, elem_ty) {
-                        return false;
-                    }
-                }
-                return true;
-            }
-            _ => {}
-        }
-        match self.ast.expr(expr).kind {
-            ExprKind::Unary(_, inner) => self.block_expr_supports_v256(inner, elem_ty),
-            ExprKind::Binary(op, lhs, rhs) => {
-                if matches!(
-                    op,
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                ) {
-                    let cmp_elem = match self.tmeta(self.typed.expr_types[lhs.0 as usize]).kind {
-                        TypeKind::Block { elem, .. } => elem,
-                        _ => match self.tmeta(self.typed.expr_types[rhs.0 as usize]).kind {
-                            TypeKind::Block { elem, .. } => elem,
-                            _ => elem_ty,
-                        },
-                    };
-                    if cmp_elem == TypeId::U64
-                        && matches!(op, BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge)
-                    {
-                        return false;
-                    }
-                    return self.block_expr_supports_v256(lhs, cmp_elem)
-                        && self.block_expr_supports_v256(rhs, cmp_elem);
-                }
-                let is_const_shift = matches!(op, BinOp::Shl | BinOp::Shr)
-                    && self.const_int_expr(rhs).is_some();
-                let ok_op = match op {
-                    BinOp::Add | BinOp::WrappingAdd | BinOp::Sub | BinOp::WrappingSub => true,
-                    BinOp::Mul | BinOp::WrappingMul => matches!(
-                        elem_ty,
-                        TypeId::F32 | TypeId::F64 | TypeId::I32 | TypeId::U32 | TypeId::I16 | TypeId::U16
-                    ),
-                    BinOp::Div => matches!(elem_ty, TypeId::F32 | TypeId::F64),
-                    BinOp::SaturatingAdd | BinOp::SaturatingSub => {
-                        matches!(elem_ty, TypeId::I8 | TypeId::U8 | TypeId::I16 | TypeId::U16)
-                    }
-                    BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor | BinOp::And | BinOp::Or => true,
-                    BinOp::Shl => match elem_ty {
-                        TypeId::I32 | TypeId::U32 | TypeId::I64 | TypeId::U64 => true,
-                        TypeId::I16 | TypeId::U16 => is_const_shift,
-                        _ => false,
-                    },
-                    BinOp::Shr => match elem_ty {
-                        TypeId::I32 | TypeId::U32 => true,
-                        TypeId::U64 => true,
-                        TypeId::I16 | TypeId::U16 => is_const_shift,
-                        _ => false,
-                    },
-                    _ => false,
-                };
-                ok_op
-                    && self.block_expr_supports_v256(lhs, elem_ty)
-                    && self.block_expr_supports_v256(rhs, elem_ty)
-            }
-            ExprKind::Ident(_) => {
-                if let Some(lid) = self.typed.expr_locals[expr.0 as usize] {
-                    if let Some(cv) = self.get_block_local_chunk(lid.0, 0) {
-                        return matches!(self.ir.val_ty(cv), IrType::V256(_));
-                    }
-                    let lv = self.local_vals[lid.0 as usize];
-                    if matches!(self.ir.val_ty(lv), IrType::V128(_)) {
-                        return false;
-                    }
-                }
-                true
-            }
-            _ => true,
-        }
-    }
-
-    /// Selects `(chunk_vty, chunk_bytes, chunk_count)` for `Block[elem_ty, len]`.
-    /// When `enable_avx2` (`target_simd_bytes == 32` on x86-64) and `total_bytes >= 32`,
-    /// lowers directly to 256-bit `V256` chunks; otherwise uses 128-bit `V128` chunks.
-    #[inline]
-    fn block_chunk_spec(&self, expr: ExprId, elem_ty: TypeId, len: u16) -> (IrType, usize, usize) {
-        let elem_sz = self.tmeta(elem_ty).size.max(1);
-        let total_bytes = (elem_sz * (len as u32)) as usize;
-        if self.enable_avx2 && total_bytes >= 32 && self.block_expr_supports_v256(expr, elem_ty) {
-            (
-                IrType::V256(Self::block_v256_lane(elem_ty)),
-                32,
-                total_bytes / 32,
-            )
-        } else {
-            (
-                IrType::V128(Self::block_v128_lane(elem_ty)),
-                16,
-                total_bytes / 16,
-            )
-        }
-    }
-
-    /// Lowers initialization or assignment of a `Block[elem, len]` local.
-    /// `BlockSplat` stays a single register-resident vector (`V256` on AVX2, `V128` otherwise).
-    /// Small immutable locals (`<= 4` hardware vector chunks) stay in SSA vector chunks
-    /// (`block_local_chunks`, zero stack traffic); larger or mutable locals use an aligned
-    /// stack slot filled via paired chunk-interleaved lowering to keep register pressure bounded.
-    fn lower_block_local_init(
-        &mut self,
-        lid: LocalId,
-        dst_ty: TypeId,
-        elem: TypeId,
-        len: u16,
-        init: ExprId,
-        is_new: bool,
-        align: Option<u32>,
-    ) {
-        let is_mut = self.typed.locals[lid.0 as usize].is_mut;
-        let (vty, chunk_bytes, chunks) = self.block_chunk_spec(init, elem, len);
-        if is_new && !is_mut {
-            if matches!(
-                self.typed.call_targets[init.0 as usize],
-                ResolvedCall::BlockSplat { .. }
-            ) {
-                let v = self.lower_expr(init);
-                self.local_vals[lid.0 as usize] = v;
-                self.local_live[lid.0 as usize] = true;
-                return;
-            }
-            if chunks <= 4 {
-                let (vals, count) = self.lower_block_chunks_inline(init, elem, vty, chunk_bytes, chunks);
-                let first = if count > 0 { vals[0] } else { ValueId::NONE };
-                self.set_block_local_chunks(lid.0, vals, count);
-                self.local_vals[lid.0 as usize] = first;
-                self.local_live[lid.0 as usize] = true;
-                return;
-            }
-        }
-        let dp = if is_new {
-            let dm = self.tmeta(dst_ty);
-            let sz = dm.size.max(chunk_bytes as u32);
-            let al = dm.align.max(chunk_bytes as u32).max(align.unwrap_or(1));
-            let slot = self.ir.new_slot(sz, al);
-            self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
-        } else {
-            self.local_vals[lid.0 as usize]
-        };
-        self.lower_block_into_ptr(dp, init, elem, len, false);
-        self.local_vals[lid.0 as usize] = dp;
-        self.local_live[lid.0 as usize] = true;
-    }
-
-    fn set_block_local_chunks(&mut self, lid: u32, chunks: [ValueId; 4], count: u8) {
-        if let Some(slot) = self.block_local_chunks.iter_mut().find(|(k, _, _)| *k == lid) {
-            slot.1 = chunks;
-            slot.2 = count;
-        } else {
-            self.block_local_chunks.push((lid, chunks, count));
-        }
-    }
-
-    fn get_block_local_chunk(&self, lid: u32, idx: usize) -> Option<ValueId> {
-        self.block_local_chunks
-            .iter()
-            .find(|(k, _, _)| *k == lid)
-            .and_then(|(_, v, cnt)| (idx < *cnt as usize).then_some(v[idx]))
-    }
-
-    fn lower_block_cached_val(
-        &mut self,
-        expr: ExprId,
-        as_splat: Option<(TypeId, IrType)>,
-        cache_mark: usize,
-    ) -> ValueId {
-        if let Some(&(_, v)) = self.block_expr_cache[cache_mark..]
-            .iter()
-            .find(|&&(e, _)| e == expr)
-        {
-            return v;
-        }
-        let v = if let Some((elem_ty, vty)) = as_splat {
-            let sv = self.lower_expr(expr);
-            let sv = self.coerce_value(sv, elem_ty);
-            self.ir.push_inst(self.cur_bb, vty, Op::VSplat(sv))
-        } else {
-            self.lower_expr(expr)
-        };
-        self.block_expr_cache.push((expr, v));
-        v
-    }
-
-    /// Lowers a single vector chunk (`V128` = 16B or `V256` = 32B) `chunk_idx` of a `Block[elem_ty, N]` expression.
-    /// Used by paired chunk-interleaved lowering so peak live vector registers stays O(expr depth)
-    /// regardless of `N` (even for 128B–256B blocks on x86-64).
-    fn lower_block_chunk(
-        &mut self,
-        expr: ExprId,
-        chunk_idx: usize,
-        vty: IrType,
-        chunk_bytes: usize,
-        elem_ty: TypeId,
-        cache_mark: usize,
-    ) -> ValueId {
-        let ety = self.typed.expr_types[expr.0 as usize];
-        if self.block_or_mask_shape(ety).is_none() {
-            return self.lower_block_cached_val(expr, Some((elem_ty, vty)), cache_mark);
-        }
-        if let ExprKind::Paren(inner) = self.ast.expr(expr).kind {
-            return self.lower_block_chunk(inner, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
-        }
-        match self.typed.call_targets[expr.0 as usize] {
-            ResolvedCall::BlockSplat { .. } => {
-                let args = match self.ast.expr(expr).kind {
-                    ExprKind::Call { args, .. } | ExprKind::GenericInit { args, .. } => args,
-                    _ => IdRange::EMPTY,
-                };
-                let aexpr = self.ast.call_args[args.start as usize].expr;
-                return self.lower_block_cached_val(aexpr, Some((elem_ty, vty)), cache_mark);
-            }
-            ResolvedCall::BlockRamp { elem_ty: ie, .. } => {
-                let args = match self.ast.expr(expr).kind {
-                    ExprKind::Call { args, .. } | ExprKind::GenericInit { args, .. } => args,
-                    _ => IdRange::EMPTY,
-                };
-                let aexpr = self.ast.call_args[args.start as usize].expr;
-                let lanes_per_chunk = chunk_bytes / self.tmeta(ie).size.max(1) as usize;
-                let offset = (chunk_idx * lanes_per_chunk) as i64;
-                let sv = self.lower_block_cached_val(aexpr, Some((ie, vty)), cache_mark);
-                let off_ty = if matches!(ie, TypeId::I64 | TypeId::U64) {
-                    IrType::I64
-                } else {
-                    IrType::I32
-                };
-                let off_c = self.ir.push_inst(self.cur_bb, off_ty, Op::ConstInt(offset));
-                let step_vty = if ie == TypeId::F32 {
-                    if chunk_bytes == 32 {
-                        IrType::V256(V256Lane::I32x8)
-                    } else {
-                        IrType::V128(V128Lane::I32x4)
-                    }
-                } else {
-                    vty
-                };
-                let step_v = self.ir.push_inst(self.cur_bb, step_vty, Op::VStep(off_c));
-                let ramp = if ie == TypeId::F32 {
-                    self.ir.push_inst(self.cur_bb, vty, Op::VCast { val: step_v, signed: true })
-                } else {
-                    step_v
-                };
-                return self.ir.push_inst(self.cur_bb, vty, Op::VAdd(sv, ramp));
-            }
-            ResolvedCall::BlockCast {
-                recv,
-                src_elem,
-                dst_elem,
-                ..
-            } => {
-                let src_vty = if chunk_bytes == 32 {
-                    IrType::V256(Self::block_v256_lane(src_elem))
-                } else {
-                    IrType::V128(Self::block_v128_lane(src_elem))
-                };
-                let rv = self.lower_block_chunk(recv, chunk_idx, src_vty, chunk_bytes, src_elem, cache_mark);
-                if src_vty == vty {
-                    return rv;
-                }
-                let signed = src_elem.is_signed_int() || dst_elem.is_signed_int();
-                return self.ir.push_inst(self.cur_bb, vty, Op::VCast { val: rv, signed });
-            }
-            ResolvedCall::BlockMaskOp {
-                recv,
-                lane_bytes,
-                op: BlockMaskOp::Select,
-                ..
-            } => {
-                let args = match self.ast.expr(expr).kind {
-                    ExprKind::Call { args, .. } => args,
-                    _ => IdRange::EMPTY,
-                };
-                let (a_idx, b_idx) = if args.len == 3 { (1usize, 2usize) } else { (0usize, 1usize) };
-                let a_e = self.ast.call_args[args.start as usize + a_idx].expr;
-                let b_e = self.ast.call_args[args.start as usize + b_idx].expr;
-                let mask_elem = Self::block_mask_elem_ty(lane_bytes);
-                let mask_vty = if chunk_bytes == 32 {
-                    IrType::V256(Self::block_v256_lane(mask_elem))
-                } else {
-                    IrType::V128(Self::block_v128_lane(mask_elem))
-                };
-                let mv = self.lower_block_chunk(recv, chunk_idx, mask_vty, chunk_bytes, mask_elem, cache_mark);
-                let av = self.lower_block_chunk(a_e, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
-                let bv = self.lower_block_chunk(b_e, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
-                return self.ir.push_inst(self.cur_bb, vty, Op::VSelect { mask: mv, a: av, b: bv });
-            }
-            ResolvedCall::BlockCursorOp {
-                recv,
-                op: BlockCursorOp::Load,
-                ..
-            } => {
-                let ptr = self.lower_block_cached_val(recv, None, cache_mark);
-                let off = (chunk_idx * chunk_bytes) as i32;
-                return self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr, offset: off });
-            }
-            ResolvedCall::BlockOp { recv, op, .. } => {
-                let args = match self.ast.expr(expr).kind {
-                    ExprKind::Call { args, .. } => args,
-                    _ => IdRange::EMPTY,
-                };
-                let rv = self.lower_block_chunk(recv, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
-                let unsigned = elem_ty.is_unsigned_int();
-                let ir_op = match op {
-                    BlockOp::Fma => {
-                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
-                        let c = self.lower_block_chunk(self.ast.call_args[args.start as usize + 1].expr, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
-                        Op::VFma(rv, b, c)
-                    }
-                    BlockOp::Min => {
-                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
-                        Op::VMin(rv, b, unsigned)
-                    }
-                    BlockOp::Max => {
-                        let b = self.lower_block_chunk(self.ast.call_args[args.start as usize].expr, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
-                        Op::VMax(rv, b, unsigned)
-                    }
-                    BlockOp::Abs => Op::VAbs(rv),
-                    BlockOp::Sqrt => Op::VSqrt(rv),
-                };
-                return self.ir.push_inst(self.cur_bb, vty, ir_op);
-            }
-            _ => {}
-        }
-        match self.ast.expr(expr).kind {
-            ExprKind::Unary(op, inner) => {
-                let iv = self.lower_block_chunk(inner, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
-                let ir_op = match op {
-                    UnOp::Neg => Op::VNeg(iv),
-                    UnOp::BitNot => Op::VNot(iv),
-                    UnOp::Not => Op::VNot(iv),
-                };
-                self.ir.push_inst(self.cur_bb, vty, ir_op)
-            }
-            ExprKind::Binary(op, lhs, rhs) => {
-                if matches!(
-                    op,
-                    BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
-                ) {
-                    let cmp_elem = match self.tmeta(self.typed.expr_types[lhs.0 as usize]).kind {
-                        TypeKind::Block { elem, .. } => elem,
-                        _ => match self.tmeta(self.typed.expr_types[rhs.0 as usize]).kind {
-                            TypeKind::Block { elem, .. } => elem,
-                            _ => elem_ty,
-                        },
-                    };
-                    let cmp_vty = if chunk_bytes == 32 {
-                        IrType::V256(Self::block_v256_lane(cmp_elem))
-                    } else {
-                        IrType::V128(Self::block_v128_lane(cmp_elem))
-                    };
-                    let lv = self.lower_block_chunk(lhs, chunk_idx, cmp_vty, chunk_bytes, cmp_elem, cache_mark);
-                    let rv = self.lower_block_chunk(rhs, chunk_idx, cmp_vty, chunk_bytes, cmp_elem, cache_mark);
-                    let unsigned = cmp_elem.is_unsigned_int();
-                    let cc = match op {
-                        BinOp::Eq => ICmpCond::Eq,
-                        BinOp::Ne => ICmpCond::Ne,
-                        BinOp::Lt => if unsigned { ICmpCond::Ult } else { ICmpCond::Slt },
-                        BinOp::Le => if unsigned { ICmpCond::Ule } else { ICmpCond::Sle },
-                        BinOp::Gt => if unsigned { ICmpCond::Ugt } else { ICmpCond::Sgt },
-                        BinOp::Ge => if unsigned { ICmpCond::Uge } else { ICmpCond::Sge },
-                        _ => unreachable!(),
-                    };
-                    return self.ir.push_inst(self.cur_bb, vty, Op::VCmp(cc, lv, rv));
-                }
-                let lv = self.lower_block_chunk(lhs, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
-                if matches!(op, BinOp::Shl | BinOp::Shr) {
-                    if let Some(imm) = self.const_int_expr(rhs) {
-                        let sh = (imm.max(0) as u64).min(63) as u8;
-                        let ir_op = match op {
-                            BinOp::Shl => Op::VShlImm(lv, sh),
-                            BinOp::Shr if elem_ty.is_signed_int() => Op::VAShrImm(lv, sh),
-                            _ => Op::VLShrImm(lv, sh),
-                        };
-                        return self.ir.push_inst(self.cur_bb, vty, ir_op);
-                    }
-                }
-                let rv = self.lower_block_chunk(rhs, chunk_idx, vty, chunk_bytes, elem_ty, cache_mark);
-                let signed = elem_ty.is_signed_int();
-                let ir_op = match op {
-                    BinOp::Add | BinOp::WrappingAdd => Op::VAdd(lv, rv),
-                    BinOp::Sub | BinOp::WrappingSub => Op::VSub(lv, rv),
-                    BinOp::Mul | BinOp::WrappingMul => Op::VMul(lv, rv),
-                    BinOp::Div => Op::VDiv(lv, rv),
-                    BinOp::SaturatingAdd => {
-                        if signed { Op::VSAddSat(lv, rv) } else { Op::VUAddSat(lv, rv) }
-                    }
-                    BinOp::SaturatingSub => {
-                        if signed { Op::VSSubSat(lv, rv) } else { Op::VUSubSat(lv, rv) }
-                    }
-                    BinOp::BitAnd | BinOp::And => Op::VAnd(lv, rv),
-                    BinOp::BitOr | BinOp::Or => Op::VOr(lv, rv),
-                    BinOp::BitXor => Op::VXor(lv, rv),
-                    BinOp::Shl => Op::VShl(lv, rv),
-                    BinOp::Shr => {
-                        if signed { Op::VAShr(lv, rv) } else { Op::VLShr(lv, rv) }
-                    }
-                    _ => Op::VAdd(lv, rv),
-                };
-                self.ir.push_inst(self.cur_bb, vty, ir_op)
-            }
-            ExprKind::Ident(_) => {
-                let lid = self.typed.expr_locals[expr.0 as usize].expect("block ident local");
-                if let Some(cv) = self.get_block_local_chunk(lid.0, chunk_idx) {
-                    if self.ir.val_ty(cv) == vty {
-                        return cv;
-                    }
-                }
-                // Bridge when a local holds V256 chunks (or V256 splat) and the consumer fell back to V128.
-                if let Some((_, chunks, cnt)) = self.block_local_chunks.iter().find(|(k, _, _)| *k == lid.0).copied() {
-                    if cnt > 0 && matches!(self.ir.val_ty(chunks[0]), IrType::V256(_)) && chunk_bytes == 16 {
-                        let v256_val = chunks[chunk_idx / 2];
-                        let sub_off = ((chunk_idx % 2) * 16) as i32;
-                        let slot = self.ir.new_slot(32, 32);
-                        let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                        self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: sp, offset: 0, val: v256_val });
-                        return self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: sp, offset: sub_off });
-                    }
-                }
-                let lv = self.local_vals[lid.0 as usize];
-                let lv_ty = self.ir.val_ty(lv);
-                if lv_ty == vty {
-                    lv
-                } else if matches!(lv_ty, IrType::V256(_)) && chunk_bytes == 16 {
-                    // V256 BlockSplat local read in a V128-fallback expression.
-                    let slot = self.ir.new_slot(32, 32);
-                    let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: sp, offset: 0, val: lv });
-                    self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: sp, offset: 0 })
-                } else {
-                    let off = (chunk_idx * chunk_bytes) as i32;
-                    self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: lv, offset: off })
-                }
-            }
-            _ => {
-                let ptr = self.lower_block_cached_val(expr, None, cache_mark);
-                let pty = self.ir.val_ty(ptr);
-                if pty == vty {
-                    ptr
-                } else if matches!(pty, IrType::V256(_)) && chunk_bytes == 16 {
-                    let slot = self.ir.new_slot(32, 32);
-                    let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: sp, offset: 0, val: ptr });
-                    self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: sp, offset: 0 })
-                } else {
-                    let off = (chunk_idx * chunk_bytes) as i32;
-                    self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr, offset: off })
-                }
-            }
-        }
-    }
-
-    fn lower_block_chunks_inline(
-        &mut self,
-        expr: ExprId,
-        elem_ty: TypeId,
-        vty: IrType,
-        chunk_bytes: usize,
-        chunks: usize,
-    ) -> ([ValueId; 4], u8) {
-        let cache_mark = self.block_expr_cache.len();
-        let mut out = [ValueId::NONE; 4];
-        for (i, slot) in out.iter_mut().enumerate().take(chunks.min(4)) {
-            *slot = self.lower_block_chunk(expr, i, vty, chunk_bytes, elem_ty, cache_mark);
-        }
-        self.block_expr_cache.truncate(cache_mark);
-        (out, chunks.min(4) as u8)
-    }
-
-    /// Paired chunk-interleaved lowering of a `Block[elem_ty, len]` expression directly into `dst_ptr`.
-    fn lower_block_into_ptr(
-        &mut self,
-        dst_ptr: ValueId,
-        expr: ExprId,
-        elem_ty: TypeId,
-        len: u16,
-        stream: bool,
-    ) {
-        let (vty, chunk_bytes, chunks) = self.block_chunk_spec(expr, elem_ty, len);
-        let cache_mark = self.block_expr_cache.len();
-        let mut i = 0;
-        while i + 1 < chunks {
-            let off0 = (i * chunk_bytes) as i32;
-            let off1 = off0 + (chunk_bytes as i32);
-            let v0 = self.lower_block_chunk(expr, i, vty, chunk_bytes, elem_ty, cache_mark);
-            let v1 = self.lower_block_chunk(expr, i + 1, vty, chunk_bytes, elem_ty, cache_mark);
-            if stream {
-                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr: dst_ptr, offset: off0, val: v0, aligned: false });
-                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr: dst_ptr, offset: off1, val: v1, aligned: false });
-            } else {
-                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: dst_ptr, offset: off0, val: v0 });
-                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: dst_ptr, offset: off1, val: v1 });
-            }
-            i += 2;
-        }
-        if i < chunks {
-            let off = (i * chunk_bytes) as i32;
-            let v = self.lower_block_chunk(expr, i, vty, chunk_bytes, elem_ty, cache_mark);
-            if stream {
-                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr: dst_ptr, offset: off, val: v, aligned: false });
-            } else {
-                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: dst_ptr, offset: off, val: v });
-            }
-        }
-        self.block_expr_cache.truncate(cache_mark);
-    }
-
-    fn lower_block_materialize(
-        &mut self,
-        expr: ExprId,
-        elem_ty: TypeId,
-        len: u16,
-        dest: Option<(ValueId, TypeId)>,
-    ) -> ValueId {
-        let elem_sz = self.tmeta(elem_ty).size.max(1);
-        let total_bytes = (elem_sz * (len as u32)).max(16);
-        let align = if self.enable_avx2 && total_bytes >= 32 { 32 } else { 16 };
-        let sp = if let Some((dp, _)) = dest {
-            dp
-        } else {
-            let slot = self.ir.new_slot(total_bytes, align);
-            self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
-        };
-        self.lower_block_into_ptr(sp, expr, elem_ty, len, false);
-        sp
-    }
-
-    /// Lowers a `BlockView` expression (`s.blocks[N]()`, `tbl.col.blocks[N]()`, `s.strided_blocks_mut[N](off, rows, stride)`)
-    /// into `(start_ptr: Ptr, count: I64, byte_stride: I64, always_nonzero: bool)` with a single
-    /// upfront rectangle bounds check for strided views.
-    fn lower_block_view_params(&mut self, view_expr: ExprId) -> (ValueId, ValueId, ValueId, bool) {
-        let ResolvedCall::BlockViewInit {
-            recv,
-            elem_ty,
-            len,
-            is_strided,
-            ..
-        } = self.typed.call_targets[view_expr.0 as usize]
-        else {
-            let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
-            let nullp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(0));
-            return (nullp, zero, zero, false);
-        };
-        let (base_ptr, fixed_len, dyn_len) = match self.typed.field_targets[recv.0 as usize] {
-            ResolvedField::TableCol { col_idx, .. } => {
-                let root_expr = self.table_or_view_root_expr(recv).unwrap_or(recv);
-                let root_ptr = self.lower_expr(root_expr);
-                let cnt32 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: root_ptr, offset: 0 });
-                let cnt64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(cnt32));
-                let col_ptr = self.emit_col_ptr(root_ptr, col_idx as usize, false);
-                (col_ptr, None, cnt64)
-            }
-            ResolvedField::ViewCol { col_idx, .. } => {
-                let root_expr = self.table_or_view_root_expr(recv).unwrap_or(recv);
-                let root_ptr = self.lower_expr(root_expr);
-                let cnt32 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: root_ptr, offset: 0 });
-                let cnt64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(cnt32));
-                let col_ptr = self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Ptr,
-                    Op::Load { ptr: root_ptr, offset: 8 + (col_idx as i32) * 8 },
-                );
-                (col_ptr, None, cnt64)
-            }
-            _ => {
-                let rty = self.typed.expr_types[recv.0 as usize];
-                let recv_v = self.lower_expr(recv);
-                match self.tmeta(rty).kind {
-                    TypeKind::Array { len: alen, .. } => (recv_v, Some(alen as u64), ValueId::NONE),
-                    _ => {
-                        let dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: recv_v, offset: 0 });
-                        let slen = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: recv_v, offset: 8 });
-                        (dp, None, slen)
-                    }
-                }
-            }
-        };
-        let esz = self.tmeta(elem_ty).size.max(1) as u64;
-        let esz_shift = esz.trailing_zeros() as i64;
-        let n_u64 = len as u64;
-        if !is_strided {
-            let bstride = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt((n_u64 * esz) as i64));
-            if let Some(alen) = fixed_len {
-                let cnt = alen / n_u64;
-                let cnt_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(cnt as i64));
-                return (base_ptr, cnt_v, bstride, cnt > 0);
-            }
-            let sh = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(n_u64.trailing_zeros() as i64));
-            let cnt_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::LShr(dyn_len, sh));
-            return (base_ptr, cnt_v, bstride, false);
-        }
-
-        // Strided block view: `(off: u64, rows: u32, stride: u32)`.
-        let args_range = match self.ast.expr(view_expr).kind {
-            ExprKind::Call { args, .. } => args,
-            _ => IdRange::EMPTY,
-        };
-        let a0 = self.ast.call_args[args_range.start as usize].expr;
-        let a1 = self.ast.call_args[args_range.start as usize + 1].expr;
-        let a2 = self.ast.call_args[args_range.start as usize + 2].expr;
-        let off64 = self.coerce_index_u64(a0);
-        let rows_v = self.lower_expr(a1);
-        let rows64 = self.coerce_value(rows_v, TypeId::U64);
-        let stride_v = self.lower_expr(a2);
-        let stride64 = self.coerce_value(stride_v, TypeId::U64);
-        let slen = if let Some(alen) = fixed_len {
-            self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(alen as i64))
-        } else {
-            dyn_len
-        };
-
-        // Single upfront rectangle bounds check: `rows == 0 || (off + (rows - 1) * stride + N <= slen)`.
-        let zero64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
-        let is_nz = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, rows64, zero64));
-        let chk_bb = self.ir.create_block(&[]);
-        let ok_bb = self.ir.create_block(&[]);
-        self.ir.set_term(
-            self.cur_bb,
-            Term::BrIf {
-                cond: is_nz,
-                then_bb: chk_bb,
-                then_args: ArgRange::EMPTY,
-                else_bb: ok_bb,
-                else_args: ArgRange::EMPTY,
-            },
-        );
-        self.cur_bb = chk_bb;
-        self.ir.begin_block(chk_bb);
-        let one64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-        let last_row = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(rows64, one64));
-        let row_span = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(last_row, stride64));
-        let n_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(n_u64 as i64));
-        let span = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(row_span, n_v));
-        let end = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(off64, span));
-        let ok_le = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ule, end, slen));
-        let ok_ov = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Uge, end, off64));
-        let ok_both = self.ir.push_inst(self.cur_bb, IrType::I8, Op::And(ok_le, ok_ov));
-        let trap_bb = self.get_bounds_trap_bb();
-        self.ir.set_term(
-            self.cur_bb,
-            Term::BrIf {
-                cond: ok_both,
-                then_bb: ok_bb,
-                then_args: ArgRange::EMPTY,
-                else_bb: trap_bb,
-                else_args: ArgRange::EMPTY,
-            },
-        );
-
-        self.cur_bb = ok_bb;
-        self.ir.begin_block(ok_bb);
-        let start_byte_off = if esz_shift == 0 {
-            off64
-        } else {
-            let sh = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz_shift));
-            self.ir.push_inst(self.cur_bb, IrType::I64, Op::Shl(off64, sh))
-        };
-        let start_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(base_ptr, start_byte_off));
-        let bstride = if esz_shift == 0 {
-            stride64
-        } else {
-            let sh = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz_shift));
-            self.ir.push_inst(self.cur_bb, IrType::I64, Op::Shl(stride64, sh))
-        };
-        (start_ptr, rows64, bstride, false)
-    }
-
-    fn lower_block_cursor_loop(
-        &mut self,
-        cursors: &[(LocalId, ValueId, ValueId)],
-        count: ValueId,
-        always_nonzero: bool,
-        body: IdRange,
-    ) {
-        let mut_mark = self.mutated_buf.len();
-        let mut mask = 0u64;
-        let _ = self.collect_assigned_locals_mask(body, &mut mask);
-        let mut_end = self.finalize_mutated_from_mask(mut_mark, mask, None);
-
-        let tys_mark = self.tys_buf.len();
-        self.tys_buf.push(IrType::I64); // rem
-        for _ in cursors {
-            self.tys_buf.push(IrType::Ptr);
-        }
-        let exit_tys_start = self.tys_buf.len();
-        for i in mut_mark..mut_end {
-            let l = self.mutated_buf[i];
-            self.tys_buf.push(self.scalar_ty(self.typed.locals[l.0 as usize].ty));
-        }
-        let body_bb = self.ir.create_block(&self.tys_buf[tys_mark..]);
-        let exit_bb = self.ir.create_block(&self.tys_buf[exit_tys_start..]);
-        self.tys_buf.truncate(tys_mark);
-
-        let vm = self.vals_buf.len();
-        self.vals_buf.push(count);
-        for &(_, p_init, _) in cursors {
-            self.vals_buf.push(p_init);
-        }
-        let exit_vals_start = self.vals_buf.len();
-        for i in mut_mark..mut_end {
-            let l = self.mutated_buf[i];
-            self.vals_buf.push(self.local_vals[l.0 as usize]);
-        }
-        let init_args = self.ir.push_args(&self.vals_buf[vm..]);
-        let exit_init_args = self.ir.push_args(&self.vals_buf[exit_vals_start..]);
-        self.vals_buf.truncate(vm);
-
-        if always_nonzero {
-            self.ir.set_term(self.cur_bb, Term::Br { target: body_bb, args: init_args });
-        } else {
-            let zero64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
-            let has_rows = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, count, zero64));
-            self.ir.set_term(
-                self.cur_bb,
-                Term::BrIf {
-                    cond: has_rows,
-                    then_bb: body_bb,
-                    then_args: init_args,
-                    else_bb: exit_bb,
-                    else_args: exit_init_args,
-                },
-            );
-        }
-
-        self.cur_bb = body_bb;
-        self.terminated = false;
-        self.ir.begin_block(body_bb);
-        let bp = self.ir.blocks[body_bb.0 as usize].params_range();
-        let rem_cur = self.ir.block_params[bp.start];
-        for (ci, &(vlid, _, _)) in cursors.iter().enumerate() {
-            self.local_vals[vlid.0 as usize] = self.ir.block_params[bp.start + 1 + ci];
-        }
-        let p_off = 1 + cursors.len();
-        for (k, i) in (mut_mark..mut_end).enumerate() {
-            let l = self.mutated_buf[i];
-            self.local_vals[l.0 as usize] = self.ir.block_params[bp.start + p_off + k];
-        }
-
-        self.lower_block(body, false);
-        if !self.terminated {
-            let one64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-            let rem_next = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(rem_cur, one64));
-            let vm2 = self.vals_buf.len();
-            self.vals_buf.push(rem_next);
-            for (ci, &(_, _, stride)) in cursors.iter().enumerate() {
-                let p_cur = self.ir.block_params[bp.start + 1 + ci];
-                let p_next = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(p_cur, stride));
-                self.vals_buf.push(p_next);
-            }
-            let exit_vm2 = self.vals_buf.len();
-            for i in mut_mark..mut_end {
-                let l = self.mutated_buf[i];
-                self.vals_buf.push(self.local_vals[l.0 as usize]);
-            }
-            let back_args = self.ir.push_args(&self.vals_buf[vm2..]);
-            let exit_args = self.ir.push_args(&self.vals_buf[exit_vm2..]);
-            self.vals_buf.truncate(vm2);
-            let zero64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
-            let more = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, rem_next, zero64));
-            self.ir.set_term(
-                self.cur_bb,
-                Term::BrIf {
-                    cond: more,
-                    then_bb: body_bb,
-                    then_args: back_args,
-                    else_bb: exit_bb,
-                    else_args: exit_args,
-                },
-            );
-        }
-
-        self.cur_bb = exit_bb;
-        self.terminated = false;
-        self.ir.begin_block(exit_bb);
-        let ep = self.ir.blocks[exit_bb.0 as usize].params_range();
-        for (k, i) in (mut_mark..mut_end).enumerate() {
-            let l = self.mutated_buf[i];
-            self.local_vals[l.0 as usize] = self.ir.block_params[ep.start + k];
-        }
-        self.mutated_buf.truncate(mut_mark);
-    }
-
     fn lower_loop_for(&mut self, sid: StmtId, iter: ExprId, filter: Option<ExprId>, body: IdRange) {
         let var_lid = self.typed.stmt_locals[sid.0 as usize].expect("loop var");
         let var_ty = self.typed.locals[var_lid.0 as usize].ty;
         let iter_ty = self.typed.expr_types[iter.0 as usize];
-
-        // Fast path: `loop (c0, c1, ...) in zip(v0, v1, ...):` over N `BlockView`s.
-        if self.typed.field_targets[iter.0 as usize] == ResolvedField::BlockZipIter
-            && let ExprKind::Call { args, .. } = self.ast.expr(iter).kind
-            && args.len >= 2
-        {
-            let mut cursors: Vec<(LocalId, ValueId, ValueId)> = Vec::with_capacity(args.len as usize);
-            let mut min_count = ValueId::NONE;
-            for (idx, ai) in args.as_usize().enumerate() {
-                let ae = self.ast.call_args[ai].expr;
-                let (p, c, s, _) = self.lower_block_view_params(ae);
-                cursors.push((LocalId(var_lid.0 + idx as u32), p, s));
-                min_count = if idx == 0 {
-                    c
-                } else {
-                    let lt = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, c, min_count));
-                    self.ir.push_inst(self.cur_bb, IrType::I64, Op::Select { cond: lt, a: c, b: min_count })
-                };
-            }
-            self.lower_block_cursor_loop(&cursors, min_count, false, body);
-            return;
-        }
-        // Fast path: `loop row in view:` over a single `BlockView`.
-        if matches!(self.tmeta(iter_ty).kind, TypeKind::BlockView { .. }) {
-            let (p0, count, s0, always_nonzero) = self.lower_block_view_params(iter);
-            self.lower_block_cursor_loop(&[(var_lid, p0, s0)], count, always_nonzero, body);
-            return;
-        }
         let (is_wildcard_var, extra_var_count) = match self.ast.stmt(sid).kind {
             StmtKind::LoopFor {
                 var, extra_vars, ..
@@ -7354,6 +6024,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.mutated_buf.truncate(mut_mark);
     }
 
+    #[inline]
+    fn is_cursor_local(&self, lid: LocalId) -> bool {
+        matches!(
+            self.tmeta(self.typed.locals[lid.0 as usize].ty).kind,
+            TypeKind::Cursor { .. }
+        )
+    }
+
     fn lower_loop(&mut self, cond: Option<ExprId>, body: IdRange) {
         let mut_mark = self.mutated_buf.len();
         let mut mask = 0u64;
@@ -7363,8 +6041,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let tys_mark = self.tys_buf.len();
         for i in mut_mark..mut_end {
             let lid = self.mutated_buf[i];
-            self.tys_buf
-                .push(self.scalar_ty(self.typed.locals[lid.0 as usize].ty));
+            if self.is_cursor_local(lid) {
+                self.tys_buf.push(IrType::Ptr);
+                self.tys_buf.push(IrType::I64);
+            } else {
+                self.tys_buf
+                    .push(self.scalar_ty(self.typed.locals[lid.0 as usize].ty));
+            }
         }
 
         let header_bb = self.ir.create_block(&self.tys_buf[tys_mark..]);
@@ -7376,6 +6059,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         for i in mut_mark..mut_end {
             let lid = self.mutated_buf[i];
             self.vals_buf.push(self.local_vals[lid.0 as usize]);
+            if self.is_cursor_local(lid) {
+                self.vals_buf.push(self.cursor_rems[lid.0 as usize]);
+            }
         }
         let init_args = self.ir.push_args(&self.vals_buf[vals_mark..]);
         self.vals_buf.truncate(vals_mark);
@@ -7390,9 +6076,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.cur_bb = header_bb;
         self.terminated = false;
         self.ir.begin_block(header_bb);
-        for (idx, i) in (mut_mark..mut_end).enumerate() {
-            let lid = self.mutated_buf[i];
-            self.local_vals[lid.0 as usize] = self.ir.block_param(header_bb, idx);
+        {
+            let mut pidx = 0usize;
+            for i in mut_mark..mut_end {
+                let lid = self.mutated_buf[i];
+                self.local_vals[lid.0 as usize] = self.ir.block_param(header_bb, pidx);
+                pidx += 1;
+                if self.is_cursor_local(lid) {
+                    self.cursor_rems[lid.0 as usize] = self.ir.block_param(header_bb, pidx);
+                    pidx += 1;
+                }
+            }
         }
 
         let cond_cleanup_depth = self.cleanups.len();
@@ -7402,6 +6096,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             for i in mut_mark..mut_end {
                 let lid = self.mutated_buf[i];
                 self.vals_buf.push(self.local_vals[lid.0 as usize]);
+                if self.is_cursor_local(lid) {
+                    self.vals_buf.push(self.cursor_rems[lid.0 as usize]);
+                }
             }
             let exit_args = self.ir.push_args(&self.vals_buf[vm..]);
             self.vals_buf.truncate(vm);
@@ -7472,6 +6169,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             for i in mut_mark..mut_end {
                 let lid = self.mutated_buf[i];
                 self.vals_buf.push(self.local_vals[lid.0 as usize]);
+                if self.is_cursor_local(lid) {
+                    self.vals_buf.push(self.cursor_rems[lid.0 as usize]);
+                }
             }
             let back_args = self.ir.push_args(&self.vals_buf[vm..]);
             self.vals_buf.truncate(vm);
@@ -7491,9 +6191,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.cur_bb = exit_bb;
         self.terminated = false;
         self.ir.begin_block(exit_bb);
-        for (idx, i) in (mut_mark..mut_end).enumerate() {
-            let lid = self.mutated_buf[i];
-            self.local_vals[lid.0 as usize] = self.ir.block_param(exit_bb, idx);
+        {
+            let mut pidx = 0usize;
+            for i in mut_mark..mut_end {
+                let lid = self.mutated_buf[i];
+                self.local_vals[lid.0 as usize] = self.ir.block_param(exit_bb, pidx);
+                pidx += 1;
+                if self.is_cursor_local(lid) {
+                    self.cursor_rems[lid.0 as usize] = self.ir.block_param(exit_bb, pidx);
+                    pidx += 1;
+                }
+            }
         }
         self.mutated_buf.truncate(mut_mark);
     }
@@ -8109,17 +6817,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.local_live[lid.0 as usize] = false;
                     self.clear_drop_flag(lid);
                 }
-                if let Some((elem, len)) = self.block_or_mask_shape(ty)
-                    && self.block_local_chunks.iter().any(|(k, _, _)| *k == lid.0)
-                {
-                    return self.lower_block_materialize(eid, elem, len, dest);
-                }
                 self.local_vals[lid.0 as usize]
             }
             ExprKind::Unary(op, inner) => {
-                if let Some((elem, len)) = self.block_or_mask_shape(ty) {
-                    return self.lower_block_materialize(eid, elem, len, dest);
-                }
                 let v = self.lower_expr(*inner);
                 if let ResolvedCall::DirectFn(fid) = self.typed.call_targets[eid.0 as usize] {
                     return self.emit_op_fn_call(fid, &[v]);
@@ -8169,21 +6869,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
             }
             ExprKind::Binary(BinOp::And, lhs, rhs) => {
-                if let Some((elem, len)) = self.block_or_mask_shape(ty) {
-                    return self.lower_block_materialize(eid, elem, len, dest);
-                }
                 self.lower_short_circuit(true, *lhs, *rhs)
             }
             ExprKind::Binary(BinOp::Or, lhs, rhs) => {
-                if let Some((elem, len)) = self.block_or_mask_shape(ty) {
-                    return self.lower_block_materialize(eid, elem, len, dest);
-                }
                 self.lower_short_circuit(false, *lhs, *rhs)
             }
             ExprKind::Binary(op, lhs, rhs) => {
-                if let Some((elem, len)) = self.block_or_mask_shape(ty) {
-                    return self.lower_block_materialize(eid, elem, len, dest);
-                }
                 self.lower_binary(eid, *op, *lhs, *rhs, ty, ir_ty, dest)
             }
             ExprKind::Field(base, _) => self.lower_field(eid, *base),
@@ -8886,11 +7577,25 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         .push_inst(self.cur_bb, IrType::Ptr, Op::Add(bptr, off_v))
                 }
             }
+            ResolvedField::CursorRemaining => {
+                if let Some(lid) = self.typed.expr_locals[base.0 as usize] {
+                    self.cursor_rems[lid.0 as usize]
+                } else {
+                    let cptr = self.lower_expr(base);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load {
+                            ptr: cptr,
+                            offset: 8,
+                        },
+                    )
+                }
+            }
             ResolvedField::FieldsOfLoop(_)
             | ResolvedField::TableRows
             | ResolvedField::TableRowSlice
             | ResolvedField::ZipIter
-            | ResolvedField::BlockZipIter
             | ResolvedField::TableCol { .. }
             | ResolvedField::TableColGroup { .. }
             | ResolvedField::ViewCol { .. }
@@ -12654,107 +11359,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                 }
             }
-            ResolvedCall::BlockSplat { elem_ty, len, .. } => {
-                let aexpr = self.ast.call_args[args.start as usize].expr;
-                let sv = self.lower_expr(aexpr);
-                let sv = self.coerce_value(sv, elem_ty);
-                let total_bytes = (self.tmeta(elem_ty).size.max(1) * (len as u32)) as usize;
-                let vty = if self.enable_avx2 && total_bytes >= 32 {
-                    IrType::V256(Self::block_v256_lane(elem_ty))
-                } else {
-                    IrType::V128(Self::block_v128_lane(elem_ty))
-                };
-                self.ir.push_inst(self.cur_bb, vty, Op::VSplat(sv))
-            }
-            ResolvedCall::BlockViewInit { .. } => {
-                // Consumed directly by `lower_loop_for` via `lower_block_view_params`.
-                ValueId::NONE
-            }
-            ResolvedCall::BlockCursorOp {
-                recv,
-                elem_ty,
-                len,
-                op,
-            } => {
-                match op {
-                    BlockCursorOp::Load => self.lower_block_materialize(eid, elem_ty, len, dest),
-                    BlockCursorOp::Store | BlockCursorOp::StreamStore => {
-                        let ptr = self.lower_expr(recv);
-                        let stream = op == BlockCursorOp::StreamStore;
-                        let aexpr = self.ast.call_args[args.start as usize].expr;
-                        self.lower_block_into_ptr(ptr, aexpr, elem_ty, len, stream);
-                        ValueId::NONE
-                    }
-                }
-            }
-            ResolvedCall::BlockOp { elem_ty, len, .. } => {
-                self.lower_block_materialize(eid, elem_ty, len, dest)
-            }
-            ResolvedCall::BlockRamp { elem_ty, len, .. } => {
-                self.lower_block_materialize(eid, elem_ty, len, dest)
-            }
-            ResolvedCall::BlockCast { dst_elem, len, .. } => {
-                self.lower_block_materialize(eid, dst_elem, len, dest)
-            }
-            ResolvedCall::BlockMaskOp {
-                recv,
-                lane_bytes,
-                len,
-                op,
-            } => match op {
-                BlockMaskOp::Select => {
-                    let res_ty = self.typed.expr_types[eid.0 as usize];
-                    if let TypeKind::Block { elem, len: blen } = self.tmeta(res_ty).kind {
-                        self.lower_block_materialize(eid, elem, blen, dest)
-                    } else {
-                        ValueId::NONE
-                    }
-                }
-                BlockMaskOp::Any | BlockMaskOp::All | BlockMaskOp::None => {
-                    let mask_elem = Self::block_mask_elem_ty(lane_bytes);
-                    let (vty, chunk_bytes, chunks) = self.block_chunk_spec(recv, mask_elem, len);
-                    let cache_mark = self.block_expr_cache.len();
-                    let mut comb = ValueId::NONE;
-                    for i in 0..chunks {
-                        let c = self.lower_block_chunk(recv, i, vty, chunk_bytes, mask_elem, cache_mark);
-                        comb = if i == 0 {
-                            c
-                        } else if op == BlockMaskOp::All {
-                            self.ir.push_inst(self.cur_bb, vty, Op::VAnd(comb, c))
-                        } else {
-                            self.ir.push_inst(self.cur_bb, vty, Op::VOr(comb, c))
-                        };
-                    }
-                    self.block_expr_cache.truncate(cache_mark);
-                    let bits = self.ir.push_inst(self.cur_bb, IrType::I32, Op::VMoveMask(comb));
-                    match op {
-                        BlockMaskOp::Any => {
-                            let z = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0));
-                            self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, bits, z))
-                        }
-                        BlockMaskOp::None => {
-                            let z = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0));
-                            self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, bits, z))
-                        }
-                        BlockMaskOp::All => {
-                            let full: i64 = match vty {
-                                IrType::V256(V256Lane::I8x32 | V256Lane::I16x16) => -1i32 as i64,
-                                _ => {
-                                    let lanes_in_chunk = chunk_bytes / (lane_bytes as usize);
-                                    if lanes_in_chunk >= 32 {
-                                        -1i32 as i64
-                                    } else {
-                                        ((1u64 << lanes_in_chunk) - 1) as i64
-                                    }
-                                }
-                            };
-                            let fc = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(full));
-                            self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, bits, fc))
-                        }
-                        BlockMaskOp::Select => unreachable!(),
-                    }
-                }
-            },
             ResolvedCall::SoaLoad {
                 soa_ty,
                 elem_ty,
@@ -16919,7 +15523,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 ExprKind::Call { args: a_r, .. } => a_r,
                                 _ => IdRange::EMPTY,
                             };
-                            break (fid, None, r);
+                            let resolved_fid = if self.index.fns[fid.0 as usize].kind == crate::ast::FnKind::Kernel {
+                                self.index.resolve_kernel_target(fid, self.target_arch, self.enable_avx2)
+                            } else {
+                                fid
+                            };
+                            break (resolved_fid, None, r);
                         }
                         ResolvedCall::UfcsFn { fid, receiver } => {
                             let r = match self.ast.expr(cur_eid).kind {
@@ -17748,7 +16357,439 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
                 sret_val.unwrap_or(res)
             }
+            ResolvedCall::CursorInit { recv, .. } => {
+                let sptr = self.lower_expr(recv);
+                let dst = match dest {
+                    Some((dp, _)) => dp,
+                    None => {
+                        let slot = self.ir.new_slot(16, 8);
+                        self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+                    }
+                };
+                let dptr = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Ptr,
+                    Op::Load { ptr: sptr, offset: 0 },
+                );
+                let len = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I64,
+                    Op::Load { ptr: sptr, offset: 8 },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store { ptr: dst, offset: 0, val: dptr },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store { ptr: dst, offset: 8, val: len },
+                );
+                dst
+            }
+            ResolvedCall::CursorAdvance { recv, elem_ty } => {
+                let esz = self.tmeta(elem_ty).size.max(1) as i64;
+                let n_raw = self.lower_expr(call_args[0].expr);
+                let n = self.coerce_value(n_raw, TypeId::I64);
+                let byte_delta = if let ExprKind::Int(k) = self.ast.expr(call_args[0].expr).kind {
+                    self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt((k as i64) * esz))
+                } else {
+                    let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                    self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(n, esz_v))
+                };
+                if let Some(lid) = self.typed.expr_locals[recv.0 as usize] {
+                    let cur_p = self.local_vals[lid.0 as usize];
+                    let cur_rem = self.cursor_rems[lid.0 as usize];
+                    let new_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(cur_p, byte_delta));
+                    let new_rem = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(cur_rem, n));
+                    self.local_vals[lid.0 as usize] = new_p;
+                    self.cursor_rems[lid.0 as usize] = new_rem;
+                }
+                ValueId::NONE
+            }
+            ResolvedCall::AsmIntrinsic(op) => {
+                self.lower_asm_intrinsic(op, call_args, ir_ty, dest)
+            }
             ResolvedCall::RowsMut { .. } | ResolvedCall::None => ValueId::NONE,
+        }
+    }
+
+    fn lower_asm_intrinsic(
+        &mut self,
+        op: crate::asm_verify::AsmIntrinsic,
+        call_args: &[CallArg],
+        ir_ty: IrType,
+        _dest: Option<(ValueId, TypeId)>,
+    ) -> ValueId {
+        use crate::asm_verify::AsmIntrinsic as AI;
+        let const_i32 = |this: &Self, e: ExprId| -> i32 {
+            if let Some(ConstVal::Int(n)) = this.typed.expr_consts.get(e.0 as usize).copied().flatten() {
+                return n as i32;
+            }
+            match this.ast.expr(e).kind {
+                ExprKind::Int(v) => v as i32,
+                _ => 0,
+            }
+        };
+        let load_cur_ptr = |this: &mut Self, e: ExprId| -> ValueId {
+            if let Some(lid) = this.typed.expr_locals[e.0 as usize] {
+                this.local_vals[lid.0 as usize]
+            } else {
+                let cptr = this.lower_expr(e);
+                this.ir
+                    .push_inst(this.cur_bb, IrType::Ptr, Op::Load { ptr: cptr, offset: 0 })
+            }
+        };
+
+        match op {
+            AI::X86Sfence => {
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::StoreFence);
+                ValueId::NONE
+            }
+            // Scalar loads
+            AI::Arm64LdrU8 | AI::X86LdrU8 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, IrType::I8, Op::Load { ptr: p, offset: off })
+            }
+            AI::Arm64LdrU32 | AI::X86LdrU32 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: p, offset: off })
+            }
+            AI::Arm64LdrF32 | AI::X86LdrF32 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, IrType::F32, Op::Load { ptr: p, offset: off })
+            }
+            AI::Arm64LdrU64 | AI::X86LdrU64 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: p, offset: off })
+            }
+            // Scalar stores
+            AI::Arm64StrU8 | AI::X86StrU8 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                let v = self.lower_expr(call_args[2].expr);
+                let v = self.coerce_value(v, TypeId::U8);
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: p, offset: off, val: v });
+                ValueId::NONE
+            }
+            AI::Arm64StrU32 | AI::X86StrU32 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                let v = self.lower_expr(call_args[2].expr);
+                let v = self.coerce_value(v, TypeId::U32);
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: p, offset: off, val: v });
+                ValueId::NONE
+            }
+            AI::Arm64StrF32 | AI::X86StrF32 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                let v = self.lower_expr(call_args[2].expr);
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: p, offset: off, val: v });
+                ValueId::NONE
+            }
+            AI::Arm64StrU64 | AI::X86StrU64 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                let v = self.lower_expr(call_args[2].expr);
+                let v = self.coerce_value(v, TypeId::U64);
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: p, offset: off, val: v });
+                ValueId::NONE
+            }
+            // Scalar float math
+            AI::Arm64FabsF32 => {
+                let x = self.lower_expr(call_args[0].expr);
+                let bits = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(x));
+                let mask = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0x7FFF_FFFF));
+                let clr = self.ir.push_inst(self.cur_bb, IrType::I32, Op::And(bits, mask));
+                self.ir.push_inst(self.cur_bb, IrType::F32, Op::BitCast(clr))
+            }
+            AI::Arm64FsqrtF32 => {
+                let x = self.lower_expr(call_args[0].expr);
+                self.ir.push_inst(self.cur_bb, IrType::F32, Op::FSqrt(x))
+            }
+            AI::Arm64FmaddF32 => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                let c = self.lower_expr(call_args[2].expr);
+                self.ir.push_inst(self.cur_bb, IrType::F32, Op::FFma(a, b, c))
+            }
+            AI::Arm64FmaxnmF32 => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                let cmp = self.ir.push_inst(self.cur_bb, IrType::I8, Op::FCmp(FCmpCond::Gt, a, b));
+                let ab = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(a));
+                let bb = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(b));
+                let sel = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Select { cond: cmp, a: ab, b: bb });
+                self.ir.push_inst(self.cur_bb, IrType::F32, Op::BitCast(sel))
+            }
+            AI::Arm64FminnmF32 => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                let cmp = self.ir.push_inst(self.cur_bb, IrType::I8, Op::FCmp(FCmpCond::Lt, a, b));
+                let ab = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(a));
+                let bb = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(b));
+                let sel = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Select { cond: cmp, a: ab, b: bb });
+                self.ir.push_inst(self.cur_bb, IrType::F32, Op::BitCast(sel))
+            }
+            AI::Arm64CselU32 | AI::Arm64CselI32 => {
+                let c = self.lower_expr(call_args[0].expr);
+                let a = self.lower_expr(call_args[1].expr);
+                let b = self.lower_expr(call_args[2].expr);
+                self.ir.push_inst(self.cur_bb, IrType::I32, Op::Select { cond: c, a, b })
+            }
+            AI::Arm64CselF32 => {
+                let c = self.lower_expr(call_args[0].expr);
+                let a = self.lower_expr(call_args[1].expr);
+                let b = self.lower_expr(call_args[2].expr);
+                let ab = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(a));
+                let bb = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(b));
+                let sel = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Select { cond: c, a: ab, b: bb });
+                self.ir.push_inst(self.cur_bb, IrType::F32, Op::BitCast(sel))
+            }
+
+            // Vector loads (V128 & V256)
+            AI::NeonLd1U8
+            | AI::NeonLd1U32
+            | AI::NeonLd1F32
+            | AI::SseMovdquLoadU8
+            | AI::SseMovdquLoadU32
+            | AI::SseMovdquLoadF32
+            | AI::Avx2VmovdquLoadU8
+            | AI::Avx2VmovdquLoadU32
+            | AI::Avx2VmovdquLoadF32 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VLoad { ptr: p, offset: off })
+            }
+            // Vector stores (V128 & V256)
+            AI::NeonSt1U8
+            | AI::NeonSt1U32
+            | AI::NeonSt1F32
+            | AI::SseMovdquStoreU8
+            | AI::SseMovdquStoreU32
+            | AI::SseMovdquStoreF32
+            | AI::Avx2VmovdquStoreU8
+            | AI::Avx2VmovdquStoreU32
+            | AI::Avx2VmovdquStoreF32 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                let v = self.lower_expr(call_args[2].expr);
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: p, offset: off, val: v });
+                ValueId::NONE
+            }
+            // Non-temporal streaming stores
+            AI::SseMovntdqStoreU32 | AI::Avx2VmovntdqStoreU32 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                let v = self.lower_expr(call_args[2].expr);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::VStreamStore { ptr: p, offset: off, val: v, aligned: false },
+                );
+                ValueId::NONE
+            }
+            AI::NeonStnpU32 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                let v0 = self.lower_expr(call_args[2].expr);
+                let v1 = self.lower_expr(call_args[3].expr);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::VStreamStore { ptr: p, offset: off, val: v0, aligned: true },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::VStreamStore { ptr: p, offset: off + 16, val: v1, aligned: true },
+                );
+                ValueId::NONE
+            }
+            // ARM64 ld4 / st4 (64 bytes RGBA de-interleave / re-interleave)
+            AI::NeonLd4U8 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::V128(V128Lane::I8x16),
+                    Op::Arm64Ld4U8 { ptr: p, offset: off },
+                )
+            }
+            AI::NeonSt4U8 => {
+                let p = load_cur_ptr(self, call_args[0].expr);
+                let off = const_i32(self, call_args[1].expr);
+                let v0 = self.lower_expr(call_args[2].expr);
+                let v1 = self.lower_expr(call_args[3].expr);
+                let v2 = self.lower_expr(call_args[4].expr);
+                let v3 = self.lower_expr(call_args[5].expr);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Arm64St4U8 { ptr: p, offset: off, v0, v1, v2, v3 },
+                );
+                ValueId::NONE
+            }
+            // Splats
+            AI::NeonDupU8
+            | AI::NeonDupU16
+            | AI::NeonDupU32
+            | AI::NeonDupF32
+            | AI::SseSet1U8
+            | AI::SseSet1U32
+            | AI::SseSet1F32
+            | AI::Avx2Vpbroadcastb
+            | AI::Avx2Vpbroadcastd
+            | AI::Avx2Vbroadcastss => {
+                let v = self.lower_expr(call_args[0].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VSplat(v))
+            }
+            AI::NeonConstF32x4 => {
+                let slot = self.ir.new_slot(16, 16);
+                let sptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                for i in 0..4 {
+                    let v = self.lower_expr(call_args[i].expr);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store { ptr: sptr, offset: (i * 4) as i32, val: v },
+                    );
+                }
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VLoad { ptr: sptr, offset: 0 })
+            }
+            AI::NeonLaneF32 | AI::NeonLaneU32 => {
+                let v = self.lower_expr(call_args[0].expr);
+                let idx = const_i32(self, call_args[1].expr).clamp(0, 3);
+                let slot = self.ir.new_slot(16, 16);
+                let sptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr: sptr, offset: 0, val: v });
+                let lane_ty = if matches!(op, AI::NeonLaneF32) { IrType::F32 } else { IrType::I32 };
+                self.ir.push_inst(self.cur_bb, lane_ty, Op::Load { ptr: sptr, offset: idx * 4 })
+            }
+            // Vector ALU
+            AI::NeonAddU32 | AI::SsePaddd | AI::Avx2Vpaddd | AI::NeonFaddF32 | AI::SseAddps | AI::Avx2Vaddps => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VAdd(a, b))
+            }
+            AI::NeonSubU32 | AI::SsePsubd | AI::Avx2Vpsubd | AI::NeonFsubF32 | AI::SseSubps | AI::Avx2Vsubps => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VSub(a, b))
+            }
+            AI::NeonMulU32 | AI::SsePmulld | AI::Avx2Vpmulld | AI::NeonFmulF32 | AI::SseMulps | AI::Avx2Vmulps => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VMul(a, b))
+            }
+            AI::NeonFdivF32 => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VDiv(a, b))
+            }
+            AI::NeonAndU32 | AI::SsePand | AI::Avx2Vpand => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VAnd(a, b))
+            }
+            AI::NeonOrU32 | AI::SsePor | AI::Avx2Vpor => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VOr(a, b))
+            }
+            AI::NeonXorU32 | AI::SsePxor | AI::Avx2Vpxor => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VXor(a, b))
+            }
+            AI::NeonShrU32Imm | AI::SsePsrldImm | AI::Avx2VpsrldImm => {
+                let a = self.lower_expr(call_args[0].expr);
+                let sh = const_i32(self, call_args[1].expr).clamp(0, 31) as u8;
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VLShrImm(a, sh))
+            }
+            AI::NeonShlU32Imm | AI::SsePslldImm | AI::Avx2VpslldImm => {
+                let a = self.lower_expr(call_args[0].expr);
+                let sh = const_i32(self, call_args[1].expr).clamp(0, 31) as u8;
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VShlImm(a, sh))
+            }
+            AI::NeonCmeqU8 | AI::SsePcmpeqb | AI::Avx2Vpcmpeqb => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VEq(a, b))
+            }
+            AI::NeonTblU8 | AI::SsePshufb => {
+                let lut = self.lower_expr(call_args[0].expr);
+                let idx = self.lower_expr(call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VPermuteU8 { lut, idx, bounded: true })
+            }
+            AI::SsePmovmskb | AI::Avx2Vpmovmskb => {
+                let a = self.lower_expr(call_args[0].expr);
+                self.ir.push_inst(self.cur_bb, IrType::I32, Op::VMoveMask(a))
+            }
+            AI::NeonUmlalLoU8 => {
+                let acc = self.lower_expr(call_args[0].expr);
+                let a = self.lower_expr(call_args[1].expr);
+                let b = self.lower_expr(call_args[2].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::Arm64UmlalLoU8 { acc, a, b })
+            }
+            AI::NeonUmlalHiU8 => {
+                let acc = self.lower_expr(call_args[0].expr);
+                let a = self.lower_expr(call_args[1].expr);
+                let b = self.lower_expr(call_args[2].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::Arm64UmlalHiU8 { acc, a, b })
+            }
+            AI::NeonShrnLoU16 => {
+                let src = self.lower_expr(call_args[0].expr);
+                let shift = const_i32(self, call_args[1].expr).clamp(1, 8) as u8;
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::Arm64ShrnLoU16 { src, shift })
+            }
+            AI::NeonShrnHiU16 => {
+                let lo = self.lower_expr(call_args[0].expr);
+                let src = self.lower_expr(call_args[1].expr);
+                let shift = const_i32(self, call_args[2].expr).clamp(1, 8) as u8;
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::Arm64ShrnHiU16 { lo, src, shift })
+            }
+            AI::NeonFabsF32 => {
+                let a = self.lower_expr(call_args[0].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VAbs(a))
+            }
+            AI::NeonFsqrtF32 | AI::SseSqrtps | AI::Avx2Vsqrtps => {
+                let a = self.lower_expr(call_args[0].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VSqrt(a))
+            }
+            AI::NeonFmaxnmF32 | AI::SseMaxps | AI::Avx2Vmaxps => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VMax(a, b, false))
+            }
+            AI::NeonFminnmF32 | AI::SseMinps | AI::Avx2Vminps => {
+                let a = self.lower_expr(call_args[0].expr);
+                let b = self.lower_expr(call_args[1].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VMin(a, b, false))
+            }
+            AI::NeonFmlaF32 | AI::Avx2Vfmadd231ps => {
+                let acc = self.lower_expr(call_args[0].expr);
+                let a = self.lower_expr(call_args[1].expr);
+                let b = self.lower_expr(call_args[2].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VFma(a, b, acc))
+            }
+            AI::NeonFcvtzsI32 | AI::SseCvttps2dq | AI::Avx2Vcvttps2dq => {
+                let a = self.lower_expr(call_args[0].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VCast { val: a, signed: true })
+            }
+            AI::NeonFcvtzuU32 => {
+                let a = self.lower_expr(call_args[0].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VCast { val: a, signed: false })
+            }
+            AI::NeonScvtfF32 => {
+                let a = self.lower_expr(call_args[0].expr);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VCast { val: a, signed: true })
+            }
         }
     }
 
@@ -19830,25 +18871,37 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let b = *body;
                     has_bc |= self.collect_assigned_locals_mask(b, mask);
                 }
-                StmtKind::Expr(e) => match self.ast.expr(*e).kind {
-                    ExprKind::If {
-                        then_stmts,
-                        else_stmts,
-                        ..
-                    } => {
-                        has_bc |= self.collect_assigned_locals_mask(then_stmts, mask);
-                        has_bc |= self.collect_assigned_locals_mask(else_stmts, mask);
-                    }
-                    ExprKind::Match { arms, .. } => {
-                        let a_start = arms.start as usize;
-                        let a_len = arms.len as usize;
-                        for ai in 0..a_len {
-                            let body = self.ast.match_arms[a_start + ai].body;
-                            has_bc |= self.collect_assigned_locals_mask(body, mask);
+                StmtKind::Expr(e) => {
+                    if let ResolvedCall::CursorAdvance { recv, .. } =
+                        self.typed.call_targets[e.0 as usize]
+                        && let Some(lid) = self.typed.expr_locals[recv.0 as usize]
+                    {
+                        if lid.0 < 64 {
+                            *mask |= 1u64 << lid.0;
+                        } else {
+                            self.mutated_buf.push(lid);
                         }
                     }
-                    _ => {}
-                },
+                    match self.ast.expr(*e).kind {
+                        ExprKind::If {
+                            then_stmts,
+                            else_stmts,
+                            ..
+                        } => {
+                            has_bc |= self.collect_assigned_locals_mask(then_stmts, mask);
+                            has_bc |= self.collect_assigned_locals_mask(else_stmts, mask);
+                        }
+                        ExprKind::Match { arms, .. } => {
+                            let a_start = arms.start as usize;
+                            let a_len = arms.len as usize;
+                            for ai in 0..a_len {
+                                let body = self.ast.match_arms[a_start + ai].body;
+                                has_bc |= self.collect_assigned_locals_mask(body, mask);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
                 _ => {}
             }
         }
@@ -19949,6 +19002,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 sret_ptr: None,
                 pending_dest: None,
                 local_vals: &mut sub_scratch.local_vals,
+                cursor_rems: &mut sub_scratch.cursor_rems,
                 local_live: &mut sub_scratch.local_live,
                 drop_flag_slots: &mut sub_scratch.drop_flag_slots,
                 cleanups: &mut sub_scratch.cleanups,
@@ -19963,11 +19017,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 extra_funcs: self.extra_funcs,
                 enable_outlining: self.enable_outlining,
                 trap_bb: None,
-                block_local_chunks: &mut sub_scratch.block_local_chunks,
-                block_expr_cache: &mut sub_scratch.block_expr_cache,
                 fields_of_targets: Vec::new(),
                 in_validated_simd_tail: false,
                 enable_avx2: self.enable_avx2,
+                target_arch: self.target_arch,
                 avx2_body: false,
             };
             build(&mut sub, entry_bb);

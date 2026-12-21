@@ -337,9 +337,6 @@ ArrayLiteral :
     checking against `N`. When `N` is a compile-time power of two and `i` is statically
     masked to `0..N` (e.g., `x & (N - 1)` or a `u8` index into `[T, 256]`), the runtime
     bounds check is statically elided in $O(1)$. `a.len` (or `a.len()`) yields `N` as `u64`.
-  - *Block views:* When `T` is a numeric scalar and `N` is a compile-time multiple of a
-    valid block width `M`, `a.blocks[M]()` and `a.blocks_mut[M]()` yield zero-bounds-check
-    `Block[T, M]` cursor iterators over all `N / M` contiguous blocks.
   - *Slice coercion:* `a[..]` borrows `[T, N]` as a lexically scoped `[T]` (and
     `a.as_mut_slice()` borrows `mut a` as `mut [T]`). Fixed-size arrays also implicitly
     borrow as `[T]` (or `mut [T]`) when passed to a slice parameter or bound to a typed
@@ -431,65 +428,18 @@ SliceType :
     writes an element (requiring `mut [T]` or a `mut Vec[T]`) without a runtime bounds check.
 ]
 
-== Portable Vector Blocks (`Block[T, N]`) #status("Core v1")
+== Verified Assembly Cursors (`Cursor[T]`) #status("Core v1")
 
-#syntax[
-```
-BlockType :
-    "Block" "[" Type "," ArrayLen "]"
-```
-]
-
-#rule("types.block.repr")[
-  `Block[T, N]` is a portable, register-backed fixed-width vector block of `N` elements of
-  scalar numeric type `T` (`i8`..`i64`, `u8`..`u64`, `f32`, `f64`), where:
-  - `N` is a compile-time power of two.
-  - `N * size_of(T)` is a multiple of 16 bytes and at most 256 bytes (1 to 16 128-bit vector
-    registers). Invalid `(T, N)` combinations are compile-time errors.
-  - `Block[T, N]` is `Copy` and lowers deterministically in $O(1)$ to
-    `(N * size_of(T)) / TARGET_VEC_BYTES` straight-line hardware vector registers (128-bit
-    NEON on AArch64, 256-bit AVX2 / 128-bit SSE2 on x86-64) with zero auto-vectorization
-    heuristics.
-]
-
-#rule("types.block.ops")[
-  - *Construction:* `Block[T, N].splat(val: T)` broadcasts `val` across all `N` lanes
-    (e.g., `dup` on AArch64, `vpbroadcastb`/`w`/`d`/`q` or `vbroadcastss`/`sd` on x86-64 AVX2).
-    `Block[T, N].ramp(start: T)` constructs the lane ramp `[start, start + 1, ..., start + N - 1]`
-    for `T ∈ {i32, u32, i64, u64, f32}`.
-  - *Elementwise operations, casts, & scalar broadcast:* `Block[T, N]` values of identical type
-    (and mixed `Block[T, N]` + scalar `T`, which implicitly broadcasts the scalar once per block
-    expression) support elementwise `+`, `-`, `*` for all numeric `T`; `/` for floating-point
-    `T` (integer SIMD division is intentionally disallowed); `+%`, `-%`, `*%`, `+|`, `-|`, `&`,
-    `|`, `^` for integer `T`; `<<`, `>>` for integer `T` with `Block[T, N]` on the left-hand
-    side; unary `-` and `~`, lane-wise methods `.fma(b, c)`, `.min(b)`, `.max(b)`, `.abs()`,
-    `.sqrt()`, and same-width lane-wise casts `.cast[U]()` (e.g., `f32 <-> i32/u32` and
-    same-width signed/unsigned integer casts).
-  - *Comparisons, lane masks, & `select`:* Elementwise `==`, `!=`, `<`, `<=`, `>`, `>=` on
-    `Block[T, N]` (with optional scalar broadcast) return a register-backed `BlockMask[N]` of
-    matching lane width. Masks support `&`/`&&`, `|`/`||`, `^`, unary `!`/`~`, boolean
-    reductions `.any() -> bool`, `.all() -> bool`, `.none() -> bool`, and lane-wise blending
-    via either `select(mask, a, b)` or `mask.select(a, b)` (supporting `Block[U, N]` operands
-    of matching lane width and count, with optional scalar broadcast).
-  - *Deterministic target lowering:* When targeting x86-64 with AVX2 (`target_simd_bytes == 32`,
-    e.g., `--target x86_64-avx2`) and `N * size_of(T) >= 32`, `Block[T, N]` lowers directly
-    to 256-bit `V256` instructions (`vmovdqu`/`vmovups`, `vpadd*`, `vfmadd213ps`/`pd`,
-    `vcvtdq2ps`/`vcvttps2dq`, `vblendvps`, `vmovmskps`/`vpmovmskb`, `vmovntdq`, with
-    automatic `vzeroupper` hygiene) across `i8`/`u8`, `i16`/`u16`, `i32`/`u32`, `i64`/`u64`,
-    `f32`, and `f64` lanes, falling back cleanly to 128-bit chunks for 16-byte blocks or ops
-    without a direct AVX2 encoding. On AArch64, paired chunk-interleaved lowering emits
-    `ldp q`/`stp q`/`stnp q` over 128-bit NEON registers.
-  - *Block cursors & N-way `zip`:* Iterating `.blocks[N]()`, `.blocks_mut[N]()`,
-    `.strided_blocks[N](...)`, `.strided_blocks_mut[N](...)`, or `zip(v1, v2, ...)` over two
-    or more block views yields lexically scoped block cursors supporting:
-    - `row.load() -> Block[T, N]`: straight-line vector loads (paired into `ldp q` on AArch64;
-      `vmovdqu`/`vmovups` on x86-64 AVX2 or `movups` on SSE2).
-    - `row.store(b: Block[T, N])`: straight-line cached vector stores (paired into `stp q` on
-      AArch64; `vmovdqu`/`vmovups` on x86-64 AVX2 or `movups` on SSE2).
-    - `row.stream_store(b: Block[T, N])`: straight-line non-temporal streaming stores without
-      an implicit fence (paired `stnp q` on AArch64; 32-byte alignment-guarded `vmovntdq` on
-      x86-64 AVX2 or 16-byte `movntdq` on SSE2). Callers publish streaming writes with a
-      single explicit `simd_stream_fence()`.
+#rule("types.cursor.repr")[
+  Inside `asm <target>.<name>` functions (`data.asm-kernels`), calling `.cursor()` on a
+  slice (`[T]` or `mut [T]`) creates a lexically scoped `Cursor[T]` (or `mut Cursor[T]`),
+  represented as a 16-byte `(ptr, remaining)` pair promoted to two general-purpose registers:
+  - `cur.remaining -> u64` returns the remaining element count.
+  - `cur.advance(N)` advances the pointer by `N * size_of(T)` bytes and decrements
+    `cur.remaining` by `N` (`N` must be a positive compile-time constant).
+  - Every `asm` memory load/store intrinsic takes `(cur, byte_offset, ...)` and is statically
+    verified at compile time against enclosing `loop cur.remaining >= N:` / `if cur.remaining >= N:`
+    guards (`asm.safety`), requiring zero runtime bounds checks.
 ]
 
 #rule("types.slice.scope")[

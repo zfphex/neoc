@@ -1,0 +1,47 @@
+# Verified Structured-Asm Kernels (`kernel` + `asm <target>.<name>`)
+
+kernel fill_u32(mut dst: mut [u32], val: u32):
+    loop i in 0..dst.len():
+        dst[i] = val
+
+@requires(no_calls, no_checks, no_spills)
+asm arm64.fill_u32(mut dst: mut [u32], val: u32):
+    v = neon.dup_u32(val)
+    mut cur = dst.cursor()
+    loop cur.remaining >= 8:
+        neon.stnp_u32(cur, 0, v, v)
+        cur.advance(8)
+    loop cur.remaining >= 4:
+        neon.st1_u32(cur, 0, v)
+        cur.advance(4)
+    loop cur.remaining >= 1:
+        arm64.str_u32(cur, 0, val)
+        cur.advance(1)
+
+@requires(no_calls, no_checks, no_spills)
+asm avx2.fill_u32(mut dst: mut [u32], val: u32):
+    v = avx2.vpbroadcastd(val)
+    mut cur = dst.cursor()
+    loop cur.remaining >= 8:
+        avx2.vmovdqu_store_u32(cur, 0, v)
+        cur.advance(8)
+    loop cur.remaining >= 1:
+        x64.str_u32(cur, 0, val)
+        cur.advance(1)
+
+@requires(no_calls, no_checks, no_spills)
+asm x64.fill_u32(mut dst: mut [u32], val: u32):
+    v = sse.set1_u32(val)
+    mut cur = dst.cursor()
+    loop cur.remaining >= 4:
+        sse.movdqu_store_u32(cur, 0, v)
+        cur.advance(4)
+    loop cur.remaining >= 1:
+        x64.str_u32(cur, 0, val)
+        cur.advance(1)
+
+fn main() -> i32:
+    mut buf: [u32, 32] = splat(0)
+    fill_u32(buf, 0x12345678)
+    assert(buf[0] == 0x12345678 && buf[31] == 0x12345678)
+    return 0

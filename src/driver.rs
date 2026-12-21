@@ -26,6 +26,18 @@ use crate::span::{DiagBag, FileId, Interner, LocalInterner, SourceMap, Span};
 use crate::x86_64::{Gpr as X64Gpr, X64Enc, emit_x64_with_mode};
 use std::time::{Duration, Instant};
 
+#[inline]
+fn asm_target_matches_opts(kind: crate::ast::FnKind, opts: CompileOptions) -> bool {
+    match kind {
+        crate::ast::FnKind::Normal | crate::ast::FnKind::Kernel => true,
+        crate::ast::FnKind::Asm(crate::ast::AsmTarget::Arm64) => opts.target == TargetArch::AArch64,
+        crate::ast::FnKind::Asm(crate::ast::AsmTarget::X64) => opts.target == TargetArch::X86_64,
+        crate::ast::FnKind::Asm(crate::ast::AsmTarget::Avx2) => {
+            opts.target == TargetArch::X86_64 && opts.use_avx2()
+        }
+    }
+}
+
 pub(crate) fn inline_required(
     ir: &mut IrFunc,
     callees: &[Option<IrFunc>],
@@ -138,8 +150,12 @@ fn precompile_inline_irs(
             if scratch.diags.has_errors() {
                 continue;
             }
+            if !asm_target_matches_opts(index.fns[fi].kind, opts) {
+                continue;
+            }
             let ro_before = w_rodata.len();
             scratch.lower.enable_avx2 = opts.use_avx2();
+            scratch.lower.target_arch = Some(opts.target);
             lower_fn_with_outlining(
                 fsrc,
                 index,
@@ -924,10 +940,14 @@ fn compile_parallel_chunks(
                             }
 
                             let t2 = if sample { Some(Instant::now()) } else { None };
+                            if !asm_target_matches_opts(sig.kind, opts) {
+                                continue;
+                            }
                             worker_thunks.clear();
                             let thunk_base_id =
                                 WORKER_THUNK_TAG | (chunk.thunk_offsets.len() as u32);
                             scratch.lower.enable_avx2 = opts.use_avx2();
+                            scratch.lower.target_arch = Some(opts.target);
                             scratch.ir.record_meta = sig.contracts.needs_meta() || !scratch.ast.loop_requirements.is_empty();
                             lower_fn_with_outlining(
                                 src,
@@ -1308,8 +1328,16 @@ fn compile_source_single(
             diags.extend(std::mem::take(&mut scratch.diags));
         }
 
+        if !asm_target_matches_opts(index.fns[fi].kind, opts) {
+            fn_bufs.push(CodeBuf::new());
+            if keep_ir {
+                ir_funcs.push(IrFunc::new());
+            }
+            continue;
+        }
         let contracts = index.fns[fi].contracts;
         scratch.lower.enable_avx2 = opts.use_avx2();
+        scratch.lower.target_arch = Some(opts.target);
         scratch.ir.record_meta = opts.inspect || contracts.needs_meta() || !scratch.ast.loop_requirements.is_empty();
         lower_fn_with_outlining(
             src,
@@ -2257,11 +2285,15 @@ fn compile_multi_files(
                             if sema_err {
                                 continue;
                             }
+                            if !asm_target_matches_opts(sig.kind, opts) {
+                                continue;
+                            }
 
                             let contracts = sig.contracts;
                             w_thunks.clear();
                             let thunk_base_id = WORKER_THUNK_TAG | (w_thunk_bufs.len() as u32);
                             scratch.lower.enable_avx2 = opts.use_avx2();
+                            scratch.lower.target_arch = Some(opts.target);
                             scratch.ir.record_meta = opts.inspect
                                 || contracts.needs_meta()
                                 || !scratch.ast.loop_requirements.is_empty();

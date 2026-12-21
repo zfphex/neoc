@@ -571,6 +571,19 @@ fn compute_liveness(
                             };
                             scratch.val_hint[di] = r;
                         }
+                        Op::Arm64ShrnHiU16 { lo, src, .. } => {
+                            // Coalesce `shrn2` destination with `lo` and early-clobber `src`.
+                            scratch.val_peer[di] = Some(lo);
+                            let si = src.0 as usize;
+                            scratch.val_end[si] = scratch.val_end[si].max(dpos + 1);
+                        }
+                        Op::Arm64UmlalLoU8 { a, b, .. } | Op::Arm64UmlalHiU8 { a, b, .. } => {
+                            // Early-clobber `a` and `b` so `umlal`/`umlal2` never aliases `dst` with `a`/`b`.
+                            let ai = a.0 as usize;
+                            let bi_u = b.0 as usize;
+                            scratch.val_end[ai] = scratch.val_end[ai].max(dpos + 1);
+                            scratch.val_end[bi_u] = scratch.val_end[bi_u].max(dpos + 1);
+                        }
                         _ => {}
                     }
                 }
@@ -877,13 +890,49 @@ fn run_linear_scan(
             } else {
                 caller_mask
             };
-            let chosen = pick_free_reg(
-                used_mask,
-                iv.crosses_call,
-                iv.hint.or(peer_hint),
-                pref_caller_mask,
-                callee_mask,
-            );
+            let def_op = if cls == RegClass::Fp {
+                ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
+                let di = scratch.slot_val[iv.val.0 as usize];
+                if di != u32::MAX {
+                    Some(func.insts[di as usize].op)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let ld4_quad_reg = if matches!(def_op, Some(Op::Arm64Ld4U8 { .. })) {
+                let avail = (caller_mask | callee_mask) & !used_mask;
+                let mut found = None;
+                // Prefer high caller-saved FP regs (v18..v31) to keep v0..v7 free for constants,
+                // then fall back to v0..v15. Never overlap scratch v16/v17.
+                for r in (18u8..=28).chain(0u8..=12) {
+                    if ((avail >> r) & 0xFu64) == 0xFu64 {
+                        found = Some(PReg(r));
+                        break;
+                    }
+                }
+                found
+            } else {
+                None
+            };
+            let ld4_lane_hint = if let Some(Op::Arm64Ld4Lane { ld4, lane }) = def_op {
+                match out.locs[ld4.0 as usize] {
+                    Loc::Reg(PReg(base)) => Some(PReg(base + lane)),
+                    _ => None,
+                }
+            } else {
+                None
+            };
+            let chosen = ld4_quad_reg.or_else(|| {
+                pick_free_reg(
+                    used_mask,
+                    iv.crosses_call,
+                    ld4_lane_hint.or(iv.hint).or(peer_hint),
+                    pref_caller_mask,
+                    callee_mask,
+                )
+            });
 
             if let Some(reg) = chosen {
                 let r = reg.0 as usize;
