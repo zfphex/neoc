@@ -1489,6 +1489,8 @@ fn Ui.group_frames(mut ui: Ui, start_depth: i32):
     if ui.depth > start_depth && ui.depth > 0:
         ui.frames[ui.depth - 1].pop_count = (ui.depth - start_depth).clamp(1, 32) as u8
 
+# Hit-tests an explicit screen-space rect `b`.
+# Tests `b` verbatim without adding or stripping padding 
 @inline
 fn Ui.hit(mut ui: Ui, b: Rect) -> State:
     return rect_state_inner(ui, b, b)
