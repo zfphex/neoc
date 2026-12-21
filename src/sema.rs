@@ -19946,6 +19946,43 @@ pub fn collect_used_fns_atomic(typed: &TypedBody, used: &[std::sync::atomic::Ato
     }
 }
 
+/// Returns whether `index` has an entry point (main, test, bench, or GPU stage)
+/// that enables unused-function warnings for `only_file`.
+pub fn has_unused_fn_entry(index: &ProgramIndex, only_file: Option<FileId>) -> bool {
+    index.entry_fn.is_some()
+        || (only_file.is_none() && (!index.test_fns.is_empty() || !index.bench_fns.is_empty()))
+        || index.fns.iter().any(|s| {
+            only_file.is_none_or(|f| s.header_span.file == f)
+                && (s.test_name.is_some() || s.bench_name.is_some() || s.gpu_stage.is_some())
+        })
+}
+
+/// Returns whether `sig` is eligible for an `items.lint.unused` warning.
+pub fn is_unused_fn_candidate(
+    index: &ProgramIndex,
+    sig: &FnSig,
+    only_file: Option<FileId>,
+) -> bool {
+    if sig.is_extern
+        || sig.is_c_abi
+        || sig.allow_unused
+        || matches!(sig.kind, crate::ast::FnKind::Asm(_))
+        || sig.test_name.is_some()
+        || sig.bench_name.is_some()
+        || sig.gpu_stage.is_some()
+        || index.entry_fn == Some(sig.id)
+        || index.is_std_file(sig.header_span.file)
+    {
+        return false;
+    }
+    if let Some(f) = only_file {
+        if sig.header_span.file != f {
+            return false;
+        }
+    }
+    !index.interner.resolve(sig.name).starts_with('_')
+}
+
 /// Emits `items.lint.unused` warnings for unreferenced non-entry functions.
 /// Suppressed via `@allow(unused)` or a leading `_` in the function name.
 pub fn emit_unused_fn_warnings(
@@ -19954,39 +19991,15 @@ pub fn emit_unused_fn_warnings(
     only_file: Option<FileId>,
     diags: &mut DiagBag,
 ) {
-    let has_entry = index.entry_fn.is_some()
-        || (only_file.is_none() && (!index.test_fns.is_empty() || !index.bench_fns.is_empty()))
-        || index.fns.iter().any(|s| {
-            only_file.is_none_or(|f| s.header_span.file == f)
-                && (s.test_name.is_some() || s.bench_name.is_some() || s.gpu_stage.is_some())
-        });
-    if !has_entry {
+    if !has_unused_fn_entry(index, only_file) {
         return;
     }
 
     for (fi, sig) in index.fns.iter().enumerate() {
-        if sig.is_extern
-            || sig.is_c_abi
-            || sig.allow_unused
-            || matches!(sig.kind, crate::ast::FnKind::Asm(_))
-            || sig.test_name.is_some()
-            || sig.bench_name.is_some()
-            || sig.gpu_stage.is_some()
-            || index.entry_fn == Some(sig.id)
-            || index.is_std_file(sig.header_span.file)
-            || is_used(fi)
-        {
+        if is_used(fi) || !is_unused_fn_candidate(index, sig, only_file) {
             continue;
-        }
-        if let Some(f) = only_file {
-            if sig.header_span.file != f {
-                continue;
-            }
         }
         let name = index.interner.resolve(sig.name);
-        if name.starts_with('_') {
-            continue;
-        }
         diags.warning(
             sig.header_span,
             "items.lint.unused",

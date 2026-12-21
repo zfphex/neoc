@@ -32,7 +32,8 @@ use crate::sema::{
     FnSig, GpuBufferOp, GpuIntrinsicOp, GpuPtrOp, GpuSliceOp, GpuTexOp, LocalId, LocalInfo, MapOp,
     MaskOp, PolyMathOp, ProgramIndex, RegionOp, ResolvedCall, ResolvedField, RingOp, SemaScratch,
     SimdMethodOp, SliceOp, StrOp, StringOp, TableOp, TripleOp, TypeId, TypeKind, TypedBody, VecOp,
-    check_body_with_scratch, collect_used_fns, emit_unused_fn_warnings,
+    check_body_with_scratch, collect_used_fns, emit_unused_fn_warnings, has_unused_fn_entry,
+    is_unused_fn_candidate,
 };
 use crate::span::{DiagBag, FileId, Interner, LocalInterner, Severity, Span, SymId};
 use jzon::{JsonValue, array, object};
@@ -655,6 +656,7 @@ fn analyze_document(
     text: &str,
     open_docs: &FxHashMap<String, String>,
     workspace_root: Option<&Path>,
+    workspace_idents: Option<&mut WorkspaceIdentCache>,
     opts: CompileOptions,
     body_filter: Option<&str>,
 ) -> DocAnalysis {
@@ -952,7 +954,64 @@ fn analyze_document(
             local_syms,
         });
     }
-    if body_filter.is_none() && !diags.has_errors() {
+    if body_filter.is_none()
+        && !diags.has_errors()
+        && !index.is_std_file(FileId(0))
+        && has_unused_fn_entry(&index, Some(FileId(0)))
+    {
+        let mut remaining: FxHashMap<&str, Vec<usize>> = FxHashMap::default();
+        for (fi, sig) in index.fns.iter().enumerate() {
+            if !used_fns[fi] && is_unused_fn_candidate(&index, sig, Some(FileId(0))) {
+                remaining
+                    .entry(index.interner.resolve(sig.name))
+                    .or_default()
+                    .push(fi);
+            }
+        }
+
+        if !remaining.is_empty() {
+            // 1. Single-pass identifier scan over already-loaded non-std files (`FileId(1..)`).
+            for i in 1..files.len() {
+                if index.is_std_file(FileId(i as u32)) {
+                    continue;
+                }
+                let start = (files[i].base_offset as usize).min(combined_src.len());
+                let end = (files[i].end_offset as usize).min(combined_src.len());
+                if start < end {
+                    mark_idents_in_src(&combined_src[start..end], &mut remaining, &mut used_fns);
+                    if remaining.is_empty() {
+                        break;
+                    }
+                }
+            }
+
+            // 2. Remaining open documents (not already in `files`).
+            if !remaining.is_empty() {
+                let mut scanned_uris: FxHashSet<&str> =
+                    files.iter().map(|f| f.uri.as_str()).collect();
+                for (doc_uri, content) in open_docs {
+                    if !doc_uri.contains("/std/") && scanned_uris.insert(doc_uri.as_str()) {
+                        mark_idents_in_src(content, &mut remaining, &mut used_fns);
+                        if remaining.is_empty() {
+                            break;
+                        }
+                    }
+                }
+
+                // 3. Cached workspace identifier lookup for remaining unopened `.neo` files.
+                if !remaining.is_empty() {
+                    if let (Some(ws), Some(cache)) = (workspace_root, workspace_idents) {
+                        cache.mark_used(
+                            ws,
+                            &visited_paths,
+                            &scanned_uris,
+                            &mut remaining,
+                            &mut used_fns,
+                        );
+                    }
+                }
+            }
+        }
         emit_unused_fn_warnings(&index, |i| used_fns[i], Some(FileId(0)), &mut diags);
     }
 
@@ -5746,10 +5805,144 @@ fn collect_workspace_neo_files(dir: &Path, out: &mut Vec<PathBuf>) {
     }
 }
 
+const WORKSPACE_SCAN_TTL: std::time::Duration = std::time::Duration::from_secs(5);
+
+#[derive(Default)]
+struct WorkspaceIdentCache {
+    root: Option<PathBuf>,
+    last_scan: Option<std::time::Instant>,
+    files: Vec<(PathBuf, PathBuf, String)>,
+    idents: FxHashMap<PathBuf, (Option<std::time::SystemTime>, FxHashSet<String>)>,
+}
+
+fn mark_idents_in_src(
+    src: &str,
+    remaining: &mut FxHashMap<&str, Vec<usize>>,
+    used: &mut [bool],
+) {
+    if remaining.is_empty() {
+        return;
+    }
+    let bytes = src.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            if let Some(fis) = remaining.remove(&src[start..i]) {
+                for fi in fis {
+                    used[fi] = true;
+                }
+                if remaining.is_empty() {
+                    return;
+                }
+            }
+        } else {
+            i += 1;
+        }
+    }
+}
+
+fn extract_idents(src: &str) -> FxHashSet<String> {
+    let bytes = src.as_bytes();
+    let mut idents = FxHashSet::default();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_alphabetic() || bytes[i] == b'_' {
+            let start = i;
+            i += 1;
+            while i < bytes.len() && is_ident_byte(bytes[i]) {
+                i += 1;
+            }
+            idents.insert(src[start..i].to_string());
+        } else {
+            i += 1;
+        }
+    }
+    idents
+}
+
+impl WorkspaceIdentCache {
+    fn refresh_file_list(&mut self, ws: &Path) {
+        let needs_scan = self.root.as_deref() != Some(ws)
+            || self
+                .last_scan
+                .is_none_or(|t| t.elapsed() >= WORKSPACE_SCAN_TTL);
+        if !needs_scan {
+            return;
+        }
+        let mut ws_files = Vec::new();
+        collect_workspace_neo_files(ws, &mut ws_files);
+        self.files.clear();
+        for path in ws_files {
+            let file_uri = path_to_uri(&path);
+            if file_uri.contains("/std/") {
+                continue;
+            }
+            let canon = path.canonicalize().unwrap_or_else(|_| path.clone());
+            self.files.push((canon, path, file_uri));
+        }
+        self.root = Some(ws.to_path_buf());
+        self.last_scan = Some(std::time::Instant::now());
+    }
+
+    fn mark_used(
+        &mut self,
+        ws: &Path,
+        visited_paths: &FxHashSet<PathBuf>,
+        scanned_uris: &FxHashSet<&str>,
+        remaining: &mut FxHashMap<&str, Vec<usize>>,
+        used: &mut [bool],
+    ) {
+        self.refresh_file_list(ws);
+        for (canon, path, file_uri) in &self.files {
+            if remaining.is_empty() {
+                return;
+            }
+            if visited_paths.contains(canon) || scanned_uris.contains(file_uri.as_str()) {
+                continue;
+            }
+            let Ok(meta) = std::fs::metadata(path) else {
+                self.idents.remove(canon);
+                continue;
+            };
+            let mtime = meta.modified().ok();
+            let needs_read = match self.idents.get(canon) {
+                Some((cached_mtime, _)) => *cached_mtime != mtime || mtime.is_none(),
+                None => true,
+            };
+            if needs_read {
+                let Ok(content) = std::fs::read_to_string(path) else {
+                    self.idents.remove(canon);
+                    continue;
+                };
+                self.idents
+                    .insert(canon.clone(), (mtime, extract_idents(&content)));
+            }
+            if let Some((_, set)) = self.idents.get(canon) {
+                remaining.retain(|&name, fis| {
+                    if set.contains(name) {
+                        for &fi in fis.iter() {
+                            used[fi] = true;
+                        }
+                        false
+                    } else {
+                        true
+                    }
+                });
+            }
+        }
+    }
+}
+
 pub struct LspServer<R = io::BufReader<io::Stdin>, W = io::Stdout> {
     transport: Transport<R, W>,
     documents: FxHashMap<String, String>,
     cache: FxHashMap<String, DocAnalysis>,
+    workspace_idents: WorkspaceIdentCache,
     fn_reports: FxHashMap<(String, u32), Option<FnLoweringReport>>,
     inspect_opts: CompileOptions,
     inspect_scratch: InspectScratch,
@@ -5769,6 +5962,7 @@ impl LspServer<io::BufReader<io::Stdin>, io::Stdout> {
             transport: Transport::new(),
             documents: FxHashMap::default(),
             cache: FxHashMap::default(),
+            workspace_idents: WorkspaceIdentCache::default(),
             fn_reports: FxHashMap::default(),
             inspect_opts: default_lsp_inspect_opts(),
             inspect_scratch: InspectScratch::default(),
@@ -5789,6 +5983,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
             transport: Transport::with_io(reader, writer),
             documents: FxHashMap::default(),
             cache: FxHashMap::default(),
+            workspace_idents: WorkspaceIdentCache::default(),
             fn_reports: FxHashMap::default(),
             inspect_opts: default_lsp_inspect_opts(),
             inspect_scratch: InspectScratch::default(),
@@ -5818,6 +6013,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                 &text,
                 &self.documents,
                 self.workspace_root.as_deref(),
+                Some(&mut self.workspace_idents),
                 self.inspect_opts,
                 None,
             );
@@ -6607,6 +6803,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                         &content,
                         &self.documents,
                         self.workspace_root.as_deref(),
+                        None,
                         self.inspect_opts,
                         Some(&target_name),
                     );
@@ -8382,5 +8579,72 @@ fn draw(mut ui: Ui):
             .expect("publishDiagnostics missing");
         let diags = &diag_msg["params"]["diagnostics"];
         assert!(diags.is_empty(), "expected 0 diagnostics for external std use, got: {diags}");
+    }
+
+    #[test]
+    fn lsp_unused_fn_respects_cross_file_calls() {
+        let dir = std::env::temp_dir().join(format!("neoc_lsp_unused_cross_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let sub = dir.join("app");
+        std::fs::create_dir_all(&sub).unwrap();
+
+        let helpers_path = dir.join("helpers.neo");
+        let main_path = dir.join("main.neo");
+        let caller_path = sub.join("caller.neo");
+
+        let helpers_src = "\
+fn used_by_sibling(x: i64) -> i64:
+    return x + 1
+
+fn used_by_other_dir(x: i64) -> i64:
+    return x + 2
+
+fn truly_unused(x: i64) -> i64:
+    return x + 3
+";
+        let main_src = "\
+fn main():
+    _ = used_by_sibling(1)
+";
+        let caller_src = "\
+use helpers
+
+fn run() -> i64:
+    return used_by_other_dir(5)
+";
+        std::fs::write(&helpers_path, helpers_src).unwrap();
+        std::fs::write(&main_path, main_src).unwrap();
+        std::fs::write(&caller_path, caller_src).unwrap();
+
+        let root_uri = path_to_uri(&dir);
+        let helpers_uri = path_to_uri(&helpers_path);
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: { rootUri: root_uri } },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: helpers_uri, languageId: "neolang", version: 1, text: helpers_src } },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let diag_msg = responses
+            .iter()
+            .find(|r| r["method"].as_str() == Some("textDocument/publishDiagnostics"))
+            .expect("publishDiagnostics missing");
+        let msgs: Vec<&str> = diag_msg["params"]["diagnostics"]
+            .members()
+            .filter_map(|d| d["message"].as_str())
+            .collect();
+        assert_eq!(
+            msgs.len(),
+            1,
+            "expected only `truly_unused` warning, got: {msgs:?}"
+        );
+        assert!(
+            msgs[0].contains("truly_unused"),
+            "expected `truly_unused` warning, got: {msgs:?}"
+        );
     }
 }
