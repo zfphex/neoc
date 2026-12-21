@@ -339,7 +339,7 @@ fn format_duration(arena: Region, duration: f32) -> str from arena:
         return arena.format("%02:%02:%02", hrs, mins, secs)
     return arena.format("%02:%02", mins, secs)
 
-fn parse_mu_db(text: str) -> Vec[RawSong]:
+fn parse_mu_db(text: str) -> Vec[RawSong] from text:
     mut raw = Vec[RawSong]()
     loop line in text.lines():
         if line.len() == 0:
@@ -374,10 +374,10 @@ fn parse_mu_db(text: str) -> Vec[RawSong]:
 fn load_mu_db(
     text: str,
     arena: Region,
-    mut artists: Table[Artist],
-    mut albums: Table[Album],
-    mut songs: Table[Song],
-):
+) -> (Table[Artist], Table[Album], Table[Song]) from (text, arena):
+    mut artists = Table[Artist](cap: 256)
+    mut albums = Table[Album](cap: 512)
+    mut songs = Table[Song](cap: 4096)
     raw = parse_mu_db(text)
 
     bgs: [u32, 8] = [
@@ -472,6 +472,7 @@ fn load_mu_db(
             )
         )
         i = j
+    return artists, albums, songs
 
 fn load_artist_queue(
     mut app: AppState,
@@ -1126,9 +1127,6 @@ fn load_mu_font(mut ui: Ui):
 
 @offthread
 fn main():
-    mut artists = Table[Artist](cap: 256)
-    mut albums = Table[Album](cap: 512)
-    mut songs = Table[Song](cap: 4096)
     str_arena = Region(cap: 262144)
     db_path = if env_var("APPDATA") is Some(d):
         format("%/mu/mu.db", d)
@@ -1139,7 +1137,7 @@ fn main():
             String.from("mu.db")
 
     db_text = read_string(db_path) or String()
-    load_mu_db(db_text, str_arena, artists, albums, songs)
+    artists, albums, songs = load_mu_db(db_text, str_arena)
 
     mut queue = Vec[i32]()
     mut app = AppState(..default)

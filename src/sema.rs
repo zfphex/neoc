@@ -10508,6 +10508,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if !self.tmeta(first_var_ty).is_copy {
                     self.has_non_copy = true;
                 }
+                let (loop_slice_origin, loop_borrow_depth) =
+                    if let ResolvedField::StrLines(recv) = self.out.field_targets[iter.0 as usize] {
+                        self.infer_slice_provenance_with_borrows(recv, iter_borrow_mark)
+                    } else if self.local_type_contains_borrow(first_var_ty) {
+                        self.infer_slice_provenance_with_borrows(*iter, iter_borrow_mark)
+                    } else {
+                        (None, self.scope_depth as u32)
+                    };
                 let lid = LocalId(self.out.locals.len() as u32);
                 self.out.locals.push(LocalInfo {
                     name: *var,
@@ -10520,9 +10528,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         BorrowOrigin::None
                     },
                     needs_drop_flag: false,
-                    slice_origin: None,
+                    slice_origin: loop_slice_origin,
                     scope_depth: self.scope_depth as u32,
-                    borrow_depth: self.scope_depth as u32,
+                    borrow_depth: loop_borrow_depth,
                     span,
                 });
                 self.move_states.push(MoveState::Live);
@@ -11469,7 +11477,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ResolvedCall::DirectFn(fid) => {
                         let tsig = &self.index.fns[fid.0 as usize];
                         if tsig.origin_params.is_empty() {
-                            return (None, 0);
+                            return if !tsig.is_extern
+                                && self.local_type_contains_borrow(tsig.ret_ty)
+                            {
+                                (Some(0), 0)
+                            } else {
+                                (None, 0)
+                            };
                         }
                         let mut acc = (Some(0u64), 0u32);
                         for &pidx in &tsig.origin_params {
@@ -11483,7 +11497,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ResolvedCall::UfcsFn { fid, receiver } => {
                         let tsig = &self.index.fns[fid.0 as usize];
                         if tsig.origin_params.is_empty() {
-                            return (None, 0);
+                            return if !tsig.is_extern
+                                && self.local_type_contains_borrow(tsig.ret_ty)
+                            {
+                                (Some(0), 0)
+                            } else {
+                                (None, 0)
+                            };
                         }
                         let mut acc = (Some(0u64), 0u32);
                         for &pidx in &tsig.origin_params {
@@ -11512,6 +11532,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             (Some(0), 0)
                         }
                     }),
+                    ResolvedCall::ContainerInit(cty) => {
+                        if self.local_type_contains_borrow(cty) {
+                            (Some(0), 0)
+                        } else {
+                            (None, 0)
+                        }
+                    }
                     _ => (None, 0),
                 }
             }

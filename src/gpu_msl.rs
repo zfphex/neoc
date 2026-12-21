@@ -16,9 +16,9 @@ use crate::lexer::Tokens;
 use crate::parser::{ParserScratch, parse_body_with_scratch};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
-    CompiledShader, FnId, GpuIntrinsicOp, GpuStage, GpuTexOp, PolyMathOp, ProgramIndex,
-    ResolvedCall, SemaScratch, StructFieldMeta, StructMeta, TypeId, TypeKind, TypedBody,
-    check_body_with_scratch,
+    CompiledShader, FnId, GpuIntrinsicOp, GpuPtrOp, GpuSliceOp, GpuStage, GpuTexOp, PolyMathOp,
+    ProgramIndex, ResolvedCall, SemaScratch, StructFieldMeta, StructMeta, TypeId, TypeKind,
+    TypedBody, check_body_with_scratch,
 };
 use crate::span::{DiagBag, LocalInterner, LocalSymSnapshot};
 use std::fmt::Write as _;
@@ -1146,6 +1146,51 @@ impl<'a> BodyEmitter<'a> {
                 };
                 self.out.push_str(s);
             }
+            ResolvedCall::GpuSliceMethod { recv, op, .. } => match op {
+                GpuSliceOp::Len => {
+                    self.out.push('(');
+                    self.emit_expr(recv);
+                    self.out.push_str(").len");
+                }
+                GpuSliceOp::Ptr => {
+                    self.out.push('(');
+                    self.emit_expr(recv);
+                    self.out.push_str(").ptr");
+                }
+                GpuSliceOp::AsRo => {
+                    self.write_ty(ret_ty);
+                    self.out.push_str("{(");
+                    self.emit_expr(recv);
+                    self.out.push_str(").ptr, (");
+                    self.emit_expr(recv);
+                    self.out.push_str(").len}");
+                }
+            },
+            ResolvedCall::GpuPtrMethod { recv, op, .. } => match op {
+                GpuPtrOp::Addr => {
+                    self.out.push_str("reinterpret_cast<ulong>(");
+                    self.emit_expr(recv);
+                    self.out.push(')');
+                }
+                GpuPtrOp::Add => {
+                    self.out.push_str("((");
+                    self.emit_expr(recv);
+                    self.out.push_str(") + (");
+                    if alen > 0 {
+                        self.emit_expr(self.cf.ast.call_args[astart].expr);
+                    } else {
+                        self.out.push('0');
+                    }
+                    self.out.push_str("))");
+                }
+                GpuPtrOp::AsRw | GpuPtrOp::AsRo => {
+                    self.out.push_str("const_cast<");
+                    self.write_ty(ret_ty);
+                    self.out.push_str(">(");
+                    self.emit_expr(recv);
+                    self.out.push(')');
+                }
+            },
             ResolvedCall::GpuTexMethod { recv, op } => match op {
                 GpuTexOp::Sample => {
                     self.out

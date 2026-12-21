@@ -268,9 +268,9 @@ fn main() -> i32:
     assert_eq!(run_neo("const_match_tuple_borrow_string", src), 0);
 
     // Verify raw `.len` field on built-in types is rejected with `.len()` hint.
-    let bad = r#"fn main() -> u64:
+    let bad = r#"fn main():
     s = "abc"
-    return s.len
+    _ = s.len
 "#;
     let dir = std::env::temp_dir().join("neolang_builtins_extended_test");
     std::fs::create_dir_all(&dir).unwrap();

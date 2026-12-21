@@ -1682,7 +1682,7 @@ fn phase7_expanded_spec_negative_diagnostics_02_to_09() {
     // --- spec/02: Lexical Structure ---
     expect_error_rule("fn main():\n    x = 1\n  y = 2\n", "lex.indent.stack");
     expect_error_rule("fn main() -> i32:\n    return 0x\n", "lex.lit.int");
-    expect_error_rule("fn main() -> f64:\n    return 1.0e\n", "lex.lit.float");
+    expect_error_rule("fn main():\n    _ = 1.0e\n", "lex.lit.float");
     expect_error_rule("fn main():\n    s = \"unterminated\n", "lex.lit.str");
 
     // --- spec/03: Types ---
@@ -7715,7 +7715,7 @@ fn main() -> i32:
 
     // Negative 20d: pushing an inner-scope borrow into an outer `Vec[str]`
     expect_error_rule(
-        "fn main() -> u64:\n    mut out = Vec[str]()\n    if true:\n        s = String.from(\"hi\")\n        out.push(s.as_str())\n    return out.len()\n",
+        "fn main() -> i32:\n    mut out = Vec[str]()\n    if true:\n        s = String.from(\"hi\")\n        out.push(s.as_str())\n    return out.len() as i32\n",
         "mem.borrow.origin",
     );
 

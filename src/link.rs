@@ -1659,7 +1659,7 @@ pub mod jit {
     unsafe extern "C" {
         fn sigaction(sig: i32, act: *const SigAction, old: *mut SigAction) -> i32;
         fn sigaltstack(ss: *const StackT, oss: *mut StackT) -> i32;
-        fn write(fd: i32, buf: *const u8, count: usize) -> isize;
+        fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
         fn _exit(status: i32) -> !;
     }
 
@@ -1697,7 +1697,7 @@ pub mod jit {
         let mut buf = [0u8; 512];
         let len = unsafe { format_crash_msg(&mut buf, reason, sig as u32, pc, is_trap, c) };
         unsafe {
-            let _ = write(2, buf.as_ptr(), len);
+            let _ = write(2, buf.as_ptr().cast(), len);
             _exit(128 + sig);
         }
     }

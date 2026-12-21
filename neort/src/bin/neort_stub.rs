@@ -17,6 +17,7 @@ use std::sync::OnceLock;
 const FOOTER_SIZE: usize = 32;
 const MAGIC: &[u8; 4] = b"NEO3";
 
+#[cfg(windows)]
 #[repr(C)]
 #[derive(Clone, Copy)]
 struct SymEntry {
@@ -53,6 +54,7 @@ fn buf_push(dst: &mut [u8], pos: &mut usize, src: &[u8]) {
     *pos += take;
 }
 
+#[cfg(windows)]
 fn buf_push_hex(dst: &mut [u8], pos: &mut usize, mut v: u64) {
     const HEX: &[u8; 16] = b"0123456789abcdef";
     let mut tmp = [0u8; 16];
@@ -74,6 +76,7 @@ fn buf_push_hex(dst: &mut [u8], pos: &mut usize, mut v: u64) {
     }
 }
 
+#[cfg(windows)]
 fn buf_push_dec(dst: &mut [u8], pos: &mut usize, mut v: u32) {
     let mut tmp = [0u8; 10];
     let mut n = 0usize;
@@ -523,8 +526,8 @@ unsafe extern "C" {
         offset: isize,
     ) -> *mut u8;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
-    fn write(fd: i32, buf: *const u8, count: usize) -> isize;
-    fn open(path: *const u8, flags: i32, mode: u32) -> i32;
+    fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
+    fn open(path: *const core::ffi::c_char, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
     fn _exit(status: i32) -> !;
 }
@@ -548,12 +551,12 @@ unsafe extern "C" fn unix_sig_handler(sig: i32) {
     buf_push(&mut buf, &mut pos, reason);
     buf_push(&mut buf, &mut pos, b"\n");
     unsafe {
-        let _ = write(2, buf.as_ptr(), pos);
+        let _ = write(2, buf.as_ptr().cast(), pos);
         let p = CRASH_LOG_U.load(Ordering::Acquire);
         if !p.is_null() {
-            let fd = open(p, 0x241, 0o644);
+            let fd = open(p as *const core::ffi::c_char, 0x241, 0o644u32 as core::ffi::c_uint);
             if fd >= 0 {
-                let _ = write(fd, buf.as_ptr(), pos);
+                let _ = write(fd, buf.as_ptr().cast(), pos);
                 let _ = close(fd);
             }
         }
@@ -619,7 +622,7 @@ fn main() {
         (tot, code_aligned, tot)
     };
     #[cfg(not(all(windows, target_arch = "x86_64")))]
-    let (rx_size, got_base_off, total_exec) = {
+    let (_rx_size, got_base_off, total_exec) = {
         let tot = (code_aligned + import_count * 8).max(4096);
         (tot, code_aligned, tot)
     };
