@@ -339,6 +339,38 @@ mod imp {
                 log_err("dispatch", (), s.dispatch_bytes(Shader::from_raw(shader_id), opt_slice(root_ptr, root_len), [tx, ty, tz]));
             });
         }
+        fn neolang_gpu_dispatch_ptr(
+            handle: *mut u8, shader_id: u32, root_gpu: u64, tx: u32, ty: u32, tz: u32,
+        ) {
+            with_active(handle, (), |s| {
+                log_err("dispatch_ptr", (), s.dispatch_ptr(Shader::from_raw(shader_id), root_gpu, [tx, ty, tz]));
+            });
+        }
+        fn neolang_gpu_prewarm_compute(handle: *mut u8, shader_id: u32) -> i32 {
+            with_host(handle, 0, |h| {
+                log_err("prewarm_compute", 0, h.session.gpu_mut().prewarm_compute(Shader::from_raw(shader_id)).map(|()| 1))
+            })
+        }
+        fn neolang_gpu_prewarm_render(
+            handle: *mut u8, vs_id: u32, fs_id: u32, state_bits: u64, color_fmt: i32,
+        ) -> i32 {
+            with_host(handle, 0, |h| {
+                let fmts = [decode_format(color_fmt)];
+                log_err(
+                    "prewarm_render",
+                    0,
+                    h.session
+                        .gpu_mut()
+                        .prewarm_render(
+                            Shader::from_raw(vs_id),
+                            Shader::from_raw(fs_id),
+                            decode_draw_state(state_bits),
+                            &fmts,
+                        )
+                        .map(|()| 1),
+                )
+            })
+        }
         fn neolang_gpu_barrier(handle: *mut u8) {
             with_active(handle, (), |s| { let _ = s.barrier(); });
         }

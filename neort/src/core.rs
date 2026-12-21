@@ -672,8 +672,7 @@ pub extern "C" fn rt_region_new(cap_bytes: u64) -> *mut u8 {
     })) as *mut u8
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_region_alloc(reg: *mut u8, size: u64, align: u64) -> *mut u8 {
+unsafe fn region_alloc_raw(reg: *mut u8, size: u64, align: u64) -> *mut u8 {
     if reg.is_null() {
         rt_trap_bounds();
     }
@@ -695,6 +694,17 @@ pub extern "C" fn rt_region_alloc(reg: *mut u8, size: u64, align: u64) -> *mut u
         }
         r.offset = end;
         r.buf.add(aligned)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_region_alloc(reg: *mut u8, size: u64, align: u64) -> *mut u8 {
+    unsafe {
+        let ptr = region_alloc_raw(reg, size, align);
+        if size > 0 {
+            std::ptr::write_bytes(ptr, 0, size as usize);
+        }
+        ptr
     }
 }
 
@@ -749,6 +759,7 @@ const _: () = assert!(std::mem::size_of::<NeoTableHeader>() == TABLE_COL_PTRS_OF
 
 pub struct NeoTableCold {
     pub free_head: u32,
+    pub dirty_end: u32,
     pub slots: Vec<TableSlot>,
     pub dense_to_slot: Vec<u32>,
     pub col_elem_sizes: Vec<u32>,
@@ -817,6 +828,7 @@ pub extern "C" fn rt_table_new(
     let elem_sizes = unsafe { std::slice::from_raw_parts(elem_sizes_ptr, num_cols as usize) };
     let cold = Box::into_raw(Box::new(NeoTableCold {
         free_head: u32::MAX,
+        dirty_end: 0,
         slots: Vec::new(),
         dense_to_slot: Vec::new(),
         col_elem_sizes: elem_sizes.to_vec(),
@@ -896,6 +908,7 @@ pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
             col_ptrs[c] = new_ptr;
         }
         (*(tbl as *mut NeoTableHeader)).capacity = new_cap;
+        (*cold_ptr).dirty_end = 0;
     }
 }
 
@@ -903,8 +916,9 @@ pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
 pub extern "C" fn rt_table_clear(tbl: *mut u8) {
     unsafe {
         let t = &mut *(tbl as *mut NeoTableHeader);
-        t.count = 0;
         let cold = &mut *t.cold;
+        cold.dirty_end = cold.dirty_end.max(t.count);
+        t.count = 0;
         cold.slots.clear();
         cold.dense_to_slot.clear();
         cold.free_head = u32::MAX;
@@ -931,6 +945,20 @@ unsafe fn table_push_row_inner(
         };
         let cold = &mut *cold_ptr;
         let col_ptrs = table_col_ptrs(tbl, num_cols);
+        // Lazily zero the SIMD padding chunk on first entry into previously cleared rows.
+        if (idx as u32) < cold.dirty_end && (idx as u32) % SIMD_PAD_ROWS == 0 {
+            let zero_end = (idx as u32 + SIMD_PAD_ROWS).min(cold.dirty_end) as usize;
+            let zero_rows = zero_end.saturating_sub(idx + 1);
+            if zero_rows > 0 {
+                for c in 0..num_cols as usize {
+                    let esz = cold.col_elem_sizes[c] as usize;
+                    std::ptr::write_bytes(col_ptrs[c].add((idx + 1) * esz), 0, zero_rows * esz);
+                }
+            }
+            if zero_end as u32 >= cold.dirty_end {
+                cold.dirty_end = 0;
+            }
+        }
         let offsets = std::slice::from_raw_parts(field_offsets_ptr, num_cols as usize);
         for c in 0..num_cols as usize {
             let esz = cold.col_elem_sizes[c] as usize;
@@ -1053,7 +1081,7 @@ pub extern "C" fn rt_table_append(dst_tbl: *mut u8, src_tbl: *mut u8) {
             let d = &*(dst_tbl as *const NeoTableHeader);
             (d.num_cols, d.cold)
         };
-        let d_cold = &*d_cold_ptr;
+        let d_cold = &mut *d_cold_ptr;
         let d_ptrs = table_col_ptrs(dst_tbl, d_num_cols);
         let s_ptrs = table_col_ptrs(src_tbl, s_num_cols);
         for c in 0..d_num_cols as usize {
@@ -1061,8 +1089,28 @@ pub extern "C" fn rt_table_append(dst_tbl: *mut u8, src_tbl: *mut u8) {
             let dst = d_ptrs[c].add(d_count as usize * esz);
             std::ptr::copy_nonoverlapping(s_ptrs[c], dst, s_count as usize * esz);
         }
+        let new_count = d_count + s_count;
+        if new_count < d_cold.dirty_end {
+            let tail_end = new_count.next_multiple_of(SIMD_PAD_ROWS).min(d_cold.dirty_end);
+            let zero_rows = (tail_end - new_count) as usize;
+            if zero_rows > 0 {
+                for c in 0..d_num_cols as usize {
+                    let esz = d_cold.col_elem_sizes[c] as usize;
+                    std::ptr::write_bytes(
+                        d_ptrs[c].add(new_count as usize * esz),
+                        0,
+                        zero_rows * esz,
+                    );
+                }
+            }
+            if tail_end >= d_cold.dirty_end {
+                d_cold.dirty_end = 0;
+            }
+        } else {
+            d_cold.dirty_end = 0;
+        }
         let hdr = &mut *(dst_tbl as *mut NeoTableHeader);
-        hdr.count += s_count;
+        hdr.count = new_count;
     }
 }
 
@@ -2244,11 +2292,11 @@ pub extern "C" fn rt_fmt_end_region(reg: *mut u8, out: *mut NeoStrSlice) {
         .unwrap_or_default();
     let len = buf.len() as u64;
     let dst_ptr = if len > 0 {
-        let p = rt_region_alloc(reg, len, 1);
         unsafe {
+            let p = region_alloc_raw(reg, len, 1);
             std::ptr::copy_nonoverlapping(buf.as_ptr(), p, buf.len());
+            p as *const u8
         }
-        p as *const u8
     } else {
         std::ptr::null()
     };

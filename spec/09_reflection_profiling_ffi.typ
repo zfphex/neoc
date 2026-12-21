@@ -54,8 +54,9 @@ ProfileStmt :
 ]
 
 #rule("prof.intrinsics")[
-  Hardware timing intrinsics `clock_cycles()`, `clock_nanos()`, `clock_frequency()`, and
-  `timer_overhead()` expose calibrated sub-nanosecond counters directly.
+  Hardware timing intrinsics `clock_cycles()`, `clock_nanos()`, `clock_seconds() -> f64`,
+  `clock_frequency()`, and `timer_overhead()` expose calibrated sub-nanosecond counters
+  directly.
 ]
 
 == Built-In I/O, Debug, and Math Intrinsics #status("Core v1")
@@ -78,18 +79,21 @@ ProfileStmt :
 
 #rule("builtins.math")[
   Hardware-accelerated math intrinsics are built in and callable either as free functions
-  or via UFCS (`x.cos()`): `sin`, `cos`, `tan`, `asin`, `acos`, `atan`, `atan2`, `sqrt`,
-  `pow`, and multi-return `sincos(x) -> (T, T)` computing sine and cosine simultaneously.
-  All math intrinsics are polymorphic over `f32` and `f64` and preserve the operand's
-  floating-point precision (`f32 -> f32`, `f64 -> f64`).
+  or via UFCS (`x.cos()`, `x.clamp(0.0, 1.0)`):
+  - Transcendental & rounding intrinsics: `sin`, `cos`, `tan`, `asin`, `acos`, `atan`,
+    `atan2`, `sqrt`, `pow`, `exp`, `floor`, `ceil`, `round`, `trunc`, and multi-return
+    `sincos(x) -> (T, T)` (preserving `f32 -> f32` or `f64 -> f64`).
+  - Polymorphic numeric intrinsics: `min`, `max`, `abs`, `clamp`, `fma`, `lerp`, and `sign`.
+  - Bit-scan & popcount intrinsics (`expr.bit.intrinsics`): `ctz`, `clz`, and `popcnt`
+    (callable as `ctz(x)` or `x.ctz()`).
 ]
 
 #rule("builtins.as_bytes")[
-  `as_bytes(val) -> [u8]` (also callable via UFCS as `val.as_bytes()` and `slice.as_bytes()`)
-  returns a zero-copy read-only `[u8]` byte view of any POD value (primitives, payloadless
-  enums, `flags`, distinct wrappers over POD types, fixed-size `[T, N]` arrays of POD, and
-  structs whose fields are all POD and have no `@drop`), or of any slice `[T]` of a POD
-  element type, or of the UTF-8 contents of a `str`:
+  `as_bytes(val) -> [u8]` (also callable via UFCS as `val.as_bytes()`, `slice.as_bytes()`,
+  and `string.as_bytes()`) returns a zero-copy read-only `[u8]` byte view of any POD value
+  (primitives, payloadless enums, `flags`, distinct wrappers over POD types, fixed-size
+  `[T, N]` arrays of POD, and structs whose fields are all POD and have no `@drop`), or of
+  any slice `[T]` of a POD element type, or of the UTF-8 contents of a `str` or `String`:
   - Calling `as_bytes` on a composite containing heap handles, pointers, slices, `str`, or `@drop`
     is a compile-time error.
   - Because the returned `[u8]` slice is read-only and bounds-checked, `as_bytes` is memory-safe
@@ -216,7 +220,8 @@ UnsafeStmt :
     (single-allocation read via `Vec.resize`), `read_string(path: str) -> Result[String, FileError]`
     (zero-copy UTF-8 validation via `String.from_utf8`), `write_bytes(path: str, data: [u8]) -> Result[u64, FileError]`,
     `write_string(path: str, text: str) -> Result[u64, FileError]`, `file_exists(path: str) -> bool`,
-    and `env_var(name: str) -> Option[String]`.
+    and `env_var(name: str) -> Option[String]`, plus CLI argument accessors
+    `arg_count() -> i64` and `arg(idx: i64) -> Option[String]`.
 ]
 
 === Standard String Helpers (`std/str.neo`)
@@ -232,13 +237,15 @@ UnsafeStmt :
     empty input, trailing characters, and `i32` overflow).
 ]
 
-=== Compiler Codegen Inspector (`neoc inspect`)
+=== Compiler Codegen Inspector (`neoc inspect`, `neoc asm`, `neoc audit`)
 
 #rule("tooling.inspect")[
   `neoc inspect <file.neo>` compiles a module in-memory for any supported target
-  (`--target aarch64`, `x86_64`, or `x86_64-avx2`) and reports per-function code size,
-  register usage, stack frame bytes, spill counts, emitted safety/trap tags (`bounds`,
-  `overflow`, `drop`, `simd_tail`), static check elisions (`RowId`, `NonZero`, `<len`),
-  and `Block[T, N]` lowering widths, with optional `--fn <name>`, `--ir`, and `--asm`
-  annotated disassembly output.
+  (`--target aarch64`, `aarch64-neon`, `x86_64`, `x86_64-sse`, `x86_64-avx2`, or
+  `x86_64-avx512`) and reports per-function code size, register usage, stack frame bytes,
+  spill counts, emitted safety/trap tags (`bounds`, `overflow`, `drop`, `simd_tail`),
+  static check elisions (`RowId`, `NonZero`, `<len`), and `Block[T, N]` lowering widths,
+  with optional `--fn=NAME`, `--layout=TYPE`, and `--regs` flags. Annotated disassembly is
+  emitted via `neoc asm <file.neo>`, and whole-file codegen ranking via
+  `neoc audit <file.neo> [--sort=...] [--top=N]`.
 ]

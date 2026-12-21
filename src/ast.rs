@@ -212,6 +212,7 @@ pub struct FlagsHeader {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ViewFieldDecl {
     pub is_mut: bool,
+    pub is_packed: bool,
     pub path: Vec<SymId>,
     pub ty: TypeRef,
     pub span: Span,

@@ -1084,6 +1084,27 @@ impl<'a> TokCursor<'a> {
                 self.skip_newlines();
                 continue;
             }
+            let mut is_packed = false;
+            let mut attr_sp: Option<Span> = None;
+            while self.peek() == TokKind::At {
+                let mut f_attrs = Vec::new();
+                self.parse_attr_line(&mut f_attrs);
+                for a in f_attrs {
+                    if attr_sp.is_none() {
+                        attr_sp = Some(a.span);
+                    }
+                    if self.interner.resolve(a.name) == "packed" {
+                        is_packed = true;
+                    } else {
+                        self.diags.error(
+                            a.span,
+                            "data.view.structural",
+                            "only `@packed` is supported on `view` fields",
+                        );
+                    }
+                }
+                self.skip_newlines();
+            }
             let mut_sp = if self.peek() == TokKind::KwMut {
                 Some(self.bump().1)
             } else {
@@ -1100,9 +1121,10 @@ impl<'a> TokCursor<'a> {
             let fend = ty.span;
             fields.push(ViewFieldDecl {
                 is_mut: mut_sp.is_some(),
+                is_packed,
                 path,
                 ty,
-                span: mut_sp.unwrap_or(fstart).merge(fend),
+                span: attr_sp.or(mut_sp).unwrap_or(fstart).merge(fend),
             });
             self.skip_newlines();
         }

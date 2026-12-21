@@ -20,19 +20,28 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
   destructuring to move fields out of a struct, or `.pop()` / `.remove()` on `Vec`.
   Moving out of a borrowed parameter (`x: T` or `mut x: T`), lexical `with` alias, `is`
   pattern binding, or loop element is a compile-time error; parameters that transfer
-  ownership MUST be declared `own`.
+  ownership MUST be declared `own`. Destructuring a struct annotated with `@drop(...)`
+  is a compile-time error.
 ]
 
 #rule("mem.own.copy")[
-  Plain-old-data (POD) primitives (`i8`..`u64`, `f32`, `f64`, `bool`, `flags`, `@simd`
-  structs, `Handle[T]`, distinct `type` wrappers over `Copy` types, and `[T, N]` arrays
-  of `Copy` types) are trivially copied on pass/assignment without invalidating the source
-  binding.
+  Plain-old-data (POD) and handle/immutable-borrow types are `Copy` — trivially copied on
+  pass/assignment without invalidating the source binding:
+  - Primitives (`i8`..`u64`, `f32`, `f64`, `bool`, `str`, `Ordering`, `Utf8Error`),
+    `flags`, `fn(...)` function pointers, `Handle[T]`, `RowId[T]`, `Ptr[T]`, `Mask[N]`,
+    `Soa[T, N]`, `Block[T, N]`, `Gpu[T]`/`GpuRw[T]`, `GpuSlice[T]`/`GpuSliceRw[T]`,
+    immutable slices `[T]`, and read-only `view`s (with no `mut` columns).
+  - `@simd` structs, POD `struct`s (all `Copy` fields and no `@drop`), `enum`s with
+    all-`Copy` payloads, tuples of `Copy` elements, `Option[T]` / `Result[T, E]` of `Copy`
+    types, distinct `type` wrappers over `Copy` types, and `[T, N]` arrays of `Copy` types.
+  Mutable borrows (`mut [T]` and `view`s with any `mut` column) are non-`Copy` to preserve
+  exclusivity.
 ]
 
 #rule("mem.own.drop")[
-  When an owned non-Copy value (a built-in owned container such as `Vec`, `Table`, `Map`,
-  `Region`, `Task`, `Atomic`, `RingTx`/`RingRx`, or `TripleWriter`/`TripleReader`, a struct annotated with `@drop(fn_name)`, or a
+  When an owned non-Copy value (a built-in owned container such as `String`, `Vec`,
+  `Table`, `Map`, `Region`, `Task`, `Atomic`, `RingTx`/`RingRx`, or
+  `TripleWriter`/`TripleReader`, a struct annotated with `@drop(fn_name)`, or a
   composite containing owned fields/elements) leaves scope without having been moved, the
   compiler drops it in LIFO order interleaved with `defer` statements. For composite
   types, any `@drop(fn_name)` destructor runs first, followed by recursive drops of its
@@ -97,9 +106,12 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
 #rule("mem.region.bulk")[
   A `Region` (or linear arena) groups allocations sharing a common phase lifetime (such
   as a single UI frame) and releases all of them in $O(1)$ on scope exit, commonly via
-  `with arena.checkpoint():` (`@scope_exit`). Regions also support zero-heap temporary
-  string construction via `arena.format(template, args...) -> str from arena`, returning
-  a lexically scoped `str` slice backed by the arena.
+  `with arena.checkpoint():` (`@scope_exit`). Regions support:
+  - `arena.alloc[T](len: u64) -> mut [T] from arena`: zero-initializes and returns a
+    lexically scoped mutable slice of `len` elements of any zero-initializable `Copy` type
+    `T` backed by the arena.
+  - `arena.format(template, args...) -> str from arena`: zero-heap temporary string
+    construction returning a lexically scoped `str` slice backed by the arena.
 ]
 
 #rule("mem.region.no-escape")[

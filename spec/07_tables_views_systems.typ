@@ -41,7 +41,7 @@ TableType :
   - Because sub-fields of a `@packed` column are strided rather than contiguous, dotted
     sub-column access (`t.bounds.x[i]`) and dotted sub-column projection in a `view`
     (`bounds.x: f32`) are compile-time errors; `view`s project the whole packed column
-    (`bounds: Rect`).
+    using `@packed` (`@packed bounds: Rect` or `@packed mut bounds: Rect`).
 ]
 
 #rule("data.table.pod")[
@@ -67,17 +67,24 @@ TableType :
 === Memory Layout, Access, and Handles
 
 ```text
-Table[T]:
+NeoTableHeader (hot, inline trailing column pointers):
   count:         u32     # Live dense rows in 0..count
   capacity:      u32     # Allocated rows (padded to SIMD width)
+  num_cols:      u32     # Number of flattened / @packed columns
+  _pad:          u32
+  cold:          *NeoTableCold
+  columns:       [*u8; num_cols]  # Inline at offset 24; each buffer is 64B/128B aligned
+
+NeoTableCold (cold metadata, heap-allocated):
   free_head:     u32     # Free slot-list head, or u32.MAX
-  slots:         *Slot   # Lazily allocated on first spawn(): { dense_idx: u32, generation: u32 }
-  dense_to_slot: *u32    # Lazily allocated on first spawn(): dense_idx -> slot_idx
-  columns:       [*void] # One cache-line-aligned (64B x86-64 / 128B AArch64) array per flattened scalar field of T
+  slots:         Vec<Slot>  # Lazily populated on first spawn(): { dense_idx: u32, generation: u32 }
+  dense_to_slot: Vec<u32>   # Lazily populated on first spawn(): dense_idx -> slot_idx
+  col_elem_sizes: Vec<u32>
 ```
 
 #rule("data.table.access")[
   Table access is deliberately explicit about column vs. whole-row cost:
+  - *Row count:* `t.count` (or `t.count()` / `t.len()`) returns the live dense row count (`u32`).
   - *Column access:* `t.col[i]` reads or writes a single scalar column at dense index
     `i: u32`. Indexing a nested struct column `t.bounds[i]` gathers/scatters only that
     nested struct's sub-columns (including `@simd` structs).
@@ -129,14 +136,15 @@ Table[T]:
   - `t.spawn(val: T) -> Handle[T]` lazily initializes the slot map on first use,
     allocates a dense row and generational slot, and returns an 8-byte
     `Handle[T] { slot_idx: u32, generation: u32 }`.
-  - `if row in t[h]:` validates `h.slot_idx < slots.len` and
-    `h.generation == slots[h.slot_idx].generation`, yielding a scoped row reference where
-    `row.field` accesses `t.field[dense_idx]` directly without gathering unused columns.
-    *(Passing a `Handle[T]` to a different `Table[T]` instance is bounds-checked and
-    memory-safe, though logically invalid.)*
-  - `t.destroy(h)` validates the generation, increments `slots[h.slot_idx].generation`,
-    and performs swap-and-pop removal on the dense columns (updating `dense_to_slot`).
-    Calling `destroy` invalidates stable row ordering.
+  - `t[h] -> Option[T]` validates `h.slot_idx < slots.len` and
+    `h.generation == slots[h.slot_idx].generation`, gathering the row into `Option.Some(row)`
+    when live or returning `Option.None` when stale (commonly consumed via
+    `if t[h] is Some(row):`). *(Passing a `Handle[T]` to a different `Table[T]` instance is
+    bounds-checked and memory-safe, though logically invalid.)*
+  - `t.destroy(h) -> bool` validates the generation, increments
+    `slots[h.slot_idx].generation`, performs swap-and-pop removal on the dense columns
+    (updating `dense_to_slot`), and returns `true` if the handle was live (`false` if
+    already stale). Calling `destroy` invalidates stable row ordering.
 ]
 
 == Views (`view`) #status("Core v1")
@@ -152,17 +160,18 @@ ViewItem :
     | ".." Identifier NEWLINE
 
 ViewField :
-    "mut"? Identifier ( "." Identifier )* ":" Type NEWLINE
+    ( "@packed" )? "mut"? Identifier ( "." Identifier )* ":" Type NEWLINE
 ```
 ]
 
 #rule("data.view.structural")[
   A `view` declares a structural subset of named, typed columns along with per-column
   mutability. Fields MAY name either a whole nested struct (`bounds: Rect`, projecting
-  all `bounds.*` columns, or the single column for a `@packed` field) or a specific
-  dotted sub-column (`bounds.x: f32`, restricting access strictly to that flattened
-  column). Prefixing a field with `mut` (e.g., `mut pos_x: f32`) grants read-write access
-  to that column; fields without `mut` are read-only.
+  all `bounds.*` columns, or `@packed bounds: Rect` projecting the single interleaved
+  column for a `@packed` field) or a specific dotted sub-column (`bounds.x: f32`,
+  restricting access strictly to that flattened column). Prefixing a field with `mut`
+  (e.g., `mut pos_x: f32`) grants read-write access to that column; fields without `mut`
+  are read-only.
   - *Table-to-view coercion:* Any `Table[T]` containing all required columns with matching
     types coerces to that `view` with zero copy and zero monomorphization.
   - *View-to-view coercion:* A `view` $A$ coerces with zero copy to a narrower `view` $B$
@@ -230,9 +239,9 @@ SimdLoopStmt :
     `t.x[t.idx[i]]`). Loop-invariant affine slice/array indexing (`buf[base + i]`, where
     `buf` is `[T]`, `mut [T]`, or `[T, N]` and `base` does not depend on `i`) IS permitted
     and hoists both pointer adjustment and bounds checking outside the vector loop.
-  - `simd loop i in t.rows where cond:` and pure expression-form `if cond: a else: b`
-    compile to SIMD lane masks and vector selects (masked-out lanes are left untouched),
-    not control-flow branches.
+  - `simd loop i in t.rows where cond:` and `select(cond, a, b)` (as well as pure
+    block-form `if`/`else` expressions) compile to SIMD lane masks and vector selects
+    (masked-out lanes are left untouched), not control-flow branches.
   - Explicit wrapping (`+%`, `-%`, `*%`), saturating (`+|`, `-|`, `*|`), bitwise (`&`, `|`,
     `^`, `~`), and shift (`<<`, `>>`) integer operations, as well as vector math intrinsics
     (`min`, `max`, `clamp`, `abs`, `sqrt`, `fma`), lower directly to trap-free hardware SIMD
@@ -257,7 +266,8 @@ SimdLoopStmt :
     use `Block[T, N]` cursors with `.stream_store(...)` followed by a single explicit
     `simd_stream_fence()` (`sfence` on x86-64, no-op on AArch64).
   - *Explicit lane width (`@lanes(W)`):* A `simd loop` or `par simd loop` MAY be annotated
-    with `@lanes(W)` to request an explicit vector lane width. Bare `simd loop` uses the
+    with `@lanes(W)` (power-of-two `W` in `2..=64`) as a width hint (on x86-64 AVX2,
+    controlling 8-wide 256-bit vs 4-wide 128-bit lowering). Bare `simd loop` uses the
     target's native register width (`TARGET_SIMD_BYTES / size_of(elem)`) with no hidden
     unrolling heuristics. For explicit multi-vector straight-line unrolling, use `Block[T, N]`
     (`types.block.repr`).
@@ -286,8 +296,8 @@ SimdLoopStmt :
 
 #rule("data.simd-loop.reductions")[
   Column reductions (`col.sum()`, `col.min()`, `col.max()`, `col.any()`, `col.all()`) use
-  a fixed deterministic tree reduction order so floating-point results are identical
-  across runs.
+  a fixed deterministic reduction order (sequential left-to-right over dense rows
+  `0..count`) so floating-point results are identical across runs.
 ]
 
 == Column Hazard Checking for `parallel:` #status("Core v1")

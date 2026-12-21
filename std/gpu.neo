@@ -28,7 +28,16 @@ const USAGE_DEPTH: u32 = 8
 # bit  8:    depth_write
 const DRAW_OPAQUE: u64 = 112  # blend=0, compare=Always(7 << 4), write=0
 const DRAW_ALPHA: u64 = 113  # blend=1, compare=Always(7 << 4), write=0
+const DRAW_PREMUL: u64 = 114
+const DRAW_ADDITIVE: u64 = 115
 const DRAW_DEPTH_WRITE: u64 = 272  # blend=0, compare=Less(1 << 4), write=1(1 << 8)
+
+enum DrawState: u64:
+    Opaque = 112
+    Alpha = 113
+    Premul = 114
+    Additive = 115
+    DepthWrite = 272
 
 @scope_exit(gpu_scope_exit)
 @repr(c)
@@ -54,7 +63,35 @@ struct GpuBuffer:
 # Compact 4-byte bindless resource handles (matches `noapi::Tex2d`, `Tex2dRw`, `SamplerId`)
 type Tex2d = u32
 type Tex2dRw = u32
+type Tex3d = u32
+type Tex2dArray = u32
+type TexCube = u32
 type SamplerId = u32
+
+# Pre-baked static sampler indices `0..12` (min * 6 + mag * 3 + addr; zero allocation, no free required)
+const SAMPLER_LINEAR_CLAMP: SamplerId = SamplerId(0)
+const SAMPLER_LINEAR_REPEAT: SamplerId = SamplerId(1)
+const SAMPLER_LINEAR_MIRROR: SamplerId = SamplerId(2)
+const SAMPLER_LINEAR_NEAREST_CLAMP: SamplerId = SamplerId(3)
+const SAMPLER_LINEAR_NEAREST_REPEAT: SamplerId = SamplerId(4)
+const SAMPLER_LINEAR_NEAREST_MIRROR: SamplerId = SamplerId(5)
+const SAMPLER_NEAREST_LINEAR_CLAMP: SamplerId = SamplerId(6)
+const SAMPLER_NEAREST_LINEAR_REPEAT: SamplerId = SamplerId(7)
+const SAMPLER_NEAREST_LINEAR_MIRROR: SamplerId = SamplerId(8)
+const SAMPLER_NEAREST_CLAMP: SamplerId = SamplerId(9)
+const SAMPLER_NEAREST_REPEAT: SamplerId = SamplerId(10)
+const SAMPLER_NEAREST_MIRROR: SamplerId = SamplerId(11)
+
+fn static_sampler_id(min_nearest: bool, mag_nearest: bool, address_mode: u32) -> SamplerId:
+    m0: u32 = if min_nearest:
+        1
+    else:
+        0
+    m1: u32 = if mag_nearest:
+        1
+    else:
+        0
+    return SamplerId(m0 * 6 + m1 * 3 + (address_mode % 3))
 
 @repr(c)
 struct GpuTexture:
@@ -145,6 +182,22 @@ extern:
         ty: u32,
         tz: u32,
     )
+    fn neolang_gpu_dispatch_ptr(
+        handle: Ptr[u8],
+        shader_id: u32,
+        root_gpu: u64,
+        tx: u32,
+        ty: u32,
+        tz: u32,
+    )
+    fn neolang_gpu_prewarm_compute(handle: Ptr[u8], shader_id: u32) -> i32
+    fn neolang_gpu_prewarm_render(
+        handle: Ptr[u8],
+        vs_id: u32,
+        fs_id: u32,
+        state_bits: u64,
+        color_fmt: i32,
+    ) -> i32
     fn neolang_gpu_barrier(handle: Ptr[u8])
     fn neolang_gpu_render_begin_surface(
         handle: Ptr[u8],
@@ -551,6 +604,22 @@ fn dispatch(gpu: Gpu, cs: GpuShader, root_bytes: [u8], tx: u32, ty: u32, tz: u32
             ty,
             tz,
         )
+
+fn dispatch_ptr(gpu: Gpu, cs: GpuShader, root_gpu: u64, tx: u32, ty: u32, tz: u32):
+    unsafe:
+        neolang_gpu_dispatch_ptr(gpu.handle, cs.id, root_gpu, tx, ty, tz)
+
+fn prewarm_compute(gpu: Gpu, cs: GpuShader) -> bool:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_gpu_prewarm_compute(gpu.handle, cs.id)
+    return ok != 0
+
+fn prewarm_render(gpu: Gpu, vs: GpuShader, fs: GpuShader, state_bits: u64, color_fmt: i32) -> bool:
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_gpu_prewarm_render(gpu.handle, vs.id, fs.id, state_bits, color_fmt)
+    return ok != 0
 
 fn barrier(gpu: Gpu):
     unsafe:

@@ -14,10 +14,10 @@ type system and `sandbox` / `native` profiles.
   `@gpu` functions are compiled directly by the Neolang compiler from the same Pass 1
   symbol table and `TypeMeta` layout table used for CPU code—with no separate shader
   language, no preprocessor macros, and no offline shader compiler:
-  - The compiler emits *MSL* (Metal 4, Apple Silicon) directly from typed AST and
-    `TypeMeta`, and *SPIR-V* (Vulkan 1.4, desktop GPUs), embedding each compiled entry
-    point into `.rodata` as a language-agnostic shader artifact
-    `(stage, entry, workgroup, msl, spirv)` loaded and cached on demand by `std.gpu`.
+  - The compiler emits *MSL* (Metal 4, Apple Silicon) or *SPIR-V* (Vulkan 1.4, desktop
+    GPUs) for the active target backend directly from typed AST and `TypeMeta`, embedding
+    each compiled entry point into `.rodata` and loading it explicitly on the host via
+    `g.shader(entry_fn) -> GpuShader`.
   - All compiled shaders conform to `noapi`'s 3-rule Shader ABI:
     1. *Slot 0* carries a 64-bit Buffer Device Address (BDA) pointer to the per-draw or
        per-dispatch root struct (`constant Root& [[buffer(0)]]` in MSL; 64-bit BDA push
@@ -68,13 +68,13 @@ GpuAttr :
   Inside any `@gpu` function:
   - CPU heap containers (`String`, `Vec[T]`, `Map[K, V]`, `str`), dynamic allocation,
     `extern:`, `unsafe:`, `defer`, `@drop`, and recursion are compile-time errors.
-  - Only POD structs, scalars, GPU vector/matrix types, device pointers/slices, bindless
-    handles, and threadgroup-shared atomics are permitted.
+  - Only POD structs, scalars, GPU vector/matrix types, device pointers/slices, and
+    bindless handles are permitted.
 ]
 
 == GPU Types
 
-=== Vector, Matrix, and Half-Float Primitives
+=== Vector and Matrix Primitives
 
 #rule("gpu.types.math")[
   Any 2-, 3-, or 4-lane Core v1 `@simd` struct lowers directly to native NEON/SSE
@@ -83,27 +83,29 @@ GpuAttr :
   Wider CPU `@simd` types (8+ lanes) and `Soa[T, N]` are CPU-only; using them inside a
   `@gpu` function is a compile-time error.
   `std.math` defines standard vector and matrix structs (`f32x2`, `f32x3`, `f32x4`,
-  `i32x2`, `i32x4`, `u32x3`, `f32x4x4`) as ordinary `@simd` / `@op` structs, and Neolang
-  v2 adds the `f16` (IEEE-754 half-precision float) scalar primitive for use inside `@simd`
-  structs.
+  `i32x2`, `i32x4`, `u32x3`, `f32x4x4`) as ordinary `@simd` / `@op` structs.
 ]
 
-=== Device Pointers, Slices, Buffers, and Tables
+=== Device Pointers, Slices, and Buffers
 
 #rule("gpu.types.ptrs")[
   Device memory is addressed through 64-bit Buffer Device Address (BDA) /
   `PhysicalStorageBuffer` / `device T*` built-in types:
-  - `Gpu[T]` — 8-byte `Copy`, read-only 64-bit device pointer.
-  - `GpuRw[T]` — 8-byte `Copy`, read-write 64-bit device pointer (supporting device pointer
-    atomics).
+  - `Gpu[T]` — 8-byte `Copy`, read-only 64-bit device pointer, supporting `.addr() -> u64`,
+    `.add(offset: u64) -> Gpu[T]`, and `.as_rw() -> GpuRw[T]`.
+  - `GpuRw[T]` — 8-byte `Copy`, read-write 64-bit device pointer, supporting `.addr() -> u64`,
+    `.add(offset: u64) -> GpuRw[T]`, `.as_ro() -> Gpu[T]`, and (inside `@gpu` functions for
+    `T ∈ {u32, i32}`) device atomics: `.atomic_add(off, val)`, `.atomic_sub(off, val)`,
+    `.atomic_min(off, val)`, `.atomic_max(off, val)`, `.atomic_and(off, val)`,
+    `.atomic_or(off, val)`, `.atomic_xor(off, val)`, `.atomic_exchange(off, val)`, and
+    `.atomic_cas(off, expected, desired)`.
   - `GpuSlice[T]` / `GpuSliceRw[T]` — 16-byte `{ ptr: Gpu[T], len: u64 }` device slice
-    supporting `.len` and bounds-checked indexing in shaders.
-  - `GpuBuffer[T]` — explicit `Copy` host handle to a persistent sub-allocated GPU buffer
-    exposing `.ptr()`, `.ptr_rw()`, `.slice()`, `.slice_rw()`, `.write(offset, data)`, and
-    `.read()`, retired via `gpu.free(buf)`.
-  - `GpuTable[T]` — Structure-of-Arrays (SoA) column storage sub-allocated from the GPU
-    buffer slab, providing coalesced memory access for GPU compute kernels matching CPU
-    `Table[T]`.
+    supporting `.len` and bounds-checked indexing in shaders (`GpuSliceRw[T]` also provides
+    `.as_ro() -> GpuSlice[T]`). For coalesced SoA GPU compute storage, group `GpuSlice[T]` /
+    `GpuSliceRw[T]` column slices inside a plain POD root struct.
+  - `GpuBuffer[T]` — explicit host handle constructed via `GpuBuffer[T](gpu, len_or_data)`
+    for persistent sub-allocated GPU buffers, exposing `.ptr()`, `.ptr_rw()`, `.slice()`,
+    `.slice_rw()`, `.write(offset, data)`, `.read()`, and retired via `buf.free(gpu)`.
   Host CPU code CANNOT dereference `Gpu[T]`, `GpuRw[T]`, or `GpuSlice[T]`; attempting to
   do so is a compile-time error.
 ]
@@ -113,12 +115,15 @@ GpuAttr :
 #rule("gpu.types.handles")[
   Shader-visible GPU resources are represented as compact *4-byte (`u32`) `Copy` bindless
   indices* into the global bindless resource table (no descriptor-set binding boilerplate):
-  - `Tex2d` — 4-byte bindless sampled 2D texture index.
-  - `Tex2dRw` — 4-byte bindless read-write storage 2D texture index.
-  - `SamplerId` — 4-byte index into the 12 pre-baked static samplers
-    (`2 min × 2 mag × 3 address` combinations; zero allocation and no `free` required).
-  Additional texture dimensions (`Tex3d`, `Tex2dArray`, `TexCube`) extend the same 4-byte
-  bindless index model. Host-side handles (`Texture`, `Shader`, `Surface`) are lightweight
+  - `Tex2d` — 4-byte bindless sampled 2D texture index (`.sample(sampler, uv)`).
+  - `Tex2dRw` — 4-byte bindless read-write storage 2D texture index (`.read(coord)`, `.write(coord, val)`).
+  - `Tex3d` — 4-byte bindless sampled 3D texture index (`.sample(sampler, uvw)`).
+  - `Tex2dArray` — 4-byte bindless sampled 2D texture array index (`.sample(sampler, uv, layer)`).
+  - `TexCube` — 4-byte bindless sampled cube map index (`.sample(sampler, dir)`).
+  - `SamplerId` — 4-byte bindless sampler index, with 12 pre-baked static sampler constants
+    (`SAMPLER_LINEAR_CLAMP` .. `SAMPLER_NEAREST_MIRROR`, or `static_sampler_id(min_nearest, mag_nearest, addr)`
+    with zero allocation and no `free` required), plus custom `sampler_create`/`free_sampler`.
+  Host-side handles (`GpuTexture`, `GpuShader`, `GpuSurface`, `GpuSampler`) are lightweight
   explicit handles managed by `Gpu`.
 ]
 
@@ -153,47 +158,54 @@ fn tri_frag(v_in: VertexOut) -> f32x4:
 == Host Execution & Memory Model (`std.gpu`)
 
 #rule("gpu.host.root")[
-  Shaders receive all inputs through a single *root struct* value (bump-allocated into the
-  per-frame arena) or pre-existing `Gpu[RootStruct]` pointer (`dispatch_ptr` / `draw_ptr`)
-  passed at slot 0. Frame recording and render passes are scoped `@scope_exit` guards
-  driven by `with`—eliminating manual `begin`/`end` calls, closures, descriptor sets, and
-  manual PSO management. Render pipeline states are cached internally from lightweight
-  inline `DrawState` values (`DrawState.Opaque`, `DrawState.Alpha`,
-  `DrawState.DepthWrite`, custom blend/depth/cull/topology), with optional
-  `gpu.prewarm_render` / `gpu.prewarm_compute` to avoid first-frame compilation hitching:
+  Shaders are compiled once on the host via the built-in `g.shader(entry_fn) -> GpuShader`
+  (or `shader_compute`/`shader_vertex`/`shader_fragment`) and receive all inputs through a
+  single *root struct* passed as bytes (`as_bytes(root)`) at slot 0. Frame recording and
+  render passes are scoped `@scope_exit` guards on `Gpu` driven by `with`—eliminating
+  manual `begin`/`end` calls, closures, descriptor sets, and manual PSO management. Render
+  pipeline states are cached internally from `DrawState` (`DrawState.Opaque`,
+  `DrawState.Alpha`, `DrawState.Premul`, `DrawState.Additive`, `DrawState.DepthWrite`, or
+  packed `u64` constants `DRAW_OPAQUE`, `DRAW_ALPHA`, `DRAW_DEPTH_WRITE`), with optional
+  `prewarm_compute(g, cs)` / `prewarm_render(g, vs, fs, state)` and `dispatch_ptr(g, cs, root_gpu, tx, ty, tz)`:
   ```python
-  with gpu.frame(surface, size) as frame:
-      frame.dispatch(integrate_gpu, sim_root, u32x3(count, 1, 1))
-      frame.barrier()
-      with frame.render(Target.surface().clear(f32x4(0.05, 0.05, 0.07, 1.0))) as pass:
-          pass.draw(tri_vert, tri_frag, DrawState.Opaque, draw_root, 0..3)
+  cs = g.shader(integrate_gpu)
+  vs = g.shader(tri_vert)
+  fs = g.shader(tri_frag)
+
+  with g.frame(surface, width, height):
+      g.dispatch(cs, as_bytes(sim_root), count, 1, 1)
+      g.barrier()
+      with g.render_surface(0.05, 0.05, 0.07, 1.0):
+          g.draw(vs, fs, DRAW_OPAQUE, as_bytes(draw_root), 0, 3)
   ```
-  Exiting the `with` blocks automatically ends the render pass and submits/presents the
-  frame in LIFO order. Indexed (`draw_indexed`) and GPU-driven indirect
-  (`dispatch_indirect`, `draw_indirect`) commands follow the same single-root convention.
+  Exiting the `with` blocks automatically ends the render pass (`render_surface` /
+  `render_texture`) and submits/presents the frame in LIFO order.
 ]
 
 #rule("gpu.host.memory")[
   A single lock-free `Gpu` object owns the device, command queue, bindless table, PSO
   cache, and resident memory pools (zero locks, zero reference counting):
-  - *Shared Buffer Slab (TLSF)* — persistent host-visible GPU buffers (`gpu.buffer(data)`,
-    `gpu.buffer_uninit(len)`, `GpuTable[T]`) using pure offset sub-allocation.
-  - *Private Texture Heap (TLSF)* — persistent hardware-compressed (DCC / tiled) textures
-    (`gpu.texture(desc, data)`), with automatic staging upload and `gpu.read_texture(tex)`
-    readback.
+  - *Shared Buffer Slab (TLSF)* — persistent host-visible GPU buffers allocated via
+    `GpuBuffer[T](g, len_or_data)` using pure offset sub-allocation, retired via
+    `buf.free(g)`.
+  - *Private Texture Heap (TLSF)* — persistent hardware-compressed textures created via
+    `g.texture_2d(...)`, with staging upload and readback, retired via `free_texture(g, tex)`.
   - *Per-Frame Bump Arenas* — `FRAMES_IN_FLIGHT`-partitioned transient host-visible memory
-    for `frame.scratch(data)` and inline root structs, reset in $O(1)$ once the frame's
-    timeline semaphore retires.
-  - *Deferred Retirement* — explicit `gpu.free(resource)` schedules buffers and textures
-    for automatic reclamation once currently in-flight GPU work finishes.
+    for per-draw/per-dispatch root structs, reset in $O(1)$ once the frame's timeline
+    semaphore retires.
 ]
 
 #rule("gpu.host.sync")[
-  Synchronization uses context-aware `frame.barrier()` (keeping compute-to-compute
-  synchronization intra-encoder without a full GPU stall), an explicit
-  `frame.barrier_stages(before, after)` escape hatch, and 64-bit timeline semaphores
-  (`MTLSharedEvent` / `VkSemaphore`) exposed via headless `with gpu.submit() as frame:`,
-  `gpu.last_ticket() -> u64`, `gpu.wait(ticket)`, and `gpu.wait_idle()`.
+  Synchronization uses context-aware `g.barrier()` (keeping compute-to-compute
+  synchronization intra-encoder without a full GPU stall) and 64-bit timeline semaphores
+  (`MTLSharedEvent` / `VkSemaphore`) exposed via headless `with g.submit_scope():`,
+  `g.last_ticket`, `wait_last(g)`, `g.wait(ticket)`, and `g.wait_idle()`.
+]
+
+#note[
+  *Planned v2 GPU extensions:* Indexed and GPU-driven indirect commands (`draw_indexed`,
+  `dispatch_indirect`, `draw_indirect`), `frame.scratch(data)`, and threadgroup-shared
+  atomics.
 ]
 
 == GPU Safety in `sandbox` vs. `native` Profiles
@@ -203,8 +215,7 @@ fn tri_frag(v_in: VertexOut) -> f32x4:
   - *`native` profile:* Permits raw zero-overhead `Gpu[T]` and `GpuRw[T]` BDA pointers
     alongside `GpuSlice[T]`, delivering full native Metal 4 / Vulkan 1.4 performance.
   - *`sandbox` profile (future browser):* Forbids unbounded `Gpu[T]` / `GpuRw[T]` pointer
-    indexing and requires `GpuSlice[T]` / `GpuSliceRw[T]` (and `GpuTable[T]`). The
-    compiler automatically emits bounds checks into the generated SPIR-V and MSL shaders,
-    delivering 100% memory-safe modern GPU programming in the browser without WebGPU's
-    legacy binding API.
+    indexing and requires `GpuSlice[T]` / `GpuSliceRw[T]`. The compiler automatically emits
+    bounds checks into the generated SPIR-V and MSL shaders, delivering 100% memory-safe
+    modern GPU programming in the browser without WebGPU's legacy binding API.
 ]

@@ -1504,7 +1504,7 @@ fn hover_from_resolved_call(
             "```neolang\nfn simd_stream_fence()\n```\n*(builtin)* Emits a store fence for prior `@stream(unfenced)` non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64)."
                 .into(),
         ),
-        ResolvedCall::BitIntrinsic { op, arg_ty } => {
+        ResolvedCall::BitIntrinsic { op, arg_ty, .. } => {
             let (name, desc) = match op {
                 BitOp::Ctz => ("ctz", "Counts trailing zero bits (returns bit-width for `0`)."),
                 BitOp::Clz => ("clz", "Counts leading zero bits (returns bit-width for `0`)."),
@@ -1646,6 +1646,7 @@ fn hover_from_resolved_call(
                 ResolvedCall::RegionMethod { op, .. } => match op {
                     RegionOp::Checkpoint => "Saves the current bump offset so the region can be rolled back later.",
                     RegionOp::Format => "Formats `template` with `args` into the region arena and returns a `str` slice.",
+                    RegionOp::Alloc(_) => "Allocates a zero-initialized `mut [T]` slice of `len` elements backed by the region arena.",
                 },
                 ResolvedCall::SliceMethod { op, .. } => match op {
                     SliceOp::Len => "Returns the number of elements in the slice.",
@@ -1665,6 +1666,15 @@ fn hover_from_resolved_call(
                     GpuPtrOp::Add => "Offsets the GPU pointer forward by `offset` elements.",
                     GpuPtrOp::AsRw => "Converts a read-only GPU pointer into a read-write `GpuRw` pointer.",
                     GpuPtrOp::AsRo => "Converts a read-write GPU pointer into a read-only `Gpu` pointer.",
+                    GpuPtrOp::AtomicAdd => "Atomically adds `val` to `self[offset]` on the GPU device and returns the previous value.",
+                    GpuPtrOp::AtomicSub => "Atomically subtracts `val` from `self[offset]` on the GPU device and returns the previous value.",
+                    GpuPtrOp::AtomicMin => "Atomically computes `min(self[offset], val)` on the GPU device and returns the previous value.",
+                    GpuPtrOp::AtomicMax => "Atomically computes `max(self[offset], val)` on the GPU device and returns the previous value.",
+                    GpuPtrOp::AtomicAnd => "Atomically computes `self[offset] & val` on the GPU device and returns the previous value.",
+                    GpuPtrOp::AtomicOr => "Atomically computes `self[offset] | val` on the GPU device and returns the previous value.",
+                    GpuPtrOp::AtomicXor => "Atomically computes `self[offset] ^ val` on the GPU device and returns the previous value.",
+                    GpuPtrOp::AtomicExchange => "Atomically replaces `self[offset]` with `val` on the GPU device and returns the previous value.",
+                    GpuPtrOp::AtomicCas => "Atomically compares `self[offset]` with `expected` and swaps in `desired` if equal, returning the previous value.",
                 },
                 ResolvedCall::GpuSliceMethod { op, .. } => match op {
                     GpuSliceOp::AsRo => "Converts a read-write GPU slice into a read-only `GpuSlice`.",
@@ -1870,8 +1880,20 @@ fn hover_from_resolved_call(
         ResolvedCall::GpuTexMethod { op, .. } => {
             let (sig, desc) = match op {
                 GpuTexOp::Sample => (
-                    "fn Tex2d.sample(self, sampler: Sampler, uv: f32x2) -> f32x4",
+                    "fn Tex2d.sample(self, sampler: SamplerId, uv: f32x2) -> f32x4",
                     "Samples a 2D texture at normalized UV coordinates using `sampler`.",
+                ),
+                GpuTexOp::Sample3d => (
+                    "fn Tex3d.sample(self, sampler: SamplerId, uvw: f32x3) -> f32x4",
+                    "Samples a 3D texture at normalized UVW coordinates using `sampler`.",
+                ),
+                GpuTexOp::Sample2dArray => (
+                    "fn Tex2dArray.sample(self, sampler: SamplerId, uv: f32x2, layer: u32) -> f32x4",
+                    "Samples `layer` of a 2D texture array at normalized UV coordinates using `sampler`.",
+                ),
+                GpuTexOp::SampleCube => (
+                    "fn TexCube.sample(self, sampler: SamplerId, dir: f32x3) -> f32x4",
+                    "Samples a cube map along direction `dir` using `sampler`.",
                 ),
                 GpuTexOp::Read => (
                     "fn Tex2dRw.read(self, coord: u32x2) -> f32x4",
@@ -2141,6 +2163,12 @@ fn hover_from_resolved_call(
                 len,
                 &format!("fn Block[{et}, {len}].{sig}"),
                 desc,
+            ))
+        }
+        ResolvedCall::RowsMut { elem_ty, .. } => {
+            let et = format_type(index, Some(typed), elem_ty);
+            Some(format!(
+                "```neolang\n(builtin) fn rows_mut(mut self, width: u64) -> mut [{et}]\n```\n\nYields disjoint mutable row slices of length `width` for 2D `par loop (y, mut row)` iteration."
             ))
         }
     }

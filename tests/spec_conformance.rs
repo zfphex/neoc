@@ -2334,6 +2334,24 @@ fn main() -> i32:
         run_jit_i32(nested_src, CompileOptions::default()).expect("JIT nested ..default");
     assert_eq!(nested_res, 3205);
 
+    // Forward-referenced nested struct defaults (`Outer` declared before `Inner`) must also resolve.
+    let fwd_nested_src = r#"
+struct FwdOuter:
+    a: FwdInner = FwdInner(..default)
+    b: FwdInner = FwdInner(..default)
+
+struct FwdInner:
+    slot: i32 = -1
+    step: i32 = 120
+
+fn main() -> i32:
+    o = FwdOuter(..default)
+    return o.a.slot * 1000 + o.a.step + o.b.slot * 10 + o.b.step
+"#;
+    let fwd_nested_res =
+        run_jit_i32(fwd_nested_src, CompileOptions::default()).expect("JIT fwd nested ..default");
+    assert_eq!(fwd_nested_res, -1000 + 120 - 10 + 120);
+
     // `..default` rejects omitted non-zeroable handle fields directly and in nested structs.
     expect_error_rule(
         "struct Row:\n    x: i32 = 0\nstruct Bad:\n    t: Table[Row]\n    x: i32 = 0\nfn main():\n    _ = Bad(..default)\n",
@@ -8667,6 +8685,254 @@ fn main() -> i32:
     return 0
 "#;
     assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+}
+
+#[test]
+fn test_ch5_expr_stmt_sync() {
+    // 1. Vectorized slide/shuffle/avg + SaturatingMul inside simd loop
+    let src = r#"
+@simd
+type Bytes16 = [u8, 16]
+
+@simd
+struct Vec4f:
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+
+fn main() -> i32:
+    prev = Bytes16(10)
+    curr = Bytes16(20)
+    sl = prev.slide(curr, 12)
+    # lanes 0..4 from prev (10), lanes 4..16 from curr (20)
+    if sl[3] != 10 || sl[4] != 20:
+        return 1
+
+    v = Vec4f(1.0, 2.0, 3.0, 4.0).shuffle(3, 1, 2, 0)
+    if v.x != 4.0 || v.y != 2.0 || v.z != 3.0 || v.w != 1.0:
+        return 2
+
+    a = Bytes16(250)
+    b = Bytes16(255)
+    av = a.avg(b)
+    # (250 + 255 + 1) >> 1 = 253
+    if av[0] != 253 || av[15] != 253:
+        return 3
+
+    mut xs: [i32, 4] = [2147483600, -2147483600, 10, 0]
+    simd loop i in 0..4:
+        xs[i] = xs[i] +| 100
+    if xs[0] != 2147483647 || xs[1] != -2147483500 || xs[2] != 110 || xs[3] != 100:
+        return 4
+
+    return 0
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+
+    // 2. Unchecked sub-32-bit shift masks shift count to bit_width - 1
+    let shift_src = r#"
+fn main() -> i32:
+    a: u8 = 1
+    sh: u8 = 9
+    # 9 & 7 == 1 -> 1 << 1 == 2
+    r: u8 = a << sh
+    return r as i32
+"#;
+    let mut no_ovf = CompileOptions::default();
+    no_ovf.check_overflow = false;
+    assert_eq!(run_jit_i32(shift_src, no_ovf).unwrap(), 2);
+
+    // 3. `with place:` without `as alias` locks the place
+    expect_error_rule(
+        "fn main():\n    mut x = 1\n    with x:\n        x = 2\n",
+        "mem.borrow.aliasing",
+    );
+
+    // 4. Arbitrary non-place, non-scoped expression in `with` rejected
+    expect_error_rule(
+        "fn main():\n    with 1 + 2:\n        _ = 0\n",
+        "stmt.with.modes",
+    );
+
+    // 5. Value-position `if` and `match` branch type mismatches rejected
+    expect_error_rule(
+        "fn main():\n    x = if true:\n        1\n    else:\n        \"hi\"\n    _ = x\n",
+        "expr.control.value",
+    );
+    expect_error_rule(
+        "fn main():\n    x = match true:\n        true: 1\n        false: \"hi\"\n    _ = x\n",
+        "expr.control.value",
+    );
+}
+
+#[test]
+fn test_ch6_ch7_sync() {
+    let src = r#"
+struct Rect:
+    x: f32
+    y: f32
+    w: f32
+    h: f32
+
+struct Entity:
+    @packed bounds: Rect
+    hp: i32
+    tag: i32
+
+view BoundsMut:
+    @packed mut bounds: Rect
+
+view HpView:
+    mut hp: i32
+
+view TagView:
+    tag: i32
+
+fn bump_rect(v: BoundsMut):
+    loop i in v.rows:
+        r = v.bounds[i]
+        v.bounds[i] = Rect(r.x + 1.0, r.y, r.w, r.h)
+
+fn mutate_elem(s: mut [i32]):
+    with mut s[1] as e:
+        e = 99
+
+fn col_mut(mut t: Table[Entity]) -> mut [i32] from t:
+    return t.hp.as_mut_slice()
+
+fn main() -> i32:
+    # 1. Region.alloc[T](len) zero-init + checkpoint restore re-zeroing
+    arena = Region(4096)
+    with arena.checkpoint():
+        s = arena.alloc[i32](4)
+        if s[0] != 0 || s[3] != 0:
+            return 1
+        s[2] = 42
+        if s[2] != 42:
+            return 2
+    s2 = arena.alloc[i32](4)
+    if s2[2] != 0:
+        return 3
+
+    # 2. with mut s[i] on non-mut binding of type mut [i32]
+    mutate_elem(s2)
+    if s2[1] != 99:
+        return 4
+
+    # 3. @packed field in view + disjoint local views + TableColAsSlice origin
+    mut tbl = Table[Entity]()
+    _ = tbl.push(Entity(Rect(10.0, 20.0, 30.0, 40.0), 100, 7))
+    bump_rect(tbl)
+    if tbl.bounds[0].x != 11.0:
+        return 5
+
+    # Disjoint local views of same table
+    if true:
+        vh: HpView = tbl
+        vt: TagView = tbl
+        vh.hp[0] = 55
+        if vt.tag[0] != 7 || vh.hp[0] != 55:
+            return 6
+
+    # TableColAsSlice origin tracking
+    hps = col_mut(tbl)
+    if hps[0] != 55:
+        return 7
+
+    # 4. t.clear() zeroes SIMD padding lanes
+    mut tbl2 = Table[Entity]()
+    loop _ in 0..8:
+        _ = tbl2.push(Entity(Rect(0.0, 0.0, 0.0, 0.0), 123, 1))
+    tbl2.clear()
+    _ = tbl2.push(Entity(Rect(0.0, 0.0, 0.0, 0.0), 5, 1))
+    if tbl2.hp.sum() != 5:
+        return 8
+
+    return 0
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+
+    // 5. RowId[T] rejects cross-table indexing
+    expect_error_rule(
+        "struct P:\n    x: i32\nfn main():\n    mut t1 = Table[P]()\n    mut t2 = Table[P]()\n    _ = t1.push(P(1))\n    _ = t2.push(P(2))\n    r = t1.row_assert(0)\n    _ = t2.x[r]\n",
+        "data.table.rowid",
+    );
+
+    // 6. RowId[T] locks table against structural mutation while live
+    expect_error_rule(
+        "struct P:\n    x: i32\nfn main():\n    mut t = Table[P]()\n    _ = t.push(P(1))\n    r = t.row_assert(0)\n    t.clear()\n    _ = t.x[r]\n",
+        "mem.borrow.aliasing",
+    );
+
+    // 7. RowId[T] cannot be stored in a struct
+    expect_error_rule(
+        "struct P:\n    x: i32\nstruct Bad:\n    r: RowId[P]\nfn main():\n    return\n",
+        "types.slice.scope",
+    );
+
+    // 8. Region.alloc[T] slice cannot escape Region checkpoint
+    expect_error_rule(
+        "fn main():\n    arena = Region(1024)\n    mut outer: mut [i32] = arena.alloc[i32](1)\n    with arena.checkpoint():\n        outer = arena.alloc[i32](2)\n    _ = outer[0]\n",
+        "mem.borrow.origin",
+    );
+}
+
+#[test]
+fn test_ch8_ch9_sync() {
+    let src = r#"
+struct Pt:
+    x: i32
+    y: i32
+
+fn main() -> i32:
+    # 1. par loop (y, mut row) in fb.rows_mut(width)
+    mut fb = Vec[i32]()
+    fb.resize(16, 0)
+    par loop (y, mut row) in fb.rows_mut(4):
+        loop x in 0..4:
+            row[x] = (y as i32) * 10 + (x as i32)
+    if fb[0] != 0 || fb[5] != 11 || fb[15] != 33:
+        return 1
+
+    # Also via mut [i32] slice
+    sl = fb.as_mut_slice()
+    par loop (y, mut row) in sl.rows_mut(4):
+        row[0] += (y as i32)
+    if sl[0] != 0 || sl[4] != 11 || sl[12] != 33:
+        return 2
+
+    # 2. UFCS & value-argument reflection intrinsics
+    p = Pt(1, 2)
+    if p.size_of() != 8 || size_of(p) != 8:
+        return 3
+    if p.field_count() != 2 || field_count(p) != 2:
+        return 4
+    if p.field_name(0) != "x" || field_name(p, 1) != "y":
+        return 5
+    if p.type_name() != "Pt" || type_name(p) != "Pt":
+        return 6
+
+    # 3. UFCS bit intrinsics
+    v: u32 = 12 # 0b1100
+    if v.ctz() != 2 || v.popcnt() != 2 || v.clz() != 28:
+        return 7
+
+    return 0
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+
+    // 4. `par simd loop` rejects `with collect(...)`
+    expect_error_rule(
+        "fn main():\n    mut out = Vec[i32]()\n    par simd loop i in 0..16 with collect(out):\n        out.push(i)\n",
+        "conc.parloop.collect",
+    );
+
+    // 5. `Task.await()` is removed (only `.join()` exists)
+    expect_error_rule(
+        "fn work() -> i32:\n    return 1\nfn main():\n    t = spawn work()\n    _ = t.await()\n",
+        "items.fn.ufcs",
+    );
 }
 
 

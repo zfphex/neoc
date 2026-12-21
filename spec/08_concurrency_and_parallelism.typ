@@ -81,14 +81,17 @@ SpawnExpr :
   - Producer: `with tx.write_slice(max) as mut dst:` yields a contiguous mutable `Slice[T]`
     (directly usable with `simd loop`) and atomically commits `dst.len` elements on block
     exit (`Release`), with an optional `tx.commit(n)` override for partial writes.
+    `tx.available_write() -> u64` and `tx.capacity() -> u64` report available space and capacity.
   - Consumer: `with rx.read_slice(max) as src:` yields a contiguous immutable `Slice[T]`
     and atomically advances the read cursor on block exit (`Release`), with an optional
-    `rx.consume(n)` override.
+    `rx.consume(n)` override. `rx.available_read() -> u64` and `rx.capacity() -> u64`
+    report readable elements and capacity.
 ]
 
 #rule("conc.triple.swap")[
-  `(writer, reader) = TripleBuffer[C]()` allocates a wait-free triple-buffered container
-  swap for `C = Vec[T]` or `C = Table[T]` and returns `(TripleWriter[C], TripleReader[C])`.
+  `(writer, reader) = TripleBuffer[C]()` (or `TripleBuffer[Table[T]](cap)` with an optional
+  initial row capacity) allocates a wait-free triple-buffered container swap for `C = Vec[T]`
+  or `C = Table[T]` and returns `(TripleWriter[C], TripleReader[C])`.
   - Producer mutates the back buffer in place via `with writer.back() as mut buf:` (reusing
     capacity via `.clear()`) and publishes snapshots with `writer.publish()`.
   - Consumer atomically exchanges the front buffer at frame boundaries via `reader.swap() -> bool`
@@ -146,19 +149,20 @@ WithClause :
   complex index analysis:
   - The loop iterates over a source that yields provably disjoint work per iteration:
     `Table[T].rows`, `view.rows`, contiguous row sub-ranges (`t.rows[start..end]`,
-    `v.rows[start..end]`), `mut elem in slice`, or `(y, mut row) in fb.rows_mut(width)` for
-    2D scanline/tile iteration.
+    `v.rows[start..end]`), integer ranges (`start..end`), `Vec[T]`, `mut elem in slice`, or
+    `(y, mut row) in fb.rows_mut(width)` (on `mut [T]` or `mut Vec[T]`) for 2D
+    scanline/tile iteration.
   - All other captured outer variables are read-only (shared borrows). Mutating an outer
     `mut` variable that is not declared in a `with` reduction or `collect` clause is a
     compile-time error.
   - Adding `simd` (`par simd loop`) combines thread-pool dispatch with guaranteed SIMD
     (`data.simd-loop`): it iterates over `Table[T].rows`, `view.rows`, contiguous row
-    sub-ranges, scalar slices, or `zip(s1, s2, ...)` lockstep sources with a single
-    loop target (not a 2D `(y, mut row)` tuple), obeys all `data.simd-loop` body
+    sub-ranges, integer ranges, scalar slices, or `zip(s1, s2, ...)` lockstep sources with
+    a single loop target (not a 2D `(y, mut row)` tuple), obeys all `data.simd-loop` body
     restrictions, splits chunks on hardware SIMD lane boundaries, lowers `where` to a
-    SIMD lane mask, and supports `with` associative reductions and `collect` clauses
-    (accumulating per vector lane on each worker and combining lanes and workers in
-    deterministic tree/chunk order).
+    SIMD lane mask, and supports `with` associative reductions (accumulating per vector
+    lane on each worker and combining lanes and workers in deterministic tree/chunk order).
+    `with collect(...)` is supported on `par loop` (and rejected on `par simd loop`).
 ]
 
 #rule("conc.parloop.reduce")[

@@ -7,13 +7,10 @@
 #syntax[
 ```
 Statement :
-      VarDeclStmt
-    | AssignStmt
+      Attribute* ( VarDeclStmt | AssignStmt | LoopStmt | ParallelLoopStmt | Expr NEWLINE )
     | MultiAssignStmt
     | StructDestructStmt
     | ReturnStmt
-    | LoopStmt
-    | ParallelLoopStmt
     | ParallelStmt
     | WithStmt
     | UnsafeStmt
@@ -21,7 +18,6 @@ Statement :
     | DeferStmt
     | "break" NEWLINE
     | "continue" NEWLINE
-    | Expr NEWLINE
 ```
 ]
 
@@ -37,7 +33,8 @@ AssignStmt :
            | "+=%" | "-=%" | "*=%" | "+=|" | "-=|" | "*=|" ) Expr NEWLINE
 
 MultiAssignStmt :
-      MultiTarget ( "," MultiTarget )+ "=" Expr ( "," Expr )* NEWLINE
+      "_" "=" Expr NEWLINE
+    | MultiTarget ( "," MultiTarget )+ "=" Expr ( "," Expr )* NEWLINE
     | "(" MultiTarget ( "," MultiTarget )+ ")" "=" Expr ( "," Expr )* NEWLINE
 
 MultiTarget :
@@ -95,7 +92,7 @@ DeferStmt :
 
 #rule("stmt.defer.lifo")[
   A `defer` statement schedules `Expr` to execute when the enclosing lexical block exits
-  (whether by fallthrough, `return`, `break`, `continue`, or `or_return` / `?`). Multiple
+  (whether by fallthrough, `return`, `break`, `continue`, or `?` / `or`). Multiple
   `defer` statements and `Drop` cleanups in the same block execute in unified LIFO
   (reverse declaration) order.
 ]
@@ -112,7 +109,7 @@ WithItemList :
     WithItem ( "," WithItem )* ","?
 
 WithItem :
-    "mut"? Expr ( "as" Identifier )?
+    "mut"? Expr ( "as" "mut"? Identifier )?
 ```
 ]
 
@@ -124,20 +121,25 @@ WithItem :
     in scope for subsequent items in the same `with` header.
   - Cleanup hooks (`@scope_exit`) and lexical borrows release in strict LIFO (reverse)
     order on block exit, including if acquiring a later item exits early (e.g., via
-    `or_return` / `?`). Standard aliasing rules (`mem.borrow.aliasing`) apply across all
+    `?` / `or`). Standard aliasing rules (`mem.borrow.aliasing`) apply across all
     items.
 
   Each `WithItem` lowers cleanly into one of two forms based on the syntactic and type
   form of `Expr`:
   1. *Lexical Borrow Block (place expression):* When `Expr` is a place (`x`, `a.b`,
-     `slice[i]`), `with Expr:` establishes a shared borrow and `with mut Expr:`
-     establishes an exclusive borrow for the duration of the indented block. If
-     `as alias` is present, `alias` names the borrowed place within the block.
-  2. *Scoped Container / RAII Guard (call expression):* When `Expr` is a call on a
-     receiver `r` whose type is annotated with `@scope_exit(fn_name)`, entering the block
-     evaluates `Expr` (binding its return value to `alias` if `as alias` is present),
-     executes the body, and unconditionally invokes `fn_name(r)` (or `fn_name(r, val)`) on
-     block exit. `mut` is not permitted before a scoped container call.
+     `slice[i]`), `with Expr:` establishes a shared borrow and `with mut Expr:` (or
+     `with Expr as mut alias:`) establishes an exclusive borrow for the duration of the
+     indented block. If `as alias` is present, `alias` names the borrowed place within the
+     block.
+  2. *Scoped Container / RAII Guard (call expression):* When `Expr` is a scoped container
+     call (`Region.checkpoint()`, `RingTx.write_slice(...)`, `RingRx.read_slice(...)`,
+     `TripleWriter.back()`, `TripleReader.front()`), a call on a receiver `r` whose type
+     is annotated with `@scope_exit(fn_name)`, or a call to a `@requires(with)` function,
+     entering the block evaluates `Expr` (binding its return value to `alias` if
+     `as alias` is present), executes the body, and unconditionally invokes its scope-exit
+     cleanup on block exit. `mut` (before `Expr` or after `as`) is permitted only when the
+     scoped call yields a mutable resource (`mut [T]`, `RingTx.write_slice`, or
+     `TripleWriter.back`).
   3. Any other expression in `with` is a compile-time error.
 ]
 
@@ -155,7 +157,16 @@ WithItem :
 LoopStmt :
       "loop" ":" Block
     | "loop" Expr ":" Block
-    | "simd"? "loop" Identifier "in" Expr ( "where" Expr )? ":" Block
+    | "simd"? "loop" LoopVar "in" Expr ( "where" Expr )? ":" Block
+
+LoopVar :
+      "_"
+    | Identifier
+    | LoopVarElem ( "," LoopVarElem )+
+    | "(" LoopVarElem ( "," LoopVarElem )+ ","? ")"
+
+LoopVarElem :
+    "_" | Identifier
 ```
 ]
 
@@ -165,11 +176,15 @@ LoopStmt :
   - *Condition loop:* `loop cond:` evaluates `cond: bool` before each iteration and exits
     when `false`.
   - *Iterator loop:* `loop var in expr (where cond)?:` iterates over ranges (`0..n`),
-    fixed-size arrays (`[T, N]`), slices (`[T]`), table/view row ranges (`p.rows`,
+    fixed-size arrays (`[T, N]`), slices (`[T]`), `Vec[T]`, `str`/`String` `.lines()` and
+    `.chars()`, `Mask[N].indices()`, `BlockView` (from `.blocks[N]()` /
+    `.strided_blocks[N](...)` / `zip(...)`), table/view row ranges (`p.rows`,
     `p.rows[start..end]`), or compile-time reflection iterators (`fields_of(t)`).
-    Prefixing with `simd` (`simd loop`) requires guaranteed SIMD vectorization (with
-    `where` lowered to a SIMD lane mask), supports the `zip(a.rows, b.rows, ...)`
-    lockstep iterator special form, and emits a compile-time error if the loop cannot
+    Tuple elements and `zip(...)` iterators support multi-variable destructuring
+    (`loop a, b in ...:` or `loop (a, b) in ...:`), and `_` discards unused loop
+    variables. Prefixing with `simd` (`simd loop`) requires guaranteed SIMD vectorization
+    (supporting `Table`/`view` rows, slices, integer ranges, and `zip(...)`, with `where`
+    lowered to a SIMD lane mask) and emits a compile-time error if the loop cannot
     vectorize.
 ]
 
@@ -223,7 +238,7 @@ From highest to lowest precedence:
   Target-specific scalar instruction idioms are selected deterministically during single-pass
   codegen without exposing ISA-specific math builtins in the surface language:
   - *Widening 32×32→64 multiply and multiply-add:* `(a as u64) * (b as u64)` (where `a, b: u32`)
-    lowers to `umull` on AArch64 (and 32×32→64 `mul` on x86-64);
+    lowers to `umull` on AArch64 (and 64-bit `imul` without overflow trap on x86-64);
     `(a as u64) * (b as u64) + (c as u64)` lowers to `umaddl` on AArch64.
   - *Paired division and remainder:* Adjacent `q = a / b` and `r = a % b` with identical
     operands lower to `udiv` + `msub` on AArch64 and a single `div`/`idiv` on x86-64.
@@ -236,10 +251,14 @@ From highest to lowest precedence:
   Integer arithmetic overflow is never undefined behavior and has explicit semantics on
   all integer scalars (`i8`..`i64`, `u8`..`u64`), distinct integer newtypes, and integer
   `@simd` structs:
-  - *Default arithmetic (`+`, `-`, `*`, unary `-`, `<<`, `>>`):* Traps cleanly on integer
-    overflow (or shift count `>= bit_width`) in debug builds and in the `sandbox` profile.
-    In release `native` builds, default arithmetic wraps in two's-complement (and shifts
-    mask the shift count to `bit_width - 1`).
+  - *Default arithmetic (`+`, `-`, `*`, unary `-`, `<<`, `>>`):* On integer scalars and
+    distinct integer newtypes, traps cleanly on integer overflow (or shift count
+    `>= bit_width`) whenever overflow checks are enabled (the default for all builds and
+    mandatory in the `sandbox` profile). When overflow checks are disabled in `native`
+    builds (`--overflow-checks=off`), default arithmetic wraps in two's-complement and
+    shifts mask the shift count to `bit_width - 1`. On integer `@simd` structs and inside
+    `simd loop`, default arithmetic wraps in two's-complement for direct hardware vector
+    throughput.
   - *Wrapping arithmetic (`+%`, `-%`, `*%`, and `+=%`, `-=%`, `*=%`):* Always wraps modulo
     $2^N$ in two's-complement across all profiles and build modes, and never traps.
   - *Saturating arithmetic (`+|`, `-|`, `*|`, and `+=|`, `-=|`, `*=|`):* Always clamps
@@ -283,22 +302,24 @@ From highest to lowest precedence:
     two-register `tbl` sequence on NEON and `vperm2i128` + `vpshufb` on AVX2.
   - *Cross-vector sliding window (`prev.slide(curr, k)`):* Extracts $N$ contiguous lanes
     starting at compile-time constant lane offset `k` (`0 <= k <= N`) across `prev`
-    followed by `curr`, lowering directly to `palignr` (x86-64) or `ext` (AArch64).
+    followed by `curr`, lowering to vector byte permutes (`tbl`/`pshufb`) + `or` on
+    16-byte vectors.
   - *Constant lane shuffle (`v.shuffle(i0, i1, ...)`):* Rearranges an $N$-lane `@simd`
-    value using $N$ compile-time constant integer indices in `0..N`, lowering directly to
-    a hardware shuffle (`pshufd`/`shufps`/`pshufb`/`tbl`).
+    value using $N$ compile-time constant integer indices in `0..N`, lowering to a single
+    hardware byte-permute instruction (`tbl` on AArch64, `pshufb` on x86-64) for all
+    16-byte `@simd` types.
   - *Explicit casts (`as`, `as%`, `as|`):* Element-wise casts between `@simd` types of
-    matching lane count (and between integer scalars) use `as` for lossless widening or
-    int/float conversion, `as%` for explicit truncating/wrapping narrowing, and `as|` for
-    explicit saturating narrowing (clamping to the target lane's `[MIN, MAX]` via
-    `packus*`/`packss*` on x86-64 and `sqxtn`/`uqxtn`/`sqxtun` on AArch64).
+    matching lane count (and between integer/float scalars) use `as` for explicit
+    widening, truncating narrowing, or int/float conversion, `as%` for explicit wrapping
+    narrowing, and `as|` for explicit saturating narrowing (clamping to the target lane's
+    `[MIN, MAX]`).
   - *Lane select (`mask.select(a, b)`):* Given `mask: Mask[N]` and two $N$-lane `@simd`
     values `a` and `b` of the same type, selects lanes from `a` where `mask` is set and
     `b` otherwise, lowering to `vblendv`/`blendv` on x86-64 and `bsl` on AArch64.
   - *Hardware value methods:* `a.fma(b, c)` (guaranteed FMA `vfmadd`/`fmadd`), `a.dot(b)`
-    (deterministic dot product), `a.avg(b)` (hardware rounding average `(a + b + 1) >> 1`
-    via `pavgb`/`pavgw`/`urhadd`), and `x.rcp_approx()` / `x.rsqrt_approx()` (~12-bit
-    hardware reciprocal approximations via `rcpps`/`rsqrtps`/`frecpe`/`frsqrte`).
+    (deterministic dot product), `a.avg(b)` (overflow-free vectorized rounding average
+    `(a + b + 1) >> 1`), and `x.rcp_approx()` / `x.rsqrt_approx()` (vectorized reciprocal
+    and reciprocal square-root).
 ]
 
 === `if`, `is`, `select`, and `match` Expressions #status("Core v1")
@@ -394,12 +415,13 @@ Pattern :
     | Identifier
     | Identifier "." Identifier ( "(" PatternList? ")" )?
     | Identifier "(" PatternList? ")"
-    | Identifier ":" Type
     | Pattern ( "|" Pattern )+
 ```
 ]
 
 #rule("pat.exhaustiveness")[
-  `match` expressions on `enum` values MUST cover all variants or include a wildcard `_`
-  arm. Or-patterns (`A | B`) and match guards (`pat if cond:`) are supported.
+  `match` expressions on `enum`, `Option[T]`, `Result[T, E]`, and `bool` values MUST cover
+  all variants/values or include a wildcard `_` arm. Guarded arms (`pat if cond:`) do not
+  contribute to exhaustiveness coverage. Or-patterns (`A | B`) and match guards
+  (`pat if cond:`) are supported.
 ]

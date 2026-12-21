@@ -798,6 +798,8 @@ struct CreateArgs {
     out_win: Id,
     out_view: Id,
     out_scale: i32,
+    out_sw: i32,
+    out_sh: i32,
 }
 
 extern "C" fn create_on_main(raw: *mut u8) {
@@ -867,9 +869,12 @@ extern "C" fn create_on_main(raw: *mut u8) {
         }
 
         let scale = msg0_f64(win, sel(b"backingScaleFactor\0")).round().max(1.0) as i32;
+        let bounds = msg0_rect(view, sel(b"bounds\0"));
         args.out_win = win;
         args.out_view = view;
         args.out_scale = scale;
+        args.out_sw = (bounds.size.width * scale as f64).round().max(1.0) as i32;
+        args.out_sh = (bounds.size.height * scale as f64).round().max(1.0) as i32;
     }
 }
 
@@ -1004,10 +1009,12 @@ impl PlatformWindow {
             out_win: null_mut(),
             out_view: null_mut(),
             out_scale: 1,
+            out_sw: 0,
+            out_sh: 0,
         };
         dispatch_main_sync(create_on_main, &mut args as *mut CreateArgs as *mut u8);
-        let sw = (width * args.out_scale).max(1);
-        let sh = (height * args.out_scale).max(1);
+        let sw = args.out_sw.max(1);
+        let sh = args.out_sh.max(1);
         shared.set_size(sw, sh, args.out_scale);
 
         let mut win = Self {

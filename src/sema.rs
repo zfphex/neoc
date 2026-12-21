@@ -944,6 +944,10 @@ impl ProgramIndex {
                 RegionOp::Format => {
                     "fn Region.format(self, template: str, args...) -> str".to_string()
                 }
+                RegionOp::Alloc(et) => {
+                    let t = fmt(et);
+                    format!("fn Region.alloc[{t}](self, len: u64) -> mut [{t}]")
+                }
             }),
             ResolvedCall::ArrayLen(n) => Some(format!("fn [T, {n}].len(self) -> u64")),
             ResolvedCall::ArrayAsSlice { elem_ty, len, .. } => {
@@ -973,6 +977,15 @@ impl ProgramIndex {
                     GpuPtrOp::Add => format!("fn Gpu[{t}].add(self, offset: u64) -> Gpu[{t}]"),
                     GpuPtrOp::AsRw => format!("fn Gpu[{t}].as_rw(self) -> GpuRw[{t}]"),
                     GpuPtrOp::AsRo => format!("fn GpuRw[{t}].as_ro(self) -> Gpu[{t}]"),
+                    GpuPtrOp::AtomicAdd => format!("fn GpuRw[{t}].atomic_add(self, offset: u64, val: {t}) -> {t}"),
+                    GpuPtrOp::AtomicSub => format!("fn GpuRw[{t}].atomic_sub(self, offset: u64, val: {t}) -> {t}"),
+                    GpuPtrOp::AtomicMin => format!("fn GpuRw[{t}].atomic_min(self, offset: u64, val: {t}) -> {t}"),
+                    GpuPtrOp::AtomicMax => format!("fn GpuRw[{t}].atomic_max(self, offset: u64, val: {t}) -> {t}"),
+                    GpuPtrOp::AtomicAnd => format!("fn GpuRw[{t}].atomic_and(self, offset: u64, val: {t}) -> {t}"),
+                    GpuPtrOp::AtomicOr => format!("fn GpuRw[{t}].atomic_or(self, offset: u64, val: {t}) -> {t}"),
+                    GpuPtrOp::AtomicXor => format!("fn GpuRw[{t}].atomic_xor(self, offset: u64, val: {t}) -> {t}"),
+                    GpuPtrOp::AtomicExchange => format!("fn GpuRw[{t}].atomic_exchange(self, offset: u64, val: {t}) -> {t}"),
+                    GpuPtrOp::AtomicCas => format!("fn GpuRw[{t}].atomic_cas(self, offset: u64, expected: {t}, desired: {t}) -> {t}"),
                 })
             }
             ResolvedCall::GpuSliceMethod { elem_ty, op, .. } => {
@@ -1425,7 +1438,7 @@ impl ProgramIndex {
         }
         for item in items {
             if let TopItem::Struct(s) = item {
-                self.finish_struct(src_for(s.span.file), s, &mut scratch_toks, &mut scratch_ast, diags);
+                self.finish_struct(s, diags);
             }
         }
         // Re-layout all composite types (structs, payload enums, distinct types, arrays,
@@ -1433,6 +1446,10 @@ impl ProgramIndex {
         // references (`struct Outer { inner: Inner }` before `struct Inner`, `type MyPt = Point`,
         // `enum Shape: At(Point)`, and `@drop` non-Copy propagation) all resolve identically.
         self.recompute_all_layouts();
+        // Evaluate struct field defaults after all struct fields and layouts have converged,
+        // resolving nested struct types recursively so forward-referenced and cross-module
+        // struct defaults (e.g. `field: Scroll = Scroll(..default)`) see finalized fields.
+        self.resolve_all_struct_defaults(&src_for, &mut scratch_toks, &mut scratch_ast, diags);
         let view_decls: FxHashMap<SymId, &ViewHeader> = items
             .iter()
             .filter_map(|it| match it {
@@ -1455,9 +1472,11 @@ impl ProgramIndex {
                     .resolve_type_in_file(v.span.file, v.name)
                     .unwrap_or(TypeId::ERROR);
                 let size = 8 + (cols.len() as u32) * 8;
+                let has_mut = cols.iter().any(|c| c.is_mut);
                 let meta = &mut self.types[tid.0 as usize];
                 meta.size = size;
                 meta.align = 8;
+                meta.is_copy = !has_mut;
                 if let TypeKind::View(vm) = &mut meta.kind {
                     vm.columns = cols;
                 }
@@ -2701,14 +2720,7 @@ impl ProgramIndex {
         }
     }
 
-    fn finish_struct(
-        &mut self,
-        full_src: &str,
-        s: &StructHeader,
-        toks: &mut Tokens,
-        ast: &mut AstArena,
-        diags: &mut DiagBag,
-    ) {
+    fn finish_struct(&mut self, s: &StructHeader, diags: &mut DiagBag) {
         let tid = self
             .resolve_type_in_file(s.span.file, s.name)
             .unwrap_or(TypeId::ERROR);
@@ -2723,18 +2735,6 @@ impl ProgramIndex {
                     "lexically borrowed slice `[T]` cannot be stored in a `struct`",
                 );
             }
-            let default_val = f.default_span.and_then(|sp| {
-                let raw = &full_src[sp.start as usize..sp.end as usize];
-                if let Some(cv) = fast_eval_simple_const(raw, fty) {
-                    return Some(cv);
-                }
-                ast.clear();
-                parse_expr_span(full_src, sp, toks, ast, &mut self.interner, diags)
-                    .and_then(|eid| {
-                        eval_const_expr(self, ast, eid, Some(fty), &FxHashMap::default())
-                    })
-                    .map(|(_, cv)| cv)
-            });
             let is_packed = has_attr_arg(&f.attrs, &self.interner, "packed", None);
             if is_packed
                 && !matches!(self.type_meta(fty).kind, TypeKind::Struct(_))
@@ -2752,11 +2752,168 @@ impl ProgramIndex {
                 offset: 0,
                 decl_index: i as u32,
                 is_packed,
-                default_val,
+                default_val: None,
                 default_span: f.default_span,
             });
         }
         self.compute_struct_layout(tid, fields, s.span, diags);
+    }
+
+    fn resolve_all_struct_defaults<'a>(
+        &mut self,
+        src_for: &impl Fn(FileId) -> &'a str,
+        toks: &mut Tokens,
+        ast: &mut AstArena,
+        diags: &mut DiagBag,
+    ) {
+        let n = self.types.len();
+        let mut state = vec![0u8; n];
+        for ti in 0..n {
+            if matches!(self.types[ti].kind, TypeKind::Struct(_)) {
+                self.resolve_struct_defaults_rec(
+                    TypeId(ti as u32),
+                    &mut state,
+                    src_for,
+                    toks,
+                    ast,
+                    diags,
+                );
+            }
+        }
+    }
+
+    fn ensure_type_defaults_resolved<'a>(
+        &mut self,
+        ty: TypeId,
+        state: &mut Vec<u8>,
+        src_for: &impl Fn(FileId) -> &'a str,
+        toks: &mut Tokens,
+        ast: &mut AstArena,
+        diags: &mut DiagBag,
+    ) {
+        let idx = ty.0 as usize;
+        if idx >= self.types.len() {
+            return;
+        }
+        if idx >= state.len() {
+            state.resize(self.types.len(), 0);
+        }
+        if state[idx] != 0 {
+            return;
+        }
+        match &self.types[idx].kind {
+            TypeKind::Struct(_) => {
+                self.resolve_struct_defaults_rec(ty, state, src_for, toks, ast, diags);
+                return;
+            }
+            TypeKind::Distinct { underlying, .. } => {
+                state[idx] = 1;
+                let u = *underlying;
+                self.ensure_type_defaults_resolved(u, state, src_for, toks, ast, diags);
+            }
+            TypeKind::Array { elem, .. } => {
+                state[idx] = 1;
+                let e = *elem;
+                self.ensure_type_defaults_resolved(e, state, src_for, toks, ast, diags);
+            }
+            TypeKind::Option(inner) => {
+                state[idx] = 1;
+                let i = *inner;
+                self.ensure_type_defaults_resolved(i, state, src_for, toks, ast, diags);
+            }
+            TypeKind::Result(ok, err) => {
+                state[idx] = 1;
+                let (o, e) = (*ok, *err);
+                self.ensure_type_defaults_resolved(o, state, src_for, toks, ast, diags);
+                self.ensure_type_defaults_resolved(e, state, src_for, toks, ast, diags);
+            }
+            TypeKind::Tuple(elems) => {
+                state[idx] = 1;
+                let es = elems.clone();
+                for e in es {
+                    self.ensure_type_defaults_resolved(e, state, src_for, toks, ast, diags);
+                }
+            }
+            TypeKind::Enum(em) => {
+                state[idx] = 1;
+                let payload_tys: Vec<TypeId> = em
+                    .variants
+                    .iter()
+                    .flat_map(|v| v.payload.iter().copied())
+                    .collect();
+                for pt in payload_tys {
+                    self.ensure_type_defaults_resolved(pt, state, src_for, toks, ast, diags);
+                }
+            }
+            _ => {}
+        }
+        state[idx] = 2;
+    }
+
+    fn resolve_struct_defaults_rec<'a>(
+        &mut self,
+        tid: TypeId,
+        state: &mut Vec<u8>,
+        src_for: &impl Fn(FileId) -> &'a str,
+        toks: &mut Tokens,
+        ast: &mut AstArena,
+        diags: &mut DiagBag,
+    ) {
+        let idx = tid.0 as usize;
+        if idx >= state.len() {
+            state.resize(self.types.len(), 0);
+        }
+        if idx >= state.len() || state[idx] != 0 {
+            return;
+        }
+        state[idx] = 1;
+        let (field_info, has_defaults): (Vec<(TypeId, Option<Span>)>, bool) =
+            match &self.types[idx].kind {
+                TypeKind::Struct(sm) if !sm.fields.is_empty() => {
+                    let mut has_def = false;
+                    let info = sm
+                        .fields
+                        .iter()
+                        .map(|f| {
+                            if f.default_span.is_some() {
+                                has_def = true;
+                            }
+                            (f.ty, f.default_span)
+                        })
+                        .collect();
+                    (info, has_def)
+                }
+                _ => {
+                    state[idx] = 2;
+                    return;
+                }
+            };
+        for &(fty, _) in &field_info {
+            self.ensure_type_defaults_resolved(fty, state, src_for, toks, ast, diags);
+        }
+        if has_defaults {
+            for (i, &(fty, default_span)) in field_info.iter().enumerate() {
+                let Some(sp) = default_span else {
+                    continue;
+                };
+                let full_src = src_for(sp.file);
+                let raw = &full_src[sp.start as usize..sp.end as usize];
+                let default_val = if let Some(cv) = fast_eval_simple_const(raw, fty) {
+                    Some(cv)
+                } else {
+                    ast.clear();
+                    parse_expr_span(full_src, sp, toks, ast, &mut self.interner, diags)
+                        .and_then(|eid| {
+                            eval_const_expr(self, ast, eid, Some(fty), &FxHashMap::default())
+                        })
+                        .map(|(_, cv)| cv)
+                };
+                if let TypeKind::Struct(sm) = &mut self.types[idx].kind {
+                    sm.fields[i].default_val = default_val;
+                }
+            }
+        }
+        state[idx] = 2;
     }
 
     fn scan_leading_set_params(
@@ -3314,7 +3471,7 @@ impl ProgramIndex {
         }
         for vf in &v.fields {
             let fty = self.resolve_type_ref(&vf.ty, diags);
-            if let TypeKind::Struct(_) = self.type_meta(fty).kind {
+            if !vf.is_packed && matches!(self.type_meta(fty).kind, TypeKind::Struct(_)) {
                 let mut flat = Vec::new();
                 let mut prefix = vf.path.clone();
                 self.flatten_table_columns(fty, 0, &mut prefix, &mut flat);
@@ -4099,39 +4256,30 @@ fn eval_const_expr(
     res
 }
 
-fn eval_comptime_reflection_call<I: SymInterner>(
+fn eval_comptime_reflection_for_type(
     index: &ProgramIndex,
-    interner: &I,
     ast: &AstArena,
     name: &str,
-    args: &[CallArg],
+    tid: TypeId,
+    extra_arg: Option<ExprId>,
 ) -> Option<i64> {
-    if args.is_empty() {
+    if tid == TypeId::ERROR || (tid.0 as usize) >= index.types.len() {
         return None;
     }
-    let ExprKind::Ident(sym) = ast.expr(args[0].expr).kind else {
-        return None;
-    };
-    let tid = if let Some(&t) = index.type_by_name.get(&sym) {
-        t
-    } else {
-        let tname = interner.resolve_sym(sym);
-        let p1_sym = index.interner.lookup(tname)?;
-        *index.type_by_name.get(&p1_sym)?
-    };
     let meta = index.type_meta(tid);
     match name {
-        "size_of" => Some(meta.size as i64),
-        "align_of" => Some(meta.align as i64),
-        "type_id" => Some(tid.0 as i64),
-        "simd_lanes" => index.simd_shape(tid).map(|(_, n)| n as i64),
-        "simd_registers" => index.simd_registers(tid).map(|r| r as i64),
-        "field_count" => match &meta.kind {
+        "size_of" if extra_arg.is_none() => Some(meta.size as i64),
+        "align_of" if extra_arg.is_none() => Some(meta.align as i64),
+        "type_id" if extra_arg.is_none() => Some(tid.0 as i64),
+        "simd_lanes" if extra_arg.is_none() => index.simd_shape(tid).map(|(_, n)| n as i64),
+        "simd_registers" if extra_arg.is_none() => index.simd_registers(tid).map(|r| r as i64),
+        "field_count" if extra_arg.is_none() => match &meta.kind {
             TypeKind::Struct(sm) => Some(sm.fields.len() as i64),
             _ => None,
         },
-        "field_offset" if args.len() == 2 => {
-            let ExprKind::Int(idx) = ast.expr(args[1].expr).kind else {
+        "field_offset" => {
+            let arg = extra_arg?;
+            let ExprKind::Int(idx) = ast.expr(arg).kind else {
                 return None;
             };
             match &meta.kind {
@@ -4143,7 +4291,7 @@ fn eval_comptime_reflection_call<I: SymInterner>(
                 _ => None,
             }
         }
-        "column_count" => match &meta.kind {
+        "column_count" if extra_arg.is_none() => match &meta.kind {
             TypeKind::Struct(_) => {
                 let mut prefix = Vec::new();
                 let mut cols = Vec::new();
@@ -4153,13 +4301,14 @@ fn eval_comptime_reflection_call<I: SymInterner>(
             TypeKind::Table(tm) => Some(tm.cols.len() as i64),
             _ => None,
         },
-        "variant_count" => match &meta.kind {
+        "variant_count" if extra_arg.is_none() => match &meta.kind {
             TypeKind::Enum(em) => Some(em.variants.len() as i64),
             TypeKind::Flags(fm) => Some(fm.variants.len() as i64),
             _ => None,
         },
-        "variant_value" if args.len() == 2 => {
-            let ExprKind::Int(idx) = ast.expr(args[1].expr).kind else {
+        "variant_value" => {
+            let arg = extra_arg?;
+            let ExprKind::Int(idx) = ast.expr(arg).kind else {
                 return None;
             };
             match &meta.kind {
@@ -4172,41 +4321,66 @@ fn eval_comptime_reflection_call<I: SymInterner>(
     }
 }
 
-fn eval_comptime_reflection_str<I: SymInterner>(
+fn resolve_comptime_type_arg<I: SymInterner>(
+    index: &ProgramIndex,
+    interner: &I,
+    ast: &AstArena,
+    expr: ExprId,
+) -> Option<TypeId> {
+    let ExprKind::Ident(sym) = ast.expr(expr).kind else {
+        return None;
+    };
+    if let Some(&t) = index.type_by_name.get(&sym) {
+        Some(t)
+    } else {
+        let tname = interner.resolve_sym(sym);
+        let p1_sym = index.interner.lookup(tname)?;
+        index.type_by_name.get(&p1_sym).copied()
+    }
+}
+
+fn eval_comptime_reflection_call<I: SymInterner>(
     index: &ProgramIndex,
     interner: &I,
     ast: &AstArena,
     name: &str,
     args: &[CallArg],
+) -> Option<i64> {
+    if args.is_empty() || args.len() > 2 {
+        return None;
+    }
+    let tid = resolve_comptime_type_arg(index, interner, ast, args[0].expr)?;
+    let extra = args.get(1).map(|a| a.expr);
+    eval_comptime_reflection_for_type(index, ast, name, tid, extra)
+}
+
+fn eval_comptime_reflection_str_for_type(
+    index: &ProgramIndex,
+    ast: &AstArena,
+    name: &str,
+    tid: TypeId,
+    extra_arg: Option<ExprId>,
 ) -> Option<String> {
     if !matches!(
         name,
         "type_name" | "field_name" | "variant_name" | "column_name"
-    ) || args.is_empty()
+    ) || tid == TypeId::ERROR
+        || (tid.0 as usize) >= index.types.len()
     {
         return None;
     }
-    let ExprKind::Ident(sym) = ast.expr(args[0].expr).kind else {
-        return None;
-    };
-    let tid = if let Some(&t) = index.type_by_name.get(&sym) {
-        t
-    } else {
-        let tname = interner.resolve_sym(sym);
-        let p1_sym = index.interner.lookup(tname)?;
-        *index.type_by_name.get(&p1_sym)?
-    };
     let meta = index.type_meta(tid);
     match name {
-        "type_name" if args.len() == 1 => {
+        "type_name" if extra_arg.is_none() => {
             if meta.name != SymId::INVALID {
                 Some(index.interner.resolve(meta.name).to_string())
             } else {
-                Some(interner.resolve_sym(sym).to_string())
+                Some(index.format_type(None, tid))
             }
         }
-        "field_name" if args.len() == 2 => {
-            let ExprKind::Int(idx) = ast.expr(args[1].expr).kind else {
+        "field_name" => {
+            let arg = extra_arg?;
+            let ExprKind::Int(idx) = ast.expr(arg).kind else {
                 return None;
             };
             match &meta.kind {
@@ -4218,8 +4392,9 @@ fn eval_comptime_reflection_str<I: SymInterner>(
                 _ => None,
             }
         }
-        "variant_name" if args.len() == 2 => {
-            let ExprKind::Int(idx) = ast.expr(args[1].expr).kind else {
+        "variant_name" => {
+            let arg = extra_arg?;
+            let ExprKind::Int(idx) = ast.expr(arg).kind else {
                 return None;
             };
             match &meta.kind {
@@ -4234,8 +4409,9 @@ fn eval_comptime_reflection_str<I: SymInterner>(
                 _ => None,
             }
         }
-        "column_name" if args.len() == 2 => {
-            let ExprKind::Int(idx) = ast.expr(args[1].expr).kind else {
+        "column_name" => {
+            let arg = extra_arg?;
+            let ExprKind::Int(idx) = ast.expr(arg).kind else {
                 return None;
             };
             let cols = match &meta.kind {
@@ -4904,6 +5080,7 @@ fn type_borrow_presence_rec<'a>(
     match &meta(ty).kind {
         TypeKind::Slice { is_mut, .. } if !mut_only || *is_mut => BorrowPresence::SliceOrView,
         TypeKind::View(vm) if !mut_only || vm.has_mut() => BorrowPresence::SliceOrView,
+        TypeKind::RowId(_) if !mut_only => BorrowPresence::SliceOrView,
         TypeKind::Array { elem, .. } | TypeKind::Option(elem) | TypeKind::Vec(elem) => {
             type_borrow_presence_rec(*elem, mut_only, cached, meta, visiting, depth)
         }
@@ -5271,6 +5448,7 @@ pub enum MapOp {
 pub enum RegionOp {
     Checkpoint,
     Format,
+    Alloc(TypeId),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5615,6 +5793,13 @@ pub enum ResolvedCall {
     BitIntrinsic {
         op: BitOp,
         arg_ty: TypeId,
+        ufcs_recv: Option<ExprId>,
+    },
+    /// 2D row-slice iterator `fb.rows_mut(width)` for `par loop (y, mut row) in fb.rows_mut(w):` (`conc.parloop.disjoint`).
+    RowsMut {
+        recv: ExprId,
+        elem_ty: TypeId,
+        width_expr: ExprId,
     },
     /// Bit-preserving conversion between equal-sized numeric values.
     Reinterpret,
@@ -5757,6 +5942,15 @@ pub enum GpuPtrOp {
     Add,
     AsRw,
     AsRo,
+    AtomicAdd,
+    AtomicSub,
+    AtomicMin,
+    AtomicMax,
+    AtomicAnd,
+    AtomicOr,
+    AtomicXor,
+    AtomicExchange,
+    AtomicCas,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5794,6 +5988,9 @@ pub enum GpuIntrinsicOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuTexOp {
     Sample,
+    Sample3d,
+    Sample2dArray,
+    SampleCube,
     Read,
     Write,
 }
@@ -6074,6 +6271,8 @@ pub struct TypedBody {
     pub comptime_strs: Vec<String>,
     /// Static unrolling plans for `loop field in fields_of(...):` (`refl.unroll`).
     pub fields_of_plans: Vec<FieldsOfPlan>,
+    /// Sparse list of `(StmtId, LocalId)` for `par loop (idx, x)` index variables.
+    pub par_loop_index_locals: Vec<(StmtId, LocalId)>,
     /// Sparse list of functions referenced (called or taken as fn pointers) in this body.
     pub used_fns: Vec<FnId>,
 }
@@ -6102,7 +6301,16 @@ impl TypedBody {
         self.simd_plans.clear();
         self.comptime_strs.clear();
         self.fields_of_plans.clear();
+        self.par_loop_index_locals.clear();
         self.used_fns.clear();
+    }
+
+    #[inline]
+    pub fn par_loop_index_local(&self, sid: StmtId) -> Option<LocalId> {
+        self.par_loop_index_locals
+            .iter()
+            .find(|(s, _)| *s == sid)
+            .map(|(_, lid)| *lid)
     }
 
     #[inline]
@@ -6229,6 +6437,7 @@ pub struct SemaScratch {
     tmp_bounds: Vec<(u32, u32)>,
     loop_move_buf: Vec<MoveState>,
     loop_move_marks: Vec<(usize, u32)>,
+    rowid_origins: FxHashMap<LocalId, LocalId>,
 }
 
 impl SemaScratch {
@@ -6251,6 +6460,7 @@ impl SemaScratch {
         self.tmp_bounds.clear();
         self.loop_move_buf.clear();
         self.loop_move_marks.clear();
+        self.rowid_origins.clear();
     }
 }
 
@@ -6414,6 +6624,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
         fields_of_stack: Vec::new(),
         loop_move_buf: &mut scratch.loop_move_buf,
         loop_move_marks: &mut scratch.loop_move_marks,
+        rowid_origins: &mut scratch.rowid_origins,
         diags,
     };
 
@@ -6504,6 +6715,8 @@ struct BodyChecker<'a, I: SymInterner> {
     /// Flat reusable stack of pre-loop move state snapshots for loop back-edge checks.
     loop_move_buf: &'a mut Vec<MoveState>,
     loop_move_marks: &'a mut Vec<(usize, u32)>,
+    /// Tracks which table local a `RowId[T]` (or `Option[RowId[T]]`) originated from (`data.table.rowid`).
+    rowid_origins: &'a mut FxHashMap<LocalId, LocalId>,
     diags: &'a mut DiagBag,
 }
 
@@ -6516,6 +6729,39 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
         None
+    }
+
+    fn expr_rowid_origin(&self, eid: ExprId) -> Option<LocalId> {
+        match self.ast.expr(eid).kind {
+            ExprKind::Paren(inner) => self.expr_rowid_origin(inner),
+            ExprKind::Ident(sym) => {
+                let lid = self.lookup_local(sym)?;
+                self.rowid_origins.get(&lid).copied()
+            }
+            ExprKind::Call { .. } => {
+                if let ResolvedCall::TableMethod {
+                    recv,
+                    op: TableOp::Row | TableOp::RowAssert,
+                    ..
+                } = self.out.call_targets[eid.0 as usize]
+                {
+                    self.resolve_place(recv).map(|(lid, _)| lid)
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        }
+    }
+
+    fn record_pattern_rowid_origins(&mut self, scrutinee: ExprId, before_locals: usize) {
+        if let Some(tbl_lid) = self.expr_rowid_origin(scrutinee) {
+            for i in before_locals..self.out.locals.len() {
+                if matches!(self.tmeta(self.out.locals[i].ty).kind, TypeKind::RowId(_)) {
+                    self.rowid_origins.insert(LocalId(i as u32), tbl_lid);
+                }
+            }
+        }
     }
 
     fn types_exact_eq(&self, a: TypeId, b: TypeId) -> bool {
@@ -9564,9 +9810,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let borrow_mark = self.borrows.len();
                 let annotated = ty.map(|tr| self.resolve_local_type_ref(tr));
                 let init_ty = self.check_expr(*init, annotated);
+                let is_view_init = annotated.is_some_and(|t| {
+                    matches!(self.tmeta(t).kind, TypeKind::View(_))
+                        && matches!(self.tmeta(init_ty).kind, TypeKind::Table(_) | TypeKind::View(_))
+                });
                 let is_borrow_coerce = annotated
                     .is_some_and(|t| self.is_borrow_slice_coercion(init_ty, t));
-                if is_borrow_coerce {
+                if is_view_init {
+                    // View projection borrows the table/view rather than moving it.
+                } else if is_borrow_coerce {
                     self.register_borrow_coercion(*init, init_ty, annotated.unwrap(), span);
                 } else {
                     self.consume_expr(*init);
@@ -9592,26 +9844,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if !self.tmeta(final_ty).is_copy {
                     self.has_non_copy = true;
                 }
-                // Binding a `view` over a `Table` locks the table for the lexical scope of the view.
-                if let TypeKind::View(vm) = &self.tmeta(final_ty).kind {
+                // Binding a `view` over a `Table` locks only the projected columns for the lexical scope of the view.
+                if let TypeKind::View(vm) = self.tmeta(final_ty).kind.clone() {
                     let view_mut = vm.has_mut();
-                    if let Some((tbl_lid, _)) = self.resolve_place(*init) {
-                        if matches!(
-                            self.tmeta(self.out.locals[tbl_lid.0 as usize].ty).kind,
-                            TypeKind::Table(_)
-                        ) {
-                            if view_mut && !self.out.locals[tbl_lid.0 as usize].is_mut {
+                    let init_ty = self.out.expr_types[init.0 as usize];
+                    if matches!(self.tmeta(init_ty).kind, TypeKind::Table(_)) {
+                        if let Some((tbl_lid, tbl_field)) = self.resolve_place(*init) {
+                            if view_mut && !self.place_is_mutable(*init) {
                                 self.diags.error(
                                     span,
                                     "data.view.usage",
                                     "cannot borrow immutable table into `view` with `mut` columns",
                                 );
                             }
-                            self.check_borrow_conflict(tbl_lid, FieldPath::EMPTY, view_mut, span);
-                            self.push_borrow(tbl_lid, FieldPath::EMPTY, view_mut, span);
+                            for vcol in &vm.columns {
+                                let mut fp = tbl_field;
+                                for &seg in &vcol.path {
+                                    fp = fp.push(seg);
+                                }
+                                self.check_borrow_conflict(tbl_lid, fp, vcol.is_mut, span);
+                                self.push_borrow(tbl_lid, fp, vcol.is_mut, span);
+                            }
                         }
                     }
                 }
+                let rowid_origin = self.expr_rowid_origin(*init);
                 let (slice_origin, bdepth) = if self.local_type_contains_borrow(final_ty) {
                     self.infer_slice_provenance_with_borrows(*init, borrow_mark)
                 } else {
@@ -9619,6 +9876,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     (None, 0)
                 };
                 let lid = LocalId(self.out.locals.len() as u32);
+                if let Some(tbl_lid) = rowid_origin {
+                    self.rowid_origins.insert(lid, tbl_lid);
+                }
                 self.out.locals.push(LocalInfo {
                     name: *name,
                     ty: final_ty,
@@ -9668,6 +9928,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 (None, 0)
                             };
                             let lid = LocalId(self.out.locals.len() as u32);
+                            if let Some(tbl_lid) = self.expr_rowid_origin(*value) {
+                                self.rowid_origins.insert(lid, tbl_lid);
+                            }
                             self.out.locals.push(LocalInfo {
                                 name: sym,
                                 ty: val_ty,
@@ -10609,7 +10872,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if let Some((lid, field)) = self.resolve_place(*expr) {
                     // Form 1: Lexical borrow block (`stmt.with.modes`)
                     self.check_not_moved(lid, span);
-                    if *is_mut && !self.out.locals[lid.0 as usize].is_mut {
+                    let place_ty = self.check_expr(*expr, None);
+                    if *is_mut && !self.place_is_mutable(*expr) {
                         self.diags.error(
                             span,
                             "stmt.with.modes",
@@ -10617,10 +10881,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                     self.check_borrow_conflict(lid, field, *is_mut, span);
-                    let place_ty = self.check_expr(*expr, None);
-                    if let Some(a) = alias {
-                        // Lock the original place while aliased via `with [mut] x as a:` (`stmt.with.modes`).
+                    // Lock the original place for `with [mut] x as a:` and immutable `with x:`.
+                    // For alias-less `with mut x:`, `x` itself is the exclusive handle inside the block.
+                    if alias.is_some() || !*is_mut {
                         self.push_borrow(lid, field, *is_mut, self.ast.expr(*expr).span);
+                    }
+                    if let Some(a) = alias {
                         let alid = LocalId(self.out.locals.len() as u32);
                         self.out.locals.push(LocalInfo {
                             name: *a,
@@ -10644,6 +10910,59 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.with_header_expr = Some(*expr);
                     let ret_ty = self.check_expr(*expr, None);
                     self.with_header_expr = prev_with_hdr;
+                    let mut is_valid_scoped = ret_ty == TypeId::STR
+                        || matches!(
+                        self.tmeta(ret_ty).kind,
+                        TypeKind::Slice { .. }
+                    ) || matches!(
+                        self.out.call_targets[expr.0 as usize],
+                        ResolvedCall::RegionMethod {
+                            op: RegionOp::Checkpoint,
+                            ..
+                        } | ResolvedCall::RingMethod {
+                            op: RingOp::WriteSlice | RingOp::ReadSlice,
+                            ..
+                        } | ResolvedCall::TripleMethod {
+                            op: TripleOp::Back | TripleOp::Front,
+                            ..
+                        }
+                    );
+                    if !is_valid_scoped {
+                        let mut scope_root = *expr;
+                        while let ResolvedCall::SetOverride { base_expr, .. }
+                        | ResolvedCall::SetSpreadOverride { base_expr, .. } =
+                            self.out.call_targets[scope_root.0 as usize]
+                        {
+                            scope_root = base_expr;
+                        }
+                        match self.out.call_targets[scope_root.0 as usize] {
+                            ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. }
+                                if self.index.fns[fid.0 as usize].requires_with =>
+                            {
+                                is_valid_scoped = true;
+                            }
+                            _ => {}
+                        }
+                        if !is_valid_scoped {
+                            if let ExprKind::Call { callee, .. } = self.ast.expr(scope_root).kind {
+                                if let ExprKind::Field(recv, _) = self.ast.expr(callee).kind {
+                                    let rty = self.out.expr_types[recv.0 as usize];
+                                    if let TypeKind::Struct(sm) = &self.tmeta(rty).kind {
+                                        if sm.scope_exit_fn.is_some() {
+                                            is_valid_scoped = true;
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    if !is_valid_scoped && ret_ty != TypeId::ERROR {
+                        self.diags.error(
+                            span,
+                            "stmt.with.modes",
+                            "`with` requires a borrowable place or a scoped container / `@scope_exit` call",
+                        );
+                    }
                     if let ResolvedCall::RegionMethod {
                         recv,
                         op: RegionOp::Checkpoint,
@@ -10805,24 +11124,30 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "`par simd loop` must iterate over `Table.rows`, `view.rows`, row sub-ranges, `zip(...)`, or a slice",
                     );
                 }
-                let elem_ty = match self.tmeta(iter_ty).kind {
-                    TypeKind::Slice { elem, is_mut } => {
-                        if *var_mut && !is_mut {
-                            self.diags.error(
-                                span,
-                                "conc.parloop.disjoint",
-                                "`par loop mut elem in slice` requires a `mut [T]` slice",
-                            );
+                let elem_ty = if let ResolvedCall::RowsMut { elem_ty: row_elem, .. } =
+                    self.out.call_targets[iter.0 as usize]
+                {
+                    self.intern_local_slice(row_elem, true)
+                } else {
+                    match self.tmeta(iter_ty).kind {
+                        TypeKind::Slice { elem, is_mut } => {
+                            if *var_mut && !is_mut {
+                                self.diags.error(
+                                    span,
+                                    "conc.parloop.disjoint",
+                                    "`par loop mut elem in slice` requires a `mut [T]` slice",
+                                );
+                            }
+                            elem
                         }
-                        elem
-                    }
-                    _ => {
-                        if let ExprKind::Binary(BinOp::Range, l, _) = self.ast.expr(*iter).kind {
-                            self.out.expr_types[l.0 as usize]
-                        } else if is_table_rows {
-                            TypeId::U32
-                        } else {
-                            TypeId::I32
+                        _ => {
+                            if let ExprKind::Binary(BinOp::Range, l, _) = self.ast.expr(*iter).kind {
+                                self.out.expr_types[l.0 as usize]
+                            } else if is_table_rows {
+                                TypeId::U32
+                            } else {
+                                TypeId::I32
+                            }
                         }
                     }
                 };
@@ -10871,6 +11196,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                 }
+                if *is_simd && !collect_locals.is_empty() {
+                    self.diags.error(
+                        span,
+                        "conc.parloop.collect",
+                        "`with collect(...)` is not supported on `par simd loop`; use `par loop` instead",
+                    );
+                }
                 let outer_local_limit = self.out.locals.len() as u32;
                 self.scope_depth += 1;
                 let mark = self.scopes.len();
@@ -10889,6 +11221,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         span,
                     });
                     self.move_states.push(MoveState::Live);
+                    self.out.par_loop_index_locals.push((sid, ilid));
                     self.scopes.push((*iv, ilid));
                 }
                 let vlid = LocalId(self.out.locals.len() as u32);
@@ -11521,7 +11854,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     | ResolvedCall::VecMethod { recv, .. }
                     | ResolvedCall::StringMethod { recv, .. }
                     | ResolvedCall::RegionMethod { recv, .. }
-                    | ResolvedCall::SliceMethod { recv, .. } => self.infer_slice_provenance(recv),
+                    | ResolvedCall::SliceMethod { recv, .. }
+                    | ResolvedCall::TableMethod {
+                        recv,
+                        op: TableOp::Row | TableOp::RowAssert,
+                        ..
+                    } => self.infer_slice_provenance(recv),
+                    ResolvedCall::TableColAsSlice { col_expr, .. } => {
+                        self.infer_slice_provenance(col_expr)
+                    }
                     ResolvedCall::OptionSome(_)
                     | ResolvedCall::ResultOk(_)
                     | ResolvedCall::ResultErr(_) => arg_list.first().map_or((Some(0), 0), |a| {
@@ -12160,6 +12501,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                             "data.table.rowid",
                                             "`RowId[T]` row type does not match this table",
                                         );
+                                    } else if let Some(origin_tbl) = self.expr_rowid_origin(*idx)
+                                        && let Some((cur_tbl, _)) = self.resolve_place(tbl_base)
+                                        && origin_tbl != cur_tbl
+                                    {
+                                        self.diags.error(
+                                            span,
+                                            "data.table.rowid",
+                                            "`RowId[T]` belongs to a different table binding",
+                                        );
                                     }
                                 }
                             } else if !it.is_int() && it != TypeId::ERROR {
@@ -12525,7 +12875,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let sprov = self.infer_slice_provenance(*scrutinee);
                 self.scope_depth += 1;
                 let mark = self.scopes.len();
+                let before = self.out.locals.len();
                 self.bind_pattern(*pat, sty, self.resolve_place(*scrutinee).is_some(), sprov);
+                self.record_pattern_rowid_origins(*scrutinee, before);
                 self.scopes.truncate(mark);
                 self.scope_depth -= 1;
                 TypeId::BOOL
@@ -13844,6 +14196,55 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
             }
+            if mname == "alloc" {
+                let rty = self.check_expr(recv, None);
+                if rty == TypeId::REGION {
+                    let elem_ty = match self.ast.expr(n_expr).kind {
+                        ExprKind::Ident(sym) => self
+                            .index
+                            .resolve_type_in_file(self.sig.header_span.file, sym)
+                            .unwrap_or(TypeId::ERROR),
+                        _ => TypeId::ERROR,
+                    };
+                    if elem_ty == TypeId::ERROR {
+                        self.diags.error(
+                            span,
+                            "mem.region.no-escape",
+                            "`Region.alloc[T](len)` requires a valid element type `T`",
+                        );
+                        return TypeId::ERROR;
+                    }
+                    if !self.tmeta(elem_ty).is_copy
+                        || self.index.find_unzeroable_type(elem_ty).is_some()
+                    {
+                        self.diags.error(
+                            span,
+                            "mem.region.no-escape",
+                            "`Region.alloc[T](len)` requires a zero-initializable `Copy` element type `T`",
+                        );
+                    }
+                    let call = ResolvedCall::RegionMethod {
+                        recv,
+                        op: RegionOp::Alloc(elem_ty),
+                    };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    if let Some((lid, field)) = self.resolve_place(recv) {
+                        self.check_borrow_conflict(lid, field, false, span);
+                        self.push_borrow(lid, field, false, span);
+                    }
+                    if self.check_builtin_arity(span, rty, "alloc", 1, arg_list.len(), call) {
+                        let lt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        if !lt.is_int() && lt != TypeId::ERROR {
+                            self.diags.error(
+                                arg_list[0].span,
+                                "mem.region.no-escape",
+                                "`Region.alloc[T](len)` expects an integer element count",
+                            );
+                        }
+                    }
+                    return self.intern_local_slice(elem_ty, true);
+                }
+            }
             if matches!(mname, "blocks" | "blocks_mut" | "strided_blocks" | "strided_blocks_mut") {
                 let is_mut = mname.ends_with("_mut");
                 let is_strided = mname.starts_with("strided_");
@@ -14255,6 +14656,34 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
                         recv: base,
                         op: GpuTexOp::Sample,
+                    };
+                    return self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR);
+                }
+                if rname == "Tex3d" && mname == "sample" && arg_list.len() == 2 {
+                    self.check_expr(arg_list[0].expr, None);
+                    self.check_expr(arg_list[1].expr, None);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
+                        recv: base,
+                        op: GpuTexOp::Sample3d,
+                    };
+                    return self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR);
+                }
+                if rname == "Tex2dArray" && mname == "sample" && arg_list.len() == 3 {
+                    self.check_expr(arg_list[0].expr, None);
+                    self.check_expr(arg_list[1].expr, None);
+                    self.check_expr(arg_list[2].expr, Some(TypeId::U32));
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
+                        recv: base,
+                        op: GpuTexOp::Sample2dArray,
+                    };
+                    return self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR);
+                }
+                if rname == "TexCube" && mname == "sample" && arg_list.len() == 2 {
+                    self.check_expr(arg_list[0].expr, None);
+                    self.check_expr(arg_list[1].expr, None);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
+                        recv: base,
+                        op: GpuTexOp::SampleCube,
                     };
                     return self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR);
                 }
@@ -14705,6 +15134,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "clear", 0, arg_list.len(), call);
                             return TypeId::VOID;
+                        }
+                        "rows_mut" => {
+                            if let Some((lid, _)) = self.resolve_place(base) {
+                                if !self.out.locals[lid.0 as usize].is_mut {
+                                    self.diags.error(
+                                        span,
+                                        "conc.parloop.disjoint",
+                                        "`Vec.rows_mut(width)` requires a `mut` binding",
+                                    );
+                                }
+                            }
+                            return self.check_rows_mut(eid, base, elem_ty, &arg_list, span);
                         }
                         "reserve" => {
                             let call = ResolvedCall::VecMethod {
@@ -15377,6 +15818,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let s = self.intern_local_slice(elem, is_mut);
                         return self.intern_local_type(TypeKind::Tuple(vec![s, s]), 32, 8, !is_mut);
                     }
+                    "rows_mut" => {
+                        if !is_mut {
+                            self.diags.error(
+                                span,
+                                "conc.parloop.disjoint",
+                                "`rows_mut(width)` requires a `mut [T]` slice",
+                            );
+                        }
+                        return self.check_rows_mut(eid, base, elem, &arg_list, span);
+                    }
                     "index_of" => {
                         let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::IndexOf };
                         self.out.call_targets[eid.0 as usize] = call;
@@ -15501,6 +15952,55 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, "as_ro", 0, arg_list.len(), call);
                         return self.intern_local_gpu_ptr(elem, false);
+                    }
+                    "atomic_add"
+                    | "atomic_sub"
+                    | "atomic_min"
+                    | "atomic_max"
+                    | "atomic_and"
+                    | "atomic_or"
+                    | "atomic_xor"
+                    | "atomic_exchange"
+                    | "atomic_cas"
+                        if is_rw =>
+                    {
+                        let op = match mname {
+                            "atomic_add" => GpuPtrOp::AtomicAdd,
+                            "atomic_sub" => GpuPtrOp::AtomicSub,
+                            "atomic_min" => GpuPtrOp::AtomicMin,
+                            "atomic_max" => GpuPtrOp::AtomicMax,
+                            "atomic_and" => GpuPtrOp::AtomicAnd,
+                            "atomic_or" => GpuPtrOp::AtomicOr,
+                            "atomic_xor" => GpuPtrOp::AtomicXor,
+                            "atomic_exchange" => GpuPtrOp::AtomicExchange,
+                            "atomic_cas" => GpuPtrOp::AtomicCas,
+                            _ => unreachable!(),
+                        };
+                        if self.sig.gpu_stage.is_none() {
+                            self.diags.error(
+                                span,
+                                "gpu.types.ptrs",
+                                "GPU device atomics can only be called inside `@gpu` functions",
+                            );
+                        }
+                        if elem != TypeId::U32 && elem != TypeId::I32 && elem != TypeId::ERROR {
+                            self.diags.error(
+                                span,
+                                "gpu.types.ptrs",
+                                "GPU device atomics require `GpuRw[u32]` or `GpuRw[i32]`",
+                            );
+                        }
+                        let call = ResolvedCall::GpuPtrMethod { recv: base, elem_ty: elem, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        let expected_args = if op == GpuPtrOp::AtomicCas { 3 } else { 2 };
+                        if self.check_builtin_arity(span, recv_ty, mname, expected_args, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            self.check_expr(arg_list[1].expr, Some(elem));
+                            if op == GpuPtrOp::AtomicCas {
+                                self.check_expr(arg_list[2].expr, Some(elem));
+                            }
+                        }
+                        return elem;
                     }
                     _ => {}
                 },
@@ -16172,7 +16672,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     if self.track_accesses {
                         if let Some((lid, fpath)) = self.resolve_place(base) {
-                            let wm = if matches!(mname, "count" | "get") {
+                            let wm = if matches!(mname, "count" | "get" | "row" | "row_assert") {
                                 0
                             } else {
                                 u64::MAX
@@ -16273,6 +16773,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "row" => {
                             let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Row };
                             self.out.call_targets[eid.0 as usize] = call;
+                            if let Some((lid, field)) = self.resolve_place(base) {
+                                self.check_borrow_conflict(lid, field, false, span);
+                                self.push_borrow(lid, field, false, span);
+                            }
                             if self.check_builtin_arity(span, recv_ty, "row", 1, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
                                 if !it.is_int() && it != TypeId::ERROR {
@@ -16285,6 +16789,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         "row_assert" => {
                             let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::RowAssert };
                             self.out.call_targets[eid.0 as usize] = call;
+                            if let Some((lid, field)) = self.resolve_place(base) {
+                                self.check_borrow_conflict(lid, field, false, span);
+                                self.push_borrow(lid, field, false, span);
+                            }
                             if self.check_builtin_arity(span, recv_ty, "row_assert", 1, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
                                 if !it.is_int() && it != TypeId::ERROR {
@@ -16723,7 +17231,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     _ => {}
                 },
                 TypeKind::Task(inner) => {
-                    if matches!(mname, "join" | "await") {
+                    if mname == "join" {
                         let call = ResolvedCall::TaskJoin(base);
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
@@ -16836,6 +17344,42 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 };
                 return res_ty;
             }
+            // UFCS bit-scan / popcount intrinsics (`x.ctz()`, `x.clz()`, `x.popcnt()`)
+            if let Some(bit_op) = match mname {
+                "ctz" => Some(BitOp::Ctz),
+                "clz" => Some(BitOp::Clz),
+                "popcnt" => Some(BitOp::Popcnt),
+                _ => None,
+            } {
+                if !arg_list.is_empty() {
+                    self.diags.error(
+                        span,
+                        "expr.call",
+                        format!("`.{mname}()` expects 0 arguments"),
+                    );
+                }
+                let base_ty = self.index.peel_distinct(recv_ty);
+                if recv_ty != TypeId::ERROR && !base_ty.is_int() {
+                    self.diags.error(
+                        span,
+                        "expr.call",
+                        format!("`.{mname}()` requires an integer receiver"),
+                    );
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::BitIntrinsic {
+                    op: bit_op,
+                    arg_ty: base_ty,
+                    ufcs_recv: Some(base),
+                };
+                return TypeId::U32;
+            }
+            // UFCS compile-time reflection intrinsics (`val.size_of()`, `val.field_name(0)`, etc.)
+            if arg_list.len() <= 1 {
+                let extra = arg_list.first().map(|a| a.expr);
+                if let Some(rty) = self.try_emit_comptime_reflection(eid, mname, recv_ty, extra) {
+                    return rty;
+                }
+            }
             if let TypeKind::Struct(sm) = &self.tmeta(recv_ty).kind {
                 if let Some((offset, field_ty)) = sm
                     .fields
@@ -16939,22 +17483,39 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::Noop;
                 return TypeId::VOID;
             }
-            // Comptime reflection intrinsics (`refl.comptime`)
-            if let Some(val) = self.try_comptime_reflection(name, &arg_list) {
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeInt(val);
-                return if matches!(name, "type_id" | "simd_lanes" | "simd_registers") {
-                    TypeId::U32
-                } else {
-                    TypeId::U64
-                };
-            }
-            if let Some(s) =
-                eval_comptime_reflection_str(self.index, self.interner, self.ast, name, &arg_list)
+            // Comptime reflection intrinsics (`refl.comptime` — supports both type names and value expressions)
+            if matches!(
+                name,
+                "size_of"
+                    | "align_of"
+                    | "type_id"
+                    | "simd_lanes"
+                    | "simd_registers"
+                    | "field_count"
+                    | "field_offset"
+                    | "column_count"
+                    | "variant_count"
+                    | "variant_value"
+                    | "type_name"
+                    | "field_name"
+                    | "variant_name"
+                    | "column_name"
+            ) && !arg_list.is_empty()
+                && arg_list.len() <= 2
             {
-                let idx = self.out.comptime_strs.len() as u32;
-                self.out.comptime_strs.push(s);
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeStr(idx);
-                return TypeId::STR;
+                let extra = arg_list.get(1).map(|a| a.expr);
+                if let Some(tid) =
+                    resolve_comptime_type_arg(self.index, self.interner, self.ast, arg_list[0].expr)
+                {
+                    if let Some(rty) = self.try_emit_comptime_reflection(eid, name, tid, extra) {
+                        return rty;
+                    }
+                }
+                // Fall back to reflecting on the type of a value expression (`size_of(x)`).
+                let vty = self.check_expr(arg_list[0].expr, None);
+                if let Some(rty) = self.try_emit_comptime_reflection(eid, name, vty, extra) {
+                    return rty;
+                }
             }
             // Built-in I/O & Debug (`builtins.io`)
             if name == "zip" {
@@ -17316,6 +17877,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::BitIntrinsic {
                     op: bit_op,
                     arg_ty: base_ty,
+                    ufcs_recv: None,
                 };
                 return TypeId::U32;
             }
@@ -18309,7 +18871,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             self.call_borrow_indices.truncate(cbi_mark);
             for &pidx in &target_sig.origin_params {
                 let i = pidx as usize;
-                let Some(p) = target_sig.params.get(i) else {
+                let Some(_p) = target_sig.params.get(i) else {
                     continue;
                 };
                 if i >= args.len() + n_recv {
@@ -18323,16 +18885,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     (a.expr, a.span)
                 };
                 let at = self.out.expr_types[aexpr.0 as usize];
-                if self.type_owns_buffer(at) {
+                let ret_is_mut = type_borrow_presence_with(
+                    target_sig.ret_ty,
+                    true,
+                    &self.index.borrow_presence,
+                    &|t| self.tmeta(t),
+                ) != BorrowPresence::None;
+                let is_borrow_origin = self.type_owns_buffer(at)
+                    || matches!(
+                        self.tmeta(at).kind,
+                        TypeKind::Slice { .. } | TypeKind::View(_)
+                    );
+                if is_borrow_origin {
                     if let Some((lid, field)) = self.resolve_place(aexpr) {
-                        let origin_is_mut = p.mode == ParamMode::Mut
-                            || matches!(
-                                self.tmeta(p.ty).kind,
-                                TypeKind::Slice { is_mut: true, .. }
-                            )
-                            || matches!(&self.tmeta(p.ty).kind, TypeKind::View(vm) if vm.has_mut());
-                        self.push_borrow(lid, field, origin_is_mut, aspan);
-                    } else if !matches!(self.infer_slice_provenance(aexpr), (Some(0), 0))
+                        self.push_borrow(lid, field, ret_is_mut, aspan);
+                    } else if self.type_owns_buffer(at)
+                        && !matches!(self.infer_slice_provenance(aexpr), (Some(0), 0))
                         && !matches!(
                             self.tmeta(at).kind,
                             TypeKind::Slice { .. } | TypeKind::View(_)
@@ -18361,8 +18929,65 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         target_sig.ret_ty
     }
 
-    fn try_comptime_reflection(&self, name: &str, args: &[CallArg]) -> Option<i64> {
-        eval_comptime_reflection_call(self.index, self.interner, self.ast, name, args)
+    fn check_rows_mut(
+        &mut self,
+        eid: ExprId,
+        base: ExprId,
+        elem_ty: TypeId,
+        arg_list: &[CallArg],
+        span: Span,
+    ) -> TypeId {
+        if arg_list.len() != 1 {
+            self.diags.error(
+                span,
+                "conc.parloop.disjoint",
+                "`rows_mut(width)` expects exactly 1 integer width argument",
+            );
+            return self.intern_local_slice(elem_ty, true);
+        }
+        let wt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+        if !wt.is_int() && wt != TypeId::ERROR {
+            self.diags.error(
+                arg_list[0].span,
+                "conc.parloop.disjoint",
+                "`rows_mut(width)` width must be an integer",
+            );
+        }
+        self.out.call_targets[eid.0 as usize] = ResolvedCall::RowsMut {
+            recv: base,
+            elem_ty,
+            width_expr: arg_list[0].expr,
+        };
+        self.intern_local_slice(elem_ty, true)
+    }
+
+    fn try_emit_comptime_reflection(
+        &mut self,
+        eid: ExprId,
+        name: &str,
+        tid: TypeId,
+        extra: Option<ExprId>,
+    ) -> Option<TypeId> {
+        if let Some(val) = eval_comptime_reflection_for_type(self.index, self.ast, name, tid, extra)
+        {
+            self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeInt(val);
+            return Some(
+                if matches!(name, "type_id" | "simd_lanes" | "simd_registers") {
+                    TypeId::U32
+                } else {
+                    TypeId::U64
+                },
+            );
+        }
+        if let Some(s) =
+            eval_comptime_reflection_str_for_type(self.index, self.ast, name, tid, extra)
+        {
+            let idx = self.out.comptime_strs.len() as u32;
+            self.out.comptime_strs.push(s);
+            self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeStr(idx);
+            return Some(TypeId::STR);
+        }
+        None
     }
 
     fn check_error_prop(
@@ -18387,7 +19012,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     self.ast.expr(ov).span,
                                     "expr.error.propagate",
                                     format!(
-                                        "`or_return` override error type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                        "`or return` override error type mismatch: expected `{exp_s}`, found `{got_s}`"
                                     ),
                                 );
                             }
@@ -18397,7 +19022,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.diags.error(
                                 span,
                                 "expr.error.propagate",
-                                "`Option` `or_return err` bridging requires an enclosing function returning `Result[T, E]`",
+                                "`Option` `or return err` bridging requires an enclosing function returning `Result[T, E]`",
                             );
                         }
                     }
@@ -18407,7 +19032,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.diags.error(
                         span,
                         "expr.error.propagate",
-                        "propagating `Option[T]` with `?` or bare `or_return` requires an enclosing function returning `Option[U]` (use `or_return err` to bridge to `Result`)",
+                        "propagating `Option[T]` with `?` requires an enclosing function returning `Option[U]` (use `or return Result.Err(err)` to bridge to `Result`)",
                     );
                 }
                 ok
@@ -18424,7 +19049,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     self.ast.expr(ov).span,
                                     "expr.error.propagate",
                                     format!(
-                                        "`or_return` override error type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                        "`or return` override error type mismatch: expected `{exp_s}`, found `{got_s}`"
                                     ),
                                 );
                             }
@@ -18434,7 +19059,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.diags.error(
                                 span,
                                 "expr.error.propagate",
-                                "`or_return err` requires an enclosing function returning `Result[T, E]`",
+                                "`or return err` requires an enclosing function returning `Result[T, E]`",
                             );
                         }
                     }
@@ -18453,7 +19078,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     )
                                     .with_rule("expr.error.propagate")
                                     .with_primary_label(format!("expected `{exp_s}`, found `{got_s}`"))
-                                    .with_help("use `or_return override_err` to convert the error type"),
+                                    .with_help("use `or return Result.Err(override_err)` to convert the error type"),
                                 );
                             }
                         }
@@ -18477,7 +19102,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.diags.error(
                         span,
                         "expr.error.propagate",
-                        "`?` / `or_return` requires an `Option[T]` or `Result[T, E]` operand",
+                        "`?` requires an `Option[T]` or `Result[T, E]` operand",
                     );
                 }
                 TypeId::ERROR
@@ -18500,7 +19125,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let sty = self.check_expr(*scrutinee, None);
                 let sprov = self.infer_slice_provenance(*scrutinee);
+                let before = self.out.locals.len();
                 self.bind_pattern(*pat, sty, self.resolve_place(*scrutinee).is_some(), sprov);
+                self.record_pattern_rowid_origins(*scrutinee, before);
                 TypeId::BOOL
             }
             ExprKind::Binary(BinOp::And, lhs, rhs) => {
@@ -18634,6 +19261,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             et
         } else if et.can_widen_to(tt) {
             tt
+        } else if tt != TypeId::VOID
+            && et != TypeId::VOID
+            && tt != TypeId::ERROR
+            && et != TypeId::ERROR
+        {
+            let ts = self.fmt_ty(tt);
+            let es = self.fmt_ty(et);
+            self.diags.error(
+                self.ast.expr(cond).span,
+                "expr.control.value",
+                format!("`if` and `else` branches have incompatible types: `{ts}` vs `{es}`"),
+            );
+            TypeId::ERROR
         } else {
             TypeId::VOID
         };
@@ -18755,7 +19395,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             self.scope_depth += 1;
             let mark = self.scopes.len();
+            let before = self.out.locals.len();
             self.bind_pattern(arm.pat, sty, !consumes_scrutinee && scrutinee_is_place, sprov);
+            self.record_pattern_rowid_origins(scrutinee, before);
             if let Some(g) = arm.guard {
                 self.check_expr(g, Some(TypeId::BOOL));
             } else {
@@ -18774,6 +19416,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             if result_ty.is_none() && aty != TypeId::NEVER && aty != TypeId::ERROR {
                 result_ty = Some(aty);
+            } else if let Some(prev) = result_ty
+                && prev != TypeId::VOID
+                && prev != TypeId::ERROR
+                && aty != TypeId::NEVER
+                && aty != TypeId::ERROR
+            {
+                if self.types_compatible(aty, prev) || self.is_borrow_slice_coercion(aty, prev) {
+                    // compatible with existing result type
+                } else if expected.is_none()
+                    && (prev.can_widen_to(aty) || self.is_borrow_slice_coercion(prev, aty))
+                {
+                    result_ty = Some(aty);
+                } else if aty != TypeId::VOID || expected.is_some() {
+                    let ps = self.fmt_ty(prev);
+                    let as_ = self.fmt_ty(aty);
+                    self.diags.error(
+                        self.ast.pat(arm.pat).span,
+                        "expr.control.value",
+                        format!("`match` arm type mismatch: expected `{ps}`, found `{as_}`"),
+                    );
+                }
             }
             if aty != TypeId::NEVER {
                 if let Some(ref saved) = saved_moves {

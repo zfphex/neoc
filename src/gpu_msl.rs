@@ -60,6 +60,7 @@ pub(crate) struct ShaderUsage {
     pub(crate) uses_group_id: bool,
     pub(crate) uses_local_id: bool,
     pub(crate) uses_bindless: bool,
+    pub(crate) uses_atomic_cas: bool,
     pub(crate) helpers: Vec<FnId>,
     pub(crate) structs: Vec<TypeId>,
     pub(crate) slices: Vec<(TypeId, bool)>,
@@ -75,6 +76,7 @@ impl ShaderUsage {
         self.uses_group_id = false;
         self.uses_local_id = false;
         self.uses_bindless = false;
+        self.uses_atomic_cas = false;
         self.helpers.clear();
         self.structs.clear();
         self.slices.clear();
@@ -400,6 +402,12 @@ fn collect_fn_usage(
                 ResolvedCall::GpuTexMethod { .. } => {
                     usage.uses_bindless = true;
                 }
+                ResolvedCall::GpuPtrMethod {
+                    op: GpuPtrOp::AtomicCas,
+                    ..
+                } => {
+                    usage.uses_atomic_cas = true;
+                }
                 ResolvedCall::DirectFn(callee) | ResolvedCall::UfcsFn { fid: callee, .. } => {
                     if !usage.helpers.contains(&callee) {
                         collect_fn_usage(
@@ -533,6 +541,19 @@ fn emit_entry_msl(
     };
 
     out.push_str("#include <metal_stdlib>\nusing namespace metal;\n\n");
+
+    if usage.uses_atomic_cas {
+        out.push_str(
+            "inline uint _noapi_cas_u32(device uint* p, uint expected, uint desired) {\n\
+                 atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_uint*>(p), &expected, desired, memory_order_relaxed, memory_order_relaxed);\n\
+                 return expected;\n\
+             }\n\
+             inline int _noapi_cas_i32(device int* p, int expected, int desired) {\n\
+                 atomic_compare_exchange_weak_explicit(reinterpret_cast<device atomic_int*>(p), &expected, desired, memory_order_relaxed, memory_order_relaxed);\n\
+                 return expected;\n\
+             }\n\n",
+        );
+    }
 
     if usage.uses_bindless {
         out.push_str(
@@ -798,6 +819,14 @@ impl<'a> BodyEmitter<'a> {
                 self.out.push_str(op_s);
                 self.emit_expr(*value);
                 self.out.push_str(";\n");
+            }
+            StmtKind::MultiAssign { values, .. } => {
+                for &ve in &self.cf.ast.expr_ids[values.as_usize()] {
+                    self.write_indent();
+                    self.out.push_str("(void)(");
+                    self.emit_expr(ve);
+                    self.out.push_str(");\n");
+                }
             }
             StmtKind::Expr(e) => {
                 if let ExprKind::If {
@@ -1166,7 +1195,7 @@ impl<'a> BodyEmitter<'a> {
                     self.out.push_str(").len}");
                 }
             },
-            ResolvedCall::GpuPtrMethod { recv, op, .. } => match op {
+            ResolvedCall::GpuPtrMethod { recv, elem_ty, op } => match op {
                 GpuPtrOp::Addr => {
                     self.out.push_str("reinterpret_cast<ulong>(");
                     self.emit_expr(recv);
@@ -1190,11 +1219,87 @@ impl<'a> BodyEmitter<'a> {
                     self.emit_expr(recv);
                     self.out.push(')');
                 }
+                GpuPtrOp::AtomicCas => {
+                    let helper = if elem_ty == TypeId::I32 { "_noapi_cas_i32" } else { "_noapi_cas_u32" };
+                    self.out.push_str(helper);
+                    self.out.push_str("((");
+                    self.emit_expr(recv);
+                    self.out.push_str(") + (");
+                    self.emit_expr(self.cf.ast.call_args[astart].expr);
+                    self.out.push_str("), ");
+                    self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
+                    self.out.push_str(", ");
+                    self.emit_expr(self.cf.ast.call_args[astart + 2].expr);
+                    self.out.push(')');
+                }
+                GpuPtrOp::AtomicAdd
+                | GpuPtrOp::AtomicSub
+                | GpuPtrOp::AtomicMin
+                | GpuPtrOp::AtomicMax
+                | GpuPtrOp::AtomicAnd
+                | GpuPtrOp::AtomicOr
+                | GpuPtrOp::AtomicXor
+                | GpuPtrOp::AtomicExchange => {
+                    let fname = match op {
+                        GpuPtrOp::AtomicAdd => "atomic_fetch_add_explicit",
+                        GpuPtrOp::AtomicSub => "atomic_fetch_sub_explicit",
+                        GpuPtrOp::AtomicMin => "atomic_fetch_min_explicit",
+                        GpuPtrOp::AtomicMax => "atomic_fetch_max_explicit",
+                        GpuPtrOp::AtomicAnd => "atomic_fetch_and_explicit",
+                        GpuPtrOp::AtomicOr => "atomic_fetch_or_explicit",
+                        GpuPtrOp::AtomicXor => "atomic_fetch_xor_explicit",
+                        GpuPtrOp::AtomicExchange => "atomic_exchange_explicit",
+                        _ => unreachable!(),
+                    };
+                    let aty = if elem_ty == TypeId::I32 { "device atomic_int*" } else { "device atomic_uint*" };
+                    let _ = write!(self.out, "{fname}(reinterpret_cast<{aty}>((");
+                    self.emit_expr(recv);
+                    self.out.push_str(") + (");
+                    self.emit_expr(self.cf.ast.call_args[astart].expr);
+                    self.out.push_str(")), ");
+                    self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
+                    self.out.push_str(", memory_order_relaxed)");
+                }
             },
             ResolvedCall::GpuTexMethod { recv, op } => match op {
                 GpuTexOp::Sample => {
                     self.out
                         .push_str("_noapi_get<texture2d<float>>(_noapi_res, ");
+                    self.emit_expr(recv);
+                    self.out
+                        .push_str(").sample(_noapi_get<sampler>(_noapi_res, ");
+                    self.emit_expr(self.cf.ast.call_args[astart].expr);
+                    self.out.push_str("), ");
+                    self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
+                    self.out.push(')');
+                }
+                GpuTexOp::Sample3d => {
+                    self.out
+                        .push_str("_noapi_get<texture3d<float>>(_noapi_res, ");
+                    self.emit_expr(recv);
+                    self.out
+                        .push_str(").sample(_noapi_get<sampler>(_noapi_res, ");
+                    self.emit_expr(self.cf.ast.call_args[astart].expr);
+                    self.out.push_str("), ");
+                    self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
+                    self.out.push(')');
+                }
+                GpuTexOp::Sample2dArray => {
+                    self.out
+                        .push_str("_noapi_get<texture2d_array<float>>(_noapi_res, ");
+                    self.emit_expr(recv);
+                    self.out
+                        .push_str(").sample(_noapi_get<sampler>(_noapi_res, ");
+                    self.emit_expr(self.cf.ast.call_args[astart].expr);
+                    self.out.push_str("), ");
+                    self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
+                    self.out.push_str(", ");
+                    self.emit_expr(self.cf.ast.call_args[astart + 2].expr);
+                    self.out.push(')');
+                }
+                GpuTexOp::SampleCube => {
+                    self.out
+                        .push_str("_noapi_get<texturecube<float>>(_noapi_res, ");
                     self.emit_expr(recv);
                     self.out
                         .push_str(").sample(_noapi_get<sampler>(_noapi_res, ");

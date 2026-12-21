@@ -827,3 +827,78 @@ fn main() -> i32:
     assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 42);
     let _ = std::fs::remove_dir_all(&tmp);
 }
+
+#[test]
+fn test_ch10_gpu_atomics_static_samplers_and_tex_dims() {
+    let src = r#"
+use gpu
+use math
+
+@repr(c)
+struct AtomicRoot:
+    counters: GpuRw[u32]
+    count: u32
+
+@gpu(compute, 64, 1, 1)
+fn atomic_sum_kernel(r: Gpu[AtomicRoot]):
+    i = gpu.thread_id().x
+    if i < r.count:
+        _ = r.counters.atomic_add(0, 1)
+        _ = r.counters.atomic_max(1, i)
+
+@repr(c)
+struct TexRoot:
+    t3d: Tex3d
+    tarr: Tex2dArray
+    tcube: TexCube
+    samp: SamplerId
+    out: GpuRw[f32x4]
+
+@gpu(compute, 1, 1, 1)
+fn tex_dims_kernel(r: Gpu[TexRoot]):
+    c0 = r.t3d.sample(r.samp, f32x3(0.5, 0.5, 0.5))
+    c1 = r.tarr.sample(r.samp, f32x2(0.5, 0.5), 0)
+    c2 = r.tcube.sample(r.samp, f32x3(0.0, 1.0, 0.0))
+    r.out[0] = c0 + c1 + c2
+
+fn main() -> i32:
+    # Verify static SamplerId constants & helper + DrawState enum
+    if (SAMPLER_LINEAR_CLAMP as u32) != 0 || (SAMPLER_NEAREST_MIRROR as u32) != 11:
+        return 1
+    if (static_sampler_id(true, true, 2) as u32) != 11:
+        return 2
+    if (DrawState.Opaque as u64) != DRAW_OPAQUE || (DrawState.DepthWrite as u64) != DRAW_DEPTH_WRITE:
+        return 3
+
+    mut g = gpu_create()
+    if g.handle == (0 as Ptr[u8]):
+        return 0
+    cs = g.shader(atomic_sum_kernel)
+    _ = prewarm_compute(g, cs)
+    mut init_vals = Vec[u32]()
+    init_vals.push(0)
+    init_vals.push(0)
+    buf = GpuBuffer[u32](g, init_vals[..])
+    root = AtomicRoot(buf.ptr_rw(), 128)
+    with g.submit_scope():
+        g.dispatch(cs, as_bytes(root), 128, 1, 1)
+    wait_last(g)
+    res = buf.read()
+    buf.free(g)
+    gpu_destroy(g)
+    if res[0] != 128 || res[1] != 127:
+        return 4
+    return 0
+"#;
+    let tmp = std::env::temp_dir().join("neoc_ch10_gpu_atomics.neo");
+    std::fs::write(&tmp, src).unwrap();
+    let opts = CompileOptions {
+        profile: CompileProfile::Native,
+        ..CompileOptions::default()
+    };
+    let prog = compile_file(&tmp, opts).unwrap_or_else(|e| panic!("compile failed:\n{}", e.render()));
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(prog.index.gpu_shaders.len(), 2);
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
+    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 0);
+}

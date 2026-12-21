@@ -14,11 +14,14 @@ layout trees, and zero UI-specific compiler intrinsics.
   - No widget IDs or cross-frame widget tables are retained.
   - Every container (`with ui.flow_down()...:`, `flow_right`, `flow_up`, `flow_left`, `place_*`,
     `scroll`, `clipped`) pushes a lightweight `Frame` onto a fixed-depth stack and pops it via
-    `@scope_exit(pop)`, backpatching container background bounds on scope exit.
+    `@scope_exit(ui_pop)`, backpatching container background bounds on scope exit.
   - Every leaf primitive (`ui.rect()`, `ui.text(...)`, `ui.circle()`) resolves its final screen
     `Rect`, performs clipped hit-testing, and emits homogeneous SoA draw commands (`Table[RectCmd]`,
-    `Table[CircleCmd]`, `Table[TriCmd]`, `Table[TextRunCmd]`) immediately, returning a `State`
-    value (`hovered`, `clicked`, `double_clicked`, `down`, `released`, `bounds`, `inner`).
+    `Table[CircleCmd]`, `Table[TriCmd]`, `Table[TextRunCmd]`, plus `grads: Vec[GradCmd]`)
+    immediately, returning a `State` value (`hovered`, `clicked`, `double_clicked`, `down`,
+    `released`, `bounds`, `inner`). Immediate paint helpers (`paint_rect`, `paint_rect_f`,
+    `paint_circle`, `paint_circle_at`, `paint_triangle`, `paint_text`, `paint_gradient`) and
+    frame animation helpers (`animate_f32`, `animate_i32`) are also provided.
     `clicked` is the single-frame press edge matching `ui.mouse_pressed`; `down` tracks the
     held button matching `ui.mouse_down`.
   - `ui.text_input(buf, focused, placeholder)` supports caret navigation (`Left`/`Right`/`Home`/`End`,
@@ -44,10 +47,11 @@ layout trees, and zero UI-specific compiler intrinsics.
 ]
 
 #rule("ui.scroll.virtual")[
-  Scroll state (`Scroll`) is caller-owned and automatically synchronized by `with ui.scroll(s):`
-  on scope exit (`max_scroll` and `content_height`). Large lists use
-  `s.virtual_range(count, row_h, viewport_h) -> VirtualRange` to emit only visible rows in
-  $O("visible rows")$.
+  Scroll state (`Scroll`) is caller-owned. On scope exit of `with ui.scroll(s):`, `ui_pop`
+  records the computed `max_scroll` and `content_height` in `ui` (exposed via
+  `ui.last_scroll`), and the next `ui.scroll(s)` call synchronizes those values back into
+  `s`. Large lists use `s.virtual_range(count, row_h, viewport_h) -> VirtualRange` to emit
+  only visible rows in $O("visible rows")$.
 ]
 
 == Per-Run Text and Dirty-Tile CPU SIMD Rasterization

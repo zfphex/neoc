@@ -21,6 +21,25 @@ use std::time::Instant;
 
 const USAGE: &str = "Usage: neoc [run|build|check|test|bench|asm|inspect|audit|lsp|fmt|help] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|aarch64-neon|x86_64|x86_64-sse|x86_64-avx2|x86_64-avx512] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--load=PATH] [--timings] [--fn=NAME] [--layout=TYPE] [--regs] [--sort=spills|size|stack|checks|insns|set|simd] [--top=N] [-o OUT]";
 
+fn resolve_load_lib(path: PathBuf) -> String {
+    if path.extension().is_some() {
+        return path.to_string_lossy().into_owned();
+    }
+    let Some(name) = path.file_name().and_then(|s| s.to_str()) else {
+        return path.to_string_lossy().into_owned();
+    };
+    let file_name = if cfg!(target_os = "windows") {
+        format!("{name}.dll")
+    } else if cfg!(target_os = "macos") {
+        if name.starts_with("lib") { format!("{name}.dylib") } else { format!("lib{name}.dylib") }
+    } else if name.starts_with("lib") {
+        format!("{name}.so")
+    } else {
+        format!("lib{name}.so")
+    };
+    path.with_file_name(file_name).to_string_lossy().into_owned()
+}
+
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
@@ -150,7 +169,7 @@ fn main() {
             .strip_prefix("--load=")
             .or_else(|| (a == "--load" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
         {
-            load_libs.push(dll.to_string());
+            load_libs.push(resolve_load_lib(PathBuf::from(dll)));
         } else if let Some(f) = a
             .strip_prefix("--fn=")
             .or_else(|| (a == "--fn" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
@@ -251,7 +270,7 @@ fn main() {
                         file_path = Some(dir.join(v).to_string_lossy().into_owned());
                     }
                     "load" => {
-                        cfg_loads.push(dir.join(v).to_string_lossy().into_owned());
+                        cfg_loads.push(resolve_load_lib(dir.join(v)));
                     }
                     "out" => {
                         if out_path.is_none() {
@@ -671,7 +690,7 @@ fn main() {
                     TargetArch::X86_64 => BuildFmt::Pe,
                 },
             };
-            let out_file = out_path.unwrap_or_else(|| {
+            let mut out_file = out_path.unwrap_or_else(|| {
                 let stem = Path::new(&path)
                     .file_stem()
                     .and_then(|s| s.to_str())
@@ -682,6 +701,9 @@ fn main() {
                     BuildFmt::Pe => format!("{stem}.exe"),
                 }
             });
+            if matches!(fmt, BuildFmt::Pe) && Path::new(&out_file).extension().is_none() {
+                out_file.push_str(".exe");
+            }
             if let Some(parent) = Path::new(&out_file).parent() {
                 if !parent.as_os_str().is_empty() {
                     if let Err(e) = fs::create_dir_all(parent) {

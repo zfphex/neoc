@@ -218,6 +218,20 @@ const OP_BIT_XOR: u16 = 198;
 const OP_BIT_AND: u16 = 199;
 const OP_BIT_NOT: u16 = 200;
 const OP_CONTROL_BARRIER: u16 = 224;
+const OP_PTR_ACCESS_CHAIN: u16 = 67;
+const OP_ATOMIC_EXCHANGE: u16 = 229;
+const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
+const OP_ATOMIC_IADD: u16 = 234;
+const OP_ATOMIC_ISUB: u16 = 235;
+const OP_ATOMIC_SMIN: u16 = 236;
+const OP_ATOMIC_UMIN: u16 = 237;
+const OP_ATOMIC_SMAX: u16 = 238;
+const OP_ATOMIC_UMAX: u16 = 239;
+const OP_ATOMIC_AND: u16 = 240;
+const OP_ATOMIC_OR: u16 = 241;
+const OP_ATOMIC_XOR: u16 = 242;
+const SCOPE_DEVICE: u32 = 1;
+const SEM_NONE: u32 = 0;
 const OP_LOOP_MERGE: u16 = 246;
 const OP_SELECTION_MERGE: u16 = 247;
 const OP_LABEL: u16 = 248;
@@ -419,16 +433,17 @@ struct SpvModule<'a, 's> {
     ty_push_block: u32,
     ty_sampler: u32,
     ty_sampler_arr12: u32,
-    ty_sampled_img: u32,
-    ty_sampled_img_comb: u32,
-    ty_runtime_sampled_imgs: u32,
+    // Indexed by image kind: 0 = 2D, 1 = 3D, 2 = 2DArray, 3 = Cube
+    ty_sampled_img: [u32; 4],
+    ty_sampled_img_comb: [u32; 4],
+    ty_runtime_sampled_imgs: [u32; 4],
     ty_storage_img: u32,
     ty_runtime_storage_imgs: u32,
 
     // Singleton globals (0 = unallocated)
     push_var: u32,
     samplers_var: u32,
-    sampled_imgs_var: u32,
+    sampled_imgs_var: [u32; 4],
     storage_imgs_var: u32,
 }
 
@@ -450,14 +465,14 @@ impl<'a, 's> SpvModule<'a, 's> {
             ty_push_block: 0,
             ty_sampler: 0,
             ty_sampler_arr12: 0,
-            ty_sampled_img: 0,
-            ty_sampled_img_comb: 0,
-            ty_runtime_sampled_imgs: 0,
+            ty_sampled_img: [0; 4],
+            ty_sampled_img_comb: [0; 4],
+            ty_runtime_sampled_imgs: [0; 4],
             ty_storage_img: 0,
             ty_runtime_storage_imgs: 0,
             push_var: 0,
             samplers_var: 0,
-            sampled_imgs_var: 0,
+            sampled_imgs_var: [0; 4],
             storage_imgs_var: 0,
         }
     }
@@ -1017,47 +1032,50 @@ impl<'a, 's> SpvModule<'a, 's> {
         (var_id, self.ty_sampler)
     }
 
-    fn ensure_bindless_sampled_images(&mut self) -> (u32, u32, u32) {
-        if self.ty_sampled_img == 0 {
+    fn ensure_bindless_sampled_images(&mut self, kind: usize) -> (u32, u32, u32) {
+        // SPIR-V (Dim, Arrayed): 0=2D(1,0), 1=3D(2,0), 2=2DArray(1,1), 3=Cube(3,0)
+        const SPEC: [(u32, u32); 4] = [(1, 0), (2, 0), (1, 1), (3, 0)];
+        let (dim, arrayed) = SPEC[kind];
+        if self.ty_sampled_img[kind] == 0 {
             let f32_ty = self.ty_f32();
             let id = self.alloc_id();
             push_inst(
                 &mut self.s.types_consts,
                 OP_TYPE_IMAGE,
-                &[id, f32_ty, 1, 0, 0, 0, 1, 0],
+                &[id, f32_ty, dim, 0, arrayed, 0, 1, 0],
             );
-            self.ty_sampled_img = id;
+            self.ty_sampled_img[kind] = id;
         }
-        if self.ty_sampled_img_comb == 0 {
+        if self.ty_sampled_img_comb[kind] == 0 {
             let id = self.alloc_id();
-            let img_ty = self.ty_sampled_img;
+            let img_ty = self.ty_sampled_img[kind];
             push_inst(
                 &mut self.s.types_consts,
                 OP_TYPE_SAMPLED_IMAGE,
                 &[id, img_ty],
             );
-            self.ty_sampled_img_comb = id;
+            self.ty_sampled_img_comb[kind] = id;
         }
-        if self.sampled_imgs_var != 0 {
+        if self.sampled_imgs_var[kind] != 0 {
             return (
-                self.sampled_imgs_var,
-                self.ty_sampled_img,
-                self.ty_sampled_img_comb,
+                self.sampled_imgs_var[kind],
+                self.ty_sampled_img[kind],
+                self.ty_sampled_img_comb[kind],
             );
         }
         self.caps_mask |=
             CAP_BIT_RUNTIME_DESC_ARR | CAP_BIT_NON_UNIFORM | CAP_BIT_SAMPLED_NON_UNIFORM;
-        if self.ty_runtime_sampled_imgs == 0 {
+        if self.ty_runtime_sampled_imgs[kind] == 0 {
             let id = self.alloc_id();
-            let img_ty = self.ty_sampled_img;
+            let img_ty = self.ty_sampled_img[kind];
             push_inst(
                 &mut self.s.types_consts,
                 OP_TYPE_RUNTIME_ARRAY,
                 &[id, img_ty],
             );
-            self.ty_runtime_sampled_imgs = id;
+            self.ty_runtime_sampled_imgs[kind] = id;
         }
-        let ptr_ty = self.ty_ptr(SC_UNIFORM_CONSTANT, self.ty_runtime_sampled_imgs);
+        let ptr_ty = self.ty_ptr(SC_UNIFORM_CONSTANT, self.ty_runtime_sampled_imgs[kind]);
         let var_id = self.alloc_id();
         push_inst(
             &mut self.s.globals,
@@ -1067,8 +1085,12 @@ impl<'a, 's> SpvModule<'a, 's> {
         self.decorate(var_id, DEC_DESCRIPTOR_SET, &[0]);
         self.decorate(var_id, DEC_BINDING, &[1]);
         self.add_interface(var_id);
-        self.sampled_imgs_var = var_id;
-        (var_id, self.ty_sampled_img, self.ty_sampled_img_comb)
+        self.sampled_imgs_var[kind] = var_id;
+        (
+            var_id,
+            self.ty_sampled_img[kind],
+            self.ty_sampled_img_comb[kind],
+        )
     }
 
     fn ensure_bindless_storage_images(&mut self, for_read: bool, for_write: bool) -> (u32, u32) {
@@ -1514,6 +1536,12 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 }
                 let rhs = self.emit_expr(value);
                 self.emit_assign(target, op, rhs);
+            }
+            StmtKind::MultiAssign { values, .. } => {
+                for i in values.as_usize() {
+                    let ve = self.cf.ast.expr_ids[i];
+                    let _ = self.emit_expr(ve);
+                }
             }
             StmtKind::Expr(e) => {
                 if let ExprKind::If {
@@ -2594,12 +2622,43 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 }
             },
             ResolvedCall::GpuTexMethod { recv, op } => match op {
-                GpuTexOp::Sample => {
+                GpuTexOp::Sample
+                | GpuTexOp::Sample3d
+                | GpuTexOp::Sample2dArray
+                | GpuTexOp::SampleCube => {
+                    let img_kind = match op {
+                        GpuTexOp::Sample => 0,
+                        GpuTexOp::Sample3d => 1,
+                        GpuTexOp::Sample2dArray => 2,
+                        GpuTexOp::SampleCube => 3,
+                        _ => unreachable!(),
+                    };
                     let tex_slot = self.emit_expr(recv);
                     let samp_slot = self.emit_expr(self.cf.ast.call_args[astart].expr);
-                    let uv = self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
+                    let coord = if op == GpuTexOp::Sample2dArray {
+                        let uv = self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
+                        let layer_u = self.emit_expr(self.cf.ast.call_args[astart + 2].expr);
+                        let f32_ty = self.m.ty_f32();
+                        let layer_f = self.m.alloc_id();
+                        push_inst(
+                            &mut self.m.s.body,
+                            OP_CONVERT_U_TO_F,
+                            &[f32_ty, layer_f, layer_u],
+                        );
+                        let f3_ty = self.m.ty_vec(SC_F32, 3);
+                        let c = self.m.alloc_id();
+                        push_inst(
+                            &mut self.m.s.body,
+                            OP_COMPOSITE_CONSTRUCT,
+                            &[f3_ty, c, uv, layer_f],
+                        );
+                        c
+                    } else {
+                        self.emit_expr(self.cf.ast.call_args[astart + 1].expr)
+                    };
 
-                    let (imgs_var, img_ty, combined_ty) = self.m.ensure_bindless_sampled_images();
+                    let (imgs_var, img_ty, combined_ty) =
+                        self.m.ensure_bindless_sampled_images(img_kind);
                     let (samps_var, samp_ty) = self.m.ensure_bindless_samplers();
 
                     self.m.decorate(tex_slot, DEC_NON_UNIFORM, &[]);
@@ -2641,14 +2700,14 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                         push_inst(
                             &mut self.m.s.body,
                             OP_IMAGE_SAMPLE_IMPLICIT_LOD,
-                            &[f4_ty, res, sampled, uv],
+                            &[f4_ty, res, sampled, coord],
                         );
                     } else {
                         let lod0 = self.m.const_f32(0.0);
                         push_inst(
                             &mut self.m.s.body,
                             OP_IMAGE_SAMPLE_EXPLICIT_LOD,
-                            &[f4_ty, res, sampled, uv, IMAGE_OP_LOD, lod0],
+                            &[f4_ty, res, sampled, coord, IMAGE_OP_LOD, lod0],
                         );
                     }
                     res
@@ -2703,6 +2762,56 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     0
                 }
             },
+            ResolvedCall::GpuPtrMethod { recv, elem_ty, op } => {
+                use crate::sema::GpuPtrOp;
+                match op {
+                    GpuPtrOp::AtomicAdd
+                    | GpuPtrOp::AtomicSub
+                    | GpuPtrOp::AtomicMin
+                    | GpuPtrOp::AtomicMax
+                    | GpuPtrOp::AtomicAnd
+                    | GpuPtrOp::AtomicOr
+                    | GpuPtrOp::AtomicXor
+                    | GpuPtrOp::AtomicExchange
+                    | GpuPtrOp::AtomicCas => {
+                        let base_ptr = self.emit_expr(recv);
+                        let off = self.emit_expr(self.cf.ast.call_args[astart].expr);
+                        let elem_spv = self.m.ty_neolang(Some(&self.cf.typed), elem_ty, false);
+                        let ptr_ty = self.m.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, elem_spv);
+                        let elem_ptr = self.m.alloc_id();
+                        push_inst(&mut self.m.s.body, OP_PTR_ACCESS_CHAIN, &[ptr_ty, elem_ptr, base_ptr, off]);
+                        let scope = self.m.const_u32(SCOPE_DEVICE);
+                        let sem = self.m.const_u32(SEM_NONE);
+                        let res = self.m.alloc_id();
+                        if op == GpuPtrOp::AtomicCas {
+                            let expected = self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
+                            let desired = self.emit_expr(self.cf.ast.call_args[astart + 2].expr);
+                            push_inst(
+                                &mut self.m.s.body,
+                                OP_ATOMIC_COMPARE_EXCHANGE,
+                                &[elem_spv, res, elem_ptr, scope, sem, sem, desired, expected],
+                            );
+                        } else {
+                            let val = self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
+                            let is_signed = elem_ty == TypeId::I32;
+                            let spv_op = match op {
+                                GpuPtrOp::AtomicAdd => OP_ATOMIC_IADD,
+                                GpuPtrOp::AtomicSub => OP_ATOMIC_ISUB,
+                                GpuPtrOp::AtomicMin => if is_signed { OP_ATOMIC_SMIN } else { OP_ATOMIC_UMIN },
+                                GpuPtrOp::AtomicMax => if is_signed { OP_ATOMIC_SMAX } else { OP_ATOMIC_UMAX },
+                                GpuPtrOp::AtomicAnd => OP_ATOMIC_AND,
+                                GpuPtrOp::AtomicOr => OP_ATOMIC_OR,
+                                GpuPtrOp::AtomicXor => OP_ATOMIC_XOR,
+                                GpuPtrOp::AtomicExchange => OP_ATOMIC_EXCHANGE,
+                                _ => unreachable!(),
+                            };
+                            push_inst(&mut self.m.s.body, spv_op, &[elem_spv, res, elem_ptr, scope, sem, val]);
+                        }
+                        res
+                    }
+                    _ => self.emit_expr(recv),
+                }
+            }
             ResolvedCall::StructInit(stid) => {
                 let spv_ty = self.m.ty_neolang(Some(&self.cf.typed), stid, false);
                 let field_count = match self.tmeta(stid).kind {
