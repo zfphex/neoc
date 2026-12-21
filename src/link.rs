@@ -689,13 +689,13 @@ pub fn link_functions_full(
                     let target = *data_offsets
                         .get(rel.target_fn as usize)
                         .ok_or_else(|| format!("relocation to invalid data #{}", rel.target_fn))?;
-                    patch_arm64_adr(&mut code, site, target)?;
+                    patch_arm64_adrp_add(&mut code[site..site + 8], site, target)?;
                 }
                 RelocKind::Arm64FnAdr => {
                     let target = *fn_offsets
                         .get(rel.target_fn as usize)
                         .ok_or_else(|| format!("relocation to invalid fn #{}", rel.target_fn))?;
-                    patch_arm64_adr(&mut code, site, target)?;
+                    patch_arm64_adrp_add(&mut code[site..site + 8], site, target)?;
                 }
                 RelocKind::X86DataRipRel32 => {
                     let target = *data_offsets
@@ -771,17 +771,26 @@ fn patch_arm64_b26(code: &mut [u8], site: usize, target: usize) -> Result<(), St
     Ok(())
 }
 
-fn patch_arm64_adr(code: &mut [u8], site: usize, target: usize) -> Result<(), String> {
-    let delta = (target as i64) - (site as i64);
-    if !(-(1 << 20)..(1 << 20)).contains(&delta) {
-        return Err(format!("aarch64 adr delta out of +-1MB range: {delta}"));
+/// Patch an 8-byte AArch64 `adrp rd, #0; add rd, rd, #0` pair at `site`
+/// (relative to a 4 KiB-aligned code base) to materialize `target` (±4 GiB).
+fn patch_arm64_adrp_add(pair: &mut [u8], site: usize, target: usize) -> Result<(), String> {
+    let page_delta = ((target >> 12) as i64) - ((site >> 12) as i64);
+    if !(-(1 << 20)..(1 << 20)).contains(&page_delta) {
+        return Err(format!(
+            "aarch64 adrp page delta out of +-4GB range: {page_delta} pages"
+        ));
     }
-    let u = delta as u32;
+    let u = page_delta as u32;
     let immlo = u & 0x3;
     let immhi = (u >> 2) & 0x7_FFFF;
-    let mut inst = u32::from_le_bytes(code[site..site + 4].try_into().unwrap());
-    inst = (inst & !(0x3 << 29) & !(0x7_FFFF << 5)) | (immlo << 29) | (immhi << 5);
-    code[site..site + 4].copy_from_slice(&inst.to_le_bytes());
+    let mut adrp = u32::from_le_bytes(pair[0..4].try_into().unwrap());
+    adrp = (adrp & !(0x3 << 29) & !(0x7_FFFF << 5)) | (immlo << 29) | (immhi << 5);
+    pair[0..4].copy_from_slice(&adrp.to_le_bytes());
+
+    let page_off = (target & 0xFFF) as u32;
+    let mut add = u32::from_le_bytes(pair[4..8].try_into().unwrap());
+    add = (add & !(0xFFF << 10)) | (page_off << 10);
+    pair[4..8].copy_from_slice(&add.to_le_bytes());
     Ok(())
 }
 
@@ -1114,21 +1123,11 @@ pub mod jit {
                         }
                         RelocKind::Arm64DataAdr => {
                             let target = data_offsets[(data_base_idx + target_id) as usize];
-                            let delta = (target as i64) - (site as i64);
-                            if !(-(1 << 20)..(1 << 20)).contains(&delta) {
-                                return Err(format!("arm64 adr data overflow: {delta}"));
-                            }
-                            let u = delta as u32;
-                            let immlo = u & 0x3;
-                            let immhi = (u >> 2) & 0x7_FFFF;
-                            let mut inst = u32::from_le_bytes(
-                                chunk_slice[site_local..site_local + 4].try_into().unwrap(),
-                            );
-                            inst = (inst & !(0x3 << 29) & !(0x7_FFFF << 5))
-                                | (immlo << 29)
-                                | (immhi << 5);
-                            chunk_slice[site_local..site_local + 4]
-                                .copy_from_slice(&inst.to_le_bytes());
+                            super::patch_arm64_adrp_add(
+                                &mut chunk_slice[site_local..site_local + 8],
+                                site,
+                                target,
+                            )?;
                         }
                         RelocKind::X86DataRipRel32 => {
                             let target = data_offsets[(data_base_idx + target_id) as usize];
@@ -1141,23 +1140,11 @@ pub mod jit {
                         }
                         RelocKind::Arm64FnAdr => {
                             let target = resolve_fn(target_id);
-                            let delta = (target as i64) - (site as i64);
-                            if !(-(1 << 20)..(1 << 20)).contains(&delta) {
-                                return Err(format!(
-                                    "aarch64 adr delta out of +-1MB range: {delta}"
-                                ));
-                            }
-                            let u = delta as u32;
-                            let immlo = u & 0x3;
-                            let immhi = (u >> 2) & 0x7_FFFF;
-                            let mut inst = u32::from_le_bytes(
-                                chunk_slice[site_local..site_local + 4].try_into().unwrap(),
-                            );
-                            inst = (inst & !(0x3 << 29) & !(0x7_FFFF << 5))
-                                | (immlo << 29)
-                                | (immhi << 5);
-                            chunk_slice[site_local..site_local + 4]
-                                .copy_from_slice(&inst.to_le_bytes());
+                            super::patch_arm64_adrp_add(
+                                &mut chunk_slice[site_local..site_local + 8],
+                                site,
+                                target,
+                            )?;
                         }
                         RelocKind::X86FnRipRel32 => {
                             let target = resolve_fn(target_id);
@@ -1976,16 +1963,7 @@ pub fn link_worker_chunks(
                 }
                 RelocKind::Arm64DataAdr => {
                     let target = data_offsets[(data_base_idx + target_id) as usize];
-                    let delta = (target as i64) - (site as i64);
-                    if !(-(1 << 20)..(1 << 20)).contains(&delta) {
-                        return Err(format!("arm64 adr data overflow: {delta}"));
-                    }
-                    let u = delta as u32;
-                    let immlo = u & 0x3;
-                    let immhi = (u >> 2) & 0x7_FFFF;
-                    let mut inst = u32::from_le_bytes(code[site..site + 4].try_into().unwrap());
-                    inst = (inst & !(0x3 << 29) & !(0x7_FFFF << 5)) | (immlo << 29) | (immhi << 5);
-                    code[site..site + 4].copy_from_slice(&inst.to_le_bytes());
+                    patch_arm64_adrp_add(&mut code[site..site + 8], site, target)?;
                 }
                 RelocKind::X86DataRipRel32 => {
                     let target = data_offsets[(data_base_idx + target_id) as usize];
@@ -1996,7 +1974,7 @@ pub fn link_worker_chunks(
                 }
                 RelocKind::Arm64FnAdr => {
                     let target = resolve_fn(target_id);
-                    patch_arm64_adr(&mut code, site, target)?;
+                    patch_arm64_adrp_add(&mut code[site..site + 8], site, target)?;
                 }
                 RelocKind::X86FnRipRel32 => {
                     let target = resolve_fn(target_id);
@@ -2991,7 +2969,13 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
     out.extend_from_slice(&0u64.to_le_bytes()); // addr
     out.extend_from_slice(&text_size.to_le_bytes()); // size
     out.extend_from_slice(&text_fileoff.to_le_bytes()); // offset
-    out.extend_from_slice(&4u32.to_le_bytes()); // align = 2^4 = 16
+    // Align AArch64 `__text` to 4 KiB (2^12) so pre-patched internal `adrp + add`
+    // pairs retain exact page-relative offsets after the system linker places `__text`.
+    let text_align_pow2: u32 = match prog.arch {
+        TargetArch::AArch64 => 12,
+        TargetArch::X86_64 => 4,
+    };
+    out.extend_from_slice(&text_align_pow2.to_le_bytes()); // align
     out.extend_from_slice(&if nreloc == 0 { 0u32 } else { reloc_fileoff }.to_le_bytes());
     out.extend_from_slice(&nreloc.to_le_bytes()); // nreloc
     out.extend_from_slice(&0x8000_0400u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS

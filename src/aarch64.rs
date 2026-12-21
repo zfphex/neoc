@@ -1072,16 +1072,22 @@ impl<'a> Arm64Enc<'a> {
 
     pub fn adr_data_reloc(&mut self, rd: Gpr, data_id: u32) {
         let off = self.buf.len() as u32;
-        self.emit(0x1000_0000 | rd.enc());
+        // `adrp rd, @rodata#id@PAGE` + `add rd, rd, @rodata#id@PAGEOFF` (±4 GiB range).
+        self.emit(0x9000_0000 | rd.enc());
+        self.emit(0x9100_0000 | (rd.enc() << 5) | rd.enc());
         self.buf.add_reloc(off, data_id, RelocKind::Arm64DataAdr);
-        asm!(self, "adr {}, @rodata#{}", rd.x(), data_id);
+        asm!(self, "adrp {}, @rodata#{}@PAGE", rd.x(), data_id);
+        asm!(self, "add {}, {}, @rodata#{}@PAGEOFF", rd.x(), rd.x(), data_id);
     }
 
     pub fn adr_fn_reloc(&mut self, rd: Gpr, fn_id: u32) {
         let off = self.buf.len() as u32;
-        self.emit(0x1000_0000 | rd.enc());
+        // `adrp rd, @fn#id@PAGE` + `add rd, rd, @fn#id@PAGEOFF` (±4 GiB range).
+        self.emit(0x9000_0000 | rd.enc());
+        self.emit(0x9100_0000 | (rd.enc() << 5) | rd.enc());
         self.buf.add_reloc(off, fn_id, RelocKind::Arm64FnAdr);
-        asm!(self, "adr {}, @fn#{}", rd.x(), fn_id);
+        asm!(self, "adrp {}, @fn#{}@PAGE", rd.x(), fn_id);
+        asm!(self, "add {}, {}, @fn#{}@PAGEOFF", rd.x(), rd.x(), fn_id);
     }
 
     /// `and rd, rn, #((1 << bits) - 1)` for common low-bit masks (1..=31 or 1..=63).
