@@ -727,11 +727,11 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                     Mode.Queue: "2"
                     Mode.Playlist: "3"
                     Mode.Settings: "4"
-                with ui.flow_right().style(nav_row).is_selected(sel):
+                nav_st = with ui.flow_right().style(nav_row).is_selected(sel):
                     ui.text(label).font_size(16.0).fg(select(sel, TEXT, TEXT_TERTIARY))
                     ui.text(num).font_size(16.0).fg(select(sel, TEXT_MUTED, TEXT_FAINT)).fill_w()
                       .align(Anchor.CenterRight)
-                if ui.last.clicked:
+                if nav_st.clicked:
                     app.selected_mode = m
             ui.gap(8)
 
@@ -740,7 +740,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
         artist_r, alpha_r = ui.split_h(-30)
         mut cur_letter_b: u8 = 0
 
-        with ui.scroll(app.artist_scroll).bounds(artist_r).padlr(8):
+        artist_scroll_st = with ui.scroll(app.artist_scroll).bounds(artist_r).padlr(8):
             view_y0 = artist_r.y
             view_y1 = artist_r.bottom()
             mut cur_y = view_y0 - (
@@ -768,7 +768,7 @@ fn draw_sidebar(mut ui: Ui, mut app: AppState, artists: Table[Artist], bounds: R
                     ui.gap(art_h)
                 cur_y += art_h
 
-        draw_alpha_bar(ui, app, alpha_r, ui.last_scroll.max_scroll, cur_letter_b)
+        draw_alpha_bar(ui, app, alpha_r, artist_scroll_st.max_scroll, cur_letter_b)
 
 fn draw_library(
     mut ui: Ui,
@@ -830,7 +830,7 @@ fn draw_library(
                                 is_play = app.playing_song == sid
                                 is_sel = app.selected_song == sid
 
-                                with (ui.flow_right().fill_w().h(36).rad(12).padlr(12).gap(12)
+                                track_st = with (ui.flow_right().fill_w().h(36).rad(12).padlr(12).gap(12)
                                         .hover(ROW_HOVER).selected(ROW_SELECTED)
                                         .is_selected(is_play || is_sel).align(Anchor.CenterLeft)):
                                     ui.text(songs.track_str[sid]).font_size(16.0)
@@ -839,12 +839,12 @@ fn draw_library(
                                       .fg(select(is_play, TEXT, TEXT_SECONDARY))
                                     ui.text(songs.dur_str[sid]).font_size(16.0).fg(TEXT_MUTED)
                                       .fill_w().align(Anchor.CenterRight)
-                                if (ui.last.double_clicked || (
-                                    ui.last.clicked && app.selected_song == sid
+                                if (track_st.double_clicked || (
+                                    track_st.clicked && app.selected_song == sid
                                 )):
                                     track_clicked = true
                                     play_song(app, queue, artists, songs, sid)
-                                else if ui.last.clicked:
+                                else if track_st.clicked:
                                     track_clicked = true
                                     app.selected_song = sid
 
@@ -952,7 +952,7 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], songs: Table[S
                         .align(Anchor.CenterLeft)):
                     row_bg: u32 = select(is_drag, ROW_SELECTED, 0)
                     row_hov: u32 = select(app.is_dragging, 0, ROW_HOVER)
-                    with (ui.flow_right().rad(8).gap(12).w(-36).h(ROW_HEIGHT).padlr(12).bg(row_bg)
+                    row_st = with (ui.flow_right().rad(8).gap(12).w(-36).h(ROW_HEIGHT).padlr(12).bg(row_bg)
                             .hover(row_hov).selected(ROW_SELECTED)
                             .is_selected(!is_drag && (is_play || is_sel)).align(Anchor.CenterLeft)):
                         ui.text(songs.track_str[sid]).w(20).fg(select(is_play, ACCENT, TEXT_FAINT))
@@ -962,17 +962,15 @@ fn draw_queue(mut ui: Ui, mut app: AppState, mut queue: Vec[i32], songs: Table[S
                         ui.text(songs.artist_album[sid]).w(meta_r.w).fg(TEXT_TERTIARY).clip()
                         ui.text(songs.dur_str[sid]).fill_w().fg(TEXT_MUTED)
                           .align(Anchor.CenterRight)
-                    row_st = ui.last
 
                     ui.gap(12)
 
                     dot = circle_style().wh(2).bg(TEXT_FAINT)
-                    with ui.flow_down().h(12).gap(3).hover(BORDER_DIM).rad(4).mar(6):
+                    handle_st = with ui.flow_down().h(12).gap(3).hover(BORDER_DIM).rad(4).mar(6):
                         loop _ in 0..3:
                             with ui.flow_right().gap(3):
                                 ui.circle().style(dot)
                                 ui.circle().style(dot)
-                    handle_st = ui.last
 
                     if !app.is_dragging:
                         if ui.dragged(handle_st.bounds):

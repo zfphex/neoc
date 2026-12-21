@@ -54,8 +54,12 @@ AttrArg :
   - `@repr(c)` — lays out a `struct` in declaration order with C-ABI alignment for FFI.
   - `@drop(fn_name)` — registers a destructor `fn(mut x: T)` invoked automatically when
     an owned `T` leaves scope without being moved.
-  - `@scope_exit(fn_name)` — registers an exit hook `fn(mut x: T) -> R` (or `fn(mut x: T, s: S) -> R`)
-    invoked automatically upon leaving a `with` container block.
+  - `@scope_exit(fn_name)` — registers a default exit hook `fn(mut x: T) -> R` (or `fn(mut x: T, s: S) -> R`)
+    on a `struct` invoked automatically upon leaving a `with` container block.
+  - `@with` / `@with(fn_name)` — marks a `fn` as requiring a `with` block at call sites;
+    the optional `fn_name` argument registers a per-function scope-exit hook
+    `fn(mut x: T) -> R` (or `fn(mut x: T, s: S) -> R`) that overrides any struct-level
+    `@scope_exit` hook.
   - `@profile` / `@profile("tag")` — instruments a `fn` with entry
     and exit profiler timestamps (defaulting to the function name; compiles to zero
     instructions when profiling is disabled).
@@ -74,13 +78,12 @@ AttrArg :
     code layout and register allocation.
   - `@requires(...)` — enforces compile-time contracts on a `fn` / `kernel` / `asm`
     (`no_calls`, `no_checks`, `no_spills`, `no_tail`, `max_bytes(N)`, `max_live_gp(N)`,
-    `max_live_vec(N)`, `offthread`, `with`) or a `loop` / `simd loop` (`no_calls`,
+    `max_live_vec(N)`, `offthread`) or a `loop` / `simd loop` (`no_calls`,
     `no_checks`, `no_spills`). `no_calls` forbids direct, indirect, runtime, and tail calls;
     `no_checks` forbids surviving bounds and overflow checks; `no_spills` forbids register
     spills; `max_live_gp(N)` and `max_live_vec(N)` bound allocated GP and vector registers;
-    `offthread` requires being called from an `@offthread` context; `with` requires the call
-    to appear as a `with` statement resource. These are compile-time assertions, not directives
-    to elide safety checks.
+    `offthread` requires being called from an `@offthread` context. These are compile-time
+    assertions, not directives to elide safety checks.
   - `@offthread` — marks a top-level zero-parameter `fn main` (returning `void` or `i32`)
     to run off the OS main thread (useful for UI/window event-loop integration).
   - `@gpu` / `@gpu(vertex)` / `@gpu(fragment)` / `@gpu(compute)` / `@gpu(compute, x, y, z)`
@@ -337,7 +340,9 @@ SetSpreadArgs :
 
 #rule("items.hooks.scope")[
   Annotating a `struct` with `@scope_exit(fn_name)` enables `with` container blocks on
-  values of type `T`. `fn_name` MUST have signature `fn(mut x: T) -> R` or
+  values of type `T`. Individual functions MAY also be annotated with `@with(fn_name)` to
+  specify or override the scope-exit hook for that function (where `T` is the function's
+  first parameter type). `fn_name` MUST have signature `fn(mut x: T) -> R` or
   `fn(mut x: T, s: S) -> R` (where `R` may be `void` or any value type). On block exit,
   the compiler unconditionally invokes `fn_name(r)` (or `fn_name(r, state)` if `fn_name`
   takes a second parameter matching the entry call's return type; see Chapter 5). When

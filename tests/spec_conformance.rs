@@ -6502,28 +6502,40 @@ struct Ctx:
 struct Props:
     w: i32 = 0
 
-fn pop(mut c: Ctx):
+fn pop(mut c: Ctx) -> i32:
     c.depth -= 1
+    return 10
 
-@requires(with)
+fn pop_special(mut c: Ctx) -> i32:
+    c.depth -= 1
+    return 99
+
+@with
 fn push_box(mut c: Ctx) -> i32:
     set ..Props as p
     c.depth += 1
     return p.w
 
-@requires(with)
+@with
 fn push_wrapped(mut c: Ctx) -> i32:
     return c.push_box()
 
+@with(pop_special)
+fn push_special(mut c: Ctx):
+    c.depth += 1
+
 fn main() -> i32:
     mut c = Ctx(depth: 0)
-    with c.push_box().w(10):
+    r1 = with c.push_box().w(10):
         with c.push_wrapped():
             pass_val = c.depth
+    r2 = with c.push_special():
+        pass_val2 = c.depth
+    assert(r1 == 10)
+    assert(r2 == 99)
     return c.depth
 "#;
-    compile_source("requires_with_ok.neo", ok_src, CompileOptions::default())
-        .expect("valid @requires(with) usage should compile");
+    assert_eq!(run_jit_i32(ok_src, CompileOptions::default()).unwrap(), 0);
 
     let bad_standalone = r#"
 @scope_exit(pop)
@@ -6533,7 +6545,7 @@ struct Ctx:
 fn pop(mut c: Ctx):
     c.depth -= 1
 
-@requires(with)
+@with
 fn push_box(mut c: Ctx) -> i32:
     c.depth += 1
     return c.depth
@@ -6543,7 +6555,7 @@ fn main() -> i32:
     c.push_box()
     return c.depth
 "#;
-    let err = compile_source("requires_with_bad.neo", bad_standalone, CompileOptions::default())
+    let err = compile_source("with_attr_bad.neo", bad_standalone, CompileOptions::default())
         .err()
         .expect("expected compile error");
     assert!(
@@ -6562,7 +6574,7 @@ struct Props:
 fn pop(mut c: Ctx):
     c.depth -= 1
 
-@requires(with)
+@with
 fn push_box(mut c: Ctx) -> i32:
     set ..Props as p
     c.depth += 1
@@ -6574,13 +6586,35 @@ fn main() -> i32:
         x = c.depth
     return c.depth
 "#;
-    let err2 = compile_source("requires_with_bad_arg.neo", bad_arg, CompileOptions::default())
+    let err2 = compile_source("with_attr_bad_arg.neo", bad_arg, CompileOptions::default())
         .err()
         .expect("expected compile error");
     assert!(
         err2.has_rule("stmt.with.required"),
         "expected stmt.with.required for nested arg call, got: {err2:?}"
     );
+
+    // `@with(exit_fn)` also works on a struct without a struct-level `@scope_exit`.
+    let standalone_exit_src = r#"
+struct Plain:
+    n: i32
+
+fn exit_plain(mut p: Plain) -> i32:
+    p.n += 5
+    return p.n
+
+@with(exit_plain)
+fn enter_plain(mut p: Plain):
+    p.n += 1
+
+fn main() -> i32:
+    mut p = Plain(n: 10)
+    v = with p.enter_plain():
+        p.n += 2
+    assert(v == 18 && p.n == 18)
+    return 0
+"#;
+    assert_eq!(run_jit_i32(standalone_exit_src, CompileOptions::default()).unwrap(), 0);
 }
 
 #[test]

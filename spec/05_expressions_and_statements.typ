@@ -134,7 +134,7 @@ WithItem :
   2. *Scoped Container / RAII Guard (call expression):* When `Expr` is a scoped container
      call (`Region.checkpoint()`, `RingTx.write_slice(...)`, `RingRx.read_slice(...)`,
      `TripleWriter.back()`, `TripleReader.front()`), a call on a receiver `r` whose type
-     is annotated with `@scope_exit(fn_name)`, or a call to a `@requires(with)` function,
+     is annotated with `@scope_exit(fn_name)`, or a call to a `@with` / `@with(fn_name)` function,
      entering the block evaluates `Expr` (binding its return value to `alias` if
      `as alias` is present), executes the body, and unconditionally invokes its scope-exit
      cleanup on block exit. `mut` (before `Expr` or after `as`) is permitted only when the
@@ -152,10 +152,9 @@ WithItem :
 ]
 
 #rule("stmt.with.required")[
-  A function annotated with `@requires(with)` may only be called as the resource expression
-  (or root of a `set`-builder method chain) of a `with` statement, or from inside another
-  function annotated with `@requires(with)`. Calling it outside a `with` header is a
-  compile-time error.
+  A function annotated with `@with` or `@with(fn_name)` may only be called as the resource
+  expression (or root of a `set`-builder method chain) of a `with` statement, or from inside
+  another `@with` function. Calling it outside a `with` header is a compile-time error.
 ]
 
 === Loops #status("Core v1")

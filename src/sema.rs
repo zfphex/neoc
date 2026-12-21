@@ -344,6 +344,7 @@ pub struct FnSig {
     pub is_offthread: bool,
     pub requires_offthread: bool,
     pub requires_with: bool,
+    pub scope_exit_fn: Option<FnId>,
     pub profile_tag: Option<String>,
     pub test_name: Option<String>,
     pub bench_name: Option<String>,
@@ -1545,6 +1546,7 @@ impl ProgramIndex {
 
         // Sub-pass 1d: Register all function and extern signatures.
         let main_sym = self.interner.lookup("main");
+        let mut pending_with_exits: Vec<(FnId, SymId, Span)> = Vec::new();
         for item in items {
             match item {
                 TopItem::Callable(hdr) => {
@@ -1738,8 +1740,25 @@ impl ProgramIndex {
                         has_attr_arg(&hdr.attrs, &self.interner, "offthread", None);
                     let requires_offthread =
                         has_attr_arg(&hdr.attrs, &self.interner, "requires", Some("offthread"));
-                    let requires_with =
-                        has_attr_arg(&hdr.attrs, &self.interner, "requires", Some("with"));
+                    let mut requires_with = false;
+                    for a in &hdr.attrs {
+                        if self.interner.resolve(a.name) == "with" {
+                            requires_with = true;
+                            match a.args.as_slice() {
+                                [] => {}
+                                [AttrArg::Ident(sym)] => {
+                                    pending_with_exits.push((fid, *sym, a.span));
+                                }
+                                _ => {
+                                    diags.error(
+                                        a.span,
+                                        "stmt.with.required",
+                                        "`@with` expects either no arguments or a single exit function name: `@with` or `@with(fn_name)`",
+                                    );
+                                }
+                            }
+                        }
+                    }
                     if is_offthread {
                         let is_main = owner_type.is_none()
                             && main_sym == Some(hdr.name);
@@ -1763,7 +1782,7 @@ impl ProgramIndex {
                         let aname = self.interner.resolve(attr.name);
                         match aname {
                             "inline" | "cold" | "requires" | "profile" | "test" | "bench"
-                            | "gpu" | "allow" | "offthread" | "extern" => {}
+                            | "gpu" | "allow" | "offthread" | "extern" | "with" => {}
                             _ => {
                                 diags.error(
                                     attr.span,
@@ -1863,6 +1882,7 @@ impl ProgramIndex {
                         is_offthread,
                         requires_offthread,
                         requires_with,
+                        scope_exit_fn: None,
                         profile_tag,
                         test_name,
                         bench_name,
@@ -2005,6 +2025,7 @@ impl ProgramIndex {
                             is_offthread: false,
                             requires_offthread: false,
                             requires_with: false,
+                            scope_exit_fn: None,
                             profile_tag: None,
                             test_name: None,
                             bench_name: None,
@@ -2169,6 +2190,47 @@ impl ProgramIndex {
                         }
                     }
                 }
+            }
+        }
+
+        // Resolve per-function `@with(exit_fn)` hooks.
+        for (fid, exit_sym, span) in pending_with_exits {
+            let (owner_type, first_param_ty) = {
+                let sig = &self.fns[fid.0 as usize];
+                (sig.owner_type, sig.params.first().map(|p| p.ty))
+            };
+            let Some(recv_ty) = first_param_ty else {
+                diags.error(
+                    span,
+                    "items.hooks.scope",
+                    "`@with(fn_name)` function must take at least one parameter (the receiver passed to the exit hook)",
+                );
+                continue;
+            };
+            let resolved_exit = owner_type
+                .and_then(|ot| self.method_by_key.get(&(ot, exit_sym)).copied())
+                .or_else(|| self.resolve_fn_in_file(span.file, exit_sym));
+            if let Some(exit_fid) = resolved_exit {
+                let exit_sig = &self.fns[exit_fid.0 as usize];
+                let ok = (exit_sig.params.len() == 1 || exit_sig.params.len() == 2)
+                    && exit_sig.params[0].mode == ParamMode::Mut
+                    && exit_sig.params[0].ty == recv_ty;
+                if !ok {
+                    diags.error(
+                        span,
+                        "items.hooks.scope",
+                        "`@with(fn_name)` exit function must have signature `fn(mut x: T) -> R` or `fn(mut x: T, s: S) -> R`",
+                    );
+                } else {
+                    self.fns[fid.0 as usize].scope_exit_fn = Some(exit_fid);
+                    self.fns[exit_fid.0 as usize].allow_unused = true;
+                }
+            } else {
+                diags.error(
+                    span,
+                    "items.hooks.scope",
+                    "`@with(fn_name)` exit function not found",
+                );
             }
         }
 
@@ -5294,7 +5356,7 @@ fn extract_codegen_contracts(
                             "no_spills" => c.assert_no_spills = true,
                             "no_checks" => c.assert_no_checks = true,
                             "no_tail" => c.assert_no_tail = true,
-                            "offthread" | "with" => {}
+                            "offthread" => {}
                             other => {
                                 diags.error(
                                     a.span,
@@ -9769,6 +9831,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 _ => {}
             }
+            let fn_exit_opt = match self.out.call_targets[scope_root.0 as usize] {
+                ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
+                    self.index.fns[fid.0 as usize].scope_exit_fn
+                }
+                _ => None,
+            };
             if let ExprKind::Call { callee, args, .. } = self.ast.expr(scope_root).kind {
                 let recv_opt = match self.ast.expr(callee).kind {
                     ExprKind::Field(recv, _) => Some(recv),
@@ -9783,13 +9851,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 };
                 if let Some(recv) = recv_opt {
                     let rty = self.out.expr_types[recv.0 as usize];
-                    if let TypeKind::Struct(sm) = &self.tmeta(rty).kind {
-                        if let Some(exit_fn) = sm.scope_exit_fn {
-                            is_valid_scoped = true;
-                            let exit_ret = self.index.fns[exit_fn.0 as usize].ret_ty;
-                            if exit_ret != TypeId::VOID {
-                                scope_exit_ret_ty = Some(exit_ret);
-                            }
+                    let struct_exit_opt = match &self.tmeta(rty).kind {
+                        TypeKind::Struct(sm) => sm.scope_exit_fn,
+                        _ => None,
+                    };
+                    if let Some(exit_fn) = fn_exit_opt.or(struct_exit_opt) {
+                        is_valid_scoped = true;
+                        let exit_ret = self.index.fns[exit_fn.0 as usize].ret_ty;
+                        if exit_ret != TypeId::VOID {
+                            scope_exit_ret_ty = Some(exit_ret);
                         }
                     }
                 }

@@ -607,7 +607,7 @@ impl<'a> TokCursor<'a> {
         if self.eat(TokKind::LParen) {
             while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
                 match self.peek() {
-                    TokKind::Ident | TokKind::KwWith => {
+                    TokKind::Ident => {
                         let txt = self.cur_text();
                         self.bump();
                         let first_sym = self.interner.intern(txt);

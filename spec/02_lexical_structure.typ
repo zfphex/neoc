@@ -91,8 +91,7 @@ Identifier :
   following syntactic positions:
   - Immediately following `.` for built-in methods and member access (`.spawn`, `.set`,
     `.from`, `.in`, `.where`, `.profile`, `.match`).
-  - Immediately following `@` as an attribute name (any reserved keyword is permitted).
-  - Inside attribute argument lists where `with` is accepted (e.g. `@requires(with)`).
+  - Immediately following `@` as an attribute name (any reserved keyword is permitted, e.g. `@with`).
   `static_assert` is a contextual keyword recognized at top-level column 0. A lone `_` is
   tokenized as `Underscore` and serves as a wildcard pattern or discarded assignment target.
 ]

@@ -221,6 +221,7 @@ struct ScrollState:
     content_height: f32 = 0.0
     scrolled: bool = false
     direction: i32 = 0
+    state: State = State(..default)
 
 struct Scroll:
     offset: f32 = 0.0
@@ -500,6 +501,7 @@ struct Frame:
     r_start: u32 = 0
     c_start: u32 = 0
     t_start: u32 = 0
+    l_start: u32 = 0
     g_start: u32 = 0
     flow: FlowDirection = FlowDirection.Down
     x: i32 = 0
@@ -567,6 +569,7 @@ struct Ui:
     grads: Vec[GradCmd]
     circles: Table[CircleCmd]
     tris: Table[TriCmd]
+    lines: Table[LineCmd]
     texts: Table[TextRunCmd]
     text_arena: String
     wrap_lines: Vec[TextLine]
@@ -629,8 +632,6 @@ struct Ui:
     drop_y: f32 = -1.0
     scroll_max: Vec[f32]
     scroll_content_h: Vec[f32]
-    last: State = State(..default)
-    last_scroll: ScrollState = ScrollState(..default)
     hit_rects: Vec[Rect]
     hit_rects_fresh: bool = false
     occluders: Vec[Occluder]
@@ -684,6 +685,7 @@ fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         grads: Vec[GradCmd](),
         circles: Table[CircleCmd](cap: 64),
         tris: Table[TriCmd](cap: 64),
+        lines: Table[LineCmd](cap: 256),
         texts: Table[TextRunCmd](cap: 256),
         text_arena: String.from(""),
         wrap_lines: Vec[TextLine](),
@@ -840,6 +842,7 @@ fn Ui.begin_raw(
     ui.grads.clear()
     ui.circles.clear()
     ui.tris.clear()
+    ui.lines.clear()
     ui.texts.clear()
     ui.text_arena.clear()
     ui.draw_cmds.clear()
@@ -853,8 +856,6 @@ fn Ui.begin_raw(
     ui.time = now
     ui.prev_animating = ui.animating
     ui.animating = false
-    ui.last = State(..default)
-    ui.last_scroll = ScrollState(..default)
     ui.prev_occluders.clear()
     if ui.occluders.len() > 0:
         loop oi in (0 as u64)..ui.occluders.len():
@@ -1049,7 +1050,7 @@ fn push_rect(
             ..default
         )
     )
-    emit_draw_cmd(ui, (CMD_RECT << 30) | r_idx, z)
+    emit_draw_cmd(ui, (CMD_RECT << CMD_TAG_SHIFT) | r_idx, z)
     return r_idx as i32
 
 fn push_circle(mut ui: Ui, cx: f32, cy: f32, r: f32, color: u32):
@@ -1070,7 +1071,7 @@ fn push_circle(mut ui: Ui, cx: f32, cy: f32, r: f32, color: u32):
             ..default
         )
     )
-    emit_draw_cmd(ui, (CMD_CIRCLE << 30) | c_idx, z)
+    emit_draw_cmd(ui, (CMD_CIRCLE << CMD_TAG_SHIFT) | c_idx, z)
 
 fn push_tri(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, color: u32):
     if color_alpha(color) == 0:
@@ -1093,7 +1094,29 @@ fn push_tri(mut ui: Ui, ax: f32, ay: f32, bx: f32, by: f32, cx: f32, cy: f32, co
             ..default
         )
     )
-    emit_draw_cmd(ui, (CMD_TRI << 30) | t_idx, z)
+    emit_draw_cmd(ui, (CMD_TRI << CMD_TAG_SHIFT) | t_idx, z)
+
+fn push_line(mut ui: Ui, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, color: u32):
+    if color_alpha(color) == 0 || thickness <= 0.0:
+        return
+    z = current_depth(ui)
+    c = current_clip(ui)
+    l_idx = ui.lines.push(
+        LineCmd(
+            x0: x0,
+            y0: y0,
+            x1: x1,
+            y1: y1,
+            thickness: thickness,
+            clip_x0: c.x0,
+            clip_y0: c.y0,
+            clip_x1: -c.nx1,
+            clip_y1: -c.ny1,
+            color: color,
+            ..default
+        )
+    )
+    emit_draw_cmd(ui, (CMD_LINE << CMD_TAG_SHIFT) | l_idx, z)
 
 fn push_text_px_wh(
     mut ui: Ui,
@@ -1147,7 +1170,7 @@ fn push_text_px_wh(
             ..default
         )
     )
-    emit_draw_cmd(ui, (CMD_TEXT << 30) | t_idx, z)
+    emit_draw_cmd(ui, (CMD_TEXT << CMD_TAG_SHIFT) | t_idx, z)
 
 fn push_text_with_suffix_px_wh(
     mut ui: Ui,
@@ -1193,7 +1216,7 @@ fn push_text_with_suffix_px_wh(
             ..default
         )
     )
-    emit_draw_cmd(ui, (CMD_TEXT << 30) | t_idx, z)
+    emit_draw_cmd(ui, (CMD_TEXT << CMD_TAG_SHIFT) | t_idx, z)
 
 # Custom-widget painting escape hatches (clipped to current container)
 
@@ -1261,11 +1284,7 @@ fn Ui.paint_line(mut ui: Ui, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32,
     d2 = dx * dx + dy * dy
     if d2 <= 0.0001 || thickness <= 0.0:
         return
-    inv = (thickness * 0.5) / d2.sqrt()
-    nx = -dy * inv
-    ny = dx * inv
-    push_tri(ui, x0 + nx, y0 + ny, x1 + nx, y1 + ny, x1 - nx, y1 - ny, color)
-    push_tri(ui, x0 + nx, y0 + ny, x1 - nx, y1 - ny, x0 - nx, y0 - ny, color)
+    push_line(ui, x0, y0, x1, y1, thickness, color)
 
 fn Ui.paint_polyline(mut ui: Ui, pts: [(f32, f32)], thickness: f32, color: u32):
     n = pts.len() as i32
@@ -1363,7 +1382,7 @@ fn Ui.paint_gradient(mut ui: Ui, r: Rect, stops: [(f32, u32)]):
             ..default
         )
     )
-    emit_draw_cmd(ui, (CMD_RECT << 30) | r_idx, z)
+    emit_draw_cmd(ui, (CMD_RECT << CMD_TAG_SHIFT) | r_idx, z)
 
 # ------------------------------------------------------------------------------
 # 6. Clipped Hit-Testing & Drag Helpers
@@ -1733,6 +1752,7 @@ fn center_row_primitives(
     r_start: u32,
     c_start: u32,
     t_start: u32,
+    l_start: u32,
     g_start: u32,
     fitted_h: f32,
 ):
@@ -1759,6 +1779,15 @@ fn center_row_primitives(
             ui.tris.ay[k] += dy
             ui.tris.by[k] += dy
             ui.tris.cy[k] += dy
+    l_end = ui.lines.len()
+    if l_start < l_end:
+        simd loop k in ui.lines.rows[l_start..l_end]:
+            miny = min(ui.lines.y0[k], ui.lines.y1[k])
+            maxy = max(ui.lines.y0[k], ui.lines.y1[k])
+            ch_h = maxy - miny
+            dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
+            ui.lines.y0[k] += dy
+            ui.lines.y1[k] += dy
     g_end = ui.texts.len()
     if g_start < g_end:
         simd loop k in ui.texts.rows[g_start..g_end]:
@@ -1772,18 +1801,28 @@ fn ui_pop(mut ui: Ui) -> State:
     mut n: i32 = max(1, ui.frames[ui.depth - 1].pop_count as i32)
     mut last_st = State(..default)
     loop n > 0 && ui.depth > 0:
-        last_st = ui_pop_one(ui)
+        last_st, _ = ui_pop_one(ui)
         n -= 1
     return last_st
 
-fn ui_pop_one(mut ui: Ui) -> State:
+fn ui_pop_scroll(mut ui: Ui) -> ScrollState:
     if ui.depth <= 0:
-        return State(..default)
+        return ScrollState(..default)
+    mut n: i32 = max(1, ui.frames[ui.depth - 1].pop_count as i32)
+    mut last_scroll = ScrollState(..default)
+    loop n > 0 && ui.depth > 0:
+        _, last_scroll = ui_pop_one(ui)
+        n -= 1
+    return last_scroll
+
+fn ui_pop_one(mut ui: Ui) -> (State, ScrollState):
+    if ui.depth <= 0:
+        return State(..default), ScrollState(..default)
 
     ui.depth -= 1
     d = ui.depth
     if ui.frames[d].is_clip_only:
-        return State(..default)
+        return State(..default), ScrollState(..default)
 
     r_idx = ui.frames[d].rect_idx
     f_flow = ui.frames[d].flow
@@ -1822,6 +1861,7 @@ fn ui_pop_one(mut ui: Ui) -> State:
             ui.frames[d].r_start,
             ui.frames[d].c_start,
             ui.frames[d].t_start,
+            ui.frames[d].l_start,
             ui.frames[d].g_start,
             fitted_h as f32,
         )
@@ -1829,7 +1869,6 @@ fn ui_pop_one(mut ui: Ui) -> State:
     outer_b = Rect(paint_x0, paint_y0, max(0, paint_x1 - paint_x0), max(0, paint_y1 - paint_y0))
     inner_b = Rect(f_x, f_y, final_w, final_h).inset(f_pl, f_pt, f_pr, f_pb)
     st = rect_state_inner(ui, outer_b, inner_b)
-    ui.last = st
 
     if r_idx >= 0:
         ui.rects.x0[r_idx] = paint_x0 as f32
@@ -1860,6 +1899,7 @@ fn ui_pop_one(mut ui: Ui) -> State:
     if f_depth > parent_depth && outer_b.w > 0 && outer_b.h > 0:
         ui.occluders.push(Occluder(bounds: outer_b, depth: f_depth))
 
+    mut scroll_st = ScrollState(state: st, ..default)
     s_axis = ui.frames[d].scroll_axis
     if s_axis != 0:
         is_x = s_axis == 2
@@ -1881,11 +1921,12 @@ fn ui_pop_one(mut ui: Ui) -> State:
                 dir = 1
             else if last_d < 0.0:
                 dir = -1
-        ui.last_scroll = ScrollState(
+        scroll_st = ScrollState(
             max_scroll: max_s,
             content_height: content_dim,
             scrolled: ev_cnt > 0 && st.hovered,
             direction: dir,
+            state: st,
         )
         slot = ui.frames[d].scroll_slot
         if slot >= 0 && slot < (ui.scroll_max.len() as i32):
@@ -1896,7 +1937,7 @@ fn ui_pop_one(mut ui: Ui) -> State:
         parent_gap = ui.frames[ui.depth - 1].gap
         advance_frame(ui, final_w, final_h, parent_gap)
 
-    return st
+    return st, scroll_st
 
 fn push_container(
     mut ui: Ui,
@@ -1994,6 +2035,7 @@ fn push_container_scroll(
         r_start: ui.rects.len(),
         c_start: ui.circles.len(),
         t_start: ui.tris.len(),
+        l_start: ui.lines.len(),
         g_start: ui.texts.len(),
         flow: flow,
         x: rx,
@@ -2031,52 +2073,52 @@ fn push_container_scroll(
     )
     ui.depth += 1
 
-@requires(with)
+@with
 fn Ui.box(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Overlay, style, true)
 
-@requires(with)
+@with
 fn Ui.flow_down(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Down, style, true)
 
-@requires(with)
+@with
 fn Ui.flow_right(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Right, style, true)
 
-@requires(with)
+@with
 fn Ui.flow_up(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Up, style, true)
 
-@requires(with)
+@with
 fn Ui.flow_left(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Left, style, true)
 
-@requires(with)
+@with
 fn Ui.place_down(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Down, style, false)
 
-@requires(with)
+@with
 fn Ui.place_right(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Right, style, false)
 
-@requires(with)
+@with
 fn Ui.place_up(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Up, style, false)
 
-@requires(with)
+@with
 fn Ui.place_left(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Left, style, false)
 
-@requires(with)
+@with
 fn Ui.clipped(mut ui: Ui, r: Rect):
     p_clip = current_clip(ui)
     clip = Box4.from_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32).intersect(p_clip)
@@ -2290,7 +2332,7 @@ fn begin_scroll(
         content_override,
     )
 
-@requires(with)
+@with(ui_pop_scroll)
 fn Ui.scroll(mut ui: Ui, mut s: Scroll):
     set:
         ..FlowStyle as style
@@ -2298,7 +2340,7 @@ fn Ui.scroll(mut ui: Ui, mut s: Scroll):
         content_h: f32 = 0.0
     begin_scroll(ui, s, style, false, elastic, content_h)
 
-@requires(with)
+@with(ui_pop_scroll)
 fn Ui.scroll_x(mut ui: Ui, mut s: Scroll):
     set:
         ..FlowStyle as style
@@ -3174,6 +3216,7 @@ fn Ui.render_to_buffer(
         ui.grads,
         ui.circles,
         ui.tris,
+        ui.lines,
         ui.texts,
         ui.text_arena.as_str(),
         ui.draw_cmds,

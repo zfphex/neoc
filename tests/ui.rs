@@ -133,15 +133,16 @@ fn main() -> i32:
     assert(vr.end == 22)
     assert(vr.sub_off == 0.0)
 
-    # Frame 1: ui.scroll auto-records content_height/max_scroll on scope exit
+    # Frame 1: ui.scroll returns ScrollState on scope exit
     ui.begin_raw(640, 480, 50.0, 50.0, false, false, 0, 0.016, 0.0)
-    with ui.scroll(s).bounds(Rect(0, 0, 200, 100)):
+    sc = with ui.scroll(s).bounds(Rect(0, 0, 200, 100)):
         mut i: i32 = 0
         loop i < 10:
             _ = ui.rect().w(200).h(30).bg(rgb(40, 40, 40))
             i += 1
-    assert(ui.last_scroll.content_height == 300.0)
-    assert(ui.last_scroll.max_scroll == 200.0)
+    assert(sc.content_height == 300.0)
+    assert(sc.max_scroll == 200.0)
+    assert(sc.state.hovered)
 
     # Frame 2: next ui.scroll(s) automatically syncs s.content_height and s.max_scroll
     ui.begin_raw(640, 480, 50.0, 50.0, false, false, 0, 0.016, 0.016)
@@ -312,7 +313,7 @@ fn main() -> i32:
 fn with_expr_returns_state_and_bounds() {
     let src = r#"use ui
 
-@requires(with)
+@with
 fn custom_card(mut u: Ui, title: str):
     start = u.depth
     u.flow_down().x(20).y(30).w(200).h(120).pad(10)
@@ -349,7 +350,7 @@ fn main() -> i32:
         ui.rect().w(10).h(10)
     assert(!st2.hovered && !st2.clicked)
 
-    # Multi-frame @requires(with) custom container returns outermost State
+    # Multi-frame @with custom container returns outermost State
     card_st = with custom_card(ui, "Hello"):
         ui.rect().w(10).h(10)
     assert(card_st.hovered && card_st.clicked)

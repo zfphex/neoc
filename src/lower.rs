@@ -1002,6 +1002,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         {
             scope_root = base_expr;
         }
+        let fn_exit_opt = match self.typed.call_targets[scope_root.0 as usize] {
+            ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
+                self.index.fns[fid.0 as usize].scope_exit_fn
+            }
+            _ => None,
+        };
         if let ExprKind::Call { callee, args, .. } = self.ast.expr(scope_root).kind {
             let recv_opt = match self.ast.expr(callee).kind {
                 ExprKind::Field(recv, _) => Some(recv),
@@ -1016,8 +1022,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             };
             if let Some(recv) = recv_opt {
                 let rty = self.typed.expr_types[recv.0 as usize];
-                if let TypeKind::Struct(sm) = &self.tmeta(rty).kind {
-                    if let Some(exit_fn) = sm.scope_exit_fn {
+                let struct_exit_opt = match &self.tmeta(rty).kind {
+                    TypeKind::Struct(sm) => sm.scope_exit_fn,
+                    _ => None,
+                };
+                if let Some(exit_fn) = fn_exit_opt.or(struct_exit_opt) {
                         let rval = self.lower_expr(recv);
                         let exit_sig = &self.index.fns[exit_fn.0 as usize];
                         let exit_ret_ty = exit_sig.ret_ty;
@@ -1068,7 +1077,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             ret_mode,
                         });
                     }
-                }
             }
         }
         if let (Some(orig), Some(alid)) = (orig_scalar_lid, alias_lid) {

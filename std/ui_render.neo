@@ -17,7 +17,9 @@ const CMD_RECT: u32 = 0
 const CMD_CIRCLE: u32 = 1
 const CMD_TRI: u32 = 2
 const CMD_TEXT: u32 = 3
-const CMD_IDX_MASK: u32 = 0x3FFFFFFF
+const CMD_LINE: u32 = 4
+const CMD_TAG_SHIFT: u32 = 29
+const CMD_IDX_MASK: u32 = 0x1FFFFFFF
 
 const HASH_PRIME: u32 = 0x9E3779B1
 const MAX_DEPTH: i32 = 16
@@ -90,6 +92,23 @@ struct TriCmd:
     clip_y1: f32 = 10000.0
     color: u32 = 0
     # Prepared screen-space fields (written by `prep_tris_simd`)
+    vx0: i32 = 0
+    vy0: i32 = 0
+    vx1: i32 = 0
+    vy1: i32 = 0
+
+struct LineCmd:
+    x0: f32 = 0.0
+    y0: f32 = 0.0
+    x1: f32 = 0.0
+    y1: f32 = 0.0
+    thickness: f32 = 1.0
+    clip_x0: f32 = 0.0
+    clip_y0: f32 = 0.0
+    clip_x1: f32 = 10000.0
+    clip_y1: f32 = 10000.0
+    color: u32 = 0
+    # Prepared screen-space fields (written by `prep_lines_simd`)
     vx0: i32 = 0
     vy0: i32 = 0
     vx1: i32 = 0
@@ -234,6 +253,35 @@ fn prep_tris_simd(mut tris: Table[TriCmd], scale: f32, fb_w: i32, fb_h: i32):
         tris.vx1[i] = select(ok, max_x as i32, z)
         tris.vy0[i] = select(ok, max(zero, min_y) as i32, z)
         tris.vy1[i] = select(ok, max_y as i32, z)
+
+fn prep_lines_simd(mut lines: Table[LineCmd], scale: f32, fb_w: i32, fb_h: i32):
+    fw = fb_w as f32
+    fh = fb_h as f32
+    zero: f32 = 0.0
+    one: f32 = 1.0
+    two: f32 = 2.0
+    half: f32 = 0.5
+    z: i32 = 0
+    simd loop i in lines.rows:
+        ax = lines.x0[i] * scale
+        ay = lines.y0[i] * scale
+        bx = lines.x1[i] * scale
+        by = lines.y1[i] * scale
+        dx = bx - ax
+        dy = by - ay
+        d2 = fma(dx, dx, dy * dy)
+        t = lines.thickness[i]
+        col_a = (lines.color[i] >> 24) & (0xFF as u32)
+        ok = col_a != (0 as u32) && t > zero && d2 > 0.0001
+        ht = t * scale * half
+        min_x = max(lines.clip_x0[i] * scale, min(ax, bx) - ht - one)
+        max_x = min(min(fw, lines.clip_x1[i] * scale), max(ax, bx) + ht + two)
+        min_y = max(lines.clip_y0[i] * scale, min(ay, by) - ht - one)
+        max_y = min(min(fh, lines.clip_y1[i] * scale), max(ay, by) + ht + two)
+        lines.vx0[i] = select(ok, max(zero, min_x) as i32, z)
+        lines.vx1[i] = select(ok, max_x as i32, z)
+        lines.vy0[i] = select(ok, max(zero, min_y) as i32, z)
+        lines.vy1[i] = select(ok, max_y as i32, z)
 
 fn prep_texts_simd(mut texts: Table[TextRunCmd], scale: f32, fb_w: i32, fb_h: i32):
     fw = fb_w as f32
@@ -930,6 +978,92 @@ fn raster_tri_span(
         g = (((col & 0x0000FF00) *% a) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
         span[x] = (0xFF000000 as u32) | ((rb | g) >> 8)
 
+fn raster_line_fb(
+    mut fb: mut [u32],
+    fb_w: i32,
+    dx0: i32,
+    dy0: i32,
+    dx1: i32,
+    dy1: i32,
+    lines: Table[LineCmd],
+    win_scale: f32,
+    row: RowId[LineCmd],
+):
+    vx0 = max(lines.vx0[row], dx0)
+    vy0 = max(lines.vy0[row], dy0)
+    vx1 = min(lines.vx1[row], dx1)
+    vy1 = min(lines.vy1[row], dy1)
+    if vx1 <= vx0 || vy1 <= vy0:
+        return
+
+    col = lines.color[row]
+    col_a = col_alpha(col)
+    if col_a == 0:
+        return
+
+    ax = lines.x0[row] * win_scale
+    ay = lines.y0[row] * win_scale
+    bx = lines.x1[row] * win_scale
+    by = lines.y1[row] * win_scale
+    dx = bx - ax
+    dy = by - ay
+    len = sqrt(fma(dx, dx, dy * dy))
+    if len <= 0.0001:
+        return
+
+    inv_len = 1.0 / len
+    ux = dx * inv_len
+    uy = dy * inv_len
+    nx = -uy
+    ny = ux
+    mx = (ax + bx) * 0.5
+    my = (ay + by) * 0.5
+    half_l = len * 0.5 + 0.5
+    half_t = lines.thickness[row] * win_scale * 0.5 + 0.5
+
+    a_scale = alpha_to_256(col_a) as f32
+    span_u = (vx1 -% vx0) as u64
+    fb_w_u = fb_w as u64
+    px0 = (vx0 as f32) + 0.5 - mx
+    py0 = (vy0 as f32) + 0.5 - my
+
+    mut r_along = fma(px0, ux, py0 * uy)
+    mut r_perp = fma(px0, nx, py0 * ny)
+    mut base = (vy0 as u64) *% fb_w_u +% (vx0 as u64)
+
+    loop sy in vy0..vy1:
+        end = base +% span_u
+        if end <= fb.len():
+            raster_line_span(fb[base..end], r_along, r_perp, ux, nx, half_l, half_t, col, a_scale)
+        base = base +% fb_w_u
+        r_along += uy
+        r_perp += ny
+
+fn raster_line_span(
+    mut span: mut [u32],
+    r_along: f32,
+    r_perp: f32,
+    ux: f32,
+    nx: f32,
+    half_l: f32,
+    half_t: f32,
+    col: u32,
+    a_scale: f32,
+):
+    n = span.len() as i32
+    simd loop x in (0 as i32)..n:
+        xf = x as f32
+        da = fma(xf, ux, r_along)
+        dp = fma(xf, nx, r_perp)
+        c_along = (half_l - da.abs()).clamp(0.0, 1.0)
+        c_perp = (half_t - dp.abs()).clamp(0.0, 1.0)
+        a = ((c_along * c_perp) * a_scale) as u32
+        bg = span[x]
+        inv_a = (256 as u32) -% a
+        rb = (((col & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+        g = (((col & 0x0000FF00) *% a) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+        span[x] = (0xFF000000 as u32) | ((rb | g) >> 8)
+
 fn raster_text_fb(
     mut fb: mut [u32],
     fb_w: i32,
@@ -1188,6 +1322,7 @@ fn RenderCache.render_buffer(
     grads: [GradCmd],
     mut circles: Table[CircleCmd],
     mut tris: Table[TriCmd],
+    mut lines: Table[LineCmd],
     mut texts: Table[TextRunCmd],
     text_arena: str,
     draw_cmds: [u32],
@@ -1228,6 +1363,7 @@ fn RenderCache.render_buffer(
     prep_rects_simd(rects, s, fb_w, fb_h)
     prep_circles_simd(circles, s, fb_w, fb_h)
     prep_tris_simd(tris, s, fb_w, fb_h)
+    prep_lines_simd(lines, s, fb_w, fb_h)
     if has_font:
         prep_texts_simd(texts, s, fb_w, fb_h)
 
@@ -1259,7 +1395,7 @@ fn RenderCache.render_buffer(
     loop ci < cmds.len():
         tag = cmds[ci]
         ci = ci +% 1
-        kind = tag >> 30
+        kind = tag >> CMD_TAG_SHIFT
         idx_u = (tag & CMD_IDX_MASK) as u64
         mut vx0 = 0
         mut vy0 = 0
@@ -1332,6 +1468,23 @@ fn RenderCache.render_buffer(
             h = (h ^ ax_q ^ (ay_q << 16) ^ (ay_q >> 16)) *% HASH_PRIME
             h = (h ^ bx_q ^ (by_q << 16) ^ (by_q >> 16)) *% HASH_PRIME
             h = (h ^ cx_q ^ (cy_q << 16) ^ (cy_q >> 16)) *% HASH_PRIME
+        else if kind == CMD_LINE:
+            r = lines.row_assert(idx_u)
+            vx0 = lines.vx0[r]
+            vy0 = lines.vy0[r]
+            vx1 = lines.vx1[r]
+            vy1 = lines.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0:
+                continue
+            x0_q = (lines.x0[r] * 16.0) as i32 as u32
+            y0_q = (lines.y0[r] * 16.0) as i32 as u32
+            x1_q = (lines.x1[r] * 16.0) as i32 as u32
+            y1_q = (lines.y1[r] * 16.0) as i32 as u32
+            t_q = (lines.thickness[r] * 16.0) as i32 as u32
+            h = (h ^ lines.color[r]) *% HASH_PRIME
+            h = (h ^ x0_q ^ (y0_q << 16) ^ (y0_q >> 16)) *% HASH_PRIME
+            h = (h ^ x1_q ^ (y1_q << 16) ^ (y1_q >> 16)) *% HASH_PRIME
+            h = (h ^ t_q) *% HASH_PRIME
         else:
             r = texts.row_assert(idx_u)
             vx0 = texts.vx0[r]
@@ -1487,7 +1640,7 @@ fn RenderCache.render_buffer(
     loop ci < cmds.len():
         tag = cmds[ci]
         ci = ci +% 1
-        kind = tag >> 30
+        kind = tag >> CMD_TAG_SHIFT
         idx_u = (tag & CMD_IDX_MASK) as u64
         if kind == CMD_RECT:
             r = rects.row_assert(idx_u)
@@ -1542,6 +1695,24 @@ fn RenderCache.render_buffer(
                 dy1 = dr.y +% dr.h
                 if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
                     raster_circle_fb(fb, fb_w, dx0, dy0, dx1, dy1, circles, s, r)
+                di = di +% 1
+        else if kind == CMD_LINE:
+            r = lines.row_assert(idx_u)
+            vx0 = lines.vx0[r]
+            vy0 = lines.vy0[r]
+            vx1 = lines.vx1[r]
+            vy1 = lines.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                continue
+            di = 0
+            loop di < dr_slice.len():
+                dr = dr_slice[di]
+                dx0 = dr.x
+                dy0 = dr.y
+                dx1 = dr.x +% dr.w
+                dy1 = dr.y +% dr.h
+                if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                    raster_line_fb(fb, fb_w, dx0, dy0, dx1, dy1, lines, s, r)
                 di = di +% 1
         else:
             r = tris.row_assert(idx_u)

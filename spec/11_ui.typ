@@ -18,7 +18,7 @@ layout trees, and zero UI-specific compiler intrinsics.
     background bounds on scope exit. Because `with` is an expression that yields its
     `@scope_exit` return value, callers can capture container interaction state directly
     (`st = with ui.flow_right()...: ...; if st.clicked:`). Custom multi-frame
-    `@requires(with)` container widgets call `ui.group_frames(start_depth)` so `ui_pop` pops
+    `@with` container widgets call `ui.group_frames(start_depth)` so `ui_pop` pops
     all frames pushed by the widget in LIFO order and returns the outermost frame's `State`.
   - Frame geometry queries distinguish `ui.outer_bounds()` (current frame's outer rect),
     `ui.inner_bounds()` (current frame's inner padded rect), and `ui.current_frame_bounds()`
@@ -70,10 +70,11 @@ layout trees, and zero UI-specific compiler intrinsics.
 ]
 
 #rule("ui.scroll.virtual")[
-  Scroll state (`Scroll`) is caller-owned. On scope exit of `with ui.scroll(s):` or
-  `with ui.scroll_x(s):`, `ui_pop` records the computed `max_scroll` and content extent in
-  `ui` (exposed via `ui.last_scroll`), and the next scroll call synchronizes those values
-  back into `s`. Large lists use `s.virtual_range(count, row_h, viewport_h) -> VirtualRange`
+  Scroll state (`Scroll`) is caller-owned. `ui.scroll(s)` and `ui.scroll_x(s)` are
+  annotated `@with(ui_pop_scroll)`, so `sc = with ui.scroll(s):` returns a `ScrollState`
+  (`max_scroll`, `content_height`, `scrolled`, `direction`, `state`) directly on scope exit
+  and records the computed extent so the next scroll call synchronizes those values back
+  into `s`. Large lists use `s.virtual_range(count, row_h, viewport_h) -> VirtualRange`
   (optionally with `.content_h(total_h)` / `.content_w(total_w)`) to emit only visible items
   in $O("visible items")$. Unstyled geometry and interaction helpers (`Scroll.thumb_rect`,
   `Scroll.drag_scrollbar`, `Scroll.ensure_visible`) allow callers to render custom
