@@ -4076,7 +4076,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         self.ir
                             .push_inst(self.cur_bb, mask_ty, Op::VCmp(cc, lv, rv))
                     }
-                    BinOp::SaturatingMul => {
+                    BinOp::SaturatingMul
+                    | BinOp::SaturatingAdd
+                    | BinOp::SaturatingSub
+                        if op == BinOp::SaturatingMul
+                            || !matches!(
+                                vty,
+                                IrType::V128(V128Lane::I8x16 | V128Lane::I16x8)
+                                    | IrType::V256(V256Lane::I8x32 | V256Lane::I16x16)
+                            ) =>
+                    {
                         let lane_sz = self.tmeta(lty).size.max(1) as i32;
                         let lane_ir = self.scalar_ty(lty);
                         let bytes = (lane_sz * step as i32).max(16) as u32;
@@ -4092,7 +4101,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             let off = i * lane_sz;
                             let la = self.ir.push_inst(self.cur_bb, lane_ir, Op::Load { ptr: lp, offset: off });
                             let lb = self.ir.push_inst(self.cur_bb, lane_ir, Op::Load { ptr: rp, offset: off });
-                            let prod = self.emit_int_arith(BinOp::SaturatingMul, la, lb, lty, lane_ir);
+                            let prod = self.emit_int_arith(op, la, lb, lty, lane_ir);
                             self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: dp, offset: off, val: prod });
                         }
                         self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: dp, offset: 0 })

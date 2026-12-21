@@ -3664,6 +3664,105 @@ fn emit_x64_inst(
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
                 return;
             }
+            if inst.ty == IrType::V128(V128Lane::I8x16) {
+                let xa = x64_load_v128(alloc.loc(a), XFS0, frame, buf);
+                let xd = x64_dst_fp(dst_loc, XFS0);
+                let mut e = X64Enc::new(buf);
+                if xd != xa {
+                    e.movaps(xd, xa);
+                }
+                if matches!(inst.op, Op::VAShrImm(..)) {
+                    let s = imm.min(7);
+                    if s > 0 {
+                        // psrlw xd, s
+                        e.buf.emit_u8(0x66);
+                        e.emit_rex(false, false, false, xd.hi());
+                        e.buf.emit_u8(0x0F);
+                        e.buf.emit_u8(0x71);
+                        e.emit_modrm(0b11, 2, xd.low3());
+                        e.buf.emit_u8(s);
+                        asm!(e, "psrlw {}, {}", xd.name(), s);
+                        // mask = (0xFF >> s) repeated in each byte; pand xd, XFS1
+                        let m = 0xFFu8 >> s;
+                        e.mov_imm32(XS0, u32::from_ne_bytes([m, m, m, m]));
+                        e.movq_gx(XFS1, XS0);
+                        e.buf.emit_u8(0x66);
+                        e.emit_rex(false, XFS1.hi(), false, XFS1.hi());
+                        e.buf.emit_u8(0x0F);
+                        e.buf.emit_u8(0x70);
+                        e.emit_modrm(0b11, XFS1.low3(), XFS1.low3());
+                        e.buf.emit_u8(0x00);
+                        asm!(e, "pshufd {}, {}, 0x0", XFS1.name(), XFS1.name());
+                        e.buf.emit_u8(0x66);
+                        e.emit_rex(false, xd.hi(), false, XFS1.hi());
+                        e.buf.emit_u8(0x0F);
+                        e.buf.emit_u8(0xDB);
+                        e.emit_modrm(0b11, xd.low3(), XFS1.low3());
+                        asm!(e, "pand {}, {}", xd.name(), XFS1.name());
+                        // sign-extend: (L ^ (0x80 >> s)) - (0x80 >> s)
+                        let sb = 0x80u8 >> s;
+                        e.mov_imm32(XS0, u32::from_ne_bytes([sb, sb, sb, sb]));
+                        e.movq_gx(XFS1, XS0);
+                        e.buf.emit_u8(0x66);
+                        e.emit_rex(false, XFS1.hi(), false, XFS1.hi());
+                        e.buf.emit_u8(0x0F);
+                        e.buf.emit_u8(0x70);
+                        e.emit_modrm(0b11, XFS1.low3(), XFS1.low3());
+                        e.buf.emit_u8(0x00);
+                        asm!(e, "pshufd {}, {}, 0x0", XFS1.name(), XFS1.name());
+                        e.buf.emit_u8(0x66);
+                        e.emit_rex(false, xd.hi(), false, XFS1.hi());
+                        e.buf.emit_u8(0x0F);
+                        e.buf.emit_u8(0xEF);
+                        e.emit_modrm(0b11, xd.low3(), XFS1.low3());
+                        asm!(e, "pxor {}, {}", xd.name(), XFS1.name());
+                        e.buf.emit_u8(0x66);
+                        e.emit_rex(false, xd.hi(), false, XFS1.hi());
+                        e.buf.emit_u8(0x0F);
+                        e.buf.emit_u8(0xF8);
+                        e.emit_modrm(0b11, xd.low3(), XFS1.low3());
+                        asm!(e, "psubb {}, {}", xd.name(), XFS1.name());
+                    }
+                } else if imm >= 8 {
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, xd.hi(), false, xd.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0xEF);
+                    e.emit_modrm(0b11, xd.low3(), xd.low3());
+                    asm!(e, "pxor {}, {}", xd.name(), xd.name());
+                } else if imm > 0 {
+                    let is_shl = matches!(inst.op, Op::VShlImm(..));
+                    let (mn, ext, m) = if is_shl {
+                        ("psllw", 6u8, 0xFFu8 << imm)
+                    } else {
+                        ("psrlw", 2u8, 0xFFu8 >> imm)
+                    };
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, false, false, xd.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0x71);
+                    e.emit_modrm(0b11, ext, xd.low3());
+                    e.buf.emit_u8(imm);
+                    asm!(e, "{} {}, {}", mn, xd.name(), imm);
+                    e.mov_imm32(XS0, u32::from_ne_bytes([m, m, m, m]));
+                    e.movq_gx(XFS1, XS0);
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, XFS1.hi(), false, XFS1.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0x70);
+                    e.emit_modrm(0b11, XFS1.low3(), XFS1.low3());
+                    e.buf.emit_u8(0x00);
+                    asm!(e, "pshufd {}, {}, 0x0", XFS1.name(), XFS1.name());
+                    e.buf.emit_u8(0x66);
+                    e.emit_rex(false, xd.hi(), false, XFS1.hi());
+                    e.buf.emit_u8(0x0F);
+                    e.buf.emit_u8(0xDB);
+                    e.emit_modrm(0b11, xd.low3(), XFS1.low3());
+                    asm!(e, "pand {}, {}", xd.name(), XFS1.name());
+                }
+                x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
+                return;
+            }
             let imm_spec = match (inst.ty, inst.op) {
                 (IrType::V128(V128Lane::I16x8), Op::VShlImm(..)) => ("psllw", 0x71u8, 6u8),
                 (IrType::V128(V128Lane::I16x8), Op::VLShrImm(..)) => ("psrlw", 0x71, 2),
@@ -3727,6 +3826,103 @@ fn emit_x64_inst(
                 return;
             }
             if let Some(c) = vsplat_consts[b.0 as usize] {
+                if inst.ty == IrType::V128(V128Lane::I8x16) {
+                    let imm = (c as u64).min(255) as u8;
+                    let xa = x64_load_v128(alloc.loc(a), XFS0, frame, buf);
+                    let xd = x64_dst_fp(dst_loc, XFS0);
+                    let mut e = X64Enc::new(buf);
+                    if xd != xa {
+                        e.movaps(xd, xa);
+                    }
+                    if matches!(inst.op, Op::VAShr(..)) {
+                        let s = imm.min(7);
+                        if s > 0 {
+                            e.buf.emit_u8(0x66);
+                            e.emit_rex(false, false, false, xd.hi());
+                            e.buf.emit_u8(0x0F);
+                            e.buf.emit_u8(0x71);
+                            e.emit_modrm(0b11, 2, xd.low3());
+                            e.buf.emit_u8(s);
+                            asm!(e, "psrlw {}, {}", xd.name(), s);
+                            let m = 0xFFu8 >> s;
+                            e.mov_imm32(XS0, u32::from_ne_bytes([m, m, m, m]));
+                            e.movq_gx(XFS1, XS0);
+                            e.buf.emit_u8(0x66);
+                            e.emit_rex(false, XFS1.hi(), false, XFS1.hi());
+                            e.buf.emit_u8(0x0F);
+                            e.buf.emit_u8(0x70);
+                            e.emit_modrm(0b11, XFS1.low3(), XFS1.low3());
+                            e.buf.emit_u8(0x00);
+                            asm!(e, "pshufd {}, {}, 0x0", XFS1.name(), XFS1.name());
+                            e.buf.emit_u8(0x66);
+                            e.emit_rex(false, xd.hi(), false, XFS1.hi());
+                            e.buf.emit_u8(0x0F);
+                            e.buf.emit_u8(0xDB);
+                            e.emit_modrm(0b11, xd.low3(), XFS1.low3());
+                            asm!(e, "pand {}, {}", xd.name(), XFS1.name());
+                            let sb = 0x80u8 >> s;
+                            e.mov_imm32(XS0, u32::from_ne_bytes([sb, sb, sb, sb]));
+                            e.movq_gx(XFS1, XS0);
+                            e.buf.emit_u8(0x66);
+                            e.emit_rex(false, XFS1.hi(), false, XFS1.hi());
+                            e.buf.emit_u8(0x0F);
+                            e.buf.emit_u8(0x70);
+                            e.emit_modrm(0b11, XFS1.low3(), XFS1.low3());
+                            e.buf.emit_u8(0x00);
+                            asm!(e, "pshufd {}, {}, 0x0", XFS1.name(), XFS1.name());
+                            e.buf.emit_u8(0x66);
+                            e.emit_rex(false, xd.hi(), false, XFS1.hi());
+                            e.buf.emit_u8(0x0F);
+                            e.buf.emit_u8(0xEF);
+                            e.emit_modrm(0b11, xd.low3(), XFS1.low3());
+                            asm!(e, "pxor {}, {}", xd.name(), XFS1.name());
+                            e.buf.emit_u8(0x66);
+                            e.emit_rex(false, xd.hi(), false, XFS1.hi());
+                            e.buf.emit_u8(0x0F);
+                            e.buf.emit_u8(0xF8);
+                            e.emit_modrm(0b11, xd.low3(), XFS1.low3());
+                            asm!(e, "psubb {}, {}", xd.name(), XFS1.name());
+                        }
+                    } else if imm >= 8 {
+                        e.buf.emit_u8(0x66);
+                        e.emit_rex(false, xd.hi(), false, xd.hi());
+                        e.buf.emit_u8(0x0F);
+                        e.buf.emit_u8(0xEF);
+                        e.emit_modrm(0b11, xd.low3(), xd.low3());
+                        asm!(e, "pxor {}, {}", xd.name(), xd.name());
+                    } else if imm > 0 {
+                        let is_shl = matches!(inst.op, Op::VShl(..));
+                        let (mn, ext, m) = if is_shl {
+                            ("psllw", 6u8, 0xFFu8 << imm)
+                        } else {
+                            ("psrlw", 2u8, 0xFFu8 >> imm)
+                        };
+                        e.buf.emit_u8(0x66);
+                        e.emit_rex(false, false, false, xd.hi());
+                        e.buf.emit_u8(0x0F);
+                        e.buf.emit_u8(0x71);
+                        e.emit_modrm(0b11, ext, xd.low3());
+                        e.buf.emit_u8(imm);
+                        asm!(e, "{} {}, {}", mn, xd.name(), imm);
+                        e.mov_imm32(XS0, u32::from_ne_bytes([m, m, m, m]));
+                        e.movq_gx(XFS1, XS0);
+                        e.buf.emit_u8(0x66);
+                        e.emit_rex(false, XFS1.hi(), false, XFS1.hi());
+                        e.buf.emit_u8(0x0F);
+                        e.buf.emit_u8(0x70);
+                        e.emit_modrm(0b11, XFS1.low3(), XFS1.low3());
+                        e.buf.emit_u8(0x00);
+                        asm!(e, "pshufd {}, {}, 0x0", XFS1.name(), XFS1.name());
+                        e.buf.emit_u8(0x66);
+                        e.emit_rex(false, xd.hi(), false, XFS1.hi());
+                        e.buf.emit_u8(0x0F);
+                        e.buf.emit_u8(0xDB);
+                        e.emit_modrm(0b11, xd.low3(), XFS1.low3());
+                        asm!(e, "pand {}, {}", xd.name(), XFS1.name());
+                    }
+                    x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
+                    return;
+                }
                 let imm_spec = match (inst.ty, inst.op) {
                     (IrType::V128(V128Lane::I16x8), Op::VShl(..)) => Some(("psllw", 0x71u8, 6u8)),
                     (IrType::V128(V128Lane::I16x8), Op::VLShr(..)) => Some(("psrlw", 0x71, 2)),

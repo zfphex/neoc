@@ -218,7 +218,6 @@ const OP_BIT_XOR: u16 = 198;
 const OP_BIT_AND: u16 = 199;
 const OP_BIT_NOT: u16 = 200;
 const OP_CONTROL_BARRIER: u16 = 224;
-const OP_PTR_ACCESS_CHAIN: u16 = 67;
 const OP_ATOMIC_EXCHANGE: u16 = 229;
 const OP_ATOMIC_COMPARE_EXCHANGE: u16 = 230;
 const OP_ATOMIC_IADD: u16 = 234;
@@ -2774,12 +2773,29 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     | GpuPtrOp::AtomicXor
                     | GpuPtrOp::AtomicExchange
                     | GpuPtrOp::AtomicCas => {
-                        let base_ptr = self.emit_expr(recv);
-                        let off = self.emit_expr(self.cf.ast.call_args[astart].expr);
+                        let base_u64 = self.emit_expr(recv);
+                        let off_expr = self.cf.ast.call_args[astart].expr;
+                        let off = self.emit_expr(off_expr);
+                        let off_ty = self.cf.typed.expr_types[off_expr.0 as usize];
+                        let elem_size = self.tmeta(elem_ty).size.max(1);
+                        let elem_addr = self.bda_elem_addr(base_u64, off, off_ty, elem_size);
                         let elem_spv = self.m.ty_neolang(Some(&self.cf.typed), elem_ty, false);
-                        let ptr_ty = self.m.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, elem_spv);
+                        let block_ty = self.m.ty_buf_block(elem_spv);
+                        let ptr_block_ty = self.m.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, block_ty);
+                        let ptr_inner_ty = self.m.ty_ptr(SC_PHYSICAL_STORAGE_BUFFER, elem_spv);
+                        let bp = self.m.alloc_id();
+                        push_inst(
+                            &mut self.m.s.body,
+                            OP_CONVERT_U_TO_PTR,
+                            &[ptr_block_ty, bp, elem_addr],
+                        );
+                        let c0 = self.m.const_u32(0);
                         let elem_ptr = self.m.alloc_id();
-                        push_inst(&mut self.m.s.body, OP_PTR_ACCESS_CHAIN, &[ptr_ty, elem_ptr, base_ptr, off]);
+                        push_inst(
+                            &mut self.m.s.body,
+                            OP_ACCESS_CHAIN,
+                            &[ptr_inner_ty, elem_ptr, bp, c0],
+                        );
                         let scope = self.m.const_u32(SCOPE_DEVICE);
                         let sem = self.m.const_u32(SEM_NONE);
                         let res = self.m.alloc_id();
@@ -2809,7 +2825,34 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                         }
                         res
                     }
+                    GpuPtrOp::Add => {
+                        let base_u64 = self.emit_expr(recv);
+                        let off_expr = self.cf.ast.call_args[astart].expr;
+                        let off = self.emit_expr(off_expr);
+                        let off_ty = self.cf.typed.expr_types[off_expr.0 as usize];
+                        let elem_size = self.tmeta(elem_ty).size.max(1);
+                        self.bda_elem_addr(base_u64, off, off_ty, elem_size)
+                    }
                     _ => self.emit_expr(recv),
+                }
+            }
+            ResolvedCall::GpuSliceMethod { recv, op, .. } => {
+                use crate::sema::GpuSliceOp;
+                let s = self.emit_expr(recv);
+                match op {
+                    GpuSliceOp::Ptr => {
+                        let u64_ty = self.m.ty_u64();
+                        let id = self.m.alloc_id();
+                        push_inst(&mut self.m.s.body, OP_COMPOSITE_EXTRACT, &[u64_ty, id, s, 0]);
+                        id
+                    }
+                    GpuSliceOp::Len => {
+                        let u64_ty = self.m.ty_u64();
+                        let id = self.m.alloc_id();
+                        push_inst(&mut self.m.s.body, OP_COMPOSITE_EXTRACT, &[u64_ty, id, s, 1]);
+                        id
+                    }
+                    GpuSliceOp::AsRo => s,
                 }
             }
             ResolvedCall::StructInit(stid) => {
