@@ -73,6 +73,7 @@ unsafe extern "C" {
     fn IOSurfaceGetBytesPerRow(surface: *mut c_void) -> usize;
     fn IOSurfaceLock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
     fn IOSurfaceUnlock(surface: *mut c_void, options: u32, seed: *mut u32) -> i32;
+    fn IOSurfaceIsInUse(surface: *mut c_void) -> u8;
     static kIOSurfaceWidth: *const c_void;
     static kIOSurfaceHeight: *const c_void;
     static kIOSurfaceBytesPerElement: *const c_void;
@@ -307,6 +308,7 @@ fn ensure_view_class() -> Class {
             b"^v\0".as_ptr() as *const c_char,
         );
         class_addMethod(view_cls, sel(b"acceptsFirstResponder\0"), accepts_first_responder as *const c_void, b"c@:\0".as_ptr() as *const c_char);
+        class_addMethod(view_cls, sel(b"performKeyEquivalent:\0"), on_perform_key_equivalent as *const c_void, b"c@:@\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"keyDown:\0"), on_key_down as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"keyUp:\0"), on_key_up as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
         class_addMethod(view_cls, sel(b"flagsChanged:\0"), on_flags_changed as *const c_void, b"v@:@\0".as_ptr() as *const c_char);
@@ -357,15 +359,66 @@ fn mac_keycode_to_vk(kc: u16) -> i32 {
         0x7A => 0x70, 0x78 => 0x71, 0x63 => 0x72, 0x76 => 0x73, 0x60 => 0x74,
         0x61 => 0x75, 0x62 => 0x76, 0x64 => 0x77, 0x65 => 0x78, 0x6D => 0x79,
         0x67 => 0x7A, 0x6F => 0x7B,
+        // US ANSI OEM punctuation keys
+        0x32 => 0xC0, // Grave / Backtick (`)
+        0x2B => 0xBC, // Comma (,)
+        0x2F => 0xBE, // Period (.)
+        0x2C => 0xBF, // Slash (/)
+        0x29 => 0xBA, // Semicolon (;)
+        0x27 => 0xDE, // Quote (')
+        0x1B => 0xBD, // Minus (-)
+        0x18 => 0xBB, // Equal (=)
+        0x21 => 0xDB, // Left Bracket ([)
+        0x1E => 0xDD, // Right Bracket (])
+        0x2A => 0xDC, // Backslash (\)
         _ => -1,
+    }
+}
+
+fn sync_mac_modifiers(s: &SharedState, mods: usize) {
+    let shift = (mods & (1 << 17)) != 0;
+    let ctrl = (mods & ((1 << 18) | (1 << 20))) != 0;
+    let alt = (mods & (1 << 19)) != 0;
+    let cur = s.key_down[0].load(Ordering::Relaxed);
+    for (vk, down) in [(0x10, shift), (0x11, ctrl), (0x12, alt)] {
+        if ((cur & (1u64 << vk)) != 0) != down {
+            s.set_key(vk, down);
+        }
+    }
+}
+
+extern "C" fn on_perform_key_equivalent(this: Id, _cmd: Sel, ev: Id) -> Bool {
+    unsafe {
+        let mods = msg0_usize(ev, sel(b"modifierFlags\0"));
+        if (mods & ((1 << 18) | (1 << 20))) == 0 {
+            return 0;
+        }
+        let vk = mac_keycode_to_vk(msg0_u16(ev, sel(b"keyCode\0")));
+        if vk < 0 {
+            return 0;
+        }
+        if let Some(s) = view_shared(this) {
+            sync_mac_modifiers(s, mods);
+            s.set_key(vk, true);
+            // AppKit does not send keyUp: for Command-modified keys; release key_down
+            // immediately while keeping key_pressed set for this frame.
+            if (mods & (1 << 20)) != 0 {
+                let word = (vk >> 6) as usize;
+                let bit = 1u64 << (vk & 63);
+                s.key_down[word].fetch_and(!bit, Ordering::Relaxed);
+            }
+            return 1;
+        }
+        0
     }
 }
 
 extern "C" fn on_key_down(this: Id, _cmd: Sel, ev: Id) {
     unsafe {
         if let Some(s) = view_shared(this) {
-            s.set_key(mac_keycode_to_vk(msg0_u16(ev, sel(b"keyCode\0"))), true);
             let mods = msg0_usize(ev, sel(b"modifierFlags\0"));
+            sync_mac_modifiers(s, mods);
+            s.set_key(mac_keycode_to_vk(msg0_u16(ev, sel(b"keyCode\0"))), true);
             // Skip Control (1<<18) and Command (1<<20) shortcuts so Cmd+C / Ctrl+A don't emit chars.
             if (mods & ((1 << 18) | (1 << 20))) == 0 {
                 let chars = msg0(ev, sel(b"characters\0"));
@@ -399,9 +452,7 @@ extern "C" fn on_flags_changed(this: Id, _cmd: Sel, ev: Id) {
     unsafe {
         if let Some(s) = view_shared(this) {
             let mods = msg0_usize(ev, sel(b"modifierFlags\0"));
-            s.set_key(0x10, (mods & (1 << 17)) != 0); // Shift
-            s.set_key(0x11, (mods & ((1 << 18) | (1 << 20))) != 0); // Control or Command
-            s.set_key(0x12, (mods & (1 << 19)) != 0); // Option (Alt)
+            sync_mac_modifiers(s, mods);
         }
     }
 }
@@ -734,20 +785,65 @@ pub fn wait_event(seq: &AtomicU32, expected: u32, timeout_ms: i32) {
     }
 }
 
+const KIO_SURFACE_LOCK_READ_ONLY: u32 = 1;
+
+struct IoSurfaceSlot {
+    surface: *mut c_void,
+    full_dirty: bool,
+    dirty_rects: Vec<Rect>,
+}
+
+fn record_dirty_rect(list: &mut Vec<Rect>, full: &mut bool, r: Rect, fb_w: i32, fb_h: i32) {
+    if *full {
+        return;
+    }
+    let x0 = r.x.max(0);
+    let y0 = r.y.max(0);
+    let x1 = (r.x + r.w).clamp(0, fb_w);
+    let y1 = (r.y + r.h).clamp(0, fb_h);
+    if x1 <= x0 || y1 <= y0 {
+        return;
+    }
+    let clamped = Rect { x: x0, y: y0, w: x1 - x0, h: y1 - y0 };
+    if clamped.w == fb_w && clamped.h == fb_h {
+        *full = true;
+        list.clear();
+        return;
+    }
+    for existing in list.iter_mut() {
+        let ex1 = existing.x + existing.w;
+        let ey1 = existing.y + existing.h;
+        if x0 >= existing.x && y0 >= existing.y && x1 <= ex1 && y1 <= ey1 {
+            return;
+        }
+        if existing.x >= x0 && existing.y >= y0 && ex1 <= x1 && ey1 <= y1 {
+            *existing = clamped;
+            return;
+        }
+    }
+    if list.len() >= 32 {
+        *full = true;
+        list.clear();
+    } else {
+        list.push(clamped);
+    }
+}
+
 pub(crate) struct PlatformWindow {
     ns_window: Id,
     ns_view: Id,
     shared: Box<SharedState>,
     gpu: bool,
     fb: Vec<u32>,
-    io_surface: *mut c_void,
-    io_base: *mut u32,
-    io_locked: bool,
+    surfaces: Vec<IoSurfaceSlot>,
+    front_surface: Option<usize>,
+    back_surface: Option<usize>,
+    back_base: *mut u32,
     fb_w: i32,
     fb_h: i32,
 }
 
-unsafe fn create_io_surface(w: i32, h: i32) -> (*mut c_void, *mut u32) {
+unsafe fn create_io_surface(w: i32, h: i32) -> *mut c_void {
     const KCF_NUMBER_SINT32_TYPE: isize = 3;
     const BGRA_FOURCC: i32 = 0x4247_5241; // 'BGRA' (little-endian ARGB8888)
     let dict = CFDictionaryCreateMutable(
@@ -757,7 +853,7 @@ unsafe fn create_io_surface(w: i32, h: i32) -> (*mut c_void, *mut u32) {
         &kCFTypeDictionaryValueCallBacks as *const c_void,
     );
     if dict.is_null() {
-        return (null_mut(), null_mut());
+        return null_mut();
     }
     let bpe: i32 = 4;
     let bpr: i32 = w * 4;
@@ -778,14 +874,13 @@ unsafe fn create_io_surface(w: i32, h: i32) -> (*mut c_void, *mut u32) {
     let surf = IOSurfaceCreate(dict);
     CFRelease(dict);
     if surf.is_null() {
-        return (null_mut(), null_mut());
+        return null_mut();
     }
-    let base = IOSurfaceGetBaseAddress(surf) as *mut u32;
-    if base.is_null() || IOSurfaceGetBytesPerRow(surf) != bpr as usize {
+    if IOSurfaceGetBytesPerRow(surf) != bpr as usize {
         CFRelease(surf);
-        return (null_mut(), null_mut());
+        return null_mut();
     }
-    (surf, base)
+    surf
 }
 
 #[repr(C)]
@@ -907,11 +1002,10 @@ extern "C" fn present_on_main(raw: *mut u8) {
             return;
         }
         if !args.io_surface.is_null() {
-            // Zero-copy unified-memory present: WindowServer reads the exact same IOSurface pages.
+            // Atomic swap to a distinct backbuffer IOSurface (never cleared to nil, never written while displayed).
             let cat = cls(b"CATransaction\0");
             msg0(cat, sel(b"begin\0"));
             msg1_bool(cat, sel(b"setDisableActions:\0"), 1);
-            msg1_id(layer, sel(b"setContents:\0"), null_mut());
             msg1_id(layer, sel(b"setContents:\0"), args.io_surface);
             msg0(cat, sel(b"commit\0"));
             return;
@@ -1023,9 +1117,10 @@ impl PlatformWindow {
             shared,
             gpu,
             fb: Vec::new(),
-            io_surface: null_mut(),
-            io_base: null_mut(),
-            io_locked: false,
+            surfaces: Vec::new(),
+            front_surface: None,
+            back_surface: None,
+            back_base: null_mut(),
             fb_w: 0,
             fb_h: 0,
         };
@@ -1047,21 +1142,100 @@ impl PlatformWindow {
 
     #[inline]
     pub fn framebuffer_ptr(&mut self) -> *mut u32 {
-        if self.io_surface.is_null() {
+        if self.surfaces.is_empty() {
             return self.fb.as_mut_ptr();
         }
-        // Repeated calls (e.g. drawing several rects) share a single write interval.
-        if !self.io_locked {
-            assert_eq!(unsafe { IOSurfaceLock(self.io_surface, 0, null_mut()) }, 0);
-            self.io_locked = true;
+        if self.back_surface.is_some() {
+            return self.back_base;
         }
-        self.io_base
+        self.acquire_backbuffer()
     }
 
-    fn finish_writes(&mut self) {
-        if self.io_locked {
-            unsafe { IOSurfaceUnlock(self.io_surface, 0, null_mut()); }
-            self.io_locked = false;
+    fn unlock_backbuffer(&mut self) -> Option<usize> {
+        let idx = self.back_surface.take()?;
+        self.back_base = null_mut();
+        unsafe {
+            IOSurfaceUnlock(self.surfaces[idx].surface, 0, null_mut());
+        }
+        Some(idx)
+    }
+
+    fn release_surfaces(&mut self) {
+        self.unlock_backbuffer();
+        for slot in self.surfaces.drain(..) {
+            if !slot.surface.is_null() {
+                unsafe { CFRelease(slot.surface); }
+            }
+        }
+        self.front_surface = None;
+    }
+
+    fn acquire_backbuffer(&mut self) -> *mut u32 {
+        let target_idx = (0..self.surfaces.len())
+            .find(|&i| {
+                Some(i) != self.front_surface
+                    && unsafe { IOSurfaceIsInUse(self.surfaces[i].surface) == 0 }
+            })
+            .or_else(|| {
+                // Lazily allocate a 2nd surface on first swap (and a 3rd only if both are in use).
+                if self.surfaces.len() < 3 {
+                    let surf = unsafe { create_io_surface(self.fb_w, self.fb_h) };
+                    if !surf.is_null() {
+                        let idx = self.surfaces.len();
+                        self.surfaces.push(IoSurfaceSlot {
+                            surface: surf,
+                            full_dirty: self.front_surface.is_some(),
+                            dirty_rects: Vec::new(),
+                        });
+                        return Some(idx);
+                    }
+                }
+                (0..self.surfaces.len()).find(|&i| Some(i) != self.front_surface)
+            })
+            .unwrap_or(0);
+
+        let dst_surf = self.surfaces[target_idx].surface;
+        unsafe {
+            assert_eq!(IOSurfaceLock(dst_surf, 0, null_mut()), 0);
+            let dst_base = IOSurfaceGetBaseAddress(dst_surf) as *mut u32;
+            if let Some(front_idx) = self.front_surface {
+                if front_idx != target_idx
+                    && (self.surfaces[target_idx].full_dirty
+                        || !self.surfaces[target_idx].dirty_rects.is_empty())
+                {
+                    let src_surf = self.surfaces[front_idx].surface;
+                    if IOSurfaceLock(src_surf, KIO_SURFACE_LOCK_READ_ONLY, null_mut()) == 0 {
+                        let src_base = IOSurfaceGetBaseAddress(src_surf) as *const u32;
+                        let fb_w = self.fb_w as usize;
+                        let total = fb_w * (self.fb_h as usize);
+                        let slot = &mut self.surfaces[target_idx];
+                        if slot.full_dirty {
+                            std::ptr::copy_nonoverlapping(src_base, dst_base, total);
+                        } else {
+                            for r in &slot.dirty_rects {
+                                let x0 = r.x as usize;
+                                let y0 = r.y as usize;
+                                let rw = r.w as usize;
+                                let y1 = y0 + (r.h as usize);
+                                for y in y0..y1 {
+                                    let off = y * fb_w + x0;
+                                    std::ptr::copy_nonoverlapping(
+                                        src_base.add(off),
+                                        dst_base.add(off),
+                                        rw,
+                                    );
+                                }
+                            }
+                        }
+                        slot.full_dirty = false;
+                        slot.dirty_rects.clear();
+                        IOSurfaceUnlock(src_surf, KIO_SURFACE_LOCK_READ_ONLY, null_mut());
+                    }
+                }
+            }
+            self.back_surface = Some(target_idx);
+            self.back_base = dst_base;
+            dst_base
         }
     }
 
@@ -1069,35 +1243,53 @@ impl PlatformWindow {
         if self.gpu || w <= 0 || h <= 0 || (w == self.fb_w && h == self.fb_h) {
             return;
         }
-        self.finish_writes();
-        unsafe {
-            if !self.io_surface.is_null() {
-                CFRelease(self.io_surface);
-                self.io_surface = null_mut();
-                self.io_base = null_mut();
-            }
-            let (surf, base) = create_io_surface(w, h);
-            if !surf.is_null() {
-                self.io_surface = surf;
-                self.io_base = base;
-                self.fb.clear();
-            } else {
-                self.fb.resize((w as usize) * (h as usize), 0);
-            }
+        self.release_surfaces();
+        let surf = unsafe { create_io_surface(w, h) };
+        if !surf.is_null() {
+            self.surfaces.push(IoSurfaceSlot {
+                surface: surf,
+                full_dirty: false,
+                dirty_rects: Vec::new(),
+            });
+            self.fb.clear();
+        } else {
+            self.fb.resize((w as usize) * (h as usize), 0);
         }
         self.fb_w = w;
         self.fb_h = h;
     }
 
-    pub fn present(&mut self, _rects: &[Rect]) {
-        if self.gpu || self.ns_view.is_null() || (self.io_surface.is_null() && self.fb.is_empty()) {
+    pub fn present(&mut self, rects: &[Rect]) {
+        if self.gpu || self.ns_view.is_null() || (self.surfaces.is_empty() && self.fb.is_empty()) {
             return;
         }
-        self.finish_writes();
+        let mut present_surface: *mut c_void = null_mut();
+        if !self.surfaces.is_empty() {
+            let Some(target_idx) = self.unlock_backbuffer() else {
+                return;
+            };
+            let fb_w = self.fb_w;
+            let fb_h = self.fb_h;
+            for (i, slot) in self.surfaces.iter_mut().enumerate() {
+                if i == target_idx {
+                    slot.full_dirty = false;
+                    slot.dirty_rects.clear();
+                } else if rects.is_empty() {
+                    slot.full_dirty = true;
+                    slot.dirty_rects.clear();
+                } else {
+                    for &r in rects {
+                        record_dirty_rect(&mut slot.dirty_rects, &mut slot.full_dirty, r, fb_w, fb_h);
+                    }
+                }
+            }
+            present_surface = self.surfaces[target_idx].surface;
+            self.front_surface = Some(target_idx);
+        }
         let mut args = PresentArgs {
             view: self.ns_view,
-            pixels: self.fb.as_mut_ptr(),
-            io_surface: self.io_surface,
+            pixels: self.fb.as_ptr(),
+            io_surface: present_surface,
             w: self.fb_w as usize,
             h: self.fb_h as usize,
         };
@@ -1145,12 +1337,7 @@ impl Drop for PlatformWindow {
         if !args.win.is_null() {
             dispatch_main_sync(destroy_on_main, &mut args as *mut DestroyArgs as *mut u8);
         }
-        self.finish_writes();
-        if !self.io_surface.is_null() {
-            unsafe { CFRelease(self.io_surface); }
-            self.io_surface = null_mut();
-            self.io_base = null_mut();
-        }
+        self.release_surfaces();
     }
 }
 
