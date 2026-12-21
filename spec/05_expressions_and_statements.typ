@@ -141,6 +141,14 @@ WithItem :
      scoped call yields a mutable resource (`mut [T]`, `RingTx.write_slice`, or
      `TripleWriter.back`).
   3. Any other expression in `with` is a compile-time error.
+
+  A `with` block may also be used in expression position (e.g., `st = with ui.flow_right(): ...`):
+  - If the outermost `with` item invokes a `@scope_exit` hook with a non-`void` return
+    type `R`, the `with` expression evaluates to the value of type `R` returned by that
+    `@scope_exit` hook on normal scope exit (and `never` if the body diverges).
+  - Otherwise (lexical borrow blocks or `void` `@scope_exit` hooks), the `with` expression
+    evaluates to the value of the final expression in its body (computed before cleanups
+    and borrow releases run).
 ]
 
 #rule("stmt.with.required")[

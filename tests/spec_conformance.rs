@@ -8116,6 +8116,127 @@ fn main() -> i32:
     );
 }
 
+#[test]
+fn test_with_expression_and_scope_exit_returns() {
+    let src = r#"
+@scope_exit(counter_exit)
+struct Counter:
+    value: i32 = 0
+
+fn Counter.enter(mut c: Counter):
+    c.value += 1
+
+fn counter_exit(mut c: Counter) -> i32:
+    c.value += 10
+    return c.value
+
+@scope_exit(pair_exit)
+struct PairScope:
+    a: i32 = 0
+    b: i32 = 0
+
+fn PairScope.enter(mut p: PairScope):
+    p.a += 1
+
+fn pair_exit(mut p: PairScope) -> (i32, i32):
+    p.b += 10
+    return (p.a, p.b)
+
+@drop(token_drop)
+struct DropToken:
+    counter: Ptr[i32]
+
+fn token_drop(mut t: DropToken):
+    unsafe:
+        mut s = slice_from_raw_parts_mut(t.counter, 1)
+        s[0] = s[0] + 1
+
+@scope_exit(drop_scope_exit)
+struct DropScope:
+    counter: Ptr[i32]
+
+fn DropScope.enter(mut s: DropScope):
+    return
+
+fn drop_scope_exit(mut s: DropScope) -> DropToken:
+    return DropToken(counter: s.counter)
+
+fn early_return_in_with(mut c: Counter, bail: bool) -> i32:
+    with c.enter():
+        if bail:
+            return 42
+        c.value += 1
+    return 7
+
+fn main() -> i32:
+    # 1. Scalar @scope_exit return in expression position & discarded in statement position
+    mut c = Counter(value: 5)
+    res = with c.enter():
+        c.value += 2
+    assert(res == 18 && c.value == 18)
+
+    with c.enter():
+        c.value += 1
+    assert(c.value == 30)
+
+    # Early return still runs @scope_exit
+    assert(early_return_in_with(c, true) == 42)
+    assert(c.value == 41)
+    assert(early_return_in_with(c, false) == 7)
+    assert(c.value == 53)
+
+    # 2. Single-item and multi-item lexical borrow with-expressions
+    a: i32 = 12
+    b: i32 = 30
+    y = with a as v:
+        v * 3
+    assert(y == 36)
+
+    sum = with a as va, b as vb:
+        va + vb
+    assert(sum == 42)
+
+    # 3. Multi-return scalar tuple @scope_exit
+    mut ps = PairScope(a: 4, b: 5)
+    (pa, pb) = with ps.enter():
+        ps.a += 2
+    assert(pa == 7 && pb == 15)
+
+    # 4. Discarded non-Copy (@drop) return from @scope_exit in statement position
+    mut drops = Vec[i32]()
+    drops.push(0)
+    p = unsafe:
+        drops.as_mut_slice().as_ptr()
+    mut ds = DropScope(counter: p)
+    with ds.enter():
+        _ = 0
+    assert(drops[0] == 1)
+
+    # 5. Discarded non-Copy (@drop) rvalue temporary on last line of with body
+    with c.enter():
+        DropToken(counter: p)
+    assert(drops[0] == 2)
+    _ = with c.enter():
+        DropToken(counter: p)
+    assert(drops[0] == 3)
+
+    return 0
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+
+    // Negative 1: binding a `void` with-expression (implicit local)
+    expect_error_rule(
+        "fn main():\n    x = 1\n    mut a = 0\n    y = with x:\n        a = 1\n",
+        "stmt.var.immutable",
+    );
+
+    // Negative 2: binding a `void` with-expression (`mut` VarDecl)
+    expect_error_rule(
+        "fn main():\n    x = 1\n    mut a = 0\n    mut y = with x:\n        a = 1\n",
+        "stmt.var.immutable",
+    );
+}
+
 
 
 

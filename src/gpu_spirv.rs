@@ -258,6 +258,7 @@ const GLSL_ATAN: u32 = 18;
 const GLSL_ATAN2: u32 = 25;
 const GLSL_POW: u32 = 26;
 const GLSL_EXP: u32 = 27;
+const GLSL_LOG: u32 = 28;
 const GLSL_SQRT: u32 = 31;
 const GLSL_FMIN: u32 = 37;
 const GLSL_UMIN: u32 = 38;
@@ -3056,6 +3057,7 @@ fn runtime_math_glsl_op(rt: RuntimeFn) -> u32 {
         RuntimeFn::MathRound => GLSL_ROUND,
         RuntimeFn::MathTrunc => GLSL_TRUNC,
         RuntimeFn::MathExp => GLSL_EXP,
+        RuntimeFn::MathLog => GLSL_LOG,
         _ => GLSL_SIN,
     }
 }

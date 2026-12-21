@@ -184,6 +184,8 @@ fn Box4.intersect(a: Box4, b: Box4) -> Box4:
 struct State:
     clicked: bool = false
     double_clicked: bool = false
+    right_clicked: bool = false
+    middle_clicked: bool = false
     down: bool = false
     released: bool = false
     hovered: bool = false
@@ -194,6 +196,7 @@ struct TextInputState:
     bounds: Rect = Rect(..default)
     hovered: bool = false
     focused: bool = false
+    blurred: bool = false
     changed: bool = false
     submitted: bool = false
     cancelled: bool = false
@@ -275,9 +278,36 @@ fn Scroll.jump(mut s: Scroll, offset: f32):
     s.wheel_elapsed = 1000.0
     s.has_anchor = false
 
+fn Scroll.ensure_visible(mut s: Scroll, y0: f32, y1: f32, viewport_h: f32):
+    if viewport_h <= 0.0:
+        return
+    if y0 < s.offset:
+        s.jump(y0)
+    else if y1 > s.offset + viewport_h:
+        s.jump(y1 - viewport_h)
+
+fn Scroll.thumb_rect(s: Scroll, track: Rect, viewport_h: i32, min_thumb: i32) -> Rect:
+    if s.max_scroll <= 0.0 || track.w <= 0 || track.h <= 0 || viewport_h <= 0:
+        return Rect(..default)
+    total = (viewport_h as f32) + s.max_scroll
+    thumb_h = (((viewport_h as f32) / total) * (track.h as f32)).clamp(min_thumb as f32, track.h as f32) as i32
+    travel = max(0, track.h - thumb_h) as f32
+    ratio = (s.offset / s.max_scroll).clamp(0.0, 1.0)
+    ty = track.y + (ratio * travel) as i32
+    return Rect(x: track.x, y: ty, w: track.w, h: thumb_h)
+
+fn Scroll.drag_scrollbar(mut s: Scroll, ui: Ui, track: Rect, viewport_h: i32, min_thumb: i32):
+    if s.max_scroll <= 0.0 || track.h <= 0 || viewport_h <= 0:
+        return
+    if ui.dragged(track):
+        thumb = s.thumb_rect(track, viewport_h, min_thumb)
+        travel = max(1, track.h - thumb.h) as f32
+        rel = (ui.mouse_y - (track.y as f32) - (thumb.h as f32) * 0.5).clamp(0.0, travel)
+        s.jump((rel / travel) * s.max_scroll)
+
 struct FlowStyle:
-    x: i32 = 0
-    y: i32 = 0
+    x: Option[i32] = None
+    y: Option[i32] = None
     w: i32 = 0
     h: i32 = 0
     wh: i32 = 0
@@ -311,8 +341,8 @@ struct FlowStyle:
     is_selected: bool = false
 
 struct RectStyle:
-    x: i32 = 0
-    y: i32 = 0
+    x: Option[i32] = None
+    y: Option[i32] = None
     w: i32 = 0
     h: i32 = 0
     wh: i32 = 0
@@ -343,8 +373,8 @@ struct RectStyle:
     is_selected: bool = false
 
 struct TextStyle:
-    x: i32 = 0
-    y: i32 = 0
+    x: Option[i32] = None
+    y: Option[i32] = None
     w: i32 = 0
     h: i32 = 0
     wh: i32 = 0
@@ -362,6 +392,7 @@ struct TextStyle:
     align: Anchor = Anchor.TopLeft
     clip: bool = false
     wrap: bool = true
+    ellipsis: bool = false
     depth: u8 = 0
     fg: u32 = 0xFFEDE9E5
     hover_fg: u32 = 0
@@ -379,8 +410,8 @@ struct TextStyle:
     is_selected: bool = false
 
 struct CircleStyle:
-    x: i32 = 0
-    y: i32 = 0
+    x: Option[i32] = None
+    y: Option[i32] = None
     w: i32 = 0
     h: i32 = 0
     wh: i32 = 0
@@ -390,13 +421,15 @@ struct CircleStyle:
     bounds: Rect = Rect(..default)
     depth: u8 = 0
     bg: u32 = 0
+    border: u32 = 0
+    border_thickness: i32 = 1
     hover: u32 = 0
     selected: u32 = 0
     is_selected: bool = false
 
 struct TextInputStyle:
-    x: i32 = 0
-    y: i32 = 0
+    x: Option[i32] = None
+    y: Option[i32] = None
     w: i32 = 180
     h: i32 = 28
     wh: i32 = 0
@@ -407,6 +440,7 @@ struct TextInputStyle:
     padlr: i32 = 8
     padtb: i32 = 4
     depth: u8 = 0
+    id: u64 = 0
     font_size: f32 = 0.0
     bg: u32 = 0xFF1E1E22
     hover: u32 = 0xFF24242A
@@ -443,6 +477,10 @@ fn text_style() -> TextStyle:
 
 fn circle_style() -> CircleStyle:
     set ..CircleStyle as style
+    return style
+
+fn text_input_style() -> TextInputStyle:
+    set ..TextInputStyle as style
     return style
 
 fn paint_style() -> PaintProps:
@@ -492,10 +530,15 @@ struct Frame:
     selected: u32 = 0
     selected_border: u32 = 0
     is_selected: bool = false
-    scroll_y: i32 = 0
     scroll_slot: i32 = -1
-    is_scroll: bool = false
+    scroll_content_override: f32 = 0.0
+    scroll_axis: u8 = 0
     is_clip_only: bool = false
+    pop_count: u8 = 1
+
+struct Occluder:
+    bounds: Rect = Rect(..default)
+    depth: u8 = 0
 
 struct TextLine:
     start: u64
@@ -559,8 +602,14 @@ struct Ui:
     prev_mouse_down: bool = false
     mouse_pressed: bool = false
     mouse_released: bool = false
+    right_down: bool = false
+    right_pressed: bool = false
     middle_down: bool = false
     middle_pressed: bool = false
+    shift_down: bool = false
+    ctrl_down: bool = false
+    alt_down: bool = false
+    cmd_down: bool = false
     prev_mouse_buttons: i32 = 0
     drag_start_x: f32 = -10000.0
     drag_start_y: f32 = -10000.0
@@ -584,6 +633,8 @@ struct Ui:
     last_scroll: ScrollState = ScrollState(..default)
     hit_rects: Vec[Rect]
     hit_rects_fresh: bool = false
+    occluders: Vec[Occluder]
+    prev_occluders: Vec[Occluder]
     idle_x0: f32 = 0.0
     idle_y0: f32 = 0.0
     idle_x1: f32 = 0.0
@@ -649,6 +700,8 @@ fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         scroll_max: Vec[f32](),
         scroll_content_h: Vec[f32](),
         hit_rects: Vec[Rect](),
+        occluders: Vec[Occluder](),
+        prev_occluders: Vec[Occluder](),
         tw_keys: tw_keys,
         tw_lens: tw_lens,
         tw_vals: tw_vals,
@@ -802,6 +855,11 @@ fn Ui.begin_raw(
     ui.animating = false
     ui.last = State(..default)
     ui.last_scroll = ScrollState(..default)
+    ui.prev_occluders.clear()
+    if ui.occluders.len() > 0:
+        loop oi in (0 as u64)..ui.occluders.len():
+            ui.prev_occluders.push(ui.occluders[oi])
+        ui.occluders.clear()
 
     ui.mouse_released = ui.prev_mouse_down && !m_down
     ui.hit_rects_fresh = false
@@ -830,8 +888,14 @@ fn Ui.begin_raw(
     ui.mouse_y = my
     ui.mouse_down = m_down
     ui.mouse_pressed = m_pressed
+    ui.right_down = false
+    ui.right_pressed = false
     ui.middle_down = false
     ui.middle_pressed = false
+    ui.shift_down = false
+    ui.ctrl_down = false
+    ui.alt_down = false
+    ui.cmd_down = false
     ui.scroll_dy = s_dy
     ui.scroll_events.clear()
     if ui.window.handle == (0 as Ptr[u8]) && s_dy != 0:
@@ -886,8 +950,14 @@ fn begin_frame_from_window(mut ui: Ui):
         dt,
         now,
     )
+    ui.right_down = (fi.mouse_down & 2) != 0
+    ui.right_pressed = (fi.mouse_pressed & 2) != 0
     ui.middle_down = (fi.mouse_down & 4) != 0
     ui.middle_pressed = (fi.mouse_pressed & 4) != 0
+    ui.shift_down = ui.window.is_key_down(KeyCode.Shift)
+    ui.ctrl_down = ui.window.is_key_down(KeyCode.Control)
+    ui.alt_down = ui.window.is_key_down(KeyCode.Alt)
+    ui.cmd_down = ui.window.is_key_down(KeyCode.Logo)
     evs = ui.window.scroll_events()
     ev_len = evs.len() as i32
     loop i in 0..ev_len:
@@ -1079,6 +1149,52 @@ fn push_text_px_wh(
     )
     emit_draw_cmd(ui, (CMD_TEXT << 30) | t_idx, z)
 
+fn push_text_with_suffix_px_wh(
+    mut ui: Ui,
+    tx: f32,
+    ty: f32,
+    prefix: str,
+    suffix: str,
+    color: u32,
+    px_size: f32,
+    tw: f32,
+):
+    tlen = (prefix.len() + suffix.len()) as i32
+    if !ui.font_attempted:
+        _ = ui.load_system_font()
+    if !ui.has_font || tlen <= 0 || color_alpha(color) == 0 || px_size <= 0.0:
+        return
+    c = current_clip(ui)
+    cx0, cy0, cx1, cy1 = c.x0, c.y0, -c.nx1, -c.ny1
+    lh = font_line_height(ui.font_renderer, px_size)
+    if ty + lh <= cy0 || ty >= cy1 || tx >= cx1 || tx + tw + px_size <= cx0:
+        return
+    z = current_depth(ui)
+    text_off = ui.text_arena.len() as u32
+    ui.text_arena.push_str(prefix)
+    ui.text_arena.push_str(suffix)
+    sh = ui.text_arena.as_str()[(text_off as u64)..ui.text_arena.len()].hash()
+    h: u32 = ((sh ^ (sh >> 32)) as u32)
+    t_idx = ui.texts.push(
+        TextRunCmd(
+            x: tx,
+            y: ty,
+            w: tw,
+            line_h: lh,
+            cx0: cx0,
+            cy0: cy0,
+            cx1: cx1,
+            cy1: cy1,
+            px_size: px_size,
+            color: color,
+            text_off: text_off,
+            text_len: tlen as u32,
+            str_hash: h,
+            ..default
+        )
+    )
+    emit_draw_cmd(ui, (CMD_TEXT << 30) | t_idx, z)
+
 # Custom-widget painting escape hatches (clipped to current container)
 
 fn Ui.paint_rect(mut ui: Ui, r: Rect):
@@ -1115,15 +1231,23 @@ fn Ui.paint_rect_f(mut ui: Ui, x: f32, y: f32, w: f32, h: f32):
         style.depth,
     )
 
+fn push_bordered_circle(mut ui: Ui, b: Rect, fill: u32, border: u32, border_thickness: i32):
+    rad = (min(b.w, b.h) as f32) * 0.5
+    cx = (b.x as f32) + (b.w as f32) * 0.5
+    cy = (b.y as f32) + (b.h as f32) * 0.5
+    if color_alpha(border) > 0 && border_thickness > 0:
+        push_circle(ui, cx, cy, rad, border)
+        inner_r = max(0.0, rad - (border_thickness as f32))
+        if color_alpha(fill) > 0 && inner_r > 0.0:
+            push_circle(ui, cx, cy, inner_r, fill)
+    else:
+        push_circle(ui, cx, cy, rad, fill)
+
 fn Ui.paint_circle(mut ui: Ui, r: Rect, color: u32):
-    rad = (min(r.w, r.h) as f32) * 0.5
-    push_circle(
-        ui,
-        (r.x as f32) + (r.w as f32) * 0.5,
-        (r.y as f32) + (r.h as f32) * 0.5,
-        rad,
-        color,
-    )
+    set:
+        border: u32 = 0
+        border_thickness: i32 = 1
+    push_bordered_circle(ui, r, color, border, border_thickness)
 
 fn Ui.paint_circle_at(mut ui: Ui, cx: f32, cy: f32, r: f32, color: u32):
     push_circle(ui, cx, cy, r, color)
@@ -1245,6 +1369,19 @@ fn Ui.paint_gradient(mut ui: Ui, r: Rect, stops: [(f32, u32)]):
 # 6. Clipped Hit-Testing & Drag Helpers
 # ------------------------------------------------------------------------------
 
+fn is_occluded(ui: Ui, px: f32, py: f32) -> bool:
+    cz = current_depth(ui)
+    loop i in (0 as u64)..ui.prev_occluders.len():
+        occ = ui.prev_occluders[i]
+        if occ.depth > cz:
+            ox0 = occ.bounds.x as f32
+            oy0 = occ.bounds.y as f32
+            ox1 = (occ.bounds.x + occ.bounds.w) as f32
+            oy1 = (occ.bounds.y + occ.bounds.h) as f32
+            if px >= ox0 && px < ox1 && py >= oy0 && py < oy1:
+                return true
+    return false
+
 @inline
 fn point_in_clipped(ui: Ui, px: f32, py: f32, b: Rect) -> bool:
     c = current_clip(ui)
@@ -1252,7 +1389,11 @@ fn point_in_clipped(ui: Ui, px: f32, py: f32, b: Rect) -> bool:
     y0 = max(b.y as f32, c.y0)
     x1 = min((b.x + b.w) as f32, -c.nx1)
     y1 = min((b.y + b.h) as f32, -c.ny1)
-    return x1 > x0 && y1 > y0 && px >= x0 && px < x1 && py >= y0 && py < y1
+    if !(x1 > x0 && y1 > y0 && px >= x0 && px < x1 && py >= y0 && py < y1):
+        return false
+    if ui.prev_occluders.len() > 0 && is_occluded(ui, px, py):
+        return false
+    return true
 
 # Geometric safe-area idle gate (~3 ns on cache hit): a pointer move is idle iff it
 # crosses no interactive boundary. Zero widget IDs or retained targets.
@@ -1323,12 +1464,30 @@ fn rect_state_inner(mut ui: Ui, b: Rect, inner: Rect) -> State:
     return State(
         clicked: h && ui.mouse_pressed,
         double_clicked: h && ui.double_click_active,
+        right_clicked: h && ui.right_pressed,
+        middle_clicked: h && ui.middle_pressed,
         down: h && ui.mouse_down,
         released: rel,
         hovered: h,
         bounds: b,
         inner: inner,
     )
+
+@inline
+fn Ui.is_key_down(ui: Ui, key: KeyCode) -> bool:
+    return ui.window.is_key_down(key)
+
+@inline
+fn Ui.is_key_pressed(ui: Ui, key: KeyCode) -> bool:
+    return ui.window.is_key_pressed(key)
+
+@inline
+fn Ui.wants_keyboard(ui: Ui) -> bool:
+    return ui.ti_seen_frame || ui.ti_focus_key != 0
+
+fn Ui.group_frames(mut ui: Ui, start_depth: i32):
+    if ui.depth > start_depth && ui.depth > 0:
+        ui.frames[ui.depth - 1].pop_count = (ui.depth - start_depth).clamp(1, 32) as u8
 
 @inline
 fn Ui.hit(mut ui: Ui, b: Rect) -> State:
@@ -1403,6 +1562,21 @@ fn resolve_dim(req: i32, fill: bool, avail: i32, intrinsic: i32) -> i32:
         return req
     return intrinsic
 
+fn Ui.outer_bounds(ui: Ui) -> Rect:
+    if ui.depth <= 0:
+        return Rect(0, 0, ui.win_w, ui.win_h)
+    with ui.frames[ui.depth - 1] as f:
+        base_w = select(f.w > 0, f.w, max(0, ((-f.clip.nx1) as i32) - f.x))
+        base_h = select(f.h > 0, f.h, max(0, ((-f.clip.ny1) as i32) - f.y))
+        return Rect(f.x, f.y, base_w, base_h)
+
+fn Ui.inner_bounds(ui: Ui) -> Rect:
+    ob = ui.outer_bounds()
+    if ui.depth <= 0:
+        return ob
+    with ui.frames[ui.depth - 1] as f:
+        return Rect(ob.x + f.pl, ob.y + f.pt, max(0, ob.w - f.pl - f.pr), max(0, ob.h - f.pt - f.pb))
+
 fn Ui.current_frame_bounds(ui: Ui) -> Rect:
     if ui.depth <= 0:
         return Rect(0, 0, ui.win_w, ui.win_h)
@@ -1468,14 +1642,16 @@ fn place_item(
     fill_h: bool,
     intrinsic_w: i32,
     intrinsic_h: i32,
-    explicit_x: i32,
-    explicit_y: i32,
+    explicit_x: Option[i32],
+    explicit_y: Option[i32],
     advance: bool,
 ) -> Rect:
     if ui.depth <= 0:
-        w = resolve_dim(req_w, fill_w, ui.win_w - explicit_x, intrinsic_w)
-        h = resolve_dim(req_h, fill_h, ui.win_h - explicit_y, intrinsic_h)
-        return Rect(explicit_x, explicit_y, w, h)
+        ex0 = explicit_x or 0
+        ey0 = explicit_y or 0
+        w = resolve_dim(req_w, fill_w, ui.win_w - ex0, intrinsic_w)
+        h = resolve_dim(req_h, fill_h, ui.win_h - ey0, intrinsic_h)
+        return Rect(ex0, ey0, w, h)
 
     mut rx: i32 = 0
     mut ry: i32 = 0
@@ -1509,8 +1685,8 @@ fn place_item(
                     _: 0
             else:
                 0
-            rx = select(explicit_x != 0, explicit_x, inner_x + off_x)
-            ry = select(explicit_y != 0, explicit_y, inner_y + off_y)
+            rx = explicit_x or (inner_x + off_x)
+            ry = explicit_y or (inner_y + off_y)
         else if f.flow == FlowDirection.Down || f.flow == FlowDirection.Up:
             rem_h = select(
                 f.flow == FlowDirection.Down,
@@ -1524,12 +1700,8 @@ fn place_item(
                 Align.Center: max(0, (inner_w - cw) / 2)
                 Align.End: max(0, inner_w - cw)
                 _: 0
-            rx = select(explicit_x != 0, explicit_x, inner_x + off_x)
-            ry = select(
-                explicit_y != 0,
-                explicit_y,
-                select(f.flow == FlowDirection.Down, f.cursor_y, f.cursor_y - ch),
-            )
+            rx = explicit_x or (inner_x + off_x)
+            ry = explicit_y or select(f.flow == FlowDirection.Down, f.cursor_y, f.cursor_y - ch)
         else:
             rem_w = select(
                 f.flow == FlowDirection.Right,
@@ -1546,12 +1718,8 @@ fn place_item(
                     _: 0
             else:
                 0
-            rx = select(
-                explicit_x != 0,
-                explicit_x,
-                select(f.flow == FlowDirection.Right, f.cursor_x, f.cursor_x - cw),
-            )
-            ry = select(explicit_y != 0, explicit_y, inner_y + off_y)
+            rx = explicit_x or select(f.flow == FlowDirection.Right, f.cursor_x, f.cursor_x - cw)
+            ry = explicit_y or (inner_y + off_y)
 
     if advance:
         advance_frame(ui, cw, ch, f_gap)
@@ -1596,14 +1764,24 @@ fn center_row_primitives(
             dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
             ui.texts.y[k] += dy
 
-fn ui_pop(mut ui: Ui):
+fn ui_pop(mut ui: Ui) -> State:
     if ui.depth <= 0:
-        return
+        return State(..default)
+    mut n: i32 = max(1, ui.frames[ui.depth - 1].pop_count as i32)
+    mut last_st = State(..default)
+    loop n > 0 && ui.depth > 0:
+        last_st = ui_pop_one(ui)
+        n -= 1
+    return last_st
+
+fn ui_pop_one(mut ui: Ui) -> State:
+    if ui.depth <= 0:
+        return State(..default)
 
     ui.depth -= 1
     d = ui.depth
     if ui.frames[d].is_clip_only:
-        return
+        return State(..default)
 
     r_idx = ui.frames[d].rect_idx
     f_flow = ui.frames[d].flow
@@ -1675,41 +1853,66 @@ fn ui_pop(mut ui: Ui):
             if ui.rects.border_thickness[r_idx] <= 0.0:
                 ui.rects.border_thickness[r_idx] = 1.0
 
-    if ui.frames[d].is_scroll:
-        inner_h = max(0, final_h - f_pt - f_pb) as f32
-        fitted_hf = fitted_h as f32
-        max_s = max(0.0, fitted_hf - inner_h)
+    f_depth = ui.frames[d].depth
+    parent_depth = select(ui.depth > 0, ui.frames[ui.depth - 1].depth, 0 as u8)
+    if f_depth > parent_depth && outer_b.w > 0 && outer_b.h > 0:
+        ui.occluders.push(Occluder(bounds: outer_b, depth: f_depth))
+
+    s_axis = ui.frames[d].scroll_axis
+    if s_axis != 0:
+        is_x = s_axis == 2
+        inner_dim = select(
+            is_x,
+            max(0, final_w - f_pl - f_pr) as f32,
+            max(0, final_h - f_pt - f_pb) as f32,
+        )
+        fitted_dim = select(is_x, fitted_w as f32, fitted_h as f32)
+        override_dim = ui.frames[d].scroll_content_override
+        content_dim = select(override_dim > 0.0, override_dim, fitted_dim)
+        max_s = max(0.0, content_dim - inner_dim)
         ev_cnt = ui.scroll_events.len() as i32
         mut dir: i32 = 0
         if st.hovered && ev_cnt > 0:
-            last_dy = ui.scroll_events[ev_cnt - 1].delta_y
-            if last_dy > 0.0:
+            ev_last = ui.scroll_events[ev_cnt - 1]
+            last_d = select(is_x, ev_last.delta_x, ev_last.delta_y)
+            if last_d > 0.0:
                 dir = 1
-            else if last_dy < 0.0:
+            else if last_d < 0.0:
                 dir = -1
         ui.last_scroll = ScrollState(
             max_scroll: max_s,
-            content_height: fitted_hf,
+            content_height: content_dim,
             scrolled: ev_cnt > 0 && st.hovered,
             direction: dir,
         )
         slot = ui.frames[d].scroll_slot
         if slot >= 0 && slot < (ui.scroll_max.len() as i32):
             ui.scroll_max[slot] = max_s
-            ui.scroll_content_h[slot] = fitted_hf
+            ui.scroll_content_h[slot] = content_dim
 
     if ui.depth > 0 && ui.frames[d].advances_parent:
         parent_gap = ui.frames[ui.depth - 1].gap
         advance_frame(ui, final_w, final_h, parent_gap)
+
+    return st
 
 fn push_container(
     mut ui: Ui,
     flow: FlowDirection,
     props: FlowStyle,
     advances_parent: bool,
-    is_scroll: bool,
-    scroll_y: i32,
+):
+    push_container_scroll(ui, flow, props, advances_parent, 0, 0, -1, 0.0)
+
+fn push_container_scroll(
+    mut ui: Ui,
+    flow: FlowDirection,
+    props: FlowStyle,
+    advances_parent: bool,
+    scroll_axis: u8,
+    scroll_offset: i32,
     scroll_slot: i32,
+    scroll_content_override: f32,
 ):
     ensure_frame(ui)
     pl = resolve_edges(props.pad, props.padlr, props.padl)
@@ -1724,18 +1927,17 @@ fn push_container(
     has_bounds = props.bounds.w > 0 || props.bounds.h > 0
     req_w = select(has_bounds, props.bounds.w, select(props.wh != 0, props.wh, props.w))
     req_h = select(has_bounds, props.bounds.h, select(props.wh != 0, props.wh, props.h))
-    exp_x = select(has_bounds, props.bounds.x, props.x)
-    exp_y = select(has_bounds, props.bounds.y, props.y)
 
     fill_root = (ui.depth == 0 && !has_bounds && advances_parent && req_w == 0 && req_h == 0
         && !props.fill_w && !props.fill_h && !props.fill_wh)
-    eff_fill_w = (props.fill_w || props.fill_wh || ((is_scroll || fill_root) && req_w == 0)
+    any_scroll = scroll_axis != 0
+    eff_fill_w = (props.fill_w || props.fill_wh || ((any_scroll || fill_root) && req_w == 0)
         || (flow == FlowDirection.Left && req_w == 0))
-    eff_fill_h = (props.fill_h || props.fill_wh || ((is_scroll || fill_root) && req_h == 0)
+    eff_fill_h = (props.fill_h || props.fill_wh || ((any_scroll || fill_root) && req_h == 0)
         || (flow == FlowDirection.Up && req_h == 0))
 
-    mut rx: i32 = exp_x
-    mut ry: i32 = exp_y
+    mut rx: i32 = 0
+    mut ry: i32 = 0
     mut rw: i32 = 0
     mut rh: i32 = 0
 
@@ -1745,7 +1947,7 @@ fn push_container(
         rw = props.bounds.w
         rh = props.bounds.h
     else:
-        placed = place_item(ui, req_w, req_h, eff_fill_w, eff_fill_h, 0, 0, exp_x, exp_y, false)
+        placed = place_item(ui, req_w, req_h, eff_fill_w, eff_fill_h, 0, 0, props.x, props.y, false)
         rx = placed.x
         ry = placed.y
         rw = placed.w
@@ -1753,7 +1955,7 @@ fn push_container(
 
     p_clip = current_clip(ui)
     mut clip = p_clip
-    if is_scroll || props.clip:
+    if any_scroll || props.clip:
         cw = select(rw > 0, rw as f32, max(0.0, (-p_clip.nx1) - (rx as f32)))
         ch = select(rh > 0, rh as f32, max(0.0, (-p_clip.ny1) - (ry as f32)))
         clip = Box4.from_rect(rx as f32, ry as f32, cw, ch).intersect(p_clip)
@@ -1780,7 +1982,9 @@ fn push_container(
             z,
         )
 
-    cx = select(flow == FlowDirection.Left, rx + rw - pr, rx + pl)
+    scroll_x = select(scroll_axis == 2, scroll_offset, 0)
+    scroll_y = select(scroll_axis == 1, scroll_offset, 0)
+    cx = select(flow == FlowDirection.Left, rx + rw - pr, rx + pl - scroll_x)
     cy = select(flow == FlowDirection.Up, ry + rh - pb, ry + pt - scroll_y)
 
     ui.frames[ui.depth] = Frame(
@@ -1816,10 +2020,11 @@ fn push_container(
         selected: props.selected,
         selected_border: props.selected_border,
         is_selected: props.is_selected,
-        scroll_y: scroll_y,
         scroll_slot: scroll_slot,
-        is_scroll: is_scroll,
+        scroll_content_override: scroll_content_override,
+        scroll_axis: scroll_axis,
         is_clip_only: false,
+        pop_count: 1,
         ..default
     )
     ui.depth += 1
@@ -1827,47 +2032,47 @@ fn push_container(
 @requires(with)
 fn Ui.box(mut ui: Ui):
     set ..FlowStyle as style
-    push_container(ui, FlowDirection.Overlay, style, true, false, 0, -1)
+    push_container(ui, FlowDirection.Overlay, style, true)
 
 @requires(with)
 fn Ui.flow_down(mut ui: Ui):
     set ..FlowStyle as style
-    push_container(ui, FlowDirection.Down, style, true, false, 0, -1)
+    push_container(ui, FlowDirection.Down, style, true)
 
 @requires(with)
 fn Ui.flow_right(mut ui: Ui):
     set ..FlowStyle as style
-    push_container(ui, FlowDirection.Right, style, true, false, 0, -1)
+    push_container(ui, FlowDirection.Right, style, true)
 
 @requires(with)
 fn Ui.flow_up(mut ui: Ui):
     set ..FlowStyle as style
-    push_container(ui, FlowDirection.Up, style, true, false, 0, -1)
+    push_container(ui, FlowDirection.Up, style, true)
 
 @requires(with)
 fn Ui.flow_left(mut ui: Ui):
     set ..FlowStyle as style
-    push_container(ui, FlowDirection.Left, style, true, false, 0, -1)
+    push_container(ui, FlowDirection.Left, style, true)
 
 @requires(with)
 fn Ui.place_down(mut ui: Ui):
     set ..FlowStyle as style
-    push_container(ui, FlowDirection.Down, style, false, false, 0, -1)
+    push_container(ui, FlowDirection.Down, style, false)
 
 @requires(with)
 fn Ui.place_right(mut ui: Ui):
     set ..FlowStyle as style
-    push_container(ui, FlowDirection.Right, style, false, false, 0, -1)
+    push_container(ui, FlowDirection.Right, style, false)
 
 @requires(with)
 fn Ui.place_up(mut ui: Ui):
     set ..FlowStyle as style
-    push_container(ui, FlowDirection.Up, style, false, false, 0, -1)
+    push_container(ui, FlowDirection.Up, style, false)
 
 @requires(with)
 fn Ui.place_left(mut ui: Ui):
     set ..FlowStyle as style
-    push_container(ui, FlowDirection.Left, style, false, false, 0, -1)
+    push_container(ui, FlowDirection.Left, style, false)
 
 @requires(with)
 fn Ui.clipped(mut ui: Ui, r: Rect):
@@ -2032,11 +2237,29 @@ fn scroll_step(mut ui: Ui, mut s: Scroll, bounds: Rect, elastic: bool):
     if s.gesture != ScrollGesture.Idle || s.wheel_elapsed < WHEEL_DURATION:
         ui.animating = true
 
-@requires(with)
-fn Ui.scroll(mut ui: Ui, mut s: Scroll):
-    set:
-        ..FlowStyle as style
-        elastic: bool = true
+fn scroll_step_x(mut ui: Ui, mut s: Scroll, bounds: Rect):
+    max_s = max(0.0, s.max_scroll)
+    if bounds.w <= 0 || bounds.h <= 0:
+        return
+    is_hovered = point_in_clipped(ui, ui.mouse_x, ui.mouse_y, bounds)
+    ev_len = ui.scroll_events.len() as i32
+    if is_hovered:
+        loop i in 0..ev_len:
+            ev = ui.scroll_events[i]
+            raw_d = select(ev.delta_x != 0.0, ev.delta_x, select(ui.shift_down || ev.precise == 0, ev.delta_y, 0.0))
+            step = select(ev.precise != 0, 1.0, s.wheel_step)
+            s.offset -= raw_d * step
+    s.offset = s.offset.clamp(0.0, max_s)
+    s.stretch = 0.0
+
+fn begin_scroll(
+    mut ui: Ui,
+    mut s: Scroll,
+    style: FlowStyle,
+    is_x: bool,
+    elastic: bool,
+    content_override: f32,
+):
     if s.slot < 0 || s.slot >= (ui.scroll_max.len() as i32):
         s.slot = ui.scroll_max.len() as i32
         ui.scroll_max.push(s.max_scroll)
@@ -2050,16 +2273,35 @@ fn Ui.scroll(mut ui: Ui, mut s: Scroll):
         style.bounds
     else:
         ui.current_frame_bounds()
-    scroll_step(ui, s, view_b, elastic)
-    push_container(
+    if is_x:
+        scroll_step_x(ui, s, view_b)
+    else:
+        scroll_step(ui, s, view_b, elastic)
+    push_container_scroll(
         ui,
-        FlowDirection.Down,
+        select(is_x, FlowDirection.Right, FlowDirection.Down),
         style,
         true,
-        true,
+        select(is_x, 2 as u8, 1 as u8),
         round(s.offset + s.stretch) as i32,
         s.slot,
+        content_override,
     )
+
+@requires(with)
+fn Ui.scroll(mut ui: Ui, mut s: Scroll):
+    set:
+        ..FlowStyle as style
+        elastic: bool = true
+        content_h: f32 = 0.0
+    begin_scroll(ui, s, style, false, elastic, content_h)
+
+@requires(with)
+fn Ui.scroll_x(mut ui: Ui, mut s: Scroll):
+    set:
+        ..FlowStyle as style
+        content_w: f32 = 0.0
+    begin_scroll(ui, s, style, true, false, content_w)
 
 fn Ui.gap(mut ui: Ui, size: i32):
     advance_frame(ui, 0, 0, size)
@@ -2335,7 +2577,7 @@ fn Ui.text(mut ui: Ui, txt: str) -> State:
             break
 
     mut wrap_max_w: f32 = 0.0
-    if style.wrap:
+    if style.wrap && !style.ellipsis:
         if has_bounds:
             wrap_max_w = max(0, style.bounds.w - pl - pr) as f32
         else if req_w > 0:
@@ -2347,13 +2589,13 @@ fn Ui.text(mut ui: Ui, txt: str) -> State:
             avail_b = ui.current_frame_bounds()
             wrap_max_w = max(0, avail_b.w - pl - pr) as f32
 
-    mut use_multiline = has_nl
+    mut use_multiline = has_nl && !style.ellipsis
     mut single_sh: u64 = 0
     mut single_tw: f32 = 0.0
     mut content_w: f32 = 0.0
     mut content_h: f32 = th
     if !use_multiline:
-        need_tw = req_w == 0 || al_x != Align.Start || wrap_max_w > 0.0
+        need_tw = req_w == 0 || al_x != Align.Start || wrap_max_w > 0.0 || style.ellipsis
         if need_tw && ui.has_font && (txt.len() as i32) > 0:
             single_sh = txt.hash()
             single_tw = measure_text_width_h(ui, txt, eff_px, single_sh)
@@ -2429,12 +2671,66 @@ fn Ui.text(mut ui: Ui, txt: str) -> State:
         _: 0.0
 
     if !use_multiline:
-        tx_off: f32 = match al_x:
-            Align.Center: max(0.0, ((inner_b.w as f32) - single_tw) * 0.5)
-            Align.End: max(0.0, (inner_b.w as f32) - single_tw)
-            _: 0.0
-        if style.clip:
+        if style.ellipsis && inner_b.w > 0 && single_tw > (inner_b.w as f32) && ui.has_font && txt.len() > 0:
+            dots_w = measure_text_width_h(ui, "...", eff_px, "...".hash())
+            avail_w = max(0.0, (inner_b.w as f32) - dots_w)
+            mut best_end: u64 = 0
+            mut best_w: f32 = 0.0
+            if avail_w > 0.0:
+                mut lo: u64 = 0
+                mut hi: u64 = txt.len()
+                loop lo < hi:
+                    mut mid = lo + (hi - lo + 1) / 2
+                    loop mid < hi && (txt[mid] & 0xC0) == 0x80:
+                        mid += 1
+                    if mid >= hi:
+                        mid = lo + (hi - lo) / 2
+                        loop mid > lo && (txt[mid] & 0xC0) == 0x80:
+                            mid -= 1
+                        if mid <= lo:
+                            break
+                    sub = txt[(0 as u64)..mid]
+                    mw = measure_text_width_h(ui, sub, eff_px, sub.hash())
+                    if mw <= avail_w:
+                        best_end = mid
+                        best_w = mw
+                        lo = mid
+                    else:
+                        hi = mid
+            ell_tw = best_w + dots_w
+            tx_off_e: f32 = match al_x:
+                Align.Center: max(0.0, ((inner_b.w as f32) - ell_tw) * 0.5)
+                Align.End: max(0.0, (inner_b.w as f32) - ell_tw)
+                _: 0.0
             with ui.clipped(inner_b):
+                push_text_with_suffix_px_wh(
+                    ui,
+                    (inner_b.x as f32) + tx_off_e,
+                    (inner_b.y as f32) + ty_off,
+                    txt[(0 as u64)..best_end],
+                    "...",
+                    fcol,
+                    eff_px,
+                    ell_tw,
+                )
+        else:
+            tx_off: f32 = match al_x:
+                Align.Center: max(0.0, ((inner_b.w as f32) - single_tw) * 0.5)
+                Align.End: max(0.0, (inner_b.w as f32) - single_tw)
+                _: 0.0
+            if style.clip:
+                with ui.clipped(inner_b):
+                    push_text_px_wh(
+                        ui,
+                        (inner_b.x as f32) + tx_off,
+                        (inner_b.y as f32) + ty_off,
+                        txt,
+                        fcol,
+                        eff_px,
+                        single_tw,
+                        single_sh,
+                    )
+            else:
                 push_text_px_wh(
                     ui,
                     (inner_b.x as f32) + tx_off,
@@ -2445,17 +2741,6 @@ fn Ui.text(mut ui: Ui, txt: str) -> State:
                     single_tw,
                     single_sh,
                 )
-        else:
-            push_text_px_wh(
-                ui,
-                (inner_b.x as f32) + tx_off,
-                (inner_b.y as f32) + ty_off,
-                txt,
-                fcol,
-                eff_px,
-                single_tw,
-                single_sh,
-            )
     else if style.clip:
         with ui.clipped(inner_b):
             emit_wrapped_text_lines(ui, txt, inner_b, al_x, ty_off, th, fcol, eff_px)
@@ -2480,8 +2765,7 @@ fn Ui.circle(mut ui: Ui) -> State:
         col = style.selected
     else if st.hovered && color_alpha(style.hover) > 0:
         col = style.hover
-    rad = (min(b.w, b.h) as f32) * 0.5
-    push_circle(ui, (b.x as f32) + (b.w as f32) * 0.5, (b.y as f32) + (b.h as f32) * 0.5, rad, col)
+    push_bordered_circle(ui, b, col, style.border, style.border_thickness)
     return st
 
 @inline
@@ -2575,7 +2859,9 @@ fn Ui.text_input(
     mut changed = false
     mut submitted = false
     mut cancelled = false
-    focus_key = (((b.x as u64) & 0xFFFF) << 32) | (((b.y as u64) & 0xFFFF) << 16) | ((b.w as u64) & 0xFFFF) | 1
+    blurred = focused && !is_focused
+    geom_key = (((b.x as u64) & 0xFFFF) << 32) | (((b.y as u64) & 0xFFFF) << 16) | ((b.w as u64) & 0xFFFF) | 1
+    focus_key = select(style.id != 0, style.id, geom_key)
 
     if is_focused:
         ui.ti_seen_frame = true
@@ -2590,7 +2876,7 @@ fn Ui.text_input(
             ui.ti_anchor = buf.len()
 
         if ui.window.handle != (0 as Ptr[u8]):
-            ctrl = ui.window.is_key_down(KeyCode.Control)
+            ctrl = ui.window.is_key_down(KeyCode.Control) || ui.window.is_key_down(KeyCode.Logo)
             shift = ui.window.is_key_down(KeyCode.Shift)
 
             # Compute current scroll for accurate mouse hit-testing
@@ -2804,6 +3090,7 @@ fn Ui.text_input(
         bounds: b,
         hovered: st.hovered,
         focused: is_focused,
+        blurred: blurred,
         changed: changed,
         submitted: submitted,
         cancelled: cancelled,

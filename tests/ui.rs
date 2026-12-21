@@ -307,3 +307,61 @@ fn main() -> i32:
 "#;
     assert_eq!(run_neo(src, "paint_line_arc_text_input"), 0);
 }
+
+#[test]
+fn with_expr_returns_state_and_bounds() {
+    let src = r#"use ui
+
+@requires(with)
+fn custom_card(mut u: Ui, title: str):
+    start = u.depth
+    u.flow_down().x(20).y(30).w(200).h(120).pad(10)
+    u.text(title)
+    u.flow_right().fill_wh().pad(4)
+    u.group_frames(start)
+
+fn early_exit_in_ui_with(mut u: Ui, bail: bool) -> i32:
+    with u.box().x(0).y(0).w(50).h(50):
+        if bail:
+            return 42
+        u.rect().w(10).h(10)
+    return 7
+
+fn main() -> i32:
+    mut ui = Ui.headless(400, 300)
+    ui.mouse_x = 40.0
+    ui.mouse_y = 40.0
+    ui.mouse_pressed = true
+    ui.mouse_down = true
+
+    st = with ui.box().x(10).y(10).w(100).h(80).pad(8):
+        ob = ui.outer_bounds()
+        ib = ui.inner_bounds()
+        assert(ob.x == 10 && ob.y == 10 && ob.w == 100 && ob.h == 80)
+        assert(ib.x == 18 && ib.y == 18 && ib.w == 84 && ib.h == 64)
+        ui.rect().w(20).h(20)
+
+    assert(st.hovered && st.clicked)
+    assert(st.bounds.x == 10 && st.bounds.y == 10 && st.bounds.w == 100 && st.bounds.h == 80)
+    assert(st.inner.x == 18 && st.inner.y == 18 && st.inner.w == 84 && st.inner.h == 64)
+
+    st2 = with ui.box().x(200).y(200).w(50).h(50):
+        ui.rect().w(10).h(10)
+    assert(!st2.hovered && !st2.clicked)
+
+    # Multi-frame @requires(with) custom container returns outermost State
+    card_st = with custom_card(ui, "Hello"):
+        ui.rect().w(10).h(10)
+    assert(card_st.hovered && card_st.clicked)
+    assert(card_st.bounds.x == 20 && card_st.bounds.y == 30 && card_st.bounds.w == 200 && card_st.bounds.h == 120)
+    assert(ui.depth == 0)
+
+    # Early return inside statement-position with (sret cleanup)
+    assert(early_exit_in_ui_with(ui, true) == 42)
+    assert(ui.depth == 0)
+    assert(early_exit_in_ui_with(ui, false) == 7)
+    assert(ui.depth == 0)
+    return 0
+"#;
+    assert_eq!(run_neo(src, "with_expr_returns_state_and_bounds"), 0);
+}

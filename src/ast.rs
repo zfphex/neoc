@@ -614,6 +614,12 @@ pub enum ExprKind {
     Unsafe {
         body: IdRange,
     },
+    With {
+        is_mut: bool,
+        expr: ExprId,
+        alias: Option<SymId>,
+        body: IdRange,
+    },
     Spawn(ExprId),
     Tuple(IdRange), // into `expr_ids`
     /// Fixed-size array literal `[e1, e2, ...]`.

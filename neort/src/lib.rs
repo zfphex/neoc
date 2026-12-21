@@ -78,6 +78,8 @@ unsafe extern "C" {
     fn round(x: f64) -> f64;
     fn trunc(x: f64) -> f64;
     fn exp(x: f64) -> f64;
+    fn log(x: f64) -> f64;
+    fn log10(x: f64) -> f64;
 }
 
 macro_rules! define_runtime_fns {
@@ -301,6 +303,8 @@ define_runtime_fns! {
     MathRound           => round,
     MathTrunc           => trunc,
     MathExp             => exp,
+    MathLog             => log,
+    MathLog10           => log10,
 
     // Traps & Assertions
     TrapBounds          => rt_trap_bounds,

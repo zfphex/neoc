@@ -2810,6 +2810,37 @@ impl<'a> FileFormatter<'a> {
                 let nested = self.doc.nest(self.cfg.indent_width as i32, inner);
                 self.doc.concat(kw, nested)
             }
+            ExprKind::With {
+                is_mut,
+                expr,
+                alias,
+                body,
+            } => {
+                let kw = self.doc.text(if *is_mut { "with mut " } else { "with " });
+                let ex = self.lower_expr(arena, *expr, 0);
+                let suffix = match alias {
+                    Some(a) => {
+                        let s = format!(" as {}:", self.interner.resolve(*a));
+                        self.doc.text(&s)
+                    }
+                    None => self.doc.text(":"),
+                };
+                let body_ids: Vec<StmtId> = arena.stmt_ids[body.as_usize()].to_vec();
+                let mut inner = self.doc.empty();
+                for sid in body_ids {
+                    let hl = self.doc.hardline();
+                    let sd = self
+                        .try_lower_inline_stmt(arena, sid)
+                        .unwrap_or_else(|| {
+                            let sp = arena.stmt(sid).span;
+                            self.doc
+                                .text(self.src[sp.start as usize..sp.end as usize].trim())
+                        });
+                    inner = self.doc.concat_all(&[inner, hl, sd]);
+                }
+                let nested = self.doc.nest(self.cfg.indent_width as i32, inner);
+                self.doc.concat_all(&[kw, ex, suffix, nested])
+            }
             ExprKind::If {
                 cond,
                 then_stmts,

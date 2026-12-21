@@ -328,18 +328,27 @@ fn fill_rect(win: Window, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
             y += 1
 
 fn is_key_down(win: Window, key: KeyCode) -> bool:
+    if win.handle == (0 as Ptr[u8]):
+        return false
     unsafe:
         return neowin_key_state(win.handle, key as i32, 0) != 0
 
 fn is_key_pressed(win: Window, key: KeyCode) -> bool:
+    if win.handle == (0 as Ptr[u8]):
+        return false
     unsafe:
         return neowin_key_state(win.handle, key as i32, 1) != 0
 
 fn is_key_released(win: Window, key: KeyCode) -> bool:
+    if win.handle == (0 as Ptr[u8]):
+        return false
     unsafe:
         return neowin_key_state(win.handle, key as i32, 2) != 0
 
 fn pressed_keys(win: Window) -> [KeyCode] from win:
+    if win.handle == (0 as Ptr[u8]):
+        unsafe:
+            return slice_from_raw_parts(0 as Ptr[KeyCode], 0)
     mut len_buf: [i64, 1] = [0]
     unsafe:
         ptr = neowin_pressed_keys(win.handle, len_buf[..].as_ptr())
@@ -348,6 +357,9 @@ fn pressed_keys(win: Window) -> [KeyCode] from win:
         return slice_from_raw_parts(ptr, count)
 
 fn typed_chars(win: Window) -> [u32] from win:
+    if win.handle == (0 as Ptr[u8]):
+        unsafe:
+            return slice_from_raw_parts(0 as Ptr[u32], 0)
     mut len_buf: [i64, 1] = [0]
     unsafe:
         ptr = neowin_typed_chars(win.handle, len_buf[..].as_ptr())
@@ -356,6 +368,9 @@ fn typed_chars(win: Window) -> [u32] from win:
         return slice_from_raw_parts(ptr, count)
 
 fn scroll_events(win: Window) -> [ScrollEvent] from win:
+    if win.handle == (0 as Ptr[u8]):
+        unsafe:
+            return slice_from_raw_parts(0 as Ptr[ScrollEvent], 0)
     mut len_buf: [i64, 1] = [0]
     unsafe:
         ptr = neowin_scroll_events(win.handle, len_buf[..].as_ptr())
@@ -364,6 +379,9 @@ fn scroll_events(win: Window) -> [ScrollEvent] from win:
         return slice_from_raw_parts(ptr, count)
 
 fn hovered_files(win: Window) -> [str] from win:
+    if win.handle == (0 as Ptr[u8]):
+        unsafe:
+            return slice_from_raw_parts(0 as Ptr[str], 0)
     mut len_buf: [i64, 1] = [0]
     unsafe:
         ptr = neowin_hovered_files(win.handle, len_buf[..].as_ptr())
@@ -372,6 +390,9 @@ fn hovered_files(win: Window) -> [str] from win:
         return slice_from_raw_parts(ptr, count)
 
 fn dropped_files(win: Window) -> [str] from win:
+    if win.handle == (0 as Ptr[u8]):
+        unsafe:
+            return slice_from_raw_parts(0 as Ptr[str], 0)
     mut len_buf: [i64, 1] = [0]
     unsafe:
         ptr = neowin_dropped_files(win.handle, len_buf[..].as_ptr())

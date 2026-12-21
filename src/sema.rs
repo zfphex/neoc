@@ -2064,13 +2064,12 @@ impl ProgramIndex {
                         let sig = &self.fns[fid.0 as usize];
                         let ok = (sig.params.len() == 1 || sig.params.len() == 2)
                             && sig.params[0].mode == ParamMode::Mut
-                            && sig.params[0].ty == tid
-                            && sig.ret_ty == TypeId::VOID;
+                            && sig.params[0].ty == tid;
                         if !ok {
                             diags.error(
                                 s.span,
                                 "items.hooks.scope",
-                                "@scope_exit function must have signature `fn(mut x: T)` or `fn(mut x: T, s: S)`",
+                                "@scope_exit function must have signature `fn(mut x: T) -> R` or `fn(mut x: T, s: S) -> R`",
                             );
                         } else if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
                             sm.scope_exit_fn = Some(fid);
@@ -4497,6 +4496,12 @@ fn eval_const_expr_inner<I: SymInterner>(
                 Some(v)
             } else {
                 let s = interner.resolve_sym(*sym);
+                if s == "None"
+                    && let Some(exp_ty) = expected
+                    && matches!(index.type_meta(exp_ty).kind, TypeKind::Option(_))
+                {
+                    return Some((exp_ty, ConstVal::Int(0)));
+                }
                 let p1 = index.interner.lookup(s)?;
                 index.consts.get(&p1).copied()
             }
@@ -4505,6 +4510,13 @@ fn eval_const_expr_inner<I: SymInterner>(
             let ExprKind::Ident(base_sym) = ast.expr(*base).kind else {
                 return None;
             };
+            if interner.resolve_sym(base_sym) == "Option"
+                && interner.resolve_sym(*field_sym) == "None"
+                && let Some(exp_ty) = expected
+                && matches!(index.type_meta(exp_ty).kind, TypeKind::Option(_))
+            {
+                return Some((exp_ty, ConstVal::Int(0)));
+            }
             let b_p1 = index.interner.lookup(interner.resolve_sym(base_sym))?;
             let f_p1 = index.interner.lookup(interner.resolve_sym(*field_sym))?;
             let &tid = index.type_by_name.get(&b_p1)?;
@@ -5248,6 +5260,9 @@ fn any_expr_child(ast: &AstArena, eid: ExprId, mut f: impl FnMut(AstChild) -> bo
             false
         }
         ExprKind::Unsafe { body } => f(AstChild::Stmts(body)),
+        ExprKind::With { expr, body, .. } => {
+            f(AstChild::Expr(expr)) || f(AstChild::Stmts(body))
+        }
         ExprKind::CoalesceBlock(inner, body) => {
             f(AstChild::Expr(inner)) || f(AstChild::Stmts(body))
         }
@@ -6292,6 +6307,8 @@ pub struct TypedBody {
     pub fields_of_plans: Vec<FieldsOfPlan>,
     /// Sparse list of `(StmtId, LocalId)` for `par loop (idx, x)` index variables.
     pub par_loop_index_locals: Vec<(StmtId, LocalId)>,
+    /// Sparse list of `(ExprId, LocalId)` for `with ... as alias:` expression aliases.
+    pub with_expr_locals: Vec<(ExprId, LocalId)>,
     /// Sparse list of functions referenced (called or taken as fn pointers) in this body.
     pub used_fns: Vec<FnId>,
 }
@@ -6321,6 +6338,7 @@ impl TypedBody {
         self.comptime_strs.clear();
         self.fields_of_plans.clear();
         self.par_loop_index_locals.clear();
+        self.with_expr_locals.clear();
         self.used_fns.clear();
     }
 
@@ -6329,6 +6347,14 @@ impl TypedBody {
         self.par_loop_index_locals
             .iter()
             .find(|(s, _)| *s == sid)
+            .map(|(_, lid)| *lid)
+    }
+
+    #[inline]
+    pub fn with_expr_local(&self, eid: ExprId) -> Option<LocalId> {
+        self.with_expr_locals
+            .iter()
+            .find(|(e, _)| *e == eid)
             .map(|(_, lid)| *lid)
     }
 
@@ -9003,6 +9029,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Unsafe { body } => {
                 self.check_collect_uses_stmts(body, collects);
             }
+            ExprKind::With { expr, body, .. } => {
+                self.check_collect_uses_expr(expr, collects);
+                self.check_collect_uses_stmts(body, collects);
+            }
             ExprKind::If {
                 cond,
                 then_stmts,
@@ -9607,6 +9637,243 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         true
     }
 
+    fn is_explicit_option_expr(&self, eid: ExprId) -> bool {
+        match self.ast.expr(eid).kind {
+            ExprKind::Paren(inner) => self.is_explicit_option_expr(inner),
+            ExprKind::Ident(sym) => self.interner.resolve_sym(sym) == "None",
+            ExprKind::Field(base, field_sym) => {
+                self.interner.resolve_sym(field_sym) == "None"
+                    && matches!(
+                        self.ast.expr(base).kind,
+                        ExprKind::Ident(bs) if self.interner.resolve_sym(bs) == "Option"
+                    )
+            }
+            ExprKind::Call { callee, .. } => match self.ast.expr(callee).kind {
+                ExprKind::Ident(sym) => self.interner.resolve_sym(sym) == "Some",
+                ExprKind::Field(base, field_sym) => {
+                    self.interner.resolve_sym(field_sym) == "Some"
+                        && matches!(
+                            self.ast.expr(base).kind,
+                            ExprKind::Ident(bs) if self.interner.resolve_sym(bs) == "Option"
+                        )
+                }
+                _ => false,
+            },
+            ExprKind::If {
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                let tail_is_opt = |stmts: IdRange| -> bool {
+                    if stmts.len == 0 {
+                        return false;
+                    }
+                    let last = self.ast.stmt_ids[(stmts.start + stmts.len - 1) as usize];
+                    matches!(
+                        self.ast.stmt(last).kind,
+                        StmtKind::Expr(e) if self.is_explicit_option_expr(e)
+                    )
+                };
+                tail_is_opt(then_stmts) || tail_is_opt(else_stmts)
+            }
+            _ => false,
+        }
+    }
+
+    fn check_with(
+        &mut self,
+        is_mut: bool,
+        expr: ExprId,
+        alias: Option<SymId>,
+        body: IdRange,
+        span: Span,
+        expected: Option<TypeId>,
+        alias_target: Result<ExprId, StmtId>,
+    ) -> TypeId {
+        self.scope_depth += 1;
+        let mark = self.scopes.len();
+        let mut saved_region_cp: Option<(LocalId, u32)> = None;
+        let mut scope_exit_ret_ty: Option<TypeId> = None;
+        let record_alias = |out: &mut TypedBody, alid: LocalId| match alias_target {
+            Ok(eid) => out.with_expr_locals.push((eid, alid)),
+            Err(sid) => out.stmt_locals[sid.0 as usize] = Some(alid),
+        };
+        if let Some((lid, field)) = self.resolve_place(expr) {
+            // Form 1: Lexical borrow block (`stmt.with.modes`)
+            self.check_not_moved(lid, span);
+            let place_ty = self.check_expr(expr, None);
+            if is_mut && !self.place_is_mutable(expr) {
+                self.diags.error(
+                    span,
+                    "stmt.with.modes",
+                    "cannot take `with mut` borrow of an immutable binding",
+                );
+            }
+            self.check_borrow_conflict(lid, field, is_mut, span);
+            // Lock the original place for `with [mut] x as a:` and immutable `with x:`.
+            // For alias-less `with mut x:`, `x` itself is the exclusive handle inside the block.
+            if alias.is_some() || !is_mut {
+                self.push_borrow(lid, field, is_mut, self.ast.expr(expr).span);
+            }
+            if let Some(a) = alias {
+                let alid = LocalId(self.out.locals.len() as u32);
+                self.out.locals.push(LocalInfo {
+                    name: a,
+                    ty: place_ty,
+                    is_mut,
+                    is_param: false,
+                    borrow_origin: BorrowOrigin::WithAlias,
+                    needs_drop_flag: false,
+                    slice_origin: None,
+                    scope_depth: self.scope_depth as u32,
+                    borrow_depth: self.scope_depth as u32,
+                    span,
+                });
+                self.move_states.push(MoveState::Live);
+                record_alias(self.out, alid);
+                self.scopes.push((a, alid));
+            }
+        } else {
+            // Form 2: Scoped container / `@scope_exit` call
+            let prev_with_hdr = self.with_header_expr;
+            self.with_header_expr = Some(expr);
+            let ret_ty = self.check_expr(expr, None);
+            self.with_header_expr = prev_with_hdr;
+            let mut is_valid_scoped = ret_ty == TypeId::STR
+                || matches!(self.tmeta(ret_ty).kind, TypeKind::Slice { .. })
+                || matches!(
+                    self.out.call_targets[expr.0 as usize],
+                    ResolvedCall::RegionMethod {
+                        op: RegionOp::Checkpoint,
+                        ..
+                    } | ResolvedCall::RingMethod {
+                        op: RingOp::WriteSlice | RingOp::ReadSlice,
+                        ..
+                    } | ResolvedCall::TripleMethod {
+                        op: TripleOp::Back | TripleOp::Front,
+                        ..
+                    }
+                );
+            let mut scope_root = expr;
+            while let ResolvedCall::SetOverride { base_expr, .. }
+            | ResolvedCall::SetSpreadOverride { base_expr, .. } =
+                self.out.call_targets[scope_root.0 as usize]
+            {
+                scope_root = base_expr;
+            }
+            match self.out.call_targets[scope_root.0 as usize] {
+                ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. }
+                    if self.index.fns[fid.0 as usize].requires_with =>
+                {
+                    is_valid_scoped = true;
+                }
+                _ => {}
+            }
+            if let ExprKind::Call { callee, args, .. } = self.ast.expr(scope_root).kind {
+                let recv_opt = match self.ast.expr(callee).kind {
+                    ExprKind::Field(recv, _) => Some(recv),
+                    _ => match self.out.call_targets[scope_root.0 as usize] {
+                        ResolvedCall::DirectFn(fid)
+                            if self.index.fns[fid.0 as usize].requires_with && args.len >= 1 =>
+                        {
+                            Some(self.ast.call_args[args.start as usize].expr)
+                        }
+                        _ => None,
+                    },
+                };
+                if let Some(recv) = recv_opt {
+                    let rty = self.out.expr_types[recv.0 as usize];
+                    if let TypeKind::Struct(sm) = &self.tmeta(rty).kind {
+                        if let Some(exit_fn) = sm.scope_exit_fn {
+                            is_valid_scoped = true;
+                            let exit_ret = self.index.fns[exit_fn.0 as usize].ret_ty;
+                            if exit_ret != TypeId::VOID {
+                                scope_exit_ret_ty = Some(exit_ret);
+                            }
+                        }
+                    }
+                }
+            }
+            if !is_valid_scoped && ret_ty != TypeId::ERROR {
+                self.diags.error(
+                    span,
+                    "stmt.with.modes",
+                    "`with` requires a borrowable place or a scoped container / `@scope_exit` call",
+                );
+            }
+            if let ResolvedCall::RegionMethod {
+                recv,
+                op: RegionOp::Checkpoint,
+            } = self.out.call_targets[expr.0 as usize]
+            {
+                if let Some((rlid, _)) = self.resolve_place(recv) {
+                    let loc = &mut self.out.locals[rlid.0 as usize];
+                    saved_region_cp = Some((rlid, loc.borrow_depth));
+                    loc.borrow_depth = loc.borrow_depth.max(self.scope_depth as u32);
+                }
+            }
+            let allows_mut_alias = matches!(
+                self.tmeta(ret_ty).kind,
+                TypeKind::Slice { is_mut: true, .. }
+            ) || matches!(
+                self.out.call_targets[expr.0 as usize],
+                ResolvedCall::RingMethod {
+                    op: RingOp::WriteSlice,
+                    ..
+                } | ResolvedCall::TripleMethod {
+                    op: TripleOp::Back,
+                    ..
+                }
+            );
+            if is_mut && !allows_mut_alias {
+                self.diags.error(
+                    span,
+                    "stmt.with.modes",
+                    "`mut` is not permitted on this scoped `with` expression",
+                );
+            }
+            if let Some(a) = alias {
+                let alid = LocalId(self.out.locals.len() as u32);
+                self.out.locals.push(LocalInfo {
+                    name: a,
+                    ty: ret_ty,
+                    is_mut: is_mut || allows_mut_alias,
+                    is_param: false,
+                    borrow_origin: BorrowOrigin::None,
+                    needs_drop_flag: false,
+                    slice_origin: None,
+                    scope_depth: self.scope_depth as u32,
+                    borrow_depth: self.scope_depth as u32,
+                    span,
+                });
+                self.move_states.push(MoveState::Live);
+                record_alias(self.out, alid);
+                self.scopes.push((a, alid));
+            }
+        }
+        let block_expected = if alias_target.is_err() || scope_exit_ret_ty.is_some() {
+            None
+        } else {
+            expected
+        };
+        let block_ty = self.check_block(body, block_expected);
+        if let Some((rlid, prev_depth)) = saved_region_cp {
+            self.out.locals[rlid.0 as usize].borrow_depth = prev_depth;
+        }
+        self.scopes.truncate(mark);
+        self.borrows.retain(|b| b.scope_depth < self.scope_depth);
+        self.scope_depth -= 1;
+        if block_ty == TypeId::NEVER {
+            TypeId::NEVER
+        } else if alias_target.is_err() {
+            TypeId::VOID
+        } else if let Some(exit_ret) = scope_exit_ret_ty {
+            exit_ret
+        } else {
+            block_ty
+        }
+    }
+
     fn check_stmt(&mut self, sid: StmtId, expected_tail: Option<TypeId>) -> TypeId {
         if let Some(top) = self.fields_of_stack.last_mut() {
             top.touched_stmts.push(sid);
@@ -9654,7 +9921,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         t
                     }
-                    None => init_ty,
+                    None => {
+                        if init_ty == TypeId::VOID {
+                            self.diags.emit(
+                                Diagnostic::error(
+                                    span,
+                                    "cannot bind variable to a `void` expression",
+                                )
+                                .with_rule("stmt.var.immutable")
+                                .with_primary_label("expression evaluates to `void`"),
+                            );
+                            TypeId::ERROR
+                        } else {
+                            init_ty
+                        }
+                    }
                 };
                 if !self.tmeta(final_ty).is_copy {
                     self.has_non_copy = true;
@@ -9733,6 +10014,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let borrow_mark = self.borrows.len();
                             let val_ty = self.check_expr(*value, None);
                             self.consume_expr(*value);
+                            let val_ty = if val_ty == TypeId::VOID {
+                                self.diags.emit(
+                                    Diagnostic::error(
+                                        span,
+                                        "cannot bind variable to a `void` expression",
+                                    )
+                                    .with_rule("stmt.var.immutable")
+                                    .with_primary_label("expression evaluates to `void`"),
+                                );
+                                TypeId::ERROR
+                            } else {
+                                val_ty
+                            };
                             if !self.tmeta(val_ty).is_copy {
                                 self.has_non_copy = true;
                             }
@@ -10635,167 +10929,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 expr,
                 alias,
                 body,
-            } => {
-                self.scope_depth += 1;
-                let mark = self.scopes.len();
-                let mut saved_region_cp: Option<(LocalId, u32)> = None;
-                if let Some((lid, field)) = self.resolve_place(*expr) {
-                    // Form 1: Lexical borrow block (`stmt.with.modes`)
-                    self.check_not_moved(lid, span);
-                    let place_ty = self.check_expr(*expr, None);
-                    if *is_mut && !self.place_is_mutable(*expr) {
-                        self.diags.error(
-                            span,
-                            "stmt.with.modes",
-                            "cannot take `with mut` borrow of an immutable binding",
-                        );
-                    }
-                    self.check_borrow_conflict(lid, field, *is_mut, span);
-                    // Lock the original place for `with [mut] x as a:` and immutable `with x:`.
-                    // For alias-less `with mut x:`, `x` itself is the exclusive handle inside the block.
-                    if alias.is_some() || !*is_mut {
-                        self.push_borrow(lid, field, *is_mut, self.ast.expr(*expr).span);
-                    }
-                    if let Some(a) = alias {
-                        let alid = LocalId(self.out.locals.len() as u32);
-                        self.out.locals.push(LocalInfo {
-                            name: *a,
-                            ty: place_ty,
-                            is_mut: *is_mut,
-                            is_param: false,
-                            borrow_origin: BorrowOrigin::WithAlias,
-                            needs_drop_flag: false,
-                            slice_origin: None,
-                            scope_depth: self.scope_depth as u32,
-                            borrow_depth: self.scope_depth as u32,
-                            span,
-                        });
-                        self.move_states.push(MoveState::Live);
-                        self.out.stmt_locals[sid.0 as usize] = Some(alid);
-                        self.scopes.push((*a, alid));
-                    }
-                } else {
-                    // Form 2: Scoped container / `@scope_exit` call
-                    let prev_with_hdr = self.with_header_expr;
-                    self.with_header_expr = Some(*expr);
-                    let ret_ty = self.check_expr(*expr, None);
-                    self.with_header_expr = prev_with_hdr;
-                    let mut is_valid_scoped = ret_ty == TypeId::STR
-                        || matches!(
-                        self.tmeta(ret_ty).kind,
-                        TypeKind::Slice { .. }
-                    ) || matches!(
-                        self.out.call_targets[expr.0 as usize],
-                        ResolvedCall::RegionMethod {
-                            op: RegionOp::Checkpoint,
-                            ..
-                        } | ResolvedCall::RingMethod {
-                            op: RingOp::WriteSlice | RingOp::ReadSlice,
-                            ..
-                        } | ResolvedCall::TripleMethod {
-                            op: TripleOp::Back | TripleOp::Front,
-                            ..
-                        }
-                    );
-                    if !is_valid_scoped {
-                        let mut scope_root = *expr;
-                        while let ResolvedCall::SetOverride { base_expr, .. }
-                        | ResolvedCall::SetSpreadOverride { base_expr, .. } =
-                            self.out.call_targets[scope_root.0 as usize]
-                        {
-                            scope_root = base_expr;
-                        }
-                        match self.out.call_targets[scope_root.0 as usize] {
-                            ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. }
-                                if self.index.fns[fid.0 as usize].requires_with =>
-                            {
-                                is_valid_scoped = true;
-                            }
-                            _ => {}
-                        }
-                        if !is_valid_scoped {
-                            if let ExprKind::Call { callee, .. } = self.ast.expr(scope_root).kind {
-                                if let ExprKind::Field(recv, _) = self.ast.expr(callee).kind {
-                                    let rty = self.out.expr_types[recv.0 as usize];
-                                    if let TypeKind::Struct(sm) = &self.tmeta(rty).kind {
-                                        if sm.scope_exit_fn.is_some() {
-                                            is_valid_scoped = true;
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    if !is_valid_scoped && ret_ty != TypeId::ERROR {
-                        self.diags.error(
-                            span,
-                            "stmt.with.modes",
-                            "`with` requires a borrowable place or a scoped container / `@scope_exit` call",
-                        );
-                    }
-                    if let ResolvedCall::RegionMethod {
-                        recv,
-                        op: RegionOp::Checkpoint,
-                    } = self.out.call_targets[expr.0 as usize]
-                    {
-                        if let Some((rlid, _)) = self.resolve_place(recv) {
-                            let loc = &mut self.out.locals[rlid.0 as usize];
-                            saved_region_cp = Some((rlid, loc.borrow_depth));
-                            loc.borrow_depth = loc.borrow_depth.max(self.scope_depth as u32);
-                        }
-                    }
-                    let allows_mut_alias = matches!(
-                        self.tmeta(ret_ty).kind,
-                        TypeKind::Slice { is_mut: true, .. }
-                    ) || matches!(
-                        self.out.call_targets[expr.0 as usize],
-                        ResolvedCall::RingMethod {
-                            op: RingOp::WriteSlice,
-                            ..
-                        } | ResolvedCall::TripleMethod {
-                            op: TripleOp::Back,
-                            ..
-                        }
-                    );
-                    if *is_mut && !allows_mut_alias {
-                        self.diags.error(
-                            span,
-                            "stmt.with.modes",
-                            "`mut` is not permitted on this scoped `with` expression",
-                        );
-                    }
-                    if let Some(a) = alias {
-                        let alid = LocalId(self.out.locals.len() as u32);
-                        self.out.locals.push(LocalInfo {
-                            name: *a,
-                            ty: ret_ty,
-                            is_mut: *is_mut || allows_mut_alias,
-                            is_param: false,
-                            borrow_origin: BorrowOrigin::None,
-                            needs_drop_flag: false,
-                            slice_origin: None,
-                            scope_depth: self.scope_depth as u32,
-                            borrow_depth: self.scope_depth as u32,
-                            span,
-                        });
-                        self.move_states.push(MoveState::Live);
-                        self.out.stmt_locals[sid.0 as usize] = Some(alid);
-                        self.scopes.push((*a, alid));
-                    }
-                }
-                let block_ty = self.check_block(*body, None);
-                if let Some((rlid, prev_depth)) = saved_region_cp {
-                    self.out.locals[rlid.0 as usize].borrow_depth = prev_depth;
-                }
-                self.scopes.truncate(mark);
-                self.borrows.retain(|b| b.scope_depth < self.scope_depth);
-                self.scope_depth -= 1;
-                if block_ty == TypeId::NEVER {
-                    TypeId::NEVER
-                } else {
-                    TypeId::VOID
-                }
-            }
+            } => self.check_with(
+                *is_mut,
+                *expr,
+                *alias,
+                *body,
+                span,
+                None,
+                Err(sid),
+            ),
             StmtKind::Unsafe { body } => {
                 if self.sig.gpu_stage.is_some() {
                     self.diags.error(
@@ -11542,6 +11684,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.infer_block_slice_provenance(stmts),
             ),
             ExprKind::Unsafe { body } => self.infer_block_slice_provenance(body),
+            ExprKind::With { body, .. } => self.infer_block_slice_provenance(body),
             ExprKind::If {
                 then_stmts,
                 else_stmts,
@@ -12597,6 +12740,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.unsafe_depth -= 1;
                 block_ty
             }
+            ExprKind::With {
+                is_mut,
+                expr,
+                alias,
+                body,
+            } => self.check_with(
+                *is_mut,
+                *expr,
+                *alias,
+                *body,
+                span,
+                expected,
+                Ok(eid),
+            ),
             ExprKind::Spawn(inner) => {
                 let inner_ty = self.check_expr(*inner, None);
                 // `conc.spawn.owned`: verify no lexical borrows, `mut` params, or non-owned non-Copy
@@ -14928,8 +15085,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 ),
                             );
                         } else {
-                            let at = self.check_expr(arg_list[0].expr, Some(sf.ty));
-                            if !self.types_compatible(at, sf.ty) {
+                            let opt_inner = match self.tmeta(sf.ty).kind {
+                                TypeKind::Option(inner) => Some(inner),
+                                _ => None,
+                            };
+                            let arg_expr = arg_list[0].expr;
+                            let check_expected = match opt_inner {
+                                Some(inner_ty) if !self.is_explicit_option_expr(arg_expr) => {
+                                    Some(inner_ty)
+                                }
+                                _ => Some(sf.ty),
+                            };
+                            let at = self.check_expr(arg_expr, check_expected);
+                            let ok = self.types_compatible(at, sf.ty)
+                                || opt_inner.is_some_and(|inner_ty| {
+                                    self.types_compatible(at, inner_ty)
+                                });
+                            if !ok {
                                 let exp_s = self.fmt_ty(sf.ty);
                                 let got_s = self.fmt_ty(at);
                                 self.diags.error(
@@ -17752,7 +17924,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.check_expr(arg_list[1].expr, Some(TypeId::F32));
                     TypeId::F32
                 } else if expected.is_none()
-                    && ta == TypeId::I32
+                    && (ta == TypeId::I32 || ta == TypeId::I64)
                     && tb.is_int()
                     && matches!(self.ast.expr(arg_list[1].expr).kind, ExprKind::Int(_))
                 {
@@ -19896,6 +20068,8 @@ fn lookup_math_intrinsic(name: &str) -> Option<RuntimeFn> {
         "round" => RuntimeFn::MathRound,
         "trunc" => RuntimeFn::MathTrunc,
         "exp" => RuntimeFn::MathExp,
+        "log" => RuntimeFn::MathLog,
+        "log10" => RuntimeFn::MathLog10,
         _ => return None,
     })
 }

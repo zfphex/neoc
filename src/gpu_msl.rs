@@ -741,6 +741,8 @@ fn runtime_math_msl_name(rt: RuntimeFn) -> &'static str {
         RuntimeFn::MathRound => "round",
         RuntimeFn::MathTrunc => "trunc",
         RuntimeFn::MathExp => "exp",
+        RuntimeFn::MathLog => "log",
+        RuntimeFn::MathLog10 => "log10",
         _ => "sin",
     }
 }

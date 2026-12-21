@@ -54,7 +54,7 @@ AttrArg :
   - `@repr(c)` — lays out a `struct` in declaration order with C-ABI alignment for FFI.
   - `@drop(fn_name)` — registers a destructor `fn(mut x: T)` invoked automatically when
     an owned `T` leaves scope without being moved.
-  - `@scope_exit(fn_name)` — registers an exit hook `fn(mut x: T)` (or `fn(mut x: T, s: S)`)
+  - `@scope_exit(fn_name)` — registers an exit hook `fn(mut x: T) -> R` (or `fn(mut x: T, s: S) -> R`)
     invoked automatically upon leaving a `with` container block.
   - `@profile` / `@profile("tag")` — instruments a `fn` with entry
     and exit profiler timestamps (defaulting to the function name; compiles to zero
@@ -261,7 +261,10 @@ SetSpreadArgs :
   - Evaluation is strictly left-to-right: required arguments are evaluated first, then
     each chained `.prop(expr)` evaluates `expr` in call-chain order (allowing nested
     `set` calls) before `f` is invoked. For `bool`-typed `set` fields, `.flag()` with
-    zero arguments is shorthand for `.flag(true)`.
+    zero arguments is shorthand for `.flag(true)`. For `Option[T]`-typed `set` fields,
+    `None` / `Option.None` are valid compile-time constant defaults, and passing a value
+    of type `T` to `.prop(val)` automatically lifts it to `Option.Some(val)` (while
+    explicit `Option[T]` values such as `None` or `Some(val)` are also accepted directly).
 ]
 
 #rule("items.fn.set.finalize")[
@@ -334,7 +337,10 @@ SetSpreadArgs :
 
 #rule("items.hooks.scope")[
   Annotating a `struct` with `@scope_exit(fn_name)` enables `with` container blocks on
-  values of type `T`. On block exit, the compiler unconditionally invokes `fn_name(r)`
-  (or `fn_name(r, state)` if `fn_name` takes a second parameter matching the entry call's
-  return type; see Chapter 5).
+  values of type `T`. `fn_name` MUST have signature `fn(mut x: T) -> R` or
+  `fn(mut x: T, s: S) -> R` (where `R` may be `void` or any value type). On block exit,
+  the compiler unconditionally invokes `fn_name(r)` (or `fn_name(r, state)` if `fn_name`
+  takes a second parameter matching the entry call's return type; see Chapter 5). When
+  `with` is used in expression position and `R` is non-`void`, the `with` expression yields
+  the value returned by `fn_name`; in statement position the return value is discarded.
 ]

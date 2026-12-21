@@ -81,8 +81,8 @@ ProfileStmt :
   Hardware-accelerated math intrinsics are built in and callable either as free functions
   or via UFCS (`x.cos()`, `x.clamp(0.0, 1.0)`):
   - Transcendental & rounding intrinsics: `sin`, `cos`, `tan`, `asin`, `acos`, `atan`,
-    `atan2`, `sqrt`, `pow`, `exp`, `floor`, `ceil`, `round`, `trunc`, and multi-return
-    `sincos(x) -> (T, T)` (preserving `f32 -> f32` or `f64 -> f64`).
+    `atan2`, `sqrt`, `pow`, `exp`, `log`, `log10`, `floor`, `ceil`, `round`, `trunc`, and
+    multi-return `sincos(x) -> (T, T)` (preserving `f32 -> f32` or `f64 -> f64`).
   - Polymorphic numeric intrinsics: `min`, `max`, `abs`, `clamp`, `fma`, `lerp`, and `sign`.
   - Bit-scan & popcount intrinsics (`expr.bit.intrinsics`): `ctz`, `clz`, and `popcnt`
     (callable as `ctz(x)` or `x.ctz()`).

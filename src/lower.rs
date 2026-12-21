@@ -303,6 +303,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         terminated: false,
         sret_ptr,
         pending_dest: None,
+        last_scope_exit_val: ValueId::NONE,
         local_vals: &mut scratch.local_vals,
         cursor_rems: &mut scratch.cursor_rems,
         local_live: &mut scratch.local_live,
@@ -456,6 +457,7 @@ enum CleanupEntry {
         exit_fn: FnId,
         receiver_val: ValueId,
         state_val: Option<ValueId>,
+        ret_mode: ScopeExitRet,
     },
     WriteBackLocal {
         orig: LocalId,
@@ -466,6 +468,13 @@ enum CleanupEntry {
         offset: i32,
         alias: LocalId,
     },
+}
+
+#[derive(Debug, Clone, Copy)]
+enum ScopeExitRet {
+    Discard,
+    CaptureScalar,
+    StorePtr(ValueId),
 }
 
 #[derive(Debug)]
@@ -491,6 +500,7 @@ struct Lowerer<'a, I: SymInterner> {
     terminated: bool,
     sret_ptr: Option<ValueId>,
     pending_dest: Option<(ValueId, TypeId)>,
+    last_scope_exit_val: ValueId,
     local_vals: &'a mut Vec<ValueId>,
     cursor_rems: &'a mut Vec<ValueId>,
     local_live: &'a mut Vec<bool>,
@@ -728,21 +738,129 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     exit_fn,
                     receiver_val,
                     state_val,
+                    ret_mode,
                 } => {
-                    let args = if let Some(sv) = state_val {
-                        self.ir.push_args(&[receiver_val, sv])
+                    let exit_ret_ty = self.index.fns[exit_fn.0 as usize].ret_ty;
+                    let uses_sret = fn_uses_sret(self.index, exit_ret_ty);
+                    if uses_sret {
+                        let sret_ptr = match ret_mode {
+                            ScopeExitRet::StorePtr(p) => p,
+                            _ => {
+                                let m = self.index.type_meta(exit_ret_ty);
+                                let slot = self.ir.new_slot(m.size.max(1), m.align);
+                                self.ir
+                                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+                            }
+                        };
+                        let args = if let Some(sv) = state_val {
+                            self.ir.push_args(&[sret_ptr, receiver_val, sv])
+                        } else {
+                            self.ir.push_args(&[sret_ptr, receiver_val])
+                        };
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Call {
+                                target_fn: exit_fn.0,
+                                args,
+                                call_conv: CallConv::Default,
+                            },
+                        );
+                        if matches!(ret_mode, ScopeExitRet::Discard)
+                            && exit_ret_ty != TypeId::VOID
+                            && exit_ret_ty != TypeId::ERROR
+                            && exit_ret_ty != TypeId::NEVER
+                            && !self.index.type_meta(exit_ret_ty).is_copy
+                        {
+                            self.emit_drop_value(sret_ptr, exit_ret_ty);
+                        }
                     } else {
-                        self.ir.push_args(&[receiver_val])
-                    };
-                    self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::Void,
-                        Op::Call {
-                            target_fn: exit_fn.0,
-                            args,
-                            call_conv: CallConv::Default,
-                        },
-                    );
+                        let tuple_elems = match &self.index.type_meta(exit_ret_ty).kind {
+                            TypeKind::Tuple(elems) => Some(elems.clone()),
+                            _ => None,
+                        };
+                        let call_ret_ty = if exit_ret_ty == TypeId::VOID
+                            || exit_ret_ty == TypeId::ERROR
+                            || exit_ret_ty == TypeId::NEVER
+                        {
+                            IrType::Void
+                        } else if let Some(ref elems) = tuple_elems {
+                            elems
+                                .first()
+                                .map(|&e| self.scalar_ty(e))
+                                .unwrap_or(IrType::Void)
+                        } else {
+                            self.scalar_ty(exit_ret_ty)
+                        };
+                        let args = if let Some(sv) = state_val {
+                            self.ir.push_args(&[receiver_val, sv])
+                        } else {
+                            self.ir.push_args(&[receiver_val])
+                        };
+                        let res = self.ir.push_inst(
+                            self.cur_bb,
+                            call_ret_ty,
+                            Op::Call {
+                                target_fn: exit_fn.0,
+                                args,
+                                call_conv: CallConv::Default,
+                            },
+                        );
+                        if let Some(ref elems) = tuple_elems {
+                            if let ScopeExitRet::StorePtr(ptr) = ret_mode {
+                                let mut off = 0u32;
+                                for (k, &et) in elems.iter().enumerate() {
+                                    let em = self.index.type_meta(et);
+                                    off = align_up(off, em.align);
+                                    let v = if k == 0 {
+                                        res
+                                    } else {
+                                        self.ir.push_inst(
+                                            self.cur_bb,
+                                            self.scalar_ty(et),
+                                            Op::CallRet(k as u8),
+                                        )
+                                    };
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Void,
+                                        Op::Store {
+                                            ptr,
+                                            offset: off as i32,
+                                            val: v,
+                                        },
+                                    );
+                                    off += em.size;
+                                }
+                            }
+                        } else {
+                            match ret_mode {
+                                ScopeExitRet::CaptureScalar => {
+                                    self.last_scope_exit_val = res;
+                                }
+                                ScopeExitRet::StorePtr(ptr) => {
+                                    if call_ret_ty != IrType::Void {
+                                        self.ir.push_inst(
+                                            self.cur_bb,
+                                            IrType::Void,
+                                            Op::Store {
+                                                ptr,
+                                                offset: 0,
+                                                val: res,
+                                            },
+                                        );
+                                    }
+                                }
+                                ScopeExitRet::Discard => {
+                                    if call_ret_ty != IrType::Void
+                                        && !self.index.type_meta(exit_ret_ty).is_copy
+                                    {
+                                        self.emit_drop_value(res, exit_ret_ty);
+                                    }
+                                }
+                            }
+                        }
+                    }
                 }
                 CleanupEntry::WriteBackLocal { orig, alias } => {
                     self.local_vals[orig.0 as usize] = self.local_vals[alias.0 as usize];
@@ -759,6 +877,249 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         },
                     );
                 }
+            }
+        }
+    }
+
+    fn lower_with(
+        &mut self,
+        is_mut: bool,
+        expr: ExprId,
+        alias: Option<SymId>,
+        body: IdRange,
+        alias_lid: Option<LocalId>,
+        want_result: bool,
+        dest: Option<(ValueId, TypeId)>,
+    ) -> Option<ValueId> {
+        let cleanup_mark = self.cleanups.len();
+        let ety = self.typed.expr_types[expr.0 as usize];
+        let mut orig_scalar_place: Option<(ValueId, i32)> = None;
+        let val = if is_mut
+            && alias.is_some()
+            && self.typed.is_scalar_ir(self.index, ety)
+            && self.typed.expr_locals[expr.0 as usize].is_none()
+        {
+            match self.ast.expr(expr).kind {
+                ExprKind::Field(base, _) => {
+                    if let ResolvedField::StructField { offset, .. } =
+                        self.typed.field_targets[expr.0 as usize]
+                    {
+                        let bp = self.lower_expr(base);
+                        orig_scalar_place = Some((bp, offset as i32));
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            self.scalar_ty(ety),
+                            Op::Load {
+                                ptr: bp,
+                                offset: offset as i32,
+                            },
+                        )
+                    } else {
+                        self.lower_expr(expr)
+                    }
+                }
+                ExprKind::Index(base, idx_expr) => {
+                    let bty = self.typed.expr_types[base.0 as usize];
+                    match self.tmeta(bty).kind {
+                        TypeKind::Array { elem, len } => {
+                            let bp = self.lower_expr(base);
+                            let iv64 = self.coerce_index_u64(idx_expr);
+                            let ep =
+                                self.emit_array_bounds_checked_elem_ptr(bp, len, iv64, elem);
+                            orig_scalar_place = Some((ep, 0));
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                self.scalar_ty(ety),
+                                Op::Load { ptr: ep, offset: 0 },
+                            )
+                        }
+                        TypeKind::Slice { elem, .. } | TypeKind::Vec(elem) => {
+                            let bp = self.lower_expr(base);
+                            let iv64 = self.coerce_index_u64(idx_expr);
+                            let ep = self.emit_bounds_checked_elem_ptr(bp, iv64, elem);
+                            orig_scalar_place = Some((ep, 0));
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                self.scalar_ty(ety),
+                                Op::Load { ptr: ep, offset: 0 },
+                            )
+                        }
+                        _ => self.lower_expr(expr),
+                    }
+                }
+                _ => self.lower_expr(expr),
+            }
+        } else {
+            self.lower_expr(expr)
+        };
+        if let Some(lid) = alias_lid {
+            self.local_vals[lid.0 as usize] = val;
+        }
+        let orig_scalar_lid = if is_mut && alias_lid.is_some() {
+            if self.typed.is_scalar_ir(self.index, ety) {
+                self.typed.expr_locals[expr.0 as usize]
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        // Check `with r.checkpoint():` (`mem.region` @scope_exit restore)!
+        if let ResolvedCall::RegionMethod {
+            recv,
+            op: RegionOp::Checkpoint,
+        } = self.typed.call_targets[expr.0 as usize]
+        {
+            let rval = self.lower_expr(recv);
+            self.cleanups.push(CleanupEntry::RegionRestore {
+                region_val: rval,
+                cp_val: val,
+            });
+        }
+        if let ResolvedCall::RingMethod { recv, op, .. } =
+            self.typed.call_targets[expr.0 as usize]
+        {
+            match op {
+                RingOp::WriteSlice => {
+                    let rval = self.lower_expr(recv);
+                    self.cleanups
+                        .push(CleanupEntry::RingWriteEnd { ring_val: rval });
+                }
+                RingOp::ReadSlice => {
+                    let rval = self.lower_expr(recv);
+                    self.cleanups
+                        .push(CleanupEntry::RingReadEnd { ring_val: rval });
+                }
+                _ => {}
+            }
+        }
+        // Check `@scope_exit(fn_name)` hook on receiver of `with r.enter():` (walking `set` chains)!
+        let mut scope_exit_ret: Option<ScopeExitRet> = None;
+        let mut scope_root = expr;
+        while let ResolvedCall::SetOverride { base_expr, .. }
+        | ResolvedCall::SetSpreadOverride { base_expr, .. } =
+            self.typed.call_targets[scope_root.0 as usize]
+        {
+            scope_root = base_expr;
+        }
+        if let ExprKind::Call { callee, args, .. } = self.ast.expr(scope_root).kind {
+            let recv_opt = match self.ast.expr(callee).kind {
+                ExprKind::Field(recv, _) => Some(recv),
+                _ => match self.typed.call_targets[scope_root.0 as usize] {
+                    ResolvedCall::DirectFn(fid)
+                        if self.index.fns[fid.0 as usize].requires_with && args.len >= 1 =>
+                    {
+                        Some(self.ast.call_args[args.start as usize].expr)
+                    }
+                    _ => None,
+                },
+            };
+            if let Some(recv) = recv_opt {
+                let rty = self.typed.expr_types[recv.0 as usize];
+                if let TypeKind::Struct(sm) = &self.tmeta(rty).kind {
+                    if let Some(exit_fn) = sm.scope_exit_fn {
+                        let rval = self.lower_expr(recv);
+                        let exit_sig = &self.index.fns[exit_fn.0 as usize];
+                        let exit_ret_ty = exit_sig.ret_ty;
+                        let state_val =
+                            if exit_sig.params.len() == 2 && val != ValueId::NONE {
+                                Some(val)
+                            } else {
+                                None
+                            };
+                        let ret_mode = if want_result
+                            && exit_ret_ty != TypeId::VOID
+                            && exit_ret_ty != TypeId::ERROR
+                            && exit_ret_ty != TypeId::NEVER
+                        {
+                            let uses_sret = fn_uses_sret(self.index, exit_ret_ty);
+                            let is_tuple = matches!(
+                                self.index.type_meta(exit_ret_ty).kind,
+                                TypeKind::Tuple(_)
+                            );
+                            if uses_sret || is_tuple {
+                                let ptr = if uses_sret {
+                                    dest.and_then(|(dp, dt)| (dt == exit_ret_ty).then_some(dp))
+                                } else {
+                                    None
+                                }
+                                .unwrap_or_else(|| {
+                                    let m = self.index.type_meta(exit_ret_ty);
+                                    let slot = self.ir.new_slot(m.size.max(1), m.align);
+                                    self.ir.push_inst(
+                                        self.cur_bb,
+                                        IrType::Ptr,
+                                        Op::SlotAddr(slot),
+                                    )
+                                });
+                                scope_exit_ret = Some(ScopeExitRet::StorePtr(ptr));
+                                ScopeExitRet::StorePtr(ptr)
+                            } else {
+                                scope_exit_ret = Some(ScopeExitRet::CaptureScalar);
+                                ScopeExitRet::CaptureScalar
+                            }
+                        } else {
+                            ScopeExitRet::Discard
+                        };
+                        self.cleanups.push(CleanupEntry::ScopeExit {
+                            exit_fn,
+                            receiver_val: rval,
+                            state_val,
+                            ret_mode,
+                        });
+                    }
+                }
+            }
+        }
+        if let (Some(orig), Some(alid)) = (orig_scalar_lid, alias_lid) {
+            self.cleanups
+                .push(CleanupEntry::WriteBackLocal { orig, alias: alid });
+        }
+        if let (Some((ptr, offset)), Some(alid)) = (orig_scalar_place, alias_lid) {
+            self.cleanups.push(CleanupEntry::WriteBackPtr {
+                ptr,
+                offset,
+                alias: alid,
+            });
+        }
+        let body_val = if want_result && scope_exit_ret.is_none() && body.len == 1 {
+            let sid = self.ast.stmt_ids[body.start as usize];
+            if let StmtKind::Expr(e) = self.ast.stmt(sid).kind {
+                self.pending_dest = dest;
+                Some(self.lower_expr(e))
+            } else {
+                self.lower_block(body, false)
+            }
+        } else {
+            self.lower_block(body, false)
+        };
+        if !self.terminated {
+            if (!want_result || scope_exit_ret.is_some()) && body.len > 0 {
+                let last_sid = self.ast.stmt_ids[(body.start + body.len - 1) as usize];
+                if let (StmtKind::Expr(e), Some(v)) = (&self.ast.stmt(last_sid).kind, body_val) {
+                    let inner_e = self.strip_parens(*e);
+                    let ety = self.typed.expr_types[inner_e.0 as usize];
+                    if !self.tmeta(ety).is_copy
+                        && self.typed.expr_locals[inner_e.0 as usize].is_none()
+                        && !matches!(
+                            self.ast.expr(inner_e).kind,
+                            ExprKind::Field(..) | ExprKind::Index(..)
+                        )
+                    {
+                        self.emit_drop_value(v, ety);
+                    }
+                }
+            }
+            self.emit_cleanups_to(cleanup_mark);
+        }
+        self.cleanups.truncate(cleanup_mark);
+        if !want_result || self.terminated {
+            None
+        } else {
+            match scope_exit_ret {
+                Some(ScopeExitRet::StorePtr(ptr)) => Some(ptr),
+                Some(ScopeExitRet::CaptureScalar) => Some(self.last_scope_exit_val),
+                _ => body_val,
             }
         }
     }
@@ -2576,160 +2937,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 alias,
                 body,
             } => {
-                let cleanup_mark = self.cleanups.len();
-                let ety = self.typed.expr_types[expr.0 as usize];
-                let mut orig_scalar_place: Option<(ValueId, i32)> = None;
-                let val = if *is_mut
-                    && alias.is_some()
-                    && self.typed.is_scalar_ir(self.index, ety)
-                    && self.typed.expr_locals[expr.0 as usize].is_none()
-                {
-                    match self.ast.expr(*expr).kind {
-                        ExprKind::Field(base, _) => {
-                            if let ResolvedField::StructField { offset, .. } =
-                                self.typed.field_targets[expr.0 as usize]
-                            {
-                                let bp = self.lower_expr(base);
-                                orig_scalar_place = Some((bp, offset as i32));
-                                self.ir.push_inst(
-                                    self.cur_bb,
-                                    self.scalar_ty(ety),
-                                    Op::Load {
-                                        ptr: bp,
-                                        offset: offset as i32,
-                                    },
-                                )
-                            } else {
-                                self.lower_expr(*expr)
-                            }
-                        }
-                        ExprKind::Index(base, idx_expr) => {
-                            let bty = self.typed.expr_types[base.0 as usize];
-                            match self.tmeta(bty).kind {
-                                TypeKind::Array { elem, len } => {
-                                    let bp = self.lower_expr(base);
-                                    let iv64 = self.coerce_index_u64(idx_expr);
-                                    let ep = self
-                                        .emit_array_bounds_checked_elem_ptr(bp, len, iv64, elem);
-                                    orig_scalar_place = Some((ep, 0));
-                                    self.ir.push_inst(
-                                        self.cur_bb,
-                                        self.scalar_ty(ety),
-                                        Op::Load { ptr: ep, offset: 0 },
-                                    )
-                                }
-                                TypeKind::Slice { elem, .. } | TypeKind::Vec(elem) => {
-                                    let bp = self.lower_expr(base);
-                                    let iv64 = self.coerce_index_u64(idx_expr);
-                                    let ep = self.emit_bounds_checked_elem_ptr(bp, iv64, elem);
-                                    orig_scalar_place = Some((ep, 0));
-                                    self.ir.push_inst(
-                                        self.cur_bb,
-                                        self.scalar_ty(ety),
-                                        Op::Load { ptr: ep, offset: 0 },
-                                    )
-                                }
-                                _ => self.lower_expr(*expr),
-                            }
-                        }
-                        _ => self.lower_expr(*expr),
-                    }
-                } else {
-                    self.lower_expr(*expr)
-                };
                 let alias_lid = if alias.is_some() {
-                    let lid = self.typed.stmt_locals[sid.0 as usize];
-                    if let Some(lid) = lid {
-                        self.local_vals[lid.0 as usize] = val;
-                    }
-                    lid
+                    self.typed.stmt_locals[sid.0 as usize]
                 } else {
                     None
                 };
-                let orig_scalar_lid = if *is_mut && alias_lid.is_some() {
-                    if self.typed.is_scalar_ir(self.index, ety) {
-                        self.typed.expr_locals[expr.0 as usize]
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                };
-                // Check `with r.checkpoint():` (`mem.region` @scope_exit restore)!
-                if let ResolvedCall::RegionMethod {
-                    recv,
-                    op: RegionOp::Checkpoint,
-                } = self.typed.call_targets[expr.0 as usize]
-                {
-                    let rval = self.lower_expr(recv);
-                    self.cleanups.push(CleanupEntry::RegionRestore {
-                        region_val: rval,
-                        cp_val: val,
-                    });
-                }
-                if let ResolvedCall::RingMethod { recv, op, .. } =
-                    self.typed.call_targets[expr.0 as usize]
-                {
-                    match op {
-                        RingOp::WriteSlice => {
-                            let rval = self.lower_expr(recv);
-                            self.cleanups
-                                .push(CleanupEntry::RingWriteEnd { ring_val: rval });
-                        }
-                        RingOp::ReadSlice => {
-                            let rval = self.lower_expr(recv);
-                            self.cleanups
-                                .push(CleanupEntry::RingReadEnd { ring_val: rval });
-                        }
-                        _ => {}
-                    }
-                }
-                // Check `@scope_exit(fn_name)` hook on receiver of `with r.enter():` (walking `set` chains)!
-                let mut scope_root = *expr;
-                while let ResolvedCall::SetOverride { base_expr, .. }
-                | ResolvedCall::SetSpreadOverride { base_expr, .. } =
-                    self.typed.call_targets[scope_root.0 as usize]
-                {
-                    scope_root = base_expr;
-                }
-                if let ExprKind::Call { callee, .. } = self.ast.expr(scope_root).kind {
-                    if let ExprKind::Field(recv, _) = self.ast.expr(callee).kind {
-                        let rty = self.typed.expr_types[recv.0 as usize];
-                        if let TypeKind::Struct(sm) = &self.tmeta(rty).kind {
-                            if let Some(exit_fn) = sm.scope_exit_fn {
-                                let rval = self.lower_expr(recv);
-                                let exit_sig = &self.index.fns[exit_fn.0 as usize];
-                                let state_val =
-                                    if exit_sig.params.len() == 2 && val != ValueId::NONE {
-                                        Some(val)
-                                    } else {
-                                        None
-                                    };
-                                self.cleanups.push(CleanupEntry::ScopeExit {
-                                    exit_fn,
-                                    receiver_val: rval,
-                                    state_val,
-                                });
-                            }
-                        }
-                    }
-                }
-                if let (Some(orig), Some(alid)) = (orig_scalar_lid, alias_lid) {
-                    self.cleanups
-                        .push(CleanupEntry::WriteBackLocal { orig, alias: alid });
-                }
-                if let (Some((ptr, offset)), Some(alid)) = (orig_scalar_place, alias_lid) {
-                    self.cleanups.push(CleanupEntry::WriteBackPtr {
-                        ptr,
-                        offset,
-                        alias: alid,
-                    });
-                }
-                self.lower_block(*body, false);
-                if !self.terminated {
-                    self.emit_cleanups_to(cleanup_mark);
-                }
-                self.cleanups.truncate(cleanup_mark);
+                self.lower_with(*is_mut, *expr, *alias, *body, alias_lid, false, None);
                 None
             }
             StmtKind::Unsafe { body } => self.lower_block(*body, false),
@@ -6651,6 +6864,26 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             _ => {}
         }
+        let eff_ty_opt = self.index.peel_distinct(ty);
+        if matches!(self.index.type_meta(eff_ty_opt).kind, TypeKind::Option(_)) {
+            let m = self.index.type_meta(eff_ty_opt);
+            let ptr = dest_ptr.unwrap_or_else(|| {
+                let slot = self.ir.new_slot(m.size.max(1), m.align);
+                self.ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+            });
+            if m.size > 0 {
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::MemZero {
+                        dst: ptr,
+                        size: m.size,
+                    },
+                );
+            }
+            return ptr;
+        }
         if ty == TypeId::STR {
             let slot = self.ir.new_slot(16, 8);
             let p = self
@@ -6918,6 +7151,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                 }
                 self.lower_block(body, false).unwrap_or(ValueId::NONE)
+            }
+            ExprKind::With {
+                is_mut,
+                expr,
+                alias,
+                body,
+            } => {
+                let alias_lid = if alias.is_some() {
+                    self.typed.with_expr_local(eid)
+                } else {
+                    None
+                };
+                self.lower_with(*is_mut, *expr, *alias, *body, alias_lid, true, dest)
+                    .unwrap_or(ValueId::NONE)
             }
             ExprKind::If {
                 cond,
@@ -15737,8 +15984,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 let sf = &target_sig.set_fields[fidx as usize];
                                 let v = match ov_expr {
                                     Some(e) => {
-                                        let raw = self.lower_expr(e);
-                                        self.coerce_value(raw, sf.ty)
+                                        let e_ty = self.typed.expr_types[e.0 as usize];
+                                        if let TypeKind::Option(inner_ty) = self.tmeta(sf.ty).kind {
+                                            if e_ty != sf.ty {
+                                                self.emit_tagged_value(sf.ty, 1, e, inner_ty)
+                                            } else {
+                                                let raw = self.lower_expr(e);
+                                                self.coerce_value(raw, sf.ty)
+                                            }
+                                        } else {
+                                            let raw = self.lower_expr(e);
+                                            self.coerce_value(raw, sf.ty)
+                                        }
                                     }
                                     None => self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1)),
                                 };
@@ -19010,6 +19267,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 terminated: false,
                 sret_ptr: None,
                 pending_dest: None,
+                last_scope_exit_val: ValueId::NONE,
                 local_vals: &mut sub_scratch.local_vals,
                 cursor_rems: &mut sub_scratch.cursor_rems,
                 local_live: &mut sub_scratch.local_live,
@@ -19146,6 +19404,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.collect_stmts_locals(*stmts, out);
             }
             ExprKind::Unsafe { body } => {
+                self.collect_stmts_locals(*body, out);
+            }
+            ExprKind::With { expr, body, .. } => {
+                self.collect_expr_locals(*expr, out);
                 self.collect_stmts_locals(*body, out);
             }
             ExprKind::Call {

@@ -3789,6 +3789,8 @@ fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, St
         RuntimeFn::MathRound => f(0).round().to_bits() as i64,
         RuntimeFn::MathTrunc => f(0).trunc().to_bits() as i64,
         RuntimeFn::MathExp => f(0).exp().to_bits() as i64,
+        RuntimeFn::MathLog => f(0).ln().to_bits() as i64,
+        RuntimeFn::MathLog10 => f(0).log10().to_bits() as i64,
         RuntimeFn::ClockCycles => crate::runtime::rt_clock_cycles() as i64,
         RuntimeFn::ClockNanos => crate::runtime::rt_clock_nanos() as i64,
         RuntimeFn::ClockSeconds => crate::runtime::rt_clock_seconds().to_bits() as i64,

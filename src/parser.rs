@@ -2933,14 +2933,14 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         ))
     }
 
-    fn parse_with_stmt(&mut self) -> Option<StmtId> {
+    fn parse_with_parts(&mut self, empty_msg: &str) -> Option<(Span, usize, usize, IdRange, Span)> {
         let start = self.expect(TokKind::KwWith, "stmt.with.modes")?;
         // Detect parenthesized multi-line header `with (item1, item2):` by checking whether
         // the matching `)` is immediately followed by `:`.
         let parenthesized = if self.peek() == TokKind::LParen {
             let mut k = 1usize;
             let mut depth = 1u32;
-            loop {
+            while depth > 0 {
                 match self.peek_at(k) {
                     TokKind::LParen => depth += 1,
                     TokKind::RParen => {
@@ -3009,22 +3009,24 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         }
         let with_end = self.scratch.with_buf.len();
         if with_end == with_mark {
-            self.diags.error(
-                start,
-                "stmt.with.modes",
-                "`with` statement requires at least one resource item",
-            );
+            self.diags.error(start, "stmt.with.modes", empty_msg);
             return None;
         }
         if self.expect(TokKind::Colon, "stmt.with.modes").is_none() {
             self.scratch.with_buf.truncate(with_mark);
             return None;
         }
-        let Some(mut cur_body) = self.parse_block() else {
+        let Some(body) = self.parse_block() else {
             self.scratch.with_buf.truncate(with_mark);
             return None;
         };
         let end = self.cur_span();
+        Some((start, with_mark, with_end, body, end))
+    }
+
+    fn parse_with_stmt(&mut self) -> Option<StmtId> {
+        let (start, with_mark, with_end, mut cur_body, end) =
+            self.parse_with_parts("`with` statement requires at least one resource item")?;
         // Desugar `with a, b:` right-to-left into nested `with a: with b:`.
         let mut outermost = None;
         for i in (with_mark..with_end).rev() {
@@ -3427,6 +3429,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             TokKind::KwIf => self.parse_if_expr(),
             TokKind::KwMatch => self.parse_match_expr(),
             TokKind::KwUnsafe => self.parse_unsafe_expr(),
+            TokKind::KwWith => self.parse_with_expr(),
             TokKind::LBracket => {
                 self.bump();
                 if self.eat(TokKind::RBracket) {
@@ -3668,6 +3671,37 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             self.arena
                 .alloc_expr(ExprKind::Unsafe { body }, start.merge(end)),
         )
+    }
+
+    fn parse_with_expr(&mut self) -> Option<ExprId> {
+        let (start, with_mark, with_end, mut cur_body, end) =
+            self.parse_with_parts("`with` expression requires at least one resource item")?;
+        let mut outermost = None;
+        for i in (with_mark..with_end).rev() {
+            let (is_mut, expr, alias, item_sp) = self.scratch.with_buf[i];
+            let sp = if i == with_mark {
+                start.merge(end)
+            } else {
+                item_sp.merge(end)
+            };
+            let with_expr = self.arena.alloc_expr(
+                ExprKind::With {
+                    is_mut,
+                    expr,
+                    alias,
+                    body: cur_body,
+                },
+                sp,
+            );
+            if i == with_mark {
+                outermost = Some(with_expr);
+            } else {
+                let stmt = self.arena.alloc_stmt(StmtKind::Expr(with_expr), sp);
+                cur_body = self.arena.push_stmt_ids(&[stmt]);
+            }
+        }
+        self.scratch.with_buf.truncate(with_mark);
+        outermost
     }
 
     fn parse_match_expr(&mut self) -> Option<ExprId> {
