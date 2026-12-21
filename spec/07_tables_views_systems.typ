@@ -289,15 +289,24 @@ AsmTarget :
   - *Cross-platform compile-time memory safety (`asm.safety`):* Every `asm <target>.<name>`
     body is type-checked and verified on *all* host platforms (even when compiling for a
     different CPU architecture) by a fast abstract-interpretation cursor verifier:
-    - Slice parameters create typed cursors via `mut cur = slice.cursor()`.
-    - Memory intrinsics take `(cur, byte_offset, ...)` with a compile-time constant
-      `byte_offset >= 0`. The verifier statically proves
-      `byte_offset + access_bytes <= cur.min_remaining * size_of(T)` from enclosing
-      `loop cur.remaining >= N:` or `if cur.remaining >= N:` guards, and rejects stores
+    - Slice parameters create typed cursors via `mut cur = slice.cursor()`, starting with a
+      guaranteed `min_remaining = 0` elements.
+    - Guard conditions on `loop` and `if` of the form `cur.remaining >= N`,
+      `cur.remaining > N`, `N <= cur.remaining`, or `N < cur.remaining` (as well as
+      `and`-chained combinations over multiple cursors, with compile-time constant `N`)
+      refine each guarded cursor's `min_remaining` inside the guarded block.
+    - Memory intrinsics take `(cur, byte_offset, ...)` with a tracked local `Cursor` and a
+      compile-time constant `byte_offset >= 0`. The verifier statically proves
+      `byte_offset + access_bytes <= cur.min_remaining * size_of(T)`, and rejects stores
       through immutable cursors.
     - Every cursor-guarded loop MUST advance its guard cursor via `cur.advance(K)`
-      (`0 < K <= cur.min_remaining`), guaranteeing forward progress and zero out-of-bounds
-      accesses with zero runtime checks.
+      (`0 < K <= cur.min_remaining`), which decrements `cur.min_remaining` by `K` for
+      subsequent accesses in the same block and guarantees forward progress with zero
+      runtime bounds checks.
+    - At control-flow joins, `if`/`else` conservatively joins each cursor's `min_remaining`
+      to `min(then_remaining, else_remaining)` (and marks a cursor advanced only if advanced
+      along both branches), and after a `loop` exits all guarded cursors reset to
+      `min_remaining = 0`.
 ]
 
 #rule("data.simd-loop.reductions")[
