@@ -16777,10 +16777,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             // Scalar float math
             AI::Arm64FabsF32 => {
                 let x = self.lower_expr(call_args[0].expr);
-                let bits = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(x));
-                let mask = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0x7FFF_FFFF));
-                let clr = self.ir.push_inst(self.cur_bb, IrType::I32, Op::And(bits, mask));
-                self.ir.push_inst(self.cur_bb, IrType::F32, Op::BitCast(clr))
+                self.ir.push_inst(self.cur_bb, IrType::F32, Op::FAbs(x))
             }
             AI::Arm64FsqrtF32 => {
                 let x = self.lower_expr(call_args[0].expr);
@@ -16795,20 +16792,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             AI::Arm64FmaxnmF32 => {
                 let a = self.lower_expr(call_args[0].expr);
                 let b = self.lower_expr(call_args[1].expr);
-                let cmp = self.ir.push_inst(self.cur_bb, IrType::I8, Op::FCmp(FCmpCond::Gt, a, b));
-                let ab = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(a));
-                let bb = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(b));
-                let sel = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Select { cond: cmp, a: ab, b: bb });
-                self.ir.push_inst(self.cur_bb, IrType::F32, Op::BitCast(sel))
+                self.ir.push_inst(self.cur_bb, IrType::F32, Op::FMax(a, b))
             }
             AI::Arm64FminnmF32 => {
                 let a = self.lower_expr(call_args[0].expr);
                 let b = self.lower_expr(call_args[1].expr);
-                let cmp = self.ir.push_inst(self.cur_bb, IrType::I8, Op::FCmp(FCmpCond::Lt, a, b));
-                let ab = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(a));
-                let bb = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(b));
-                let sel = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Select { cond: cmp, a: ab, b: bb });
-                self.ir.push_inst(self.cur_bb, IrType::F32, Op::BitCast(sel))
+                self.ir.push_inst(self.cur_bb, IrType::F32, Op::FMin(a, b))
             }
             AI::Arm64CselU32 | AI::Arm64CselI32 => {
                 let c = self.lower_expr(call_args[0].expr);
@@ -18290,9 +18279,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn emit_poly_min(&mut self, a: ValueId, b: ValueId, ty: TypeId, ir_ty: IrType) -> ValueId {
-        let cmp = if ty.is_float() {
-            Op::FCmp(FCmpCond::Lt, a, b)
-        } else if ty.is_unsigned_int() {
+        if ty.is_float() {
+            return self.ir.push_inst(self.cur_bb, ir_ty, Op::FMin(a, b));
+        }
+        let cmp = if ty.is_unsigned_int() {
             Op::ICmp(ICmpCond::Ult, a, b)
         } else {
             Op::ICmp(ICmpCond::Slt, a, b)
@@ -18302,9 +18292,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn emit_poly_max(&mut self, a: ValueId, b: ValueId, ty: TypeId, ir_ty: IrType) -> ValueId {
-        let cmp = if ty.is_float() {
-            Op::FCmp(FCmpCond::Gt, a, b)
-        } else if ty.is_unsigned_int() {
+        if ty.is_float() {
+            return self.ir.push_inst(self.cur_bb, ir_ty, Op::FMax(a, b));
+        }
+        let cmp = if ty.is_unsigned_int() {
             Op::ICmp(ICmpCond::Ugt, a, b)
         } else {
             Op::ICmp(ICmpCond::Sgt, a, b)
@@ -18317,22 +18308,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         if ty.is_unsigned_int() {
             return x;
         }
-        let zero = if ty.is_float() {
-            self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstFloat(0))
-        } else {
-            self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(0))
-        };
-        let cmp = if ty.is_float() {
-            Op::FCmp(FCmpCond::Lt, x, zero)
-        } else {
-            Op::ICmp(ICmpCond::Slt, x, zero)
-        };
-        let cond = self.ir.push_inst(self.cur_bb, IrType::I8, cmp);
-        let neg = if ty.is_float() {
-            self.ir.push_inst(self.cur_bb, ir_ty, Op::FNeg(x))
-        } else {
-            self.ir.push_inst(self.cur_bb, ir_ty, Op::Neg(x))
-        };
+        if ty.is_float() {
+            return self.ir.push_inst(self.cur_bb, ir_ty, Op::FAbs(x));
+        }
+        let zero = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(0));
+        let cond = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Slt, x, zero));
+        let neg = self.ir.push_inst(self.cur_bb, ir_ty, Op::Neg(x));
         self.emit_select(cond, neg, x, ir_ty)
     }
 

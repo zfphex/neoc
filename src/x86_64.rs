@@ -1027,6 +1027,14 @@ impl<'a> X64Enc<'a> {
         self.sse_rr(is_f64, 0x5E, dst, src);
         asm!(self, "{} {}, {}", if is_f64 { "divsd" } else { "divss" }, dst.name(), src.name());
     }
+    pub fn minfp(&mut self, is_f64: bool, dst: Xmm, src: Xmm) {
+        self.sse_rr(is_f64, 0x5D, dst, src);
+        asm!(self, "{} {}, {}", if is_f64 { "minsd" } else { "minss" }, dst.name(), src.name());
+    }
+    pub fn maxfp(&mut self, is_f64: bool, dst: Xmm, src: Xmm) {
+        self.sse_rr(is_f64, 0x5F, dst, src);
+        asm!(self, "{} {}, {}", if is_f64 { "maxsd" } else { "maxss" }, dst.name(), src.name());
+    }
 
     pub fn ucomisd(&mut self, lhs: Xmm, rhs: Xmm) {
         self.buf.emit_u8(0x66);
@@ -2604,7 +2612,12 @@ fn emit_x64_inst(
             X64Enc::new(buf).popcnt(src_64, rd, ra);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::FAdd(a, b) | Op::FSub(a, b) | Op::FMul(a, b) | Op::FDiv(a, b) => {
+        Op::FAdd(a, b)
+        | Op::FSub(a, b)
+        | Op::FMul(a, b)
+        | Op::FDiv(a, b)
+        | Op::FMin(a, b)
+        | Op::FMax(a, b) => {
             let f64 = inst.ty == IrType::F64;
             let xa = x64_load_fp(alloc.loc(a), XFS0, f64, frame, buf);
             let xb = x64_load_fp(alloc.loc(b), XFS1, f64, frame, buf);
@@ -2619,6 +2632,8 @@ fn emit_x64_inst(
                 Op::FSub(..) => e.subfp(f64, work, xb),
                 Op::FMul(..) => e.mulfp(f64, work, xb),
                 Op::FDiv(..) => e.divfp(f64, work, xb),
+                Op::FMin(..) => e.minfp(f64, work, xb),
+                Op::FMax(..) => e.maxfp(f64, work, xb),
                 _ => unreachable!(),
             }
             if work != xd {
@@ -4941,6 +4956,32 @@ fn emit_x64_inst(
             e.subfp(is_f64, XFS0, xa);
             if xd != XFS0 {
                 e.movfp(is_f64, xd, XFS0);
+            }
+            x64_store_if_spilled_fp(dst_loc, xd, is_f64, frame, buf);
+        }
+        Op::FAbs(a) => {
+            let is_f64 = inst.ty == IrType::F64;
+            let xa = x64_load_fp(alloc.loc(a), XFS1, is_f64, frame, buf);
+            let xd = x64_dst_fp(dst_loc, XFS0);
+            let mask = if xd == xa { XFS0 } else { xd };
+            let mut e = X64Enc::new(buf);
+            // mask = all-1s >> 1 (0x7FFF_FFFF per lane or 0x7FFF_FFFF_FFFF_FFFF)
+            e.pcmpeqd(mask, mask);
+            e.buf.emit_u8(0x66);
+            e.emit_rex(false, false, false, mask.hi());
+            e.buf.emit_bytes(&[0x0F, if is_f64 { 0x73 } else { 0x72 }]);
+            e.emit_modrm(0b11, 2, mask.low3());
+            e.buf.emit_u8(1);
+            asm!(
+                e,
+                "{} {}, 1",
+                if is_f64 { "psrlq" } else { "psrld" },
+                mask.name()
+            );
+            if xd == xa {
+                e.andps(xd, mask);
+            } else {
+                e.andps(xd, xa);
             }
             x64_store_if_spilled_fp(dst_loc, xd, is_f64, frame, buf);
         }

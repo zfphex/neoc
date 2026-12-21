@@ -588,6 +588,7 @@ struct Ui:
     time: f64 = 0.0
     last_time: f64 = 0.0
     frame_begun: bool = false
+    frame_skipped: bool = false
     last_rendered: bool = false
     consec_renders: i32 = 0
     vsync: bool = true
@@ -856,11 +857,15 @@ fn Ui.begin_raw(
     ui.time = now
     ui.prev_animating = ui.animating
     ui.animating = false
-    ui.prev_occluders.clear()
-    if ui.occluders.len() > 0:
-        loop oi in (0 as u64)..ui.occluders.len():
-            ui.prev_occluders.push(ui.occluders[oi])
+    if !ui.frame_skipped:
+        ui.prev_occluders.clear()
+        if ui.occluders.len() > 0:
+            loop oi in (0 as u64)..ui.occluders.len():
+                ui.prev_occluders.push(ui.occluders[oi])
+            ui.occluders.clear()
+    else:
         ui.occluders.clear()
+        ui.frame_skipped = false
 
     ui.mouse_released = ui.prev_mouse_down && !m_down
     ui.hit_rects_fresh = false
@@ -3261,6 +3266,7 @@ fn Ui.skip_frame(mut ui: Ui):
     ui.last_rendered = false
     ui.consec_renders = 0
     ui.frame_begun = false
+    ui.frame_skipped = true
 
 fn Ui.draw(mut ui: Ui) -> bool:
     set bg: u32 = 0xFF000000

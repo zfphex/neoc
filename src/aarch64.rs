@@ -3217,6 +3217,40 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).fneg(f64, rd, ra);
             store_if_spilled_fp(dst_loc, rd, f64, frame, buf);
         }
+        Op::FAbs(a) => {
+            let f64 = inst.ty == IrType::F64;
+            let rd = dst_fp_reg(dst_loc, FS0);
+            let ra = load_fp_reg(loc_of(a), FS0, f64, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            let base = if f64 { 0x1E60_C000u32 } else { 0x1E20_C000u32 };
+            e.emit(base | (ra.enc() << 5) | rd.enc());
+            asm!(e, "fabs {}, {}", rd.sd(f64), ra.sd(f64));
+            store_if_spilled_fp(dst_loc, rd, f64, frame, buf);
+        }
+        Op::FMin(a, b) | Op::FMax(a, b) => {
+            let f64 = inst.ty == IrType::F64;
+            let is_min = matches!(inst.op, Op::FMin(..));
+            let rd = dst_fp_reg(dst_loc, FS0);
+            let ra = load_fp_reg(loc_of(a), FS0, f64, frame, buf);
+            let rb = load_fp_reg(loc_of(b), FS1, f64, frame, buf);
+            let mut e = Arm64Enc::new(buf);
+            let base = match (is_min, f64) {
+                (true, false) => 0x1E20_7800u32,
+                (true, true) => 0x1E60_7800u32,
+                (false, false) => 0x1E20_6800u32,
+                (false, true) => 0x1E60_6800u32,
+            };
+            e.emit(base | (rb.enc() << 16) | (ra.enc() << 5) | rd.enc());
+            asm!(
+                e,
+                "{} {}, {}, {}",
+                if is_min { "fminnm" } else { "fmaxnm" },
+                rd.sd(f64),
+                ra.sd(f64),
+                rb.sd(f64)
+            );
+            store_if_spilled_fp(dst_loc, rd, f64, frame, buf);
+        }
         Op::FSqrt(a) => {
             let f64 = inst.ty == IrType::F64;
             let rd = dst_fp_reg(dst_loc, FS0);

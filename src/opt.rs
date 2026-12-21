@@ -65,6 +65,7 @@ pub struct OptScratch {
     licm_min_pred: Vec<u32>,
     licm_max_pred: Vec<u32>,
     licm_in_loop: Vec<u32>,
+    licm_def_inst: Vec<u32>,
     licm_gen: u32,
     licm_hoisted: Vec<(u32, Inst, crate::span::Span, crate::link::OriginTag)>,
     licm_pre_has_hoist: Vec<bool>,
@@ -98,6 +99,7 @@ impl Default for OptScratch {
             licm_min_pred: Vec::new(),
             licm_max_pred: Vec::new(),
             licm_in_loop: Vec::new(),
+            licm_def_inst: Vec::new(),
             licm_gen: 1,
             licm_hoisted: Vec::new(),
             licm_pre_has_hoist: Vec::new(),
@@ -1115,6 +1117,9 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
     if scratch.licm_in_loop.len() < nvals {
         scratch.licm_in_loop.resize(nvals, 0);
     }
+    if scratch.licm_def_inst.len() < nvals {
+        scratch.licm_def_inst.resize(nvals, u32::MAX);
+    }
 
     // Walk loops innermost-to-outermost (reverse pre-order) so invariants hoist across nested loops.
     for lp_idx in (1..nloops).rev() {
@@ -1160,10 +1165,13 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
             let lb = scratch.loop_forest.layout[li] as usize;
             for &p in &func.block_params[func.blocks[lb].params_range()] {
                 scratch.licm_in_loop[p.0 as usize] = epoch;
+                scratch.licm_def_inst[p.0 as usize] = u32::MAX;
             }
-            for inst in &func.insts[func.blocks[lb].insts_range()] {
+            for ii in func.blocks[lb].insts_range() {
+                let inst = func.insts[ii];
                 if inst.dst != ValueId::NONE && !matches!(inst.op, Op::Nop) {
                     scratch.licm_in_loop[inst.dst.0 as usize] = epoch;
+                    scratch.licm_def_inst[inst.dst.0 as usize] = ii as u32;
                 }
             }
         }
@@ -1172,6 +1180,7 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
             let p_lpos = scratch.loop_forest.block_lpos[entry.0 as usize];
             if lp.contains_lpos(p_lpos) && entry.1.dst != ValueId::NONE {
                 scratch.licm_in_loop[entry.1.dst.0 as usize] = epoch;
+                scratch.licm_def_inst[entry.1.dst.0 as usize] = u32::MAX;
             }
         }
         let is_pure_licm_op = |op: Op, in_loop: &[u32], hoisted_splats: usize| -> bool {
@@ -1184,6 +1193,8 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                 | Op::FSub(a, b)
                 | Op::FMul(a, b)
                 | Op::FDiv(a, b)
+                | Op::FMin(a, b)
+                | Op::FMax(a, b)
                 | Op::Add(a, b)
                 | Op::Sub(a, b)
                 | Op::Mul(a, b)
@@ -1207,6 +1218,7 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                     hoisted_splats < MAX_HOISTED_SPLATS * 2 && inv(a) && inv(b) && inv(c)
                 }
                 Op::FNeg(a)
+                | Op::FAbs(a)
                 | Op::FSqrt(a)
                 | Op::FFloor(a)
                 | Op::FCeil(a)
@@ -1243,9 +1255,13 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
         for entry in &mut scratch.licm_hoisted {
             let p_lpos = scratch.loop_forest.block_lpos[entry.0 as usize];
             if lp.contains_lpos(p_lpos) {
-                let can_rehoist = is_pure_licm_op(entry.1.op, &scratch.licm_in_loop, hoisted_splats);
+                let can_rehoist = matches!(entry.1.op, Op::ConstInt(_) | Op::ConstFloat(0))
+                    || is_pure_licm_op(entry.1.op, &scratch.licm_in_loop, hoisted_splats);
                 if can_rehoist {
-                    if !matches!(entry.1.op, Op::ConstFloat(_) | Op::RuntimeDataAddr(_)) {
+                    if !matches!(
+                        entry.1.op,
+                        Op::ConstInt(_) | Op::ConstFloat(_) | Op::RuntimeDataAddr(_)
+                    ) {
                         hoisted_splats += 1;
                     }
                     if entry.1.dst != ValueId::NONE {
@@ -1263,6 +1279,34 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                 let inst = func.insts[ii];
                 if inst.dst == ValueId::NONE {
                     continue;
+                }
+                // If a VSplat consumes a loop-local ConstInt or ConstFloat(0), hoist that constant
+                // into the preheader first so the VSplat itself becomes loop-invariant and hoists too.
+                if let Op::VSplat(s) = inst.op {
+                    if hoisted_splats < MAX_HOISTED_SPLATS
+                        && scratch.licm_in_loop[s.0 as usize] == epoch
+                    {
+                        let c_ii = scratch.licm_def_inst[s.0 as usize];
+                        if c_ii != u32::MAX {
+                            let c_ii = c_ii as usize;
+                            let c_inst = func.insts[c_ii];
+                            if c_inst.dst != ValueId::NONE
+                                && matches!(c_inst.op, Op::ConstInt(_) | Op::ConstFloat(0))
+                            {
+                                scratch.licm_in_loop[s.0 as usize] = 0;
+                                let c_meta = func.inst_meta.get(c_ii).copied().unwrap_or((
+                                    crate::span::Span::DUMMY,
+                                    crate::link::OriginTag::UserWork,
+                                ));
+                                scratch
+                                    .licm_hoisted
+                                    .push((pre, c_inst, c_meta.0, c_meta.1));
+                                scratch.licm_pre_has_hoist[pre as usize] = true;
+                                func.insts[c_ii].dst = ValueId::NONE;
+                                func.insts[c_ii].op = Op::Nop;
+                            }
+                        }
+                    }
                 }
                 let can_hoist = is_pure_licm_op(inst.op, &scratch.licm_in_loop, hoisted_splats);
                 if can_hoist {
@@ -2196,6 +2240,38 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         None
                     }
                 }
+                Op::FAbs(a) => {
+                    if scratch.const_kind[a.0 as usize] == CK_FLOAT {
+                        let av = scratch.const_vals[a.0 as usize];
+                        let bits = if ty == IrType::F32 {
+                            f32::from_bits(av as u32).abs().to_bits() as u64
+                        } else {
+                            f64::from_bits(av).abs().to_bits()
+                        };
+                        Some(Op::ConstFloat(bits))
+                    } else {
+                        None
+                    }
+                }
+                Op::FMin(a, b) | Op::FMax(a, b) => {
+                    if scratch.const_kind[a.0 as usize] == CK_FLOAT
+                        && scratch.const_kind[b.0 as usize] == CK_FLOAT
+                    {
+                        let av = scratch.const_vals[a.0 as usize];
+                        let bv = scratch.const_vals[b.0 as usize];
+                        let is_min = matches!(op, Op::FMin(..));
+                        let bits = if ty == IrType::F32 {
+                            let (x, y) = (f32::from_bits(av as u32), f32::from_bits(bv as u32));
+                            (if is_min { x.min(y) } else { x.max(y) }).to_bits() as u64
+                        } else {
+                            let (x, y) = (f64::from_bits(av), f64::from_bits(bv));
+                            (if is_min { x.min(y) } else { x.max(y) }).to_bits()
+                        };
+                        Some(Op::ConstFloat(bits))
+                    } else {
+                        None
+                    }
+                }
                 Op::FSqrt(a) | Op::FFloor(a) | Op::FCeil(a) | Op::FRound(a) | Op::FTrunc(a) => {
                     if scratch.const_kind[a.0 as usize] == CK_FLOAT {
                         let av = scratch.const_vals[a.0 as usize];
@@ -2843,6 +2919,9 @@ fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
         Op::FMul(a, b) => Op::FMul(r(a), r(b)),
         Op::FDiv(a, b) => Op::FDiv(r(a), r(b)),
         Op::FNeg(a) => Op::FNeg(r(a)),
+        Op::FAbs(a) => Op::FAbs(r(a)),
+        Op::FMin(a, b) => Op::FMin(r(a), r(b)),
+        Op::FMax(a, b) => Op::FMax(r(a), r(b)),
         Op::FSqrt(a) => Op::FSqrt(r(a)),
         Op::FFloor(a) => Op::FFloor(r(a)),
         Op::FCeil(a) => Op::FCeil(r(a)),
@@ -3151,6 +3230,9 @@ fn clone_callee_op(
         Op::FMul(a, b) => Op::FMul(m(a), m(b)),
         Op::FDiv(a, b) => Op::FDiv(m(a), m(b)),
         Op::FNeg(a) => Op::FNeg(m(a)),
+        Op::FAbs(a) => Op::FAbs(m(a)),
+        Op::FMin(a, b) => Op::FMin(m(a), m(b)),
+        Op::FMax(a, b) => Op::FMax(m(a), m(b)),
         Op::FSqrt(a) => Op::FSqrt(m(a)),
         Op::FFloor(a) => Op::FFloor(m(a)),
         Op::FCeil(a) => Op::FCeil(m(a)),

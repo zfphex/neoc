@@ -257,6 +257,11 @@ pub enum Op {
     FMul(ValueId, ValueId),
     FDiv(ValueId, ValueId),
     FNeg(ValueId),
+    /// Scalar absolute value (`F32` / `F64`).
+    FAbs(ValueId),
+    /// Scalar float min/max (`F32` / `F64`, NaN-ignoring `fminnm`/`fmaxnm` on AArch64).
+    FMin(ValueId, ValueId),
+    FMax(ValueId, ValueId),
     /// Scalar square root (`F32` / `F64`).
     FSqrt(ValueId),
     FFloor(ValueId),
@@ -781,6 +786,7 @@ impl IrFunc {
             | Op::Clz(a)
             | Op::Popcnt(a)
             | Op::FNeg(a)
+            | Op::FAbs(a)
             | Op::FSqrt(a)
             | Op::FFloor(a)
             | Op::FCeil(a)
@@ -852,6 +858,8 @@ impl IrFunc {
             | Op::FSub(a, b)
             | Op::FMul(a, b)
             | Op::FDiv(a, b)
+            | Op::FMin(a, b)
+            | Op::FMax(a, b)
             | Op::ICmp(_, a, b)
             | Op::FCmp(_, a, b)
             | Op::Store { ptr: a, val: b, .. }
@@ -2006,6 +2014,23 @@ fn interp_call(
                         } else {
                             (-f32::from_bits(vals[a.0 as usize] as u32)).to_bits() as u64 as i64
                         }
+                    }
+                    Op::FAbs(a) => {
+                        if inst.ty == IrType::F64 {
+                            f64::from_bits(vals[a.0 as usize] as u64).abs().to_bits() as i64
+                        } else {
+                            f32::from_bits(vals[a.0 as usize] as u32).abs().to_bits() as u64 as i64
+                        }
+                    }
+                    Op::FMin(a, b) => {
+                        eval_fbin(vals[a.0 as usize], vals[b.0 as usize], inst.ty, |x, y| {
+                            x.min(y)
+                        })
+                    }
+                    Op::FMax(a, b) => {
+                        eval_fbin(vals[a.0 as usize], vals[b.0 as usize], inst.ty, |x, y| {
+                            x.max(y)
+                        })
                     }
                     Op::FSqrt(a) => {
                         if inst.ty == IrType::F64 {
