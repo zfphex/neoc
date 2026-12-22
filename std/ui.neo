@@ -538,6 +538,7 @@ struct Frame:
     scroll_content_override: f32 = 0.0
     scroll_axis: u8 = 0
     is_clip_only: bool = false
+    is_root_overlay: bool = false
     pop_count: u8 = 1
 
 struct Occluder:
@@ -574,6 +575,7 @@ struct Ui:
     curves: Table[CurveCmd]
     blits: Table[BlitCmd]
     images: Vec[UiImage]
+    image_free_list: Vec[i32]
     texts: Table[TextRunCmd]
     text_arena: String
     wrap_lines: Vec[TextLine]
@@ -694,6 +696,7 @@ fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         curves: Table[CurveCmd](cap: 32),
         blits: Table[BlitCmd](cap: 16),
         images: Vec[UiImage](),
+        image_free_list: Vec[i32](),
         texts: Table[TextRunCmd](cap: 256),
         text_arena: String.from(""),
         wrap_lines: Vec[TextLine](),
@@ -1347,40 +1350,87 @@ fn Ui.paint_curve(
     push_curve(ui, x0, y0, x1, y1, curve, thickness, color)
 
 fn Ui.image_alloc(mut ui: Ui) -> i32:
+    if ui.image_free_list.len() > 0:
+        if ui.image_free_list.pop() is Some(id):
+            with mut ui.images.as_mut_slice() as imgs:
+                imgs[id as u64].alive = true
+            return id
     id = ui.images.len() as i32
-    ui.images.push(UiImage(w: 0, h: 0, gen: 0, pixels: Vec[u32]()))
+    ui.images.push(UiImage(w: 0, h: 0, gen: 0, alive: true, pixels: Vec[u32]()))
     return id
 
-fn Ui.image_pixels(mut ui: Ui, img_id: i32, w: i32, h: i32) -> mut [u32] from ui:
-    if img_id < 0 || (img_id as u64) >= ui.images.len() || w <= 0 || h <= 0:
+fn Ui.image_free(mut ui: Ui, img_id: i32):
+    if img_id < 0 || (img_id as u64) >= ui.images.len():
+        return
+    iu = img_id as u64
+    mut freed = false
+    with mut ui.images.as_mut_slice() as imgs:
+        if imgs[iu].alive:
+            imgs[iu].alive = false
+            imgs[iu].w = 0
+            imgs[iu].h = 0
+            imgs[iu].gen = imgs[iu].gen +% (1 as u32)
+            if imgs[iu].gen == 0:
+                imgs[iu].gen = 1
+            imgs[iu].pixels = Vec[u32]()
+            freed = true
+    if freed:
+        ui.image_free_list.push(img_id)
+
+fn Ui.image_pixels(mut ui: Ui, img_id: i32, pw: i32, ph: i32) -> mut [u32] from ui:
+    set:
+        clear: bool = false
+    if img_id < 0 || (img_id as u64) >= ui.images.len() || pw <= 0 || ph <= 0:
         unsafe:
             return slice_from_raw_parts_mut(0 as Ptr[u32], 0)
-    need = (w as u64) * (h as u64)
+    need = (pw as u64) * (ph as u64)
     iu = img_id as u64
     mut ptr: Ptr[u32] = 0 as Ptr[u32]
     with mut ui.images.as_mut_slice() as imgs:
+        if !imgs[iu].alive:
+            unsafe:
+                return slice_from_raw_parts_mut(0 as Ptr[u32], 0)
         if imgs[iu].pixels.len() < need:
             imgs[iu].pixels.resize(need, 0)
-        imgs[iu].w = w
-        imgs[iu].h = h
+        imgs[iu].w = pw
+        imgs[iu].h = ph
         imgs[iu].gen = imgs[iu].gen +% (1 as u32)
         if imgs[iu].gen == 0:
             imgs[iu].gen = 1
         unsafe:
             ptr = imgs[iu].pixels.as_ptr()
     unsafe:
-        return slice_from_raw_parts_mut(ptr, need)
+        mut out = slice_from_raw_parts_mut(ptr, need)
+        if clear:
+            fill_span_u32(out, 0)
+        return out
 
-fn Ui.paint_image(mut ui: Ui, x: f32, y: f32, img_id: i32, opaque: bool):
+fn Ui.paint_image(mut ui: Ui, x: f32, y: f32, img_id: i32):
+    set:
+        opaque: bool = false
+        clip: Option[Rect] = None
     if img_id < 0 || (img_id as u64) >= ui.images.len():
         return
     iu = img_id as u64
+    if !ui.images[iu].alive:
+        return
     w = ui.images[iu].w
     h = ui.images[iu].h
     if w <= 0 || h <= 0:
         return
     z = current_depth(ui)
     c = current_clip(ui)
+    mut cx0 = c.x0
+    mut cy0 = c.y0
+    mut cx1 = -c.nx1
+    mut cy1 = -c.ny1
+    if clip is Some(cr):
+        cx0 = max(cx0, cr.x as f32)
+        cy0 = max(cy0, cr.y as f32)
+        cx1 = min(cx1, (cr.x + cr.w) as f32)
+        cy1 = min(cy1, (cr.y + cr.h) as f32)
+        if cx1 <= cx0 || cy1 <= cy0:
+            return
     b_idx = ui.blits.push(
         BlitCmd(
             x: x,
@@ -1390,46 +1440,10 @@ fn Ui.paint_image(mut ui: Ui, x: f32, y: f32, img_id: i32, opaque: bool):
             img_id: img_id,
             opaque: select(opaque, 1 as u8, 0 as u8),
             gen: ui.images[iu].gen,
-            clip_x0: c.x0,
-            clip_y0: c.y0,
-            clip_x1: -c.nx1,
-            clip_y1: -c.ny1,
-            ..default
-        )
-    )
-    emit_draw_cmd(ui, (CMD_BLIT << CMD_TAG_SHIFT) | b_idx, z)
-
-fn Ui.paint_image_clipped(
-    mut ui: Ui,
-    x: f32,
-    y: f32,
-    img_id: i32,
-    opaque: bool,
-    clip_x0: f32,
-    clip_x1: f32,
-):
-    if img_id < 0 || (img_id as u64) >= ui.images.len() || clip_x1 <= clip_x0:
-        return
-    iu = img_id as u64
-    w = ui.images[iu].w
-    h = ui.images[iu].h
-    if w <= 0 || h <= 0:
-        return
-    z = current_depth(ui)
-    c = current_clip(ui)
-    b_idx = ui.blits.push(
-        BlitCmd(
-            x: x,
-            y: y,
-            src_w: w,
-            src_h: h,
-            img_id: img_id,
-            opaque: select(opaque, 1 as u8, 0 as u8),
-            gen: ui.images[iu].gen,
-            clip_x0: max(c.x0, clip_x0),
-            clip_y0: c.y0,
-            clip_x1: min(-c.nx1, clip_x1),
-            clip_y1: -c.ny1,
+            clip_x0: cx0,
+            clip_y0: cy0,
+            clip_x1: cx1,
+            clip_y1: cy1,
             ..default
         )
     )
@@ -1537,8 +1551,8 @@ fn Ui.paint_gradient(mut ui: Ui, r: Rect, stops: [(f32, u32)]):
 # 6. Clipped Hit-Testing & Drag Helpers
 # ------------------------------------------------------------------------------
 
-fn is_occluded(ui: Ui, px: f32, py: f32) -> bool:
-    cz = current_depth(ui)
+# Occlusion uses prev_occluders (1-frame lag); hits at depth < occ.depth are blocked.
+fn is_occluded_at(ui: Ui, px: f32, py: f32, cz: u8) -> bool:
     loop i in (0 as u64)..ui.prev_occluders.len():
         occ = ui.prev_occluders[i]
         if occ.depth > cz:
@@ -1550,18 +1564,24 @@ fn is_occluded(ui: Ui, px: f32, py: f32) -> bool:
                 return true
     return false
 
+fn is_occluded(ui: Ui, px: f32, py: f32) -> bool:
+    return is_occluded_at(ui, px, py, current_depth(ui))
+
 @inline
-fn point_in_clipped(ui: Ui, px: f32, py: f32, b: Rect) -> bool:
-    c = current_clip(ui)
+fn point_in_box_at(ui: Ui, px: f32, py: f32, b: Rect, c: Box4, cz: u8) -> bool:
     x0 = max(b.x as f32, c.x0)
     y0 = max(b.y as f32, c.y0)
     x1 = min((b.x + b.w) as f32, -c.nx1)
     y1 = min((b.y + b.h) as f32, -c.ny1)
     if !(x1 > x0 && y1 > y0 && px >= x0 && px < x1 && py >= y0 && py < y1):
         return false
-    if ui.prev_occluders.len() > 0 && is_occluded(ui, px, py):
+    if ui.prev_occluders.len() > 0 && is_occluded_at(ui, px, py, cz):
         return false
     return true
+
+@inline
+fn point_in_clipped(ui: Ui, px: f32, py: f32, b: Rect) -> bool:
+    return point_in_box_at(ui, px, py, b, current_clip(ui), current_depth(ui))
 
 # Geometric safe-area idle gate (~3 ns on cache hit): a pointer move is idle iff it
 # crosses no interactive boundary. Zero widget IDs or retained targets.
@@ -1624,11 +1644,11 @@ fn ui_record_hit(mut ui: Ui, b: Rect):
         ui.hit_rects.push(Rect(x0, y0, x1 - x0, y1 - y0))
 
 @inline
-fn rect_state_inner(mut ui: Ui, b: Rect, inner: Rect) -> State:
+fn rect_state_at(mut ui: Ui, b: Rect, inner: Rect, c: Box4, cz: u8) -> State:
     ui_record_hit(ui, b)
-    h = point_in_clipped(ui, ui.mouse_x, ui.mouse_y, b)
+    h = point_in_box_at(ui, ui.mouse_x, ui.mouse_y, b, c, cz)
     rel = (h && ui.mouse_released && ui.has_drag_start
-        && point_in_clipped(ui, ui.drag_start_x, ui.drag_start_y, b))
+        && point_in_box_at(ui, ui.drag_start_x, ui.drag_start_y, b, c, cz))
     return State(
         clicked: h && ui.mouse_pressed,
         double_clicked: h && ui.double_click_active,
@@ -1640,6 +1660,10 @@ fn rect_state_inner(mut ui: Ui, b: Rect, inner: Rect) -> State:
         bounds: b,
         inner: inner,
     )
+
+@inline
+fn rect_state_inner(mut ui: Ui, b: Rect, inner: Rect) -> State:
+    return rect_state_at(ui, b, inner, current_clip(ui), current_depth(ui))
 
 @inline
 fn Ui.is_key_down(ui: Ui, key: KeyCode) -> bool:
@@ -2041,7 +2065,13 @@ fn ui_pop_one(mut ui: Ui) -> (State, ScrollState):
 
     outer_b = Rect(paint_x0, paint_y0, max(0, paint_x1 - paint_x0), max(0, paint_y1 - paint_y0))
     inner_b = Rect(f_x, f_y, final_w, final_h).inset(f_pl, f_pt, f_pr, f_pb)
-    st = rect_state_inner(ui, outer_b, inner_b)
+    f_depth = ui.frames[d].depth
+    hit_clip = select(
+        ui.frames[d].is_root_overlay,
+        Box4.from_rect(0.0, 0.0, ui.win_w as f32, ui.win_h as f32),
+        current_clip(ui),
+    )
+    st = rect_state_at(ui, outer_b, inner_b, hit_clip, f_depth)
 
     if r_idx >= 0:
         ui.rects.x0[r_idx] = paint_x0 as f32
@@ -2067,8 +2097,8 @@ fn ui_pop_one(mut ui: Ui) -> (State, ScrollState):
             if ui.rects.border_thickness[r_idx] <= 0.0:
                 ui.rects.border_thickness[r_idx] = 1.0
 
-    f_depth = ui.frames[d].depth
     parent_depth = select(ui.depth > 0, ui.frames[ui.depth - 1].depth, 0 as u8)
+    # Only non-empty bounds occlude; use ui.overlay() for root-space popups/dropdowns so flow containers cannot collapse them to 0 size.
     if f_depth > parent_depth && outer_b.w > 0 && outer_b.h > 0:
         ui.occluders.push(Occluder(bounds: outer_b, depth: f_depth))
 
@@ -2292,6 +2322,22 @@ fn Ui.place_up(mut ui: Ui):
 fn Ui.place_left(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Left, style, false)
+
+# Root-space overlay container: always covers the window, unclipped by parent containers,
+# advances nothing in the parent flow, and defaults to `current_depth + 1`.
+@with(ui_pop)
+fn Ui.overlay(mut ui: Ui):
+    set ..FlowStyle as style
+    mut ov = style
+    if ov.depth == 0:
+        cur_z = current_depth(ui)
+        ov.depth = select(cur_z < 255, cur_z + 1, 255 as u8)
+    if ov.bounds.w == 0 && ov.bounds.h == 0 && ov.w == 0 && ov.h == 0:
+        ov.bounds = Rect(0, 0, ui.win_w, ui.win_h)
+    push_container(ui, FlowDirection.Overlay, ov, false)
+    if ui.depth > 0:
+        ui.frames[ui.depth - 1].clip = Box4.from_rect(0.0, 0.0, ui.win_w as f32, ui.win_h as f32)
+        ui.frames[ui.depth - 1].is_root_overlay = true
 
 @with(ui_pop)
 fn Ui.clipped(mut ui: Ui, r: Rect):

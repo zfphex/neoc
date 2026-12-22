@@ -138,6 +138,7 @@ struct UiImage:
     w: i32 = 0
     h: i32 = 0
     gen: u32 = 0
+    alive: bool = true
     pixels: Vec[u32]
 
 struct BlitCmd:
@@ -1238,22 +1239,208 @@ fn raster_curve_fb(
                     g = (((col & 0x0000FF00) *% a) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
                     fb[idx] = (0xFF000000 as u32) | ((rb | g) >> 8)
 
-fn blit_copy_span_u32(mut dst: mut [u32], src: [u32]):
-    n = dst.len() as i32
-    simd loop x in (0 as i32)..n:
-        dst[x] = src[x]
+kernel blit_copy_span_u32(mut dst: mut [u32], src: [u32]):
+    n = min(dst.len(), src.len())
+    loop i in 0..n:
+        dst[i] = src[i]
 
-fn blit_blend_span_u32(mut dst: mut [u32], src: [u32]):
-    n = dst.len() as i32
-    simd loop x in (0 as i32)..n:
-        col = src[x]
-        ca = (col >> 24) & (0xFF as u32)
-        a = ca +% (ca >> 7)
-        bg = dst[x]
-        inv_a = (256 as u32) -% a
-        rb = (((col & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
-        g = (((col & 0x0000FF00) *% a) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
-        dst[x] = (0xFF000000 as u32) | ((rb | g) >> 8)
+@requires(no_calls, no_checks, no_spills)
+asm arm64.blit_copy_span_u32(mut dst: mut [u32], src: [u32]):
+    mut d = dst.cursor()
+    mut s = src.cursor()
+    loop d.remaining >= 8 && s.remaining >= 8:
+        v0 = neon.ld1_u32(s, 0)
+        v1 = neon.ld1_u32(s, 16)
+        neon.st1_u32(d, 0, v0)
+        neon.st1_u32(d, 16, v1)
+        d.advance(8)
+        s.advance(8)
+    loop d.remaining >= 4 && s.remaining >= 4:
+        v0 = neon.ld1_u32(s, 0)
+        neon.st1_u32(d, 0, v0)
+        d.advance(4)
+        s.advance(4)
+    loop d.remaining >= 1 && s.remaining >= 1:
+        px = arm64.ldr_u32(s, 0)
+        arm64.str_u32(d, 0, px)
+        d.advance(1)
+        s.advance(1)
+
+@requires(no_calls, no_checks, no_spills)
+asm avx2.blit_copy_span_u32(mut dst: mut [u32], src: [u32]):
+    mut d = dst.cursor()
+    mut s = src.cursor()
+    loop d.remaining >= 16 && s.remaining >= 16:
+        v0 = avx2.vmovdqu_load_u32(s, 0)
+        v1 = avx2.vmovdqu_load_u32(s, 32)
+        avx2.vmovdqu_store_u32(d, 0, v0)
+        avx2.vmovdqu_store_u32(d, 32, v1)
+        d.advance(16)
+        s.advance(16)
+    loop d.remaining >= 8 && s.remaining >= 8:
+        v0 = avx2.vmovdqu_load_u32(s, 0)
+        avx2.vmovdqu_store_u32(d, 0, v0)
+        d.advance(8)
+        s.advance(8)
+    loop d.remaining >= 1 && s.remaining >= 1:
+        px = x64.ldr_u32(s, 0)
+        x64.str_u32(d, 0, px)
+        d.advance(1)
+        s.advance(1)
+
+kernel blit_blend_span_u32(mut dst: mut [u32], src: [u32]):
+    n = min(dst.len(), src.len())
+    loop i in 0..n:
+        col = src[i]
+        if col != 0:
+            ca = col >> 24
+            a = ca +% (ca >> 7)
+            bg = dst[i]
+            inv_a = (256 as u32) -% a
+            rb = (((col & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+            g = (((col & 0x0000FF00) *% a) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+            dst[i] = (0xFF000000 as u32) | ((rb | g) >> 8)
+
+@requires(no_calls, no_checks, no_spills)
+asm avx2.blit_blend_span_u32(mut dst: mut [u32], src: [u32]):
+    v_256 = avx2.vpbroadcastd(256)
+    v_m_rb = avx2.vpbroadcastd(0x00FF00FF)
+    v_m_g = avx2.vpbroadcastd(0x0000FF00)
+    v_m_rb_hi = avx2.vpbroadcastd(0xFF00FF00)
+    v_m_g_hi = avx2.vpbroadcastd(0x00FF0000)
+    v_a_ff = avx2.vpbroadcastd(0xFF000000)
+
+    mut d = dst.cursor()
+    mut s = src.cursor()
+    loop d.remaining >= 16 && s.remaining >= 16:
+        col0 = avx2.vmovdqu_load_u32(s, 0)
+        ca0 = avx2.vpsrld_imm(col0, 24)
+        a0 = avx2.vpaddd(ca0, avx2.vpsrld_imm(ca0, 7))
+        inv_a0 = avx2.vpsubd(v_256, a0)
+        bg0 = avx2.vmovdqu_load_u32(d, 0)
+        rb0 = avx2.vpand(
+            avx2.vpaddd(
+                avx2.vpmulld(avx2.vpand(col0, v_m_rb), a0),
+                avx2.vpmulld(avx2.vpand(bg0, v_m_rb), inv_a0),
+            ),
+            v_m_rb_hi,
+        )
+        g0 = avx2.vpand(
+            avx2.vpaddd(
+                avx2.vpmulld(avx2.vpand(col0, v_m_g), a0),
+                avx2.vpmulld(avx2.vpand(bg0, v_m_g), inv_a0),
+            ),
+            v_m_g_hi,
+        )
+        avx2.vmovdqu_store_u32(d, 0, avx2.vpor(v_a_ff, avx2.vpsrld_imm(avx2.vpor(rb0, g0), 8)))
+
+        col1 = avx2.vmovdqu_load_u32(s, 32)
+        ca1 = avx2.vpsrld_imm(col1, 24)
+        a1 = avx2.vpaddd(ca1, avx2.vpsrld_imm(ca1, 7))
+        inv_a1 = avx2.vpsubd(v_256, a1)
+        bg1 = avx2.vmovdqu_load_u32(d, 32)
+        rb1 = avx2.vpand(
+            avx2.vpaddd(
+                avx2.vpmulld(avx2.vpand(col1, v_m_rb), a1),
+                avx2.vpmulld(avx2.vpand(bg1, v_m_rb), inv_a1),
+            ),
+            v_m_rb_hi,
+        )
+        g1 = avx2.vpand(
+            avx2.vpaddd(
+                avx2.vpmulld(avx2.vpand(col1, v_m_g), a1),
+                avx2.vpmulld(avx2.vpand(bg1, v_m_g), inv_a1),
+            ),
+            v_m_g_hi,
+        )
+        avx2.vmovdqu_store_u32(d, 32, avx2.vpor(v_a_ff, avx2.vpsrld_imm(avx2.vpor(rb1, g1), 8)))
+        d.advance(16)
+        s.advance(16)
+
+    loop d.remaining >= 8 && s.remaining >= 8:
+        col = avx2.vmovdqu_load_u32(s, 0)
+        ca = avx2.vpsrld_imm(col, 24)
+        a = avx2.vpaddd(ca, avx2.vpsrld_imm(ca, 7))
+        inv_a = avx2.vpsubd(v_256, a)
+        bg = avx2.vmovdqu_load_u32(d, 0)
+        rb = avx2.vpand(
+            avx2.vpaddd(
+                avx2.vpmulld(avx2.vpand(col, v_m_rb), a),
+                avx2.vpmulld(avx2.vpand(bg, v_m_rb), inv_a),
+            ),
+            v_m_rb_hi,
+        )
+        g = avx2.vpand(
+            avx2.vpaddd(
+                avx2.vpmulld(avx2.vpand(col, v_m_g), a),
+                avx2.vpmulld(avx2.vpand(bg, v_m_g), inv_a),
+            ),
+            v_m_g_hi,
+        )
+        avx2.vmovdqu_store_u32(d, 0, avx2.vpor(v_a_ff, avx2.vpsrld_imm(avx2.vpor(rb, g), 8)))
+        d.advance(8)
+        s.advance(8)
+
+    loop d.remaining >= 1 && s.remaining >= 1:
+        col = x64.ldr_u32(s, 0)
+        if col != 0:
+            ca = col >> 24
+            a = ca + (ca >> 7)
+            bg = x64.ldr_u32(d, 0)
+            inv_a = (256 as u32) - a
+            rb = (((col & 0x00FF00FF) * a) + ((bg & 0x00FF00FF) * inv_a)) & 0xFF00FF00
+            g = (((col & 0x0000FF00) * a) + ((bg & 0x0000FF00) * inv_a)) & 0x00FF0000
+            x64.str_u32(d, 0, (0xFF000000 as u32) | ((rb | g) >> 8))
+        d.advance(1)
+        s.advance(1)
+
+@requires(no_calls, no_checks, no_spills)
+asm arm64.blit_blend_span_u32(mut dst: mut [u32], src: [u32]):
+    v_256 = neon.dup_u32(256)
+    v_m_rb = neon.dup_u32(0x00FF00FF)
+    v_m_g = neon.dup_u32(0x0000FF00)
+    v_m_rb_hi = neon.dup_u32(0xFF00FF00)
+    v_m_g_hi = neon.dup_u32(0x00FF0000)
+    v_a_ff = neon.dup_u32(0xFF000000)
+
+    mut d = dst.cursor()
+    mut s = src.cursor()
+    loop d.remaining >= 4 && s.remaining >= 4:
+        col = neon.ld1_u32(s, 0)
+        ca = neon.shr_u32(col, 24)
+        a = neon.add_u32(ca, neon.shr_u32(ca, 7))
+        inv_a = neon.sub_u32(v_256, a)
+        bg = neon.ld1_u32(d, 0)
+        rb = neon.and_u32(
+            neon.add_u32(
+                neon.mul_u32(neon.and_u32(col, v_m_rb), a),
+                neon.mul_u32(neon.and_u32(bg, v_m_rb), inv_a),
+            ),
+            v_m_rb_hi,
+        )
+        g = neon.and_u32(
+            neon.add_u32(
+                neon.mul_u32(neon.and_u32(col, v_m_g), a),
+                neon.mul_u32(neon.and_u32(bg, v_m_g), inv_a),
+            ),
+            v_m_g_hi,
+        )
+        neon.st1_u32(d, 0, neon.or_u32(v_a_ff, neon.shr_u32(neon.or_u32(rb, g), 8)))
+        d.advance(4)
+        s.advance(4)
+
+    loop d.remaining >= 1 && s.remaining >= 1:
+        col = arm64.ldr_u32(s, 0)
+        if col != 0:
+            ca = col >> 24
+            a = ca + (ca >> 7)
+            bg = arm64.ldr_u32(d, 0)
+            inv_a = (256 as u32) - a
+            rb = (((col & 0x00FF00FF) * a) + ((bg & 0x00FF00FF) * inv_a)) & 0xFF00FF00
+            g = (((col & 0x0000FF00) * a) + ((bg & 0x0000FF00) * inv_a)) & 0x00FF0000
+            arm64.str_u32(d, 0, (0xFF000000 as u32) | ((rb | g) >> 8))
+        d.advance(1)
+        s.advance(1)
 
 fn raster_blit_fb(
     mut fb: mut [u32],
@@ -1267,10 +1454,10 @@ fn raster_blit_fb(
     win_scale: f32,
     row: RowId[BlitCmd],
 ):
-    vx0 = max(blits.vx0[row], dx0)
-    vy0 = max(blits.vy0[row], dy0)
-    vx1 = min(blits.vx1[row], dx1)
-    vy1 = min(blits.vy1[row], dy1)
+    mut vx0 = max(blits.vx0[row], dx0)
+    mut vy0 = max(blits.vy0[row], dy0)
+    mut vx1 = min(blits.vx1[row], dx1)
+    mut vy1 = min(blits.vy1[row], dy1)
     if vx1 <= vx0 || vy1 <= vy0:
         return
     img_id = blits.img_id[row]
@@ -1282,27 +1469,41 @@ fn raster_blit_fb(
         return
     ox = (blits.x[row] * win_scale) as i32
     oy = (blits.y[row] * win_scale) as i32
-    if vx0 < ox || vx1 > ox +% src_w:
+    vx0 = max(vx0, ox)
+    vx1 = min(vx1, ox +% src_w)
+    vy0 = max(vy0, oy)
+    vy1 = min(vy1, oy +% src_h)
+    if vx1 <= vx0 || vy1 <= vy0:
+        return
+    iu = img_id as u64
+    if !images[iu].alive || images[iu].gen != blits.gen[row]:
         return
     is_opaque = blits.opaque[row] != 0
-    src_pixels = images[img_id as u64].pixels[..]
+    src_pixels = images[iu].pixels[..]
     span_u = (vx1 -% vx0) as u64
     fb_w_u = fb_w as u64
     src_w_u = src_w as u64
     sx_off = (vx0 -% ox) as u64
-    fb_len = fb.len()
-    pix_len = src_pixels.len()
-    loop sy in vy0..vy1:
-        ry = sy -% oy
-        if ry < 0 || ry >= src_h:
-            continue
-        dst_base = (sy as u64) *% fb_w_u +% (vx0 as u64)
-        src_base = (ry as u64) *% src_w_u +% sx_off
-        if dst_base +% span_u <= fb_len && src_base +% span_u <= pix_len:
-            if is_opaque:
-                blit_copy_span_u32(fb[dst_base..(dst_base +% span_u)], src_pixels[src_base..(src_base +% span_u)])
-            else:
-                blit_blend_span_u32(fb[dst_base..(dst_base +% span_u)], src_pixels[src_base..(src_base +% span_u)])
+    rows = (vy1 -% vy0) as u64
+    mut dst_base = (vy0 as u64) *% fb_w_u +% (vx0 as u64)
+    mut src_base = ((vy0 -% oy) as u64) *% src_w_u +% sx_off
+    last_dst_end = ((vy1 -% 1) as u64) *% fb_w_u +% (vx0 as u64) +% span_u
+    last_src_end = ((vy1 -% 1 -% oy) as u64) *% src_w_u +% sx_off +% span_u
+    if last_dst_end > fb.len() || last_src_end > src_pixels.len():
+        return
+    mut rem = rows
+    if is_opaque:
+        loop rem > 0:
+            blit_copy_span_u32(fb[dst_base..(dst_base +% span_u)], src_pixels[src_base..(src_base +% span_u)])
+            dst_base = dst_base +% fb_w_u
+            src_base = src_base +% src_w_u
+            rem = rem -% 1
+    else:
+        loop rem > 0:
+            blit_blend_span_u32(fb[dst_base..(dst_base +% span_u)], src_pixels[src_base..(src_base +% span_u)])
+            dst_base = dst_base +% fb_w_u
+            src_base = src_base +% src_w_u
+            rem = rem -% 1
 
 fn raster_text_fb(
     mut fb: mut [u32],
@@ -1758,7 +1959,7 @@ fn RenderCache.render_buffer(
                 continue
             x_q = (blits.x[r] * 16.0) as i32 as u32
             y_q = (blits.y[r] * 16.0) as i32 as u32
-            h = (h ^ ((blits.img_id[r] as u32) ^ (blits.gen[r] << 12)) ^ (blits.opaque[r] as u32)) *% HASH_PRIME
+            h = (h ^ (((blits.img_id[r] as u32) << 1) | (blits.opaque[r] as u32)) ^ (blits.gen[r] << 13)) *% HASH_PRIME
             h = (h ^ x_q ^ (y_q << 16) ^ (y_q >> 16)) *% HASH_PRIME
             h = (h ^ (blits.src_w[r] as u32) ^ ((blits.src_h[r] as u32) << 16)) *% HASH_PRIME
         else:

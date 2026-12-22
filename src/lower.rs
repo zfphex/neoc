@@ -16978,7 +16978,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             AI::NeonCmeqU8 | AI::SsePcmpeqb | AI::Avx2Vpcmpeqb => {
                 let a = self.lower_expr(call_args[0].expr);
                 let b = self.lower_expr(call_args[1].expr);
-                self.ir.push_inst(self.cur_bb, ir_ty, Op::VEq(a, b))
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VCmp(ICmpCond::Eq, a, b))
             }
             AI::NeonTblU8 | AI::SsePshufb => {
                 let lut = self.lower_expr(call_args[0].expr);
@@ -19064,7 +19064,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 StmtKind::Break | StmtKind::Continue => {
                     has_bc = true;
                 }
-                StmtKind::Assign { .. } => {
+                StmtKind::VarDecl { init, .. } => {
+                    let e = *init;
+                    has_bc |= self.collect_expr_assigned_locals_mask(e, mask);
+                }
+                StmtKind::Assign { value, .. } => {
                     if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
                         if lid.0 < 64 {
                             *mask |= 1u64 << lid.0;
@@ -19072,8 +19076,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             self.mutated_buf.push(lid);
                         }
                     }
+                    let v = *value;
+                    has_bc |= self.collect_expr_assigned_locals_mask(v, mask);
                 }
-                StmtKind::MultiAssign { targets, .. } => {
+                StmtKind::MultiAssign { targets, values } => {
                     for &mlid in &self.typed.multi_target_locals[targets.as_usize()] {
                         if let Some(lid) = mlid {
                             if lid.0 < 64 {
@@ -19083,8 +19089,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             }
                         }
                     }
+                    let v_start = values.start as usize;
+                    let v_len = values.len as usize;
+                    for vi in 0..v_len {
+                        let ve = self.ast.expr_ids[v_start + vi];
+                        has_bc |= self.collect_expr_assigned_locals_mask(ve, mask);
+                    }
                 }
-                StmtKind::StructDestruct { targets, .. } => {
+                StmtKind::StructDestruct { targets, value, .. } => {
                     for &slid in &self.typed.struct_target_locals[targets.as_usize()] {
                         if let Some((lid, _)) = slid {
                             if lid.0 < 64 {
@@ -19094,6 +19106,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             }
                         }
                     }
+                    let v = *value;
+                    has_bc |= self.collect_expr_assigned_locals_mask(v, mask);
                 }
                 StmtKind::LoopInfinite { body }
                 | StmtKind::LoopCond { body, .. }
@@ -19124,38 +19138,83 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     has_bc |= self.collect_assigned_locals_mask(b, mask);
                 }
                 StmtKind::Expr(e) => {
-                    if let ResolvedCall::CursorAdvance { recv, .. } =
-                        self.typed.call_targets[e.0 as usize]
-                        && let Some(lid) = self.typed.expr_locals[recv.0 as usize]
-                    {
-                        if lid.0 < 64 {
-                            *mask |= 1u64 << lid.0;
-                        } else {
-                            self.mutated_buf.push(lid);
-                        }
-                    }
-                    match self.ast.expr(*e).kind {
-                        ExprKind::If {
-                            then_stmts,
-                            else_stmts,
-                            ..
-                        } => {
-                            has_bc |= self.collect_assigned_locals_mask(then_stmts, mask);
-                            has_bc |= self.collect_assigned_locals_mask(else_stmts, mask);
-                        }
-                        ExprKind::Match { arms, .. } => {
-                            let a_start = arms.start as usize;
-                            let a_len = arms.len as usize;
-                            for ai in 0..a_len {
-                                let body = self.ast.match_arms[a_start + ai].body;
-                                has_bc |= self.collect_assigned_locals_mask(body, mask);
-                            }
-                        }
-                        _ => {}
+                    let e = *e;
+                    has_bc |= self.collect_expr_assigned_locals_mask(e, mask);
+                }
+                StmtKind::Return(vals) => {
+                    let v_start = vals.start as usize;
+                    let v_len = vals.len as usize;
+                    for vi in 0..v_len {
+                        let ve = self.ast.expr_ids[v_start + vi];
+                        has_bc |= self.collect_expr_assigned_locals_mask(ve, mask);
                     }
                 }
                 _ => {}
             }
+        }
+        has_bc
+    }
+
+    fn collect_expr_assigned_locals_mask(&mut self, eid: ExprId, mask: &mut u64) -> bool {
+        let mut has_bc = false;
+        if let ResolvedCall::CursorAdvance { recv, .. } = self.typed.call_targets[eid.0 as usize]
+            && let Some(lid) = self.typed.expr_locals[recv.0 as usize]
+        {
+            if lid.0 < 64 {
+                *mask |= 1u64 << lid.0;
+            } else {
+                self.mutated_buf.push(lid);
+            }
+        }
+        match self.ast.expr(eid).kind {
+            ExprKind::If {
+                cond,
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                has_bc |= self.collect_expr_assigned_locals_mask(cond, mask);
+                has_bc |= self.collect_assigned_locals_mask(then_stmts, mask);
+                has_bc |= self.collect_assigned_locals_mask(else_stmts, mask);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                has_bc |= self.collect_expr_assigned_locals_mask(scrutinee, mask);
+                let a_start = arms.start as usize;
+                let a_len = arms.len as usize;
+                for ai in 0..a_len {
+                    let body = self.ast.match_arms[a_start + ai].body;
+                    has_bc |= self.collect_assigned_locals_mask(body, mask);
+                }
+            }
+            ExprKind::With {
+                is_mut,
+                expr,
+                alias,
+                body,
+            } => {
+                if is_mut && alias.is_some() {
+                    if let Some(orig_lid) = self.typed.expr_locals[expr.0 as usize] {
+                        if orig_lid.0 < 64 {
+                            *mask |= 1u64 << orig_lid.0;
+                        } else {
+                            self.mutated_buf.push(orig_lid);
+                        }
+                    }
+                }
+                has_bc |= self.collect_expr_assigned_locals_mask(expr, mask);
+                has_bc |= self.collect_assigned_locals_mask(body, mask);
+            }
+            ExprKind::Unsafe { body } => {
+                has_bc |= self.collect_assigned_locals_mask(body, mask);
+            }
+            ExprKind::CoalesceBlock(lhs, body) => {
+                has_bc |= self.collect_expr_assigned_locals_mask(lhs, mask);
+                has_bc |= self.collect_assigned_locals_mask(body, mask);
+            }
+            ExprKind::Paren(inner) => {
+                has_bc |= self.collect_expr_assigned_locals_mask(inner, mask);
+            }
+            _ => {}
         }
         has_bc
     }
@@ -19501,24 +19560,35 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn collect_stmt_assigned(&self, sid: StmtId, out: &mut Vec<LocalId>) {
         match &self.ast.stmt(sid).kind {
-            StmtKind::VarDecl { .. } | StmtKind::Assign { .. } => {
+            StmtKind::VarDecl { init, .. } => {
                 if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
                     out.push(lid);
                 }
+                self.collect_expr_assigned(*init, out);
             }
-            StmtKind::MultiAssign { targets, .. } => {
+            StmtKind::Assign { value, .. } => {
+                if let Some(lid) = self.typed.stmt_locals[sid.0 as usize] {
+                    out.push(lid);
+                }
+                self.collect_expr_assigned(*value, out);
+            }
+            StmtKind::MultiAssign { targets, values } => {
                 for &mlid in &self.typed.multi_target_locals[targets.as_usize()] {
                     if let Some(lid) = mlid {
                         out.push(lid);
                     }
                 }
+                for &ve in &self.ast.expr_ids[values.as_usize()] {
+                    self.collect_expr_assigned(ve, out);
+                }
             }
-            StmtKind::StructDestruct { targets, .. } => {
+            StmtKind::StructDestruct { targets, value, .. } => {
                 for &slid in &self.typed.struct_target_locals[targets.as_usize()] {
                     if let Some((lid, _)) = slid {
                         out.push(lid);
                     }
                 }
+                self.collect_expr_assigned(*value, out);
             }
             StmtKind::LoopInfinite { body }
             | StmtKind::LoopCond { body, .. }
@@ -19533,19 +19603,60 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
             }
             StmtKind::Expr(e) => {
-                if let ExprKind::If {
-                    then_stmts,
-                    else_stmts,
-                    ..
-                } = self.ast.expr(*e).kind
-                {
-                    for &s in &self.ast.stmt_ids[then_stmts.as_usize()] {
-                        self.collect_stmt_assigned(s, out);
-                    }
-                    for &s in &self.ast.stmt_ids[else_stmts.as_usize()] {
+                self.collect_expr_assigned(*e, out);
+            }
+            StmtKind::Return(vals) => {
+                for &ve in &self.ast.expr_ids[vals.as_usize()] {
+                    self.collect_expr_assigned(ve, out);
+                }
+            }
+            _ => {}
+        }
+    }
+
+    fn collect_expr_assigned(&self, eid: ExprId, out: &mut Vec<LocalId>) {
+        match self.ast.expr(eid).kind {
+            ExprKind::If {
+                cond,
+                then_stmts,
+                else_stmts,
+                ..
+            } => {
+                self.collect_expr_assigned(cond, out);
+                for &s in &self.ast.stmt_ids[then_stmts.as_usize()] {
+                    self.collect_stmt_assigned(s, out);
+                }
+                for &s in &self.ast.stmt_ids[else_stmts.as_usize()] {
+                    self.collect_stmt_assigned(s, out);
+                }
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.collect_expr_assigned(scrutinee, out);
+                for arm in &self.ast.match_arms[arms.as_usize()] {
+                    for &s in &self.ast.stmt_ids[arm.body.as_usize()] {
                         self.collect_stmt_assigned(s, out);
                     }
                 }
+            }
+            ExprKind::With { expr, body, .. } => {
+                self.collect_expr_assigned(expr, out);
+                for &s in &self.ast.stmt_ids[body.as_usize()] {
+                    self.collect_stmt_assigned(s, out);
+                }
+            }
+            ExprKind::Unsafe { body } => {
+                for &s in &self.ast.stmt_ids[body.as_usize()] {
+                    self.collect_stmt_assigned(s, out);
+                }
+            }
+            ExprKind::CoalesceBlock(lhs, body) => {
+                self.collect_expr_assigned(lhs, out);
+                for &s in &self.ast.stmt_ids[body.as_usize()] {
+                    self.collect_stmt_assigned(s, out);
+                }
+            }
+            ExprKind::Paren(inner) => {
+                self.collect_expr_assigned(inner, out);
             }
             _ => {}
         }
