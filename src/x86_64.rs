@@ -1355,14 +1355,10 @@ pub fn emit_x64_with_mode(
     let nvals = func.value_types.len();
     let mut const_ints = vec![None; nvals];
     let mut vsplat_consts = vec![None; nvals];
-    let mut const_def_ii = vec![u32::MAX; nvals];
-    for (ii, inst) in func.insts.iter().enumerate() {
+    for inst in &func.insts {
         if inst.dst != ValueId::NONE {
             match inst.op {
-                Op::ConstInt(c) => {
-                    const_ints[inst.dst.0 as usize] = Some(c);
-                    const_def_ii[inst.dst.0 as usize] = ii as u32;
-                }
+                Op::ConstInt(c) => const_ints[inst.dst.0 as usize] = Some(c),
                 Op::VSplat(s) => vsplat_consts[inst.dst.0 as usize] = const_ints[s.0 as usize],
                 _ => {}
             }
@@ -1370,7 +1366,6 @@ pub fn emit_x64_with_mode(
     }
     let mut use_counts = vec![0u32; nvals];
     let mut folded_uses = vec![0u32; nvals];
-    let mut fused_skip = vec![false; func.insts.len()];
     for b in &func.blocks {
         for inst in &func.insts[b.insts_range()] {
             func.for_each_op_use(inst.op, |u| use_counts[u.0 as usize] += 1);
@@ -1412,128 +1407,6 @@ pub fn emit_x64_with_mode(
             }
         }
         func.for_each_term_use(b.term, |u| use_counts[u.0 as usize] += 1);
-        if cfg.addr_folding {
-            if let Term::BrIf { cond, .. } = b.term {
-                if use_counts[cond.0 as usize] == 1 {
-                    if let Some(ci) = b
-                        .insts_range()
-                        .rev()
-                        .find(|&ii| !matches!(func.insts[ii].op, Op::Nop))
-                    {
-                        if func.insts[ci].dst == cond && matches!(func.insts[ci].op, Op::ICmp(..)) {
-                            fused_skip[ci] = true;
-                        }
-                    }
-                }
-            }
-        }
-    }
-    let mut sib_addrs: Vec<Option<(Gpr, Gpr, u8)>> = vec![None; nvals];
-    let mut fused_select_cmp: Vec<Option<(ICmpCond, ValueId, ValueId)>> =
-        vec![None; func.insts.len()];
-    if cfg.addr_folding {
-        for b in &func.blocks {
-            let range = b.insts_range();
-            let mut ii = range.start;
-            while ii + 1 < range.end {
-                if !fused_skip[ii] {
-                    if let Op::ICmp(cc, ca, cb) = func.insts[ii].op {
-                        let cmp_dst = func.insts[ii].dst;
-                        if cmp_dst != ValueId::NONE && use_counts[cmp_dst.0 as usize] == 1 {
-                            if let Op::Select { cond, a: sa, b: sb } = func.insts[ii + 1].op {
-                                if cond == cmp_dst
-                                    && matches!(alloc.loc(sa), Loc::Reg(_))
-                                    && matches!(alloc.loc(sb), Loc::Reg(_))
-                                {
-                                    fused_skip[ii] = true;
-                                    fused_select_cmp[ii + 1] = Some((cc, ca, cb));
-                                }
-                            }
-                        }
-                    }
-                }
-                ii += 1;
-            }
-        }
-        for b in &func.blocks {
-            let range = b.insts_range();
-            let mut ii = range.start;
-            while ii + 2 < range.end {
-                let i0 = func.insts[ii];
-                let i1 = func.insts[ii + 1];
-                let i2 = func.insts[ii + 2];
-                // Match adjacent: i0 = Shl(idx, 1..3) | Mul(idx, 2|4|8); i1 = Add(base, i0.dst); i2 = Load/Store/VLoad/VStore(i1.dst)
-                let shl_info = match i0.op {
-                    Op::Shl(idx, sh) if i0.dst != ValueId::NONE && use_counts[i0.dst.0 as usize] == 1 => {
-                        match const_ints[sh.0 as usize] {
-                            Some(1) => Some((idx, 2u8)),
-                            Some(2) => Some((idx, 4u8)),
-                            Some(3) => Some((idx, 8u8)),
-                            _ => None,
-                        }
-                    }
-                    Op::Mul(a, b) if i0.dst != ValueId::NONE && use_counts[i0.dst.0 as usize] == 1 => {
-                        match (const_ints[a.0 as usize], const_ints[b.0 as usize]) {
-                            (_, Some(2)) => Some((a, 2u8)),
-                            (_, Some(4)) => Some((a, 4u8)),
-                            (_, Some(8)) => Some((a, 8u8)),
-                            (Some(2), _) => Some((b, 2u8)),
-                            (Some(4), _) => Some((b, 4u8)),
-                            (Some(8), _) => Some((b, 8u8)),
-                            _ => None,
-                        }
-                    }
-                    _ => None,
-                };
-                if let Some((idx, scale)) = shl_info {
-                    let base_opt = match i1.op {
-                        Op::Add(a, b)
-                            if i1.dst != ValueId::NONE && use_counts[i1.dst.0 as usize] == 1 =>
-                        {
-                            if b == i0.dst {
-                                Some(a)
-                            } else if a == i0.dst {
-                                Some(b)
-                            } else {
-                                None
-                            }
-                        }
-                        _ => None,
-                    };
-                    if let Some(base) = base_opt {
-                        let ptr_matches = match i2.op {
-                            Op::Load { ptr, .. }
-                            | Op::Store { ptr, .. }
-                            | Op::VLoad { ptr, .. }
-                            | Op::VStore { ptr, .. } => ptr == i1.dst,
-                            _ => false,
-                        };
-                        if ptr_matches {
-                            if let (Loc::Reg(rb), Loc::Reg(ri)) = (alloc.loc(base), alloc.loc(idx))
-                            {
-                                let gb = Gpr(rb.0);
-                                let gi = Gpr(ri.0);
-                                if gi != Gpr::RSP && func.val_ty(idx).is_64() {
-                                    sib_addrs[i1.dst.0 as usize] = Some((gb, gi, scale));
-                                    fused_skip[ii] = true;
-                                    fused_skip[ii + 1] = true;
-                                    ii += 3;
-                                    continue;
-                                }
-                            }
-                        }
-                    }
-                }
-                ii += 1;
-            }
-        }
-    }
-
-    for vi in 0..nvals {
-        let dii = const_def_ii[vi];
-        if dii != u32::MAX && use_counts[vi] > 0 && folded_uses[vi] == use_counts[vi] {
-            fused_skip[dii as usize] = true;
-        }
     }
 
     // Compute exact 16-byte aligned RSP adjustment:
@@ -1744,12 +1617,184 @@ pub fn emit_x64_with_mode(
 
         let b = &func.blocks[bi];
         let range = b.insts_range();
+        let mut fused_br: Option<(usize, ICmpCond, ValueId, ValueId)> = None;
+        if cfg.addr_folding {
+            if let Term::BrIf { cond, .. } = b.term {
+                if use_counts[cond.0 as usize] == 1 {
+                    for ci in range.clone().rev() {
+                        let op = func.insts[ci].op;
+                        if !matches!(op, Op::Nop) {
+                            if let Op::ICmp(cc, a, b) = op {
+                                if func.insts[ci].dst == cond {
+                                    fused_br = Some((ci, cc, a, b));
+                                }
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+        }
         let mut ii = range.start;
         while ii < range.end {
             let cur_ii = ii;
             ii += 1;
-            if fused_skip[cur_ii] {
+            if let Some((ci, ..)) = fused_br {
+                if cur_ii == ci {
+                    continue;
+                }
+            }
+            let inst = func.insts[cur_ii];
+            if matches!(inst.op, Op::ConstInt(_))
+                && inst.dst != ValueId::NONE
+                && use_counts[inst.dst.0 as usize] > 0
+                && folded_uses[inst.dst.0 as usize] == use_counts[inst.dst.0 as usize]
+            {
                 continue;
+            }
+            if cfg.addr_folding && ii < range.end {
+                if let Op::ICmp(cc, ca, cb) = inst.op {
+                    if inst.dst != ValueId::NONE && use_counts[inst.dst.0 as usize] == 1 {
+                        let sel = func.insts[ii];
+                        if let Op::Select { cond, a: sa, b: sb } = sel.op {
+                            if cond == inst.dst
+                                && matches!(cur_alloc.loc(sa), Loc::Reg(_))
+                                && matches!(cur_alloc.loc(sb), Loc::Reg(_))
+                            {
+                                if buf.inspect_enabled() {
+                                    let (sp, orig) = func.inst_meta.get(ii).copied().unwrap_or((
+                                        crate::span::Span::DUMMY,
+                                        crate::link::OriginTag::UserWork,
+                                    ));
+                                    buf.set_inspect_ctx(ii as u32, sp, orig);
+                                }
+                                ii += 1;
+                                let dst_loc = cur_alloc.loc(sel.dst);
+                                let sel_64 = matches!(sel.ty, IrType::I64 | IrType::Ptr);
+                                emit_x64_cmp_operands(
+                                    func,
+                                    cur_alloc,
+                                    frame,
+                                    cc,
+                                    ca,
+                                    cb,
+                                    &const_ints,
+                                    buf,
+                                );
+                                let ra = x64_load_gp(cur_alloc.loc(sa), XS1, sel_64, frame, buf);
+                                let rb = x64_load_gp(cur_alloc.loc(sb), XS0, sel_64, frame, buf);
+                                let rd = x64_dst_gp(dst_loc, XS0);
+                                let cond_x64 = icmp_to_x64(cc);
+                                {
+                                    let mut e = X64Enc::new(buf);
+                                    if rd == ra {
+                                        if rd != rb {
+                                            e.cmovcc(sel_64, cond_x64.invert(), rd, rb);
+                                        }
+                                    } else {
+                                        if rd != rb {
+                                            e.mov(sel_64, rd, rb);
+                                        }
+                                        e.cmovcc(sel_64, cond_x64, rd, ra);
+                                    }
+                                }
+                                x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+                                continue;
+                            }
+                        }
+                    }
+                }
+            }
+            if cfg.addr_folding && cur_ii + 2 < range.end {
+                let shl_info = match inst.op {
+                    Op::Shl(idx, sh)
+                        if inst.dst != ValueId::NONE && use_counts[inst.dst.0 as usize] == 1 =>
+                    {
+                        match const_ints[sh.0 as usize] {
+                            Some(1) => Some((idx, 2u8)),
+                            Some(2) => Some((idx, 4u8)),
+                            Some(3) => Some((idx, 8u8)),
+                            _ => None,
+                        }
+                    }
+                    Op::Mul(a, b)
+                        if inst.dst != ValueId::NONE && use_counts[inst.dst.0 as usize] == 1 =>
+                    {
+                        match (const_ints[a.0 as usize], const_ints[b.0 as usize]) {
+                            (_, Some(2)) => Some((a, 2u8)),
+                            (_, Some(4)) => Some((a, 4u8)),
+                            (_, Some(8)) => Some((a, 8u8)),
+                            (Some(2), _) => Some((b, 2u8)),
+                            (Some(4), _) => Some((b, 4u8)),
+                            (Some(8), _) => Some((b, 8u8)),
+                            _ => None,
+                        }
+                    }
+                    _ => None,
+                };
+                if let Some((idx, scale)) = shl_info {
+                    let i1 = func.insts[cur_ii + 1];
+                    let base_opt = match i1.op {
+                        Op::Add(a, b)
+                            if i1.dst != ValueId::NONE && use_counts[i1.dst.0 as usize] == 1 =>
+                        {
+                            if b == inst.dst {
+                                Some(a)
+                            } else if a == inst.dst {
+                                Some(b)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(base) = base_opt {
+                        let i2 = func.insts[cur_ii + 2];
+                        let ptr_matches = match i2.op {
+                            Op::Load { ptr, .. }
+                            | Op::Store { ptr, .. }
+                            | Op::VLoad { ptr, .. }
+                            | Op::VStore { ptr, .. } => ptr == i1.dst,
+                            _ => false,
+                        };
+                        if ptr_matches {
+                            if let (Loc::Reg(rb), Loc::Reg(ri)) =
+                                (cur_alloc.loc(base), cur_alloc.loc(idx))
+                            {
+                                let gb = Gpr(rb.0);
+                                let gi = Gpr(ri.0);
+                                if gi != Gpr::RSP && func.val_ty(idx).is_64() {
+                                    let mem_ii = cur_ii + 2;
+                                    if buf.inspect_enabled() {
+                                        let (sp, orig) =
+                                            func.inst_meta.get(mem_ii).copied().unwrap_or((
+                                                crate::span::Span::DUMMY,
+                                                crate::link::OriginTag::UserWork,
+                                            ));
+                                        buf.set_inspect_ctx(mem_ii as u32, sp, orig);
+                                    }
+                                    ii = cur_ii + 3;
+                                    emit_x64_inst(
+                                        func,
+                                        target,
+                                        cur_alloc,
+                                        frame,
+                                        cfg,
+                                        aot,
+                                        i2,
+                                        &const_ints,
+                                        &vsplat_consts,
+                                        Some((gb, gi, scale)),
+                                        &mut tmp_copies,
+                                        &mut resolved,
+                                        buf,
+                                    );
+                                    continue;
+                                }
+                            }
+                        }
+                    }
+                }
             }
             if buf.inspect_enabled() {
                 let (sp, orig) = func
@@ -1759,40 +1804,20 @@ pub fn emit_x64_with_mode(
                     .unwrap_or((crate::span::Span::DUMMY, crate::link::OriginTag::UserWork));
                 buf.set_inspect_ctx(cur_ii as u32, sp, orig);
             }
-            if let Some((cc, ca, cb)) = fused_select_cmp[cur_ii] {
-                if let Op::Select { a: sa, b: sb, .. } = func.insts[cur_ii].op {
-                    let dst_loc = cur_alloc.loc(func.insts[cur_ii].dst);
-                    let sel_64 = matches!(func.insts[cur_ii].ty, IrType::I64 | IrType::Ptr);
-                    emit_x64_cmp_operands(func, cur_alloc, frame, cc, ca, cb, &const_ints, buf);
-                    let ra = x64_load_gp(cur_alloc.loc(sa), XS1, sel_64, frame, buf);
-                    let rb = x64_load_gp(cur_alloc.loc(sb), XS0, sel_64, frame, buf);
-                    let rd = x64_dst_gp(dst_loc, XS0);
-                    let cond_x64 = icmp_to_x64(cc);
-                    {
-                        let mut e = X64Enc::new(buf);
-                        if rd == ra {
-                            if rd != rb {
-                                e.cmovcc(sel_64, cond_x64.invert(), rd, rb);
-                            }
-                        } else {
-                            if rd != rb {
-                                e.mov(sel_64, rd, rb);
-                            }
-                            e.cmovcc(sel_64, cond_x64, rd, ra);
-                        }
-                    }
-                    x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
-                    continue;
-                }
-            }
-            let inst = func.insts[cur_ii];
             // Single-pass paired `UDiv`/`SDiv` + `URem`/`SRem` -> single `div`/`idiv`.
             if cfg.addr_folding && matches!(inst.op, Op::UDiv(..) | Op::SDiv(..)) {
                 let mut scan = ii;
-                while scan < range.end
-                    && (fused_skip[scan] || matches!(func.insts[scan].op, Op::Nop))
-                {
-                    scan += 1;
+                while scan < range.end {
+                    let s = func.insts[scan];
+                    let folded_const = matches!(s.op, Op::ConstInt(_))
+                        && s.dst != ValueId::NONE
+                        && use_counts[s.dst.0 as usize] > 0
+                        && folded_uses[s.dst.0 as usize] == use_counts[s.dst.0 as usize];
+                    if matches!(s.op, Op::Nop) || folded_const {
+                        scan += 1;
+                    } else {
+                        break;
+                    }
                 }
                 if scan < range.end {
                     let next = func.insts[scan];
@@ -1871,7 +1896,7 @@ pub fn emit_x64_with_mode(
                         call_no_dst,
                         &const_ints,
                         &vsplat_consts,
-                        &sib_addrs,
+                        None,
                         &mut tmp_copies,
                         &mut resolved,
                         buf,
@@ -1929,7 +1954,7 @@ pub fn emit_x64_with_mode(
                             }
                             None => Loc::None,
                         };
-                        if !fused_skip[ii] && rinst.dst != ValueId::NONE && rloc != Loc::None {
+                        if rinst.dst != ValueId::NONE && rloc != Loc::None {
                             let dloc = cur_alloc.loc(rinst.dst);
                             if dloc != Loc::None {
                                 tmp_copies.push((dloc, rloc, rinst.ty));
@@ -1954,7 +1979,7 @@ pub fn emit_x64_with_mode(
                 inst,
                 &const_ints,
                 &vsplat_consts,
-                &sib_addrs,
+                None,
                 &mut tmp_copies,
                 &mut resolved,
                 buf,
@@ -2076,18 +2101,9 @@ pub fn emit_x64_with_mode(
                         }
                     }
                 }
-                let fused_cmp = if cfg.addr_folding && use_counts[cond.0 as usize] == 1 {
-                    range
-                        .clone()
-                        .rev()
-                        .find(|&ii| !matches!(func.insts[ii].op, Op::Nop))
-                        .filter(|&ci| fused_skip[ci])
-                        .and_then(|ci| match func.insts[ci].op {
-                            Op::ICmp(cc, a, b) => Some((cc, a, b)),
-                            _ => None,
-                        })
-                } else {
-                    None
+                let fused_cmp = match fused_br {
+                    Some((_, cc, a, b)) => Some((cc, a, b)),
+                    None => None,
                 };
 
                 let emit_br_cond = |buf: &mut CodeBuf, invert: bool, target_lbl: Label| {
@@ -2234,7 +2250,7 @@ fn emit_x64_inst(
     inst: Inst,
     const_ints: &[Option<i64>],
     vsplat_consts: &[Option<i64>],
-    sib_addrs: &[Option<(Gpr, Gpr, u8)>],
+    sib: Option<(Gpr, Gpr, u8)>,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
     buf: &mut CodeBuf,
@@ -2755,7 +2771,7 @@ fn emit_x64_inst(
         }
         Op::RuntimeDataAddr(rd_sym) => match rd_sym {},
         Op::Load { ptr, offset } => {
-            let mem = if let Some((gb, gi, sc)) = sib_addrs[ptr.0 as usize] {
+            let mem = if let Some((gb, gi, sc)) = sib {
                 Mem::sib(gb, gi, sc, offset)
             } else {
                 let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
@@ -2776,7 +2792,7 @@ fn emit_x64_inst(
             }
         }
         Op::Store { ptr, offset, val } => {
-            let mem = if let Some((gb, gi, sc)) = sib_addrs[ptr.0 as usize] {
+            let mem = if let Some((gb, gi, sc)) = sib {
                 Mem::sib(gb, gi, sc, offset)
             } else {
                 let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
@@ -3005,7 +3021,7 @@ fn emit_x64_inst(
             }
         }
         Op::VLoad { ptr, offset } => {
-            let mem = if let Some((gb, gi, sc)) = sib_addrs[ptr.0 as usize] {
+            let mem = if let Some((gb, gi, sc)) = sib {
                 Mem::sib(gb, gi, sc, offset)
             } else {
                 let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
@@ -3025,7 +3041,7 @@ fn emit_x64_inst(
             }
         }
         Op::VStore { ptr, offset, val } => {
-            let mem = if let Some((gb, gi, sc)) = sib_addrs[ptr.0 as usize] {
+            let mem = if let Some((gb, gi, sc)) = sib {
                 Mem::sib(gb, gi, sc, offset)
             } else {
                 let rp = x64_load_gp(alloc.loc(ptr), XS0, true, frame, buf);
