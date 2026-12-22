@@ -5,7 +5,7 @@
 //! multi-return in registers (`Term::Ret(ArgRange)` + `Op::CallRet`), `match` &
 //! `if let`, `?`/`or_return`/`or_else`, `loop x in 0..n where cond`, UFCS,
 //! comptime reflection, math/clock/IO intrinsics, and unified LIFO cleanups
-//! (`defer`, `@drop` + conditional drop flags, `@scope_exit`).
+//! (`defer`, `@drop` + conditional drop flags, `@with(exit_fn)`).
 
 use crate::ast::*;
 use crate::ir::*;
@@ -993,7 +993,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 _ => {}
             }
         }
-        // Check `@scope_exit(fn_name)` hook on receiver of `with r.enter():` (walking `set` chains)!
+        // Check `@with(fn_name)` exit hook on `with r.enter():` (walking `set` chains)!
         let mut scope_exit_ret: Option<ScopeExitRet> = None;
         let mut scope_root = expr;
         while let ResolvedCall::SetOverride { base_expr, .. }
@@ -1021,12 +1021,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 },
             };
             if let Some(recv) = recv_opt {
-                let rty = self.typed.expr_types[recv.0 as usize];
-                let struct_exit_opt = match &self.tmeta(rty).kind {
-                    TypeKind::Struct(sm) => sm.scope_exit_fn,
-                    _ => None,
-                };
-                if let Some(exit_fn) = fn_exit_opt.or(struct_exit_opt) {
+                if let Some(exit_fn) = fn_exit_opt {
                         let rval = self.lower_expr(recv);
                         let exit_sig = &self.index.fns[exit_fn.0 as usize];
                         let exit_ret_ty = exit_sig.ret_ty;

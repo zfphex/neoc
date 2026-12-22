@@ -106,7 +106,7 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
 #rule("mem.region.bulk")[
   A `Region` (or linear arena) groups allocations sharing a common phase lifetime (such
   as a single UI frame) and releases all of them in $O(1)$ on scope exit, commonly via
-  `with arena.checkpoint():` (`@scope_exit`). Regions support:
+  `with arena.checkpoint():` (`@with`). Regions support:
   - `arena.alloc[T](len: u64) -> mut [T] from arena`: zero-initializes and returns a
     lexically scoped mutable slice of `len` elements of any zero-initializable `Copy` type
     `T` backed by the arena.

@@ -161,7 +161,7 @@ fn tri_frag(v_in: VertexOut) -> f32x4:
   Shaders are compiled once on the host via the built-in `g.shader(entry_fn) -> GpuShader`
   (or `shader_compute`/`shader_vertex`/`shader_fragment`) and receive all inputs through a
   single *root struct* passed as bytes (`as_bytes(root)`) at slot 0. Frame recording and
-  render passes are scoped `@scope_exit` guards on `Gpu` driven by `with`—eliminating
+  render passes are scoped `@with` guards on `Gpu` driven by `with`—eliminating
   manual `begin`/`end` calls, closures, descriptor sets, and manual PSO management. Render
   pipeline states are cached internally from `DrawState` (`DrawState.Opaque`,
   `DrawState.Alpha`, `DrawState.Premul`, `DrawState.Additive`, `DrawState.DepthWrite`, or

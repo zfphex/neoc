@@ -54,12 +54,10 @@ AttrArg :
   - `@repr(c)` — lays out a `struct` in declaration order with C-ABI alignment for FFI.
   - `@drop(fn_name)` — registers a destructor `fn(mut x: T)` invoked automatically when
     an owned `T` leaves scope without being moved.
-  - `@scope_exit(fn_name)` — registers a default exit hook `fn(mut x: T) -> R` (or `fn(mut x: T, s: S) -> R`)
-    on a `struct` invoked automatically upon leaving a `with` container block.
   - `@with` / `@with(fn_name)` — marks a `fn` as requiring a `with` block at call sites;
     the optional `fn_name` argument registers a per-function scope-exit hook
-    `fn(mut x: T) -> R` (or `fn(mut x: T, s: S) -> R`) that overrides any struct-level
-    `@scope_exit` hook.
+    `fn(mut x: T) -> R` (or `fn(mut x: T, s: S) -> R`) invoked automatically upon leaving
+    the `with` container block.
   - `@profile` / `@profile("tag")` — instruments a `fn` with entry
     and exit profiler timestamps (defaulting to the function name; compiles to zero
     instructions when profiling is disabled).
@@ -330,7 +328,7 @@ SetSpreadArgs :
     intrinsics (Chapter 9).
 ]
 
-== Lifecycle Hooks (`@drop`, `@scope_exit`) #status("Core v1")
+== Lifecycle Hooks (`@drop`, `@with`) #status("Core v1")
 
 #rule("items.hooks.drop")[
   Annotating a `struct` with `@drop(fn_name)` attaches `fn_name` (which MUST have
@@ -339,10 +337,9 @@ SetSpreadArgs :
 ]
 
 #rule("items.hooks.scope")[
-  Annotating a `struct` with `@scope_exit(fn_name)` enables `with` container blocks on
-  values of type `T`. Individual functions MAY also be annotated with `@with(fn_name)` to
-  specify or override the scope-exit hook for that function (where `T` is the function's
-  first parameter type). `fn_name` MUST have signature `fn(mut x: T) -> R` or
+  Annotating a function with `@with(fn_name)` requires calls to appear as a `with`
+  container resource and attaches `fn_name` as its scope-exit hook (where `T` is the
+  function's first parameter type). `fn_name` MUST have signature `fn(mut x: T) -> R` or
   `fn(mut x: T, s: S) -> R` (where `R` may be `void` or any value type). On block exit,
   the compiler unconditionally invokes `fn_name(r)` (or `fn_name(r, state)` if `fn_name`
   takes a second parameter matching the entry call's return type; see Chapter 5). When

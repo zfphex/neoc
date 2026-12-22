@@ -1,10 +1,10 @@
-# Indentation-Scoped Containers with @scope_exit (spec/04, spec/05)
+# Indentation-Scoped Containers with @with(exit_fn) (spec/04, spec/05)
 
-@scope_exit(pop)
 struct LayoutStack:
     depth: i32
     max_depth: i32
 
+@with(pop)
 fn push(mut s: LayoutStack) -> i32:
     s.depth += 1
     if s.depth > s.max_depth:

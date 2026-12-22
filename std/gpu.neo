@@ -39,7 +39,6 @@ enum DrawState: u64:
     Additive = 115
     DepthWrite = 272
 
-@scope_exit(gpu_scope_exit)
 @repr(c)
 struct Gpu:
     handle: Ptr[u8]
@@ -569,24 +568,28 @@ fn gpu_scope_exit(mut gpu: Gpu, kind: i32):
         unsafe:
             neolang_gpu_render_end(gpu.handle)
 
+@with(gpu_scope_exit)
 fn frame(mut gpu: Gpu, surf: GpuSurface, width: u32, height: u32) -> i32:
     mut ok: i32 = 0
     unsafe:
         ok = neolang_gpu_frame_begin(gpu.handle, surf.handle, width, height)
     return ok
 
+@with(gpu_scope_exit)
 fn submit_scope(mut gpu: Gpu) -> i32:
     mut ok: i32 = 0
     unsafe:
         ok = neolang_gpu_submit_begin(gpu.handle)
     return ok
 
+@with(gpu_scope_exit)
 fn render_surface(mut gpu: Gpu, r: f32, g: f32, b: f32, a: f32) -> i32:
     mut ok: i32 = 0
     unsafe:
         ok = neolang_gpu_render_begin_surface(gpu.handle, 1, r, g, b, a)
     return ok
 
+@with(gpu_scope_exit)
 fn render_texture(mut gpu: Gpu, tex: GpuTexture, r: f32, g: f32, b: f32, a: f32) -> i32:
     mut ok: i32 = 0
     unsafe:

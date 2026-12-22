@@ -18,6 +18,8 @@ const CMD_CIRCLE: u32 = 1
 const CMD_TRI: u32 = 2
 const CMD_TEXT: u32 = 3
 const CMD_LINE: u32 = 4
+const CMD_CURVE: u32 = 5
+const CMD_BLIT: u32 = 6
 const CMD_TAG_SHIFT: u32 = 29
 const CMD_IDX_MASK: u32 = 0x1FFFFFFF
 
@@ -109,6 +111,48 @@ struct LineCmd:
     clip_y1: f32 = 10000.0
     color: u32 = 0
     # Prepared screen-space fields (written by `prep_lines_simd`)
+    vx0: i32 = 0
+    vy0: i32 = 0
+    vx1: i32 = 0
+    vy1: i32 = 0
+
+struct CurveCmd:
+    x0: f32 = 0.0
+    y0: f32 = 0.0
+    x1: f32 = 0.0
+    y1: f32 = 0.0
+    curve: f32 = 0.0
+    thickness: f32 = 1.0
+    clip_x0: f32 = 0.0
+    clip_y0: f32 = 0.0
+    clip_x1: f32 = 10000.0
+    clip_y1: f32 = 10000.0
+    color: u32 = 0
+    # Prepared screen-space fields (written by `prep_curves_simd`)
+    vx0: i32 = 0
+    vy0: i32 = 0
+    vx1: i32 = 0
+    vy1: i32 = 0
+
+struct UiImage:
+    w: i32 = 0
+    h: i32 = 0
+    gen: u32 = 0
+    pixels: Vec[u32]
+
+struct BlitCmd:
+    x: f32 = 0.0
+    y: f32 = 0.0
+    src_w: i32 = 0
+    src_h: i32 = 0
+    img_id: i32 = -1
+    opaque: u8 = 0
+    gen: u32 = 0
+    clip_x0: f32 = 0.0
+    clip_y0: f32 = 0.0
+    clip_x1: f32 = 10000.0
+    clip_y1: f32 = 10000.0
+    # Prepared screen-space fields (written by `prep_blits_simd`)
     vx0: i32 = 0
     vy0: i32 = 0
     vx1: i32 = 0
@@ -282,6 +326,54 @@ fn prep_lines_simd(mut lines: Table[LineCmd], scale: f32, fb_w: i32, fb_h: i32):
         lines.vx1[i] = select(ok, max_x as i32, z)
         lines.vy0[i] = select(ok, max(zero, min_y) as i32, z)
         lines.vy1[i] = select(ok, max_y as i32, z)
+
+fn prep_curves_simd(mut curves: Table[CurveCmd], scale: f32, fb_w: i32, fb_h: i32):
+    fw = fb_w as f32
+    fh = fb_h as f32
+    zero: f32 = 0.0
+    one: f32 = 1.0
+    two: f32 = 2.0
+    half: f32 = 0.5
+    z: i32 = 0
+    simd loop i in curves.rows:
+        ax = curves.x0[i] * scale
+        ay = curves.y0[i] * scale
+        bx = curves.x1[i] * scale
+        by = curves.y1[i] * scale
+        t = curves.thickness[i]
+        col_a = (curves.color[i] >> 24) & (0xFF as u32)
+        ok = col_a != (0 as u32) && t > zero && (bx - ax).abs() > 0.0001
+        ht = t * scale * half
+        min_x = max(curves.clip_x0[i] * scale, min(ax, bx) - ht - one)
+        max_x = min(min(fw, curves.clip_x1[i] * scale), max(ax, bx) + ht + two)
+        min_y = max(curves.clip_y0[i] * scale, min(ay, by) - ht - one)
+        max_y = min(min(fh, curves.clip_y1[i] * scale), max(ay, by) + ht + two)
+        curves.vx0[i] = select(ok, max(zero, min_x) as i32, z)
+        curves.vx1[i] = select(ok, max_x as i32, z)
+        curves.vy0[i] = select(ok, max(zero, min_y) as i32, z)
+        curves.vy1[i] = select(ok, max_y as i32, z)
+
+fn prep_blits_simd(mut blits: Table[BlitCmd], scale: f32, fb_w: i32, fb_h: i32):
+    fw = fb_w as f32
+    fh = fb_h as f32
+    zero: f32 = 0.0
+    z: i32 = 0
+    simd loop i in blits.rows:
+        sw = blits.src_w[i]
+        sh = blits.src_h[i]
+        ok = sw > z && sh > z
+        dx0 = blits.x[i] * scale
+        dy0 = blits.y[i] * scale
+        dx1 = dx0 + (sw as f32)
+        dy1 = dy0 + (sh as f32)
+        min_x = max(blits.clip_x0[i] * scale, dx0)
+        max_x = min(min(fw, blits.clip_x1[i] * scale), dx1)
+        min_y = max(blits.clip_y0[i] * scale, dy0)
+        max_y = min(min(fh, blits.clip_y1[i] * scale), dy1)
+        blits.vx0[i] = select(ok, max(zero, min_x) as i32, z)
+        blits.vx1[i] = select(ok, max_x as i32, z)
+        blits.vy0[i] = select(ok, max(zero, min_y) as i32, z)
+        blits.vy1[i] = select(ok, max_y as i32, z)
 
 fn prep_texts_simd(mut texts: Table[TextRunCmd], scale: f32, fb_w: i32, fb_h: i32):
     fw = fb_w as f32
@@ -1064,6 +1156,154 @@ fn raster_line_span(
         g = (((col & 0x0000FF00) *% a) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
         span[x] = (0xFF000000 as u32) | ((rb | g) >> 8)
 
+fn raster_curve_fb(
+    mut fb: mut [u32],
+    fb_w: i32,
+    dx0: i32,
+    dy0: i32,
+    dx1: i32,
+    dy1: i32,
+    curves: Table[CurveCmd],
+    win_scale: f32,
+    row: RowId[CurveCmd],
+):
+    vx0 = max(curves.vx0[row], dx0)
+    vy0 = max(curves.vy0[row], dy0)
+    vx1 = min(curves.vx1[row], dx1)
+    vy1 = min(curves.vy1[row], dy1)
+    if vx1 <= vx0 || vy1 <= vy0:
+        return
+
+    col = curves.color[row]
+    col_a = col_alpha(col)
+    if col_a == 0:
+        return
+
+    mut ax = curves.x0[row] * win_scale
+    mut ay = curves.y0[row] * win_scale
+    mut bx = curves.x1[row] * win_scale
+    mut by = curves.y1[row] * win_scale
+    mut c = curves.curve[row]
+    if bx < ax:
+        tx = ax
+        ty = ay
+        ax = bx
+        ay = by
+        bx = tx
+        by = ty
+        c = -c
+    dx = bx - ax
+    if dx <= 0.0001:
+        return
+
+    inv_dx = 1.0 / dx
+    dy = by - ay
+    slope_scale = dy * inv_dx
+    half_t = curves.thickness[row] * win_scale * 0.5 + 0.5
+    m = select(c.abs() <= 0.0005, 0.5, (0.5 - c * 0.45).clamp(0.05, 0.95))
+    one_m = 1.0 - m
+    m_one_m = m * one_m
+    a_scale = alpha_to_256(col_a) as f32
+    fb_w_u = fb_w as u64
+    fb_len = fb.len()
+
+    loop sx in vx0..vx1:
+        xf = (sx as f32) + 0.5
+        c_end = min((xf - ax + 0.5).clamp(0.0, 1.0), (bx - xf + 0.5).clamp(0.0, 1.0))
+        if c_end <= 0.0:
+            continue
+        t = ((xf - ax) * inv_dx).clamp(0.0, 1.0)
+        mt = m * t
+        denom = mt + one_m * (1.0 - t)
+        inv_d = 1.0 / denom
+        cy = ay + dy * (mt * inv_d)
+        slope = slope_scale * (m_one_m * inv_d * inv_d)
+        inv_cos = sqrt(fma(slope, slope, 1.0))
+        cos_a = 1.0 / inv_cos
+        hy = half_t * inv_cos
+        y_lo = max(vy0, floor(cy - hy) as i32)
+        y_hi = min(vy1, (ceil(cy + hy) as i32) +% 1)
+        col_a_scale = c_end * a_scale
+        sx_u = sx as u64
+        loop sy in y_lo..y_hi:
+            dp = ((sy as f32) + 0.5 - cy).abs() * cos_a
+            cov = (half_t - dp).clamp(0.0, 1.0)
+            a = (cov * col_a_scale) as u32
+            if a > 0:
+                idx = (sy as u64) *% fb_w_u +% sx_u
+                if idx < fb_len:
+                    bg = fb[idx]
+                    inv_a = (256 as u32) -% a
+                    rb = (((col & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+                    g = (((col & 0x0000FF00) *% a) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+                    fb[idx] = (0xFF000000 as u32) | ((rb | g) >> 8)
+
+fn blit_copy_span_u32(mut dst: mut [u32], src: [u32]):
+    n = dst.len() as i32
+    simd loop x in (0 as i32)..n:
+        dst[x] = src[x]
+
+fn blit_blend_span_u32(mut dst: mut [u32], src: [u32]):
+    n = dst.len() as i32
+    simd loop x in (0 as i32)..n:
+        col = src[x]
+        ca = (col >> 24) & (0xFF as u32)
+        a = ca +% (ca >> 7)
+        bg = dst[x]
+        inv_a = (256 as u32) -% a
+        rb = (((col & 0x00FF00FF) *% a) +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+        g = (((col & 0x0000FF00) *% a) +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+        dst[x] = (0xFF000000 as u32) | ((rb | g) >> 8)
+
+fn raster_blit_fb(
+    mut fb: mut [u32],
+    fb_w: i32,
+    dx0: i32,
+    dy0: i32,
+    dx1: i32,
+    dy1: i32,
+    blits: Table[BlitCmd],
+    images: [UiImage],
+    win_scale: f32,
+    row: RowId[BlitCmd],
+):
+    vx0 = max(blits.vx0[row], dx0)
+    vy0 = max(blits.vy0[row], dy0)
+    vx1 = min(blits.vx1[row], dx1)
+    vy1 = min(blits.vy1[row], dy1)
+    if vx1 <= vx0 || vy1 <= vy0:
+        return
+    img_id = blits.img_id[row]
+    if img_id < 0 || (img_id as u64) >= images.len():
+        return
+    src_w = blits.src_w[row]
+    src_h = blits.src_h[row]
+    if src_w <= 0 || src_h <= 0:
+        return
+    ox = (blits.x[row] * win_scale) as i32
+    oy = (blits.y[row] * win_scale) as i32
+    if vx0 < ox || vx1 > ox +% src_w:
+        return
+    is_opaque = blits.opaque[row] != 0
+    src_pixels = images[img_id as u64].pixels[..]
+    span_u = (vx1 -% vx0) as u64
+    fb_w_u = fb_w as u64
+    src_w_u = src_w as u64
+    sx_off = (vx0 -% ox) as u64
+    fb_len = fb.len()
+    pix_len = src_pixels.len()
+    loop sy in vy0..vy1:
+        ry = sy -% oy
+        if ry < 0 || ry >= src_h:
+            continue
+        dst_base = (sy as u64) *% fb_w_u +% (vx0 as u64)
+        src_base = (ry as u64) *% src_w_u +% sx_off
+        if dst_base +% span_u <= fb_len && src_base +% span_u <= pix_len:
+            if is_opaque:
+                blit_copy_span_u32(fb[dst_base..(dst_base +% span_u)], src_pixels[src_base..(src_base +% span_u)])
+            else:
+                blit_blend_span_u32(fb[dst_base..(dst_base +% span_u)], src_pixels[src_base..(src_base +% span_u)])
+
 fn raster_text_fb(
     mut fb: mut [u32],
     fb_w: i32,
@@ -1323,6 +1563,9 @@ fn RenderCache.render_buffer(
     mut circles: Table[CircleCmd],
     mut tris: Table[TriCmd],
     mut lines: Table[LineCmd],
+    mut curves: Table[CurveCmd],
+    mut blits: Table[BlitCmd],
+    images: [UiImage],
     mut texts: Table[TextRunCmd],
     text_arena: str,
     draw_cmds: [u32],
@@ -1364,6 +1607,8 @@ fn RenderCache.render_buffer(
     prep_circles_simd(circles, s, fb_w, fb_h)
     prep_tris_simd(tris, s, fb_w, fb_h)
     prep_lines_simd(lines, s, fb_w, fb_h)
+    prep_curves_simd(curves, s, fb_w, fb_h)
+    prep_blits_simd(blits, s, fb_w, fb_h)
     if has_font:
         prep_texts_simd(texts, s, fb_w, fb_h)
 
@@ -1485,6 +1730,37 @@ fn RenderCache.render_buffer(
             h = (h ^ x0_q ^ (y0_q << 16) ^ (y0_q >> 16)) *% HASH_PRIME
             h = (h ^ x1_q ^ (y1_q << 16) ^ (y1_q >> 16)) *% HASH_PRIME
             h = (h ^ t_q) *% HASH_PRIME
+        else if kind == CMD_CURVE:
+            r = curves.row_assert(idx_u)
+            vx0 = curves.vx0[r]
+            vy0 = curves.vy0[r]
+            vx1 = curves.vx1[r]
+            vy1 = curves.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0:
+                continue
+            x0_q = (curves.x0[r] * 16.0) as i32 as u32
+            y0_q = (curves.y0[r] * 16.0) as i32 as u32
+            x1_q = (curves.x1[r] * 16.0) as i32 as u32
+            y1_q = (curves.y1[r] * 16.0) as i32 as u32
+            c_q = (curves.curve[r] * 1024.0) as i32 as u32
+            t_q = (curves.thickness[r] * 16.0) as i32 as u32
+            h = (h ^ curves.color[r]) *% HASH_PRIME
+            h = (h ^ x0_q ^ (y0_q << 16) ^ (y0_q >> 16)) *% HASH_PRIME
+            h = (h ^ x1_q ^ (y1_q << 16) ^ (y1_q >> 16)) *% HASH_PRIME
+            h = (h ^ c_q ^ (t_q << 16)) *% HASH_PRIME
+        else if kind == CMD_BLIT:
+            r = blits.row_assert(idx_u)
+            vx0 = blits.vx0[r]
+            vy0 = blits.vy0[r]
+            vx1 = blits.vx1[r]
+            vy1 = blits.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0:
+                continue
+            x_q = (blits.x[r] * 16.0) as i32 as u32
+            y_q = (blits.y[r] * 16.0) as i32 as u32
+            h = (h ^ ((blits.img_id[r] as u32) ^ (blits.gen[r] << 12)) ^ (blits.opaque[r] as u32)) *% HASH_PRIME
+            h = (h ^ x_q ^ (y_q << 16) ^ (y_q >> 16)) *% HASH_PRIME
+            h = (h ^ (blits.src_w[r] as u32) ^ ((blits.src_h[r] as u32) << 16)) *% HASH_PRIME
         else:
             r = texts.row_assert(idx_u)
             vx0 = texts.vx0[r]
@@ -1713,6 +1989,42 @@ fn RenderCache.render_buffer(
                 dy1 = dr.y +% dr.h
                 if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
                     raster_line_fb(fb, fb_w, dx0, dy0, dx1, dy1, lines, s, r)
+                di = di +% 1
+        else if kind == CMD_CURVE:
+            r = curves.row_assert(idx_u)
+            vx0 = curves.vx0[r]
+            vy0 = curves.vy0[r]
+            vx1 = curves.vx1[r]
+            vy1 = curves.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                continue
+            di = 0
+            loop di < dr_slice.len():
+                dr = dr_slice[di]
+                dx0 = dr.x
+                dy0 = dr.y
+                dx1 = dr.x +% dr.w
+                dy1 = dr.y +% dr.h
+                if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                    raster_curve_fb(fb, fb_w, dx0, dy0, dx1, dy1, curves, s, r)
+                di = di +% 1
+        else if kind == CMD_BLIT:
+            r = blits.row_assert(idx_u)
+            vx0 = blits.vx0[r]
+            vy0 = blits.vy0[r]
+            vx1 = blits.vx1[r]
+            vy1 = blits.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                continue
+            di = 0
+            loop di < dr_slice.len():
+                dr = dr_slice[di]
+                dx0 = dr.x
+                dy0 = dr.y
+                dx1 = dr.x +% dr.w
+                dy1 = dr.y +% dr.h
+                if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                    raster_blit_fb(fb, fb_w, dx0, dy0, dx1, dy1, blits, images, s, r)
                 di = di +% 1
         else:
             r = tris.row_assert(idx_u)

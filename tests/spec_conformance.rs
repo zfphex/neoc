@@ -1730,7 +1730,7 @@ fn phase7_expanded_spec_negative_diagnostics_02_to_09() {
         "items.hooks.drop",
     );
     expect_error_rule(
-        "@scope_exit(missing_exit)\nstruct Guard:\n    id: i32\nfn main():\n    return\n",
+        "struct Guard:\n    id: i32\n@with(missing_exit)\nfn enter(mut g: Guard):\n    _ = g\nfn main():\n    return\n",
         "items.hooks.scope",
     );
 
@@ -5237,7 +5237,6 @@ fn main() -> i32:
 #[test]
 fn test_multiline_dot_chaining() {
     let src = r#"
-@scope_exit(end_box)
 struct Box:
     acc: i32 = 0
 
@@ -5251,6 +5250,7 @@ fn add(mut b: Box, n: i32) -> i32:
     b.acc += n * scale + bias
     return b.acc
 
+@with(end_box)
 fn open(mut b: Box):
     set:
         pad: i32 = 0
@@ -6495,7 +6495,6 @@ fn main() -> i32:
 #[test]
 fn test_requires_with_contract() {
     let ok_src = r#"
-@scope_exit(pop)
 struct Ctx:
     depth: i32
 
@@ -6510,13 +6509,13 @@ fn pop_special(mut c: Ctx) -> i32:
     c.depth -= 1
     return 99
 
-@with
+@with(pop)
 fn push_box(mut c: Ctx) -> i32:
     set ..Props as p
     c.depth += 1
     return p.w
 
-@with
+@with(pop)
 fn push_wrapped(mut c: Ctx) -> i32:
     return c.push_box()
 
@@ -6538,14 +6537,13 @@ fn main() -> i32:
     assert_eq!(run_jit_i32(ok_src, CompileOptions::default()).unwrap(), 0);
 
     let bad_standalone = r#"
-@scope_exit(pop)
 struct Ctx:
     depth: i32
 
 fn pop(mut c: Ctx):
     c.depth -= 1
 
-@with
+@with(pop)
 fn push_box(mut c: Ctx) -> i32:
     c.depth += 1
     return c.depth
@@ -6564,7 +6562,6 @@ fn main() -> i32:
     );
 
     let bad_arg = r#"
-@scope_exit(pop)
 struct Ctx:
     depth: i32
 
@@ -6574,7 +6571,7 @@ struct Props:
 fn pop(mut c: Ctx):
     c.depth -= 1
 
-@with
+@with(pop)
 fn push_box(mut c: Ctx) -> i32:
     set ..Props as p
     c.depth += 1
@@ -7660,9 +7657,9 @@ fn main() -> i32:
         "items.fn.main",
     );
 
-    // 5. `@scope_exit` signature validation.
+    // 5. `@with(exit_fn)` signature validation.
     expect_error_rule(
-        "@scope_exit(bad_exit)\nstruct Sc:\n    x: i32\nfn bad_exit(x: Sc):\n    _ = x\nfn main():\n    return\n",
+        "struct Sc:\n    x: i32\nfn bad_exit(x: Sc):\n    _ = x\n@with(bad_exit)\nfn enter(mut s: Sc):\n    _ = s\nfn main():\n    return\n",
         "items.hooks.scope",
     );
 
@@ -8153,10 +8150,10 @@ fn main() -> i32:
 #[test]
 fn test_with_expression_and_scope_exit_returns() {
     let src = r#"
-@scope_exit(counter_exit)
 struct Counter:
     value: i32 = 0
 
+@with(counter_exit)
 fn Counter.enter(mut c: Counter):
     c.value += 1
 
@@ -8164,11 +8161,11 @@ fn counter_exit(mut c: Counter) -> i32:
     c.value += 10
     return c.value
 
-@scope_exit(pair_exit)
 struct PairScope:
     a: i32 = 0
     b: i32 = 0
 
+@with(pair_exit)
 fn PairScope.enter(mut p: PairScope):
     p.a += 1
 
@@ -8185,10 +8182,10 @@ fn token_drop(mut t: DropToken):
         mut s = slice_from_raw_parts_mut(t.counter, 1)
         s[0] = s[0] + 1
 
-@scope_exit(drop_scope_exit)
 struct DropScope:
     counter: Ptr[i32]
 
+@with(drop_scope_exit)
 fn DropScope.enter(mut s: DropScope):
     return
 

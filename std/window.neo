@@ -337,6 +337,12 @@ fn is_key_pressed(win: Window, key: KeyCode) -> bool:
     if win.handle == (0 as Ptr[u8]):
         return false
     unsafe:
+        return neowin_key_state(win.handle, key as i32, 3) != 0
+
+fn is_key_repeated(win: Window, key: KeyCode) -> bool:
+    if win.handle == (0 as Ptr[u8]):
+        return false
+    unsafe:
         return neowin_key_state(win.handle, key as i32, 1) != 0
 
 fn is_key_released(win: Window, key: KeyCode) -> bool:

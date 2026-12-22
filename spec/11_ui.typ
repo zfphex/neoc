@@ -3,7 +3,7 @@
 = User Interface (`std.ui`) #status("v2")
 
 This chapter specifies Neolang's single-pass immediate-mode user interface library (`std/ui.neo`),
-built with pure Neolang language features (`@scope_exit`, `with` blocks, `set` style builders,
+built with pure Neolang language features (`@with`, `with` blocks, `set` style builders,
 `Table[T]` SoA command tables, and SIMD tile rasterization) with zero widget IDs, zero retained
 layout trees, and zero UI-specific compiler intrinsics.
 
@@ -14,9 +14,9 @@ layout trees, and zero UI-specific compiler intrinsics.
   - No widget IDs or cross-frame widget tables are retained.
   - Every container (`with ui.flow_down()...:`, `flow_right`, `flow_up`, `flow_left`, `box`,
     `place_*`, `scroll`, `scroll_x`, `clipped`) pushes a lightweight `Frame` onto a
-    fixed-depth stack and pops it via `@scope_exit(ui_pop) -> State`, backpatching container
+    fixed-depth stack and pops it via `@with(ui_pop) -> State`, backpatching container
     background bounds on scope exit. Because `with` is an expression that yields its
-    `@scope_exit` return value, callers can capture container interaction state directly
+    `@with` exit-hook return value, callers can capture container interaction state directly
     (`st = with ui.flow_right()...: ...; if st.clicked:`). Custom multi-frame
     `@with` container widgets call `ui.group_frames(start_depth)` so `ui_pop` pops
     all frames pushed by the widget in LIFO order and returns the outermost frame's `State`.

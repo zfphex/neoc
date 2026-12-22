@@ -119,7 +119,7 @@ WithItem :
   block desugars strictly into nested `with` blocks (`with item1: with item2: ...`):
   - Items are acquired left-to-right, and an `as alias` introduced by an earlier item is
     in scope for subsequent items in the same `with` header.
-  - Cleanup hooks (`@scope_exit`) and lexical borrows release in strict LIFO (reverse)
+  - Cleanup hooks (`@with(fn_name)`) and lexical borrows release in strict LIFO (reverse)
     order on block exit, including if acquiring a later item exits early (e.g., via
     `?` / `or`). Standard aliasing rules (`mem.borrow.aliasing`) apply across all
     items.
@@ -133,9 +133,8 @@ WithItem :
      block.
   2. *Scoped Container / RAII Guard (call expression):* When `Expr` is a scoped container
      call (`Region.checkpoint()`, `RingTx.write_slice(...)`, `RingRx.read_slice(...)`,
-     `TripleWriter.back()`, `TripleReader.front()`), a call on a receiver `r` whose type
-     is annotated with `@scope_exit(fn_name)`, or a call to a `@with` / `@with(fn_name)` function,
-     entering the block evaluates `Expr` (binding its return value to `alias` if
+     `TripleWriter.back()`, `TripleReader.front()`) or a call to a `@with` / `@with(fn_name)`
+     function, entering the block evaluates `Expr` (binding its return value to `alias` if
      `as alias` is present), executes the body, and unconditionally invokes its scope-exit
      cleanup on block exit. `mut` (before `Expr` or after `as`) is permitted only when the
      scoped call yields a mutable resource (`mut [T]`, `RingTx.write_slice`, or
@@ -143,10 +142,10 @@ WithItem :
   3. Any other expression in `with` is a compile-time error.
 
   A `with` block may also be used in expression position (e.g., `st = with ui.flow_right(): ...`):
-  - If the outermost `with` item invokes a `@scope_exit` hook with a non-`void` return
+  - If the outermost `with` item invokes a `@with(fn_name)` exit hook with a non-`void` return
     type `R`, the `with` expression evaluates to the value of type `R` returned by that
-    `@scope_exit` hook on normal scope exit (and `never` if the body diverges).
-  - Otherwise (lexical borrow blocks or `void` `@scope_exit` hooks), the `with` expression
+    exit hook on normal scope exit (and `never` if the body diverges).
+  - Otherwise (lexical borrow blocks or `void` exit hooks), the `with` expression
     evaluates to the value of the final expression in its body (computed before cleanups
     and borrow releases run).
 ]
@@ -389,7 +388,7 @@ DivergeStmt :
   Given an expression `e` of type `Result[T, E]` or `Option[T]`:
   - *Direct propagation (`e?`):*
     - When `e: Result[T, E]` in a function returning `Result[U, E]`, evaluates to `v: T` on
-      `Ok(v)`, or runs all active `defer`, `Drop`, and `@scope_exit` cleanups in
+      `Ok(v)`, or runs all active `defer`, `Drop`, and `@with` cleanups in
       LIFO order and returns `Err(err)` on `Err(err)`.
     - When `e: Option[T]` in a function returning `Option[U]`, evaluates to `v: T` on
       `Some(v)`, or runs LIFO cleanups and returns `None` on `None`.

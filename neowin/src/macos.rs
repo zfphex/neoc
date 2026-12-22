@@ -106,6 +106,7 @@ unsafe extern "C" {
         intent: i32,
     ) -> *mut c_void;
     fn CGImageRelease(image: *mut c_void);
+    fn CGEventSourceKeyState(state_id: i32, key: u16) -> Bool;
 }
 
 #[link(name = "CoreVideo", kind = "framework")]
@@ -387,25 +388,45 @@ fn sync_mac_modifiers(s: &SharedState, mods: usize) {
     }
 }
 
+pub(crate) fn sync_cmd_held_keys(s: &SharedState) {
+    for w in 0..2 {
+        let mut bits = s.cmd_held_kc[w].load(Ordering::Relaxed);
+        while bits != 0 {
+            let tz = bits.trailing_zeros() as usize;
+            let bit = 1u64 << tz;
+            let kc = (w * 64 + tz) as u16;
+            if unsafe { CGEventSourceKeyState(0, kc) } == 0 {
+                s.cmd_held_kc[w].fetch_and(!bit, Ordering::Relaxed);
+                let vk = mac_keycode_to_vk(kc);
+                if vk >= 0 {
+                    s.set_key(vk, false);
+                }
+            }
+            bits &= bits - 1;
+        }
+    }
+}
+
 extern "C" fn on_perform_key_equivalent(this: Id, _cmd: Sel, ev: Id) -> Bool {
     unsafe {
         let mods = msg0_usize(ev, sel(b"modifierFlags\0"));
         if (mods & ((1 << 18) | (1 << 20))) == 0 {
             return 0;
         }
-        let vk = mac_keycode_to_vk(msg0_u16(ev, sel(b"keyCode\0")));
+        let kc = msg0_u16(ev, sel(b"keyCode\0"));
+        let vk = mac_keycode_to_vk(kc);
         if vk < 0 {
             return 0;
         }
         if let Some(s) = view_shared(this) {
             sync_mac_modifiers(s, mods);
             s.set_key(vk, true);
-            // AppKit does not send keyUp: for Command-modified keys; release key_down
-            // immediately while keeping key_pressed set for this frame.
-            if (mods & (1 << 20)) != 0 {
-                let word = (vk >> 6) as usize;
-                let bit = 1u64 << (vk & 63);
-                s.key_down[word].fetch_and(!bit, Ordering::Relaxed);
+            // AppKit does not send keyUp: for Command-modified keys; track hardware
+            // keycode so sync_cmd_held_keys releases key_down as soon as the key is lifted.
+            if (mods & (1 << 20)) != 0 && kc < 128 {
+                let word = (kc >> 6) as usize;
+                let bit = 1u64 << (kc & 63);
+                s.cmd_held_kc[word].fetch_or(bit, Ordering::Relaxed);
             }
             return 1;
         }

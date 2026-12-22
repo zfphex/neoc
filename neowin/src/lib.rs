@@ -255,6 +255,8 @@ pub(crate) struct SharedState {
     pub key_down: [AtomicU64; 4],
     pub key_pressed: [AtomicU64; 4],
     pub key_released: [AtomicU64; 4],
+    #[cfg(target_os = "macos")]
+    pub cmd_held_kc: [AtomicU64; 2],
     pub event_seq: AtomicU32,
 }
 
@@ -297,6 +299,8 @@ impl SharedState {
                 AtomicU64::new(0),
                 AtomicU64::new(0),
             ],
+            #[cfg(target_os = "macos")]
+            cmd_held_kc: [AtomicU64::new(0), AtomicU64::new(0)],
             event_seq: AtomicU32::new(0),
         }
     }
@@ -483,6 +487,7 @@ pub struct Window {
     key_down: [u64; 4],
     key_pressed: [u64; 4],
     key_released: [u64; 4],
+    key_just_pressed: [u64; 4],
     pressed_list: Vec<i32>,
     typed_chars: Vec<u32>,
     scroll_events: Vec<ScrollEvent>,
@@ -523,6 +528,7 @@ impl Window {
             key_down: [0; 4],
             key_pressed: [0; 4],
             key_released: [0; 4],
+            key_just_pressed: [0; 4],
             pressed_list: Vec::new(),
             typed_chars: Vec::new(),
             scroll_events: Vec::new(),
@@ -604,12 +610,18 @@ impl Window {
             | (i32::from(!self.dropped_files.is_empty()) << 1)
             | (((drop_mods & 0x7) as i32) << 2);
 
+        #[cfg(target_os = "macos")]
+        platform::sync_cmd_held_keys(shared);
+
         self.pressed_list.clear();
         for i in 0..4 {
+            let prev_down = self.key_down[i];
             self.key_down[i] = shared.key_down[i].load(Ordering::Relaxed);
             let p = shared.key_pressed[i].swap(0, Ordering::Relaxed);
+            let r = shared.key_released[i].swap(0, Ordering::Relaxed);
             self.key_pressed[i] = p;
-            self.key_released[i] = shared.key_released[i].swap(0, Ordering::Relaxed);
+            self.key_released[i] = r;
+            self.key_just_pressed[i] = p & (!prev_down | r);
             let mut bits = p;
             while bits != 0 {
                 let tz = bits.trailing_zeros() as i32;
@@ -685,7 +697,8 @@ impl Window {
         let table = match kind {
             0 => &self.key_down,
             1 => &self.key_pressed,
-            _ => &self.key_released,
+            2 => &self.key_released,
+            _ => &self.key_just_pressed,
         };
         (table[word] & bit) != 0
     }

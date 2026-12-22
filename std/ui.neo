@@ -502,6 +502,8 @@ struct Frame:
     c_start: u32 = 0
     t_start: u32 = 0
     l_start: u32 = 0
+    cv_start: u32 = 0
+    b_start: u32 = 0
     g_start: u32 = 0
     flow: FlowDirection = FlowDirection.Down
     x: i32 = 0
@@ -561,7 +563,6 @@ struct Anim:
 # ------------------------------------------------------------------------------
 
 @drop(ui_destroy)
-@scope_exit(ui_pop)
 struct Ui:
     window: Window
     cache: RenderCache
@@ -570,6 +571,9 @@ struct Ui:
     circles: Table[CircleCmd]
     tris: Table[TriCmd]
     lines: Table[LineCmd]
+    curves: Table[CurveCmd]
+    blits: Table[BlitCmd]
+    images: Vec[UiImage]
     texts: Table[TextRunCmd]
     text_arena: String
     wrap_lines: Vec[TextLine]
@@ -687,6 +691,9 @@ fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         circles: Table[CircleCmd](cap: 64),
         tris: Table[TriCmd](cap: 64),
         lines: Table[LineCmd](cap: 256),
+        curves: Table[CurveCmd](cap: 32),
+        blits: Table[BlitCmd](cap: 16),
+        images: Vec[UiImage](),
         texts: Table[TextRunCmd](cap: 256),
         text_arena: String.from(""),
         wrap_lines: Vec[TextLine](),
@@ -844,6 +851,8 @@ fn Ui.begin_raw(
     ui.circles.clear()
     ui.tris.clear()
     ui.lines.clear()
+    ui.curves.clear()
+    ui.blits.clear()
     ui.texts.clear()
     ui.text_arena.clear()
     ui.draw_cmds.clear()
@@ -1123,6 +1132,38 @@ fn push_line(mut ui: Ui, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32, col
     )
     emit_draw_cmd(ui, (CMD_LINE << CMD_TAG_SHIFT) | l_idx, z)
 
+fn push_curve(
+    mut ui: Ui,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    curve: f32,
+    thickness: f32,
+    color: u32,
+):
+    if color_alpha(color) == 0 || thickness <= 0.0:
+        return
+    z = current_depth(ui)
+    c = current_clip(ui)
+    cv_idx = ui.curves.push(
+        CurveCmd(
+            x0: x0,
+            y0: y0,
+            x1: x1,
+            y1: y1,
+            curve: curve,
+            thickness: thickness,
+            clip_x0: c.x0,
+            clip_y0: c.y0,
+            clip_x1: -c.nx1,
+            clip_y1: -c.ny1,
+            color: color,
+            ..default
+        )
+    )
+    emit_draw_cmd(ui, (CMD_CURVE << CMD_TAG_SHIFT) | cv_idx, z)
+
 fn push_text_px_wh(
     mut ui: Ui,
     tx: f32,
@@ -1290,6 +1331,109 @@ fn Ui.paint_line(mut ui: Ui, x0: f32, y0: f32, x1: f32, y1: f32, thickness: f32,
     if d2 <= 0.0001 || thickness <= 0.0:
         return
     push_line(ui, x0, y0, x1, y1, thickness, color)
+
+fn Ui.paint_curve(
+    mut ui: Ui,
+    x0: f32,
+    y0: f32,
+    x1: f32,
+    y1: f32,
+    curve: f32,
+    thickness: f32,
+    color: u32,
+):
+    if thickness <= 0.0 || (x1 - x0).abs() <= 0.0001:
+        return
+    push_curve(ui, x0, y0, x1, y1, curve, thickness, color)
+
+fn Ui.image_alloc(mut ui: Ui) -> i32:
+    id = ui.images.len() as i32
+    ui.images.push(UiImage(w: 0, h: 0, gen: 0, pixels: Vec[u32]()))
+    return id
+
+fn Ui.image_pixels(mut ui: Ui, img_id: i32, w: i32, h: i32) -> mut [u32] from ui:
+    if img_id < 0 || (img_id as u64) >= ui.images.len() || w <= 0 || h <= 0:
+        unsafe:
+            return slice_from_raw_parts_mut(0 as Ptr[u32], 0)
+    need = (w as u64) * (h as u64)
+    iu = img_id as u64
+    mut ptr: Ptr[u32] = 0 as Ptr[u32]
+    with mut ui.images.as_mut_slice() as imgs:
+        if imgs[iu].pixels.len() < need:
+            imgs[iu].pixels.resize(need, 0)
+        imgs[iu].w = w
+        imgs[iu].h = h
+        imgs[iu].gen = imgs[iu].gen +% (1 as u32)
+        if imgs[iu].gen == 0:
+            imgs[iu].gen = 1
+        unsafe:
+            ptr = imgs[iu].pixels.as_ptr()
+    unsafe:
+        return slice_from_raw_parts_mut(ptr, need)
+
+fn Ui.paint_image(mut ui: Ui, x: f32, y: f32, img_id: i32, opaque: bool):
+    if img_id < 0 || (img_id as u64) >= ui.images.len():
+        return
+    iu = img_id as u64
+    w = ui.images[iu].w
+    h = ui.images[iu].h
+    if w <= 0 || h <= 0:
+        return
+    z = current_depth(ui)
+    c = current_clip(ui)
+    b_idx = ui.blits.push(
+        BlitCmd(
+            x: x,
+            y: y,
+            src_w: w,
+            src_h: h,
+            img_id: img_id,
+            opaque: select(opaque, 1 as u8, 0 as u8),
+            gen: ui.images[iu].gen,
+            clip_x0: c.x0,
+            clip_y0: c.y0,
+            clip_x1: -c.nx1,
+            clip_y1: -c.ny1,
+            ..default
+        )
+    )
+    emit_draw_cmd(ui, (CMD_BLIT << CMD_TAG_SHIFT) | b_idx, z)
+
+fn Ui.paint_image_clipped(
+    mut ui: Ui,
+    x: f32,
+    y: f32,
+    img_id: i32,
+    opaque: bool,
+    clip_x0: f32,
+    clip_x1: f32,
+):
+    if img_id < 0 || (img_id as u64) >= ui.images.len() || clip_x1 <= clip_x0:
+        return
+    iu = img_id as u64
+    w = ui.images[iu].w
+    h = ui.images[iu].h
+    if w <= 0 || h <= 0:
+        return
+    z = current_depth(ui)
+    c = current_clip(ui)
+    b_idx = ui.blits.push(
+        BlitCmd(
+            x: x,
+            y: y,
+            src_w: w,
+            src_h: h,
+            img_id: img_id,
+            opaque: select(opaque, 1 as u8, 0 as u8),
+            gen: ui.images[iu].gen,
+            clip_x0: max(c.x0, clip_x0),
+            clip_y0: c.y0,
+            clip_x1: min(-c.nx1, clip_x1),
+            clip_y1: -c.ny1,
+            ..default
+        )
+    )
+    emit_draw_cmd(ui, (CMD_BLIT << CMD_TAG_SHIFT) | b_idx, z)
 
 fn Ui.paint_polyline(mut ui: Ui, pts: [(f32, f32)], thickness: f32, color: u32):
     n = pts.len() as i32
@@ -1504,6 +1648,10 @@ fn Ui.is_key_down(ui: Ui, key: KeyCode) -> bool:
 @inline
 fn Ui.is_key_pressed(ui: Ui, key: KeyCode) -> bool:
     return ui.window.is_key_pressed(key)
+
+@inline
+fn Ui.is_key_repeated(ui: Ui, key: KeyCode) -> bool:
+    return ui.window.is_key_repeated(key)
 
 @inline
 fn Ui.wants_keyboard(ui: Ui) -> bool:
@@ -1758,6 +1906,8 @@ fn center_row_primitives(
     c_start: u32,
     t_start: u32,
     l_start: u32,
+    cv_start: u32,
+    b_start: u32,
     g_start: u32,
     fitted_h: f32,
 ):
@@ -1793,6 +1943,22 @@ fn center_row_primitives(
             dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
             ui.lines.y0[k] += dy
             ui.lines.y1[k] += dy
+    cv_end = ui.curves.len()
+    if cv_start < cv_end:
+        simd loop k in ui.curves.rows[cv_start..cv_end]:
+            miny = min(ui.curves.y0[k], ui.curves.y1[k])
+            maxy = max(ui.curves.y0[k], ui.curves.y1[k])
+            ch_h = maxy - miny
+            dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
+            ui.curves.y0[k] += dy
+            ui.curves.y1[k] += dy
+    b_end = ui.blits.len()
+    if b_start < b_end:
+        inv_s = 1.0 / (max(1, ui.win_scale) as f32)
+        simd loop k in ui.blits.rows[b_start..b_end]:
+            ch_h = (ui.blits.src_h[k] as f32) * inv_s
+            dy = select(ch_h > 0.0 && ch_h < fitted_h, (fitted_h - ch_h) * 0.5, 0.0)
+            ui.blits.y[k] += dy
     g_end = ui.texts.len()
     if g_start < g_end:
         simd loop k in ui.texts.rows[g_start..g_end]:
@@ -1867,6 +2033,8 @@ fn ui_pop_one(mut ui: Ui) -> (State, ScrollState):
             ui.frames[d].c_start,
             ui.frames[d].t_start,
             ui.frames[d].l_start,
+            ui.frames[d].cv_start,
+            ui.frames[d].b_start,
             ui.frames[d].g_start,
             fitted_h as f32,
         )
@@ -2041,6 +2209,8 @@ fn push_container_scroll(
         c_start: ui.circles.len(),
         t_start: ui.tris.len(),
         l_start: ui.lines.len(),
+        cv_start: ui.curves.len(),
+        b_start: ui.blits.len(),
         g_start: ui.texts.len(),
         flow: flow,
         x: rx,
@@ -2078,52 +2248,52 @@ fn push_container_scroll(
     )
     ui.depth += 1
 
-@with
+@with(ui_pop)
 fn Ui.box(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Overlay, style, true)
 
-@with
+@with(ui_pop)
 fn Ui.flow_down(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Down, style, true)
 
-@with
+@with(ui_pop)
 fn Ui.flow_right(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Right, style, true)
 
-@with
+@with(ui_pop)
 fn Ui.flow_up(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Up, style, true)
 
-@with
+@with(ui_pop)
 fn Ui.flow_left(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Left, style, true)
 
-@with
+@with(ui_pop)
 fn Ui.place_down(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Down, style, false)
 
-@with
+@with(ui_pop)
 fn Ui.place_right(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Right, style, false)
 
-@with
+@with(ui_pop)
 fn Ui.place_up(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Up, style, false)
 
-@with
+@with(ui_pop)
 fn Ui.place_left(mut ui: Ui):
     set ..FlowStyle as style
     push_container(ui, FlowDirection.Left, style, false)
 
-@with
+@with(ui_pop)
 fn Ui.clipped(mut ui: Ui, r: Rect):
     p_clip = current_clip(ui)
     clip = Box4.from_rect(r.x as f32, r.y as f32, r.w as f32, r.h as f32).intersect(p_clip)
@@ -3012,7 +3182,7 @@ fn Ui.text_input(
                         ui.ti_anchor = new_pos
                         changed = true
 
-            if ui.window.is_key_pressed(KeyCode.Left):
+            if ui.window.is_key_repeated(KeyCode.Left):
                 if !shift && ui.ti_caret != ui.ti_anchor:
                     ui.ti_caret = min(ui.ti_caret, ui.ti_anchor)
                     ui.ti_anchor = ui.ti_caret
@@ -3022,7 +3192,7 @@ fn Ui.text_input(
                     if !shift:
                         ui.ti_anchor = ui.ti_caret
 
-            if ui.window.is_key_pressed(KeyCode.Right):
+            if ui.window.is_key_repeated(KeyCode.Right):
                 if !shift && ui.ti_caret != ui.ti_anchor:
                     ui.ti_caret = max(ui.ti_caret, ui.ti_anchor)
                     ui.ti_anchor = ui.ti_caret
@@ -3042,7 +3212,7 @@ fn Ui.text_input(
                 if !shift:
                     ui.ti_anchor = buf.len()
 
-            if ui.window.is_key_pressed(KeyCode.Backspace):
+            if ui.window.is_key_repeated(KeyCode.Backspace):
                 mut d_lo = min(ui.ti_caret, ui.ti_anchor)
                 mut d_hi = max(ui.ti_caret, ui.ti_anchor)
                 if d_lo == d_hi && ui.ti_caret > 0:
@@ -3055,7 +3225,7 @@ fn Ui.text_input(
                     ui.ti_anchor = d_lo
                     changed = true
 
-            if ui.window.is_key_pressed(KeyCode.Delete):
+            if ui.window.is_key_repeated(KeyCode.Delete):
                 mut d_lo = min(ui.ti_caret, ui.ti_anchor)
                 mut d_hi = max(ui.ti_caret, ui.ti_anchor)
                 if d_lo == d_hi && ui.ti_caret < buf.len():
@@ -3222,6 +3392,9 @@ fn Ui.render_to_buffer(
         ui.circles,
         ui.tris,
         ui.lines,
+        ui.curves,
+        ui.blits,
+        ui.images,
         ui.texts,
         ui.text_arena.as_str(),
         ui.draw_cmds,

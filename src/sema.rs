@@ -2,7 +2,7 @@
 //! - Pass 1 (`ProgramIndex`): immutable `TypeMeta` table, struct layouts (default reordered,
 //!   `@repr(c)`, `@simd`), `enum` (implicit-tag & explicit-discriminant), `flags` bitmasks,
 //!   `const` eval, `Table[T]` <=64 column flattening, `view` definitions, `set` param headers,
-//!   `@drop`/`@scope_exit`/`@profile` hooks, and O(1) symbol maps.
+//!   `@drop`/`@with`/`@profile` hooks, and O(1) symbol maps.
 //! - Pass 1.5 (`check_body`): type checking, UFCS, `set` chains, `match` exhaustiveness,
 //!   affine ownership & drop flags, lexical borrow + `from` origin checking, `sys` masks,
 //!   `parallel:` hazard checks, and `sandbox`/`native` profile enforcement.
@@ -193,7 +193,6 @@ pub struct StructMeta {
     pub simd_lane: Option<TypeId>,
     pub simd_lanes: u8,
     pub drop_fn: Option<FnId>,
-    pub scope_exit_fn: Option<FnId>,
     pub ops: Vec<StructOpBinding>,
 }
 
@@ -1324,7 +1323,6 @@ impl ProgramIndex {
                             simd_lane: None,
                             simd_lanes: 0,
                             drop_fn: None,
-                            scope_exit_fn: None,
                             ops: Vec::new(),
                         }),
                     });
@@ -2049,7 +2047,7 @@ impl ProgramIndex {
             }
         }
 
-        // Sub-pass 1e: Wire `@drop(fn_name)` and `@scope_exit(fn_name)` hooks on structs.
+        // Sub-pass 1e: Wire `@drop(fn_name)` hooks on structs.
         for item in items {
             if let TopItem::Struct(s) = item {
                 let tid = self
@@ -2077,30 +2075,6 @@ impl ProgramIndex {
                             s.span,
                             "items.hooks.drop",
                             "@drop target function not found",
-                        );
-                    }
-                }
-                if let Some(exit_sym) = find_attr_ident(&s.attrs, &self.interner, "scope_exit") {
-                    if let Some(fid) = self.resolve_fn_in_file(s.span.file, exit_sym) {
-                        let sig = &self.fns[fid.0 as usize];
-                        let ok = (sig.params.len() == 1 || sig.params.len() == 2)
-                            && sig.params[0].mode == ParamMode::Mut
-                            && sig.params[0].ty == tid;
-                        if !ok {
-                            diags.error(
-                                s.span,
-                                "items.hooks.scope",
-                                "@scope_exit function must have signature `fn(mut x: T) -> R` or `fn(mut x: T, s: S) -> R`",
-                            );
-                        } else if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
-                            sm.scope_exit_fn = Some(fid);
-                            self.fns[fid.0 as usize].allow_unused = true;
-                        }
-                    } else {
-                        diags.error(
-                            s.span,
-                            "items.hooks.scope",
-                            "@scope_exit target function not found",
                         );
                     }
                 }
@@ -9849,13 +9823,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         _ => None,
                     },
                 };
-                if let Some(recv) = recv_opt {
-                    let rty = self.out.expr_types[recv.0 as usize];
-                    let struct_exit_opt = match &self.tmeta(rty).kind {
-                        TypeKind::Struct(sm) => sm.scope_exit_fn,
-                        _ => None,
-                    };
-                    if let Some(exit_fn) = fn_exit_opt.or(struct_exit_opt) {
+                if let Some(_recv) = recv_opt {
+                    if let Some(exit_fn) = fn_exit_opt {
                         is_valid_scoped = true;
                         let exit_ret = self.index.fns[exit_fn.0 as usize].ret_ty;
                         if exit_ret != TypeId::VOID {
@@ -9868,7 +9837,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.diags.error(
                     span,
                     "stmt.with.modes",
-                    "`with` requires a borrowable place or a scoped container / `@scope_exit` call",
+                    "`with` requires a borrowable place or a `@with` scoped container call",
                 );
             }
             if let ResolvedCall::RegionMethod {
