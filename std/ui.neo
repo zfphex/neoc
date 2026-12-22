@@ -3539,17 +3539,20 @@ fn Ui.dump_png(mut ui: Ui, path: str) -> bool:
     return write_argb_png(path, buf[..], fb_w, fb_h)
 
 fn Ui.wait(mut ui: Ui):
-    set timeout_ms: i32 = -1
+    set:
+        vsync: bool = false
+        timeout_ms: i32 = -1
     if ui.window.handle == (0 as Ptr[u8]) || !ui.window.is_open():
         return
     if ui.frame_begun:
         ui.skip_frame()
-    if ui.animating && ui.vsync:
-        ui.window.wait_for_vsync()
-    else if timeout_ms >= 0 && !ui.prev_had_action:
-        ui.window.wait_for_event_timeout(timeout_ms)
-    else if ui.consec_renders >= 2 && ui.vsync:
+    if vsync:
+        ui.animating = true
+    if (ui.animating || (ui.consec_renders >= 2 && timeout_ms < 0)) && ui.vsync:
         ui.window.wait_for_vsync()
     else if !ui.prev_had_action:
-        ui.window.wait_for_event()
+        if timeout_ms >= 0:
+            ui.window.wait_for_event_timeout(timeout_ms)
+        else:
+            ui.window.wait_for_event()
     begin_frame_from_window(ui)
