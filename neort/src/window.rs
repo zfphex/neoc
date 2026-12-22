@@ -4,7 +4,7 @@
 
 #[cfg(feature = "window")]
 mod imp {
-    use neowin::{DropPath, FrameState, Rect, ScrollEvent, Window};
+    use neowin::{DropPath, FrameState, Rect, ScrollEvent, Window, WindowWaker};
 
     #[inline(always)]
     fn as_win<'a>(handle: *mut u8) -> Option<&'a mut Window> {
@@ -178,6 +178,26 @@ mod imp {
                     w.wait_for_event(timeout_ms);
                 }
             }
+        }
+
+        fn neowin_waker_create(handle: *mut u8) -> *mut u8 {
+            as_win(handle).map_or(std::ptr::null_mut(), |w| w.waker().into_raw())
+        }
+
+        fn neowin_waker_clone(waker: *mut u8) -> *mut u8 {
+            unsafe { WindowWaker::clone_raw(waker) }
+        }
+
+        fn neowin_waker_wake(waker: *mut u8) {
+            unsafe { WindowWaker::wake_raw(waker) }
+        }
+
+        fn neowin_waker_wake_fn() -> *mut u8 {
+            neowin_waker_wake as *const () as *mut u8
+        }
+
+        fn neowin_waker_destroy(waker: *mut u8) {
+            unsafe { WindowWaker::drop_raw(waker) }
         }
 
         fn neowin_clock_us() -> i64 {

@@ -8,6 +8,7 @@
 
 use std::cell::UnsafeCell;
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, AtomicUsize, Ordering};
+use std::sync::Arc;
 
 #[cfg(target_os = "windows")]
 mod windows;
@@ -688,6 +689,11 @@ impl Window {
     }
 
     #[inline]
+    pub fn waker(&self) -> WindowWaker {
+        WindowWaker { shared: self.inner.shared_arc() }
+    }
+
+    #[inline]
     pub fn key_state(&self, vk: i32, kind: i32) -> bool {
         if !(0..256).contains(&vk) {
             return false;
@@ -738,6 +744,49 @@ impl Window {
         self.inner.shared().open.store(false, Ordering::Relaxed);
         self.state.open = 0;
         self.inner.close();
+    }
+}
+
+/// Thread-safe handle that wakes a thread blocked in `Window::wait_for_event`.
+#[derive(Clone)]
+pub struct WindowWaker {
+    shared: Arc<SharedState>,
+}
+
+unsafe impl Send for WindowWaker {}
+unsafe impl Sync for WindowWaker {}
+
+impl WindowWaker {
+    #[inline]
+    pub fn wake(&self) {
+        self.shared.bump_event();
+    }
+
+    #[inline]
+    pub fn into_raw(self) -> *mut u8 {
+        Arc::into_raw(self.shared) as *mut u8
+    }
+
+    #[inline]
+    pub unsafe fn clone_raw(ptr: *mut u8) -> *mut u8 {
+        if !ptr.is_null() {
+            unsafe { Arc::increment_strong_count(ptr as *const SharedState) };
+        }
+        ptr
+    }
+
+    #[inline]
+    pub unsafe fn wake_raw(ptr: *mut u8) {
+        if !ptr.is_null() {
+            unsafe { (&*(ptr as *const SharedState)).bump_event() };
+        }
+    }
+
+    #[inline]
+    pub unsafe fn drop_raw(ptr: *mut u8) {
+        if !ptr.is_null() {
+            drop(unsafe { Arc::from_raw(ptr as *const SharedState) });
+        }
     }
 }
 

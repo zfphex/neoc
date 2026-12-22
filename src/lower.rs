@@ -15400,6 +15400,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         ValueId::NONE
                     }
+                    AtomicOp::RawPtr => ap,
+                    AtomicOp::WakeFn => {
+                        let r = self.ir.push_args(&[]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::CallRuntime {
+                                func: RuntimeFn::AtomicWake32Fn,
+                                args: r,
+                            },
+                        )
+                    }
                 }
             }
             ResolvedCall::RingBufferInit { elem_ty, .. } => {

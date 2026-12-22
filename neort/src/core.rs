@@ -1486,6 +1486,24 @@ pub extern "C" fn rt_atomic_notify_all_32(ptr: *mut u8) {
     }
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_wake_32(ptr: *mut u8) {
+    if ptr.is_null() {
+        return;
+    }
+    unsafe {
+        (*(ptr as *const NeoAtomic32))
+            .val
+            .fetch_add(1, Ordering::SeqCst);
+    }
+    rt_atomic_notify_one_32(ptr);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_wake_32_fn() -> *mut u8 {
+    rt_atomic_wake_32 as *const () as *mut u8
+}
+
 // --- Bounded Cache-Line-Padded SPSC RingBuffer[T] ---
 
 #[repr(align(128))]
@@ -2934,8 +2952,8 @@ pub extern "C" fn rt_par_for(
     let pool = ThreadPool::global();
     let workers = pool.num_workers() as i64;
 
-    // Fast path for tiny iteration counts: avoid synchronization overhead completely.
-    let min_grain = (align * 4).max(16);
+    // Only enforce a SIMD grain cutoff for `par simd loop` (align > 1); honor `par loop` for count >= 2.
+    let min_grain = if align > 1 { align * 4 } else { 1 };
     if count <= min_grain || max_c <= 1 || workers <= 1 {
         thunk(0, 0, count, env_ptr);
         return 1;

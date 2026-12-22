@@ -1777,6 +1777,8 @@ fn hover_from_resolved_call(
                     AtomicOp::Wait => "Blocks the calling thread while the atomic value equals `expected` (futex wait).",
                     AtomicOp::NotifyOne => "Wakes one thread blocked in `wait()` on this atomic.",
                     AtomicOp::NotifyAll => "Wakes all threads blocked in `wait()` on this atomic.",
+                    AtomicOp::RawPtr => "Returns the raw handle pointer of this atomic cell for native FFI wake callbacks.",
+                    AtomicOp::WakeFn => "Returns the C-ABI `extern \"C\" fn(*mut u8)` wake callback pointer for `Atomic[u32]`.",
                 },
                 ResolvedCall::RingBufferInit { .. } => {
                     "Allocates a bounded lock-free SPSC ring buffer of `cap` elements and returns its `(RingTx, RingRx)` pair."

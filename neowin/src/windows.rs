@@ -3,6 +3,7 @@
 use std::ffi::c_void;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicU32, Ordering};
+use std::sync::Arc;
 
 use crate::{pack_xy, Rect, ScrollEvent, ScrollPhase, SharedState};
 
@@ -797,7 +798,7 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam:
 
 pub(crate) struct PlatformWindow {
     hwnd: Hwnd,
-    shared: Box<SharedState>,
+    shared: Arc<SharedState>,
     gpu: bool,
     drop_registered: bool,
     mem_dc: Hdc,
@@ -924,7 +925,7 @@ extern "C" fn set_title_on_main(raw: *mut u8) {
 
 impl PlatformWindow {
     pub fn create(title: &str, width: i32, height: i32, gpu: bool) -> Self {
-        let shared = Box::new(SharedState::new(width, height, 1));
+        let shared = Arc::new(SharedState::new(width, height, 1));
         let ev = unsafe { CreateEventW(null_mut(), 0, 0, null()) };
         shared.present_event.store(ev as usize, Ordering::Release);
         let mut title_w: Vec<u16> = title.encode_utf16().collect();
@@ -966,6 +967,11 @@ impl PlatformWindow {
     #[inline]
     pub fn shared(&self) -> &SharedState {
         &self.shared
+    }
+
+    #[inline]
+    pub fn shared_arc(&self) -> Arc<SharedState> {
+        Arc::clone(&self.shared)
     }
 
     #[inline]

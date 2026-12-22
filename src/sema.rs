@@ -1073,6 +1073,8 @@ impl ProgramIndex {
                     AtomicOp::Wait => "fn Atomic[u32].wait(self, expected: u32)".to_string(),
                     AtomicOp::NotifyOne => "fn Atomic[u32].notify_one(self)".to_string(),
                     AtomicOp::NotifyAll => "fn Atomic[u32].notify_all(self)".to_string(),
+                    AtomicOp::RawPtr => format!("fn Atomic[{t}].raw_ptr(self) -> Ptr[u8]"),
+                    AtomicOp::WakeFn => "fn Atomic[u32].wake_fn(self) -> Ptr[u8]".to_string(),
                 })
             }
             ResolvedCall::RingBufferInit { elem_ty, .. } => {
@@ -5628,6 +5630,8 @@ pub enum AtomicOp {
     Wait,
     NotifyOne,
     NotifyAll,
+    RawPtr,
+    WakeFn,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17307,6 +17311,34 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
                             return TypeId::VOID;
+                        }
+                        "raw_ptr" => {
+                            let call = ResolvedCall::AtomicMethod {
+                                recv: base,
+                                elem_ty,
+                                op: AtomicOp::RawPtr,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "raw_ptr", 0, arg_list.len(), call);
+                            return self.intern_local_type(TypeKind::Ptr(TypeId::U8), 8, 8, true);
+                        }
+                        "wake_fn" => {
+                            if elem_ty != TypeId::U32 && elem_ty != TypeId::ERROR {
+                                let es = self.fmt_ty(elem_ty);
+                                self.diags.error(
+                                    span,
+                                    "conc.atomic.wait",
+                                    format!("`.wake_fn()` is only supported on `Atomic[u32]`, got `Atomic[{es}]`"),
+                                );
+                            }
+                            let call = ResolvedCall::AtomicMethod {
+                                recv: base,
+                                elem_ty,
+                                op: AtomicOp::WakeFn,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "wake_fn", 0, arg_list.len(), call);
+                            return self.intern_local_type(TypeKind::Ptr(TypeId::U8), 8, 8, true);
                         }
                         _ => {}
                     }

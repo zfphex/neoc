@@ -1,6 +1,7 @@
 //! Stub fallback backend for unsupported targets.
 
 use std::sync::atomic::AtomicU32;
+use std::sync::Arc;
 use crate::{Rect, SharedState};
 
 pub fn run_main(entry: extern "C" fn() -> i32) -> i32 {
@@ -17,14 +18,15 @@ pub fn clipboard_get() -> String { String::new() }
 pub fn clipboard_set(_text: &str) -> bool { false }
 
 pub(crate) struct PlatformWindow {
-    shared: Box<SharedState>,
+    shared: Arc<SharedState>,
 }
 
 impl PlatformWindow {
     pub fn create(_title: &str, width: i32, height: i32, _gpu: bool) -> Self {
-        Self { shared: Box::new(SharedState::new(width, height, 1)) }
+        Self { shared: Arc::new(SharedState::new(width, height, 1)) }
     }
     pub fn shared(&self) -> &SharedState { &self.shared }
+    pub fn shared_arc(&self) -> Arc<SharedState> { Arc::clone(&self.shared) }
     pub fn native_handle(&self) -> usize { 0 }
     pub fn framebuffer_ptr(&self) -> *mut u32 { std::ptr::null_mut() }
     pub fn sync_framebuffer(&mut self, _w: i32, _h: i32) {}

@@ -6,6 +6,11 @@ struct Window:
     handle: Ptr[u8]
 
 @repr(c)
+@drop(waker_destroy)
+struct WindowWaker:
+    handle: Ptr[u8]
+
+@repr(c)
 struct DamageRect:
     x: i32 = 0
     y: i32 = 0
@@ -154,6 +159,11 @@ extern:
     fn neowin_present(handle: Ptr[u8], rects_ptr: Ptr[DamageRect], count: i64)
     fn neowin_mark_presented(handle: Ptr[u8], width: i32, height: i32)
     fn neowin_wait(handle: Ptr[u8], mode: i32, timeout_ms: i32)
+    fn neowin_waker_create(handle: Ptr[u8]) -> Ptr[u8]
+    fn neowin_waker_clone(waker: Ptr[u8]) -> Ptr[u8]
+    fn neowin_waker_wake(waker: Ptr[u8])
+    fn neowin_waker_wake_fn() -> Ptr[u8]
+    fn neowin_waker_destroy(waker: Ptr[u8])
     fn neowin_clock_us() -> i64
     fn neowin_clipboard_get(out_len: Ptr[i64]) -> Ptr[u8]
     fn neowin_clipboard_set(ptr: Ptr[u8], len: i64) -> i32
@@ -479,6 +489,28 @@ fn destroy(mut win: Window):
         unsafe:
             neowin_destroy(win.handle)
         win.handle = 0 as Ptr[u8]
+
+fn waker(win: Window) -> WindowWaker:
+    unsafe:
+        return WindowWaker(handle: neowin_waker_create(win.handle))
+
+fn share(w: WindowWaker) -> WindowWaker:
+    unsafe:
+        return WindowWaker(handle: neowin_waker_clone(w.handle))
+
+fn wake(w: WindowWaker):
+    unsafe:
+        neowin_waker_wake(w.handle)
+
+fn wake_fn(w: WindowWaker) -> Ptr[u8]:
+    unsafe:
+        return neowin_waker_wake_fn()
+
+fn waker_destroy(mut w: WindowWaker):
+    if w.handle != (0 as Ptr[u8]):
+        unsafe:
+            neowin_waker_destroy(w.handle)
+        w.handle = 0 as Ptr[u8]
 
 fn clipboard_get() -> String:
     mut len_buf: [i64, 1] = [0]
