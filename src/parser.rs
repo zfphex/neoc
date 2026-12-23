@@ -3061,6 +3061,15 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
 
     fn parse_expr(&mut self, min_bp: u8) -> Option<ExprId> {
         let mut lhs = self.parse_prefix()?;
+        if matches!(
+            self.arena.expr(lhs).kind,
+            ExprKind::If { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::Unsafe { .. }
+                | ExprKind::With { .. }
+        ) {
+            return Some(lhs);
+        }
 
         loop {
             let tok = self.peek();

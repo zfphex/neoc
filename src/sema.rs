@@ -19213,6 +19213,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     format!("mismatched argument type: expected `{exp_s}`, found `{got_s}`"),
                 );
             }
+            return;
         }
         if let Some((lid, field)) = self.resolve_place(aexpr) {
             match mode {

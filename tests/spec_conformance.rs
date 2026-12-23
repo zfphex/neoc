@@ -8268,6 +8268,93 @@ fn main() -> i32:
     );
 }
 
+#[test]
+fn test_block_expr_followed_by_paren_tuple_assign() {
+    let src = r#"
+fn pair(n: i32) -> (i32, i32):
+    return (n, n + 1)
+
+fn main() -> i32:
+    mut acc = 0
+    if acc == 0:
+        acc = 1
+
+    (a, b) = pair(10)
+    acc += a + b
+
+    match acc:
+        22:
+            acc += 1
+        _:
+            acc += 0
+
+    (c, d) = pair(20)
+    acc += c + d
+
+    x = 5
+    with x as v:
+        acc += v
+
+    (e, f) = pair(30)
+    acc += e + f
+
+    unsafe:
+        acc += 1
+
+    (g, h) = pair(40)
+    acc += g + h
+
+    # 1 + 21 + 1 + 41 + 5 + 61 + 1 + 81 = 212
+    return acc
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("block expr followed by tuple assign"),
+        212
+    );
+}
+
+#[test]
+fn test_print_empty_string_no_ub() {
+    let src = r#"
+fn main() -> i32:
+    empty = String()
+    print(empty.as_str())
+    s = format("[%]", empty.as_str())
+    if s != "[]":
+        return 1
+    return 0
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("print empty string"),
+        0
+    );
+}
+
+#[test]
+fn test_immutable_slice_to_mut_slice_param_no_spurious_aliasing() {
+    let src = r#"
+fn fill_true(mut s: mut [bool]):
+    s[0] = true
+
+fn main():
+    mut bits: [bool, 4] = splat(false)
+    fill_true(bits[..])
+"#;
+    let Err(err) = compile_source("slice_mut_mismatch.neo", src, CompileOptions::default()) else {
+        panic!("expected type mismatch error");
+    };
+    let rendered = err.render();
+    assert!(
+        rendered.contains("mismatched argument type"),
+        "expected mismatched argument type, got:\n{rendered}"
+    );
+    assert!(
+        !rendered.contains("mem.borrow.aliasing"),
+        "expected no spurious mem.borrow.aliasing cascade, got:\n{rendered}"
+    );
+}
+
+
 
 
 

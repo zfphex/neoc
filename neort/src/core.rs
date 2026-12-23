@@ -2097,8 +2097,12 @@ pub extern "C" fn rt_profile_exit(_tag_ptr: *const u8, _tag_len: u64, _start_cyc
 /// Formats an integer with a Neolang `%` specifier (`%x`, `%X`, `%b`, `%05`, `%<10`, `%>10`).
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_fmt_i64(spec_ptr: *const u8, spec_len: u64, v: i64) {
-    let spec = unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
+    let spec = if spec_len == 0 || spec_ptr.is_null() {
+        ""
+    } else {
+        unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
+        }
     };
     let s = format_i64_spec(spec, v);
     emit_print(format_args!("{s}"));
@@ -2107,8 +2111,12 @@ pub extern "C" fn rt_print_fmt_i64(spec_ptr: *const u8, spec_len: u64, v: i64) {
 /// Formats a float with a Neolang `%` specifier (`%.2`, etc.).
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_fmt_f64(spec_ptr: *const u8, spec_len: u64, v: f64) {
-    let spec = unsafe {
-        std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
+    let spec = if spec_len == 0 || spec_ptr.is_null() {
+        ""
+    } else {
+        unsafe {
+            std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
+        }
     };
     let s = format_f64_spec(spec, v);
     emit_print(format_args!("{s}"));
@@ -2163,6 +2171,9 @@ pub extern "C" fn rt_print_bool(v: u8) {
 }
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
+    if len == 0 || ptr.is_null() {
+        return;
+    }
     unsafe {
         let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len as usize));
         emit_print(format_args!("{s}"));
