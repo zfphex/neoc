@@ -14,6 +14,36 @@ use crate::runtime::RuntimeFn;
 use crate::sema::*;
 use crate::span::{Span, SymId, SymInterner};
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SlicePredKind {
+    Position,
+    Any,
+    All,
+    Count,
+    Find,
+}
+
+enum LoweredColMask {
+    CmpScalar {
+        col_ptr: ValueId,
+        col_ty: TypeId,
+        esz_v: ValueId,
+        op: BinOp,
+        rhs_val: ValueId,
+        rhs_splat: ValueId,
+    },
+    CmpCols {
+        lhs_ptr: ValueId,
+        rhs_ptr: ValueId,
+        col_ty: TypeId,
+        esz_v: ValueId,
+        op: BinOp,
+    },
+    And(Box<LoweredColMask>, Box<LoweredColMask>),
+    Or(Box<LoweredColMask>, Box<LoweredColMask>),
+    Not(Box<LoweredColMask>),
+}
+
 /// Converts a scalar Neolang `TypeId` to its `IrType`.
 #[inline]
 pub fn lower_scalar_type(index: &ProgramIndex, ty: TypeId) -> IrType {
@@ -5923,9 +5953,25 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let mut slice_ptr_opt: Option<(TypeId, i64)> = None;
         let mut str_lines_opt: Option<(ValueId, ValueId, ValueId)> = None;
         let mut str_chars_opt: Option<(ValueId, ValueId, ValueId)> = None;
+        let mut col_mask_opt: Option<LoweredColMask> = None;
         let mut mask_indices = false;
         let (idx_ty, idx_ir, start_v, end_v) =
-            if let ResolvedField::MaskIndices { recv, .. } = self.typed.field_targets[iter.0 as usize] {
+            if let TypeKind::ColMask { is_view, .. } = self.tmeta(iter_ty).kind {
+                let Some(root_expr) = self.find_col_mask_root(iter) else {
+                    return;
+                };
+                let root_ptr = self.lower_expr(root_expr);
+                let cnt32 = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I32,
+                    Op::Load { ptr: root_ptr, offset: 0 },
+                );
+                let cnt64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(cnt32));
+                let plan = self.prepare_col_mask(iter, root_ptr, is_view);
+                let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                col_mask_opt = Some(plan);
+                (TypeId::U64, IrType::I64, zero, cnt64)
+            } else if let ResolvedField::MaskIndices { recv, .. } = self.typed.field_targets[iter.0 as usize] {
                 let init_bits = self.lower_expr(recv);
                 let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
                 mask_indices = true;
@@ -6181,6 +6227,31 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.ir.push_inst(self.cur_bb, idx_ir, Op::Add(cur_idx, one))
             }
         };
+
+        if let Some(ref plan) = col_mask_opt {
+            let matched = self.eval_col_mask_scalar(plan, cur_idx);
+            let run_bb = self.ir.create_block(&[]);
+            let vm = self.vals_buf.len();
+            self.vals_buf.push(next_idx);
+            for i in mut_mark..mut_end {
+                let l = self.mutated_buf[i];
+                self.vals_buf.push(self.local_vals[l.0 as usize]);
+            }
+            let skip_args = self.ir.push_args(&self.vals_buf[vm..]);
+            self.vals_buf.truncate(vm);
+            self.ir.set_term(
+                self.cur_bb,
+                Term::BrIf {
+                    cond: matched,
+                    then_bb: run_bb,
+                    then_args: ArgRange::EMPTY,
+                    else_bb: header_bb,
+                    else_args: skip_args,
+                },
+            );
+            self.cur_bb = run_bb;
+            self.ir.begin_block(run_bb);
+        }
 
         if let Some(flt) = filter {
             let fv = self.lower_expr(flt);
@@ -10883,6 +10954,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         TypeId::BOOL,
                         self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1)),
                     ),
+                    ColReduceOp::Count => (
+                        TypeId::U64,
+                        self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0)),
+                    ),
                 };
                 let ret_ir = self.scalar_ty(ret_ty);
                 let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
@@ -10955,6 +11030,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         self.ir
                             .push_inst(self.cur_bb, IrType::I8, Op::And(acc_v, elem_v))
                     }
+                    ColReduceOp::Count => {
+                        let z8 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+                        let nz = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::ICmp(ICmpCond::Ne, elem_v, z8),
+                        );
+                        let inc = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(nz));
+                        self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(acc_v, inc))
+                    }
                 };
                 let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
                 let next_idx = self
@@ -10971,6 +11056,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.cur_bb = exit_bb;
                 self.ir.begin_block(exit_bb);
                 self.ir.block_param(exit_bb, 0)
+            }
+            ResolvedCall::ColMaskMethod {
+                mask_expr,
+                is_view,
+                op,
+                ..
+            } => {
+                self.lower_col_mask_method(mask_expr, is_view, op, ty)
             }
             ResolvedCall::ArrayLen(n) => {
                 self.ir
@@ -11059,6 +11152,61 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, mv, fc))
                     }
                     MaskOp::Count => self.ir.push_inst(self.cur_bb, IrType::I32, Op::Popcnt(mv)),
+                    MaskOp::First => {
+                        let slot = self.ir.new_slot(8, 4);
+                        let opt_ptr =
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let z64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                        let has_bit = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::ICmp(ICmpCond::Ne, mv, z64),
+                        );
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: opt_ptr,
+                                offset: 0,
+                                val: has_bit,
+                            },
+                        );
+                        let set_bb = self.ir.create_block(&[]);
+                        let done_bb = self.ir.create_block(&[]);
+                        self.ir.set_term(
+                            self.cur_bb,
+                            Term::BrIf {
+                                cond: has_bit,
+                                then_bb: set_bb,
+                                then_args: ArgRange::EMPTY,
+                                else_bb: done_bb,
+                                else_args: ArgRange::EMPTY,
+                            },
+                        );
+                        self.cur_bb = set_bb;
+                        self.ir.begin_block(set_bb);
+                        let tz = self.ir.push_inst(self.cur_bb, IrType::I32, Op::Ctz(mv));
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: opt_ptr,
+                                offset: 4,
+                                val: tz,
+                            },
+                        );
+                        self.ir.set_term(
+                            self.cur_bb,
+                            Term::Br {
+                                target: done_bb,
+                                args: ArgRange::EMPTY,
+                            },
+                        );
+                        self.cur_bb = done_bb;
+                        self.ir.begin_block(done_bb);
+                        opt_ptr
+                    }
                     MaskOp::Select => {
                         let a_e = self.ast.call_args[args.start as usize].expr;
                         let b_e = self.ast.call_args[args.start as usize + 1].expr;
@@ -13714,6 +13862,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             out_p
                         }
                     }
+                    VecOp::SwapRemove => {
+                        let iv = self.lower_expr(call_args[0].expr);
+                        self.emit_vec_swap_remove(vp, iv, elem_ty, esz)
+                    }
+                    VecOp::Retain => {
+                        let pred = self.lower_expr(call_args[0].expr);
+                        self.emit_vec_retain(vp, pred, elem_ty, esz)
+                    }
+                    VecOp::RemoveFirst => {
+                        let pred = self.lower_expr(call_args[0].expr);
+                        self.emit_vec_remove_first(vp, pred, elem_ty, esz)
+                    }
                     VecOp::IndexOf | VecOp::Contains => {
                         let needle = self.lower_expr(call_args[0].expr);
                         let needle = self.coerce_value(needle, elem_ty);
@@ -13725,6 +13885,24 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: vp, offset: 8 });
                         let opt_ty = if matches!(op, VecOp::IndexOf) { Some(ty) } else { None };
                         self.emit_slice_find(dp, len, needle, elem_ty, opt_ty)
+                    }
+                    VecOp::Position | VecOp::Any | VecOp::All | VecOp::Count | VecOp::Find => {
+                        let pred = self.lower_expr(call_args[0].expr);
+                        let dp = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: vp, offset: 0 });
+                        let len = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: vp, offset: 8 });
+                        let kind = match op {
+                            VecOp::Position => SlicePredKind::Position,
+                            VecOp::Any => SlicePredKind::Any,
+                            VecOp::All => SlicePredKind::All,
+                            VecOp::Count => SlicePredKind::Count,
+                            VecOp::Find => SlicePredKind::Find,
+                            _ => unreachable!(),
+                        };
+                        self.emit_slice_pred_op(dp, len, pred, elem_ty, ty, kind)
                     }
                     VecOp::Len => {
                         self.ir
@@ -13797,26 +13975,55 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let eszv = self
                             .ir
                             .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
-                        let sk: i64 = if !self.typed.is_scalar_ir(self.index, elem_ty) {
-                            0
-                        } else {
-                            match self.scalar_ty(elem_ty) {
-                                IrType::I8 => 1,
-                                IrType::I16 => 2,
-                                IrType::I32 => 3,
-                                IrType::I64 | IrType::Ptr => 4,
-                                IrType::F32 => 5,
-                                IrType::F64 => 6,
-                                _ => 0,
-                            }
-                        };
-                        let sk_v = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(sk));
+                        let sk_v = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(self.elem_scalar_kind(elem_ty)));
                         let r = self.ir.push_args(&[vp, eszv, cmp_v, sk_v]);
                         self.ir.push_inst(
                             self.cur_bb,
                             IrType::Void,
                             Op::CallRuntime {
                                 func: RuntimeFn::VecSortBy,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    VecOp::Sort => {
+                        let eszv = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let pk_v = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(Self::ord_prim_kind(elem_ty)));
+                        let r = self.ir.push_args(&[vp, eszv, pk_v]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecSort,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
+                    VecOp::SortByKey(key_ty) => {
+                        let key_v = self.lower_expr(call_args[0].expr);
+                        let eszv = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let sk_v = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(self.elem_scalar_kind(elem_ty)));
+                        let pk_v = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(Self::ord_prim_kind(key_ty)));
+                        let r = self.ir.push_args(&[vp, eszv, key_v, sk_v, pk_v]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecSortByKey,
                                 args: r,
                             },
                         );
@@ -14627,6 +14834,24 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let opt_ty = if matches!(op, SliceOp::IndexOf) { Some(ty) } else { None };
                         self.emit_slice_find(dp, len, needle, elem_ty, opt_ty)
                     }
+                    SliceOp::Position | SliceOp::Any | SliceOp::All | SliceOp::Count | SliceOp::Find => {
+                        let pred = self.lower_expr(call_args[0].expr);
+                        let dp = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: sp, offset: 0 });
+                        let len = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: sp, offset: 8 });
+                        let kind = match op {
+                            SliceOp::Position => SlicePredKind::Position,
+                            SliceOp::Any => SlicePredKind::Any,
+                            SliceOp::All => SlicePredKind::All,
+                            SliceOp::Count => SlicePredKind::Count,
+                            SliceOp::Find => SlicePredKind::Find,
+                            _ => unreachable!(),
+                        };
+                        self.emit_slice_pred_op(dp, len, pred, elem_ty, ty, kind)
+                    }
                     SliceOp::AsBytes => {
                         let dp = self.ir.push_inst(
                             self.cur_bb,
@@ -15103,6 +15328,19 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             IrType::I8,
                             Op::CallRuntime {
                                 func: RuntimeFn::TableDestroyHandle,
+                                args: r,
+                            },
+                        )
+                    }
+                    TableOp::SwapRemove => {
+                        let rv = self.lower_expr(call_args[0].expr);
+                        let r64 = self.coerce_value(rv, TypeId::U64);
+                        let r = self.ir.push_args(&[tp, r64]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::CallRuntime {
+                                func: RuntimeFn::TableSwapRemove,
                                 args: r,
                             },
                         )
@@ -18486,6 +18724,1229 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.ir.begin_block(done_bb);
         self.cur_bb = done_bb;
         self.ir.block_param(done_bb, 0)
+    }
+
+    fn elem_scalar_kind(&self, elem_ty: TypeId) -> i64 {
+        if !self.typed.is_scalar_ir(self.index, elem_ty) {
+            return 0;
+        }
+        match self.scalar_ty(elem_ty) {
+            IrType::I8 => 1,
+            IrType::I16 => 2,
+            IrType::I32 => 3,
+            IrType::I64 | IrType::Ptr => 4,
+            IrType::F32 => 5,
+            IrType::F64 => 6,
+            _ => 0,
+        }
+    }
+
+    fn ord_prim_kind(ty: TypeId) -> i64 {
+        match ty {
+            TypeId::I8 => 1,
+            TypeId::I16 => 2,
+            TypeId::I32 => 3,
+            TypeId::I64 => 4,
+            TypeId::U8 => 5,
+            TypeId::U16 => 6,
+            TypeId::U32 => 7,
+            TypeId::U64 => 8,
+            TypeId::F32 => 9,
+            TypeId::F64 => 10,
+            _ => 0,
+        }
+    }
+
+    fn emit_vec_swap_remove(&mut self, vp: ValueId, iv: ValueId, elem_ty: TypeId, esz: i64) -> ValueId {
+        let i64v = self.coerce_value(iv, TypeId::U64);
+        let len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: vp, offset: 8 });
+        let in_bounds = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, i64v, len));
+        let ok_bb = self.ir.create_block(&[]);
+        let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(i64v, len);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: in_bounds,
+                then_bb: ok_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: trap_bb,
+                else_args: trap_args,
+            },
+        );
+
+        self.ir.begin_block(ok_bb);
+        self.cur_bb = ok_bb;
+        let dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: vp, offset: 0 });
+        let eszv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+        let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(i64v, eszv));
+        let ep = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, off));
+        let sty = self.scalar_ty(elem_ty);
+        let is_scalar = sty != IrType::Ptr
+            || matches!(self.tmeta(elem_ty).kind, TypeKind::Ptr(_) | TypeKind::FnPtr(_));
+        let out_val = if is_scalar {
+            self.ir.push_inst(self.cur_bb, sty, Op::Load { ptr: ep, offset: 0 })
+        } else {
+            let em = self.tmeta(elem_ty).clone();
+            let slot = self.ir.new_slot(em.size.max(1), em.align);
+            let out_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+            self.ir.push_inst(self.cur_bb, IrType::Void, Op::Memcpy { dst: out_p, src: ep, size: em.size });
+            out_p
+        };
+        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+        let new_len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, one));
+        self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: vp, offset: 8, val: new_len });
+        let need_swap = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, i64v, new_len));
+        let swap_bb = self.ir.create_block(&[]);
+        let done_bb = self.ir.create_block(&[]);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: need_swap,
+                then_bb: swap_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: done_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.ir.begin_block(swap_bb);
+        self.cur_bb = swap_bb;
+        let last_off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(new_len, eszv));
+        let last_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, last_off));
+        let copy_sz = self.tmeta(elem_ty).size;
+        if copy_sz > 0 {
+            self.ir.push_inst(self.cur_bb, IrType::Void, Op::Memcpy { dst: ep, src: last_p, size: copy_sz });
+        }
+        self.ir.set_term(self.cur_bb, Term::Br { target: done_bb, args: ArgRange::EMPTY });
+
+        self.ir.begin_block(done_bb);
+        self.cur_bb = done_bb;
+        out_val
+    }
+
+    fn emit_vec_retain(&mut self, vp: ValueId, pred: ValueId, elem_ty: TypeId, esz: i64) -> ValueId {
+        let dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: vp, offset: 0 });
+        let len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: vp, offset: 8 });
+        let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+        let eszv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+
+        let hdr_bb = self.ir.create_block(&[IrType::I64, IrType::I64]);
+        let body_bb = self.ir.create_block(&[]);
+        let keep_bb = self.ir.create_block(&[]);
+        let move_bb = self.ir.create_block(&[]);
+        let keep_step_bb = self.ir.create_block(&[]);
+        let drop_bb = self.ir.create_block(&[]);
+        let exit_bb = self.ir.create_block(&[]);
+
+        let init_a = self.ir.push_args(&[zero, zero]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: hdr_bb, args: init_a });
+
+        self.ir.begin_block(hdr_bb);
+        self.cur_bb = hdr_bb;
+        let read_i = self.ir.block_param(hdr_bb, 0);
+        let write_i = self.ir.block_param(hdr_bb, 1);
+        let in_bounds = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, read_i, len));
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: in_bounds,
+                then_bb: body_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: exit_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.ir.begin_block(body_bb);
+        self.cur_bb = body_bb;
+        let roff = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(read_i, eszv));
+        let rp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, roff));
+        let eval = self.load_or_gep(rp, 0, elem_ty);
+        let pargs = self.ir.push_args(&[eval]);
+        let keep = self.ir.push_inst(self.cur_bb, IrType::I8, Op::CallIndirect { callee: pred, args: pargs });
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: keep,
+                then_bb: keep_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: drop_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.ir.begin_block(keep_bb);
+        self.cur_bb = keep_bb;
+        let need_move = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, write_i, read_i));
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: need_move,
+                then_bb: move_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: keep_step_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.ir.begin_block(move_bb);
+        self.cur_bb = move_bb;
+        let woff = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(write_i, eszv));
+        let wp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, woff));
+        let copy_sz = self.tmeta(elem_ty).size;
+        if copy_sz > 0 {
+            self.ir.push_inst(self.cur_bb, IrType::Void, Op::Memcpy { dst: wp, src: rp, size: copy_sz });
+        }
+        self.ir.set_term(self.cur_bb, Term::Br { target: keep_step_bb, args: ArgRange::EMPTY });
+
+        self.ir.begin_block(keep_step_bb);
+        self.cur_bb = keep_step_bb;
+        let nr = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(read_i, one));
+        let nw = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(write_i, one));
+        let ka = self.ir.push_args(&[nr, nw]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: hdr_bb, args: ka });
+
+        self.ir.begin_block(drop_bb);
+        self.cur_bb = drop_bb;
+        if !self.tmeta(elem_ty).is_copy {
+            let dval = self.load_or_gep(rp, 0, elem_ty);
+            self.emit_drop_value(dval, elem_ty);
+        }
+        let nr_d = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(read_i, one));
+        let da = self.ir.push_args(&[nr_d, write_i]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: hdr_bb, args: da });
+
+        self.ir.begin_block(exit_bb);
+        self.cur_bb = exit_bb;
+        self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: vp, offset: 8, val: write_i });
+        ValueId::NONE
+    }
+
+    fn emit_vec_remove_first(&mut self, vp: ValueId, pred: ValueId, elem_ty: TypeId, esz: i64) -> ValueId {
+        let dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: vp, offset: 0 });
+        let len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: vp, offset: 8 });
+        let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+        let eszv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+
+        let hdr_bb = self.ir.create_block(&[IrType::I64]);
+        let body_bb = self.ir.create_block(&[]);
+        let step_bb = self.ir.create_block(&[]);
+        let found_bb = self.ir.create_block(&[]);
+        let not_found_bb = self.ir.create_block(&[]);
+        let done_bb = self.ir.create_block(&[IrType::I8]);
+
+        let init_a = self.ir.push_args(&[zero]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: hdr_bb, args: init_a });
+
+        self.ir.begin_block(hdr_bb);
+        self.cur_bb = hdr_bb;
+        let cur_i = self.ir.block_param(hdr_bb, 0);
+        let in_bounds = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, cur_i, len));
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: in_bounds,
+                then_bb: body_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: not_found_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.ir.begin_block(body_bb);
+        self.cur_bb = body_bb;
+        let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(cur_i, eszv));
+        let ep = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, off));
+        let eval = self.load_or_gep(ep, 0, elem_ty);
+        let pargs = self.ir.push_args(&[eval]);
+        let matched = self.ir.push_inst(self.cur_bb, IrType::I8, Op::CallIndirect { callee: pred, args: pargs });
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: matched,
+                then_bb: found_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: step_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.ir.begin_block(step_bb);
+        self.cur_bb = step_bb;
+        let next_i = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(cur_i, one));
+        let next_a = self.ir.push_args(&[next_i]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: hdr_bb, args: next_a });
+
+        self.ir.begin_block(found_bb);
+        self.cur_bb = found_bb;
+        if !self.tmeta(elem_ty).is_copy {
+            let dval = self.load_or_gep(ep, 0, elem_ty);
+            self.emit_drop_value(dval, elem_ty);
+        }
+        // Delegate tail shift to rt_vec_remove with null out_ptr (bulk memmove).
+        let null_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(0));
+        let r = self.ir.push_args(&[vp, eszv, cur_i, null_p]);
+        self.ir.push_inst(self.cur_bb, IrType::Void, Op::CallRuntime { func: RuntimeFn::VecRemove, args: r });
+        let tv = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+        let ta = self.ir.push_args(&[tv]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: done_bb, args: ta });
+
+        self.ir.begin_block(not_found_bb);
+        self.cur_bb = not_found_bb;
+        let fv = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+        let fa = self.ir.push_args(&[fv]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: done_bb, args: fa });
+
+        self.ir.begin_block(done_bb);
+        self.cur_bb = done_bb;
+        self.ir.block_param(done_bb, 0)
+    }
+
+    fn emit_slice_pred_op(
+        &mut self,
+        data_ptr: ValueId,
+        len: ValueId,
+        pred: ValueId,
+        elem_ty: TypeId,
+        ret_ty: TypeId,
+        kind: SlicePredKind,
+    ) -> ValueId {
+        let esz = self.tmeta(elem_ty).size.max(1) as i64;
+        let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+        let eszv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+
+        let is_count = matches!(kind, SlicePredKind::Count);
+        let opt_slot_info = if matches!(kind, SlicePredKind::Position | SlicePredKind::Find) {
+            let om = self.tmeta(ret_ty).clone();
+            let slot = self.ir.new_slot(om.size.max(1), om.align);
+            let opt_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+            Some((opt_ptr, align_up(1, om.align) as i32))
+        } else {
+            None
+        };
+        let zero_i8 = if is_count {
+            self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0))
+        } else {
+            ValueId::NONE
+        };
+
+        let hdr_bb = if is_count {
+            self.ir.create_block(&[IrType::I64, IrType::I64])
+        } else {
+            self.ir.create_block(&[IrType::I64])
+        };
+        let body_bb = self.ir.create_block(&[]);
+        let end_bb = self.ir.create_block(&[]);
+
+        let init_a = if is_count {
+            self.ir.push_args(&[zero, zero])
+        } else {
+            self.ir.push_args(&[zero])
+        };
+        self.ir.set_term(self.cur_bb, Term::Br { target: hdr_bb, args: init_a });
+
+        self.ir.begin_block(hdr_bb);
+        self.cur_bb = hdr_bb;
+        let cur_i = self.ir.block_param(hdr_bb, 0);
+        let in_bounds = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, cur_i, len));
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: in_bounds,
+                then_bb: body_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: end_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.ir.begin_block(body_bb);
+        self.cur_bb = body_bb;
+        let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(cur_i, eszv));
+        let ep = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(data_ptr, off));
+        let eval = self.load_or_gep(ep, 0, elem_ty);
+        let pargs = self.ir.push_args(&[eval]);
+        let matched = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I8,
+            Op::CallIndirect { callee: pred, args: pargs },
+        );
+
+        if is_count {
+            let acc = self.ir.block_param(hdr_bb, 1);
+            let b = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, matched, zero_i8));
+            let inc = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(b));
+            let next_acc = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(acc, inc));
+            let next_i = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(cur_i, one));
+            let next_a = self.ir.push_args(&[next_i, next_acc]);
+            self.ir.set_term(self.cur_bb, Term::Br { target: hdr_bb, args: next_a });
+
+            self.ir.begin_block(end_bb);
+            self.cur_bb = end_bb;
+            return acc;
+        }
+
+        let step_bb = self.ir.create_block(&[]);
+        let short_bb = self.ir.create_block(&[]);
+        let short_on_true = !matches!(kind, SlicePredKind::All);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: matched,
+                then_bb: if short_on_true { short_bb } else { step_bb },
+                then_args: ArgRange::EMPTY,
+                else_bb: if short_on_true { step_bb } else { short_bb },
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.ir.begin_block(step_bb);
+        self.cur_bb = step_bb;
+        let next_i = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(cur_i, one));
+        let next_a = self.ir.push_args(&[next_i]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: hdr_bb, args: next_a });
+
+        if let Some((opt_ptr, p_off)) = opt_slot_info {
+            let done_bb = self.ir.create_block(&[]);
+            self.ir.begin_block(short_bb);
+            self.cur_bb = short_bb;
+            let tag1 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+            self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: 0, val: tag1 });
+            if matches!(kind, SlicePredKind::Position) {
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: p_off, val: cur_i });
+            } else if self.tmeta(elem_ty).size > 0 {
+                if self.typed.is_scalar_ir(self.index, elem_ty) {
+                    let ev = self.ir.push_inst(self.cur_bb, self.scalar_ty(elem_ty), Op::Load { ptr: ep, offset: 0 });
+                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: p_off, val: ev });
+                } else {
+                    let po = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(p_off as i64));
+                    let dst = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(opt_ptr, po));
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Memcpy { dst, src: ep, size: self.tmeta(elem_ty).size },
+                    );
+                }
+            }
+            self.ir.set_term(self.cur_bb, Term::Br { target: done_bb, args: ArgRange::EMPTY });
+
+            self.ir.begin_block(end_bb);
+            self.cur_bb = end_bb;
+            let tag0 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+            self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: 0, val: tag0 });
+            self.ir.set_term(self.cur_bb, Term::Br { target: done_bb, args: ArgRange::EMPTY });
+
+            self.ir.begin_block(done_bb);
+            self.cur_bb = done_bb;
+            opt_ptr
+        } else {
+            let is_any = matches!(kind, SlicePredKind::Any);
+            let done_bb = self.ir.create_block(&[IrType::I8]);
+            self.ir.begin_block(short_bb);
+            self.cur_bb = short_bb;
+            let sv = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(if is_any { 1 } else { 0 }));
+            let sa = self.ir.push_args(&[sv]);
+            self.ir.set_term(self.cur_bb, Term::Br { target: done_bb, args: sa });
+
+            self.ir.begin_block(end_bb);
+            self.cur_bb = end_bb;
+            let ev = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(if is_any { 0 } else { 1 }));
+            let ea = self.ir.push_args(&[ev]);
+            self.ir.set_term(self.cur_bb, Term::Br { target: done_bb, args: ea });
+
+            self.ir.begin_block(done_bb);
+            self.cur_bb = done_bb;
+            self.ir.block_param(done_bb, 0)
+        }
+    }
+
+    fn find_col_mask_root(&self, expr: ExprId) -> Option<ExprId> {
+        match self.ast.expr(expr).kind {
+            ExprKind::Paren(inner) | ExprKind::Unary(_, inner) => self.find_col_mask_root(inner),
+            ExprKind::Binary(BinOp::BitAnd | BinOp::BitOr, l, r) => {
+                self.find_col_mask_root(l).or_else(|| self.find_col_mask_root(r))
+            }
+            ExprKind::Binary(_, l, _) => self.table_or_view_root_expr(l),
+            _ => None,
+        }
+    }
+
+    fn load_col_ptr_for_mask(&mut self, root_ptr: ValueId, col_idx: u16, is_view: bool) -> ValueId {
+        if is_view {
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Ptr,
+                Op::Load {
+                    ptr: root_ptr,
+                    offset: 8 + (col_idx as i32) * 8,
+                },
+            )
+        } else {
+            self.emit_col_ptr(root_ptr, col_idx as usize, false)
+        }
+    }
+
+    fn prepare_col_mask(&mut self, expr: ExprId, root_ptr: ValueId, is_view: bool) -> LoweredColMask {
+        match self.ast.expr(expr).kind {
+            ExprKind::Paren(inner) => self.prepare_col_mask(inner, root_ptr, is_view),
+            ExprKind::Unary(UnOp::Not | UnOp::BitNot, inner) => {
+                let sub = self.prepare_col_mask(inner, root_ptr, is_view);
+                LoweredColMask::Not(Box::new(sub))
+            }
+            ExprKind::Binary(BinOp::BitAnd, l, r) => {
+                let a = self.prepare_col_mask(l, root_ptr, is_view);
+                let b = self.prepare_col_mask(r, root_ptr, is_view);
+                LoweredColMask::And(Box::new(a), Box::new(b))
+            }
+            ExprKind::Binary(BinOp::BitOr, l, r) => {
+                let a = self.prepare_col_mask(l, root_ptr, is_view);
+                let b = self.prepare_col_mask(r, root_ptr, is_view);
+                LoweredColMask::Or(Box::new(a), Box::new(b))
+            }
+            ExprKind::Binary(op, l, r) => {
+                let (l_col_idx, col_ty) = match self.typed.field_targets[l.0 as usize] {
+                    ResolvedField::TableCol { col_idx, col_ty, .. }
+                    | ResolvedField::ViewCol { col_idx, col_ty, .. } => (col_idx, col_ty),
+                    _ => (0, TypeId::I64),
+                };
+                let esz = self.tmeta(col_ty).size.max(1) as i64;
+                let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                let lhs_ptr = self.load_col_ptr_for_mask(root_ptr, l_col_idx, is_view);
+                let rhs_col = match self.typed.field_targets[r.0 as usize] {
+                    ResolvedField::TableCol { col_idx, .. }
+                    | ResolvedField::ViewCol { col_idx, .. } => Some(col_idx),
+                    _ => None,
+                };
+                if let Some(r_col_idx) = rhs_col {
+                    let rhs_ptr = self.load_col_ptr_for_mask(root_ptr, r_col_idx, is_view);
+                    LoweredColMask::CmpCols {
+                        lhs_ptr,
+                        rhs_ptr,
+                        col_ty,
+                        esz_v,
+                        op,
+                    }
+                } else {
+                    let rv = self.lower_expr(r);
+                    let rv = self.coerce_value(rv, col_ty);
+                    LoweredColMask::CmpScalar {
+                        col_ptr: lhs_ptr,
+                        col_ty,
+                        esz_v,
+                        op,
+                        rhs_val: rv,
+                        rhs_splat: ValueId::NONE,
+                    }
+                }
+            }
+            _ => unreachable!("invalid ColMask expr"),
+        }
+    }
+
+    fn hoist_col_mask_simd_splats(&mut self, plan: &mut LoweredColMask) {
+        match plan {
+            LoweredColMask::CmpScalar {
+                col_ty,
+                rhs_val,
+                rhs_splat,
+                ..
+            } => {
+                let vty = self.col_mask_simd_vty(*col_ty);
+                *rhs_splat = self.ir.push_inst(self.cur_bb, vty, Op::VSplat(*rhs_val));
+            }
+            LoweredColMask::CmpCols { .. } => {}
+            LoweredColMask::And(a, b) | LoweredColMask::Or(a, b) => {
+                self.hoist_col_mask_simd_splats(a);
+                self.hoist_col_mask_simd_splats(b);
+            }
+            LoweredColMask::Not(sub) => self.hoist_col_mask_simd_splats(sub),
+        }
+    }
+
+    fn col_mask_leaf_simd_lanes(&self, col_ty: TypeId) -> Option<u32> {
+        let base = match &self.tmeta(col_ty).kind {
+            TypeKind::Distinct { underlying, .. } => *underlying,
+            TypeKind::RowId(_) | TypeKind::Handle(_) => TypeId::U64,
+            _ => col_ty,
+        };
+        match base {
+            TypeId::BOOL | TypeId::I8 | TypeId::U8 => Some(16),
+            TypeId::I16 | TypeId::U16 => Some(8),
+            TypeId::I32 | TypeId::U32 | TypeId::F32 => Some(4),
+            TypeId::I64 | TypeId::U64 | TypeId::F64 => Some(2),
+            _ => None,
+        }
+    }
+
+    fn col_mask_uniform_simd_lanes(&self, plan: &LoweredColMask) -> Option<u32> {
+        match plan {
+            LoweredColMask::CmpScalar { col_ty, .. } | LoweredColMask::CmpCols { col_ty, .. } => {
+                self.col_mask_leaf_simd_lanes(*col_ty)
+            }
+            LoweredColMask::Not(sub) => self.col_mask_uniform_simd_lanes(sub),
+            LoweredColMask::And(a, b) | LoweredColMask::Or(a, b) => {
+                let la = self.col_mask_uniform_simd_lanes(a)?;
+                let lb = self.col_mask_uniform_simd_lanes(b)?;
+                if la == lb { Some(la) } else { None }
+            }
+        }
+    }
+
+    fn col_mask_reduce_scalar_ty(&self, lanes: u32) -> IrType {
+        match lanes {
+            16 => IrType::I8,
+            8 => IrType::I16,
+            4 => IrType::I32,
+            _ => IrType::I64,
+        }
+    }
+
+    fn col_mask_simd_vty(&self, col_ty: TypeId) -> IrType {
+        let base = match &self.tmeta(col_ty).kind {
+            TypeKind::Distinct { underlying, .. } => *underlying,
+            TypeKind::RowId(_) | TypeKind::Handle(_) => TypeId::U64,
+            _ => col_ty,
+        };
+        match base {
+            TypeId::BOOL | TypeId::I8 | TypeId::U8 => IrType::V128(V128Lane::I8x16),
+            TypeId::I16 | TypeId::U16 => IrType::V128(V128Lane::I16x8),
+            TypeId::I32 | TypeId::U32 => IrType::V128(V128Lane::I32x4),
+            TypeId::F32 => IrType::V128(V128Lane::F32x4),
+            TypeId::F64 => IrType::V128(V128Lane::F64x2),
+            _ => IrType::V128(V128Lane::I64x2),
+        }
+    }
+
+    fn col_mask_icmp_cond(&self, op: BinOp, col_ty: TypeId) -> ICmpCond {
+        let base = match &self.tmeta(col_ty).kind {
+            TypeKind::Distinct { underlying, .. } => *underlying,
+            TypeKind::RowId(_) | TypeKind::Handle(_) => TypeId::U64,
+            _ => col_ty,
+        };
+        let unsigned = base == TypeId::BOOL || base.is_unsigned_int();
+        match (op, unsigned) {
+            (BinOp::Eq, _) => ICmpCond::Eq,
+            (BinOp::Ne, _) => ICmpCond::Ne,
+            (BinOp::Lt, true) => ICmpCond::Ult,
+            (BinOp::Lt, false) => ICmpCond::Slt,
+            (BinOp::Le, true) => ICmpCond::Ule,
+            (BinOp::Le, false) => ICmpCond::Sle,
+            (BinOp::Gt, true) => ICmpCond::Ugt,
+            (BinOp::Gt, false) => ICmpCond::Sgt,
+            (BinOp::Ge, true) => ICmpCond::Uge,
+            (BinOp::Ge, false) => ICmpCond::Sge,
+            _ => ICmpCond::Eq,
+        }
+    }
+
+    fn eval_col_mask_simd(&mut self, plan: &LoweredColMask, idx_v: ValueId, lanes: u32) -> ValueId {
+        let mask_ty = match lanes {
+            16 => IrType::V128(V128Lane::I8x16),
+            8 => IrType::V128(V128Lane::I16x8),
+            4 => IrType::V128(V128Lane::I32x4),
+            _ => IrType::V128(V128Lane::I64x2),
+        };
+        match plan {
+            LoweredColMask::CmpScalar {
+                col_ptr,
+                col_ty,
+                esz_v,
+                op,
+                rhs_val,
+                rhs_splat,
+            } => {
+                let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(idx_v, *esz_v));
+                let ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(*col_ptr, off));
+                let vty = self.col_mask_simd_vty(*col_ty);
+                let lv = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr, offset: 0 });
+                let rv = if *rhs_splat != ValueId::NONE {
+                    *rhs_splat
+                } else {
+                    self.ir.push_inst(self.cur_bb, vty, Op::VSplat(*rhs_val))
+                };
+                let cc = self.col_mask_icmp_cond(*op, *col_ty);
+                self.ir.push_inst(self.cur_bb, mask_ty, Op::VCmp(cc, lv, rv))
+            }
+            LoweredColMask::CmpCols {
+                lhs_ptr,
+                rhs_ptr,
+                col_ty,
+                esz_v,
+                op,
+            } => {
+                let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(idx_v, *esz_v));
+                let lp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(*lhs_ptr, off));
+                let rp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(*rhs_ptr, off));
+                let vty = self.col_mask_simd_vty(*col_ty);
+                let lv = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: lp, offset: 0 });
+                let rv = self.ir.push_inst(self.cur_bb, vty, Op::VLoad { ptr: rp, offset: 0 });
+                let cc = self.col_mask_icmp_cond(*op, *col_ty);
+                self.ir.push_inst(self.cur_bb, mask_ty, Op::VCmp(cc, lv, rv))
+            }
+            LoweredColMask::And(a, b) => {
+                let va = self.eval_col_mask_simd(a, idx_v, lanes);
+                let vb = self.eval_col_mask_simd(b, idx_v, lanes);
+                self.ir.push_inst(self.cur_bb, mask_ty, Op::VAnd(va, vb))
+            }
+            LoweredColMask::Or(a, b) => {
+                let va = self.eval_col_mask_simd(a, idx_v, lanes);
+                let vb = self.eval_col_mask_simd(b, idx_v, lanes);
+                self.ir.push_inst(self.cur_bb, mask_ty, Op::VOr(va, vb))
+            }
+            LoweredColMask::Not(sub) => {
+                let vs = self.eval_col_mask_simd(sub, idx_v, lanes);
+                self.ir.push_inst(self.cur_bb, mask_ty, Op::VNot(vs))
+            }
+        }
+    }
+
+    fn eval_col_mask_scalar(&mut self, plan: &LoweredColMask, idx_v: ValueId) -> ValueId {
+        match plan {
+            LoweredColMask::CmpScalar {
+                col_ptr,
+                col_ty,
+                esz_v,
+                op,
+                rhs_val,
+                ..
+            } => {
+                let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(idx_v, *esz_v));
+                let ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(*col_ptr, off));
+                self.emit_col_scalar_cmp(ptr, *rhs_val, *col_ty, *op, false)
+            }
+            LoweredColMask::CmpCols {
+                lhs_ptr,
+                rhs_ptr,
+                col_ty,
+                esz_v,
+                op,
+            } => {
+                let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(idx_v, *esz_v));
+                let lp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(*lhs_ptr, off));
+                let rp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(*rhs_ptr, off));
+                self.emit_col_scalar_cmp(lp, rp, *col_ty, *op, true)
+            }
+            LoweredColMask::And(a, b) => {
+                let va = self.eval_col_mask_scalar(a, idx_v);
+                let vb = self.eval_col_mask_scalar(b, idx_v);
+                self.ir.push_inst(self.cur_bb, IrType::I8, Op::And(va, vb))
+            }
+            LoweredColMask::Or(a, b) => {
+                let va = self.eval_col_mask_scalar(a, idx_v);
+                let vb = self.eval_col_mask_scalar(b, idx_v);
+                self.ir.push_inst(self.cur_bb, IrType::I8, Op::Or(va, vb))
+            }
+            LoweredColMask::Not(sub) => {
+                let vs = self.eval_col_mask_scalar(sub, idx_v);
+                let one = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+                self.ir.push_inst(self.cur_bb, IrType::I8, Op::Xor(vs, one))
+            }
+        }
+    }
+
+    fn emit_col_scalar_cmp(
+        &mut self,
+        lhs_ptr: ValueId,
+        rhs: ValueId,
+        col_ty: TypeId,
+        op: BinOp,
+        rhs_is_ptr: bool,
+    ) -> ValueId {
+        if col_ty == TypeId::STR || matches!(self.tmeta(col_ty).kind, TypeKind::String) {
+            let a_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: lhs_ptr, offset: 0 });
+            let a_len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: lhs_ptr, offset: 8 });
+            let b_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: rhs, offset: 0 });
+            let b_len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: rhs, offset: 8 });
+            let cargs = self.ir.push_args(&[a_ptr, a_len, b_ptr, b_len]);
+            let cmp = self.ir.push_inst(
+                self.cur_bb,
+                IrType::I32,
+                Op::CallRuntime { func: RuntimeFn::StrCmp, args: cargs },
+            );
+            let z32 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0));
+            let cc = match op {
+                BinOp::Eq => ICmpCond::Eq,
+                BinOp::Ne => ICmpCond::Ne,
+                BinOp::Lt => ICmpCond::Slt,
+                BinOp::Le => ICmpCond::Sle,
+                BinOp::Gt => ICmpCond::Sgt,
+                BinOp::Ge => ICmpCond::Sge,
+                _ => ICmpCond::Eq,
+            };
+            return self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(cc, cmp, z32));
+        }
+        let sty = self.scalar_ty(col_ty);
+        let lv = self.ir.push_inst(self.cur_bb, sty, Op::Load { ptr: lhs_ptr, offset: 0 });
+        let rv = if rhs_is_ptr {
+            self.ir.push_inst(self.cur_bb, sty, Op::Load { ptr: rhs, offset: 0 })
+        } else {
+            rhs
+        };
+        if col_ty.is_float() {
+            let fcc = match op {
+                BinOp::Eq => FCmpCond::Eq,
+                BinOp::Ne => FCmpCond::Ne,
+                BinOp::Lt => FCmpCond::Lt,
+                BinOp::Le => FCmpCond::Le,
+                BinOp::Gt => FCmpCond::Gt,
+                BinOp::Ge => FCmpCond::Ge,
+                _ => FCmpCond::Eq,
+            };
+            self.ir.push_inst(self.cur_bb, IrType::I8, Op::FCmp(fcc, lv, rv))
+        } else {
+            let icc = self.col_mask_icmp_cond(op, col_ty);
+            self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(icc, lv, rv))
+        }
+    }
+
+    /// Emits a SIMD fast-skip loop over `0..cnt64` in chunks of `lanes`.
+    /// When `red_op` yields a value `!= cmp_const`, branches to `trigger_bb` (or falls through to
+    /// the returned scalar tail start index when `trigger_bb` is `None`).
+    fn emit_col_mask_simd_skip(
+        &mut self,
+        plan: &LoweredColMask,
+        zero: ValueId,
+        cnt64: ValueId,
+        lanes: u32,
+        red_op: VReduceOp,
+        cmp_const: i64,
+        trigger_bb: Option<BlockId>,
+    ) -> ValueId {
+        let lv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(lanes as i64));
+        let red_ty = self.col_mask_reduce_scalar_ty(lanes);
+        let cmp_val = self.ir.push_inst(self.cur_bb, red_ty, Op::ConstInt(cmp_const));
+        let hdr = self.ir.create_block(&[IrType::I64]);
+        let body = self.ir.create_block(&[]);
+        let exit_bb = self.ir.create_block(&[]);
+        let ia = self.ir.push_args(&[zero]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ia });
+
+        self.cur_bb = hdr;
+        self.ir.begin_block(hdr);
+        let ci = self.ir.block_param(hdr, 0);
+        let end_i = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(ci, lv));
+        let ok = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ule, end_i, cnt64));
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: ok,
+                then_bb: body,
+                then_args: ArgRange::EMPTY,
+                else_bb: exit_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+
+        self.cur_bb = body;
+        self.ir.begin_block(body);
+        let vm = self.eval_col_mask_simd(plan, ci, lanes);
+        let rv = self.ir.push_inst(
+            self.cur_bb,
+            red_ty,
+            Op::VReduce { op: red_op, val: vm, unsigned: true },
+        );
+        let triggered = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ne, rv, cmp_val));
+        let ba = self.ir.push_args(&[end_i]);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: triggered,
+                then_bb: trigger_bb.unwrap_or(exit_bb),
+                then_args: ArgRange::EMPTY,
+                else_bb: hdr,
+                else_args: ba,
+            },
+        );
+
+        self.cur_bb = exit_bb;
+        self.ir.begin_block(exit_bb);
+        ci
+    }
+
+    fn lower_col_mask_method(
+        &mut self,
+        mask_expr: ExprId,
+        is_view: bool,
+        op: ColMaskOp,
+        ret_ty: TypeId,
+    ) -> ValueId {
+        let Some(root_expr) = self.find_col_mask_root(mask_expr) else {
+            return ValueId::NONE;
+        };
+        let root_ptr = self.lower_expr(root_expr);
+        let cnt32 = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I32,
+            Op::Load { ptr: root_ptr, offset: 0 },
+        );
+        let cnt64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(cnt32));
+        let mut plan = self.prepare_col_mask(mask_expr, root_ptr, is_view);
+        let simd_lanes = self.col_mask_uniform_simd_lanes(&plan);
+        let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+
+        match op {
+            ColMaskOp::Count => {
+                // SIMD fast-path for 32-bit and 64-bit lanes (no overflow possible up to u32::MAX rows).
+                let (start_i, start_acc) = if let Some(lanes @ (2 | 4)) = simd_lanes {
+                    self.hoist_col_mask_simd_splats(&mut plan);
+                    let vty = if lanes == 4 {
+                        IrType::V128(V128Lane::I32x4)
+                    } else {
+                        IrType::V128(V128Lane::I64x2)
+                    };
+                    let sc_ty = if lanes == 4 { IrType::I32 } else { IrType::I64 };
+                    let z_sc = self.ir.push_inst(self.cur_bb, sc_ty, Op::ConstInt(0));
+                    let z_vec = self.ir.push_inst(self.cur_bb, vty, Op::VSplat(z_sc));
+                    let lv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(lanes as i64));
+                    let hdr = self.ir.create_block(&[IrType::I64, vty]);
+                    let body = self.ir.create_block(&[]);
+                    let exit = self.ir.create_block(&[]);
+                    let ia = self.ir.push_args(&[zero, z_vec]);
+                    self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ia });
+
+                    self.cur_bb = hdr;
+                    self.ir.begin_block(hdr);
+                    let ci = self.ir.block_param(hdr, 0);
+                    let vacc = self.ir.block_param(hdr, 1);
+                    let end_i = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(ci, lv));
+                    let ok = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ule, end_i, cnt64));
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::BrIf {
+                            cond: ok,
+                            then_bb: body,
+                            then_args: ArgRange::EMPTY,
+                            else_bb: exit,
+                            else_args: ArgRange::EMPTY,
+                        },
+                    );
+
+                    self.cur_bb = body;
+                    self.ir.begin_block(body);
+                    let vm = self.eval_col_mask_simd(&plan, ci, lanes);
+                    // True lanes are -1 (all 1s); subtracting adds +1 per matching lane.
+                    let nacc = self.ir.push_inst(self.cur_bb, vty, Op::VSub(vacc, vm));
+                    let ba = self.ir.push_args(&[end_i, nacc]);
+                    self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ba });
+
+                    self.cur_bb = exit;
+                    self.ir.begin_block(exit);
+                    let sum_sc = self.ir.push_inst(
+                        self.cur_bb,
+                        sc_ty,
+                        Op::VReduce { op: VReduceOp::Sum, val: vacc, unsigned: true },
+                    );
+                    let sum64 = if lanes == 4 {
+                        self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(sum_sc))
+                    } else {
+                        sum_sc
+                    };
+                    (ci, sum64)
+                } else {
+                    (zero, zero)
+                };
+
+                let hdr = self.ir.create_block(&[IrType::I64, IrType::I64]);
+                let body = self.ir.create_block(&[]);
+                let done = self.ir.create_block(&[]);
+                let ia = self.ir.push_args(&[start_i, start_acc]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ia });
+
+                self.cur_bb = hdr;
+                self.ir.begin_block(hdr);
+                let ci = self.ir.block_param(hdr, 0);
+                let acc = self.ir.block_param(hdr, 1);
+                let ok = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, ci, cnt64));
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: ok,
+                        then_bb: body,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: done,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+
+                self.cur_bb = body;
+                self.ir.begin_block(body);
+                let m = self.eval_col_mask_scalar(&plan, ci);
+                let inc = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(m));
+                let nacc = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(acc, inc));
+                let ni = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(ci, one));
+                let ba = self.ir.push_args(&[ni, nacc]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ba });
+
+                self.cur_bb = done;
+                self.ir.begin_block(done);
+                acc
+            }
+            ColMaskOp::Any | ColMaskOp::All => {
+                let is_any = matches!(op, ColMaskOp::Any);
+                let done = self.ir.create_block(&[IrType::I8]);
+                let short_bb = self.ir.create_block(&[]);
+                let end_bb = self.ir.create_block(&[]);
+
+                let start_i = if let Some(lanes) = simd_lanes {
+                    self.hoist_col_mask_simd_splats(&mut plan);
+                    self.emit_col_mask_simd_skip(
+                        &plan,
+                        zero,
+                        cnt64,
+                        lanes,
+                        if is_any { VReduceOp::BitOr } else { VReduceOp::BitAnd },
+                        if is_any { 0 } else { -1 },
+                        Some(short_bb),
+                    )
+                } else {
+                    zero
+                };
+
+                let hdr = self.ir.create_block(&[IrType::I64]);
+                let body = self.ir.create_block(&[]);
+                let step = self.ir.create_block(&[]);
+                let ia = self.ir.push_args(&[start_i]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ia });
+
+                self.cur_bb = hdr;
+                self.ir.begin_block(hdr);
+                let ci = self.ir.block_param(hdr, 0);
+                let ok = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, ci, cnt64));
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: ok,
+                        then_bb: body,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: end_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+
+                self.cur_bb = body;
+                self.ir.begin_block(body);
+                let m = self.eval_col_mask_scalar(&plan, ci);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: m,
+                        then_bb: if is_any { short_bb } else { step },
+                        then_args: ArgRange::EMPTY,
+                        else_bb: if is_any { step } else { short_bb },
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+
+                self.cur_bb = step;
+                self.ir.begin_block(step);
+                let ni = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(ci, one));
+                let ba = self.ir.push_args(&[ni]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ba });
+
+                self.cur_bb = short_bb;
+                self.ir.begin_block(short_bb);
+                let sv = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(if is_any { 1 } else { 0 }));
+                let sa = self.ir.push_args(&[sv]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: done, args: sa });
+
+                self.cur_bb = end_bb;
+                self.ir.begin_block(end_bb);
+                let ev = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(if is_any { 0 } else { 1 }));
+                let ea = self.ir.push_args(&[ev]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: done, args: ea });
+
+                self.cur_bb = done;
+                self.ir.begin_block(done);
+                self.ir.block_param(done, 0)
+            }
+            ColMaskOp::First => {
+                let om = self.tmeta(ret_ty).clone();
+                let slot = self.ir.new_slot(om.size.max(1), om.align);
+                let opt_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                let p_off = align_up(1, om.align) as i32;
+
+                let start_i = if let Some(lanes) = simd_lanes {
+                    self.hoist_col_mask_simd_splats(&mut plan);
+                    self.emit_col_mask_simd_skip(
+                        &plan,
+                        zero,
+                        cnt64,
+                        lanes,
+                        VReduceOp::BitOr,
+                        0,
+                        None,
+                    )
+                } else {
+                    zero
+                };
+
+                let hdr = self.ir.create_block(&[IrType::I64]);
+                let body = self.ir.create_block(&[]);
+                let step = self.ir.create_block(&[]);
+                let found = self.ir.create_block(&[IrType::I64]);
+                let not_found = self.ir.create_block(&[]);
+                let done = self.ir.create_block(&[]);
+                let ia = self.ir.push_args(&[start_i]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ia });
+
+                self.cur_bb = hdr;
+                self.ir.begin_block(hdr);
+                let ci = self.ir.block_param(hdr, 0);
+                let ok = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, ci, cnt64));
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: ok,
+                        then_bb: body,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: not_found,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+
+                self.cur_bb = body;
+                self.ir.begin_block(body);
+                let m = self.eval_col_mask_scalar(&plan, ci);
+                let fa = self.ir.push_args(&[ci]);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: m,
+                        then_bb: found,
+                        then_args: fa,
+                        else_bb: step,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+
+                self.cur_bb = step;
+                self.ir.begin_block(step);
+                let ni = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(ci, one));
+                let ba = self.ir.push_args(&[ni]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ba });
+
+                self.cur_bb = found;
+                self.ir.begin_block(found);
+                let fidx = self.ir.block_param(found, 0);
+                let t1 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: 0, val: t1 });
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: p_off, val: fidx });
+                self.ir.set_term(self.cur_bb, Term::Br { target: done, args: ArgRange::EMPTY });
+
+                self.cur_bb = not_found;
+                self.ir.begin_block(not_found);
+                let t0 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: 0, val: t0 });
+                self.ir.set_term(self.cur_bb, Term::Br { target: done, args: ArgRange::EMPTY });
+
+                self.cur_bb = done;
+                self.ir.begin_block(done);
+                opt_ptr
+            }
+            ColMaskOp::CollectIds => {
+                let vslot = self.ir.new_slot(24, 8);
+                let vp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(vslot));
+                let r0 = self.ir.push_args(&[vp]);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime { func: RuntimeFn::VecNew, args: r0 },
+                );
+                let elem_slot = self.ir.new_slot(8, 8);
+                let ep = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(elem_slot));
+                let esz8 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(8));
+
+                let hdr = self.ir.create_block(&[IrType::I64]);
+                let body = self.ir.create_block(&[]);
+                let push_bb = self.ir.create_block(&[]);
+                let fast_push_bb = self.ir.create_block(&[]);
+                let slow_push_bb = self.ir.create_block(&[]);
+                let step = self.ir.create_block(&[]);
+                let done = self.ir.create_block(&[]);
+                let ia = self.ir.push_args(&[zero]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ia });
+
+                self.cur_bb = hdr;
+                self.ir.begin_block(hdr);
+                let ci = self.ir.block_param(hdr, 0);
+                let ok = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, ci, cnt64));
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: ok,
+                        then_bb: body,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: done,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+
+                self.cur_bb = body;
+                self.ir.begin_block(body);
+                let m = self.eval_col_mask_scalar(&plan, ci);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: m,
+                        then_bb: push_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: step,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+
+                self.cur_bb = push_bb;
+                self.ir.begin_block(push_bb);
+                let cur_len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: vp, offset: 8 });
+                let cur_cap = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: vp, offset: 16 });
+                let has_cap = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, cur_len, cur_cap));
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: has_cap,
+                        then_bb: fast_push_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: slow_push_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+
+                self.cur_bb = fast_push_bb;
+                self.ir.begin_block(fast_push_bb);
+                let data_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: vp, offset: 0 });
+                let byte_off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(cur_len, esz8));
+                let dst_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(data_p, byte_off));
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: dst_p, offset: 0, val: ci });
+                let new_len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(cur_len, one));
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: vp, offset: 8, val: new_len });
+                self.ir.set_term(self.cur_bb, Term::Br { target: step, args: ArgRange::EMPTY });
+
+                self.cur_bb = slow_push_bb;
+                self.ir.begin_block(slow_push_bb);
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: ep, offset: 0, val: ci });
+                let pargs = self.ir.push_args(&[vp, esz8, ep]);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime { func: RuntimeFn::VecPush, args: pargs },
+                );
+                self.ir.set_term(self.cur_bb, Term::Br { target: step, args: ArgRange::EMPTY });
+
+                self.cur_bb = step;
+                self.ir.begin_block(step);
+                let ni = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Add(ci, one));
+                let ba = self.ir.push_args(&[ni]);
+                self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: ba });
+
+                self.cur_bb = done;
+                self.ir.begin_block(done);
+                vp
+            }
+        }
     }
 
     fn lower_short_circuit(&mut self, is_and: bool, lhs: ExprId, rhs: ExprId) -> ValueId {

@@ -314,3 +314,483 @@ fn main() -> i32:
         assert!(e.contains(expect), "{name}: expected `{expect}`, got:\n{e}");
     }
 }
+
+#[test]
+fn vec_and_slice_predicate_methods() {
+    let src = r#"struct Item:
+    id: u64
+    active: bool
+
+struct NamedRow:
+    id: u64
+    name: String
+    keep: bool
+
+fn is_even(x: i32) -> bool:
+    return (x % 2) == 0
+
+fn is_neg(x: i32) -> bool:
+    return x < 0
+
+fn is_pos(x: i32) -> bool:
+    return x > 0
+
+fn item_active(it: Item) -> bool:
+    return it.active
+
+fn row_keep(r: NamedRow) -> bool:
+    return r.keep
+
+fn row_is_target(r: NamedRow) -> bool:
+    return r.name.as_str() == "beta"
+
+fn check_slice_ops(xs: [i32]) -> i32:
+    assert(xs.position(is_even) is Some(1))
+    assert(xs.position(is_neg) is None)
+    assert(xs.any(is_even))
+    assert(!xs.any(is_neg))
+    assert(xs.all(is_pos))
+    assert(!xs.all(is_even))
+    assert(xs.count(is_even) == 2)
+    assert(xs.count(is_neg) == 0)
+    assert(xs.find(is_even) is Some(2))
+    assert(xs.find(is_neg) is None)
+    return 0
+
+fn main() -> i32:
+    # Empty Vec edge cases
+    mut empty = Vec[i32]()
+    assert(empty.position(is_even) is None)
+    assert(!empty.any(is_even))
+    assert(empty.all(is_even))
+    assert(empty.count(is_even) == 0)
+    assert(empty.find(is_even) is None)
+
+    # Scalar Vec & Slice
+    mut nums = Vec[i32]()
+    nums.push(1)
+    nums.push(2)
+    nums.push(3)
+    nums.push(4)
+    assert(nums.position(is_even) is Some(1))
+    assert(nums.position(is_neg) is None)
+    assert(nums.any(is_even))
+    assert(!nums.any(is_neg))
+    assert(nums.all(is_pos))
+    assert(!nums.all(is_even))
+    assert(nums.count(is_even) == 2)
+    assert(nums.find(is_even) is Some(2))
+    assert(nums.find(is_neg) is None)
+
+    with mut nums.as_mut_slice() as s:
+        assert(check_slice_ops(s) == 0)
+
+    # Copy struct Vec (including find)
+    mut items = Vec[Item]()
+    items.push(Item(id: 10, active: false))
+    items.push(Item(id: 20, active: true))
+    items.push(Item(id: 30, active: true))
+    assert(items.position(item_active) is Some(1))
+    assert(items.count(item_active) == 2)
+    found = items.find(item_active)
+    assert(found is Some(it) && it.id == 20)
+
+    # Non-Copy struct Vec (with String field) — borrows element without moving
+    mut rows = Vec[NamedRow]()
+    rows.push(NamedRow(id: 1, name: String.from("alpha"), keep: false))
+    rows.push(NamedRow(id: 2, name: String.from("beta"), keep: true))
+    rows.push(NamedRow(id: 3, name: String.from("gamma"), keep: true))
+    assert(rows.position(row_is_target) is Some(1))
+    assert(rows.any(row_keep))
+    assert(!rows.all(row_keep))
+    assert(rows.count(row_keep) == 2)
+    return 0
+"#;
+    assert_eq!(run_neo("vec_and_slice_predicate_methods", src), 0);
+
+    // `@inline` predicates passed directly to Vec/slice predicate methods devirtualize & inline.
+    let inline_pred_src = r#"struct Voice:
+    id: u64
+    active: bool
+
+@inline
+fn voice_active(v: Voice) -> bool:
+    return v.active
+
+fn main() -> i32:
+    mut vs = Vec[Voice]()
+    vs.push(Voice(id: 1, active: false))
+    vs.push(Voice(id: 2, active: true))
+    vs.push(Voice(id: 3, active: false))
+    assert(vs.any(voice_active))
+    assert(!vs.all(voice_active))
+    assert(vs.position(voice_active) is Some(1))
+    assert(vs.count(voice_active) == 1)
+    assert(vs.find(voice_active) is Some(v) && v.id == 2)
+    vs.retain(voice_active)
+    assert(vs.len() == 1 && vs[0].id == 2)
+    assert(vs.remove_first(voice_active))
+    assert(vs.len() == 0)
+    return 0
+"#;
+    assert_eq!(run_neo("vec_inline_pred_devirt", inline_pred_src), 0);
+
+    // Non-Copy Vec.find and slice.find must be rejected at compile time.
+    let dir = std::env::temp_dir().join("neolang_builtins_extended_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = CompileOptions {
+        profile: CompileProfile::Native,
+        ..CompileOptions::default()
+    };
+    let bad_find = r#"struct Row:
+    name: String
+
+fn pred(r: Row) -> bool:
+    return r.name.len() > 0
+
+fn main():
+    mut v = Vec[Row]()
+    _ = v.find(pred)
+"#;
+    let p = dir.join("reject_non_copy_find.neo");
+    std::fs::write(&p, bad_find).unwrap();
+    let err = match compile_file(&p, opts) {
+        Err(e) => e.render(),
+        Ok(_) => panic!("Vec.find on non-Copy must fail"),
+    };
+    assert!(err.contains("requires a `Copy` element type"), "got:\n{err}");
+}
+
+#[test]
+fn vec_mutating_removal_methods() {
+    let src = r#"struct Named:
+    id: u64
+    label: String
+
+fn is_even(x: i32) -> bool:
+    return (x % 2) == 0
+
+fn is_gt_10(x: i32) -> bool:
+    return x > 10
+
+fn keep_odd_id(n: Named) -> bool:
+    return (n.id % 2) == 1
+
+fn is_id_two(n: Named) -> bool:
+    return n.id == 2
+
+fn is_id_nine(n: Named) -> bool:
+    return n.id == 9
+
+fn main() -> i32:
+    # swap_remove on scalars
+    mut a = Vec[i32]()
+    a.push(10)
+    a.push(20)
+    a.push(30)
+    a.push(40)
+    r0 = a.swap_remove(1)
+    assert(r0 == 20 && a.len() == 3)
+    assert(a[0] == 10 && a[1] == 40 && a[2] == 30)
+    # swap_remove last element (idx == len - 1)
+    r1 = a.swap_remove(2)
+    assert(r1 == 30 && a.len() == 2)
+    assert(a[0] == 10 && a[1] == 40)
+
+    # swap_remove on non-Copy struct with String
+    mut ns = Vec[Named]()
+    ns.push(Named(id: 1, label: String.from("one")))
+    ns.push(Named(id: 2, label: String.from("two")))
+    ns.push(Named(id: 3, label: String.from("three")))
+    removed = ns.swap_remove(0)
+    assert(removed.id == 1 && removed.label.as_str() == "one")
+    assert(ns.len() == 2)
+    assert(ns[0].id == 3 && ns[0].label.as_str() == "three")
+    assert(ns[1].id == 2 && ns[1].label.as_str() == "two")
+
+    # retain on scalars (mixed, empty, none)
+    mut b = Vec[i32]()
+    b.push(1)
+    b.push(2)
+    b.push(3)
+    b.push(4)
+    b.push(5)
+    b.push(6)
+    b.retain(is_even)
+    assert(b.len() == 3 && b[0] == 2 && b[1] == 4 && b[2] == 6)
+    b.retain(is_gt_10)
+    assert(b.len() == 0)
+    b.retain(is_even)
+    assert(b.len() == 0)
+
+    # retain on non-Copy struct with String (drops rejected elements cleanly)
+    mut rows = Vec[Named]()
+    rows.push(Named(id: 1, label: String.from("a")))
+    rows.push(Named(id: 2, label: String.from("b")))
+    rows.push(Named(id: 3, label: String.from("c")))
+    rows.push(Named(id: 4, label: String.from("d")))
+    rows.retain(keep_odd_id)
+    assert(rows.len() == 2)
+    assert(rows[0].id == 1 && rows[0].label.as_str() == "a")
+    assert(rows[1].id == 3 && rows[1].label.as_str() == "c")
+
+    # remove_first on scalars
+    mut c = Vec[i32]()
+    c.push(1)
+    c.push(2)
+    c.push(3)
+    c.push(4)
+    assert(c.remove_first(is_even))
+    assert(c.len() == 3 && c[0] == 1 && c[1] == 3 && c[2] == 4)
+    assert(!c.remove_first(is_gt_10))
+    assert(c.len() == 3)
+
+    # remove_first on non-Copy struct with String
+    mut rs = Vec[Named]()
+    rs.push(Named(id: 1, label: String.from("x")))
+    rs.push(Named(id: 2, label: String.from("y")))
+    rs.push(Named(id: 3, label: String.from("z")))
+    assert(rs.remove_first(is_id_two))
+    assert(rs.len() == 2)
+    assert(rs[0].id == 1 && rs[0].label.as_str() == "x")
+    assert(rs[1].id == 3 && rs[1].label.as_str() == "z")
+    assert(!rs.remove_first(is_id_nine))
+    return 0
+"#;
+    assert_eq!(run_neo("vec_mutating_removal_methods", src), 0);
+}
+
+#[test]
+fn vec_sort_and_sort_by_key() {
+    let src = r#"struct Clip:
+    id: u64
+    order_key: f64
+    name: String
+
+fn clip_id(c: Clip) -> u64:
+    return c.id
+
+fn clip_order(c: Clip) -> f64:
+    return c.order_key
+
+fn neg_i32(x: i32) -> i32:
+    return -x
+
+fn main() -> i32:
+    # Vec.sort() on signed ints (>16 elems to exercise introsort partition)
+    mut ints = Vec[i32]()
+    mut k: i32 = 25
+    loop k > 0:
+        ints.push(k - 12)
+        k -= 1
+    ints.sort()
+    assert(ints.len() == 25)
+    mut i: u64 = 1
+    loop i < ints.len():
+        assert(ints[i - 1] <= ints[i])
+        i += 1
+    assert(ints[0] == -11 && ints[24] == 13)
+
+    # Vec.sort() on u64 and f32
+    mut us = Vec[u64]()
+    us.push(100)
+    us.push(5)
+    us.push(42)
+    us.push(5)
+    us.sort()
+    assert(us[0] == 5 && us[1] == 5 && us[2] == 42 && us[3] == 100)
+
+    mut fs = Vec[f32]()
+    fs.push(3.5)
+    fs.push(-1.25)
+    fs.push(0.0)
+    fs.push(2.0)
+    fs.sort()
+    assert(fs[0] == -1.25 && fs[1] == 0.0 && fs[2] == 2.0 && fs[3] == 3.5)
+
+    # Vec.sort() on empty & single element
+    mut empty = Vec[i64]()
+    empty.sort()
+    assert(empty.len() == 0)
+    empty.push(7)
+    empty.sort()
+    assert(empty.len() == 1 && empty[0] == 7)
+
+    # Vec.sort_by_key() on non-Copy struct with u64 and f64 keys
+    mut clips = Vec[Clip]()
+    clips.push(Clip(id: 30, order_key: 2.5, name: String.from("c")))
+    clips.push(Clip(id: 10, order_key: 9.0, name: String.from("a")))
+    clips.push(Clip(id: 20, order_key: -1.0, name: String.from("b")))
+    clips.sort_by_key(clip_id)
+    assert(clips[0].id == 10 && clips[0].name.as_str() == "a")
+    assert(clips[1].id == 20 && clips[1].name.as_str() == "b")
+    assert(clips[2].id == 30 && clips[2].name.as_str() == "c")
+
+    clips.sort_by_key(clip_order)
+    assert(clips[0].id == 20 && clips[0].name.as_str() == "b")
+    assert(clips[1].id == 30 && clips[1].name.as_str() == "c")
+    assert(clips[2].id == 10 && clips[2].name.as_str() == "a")
+
+    # Vec.sort_by_key() on scalar Vec (descending via negation)
+    mut desc = Vec[i32]()
+    desc.push(3)
+    desc.push(1)
+    desc.push(4)
+    desc.push(2)
+    desc.sort_by_key(neg_i32)
+    assert(desc[0] == 4 && desc[1] == 3 && desc[2] == 2 && desc[3] == 1)
+    return 0
+"#;
+    assert_eq!(run_neo("vec_sort_and_sort_by_key", src), 0);
+
+    // Non-numeric Vec.sort and Vec.sort_by_key must be rejected at compile time.
+    let dir = std::env::temp_dir().join("neolang_builtins_extended_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = CompileOptions {
+        profile: CompileProfile::Native,
+        ..CompileOptions::default()
+    };
+    for (name, code, expect) in [
+        (
+            "reject_sort_struct.neo",
+            "struct S:\n    x: i32\nfn main():\n    mut v = Vec[S]()\n    v.sort()\n",
+            "`Vec.sort` requires an ordered numeric element type",
+        ),
+        (
+            "reject_sort_by_key_str.neo",
+            "struct S:\n    x: i32\nfn k(s: S) -> str:\n    return \"a\"\nfn main():\n    mut v = Vec[S]()\n    v.sort_by_key(k)\n",
+            "`Vec.sort_by_key` key type must be an ordered numeric type",
+        ),
+    ] {
+        let p = dir.join(name);
+        std::fs::write(&p, code).unwrap();
+        let err = match compile_file(&p, opts.clone()) {
+            Err(e) => e.render(),
+            Ok(_) => panic!("{name} must fail"),
+        };
+        assert!(err.contains(expect), "{name}: expected `{expect}`, got:\n{err}");
+    }
+}
+
+#[test]
+fn table_col_mask_queries_and_mask_first() {
+    let src = r#"use math
+
+struct SendRow:
+    src_track_id: u64
+    dst_track_id: u64
+    gain: f32
+    active: bool
+
+fn main() -> i32:
+    # Mask[N].first() on @simd masks
+    va = f32x4(1.0, 5.0, 2.0, 8.0)
+    vb = f32x4(3.0, 3.0, 3.0, 3.0)
+    m_gt = va > vb
+    assert(m_gt.count() == 2)
+    assert(m_gt.first() is Some(1))
+    m_none = va > f32x4(9.0, 9.0, 9.0, 9.0)
+    assert(m_none.first() is None)
+
+    # Empty Table edge cases
+    mut sends = Table[SendRow]()
+    assert((sends.dst_track_id == 2).count() == 0)
+    assert(!(sends.dst_track_id == 2).any())
+    assert((sends.dst_track_id == 2).all())
+    assert((sends.dst_track_id == 2).first() is None)
+    assert(sends.active.count() == 0)
+
+    # Populate 19 rows (exercises both 128-bit SIMD chunks and scalar tail!)
+    mut i: u64 = 0
+    loop i < 19:
+        src_t: u64 = (i % 3) + 1
+        dst_t: u64 = (i % 5) + 1
+        g: f32 = (i as f32) * 0.1
+        act = (i % 2) == 0
+        sends.push(SendRow(src_track_id: src_t, dst_track_id: dst_t, gain: g, active: act))
+        i += 1
+
+    # Single-column queries: count / any / all / first
+    # dst_track_id == 1 for i in {0, 5, 10, 15} -> 4 rows
+    assert((sends.dst_track_id == 1).count() == 4)
+    assert((sends.dst_track_id == 1).any())
+    assert(!(sends.dst_track_id == 1).all())
+    assert((sends.dst_track_id == 99).count() == 0)
+    assert(!(sends.dst_track_id == 99).any())
+    assert((sends.dst_track_id < 10).all())
+    assert(sends.active.count() == 10)
+
+    # Compound `&`, `|`, `!` column masks
+    # src == 1 (i % 3 == 0) AND dst == 1 (i % 5 == 0) -> i in {0, 15}
+    both = ((sends.src_track_id == 1) & (sends.dst_track_id == 1)).count()
+    assert(both == 2)
+    # Column vs column comparison (`src_track_id == dst_track_id`)
+    # i in {0, 1, 2, 15, 16, 17} -> 6 rows
+    assert((sends.src_track_id == sends.dst_track_id).count() == 6)
+    # Negation `!`
+    assert((!(sends.dst_track_id == 1)).count() == 15)
+    # Float column comparison (gain >= 1.5 -> i in {15, 16, 17, 18})
+    assert((sends.gain >= 1.49).count() == 4)
+
+    # .first() returns Option[RowId[SendRow]] usable directly with Table.get / Table indexing
+    match ((sends.src_track_id == 2) & (sends.dst_track_id == 2)).first():
+        Some(rid):
+            row = sends.get(rid)
+            assert(row.src_track_id == 2 && row.dst_track_id == 2)
+        None:
+            assert(false)
+
+    # .collect_ids() returns Vec[RowId[SendRow]]
+    ids = (sends.dst_track_id == 1).collect_ids()
+    assert(ids.len() == 4)
+    assert(sends.get(ids[0]).dst_track_id == 1)
+    assert(sends.get(ids[3]).dst_track_id == 1)
+
+    # Sparse-skipping `loop id in col_mask:`
+    mut sum_src: u64 = 0
+    mut seen: u64 = 0
+    loop rid in (sends.dst_track_id == 1):
+        sum_src += sends.get(rid).src_track_id
+        seen += 1
+    # i = 0 (src=1), 5 (src=3), 10 (src=2), 15 (src=1) -> sum = 7
+    assert(seen == 4 && sum_src == 7)
+
+    # Works cleanly after Table.destroy (dense swap-remove)
+    mut t2 = Table[SendRow]()
+    h0 = t2.spawn(SendRow(src_track_id: 10, dst_track_id: 20, gain: 0.5, active: true))
+    _ = t2.spawn(SendRow(src_track_id: 10, dst_track_id: 30, gain: 0.5, active: false))
+    _ = t2.spawn(SendRow(src_track_id: 10, dst_track_id: 20, gain: 0.5, active: true))
+    t2.destroy(h0)
+    assert((t2.dst_track_id == 20).count() == 1)
+    assert(t2.active.count() == 1)
+    return 0
+"#;
+    assert_eq!(run_neo("table_col_mask_queries_and_mask_first", src), 0);
+
+    // Combining ColMasks from two different Table types must fail at compile time.
+    let dir = std::env::temp_dir().join("neolang_builtins_extended_test");
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = CompileOptions {
+        profile: CompileProfile::Native,
+        ..CompileOptions::default()
+    };
+    let bad = r#"struct A:
+    x: u64
+struct B:
+    x: u64
+fn main():
+    mut a = Table[A]()
+    mut b = Table[B]()
+    _ = ((a.x == 1) & (b.x == 1)).count()
+"#;
+    let p = dir.join("reject_mismatched_col_mask.neo");
+    std::fs::write(&p, bad).unwrap();
+    let err = match compile_file(&p, opts) {
+        Err(e) => e.render(),
+        Ok(_) => panic!("mismatched ColMask tables must fail"),
+    };
+    assert!(
+        err.contains("predicates from the same `Table` or `view`"),
+        "got:\n{err}"
+    );
+}

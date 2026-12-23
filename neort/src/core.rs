@@ -159,7 +159,9 @@ pub extern "C" fn rt_vec_remove(v: *mut NeoVec, elem_size: u64, idx: u64, out_pt
         let esz = elem_size as usize;
         let pos = idx as usize;
         let src = rv.ptr.add(pos * esz);
-        std::ptr::copy_nonoverlapping(src, out_ptr, esz);
+        if !out_ptr.is_null() {
+            std::ptr::copy_nonoverlapping(src, out_ptr, esz);
+        }
         rv.len -= 1;
         let new_len = rv.len as usize;
         if pos < new_len {
@@ -307,6 +309,160 @@ pub extern "C" fn rt_vec_sort_by(v: *mut NeoVec, elem_size: u64, cmp: *const u8,
             if sp == 0 { break; }
             sp -= 1;
             (lo, hi, depth) = stack[sp];
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_vec_sort(v: *mut NeoVec, _elem_size: u64, prim_kind: u8) {
+    if v.is_null() { return; }
+    unsafe {
+        let rv = &mut *v;
+        let len = rv.len as usize;
+        if len <= 1 || rv.ptr.is_null() { return; }
+        match prim_kind {
+            1 => std::slice::from_raw_parts_mut(rv.ptr as *mut i8, len).sort_unstable(),
+            2 => std::slice::from_raw_parts_mut(rv.ptr as *mut i16, len).sort_unstable(),
+            3 => std::slice::from_raw_parts_mut(rv.ptr as *mut i32, len).sort_unstable(),
+            4 => std::slice::from_raw_parts_mut(rv.ptr as *mut i64, len).sort_unstable(),
+            5 => std::slice::from_raw_parts_mut(rv.ptr, len).sort_unstable(),
+            6 => std::slice::from_raw_parts_mut(rv.ptr as *mut u16, len).sort_unstable(),
+            7 => std::slice::from_raw_parts_mut(rv.ptr as *mut u32, len).sort_unstable(),
+            8 => std::slice::from_raw_parts_mut(rv.ptr as *mut u64, len).sort_unstable(),
+            9 => std::slice::from_raw_parts_mut(rv.ptr as *mut f32, len)
+                .sort_unstable_by(f32::total_cmp),
+            10 => std::slice::from_raw_parts_mut(rv.ptr as *mut f64, len)
+                .sort_unstable_by(f64::total_cmp),
+            _ => {}
+        }
+    }
+}
+
+unsafe fn permute_in_place(base: *mut u8, esz: usize, order: &mut [usize]) {
+    unsafe {
+        use std::ptr::copy_nonoverlapping as copy;
+        let mut stack_tmp = [0u8; 128];
+        let mut heap_tmp = Vec::new();
+        let tmp = if esz <= stack_tmp.len() {
+            stack_tmp.as_mut_ptr()
+        } else {
+            heap_tmp.resize(esz, 0);
+            heap_tmp.as_mut_ptr()
+        };
+        for i in 0..order.len() {
+            if order[i] == i || order[i] == usize::MAX {
+                continue;
+            }
+            copy(base.add(i * esz), tmp, esz);
+            let mut cur = i;
+            loop {
+                let next = order[cur];
+                order[cur] = usize::MAX;
+                if next == i {
+                    copy(tmp, base.add(cur * esz), esz);
+                    break;
+                }
+                copy(base.add(next * esz), base.add(cur * esz), esz);
+                cur = next;
+            }
+        }
+    }
+}
+
+unsafe fn collect_keys<K>(
+    base: *const u8,
+    len: usize,
+    esz: usize,
+    key_fn: *const u8,
+    elem_sk: u8,
+) -> Vec<(K, usize)> {
+    unsafe {
+        use std::mem::transmute as tr;
+        let mut out = Vec::with_capacity(len);
+        match elem_sk {
+            1 => {
+                let f = tr::<_, extern "C" fn(u8) -> K>(key_fn);
+                for i in 0..len { out.push((f(*base.add(i * esz)), i)); }
+            }
+            2 => {
+                let f = tr::<_, extern "C" fn(u16) -> K>(key_fn);
+                for i in 0..len { out.push((f(*(base.add(i * esz) as *const u16)), i)); }
+            }
+            3 => {
+                let f = tr::<_, extern "C" fn(u32) -> K>(key_fn);
+                for i in 0..len { out.push((f(*(base.add(i * esz) as *const u32)), i)); }
+            }
+            4 => {
+                let f = tr::<_, extern "C" fn(u64) -> K>(key_fn);
+                for i in 0..len { out.push((f(*(base.add(i * esz) as *const u64)), i)); }
+            }
+            5 => {
+                let f = tr::<_, extern "C" fn(f32) -> K>(key_fn);
+                for i in 0..len { out.push((f(*(base.add(i * esz) as *const f32)), i)); }
+            }
+            6 => {
+                let f = tr::<_, extern "C" fn(f64) -> K>(key_fn);
+                for i in 0..len { out.push((f(*(base.add(i * esz) as *const f64)), i)); }
+            }
+            _ => {
+                let f = tr::<_, extern "C" fn(*const u8) -> K>(key_fn);
+                for i in 0..len { out.push((f(base.add(i * esz)), i)); }
+            }
+        }
+        out
+    }
+}
+
+unsafe fn sort_by_ord_key<K: Ord>(
+    base: *mut u8,
+    len: usize,
+    esz: usize,
+    key_fn: *const u8,
+    elem_sk: u8,
+) {
+    unsafe {
+        let mut pairs: Vec<(K, usize)> = collect_keys(base, len, esz, key_fn, elem_sk);
+        pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
+        let mut order: Vec<usize> = pairs.into_iter().map(|(_, idx)| idx).collect();
+        permute_in_place(base, esz, &mut order);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_vec_sort_by_key(
+    v: *mut NeoVec,
+    elem_size: u64,
+    key_fn: *const u8,
+    elem_sk: u8,
+    key_pk: u8,
+) {
+    if v.is_null() || key_fn.is_null() { return; }
+    unsafe {
+        let rv = &mut *v;
+        let (base, len, esz) = (rv.ptr, rv.len as usize, elem_size as usize);
+        if len <= 1 || esz == 0 || base.is_null() { return; }
+        match key_pk {
+            1 => sort_by_ord_key::<i8>(base, len, esz, key_fn, elem_sk),
+            2 => sort_by_ord_key::<i16>(base, len, esz, key_fn, elem_sk),
+            3 => sort_by_ord_key::<i32>(base, len, esz, key_fn, elem_sk),
+            4 => sort_by_ord_key::<i64>(base, len, esz, key_fn, elem_sk),
+            5 => sort_by_ord_key::<u8>(base, len, esz, key_fn, elem_sk),
+            6 => sort_by_ord_key::<u16>(base, len, esz, key_fn, elem_sk),
+            7 => sort_by_ord_key::<u32>(base, len, esz, key_fn, elem_sk),
+            8 => sort_by_ord_key::<u64>(base, len, esz, key_fn, elem_sk),
+            9 => {
+                let mut pairs: Vec<(f32, usize)> = collect_keys(base, len, esz, key_fn, elem_sk);
+                pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut order: Vec<usize> = pairs.into_iter().map(|(_, idx)| idx).collect();
+                permute_in_place(base, esz, &mut order);
+            }
+            10 => {
+                let mut pairs: Vec<(f64, usize)> = collect_keys(base, len, esz, key_fn, elem_sk);
+                pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
+                let mut order: Vec<usize> = pairs.into_iter().map(|(_, idx)| idx).collect();
+                permute_in_place(base, esz, &mut order);
+            }
+            _ => {}
         }
     }
 }
@@ -1061,6 +1217,59 @@ pub extern "C" fn rt_table_destroy_handle(tbl: *mut u8, handle: u64) -> u8 {
         cold.slots[slot_idx as usize].generation = generation.wrapping_add(1);
         cold.slots[slot_idx as usize].dense_idx = cold.free_head;
         cold.free_head = slot_idx;
+        1
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_table_swap_remove(tbl: *mut u8, dense_idx: u64) -> u8 {
+    unsafe {
+        let (count, num_cols, cold_ptr) = {
+            let t = &*(tbl as *const NeoTableHeader);
+            (t.count, t.num_cols, t.cold)
+        };
+        if dense_idx >= count as u64 {
+            return 0;
+        }
+        let cold = &mut *cold_ptr;
+        let dead_dense = dense_idx as usize;
+        let last_dense = (count - 1) as usize;
+        let col_ptrs = table_col_ptrs(tbl, num_cols);
+        let dead_slot = cold.dense_to_slot.get(dead_dense).copied();
+
+        if dead_dense != last_dense {
+            for c in 0..num_cols as usize {
+                let esz = cold.col_elem_sizes[c] as usize;
+                let dst = col_ptrs[c].add(dead_dense * esz);
+                let src = col_ptrs[c].add(last_dense * esz);
+                std::ptr::copy_nonoverlapping(src, dst, esz);
+                std::ptr::write_bytes(src, 0, esz);
+            }
+            if last_dense < cold.dense_to_slot.len() {
+                let moved_slot = cold.dense_to_slot[last_dense];
+                if dead_dense < cold.dense_to_slot.len() {
+                    cold.dense_to_slot[dead_dense] = moved_slot;
+                }
+                if (moved_slot as usize) < cold.slots.len() {
+                    cold.slots[moved_slot as usize].dense_idx = dead_dense as u32;
+                }
+            }
+        } else {
+            for c in 0..num_cols as usize {
+                let esz = cold.col_elem_sizes[c] as usize;
+                std::ptr::write_bytes(col_ptrs[c].add(last_dense * esz), 0, esz);
+            }
+        }
+        let hdr = &mut *(tbl as *mut NeoTableHeader);
+        hdr.count -= 1;
+        if let Some(slot_idx) = dead_slot {
+            if (slot_idx as usize) < cold.slots.len() {
+                let g = cold.slots[slot_idx as usize].generation;
+                cold.slots[slot_idx as usize].generation = g.wrapping_add(1);
+                cold.slots[slot_idx as usize].dense_idx = cold.free_head;
+                cold.free_head = slot_idx;
+            }
+        }
         1
     }
 }

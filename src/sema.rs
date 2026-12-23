@@ -123,6 +123,8 @@ pub enum TypeKind {
     Distinct { underlying: TypeId, is_simd: bool },
     /// Built-in SIMD lane predicate mask `Mask[N]` (`types.simd.mask`).
     Mask(u8),
+    /// Lazy compile-time column predicate over a `Table[T]` or `View` (`table.col == val`).
+    ColMask { owner_ty: TypeId, is_view: bool },
     /// Structural register-resident SIMD vector of `len` scalar lanes (used by `Soa[T, N]` channels).
     SimdVec { elem: TypeId, len: u8 },
     /// Built-in stack/register-resident Structure-of-Arrays block `Soa[T, N]` (`types.simd.soa`).
@@ -811,6 +813,9 @@ impl ProgramIndex {
             TypeKind::Handle(e) => format!("Handle[{}]", self.format_type(typed, *e)),
             TypeKind::RowId(e) => format!("RowId[{}]", self.format_type(typed, *e)),
             TypeKind::Mask(n) => format!("Mask[{n}]"),
+            TypeKind::ColMask { owner_ty, .. } => {
+                format!("ColMask[{}]", self.format_type(typed, *owner_ty))
+            }
             TypeKind::SimdVec { elem, len } => {
                 format!("@simd [{}, {len}]", self.format_type(typed, *elem))
             }
@@ -897,13 +902,26 @@ impl ProgramIndex {
                     VecOp::Pop => format!("fn Vec[{t}].pop(mut self) -> Option[{t}]"),
                     VecOp::Insert => format!("fn Vec[{t}].insert(mut self, idx: u64, val: {t})"),
                     VecOp::Remove => format!("fn Vec[{t}].remove(mut self, idx: u64) -> {t}"),
+                    VecOp::SwapRemove => format!("fn Vec[{t}].swap_remove(mut self, idx: u64) -> {t}"),
+                    VecOp::Retain => format!("fn Vec[{t}].retain(mut self, pred: fn({t}) -> bool)"),
+                    VecOp::RemoveFirst => format!("fn Vec[{t}].remove_first(mut self, pred: fn({t}) -> bool) -> bool"),
                     VecOp::IndexOf => format!("fn Vec[{t}].index_of(self, val: {t}) -> Option[u64]"),
                     VecOp::Contains => format!("fn Vec[{t}].contains(self, val: {t}) -> bool"),
+                    VecOp::Position => format!("fn Vec[{t}].position(self, pred: fn({t}) -> bool) -> Option[u64]"),
+                    VecOp::Any => format!("fn Vec[{t}].any(self, pred: fn({t}) -> bool) -> bool"),
+                    VecOp::All => format!("fn Vec[{t}].all(self, pred: fn({t}) -> bool) -> bool"),
+                    VecOp::Count => format!("fn Vec[{t}].count(self, pred: fn({t}) -> bool) -> u64"),
+                    VecOp::Find => format!("fn Vec[{t}].find(self, pred: fn({t}) -> bool) -> Option[{t}]"),
                     VecOp::Len => format!("fn Vec[{t}].len(self) -> u64"),
                     VecOp::Clear => format!("fn Vec[{t}].clear(mut self)"),
                     VecOp::Reserve => format!("fn Vec[{t}].reserve(mut self, cap: u64)"),
                     VecOp::Resize => format!("fn Vec[{t}].resize(mut self, len: u64, val: {t})"),
                     VecOp::SortBy => format!("fn Vec[{t}].sort_by(mut self, cmp: fn({t}, {t}) -> bool)"),
+                    VecOp::Sort => format!("fn Vec[{t}].sort(mut self)"),
+                    VecOp::SortByKey(kt) => {
+                        let k = fmt(kt);
+                        format!("fn Vec[{t}].sort_by_key(mut self, key_fn: fn({t}) -> {k})")
+                    }
                     VecOp::AsSlice => format!("fn Vec[{t}].as_mut_slice(mut self) -> mut [{t}]"),
                     VecOp::AsPtr => format!("fn Vec[{t}].as_ptr(self) -> Ptr[{t}]"),
                     VecOp::AsMutPtr => format!("fn Vec[{t}].as_mut_ptr(mut self) -> Ptr[{t}]"),
@@ -987,6 +1005,11 @@ impl ProgramIndex {
                     SliceOp::SetUnchecked => format!("fn mut [{t}].set_unchecked(mut self, idx: u64, val: {t})"),
                     SliceOp::IndexOf => format!("fn [{t}].index_of(self, val: {t}) -> Option[u64]"),
                     SliceOp::Contains => format!("fn [{t}].contains(self, val: {t}) -> bool"),
+                    SliceOp::Position => format!("fn [{t}].position(self, pred: fn({t}) -> bool) -> Option[u64]"),
+                    SliceOp::Any => format!("fn [{t}].any(self, pred: fn({t}) -> bool) -> bool"),
+                    SliceOp::All => format!("fn [{t}].all(self, pred: fn({t}) -> bool) -> bool"),
+                    SliceOp::Count => format!("fn [{t}].count(self, pred: fn({t}) -> bool) -> u64"),
+                    SliceOp::Find => format!("fn [{t}].find(self, pred: fn({t}) -> bool) -> Option[{t}]"),
                 })
             }
             ResolvedCall::GpuPtrMethod { elem_ty, op, .. } => {
@@ -1045,6 +1068,9 @@ impl ProgramIndex {
                     }
                     TableOp::Destroy => {
                         format!("fn Table[{row}].destroy(mut self, handle: Handle[{row}]) -> bool")
+                    }
+                    TableOp::SwapRemove => {
+                        format!("fn Table[{row}].swap_remove(mut self, row: RowId[{row}]) -> bool")
                     }
                     TableOp::Clear => format!("fn Table[{row}].clear(mut self)"),
                     TableOp::Reserve => format!("fn Table[{row}].reserve(mut self, cap: u32)"),
@@ -5519,13 +5545,23 @@ pub enum VecOp {
     Pop,
     Insert,
     Remove,
+    SwapRemove,
+    Retain,
+    RemoveFirst,
     IndexOf,
     Contains,
+    Position,
+    Any,
+    All,
+    Count,
+    Find,
     Len,
     Clear,
     Reserve,
     Resize,
     SortBy,
+    Sort,
+    SortByKey(TypeId),
     AsSlice,
     AsPtr,
     AsMutPtr,
@@ -5583,6 +5619,11 @@ pub enum SliceOp {
     SetUnchecked,
     IndexOf,
     Contains,
+    Position,
+    Any,
+    All,
+    Count,
+    Find,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -5590,6 +5631,7 @@ pub enum TableOp {
     Push,
     Spawn,
     Destroy,
+    SwapRemove,
     Clear,
     Reserve,
     Append,
@@ -5960,6 +6002,12 @@ pub enum ResolvedCall {
         is_view: bool,
         op: ColReduceOp,
     },
+    ColMaskMethod {
+        mask_expr: ExprId,
+        owner_ty: TypeId,
+        is_view: bool,
+        op: ColMaskOp,
+    },
     /// Comptime reflection constant result
     ComptimeInt(i64),
     /// Comptime reflection string result (`type_name`, `field_name`, `variant_name`, `column_name`)
@@ -5986,7 +6034,17 @@ pub enum MaskOp {
     Any,
     All,
     Count,
+    First,
     Select,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum ColMaskOp {
+    Count,
+    Any,
+    All,
+    First,
+    CollectIds,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6004,6 +6062,7 @@ pub enum ColReduceOp {
     Max,
     Any,
     All,
+    Count,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6178,10 +6237,15 @@ impl ResolvedCall {
                         | VecOp::Pop
                         | VecOp::Insert
                         | VecOp::Remove
+                        | VecOp::SwapRemove
+                        | VecOp::Retain
+                        | VecOp::RemoveFirst
                         | VecOp::Clear
                         | VecOp::Reserve
                         | VecOp::Resize
                         | VecOp::SortBy
+                        | VecOp::Sort
+                        | VecOp::SortByKey(_)
                         | VecOp::SetUnchecked
                 ) =>
             {
@@ -6212,6 +6276,7 @@ impl ResolvedCall {
                     TableOp::Push
                         | TableOp::Spawn
                         | TableOp::Destroy
+                        | TableOp::SwapRemove
                         | TableOp::Clear
                         | TableOp::Reserve
                         | TableOp::Append
@@ -6696,6 +6761,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
         with_header_expr: None,
         active_simd: None,
         unsafe_depth: 0,
+        allow_inline_fn_ref: false,
         nonzero_mask: 0,
         in_bounds_of: &mut scratch.in_bounds_of,
         le_len_of: &mut scratch.le_len_of,
@@ -6792,6 +6858,7 @@ struct BodyChecker<'a, I: SymInterner> {
     with_header_expr: Option<ExprId>,
     active_simd: Option<ActiveSimdLoop>,
     unsafe_depth: u32,
+    allow_inline_fn_ref: bool,
     /// Bitmask of locals (LocalId < 64) statically known to be non-zero in the current path.
     nonzero_mask: u64,
     /// O(1) local `< len` narrowing: `(idx_local, seq_local)` where unsigned `idx < seq.len`.
@@ -6887,6 +6954,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (TypeKind::Vec(e1), TypeKind::Vec(e2)) => self.types_exact_eq(*e1, *e2),
             (TypeKind::Mask(a), TypeKind::Mask(b)) => a == b,
             (
+                TypeKind::ColMask {
+                    owner_ty: a,
+                    is_view: av,
+                },
+                TypeKind::ColMask {
+                    owner_ty: b,
+                    is_view: bv,
+                },
+            ) => a == b && av == bv,
+            (
                 TypeKind::SimdVec { elem: e1, len: l1 },
                 TypeKind::SimdVec { elem: e2, len: l2 },
             ) => l1 == l2 && self.types_exact_eq(*e1, *e2),
@@ -6949,6 +7026,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             (TypeKind::Vec(e1), TypeKind::Vec(e2)) => self.types_exact_eq(*e1, *e2),
             (TypeKind::Mask(a), TypeKind::Mask(b)) => a == b,
+            (
+                TypeKind::ColMask {
+                    owner_ty: a,
+                    is_view: av,
+                },
+                TypeKind::ColMask {
+                    owner_ty: b,
+                    is_view: bv,
+                },
+            ) => a == b && av == bv,
             (
                 TypeKind::SimdVec { elem: e1, len: l1 },
                 TypeKind::SimdVec { elem: e2, len: l2 },
@@ -7611,7 +7698,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             );
             return TypeId::ERROR;
         }
-        if sig.is_inline_always {
+        if sig.is_inline_always && !self.allow_inline_fn_ref {
             self.diags.error(
                 span,
                 "types.fnptr.restrictions",
@@ -7673,6 +7760,54 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return t;
         }
         self.intern_local_type(TypeKind::RowId(row_ty), 8, 8, true)
+    }
+
+    fn intern_local_col_mask(&mut self, owner_ty: TypeId, is_view: bool) -> TypeId {
+        self.intern_local_type(TypeKind::ColMask { owner_ty, is_view }, 0, 1, true)
+    }
+
+    fn is_ord_prim(ty: TypeId) -> bool {
+        matches!(
+            ty,
+            TypeId::I8
+                | TypeId::I16
+                | TypeId::I32
+                | TypeId::I64
+                | TypeId::U8
+                | TypeId::U16
+                | TypeId::U32
+                | TypeId::U64
+                | TypeId::F32
+                | TypeId::F64
+        )
+    }
+
+    fn check_elem_pred_arg(
+        &mut self,
+        arg: CallArg,
+        elem_ty: TypeId,
+        diag_code: &'static str,
+        owner_name: &str,
+        method_name: &str,
+    ) {
+        let expected_pred = self.intern_local_fn_ptr(FnPtrMeta {
+            params: vec![(ParamMode::Borrow, elem_ty)],
+            ret: TypeId::BOOL,
+            is_extern: false,
+        });
+        let prev_allow = self.allow_inline_fn_ref;
+        self.allow_inline_fn_ref = true;
+        let pt = self.check_expr(arg.expr, Some(expected_pred));
+        self.allow_inline_fn_ref = prev_allow;
+        if pt != TypeId::ERROR && !self.types_exact_eq(pt, expected_pred) {
+            let exp_s = self.fmt_ty(expected_pred);
+            let got_s = self.fmt_ty(pt);
+            self.diags.error(
+                arg.span,
+                diag_code,
+                format!("`{owner_name}.{method_name}` expects `{exp_s}`, found `{got_s}`"),
+            );
+        }
     }
 
     /// Collects a bitmask of integer locals (< 64) compared against 0 in `cond`.
@@ -8083,7 +8218,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if let ExprKind::Field(base, m) = self.ast.expr(callee).kind {
                 if matches!(self.ast.expr(base).kind, ExprKind::Ident(s) if s == sym) {
                     let mn = self.interner.resolve_sym(m);
-                    return matches!(mn, "push" | "pop" | "insert" | "remove" | "clear" | "reserve" | "resize" | "sort_by");
+                    return matches!(mn, "push" | "pop" | "insert" | "remove" | "swap_remove" | "retain" | "remove_first" | "clear" | "reserve" | "resize" | "sort_by" | "sort" | "sort_by_key");
                 }
             }
         }
@@ -10819,6 +10954,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeKind::Slice { elem, .. }
                         | TypeKind::Array { elem, .. }
                         | TypeKind::Vec(elem) => elem,
+                        TypeKind::ColMask { owner_ty, is_view } => {
+                            if !is_view {
+                                if let TypeKind::Table(tm) = &self.tmeta(owner_ty).kind {
+                                    let row_ty = tm.row_ty;
+                                    self.intern_local_row_id(row_ty)
+                                } else {
+                                    TypeId::U64
+                                }
+                            } else {
+                                TypeId::U64
+                            }
+                        }
                         _ => {
                             if let ExprKind::Binary(BinOp::Range, l, r) = self.ast.expr(*iter).kind {
                                 if self.is_local_nonzero(r) {
@@ -12031,7 +12178,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 match op {
                     UnOp::Neg => it,
-                    UnOp::Not => TypeId::BOOL,
+                    UnOp::Not => {
+                        if matches!(self.tmeta(it).kind, TypeKind::ColMask { .. }) {
+                            it
+                        } else {
+                            TypeId::BOOL
+                        }
+                    }
                     UnOp::BitNot => it,
                 }
             }
@@ -13102,6 +13255,58 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => {
                 let mut lt = self.check_expr(lhs, None);
+                // Lazy column predicate: `table.col == val` (or `table.col_a < table.col_b`).
+                let lhs_col = match self.out.field_targets[lhs.0 as usize] {
+                    ResolvedField::TableCol {
+                        tbl_ty, col_ty, ..
+                    } => Some((tbl_ty, col_ty, false)),
+                    ResolvedField::ViewCol {
+                        view_ty, col_ty, ..
+                    } => Some((view_ty, col_ty, true)),
+                    _ => None,
+                };
+                if let Some((owner_ty, col_ty, is_view)) = lhs_col {
+                    let rt = self.check_expr(rhs, Some(col_ty));
+                    let rhs_col = match self.out.field_targets[rhs.0 as usize] {
+                        ResolvedField::TableCol {
+                            tbl_ty,
+                            col_ty: rct,
+                            ..
+                        } => Some((tbl_ty, rct, false)),
+                        ResolvedField::ViewCol {
+                            view_ty,
+                            col_ty: rct,
+                            ..
+                        } => Some((view_ty, rct, true)),
+                        _ => None,
+                    };
+                    if let Some((r_owner, r_col_ty, r_is_view)) = rhs_col {
+                        if r_owner != owner_ty || r_is_view != is_view {
+                            self.diags.error(
+                                span,
+                                "types.table",
+                                "column comparison requires both columns to belong to the same `Table` or `view`",
+                            );
+                        } else if !self.types_compatible(r_col_ty, col_ty) {
+                            let a_s = self.fmt_ty(col_ty);
+                            let b_s = self.fmt_ty(r_col_ty);
+                            self.diags.error(
+                                span,
+                                "types.table",
+                                format!("column comparison type mismatch: `{a_s}` vs `{b_s}`"),
+                            );
+                        }
+                    } else if rt != TypeId::ERROR && !self.types_compatible(rt, col_ty) {
+                        let c_s = self.fmt_ty(col_ty);
+                        let r_s = self.fmt_ty(rt);
+                        self.diags.error(
+                            span,
+                            "types.table",
+                            format!("column comparison expects `{c_s}`, found `{r_s}`"),
+                        );
+                    }
+                    return self.intern_local_col_mask(owner_ty, is_view);
+                }
                 // Allow `(flags & mask) != 0` per `types.flags.typing`!
                 let rhs_exp = if matches!(self.tmeta(lt).kind, TypeKind::Flags(_) if matches!(op, BinOp::Eq | BinOp::Ne))
                 {
@@ -13256,6 +13461,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return TypeId::ERROR;
                     }
                     return lt;
+                }
+                if let TypeKind::ColMask {
+                    owner_ty: lo,
+                    is_view: lv,
+                } = self.tmeta(lt).kind
+                {
+                    if matches!(op, BinOp::BitAnd | BinOp::BitOr) {
+                        if let TypeKind::ColMask {
+                            owner_ty: ro,
+                            is_view: rv,
+                        } = self.tmeta(rt).kind
+                        {
+                            if lo == ro && lv == rv {
+                                return lt;
+                            }
+                        }
+                        self.diags.error(
+                            span,
+                            "types.table",
+                            "`&` / `|` on column masks require predicates from the same `Table` or `view`",
+                        );
+                        return TypeId::ERROR;
+                    }
                 }
                 if matches!(self.tmeta(lt).kind, TypeKind::Flags(_)) {
                     if rt != lt {
@@ -15291,6 +15519,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     "max" => Some(ColReduceOp::Max),
                     "any" => Some(ColReduceOp::Any),
                     "all" => Some(ColReduceOp::All),
+                    "count" => Some(ColReduceOp::Count),
                     _ => None,
                 };
                 if let Some(op) = red_op {
@@ -15306,7 +15535,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 }
                                 col_ty
                             }
-                            ColReduceOp::Any | ColReduceOp::All => {
+                            ColReduceOp::Any | ColReduceOp::All | ColReduceOp::Count => {
                                 if col_ty != TypeId::BOOL && col_ty != TypeId::ERROR {
                                     self.diags.error(
                                         span,
@@ -15314,7 +15543,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         format!("column reduction `.{mname}()` requires a `bool` column"),
                                     );
                                 }
-                                TypeId::BOOL
+                                if op == ColReduceOp::Count {
+                                    TypeId::U64
+                                } else {
+                                    TypeId::BOOL
+                                }
                             }
                         };
                         if self.track_accesses {
@@ -15337,7 +15570,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             // Built-in container & slice methods (`Vec`, `Map`, `Region`, `Slice`, `Table`, `Channel`)
             match self.tmeta(recv_ty).kind.clone() {
                 TypeKind::Vec(elem_ty) => {
-                    let is_mut_op = matches!(mname, "push" | "pop" | "insert" | "remove" | "clear" | "reserve" | "resize" | "sort_by");
+                    let is_mut_op = matches!(mname, "push" | "pop" | "insert" | "remove" | "swap_remove" | "retain" | "remove_first" | "clear" | "reserve" | "resize" | "sort_by" | "sort" | "sort_by_key");
                     if is_mut_op {
                         if let Some((lid, field)) = self.resolve_place(base) {
                             if !self.out.locals[lid.0 as usize].is_mut {
@@ -15428,6 +15661,34 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                             return elem_ty;
                         }
+                        "swap_remove" => {
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::SwapRemove,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "swap_remove", 1, arg_list.len(), call) {
+                                let it = self.check_expr(arg_list[0].expr, None);
+                                if !it.is_int() && it != TypeId::ERROR {
+                                    self.diags.error(arg_list[0].span, "types.index", "index must be an integer");
+                                }
+                            }
+                            return elem_ty;
+                        }
+                        "retain" | "remove_first" => {
+                            let op = if mname == "retain" { VecOp::Retain } else { VecOp::RemoveFirst };
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                                self.check_elem_pred_arg(arg_list[0], elem_ty, "types.vec", "Vec", mname);
+                            }
+                            return if op == VecOp::Retain { TypeId::VOID } else { TypeId::BOOL };
+                        }
                         "index_of" => {
                             let call = ResolvedCall::VecMethod {
                                 recv: base,
@@ -15469,6 +15730,39 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 }
                             }
                             return TypeId::BOOL;
+                        }
+                        "position" | "any" | "all" | "count" | "find" => {
+                            let op = match mname {
+                                "position" => VecOp::Position,
+                                "any" => VecOp::Any,
+                                "all" => VecOp::All,
+                                "count" => VecOp::Count,
+                                "find" => VecOp::Find,
+                                _ => unreachable!(),
+                            };
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if op == VecOp::Find && elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
+                                self.diags.error(
+                                    span,
+                                    "mem.own.affine",
+                                    "`Vec.find` requires a `Copy` element type",
+                                );
+                            }
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                                self.check_elem_pred_arg(arg_list[0], elem_ty, "types.vec", "Vec", mname);
+                            }
+                            return match op {
+                                VecOp::Position => self.intern_local_option(TypeId::U64),
+                                VecOp::Any | VecOp::All => TypeId::BOOL,
+                                VecOp::Count => TypeId::U64,
+                                VecOp::Find => self.intern_local_option(elem_ty),
+                                _ => unreachable!(),
+                            };
                         }
                         "len" => {
                             let call = ResolvedCall::VecMethod {
@@ -15572,6 +15866,75 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     );
                                 }
                             }
+                            return TypeId::VOID;
+                        }
+                        "sort" => {
+                            let call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::Sort,
+                            };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "sort", 0, arg_list.len(), call);
+                            if elem_ty != TypeId::ERROR && !Self::is_ord_prim(elem_ty) {
+                                let elem_s = self.fmt_ty(elem_ty);
+                                self.diags.error(
+                                    span,
+                                    "types.vec",
+                                    format!("`Vec.sort` requires an ordered numeric element type (`i8..i64`, `u8..u64`, `f32`, `f64`), found `{elem_s}`"),
+                                );
+                            }
+                            return TypeId::VOID;
+                        }
+                        "sort_by_key" => {
+                            let mut key_ty = TypeId::ERROR;
+                            let dummy_call = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::SortByKey(TypeId::ERROR),
+                            };
+                            if self.check_builtin_arity(span, recv_ty, "sort_by_key", 1, arg_list.len(), dummy_call) {
+                                let kt = self.check_expr(arg_list[0].expr, None);
+                                if kt != TypeId::ERROR {
+                                    if let TypeKind::FnPtr(fpm) = self.tmeta(kt).kind.clone() {
+                                        if fpm.params.len() != 1
+                                            || fpm.params[0].0 != ParamMode::Borrow
+                                            || !self.types_exact_eq(fpm.params[0].1, elem_ty)
+                                            || fpm.is_extern
+                                        {
+                                            let elem_s = self.fmt_ty(elem_ty);
+                                            let got_s = self.fmt_ty(kt);
+                                            self.diags.error(
+                                                arg_list[0].span,
+                                                "types.vec",
+                                                format!("`Vec.sort_by_key` expects `fn({elem_s}) -> K`, found `{got_s}`"),
+                                            );
+                                        } else if !Self::is_ord_prim(fpm.ret) {
+                                            let ret_s = self.fmt_ty(fpm.ret);
+                                            self.diags.error(
+                                                arg_list[0].span,
+                                                "types.vec",
+                                                format!("`Vec.sort_by_key` key type must be an ordered numeric type (`i8..i64`, `u8..u64`, `f32`, `f64`), found `{ret_s}`"),
+                                            );
+                                        } else {
+                                            key_ty = fpm.ret;
+                                        }
+                                    } else {
+                                        let elem_s = self.fmt_ty(elem_ty);
+                                        let got_s = self.fmt_ty(kt);
+                                        self.diags.error(
+                                            arg_list[0].span,
+                                            "types.vec",
+                                            format!("`Vec.sort_by_key` expects `fn({elem_s}) -> K`, found `{got_s}`"),
+                                        );
+                                    }
+                                }
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::VecMethod {
+                                recv: base,
+                                elem_ty,
+                                op: VecOp::SortByKey(key_ty),
+                            };
                             return TypeId::VOID;
                         }
                         "as_mut_slice" => {
@@ -16266,6 +16629,35 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         return TypeId::BOOL;
                     }
+                    "position" | "any" | "all" | "count" | "find" => {
+                        let op = match mname {
+                            "position" => SliceOp::Position,
+                            "any" => SliceOp::Any,
+                            "all" => SliceOp::All,
+                            "count" => SliceOp::Count,
+                            "find" => SliceOp::Find,
+                            _ => unreachable!(),
+                        };
+                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if op == SliceOp::Find && elem != TypeId::ERROR && !self.tmeta(elem).is_copy {
+                            self.diags.error(
+                                span,
+                                "mem.own.affine",
+                                "`slice.find` requires a `Copy` element type",
+                            );
+                        }
+                        if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                            self.check_elem_pred_arg(arg_list[0], elem, "types.slice", "slice", mname);
+                        }
+                        return match op {
+                            SliceOp::Position => self.intern_local_option(TypeId::U64),
+                            SliceOp::Any | SliceOp::All => TypeId::BOOL,
+                            SliceOp::Count => TypeId::U64,
+                            SliceOp::Find => self.intern_local_option(elem),
+                            _ => unreachable!(),
+                        };
+                    }
                     "as_ptr" => {
                         let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::AsPtr };
                         self.out.call_targets[eid.0 as usize] = call;
@@ -16429,6 +16821,42 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     _ => {}
                 },
+                TypeKind::ColMask { owner_ty, is_view } => {
+                    let row_id_ty = if !is_view {
+                        if let TypeKind::Table(tm) = &self.tmeta(owner_ty).kind {
+                            let rt = tm.row_ty;
+                            self.intern_local_row_id(rt)
+                        } else {
+                            TypeId::U64
+                        }
+                    } else {
+                        TypeId::U64
+                    };
+                    let op = match mname {
+                        "count" => Some(ColMaskOp::Count),
+                        "any" => Some(ColMaskOp::Any),
+                        "all" => Some(ColMaskOp::All),
+                        "first" => Some(ColMaskOp::First),
+                        "collect_ids" => Some(ColMaskOp::CollectIds),
+                        _ => None,
+                    };
+                    if let Some(op) = op {
+                        let call = ResolvedCall::ColMaskMethod {
+                            mask_expr: base,
+                            owner_ty,
+                            is_view,
+                            op,
+                        };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                        return match op {
+                            ColMaskOp::Count => TypeId::U64,
+                            ColMaskOp::Any | ColMaskOp::All => TypeId::BOOL,
+                            ColMaskOp::First => self.intern_local_option(row_id_ty),
+                            ColMaskOp::CollectIds => self.intern_local_vec(row_id_ty),
+                        };
+                    }
+                }
                 TypeKind::Mask(lanes) => match mname {
                     "bits" if arg_list.is_empty() => {
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
@@ -16461,6 +16889,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             op: MaskOp::Count,
                         };
                         return TypeId::U32;
+                    }
+                    "first" if arg_list.is_empty() => {
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
+                            recv: base,
+                            lanes,
+                            op: MaskOp::First,
+                        };
+                        return self.intern_local_option(TypeId::U32);
                     }
                     "select" if arg_list.len() == 2 => {
                         let tty = self.check_expr(arg_list[0].expr, expected);
@@ -16918,7 +17354,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Table(tm) => {
                     let is_structural_mut = matches!(
                         mname,
-                        "push" | "spawn" | "destroy" | "clear" | "reserve" | "append"
+                        "push" | "spawn" | "destroy" | "swap_remove" | "clear" | "reserve" | "append"
                     );
                     if self.simd_loop_depth > 0 && is_structural_mut {
                         self.diags.error(
@@ -16985,6 +17421,25 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         arg_list[0].span,
                                         "data.table.push-vs-spawn",
                                         format!("`Table[{row_s}].destroy(h)` requires a `Handle[{row_s}]`"),
+                                    );
+                                }
+                            }
+                            return TypeId::BOOL;
+                        }
+                        "swap_remove" => {
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::SwapRemove };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "swap_remove", 1, arg_list.len(), call) {
+                                let rty = self.check_expr(arg_list[0].expr, None);
+                                let valid = rty == TypeId::ERROR
+                                    || rty.is_int()
+                                    || matches!(self.tmeta(rty).kind, TypeKind::RowId(r) if r == tm.row_ty);
+                                if !valid {
+                                    let row_s = self.fmt_ty(tm.row_ty);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "data.table.access",
+                                        format!("`Table[{row_s}].swap_remove(row)` requires a `RowId[{row_s}]` or integer index"),
                                     );
                                 }
                             }

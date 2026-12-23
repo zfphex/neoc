@@ -142,6 +142,10 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
         pass_sroa(func, scratch);
         debug_verify(func, "sroa");
     }
+    if cfg.const_fold {
+        pass_devirtualize(func);
+        debug_verify(func, "devirtualize");
+    }
     if cfg.const_fold && cfg.cse {
         // Single fused forward pass doing both constant folding + algebraic simplification + local CSE!
         cfg_simplified |= pass_const_fold_impl::<true>(func, scratch);
@@ -3439,16 +3443,81 @@ fn clone_callee_op(
     }
 }
 
+/// Rewrites `CallIndirect` whose callee is a statically known `FnAddr(fid)`
+/// (propagated through `Copy`) into a direct `Op::Call`, enabling inlining and
+/// eliminating indirect-call overhead.
+pub fn pass_devirtualize(func: &mut IrFunc) -> bool {
+    let mut fn_addr = Vec::new();
+    pass_devirtualize_with(func, &mut fn_addr)
+}
+
+fn pass_devirtualize_with(func: &mut IrFunc, fn_addr: &mut Vec<u32>) -> bool {
+    if !func
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, Op::CallIndirect { .. }))
+    {
+        return false;
+    }
+    fn_addr.clear();
+    fn_addr.resize(func.value_types.len(), u32::MAX);
+    for b in &func.blocks {
+        for ii in b.insts_range() {
+            let inst = func.insts[ii];
+            if inst.dst == ValueId::NONE {
+                continue;
+            }
+            let di = inst.dst.0 as usize;
+            if di >= fn_addr.len() {
+                continue;
+            }
+            match inst.op {
+                Op::FnAddr(fid) => fn_addr[di] = fid,
+                Op::Copy(src) => {
+                    let si = src.0 as usize;
+                    if si < fn_addr.len() {
+                        fn_addr[di] = fn_addr[si];
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+    let mut changed = false;
+    for b in &func.blocks {
+        for ii in b.insts_range() {
+            if let Op::CallIndirect { callee, args } = func.insts[ii].op {
+                let ci = callee.0 as usize;
+                if ci < fn_addr.len() && fn_addr[ci] != u32::MAX {
+                    func.insts[ii].op = Op::Call {
+                        target_fn: fn_addr[ci],
+                        args,
+                        call_conv: CallConv::Default,
+                    };
+                    changed = true;
+                }
+            }
+        }
+    }
+    changed
+}
+
 /// Inline `@inline` calls, treating a call and its `CallRet` projections as a unit.
 pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
     if inline_irs.is_empty() {
         return;
     }
+    let mut fn_addr = Vec::new();
+    pass_devirtualize_with(func, &mut fn_addr);
     const MAX_INLINES: usize = 128;
     let mut inlined = 0usize;
     let mut val_map: Vec<ValueId> = Vec::new();
+    let mut need_devirt = false;
 
     'outer: while inlined < MAX_INLINES {
+        if need_devirt {
+            pass_devirtualize_with(func, &mut fn_addr);
+        }
         let mut found: Option<(usize, usize, u32, ArgRange)> = None;
         'scan: for bi in 0..func.blocks.len() {
             let range = func.blocks[bi].insts_range();
@@ -3478,6 +3547,10 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
             break 'outer;
         };
         let callee = inline_irs[target_fn as usize].as_ref().unwrap();
+        need_devirt = callee
+            .insts
+            .iter()
+            .any(|i| matches!(i.op, Op::CallIndirect { .. } | Op::FnAddr(_)));
         let call_inst = func.insts[ii];
         // Lowering emits the first result on Call and the rest as consecutive
         // CallRet(1..n). Collect before cloning: appending can move `insts`.

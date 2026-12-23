@@ -28,7 +28,7 @@ use crate::lexer::{TokKind, Tokens, lex_slice};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
-    AsciiOp, AtomicOp, BitOp, ColReduceOp, ConstVal, FnId,
+    AsciiOp, AtomicOp, BitOp, ColMaskOp, ColReduceOp, ConstVal, FnId,
     FnSig, GpuBufferOp, GpuIntrinsicOp, GpuPtrOp, GpuSliceOp, GpuTexOp, LocalId, LocalInfo, MapOp,
     MaskOp, PolyMathOp, ProgramIndex, RegionOp, ResolvedCall, ResolvedField, RingOp, SemaScratch,
     SimdMethodOp, SliceOp, StrOp, StringOp, TableOp, TripleOp, TypeId, TypeKind, TypedBody, VecOp,
@@ -1656,13 +1656,23 @@ fn hover_from_resolved_call(
                     VecOp::Pop => "Removes and returns the last element, or `Option.None` if empty.",
                     VecOp::Insert => "Inserts `val` at `idx`, shifting later elements right. Traps if `idx > len`.",
                     VecOp::Remove => "Removes and returns the element at `idx`, shifting later elements left. Traps if out of bounds.",
+                    VecOp::SwapRemove => "Removes and returns the element at `idx` in O(1) by moving the last element into its slot. Traps if out of bounds.",
+                    VecOp::Retain => "Retains only the elements for which `pred` returns `true`, dropping rejected elements in place.",
+                    VecOp::RemoveFirst => "Removes and drops the first element for which `pred` returns `true`, shifting later elements left. Returns `true` if an element was removed.",
                     VecOp::IndexOf => "Returns the index of the first element equal to `val`, or `Option.None`.",
                     VecOp::Contains => "Returns `true` if any element equals `val`.",
+                    VecOp::Position => "Returns the index of the first element satisfying `pred`, or `Option.None`.",
+                    VecOp::Any => "Returns `true` if any element satisfies `pred`.",
+                    VecOp::All => "Returns `true` if every element satisfies `pred`.",
+                    VecOp::Count => "Returns the number of elements satisfying `pred`.",
+                    VecOp::Find => "Returns a copy of the first element satisfying `pred`, or `Option.None`.",
                     VecOp::Len => "Returns the number of elements in the vector.",
                     VecOp::Clear => "Removes all elements without freeing allocated capacity.",
                     VecOp::Reserve => "Ensures capacity for at least `cap` total elements.",
                     VecOp::Resize => "Resizes the vector to `len`, filling new slots with `val` or truncating excess elements.",
                     VecOp::SortBy => "Sorts elements in place using `cmp(a, b)` returning `true` when `a < b`.",
+                    VecOp::Sort => "Sorts numeric elements in ascending order in place.",
+                    VecOp::SortByKey(_) => "Sorts elements in place in ascending order of the numeric key returned by `key_fn`.",
                     VecOp::AsSlice => "Borrows all elements as a contiguous mutable slice.",
                     VecOp::AsPtr => "Returns a raw read-only pointer to the backing buffer (requires `unsafe:`).",
                     VecOp::AsMutPtr => "Returns a raw mutable pointer to the backing buffer (requires `unsafe:`).",
@@ -1721,6 +1731,11 @@ fn hover_from_resolved_call(
                     SliceOp::SetUnchecked => "Writes `val` at `idx` without a bounds check (requires `unsafe:`).",
                     SliceOp::IndexOf => "Returns the index of the first element equal to `val`, or `Option.None`.",
                     SliceOp::Contains => "Returns `true` if any element equals `val`.",
+                    SliceOp::Position => "Returns the index of the first element satisfying `pred`, or `Option.None`.",
+                    SliceOp::Any => "Returns `true` if any element satisfies `pred`.",
+                    SliceOp::All => "Returns `true` if every element satisfies `pred`.",
+                    SliceOp::Count => "Returns the number of elements satisfying `pred`.",
+                    SliceOp::Find => "Returns a copy of the first element satisfying `pred`, or `Option.None`.",
                 },
                 ResolvedCall::GpuPtrMethod { op, .. } => match op {
                     GpuPtrOp::Addr => "Returns the 64-bit GPU device address of this pointer.",
@@ -1757,6 +1772,7 @@ fn hover_from_resolved_call(
                     TableOp::Push => "Appends `row` to the table's SoA columns and returns its dense row index.",
                     TableOp::Spawn => "Appends `row`, allocates a generational slot, and returns a `Handle` to it.",
                     TableOp::Destroy => "Invalidates `handle` and swap-removes its row. Returns `true` if the handle was live.",
+                    TableOp::SwapRemove => "Swap-removes the row at `row` (`RowId[T]` or dense index) in O(1). Returns `true` if in bounds.",
                     TableOp::Clear => "Removes all rows from the table without freeing column capacity.",
                     TableOp::Reserve => "Ensures column capacity for at least `cap` total rows.",
                     TableOp::Append => "Bulk-copies all rows from `other` into the end of `self`.",
@@ -1997,17 +2013,56 @@ fn hover_from_resolved_call(
             Some(format!("```neolang\n{ft}\n```\nIndirect function pointer call."))
         }
         ResolvedCall::ColReduce { col_ty, op, .. } => {
-            let ct = format_type(index, Some(typed), col_ty);
+            let ct = if op == ColReduceOp::Count {
+                "u64".to_string()
+            } else {
+                format_type(index, Some(typed), col_ty)
+            };
             let (mname, desc) = match op {
                 ColReduceOp::Sum => ("sum", "Computes the deterministic sum of all elements in the column."),
                 ColReduceOp::Min => ("min", "Returns the minimum element in the column."),
                 ColReduceOp::Max => ("max", "Returns the maximum element in the column."),
                 ColReduceOp::Any => ("any", "Returns `true` if any element in the boolean column is true."),
                 ColReduceOp::All => ("all", "Returns `true` if every element in the boolean column is true."),
+                ColReduceOp::Count => ("count", "Returns the number of `true` elements in the boolean column."),
             };
             Some(format!(
                 "```neolang\nfn {mname}(col) -> {ct}\n```\n*(builtin)* {desc}"
             ))
+        }
+        ResolvedCall::ColMaskMethod { owner_ty, is_view, op, .. } => {
+            let id_s = if !is_view {
+                if let TypeKind::Table(tm) = &index.type_meta(owner_ty).kind {
+                    format!("RowId[{}]", format_type(index, Some(typed), tm.row_ty))
+                } else {
+                    "u64".to_string()
+                }
+            } else {
+                "u64".to_string()
+            };
+            let (sig, desc) = match op {
+                ColMaskOp::Count => (
+                    "fn ColMask.count(self) -> u64".to_string(),
+                    "Counts rows matching the column predicate (SIMD-vectorized).",
+                ),
+                ColMaskOp::Any => (
+                    "fn ColMask.any(self) -> bool".to_string(),
+                    "Returns `true` if any row matches the column predicate (short-circuiting SIMD).",
+                ),
+                ColMaskOp::All => (
+                    "fn ColMask.all(self) -> bool".to_string(),
+                    "Returns `true` if every row matches the column predicate (short-circuiting SIMD).",
+                ),
+                ColMaskOp::First => (
+                    format!("fn ColMask.first(self) -> Option[{id_s}]"),
+                    "Returns the first matching row ID, or `Option.None`.",
+                ),
+                ColMaskOp::CollectIds => (
+                    format!("fn ColMask.collect_ids(self) -> Vec[{id_s}]"),
+                    "Collects all matching row IDs into a dense `Vec`.",
+                ),
+            };
+            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
         }
         ResolvedCall::SimdStore { ty, .. } => {
             let st = format_type(index, Some(typed), ty);
@@ -2035,6 +2090,10 @@ fn hover_from_resolved_call(
                 MaskOp::Count => (
                     format!("fn Mask[{lanes}].count(self) -> u32"),
                     "Returns the number of active lanes in the mask.",
+                ),
+                MaskOp::First => (
+                    format!("fn Mask[{lanes}].first(self) -> Option[u32]"),
+                    "Returns the index of the first active lane, or `Option.None` if empty.",
                 ),
                 MaskOp::Select => (
                     format!("fn Mask[{lanes}].select(self, a: T, b: T) -> T"),
@@ -3268,9 +3327,23 @@ fn push_dot_completions(
                         completion_item_kind::METHOD,
                         format!("fn() -> Option[{t}]"),
                     );
-                    out.push("len", completion_item_kind::METHOD, "fn() -> i64");
+                    out.push("len", completion_item_kind::METHOD, "fn() -> u64");
                     out.push("clear", completion_item_kind::METHOD, "fn()");
-                    out.push("reserve", completion_item_kind::METHOD, "fn(cap: i64)");
+                    out.push("reserve", completion_item_kind::METHOD, "fn(cap: u64)");
+                    out.push("remove", completion_item_kind::METHOD, format!("fn(idx: u64) -> {t}"));
+                    out.push("swap_remove", completion_item_kind::METHOD, format!("fn(idx: u64) -> {t}"));
+                    out.push("retain", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool)"));
+                    out.push("remove_first", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> bool"));
+                    out.push("index_of", completion_item_kind::METHOD, format!("fn(val: {t}) -> Option[u64]"));
+                    out.push("contains", completion_item_kind::METHOD, format!("fn(val: {t}) -> bool"));
+                    out.push("position", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> Option[u64]"));
+                    out.push("any", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> bool"));
+                    out.push("all", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> bool"));
+                    out.push("count", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> u64"));
+                    out.push("find", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> Option[{t}]"));
+                    out.push("sort", completion_item_kind::METHOD, "fn()");
+                    out.push("sort_by", completion_item_kind::METHOD, format!("fn(cmp: fn({t}, {t}) -> bool)"));
+                    out.push("sort_by_key", completion_item_kind::METHOD, format!("fn(key_fn: fn({t}) -> K)"));
                     out.push(
                         "as_mut_slice",
                         completion_item_kind::METHOD,
@@ -3313,8 +3386,15 @@ fn push_dot_completions(
                     out.push(
                         "split_at",
                         completion_item_kind::METHOD,
-                        format!("fn(mid: i64) -> ([{t}], [{t}])"),
+                        format!("fn(mid: u64) -> ([{t}], [{t}])"),
                     );
+                    out.push("index_of", completion_item_kind::METHOD, format!("fn(val: {t}) -> Option[u64]"));
+                    out.push("contains", completion_item_kind::METHOD, format!("fn(val: {t}) -> bool"));
+                    out.push("position", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> Option[u64]"));
+                    out.push("any", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> bool"));
+                    out.push("all", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> bool"));
+                    out.push("count", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> u64"));
+                    out.push("find", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> Option[{t}]"));
                     if *is_mut {
                         out.push("fill", completion_item_kind::METHOD, format!("fn(val: {t})"));
                         out.push(
@@ -3335,6 +3415,22 @@ fn push_dot_completions(
                 TypeKind::Flags(_) => {
                     out.push("bits", completion_item_kind::METHOD, "fn() -> u64");
                     out.push("has", completion_item_kind::METHOD, "fn(mask) -> bool");
+                }
+                TypeKind::ColMask { .. } => {
+                    out.push("count", completion_item_kind::METHOD, "fn() -> u64");
+                    out.push("any", completion_item_kind::METHOD, "fn() -> bool");
+                    out.push("all", completion_item_kind::METHOD, "fn() -> bool");
+                    out.push("first", completion_item_kind::METHOD, "fn() -> Option[RowId]");
+                    out.push("collect_ids", completion_item_kind::METHOD, "fn() -> Vec[RowId]");
+                }
+                TypeKind::Mask(lanes) => {
+                    let ret = if *lanes > 32 { "u64" } else { "u32" };
+                    out.push("bits", completion_item_kind::METHOD, format!("fn() -> {ret}"));
+                    out.push("any", completion_item_kind::METHOD, "fn() -> bool");
+                    out.push("all", completion_item_kind::METHOD, "fn() -> bool");
+                    out.push("count", completion_item_kind::METHOD, "fn() -> u32");
+                    out.push("first", completion_item_kind::METHOD, "fn() -> Option[u32]");
+                    out.push("select", completion_item_kind::METHOD, "fn(a: T, b: T) -> T");
                 }
                 TypeKind::Region => {
                     out.push("checkpoint", completion_item_kind::METHOD, "fn() -> i64");

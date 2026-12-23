@@ -174,6 +174,8 @@ define_runtime_fns! {
     VecClear            => rt_vec_clear,
     VecResize           => rt_vec_resize,
     VecSortBy           => rt_vec_sort_by,
+    VecSort             => rt_vec_sort,
+    VecSortByKey        => rt_vec_sort_by_key,
     VecAppend           => rt_vec_append,
     VecDrop             => rt_vec_drop,
 
@@ -201,6 +203,7 @@ define_runtime_fns! {
     TablePushRow        => rt_table_push_row,
     TableSpawnRow       => rt_table_spawn_row,
     TableDestroyHandle  => rt_table_destroy_handle,
+    TableSwapRemove     => rt_table_swap_remove,
     TableResolveHandle  => rt_table_resolve_handle,
     TableAppend         => rt_table_append,
     TableDrop           => rt_table_drop,
