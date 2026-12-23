@@ -235,6 +235,7 @@ define_runtime_fns! {
     AtomicWait32        => rt_atomic_wait_32,
     AtomicNotifyOne32   => rt_atomic_notify_one_32,
     AtomicNotifyAll32   => rt_atomic_notify_all_32,
+    AtomicWake32Fn      => rt_atomic_wake_32_fn,
 
     // RingBuffer[T] (Bounded SPSC)
     RingNew             => rt_ring_new,

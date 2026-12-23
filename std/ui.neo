@@ -3538,6 +3538,9 @@ fn Ui.dump_png(mut ui: Ui, path: str) -> bool:
     ui.frame_begun = false
     return write_argb_png(path, buf[..], fb_w, fb_h)
 
+fn Ui.waker(ui: Ui) -> WindowWaker:
+    return ui.window.waker()
+
 fn Ui.wait(mut ui: Ui):
     set:
         vsync: bool = false

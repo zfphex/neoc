@@ -4,7 +4,7 @@
 use std::ffi::{CStr, c_char, c_void};
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex, Once};
+use std::sync::{Arc, Condvar, Mutex, Once};
 use std::time::Duration;
 
 use crate::{Rect, ScrollEvent, ScrollPhase, SharedState};
@@ -156,6 +156,7 @@ static RUN_GEN: AtomicUsize = AtomicUsize::new(0);
 static STOP_REQUESTED: AtomicBool = AtomicBool::new(false);
 static VSYNC_SEQ: AtomicU32 = AtomicU32::new(0);
 static EVENT_WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
+static EVENT_WAITERS: AtomicU32 = AtomicU32::new(0);
 static VSYNC_WAKE: (Mutex<()>, Condvar) = (Mutex::new(()), Condvar::new());
 
 #[inline]
@@ -790,20 +791,29 @@ pub fn dispatch_main_sync(f: extern "C" fn(*mut u8), data: *mut u8) {
 }
 
 pub fn wake_event_waiters(_seq: &AtomicU32) {
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if EVENT_WAITERS.load(Ordering::Relaxed) == 0 {
+        return;
+    }
     let _guard = EVENT_WAKE.0.lock().unwrap();
     EVENT_WAKE.1.notify_all();
 }
 
 pub fn wait_event(seq: &AtomicU32, expected: u32, timeout_ms: i32) {
-    let guard = EVENT_WAKE.0.lock().unwrap();
     if seq.load(Ordering::Acquire) != expected {
         return;
     }
-    if timeout_ms < 0 {
-        drop(EVENT_WAKE.1.wait(guard));
-    } else {
-        drop(EVENT_WAKE.1.wait_timeout(guard, Duration::from_millis(timeout_ms as u64)));
+    let guard = EVENT_WAKE.0.lock().unwrap();
+    EVENT_WAITERS.fetch_add(1, Ordering::Relaxed);
+    std::sync::atomic::fence(Ordering::SeqCst);
+    if seq.load(Ordering::Acquire) == expected {
+        if timeout_ms < 0 {
+            drop(EVENT_WAKE.1.wait(guard));
+        } else {
+            drop(EVENT_WAKE.1.wait_timeout(guard, Duration::from_millis(timeout_ms as u64)));
+        }
     }
+    EVENT_WAITERS.fetch_sub(1, Ordering::Relaxed);
 }
 
 const KIO_SURFACE_LOCK_READ_ONLY: u32 = 1;
@@ -853,7 +863,7 @@ fn record_dirty_rect(list: &mut Vec<Rect>, full: &mut bool, r: Rect, fb_w: i32, 
 pub(crate) struct PlatformWindow {
     ns_window: Id,
     ns_view: Id,
-    shared: Box<SharedState>,
+    shared: Arc<SharedState>,
     gpu: bool,
     fb: Vec<u32>,
     surfaces: Vec<IoSurfaceSlot>,
@@ -1114,7 +1124,7 @@ extern "C" fn set_title_on_main(raw: *mut c_void) {
 
 impl PlatformWindow {
     pub fn create(title: &str, width: i32, height: i32, gpu: bool) -> Self {
-        let shared = Box::new(SharedState::new(width, height, 1));
+        let shared = Arc::new(SharedState::new(width, height, 1));
         let mut args = CreateArgs {
             title_ptr: title.as_ptr(),
             title_len: title.len(),
@@ -1154,6 +1164,11 @@ impl PlatformWindow {
     #[inline]
     pub fn shared(&self) -> &SharedState {
         &self.shared
+    }
+
+    #[inline]
+    pub fn shared_arc(&self) -> Arc<SharedState> {
+        Arc::clone(&self.shared)
     }
 
     #[inline]
