@@ -730,6 +730,7 @@ pub struct Stmt {
     pub kind: StmtKind,
     pub span: Span,
     pub is_cold: bool,
+    pub is_wrapping: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -876,7 +877,12 @@ impl AstArena {
     #[inline]
     pub fn alloc_stmt(&mut self, kind: StmtKind, span: Span) -> StmtId {
         let id = StmtId(self.stmts.len() as u32);
-        self.stmts.push(Stmt { kind, span, is_cold: false });
+        self.stmts.push(Stmt {
+            kind,
+            span,
+            is_cold: false,
+            is_wrapping: false,
+        });
         id
     }
 

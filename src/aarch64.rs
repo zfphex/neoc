@@ -5274,13 +5274,23 @@ fn emit_arm64_move(
                 emit_arm64_str_fp_sp(&mut e, is_f64, FS1, arm64_spill_off(frame, ds), S1);
             }
             (Loc::Reg(d), Loc::Remat(idx)) => {
-                if let RematOp::ConstFloatZero(f64_flag) = frame.remats[idx as usize] {
-                    e.fmov_gp_to_fp(f64_flag, Fpr(d.0), Gpr::XZR);
+                if let RematOp::ConstFloat(bits, f64_flag) = frame.remats[idx as usize] {
+                    if bits == 0 {
+                        e.fmov_gp_to_fp(f64_flag, Fpr(d.0), Gpr::XZR);
+                    } else {
+                        e.mov_imm64(S1, bits);
+                        e.fmov_gp_to_fp(f64_flag, Fpr(d.0), S1);
+                    }
                 }
             }
             (Loc::Spill(slot), Loc::Remat(idx)) => {
-                if let RematOp::ConstFloatZero(f64_flag) = frame.remats[idx as usize] {
-                    e.fmov_gp_to_fp(f64_flag, FS1, Gpr::XZR);
+                if let RematOp::ConstFloat(bits, f64_flag) = frame.remats[idx as usize] {
+                    if bits == 0 {
+                        e.fmov_gp_to_fp(f64_flag, FS1, Gpr::XZR);
+                    } else {
+                        e.mov_imm64(S1, bits);
+                        e.fmov_gp_to_fp(f64_flag, FS1, S1);
+                    }
                     emit_arm64_str_fp_sp(&mut e, is_f64, FS1, arm64_spill_off(frame, slot), S1);
                 }
             }
@@ -5344,7 +5354,8 @@ fn emit_arm64_remat_gp(e: &mut Arm64Enc<'_>, rd: Gpr, rop: RematOp, frame: &Fram
             }
         }
         RematOp::DataAddr(did) => e.adr_data_reloc(rd, did.0),
-        RematOp::ConstFloatZero(_) | RematOp::VZero => e.mov_imm64(rd, 0),
+        RematOp::ConstFloat(bits, _) => e.mov_imm64(rd, bits),
+        RematOp::VZero => e.mov_imm64(rd, 0),
     }
 }
 
@@ -5401,8 +5412,14 @@ fn load_fp_reg(loc: Loc, scratch: Fpr, is_f64: bool, frame: &FramePlan, buf: &mu
             scratch
         }
         Loc::Remat(idx) => {
-            if let RematOp::ConstFloatZero(f64_flag) = frame.remats[idx as usize] {
-                Arm64Enc::new(buf).fmov_gp_to_fp(f64_flag, scratch, Gpr::XZR);
+            if let RematOp::ConstFloat(bits, f64_flag) = frame.remats[idx as usize] {
+                let mut e = Arm64Enc::new(buf);
+                if bits == 0 {
+                    e.fmov_gp_to_fp(f64_flag, scratch, Gpr::XZR);
+                } else {
+                    e.mov_imm64(S1, bits);
+                    e.fmov_gp_to_fp(f64_flag, scratch, S1);
+                }
             }
             scratch
         }

@@ -8354,6 +8354,184 @@ fn main():
     );
 }
 
+#[test]
+fn test_simd_loop_struct_field_array_and_chained_affine_index() {
+    let src = r#"
+struct PcmChunk:
+    pcm_l: [f32, 32] = splat(0.0)
+    pcm_r: [f32, 32] = splat(0.0)
+
+fn copy_chunk(ch: PcmChunk, base: u64, pos0: u64, n: u64, mut bl: mut [f32], mut br: mut [f32]):
+    simd loop k in 0..n:
+        bl[base + pos0 + k] = ch.pcm_l[k]
+    simd loop k in 0..n:
+        br[base + (pos0 + k)] = ch.pcm_r[k]
+
+fn copy_reassoc(ch: PcmChunk, base: u64, pos0: u64, n: u64, mut dst: mut [f32]):
+    simd loop k in 0..n:
+        dst[(base + k) + pos0 - 1] = ch.pcm_l[k] * 2.0
+
+fn main() -> i32:
+    mut ch = PcmChunk()
+    mut i: u64 = 0
+    loop i < 16:
+        ch.pcm_l[i] = (i + 1) as f32
+        ch.pcm_r[i] = ((i + 1) * 10) as f32
+        i += 1
+    mut bl: [f32, 64] = splat(0.0)
+    mut br: [f32, 64] = splat(0.0)
+    mut dst: [f32, 64] = splat(0.0)
+    copy_chunk(ch, 8, 4, 16, bl, br)
+    copy_reassoc(ch, 8, 5, 16, dst)
+    # bl[12..28] == 1..16 (sum 136), br[12..28] == 10..160 (sum 1360), dst[12..28] == 2..32 (sum 272)
+    mut s: i32 = 0
+    mut j: u64 = 0
+    loop j < 16:
+        s += bl[12 + j] as i32
+        s += br[12 + j] as i32
+        s += dst[12 + j] as i32
+        j += 1
+    return s
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("simd field & chained affine"),
+        136 + 1360 + 272
+    );
+}
+
+#[test]
+fn test_disjoint_if_else_if_shared_outer_mut_locals_and_non_param0_bce() {
+    let src = r#"
+@requires(no_checks, no_spills)
+fn dispatch_branches(mode: i32, src: [f32], mut dst: mut [f32]) -> i32:
+    n = src.len().min(dst.len())
+    mut cur_idx: i64 = -999999
+    mut l0: f32 = 0.0
+    mut l1: f32 = 0.0
+    mut l2: f32 = 0.0
+    mut l3: f32 = 0.0
+    mut i: u64 = 0
+    if mode == 0:
+        loop i < n:
+            v = src[i]
+            l0 = v
+            l1 = v + 1.0
+            l2 = v + 2.0
+            l3 = v + 3.0
+            cur_idx = i as i64
+            dst[i] = l0 + l1 + l2 + l3
+            i += 1
+    else if mode == 1:
+        loop i < n:
+            v = src[i] * 2.0
+            l0 = v
+            l1 = v + 1.0
+            l2 = v + 2.0
+            l3 = v + 3.0
+            cur_idx = i as i64
+            dst[i] = l0 + l1 + l2 + l3
+            i += 1
+    else if mode == 2:
+        loop i < n:
+            v = src[i] * 3.0
+            l0 = v
+            l1 = v + 1.0
+            l2 = v + 2.0
+            l3 = v + 3.0
+            cur_idx = i as i64
+            dst[i] = l0 + l1 + l2 + l3
+            i += 1
+    else:
+        loop i < n:
+            v = src[i] * 4.0
+            l0 = v
+            l1 = v + 1.0
+            l2 = v + 2.0
+            l3 = v + 3.0
+            cur_idx = i as i64
+            dst[i] = l0 + l1 + l2 + l3
+            i += 1
+    return n as i32
+
+fn main() -> i32:
+    mut src: [f32, 4] = [1.0, 2.0, 3.0, 4.0]
+    mut dst: [f32, 4] = splat(0.0)
+    _ = dispatch_branches(1, src[..], dst)
+    # mode 1: for v in [2, 4, 6, 8], 4*v + 6 -> [14, 22, 30, 38], sum = 104
+    return (dst[0] + dst[1] + dst[2] + dst[3]) as i32
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("disjoint if/else if"),
+        104
+    );
+}
+
+#[test]
+fn test_wrapping_attr_and_overflow_range_elision() {
+    let src = r#"
+@wrapping
+fn wrap_fn_add(a: u32, b: u32) -> u32:
+    return a + b
+
+fn wrap_loop_sum(n: u64, start: u32) -> u32:
+    mut acc: u32 = start
+    mut i: u64 = 0
+    @wrapping
+    loop i < n:
+        acc += 1
+        i += 1
+    return acc
+
+fn bounded_offset_loop(total: u64, out_start: u64, out_count: u64, mut dst: mut [u64]) -> u64:
+    if out_start >= total:
+        return 0
+    avail = total - out_start
+    n = out_count.min(avail).min(dst.len())
+    mut prev: u64 = 0
+    mut i: u64 = 0
+    @requires(no_checks)
+    loop i < n:
+        dst[i] = out_start + i
+        prev = dst[i]
+        i += 1
+    return prev
+
+fn main() -> i32:
+    a = wrap_fn_add(0xFFFF_FFFF as u32, 3 as u32)
+    b = wrap_loop_sum(5, 0xFFFF_FFFE as u32)
+    mut buf: [u64, 4] = splat(0)
+    c = bounded_offset_loop(100, 90, 4, buf)
+    # a = 2, b = 3, c = 93 -> 98
+    return (a + b) as i32 + c as i32
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("wrapping attr & range elision"),
+        98
+    );
+
+    // `@wrapping` must be rejected in the `sandbox` profile.
+    let mut sandbox_opts = CompileOptions::default();
+    sandbox_opts.profile = neoc::config::CompileProfile::Sandbox;
+    let Err(err) = compile_source(
+        "wrap_sandbox_fn.neo",
+        "@wrapping\nfn f(x: u32) -> u32:\n    return x + 1\n",
+        sandbox_opts.clone(),
+    ) else {
+        panic!("expected sandbox error on @wrapping fn");
+    };
+    assert!(err.render().contains("expr.arith.overflow"));
+
+    let Err(err2) = compile_source(
+        "wrap_sandbox_loop.neo",
+        "fn f(n: u64) -> u64:\n    mut i: u64 = 0\n    @wrapping\n    loop i < n:\n        i += 1\n    return i\n",
+        sandbox_opts,
+    ) else {
+        panic!("expected sandbox error on @wrapping loop");
+    };
+    assert!(err2.render().contains("expr.arith.overflow"));
+}
+
+
 
 
 

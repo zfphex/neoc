@@ -281,3 +281,96 @@ fn main() -> i32:
     let _ = fs::remove_file(&neo_path);
     let _ = fs::remove_dir(&tmp_dir);
 }
+
+#[test]
+fn std_file_mmap_stat_rename_and_qos() {
+    let tmp_dir = std::env::temp_dir().join("neolang_file_mmap_test");
+    let _ = fs::create_dir_all(&tmp_dir);
+    let neo_path = tmp_dir.join("test_mmap.neo");
+    let data_path = tmp_dir.join("mapped.bin");
+    let renamed_path = tmp_dir.join("mapped_renamed.bin");
+    let empty_path = tmp_dir.join("empty.bin");
+    let _ = fs::remove_file(&data_path);
+    let _ = fs::remove_file(&renamed_path);
+    let _ = fs::remove_file(&empty_path);
+
+    let data_str = data_path.to_string_lossy().replace('\\', "/");
+    let renamed_str = renamed_path.to_string_lossy().replace('\\', "/");
+    let empty_str = empty_path.to_string_lossy().replace('\\', "/");
+
+    let src = format!(
+        r#"use file
+
+fn bg_read_sum(own m: FileMap) -> u64:
+    thread_set_qos(QOS_ECO)
+    sl = m.as_slice()
+    mut s: u64 = 0
+    mut i: u64 = 0
+    loop i < sl.len():
+        s += sl[i] as u64
+        i += 1
+    m.discard(0, sl.len())
+    return s
+
+fn main() -> i32:
+    p = "{data_str}"
+    p2 = "{renamed_str}"
+    pe = "{empty_str}"
+
+    payload = "DAWn mmap test payload 0123456789"
+    _ = write_string(p, payload) or return 1
+    _ = write_string(pe, "") or return 2
+
+    # file_stat check
+    (sz, mtime) = match file_stat(p):
+        Option.Some(v): v
+        Option.None: return 3
+    assert(sz == payload.len())
+    assert(mtime > 0)
+
+    # Empty file mmap
+    em = FileMap.open(pe) or return 4
+    assert(em.len == 0)
+    assert(em.as_slice().len() == 0)
+
+    # Non-empty mmap + prefetch + share across spawn + drop
+    mut expected: u64 = 0
+    mut m1 = FileMap.open(p) or return 5
+    assert(m1.len == payload.len())
+    m1.prefetch(0, m1.len)
+    sl = m1.as_slice()
+    assert(sl.len() == payload.len())
+    assert(sl[0] == 68) # 'D'
+    mut i: u64 = 0
+    loop i < sl.len():
+        expected += sl[i] as u64
+        i += 1
+    m2 = m1.share()
+    t = spawn bg_read_sum(m2)
+    got = t.join()
+    assert(got == expected)
+    file_map_drop(m1)
+
+    # Atomic rename after dropping mappings
+    _ = file_rename(p, p2) or return 6
+    assert(!file_exists(p))
+    assert(file_exists(p2))
+    return 0
+"#
+    );
+
+    fs::write(&neo_path, src).expect("write temp mmap test");
+    let prog = compile_file(&neo_path, native_opts()).unwrap_or_else(|err| {
+        panic!("mmap test failed to compile:\n{}", err.render());
+    });
+    let entry = prog.linked.entry_offset.expect("missing main");
+    let jit = JitMemory::from_code(&prog.linked.code).expect("JIT load");
+    let code = jit.call_i32(entry);
+    assert_eq!(code, 0, "mmap test returned {code}");
+
+    let _ = fs::remove_file(&neo_path);
+    let _ = fs::remove_file(&data_path);
+    let _ = fs::remove_file(&renamed_path);
+    let _ = fs::remove_file(&empty_path);
+    let _ = fs::remove_dir(&tmp_dir);
+}

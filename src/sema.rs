@@ -342,6 +342,7 @@ pub struct FnSig {
     pub is_extern: bool,
     pub is_c_abi: bool,
     pub is_inline_always: bool,
+    pub is_wrapping: bool,
     pub is_offthread: bool,
     pub requires_offthread: bool,
     pub requires_with: bool,
@@ -1762,6 +1763,15 @@ impl ProgramIndex {
                         has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("unused"));
                     let is_inline_always =
                         has_attr_arg(&hdr.attrs, &self.interner, "inline", None);
+                    let is_wrapping =
+                        has_attr_arg(&hdr.attrs, &self.interner, "wrapping", None);
+                    if is_wrapping && self.profile == CompileProfile::Sandbox {
+                        diags.error(
+                            hdr.header_span,
+                            "expr.arith.overflow",
+                            "`@wrapping` is forbidden in the `sandbox` profile",
+                        );
+                    }
                     let is_offthread =
                         has_attr_arg(&hdr.attrs, &self.interner, "offthread", None);
                     let requires_offthread =
@@ -1808,7 +1818,7 @@ impl ProgramIndex {
                         let aname = self.interner.resolve(attr.name);
                         match aname {
                             "inline" | "cold" | "requires" | "profile" | "test" | "bench"
-                            | "gpu" | "allow" | "offthread" | "extern" | "with" => {}
+                            | "gpu" | "allow" | "offthread" | "extern" | "with" | "wrapping" => {}
                             _ => {
                                 diags.error(
                                     attr.span,
@@ -1905,6 +1915,7 @@ impl ProgramIndex {
                         is_extern: false,
                         is_c_abi,
                         is_inline_always,
+                        is_wrapping,
                         is_offthread,
                         requires_offthread,
                         requires_with,
@@ -2048,6 +2059,7 @@ impl ProgramIndex {
                             is_extern: true,
                             is_c_abi: true,
                             is_inline_always: false,
+                            is_wrapping: false,
                             is_offthread: false,
                             requires_offthread: false,
                             requires_with: false,
@@ -6316,14 +6328,15 @@ struct ActiveBorrow {
 /// Precomputed slice or fixed-size array access inside a `simd loop`.
 #[derive(Debug, Clone)]
 pub struct SimdSliceAccess {
-    pub local: LocalId,
+    /// Base expression (`arr`, `slice`, or struct field chain `ch.pcm_l`).
+    pub base_expr: ExprId,
     pub elem_ty: TypeId,
     /// `Some(len)` for fixed-size arrays `[T, N]`; `None` for slices `[T]` / `mut [T]`.
     pub array_len: Option<u64>,
     /// The index expression `idx` in `base[idx]` for unambiguous lookup during lowering.
     pub idx_expr: ExprId,
-    /// Optional loop-invariant affine base offset (`base[off + i]` or `base[i + off]`).
-    pub offset_expr: Option<ExprId>,
+    /// True when `idx` has a loop-invariant affine offset around the induction variable.
+    pub has_offset: bool,
 }
 
 /// Precomputed vectorization plan for a `simd loop` or `par simd loop`, built during
@@ -9417,23 +9430,77 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.active_simd = Some(plan);
     }
 
-    fn expr_uses_local(&self, eid: ExprId, target: LocalId) -> bool {
-        if self.out.expr_locals[eid.0 as usize] == Some(target) {
+    fn expr_uses_ge_local(&self, eid: ExprId, min_lid: LocalId) -> bool {
+        if self.out.expr_locals[eid.0 as usize].is_some_and(|l| l.0 >= min_lid.0) {
             return true;
         }
         match self.ast.expr(eid).kind {
             ExprKind::Paren(inner) | ExprKind::Unary(_, inner) | ExprKind::Cast(inner, _, _) => {
-                self.expr_uses_local(inner, target)
+                self.expr_uses_ge_local(inner, min_lid)
             }
             ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) => {
-                self.expr_uses_local(l, target) || self.expr_uses_local(r, target)
+                self.expr_uses_ge_local(l, min_lid) || self.expr_uses_ge_local(r, min_lid)
             }
             ExprKind::SliceRange { lo, hi } => {
-                lo.is_some_and(|l| self.expr_uses_local(l, target))
-                    || hi.is_some_and(|r| self.expr_uses_local(r, target))
+                lo.is_some_and(|l| self.expr_uses_ge_local(l, min_lid))
+                    || hi.is_some_and(|r| self.expr_uses_ge_local(r, min_lid))
             }
-            ExprKind::Field(base, _) => self.expr_uses_local(base, target),
+            ExprKind::Field(base, _) => self.expr_uses_ge_local(base, min_lid),
+            ExprKind::Call { callee, args, .. } => {
+                if self.expr_uses_ge_local(callee, min_lid) {
+                    return true;
+                }
+                for a in &self.ast.call_args[args.as_usize()] {
+                    if self.expr_uses_ge_local(a.expr, min_lid) {
+                        return true;
+                    }
+                }
+                false
+            }
             _ => false,
+        }
+    }
+
+    /// Classifies an index expression inside `simd loop` wrt `var_lid`:
+    /// - `0`: loop-invariant (does not reference `var_lid` or any loop-body local)
+    /// - `1`: unit-stride affine `+1 * var_lid + invariant`
+    /// - `2`: non-affine / invalid
+    fn classify_simd_affine_iv(&self, eid: ExprId, var_lid: LocalId) -> u8 {
+        match self.ast.expr(eid).kind {
+            ExprKind::Ident(_) => match self.out.expr_locals[eid.0 as usize] {
+                Some(l) if l == var_lid => 1,
+                Some(l) if l.0 > var_lid.0 => 2,
+                _ => 0,
+            },
+            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Byte(_) => 0,
+            ExprKind::Paren(inner) => self.classify_simd_affine_iv(inner, var_lid),
+            ExprKind::Binary(BinOp::Add | BinOp::WrappingAdd, l, r) => {
+                match (
+                    self.classify_simd_affine_iv(l, var_lid),
+                    self.classify_simd_affine_iv(r, var_lid),
+                ) {
+                    (0, 0) => 0,
+                    (1, 0) | (0, 1) => 1,
+                    _ => 2,
+                }
+            }
+            ExprKind::Binary(BinOp::Sub | BinOp::WrappingSub, l, r) => {
+                match (
+                    self.classify_simd_affine_iv(l, var_lid),
+                    self.classify_simd_affine_iv(r, var_lid),
+                ) {
+                    (0, 0) => 0,
+                    (1, 0) => 1,
+                    _ => 2,
+                }
+            }
+            _ => {
+                if self.expr_uses_ge_local(eid, var_lid) {
+                    2
+                } else {
+                    0
+                }
+            }
         }
     }
 
@@ -9454,30 +9521,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.simd_plan_consider_ty(&mut plan, ty);
             }
             ExprKind::Index(base, idx) => {
-                // Allow bare `var` or loop-invariant affine `off + var` / `var + off`
-                let affine_off: Option<Option<ExprId>> =
-                    if self.out.expr_locals[idx.0 as usize] == Some(plan.var_lid) {
-                        Some(None)
-                    } else if let ExprKind::Binary(BinOp::Add, l, r) = self.ast.expr(idx).kind {
-                        if self.out.expr_locals[r.0 as usize] == Some(plan.var_lid)
-                            && !self.expr_uses_local(l, plan.var_lid)
-                        {
-                            Some(Some(l))
-                        } else if self.out.expr_locals[l.0 as usize] == Some(plan.var_lid)
-                            && !self.expr_uses_local(r, plan.var_lid)
-                        {
-                            Some(Some(r))
-                        } else {
-                            None
-                        }
-                    } else {
-                        None
-                    };
-                let Some(offset_expr) = affine_off else {
+                // Allow bare `var` or arbitrary chained loop-invariant affine `+1 * var + off`
+                if self.classify_simd_affine_iv(idx, plan.var_lid) != 1 {
                     plan.valid = false;
                     self.active_simd = Some(plan);
                     return;
-                };
+                }
+                let mut bare = idx;
+                while let ExprKind::Paren(inner) = self.ast.expr(bare).kind {
+                    bare = inner;
+                }
+                let has_offset = self.out.expr_locals[bare.0 as usize] != Some(plan.var_lid);
                 match self.out.field_targets[base.0 as usize] {
                     ResolvedField::TableCol {
                         col_idx, col_ty, ..
@@ -9499,7 +9553,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 break;
                             }
                         }
-                        if offset_expr.is_some() {
+                        if has_offset {
                             plan.valid = false;
                         } else if let Some((tlid, tpath)) = self.resolve_place(tbl_expr) {
                             let already = plan.cols.iter().any(|c| {
@@ -9522,13 +9576,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             _ => None,
                         };
                         if let Some((elem, array_len)) = elem_and_arr {
-                            if let Some(slid) = self.out.expr_locals[base.0 as usize] {
+                            if let Some((root_lid, _)) = self.resolve_place(base)
+                                && root_lid.0 < plan.var_lid.0
+                            {
                                 plan.slices.push(SimdSliceAccess {
-                                    local: slid,
+                                    base_expr: base,
                                     elem_ty: elem,
                                     array_len,
                                     idx_expr: idx,
-                                    offset_expr,
+                                    has_offset,
                                 });
                                 self.simd_plan_consider_ty(&mut plan, elem);
                             } else {
@@ -10059,6 +10115,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         let stmt = self.ast.stmt(sid);
         let span = stmt.span;
+        if stmt.is_wrapping && self.index.profile == CompileProfile::Sandbox {
+            self.diags.error(
+                span,
+                "expr.arith.overflow",
+                "`@wrapping` is forbidden in the `sandbox` profile",
+            );
+        }
         let res = match &stmt.kind {
             StmtKind::VarDecl {
                 is_mut,

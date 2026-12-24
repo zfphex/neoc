@@ -345,7 +345,9 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         tys_buf: &mut scratch.tys_buf,
         vals_buf: &mut scratch.vals_buf,
         enable_profiling,
-        check_overflow: check_overflow && !matches!(sig.kind, crate::ast::FnKind::Asm(_)),
+        check_overflow: check_overflow
+            && !sig.is_wrapping
+            && !matches!(sig.kind, crate::ast::FnKind::Asm(_)),
         extra_fn_base,
         extra_funcs,
         enable_outlining,
@@ -1877,12 +1879,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     fn lower_stmt(&mut self, sid: StmtId) -> Option<ValueId> {
         let stmt = self.ast.stmt(sid);
         let stmt_is_cold = stmt.is_cold;
+        let stmt_is_wrapping = stmt.is_wrapping;
         let cold_start_bb = self.ir.blocks.len();
         if stmt_is_cold {
             self.ir.blocks[self.cur_bb.0 as usize].is_cold = true;
         }
+        let prev_overflow = self.check_overflow;
+        if stmt_is_wrapping {
+            self.check_overflow = false;
+        }
         self.ir.cur_span = stmt.span;
         let res = self.lower_stmt_inner(sid);
+        self.check_overflow = prev_overflow;
         if stmt_is_cold {
             for bi in cold_start_bb..self.ir.blocks.len() {
                 self.ir.blocks[bi].is_cold = true;
@@ -3857,12 +3865,78 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
+    fn same_simd_idx_expr(&self, a: ExprId, b: ExprId) -> bool {
+        match (&self.ast.expr(a).kind, &self.ast.expr(b).kind) {
+            (ExprKind::Paren(ia), _) => self.same_simd_idx_expr(*ia, b),
+            (_, ExprKind::Paren(ib)) => self.same_simd_idx_expr(a, *ib),
+            (ExprKind::Ident(_), ExprKind::Ident(_)) => {
+                let la = self.typed.expr_locals[a.0 as usize];
+                la.is_some() && la == self.typed.expr_locals[b.0 as usize]
+            }
+            (ExprKind::Int(va), ExprKind::Int(vb)) => va == vb,
+            (ExprKind::Field(ba, fa), ExprKind::Field(bb, fb)) => {
+                fa == fb && self.same_field_place(*ba, *bb)
+            }
+            (ExprKind::Binary(oa, la, ra), ExprKind::Binary(ob, lb, rb)) => {
+                oa == ob
+                    && self.same_simd_idx_expr(*la, *lb)
+                    && self.same_simd_idx_expr(*ra, *rb)
+            }
+            _ => false,
+        }
+    }
+
+    fn simd_expr_uses_var(&self, eid: ExprId, var_lid: LocalId) -> bool {
+        if self.typed.expr_locals[eid.0 as usize] == Some(var_lid) {
+            return true;
+        }
+        match self.ast.expr(eid).kind {
+            ExprKind::Paren(inner) => self.simd_expr_uses_var(inner, var_lid),
+            ExprKind::Binary(_, l, r) => {
+                self.simd_expr_uses_var(l, var_lid) || self.simd_expr_uses_var(r, var_lid)
+            }
+            _ => false,
+        }
+    }
+
+    /// Lowers the loop-invariant offset component of an affine index expression `+1 * var_lid + off`
+    /// into an `i64` `ValueId` (`None` when the index is bare `var_lid`).
+    fn lower_simd_offset(&mut self, eid: ExprId, var_lid: LocalId) -> Option<ValueId> {
+        match self.ast.expr(eid).kind {
+            ExprKind::Paren(inner) => self.lower_simd_offset(inner, var_lid),
+            ExprKind::Ident(_) if self.typed.expr_locals[eid.0 as usize] == Some(var_lid) => None,
+            ExprKind::Binary(
+                op @ (BinOp::Add | BinOp::WrappingAdd | BinOp::Sub | BinOp::WrappingSub),
+                l,
+                r,
+            ) if self.simd_expr_uses_var(l, var_lid) || self.simd_expr_uses_var(r, var_lid) => {
+                let lo = self.lower_simd_offset(l, var_lid);
+                let ro = self.lower_simd_offset(r, var_lid);
+                match (lo, ro) {
+                    (None, None) => None,
+                    (Some(v), None) | (None, Some(v)) => Some(v),
+                    (Some(lv), Some(rv)) => {
+                        let iop = match op {
+                            BinOp::Sub | BinOp::WrappingSub => Op::Sub(lv, rv),
+                            _ => Op::Add(lv, rv),
+                        };
+                        Some(self.ir.push_inst(self.cur_bb, IrType::I64, iop))
+                    }
+                }
+            }
+            _ => {
+                let raw = self.lower_expr(eid);
+                Some(self.coerce_value(raw, TypeId::I64))
+            }
+        }
+    }
+
     fn resolve_simd_base_ptr(
         &self,
         base: ExprId,
         idx: ExprId,
         col_ptrs: &[(ExprId, u16, ValueId, TypeId)],
-        slice_ptrs: &[(LocalId, ExprId, ValueId, TypeId)],
+        slice_ptrs: &[(ExprId, ExprId, ValueId, TypeId)],
     ) -> Option<(ValueId, TypeId)> {
         match self.typed.field_targets[base.0 as usize] {
             ResolvedField::TableCol {
@@ -3888,27 +3962,30 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 Some((cptr, col_ty))
             }
             _ => {
-                let slid = self.typed.expr_locals[base.0 as usize]?;
-                if let Some(&(_, _, dptr, selem)) =
-                    slice_ptrs.iter().find(|s| s.0 == slid && s.1 == idx)
+                if let Some(&(_, _, dptr, selem)) = slice_ptrs
+                    .iter()
+                    .find(|s| s.1 == idx && self.same_field_place(s.0, base))
                 {
                     return Some((dptr, selem));
                 }
-                let &(_, _, dptr, selem) = slice_ptrs.iter().find(|s| s.0 == slid)?;
+                let &(_, _, dptr, selem) = slice_ptrs
+                    .iter()
+                    .find(|s| self.same_field_place(s.0, base))?;
                 Some((dptr, selem))
             }
         }
     }
 
-    /// Hoists Table/View column pointers and Slice/Array data/len pointers (including loop-invariant
-    /// affine base offsets `arr[off + i]`) from a precomputed `SimdLoopPlan`.
+    /// Hoists Table/View column pointers and Slice/Array data/len pointers (including struct-field
+    /// arrays/slices and chained loop-invariant affine offsets) from a precomputed `SimdLoopPlan`.
     fn hoist_simd_ptrs_from_plan(
         &mut self,
         plan: &crate::sema::SimdLoopPlan,
+        var_lid: LocalId,
         bounds_end_u64: Option<ValueId>,
     ) -> (
         Vec<(ExprId, u16, ValueId, TypeId)>,
-        Vec<(LocalId, ExprId, ValueId, TypeId)>,
+        Vec<(ExprId, ExprId, ValueId, TypeId)>,
     ) {
         let mut col_ptrs = Vec::with_capacity(plan.cols.len());
         for &(tbl_expr, col_idx, is_table, col_ty) in &plan.cols {
@@ -3917,30 +3994,19 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             col_ptrs.push((tbl_expr, col_idx, cptr, col_ty));
         }
 
-        let mut slice_ptrs: Vec<(LocalId, ExprId, ValueId, TypeId)> =
-            Vec::with_capacity(plan.slices.len());
-        let mut seen_slices: Vec<(LocalId, Option<SymId>, ValueId)> =
+        let mut slice_ptrs: Vec<(ExprId, ExprId, ValueId, TypeId)> =
             Vec::with_capacity(plan.slices.len());
         let mut oob_any: Option<ValueId> = None;
         for acc in &plan.slices {
-            // Deduplicate identical (slice_local, offset_ident) accesses (e.g. read-modify-write `fb[off + x]`).
-            let off_key = match acc.offset_expr {
-                None => Some(None),
-                Some(oe) => match &self.ast.exprs[oe.0 as usize].kind {
-                    ExprKind::Ident(sym) => Some(Some(*sym)),
-                    _ => None,
-                },
-            };
-            if let Some(ok) = off_key {
-                if let Some(&(_, _, prev_dptr)) = seen_slices
-                    .iter()
-                    .find(|&&(loc, prev_ok, _)| loc == acc.local && prev_ok == ok)
-                {
-                    slice_ptrs.push((acc.local, acc.idx_expr, prev_dptr, acc.elem_ty));
-                    continue;
-                }
+            // Deduplicate identical `(base_place, idx_expr)` accesses (e.g. read-modify-write `fb[off + x]`).
+            if let Some(&(_, _, prev_dptr, _)) = slice_ptrs.iter().find(|&&(prev_base, prev_idx, _, _)| {
+                self.same_field_place(prev_base, acc.base_expr)
+                    && self.same_simd_idx_expr(prev_idx, acc.idx_expr)
+            }) {
+                slice_ptrs.push((acc.base_expr, acc.idx_expr, prev_dptr, acc.elem_ty));
+                continue;
             }
-            let sptr = self.local_vals[acc.local.0 as usize];
+            let sptr = self.lower_expr(acc.base_expr);
             let (base_dptr, slen) = if let Some(arr_len) = acc.array_len {
                 let len_c =
                     self.ir
@@ -3966,9 +4032,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 (dptr, len_v)
             };
 
-            let (dptr, check_end_u64) = if let Some(off_e) = acc.offset_expr {
-                let off_raw = self.lower_expr(off_e);
-                let off_i64 = self.coerce_value(off_raw, TypeId::I64);
+            let off_val = if acc.has_offset {
+                self.lower_simd_offset(acc.idx_expr, var_lid)
+            } else {
+                None
+            };
+            let dptr = if let Some(off_i64) = off_val {
                 let esz = self.tmeta(acc.elem_ty).size.max(1) as i64;
                 let esz_c = self
                     .ir
@@ -3976,51 +4045,66 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let byte_off = self
                     .ir
                     .push_inst(self.cur_bb, IrType::I64, Op::Mul(off_i64, esz_c));
-                let adj_ptr =
-                    self.ir
-                        .push_inst(self.cur_bb, IrType::Ptr, Op::Add(base_dptr, byte_off));
-                let adj_end = bounds_end_u64.map(|end_u64| {
-                    self.ir
-                        .push_inst(self.cur_bb, IrType::I64, Op::Add(off_i64, end_u64))
-                });
-                (adj_ptr, adj_end)
+                self.ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::Add(base_dptr, byte_off))
             } else {
-                (base_dptr, bounds_end_u64)
+                base_dptr
             };
 
-            if let Some(end_u64) = check_end_u64 {
-                let proven_in_bounds = acc.array_len.is_some_and(|arr_len| {
-                    let const_int = |vid: ValueId| -> Option<i64> {
-                        self.ir
-                            .insts
-                            .iter()
-                            .rev()
-                            .find(|i| i.dst == vid)
-                            .and_then(|i| match i.op {
-                                Op::ConstInt(v) => Some(v),
-                                _ => None,
-                            })
-                    };
-                    const_int(end_u64).is_some_and(|e| e >= 0 && (e as u64) <= arr_len as u64)
-                });
-                if !proven_in_bounds {
-                    let oob = self.ir.push_inst(
+            if let Some(end_u64) = bounds_end_u64 {
+                if let Some(off_i64) = off_val {
+                    // Wrap-safe single hoisted check: `off <= slen && end <= slen - off`.
+                    let oob1 = self.ir.push_inst(
                         self.cur_bb,
                         IrType::I8,
-                        Op::ICmp(ICmpCond::Ugt, end_u64, slen),
+                        Op::ICmp(ICmpCond::Ugt, off_i64, slen),
                     );
+                    let rem = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I64, Op::Sub(slen, off_i64));
+                    let oob2 = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I8,
+                        Op::ICmp(ICmpCond::Ugt, end_u64, rem),
+                    );
+                    let oob = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I8, Op::Or(oob1, oob2));
                     oob_any = Some(match oob_any {
                         None => oob,
                         Some(prev) => self
                             .ir
                             .push_inst(self.cur_bb, IrType::I8, Op::Or(prev, oob)),
                     });
+                } else {
+                    let proven_in_bounds = acc.array_len.is_some_and(|arr_len| {
+                        self.ir
+                            .insts
+                            .iter()
+                            .rev()
+                            .find(|i| i.dst == end_u64)
+                            .and_then(|i| match i.op {
+                                Op::ConstInt(v) => Some(v),
+                                _ => None,
+                            })
+                            .is_some_and(|e| e >= 0 && (e as u64) <= arr_len)
+                    });
+                    if !proven_in_bounds {
+                        let oob = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::ICmp(ICmpCond::Ugt, end_u64, slen),
+                        );
+                        oob_any = Some(match oob_any {
+                            None => oob,
+                            Some(prev) => self
+                                .ir
+                                .push_inst(self.cur_bb, IrType::I8, Op::Or(prev, oob)),
+                        });
+                    }
                 }
             }
-            if let Some(ok) = off_key {
-                seen_slices.push((acc.local, ok, dptr));
-            }
-            slice_ptrs.push((acc.local, acc.idx_expr, dptr, acc.elem_ty));
+            slice_ptrs.push((acc.base_expr, acc.idx_expr, dptr, acc.elem_ty));
         }
         if let Some(oob) = oob_any {
             self.emit_trap_if(oob);
@@ -4156,7 +4240,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         vi: ValueId,
         slice_iter: Option<(ValueId, TypeId)>,
         col_ptrs: &[(ExprId, u16, ValueId, TypeId)],
-        slice_ptrs: &[(LocalId, ExprId, ValueId, TypeId)],
+        slice_ptrs: &[(ExprId, ExprId, ValueId, TypeId)],
         vlocals: &[(LocalId, ValueId, TypeId)],
     ) -> ValueId {
         let ety = self.typed.expr_types[eid.0 as usize];
@@ -4609,7 +4693,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         vi: ValueId,
         slice_iter: Option<(ValueId, TypeId)>,
         col_ptrs: &[(ExprId, u16, ValueId, TypeId)],
-        slice_ptrs: &[(LocalId, ExprId, ValueId, TypeId)],
+        slice_ptrs: &[(ExprId, ExprId, ValueId, TypeId)],
         vlocals: &[(LocalId, ValueId, TypeId)],
     ) -> ValueId {
         match self.ast.expr(eid).kind {
@@ -4663,7 +4747,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         vi: ValueId,
         slice_iter: Option<(ValueId, TypeId)>,
         col_ptrs: &[(ExprId, u16, ValueId, TypeId)],
-        slice_ptrs: &[(LocalId, ExprId, ValueId, TypeId)],
+        slice_ptrs: &[(ExprId, ExprId, ValueId, TypeId)],
         vlocals: &mut Vec<(LocalId, ValueId, TypeId)>,
         red_ops: &[(LocalId, ReduceOp)],
         active_mask: Option<ValueId>,
@@ -4820,7 +4904,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         exit_bb: BlockId,
     ) {
         let step = plan.step;
-        let (col_ptrs, slice_ptrs) = self.hoist_simd_ptrs_from_plan(plan, bounds_end_u64);
+        let (col_ptrs, slice_ptrs) = self.hoist_simd_ptrs_from_plan(plan, var_lid, bounds_end_u64);
         let red_ops: Vec<(LocalId, ReduceOp)> = reds.iter().map(|r| (r.1, r.0)).collect();
 
         let mut vhdr_tys = Vec::with_capacity(1 + reds.len());
@@ -20057,6 +20141,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let yield_ir = self.scalar_ty(result_ty);
         let produces_val = yield_ir != IrType::Void;
 
+        // `collect_assigned_locals_mask` recurses into nested `else if`, so one mask
+        // covers the entire flattened `if / else if / ... / else` chain.
         let mut_mark = self.mutated_buf.len();
         let mut mask = 0u64;
         self.collect_assigned_locals_mask(then_stmts, &mut mask);
@@ -20073,83 +20159,123 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.tys_buf.push(yield_ir);
         }
 
-        let then_bb = self.ir.create_block(&[]);
-        let else_bb = self.ir.create_block(&[]);
         let join_bb = self.ir.create_block(&self.tys_buf[tys_mark..]);
         self.tys_buf.truncate(tys_mark);
-
-        self.ir.set_term(
-            self.cur_bb,
-            Term::BrIf {
-                cond: cv,
-                then_bb,
-                then_args: ArgRange::EMPTY,
-                else_bb,
-                else_args: ArgRange::EMPTY,
-            },
-        );
 
         let saved_live = if !self.cleanups.is_empty() {
             Some(self.local_live.clone())
         } else {
             None
         };
-        self.cur_bb = then_bb;
-        self.terminated = false;
-        self.ir.begin_block(then_bb);
-        let then_val = self.lower_block(then_stmts, false);
-        let then_fell_through = !self.terminated;
-        let then_live = if then_fell_through && saved_live.is_some() {
-            Some(self.local_live.clone())
-        } else {
-            None
-        };
-        if then_fell_through {
-            if self.cleanups.len() > cond_cleanup_depth {
-                self.emit_cleanups_to(cond_cleanup_depth);
-            }
-            let vm = self.vals_buf.len();
-            for i in mut_mark..mut_end {
-                let lid = self.mutated_buf[i];
-                self.vals_buf.push(self.local_vals[lid.0 as usize]);
-            }
-            if produces_val {
-                let tv = then_val.unwrap();
-                let then_ty = self.block_tail_ty(then_stmts).unwrap_or(result_ty);
-                let cv = self.coerce_expr_value(tv, then_ty, result_ty);
-                self.vals_buf.push(cv);
-            }
-            let r = self.ir.push_args(&self.vals_buf[vm..]);
-            self.vals_buf.truncate(vm);
+        let mut any_fell_through = false;
+        let mut last_fell_live: Option<Vec<bool>> = None;
+
+        let mut cur_cv = cv;
+        let mut cur_then = then_stmts;
+        let mut cur_else = else_stmts;
+
+        loop {
+            let then_bb = self.ir.create_block(&[]);
+            let else_bb = self.ir.create_block(&[]);
             self.ir.set_term(
                 self.cur_bb,
-                Term::Br {
-                    target: join_bb,
-                    args: r,
+                Term::BrIf {
+                    cond: cur_cv,
+                    then_bb,
+                    then_args: ArgRange::EMPTY,
+                    else_bb,
+                    else_args: ArgRange::EMPTY,
                 },
             );
+
+            self.cur_bb = then_bb;
+            self.terminated = false;
+            self.ir.begin_block(then_bb);
+            let then_val = self.lower_block(cur_then, false);
+            if !self.terminated {
+                any_fell_through = true;
+                if saved_live.is_some() {
+                    last_fell_live = Some(self.local_live.clone());
+                }
+                if self.cleanups.len() > cond_cleanup_depth {
+                    self.emit_cleanups_to(cond_cleanup_depth);
+                }
+                let vm = self.vals_buf.len();
+                for i in mut_mark..mut_end {
+                    let lid = self.mutated_buf[i];
+                    self.vals_buf.push(self.local_vals[lid.0 as usize]);
+                }
+                if produces_val {
+                    let tv = then_val.unwrap();
+                    let then_ty = self.block_tail_ty(cur_then).unwrap_or(result_ty);
+                    let cv = self.coerce_expr_value(tv, then_ty, result_ty);
+                    self.vals_buf.push(cv);
+                }
+                let r = self.ir.push_args(&self.vals_buf[vm..]);
+                self.vals_buf.truncate(vm);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: join_bb,
+                        args: r,
+                    },
+                );
+            }
+
+            self.local_vals
+                .copy_from_slice(&self.saved_locals_stack[save_mark..save_mark + n_locals]);
+            if let Some(ref live) = saved_live {
+                self.local_live.copy_from_slice(live);
+            }
+            self.cur_bb = else_bb;
+            self.terminated = false;
+            self.ir.begin_block(else_bb);
+            if self.cleanups.len() > cond_cleanup_depth {
+                self.emit_cleanups_to(cond_cleanup_depth);
+                self.cleanups.truncate(cond_cleanup_depth);
+            }
+
+            // Flatten `else { if cond2: ... else: ... }` directly onto the same `join_bb`
+            // (eliminates cascading join ladders & redundant phi copies across sibling branches).
+            let next_elif = if cur_else.len == 1 {
+                let esid = self.ast.stmt_ids[cur_else.start as usize];
+                if let StmtKind::Expr(eeid) = self.ast.stmt(esid).kind {
+                    if let ExprKind::If {
+                        cond: econd,
+                        then_stmts: ethen,
+                        else_stmts: eelse,
+                        ..
+                    } = self.ast.expr(eeid).kind
+                    {
+                        Some((econd, ethen, eelse))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            if let Some((econd, ethen, eelse)) = next_elif {
+                cur_cv = self.lower_expr(econd);
+                cur_then = ethen;
+                cur_else = eelse;
+                continue;
+            }
+            break;
         }
 
-        self.local_vals
-            .copy_from_slice(&self.saved_locals_stack[save_mark..save_mark + n_locals]);
         self.saved_locals_stack.truncate(save_mark);
-        if let Some(ref live) = saved_live {
-            self.local_live.copy_from_slice(live);
-        }
-        self.cur_bb = else_bb;
-        self.terminated = false;
-        self.ir.begin_block(else_bb);
-        if self.cleanups.len() > cond_cleanup_depth {
-            self.emit_cleanups_to(cond_cleanup_depth);
-            self.cleanups.truncate(cond_cleanup_depth);
-        }
-        let else_val = if else_stmts.len > 0 {
-            self.lower_block(else_stmts, false)
+        let else_val = if cur_else.len > 0 {
+            self.lower_block(cur_else, false)
         } else {
             None
         };
         let else_fell_through = !self.terminated;
         if else_fell_through {
+            any_fell_through = true;
             let vm = self.vals_buf.len();
             for i in mut_mark..mut_end {
                 let lid = self.mutated_buf[i];
@@ -20157,7 +20283,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             if produces_val {
                 let ev = else_val.unwrap();
-                let else_ty = self.block_tail_ty(else_stmts).unwrap_or(result_ty);
+                let else_ty = self.block_tail_ty(cur_else).unwrap_or(result_ty);
                 let cv = self.coerce_expr_value(ev, else_ty, result_ty);
                 self.vals_buf.push(cv);
             }
@@ -20170,16 +20296,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     args: r,
                 },
             );
-        }
-        if then_fell_through && !else_fell_through {
-            if let Some(live) = then_live {
-                self.local_live.copy_from_slice(&live);
-            }
+        } else if let Some(live) = last_fell_live {
+            self.local_live.copy_from_slice(&live);
         }
 
         self.cur_bb = join_bb;
         self.ir.begin_block(join_bb);
-        if !then_fell_through && !else_fell_through {
+        if !any_fell_through {
             self.mutated_buf.truncate(mut_mark);
             self.ir.set_term(join_bb, Term::Unreachable);
             self.terminated = true;

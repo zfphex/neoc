@@ -30,6 +30,17 @@ struct DirList:
     entries_ptr: Ptr[DirEntry]
     entries_len: u64
 
+@repr(c)
+@drop(file_map_drop)
+struct FileMap:
+    handle: Ptr[u8]
+    ptr: Ptr[u8]
+    len: u64
+
+const QOS_NORMAL: i32 = 0
+const QOS_ECO: i32 = 1
+const QOS_AUDIO_RT: i32 = 2
+
 extern:
     fn neolang_file_open(path_ptr: Ptr[u8], path_len: i64, mode: i32, out_err: Ptr[i64]) -> Ptr[u8]
     fn neolang_file_close(handle: Ptr[u8])
@@ -43,6 +54,15 @@ extern:
     fn neolang_dir_walk(path_ptr: Ptr[u8], path_len: i64, depth: u64, out_entries: Ptr[u64], out_len: Ptr[u64]) -> Ptr[u8]
     fn neolang_dir_destroy(handle: Ptr[u8])
     fn neolang_dir_create_all(path_ptr: Ptr[u8], path_len: i64) -> i64
+    fn neolang_mmap_open(path_ptr: Ptr[u8], path_len: i64, out_ptr: Ptr[u64], out_len: Ptr[u64], out_err: Ptr[i64]) -> Ptr[u8]
+    fn neolang_mmap_share(handle: Ptr[u8]) -> Ptr[u8]
+    fn neolang_mmap_drop(handle: Ptr[u8])
+    fn neolang_mmap_prefetch(handle: Ptr[u8], offset: u64, len: u64)
+    fn neolang_mmap_discard(handle: Ptr[u8], offset: u64, len: u64)
+    fn neolang_file_stat(path_ptr: Ptr[u8], path_len: i64, out_size: Ptr[u64], out_mtime_ns: Ptr[u64]) -> i32
+    fn neolang_file_rename(src_ptr: Ptr[u8], src_len: i64, dst_ptr: Ptr[u8], dst_len: i64) -> i64
+    fn neolang_thread_set_qos(level: i32)
+    fn neolang_thread_detach_pool(qos_level: i32)
 
 fn file_err(code: i64) -> FileError:
     return match code:
@@ -221,3 +241,96 @@ fn DirList.entries(list: DirList) -> [DirEntry] from list:
             return slice_from_raw_parts(0 as Ptr[DirEntry], 0)
     unsafe:
         return slice_from_raw_parts(list.entries_ptr, list.entries_len)
+
+fn FileMap.empty() -> FileMap:
+    return FileMap(handle: 0 as Ptr[u8], ptr: 0 as Ptr[u8], len: 0)
+
+fn FileMap.open(path: str) -> Result[FileMap, FileError]:
+    mut ptr_buf: [u64, 1] = [0]
+    mut len_buf: [u64, 1] = [0]
+    mut err_buf: [i64, 1] = [0]
+    mut h: Ptr[u8] = 0 as Ptr[u8]
+    unsafe:
+        h = neolang_mmap_open(
+            path.as_ptr(),
+            path.len() as i64,
+            ptr_buf.as_mut_slice().as_ptr(),
+            len_buf.as_mut_slice().as_ptr(),
+            err_buf.as_mut_slice().as_ptr(),
+        )
+    if h == (0 as Ptr[u8]):
+        return Result.Err(file_err(err_buf[0]))
+    return Result.Ok(FileMap(handle: h, ptr: ptr_buf[0] as Ptr[u8], len: len_buf[0]))
+
+fn FileMap.from_raw(handle: Ptr[u8], ptr: Ptr[u8], len: u64) -> FileMap:
+    return FileMap(handle: handle, ptr: ptr, len: len)
+
+fn FileMap.share(m: FileMap) -> FileMap:
+    if m.handle == (0 as Ptr[u8]):
+        return FileMap(handle: 0 as Ptr[u8], ptr: 0 as Ptr[u8], len: 0)
+    mut h: Ptr[u8] = 0 as Ptr[u8]
+    unsafe:
+        h = neolang_mmap_share(m.handle)
+    return FileMap(handle: h, ptr: m.ptr, len: m.len)
+
+fn FileMap.share_raw(m: FileMap) -> Ptr[u8]:
+    if m.handle == (0 as Ptr[u8]):
+        return 0 as Ptr[u8]
+    unsafe:
+        return neolang_mmap_share(m.handle)
+
+fn FileMap.as_slice(m: FileMap) -> [u8] from m:
+    if m.len == 0 || m.ptr == (0 as Ptr[u8]):
+        unsafe:
+            return slice_from_raw_parts(0 as Ptr[u8], 0)
+    unsafe:
+        return slice_from_raw_parts(m.ptr, m.len)
+
+fn FileMap.prefetch(m: FileMap, offset: u64, len: u64):
+    if m.handle != (0 as Ptr[u8]) && len > 0:
+        unsafe:
+            neolang_mmap_prefetch(m.handle, offset, len)
+
+fn FileMap.discard(m: FileMap, offset: u64, len: u64):
+    if m.handle != (0 as Ptr[u8]) && len > 0:
+        unsafe:
+            neolang_mmap_discard(m.handle, offset, len)
+
+fn file_map_drop(mut m: FileMap):
+    if m.handle != (0 as Ptr[u8]):
+        unsafe:
+            neolang_mmap_drop(m.handle)
+        m.handle = 0 as Ptr[u8]
+        m.ptr = 0 as Ptr[u8]
+        m.len = 0
+
+fn file_stat(path: str) -> Option[(u64, u64)]:
+    mut sz_buf: [u64, 1] = [0]
+    mut mt_buf: [u64, 1] = [0]
+    mut ok: i32 = 0
+    unsafe:
+        ok = neolang_file_stat(
+            path.as_ptr(),
+            path.len() as i64,
+            sz_buf.as_mut_slice().as_ptr(),
+            mt_buf.as_mut_slice().as_ptr(),
+        )
+    if ok == 0:
+        return Option.None
+    return Option.Some((sz_buf[0], mt_buf[0]))
+
+fn file_rename(src: str, dst: str) -> Result[bool, FileError]:
+    mut rc: i64 = 0
+    unsafe:
+        rc = neolang_file_rename(src.as_ptr(), src.len() as i64, dst.as_ptr(), dst.len() as i64)
+    if rc < 0:
+        return Result.Err(file_err(rc))
+    return Result.Ok(true)
+
+fn thread_set_qos(level: i32):
+    unsafe:
+        neolang_thread_set_qos(level)
+
+fn thread_detach_pool(qos_level: i32):
+    unsafe:
+        neolang_thread_detach_pool(qos_level)

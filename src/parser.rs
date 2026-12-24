@@ -2020,6 +2020,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 use crate::ast::{LOOP_REQ_NO_CALLS, LOOP_REQ_NO_CHECKS, LOOP_REQ_NO_SPILLS};
                 let mut uniform_skip_sp: Option<Span> = None;
                 let mut stream_sp: Option<Span> = None;
+                let mut wrapping_sp: Option<Span> = None;
                 let mut is_cold = false;
                 let mut req_info: Option<(Span, u8)> = None;
                 let mut lanes_info: Option<(Span, Option<u8>)> = None;
@@ -2048,6 +2049,20 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                             }
                             "stream" => {
                                 stream_sp = Some(aspan);
+                            }
+                            "wrapping" => {
+                                if self.eat(TokKind::LParen) {
+                                    self.diags.error(
+                                        aspan,
+                                        "expr.arith.overflow",
+                                        "`@wrapping` does not accept arguments",
+                                    );
+                                    while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                                        self.bump();
+                                    }
+                                    self.eat(TokKind::RParen);
+                                }
+                                wrapping_sp = Some(aspan);
                             }
                             "cold" => {
                                 is_cold = true;
@@ -2131,7 +2146,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                                     aspan,
                                     "items.attr",
                                     format!(
-                                        "unsupported statement attribute `@{}` (expected `@align(N)`, `@lanes(W)`, `@requires(...)`, `@stream`, `@cold`, or `@uniform_skip`)",
+                                        "unsupported statement attribute `@{}` (expected `@align(N)`, `@lanes(W)`, `@requires(...)`, `@stream`, `@wrapping`, `@cold`, or `@uniform_skip`)",
                                         attr_str
                                     ),
                                 );
@@ -2158,6 +2173,23 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 let sid = self.parse_stmt()?;
                 if is_cold {
                     self.arena.stmts[sid.0 as usize].is_cold = true;
+                }
+                if let Some(aspan) = wrapping_sp {
+                    if matches!(
+                        self.arena.stmt(sid).kind,
+                        StmtKind::LoopFor { .. }
+                            | StmtKind::LoopCond { .. }
+                            | StmtKind::LoopInfinite { .. }
+                            | StmtKind::ParLoop { .. }
+                    ) {
+                        self.arena.stmts[sid.0 as usize].is_wrapping = true;
+                    } else {
+                        self.diags.error(
+                            aspan,
+                            "expr.arith.overflow",
+                            "`@wrapping` is only valid on functions and loops",
+                        );
+                    }
                 }
                 if let Some(aspan) = uniform_skip_sp {
                     let mut applied = false;

@@ -4086,8 +4086,8 @@ fn emit_x64_inst(
             let is_f64 = matches!(inst.ty, IrType::V128(V128Lane::F64x2));
             #[cfg(target_arch = "x86_64")]
             let use_fma = std::is_x86_feature_detected!("fma")
-                && (!matches!(alloc.loc(b), Loc::Spill(_))
-                    || !matches!(alloc.loc(c), Loc::Spill(_)));
+                && (!matches!(alloc.loc(b), Loc::Spill(_) | Loc::Remat(_))
+                    || !matches!(alloc.loc(c), Loc::Spill(_) | Loc::Remat(_)));
             #[cfg(not(target_arch = "x86_64"))]
             let use_fma = false;
             let xa = x64_load_v128(alloc.loc(a), XFS0, frame, buf);
@@ -5088,8 +5088,8 @@ fn emit_x64_inst(
             let is_f64 = inst.ty == IrType::F64;
             #[cfg(target_arch = "x86_64")]
             let use_fma = std::is_x86_feature_detected!("fma")
-                && (!matches!(alloc.loc(b), Loc::Spill(_))
-                    || !matches!(alloc.loc(c), Loc::Spill(_)));
+                && (!matches!(alloc.loc(b), Loc::Spill(_) | Loc::Remat(_))
+                    || !matches!(alloc.loc(c), Loc::Spill(_) | Loc::Remat(_)));
             #[cfg(not(target_arch = "x86_64"))]
             let use_fma = false;
             let xa = x64_load_fp(alloc.loc(a), XFS0, is_f64, frame, buf);
@@ -5409,13 +5409,23 @@ fn emit_x64_move(
                 );
             }
             (Loc::Reg(d), Loc::Remat(idx)) => {
-                if let RematOp::ConstFloatZero(_) = frame.remats[idx as usize] {
-                    e.xorps(Xmm(d.0), Xmm(d.0));
+                if let RematOp::ConstFloat(bits, _) = frame.remats[idx as usize] {
+                    if bits == 0 {
+                        e.xorps(Xmm(d.0), Xmm(d.0));
+                    } else {
+                        e.mov_imm64(XS1, bits);
+                        e.movq_gx(Xmm(d.0), XS1);
+                    }
                 }
             }
             (Loc::Spill(slot), Loc::Remat(idx)) => {
-                if let RematOp::ConstFloatZero(_) = frame.remats[idx as usize] {
-                    e.xorps(XFS1, XFS1);
+                if let RematOp::ConstFloat(bits, _) = frame.remats[idx as usize] {
+                    if bits == 0 {
+                        e.xorps(XFS1, XFS1);
+                    } else {
+                        e.mov_imm64(XS1, bits);
+                        e.movq_gx(XFS1, XS1);
+                    }
                     e.store_fp(
                         f64,
                         Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
@@ -5480,7 +5490,8 @@ fn emit_x64_remat_gp(e: &mut X64Enc<'_>, rd: Gpr, rop: RematOp, frame: &FramePla
             e.lea(rd, Mem::base_disp(Gpr::RSP, off));
         }
         RematOp::DataAddr(did) => e.lea_rip_data(rd, did.0),
-        RematOp::ConstFloatZero(_) | RematOp::VZero => e.mov_imm64(rd, 0),
+        RematOp::ConstFloat(bits, _) => e.mov_imm64(rd, bits),
+        RematOp::VZero => e.mov_imm64(rd, 0),
     }
 }
 
@@ -5542,8 +5553,14 @@ fn x64_load_fp(loc: Loc, scratch: Xmm, is_f64: bool, frame: &FramePlan, buf: &mu
             scratch
         }
         Loc::Remat(idx) => {
-            if let RematOp::ConstFloatZero(_) = frame.remats[idx as usize] {
-                X64Enc::new(buf).xorps(scratch, scratch);
+            if let RematOp::ConstFloat(bits, _) = frame.remats[idx as usize] {
+                let mut e = X64Enc::new(buf);
+                if bits == 0 {
+                    e.xorps(scratch, scratch);
+                } else {
+                    e.mov_imm64(XS1, bits);
+                    e.movq_gx(scratch, XS1);
+                }
             }
             scratch
         }

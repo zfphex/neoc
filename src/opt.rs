@@ -39,6 +39,9 @@ const CK_SEXT_I8: u8 = 7;
 const CK_SEXT_I16: u8 = 8;
 const CK_SEXT_I32: u8 = 9;
 const CK_AND_MASK: u8 = 10;
+const CK_URANGE_MAX: u8 = 11;
+const CK_SRANGE_POS_MAX: u8 = 12;
+const CK_SRANGE_SYM: u8 = 13;
 
 #[derive(Debug)]
 pub struct OptScratch {
@@ -74,6 +77,8 @@ pub struct OptScratch {
     licm_pre_fconsts: Vec<(IrType, u64, ValueId)>,
     ebb_loads: Vec<(u32, i32, u8, ValueId)>,
     ebb_known: Vec<(ValueId, u8)>,
+    /// Dominating branch-taken integer comparisons in the current EBB chain: `(cond, lhs, rhs, truth)`.
+    ebb_cmp_guards: Vec<(ICmpCond, ValueId, ValueId, bool)>,
 }
 
 impl Default for OptScratch {
@@ -108,6 +113,7 @@ impl Default for OptScratch {
             licm_pre_fconsts: Vec::new(),
             ebb_loads: Vec::new(),
             ebb_known: Vec::new(),
+            ebb_cmp_guards: Vec::new(),
         }
     }
 }
@@ -264,7 +270,6 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
         if func.blocks[hdr].params_len == 0 {
             continue;
         }
-        let iv = func.block_param(BlockId(hdr as u32), 0);
         let Term::BrIf {
             cond,
             then_bb,
@@ -289,9 +294,16 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
         else {
             continue;
         };
-        if lhs != iv || !matches!(cmp_cond, ICmpCond::Slt | ICmpCond::Ult) {
+        if !matches!(cmp_cond, ICmpCond::Slt | ICmpCond::Ult) {
             continue;
         }
+        // Locate `lhs` among ANY header block parameter (not just param 0, since `mut` locals
+        // declared before the loop counter appear earlier in `block_params`).
+        let hdr_params = &func.block_params[func.blocks[hdr].params_range()];
+        let Some(iv_pidx) = hdr_params.iter().position(|&p| p == lhs) else {
+            continue;
+        };
+        let iv = lhs;
 
         // Validate every reachable edge into `hdr`:
         // - entry edges (from outside `lp`) pass ConstInt(c >= 0)
@@ -303,15 +315,15 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
         while ei != u32::MAX {
             let (pi, args, next) = scratch.hdr_edges[ei as usize];
             ei = next;
-            if args.len == 0 {
+            if (args.len as usize) <= iv_pidx {
                 valid_iv = false;
                 break;
             }
-            let arg0 = func.args[args.start as usize];
+            let arg_iv = func.args[args.start as usize + iv_pidx];
             let p_lpos = scratch.loop_forest.block_lpos[pi as usize];
             if !lp.contains_lpos(p_lpos) {
                 has_entry = true;
-                match op_of(arg0, &scratch.val_slot, &func.insts) {
+                match op_of(arg_iv, &scratch.val_slot, &func.insts) {
                     Some(Op::ConstInt(c)) if c >= 0 => {}
                     _ => {
                         valid_iv = false;
@@ -320,7 +332,7 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                 }
             } else {
                 has_backedge = true;
-                let ok = match op_of(arg0, &scratch.val_slot, &func.insts) {
+                let ok = match op_of(arg_iv, &scratch.val_slot, &func.insts) {
                     Some(Op::Add(a, b) | Op::SAddTrap(a, b) | Op::UAddTrap(a, b)) => {
                         (a == iv
                             && matches!(
@@ -421,6 +433,10 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
         let mut end_const: Option<i64> = None;
         let mut raw_end_loads = [(ValueId::NONE, 0i64); 8];
         let mut raw_loads_len = 0usize;
+        // Collect `base` values where `hi - base` is in `ubs` (e.g. `avail = total - start; n = count.min(avail)`),
+        // proving `base + iv < hi <= u64::MAX` cannot overflow unsigned inside the loop body.
+        let mut sub_bases = [ValueId::NONE; 4];
+        let mut sub_bases_len = 0usize;
         for &ub in ubs {
             match op_of(ub, &scratch.val_slot, &func.insts) {
                 Some(Op::ConstInt(c)) if c >= 0 => {
@@ -438,9 +454,19 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                         raw_loads_len += 1;
                     }
                 }
+                Some(Op::Sub(_, base) | Op::USubTrap(_, base)) => {
+                    if cmp_cond == ICmpCond::Ult
+                        && !sub_bases[..sub_bases_len].contains(&base)
+                        && sub_bases_len < sub_bases.len()
+                    {
+                        sub_bases[sub_bases_len] = base;
+                        sub_bases_len += 1;
+                    }
+                }
                 _ => {}
             }
         }
+        let safe_add_bases = &sub_bases[..sub_bases_len];
 
         // Single fused scan over all blocks in `lp`:
         // - checks call/store invariance for all candidate `raw_end_loads` simultaneously via bitmask
@@ -500,15 +526,15 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                         }
                         Op::UAddTrap(a, b) if cmp_cond == ICmpCond::Ult => {
                             (a == iv
-                                && matches!(
+                                && (matches!(
                                     op_of(b, &scratch.val_slot, &func.insts),
                                     Some(Op::ConstInt(1))
-                                ))
+                                ) || safe_add_bases.contains(&b)))
                                 || (b == iv
-                                    && matches!(
+                                    && (matches!(
                                         op_of(a, &scratch.val_slot, &func.insts),
                                         Some(Op::ConstInt(1))
-                                    ))
+                                    ) || safe_add_bases.contains(&a)))
                         }
                         _ => false,
                     };
@@ -1446,6 +1472,61 @@ fn val_signed_range(
             };
             if mask >= 0 { Some((0, mask)) } else { None }
         }
+        CK_URANGE_MAX => {
+            let umax = const_vals[vi];
+            if umax <= i64::MAX as u64 {
+                Some((0, umax as i128))
+            } else {
+                None
+            }
+        }
+        CK_SRANGE_POS_MAX => Some((0, (const_vals[vi] as i64) as i128)),
+        CK_SRANGE_SYM => {
+            let c = (const_vals[vi] as i64) as i128;
+            if c >= 0 { Some((-c, c)) } else { None }
+        }
+        _ => None,
+    }
+}
+
+#[inline]
+fn val_unsigned_range(
+    v: ValueId,
+    ty: IrType,
+    const_kind: &[u8],
+    const_vals: &[u64],
+) -> Option<(u128, u128)> {
+    let vi = v.0 as usize;
+    let mask_ty = |raw: u64| -> Option<u128> {
+        match ty {
+            IrType::I8 => Some((raw as u8) as u128),
+            IrType::I16 => Some((raw as u16) as u128),
+            IrType::I32 => Some((raw as u32) as u128),
+            IrType::I64 => Some(raw as u128),
+            _ => None,
+        }
+    };
+    match const_kind[vi] {
+        CK_INT => {
+            let u = mask_ty(const_vals[vi])?;
+            Some((u, u))
+        }
+        CK_ZEXT_I8 => Some((0, u8::MAX as u128)),
+        CK_ZEXT_I16 => Some((0, u16::MAX as u128)),
+        CK_ZEXT_I32 => Some((0, u32::MAX as u128)),
+        CK_AND_MASK => Some((0, mask_ty(const_vals[vi])?)),
+        CK_URANGE_MAX | CK_SRANGE_POS_MAX => Some((0, mask_ty(const_vals[vi])?)),
+        _ => None,
+    }
+}
+
+#[inline]
+fn unsigned_ty_max(ty: IrType) -> Option<u128> {
+    match ty {
+        IrType::I8 => Some(u8::MAX as u128),
+        IrType::I16 => Some(u16::MAX as u128),
+        IrType::I32 => Some(u32::MAX as u128),
+        IrType::I64 => Some(u64::MAX as u128),
         _ => None,
     }
 }
@@ -1507,6 +1588,7 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
         }
         scratch.ebb_loads.clear();
         scratch.ebb_known.clear();
+        scratch.ebb_cmp_guards.clear();
     }
 
     let mut active_chain_bb = u32::MAX;
@@ -1528,10 +1610,21 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                 } = func.blocks[active_chain_bb as usize].term
                 {
                     if then_bb != else_bb {
-                        if then_bb.0 as usize == bi {
-                            scratch.ebb_known.push((cond, 1));
-                        } else if else_bb.0 as usize == bi {
-                            scratch.ebb_known.push((cond, 0));
+                        let truth = then_bb.0 as usize == bi;
+                        if truth || else_bb.0 as usize == bi {
+                            scratch.ebb_known.push((cond, truth as u8));
+                            let pr = func.blocks[active_chain_bb as usize].insts_range();
+                            for pii in pr.rev().take(3) {
+                                let pinst = func.insts[pii];
+                                if pinst.dst == cond {
+                                    if let Op::ICmp(cc, lhs, rhs) = pinst.op {
+                                        if scratch.ebb_cmp_guards.len() < 16 {
+                                            scratch.ebb_cmp_guards.push((cc, lhs, rhs, truth));
+                                        }
+                                    }
+                                    break;
+                                }
+                            }
                         }
                     }
                 }
@@ -1539,6 +1632,7 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                 epoch = scratch.next_cse_gen();
                 scratch.ebb_loads.clear();
                 scratch.ebb_known.clear();
+                scratch.ebb_cmp_guards.clear();
             }
         }
         for ii in range {
@@ -1728,6 +1822,18 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         scratch.replacements[d] = b;
                         any_replaced = true;
                         Some(Op::Nop)
+                    } else if let (Some(umax), Some((_, amax)), Some((_, bmax))) = (
+                        unsigned_ty_max(ty),
+                        val_unsigned_range(a, ty, &scratch.const_kind, &scratch.const_vals),
+                        val_unsigned_range(b, ty, &scratch.const_kind, &scratch.const_vals),
+                    ) {
+                        if amax + bmax <= umax {
+                            scratch.const_kind[d] = CK_URANGE_MAX;
+                            scratch.const_vals[d] = (amax + bmax) as u64;
+                            Some(Op::Add(a, b))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -1778,6 +1884,25 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         Some(Op::Nop)
                     } else if a == b {
                         Some(Op::ConstInt(0))
+                    } else if let (Some((amin, _)), Some((_, bmax))) = (
+                        val_unsigned_range(a, ty, &scratch.const_kind, &scratch.const_vals),
+                        val_unsigned_range(b, ty, &scratch.const_kind, &scratch.const_vals),
+                    ) && amin >= bmax
+                    {
+                        Some(Op::Sub(a, b))
+                    } else if DO_CSE
+                        && scratch.ebb_cmp_guards.iter().any(|&(cc, gl, gr, truth)| {
+                            (gl == a
+                                && gr == b
+                                && ((truth && matches!(cc, ICmpCond::Uge | ICmpCond::Ugt))
+                                    || (!truth && matches!(cc, ICmpCond::Ult))))
+                                || (gl == b
+                                    && gr == a
+                                    && ((truth && matches!(cc, ICmpCond::Ule | ICmpCond::Ult))
+                                        || (!truth && matches!(cc, ICmpCond::Ugt))))
+                        })
+                    {
+                        Some(Op::Sub(a, b))
                     } else {
                         None
                     }
@@ -1842,6 +1967,20 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         scratch.replacements[d] = b;
                         any_replaced = true;
                         Some(Op::Nop)
+                    } else if let (Some(umax), Some((_, amax)), Some((_, bmax))) = (
+                        unsigned_ty_max(ty),
+                        val_unsigned_range(a, ty, &scratch.const_kind, &scratch.const_vals),
+                        val_unsigned_range(b, ty, &scratch.const_kind, &scratch.const_vals),
+                    ) {
+                        if let Some(pmax) = amax.checked_mul(bmax)
+                            && pmax <= umax
+                        {
+                            scratch.const_kind[d] = CK_URANGE_MAX;
+                            scratch.const_vals[d] = pmax as u64;
+                            Some(Op::Mul(a, b))
+                        } else {
+                            None
+                        }
                     } else {
                         None
                     }
@@ -2014,6 +2153,12 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                             _ => (av >> s) as i64,
                         };
                         Some(Op::ConstInt(r))
+                    } else if bk == CK_INT && bv < w {
+                        if let Some(umax) = unsigned_ty_max(ty) {
+                            scratch.const_kind[d] = CK_URANGE_MAX;
+                            scratch.const_vals[d] = (umax >> (bv as u32)) as u64;
+                        }
+                        None
                     } else {
                         None
                     }
@@ -2382,6 +2527,100 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                             if ty == IrType::F32 { (u as f32).to_bits() as u64 } else { (u as f64).to_bits() }
                         };
                         Some(Op::ConstFloat(bits))
+                    } else {
+                        None
+                    }
+                }
+                Op::Select { cond, a, b } => {
+                    if scratch.const_kind[cond.0 as usize] == CK_INT {
+                        let chosen = if scratch.const_vals[cond.0 as usize] != 0 {
+                            a
+                        } else {
+                            b
+                        };
+                        scratch.replacements[d] = chosen;
+                        scratch.const_kind[d] = scratch.const_kind[chosen.0 as usize];
+                        scratch.const_vals[d] = scratch.const_vals[chosen.0 as usize];
+                        any_replaced = true;
+                        Some(Op::Nop)
+                    } else if ty.is_int() && ii > func.blocks[bi].insts_start as usize {
+                        // Track tight ranges produced by `min`/`max`/`clamp` (`ICmp` + `Select`).
+                        let prev = func.insts[ii - 1];
+                        if prev.dst == cond
+                            && let Op::ICmp(cc, lhs, rhs) = prev.op
+                        {
+                            // Unsigned min(x, C): result in `[0, C]`.
+                            let u_min_c = match cc {
+                                ICmpCond::Ult | ICmpCond::Ule if a == lhs && b == rhs => {
+                                    if scratch.const_kind[rhs.0 as usize] == CK_INT {
+                                        Some(scratch.const_vals[rhs.0 as usize])
+                                    } else if scratch.const_kind[lhs.0 as usize] == CK_INT {
+                                        Some(scratch.const_vals[lhs.0 as usize])
+                                    } else {
+                                        None
+                                    }
+                                }
+                                ICmpCond::Ugt | ICmpCond::Uge if a == rhs && b == lhs => {
+                                    if scratch.const_kind[rhs.0 as usize] == CK_INT {
+                                        Some(scratch.const_vals[rhs.0 as usize])
+                                    } else if scratch.const_kind[lhs.0 as usize] == CK_INT {
+                                        Some(scratch.const_vals[lhs.0 as usize])
+                                    } else {
+                                        None
+                                    }
+                                }
+                                _ => None,
+                            };
+                            if let Some(c) = u_min_c {
+                                scratch.const_kind[d] = CK_URANGE_MAX;
+                                scratch.const_vals[d] = c;
+                            } else {
+                                // Signed max(x, 0) / max(x, -C) and min(x, C) (`.clamp(lo, hi)`).
+                                let is_smax = (matches!(cc, ICmpCond::Sgt | ICmpCond::Sge)
+                                    && a == lhs
+                                    && b == rhs)
+                                    || (matches!(cc, ICmpCond::Slt | ICmpCond::Sle)
+                                        && a == rhs
+                                        && b == lhs);
+                                let is_smin = (matches!(cc, ICmpCond::Slt | ICmpCond::Sle)
+                                    && a == lhs
+                                    && b == rhs)
+                                    || (matches!(cc, ICmpCond::Sgt | ICmpCond::Sge)
+                                        && a == rhs
+                                        && b == lhs);
+                                let c_opt = if scratch.const_kind[rhs.0 as usize] == CK_INT {
+                                    Some((lhs, scratch.const_vals[rhs.0 as usize] as i64))
+                                } else if scratch.const_kind[lhs.0 as usize] == CK_INT {
+                                    Some((rhs, scratch.const_vals[lhs.0 as usize] as i64))
+                                } else {
+                                    None
+                                };
+                                if let Some((other, c)) = c_opt {
+                                    if is_smax && c >= 0 {
+                                        if let Some((_, tmax)) = signed_ty_bounds(ty) {
+                                            scratch.const_kind[d] = CK_SRANGE_POS_MAX;
+                                            scratch.const_vals[d] = tmax as u64;
+                                        }
+                                    } else if is_smin && c >= 0 {
+                                        if let Some((omin, _)) = val_signed_range(
+                                            other,
+                                            ty,
+                                            &scratch.const_kind,
+                                            &scratch.const_vals,
+                                        ) {
+                                            if omin >= 0 {
+                                                scratch.const_kind[d] = CK_SRANGE_POS_MAX;
+                                                scratch.const_vals[d] = c as u64;
+                                            } else if omin >= -(c as i128) {
+                                                scratch.const_kind[d] = CK_SRANGE_SYM;
+                                                scratch.const_vals[d] = c as u64;
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        None
                     } else {
                         None
                     }
@@ -2809,6 +3048,154 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
             }
         }
         func.for_each_term_use(b.term, |u| scratch.use_counts[u.0 as usize] += 1);
+    }
+
+    // 2. Strip unused non-entry block parameters and their incoming edge args (O(B + E),
+    //    zero heap allocs). Fast-path exits immediately when all block params are used.
+    let nb = func.blocks.len();
+    if nb > 1 {
+        for _ in 0..8 {
+            let mut any_dead_param = false;
+            for bi in 1..nb {
+                let pr = func.blocks[bi].params_range();
+                if pr.is_empty() {
+                    continue;
+                }
+                for &p in &func.block_params[pr] {
+                    if scratch.use_counts[p.0 as usize] == 0 {
+                        any_dead_param = true;
+                        break;
+                    }
+                }
+                if any_dead_param {
+                    break;
+                }
+            }
+            if !any_dead_param {
+                break;
+            }
+            scratch.const_kind.clear();
+            scratch.const_kind.resize(nb, 0);
+            for bi in 1..nb {
+                let pr = func.blocks[bi].params_range();
+                if !pr.is_empty()
+                    && func.block_params[pr]
+                        .iter()
+                        .any(|&p| scratch.use_counts[p.0 as usize] == 0)
+                {
+                    scratch.const_kind[bi] = 1;
+                }
+            }
+            // Compact incoming edge arguments for every block with dead params, decrementing
+            // use_counts of dropped arguments so dead chains (join -> loop_exit) peel cleanly.
+            for bi in 0..nb {
+                let mut term = func.blocks[bi].term;
+                let mut changed_term = false;
+                match &mut term {
+                    Term::Br { target, args } => {
+                        let ti = target.0 as usize;
+                        if ti > 0 && ti < nb && scratch.const_kind[ti] != 0 && args.len > 0 {
+                            let pstart = func.blocks[ti].params_start as usize;
+                            let astart = args.start as usize;
+                            let alen = args.len as usize;
+                            let mut w = 0usize;
+                            for k in 0..alen {
+                                let pv = func.block_params[pstart + k];
+                                let av = func.args[astart + k];
+                                if scratch.use_counts[pv.0 as usize] > 0 {
+                                    func.args[astart + w] = av;
+                                    w += 1;
+                                } else {
+                                    scratch.use_counts[av.0 as usize] =
+                                        scratch.use_counts[av.0 as usize].saturating_sub(1);
+                                }
+                            }
+                            args.len = w as u16;
+                            changed_term = true;
+                        }
+                    }
+                    Term::BrIf {
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                        ..
+                    } => {
+                        let shared = then_bb == else_bb
+                            && then_args.start == else_args.start
+                            && then_args.len > 0;
+                        let ti = then_bb.0 as usize;
+                        if ti > 0 && ti < nb && scratch.const_kind[ti] != 0 && then_args.len > 0 {
+                            let pstart = func.blocks[ti].params_start as usize;
+                            let astart = then_args.start as usize;
+                            let alen = then_args.len as usize;
+                            let mut w = 0usize;
+                            for k in 0..alen {
+                                let pv = func.block_params[pstart + k];
+                                let av = func.args[astart + k];
+                                if scratch.use_counts[pv.0 as usize] > 0 {
+                                    func.args[astart + w] = av;
+                                    w += 1;
+                                } else {
+                                    let dec = if shared { 2 } else { 1 };
+                                    scratch.use_counts[av.0 as usize] =
+                                        scratch.use_counts[av.0 as usize].saturating_sub(dec);
+                                }
+                            }
+                            then_args.len = w as u16;
+                            if shared {
+                                else_args.len = w as u16;
+                            }
+                            changed_term = true;
+                        }
+                        if !shared {
+                            let ei = else_bb.0 as usize;
+                            if ei > 0 && ei < nb && scratch.const_kind[ei] != 0 && else_args.len > 0
+                            {
+                                let pstart = func.blocks[ei].params_start as usize;
+                                let astart = else_args.start as usize;
+                                let alen = else_args.len as usize;
+                                let mut w = 0usize;
+                                for k in 0..alen {
+                                    let pv = func.block_params[pstart + k];
+                                    let av = func.args[astart + k];
+                                    if scratch.use_counts[pv.0 as usize] > 0 {
+                                        func.args[astart + w] = av;
+                                        w += 1;
+                                    } else {
+                                        scratch.use_counts[av.0 as usize] =
+                                            scratch.use_counts[av.0 as usize].saturating_sub(1);
+                                    }
+                                }
+                                else_args.len = w as u16;
+                                changed_term = true;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+                if changed_term {
+                    func.blocks[bi].term = term;
+                }
+            }
+            // Compact `block_params` slices in-place for blocks with dead params.
+            for bi in 1..nb {
+                if scratch.const_kind[bi] == 0 {
+                    continue;
+                }
+                let pstart = func.blocks[bi].params_start as usize;
+                let plen = func.blocks[bi].params_len as usize;
+                let mut w = 0usize;
+                for k in 0..plen {
+                    let pv = func.block_params[pstart + k];
+                    if scratch.use_counts[pv.0 as usize] > 0 {
+                        func.block_params[pstart + w] = pv;
+                        w += 1;
+                    }
+                }
+                func.blocks[bi].params_len = w as u16;
+            }
+        }
     }
 
     for bi in (0..func.blocks.len()).rev() {

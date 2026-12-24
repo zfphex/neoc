@@ -3030,6 +3030,7 @@ pub struct ThreadPool {
 }
 
 static GLOBAL_POOL: OnceLock<Arc<ThreadPool>> = OnceLock::new();
+static EXTRA_POOL_WORKERS: AtomicUsize = AtomicUsize::new(0);
 
 impl ThreadPool {
     pub fn global() -> &'static Arc<ThreadPool> {
@@ -3040,6 +3041,19 @@ impl ThreadPool {
                 .clamp(2, 64);
             Self::new(n)
         })
+    }
+
+    pub fn spawn_replacement_worker() {
+        let idx = EXTRA_POOL_WORKERS.fetch_add(1, Ordering::AcqRel);
+        if idx >= 8 {
+            EXTRA_POOL_WORKERS.fetch_sub(1, Ordering::AcqRel);
+            return;
+        }
+        let pool = Arc::clone(Self::global());
+        let wid = idx % pool.workers;
+        let _ = std::thread::Builder::new()
+            .name(format!("neort-worker-ext-{idx}"))
+            .spawn(move || pool.worker_loop(wid));
     }
 
     pub fn new(workers: usize) -> Arc<Self> {
