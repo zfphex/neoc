@@ -636,6 +636,10 @@ unsafe extern "system" fn wnd_proc(hwnd: Hwnd, msg: u32, wparam: Wparam, lparam:
         WM_DESTROY => 0,
         WM_PAINT => {
             unsafe { ValidateRect(hwnd, null()) };
+            if shared.presented_wh.load(Ordering::Acquire) != 0 {
+                shared.needs_full_present.store(true, Ordering::Release);
+                shared.bump_event();
+            }
             0
         }
         WM_ERASEBKGND => 1,
@@ -1029,9 +1033,10 @@ impl PlatformWindow {
         if self.gpu || self.fb_ptr.is_null() || self.hwnd.is_null() {
             return;
         }
+        let full = self.shared.needs_full_present.swap(false, Ordering::AcqRel) || rects.is_empty();
         unsafe {
             let hdc = GetDC(self.hwnd);
-            if rects.is_empty() {
+            if full {
                 BitBlt(hdc, 0, 0, self.fb_w, self.fb_h, self.mem_dc, 0, 0, SRCCOPY);
             } else {
                 for r in rects {

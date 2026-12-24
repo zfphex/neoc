@@ -1994,6 +1994,12 @@ fn hover_from_resolved_call(
         ResolvedCall::BuiltinFormat => Some(
             "```neolang\nfn format(template: str, args...) -> String\n```\n*(builtin)* Formats `template` with `args` into a newly allocated owned `String`.".to_string(),
         ),
+        ResolvedCall::BuiltinFmt => Some(
+            "```neolang\nfn fmt(args...) -> String\n```\n*(builtin)* Concatenates displayable `args` (with optional `.f(n)`, `.pad(n)`, `.hex()`, `.HEX()`, `.bin()`, `.dbg()`) into a newly allocated owned `String`.".to_string(),
+        ),
+        ResolvedCall::FmtMod { .. } => Some(
+            "*(builtin)* Inline formatting modifier for `fmt` / `print` / `write` (`.f(n)`, `.pad(n)`, `.hex()`, `.HEX()`, `.bin()`, `.dbg()`).".to_string(),
+        ),
         ResolvedCall::ComptimeStr(idx) => {
             let s = typed
                 .comptime_strs

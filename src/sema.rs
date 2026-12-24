@@ -5600,6 +5600,16 @@ pub enum RegionOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FmtModKind {
+    FloatPrec(u8),
+    IntPad(u8),
+    Hex,
+    HexUpper,
+    Bin,
+    Debug,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StringOp {
     New,
     WithCapacity,
@@ -5987,6 +5997,11 @@ pub enum ResolvedCall {
         newline: bool,
     },
     BuiltinFormat,
+    BuiltinFmt,
+    FmtMod {
+        recv: ExprId,
+        kind: FmtModKind,
+    },
     StringStatic(StringOp),
     StringMethod {
         recv: ExprId,
@@ -18376,6 +18391,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinFormat;
                 return TypeId::STRING;
             }
+            if name == "fmt" {
+                if self.simd_loop_depth > 0 {
+                    self.diags.error(
+                        span,
+                        "data.simd-loop",
+                        "heap allocation (`fmt`) is forbidden inside `simd loop`",
+                    );
+                }
+                for a in arg_list {
+                    self.check_fmt_arg("fmt", a.expr, a.span, false);
+                }
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinFmt;
+                return TypeId::STRING;
+            }
             if name == "print" || name == "write" {
                 if self.simd_loop_depth > 0 {
                     self.diags.error(
@@ -19464,44 +19493,133 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
 
         for (i, a) in arg_list.iter().enumerate() {
-            let ty = self.check_expr(a.expr, None);
-            if ty == TypeId::ERROR {
-                continue;
-            }
             if specs.is_some() && i == 0 {
+                self.check_expr(a.expr, None);
                 continue;
             }
             let allow_debug = specs
                 .as_ref()
                 .and_then(|v| v.get(i.saturating_sub(1)).copied())
                 .unwrap_or(false);
-            if allow_debug {
-                continue;
+            self.check_fmt_arg(fn_name, a.expr, a.span, allow_debug);
+        }
+    }
+
+    fn check_fmt_arg(&mut self, fn_name: &str, expr: ExprId, span: Span, allow_debug: bool) {
+        if let ExprKind::Call {
+            callee,
+            args,
+            spread: None,
+        } = self.ast.expr(expr).kind
+            && let ExprKind::Field(base_expr, m_sym) = self.ast.expr(callee).kind
+        {
+            let mname = self.interner.resolve_sym(m_sym);
+            let m_args: Vec<CallArg> = self.ast.call_args[args.as_usize()].to_vec();
+            if matches!(mname, "f" | "pad" | "hex" | "HEX" | "bin" | "dbg") {
+                let base_ty = self.check_expr(base_expr, None);
+                if base_ty == TypeId::ERROR {
+                    self.out.expr_types[expr.0 as usize] = TypeId::ERROR;
+                    return;
+                }
+                let base = if (base_ty.0 as usize) < self.index.types.len() {
+                    self.index.peel_distinct(base_ty)
+                } else {
+                    base_ty
+                };
+                let matched: Option<FmtModKind> = match mname {
+                    "f" if base.is_float() => {
+                        let mut prec = 2u8;
+                        if m_args.len() != 1 {
+                            self.diags.error(span, "builtins.fmt", "`.f(n)` expects 1 precision argument");
+                        } else {
+                            self.check_expr(m_args[0].expr, None);
+                            match self.ast.expr(m_args[0].expr).kind {
+                                ExprKind::Int(n) if (0..=99).contains(&n) => prec = n as u8,
+                                _ => self.diags.error(
+                                    m_args[0].span,
+                                    "builtins.fmt",
+                                    "`.f(n)` precision must be an integer literal in `0..=99`",
+                                ),
+                            }
+                        }
+                        Some(FmtModKind::FloatPrec(prec))
+                    }
+                    "pad" if base.is_int() => {
+                        let mut width = 2u8;
+                        if m_args.len() != 1 {
+                            self.diags.error(span, "builtins.fmt", "`.pad(n)` expects 1 width argument");
+                        } else {
+                            self.check_expr(m_args[0].expr, None);
+                            match self.ast.expr(m_args[0].expr).kind {
+                                ExprKind::Int(n) if (1..=99).contains(&n) => width = n as u8,
+                                _ => self.diags.error(
+                                    m_args[0].span,
+                                    "builtins.fmt",
+                                    "`.pad(n)` width must be an integer literal in `1..=99`",
+                                ),
+                            }
+                        }
+                        Some(FmtModKind::IntPad(width))
+                    }
+                    "hex" if base.is_int() => {
+                        if !m_args.is_empty() {
+                            self.diags.error(span, "builtins.fmt", "`.hex()` takes no arguments");
+                        }
+                        Some(FmtModKind::Hex)
+                    }
+                    "HEX" if base.is_int() => {
+                        if !m_args.is_empty() {
+                            self.diags.error(span, "builtins.fmt", "`.HEX()` takes no arguments");
+                        }
+                        Some(FmtModKind::HexUpper)
+                    }
+                    "bin" if base.is_int() => {
+                        if !m_args.is_empty() {
+                            self.diags.error(span, "builtins.fmt", "`.bin()` takes no arguments");
+                        }
+                        Some(FmtModKind::Bin)
+                    }
+                    "dbg" if m_args.is_empty() => Some(FmtModKind::Debug),
+                    _ => None,
+                };
+                if let Some(kind) = matched {
+                    self.out.call_targets[expr.0 as usize] = ResolvedCall::FmtMod {
+                        recv: base_expr,
+                        kind,
+                    };
+                    self.out.expr_types[expr.0 as usize] = TypeId::STR;
+                    return;
+                }
             }
-            let base = if (ty.0 as usize) < self.index.types.len() {
-                self.index.peel_distinct(ty)
-            } else {
-                ty
-            };
-            let is_displayable = base == TypeId::STR
-                || base == TypeId::STRING
-                || base == TypeId::BOOL
-                || base.is_int()
-                || base.is_float();
-            if !is_displayable {
-                let ts = self.fmt_ty(ty);
-                self.diags.emit(
-                    Diagnostic::error(
-                        a.span,
-                        format!("cannot print value of type `{ts}` with `{fn_name}`"),
-                    )
-                    .with_rule("builtins.print")
-                    .with_primary_label(format!("`{ts}` is not directly printable"))
-                    .with_help(format!(
-                        "use `debug(x)` or `{fn_name}(\"%?\", x)` to format structured values"
-                    )),
-                );
-            }
+        }
+
+        let ty = self.check_expr(expr, None);
+        if ty == TypeId::ERROR || allow_debug {
+            return;
+        }
+        let base = if (ty.0 as usize) < self.index.types.len() {
+            self.index.peel_distinct(ty)
+        } else {
+            ty
+        };
+        let is_displayable = base == TypeId::STR
+            || base == TypeId::STRING
+            || base == TypeId::BOOL
+            || base.is_int()
+            || base.is_float();
+        if !is_displayable {
+            let ts = self.fmt_ty(ty);
+            self.diags.emit(
+                Diagnostic::error(
+                    span,
+                    format!("cannot print value of type `{ts}` with `{fn_name}`"),
+                )
+                .with_rule("builtins.print")
+                .with_primary_label(format!("`{ts}` is not directly printable"))
+                .with_help(format!(
+                    "use `x.dbg()` or `{fn_name}(\"%?\", x)` to format structured values"
+                )),
+            );
         }
     }
 

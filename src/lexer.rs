@@ -1261,12 +1261,19 @@ pub fn for_each_format_part<'a>(tmpl: &'a str, mut f: impl FnMut(FormatPart<'a>)
             }
             bi += 1;
             let s0 = bi;
-            while bi < bytes.len()
-                && matches!(
-                    bytes[bi],
-                    b'x' | b'X' | b'b' | b'?' | b'.' | b'<' | b'>' | b'0'..=b'9'
-                )
-            {
+            if bi < bytes.len() && matches!(bytes[bi], b'<' | b'>') {
+                bi += 1;
+            }
+            while bi < bytes.len() && bytes[bi].is_ascii_digit() {
+                bi += 1;
+            }
+            if bi + 1 < bytes.len() && bytes[bi] == b'.' && bytes[bi + 1].is_ascii_digit() {
+                bi += 1;
+                while bi < bytes.len() && bytes[bi].is_ascii_digit() {
+                    bi += 1;
+                }
+            }
+            if bi < bytes.len() && matches!(bytes[bi], b'x' | b'X' | b'b' | b'?') {
                 bi += 1;
             }
             f(FormatPart::Spec(&tmpl[s0..bi]));

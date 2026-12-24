@@ -9195,6 +9195,29 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
+    fn emit_fmt_val(&mut self, expr: ExprId, spec: &str) {
+        if spec.is_empty()
+            && let ResolvedCall::FmtMod { recv, kind } = self.typed.call_targets[expr.0 as usize]
+        {
+            match kind {
+                crate::sema::FmtModKind::FloatPrec(n) => {
+                    let s = format!(".{n}");
+                    self.emit_print_val(recv, &s);
+                }
+                crate::sema::FmtModKind::IntPad(n) => {
+                    let s = format!("0{n}");
+                    self.emit_print_val(recv, &s);
+                }
+                crate::sema::FmtModKind::Hex => self.emit_print_val(recv, "x"),
+                crate::sema::FmtModKind::HexUpper => self.emit_print_val(recv, "X"),
+                crate::sema::FmtModKind::Bin => self.emit_print_val(recv, "b"),
+                crate::sema::FmtModKind::Debug => self.emit_print_val(recv, "?"),
+            }
+            return;
+        }
+        self.emit_print_val(expr, spec);
+    }
+
     fn emit_print_args(&mut self, call_args: &[CallArg], newline: bool) {
         let tmpl_span = if call_args.len() >= 2 {
             if let ExprKind::Str(sp) = self.ast.expr(call_args[0].expr).kind {
@@ -9243,7 +9266,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     emit_lit(self, &mut lit_buf);
                     if let Some(arg) = call_args.get(arg_idx) {
                         arg_idx += 1;
-                        self.emit_print_val(arg.expr, spec);
+                        self.emit_fmt_val(arg.expr, spec);
                     }
                 }
             });
@@ -9260,7 +9283,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         },
                     );
                 }
-                self.emit_print_val(a.expr, "");
+                self.emit_fmt_val(a.expr, "");
             }
         }
         if newline {
@@ -12940,6 +12963,33 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     },
                 );
                 self.emit_print_args(call_args, false);
+                let slot = self.ir.new_slot(24, 8);
+                let sp = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                let r = self.ir.push_args(&[sp]);
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime {
+                        func: RuntimeFn::FmtEndString,
+                        args: r,
+                    },
+                );
+                sp
+            }
+            ResolvedCall::BuiltinFmt => {
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::CallRuntime {
+                        func: RuntimeFn::FmtBegin,
+                        args: ArgRange::EMPTY,
+                    },
+                );
+                for a in call_args {
+                    self.emit_fmt_val(a.expr, "");
+                }
                 let slot = self.ir.new_slot(24, 8);
                 let sp = self
                     .ir
@@ -17014,7 +17064,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ResolvedCall::AsmIntrinsic(op) => {
                 self.lower_asm_intrinsic(op, call_args, ir_ty, dest)
             }
-            ResolvedCall::RowsMut { .. } | ResolvedCall::None => ValueId::NONE,
+            ResolvedCall::RowsMut { .. } | ResolvedCall::FmtMod { .. } | ResolvedCall::None => ValueId::NONE,
         }
     }
 

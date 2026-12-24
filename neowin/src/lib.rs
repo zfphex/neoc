@@ -239,6 +239,7 @@ impl DropQueue {
 /// Lock-free shared state written by Thread 0 and drained by the app thread.
 pub(crate) struct SharedState {
     pub open: AtomicBool,
+    pub needs_full_present: AtomicBool,
     pub scaled_wh: AtomicU64,
     pub presented_wh: AtomicU64,
     #[cfg(target_os = "windows")]
@@ -268,6 +269,7 @@ impl SharedState {
         let sh = (height * s).max(1);
         Self {
             open: AtomicBool::new(true),
+            needs_full_present: AtomicBool::new(false),
             scaled_wh: AtomicU64::new(pack_xy(sw, sh)),
             presented_wh: AtomicU64::new(0),
             #[cfg(target_os = "windows")]
@@ -648,6 +650,11 @@ impl Window {
             drop_x,
             drop_y,
         };
+        if shared.presented_wh.load(Ordering::Acquire) == pack_xy(scaled_w, scaled_h)
+            && shared.needs_full_present.swap(false, Ordering::AcqRel)
+        {
+            self.inner.present(&[]);
+        }
         self.state
     }
 
