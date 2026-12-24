@@ -861,6 +861,27 @@ pub mod jit {
             overlapped: *mut core::ffi::c_void,
         ) -> i32;
         fn ExitProcess(code: u32) -> !;
+        fn GetModuleHandleExA(
+            flags: u32,
+            module_name: *const u8,
+            module: *mut *mut core::ffi::c_void,
+        ) -> i32;
+        fn GetModuleFileNameA(
+            module: *mut core::ffi::c_void,
+            buf: *mut u8,
+            size: u32,
+        ) -> u32;
+        fn LoadLibraryA(name: *const u8) -> *mut core::ffi::c_void;
+        fn GetProcAddress(
+            module: *mut core::ffi::c_void,
+            name: *const u8,
+        ) -> *const core::ffi::c_void;
+        fn RtlCaptureStackBackTrace(
+            frames_to_skip: u32,
+            frames_to_capture: u32,
+            back_trace: *mut *mut core::ffi::c_void,
+            back_trace_hash: *mut u32,
+        ) -> u16;
     }
 
     #[cfg(unix)]
@@ -1485,13 +1506,13 @@ pub mod jit {
     }
 
     #[inline]
-    fn push_bytes(dst: &mut [u8; 512], p: &mut usize, src: &[u8]) {
+    fn push_bytes(dst: &mut [u8], p: &mut usize, src: &[u8]) {
         let take = src.len().min(dst.len().saturating_sub(*p));
         dst[*p..*p + take].copy_from_slice(&src[..take]);
         *p += take;
     }
 
-    fn push_hex(dst: &mut [u8; 512], p: &mut usize, mut v: u64) {
+    fn push_hex(dst: &mut [u8], p: &mut usize, mut v: u64) {
         const HEX: &[u8; 16] = b"0123456789abcdef";
         let mut tmp = [0u8; 16];
         let mut n = 0usize;
@@ -1512,9 +1533,26 @@ pub mod jit {
         }
     }
 
+    fn push_dec(dst: &mut [u8], p: &mut usize, mut v: u32) {
+        let mut tmp = [0u8; 10];
+        let mut n = 0usize;
+        while v != 0 || n == 0 {
+            tmp[n] = b'0' + (v % 10) as u8;
+            v /= 10;
+            n += 1;
+        }
+        while n > 0 {
+            n -= 1;
+            if *p < dst.len() {
+                dst[*p] = tmp[n];
+                *p += 1;
+            }
+        }
+    }
+
     /// Formats a crash report into a fixed stack buffer (zero heap allocations, signal-safe).
     unsafe fn format_crash_msg(
-        buf: &mut [u8; 512],
+        buf: &mut [u8],
         reason: &[u8],
         code: u32,
         pc: usize,
@@ -1549,21 +1587,7 @@ pub mod jit {
                 });
                 if sym.line > 0 {
                     push_bytes(buf, &mut pos, b":");
-                    let mut tmp = [0u8; 10];
-                    let mut n = 0usize;
-                    let mut v = sym.line;
-                    while v != 0 {
-                        tmp[n] = b'0' + (v % 10) as u8;
-                        v /= 10;
-                        n += 1;
-                    }
-                    while n > 0 {
-                        n -= 1;
-                        if pos < buf.len() {
-                            buf[pos] = tmp[n];
-                            pos += 1;
-                        }
-                    }
+                    push_dec(buf, &mut pos, sym.line);
                 }
             }
         }
@@ -1591,6 +1615,7 @@ pub mod jit {
         record: *const ExceptionRecord,
         address: usize,
         num_params: u32,
+        info: [usize; 15],
     }
 
     #[cfg(windows)]
@@ -1599,6 +1624,40 @@ pub mod jit {
         record: *const ExceptionRecord,
         context: *const u8,
     }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct DbgSymbolInfo {
+        size_of_struct: u32,
+        type_index: u32,
+        reserved: [u64; 2],
+        index: u32,
+        size: u32,
+        mod_base: u64,
+        flags: u32,
+        value: u64,
+        address: u64,
+        register: u32,
+        scope: u32,
+        tag: u32,
+        name_len: u32,
+        max_name_len: u32,
+        name: [u8; 256],
+    }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    struct DbgLine64 {
+        size_of_struct: u32,
+        key: *mut core::ffi::c_void,
+        line_number: u32,
+        file_name: *const u8,
+        address: u64,
+    }
+
+    #[cfg(windows)]
+    static IN_CRASH_HANDLER: std::sync::atomic::AtomicBool =
+        std::sync::atomic::AtomicBool::new(false);
 
     #[cfg(windows)]
     unsafe extern "system" fn windows_veh_handler(ep: *const ExceptionPointers) -> i32 {
@@ -1616,14 +1675,213 @@ pub mod jit {
             0x8000_0003 => (b"breakpoint trap", true),
             _ => return 0, // Let Rust/C++/debugger SEH handle non-fatal exceptions
         };
-        let mut buf = [0u8; 512];
-        let len = unsafe { format_crash_msg(&mut buf, reason, rec.code, rec.address, is_trap, c) };
-        unsafe {
-            let stderr = GetStdHandle((-12i32) as u32);
-            let mut written: u32 = 0;
-            WriteFile(stderr, buf.as_ptr(), len as u32, &mut written, ptr::null_mut());
-            ExitProcess(rec.code);
+        if IN_CRASH_HANDLER.swap(true, std::sync::atomic::Ordering::AcqRel) {
+            unsafe { ExitProcess(rec.code) };
         }
+
+        let stderr = unsafe { GetStdHandle((-12i32) as u32) };
+        let mut buf = [0u8; 4096];
+        let mut pos = unsafe { format_crash_msg(&mut buf, reason, rec.code, rec.address, is_trap, c) };
+
+        if rec.code == 0xC000_0005 && rec.num_params >= 2 {
+            push_bytes(&mut buf, &mut pos, b"  access: ");
+            let op: &[u8] = match rec.info[0] {
+                0 => b"read",
+                1 => b"write",
+                8 => b"execute",
+                _ => b"unknown",
+            };
+            push_bytes(&mut buf, &mut pos, op);
+            push_bytes(&mut buf, &mut pos, b" at 0x");
+            push_hex(&mut buf, &mut pos, rec.info[1] as u64);
+            push_bytes(&mut buf, &mut pos, b"\n");
+        }
+
+        // Flush header immediately in case symbol/stack walking faults on a corrupt stack.
+        unsafe {
+            let mut written: u32 = 0;
+            WriteFile(stderr, buf.as_ptr(), pos as u32, &mut written, ptr::null_mut());
+        }
+        pos = 0;
+
+        // Dynamically load dbghelp.dll only on crash so normal runs pay zero cost.
+        let proc_h = unsafe { GetCurrentProcess() };
+        let dbghelp = unsafe { LoadLibraryA(b"dbghelp.dll\0".as_ptr()) };
+        let mut sym_from_addr: Option<
+            unsafe extern "system" fn(*mut core::ffi::c_void, u64, *mut u64, *mut DbgSymbolInfo) -> i32,
+        > = None;
+        let mut sym_get_line: Option<
+            unsafe extern "system" fn(*mut core::ffi::c_void, u64, *mut u32, *mut DbgLine64) -> i32,
+        > = None;
+        if !dbghelp.is_null() {
+            unsafe {
+                let set_opts = GetProcAddress(dbghelp, b"SymSetOptions\0".as_ptr());
+                let init_p = GetProcAddress(dbghelp, b"SymInitialize\0".as_ptr());
+                let from_p = GetProcAddress(dbghelp, b"SymFromAddr\0".as_ptr());
+                let line_p = GetProcAddress(dbghelp, b"SymGetLineFromAddr64\0".as_ptr());
+                if !set_opts.is_null() {
+                    let f: unsafe extern "system" fn(u32) -> u32 = core::mem::transmute(set_opts);
+                    f(0x12); // SYMOPT_UNDNAME | SYMOPT_LOAD_LINES
+                }
+                if !init_p.is_null() {
+                    let f: unsafe extern "system" fn(*mut core::ffi::c_void, *const u8, i32) -> i32 =
+                        core::mem::transmute(init_p);
+                    if f(proc_h, ptr::null(), 1) != 0 {
+                        if !from_p.is_null() {
+                            sym_from_addr = Some(core::mem::transmute(from_p));
+                        }
+                        if !line_p.is_null() {
+                            sym_get_line = Some(core::mem::transmute(line_p));
+                        }
+                    }
+                }
+            }
+        }
+
+        // Capture stack frames and resolve both JIT and native (module+RVA / PDB) frames.
+        let mut frames = [ptr::null_mut::<core::ffi::c_void>(); 32];
+        let captured = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), ptr::null_mut()) } as usize;
+
+        // Build final address list: faulting PC first, then stack callers after it.
+        let mut addrs = [0usize; 33];
+        let mut n_addrs = 0usize;
+        addrs[n_addrs] = rec.address;
+        n_addrs += 1;
+        let mut start_idx = 0usize;
+        let mut found_fault = false;
+        let mut i = 0usize;
+        while i < captured {
+            let a = frames[i] as usize;
+            if a == rec.address || a.abs_diff(rec.address) < 16 {
+                start_idx = i + 1;
+                found_fault = true;
+                break;
+            }
+            i += 1;
+        }
+        if !found_fault {
+            start_idx = captured.min(2);
+        }
+        i = start_idx;
+        while i < captured && n_addrs < addrs.len() {
+            let a = frames[i] as usize;
+            if a != 0 {
+                addrs[n_addrs] = a.saturating_sub(1);
+                n_addrs += 1;
+            }
+            i += 1;
+        }
+
+        push_bytes(&mut buf, &mut pos, b"  backtrace:\n");
+        let mut fi = 0usize;
+        while fi < n_addrs {
+            let addr = addrs[fi];
+            push_bytes(&mut buf, &mut pos, b"    #");
+            push_dec(&mut buf, &mut pos, fi as u32);
+            push_bytes(&mut buf, &mut pos, b" ");
+
+            let mut resolved = false;
+            if let Some(trampoline) = c.trampoline
+                && addr >= c.base
+                && addr < c.base.saturating_add(c.len)
+                && let Some(sym) = unsafe { trampoline(c.ctx, c.lookup_fn, addr - c.base) }
+            {
+                resolved = true;
+                push_bytes(&mut buf, &mut pos, b"[JIT] `");
+                push_bytes(&mut buf, &mut pos, unsafe {
+                    core::slice::from_raw_parts(sym.name_ptr, sym.name_len)
+                });
+                push_bytes(&mut buf, &mut pos, b"` (+0x");
+                push_hex(&mut buf, &mut pos, (addr - c.base - sym.fn_offset) as u64);
+                push_bytes(&mut buf, &mut pos, b")");
+                if sym.file_len > 0 {
+                    push_bytes(&mut buf, &mut pos, b" at ");
+                    push_bytes(&mut buf, &mut pos, unsafe {
+                        core::slice::from_raw_parts(sym.file_ptr, sym.file_len)
+                    });
+                    if sym.line > 0 {
+                        push_bytes(&mut buf, &mut pos, b":");
+                        push_dec(&mut buf, &mut pos, sym.line);
+                    }
+                }
+            }
+
+            if !resolved {
+                let mut hmod: *mut core::ffi::c_void = ptr::null_mut();
+                let mut mod_path = [0u8; 260];
+                let got_mod = unsafe {
+                    GetModuleHandleExA(0x06, addr as *const u8, &mut hmod) != 0 && !hmod.is_null()
+                };
+                if got_mod {
+                    let n = unsafe { GetModuleFileNameA(hmod, mod_path.as_mut_ptr(), mod_path.len() as u32) } as usize;
+                    let slice = &mod_path[..n.min(mod_path.len())];
+                    let mut base_start = 0usize;
+                    let mut k = 0usize;
+                    while k < slice.len() {
+                        if slice[k] == b'\\' || slice[k] == b'/' {
+                            base_start = k + 1;
+                        }
+                        k += 1;
+                    }
+                    push_bytes(&mut buf, &mut pos, &slice[base_start..]);
+                    push_bytes(&mut buf, &mut pos, b"+0x");
+                    push_hex(&mut buf, &mut pos, (addr.saturating_sub(hmod as usize)) as u64);
+                } else {
+                    push_bytes(&mut buf, &mut pos, b"0x");
+                    push_hex(&mut buf, &mut pos, addr as u64);
+                }
+
+                if let Some(sfa) = sym_from_addr {
+                    let mut sinfo: DbgSymbolInfo = unsafe { core::mem::zeroed() };
+                    sinfo.size_of_struct = 88; // sizeof(SYMBOL_INFO) on x64
+                    sinfo.max_name_len = 255;
+                    let mut disp: u64 = 0;
+                    if unsafe { sfa(proc_h, addr as u64, &mut disp, &mut sinfo) } != 0 && sinfo.name_len > 0 {
+                        let nlen = (sinfo.name_len as usize).min(sinfo.name.len());
+                        push_bytes(&mut buf, &mut pos, b" `");
+                        push_bytes(&mut buf, &mut pos, &sinfo.name[..nlen]);
+                        push_bytes(&mut buf, &mut pos, b"` (+0x");
+                        push_hex(&mut buf, &mut pos, disp);
+                        push_bytes(&mut buf, &mut pos, b")");
+                    }
+                }
+                if let Some(sgl) = sym_get_line {
+                    let mut linfo: DbgLine64 = unsafe { core::mem::zeroed() };
+                    linfo.size_of_struct = core::mem::size_of::<DbgLine64>() as u32;
+                    let mut ldisp: u32 = 0;
+                    if unsafe { sgl(proc_h, addr as u64, &mut ldisp, &mut linfo) } != 0 && !linfo.file_name.is_null() {
+                        let mut flen = 0usize;
+                        while flen < 260 && unsafe { *linfo.file_name.add(flen) } != 0 {
+                            flen += 1;
+                        }
+                        push_bytes(&mut buf, &mut pos, b" at ");
+                        push_bytes(&mut buf, &mut pos, unsafe {
+                            core::slice::from_raw_parts(linfo.file_name, flen)
+                        });
+                        push_bytes(&mut buf, &mut pos, b":");
+                        push_dec(&mut buf, &mut pos, linfo.line_number);
+                    }
+                }
+            }
+
+            push_bytes(&mut buf, &mut pos, b"\n");
+            if pos > buf.len() - 512 {
+                unsafe {
+                    let mut written: u32 = 0;
+                    WriteFile(stderr, buf.as_ptr(), pos as u32, &mut written, ptr::null_mut());
+                }
+                pos = 0;
+            }
+            fi += 1;
+        }
+
+        if pos > 0 {
+            unsafe {
+                let mut written: u32 = 0;
+                WriteFile(stderr, buf.as_ptr(), pos as u32, &mut written, ptr::null_mut());
+            }
+        }
+        unsafe { ExitProcess(rec.code) };
     }
 
     #[cfg(target_os = "macos")]
