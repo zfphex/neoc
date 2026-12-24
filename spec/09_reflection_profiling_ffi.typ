@@ -62,16 +62,26 @@ ProfileStmt :
 == Built-In I/O, Debug, and Math Intrinsics #status("Core v1")
 
 #rule("builtins.io")[
-  Neolang provides built-in formatted output, string formatting, and inline debugging
-  sharing a single `%` template syntax (`%`, `%.2`, `%x`/`%X`, `%b`, `%05`,
-  `%<10`/`%>10`, `%?` for debug formatting, and `%%`/`\%` for a literal `%`):
+  Neolang provides built-in formatted output, variadic string building, template
+  formatting, and inline debugging:
+  - `fmt(args...) -> String` concatenates displayable arguments back-to-back with no
+    inserted spaces into a newly allocated owned `String` (e.g.
+    `fmt(bar, ".", beat)` or `fmt("Loaded ", path, " in ", ms.f(2), "ms")`).
+  - Inline formatting modifiers are recognized directly on arguments to `fmt`, `print`,
+    and `write` with zero extra allocations: `.f(n)` (float precision, `0..=99`),
+    `.pad(n)` (zero-padded integer width, `1..=99`), `.hex()` / `.HEX()` (lowercase and
+    uppercase hexadecimal integers), `.bin()` (binary integers), and `.dbg()` (structural
+    debug output for any type).
   - `print(...)` writes to stdout followed by a newline; `write(...)` writes without a
     newline. Multi-argument calls print space-separated values or substitute into a
-    leading template string.
-  - `format(template, args...) -> String` formats into a newly allocated owned `String`.
-    `s.push_fmt(template, args...)` appends formatted output into an existing `mut String`
-    in place, and `arena.format(template, args...) -> str from arena` formats directly
-    into a `Region` without heap allocation.
+    leading `%` template string.
+  - `format(template, args...) -> String` formats a `%` template into a newly allocated
+    owned `String`. `s.push_fmt(template, args...)` appends formatted output into an
+    existing `mut String` in place, and `arena.format(template, args...) -> str from arena`
+    formats directly into a `Region` without heap allocation. Template specifiers follow
+    the ordered grammar `%[<|>][width][.digits][x|X|b|?]` (plus `%%` / `\%` for a literal
+    `%`); a `.` not followed by digits is preserved as literal text (so `"%.%"` and
+    `"%.history"` keep their literal dot).
   - `debug(expr)` (also callable via UFCS as `expr.debug()`) prints `[file:line:col]` and
     a structural representation of `expr` (supporting primitives, `str`, `String`,
     structs, enums, and slices) to stderr, and returns `expr` unchanged.
