@@ -4752,10 +4752,43 @@ fn emit_x64_inst(
         }
         Op::Select { cond, a, b } => {
             let is_64 = matches!(inst.ty, IrType::I64 | IrType::Ptr);
-            let rc = x64_load_gp(alloc.loc(cond), XS0, false, frame, buf);
-            X64Enc::new(buf).test(false, rc, rc);
-            let rb = x64_load_gp(alloc.loc(b), XS0, is_64, frame, buf);
-            let ra = x64_load_gp(alloc.loc(a), XS1, is_64, frame, buf);
+            // `x64_load_gp` can emit `xor r, r` for rematerialized 0, which clobbers ZF.
+            // When `cond` is in a register, load `b` and `a` BEFORE `test` so `xor` is safe;
+            // otherwise load `b`/`a` using `mov_imm32(scratch, 0)` to preserve flags after `test`.
+            let (rb, ra) = if let Loc::Reg(rc_r) = alloc.loc(cond) {
+                let rb = x64_load_gp(alloc.loc(b), XS0, is_64, frame, buf);
+                let ra = x64_load_gp(alloc.loc(a), XS1, is_64, frame, buf);
+                X64Enc::new(buf).test(false, Gpr(rc_r.0), Gpr(rc_r.0));
+                (rb, ra)
+            } else {
+                let rc = x64_load_gp(alloc.loc(cond), XS0, false, frame, buf);
+                X64Enc::new(buf).test(false, rc, rc);
+                let rb = match alloc.loc(b) {
+                    Loc::Remat(idx)
+                        if matches!(
+                            frame.remats[idx as usize],
+                            RematOp::ConstInt(0) | RematOp::ConstFloat(0, _) | RematOp::VZero
+                        ) =>
+                    {
+                        X64Enc::new(buf).mov_imm32(XS0, 0);
+                        XS0
+                    }
+                    loc => x64_load_gp(loc, XS0, is_64, frame, buf),
+                };
+                let ra = match alloc.loc(a) {
+                    Loc::Remat(idx)
+                        if matches!(
+                            frame.remats[idx as usize],
+                            RematOp::ConstInt(0) | RematOp::ConstFloat(0, _) | RematOp::VZero
+                        ) =>
+                    {
+                        X64Enc::new(buf).mov_imm32(XS1, 0);
+                        XS1
+                    }
+                    loc => x64_load_gp(loc, XS1, is_64, frame, buf),
+                };
+                (rb, ra)
+            };
             let rd = x64_dst_gp(dst_loc, XS0);
             {
                 let mut e = X64Enc::new(buf);
