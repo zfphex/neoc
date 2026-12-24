@@ -1726,7 +1726,24 @@ pub mod jit {
                 if !init_p.is_null() {
                     let f: unsafe extern "system" fn(*mut core::ffi::c_void, *const u8, i32) -> i32 =
                         core::mem::transmute(init_p);
-                    if f(proc_h, ptr::null(), 1) != 0 {
+                    let mut exe_dir = [0u8; 260];
+                    let elen = GetModuleFileNameA(ptr::null_mut(), exe_dir.as_mut_ptr(), 259) as usize;
+                    let mut search_ptr: *const u8 = ptr::null();
+                    if elen > 0 {
+                        let mut slash = 0usize;
+                        let mut k = 0usize;
+                        while k < elen {
+                            if exe_dir[k] == b'\\' || exe_dir[k] == b'/' {
+                                slash = k;
+                            }
+                            k += 1;
+                        }
+                        if slash > 0 {
+                            exe_dir[slash] = 0;
+                            search_ptr = exe_dir.as_ptr();
+                        }
+                    }
+                    if f(proc_h, search_ptr, 1) != 0 {
                         if !from_p.is_null() {
                             sym_from_addr = Some(core::mem::transmute(from_p));
                         }

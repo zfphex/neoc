@@ -424,18 +424,26 @@ impl CompiledProgram {
                 }
             }
             let fi = best_fi?;
-            let sig = prog.index.fns.get(fi)?;
-            let name = prog.index.interner.resolve(sig.name);
-            let (file, line) = match prog.sources.line_col(sig.header_span) {
-                Some((sf, lc)) => (sf, lc.line),
-                None => ("", 0),
-            };
-            Some(crate::link::jit::CrashSym {
-                name,
-                file,
-                line,
-                fn_offset: best_off,
-            })
+            if let Some(sig) = prog.index.fns.get(fi) {
+                let name = prog.index.interner.resolve(sig.name);
+                let (file, line) = match prog.sources.line_col(sig.header_span) {
+                    Some((sf, lc)) => (sf, lc.line),
+                    None => ("", 0),
+                };
+                Some(crate::link::jit::CrashSym {
+                    name,
+                    file,
+                    line,
+                    fn_offset: best_off,
+                })
+            } else {
+                Some(crate::link::jit::CrashSym {
+                    name: "__thunk",
+                    file: "",
+                    line: 0,
+                    fn_offset: best_off,
+                })
+            }
         }
         crate::link::jit::CrashGuard::install(jit.base_addr(), jit.code_len(), self, lookup)
     }

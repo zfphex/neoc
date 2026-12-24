@@ -3086,8 +3086,12 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     scratch.const_kind[bi] = 1;
                 }
             }
-            // Compact incoming edge arguments for every block with dead params, decrementing
-            // use_counts of dropped arguments so dead chains (join -> loop_exit) peel cleanly.
+            // Compact incoming edge arguments for every block with dead params.
+            // Defer `use_counts` decrements until after both edge args and `block_params`
+            // are compacted, so all incoming edges to a block see the exact same dead-param
+            // mask within this wave (mutating `use_counts` in-place misaligns earlier vs
+            // later edges when a dead param's argument is itself another block's param).
+            scratch.replacements.clear();
             for bi in 0..nb {
                 let mut term = func.blocks[bi].term;
                 let mut changed_term = false;
@@ -3106,8 +3110,7 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                                     func.args[astart + w] = av;
                                     w += 1;
                                 } else {
-                                    scratch.use_counts[av.0 as usize] =
-                                        scratch.use_counts[av.0 as usize].saturating_sub(1);
+                                    scratch.replacements.push(av);
                                 }
                             }
                             args.len = w as u16;
@@ -3137,9 +3140,10 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                                     func.args[astart + w] = av;
                                     w += 1;
                                 } else {
-                                    let dec = if shared { 2 } else { 1 };
-                                    scratch.use_counts[av.0 as usize] =
-                                        scratch.use_counts[av.0 as usize].saturating_sub(dec);
+                                    scratch.replacements.push(av);
+                                    if shared {
+                                        scratch.replacements.push(av);
+                                    }
                                 }
                             }
                             then_args.len = w as u16;
@@ -3163,8 +3167,7 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                                         func.args[astart + w] = av;
                                         w += 1;
                                     } else {
-                                        scratch.use_counts[av.0 as usize] =
-                                            scratch.use_counts[av.0 as usize].saturating_sub(1);
+                                        scratch.replacements.push(av);
                                     }
                                 }
                                 else_args.len = w as u16;
@@ -3194,6 +3197,10 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     }
                 }
                 func.blocks[bi].params_len = w as u16;
+            }
+            for &av in &scratch.replacements {
+                scratch.use_counts[av.0 as usize] =
+                    scratch.use_counts[av.0 as usize].saturating_sub(1);
             }
         }
     }
