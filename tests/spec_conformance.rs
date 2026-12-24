@@ -8531,6 +8531,215 @@ fn main() -> i32:
     assert!(err2.render().contains("expr.arith.overflow"));
 }
 
+#[test]
+fn test_struct_update_borrow_when_omitted_copy() {
+    let src = r#"
+struct Clip:
+    id: i32 = 0
+    start: i32 = 0
+    len: i32 = 100
+    gain: i32 = 10
+    name: String
+
+fn make_clip() -> Clip:
+    return Clip(id: 7, start: 20, len: 50, gain: 3, name: String.from("tmp"))
+
+fn main() -> i32:
+    mut clips = Vec[Clip]()
+    clips.push(Clip(id: 1, start: 10, len: 200, gain: 5, name: String.from("orig")))
+
+    # All omitted fields are Copy, so `..clips[0]` borrows immutably without consuming.
+    c2 = Clip(..clips[0], start: 40, name: String.from("copy"))
+    # Rvalue temporary base still works and drops its overridden String cleanly.
+    c3 = Clip(..make_clip(), name: String.from("kept"))
+
+    if clips[0].name.as_str() != "orig":
+        return -1
+    if c2.name.as_str() != "copy":
+        return -2
+    if c3.name.as_str() != "kept":
+        return -3
+    s1 = clips[0].id + clips[0].start + clips[0].len + clips[0].gain
+    s2 = c2.id + c2.start + c2.len + c2.gain
+    s3 = c3.id + c3.start + c3.len + c3.gain
+    return s1 + s2 + s3
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("JIT borrowed ..base");
+    // clips[0]: 1+10+200+5 = 216, c2: 1+40+200+5 = 246, c3: 7+20+50+3 = 80 => 542
+    assert_eq!(res, 542);
+
+    // If any omitted field is non-Copy, `..base` still consumes `base`.
+    expect_error_rule(
+        r#"
+struct TwoStr:
+    a: String
+    b: String
+
+fn main():
+    x = TwoStr(a: String.from("a"), b: String.from("b"))
+    _ = TwoStr(..x, a: String.from("a2"))
+    _ = x.a.len()
+"#,
+        "mem.own.affine",
+    );
+
+    // `@drop` structs must still consume `base` even if all non-Copy fields are overridden.
+    expect_error_rule(
+        r#"
+@drop(drop_res)
+struct Res:
+    id: i32
+    name: String
+
+fn drop_res(mut r: Res):
+    _ = r.id
+
+fn main():
+    r = Res(id: 1, name: String.from("a"))
+    _ = Res(..r, name: String.from("b"))
+    _ = r.id
+"#,
+        "mem.own.affine",
+    );
+}
+
+#[test]
+fn test_builtin_clone() {
+    let src = r#"
+struct Clip:
+    id: i32 = 0
+    gain: i32 = 1
+    name: String
+
+struct Doc:
+    title: String
+    clips: Vec[Clip]
+    tags: Map[String, String]
+    nums: Vec[i32]
+    opt: Option[String]
+    res: Result[String, String]
+    pair: (i32, String)
+    arr: [String, 2]
+
+enum Item:
+    Empty
+    Named(i32, String)
+
+struct Row:
+    x: i32
+    y: i32
+
+fn main() -> i32:
+    # 1. Primitive / Copy clone
+    a: i32 = 42
+    if a.clone() != 42 || clone(a) != 42:
+        return -1
+
+    # 2. String clone independence
+    mut s1 = String.from("hello")
+    s2 = s1.clone()
+    s3 = clone(s1)
+    s1.push_str(" world")
+    if s2.as_str() != "hello" || s3.as_str() != "hello" || s1.as_str() != "hello world":
+        return -2
+
+    # 3. Deep struct + Vec[Clip] + Map[String, String] + Option + Result + Tuple + Array
+    mut clips = Vec[Clip]()
+    clips.push(Clip(id: 10, gain: 3, name: String.from("drums")))
+    clips.push(Clip(id: 20, gain: 7, name: String.from("bass")))
+    mut tags = Map[String, String]()
+    tags.insert("k1", String.from("v1"))
+    mut nums = Vec[i32]()
+    nums.push(5)
+    nums.push(9)
+    mut doc = Doc(
+        title: String.from("song"),
+        clips: clips,
+        tags: tags,
+        nums: nums,
+        opt: Option.Some(String.from("opt_ok")),
+        res: Result.Ok(String.from("res_ok")),
+        pair: (11, String.from("pair_ok")),
+        arr: [String.from("a0"), String.from("a1")],
+    )
+    doc2 = doc.clone()
+
+    # Mutate original heavily; clone must stay untouched
+    doc.title.push_str("_mod")
+    doc.clips[0].name.push_str("_mod")
+    doc.clips[0].id = 999
+    doc.tags.insert("k1", String.from("changed"))
+    doc.nums[0] = 999
+
+    if doc2.title.as_str() != "song":
+        return -3
+    if doc2.clips.len() != 2 || doc2.clips[0].id != 10 || doc2.clips[0].name.as_str() != "drums":
+        return -4
+    if doc2.clips[1].id != 20 || doc2.clips[1].name.as_str() != "bass":
+        return -5
+    if doc2.nums[0] != 5 || doc2.nums[1] != 9:
+        return -6
+    match doc2.tags.get("k1"):
+        Option.Some(v):
+            if v != "v1":
+                return -7
+        Option.None:
+            return -8
+    match doc2.opt.clone():
+        Option.Some(v):
+            if v.as_str() != "opt_ok":
+                return -9
+        Option.None:
+            return -10
+    match doc2.res.clone():
+        Result.Ok(v):
+            if v.as_str() != "res_ok":
+                return -11
+        Result.Err(_):
+            return -12
+    if doc2.pair.0 != 11 || doc2.pair.1.as_str() != "pair_ok":
+        return -13
+    if doc2.arr[0].as_str() != "a0" || doc2.arr[1].as_str() != "a1":
+        return -14
+
+    # 4. Payload enum clone
+    e1 = Item.Named(33, String.from("en"))
+    e2 = e1.clone()
+    match e2:
+        Item.Named(n, txt):
+            if n != 33 || txt.as_str() != "en":
+                return -15
+        Item.Empty:
+            return -16
+
+    # 5. Table clone independence
+    mut tbl = Table[Row]()
+    tbl.push(Row(x: 3, y: 4))
+    tbl2 = tbl.clone()
+    tbl.push(Row(x: 99, y: 99))
+    if tbl2.len() != 1 || tbl.len() != 2:
+        return -17
+
+    return 100
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("JIT builtin clone");
+    assert_eq!(res, 100);
+
+    // Reject `.clone()` on non-cloneable types (`Region`, `@drop`, `mut [i32]`).
+    expect_error_rule(
+        "fn main():\n    r = Region(1024)\n    _ = r.clone()\n",
+        "builtins.clone",
+    );
+    expect_error_rule(
+        "@drop(d)\nstruct R:\n    x: i32\nfn d(mut r: R):\n    _ = r.x\nfn main():\n    r = R(1)\n    _ = r.clone()\n",
+        "builtins.clone",
+    );
+    expect_error_rule(
+        "fn f(mut s: mut [i32]):\n    _ = s.clone()\nfn main():\n    return\n",
+        "builtins.clone",
+    );
+}
+
 
 
 

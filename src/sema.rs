@@ -5919,6 +5919,11 @@ pub enum ResolvedCall {
         arg: ExprId,
         arg_ty: TypeId,
     },
+    /// Deep value clone `clone(val)` / `val.clone()` -> `T` for cloneable types.
+    Clone {
+        arg: ExprId,
+        arg_ty: TypeId,
+    },
     /// Fixed-size array `splat(val)` / `splat(val, N)` -> `[T, N]`
     ArraySplat(TypeId),
     /// Unsafe uninitialized `Copy` value `uninit()` -> `T`
@@ -7607,6 +7612,86 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         call: ResolvedCall,
     ) -> bool {
         self.check_builtin_arity_impl(span, recv_ty, method, min_expected, found, true, call)
+    }
+
+    fn is_cloneable_type(&self, tid: TypeId) -> bool {
+        let mut stack = [TypeId::ERROR; 32];
+        let mut depth = 0usize;
+        self.is_cloneable_type_inner(tid, &mut stack, &mut depth)
+    }
+
+    fn is_cloneable_type_inner(
+        &self,
+        tid: TypeId,
+        seen: &mut [TypeId; 32],
+        depth: &mut usize,
+    ) -> bool {
+        if tid == TypeId::ERROR || self.tmeta(tid).is_copy {
+            return true;
+        }
+        if seen[..*depth].contains(&tid) {
+            return false;
+        }
+        let pushed = *depth < seen.len();
+        if pushed {
+            seen[*depth] = tid;
+            *depth += 1;
+        }
+        let ok = match &self.tmeta(tid).kind {
+            TypeKind::String => true,
+            TypeKind::Vec(elem) => self.is_cloneable_type_inner(*elem, seen, depth),
+            TypeKind::Map(k, v) => {
+                self.is_cloneable_type_inner(*k, seen, depth)
+                    && self.is_cloneable_type_inner(*v, seen, depth)
+            }
+            TypeKind::Table(tm) => self.is_cloneable_type_inner(tm.row_ty, seen, depth),
+            TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
+                self.is_cloneable_type_inner(*underlying, seen, depth)
+            }
+            TypeKind::Struct(sm) => {
+                sm.drop_fn.is_none()
+                    && sm
+                        .fields
+                        .iter()
+                        .all(|f| self.is_cloneable_type_inner(f.ty, seen, depth))
+            }
+            TypeKind::Enum(em) => em.variants.iter().all(|v| {
+                v.payload
+                    .iter()
+                    .all(|&pt| self.is_cloneable_type_inner(pt, seen, depth))
+            }),
+            TypeKind::Tuple(elems) => elems
+                .iter()
+                .all(|&e| self.is_cloneable_type_inner(e, seen, depth)),
+            TypeKind::Array { elem, .. } => self.is_cloneable_type_inner(*elem, seen, depth),
+            TypeKind::Option(inner) => self.is_cloneable_type_inner(*inner, seen, depth),
+            TypeKind::Result(ok, err) => {
+                self.is_cloneable_type_inner(*ok, seen, depth)
+                    && self.is_cloneable_type_inner(*err, seen, depth)
+            }
+            _ => false,
+        };
+        if pushed {
+            *depth -= 1;
+        }
+        ok
+    }
+
+    fn finish_clone_call(&mut self, eid: ExprId, arg: ExprId, arg_ty: TypeId, span: Span) -> TypeId {
+        if !self.is_cloneable_type(arg_ty) {
+            let ty_s = self.fmt_ty(arg_ty);
+            self.diags.error(
+                span,
+                "builtins.clone",
+                format!("type `{ty_s}` cannot be cloned"),
+            );
+            return TypeId::ERROR;
+        }
+        if let Some((lid, field)) = self.resolve_place(arg) {
+            self.check_borrow_conflict(lid, field, false, span);
+        }
+        self.out.call_targets[eid.0 as usize] = ResolvedCall::Clone { arg, arg_ty };
+        arg_ty
     }
 
     fn is_pod_bytes_type(&self, tid: TypeId) -> bool {
@@ -18122,6 +18207,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::UfcsDebug(base);
                 return recv_ty;
             }
+            if mname == "clone" {
+                if !arg_list.is_empty() {
+                    self.diags.error(span, "builtins.clone", "`.clone()` expects 0 arguments");
+                }
+                return self.finish_clone_call(eid, base, recv_ty, span);
+            }
             if mname == "as_bytes" && arg_list.is_empty() {
                 if recv_ty == TypeId::STR {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
@@ -18423,6 +18514,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let t = self.check_expr(arg_list[0].expr, None);
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinDebug;
                 return t;
+            }
+            if name == "clone" && arg_list.len() == 1 {
+                let arg = arg_list[0].expr;
+                let t = self.check_expr(arg, None);
+                return self.finish_clone_call(eid, arg, t, span);
             }
             if name == "as_bytes" && arg_list.len() == 1 {
                 let arg = arg_list[0].expr;
@@ -19048,7 +19144,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 ),
                             );
                         }
-                        self.consume_expr(base_expr);
+                        let moves_any_omitted = sm.drop_fn.is_some()
+                            || sm.fields.iter().any(|f| {
+                                !seen_fields.contains(&f.name) && !self.tmeta(f.ty).is_copy
+                            });
+                        if moves_any_omitted {
+                            self.consume_expr(base_expr);
+                        } else if let Some((lid, field)) = self.resolve_place(base_expr) {
+                            self.check_borrow_conflict(lid, field, false, base_span);
+                        }
                     }
                     let is_default_spread = matches!(spread, Some(StructSpread::Default));
                     if spread.is_none() || is_default_spread {

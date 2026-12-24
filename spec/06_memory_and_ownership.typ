@@ -38,6 +38,17 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
   exclusivity.
 ]
 
+#rule("mem.own.clone")[
+  Built-in `val.clone()` / `clone(val)` deep-copies any cloneable value while borrowing
+  `val` immutably (unless shadowed by a user-defined `clone` function):
+  - All `Copy` types (trivial copy), `String`, `Vec[T]`, `Map[K, V]`, `Table[T]`,
+    and composite `struct`s (without `@drop`), `enum`s, tuples, arrays, `Option[T]`,
+    `Result[T, E]`, and `distinct` wrappers whose fields/elements are recursively cloneable.
+  - Non-cloneable resources (`Region`, `Task`, `Atomic`, `RingTx`/`RingRx`,
+    `TripleWriter`/`TripleReader`, mutable borrows, and `@drop` structs) are rejected at
+    compile time.
+]
+
 #rule("mem.own.drop")[
   When an owned non-Copy value (a built-in owned container such as `String`, `Vec`,
   `Table`, `Map`, `Region`, `Task`, `Atomic`, `RingTx`/`RingRx`, or

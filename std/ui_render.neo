@@ -23,7 +23,7 @@ const CMD_BLIT: u32 = 6
 const CMD_TAG_SHIFT: u32 = 29
 const CMD_IDX_MASK: u32 = 0x1FFFFFFF
 
-const HASH_PRIME: u32 = 0x9E3779B1
+const HASH_PRIME: u64 = 0x9E3779B97F4A7C15
 const MAX_DEPTH: i32 = 16
 
 const BORDER_MASK_TOP: u8 = 1
@@ -180,8 +180,8 @@ struct TextRunCmd:
     vy1: i32 = 0
 
 struct RenderCache:
-    prev_hashes: Vec[u32]
-    curr_hashes: Vec[u32]
+    prev_hashes: Vec[u64]
+    curr_hashes: Vec[u64]
     dirty_flags: Vec[u8]
     tile_heat: Vec[u32]
     sorted_cmds: Vec[u32]
@@ -193,8 +193,8 @@ struct RenderCache:
     force_full: bool = true
 
 fn RenderCache.new(size: i32) -> RenderCache:
-    mut prev_h = Vec[u32]()
-    mut curr_h = Vec[u32]()
+    mut prev_h = Vec[u64]()
+    mut curr_h = Vec[u64]()
     mut d_flags = Vec[u8]()
     if size > 0:
         prev_h.resize(size as u64, 0)
@@ -1790,6 +1790,7 @@ fn RenderCache.render_buffer(
     tile_count = cols *% rows
     tile_count_u = tile_count as u64
     cols_u = cols as u64
+    rows_u = rows as u64
     fb_w_u = fb_w as u64
 
     if cache.curr_hashes.len() < tile_count_u:
@@ -1821,16 +1822,16 @@ fn RenderCache.render_buffer(
     if tile_count_u > curr_h_full.len():
         return 0, false
     mut curr_h = curr_h_full[0..tile_count_u]
-    seed: u32 = (bg_color ^ (win_scale as u32) ^ HASH_PRIME) *% HASH_PRIME
-    fill_span_u32(curr_h, seed)
+    seed: u64 = (((bg_color as u64) | ((win_scale as u32 as u64) << 32)) ^ HASH_PRIME) *% HASH_PRIME
+    simd loop t in (0 as i32)..tile_count:
+        curr_h[t] = seed
 
-    mut font_cfg_hash: u32 = font_renderer.subpixel_mode as u32
+    mut font_cfg_bits: u32 = font_renderer.subpixel_mode as u32
     if font_renderer.gamma_correct:
-        font_cfg_hash = font_cfg_hash | 8
-    font_cfg_hash = (
-        font_cfg_hash ^ ((font_renderer.contrast * 1000.0) as u32) ^ (
-            font_renderer.atlas_gen as u32
-        )
+        font_cfg_bits = font_cfg_bits | 8
+    font_cfg_hash: u64 = (
+        ((font_cfg_bits as u64) | (((font_renderer.contrast * 1000.0) as u32 as u64) << 32))
+            ^ (font_renderer.atlas_gen as u64)
     ) *% HASH_PRIME
 
     cmds = if use_sorted:
@@ -1847,7 +1848,7 @@ fn RenderCache.render_buffer(
         mut vy0 = 0
         mut vx1 = 0
         mut vy1 = 0
-        mut h: u32 = 0x811C9DC5
+        mut h: u64 = (0xCBF29CE484222325 ^ (kind as u64)) *% HASH_PRIME
         if kind == CMD_RECT:
             r = rects.row_assert(idx_u)
             vx0 = rects.vx0[r]
@@ -1856,32 +1857,31 @@ fn RenderCache.render_buffer(
             vy1 = rects.vy1[r]
             if vx1 <= vx0 || vy1 <= vy0:
                 continue
-            bt_q = (rects.border_thickness[r] * 16.0) as i32 as u32
-            rad_q = (rects.radius[r] * 16.0) as i32 as u32
-            x0_q = (rects.x0[r] * 16.0) as i32 as u32
-            y0_q = (rects.y0[r] * 16.0) as i32 as u32
-            x1_q = (rects.x1[r] * 16.0) as i32 as u32
-            y1_q = (rects.y1[r] * 16.0) as i32 as u32
-            h = (h ^ rects.color[r]) *% HASH_PRIME
-            h = (h ^ rects.border_color[r] ^ ((rects.border_sides[r] as u32) << 24)) *% HASH_PRIME
-            h = (h ^ bt_q ^ (rad_q << 16) ^ (rad_q >> 16)) *% HASH_PRIME
-            h = (h ^ x0_q ^ (y0_q << 16) ^ (y0_q >> 16)) *% HASH_PRIME
-            h = (h ^ x1_q ^ (y1_q << 16) ^ (y1_q >> 16)) *% HASH_PRIME
+            bt_q = (rects.border_thickness[r] * 16.0) as i32 as u32 as u64
+            rad_q = (rects.radius[r] * 16.0) as i32 as u32 as u64
+            x0_q = (rects.x0[r] * 16.0) as i32 as u32 as u64
+            y0_q = (rects.y0[r] * 16.0) as i32 as u32 as u64
+            x1_q = (rects.x1[r] * 16.0) as i32 as u32 as u64
+            y1_q = (rects.y1[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ ((rects.color[r] as u64) | ((rects.border_color[r] as u64) << 32))) *% HASH_PRIME
+            h = (h ^ (bt_q | (rad_q << 32)) ^ ((rects.border_sides[r] as u64) << 56)) *% HASH_PRIME
+            h = (h ^ (x0_q | (y0_q << 32))) *% HASH_PRIME
+            h = (h ^ (x1_q | (y1_q << 32))) *% HASH_PRIME
             g_idx = rects.grad_idx[r]
             if g_idx >= 0:
                 g_u = g_idx as u64
                 if g_u < grads.len():
                     g = grads[g_u]
                     sc = g.stop_count as i32
-                    h = (h ^ (sc as u32)) *% HASH_PRIME
-                    h = (h ^ g.s0_col ^ reinterpret[u32](g.s0_pos)) *% HASH_PRIME
-                    h = (h ^ g.s1_col ^ reinterpret[u32](g.s1_pos)) *% HASH_PRIME
+                    h = (h ^ (sc as u64)) *% HASH_PRIME
+                    h = (h ^ ((g.s0_col as u64) | ((reinterpret[u32](g.s0_pos) as u64) << 32))) *% HASH_PRIME
+                    h = (h ^ ((g.s1_col as u64) | ((reinterpret[u32](g.s1_pos) as u64) << 32))) *% HASH_PRIME
                     if sc >= 3:
-                        h = (h ^ g.s2_col ^ reinterpret[u32](g.s2_pos)) *% HASH_PRIME
+                        h = (h ^ ((g.s2_col as u64) | ((reinterpret[u32](g.s2_pos) as u64) << 32))) *% HASH_PRIME
                     if sc >= 4:
-                        h = (h ^ g.s3_col ^ reinterpret[u32](g.s3_pos)) *% HASH_PRIME
+                        h = (h ^ ((g.s3_col as u64) | ((reinterpret[u32](g.s3_pos) as u64) << 32))) *% HASH_PRIME
                     if sc >= 5:
-                        h = (h ^ g.s4_col ^ reinterpret[u32](g.s4_pos)) *% HASH_PRIME
+                        h = (h ^ ((g.s4_col as u64) | ((reinterpret[u32](g.s4_pos) as u64) << 32))) *% HASH_PRIME
         else if kind == CMD_CIRCLE:
             r = circles.row_assert(idx_u)
             vx0 = circles.vx0[r]
@@ -1890,12 +1890,11 @@ fn RenderCache.render_buffer(
             vy1 = circles.vy1[r]
             if vx1 <= vx0 || vy1 <= vy0:
                 continue
-            cx_q = (circles.cx[r] * 16.0) as i32 as u32
-            cy_q = (circles.cy[r] * 16.0) as i32 as u32
-            r_q = (circles.r[r] * 16.0) as i32 as u32
-            h = (h ^ circles.color[r]) *% HASH_PRIME
-            h = (h ^ cx_q ^ (cy_q << 16) ^ (cy_q >> 16)) *% HASH_PRIME
-            h = (h ^ r_q) *% HASH_PRIME
+            cx_q = (circles.cx[r] * 16.0) as i32 as u32 as u64
+            cy_q = (circles.cy[r] * 16.0) as i32 as u32 as u64
+            r_q = (circles.r[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ ((circles.color[r] as u64) | (r_q << 32))) *% HASH_PRIME
+            h = (h ^ (cx_q | (cy_q << 32))) *% HASH_PRIME
         else if kind == CMD_TRI:
             r = tris.row_assert(idx_u)
             vx0 = tris.vx0[r]
@@ -1904,16 +1903,16 @@ fn RenderCache.render_buffer(
             vy1 = tris.vy1[r]
             if vx1 <= vx0 || vy1 <= vy0:
                 continue
-            ax_q = (tris.ax[r] * 16.0) as i32 as u32
-            ay_q = (tris.ay[r] * 16.0) as i32 as u32
-            bx_q = (tris.bx[r] * 16.0) as i32 as u32
-            by_q = (tris.by[r] * 16.0) as i32 as u32
-            cx_q = (tris.cx[r] * 16.0) as i32 as u32
-            cy_q = (tris.cy[r] * 16.0) as i32 as u32
-            h = (h ^ tris.color[r]) *% HASH_PRIME
-            h = (h ^ ax_q ^ (ay_q << 16) ^ (ay_q >> 16)) *% HASH_PRIME
-            h = (h ^ bx_q ^ (by_q << 16) ^ (by_q >> 16)) *% HASH_PRIME
-            h = (h ^ cx_q ^ (cy_q << 16) ^ (cy_q >> 16)) *% HASH_PRIME
+            ax_q = (tris.ax[r] * 16.0) as i32 as u32 as u64
+            ay_q = (tris.ay[r] * 16.0) as i32 as u32 as u64
+            bx_q = (tris.bx[r] * 16.0) as i32 as u32 as u64
+            by_q = (tris.by[r] * 16.0) as i32 as u32 as u64
+            cx_q = (tris.cx[r] * 16.0) as i32 as u32 as u64
+            cy_q = (tris.cy[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ (tris.color[r] as u64)) *% HASH_PRIME
+            h = (h ^ (ax_q | (ay_q << 32))) *% HASH_PRIME
+            h = (h ^ (bx_q | (by_q << 32))) *% HASH_PRIME
+            h = (h ^ (cx_q | (cy_q << 32))) *% HASH_PRIME
         else if kind == CMD_LINE:
             r = lines.row_assert(idx_u)
             vx0 = lines.vx0[r]
@@ -1922,15 +1921,14 @@ fn RenderCache.render_buffer(
             vy1 = lines.vy1[r]
             if vx1 <= vx0 || vy1 <= vy0:
                 continue
-            x0_q = (lines.x0[r] * 16.0) as i32 as u32
-            y0_q = (lines.y0[r] * 16.0) as i32 as u32
-            x1_q = (lines.x1[r] * 16.0) as i32 as u32
-            y1_q = (lines.y1[r] * 16.0) as i32 as u32
-            t_q = (lines.thickness[r] * 16.0) as i32 as u32
-            h = (h ^ lines.color[r]) *% HASH_PRIME
-            h = (h ^ x0_q ^ (y0_q << 16) ^ (y0_q >> 16)) *% HASH_PRIME
-            h = (h ^ x1_q ^ (y1_q << 16) ^ (y1_q >> 16)) *% HASH_PRIME
-            h = (h ^ t_q) *% HASH_PRIME
+            x0_q = (lines.x0[r] * 16.0) as i32 as u32 as u64
+            y0_q = (lines.y0[r] * 16.0) as i32 as u32 as u64
+            x1_q = (lines.x1[r] * 16.0) as i32 as u32 as u64
+            y1_q = (lines.y1[r] * 16.0) as i32 as u32 as u64
+            t_q = (lines.thickness[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ ((lines.color[r] as u64) | (t_q << 32))) *% HASH_PRIME
+            h = (h ^ (x0_q | (y0_q << 32))) *% HASH_PRIME
+            h = (h ^ (x1_q | (y1_q << 32))) *% HASH_PRIME
         else if kind == CMD_CURVE:
             r = curves.row_assert(idx_u)
             vx0 = curves.vx0[r]
@@ -1939,16 +1937,16 @@ fn RenderCache.render_buffer(
             vy1 = curves.vy1[r]
             if vx1 <= vx0 || vy1 <= vy0:
                 continue
-            x0_q = (curves.x0[r] * 16.0) as i32 as u32
-            y0_q = (curves.y0[r] * 16.0) as i32 as u32
-            x1_q = (curves.x1[r] * 16.0) as i32 as u32
-            y1_q = (curves.y1[r] * 16.0) as i32 as u32
-            c_q = (curves.curve[r] * 1024.0) as i32 as u32
-            t_q = (curves.thickness[r] * 16.0) as i32 as u32
-            h = (h ^ curves.color[r]) *% HASH_PRIME
-            h = (h ^ x0_q ^ (y0_q << 16) ^ (y0_q >> 16)) *% HASH_PRIME
-            h = (h ^ x1_q ^ (y1_q << 16) ^ (y1_q >> 16)) *% HASH_PRIME
-            h = (h ^ c_q ^ (t_q << 16)) *% HASH_PRIME
+            x0_q = (curves.x0[r] * 16.0) as i32 as u32 as u64
+            y0_q = (curves.y0[r] * 16.0) as i32 as u32 as u64
+            x1_q = (curves.x1[r] * 16.0) as i32 as u32 as u64
+            y1_q = (curves.y1[r] * 16.0) as i32 as u32 as u64
+            c_q = (curves.curve[r] * 1024.0) as i32 as u32 as u64
+            t_q = (curves.thickness[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ (curves.color[r] as u64)) *% HASH_PRIME
+            h = (h ^ (x0_q | (y0_q << 32))) *% HASH_PRIME
+            h = (h ^ (x1_q | (y1_q << 32))) *% HASH_PRIME
+            h = (h ^ (c_q | (t_q << 32))) *% HASH_PRIME
         else if kind == CMD_BLIT:
             r = blits.row_assert(idx_u)
             vx0 = blits.vx0[r]
@@ -1957,11 +1955,11 @@ fn RenderCache.render_buffer(
             vy1 = blits.vy1[r]
             if vx1 <= vx0 || vy1 <= vy0:
                 continue
-            x_q = (blits.x[r] * 16.0) as i32 as u32
-            y_q = (blits.y[r] * 16.0) as i32 as u32
-            h = (h ^ (((blits.img_id[r] as u32) << 1) | (blits.opaque[r] as u32)) ^ (blits.gen[r] << 13)) *% HASH_PRIME
-            h = (h ^ x_q ^ (y_q << 16) ^ (y_q >> 16)) *% HASH_PRIME
-            h = (h ^ (blits.src_w[r] as u32) ^ ((blits.src_h[r] as u32) << 16)) *% HASH_PRIME
+            x_q = (blits.x[r] * 16.0) as i32 as u32 as u64
+            y_q = (blits.y[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ (((((blits.img_id[r] as u32) << 1) | (blits.opaque[r] as u32)) as u64) | ((blits.gen[r] as u64) << 32))) *% HASH_PRIME
+            h = (h ^ (x_q | (y_q << 32))) *% HASH_PRIME
+            h = (h ^ ((blits.src_w[r] as u32 as u64) | ((blits.src_h[r] as u32 as u64) << 32))) *% HASH_PRIME
         else:
             r = texts.row_assert(idx_u)
             vx0 = texts.vx0[r]
@@ -1970,29 +1968,31 @@ fn RenderCache.render_buffer(
             vy1 = texts.vy1[r]
             if vx1 <= vx0 || vy1 <= vy0:
                 continue
-            h = (h ^ texts.color[r]) *% HASH_PRIME
-            h = (h ^ texts.str_hash[r]) *% HASH_PRIME
-            h = (h ^ ((texts.px_size[r] * 16.0) as i32 as u32)) *% HASH_PRIME
-            h = (h ^ ((texts.x[r] * 16.0) as i32 as u32)) *% HASH_PRIME
-            h = (h ^ ((texts.y[r] * 16.0) as i32 as u32)) *% HASH_PRIME
+            tx_q = (texts.x[r] * 16.0) as i32 as u32 as u64
+            ty_q = (texts.y[r] * 16.0) as i32 as u32 as u64
+            px_q = (texts.px_size[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ ((texts.color[r] as u64) | ((texts.str_hash[r] as u64) << 32))) *% HASH_PRIME
+            h = (h ^ (px_q | ((texts.text_len[r] as u64) << 32))) *% HASH_PRIME
+            h = (h ^ (tx_q | (ty_q << 32))) *% HASH_PRIME
             h = (h ^ font_cfg_hash) *% HASH_PRIME
 
-        h = (h ^ ((vx0 as u32) | ((vy0 as u32) << 16))) *% HASH_PRIME
-        h = (h ^ ((vx1 as u32) | ((vy1 as u32) << 16))) *% HASH_PRIME
+        h = (h ^ ((vx0 as u32 as u64) | ((vy0 as u32 as u64) << 32))) *% HASH_PRIME
+        h = (h ^ ((vx1 as u32 as u64) | ((vy1 as u32 as u64) << 32))) *% HASH_PRIME
+        h = h ^ (h >> 33)
         tx0_u = (vx0 >> TILE_W_SHIFT) as u64
         ty0_u = (vy0 >> TILE_H_SHIFT) as u64
-        tx1_u = ((vx1 -% 1) >> TILE_W_SHIFT) as u64
-        ty1_u = ((vy1 -% 1) >> TILE_H_SHIFT) as u64
-        mut ty = ty0_u
-        loop ty <= ty1_u:
-            row_off = ty *% cols_u
-            mut tx = tx0_u
-            loop tx <= tx1_u:
-                t_idx = row_off +% tx
-                if t_idx < curr_h.len():
-                    curr_h[t_idx] = (curr_h[t_idx] ^ h) *% HASH_PRIME
-                tx = tx +% 1
-            ty = ty +% 1
+        tx1_u = min(((vx1 -% 1) >> TILE_W_SHIFT) as u64, cols_u -% 1)
+        ty1_u = min(((vy1 -% 1) >> TILE_H_SHIFT) as u64, rows_u -% 1)
+        if tx0_u <= tx1_u && ty0_u <= ty1_u:
+            span_len = (tx1_u -% tx0_u +% 1) as i32
+            mut ty = ty0_u
+            loop ty <= ty1_u:
+                row_start = ty *% cols_u +% tx0_u
+                mut row = curr_h[row_start..(row_start +% (span_len as u64))]
+                simd loop i in (0 as i32)..span_len:
+                    v = row[i]
+                    row[i] = ((v << 7) +% v) ^ (v >> 9) ^ h
+                ty = ty +% 1
 
     force_u8: u8 = select(cache.force_full, 1, 0)
     prev_h = cache.prev_hashes.as_mut_slice()

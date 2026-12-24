@@ -1919,6 +1919,10 @@ fn hover_from_resolved_call(
             "```neolang\nfn as_bytes(val: T) -> [u8]\n```\n*(builtin)* Returns a zero-copy read-only byte slice viewing a POD value."
                 .to_string(),
         ),
+        ResolvedCall::Clone { .. } => Some(
+            "```neolang\nfn clone(val: T) -> T\n```\n*(builtin)* Deep-copies a cloneable value without consuming it."
+                .to_string(),
+        ),
         ResolvedCall::GpuIntrinsic(op) => {
             let (sig, desc) = match op {
                 GpuIntrinsicOp::VertexId => (

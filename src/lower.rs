@@ -1412,6 +1412,620 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.ir.begin_block(exit);
     }
 
+    fn emit_gep_offset(&mut self, base: ValueId, off: u32) -> ValueId {
+        if off == 0 {
+            base
+        } else {
+            let ov = self
+                .ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(off as i64));
+            self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(base, ov))
+        }
+    }
+
+    fn emit_clone_contiguous_elements(
+        &mut self,
+        dst_base: ValueId,
+        src_base: ValueId,
+        len: ValueId,
+        elem_ty: TypeId,
+    ) {
+        let esz = self.tmeta(elem_ty).size.max(1) as i64;
+        let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+        let esz_v = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+        let hdr = self.ir.create_block(&[IrType::I64]);
+        let body = self.ir.create_block(&[]);
+        let exit = self.ir.create_block(&[]);
+        let init_a = self.ir.push_args(&[zero]);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::Br {
+                target: hdr,
+                args: init_a,
+            },
+        );
+        self.cur_bb = hdr;
+        self.ir.begin_block(hdr);
+        let ci = self.ir.block_param(hdr, 0);
+        let cond = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, ci, len));
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond,
+                then_bb: body,
+                then_args: ArgRange::EMPTY,
+                else_bb: exit,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+        self.cur_bb = body;
+        self.ir.begin_block(body);
+        let boff = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I64, Op::Mul(ci, esz_v));
+        let sptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(src_base, boff));
+        let dptr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(dst_base, boff));
+        self.emit_clone_into(dptr, sptr, elem_ty);
+        let ni = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I64, Op::Add(ci, one));
+        let ba = self.ir.push_args(&[ni]);
+        self.ir.set_term(
+            self.cur_bb,
+            Term::Br {
+                target: hdr,
+                args: ba,
+            },
+        );
+        self.cur_bb = exit;
+        self.ir.begin_block(exit);
+    }
+
+    fn emit_clone_into(&mut self, dst: ValueId, src: ValueId, ty: TypeId) {
+        let meta_sz = self.tmeta(ty).size;
+        if self.tmeta(ty).is_copy {
+            if meta_sz > 0 {
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Memcpy {
+                        dst,
+                        src,
+                        size: meta_sz,
+                    },
+                );
+            }
+            return;
+        }
+        enum CloneAction {
+            Distinct(TypeId),
+            Struct(usize),
+            Enum(usize),
+            Tuple(usize),
+            Array { elem: TypeId, len: u32 },
+            Option(TypeId),
+            Result(TypeId, TypeId),
+            Vec(TypeId),
+            Map,
+            Table,
+            CopyBytes,
+        }
+        let action = match &self.tmeta(ty).kind {
+            TypeKind::Distinct { underlying, .. } => CloneAction::Distinct(*underlying),
+            TypeKind::Struct(sm) => CloneAction::Struct(sm.fields.len()),
+            TypeKind::Enum(em) if em.has_payload => CloneAction::Enum(em.variants.len()),
+            TypeKind::Tuple(elems) => CloneAction::Tuple(elems.len()),
+            TypeKind::Array { elem, len } => CloneAction::Array {
+                elem: *elem,
+                len: *len,
+            },
+            TypeKind::Option(inner) => CloneAction::Option(*inner),
+            TypeKind::Result(ok, err) => CloneAction::Result(*ok, *err),
+            TypeKind::Vec(elem_ty) => CloneAction::Vec(*elem_ty),
+            TypeKind::String => CloneAction::Vec(TypeId::U8),
+            TypeKind::Map(..) => CloneAction::Map,
+            TypeKind::Table(_) => CloneAction::Table,
+            _ => CloneAction::CopyBytes,
+        };
+        match action {
+            CloneAction::CopyBytes => {
+                if meta_sz > 0 {
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Memcpy {
+                            dst,
+                            src,
+                            size: meta_sz,
+                        },
+                    );
+                }
+            }
+            CloneAction::Distinct(underlying) => self.emit_clone_into(dst, src, underlying),
+            CloneAction::Vec(elem_ty) => {
+                let esz = self.tmeta(elem_ty).size.max(1) as i64;
+                let esz_v = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                if self.tmeta(elem_ty).is_copy {
+                    let args = self.ir.push_args(&[dst, src, esz_v]);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::CallRuntime {
+                            func: RuntimeFn::VecCloneCopy,
+                            args,
+                        },
+                    );
+                } else {
+                    let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                    for off in [0, 8, 16] {
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr: dst,
+                                offset: off,
+                                val: zero,
+                            },
+                        );
+                    }
+                    let len = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load {
+                            ptr: src,
+                            offset: 8,
+                        },
+                    );
+                    let nz = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I8,
+                        Op::ICmp(ICmpCond::Ne, len, zero),
+                    );
+                    let clone_bb = self.ir.create_block(&[]);
+                    let done_bb = self.ir.create_block(&[]);
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::BrIf {
+                            cond: nz,
+                            then_bb: clone_bb,
+                            then_args: ArgRange::EMPTY,
+                            else_bb: done_bb,
+                            else_args: ArgRange::EMPTY,
+                        },
+                    );
+                    self.cur_bb = clone_bb;
+                    self.ir.begin_block(clone_bb);
+                    let a_res = self.ir.push_args(&[dst, esz_v, len]);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::CallRuntime {
+                            func: RuntimeFn::VecReserve,
+                            args: a_res,
+                        },
+                    );
+                    let src_data = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Ptr,
+                        Op::Load {
+                            ptr: src,
+                            offset: 0,
+                        },
+                    );
+                    let dst_data = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Ptr,
+                        Op::Load {
+                            ptr: dst,
+                            offset: 0,
+                        },
+                    );
+                    self.emit_clone_contiguous_elements(dst_data, src_data, len, elem_ty);
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Store {
+                            ptr: dst,
+                            offset: 8,
+                            val: len,
+                        },
+                    );
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::Br {
+                            target: done_bb,
+                            args: ArgRange::EMPTY,
+                        },
+                    );
+                    self.cur_bb = done_bb;
+                    self.ir.begin_block(done_bb);
+                }
+            }
+            CloneAction::Map | CloneAction::Table => {
+                let func = if matches!(action, CloneAction::Map) {
+                    RuntimeFn::MapClone
+                } else {
+                    RuntimeFn::TableClone
+                };
+                let src_h = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Ptr,
+                    Op::Load {
+                        ptr: src,
+                        offset: 0,
+                    },
+                );
+                let args = self.ir.push_args(&[src_h]);
+                let new_h = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Ptr,
+                    Op::CallRuntime { func, args },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: dst,
+                        offset: 0,
+                        val: new_h,
+                    },
+                );
+            }
+            CloneAction::Struct(n_fields) => {
+                let has_copy = (0..n_fields).any(|fi| {
+                    let fty = match &self.tmeta(ty).kind {
+                        TypeKind::Struct(sm) => sm.fields[fi].ty,
+                        _ => unreachable!(),
+                    };
+                    self.tmeta(fty).is_copy
+                });
+                if meta_sz > 0 && has_copy {
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Memcpy {
+                            dst,
+                            src,
+                            size: meta_sz,
+                        },
+                    );
+                }
+                for fi in 0..n_fields {
+                    let (fty, foff) = match &self.tmeta(ty).kind {
+                        TypeKind::Struct(sm) => (sm.fields[fi].ty, sm.fields[fi].offset),
+                        _ => unreachable!(),
+                    };
+                    if self.tmeta(fty).is_copy {
+                        continue;
+                    }
+                    let sp = self.emit_gep_offset(src, foff);
+                    let dp = self.emit_gep_offset(dst, foff);
+                    self.emit_clone_into(dp, sp, fty);
+                }
+            }
+            CloneAction::Tuple(n_elems) => {
+                let has_copy = (0..n_elems).any(|ei| {
+                    let et = match &self.tmeta(ty).kind {
+                        TypeKind::Tuple(elems) => elems[ei],
+                        _ => unreachable!(),
+                    };
+                    self.tmeta(et).is_copy
+                });
+                if meta_sz > 0 && has_copy {
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Memcpy {
+                            dst,
+                            src,
+                            size: meta_sz,
+                        },
+                    );
+                }
+                let mut off = 0u32;
+                for ei in 0..n_elems {
+                    let et = match &self.tmeta(ty).kind {
+                        TypeKind::Tuple(elems) => elems[ei],
+                        _ => unreachable!(),
+                    };
+                    let em = self.tmeta(et);
+                    let (esz, ealign, ecopy) = (em.size, em.align.max(1), em.is_copy);
+                    off = (off + ealign - 1) & !(ealign - 1);
+                    if !ecopy {
+                        let sp = self.emit_gep_offset(src, off);
+                        let dp = self.emit_gep_offset(dst, off);
+                        self.emit_clone_into(dp, sp, et);
+                    }
+                    off += esz;
+                }
+            }
+            CloneAction::Array { elem, len } => {
+                if self.tmeta(elem).is_copy || len == 0 {
+                    if meta_sz > 0 {
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Memcpy {
+                                dst,
+                                src,
+                                size: meta_sz,
+                            },
+                        );
+                    }
+                } else {
+                    let lim = self
+                        .ir
+                        .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(len as i64));
+                    self.emit_clone_contiguous_elements(dst, src, lim, elem);
+                }
+            }
+            CloneAction::Option(inner) => {
+                let tag = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I8,
+                    Op::Load {
+                        ptr: src,
+                        offset: 0,
+                    },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: dst,
+                        offset: 0,
+                        val: tag,
+                    },
+                );
+                let run_bb = self.ir.create_block(&[]);
+                let skip_bb = self.ir.create_block(&[]);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: tag,
+                        then_bb: run_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: skip_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+                self.cur_bb = run_bb;
+                self.ir.begin_block(run_bb);
+                let p_off = self.tmeta(inner).align.max(1);
+                let sp = self.emit_gep_offset(src, p_off);
+                let dp = self.emit_gep_offset(dst, p_off);
+                self.emit_clone_into(dp, sp, inner);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: skip_bb,
+                        args: ArgRange::EMPTY,
+                    },
+                );
+                self.cur_bb = skip_bb;
+                self.ir.begin_block(skip_bb);
+            }
+            CloneAction::Result(ok, err) => {
+                let tag = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I8,
+                    Op::Load {
+                        ptr: src,
+                        offset: 0,
+                    },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: dst,
+                        offset: 0,
+                        val: tag,
+                    },
+                );
+                let p_off = self.tmeta(ok).align.max(self.tmeta(err).align).max(1);
+                let err_bb = self.ir.create_block(&[]);
+                let ok_bb = self.ir.create_block(&[]);
+                let join_bb = self.ir.create_block(&[]);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: tag,
+                        then_bb: err_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: ok_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+                self.cur_bb = ok_bb;
+                self.ir.begin_block(ok_bb);
+                let sp = self.emit_gep_offset(src, p_off);
+                let dp = self.emit_gep_offset(dst, p_off);
+                self.emit_clone_into(dp, sp, ok);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: join_bb,
+                        args: ArgRange::EMPTY,
+                    },
+                );
+                self.cur_bb = err_bb;
+                self.ir.begin_block(err_bb);
+                let sp = self.emit_gep_offset(src, p_off);
+                let dp = self.emit_gep_offset(dst, p_off);
+                self.emit_clone_into(dp, sp, err);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: join_bb,
+                        args: ArgRange::EMPTY,
+                    },
+                );
+                self.cur_bb = join_bb;
+                self.ir.begin_block(join_bb);
+            }
+            CloneAction::Enum(n_variants) => {
+                if meta_sz > 0 {
+                    self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Void,
+                        Op::Memcpy {
+                            dst,
+                            src,
+                            size: meta_sz,
+                        },
+                    );
+                }
+                let has_non_copy = (0..n_variants).any(|vi| {
+                    let n_p = match &self.tmeta(ty).kind {
+                        TypeKind::Enum(em) => em.variants[vi].payload.len(),
+                        _ => unreachable!(),
+                    };
+                    (0..n_p).any(|pi| {
+                        let pt = match &self.tmeta(ty).kind {
+                            TypeKind::Enum(em) => em.variants[vi].payload[pi],
+                            _ => unreachable!(),
+                        };
+                        !self.tmeta(pt).is_copy
+                    })
+                });
+                if has_non_copy {
+                    let tag_v = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I32,
+                        Op::Load {
+                            ptr: src,
+                            offset: 0,
+                        },
+                    );
+                    let done_bb = self.ir.create_block(&[]);
+                    for vi in 0..n_variants {
+                        let (tag, n_p) = match &self.tmeta(ty).kind {
+                            TypeKind::Enum(em) => (em.variants[vi].tag, em.variants[vi].payload.len()),
+                            _ => unreachable!(),
+                        };
+                        let variant_non_copy = (0..n_p).any(|pi| {
+                            let pt = match &self.tmeta(ty).kind {
+                                TypeKind::Enum(em) => em.variants[vi].payload[pi],
+                                _ => unreachable!(),
+                            };
+                            !self.tmeta(pt).is_copy
+                        });
+                        if !variant_non_copy {
+                            continue;
+                        }
+                        let c_tag = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I32, Op::ConstInt(tag));
+                        let cond = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::ICmp(ICmpCond::Eq, tag_v, c_tag),
+                        );
+                        let run_bb = self.ir.create_block(&[]);
+                        let next_bb = self.ir.create_block(&[]);
+                        self.ir.set_term(
+                            self.cur_bb,
+                            Term::BrIf {
+                                cond,
+                                then_bb: run_bb,
+                                then_args: ArgRange::EMPTY,
+                                else_bb: next_bb,
+                                else_args: ArgRange::EMPTY,
+                            },
+                        );
+                        self.cur_bb = run_bb;
+                        self.ir.begin_block(run_bb);
+                        for pi in 0..n_p {
+                            let (pt, poff) = match &self.tmeta(ty).kind {
+                                TypeKind::Enum(em) => (
+                                    em.variants[vi].payload[pi],
+                                    em.payload_offset + em.variants[vi].payload_offsets[pi],
+                                ),
+                                _ => unreachable!(),
+                            };
+                            if self.tmeta(pt).is_copy {
+                                continue;
+                            }
+                            let sp = self.emit_gep_offset(src, poff);
+                            let dp = self.emit_gep_offset(dst, poff);
+                            self.emit_clone_into(dp, sp, pt);
+                        }
+                        self.ir.set_term(
+                            self.cur_bb,
+                            Term::Br {
+                                target: done_bb,
+                                args: ArgRange::EMPTY,
+                            },
+                        );
+                        self.cur_bb = next_bb;
+                        self.ir.begin_block(next_bb);
+                    }
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::Br {
+                            target: done_bb,
+                            args: ArgRange::EMPTY,
+                        },
+                    );
+                    self.cur_bb = done_bb;
+                    self.ir.begin_block(done_bb);
+                }
+            }
+        }
+    }
+
+    fn emit_clone_value(
+        &mut self,
+        src: ValueId,
+        ty: TypeId,
+        dest: Option<(ValueId, TypeId)>,
+    ) -> ValueId {
+        let mut base_ty = ty;
+        while let TypeKind::Distinct { underlying, .. } = self.tmeta(base_ty).kind {
+            if underlying == TypeId::ERROR {
+                break;
+            }
+            base_ty = underlying;
+        }
+        if self.tmeta(base_ty).is_copy && self.typed.is_scalar_ir(self.index, base_ty) {
+            return src;
+        }
+        let handle_rt = match self.tmeta(base_ty).kind {
+            TypeKind::Map(..) => Some(RuntimeFn::MapClone),
+            TypeKind::Table(_) => Some(RuntimeFn::TableClone),
+            _ => None,
+        };
+        if let Some(func) = handle_rt {
+            let args = self.ir.push_args(&[src]);
+            return self
+                .ir
+                .push_inst(self.cur_bb, IrType::Ptr, Op::CallRuntime { func, args });
+        }
+        let dst = match dest {
+            Some((dp, dt)) if dt == ty => dp,
+            _ => {
+                let meta = self.tmeta(ty);
+                let slot = self.ir.new_slot(meta.size.max(1), meta.align.max(1));
+                self.ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
+            }
+        };
+        self.emit_clone_into(dst, src, ty);
+        dst
+    }
+
     fn emit_drop_value(&mut self, val: ValueId, ty: TypeId) {
         if self.tmeta(ty).is_copy {
             return;
@@ -11201,6 +11815,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 };
                 self.emit_array_to_slice(ptr, size)
             }
+            ResolvedCall::Clone { arg, arg_ty } => {
+                let src = self.lower_expr(arg);
+                self.emit_clone_value(src, arg_ty, dest)
+            }
             ResolvedCall::ArraySplat(arr_ty) => {
                 if args.len == 0 {
                     return ValueId::NONE;
@@ -12269,6 +12887,27 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             }
                         }
                     }
+                    let mut base_unwrapped = base_expr;
+                    while let ExprKind::Paren(inner) = self.ast.expr(base_unwrapped).kind {
+                        base_unwrapped = inner;
+                    }
+                    let base_is_place = {
+                        let mut e = base_unwrapped;
+                        loop {
+                            match self.ast.expr(e).kind {
+                                ExprKind::Paren(inner)
+                                | ExprKind::Field(inner, _)
+                                | ExprKind::Index(inner, _) => e = inner,
+                                _ => break,
+                            }
+                        }
+                        self.typed
+                            .expr_locals
+                            .get(e.0 as usize)
+                            .and_then(|x| *x)
+                            .is_some()
+                    };
+                    let drop_overridden = !base_is_place || self.typed.is_expr_move(base_unwrapped);
                     let base_ptr = self.lower_expr(base_expr);
                     self.ir.push_inst(
                         self.cur_bb,
@@ -12280,8 +12919,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         },
                     );
                     for (_, fty, foff, val) in overrides {
-                        // Drop the overridden affine field from `base` before overwriting (`types.struct.construct`).
-                        if !self.tmeta(fty).is_copy {
+                        // Drop the overridden affine field from `base` before overwriting when `base` was consumed or is a temporary (`types.struct.construct`).
+                        if drop_overridden && !self.tmeta(fty).is_copy {
                             let old_val = self.load_or_gep(ptr, foff, fty);
                             self.emit_drop_value(old_val, fty);
                         }

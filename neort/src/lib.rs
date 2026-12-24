@@ -177,6 +177,7 @@ define_runtime_fns! {
     VecSort             => rt_vec_sort,
     VecSortByKey        => rt_vec_sort_by_key,
     VecAppend           => rt_vec_append,
+    VecCloneCopy        => rt_vec_clone_copy,
     VecDrop             => rt_vec_drop,
 
     // Map[K, V]
@@ -186,6 +187,7 @@ define_runtime_fns! {
     MapContains         => rt_map_contains,
     MapRemove           => rt_map_remove,
     MapLen              => rt_map_len,
+    MapClone            => rt_map_clone,
     MapDrop             => rt_map_drop,
 
     // Region (linear bump arena)
@@ -197,6 +199,7 @@ define_runtime_fns! {
 
     // Table[T] (SoA, 64B-aligned, SIMD-padded, lazy slot map)
     TableNew            => rt_table_new,
+    TableClone          => rt_table_clone,
     TableCloneEmpty     => rt_table_clone_empty,
     TableReserve        => rt_table_reserve,
     TableClear          => rt_table_clear,

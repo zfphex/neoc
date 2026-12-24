@@ -8,7 +8,7 @@
 
 #![allow(unsafe_code)]
 
-use std::alloc::{Layout, alloc_zeroed, dealloc};
+use std::alloc::{Layout, alloc, alloc_zeroed, dealloc};
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -44,6 +44,16 @@ fn layout_checked(bytes: usize, align: usize) -> Layout {
             std::process::abort();
         }
     }
+}
+
+#[inline]
+unsafe fn alloc_checked(bytes: usize, align: usize) -> *mut u8 {
+    let layout = layout_checked(bytes, align);
+    let ptr = unsafe { alloc(layout) };
+    if ptr.is_null() {
+        std::alloc::handle_alloc_error(layout);
+    }
+    ptr
 }
 
 #[inline]
@@ -196,6 +206,34 @@ pub extern "C" fn rt_vec_resize(v: *mut NeoVec, elem_size: u64, new_len: u64, va
             }
         }
         (*v).len = new_len;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_vec_clone_copy(dst: *mut NeoVec, src: *const NeoVec, elem_size: u64) {
+    unsafe {
+        let s = &*src;
+        let d = &mut *dst;
+        if s.len == 0 {
+            d.ptr = std::ptr::null_mut();
+            d.len = 0;
+            d.cap = 0;
+            return;
+        }
+        let Some(cap) = s.len.max(8).checked_next_power_of_two() else {
+            eprintln!("neoc runtime abort: Vec capacity overflow");
+            std::process::abort();
+        };
+        let esz = (elem_size as usize).max(1);
+        let Some(alloc_bytes) = (cap as usize).checked_mul(esz) else {
+            eprintln!("neoc runtime abort: Vec byte-size overflow");
+            std::process::abort();
+        };
+        let ptr = alloc_checked(alloc_bytes, 16);
+        std::ptr::copy_nonoverlapping(s.ptr, ptr, s.len as usize * esz);
+        d.ptr = ptr;
+        d.len = s.len;
+        d.cap = cap;
     }
 }
 
@@ -799,6 +837,44 @@ pub extern "C" fn rt_map_len(map: *mut u8) -> u64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_map_clone(map: *const u8) -> *mut u8 {
+    if map.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        let src = &*(map as *const NeoMapImpl);
+        let vals = if src.val_is_string {
+            let mut v: Vec<u8> = Vec::with_capacity(src.vals.len());
+            v.set_len(src.vals.len());
+            for dense in 0..src.len {
+                let off = dense * src.val_size;
+                let s_ptr = src.vals.as_ptr().add(off) as *const NeoVec;
+                let d_ptr = v.as_mut_ptr().add(off) as *mut NeoVec;
+                rt_vec_clone_copy(d_ptr, s_ptr, 1);
+            }
+            v
+        } else {
+            src.vals.clone()
+        };
+        let cloned = Box::new(NeoMapImpl {
+            key_size: src.key_size,
+            val_size: src.val_size,
+            key_is_string: src.key_is_string,
+            val_is_string: src.val_is_string,
+            ctrl: src.ctrl.clone(),
+            slots: src.slots.clone(),
+            tombstones: src.tombstones,
+            len: src.len,
+            keys: src.keys.clone(),
+            str_arena: src.str_arena.clone(),
+            str_spans: src.str_spans.clone(),
+            vals,
+        });
+        Box::into_raw(cloned) as *mut u8
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_map_drop(map: *mut u8) {
     if !map.is_null() {
         unsafe {
@@ -1008,6 +1084,25 @@ pub extern "C" fn rt_table_new(
         rt_table_reserve(raw, initial_cap);
     }
     raw
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_table_clone(src_tbl: *const u8) -> *mut u8 {
+    unsafe {
+        let s = &*(src_tbl as *const NeoTableHeader);
+        let cold = &*s.cold;
+        let dst = rt_table_new(s.num_cols, cold.col_elem_sizes.as_ptr(), s.count);
+        if s.count > 0 {
+            let d_ptrs = table_col_ptrs(dst, s.num_cols);
+            let s_ptrs = table_col_ptrs(src_tbl, s.num_cols);
+            for c in 0..s.num_cols as usize {
+                let esz = cold.col_elem_sizes[c] as usize;
+                std::ptr::copy_nonoverlapping(s_ptrs[c], d_ptrs[c], s.count as usize * esz);
+            }
+            (*(dst as *mut NeoTableHeader)).count = s.count;
+        }
+        dst
+    }
 }
 
 #[unsafe(no_mangle)]

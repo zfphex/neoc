@@ -104,10 +104,11 @@ StructField :
     named field overrides (`T(..base, x: 10)`), where `base` has the exact same struct
     type `T`. Mixing positional arguments with `..base`, specifying more than one `..`
     spread, or repeating a field name is a compile-time error.
-  - *Ownership under `..base`:* For `Copy` structs, omitted fields are copied from `base`
-    (borrowing `base` immutably). For affine (non-`Copy`) structs, explicit field override
-    expressions are evaluated before omitted fields are moved out of `base` and overridden
-    fields of `base` are dropped, invalidating `base`.
+  - *Ownership under `..base`:* For `Copy` structs, or non-`Copy` structs without `@drop`
+    when every omitted field is `Copy`, omitted fields are copied from `base` (borrowing
+    `base` immutably without consuming it). Otherwise, explicit field override expressions
+    are evaluated before omitted fields are moved out of `base` and overridden fields of
+    `base` are dropped, invalidating `base`.
 ]
 
 #rule("types.struct.simd")[
