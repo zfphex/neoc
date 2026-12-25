@@ -5,6 +5,58 @@
 #[cfg(feature = "window")]
 mod imp {
     use neowin::{DropPath, FrameState, Rect, ScrollEvent, Window, WindowWaker};
+    use std::sync::atomic::{AtomicBool, AtomicPtr, Ordering};
+
+    static WATCH_RELOAD: AtomicBool = AtomicBool::new(false);
+    static WATCH_LOCK: AtomicBool = AtomicBool::new(false);
+    static ACTIVE_WAKER: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+    static ACTIVE_GPU: AtomicBool = AtomicBool::new(false);
+    static PARKED_WINDOW: AtomicPtr<u8> = AtomicPtr::new(std::ptr::null_mut());
+    static PARKED_GPU: AtomicBool = AtomicBool::new(false);
+
+    #[inline]
+    fn watch_lock() {
+        while WATCH_LOCK
+            .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+            .is_err()
+        {
+            std::hint::spin_loop();
+        }
+    }
+
+    #[inline]
+    fn watch_unlock() {
+        WATCH_LOCK.store(false, Ordering::Release);
+    }
+
+    /// Signals the running windowed app to exit its frame loop so `neoc watch` can swap JIT code,
+    /// waking it if blocked in `wait_for_event`.
+    pub fn watch_request_reload() {
+        WATCH_RELOAD.store(true, Ordering::Release);
+        watch_lock();
+        let waker = ACTIVE_WAKER.load(Ordering::Relaxed);
+        if !waker.is_null() {
+            unsafe { WindowWaker::wake_raw(waker) };
+        }
+        watch_unlock();
+    }
+
+    pub fn watch_clear_reload() {
+        WATCH_RELOAD.store(false, Ordering::Release);
+    }
+
+    pub fn watch_reload_requested() -> bool {
+        WATCH_RELOAD.load(Ordering::Acquire)
+    }
+
+    pub fn watch_clear_parked() {
+        watch_lock();
+        let ptr = PARKED_WINDOW.swap(std::ptr::null_mut(), Ordering::AcqRel);
+        watch_unlock();
+        if !ptr.is_null() {
+            drop(unsafe { Box::from_raw(ptr.cast::<Window>()) });
+        }
+    }
 
     #[inline(always)]
     fn as_win<'a>(handle: *mut u8) -> Option<&'a mut Window> {
@@ -31,13 +83,63 @@ mod imp {
                     std::str::from_utf8(bytes).unwrap_or("Neolang")
                 }
             };
-            Box::into_raw(Box::new(Window::create(title, width, height, gpu != 0))).cast()
+            let want_gpu = gpu != 0;
+
+            watch_lock();
+            let parked = PARKED_WINDOW.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            let parked_gpu = PARKED_GPU.load(Ordering::Relaxed);
+            watch_unlock();
+
+            let handle = if !parked.is_null() && parked_gpu == want_gpu {
+                let w = unsafe { &mut *parked.cast::<Window>() };
+                w.set_title(title);
+                w.state.open = 1;
+                let _ = w.poll();
+                parked
+            } else {
+                if !parked.is_null() {
+                    drop(unsafe { Box::from_raw(parked.cast::<Window>()) });
+                }
+                Box::into_raw(Box::new(Window::create(title, width, height, want_gpu))).cast()
+            };
+
+            let waker = unsafe { (&*handle.cast::<Window>()).waker().into_raw() };
+            watch_lock();
+            let old_waker = ACTIVE_WAKER.swap(waker, Ordering::AcqRel);
+            ACTIVE_GPU.store(want_gpu, Ordering::Relaxed);
+            watch_unlock();
+            if !old_waker.is_null() {
+                unsafe { WindowWaker::drop_raw(old_waker) };
+            }
+            handle
         }
 
         fn neowin_destroy(handle: *mut u8) {
-            if !handle.is_null() {
-                drop(unsafe { Box::from_raw(handle.cast::<Window>()) });
+            if handle.is_null() {
+                return;
             }
+            watch_lock();
+            let old_waker = ACTIVE_WAKER.swap(std::ptr::null_mut(), Ordering::AcqRel);
+            let was_gpu = ACTIVE_GPU.load(Ordering::Relaxed);
+            watch_unlock();
+            if !old_waker.is_null() {
+                unsafe { WindowWaker::drop_raw(old_waker) };
+            }
+
+            if WATCH_RELOAD.load(Ordering::Acquire) {
+                let w = unsafe { &mut *handle.cast::<Window>() };
+                if w.poll().open != 0 {
+                    watch_lock();
+                    let prev = PARKED_WINDOW.swap(handle, Ordering::AcqRel);
+                    PARKED_GPU.store(was_gpu, Ordering::Relaxed);
+                    watch_unlock();
+                    if !prev.is_null() {
+                        drop(unsafe { Box::from_raw(prev.cast::<Window>()) });
+                    }
+                    return;
+                }
+            }
+            drop(unsafe { Box::from_raw(handle.cast::<Window>()) });
         }
 
         fn neowin_close(handle: *mut u8) {
@@ -63,7 +165,11 @@ mod imp {
 
         fn neowin_poll(handle: *mut u8, out: *mut FrameState) {
             if let Some(w) = as_win(handle) {
-                let st = w.poll();
+                let mut st = w.poll();
+                if WATCH_RELOAD.load(Ordering::Acquire) {
+                    w.state.open = 0;
+                    st.open = 0;
+                }
                 if !out.is_null() {
                     unsafe { out.write(st); }
                 }
@@ -171,6 +277,9 @@ mod imp {
         }
 
         fn neowin_wait(handle: *mut u8, mode: i32, timeout_ms: i32) {
+            if WATCH_RELOAD.load(Ordering::Acquire) {
+                return;
+            }
             if let Some(w) = as_win(handle) {
                 if mode == 1 {
                     w.wait_for_vsync();
@@ -178,6 +287,10 @@ mod imp {
                     w.wait_for_event(timeout_ms);
                 }
             }
+        }
+
+        fn neowin_is_reloading() -> i32 {
+            i32::from(WATCH_RELOAD.load(Ordering::Acquire))
         }
 
         fn neowin_waker_create(handle: *mut u8) -> *mut u8 {
@@ -248,3 +361,17 @@ pub use imp::*;
 pub fn resolve_window_symbol(_name: &str) -> Option<usize> {
     None
 }
+
+#[cfg(not(feature = "window"))]
+pub fn watch_request_reload() {}
+
+#[cfg(not(feature = "window"))]
+pub fn watch_clear_reload() {}
+
+#[cfg(not(feature = "window"))]
+pub fn watch_reload_requested() -> bool {
+    false
+}
+
+#[cfg(not(feature = "window"))]
+pub fn watch_clear_parked() {}

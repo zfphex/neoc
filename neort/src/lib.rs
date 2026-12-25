@@ -53,6 +53,9 @@ extern "C" fn rt_gpu_feature_disabled() -> ! {
 pub extern "C" fn rt_app_run_main(entry: extern "C" fn() -> i32) -> i32 {
     #[cfg(feature = "window")]
     {
+        if neowin::is_offthread_active() {
+            return entry();
+        }
         neowin::run_main(entry)
     }
     #[cfg(not(feature = "window"))]

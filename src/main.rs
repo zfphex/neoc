@@ -2,7 +2,7 @@
 
 use neoc::config::{CompileOptions, CompileProfile, TargetArch};
 use neoc::diag::{format_cli_error, render_diagnostics};
-use neoc::driver::{compile_file, run_compiled_benches, run_compiled_tests};
+use neoc::driver::{CompiledProgram, compile_file, run_compiled_benches, run_compiled_tests};
 use neoc::inspect::{
     BenchBaselineRow, format_audit, format_bench_compare, format_fn_inspect,
     format_layout_inspect, parse_bench_baseline, serialize_bench_baseline,
@@ -19,7 +19,7 @@ use std::path::{Path, PathBuf};
 use std::process;
 use std::time::Instant;
 
-const USAGE: &str = "Usage: neoc [run|build|check|test|bench|asm|inspect|audit|lsp|fmt|help] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|aarch64-neon|x86_64|x86_64-sse|x86_64-avx2|x86_64-avx512] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--load=PATH] [--timings] [--fn=NAME] [--layout=TYPE] [--regs] [--sort=spills|size|stack|checks|insns|set|simd] [--top=N] [-o OUT]";
+const USAGE: &str = "Usage: neoc [run|watch|build|check|test|bench|asm|inspect|audit|lsp|fmt|help] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|aarch64-neon|x86_64|x86_64-sse|x86_64-avx2|x86_64-avx512] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--load=PATH] [--timings] [--fn=NAME] [--layout=TYPE] [--regs] [--sort=spills|size|stack|checks|insns|set|simd] [--top=N] [-o OUT]";
 
 fn resolve_load_lib(path: PathBuf) -> String {
     if path.extension().is_some() {
@@ -52,8 +52,8 @@ fn main() {
     }
 
     let (cmd, mut i) = match args[0].as_str() {
-        c @ ("run" | "build" | "check" | "test" | "bench" | "asm" | "inspect" | "audit" | "lsp"
-        | "fmt") => (c, 1),
+        c @ ("run" | "watch" | "build" | "check" | "test" | "bench" | "asm" | "inspect" | "audit"
+        | "lsp" | "fmt") => (c, 1),
         _ => ("run", 0),
     };
     if cmd == "lsp" {
@@ -408,7 +408,7 @@ fn main() {
         process::exit(1);
     });
 
-    if matches!(cmd, "run" | "test" | "bench") {
+    if matches!(cmd, "run" | "watch" | "test" | "bench") {
         opts.require_externs = true;
         if !load_libs.is_empty() && opts.profile == CompileProfile::Sandbox {
             eprintln!("error: `--load` / `neo.cfg` `load` is forbidden under `--profile=sandbox`");
@@ -420,6 +420,11 @@ fn main() {
                 process::exit(1);
             }
         }
+    }
+
+    if cmd == "watch" {
+        run_watch(path, prog_args, opts);
+        return;
     }
 
     let t_compile = Instant::now();
@@ -1150,5 +1155,211 @@ fn run_fmt_cli(args: &[String]) {
 
     if had_err || (check_only && needs_fmt) {
         process::exit(1);
+    }
+}
+
+struct WatchBuild {
+    prog: CompiledProgram,
+    jit: JitMemory,
+    entry: usize,
+}
+
+struct WatchHost {
+    disp_path: String,
+    initial: Option<WatchBuild>,
+    rx: std::sync::mpsc::Receiver<WatchBuild>,
+}
+
+static WATCH_HOST_PTR: std::sync::atomic::AtomicPtr<WatchHost> =
+    std::sync::atomic::AtomicPtr::new(std::ptr::null_mut());
+
+extern "C" fn watch_app_entry() -> i32 {
+    let host_ptr = WATCH_HOST_PTR.swap(std::ptr::null_mut(), std::sync::atomic::Ordering::AcqRel);
+    if host_ptr.is_null() {
+        return 1;
+    }
+    let mut host = unsafe { Box::from_raw(host_ptr) };
+    let mut pending = host.initial.take();
+
+    loop {
+        while let Ok(newer) = host.rx.try_recv() {
+            pending = Some(newer);
+        }
+        let Some(build) = pending.take() else {
+            match host.rx.recv() {
+                Ok(b) => {
+                    pending = Some(b);
+                    continue;
+                }
+                Err(_) => break,
+            }
+        };
+
+        neort::window::watch_clear_reload();
+        eprintln!(
+            "\x1b[1;32m{:>10}\x1b[0m \x1b[1m{}\x1b[0m",
+            "Running", host.disp_path
+        );
+        let code = {
+            let _crash_guard = build.prog.install_crash_guard(&build.jit);
+            build.jit.call_i32(build.entry)
+        };
+        drop(build);
+
+        if !neort::window::watch_reload_requested() {
+            if code != 0 {
+                eprintln!(
+                    "\x1b[1;33m{:>10}\x1b[0m exited with code {code} (waiting for changes...)",
+                    "Watch"
+                );
+            } else {
+                eprintln!("\x1b[1;36m{:>10}\x1b[0m exited (waiting for changes...)", "Watch");
+            }
+        }
+    }
+
+    neort::window::watch_clear_parked();
+    0
+}
+
+fn watch_snapshot(paths: &[PathBuf]) -> Vec<(PathBuf, Option<(std::time::SystemTime, u64)>)> {
+    let mut out = Vec::with_capacity(paths.len());
+    for p in paths {
+        let meta = fs::metadata(p).ok().map(|m| (m.modified().ok(), m.len()));
+        let stamp = match meta {
+            Some((Some(t), len)) => Some((t, len)),
+            _ => None,
+        };
+        out.push((p.clone(), stamp));
+    }
+    out
+}
+
+fn collect_watch_paths(entry: &Path, prog: &CompiledProgram) -> Vec<PathBuf> {
+    let mut paths = Vec::with_capacity(prog.sources.files().len() + 1);
+    paths.push(entry.to_path_buf());
+    for sf in prog.sources.files() {
+        let p = PathBuf::from(&sf.name);
+        if p.is_file() && !paths.iter().any(|x| x == &p) {
+            paths.push(p);
+        }
+    }
+    paths
+}
+
+fn compile_watch_build(path: &Path, disp_path: &str, opts: CompileOptions) -> Option<WatchBuild> {
+    let t0 = Instant::now();
+    let prog = match compile_file(path, opts) {
+        Ok(p) => {
+            if !p.diags.items().is_empty() {
+                eprint!("{}", render_diagnostics(&p.diags, &p.sources));
+            }
+            p
+        }
+        Err(err) => {
+            eprint!("{}", err.render());
+            return None;
+        }
+    };
+    let ms = t0.elapsed().as_secs_f64() * 1000.0;
+    let Some(entry) = prog.linked.entry_offset else {
+        eprintln!("error: no `fn main` found");
+        return None;
+    };
+    let jit = match JitMemory::from_code(&prog.linked.code) {
+        Ok(j) => j,
+        Err(e) => {
+            eprintln!("jit error: {e}");
+            return None;
+        }
+    };
+    eprintln!(
+        "\x1b[1;32m{:>10}\x1b[0m \x1b[1m{disp_path}\x1b[0m in \x1b[1;36m{ms:.1}ms\x1b[0m",
+        "Compiled"
+    );
+    Some(WatchBuild { prog, jit, entry })
+}
+
+fn run_watch(path: String, prog_args: Vec<String>, opts: CompileOptions) {
+    let entry_path = PathBuf::from(&path);
+    let disp_path = match env::current_dir().ok() {
+        Some(c) => entry_path
+            .strip_prefix(&c)
+            .map(|p| p.to_string_lossy().into_owned())
+            .unwrap_or_else(|_| path.clone()),
+        None => path.clone(),
+    };
+
+    let mut full_args = Vec::with_capacity(1 + prog_args.len());
+    full_args.push(path.clone());
+    full_args.extend(prog_args);
+    neort::file::set_program_args(full_args);
+
+    let initial = compile_watch_build(&entry_path, &disp_path, opts);
+    let use_window_host = if let Some(b) = &initial {
+        b.prog.index.fns.iter().any(|f| f.is_offthread)
+    } else {
+        fs::read_to_string(&entry_path).is_ok_and(|s| s.contains("@offthread"))
+    };
+
+    let mut watched_paths = match &initial {
+        Some(b) => collect_watch_paths(&entry_path, &b.prog),
+        None => vec![entry_path.clone()],
+    };
+    if initial.is_none() {
+        eprintln!(
+            "\x1b[1;36m{:>10}\x1b[0m waiting for changes in {disp_path}...",
+            "Watch"
+        );
+    }
+
+    let (tx, rx) = std::sync::mpsc::channel::<WatchBuild>();
+    let watch_entry = entry_path.clone();
+    let watch_disp = disp_path.clone();
+    std::thread::spawn(move || {
+        let mut snap = watch_snapshot(&watched_paths);
+        loop {
+            std::thread::sleep(std::time::Duration::from_millis(50));
+            let mut changed = false;
+            for (p, old_stamp) in &snap {
+                let cur = fs::metadata(p)
+                    .ok()
+                    .and_then(|m| m.modified().ok().map(|t| (t, m.len())));
+                if cur != *old_stamp {
+                    changed = true;
+                    break;
+                }
+            }
+            if !changed {
+                continue;
+            }
+            // Brief debounce so editors finish atomic write/rename.
+            std::thread::sleep(std::time::Duration::from_millis(20));
+            snap = watch_snapshot(&watched_paths);
+
+            if let Some(build) = compile_watch_build(&watch_entry, &watch_disp, opts) {
+                watched_paths = collect_watch_paths(&watch_entry, &build.prog);
+                snap = watch_snapshot(&watched_paths);
+                if tx.send(build).is_err() {
+                    break;
+                }
+                neort::window::watch_request_reload();
+            }
+        }
+    });
+
+    let host = Box::new(WatchHost {
+        disp_path,
+        initial,
+        rx,
+    });
+    WATCH_HOST_PTR.store(Box::into_raw(host), std::sync::atomic::Ordering::Release);
+
+    if use_window_host {
+        let rc = neort::rt_app_run_main(watch_app_entry);
+        process::exit(rc);
+    } else {
+        let rc = watch_app_entry();
+        process::exit(rc);
     }
 }

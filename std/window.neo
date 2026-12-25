@@ -159,6 +159,7 @@ extern:
     fn neowin_present(handle: Ptr[u8], rects_ptr: Ptr[DamageRect], count: i64)
     fn neowin_mark_presented(handle: Ptr[u8], width: i32, height: i32)
     fn neowin_wait(handle: Ptr[u8], mode: i32, timeout_ms: i32)
+    fn neowin_is_reloading() -> i32
     fn neowin_waker_create(handle: Ptr[u8]) -> Ptr[u8]
     fn neowin_waker_clone(waker: Ptr[u8]) -> Ptr[u8]
     fn neowin_waker_wake(waker: Ptr[u8])
@@ -197,6 +198,10 @@ fn state_i32(win: Window, idx: u64, fallback: i32) -> i32:
 @inline
 fn is_open(win: Window) -> bool:
     return win.state_i32(0, 0) != 0
+
+fn window_is_reloading() -> bool:
+    unsafe:
+        return neowin_is_reloading() != 0
 
 fn poll_events(win: Window):
     unsafe:
