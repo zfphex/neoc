@@ -24,12 +24,6 @@ pub enum RelocKind {
     Arm64RuntimeBranch26,
     /// x86-64 32-bit PC-relative `call` to a runtime entry point (`target_fn` = `RuntimeFn as u32`).
     X86RuntimeRel32,
-    /// AArch64 GOT load pair (`adrp rd, #0; ldr rd, [rd, #0]`) for a runtime data symbol (`target_fn` = `RuntimeData as u32`).
-    Arm64RuntimeDataGot,
-    /// x86-64 RIP-relative GOT/IAT load (`mov rd, [rip + disp32]`) for a runtime data symbol (`target_fn` = `RuntimeData as u32`).
-    X86RuntimeDataGot,
-    /// Absolute 64-bit address patched into a movabs/data slot.
-    Abs64,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -187,6 +181,10 @@ impl CodeBuf {
         Self::default()
     }
 
+    pub fn disable_inspect(&mut self) {
+        self.inspect = None;
+    }
+
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.labels.clear();
@@ -202,6 +200,29 @@ impl CodeBuf {
             ins.cur_ir_inst = u32::MAX;
             ins.cur_spill_slot = u16::MAX;
             ins.last_byte_off = 0;
+        }
+    }
+
+    /// Takes emitted bytes, relocs, and optional asm text while keeping
+    /// `labels`, `fixups`, and `inspect` capacities warm on `self`.
+    pub fn take_emitted(&mut self) -> CodeBuf {
+        self.labels.clear();
+        self.fixups.clear();
+        if let Some(ins) = &mut self.inspect {
+            ins.insns.clear();
+            ins.cur_origin = OriginTag::UserWork;
+            ins.cur_span = Span::DUMMY;
+            ins.cur_ir_inst = u32::MAX;
+            ins.cur_spill_slot = u16::MAX;
+            ins.last_byte_off = 0;
+        }
+        CodeBuf {
+            bytes: std::mem::take(&mut self.bytes),
+            labels: Vec::new(),
+            fixups: Vec::new(),
+            relocs: std::mem::take(&mut self.relocs),
+            asm: self.asm.as_mut().map(std::mem::take),
+            inspect: None,
         }
     }
 
@@ -366,11 +387,6 @@ impl CodeBuf {
     }
 
     #[inline]
-    pub fn emit_u16(&mut self, v: u16) {
-        self.bytes.extend_from_slice(&v.to_le_bytes());
-    }
-
-    #[inline]
     pub fn emit_u32(&mut self, v: u32) {
         self.bytes.extend_from_slice(&v.to_le_bytes());
     }
@@ -476,22 +492,13 @@ pub enum ImportLib {
     Runtime,
 }
 
-/// One external symbol imported via GOT/IAT stub or direct GOT data load in an AOT linked image.
+/// One external symbol imported via GOT/IAT stub in an AOT linked image.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ImportEntry {
     pub name: String,
     pub lib: ImportLib,
-    /// Offset of the generated GOT/IAT jump stub inside `LinkedProgram::code` (unused when `is_data` is true).
+    /// Offset of the generated GOT/IAT jump stub inside `LinkedProgram::code`.
     pub stub_offset: usize,
-    /// True for imported data symbols loaded via `data_got_relocs`.
-    pub is_data: bool,
-}
-
-/// One inline GOT/IAT data-load site inside `LinkedProgram::code` referencing `imports[import_idx]`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct DataGotReloc {
-    pub site_offset: usize,
-    pub import_idx: usize,
 }
 
 /// Source-line mapping entry for DWARF v4 `.debug_line` emission.
@@ -510,7 +517,6 @@ pub struct LinkedProgram {
     pub fn_offsets: Vec<usize>,
     pub entry_offset: Option<usize>,
     pub imports: Vec<ImportEntry>,
-    pub data_got_relocs: Vec<DataGotReloc>,
     pub fn_symbols: Vec<(String, usize)>,
     pub line_entries: Vec<LineEntry>,
     pub source_files: Vec<String>,
@@ -518,14 +524,6 @@ pub struct LinkedProgram {
 
 /// Concatenates per-function compiled machine code buffers + static read-only data
 /// blobs into one flat executable image and patches all relocations in O(N).
-pub fn link_functions(
-    arch: TargetArch,
-    fn_bufs: &[CodeBuf],
-    entry_fn: Option<usize>,
-) -> Result<LinkedProgram, String> {
-    link_functions_with_rodata(arch, fn_bufs, &[], entry_fn)
-}
-
 pub fn link_functions_with_rodata(
     arch: TargetArch,
     fn_bufs: &[CodeBuf],
@@ -535,6 +533,32 @@ pub fn link_functions_with_rodata(
     link_functions_full(arch, fn_bufs, rodata, entry_fn, &[], false)
 }
 
+fn emit_aot_stub(arch: TargetArch, code: &mut Vec<u8>) -> usize {
+    while code.len() & 3 != 0 {
+        code.push(0);
+    }
+    while code.len() & 15 != 0 {
+        match arch {
+            TargetArch::X86_64 => code.push(0x90),
+            TargetArch::AArch64 => code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
+        }
+    }
+    let off = code.len();
+    match arch {
+        TargetArch::AArch64 => {
+            // 12-byte GOT stub: `adrp x16, #0; ldr x16, [x16, #0]; br x16` (patched by emit_macho_64)
+            code.extend_from_slice(&0x9000_0010u32.to_le_bytes()); // adrp x16, #0
+            code.extend_from_slice(&0xF940_0210u32.to_le_bytes()); // ldr x16, [x16, #0]
+            code.extend_from_slice(&0xD61F_0200u32.to_le_bytes()); // br x16
+        }
+        TargetArch::X86_64 => {
+            // 6-byte RIP-relative indirect jump: `jmp qword ptr [rip + disp32]` + 2 nop padding
+            code.extend_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90]);
+        }
+    }
+    off
+}
+
 /// Full linker supporting both JIT images and AOT executables with GOT/IAT stubs
 /// for `RuntimeFn` and `extern:` C-ABI calls (zero system linker required).
 pub fn link_functions_full(
@@ -542,7 +566,7 @@ pub fn link_functions_full(
     fn_bufs: &[CodeBuf],
     rodata: &[Vec<u8>],
     entry_fn: Option<usize>,
-    extern_fn_names: &[Option<String>],
+    extern_fn_names: &[Option<&str>],
     aot: bool,
 ) -> Result<LinkedProgram, String> {
     use rustc_hash::FxHashMap;
@@ -575,72 +599,53 @@ pub fn link_functions_full(
 
     // For AOT linking, append GOT/IAT jump stubs for every referenced runtime or extern symbol.
     let mut imports: Vec<ImportEntry> = Vec::new();
-    let mut data_got_relocs: Vec<DataGotReloc> = Vec::new();
-    let mut import_map: FxHashMap<String, usize> = FxHashMap::default();
-    let mut ensure_import = |name: &str, lib: ImportLib, is_data: bool, code: &mut Vec<u8>| -> usize {
-        if let Some(&idx) = import_map.get(name) {
-            return imports[idx].stub_offset;
-        }
-        let stub_offset = if is_data {
-            0
-        } else {
-            while code.len() & 3 != 0 {
-                code.push(0);
-            }
-            while code.len() & 15 != 0 {
-                match arch {
-                    TargetArch::X86_64 => code.push(0x90),
-                    TargetArch::AArch64 => code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
-                }
-            }
-            let off = code.len();
-            match arch {
-                TargetArch::AArch64 => {
-                    // 12-byte GOT stub: `adrp x16, #0; ldr x16, [x16, #0]; br x16` (patched by emit_macho_64)
-                    code.extend_from_slice(&0x9000_0010u32.to_le_bytes()); // adrp x16, #0
-                    code.extend_from_slice(&0xF940_0210u32.to_le_bytes()); // ldr x16, [x16, #0]
-                    code.extend_from_slice(&0xD61F_0200u32.to_le_bytes()); // br x16
-                }
-                TargetArch::X86_64 => {
-                    // 6-byte RIP-relative indirect jump: `jmp qword ptr [rip + disp32]` + 2 nop padding
-                    code.extend_from_slice(&[0xFF, 0x25, 0x00, 0x00, 0x00, 0x00, 0x90, 0x90]);
-                }
-            }
-            off
-        };
-        let idx = imports.len();
-        imports.push(ImportEntry {
-            name: name.to_string(),
-            lib,
-            stub_offset,
-            is_data,
-        });
-        import_map.insert(name.to_string(), idx);
-        stub_offset
-    };
-
+    let mut rt_stubs = [usize::MAX; crate::runtime::RuntimeFn::ALL.len()];
     if aot {
-        // Pre-allocate stubs for any referenced extern functions, runtime functions, and runtime data symbols.
+        let mut ext_stubs: FxHashMap<&str, usize> = FxHashMap::default();
         for buf in fn_bufs {
             for &rel in buf.relocs() {
                 match rel.kind {
                     RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => {
-                        let rt = crate::runtime::RuntimeFn::from_u16(rel.target_fn as u16)
+                        let rt = u16::try_from(rel.target_fn)
+                            .ok()
+                            .and_then(crate::runtime::RuntimeFn::from_u16)
                             .ok_or_else(|| format!("invalid runtime fn id #{}", rel.target_fn))?;
-                        ensure_import(rt.symbol_name(), ImportLib::Runtime, false, &mut code);
-                    }
-                    RelocKind::Arm64RuntimeDataGot | RelocKind::X86RuntimeDataGot => {
-                        let rd = crate::runtime::RuntimeData::from_u16(rel.target_fn as u16)
-                            .ok_or_else(|| format!("invalid runtime data id #{}", rel.target_fn))?;
-                        ensure_import(rd.symbol_name(), ImportLib::Runtime, true, &mut code);
+                        let slot = &mut rt_stubs[rel.target_fn as usize];
+                        if *slot == usize::MAX {
+                            let sym = rt.symbol_name();
+                            let off = if let Some(&existing) = ext_stubs.get(sym) {
+                                existing
+                            } else {
+                                let stub_off = emit_aot_stub(arch, &mut code);
+                                imports.push(ImportEntry {
+                                    name: sym.to_string(),
+                                    lib: ImportLib::Runtime,
+                                    stub_offset: stub_off,
+                                });
+                                ext_stubs.insert(sym, stub_off);
+                                stub_off
+                            };
+                            *slot = off;
+                        }
                     }
                     RelocKind::Arm64Branch26
                     | RelocKind::X86Rel32
                     | RelocKind::Arm64FnAdr
                     | RelocKind::X86FnRipRel32 => {
                         if let Some(Some(ext_name)) = extern_fn_names.get(rel.target_fn as usize) {
-                            let lib = classify_import_lib(ext_name);
-                            let stub_off = ensure_import(ext_name, lib, false, &mut code);
+                            let sym = *ext_name;
+                            let stub_off = if let Some(&existing) = ext_stubs.get(sym) {
+                                existing
+                            } else {
+                                let off = emit_aot_stub(arch, &mut code);
+                                imports.push(ImportEntry {
+                                    name: sym.to_string(),
+                                    lib: classify_import_lib(sym),
+                                    stub_offset: off,
+                                });
+                                ext_stubs.insert(sym, off);
+                                off
+                            };
                             fn_offsets[rel.target_fn as usize] = stub_off;
                         }
                     }
@@ -654,80 +659,25 @@ pub fn link_functions_full(
         let base = fn_offsets[fi];
         for &rel in buf.relocs() {
             let site = base + rel.offset as usize;
-            match rel.kind {
-                RelocKind::X86Rel32 => {
-                    let target = *fn_offsets
+            let target = match rel.kind {
+                RelocKind::X86Rel32
+                | RelocKind::Arm64Branch26
+                | RelocKind::Arm64FnAdr
+                | RelocKind::X86FnRipRel32 => *fn_offsets
+                    .get(rel.target_fn as usize)
+                    .ok_or_else(|| format!("relocation to invalid fn #{}", rel.target_fn))?,
+                RelocKind::X86RuntimeRel32 | RelocKind::Arm64RuntimeBranch26 => {
+                    let off = *rt_stubs
                         .get(rel.target_fn as usize)
-                        .ok_or_else(|| format!("relocation to invalid fn #{}", rel.target_fn))?;
-                    let delta = (target as i64) - (site as i64 + 4);
-                    let disp = i32::try_from(delta)
-                        .map_err(|_| format!("x86_64 reloc overflow: {delta}"))?;
-                    code[site..site + 4].copy_from_slice(&disp.to_le_bytes());
-                }
-                RelocKind::X86RuntimeRel32 => {
-                    let rt = crate::runtime::RuntimeFn::from_u16(rel.target_fn as u16)
+                        .filter(|&&v| v != usize::MAX)
                         .ok_or_else(|| format!("invalid runtime fn id #{}", rel.target_fn))?;
-                    let target = imports[import_map[rt.symbol_name()]].stub_offset;
-                    let delta = (target as i64) - (site as i64 + 4);
-                    let disp = i32::try_from(delta)
-                        .map_err(|_| format!("x86_64 runtime reloc overflow: {delta}"))?;
-                    code[site..site + 4].copy_from_slice(&disp.to_le_bytes());
+                    off
                 }
-                RelocKind::Arm64Branch26 => {
-                    let target = *fn_offsets
-                        .get(rel.target_fn as usize)
-                        .ok_or_else(|| format!("relocation to invalid fn #{}", rel.target_fn))?;
-                    patch_arm64_b26(&mut code, site, target)?;
-                }
-                RelocKind::Arm64RuntimeBranch26 => {
-                    let rt = crate::runtime::RuntimeFn::from_u16(rel.target_fn as u16)
-                        .ok_or_else(|| format!("invalid runtime fn id #{}", rel.target_fn))?;
-                    let target = imports[import_map[rt.symbol_name()]].stub_offset;
-                    patch_arm64_b26(&mut code, site, target)?;
-                }
-                RelocKind::Arm64DataAdr => {
-                    let target = *data_offsets
-                        .get(rel.target_fn as usize)
-                        .ok_or_else(|| format!("relocation to invalid data #{}", rel.target_fn))?;
-                    patch_arm64_adrp_add(&mut code[site..site + 8], site, target)?;
-                }
-                RelocKind::Arm64FnAdr => {
-                    let target = *fn_offsets
-                        .get(rel.target_fn as usize)
-                        .ok_or_else(|| format!("relocation to invalid fn #{}", rel.target_fn))?;
-                    patch_arm64_adrp_add(&mut code[site..site + 8], site, target)?;
-                }
-                RelocKind::X86DataRipRel32 => {
-                    let target = *data_offsets
-                        .get(rel.target_fn as usize)
-                        .ok_or_else(|| format!("relocation to invalid data #{}", rel.target_fn))?;
-                    let delta = (target as i64) - (site as i64 + 4);
-                    let disp = i32::try_from(delta)
-                        .map_err(|_| format!("x86_64 data rip-rel overflow: {delta}"))?;
-                    code[site..site + 4].copy_from_slice(&disp.to_le_bytes());
-                }
-                RelocKind::X86FnRipRel32 => {
-                    let target = *fn_offsets
-                        .get(rel.target_fn as usize)
-                        .ok_or_else(|| format!("relocation to invalid fn #{}", rel.target_fn))?;
-                    let delta = (target as i64) - (site as i64 + 4);
-                    let disp = i32::try_from(delta)
-                        .map_err(|_| format!("x86_64 fn rip-rel overflow: {delta}"))?;
-                    code[site..site + 4].copy_from_slice(&disp.to_le_bytes());
-                }
-                RelocKind::Arm64RuntimeDataGot | RelocKind::X86RuntimeDataGot => {
-                    let rd = crate::runtime::RuntimeData::from_u16(rel.target_fn as u16)
-                        .ok_or_else(|| format!("invalid runtime data id #{}", rel.target_fn))?;
-                    let import_idx = import_map[rd.symbol_name()];
-                    data_got_relocs.push(DataGotReloc {
-                        site_offset: site,
-                        import_idx,
-                    });
-                }
-                RelocKind::Abs64 => {
-                    return Err("Abs64 relocation requires runtime base address".into());
-                }
-            }
+                RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => *data_offsets
+                    .get(rel.target_fn as usize)
+                    .ok_or_else(|| format!("relocation to invalid data #{}", rel.target_fn))?,
+            };
+            patch_reloc(&mut code, site, site, target, rel.kind)?;
         }
     }
 
@@ -738,7 +688,6 @@ pub fn link_functions_full(
         fn_offsets,
         entry_offset,
         imports,
-        data_got_relocs,
         fn_symbols: Vec::new(),
         line_entries: Vec::new(),
         source_files: Vec::new(),
@@ -756,19 +705,42 @@ fn classify_import_lib(sym: &str) -> ImportLib {
     }
 }
 
-fn patch_arm64_b26(code: &mut [u8], site: usize, target: usize) -> Result<(), String> {
-    let delta = (target as i64) - (site as i64);
-    if delta & 3 != 0 {
-        return Err(format!("aarch64 branch reloc unaligned: {delta}"));
+fn patch_reloc(
+    buf: &mut [u8],
+    buf_off: usize,
+    site_addr: usize,
+    target_addr: usize,
+    kind: RelocKind,
+) -> Result<(), String> {
+    match kind {
+        RelocKind::X86Rel32
+        | RelocKind::X86RuntimeRel32
+        | RelocKind::X86DataRipRel32
+        | RelocKind::X86FnRipRel32 => {
+            let delta = (target_addr as i64) - (site_addr as i64 + 4);
+            let disp = i32::try_from(delta)
+                .map_err(|_| format!("x86_64 rel32 overflow: {delta}"))?;
+            buf[buf_off..buf_off + 4].copy_from_slice(&disp.to_le_bytes());
+            Ok(())
+        }
+        RelocKind::Arm64Branch26 | RelocKind::Arm64RuntimeBranch26 => {
+            let delta = (target_addr as i64) - (site_addr as i64);
+            if delta & 3 != 0 {
+                return Err(format!("aarch64 branch reloc unaligned: {delta}"));
+            }
+            let imm26 = delta >> 2;
+            if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
+                return Err(format!("aarch64 branch reloc out of range: {delta}"));
+            }
+            let mut inst = u32::from_le_bytes(buf[buf_off..buf_off + 4].try_into().unwrap());
+            inst = (inst & !0x03FF_FFFF) | ((imm26 as u32) & 0x03FF_FFFF);
+            buf[buf_off..buf_off + 4].copy_from_slice(&inst.to_le_bytes());
+            Ok(())
+        }
+        RelocKind::Arm64DataAdr | RelocKind::Arm64FnAdr => {
+            patch_arm64_adrp_add(&mut buf[buf_off..buf_off + 8], site_addr, target_addr)
+        }
     }
-    let imm26 = delta >> 2;
-    if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
-        return Err(format!("aarch64 branch reloc out of range: {delta}"));
-    }
-    let mut inst = u32::from_le_bytes(code[site..site + 4].try_into().unwrap());
-    inst = (inst & !0x03FF_FFFF) | ((imm26 as u32) & 0x03FF_FFFF);
-    code[site..site + 4].copy_from_slice(&inst.to_le_bytes());
-    Ok(())
 }
 
 /// Patch an 8-byte AArch64 `adrp rd, #0; add rd, rd, #0` pair at `site`
@@ -914,6 +886,85 @@ pub mod jit {
     #[cfg(windows)]
     const FILE_MAP_READ: u32 = 0x0004;
 
+    unsafe fn alloc_jit_mem(cap: usize) -> Result<*mut u8, String> {
+        #[cfg(target_os = "macos")]
+        let ptr = unsafe {
+            mmap(
+                ptr::null_mut(),
+                cap,
+                PROT_READ | PROT_WRITE | PROT_EXEC,
+                MAP_PRIVATE | MAP_ANON | MAP_JIT,
+                -1,
+                0,
+            )
+        };
+        #[cfg(all(unix, not(target_os = "macos")))]
+        let ptr = unsafe {
+            mmap(
+                ptr::null_mut(),
+                cap,
+                PROT_READ | PROT_WRITE,
+                MAP_PRIVATE | MAP_ANON,
+                -1,
+                0,
+            )
+        };
+        #[cfg(windows)]
+        let ptr =
+            unsafe { VirtualAlloc(ptr::null_mut(), cap, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
+
+        #[cfg(unix)]
+        if ptr.is_null() || ptr == MAP_FAILED {
+            return Err("mmap failed for JIT memory".into());
+        }
+        #[cfg(windows)]
+        if ptr.is_null() {
+            return Err("VirtualAlloc failed for JIT memory".into());
+        }
+        Ok(ptr)
+    }
+
+    unsafe fn protect_jit_mem(
+        ptr: *mut u8,
+        cap: usize,
+        code_len: usize,
+        #[allow(unused_variables)] flush_macos: bool,
+    ) -> Result<(), String> {
+        #[cfg(target_os = "macos")]
+        if flush_macos {
+            unsafe {
+                pthread_jit_write_protect_np(1);
+                sys_icache_invalidate(ptr, code_len);
+            }
+        }
+        #[cfg(all(unix, not(target_os = "macos")))]
+        if unsafe { mprotect(ptr, cap, PROT_READ | PROT_EXEC) } != 0 {
+            return Err("mprotect RX failed for JIT memory".into());
+        }
+        #[cfg(windows)]
+        unsafe {
+            let mut old_prot = 0u32;
+            if VirtualProtect(ptr, cap, PAGE_EXECUTE_READ, &mut old_prot) == 0 {
+                return Err("VirtualProtect RX failed for JIT memory".into());
+            }
+            FlushInstructionCache(GetCurrentProcess(), ptr, code_len);
+        }
+        let _ = (ptr, cap, code_len);
+        Ok(())
+    }
+
+    unsafe fn free_jit_mem(ptr: *mut u8, cap: usize) {
+        #[cfg(unix)]
+        unsafe {
+            munmap(ptr, cap);
+        }
+        #[cfg(windows)]
+        unsafe {
+            let _ = cap;
+            VirtualFree(ptr, 0, MEM_RELEASE);
+        }
+    }
+
     /// Owns an executable JIT memory region and unmaps it cleanly on drop.
     pub struct JitMemory {
         ptr: *mut u8,
@@ -930,75 +981,16 @@ pub mod jit {
         pub fn from_code(code: &[u8]) -> Result<Self, String> {
             let page = 16384usize;
             let cap = code.len().max(1).div_ceil(page) * page;
-
-            #[cfg(target_os = "macos")]
-            let ptr = unsafe {
-                mmap(
-                    ptr::null_mut(),
-                    cap,
-                    PROT_READ | PROT_WRITE | PROT_EXEC,
-                    MAP_PRIVATE | MAP_ANON | MAP_JIT,
-                    -1,
-                    0,
-                )
-            };
-
-            #[cfg(all(unix, not(target_os = "macos")))]
-            let ptr = unsafe {
-                mmap(
-                    ptr::null_mut(),
-                    cap,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANON,
-                    -1,
-                    0,
-                )
-            };
-
-            #[cfg(windows)]
-            let ptr =
-                unsafe { VirtualAlloc(ptr::null_mut(), cap, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
-
-            #[cfg(unix)]
-            if ptr.is_null() || ptr == MAP_FAILED {
-                return Err("mmap failed for JIT memory".into());
-            }
-            #[cfg(windows)]
-            if ptr.is_null() {
-                return Err("VirtualAlloc failed for JIT memory".into());
-            }
-
+            let ptr = unsafe { alloc_jit_mem(cap)? };
             unsafe {
                 #[cfg(target_os = "macos")]
                 pthread_jit_write_protect_np(0);
-
                 ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
-
-                #[cfg(target_os = "macos")]
-                {
-                    pthread_jit_write_protect_np(1);
-                    sys_icache_invalidate(ptr, code.len());
-                }
-
-                #[cfg(all(unix, not(target_os = "macos")))]
-                {
-                    if mprotect(ptr, cap, PROT_READ | PROT_EXEC) != 0 {
-                        munmap(ptr, cap);
-                        return Err("mprotect RX failed for JIT memory".into());
-                    }
-                }
-
-                #[cfg(windows)]
-                {
-                    let mut old_prot = 0u32;
-                    if VirtualProtect(ptr, cap, PAGE_EXECUTE_READ, &mut old_prot) == 0 {
-                        VirtualFree(ptr, 0, MEM_RELEASE);
-                        return Err("VirtualProtect RX failed for JIT memory".into());
-                    }
-                    FlushInstructionCache(GetCurrentProcess(), ptr, code.len());
+                if let Err(e) = protect_jit_mem(ptr, cap, code.len(), true) {
+                    free_jit_mem(ptr, cap);
+                    return Err(e);
                 }
             }
-
             Ok(Self {
                 ptr,
                 cap,
@@ -1017,7 +1009,6 @@ pub mod jit {
             use super::RelocKind;
             use crate::config::TargetArch;
 
-            // Compute exact layout & offsets first.
             let mut chunk_bases = Vec::with_capacity(chunks.len());
             let mut data_base_indices = Vec::with_capacity(chunks.len());
             let mut fn_offsets = vec![0usize; num_fns];
@@ -1045,41 +1036,7 @@ pub mod jit {
             let total_len = cursor;
             let page = 16384usize;
             let cap = total_len.max(1).div_ceil(page) * page;
-
-            #[cfg(target_os = "macos")]
-            let ptr = unsafe {
-                mmap(
-                    ptr::null_mut(),
-                    cap,
-                    PROT_READ | PROT_WRITE | PROT_EXEC,
-                    MAP_PRIVATE | MAP_ANON | MAP_JIT,
-                    -1,
-                    0,
-                )
-            };
-            #[cfg(all(unix, not(target_os = "macos")))]
-            let ptr = unsafe {
-                mmap(
-                    ptr::null_mut(),
-                    cap,
-                    PROT_READ | PROT_WRITE,
-                    MAP_PRIVATE | MAP_ANON,
-                    -1,
-                    0,
-                )
-            };
-            #[cfg(windows)]
-            let ptr =
-                unsafe { VirtualAlloc(ptr::null_mut(), cap, MEM_COMMIT_RESERVE, PAGE_READWRITE) };
-
-            #[cfg(unix)]
-            if ptr.is_null() || ptr == MAP_FAILED {
-                return Err("mmap failed for JIT memory".into());
-            }
-            #[cfg(windows)]
-            if ptr.is_null() {
-                return Err("VirtualAlloc failed for JIT memory".into());
-            }
+            let ptr = unsafe { alloc_jit_mem(cap)? };
 
             let copy_and_patch_chunk = |chunk_slice: &mut [u8],
                                         base: usize,
@@ -1109,79 +1066,25 @@ pub mod jit {
                         }
                     }
                 }
-                let resolve_fn = |target_id: u32| -> usize {
-                    if (target_id & super::WORKER_THUNK_TAG) != 0 {
-                        base + c.thunk_offsets[(target_id & !super::WORKER_THUNK_TAG) as usize]
-                    } else {
-                        fn_offsets[target_id as usize]
-                    }
-                };
                 for &(site_local, target_id, kind) in &c.relocs {
-                    let site = base + site_local;
-                    match kind {
-                        RelocKind::X86Rel32 => {
-                            let target = resolve_fn(target_id);
-                            let delta = (target as i64) - (site as i64 + 4);
-                            let Ok(disp) = i32::try_from(delta) else {
-                                return Err(format!("x86 rel32 overflow: {delta}"));
-                            };
-                            chunk_slice[site_local..site_local + 4]
-                                .copy_from_slice(&disp.to_le_bytes());
-                        }
-                        RelocKind::Arm64Branch26 => {
-                            let target = resolve_fn(target_id);
-                            let delta = (target as i64) - (site as i64);
-                            let imm26 = delta >> 2;
-                            if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
-                                return Err(format!("arm64 branch reloc out of range: {delta}"));
+                    let target = match kind {
+                        RelocKind::X86Rel32
+                        | RelocKind::Arm64Branch26
+                        | RelocKind::Arm64FnAdr
+                        | RelocKind::X86FnRipRel32 => {
+                            if (target_id & super::WORKER_THUNK_TAG) != 0 {
+                                base + c.thunk_offsets
+                                    [(target_id & !super::WORKER_THUNK_TAG) as usize]
+                            } else {
+                                fn_offsets[target_id as usize]
                             }
-                            let mut inst = u32::from_le_bytes(
-                                chunk_slice[site_local..site_local + 4].try_into().unwrap(),
-                            );
-                            inst = (inst & !0x03FF_FFFF) | ((imm26 as u32) & 0x03FF_FFFF);
-                            chunk_slice[site_local..site_local + 4]
-                                .copy_from_slice(&inst.to_le_bytes());
                         }
-                        RelocKind::Arm64DataAdr => {
-                            let target = data_offsets[(data_base_idx + target_id) as usize];
-                            super::patch_arm64_adrp_add(
-                                &mut chunk_slice[site_local..site_local + 8],
-                                site,
-                                target,
-                            )?;
+                        RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => {
+                            data_offsets[(data_base_idx + target_id) as usize]
                         }
-                        RelocKind::X86DataRipRel32 => {
-                            let target = data_offsets[(data_base_idx + target_id) as usize];
-                            let delta = (target as i64) - (site as i64 + 4);
-                            let Ok(disp) = i32::try_from(delta) else {
-                                return Err(format!("x86 rip-rel overflow: {delta}"));
-                            };
-                            chunk_slice[site_local..site_local + 4]
-                                .copy_from_slice(&disp.to_le_bytes());
-                        }
-                        RelocKind::Arm64FnAdr => {
-                            let target = resolve_fn(target_id);
-                            super::patch_arm64_adrp_add(
-                                &mut chunk_slice[site_local..site_local + 8],
-                                site,
-                                target,
-                            )?;
-                        }
-                        RelocKind::X86FnRipRel32 => {
-                            let target = resolve_fn(target_id);
-                            let delta = (target as i64) - (site as i64 + 4);
-                            let Ok(disp) = i32::try_from(delta) else {
-                                return Err(format!("x86 fn rip-rel overflow: {delta}"));
-                            };
-                            chunk_slice[site_local..site_local + 4]
-                                .copy_from_slice(&disp.to_le_bytes());
-                        }
-                        RelocKind::Arm64RuntimeBranch26
-                        | RelocKind::X86RuntimeRel32
-                        | RelocKind::Arm64RuntimeDataGot
-                        | RelocKind::X86RuntimeDataGot
-                        | RelocKind::Abs64 => {}
-                    }
+                        RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => continue,
+                    };
+                    super::patch_reloc(chunk_slice, site_local, base + site_local, target, kind)?;
                 }
                 Ok(())
             };
@@ -1190,9 +1093,9 @@ pub mod jit {
                 let out = std::slice::from_raw_parts_mut(ptr, total_len);
                 let (code_out, data_out) = out.split_at_mut(code_end);
                 let mut err: Option<String> = None;
+                let parallel = chunks.len() > 1 && total_len >= 256 * 1024;
 
-                if chunks.len() > 1 && total_len >= 256 * 1024 {
-                    // Split `code_out` into disjoint per-chunk slices and copy + patch + flush in parallel.
+                if parallel {
                     let mut slices: Vec<&mut [u8]> = Vec::with_capacity(chunks.len());
                     let mut rem = code_out;
                     for ci in 0..chunks.len() {
@@ -1295,28 +1198,15 @@ pub mod jit {
                             di += 1;
                         }
                     }
+                }
+                if err.is_none() {
+                    if let Err(e) = protect_jit_mem(ptr, cap, total_len, !parallel) {
+                        err = Some(e);
+                    }
+                } else if !parallel {
                     #[cfg(target_os = "macos")]
-                    {
-                        pthread_jit_write_protect_np(1);
-                        sys_icache_invalidate(ptr, total_len);
-                    }
+                    pthread_jit_write_protect_np(1);
                 }
-                #[cfg(all(unix, not(target_os = "macos")))]
-                {
-                    if mprotect(ptr, cap, PROT_READ | PROT_EXEC) != 0 {
-                        err = Some("mprotect RX failed for JIT memory".into());
-                    }
-                }
-                #[cfg(windows)]
-                {
-                    let mut old_prot = 0u32;
-                    if VirtualProtect(ptr, cap, PAGE_EXECUTE_READ, &mut old_prot) == 0 {
-                        err = Some("VirtualProtect RX failed for JIT memory".into());
-                    } else {
-                        FlushInstructionCache(GetCurrentProcess(), ptr, total_len);
-                    }
-                }
-
                 match err {
                     Some(e) => Err(e),
                     None => Ok(()),
@@ -1324,14 +1214,7 @@ pub mod jit {
             };
 
             if let Err(e) = patch_result {
-                #[cfg(unix)]
-                unsafe {
-                    munmap(ptr, cap);
-                }
-                #[cfg(windows)]
-                unsafe {
-                    VirtualFree(ptr, 0, MEM_RELEASE);
-                }
+                unsafe { free_jit_mem(ptr, cap) };
                 return Err(e);
             }
 
@@ -1994,14 +1877,7 @@ pub mod jit {
 
     impl Drop for JitMemory {
         fn drop(&mut self) {
-            #[cfg(unix)]
-            unsafe {
-                munmap(self.ptr, self.cap);
-            }
-            #[cfg(windows)]
-            unsafe {
-                VirtualFree(self.ptr, 0, MEM_RELEASE);
-            }
+            unsafe { free_jit_mem(self.ptr, self.cap) };
         }
     }
 
@@ -2208,62 +2084,25 @@ pub fn link_worker_chunks(
     let mut data_base_idx = 0u32;
     for (ci, c) in chunks.iter().enumerate() {
         let base = chunk_bases[ci];
-        let resolve_fn = |target_id: u32| -> usize {
-            if (target_id & WORKER_THUNK_TAG) != 0 {
-                base + c.thunk_offsets[(target_id & !WORKER_THUNK_TAG) as usize]
-            } else {
-                fn_offsets[target_id as usize]
-            }
-        };
         for &(site_local, target_id, kind) in &c.relocs {
             let site = base + site_local;
-            match kind {
-                RelocKind::X86Rel32 => {
-                    let target = resolve_fn(target_id);
-                    let delta = (target as i64) - (site as i64 + 4);
-                    let disp =
-                        i32::try_from(delta).map_err(|_| format!("x86 rel32 overflow: {delta}"))?;
-                    code[site..site + 4].copy_from_slice(&disp.to_le_bytes());
-                }
-                RelocKind::Arm64Branch26 => {
-                    let target = resolve_fn(target_id);
-                    let delta = (target as i64) - (site as i64);
-                    let imm26 = delta >> 2;
-                    if !(-(1 << 25)..(1 << 25)).contains(&imm26) {
-                        return Err(format!("arm64 branch reloc out of range: {delta}"));
+            let target = match kind {
+                RelocKind::X86Rel32
+                | RelocKind::Arm64Branch26
+                | RelocKind::Arm64FnAdr
+                | RelocKind::X86FnRipRel32 => {
+                    if (target_id & WORKER_THUNK_TAG) != 0 {
+                        base + c.thunk_offsets[(target_id & !WORKER_THUNK_TAG) as usize]
+                    } else {
+                        fn_offsets[target_id as usize]
                     }
-                    let mut inst = u32::from_le_bytes(code[site..site + 4].try_into().unwrap());
-                    inst = (inst & !0x03FF_FFFF) | ((imm26 as u32) & 0x03FF_FFFF);
-                    code[site..site + 4].copy_from_slice(&inst.to_le_bytes());
                 }
-                RelocKind::Arm64DataAdr => {
-                    let target = data_offsets[(data_base_idx + target_id) as usize];
-                    patch_arm64_adrp_add(&mut code[site..site + 8], site, target)?;
+                RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => {
+                    data_offsets[(data_base_idx + target_id) as usize]
                 }
-                RelocKind::X86DataRipRel32 => {
-                    let target = data_offsets[(data_base_idx + target_id) as usize];
-                    let delta = (target as i64) - (site as i64 + 4);
-                    let disp = i32::try_from(delta)
-                        .map_err(|_| format!("x86 rip-rel overflow: {delta}"))?;
-                    code[site..site + 4].copy_from_slice(&disp.to_le_bytes());
-                }
-                RelocKind::Arm64FnAdr => {
-                    let target = resolve_fn(target_id);
-                    patch_arm64_adrp_add(&mut code[site..site + 8], site, target)?;
-                }
-                RelocKind::X86FnRipRel32 => {
-                    let target = resolve_fn(target_id);
-                    let delta = (target as i64) - (site as i64 + 4);
-                    let disp = i32::try_from(delta)
-                        .map_err(|_| format!("x86 fn rip-rel overflow: {delta}"))?;
-                    code[site..site + 4].copy_from_slice(&disp.to_le_bytes());
-                }
-                RelocKind::Arm64RuntimeBranch26
-                | RelocKind::X86RuntimeRel32
-                | RelocKind::Arm64RuntimeDataGot
-                | RelocKind::X86RuntimeDataGot
-                | RelocKind::Abs64 => {}
-            }
+                RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => continue,
+            };
+            patch_reloc(&mut code, site, site, target, kind)?;
         }
         data_base_idx += c.rodata.len() as u32;
     }
@@ -2275,7 +2114,6 @@ pub fn link_worker_chunks(
         fn_offsets,
         entry_offset,
         imports: Vec::new(),
-        data_got_relocs: Vec::new(),
         fn_symbols: Vec::new(),
         line_entries: Vec::new(),
         source_files: Vec::new(),
@@ -2306,16 +2144,17 @@ fn sha256(data: &[u8]) -> [u8; 32] {
         0x5be0cd19,
     ];
 
+    let chunks = data.chunks_exact(64);
+    let rem = chunks.remainder();
+    let mut tail = [0u8; 128];
+    tail[..rem.len()].copy_from_slice(rem);
+    tail[rem.len()] = 0x80;
+    let tail_len = if rem.len() < 56 { 64 } else { 128 };
     let bit_len = (data.len() as u64) * 8;
-    let total_len = ((data.len() + 9 + 63) / 64) * 64;
-    let mut padded = Vec::with_capacity(total_len);
-    padded.extend_from_slice(data);
-    padded.push(0x80);
-    padded.resize(total_len - 8, 0);
-    padded.extend_from_slice(&bit_len.to_be_bytes());
+    tail[tail_len - 8..tail_len].copy_from_slice(&bit_len.to_be_bytes());
 
     let mut w = [0u32; 64];
-    for chunk in padded.chunks_exact(64) {
+    for chunk in chunks.chain(tail[..tail_len].chunks_exact(64)) {
         for i in 0..16 {
             w[i] = u32::from_be_bytes(chunk[i * 4..i * 4 + 4].try_into().unwrap());
         }
@@ -2500,6 +2339,142 @@ pub fn emit_dwarf_line_table(prog: &LinkedProgram, text_base_vmaddr: u64) -> Vec
     out
 }
 
+fn push_macho_header(
+    out: &mut Vec<u8>,
+    arch: TargetArch,
+    filetype: u32,
+    ncmds: u32,
+    sizeofcmds: u32,
+    flags: u32,
+) {
+    let (cputype, cpusubtype): (u32, u32) = match arch {
+        TargetArch::AArch64 => (0x0100_000C, 0), // CPU_TYPE_ARM64
+        TargetArch::X86_64 => (0x0100_0007, 3),  // CPU_TYPE_X86_64
+    };
+    out.extend_from_slice(&0xFEED_FACFu32.to_le_bytes()); // MH_MAGIC_64
+    out.extend_from_slice(&cputype.to_le_bytes());
+    out.extend_from_slice(&cpusubtype.to_le_bytes());
+    out.extend_from_slice(&filetype.to_le_bytes());
+    out.extend_from_slice(&ncmds.to_le_bytes());
+    out.extend_from_slice(&sizeofcmds.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes());
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_macho_segment(
+    out: &mut Vec<u8>,
+    name: &str,
+    vmaddr: u64,
+    vmsize: u64,
+    fileoff: u64,
+    filesize: u64,
+    maxprot: u32,
+    initprot: u32,
+    nsects: u32,
+) {
+    let cmdsize = 72 + nsects * 80;
+    out.extend_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
+    out.extend_from_slice(&cmdsize.to_le_bytes());
+    let mut sn = [0u8; 16];
+    let b = name.as_bytes();
+    sn[..b.len().min(16)].copy_from_slice(&b[..b.len().min(16)]);
+    out.extend_from_slice(&sn);
+    out.extend_from_slice(&vmaddr.to_le_bytes());
+    out.extend_from_slice(&vmsize.to_le_bytes());
+    out.extend_from_slice(&fileoff.to_le_bytes());
+    out.extend_from_slice(&filesize.to_le_bytes());
+    out.extend_from_slice(&maxprot.to_le_bytes());
+    out.extend_from_slice(&initprot.to_le_bytes());
+    out.extend_from_slice(&nsects.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // flags
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_macho_section(
+    out: &mut Vec<u8>,
+    sect: &str,
+    seg: &str,
+    addr: u64,
+    size: u64,
+    offset: u32,
+    align: u32,
+    reloff: u32,
+    nreloc: u32,
+    flags: u32,
+) {
+    let mut sname = [0u8; 16];
+    sname[..sect.len().min(16)].copy_from_slice(&sect.as_bytes()[..sect.len().min(16)]);
+    let mut gname = [0u8; 16];
+    gname[..seg.len().min(16)].copy_from_slice(&seg.as_bytes()[..seg.len().min(16)]);
+    out.extend_from_slice(&sname);
+    out.extend_from_slice(&gname);
+    out.extend_from_slice(&addr.to_le_bytes());
+    out.extend_from_slice(&size.to_le_bytes());
+    out.extend_from_slice(&offset.to_le_bytes());
+    out.extend_from_slice(&align.to_le_bytes());
+    out.extend_from_slice(&reloff.to_le_bytes());
+    out.extend_from_slice(&nreloc.to_le_bytes());
+    out.extend_from_slice(&flags.to_le_bytes());
+    out.extend_from_slice(&[0u8; 12]); // reserved1..3
+}
+
+fn push_macho_sym(
+    nlist: &mut Vec<u8>,
+    strtab: &mut Vec<u8>,
+    sym_count: &mut u32,
+    name: &str,
+    n_type: u8,
+    n_sect: u8,
+    n_value: u64,
+) -> u32 {
+    let idx = *sym_count;
+    let strx = strtab.len() as u32;
+    strtab.push(b'_');
+    strtab.extend_from_slice(name.as_bytes());
+    strtab.push(0);
+    nlist.extend_from_slice(&strx.to_le_bytes()); // n_strx
+    nlist.push(n_type);
+    nlist.push(n_sect);
+    nlist.extend_from_slice(&0u16.to_le_bytes()); // n_desc
+    nlist.extend_from_slice(&n_value.to_le_bytes());
+    *sym_count += 1;
+    idx
+}
+
+fn push_macho_build_version(out: &mut Vec<u8>, minos: u32, sdk: u32) {
+    out.extend_from_slice(&0x32u32.to_le_bytes()); // LC_BUILD_VERSION
+    out.extend_from_slice(&24u32.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // PLATFORM_MACOS
+    out.extend_from_slice(&minos.to_le_bytes());
+    out.extend_from_slice(&sdk.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // ntools
+}
+
+fn push_macho_symtab(out: &mut Vec<u8>, symoff: u32, nsyms: u32, stroff: u32, strsize: u32) {
+    out.extend_from_slice(&0x02u32.to_le_bytes()); // LC_SYMTAB
+    out.extend_from_slice(&24u32.to_le_bytes());
+    out.extend_from_slice(&symoff.to_le_bytes());
+    out.extend_from_slice(&nsyms.to_le_bytes());
+    out.extend_from_slice(&stroff.to_le_bytes());
+    out.extend_from_slice(&strsize.to_le_bytes());
+}
+
+fn push_macho_dylib(out: &mut Vec<u8>, path: &str, compat: u32, cur: u32) {
+    let cmdsize = align_up_usize(24 + path.len() + 1, 8) as u32;
+    out.extend_from_slice(&0x0Cu32.to_le_bytes()); // LC_LOAD_DYLIB
+    out.extend_from_slice(&cmdsize.to_le_bytes());
+    out.extend_from_slice(&24u32.to_le_bytes()); // name.offset
+    out.extend_from_slice(&2u32.to_le_bytes()); // timestamp
+    out.extend_from_slice(&cur.to_le_bytes());
+    out.extend_from_slice(&compat.to_le_bytes());
+    out.extend_from_slice(path.as_bytes());
+    out.push(0);
+    while out.len() & 7 != 0 {
+        out.push(0);
+    }
+}
+
 /// Emits a self-contained, directly runnable 64-bit Mach-O executable (`MH_EXECUTE`)
 /// for macOS ARM64 or x86-64 with ZERO external linker (`cc`/`ld`) or `codesign` tool.
 pub fn emit_macho_64(prog: &LinkedProgram) -> Vec<u8> {
@@ -2513,17 +2488,11 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     const TEXT_VMADDR: u64 = 0x1_0000_0000;
     const TEXT_OFF: u64 = 0x4000;
 
-    let (cputype, cpusubtype): (u32, u32) = match prog.arch {
-        TargetArch::AArch64 => (0x0100_000C, 0), // CPU_TYPE_ARM64
-        TargetArch::X86_64 => (0x0100_0007, 3),  // CPU_TYPE_X86_64
-    };
-
     let has_imports = !prog.imports.is_empty();
     let needs_runtime_dylib = prog.imports.iter().any(|i| i.lib == ImportLib::Runtime);
     let rt_path = rt_dylib_path.unwrap_or("@executable_path/libneoc.dylib");
 
-    let mut text_code = prog.code.clone();
-    let text_size = text_code.len() as u64;
+    let text_size = prog.code.len() as u64;
     let text_seg_size = align_up_u64(TEXT_OFF + text_size, PAGE_SIZE);
 
     let data_vmaddr = TEXT_VMADDR + text_seg_size;
@@ -2534,70 +2503,6 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     } else {
         0
     };
-
-    // Patch GOT jump stubs and inline GOT data loads inside `__text` now that `data_vmaddr` is known.
-    if has_imports {
-        for (idx, imp) in prog.imports.iter().enumerate() {
-            if imp.is_data {
-                continue;
-            }
-            let stub_off = imp.stub_offset;
-            let stub_vmaddr = TEXT_VMADDR + TEXT_OFF + stub_off as u64;
-            let got_vmaddr = data_vmaddr + (idx as u64) * 8;
-            match prog.arch {
-                TargetArch::AArch64 => {
-                    // `adrp x16, page_delta` (4KB page granularity per ARMv8 ISA)
-                    let page_delta = ((got_vmaddr >> 12) as i64) - ((stub_vmaddr >> 12) as i64);
-                    let u = page_delta as u32;
-                    let immlo = u & 0x3;
-                    let immhi = (u >> 2) & 0x7_FFFF;
-                    let adrp = 0x9000_0010u32 | (immlo << 29) | (immhi << 5);
-                    // `ldr x16, [x16, #page_off]` (8-byte scaled unsigned offset)
-                    let imm12 = ((got_vmaddr & 0xFFF) >> 3) as u32;
-                    let ldr = 0xF940_0210u32 | (imm12 << 10);
-                    let br = 0xD61F_0200u32;
-                    text_code[stub_off..stub_off + 4].copy_from_slice(&adrp.to_le_bytes());
-                    text_code[stub_off + 4..stub_off + 8].copy_from_slice(&ldr.to_le_bytes());
-                    text_code[stub_off + 8..stub_off + 12].copy_from_slice(&br.to_le_bytes());
-                }
-                TargetArch::X86_64 => {
-                    // `jmp qword ptr [rip + disp32]` -> `FF 25 <disp32>`
-                    let disp = (got_vmaddr as i64 - (stub_vmaddr as i64 + 6)) as i32;
-                    text_code[stub_off] = 0xFF;
-                    text_code[stub_off + 1] = 0x25;
-                    text_code[stub_off + 2..stub_off + 6].copy_from_slice(&disp.to_le_bytes());
-                }
-            }
-        }
-        for rel in &prog.data_got_relocs {
-            let site_off = rel.site_offset;
-            let site_vmaddr = TEXT_VMADDR + TEXT_OFF + site_off as u64;
-            let got_vmaddr = data_vmaddr + (rel.import_idx as u64) * 8;
-            match prog.arch {
-                TargetArch::AArch64 => {
-                    let old_adrp =
-                        u32::from_le_bytes(text_code[site_off..site_off + 4].try_into().unwrap());
-                    let old_ldr = u32::from_le_bytes(
-                        text_code[site_off + 4..site_off + 8].try_into().unwrap(),
-                    );
-                    let rd = old_adrp & 0x1F;
-                    let page_delta = ((got_vmaddr >> 12) as i64) - ((site_vmaddr >> 12) as i64);
-                    let u = page_delta as u32;
-                    let immlo = u & 0x3;
-                    let immhi = (u >> 2) & 0x7_FFFF;
-                    let adrp = 0x9000_0000u32 | (immlo << 29) | (immhi << 5) | rd;
-                    let imm12 = ((got_vmaddr & 0xFFF) >> 3) as u32;
-                    let ldr = (old_ldr & !(0xFFF << 10)) | (imm12 << 10);
-                    text_code[site_off..site_off + 4].copy_from_slice(&adrp.to_le_bytes());
-                    text_code[site_off + 4..site_off + 8].copy_from_slice(&ldr.to_le_bytes());
-                }
-                TargetArch::X86_64 => {
-                    let disp = (got_vmaddr as i64 - (site_vmaddr as i64 + 4)) as i32;
-                    text_code[site_off..site_off + 4].copy_from_slice(&disp.to_le_bytes());
-                }
-            }
-        }
-    }
 
     // Build `__DATA_CONST.__got` with `dyld_chained_ptr_64_bind` entries.
     let mut got_bytes = Vec::new();
@@ -2691,25 +2596,29 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     let mut nlist_bytes = Vec::new();
     let mut strtab_bytes: Vec<u8> = vec![0];
     let mut sym_count = 0u32;
-    let mut add_sym = |name: &str, pc_off: usize| {
-        let strx = strtab_bytes.len() as u32;
-        strtab_bytes.push(b'_');
-        strtab_bytes.extend_from_slice(name.as_bytes());
-        strtab_bytes.push(0);
-        nlist_bytes.extend_from_slice(&strx.to_le_bytes()); // n_strx
-        nlist_bytes.push(0x0F); // N_SECT | N_EXT
-        nlist_bytes.push(1); // n_sect = 1 (__TEXT,__text)
-        nlist_bytes.extend_from_slice(&0u16.to_le_bytes()); // n_desc
-        nlist_bytes.extend_from_slice(&(TEXT_VMADDR + TEXT_OFF + pc_off as u64).to_le_bytes());
-        sym_count += 1;
-    };
     if prog.fn_symbols.is_empty() {
         if let Some(entry_off) = prog.entry_offset {
-            add_sym("main", entry_off);
+            push_macho_sym(
+                &mut nlist_bytes,
+                &mut strtab_bytes,
+                &mut sym_count,
+                "main",
+                0x0F,
+                1,
+                TEXT_VMADDR + TEXT_OFF + entry_off as u64,
+            );
         }
     } else {
         for (name, off) in &prog.fn_symbols {
-            add_sym(name, *off);
+            push_macho_sym(
+                &mut nlist_bytes,
+                &mut strtab_bytes,
+                &mut sym_count,
+                name,
+                0x0F,
+                1,
+                TEXT_VMADDR + TEXT_OFF + *off as u64,
+            );
         }
     }
     while strtab_bytes.len() & 7 != 0 {
@@ -2747,81 +2656,16 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     let linkedit_vmsize = align_up_u64(linkedit_filesize, PAGE_SIZE);
 
     // Build all load commands.
-    let mut cmds: Vec<u8> = Vec::new();
+    let mut cmds: Vec<u8> = Vec::with_capacity(1024);
     let mut ncmds = 0u32;
 
-    let push_seg = |cmds: &mut Vec<u8>,
-                    ncmds: &mut u32,
-                    name: &str,
-                    vmaddr: u64,
-                    vmsize: u64,
-                    fileoff: u64,
-                    filesize: u64,
-                    maxprot: u32,
-                    initprot: u32,
-                    nsects: u32,
-                    flags: u32| {
-        let cmdsize = 72 + nsects * 80;
-        cmds.extend_from_slice(&0x19u32.to_le_bytes()); // LC_SEGMENT_64
-        cmds.extend_from_slice(&cmdsize.to_le_bytes());
-        let mut sn = [0u8; 16];
-        let b = name.as_bytes();
-        sn[..b.len().min(16)].copy_from_slice(&b[..b.len().min(16)]);
-        cmds.extend_from_slice(&sn);
-        cmds.extend_from_slice(&vmaddr.to_le_bytes());
-        cmds.extend_from_slice(&vmsize.to_le_bytes());
-        cmds.extend_from_slice(&fileoff.to_le_bytes());
-        cmds.extend_from_slice(&filesize.to_le_bytes());
-        cmds.extend_from_slice(&maxprot.to_le_bytes());
-        cmds.extend_from_slice(&initprot.to_le_bytes());
-        cmds.extend_from_slice(&nsects.to_le_bytes());
-        cmds.extend_from_slice(&flags.to_le_bytes());
-        *ncmds += 1;
-    };
-
-    let push_sect = |cmds: &mut Vec<u8>,
-                     sect: &str,
-                     seg: &str,
-                     addr: u64,
-                     size: u64,
-                     offset: u32,
-                     align: u32,
-                     flags: u32| {
-        let mut sname = [0u8; 16];
-        sname[..sect.len().min(16)].copy_from_slice(&sect.as_bytes()[..sect.len().min(16)]);
-        let mut gname = [0u8; 16];
-        gname[..seg.len().min(16)].copy_from_slice(&seg.as_bytes()[..seg.len().min(16)]);
-        cmds.extend_from_slice(&sname);
-        cmds.extend_from_slice(&gname);
-        cmds.extend_from_slice(&addr.to_le_bytes());
-        cmds.extend_from_slice(&size.to_le_bytes());
-        cmds.extend_from_slice(&offset.to_le_bytes());
-        cmds.extend_from_slice(&align.to_le_bytes());
-        cmds.extend_from_slice(&0u32.to_le_bytes()); // reloff
-        cmds.extend_from_slice(&0u32.to_le_bytes()); // nreloc
-        cmds.extend_from_slice(&flags.to_le_bytes());
-        cmds.extend_from_slice(&[0u8; 12]); // reserved1..3
-    };
-
     // 1. __PAGEZERO
-    push_seg(
-        &mut cmds,
-        &mut ncmds,
-        "__PAGEZERO",
-        0,
-        TEXT_VMADDR,
-        0,
-        0,
-        0,
-        0,
-        0,
-        0,
-    );
+    push_macho_segment(&mut cmds, "__PAGEZERO", 0, TEXT_VMADDR, 0, 0, 0, 0, 0);
+    ncmds += 1;
 
     // 2. __TEXT + __text
-    push_seg(
+    push_macho_segment(
         &mut cmds,
-        &mut ncmds,
         "__TEXT",
         TEXT_VMADDR,
         text_seg_size,
@@ -2830,9 +2674,8 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         5,
         5,
         1,
-        0,
     );
-    push_sect(
+    push_macho_section(
         &mut cmds,
         "__text",
         "__TEXT",
@@ -2840,14 +2683,16 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         text_size,
         TEXT_OFF as u32,
         4,
+        0,
+        0,
         0x8000_0400, // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
     );
+    ncmds += 1;
 
     // 3. __DATA_CONST + __got (if imports exist)
     if has_imports {
-        push_seg(
+        push_macho_segment(
             &mut cmds,
-            &mut ncmds,
             "__DATA_CONST",
             data_vmaddr,
             data_seg_size,
@@ -2856,9 +2701,8 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
             3,
             3,
             1,
-            0,
         );
-        push_sect(
+        push_macho_section(
             &mut cmds,
             "__got",
             "__DATA_CONST",
@@ -2866,14 +2710,16 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
             got_size,
             data_fileoff as u32,
             3,
+            0,
+            0,
             0x6, // S_NON_LAZY_SYMBOL_POINTERS
         );
+        ncmds += 1;
     }
 
     // 4. __LINKEDIT
-    push_seg(
+    push_macho_segment(
         &mut cmds,
-        &mut ncmds,
         "__LINKEDIT",
         linkedit_vmaddr,
         linkedit_vmsize,
@@ -2882,8 +2728,8 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         1,
         1,
         0,
-        0,
     );
+    ncmds += 1;
 
     // 5. LC_DYLD_CHAINED_FIXUPS (0x8000_0034)
     if has_imports {
@@ -2902,12 +2748,7 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     ncmds += 1;
 
     // 7. LC_SYMTAB (0x02)
-    cmds.extend_from_slice(&0x02u32.to_le_bytes());
-    cmds.extend_from_slice(&24u32.to_le_bytes());
-    cmds.extend_from_slice(&symoff.to_le_bytes());
-    cmds.extend_from_slice(&sym_count.to_le_bytes());
-    cmds.extend_from_slice(&stroff.to_le_bytes());
-    cmds.extend_from_slice(&strsize.to_le_bytes());
+    push_macho_symtab(&mut cmds, symoff, sym_count, stroff, strsize);
     ncmds += 1;
 
     // 8. LC_DYSYMTAB (0x0B)
@@ -2936,22 +2777,15 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         ncmds += 1;
     }
 
-    // 10. LC_UUID (0x1B)
-    {
-        let digest = sha256(&text_code);
-        cmds.extend_from_slice(&0x1Bu32.to_le_bytes());
-        cmds.extend_from_slice(&24u32.to_le_bytes());
-        cmds.extend_from_slice(&digest[..16]);
-        ncmds += 1;
-    }
+    // 10. LC_UUID (0x1B) — placeholder filled in-place after patching __text stubs
+    cmds.extend_from_slice(&0x1Bu32.to_le_bytes());
+    cmds.extend_from_slice(&24u32.to_le_bytes());
+    let uuid_file_off = 32 + cmds.len();
+    cmds.extend_from_slice(&[0u8; 16]);
+    ncmds += 1;
 
     // 11. LC_BUILD_VERSION (0x32): macOS 13.0 / SDK 14.0
-    cmds.extend_from_slice(&0x32u32.to_le_bytes());
-    cmds.extend_from_slice(&24u32.to_le_bytes());
-    cmds.extend_from_slice(&1u32.to_le_bytes()); // PLATFORM_MACOS
-    cmds.extend_from_slice(&0x000D_0000u32.to_le_bytes()); // minos 13.0.0
-    cmds.extend_from_slice(&0x000E_0000u32.to_le_bytes()); // sdk 14.0.0
-    cmds.extend_from_slice(&0u32.to_le_bytes()); // ntools
+    push_macho_build_version(&mut cmds, 0x000D_0000, 0x000E_0000);
     ncmds += 1;
 
     // 12. LC_SOURCE_VERSION (0x2A)
@@ -2968,32 +2802,12 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     cmds.extend_from_slice(&0u64.to_le_bytes()); // stacksize
     ncmds += 1;
 
-    // 14. LC_LOAD_DYLIB (0x0C) helper
-    let push_dylib = |cmds: &mut Vec<u8>, ncmds: &mut u32, path: &str, compat: u32, cur: u32| {
-        let mut p = path.as_bytes().to_vec();
-        p.push(0);
-        let cmdsize = align_up_usize(24 + p.len(), 8) as u32;
-        cmds.extend_from_slice(&0x0Cu32.to_le_bytes());
-        cmds.extend_from_slice(&cmdsize.to_le_bytes());
-        cmds.extend_from_slice(&24u32.to_le_bytes()); // name.offset
-        cmds.extend_from_slice(&2u32.to_le_bytes()); // timestamp
-        cmds.extend_from_slice(&cur.to_le_bytes());
-        cmds.extend_from_slice(&compat.to_le_bytes());
-        cmds.extend_from_slice(&p);
-        while cmds.len() & 7 != 0 {
-            cmds.push(0);
-        }
-        *ncmds += 1;
-    };
-    push_dylib(
-        &mut cmds,
-        &mut ncmds,
-        "/usr/lib/libSystem.B.dylib",
-        0x0001_0000,
-        0x0527_0000,
-    );
+    // 14. LC_LOAD_DYLIB (0x0C)
+    push_macho_dylib(&mut cmds, "/usr/lib/libSystem.B.dylib", 0x0001_0000, 0x0527_0000);
+    ncmds += 1;
     if needs_runtime_dylib {
-        push_dylib(&mut cmds, &mut ncmds, rt_path, 0x0001_0000, 0x0001_0000);
+        push_macho_dylib(&mut cmds, rt_path, 0x0001_0000, 0x0001_0000);
+        ncmds += 1;
     }
 
     // 15. LC_CODE_SIGNATURE (0x1D)
@@ -3003,24 +2817,58 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     cmds.extend_from_slice(&cs_size.to_le_bytes());
     ncmds += 1;
 
-    // Assemble the binary up to `cs_off`.
+    // Assemble the binary in a single pre-sized buffer with zero `prog.code` clone.
     let total_file_len = (cs_off + cs_size as u64) as usize;
     let mut out = Vec::with_capacity(total_file_len);
-    // mach_header_64 (32 bytes)
-    out.extend_from_slice(&0xFEED_FACFu32.to_le_bytes()); // MH_MAGIC_64
-    out.extend_from_slice(&cputype.to_le_bytes());
-    out.extend_from_slice(&cpusubtype.to_le_bytes());
-    out.extend_from_slice(&2u32.to_le_bytes()); // MH_EXECUTE
-    out.extend_from_slice(&ncmds.to_le_bytes());
-    out.extend_from_slice(&(cmds.len() as u32).to_le_bytes());
-    out.extend_from_slice(&0x0020_0085u32.to_le_bytes()); // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
-    out.extend_from_slice(&0u32.to_le_bytes());
+    push_macho_header(
+        &mut out,
+        prog.arch,
+        2, // MH_EXECUTE
+        ncmds,
+        cmds.len() as u32,
+        0x0020_0085, // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+    );
     out.extend_from_slice(&cmds);
 
-    // __TEXT.__text
+    // __TEXT.__text (copied once, patched in place)
     assert!(out.len() <= TEXT_OFF as usize);
     out.resize(TEXT_OFF as usize, 0);
-    out.extend_from_slice(&text_code);
+    let text_start = out.len();
+    out.extend_from_slice(&prog.code);
+    let text_end = out.len();
+
+    if has_imports {
+        let text_slice = &mut out[text_start..text_end];
+        for (idx, imp) in prog.imports.iter().enumerate() {
+            let stub_off = imp.stub_offset;
+            let stub_vmaddr = TEXT_VMADDR + TEXT_OFF + stub_off as u64;
+            let got_vmaddr = data_vmaddr + (idx as u64) * 8;
+            match prog.arch {
+                TargetArch::AArch64 => {
+                    let page_delta = ((got_vmaddr >> 12) as i64) - ((stub_vmaddr >> 12) as i64);
+                    let u = page_delta as u32;
+                    let immlo = u & 0x3;
+                    let immhi = (u >> 2) & 0x7_FFFF;
+                    let adrp = 0x9000_0010u32 | (immlo << 29) | (immhi << 5);
+                    let imm12 = ((got_vmaddr & 0xFFF) >> 3) as u32;
+                    let ldr = 0xF940_0210u32 | (imm12 << 10);
+                    let br = 0xD61F_0200u32;
+                    text_slice[stub_off..stub_off + 4].copy_from_slice(&adrp.to_le_bytes());
+                    text_slice[stub_off + 4..stub_off + 8].copy_from_slice(&ldr.to_le_bytes());
+                    text_slice[stub_off + 8..stub_off + 12].copy_from_slice(&br.to_le_bytes());
+                }
+                TargetArch::X86_64 => {
+                    let disp = (got_vmaddr as i64 - (stub_vmaddr as i64 + 6)) as i32;
+                    text_slice[stub_off] = 0xFF;
+                    text_slice[stub_off + 1] = 0x25;
+                    text_slice[stub_off + 2..stub_off + 6].copy_from_slice(&disp.to_le_bytes());
+                }
+            }
+        }
+    }
+    let uuid_digest = sha256(&out[text_start..text_end]);
+    out[uuid_file_off..uuid_file_off + 16].copy_from_slice(&uuid_digest[..16]);
+
     out.resize(text_seg_size as usize, 0);
 
     // __DATA_CONST.__got
@@ -3036,50 +2884,42 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     out.extend_from_slice(&exports_trie);
     out.extend_from_slice(&nlist_bytes);
     out.extend_from_slice(&strtab_bytes);
-    out.resize(cs_off as usize, 0);
+    out.resize(total_file_len, 0);
 
-    // Compute SHA-256 page hashes over `out[0..cs_off]` and emit ad-hoc `LC_CODE_SIGNATURE`.
-    let mut sig = Vec::with_capacity(cs_size as usize);
-    // CS_SuperBlob (big-endian)
-    sig.extend_from_slice(&0xFADE_0CC0u32.to_be_bytes());
-    sig.extend_from_slice(&cs_raw_len.to_be_bytes());
-    sig.extend_from_slice(&1u32.to_be_bytes()); // count = 1
-    // CS_BlobIndex (CSSLOT_CODEDIRECTORY = 0, offset = 20)
-    sig.extend_from_slice(&0u32.to_be_bytes());
-    sig.extend_from_slice(&20u32.to_be_bytes());
-    // CS_CodeDirectory (version 0x00020400, 88-byte header)
+    // Compute SHA-256 page hashes over `out[0..cs_off]` and write ad-hoc `LC_CODE_SIGNATURE` in place.
+    let (signed_bytes, sig) = out.split_at_mut(cs_off as usize);
     let hash_offset = 88u32 + cs_ident.len() as u32;
-    sig.extend_from_slice(&0xFADE_0C02u32.to_be_bytes()); // magic
-    sig.extend_from_slice(&cd_len.to_be_bytes()); // length
-    sig.extend_from_slice(&0x0002_0400u32.to_be_bytes()); // version
-    sig.extend_from_slice(&0x0002_0002u32.to_be_bytes()); // CS_ADHOC | CS_LINKER_SIGNED
-    sig.extend_from_slice(&hash_offset.to_be_bytes());
-    sig.extend_from_slice(&88u32.to_be_bytes()); // identOffset
-    sig.extend_from_slice(&0u32.to_be_bytes()); // nSpecialSlots
-    sig.extend_from_slice(&n_code_slots.to_be_bytes()); // nCodeSlots
-    sig.extend_from_slice(&(cs_off as u32).to_be_bytes()); // codeLimit
-    sig.push(32); // hashSize = 32 (SHA-256)
-    sig.push(2); // hashType = CS_HASHTYPE_SHA256
-    sig.push(0); // platform
-    sig.push(12); // pageSize = log2(4096)
-    sig.extend_from_slice(&0u32.to_be_bytes()); // spare2
-    sig.extend_from_slice(&0u32.to_be_bytes()); // scatterOffset
-    sig.extend_from_slice(&0u32.to_be_bytes()); // teamOffset
-    sig.extend_from_slice(&0u32.to_be_bytes()); // spare3
-    sig.extend_from_slice(&0u64.to_be_bytes()); // codeLimit64
-    sig.extend_from_slice(&0u64.to_be_bytes()); // execSegBase
-    sig.extend_from_slice(&text_seg_size.to_be_bytes()); // execSegLimit
-    sig.extend_from_slice(&1u64.to_be_bytes()); // CS_EXECSEG_MAIN_BINARY
-    sig.extend_from_slice(cs_ident);
+    // CS_SuperBlob + CS_BlobIndex (20 bytes, big-endian)
+    sig[0..4].copy_from_slice(&0xFADE_0CC0u32.to_be_bytes());
+    sig[4..8].copy_from_slice(&cs_raw_len.to_be_bytes());
+    sig[8..12].copy_from_slice(&1u32.to_be_bytes()); // count = 1
+    sig[12..16].copy_from_slice(&0u32.to_be_bytes()); // CSSLOT_CODEDIRECTORY = 0
+    sig[16..20].copy_from_slice(&20u32.to_be_bytes()); // offset = 20
+    // CS_CodeDirectory (version 0x00020400, 88-byte header)
+    sig[20..24].copy_from_slice(&0xFADE_0C02u32.to_be_bytes()); // magic
+    sig[24..28].copy_from_slice(&cd_len.to_be_bytes()); // length
+    sig[28..32].copy_from_slice(&0x0002_0400u32.to_be_bytes()); // version
+    sig[32..36].copy_from_slice(&0x0002_0002u32.to_be_bytes()); // CS_ADHOC | CS_LINKER_SIGNED
+    sig[36..40].copy_from_slice(&hash_offset.to_be_bytes());
+    sig[40..44].copy_from_slice(&88u32.to_be_bytes()); // identOffset
+    sig[48..52].copy_from_slice(&n_code_slots.to_be_bytes()); // nCodeSlots
+    sig[52..56].copy_from_slice(&(cs_off as u32).to_be_bytes()); // codeLimit
+    sig[56] = 32; // hashSize = 32 (SHA-256)
+    sig[57] = 2; // hashType = CS_HASHTYPE_SHA256
+    sig[58] = 0; // platform
+    sig[59] = 12; // pageSize = log2(4096)
+    sig[92..100].copy_from_slice(&text_seg_size.to_be_bytes()); // execSegLimit
+    sig[100..108].copy_from_slice(&1u64.to_be_bytes()); // CS_EXECSEG_MAIN_BINARY
+    sig[108..108 + cs_ident.len()].copy_from_slice(cs_ident);
+    let mut hash_pos = 108 + cs_ident.len();
     for page_idx in 0..n_code_slots as usize {
         let start = page_idx * 4096;
         let end = (start + 4096).min(cs_off as usize);
-        let digest = sha256(&out[start..end]);
-        sig.extend_from_slice(&digest);
+        let digest = sha256(&signed_bytes[start..end]);
+        sig[hash_pos..hash_pos + 32].copy_from_slice(&digest);
+        hash_pos += 32;
     }
-    sig.resize(cs_size as usize, 0);
 
-    out.extend_from_slice(&sig);
     out
 }
 
@@ -3087,13 +2927,7 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
 /// ARM64 or x86-64 so the system linker (`cc`/`ld`) can statically link the
 /// compiled Neo program against `libneort.a` with `-Wl,-dead_strip`.
 pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
-    let (cputype, cpusubtype): (u32, u32) = match prog.arch {
-        TargetArch::AArch64 => (0x0100_000C, 0), // CPU_TYPE_ARM64
-        TargetArch::X86_64 => (0x0100_0007, 3),  // CPU_TYPE_X86_64
-    };
-
-    let mut text_code = prog.code.clone();
-    let text_size = text_code.len() as u64;
+    let text_size = prog.code.len() as u64;
 
     // Build `LC_SYMTAB` symbol table:
     // 1. Local defined symbols (non-`main` functions for stack traces / debugger)
@@ -3103,91 +2937,53 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
     let mut strtab_bytes: Vec<u8> = vec![0]; // offset 0 = empty string
     let mut sym_count = 0u32;
 
-    let mut push_sym = |name: &str, n_type: u8, n_sect: u8, n_value: u64| -> u32 {
-        let idx = sym_count;
-        let strx = strtab_bytes.len() as u32;
-        strtab_bytes.push(b'_');
-        strtab_bytes.extend_from_slice(name.as_bytes());
-        strtab_bytes.push(0);
-        nlist_bytes.extend_from_slice(&strx.to_le_bytes()); // n_strx
-        nlist_bytes.push(n_type);
-        nlist_bytes.push(n_sect);
-        nlist_bytes.extend_from_slice(&0u16.to_le_bytes()); // n_desc
-        nlist_bytes.extend_from_slice(&n_value.to_le_bytes());
-        sym_count += 1;
-        idx
-    };
-
-    // 1. Local defined function symbols
     for (name, off) in &prog.fn_symbols {
         if name == "main" {
             continue;
         }
-        push_sym(name, 0x0E, 1, *off as u64); // N_SECT (local)
+        push_macho_sym(
+            &mut nlist_bytes,
+            &mut strtab_bytes,
+            &mut sym_count,
+            name,
+            0x0E, // N_SECT (local)
+            1,
+            *off as u64,
+        );
     }
 
-    // 2. External defined `_main`
     if let Some(entry_off) = prog.entry_offset {
-        push_sym("main", 0x0F, 1, entry_off as u64); // N_SECT | N_EXT
+        push_macho_sym(
+            &mut nlist_bytes,
+            &mut strtab_bytes,
+            &mut sym_count,
+            "main",
+            0x0F, // N_SECT | N_EXT
+            1,
+            entry_off as u64,
+        );
     }
 
-    // 3. Undefined external symbols + branch stubs + relocations
-    let mut reloc_bytes = Vec::with_capacity((prog.imports.len() + prog.data_got_relocs.len() * 2) * 8);
-    let mut sym_indices = Vec::with_capacity(prog.imports.len());
+    let mut reloc_bytes = Vec::with_capacity(prog.imports.len() * 8);
     for imp in &prog.imports {
-        let sym_idx = push_sym(&imp.name, 0x01, 0, 0); // N_UNDF | N_EXT
-        sym_indices.push(sym_idx);
-        if imp.is_data {
-            continue;
-        }
-        let stub_off = imp.stub_offset;
-        match prog.arch {
-            TargetArch::AArch64 => {
-                // Replace 12-byte GOT stub with `b _sym; nop; nop`
-                text_code[stub_off..stub_off + 4].copy_from_slice(&0x1400_0000u32.to_le_bytes());
-                text_code[stub_off + 4..stub_off + 8]
-                    .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
-                text_code[stub_off + 8..stub_off + 12]
-                    .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
-                // ARM64_RELOC_BRANCH26 (r_type = 2), r_extern = 1, r_length = 2 (4B), r_pcrel = 1
-                let r_info: u32 =
-                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28);
-                reloc_bytes.extend_from_slice(&(stub_off as i32).to_le_bytes());
-                reloc_bytes.extend_from_slice(&r_info.to_le_bytes());
-            }
-            TargetArch::X86_64 => {
-                // Replace 6-byte GOT stub with `jmp rel32; nop`
-                text_code[stub_off..stub_off + 6].copy_from_slice(&[0xE9, 0, 0, 0, 0, 0x90]);
-                // X86_64_RELOC_BRANCH (r_type = 2), r_extern = 1, r_length = 2 (4B), r_pcrel = 1
-                let r_info: u32 =
-                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28);
-                reloc_bytes.extend_from_slice(&((stub_off + 1) as i32).to_le_bytes());
-                reloc_bytes.extend_from_slice(&r_info.to_le_bytes());
-            }
-        }
-    }
-    for rel in &prog.data_got_relocs {
-        let sym_idx = sym_indices[rel.import_idx];
-        match prog.arch {
-            TargetArch::AArch64 => {
-                // ARM64_RELOC_GOT_LOAD_PAGE21 (r_type = 5), r_extern = 1, r_length = 2 (4B), r_pcrel = 1
-                let r_page: u32 =
-                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (5 << 28);
-                reloc_bytes.extend_from_slice(&(rel.site_offset as i32).to_le_bytes());
-                reloc_bytes.extend_from_slice(&r_page.to_le_bytes());
-                // ARM64_RELOC_GOT_LOAD_PAGEOFF12 (r_type = 6), r_extern = 1, r_length = 2 (4B), r_pcrel = 0
-                let r_off: u32 = (sym_idx & 0x00FF_FFFF) | (2 << 25) | (1 << 27) | (6 << 28);
-                reloc_bytes.extend_from_slice(&((rel.site_offset + 4) as i32).to_le_bytes());
-                reloc_bytes.extend_from_slice(&r_off.to_le_bytes());
-            }
-            TargetArch::X86_64 => {
-                // X86_64_RELOC_GOT_LOAD (r_type = 3), r_extern = 1, r_length = 2 (4B), r_pcrel = 1
-                let r_info: u32 =
-                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28);
-                reloc_bytes.extend_from_slice(&(rel.site_offset as i32).to_le_bytes());
-                reloc_bytes.extend_from_slice(&r_info.to_le_bytes());
-            }
-        }
+        let sym_idx = push_macho_sym(
+            &mut nlist_bytes,
+            &mut strtab_bytes,
+            &mut sym_count,
+            &imp.name,
+            0x01, // N_UNDF | N_EXT
+            0,
+            0,
+        );
+        // ARM64_RELOC_BRANCH26 / X86_64_RELOC_BRANCH (r_type = 2), r_extern = 1, r_length = 2 (4B), r_pcrel = 1
+        let r_info: u32 =
+            (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28);
+        let r_addr = match prog.arch {
+            TargetArch::AArch64 => imp.stub_offset as i32,
+            TargetArch::X86_64 => (imp.stub_offset + 1) as i32,
+        };
+        reloc_bytes.extend_from_slice(&r_addr.to_le_bytes());
+        reloc_bytes.extend_from_slice(&r_info.to_le_bytes());
     }
     let nreloc = (reloc_bytes.len() / 8) as u32;
 
@@ -3195,88 +2991,76 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
         strtab_bytes.push(0);
     }
 
-    // Layout:
-    //   [0..32)             mach_header_64
-    //   [32..232)           load commands (LC_SEGMENT_64=152, LC_BUILD_VERSION=24, LC_SYMTAB=24)
-    //   [text_fileoff..)    __TEXT,__text
-    //   [reloc_fileoff..)   relocation_info array
-    //   [sym_fileoff..)     nlist_64 array
-    //   [str_fileoff..)     string table
     const HEADER_SIZE: u32 = 32;
     const CMDS_SIZE: u32 = 152 + 24 + 24;
     let text_fileoff = align_up_usize((HEADER_SIZE + CMDS_SIZE) as usize, 16) as u32;
-    let reloc_fileoff = align_up_usize(text_fileoff as usize + text_code.len(), 8) as u32;
+    let reloc_fileoff = align_up_usize(text_fileoff as usize + prog.code.len(), 8) as u32;
     let sym_fileoff = align_up_usize(reloc_fileoff as usize + reloc_bytes.len(), 8) as u32;
     let str_fileoff = sym_fileoff + nlist_bytes.len() as u32;
 
     let mut out = Vec::with_capacity(str_fileoff as usize + strtab_bytes.len());
 
-    // mach_header_64 (flags = 0: keep `__text` intact as one unit so internal offsets stay fixed)
-    out.extend_from_slice(&0xFEED_FACFu32.to_le_bytes()); // MH_MAGIC_64
-    out.extend_from_slice(&cputype.to_le_bytes());
-    out.extend_from_slice(&cpusubtype.to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes()); // MH_OBJECT
-    out.extend_from_slice(&3u32.to_le_bytes()); // ncmds
-    out.extend_from_slice(&CMDS_SIZE.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // flags
-    out.extend_from_slice(&0u32.to_le_bytes()); // reserved
-
-    // LC_SEGMENT_64 (unnamed segment containing `__TEXT,__text`)
-    out.extend_from_slice(&0x19u32.to_le_bytes());
-    out.extend_from_slice(&152u32.to_le_bytes());
-    out.extend_from_slice(&[0u8; 16]); // segname = ""
-    out.extend_from_slice(&0u64.to_le_bytes()); // vmaddr
-    out.extend_from_slice(&text_size.to_le_bytes()); // vmsize
-    out.extend_from_slice(&(text_fileoff as u64).to_le_bytes()); // fileoff
-    out.extend_from_slice(&text_size.to_le_bytes()); // filesize
-    out.extend_from_slice(&7u32.to_le_bytes()); // maxprot
-    out.extend_from_slice(&7u32.to_le_bytes()); // initprot
-    out.extend_from_slice(&1u32.to_le_bytes()); // nsects
-    out.extend_from_slice(&0u32.to_le_bytes()); // flags
-
-    // section_64: `__TEXT,__text`
-    let mut sect_name = [0u8; 16];
-    sect_name[..6].copy_from_slice(b"__text");
-    let mut seg_name = [0u8; 16];
-    seg_name[..6].copy_from_slice(b"__TEXT");
-    out.extend_from_slice(&sect_name);
-    out.extend_from_slice(&seg_name);
-    out.extend_from_slice(&0u64.to_le_bytes()); // addr
-    out.extend_from_slice(&text_size.to_le_bytes()); // size
-    out.extend_from_slice(&text_fileoff.to_le_bytes()); // offset
+    push_macho_header(&mut out, prog.arch, 1 /* MH_OBJECT */, 3, CMDS_SIZE, 0);
+    push_macho_segment(
+        &mut out,
+        "",
+        0,
+        text_size,
+        text_fileoff as u64,
+        text_size,
+        7,
+        7,
+        1,
+    );
     // Align AArch64 `__text` to 4 KiB (2^12) so pre-patched internal `adrp + add`
     // pairs retain exact page-relative offsets after the system linker places `__text`.
     let text_align_pow2: u32 = match prog.arch {
         TargetArch::AArch64 => 12,
         TargetArch::X86_64 => 4,
     };
-    out.extend_from_slice(&text_align_pow2.to_le_bytes()); // align
-    out.extend_from_slice(&if nreloc == 0 { 0u32 } else { reloc_fileoff }.to_le_bytes());
-    out.extend_from_slice(&nreloc.to_le_bytes()); // nreloc
-    out.extend_from_slice(&0x8000_0400u32.to_le_bytes()); // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
-    out.extend_from_slice(&0u32.to_le_bytes()); // reserved1
-    out.extend_from_slice(&0u32.to_le_bytes()); // reserved2
-    out.extend_from_slice(&0u32.to_le_bytes()); // reserved3
+    push_macho_section(
+        &mut out,
+        "__text",
+        "__TEXT",
+        0,
+        text_size,
+        text_fileoff,
+        text_align_pow2,
+        if nreloc == 0 { 0 } else { reloc_fileoff },
+        nreloc,
+        0x8000_0400, // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
+    );
+    push_macho_build_version(&mut out, 0x000E_0000, 0x000E_0000);
+    push_macho_symtab(
+        &mut out,
+        sym_fileoff,
+        sym_count,
+        str_fileoff,
+        strtab_bytes.len() as u32,
+    );
 
-    // LC_BUILD_VERSION (macOS 14.0)
-    out.extend_from_slice(&0x32u32.to_le_bytes());
-    out.extend_from_slice(&24u32.to_le_bytes());
-    out.extend_from_slice(&1u32.to_le_bytes()); // PLATFORM_MACOS
-    out.extend_from_slice(&0x000E_0000u32.to_le_bytes()); // minos 14.0.0
-    out.extend_from_slice(&0x000E_0000u32.to_le_bytes()); // sdk 14.0.0
-    out.extend_from_slice(&0u32.to_le_bytes()); // ntools
-
-    // LC_SYMTAB
-    out.extend_from_slice(&0x02u32.to_le_bytes());
-    out.extend_from_slice(&24u32.to_le_bytes());
-    out.extend_from_slice(&sym_fileoff.to_le_bytes());
-    out.extend_from_slice(&sym_count.to_le_bytes());
-    out.extend_from_slice(&str_fileoff.to_le_bytes());
-    out.extend_from_slice(&(strtab_bytes.len() as u32).to_le_bytes());
-
-    // Payloads
+    // Payloads: copy `prog.code` once and patch branch stubs in place.
     out.resize(text_fileoff as usize, 0);
-    out.extend_from_slice(&text_code);
+    let text_start = out.len();
+    out.extend_from_slice(&prog.code);
+    let text_slice = &mut out[text_start..text_start + prog.code.len()];
+    for imp in &prog.imports {
+        let stub_off = imp.stub_offset;
+        match prog.arch {
+            TargetArch::AArch64 => {
+                // Replace 12-byte GOT stub with `b _sym; nop; nop`
+                text_slice[stub_off..stub_off + 4].copy_from_slice(&0x1400_0000u32.to_le_bytes());
+                text_slice[stub_off + 4..stub_off + 8]
+                    .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                text_slice[stub_off + 8..stub_off + 12]
+                    .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+            }
+            TargetArch::X86_64 => {
+                // Replace 6-byte GOT stub with `jmp rel32; nop`
+                text_slice[stub_off..stub_off + 6].copy_from_slice(&[0xE9, 0, 0, 0, 0, 0x90]);
+            }
+        }
+    }
     out.resize(reloc_fileoff as usize, 0);
     out.extend_from_slice(&reloc_bytes);
     out.resize(sym_fileoff as usize, 0);
@@ -3388,59 +3172,38 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
     const FILE_ALIGN: u32 = 0x200;
     const SECT_ALIGN: u32 = 0x1000;
 
-    let mut text = prog.code.clone();
-    while text.len() & 15 != 0 {
-        text.push(0x90);
-    }
+    // `_start` entry wrapper (19 bytes) follows 16-byte aligned `prog.code`.
+    let start_off = align_up_usize(prog.code.len(), 16);
+    let text_len = start_off + 19;
+    let text_vsize = text_len as u32;
+    let text_raw_size = align_up_usize(text_len, FILE_ALIGN as usize) as u32;
+    let rdata_rva = TEXT_RVA + align_up_usize(text_len.max(1), SECT_ALIGN as usize) as u32;
 
-    // Append Windows `_start` entry wrapper calling `main` then `KERNEL32.dll!ExitProcess`.
-    let start_off = text.len();
-    let main_off = prog.entry_offset.unwrap_or(0);
-    // sub rsp, 40 (32B shadow space + 8B stack alignment)
-    text.extend_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
-    // call main (rel32)
-    text.push(0xE8);
-    let call_disp_off = text.len();
-    text.extend_from_slice(&0i32.to_le_bytes());
-    let main_disp = (main_off as i64 - (call_disp_off as i64 + 4)) as i32;
-    text[call_disp_off..call_disp_off + 4].copy_from_slice(&main_disp.to_le_bytes());
-    // mov ecx, eax
-    text.extend_from_slice(&[0x89, 0xC1]);
-    // call qword ptr [rip + exit_process_iat_disp32]
-    text.extend_from_slice(&[0xFF, 0x15]);
-    let exit_disp_off = text.len();
-    text.extend_from_slice(&0i32.to_le_bytes());
-    // ud2
-    text.extend_from_slice(&[0x0F, 0x0B]);
-
-    let text_vsize = text.len() as u32;
-    let text_raw_size = align_up_usize(text.len(), FILE_ALIGN as usize) as u32;
-    let rdata_rva = TEXT_RVA + align_up_usize(text.len().max(1), SECT_ALIGN as usize) as u32;
-
-    // Partition imports into DLL buckets: KERNEL32.dll (always includes ExitProcess) + neoc.dll.
-    let mut k32_syms: Vec<String> = vec!["ExitProcess".to_string()];
-    let mut rt_syms: Vec<String> = Vec::new();
+    // Partition imports into DLL buckets without cloning symbol Strings.
+    let mut k32_syms: Vec<&str> = vec!["ExitProcess"];
+    let mut rt_syms: Vec<&str> = Vec::new();
     let mut imp_slot_loc: Vec<(usize, usize)> = Vec::with_capacity(prog.imports.len());
     for imp in &prog.imports {
+        let name = imp.name.as_str();
         match imp.lib {
             ImportLib::System => {
-                if let Some(pos) = k32_syms.iter().position(|s| s == &imp.name) {
+                if let Some(pos) = k32_syms.iter().position(|&s| s == name) {
                     imp_slot_loc.push((0, pos));
                 } else {
                     let pos = k32_syms.len();
-                    k32_syms.push(imp.name.clone());
+                    k32_syms.push(name);
                     imp_slot_loc.push((0, pos));
                 }
             }
             ImportLib::Runtime => {
                 let pos = rt_syms.len();
-                rt_syms.push(imp.name.clone());
+                rt_syms.push(name);
                 imp_slot_loc.push((1, pos));
             }
         }
     }
 
-    let mut dlls: Vec<(&str, Vec<String>)> = vec![("KERNEL32.dll", k32_syms)];
+    let mut dlls: Vec<(&str, Vec<&str>)> = vec![("KERNEL32.dll", k32_syms)];
     if !rt_syms.is_empty() {
         dlls.push(("neoc.dll", rt_syms));
     }
@@ -3504,39 +3267,14 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
         }
     }
 
-    // Patch ExitProcess RIP-relative call in `_start` and all import stubs in `.text`.
-    let exit_iat_rva = rdata_rva + iat_offsets[0] as u32;
-    let exit_rip = TEXT_RVA + (exit_disp_off as u32) + 4;
-    let exit_disp = (exit_iat_rva as i64 - exit_rip as i64) as i32;
-    text[exit_disp_off..exit_disp_off + 4].copy_from_slice(&exit_disp.to_le_bytes());
-
-    for (idx, imp) in prog.imports.iter().enumerate() {
-        if imp.is_data {
-            continue;
-        }
-        let (di, si) = imp_slot_loc[idx];
-        let slot_rva = rdata_rva + (iat_offsets[di] + si * 8) as u32;
-        let stub_rip = TEXT_RVA + (imp.stub_offset as u32) + 6;
-        let disp = (slot_rva as i64 - stub_rip as i64) as i32;
-        text[imp.stub_offset] = 0xFF;
-        text[imp.stub_offset + 1] = 0x25;
-        text[imp.stub_offset + 2..imp.stub_offset + 6].copy_from_slice(&disp.to_le_bytes());
-    }
-    for rel in &prog.data_got_relocs {
-        let (di, si) = imp_slot_loc[rel.import_idx];
-        let slot_rva = rdata_rva + (iat_offsets[di] + si * 8) as u32;
-        let site_rip = TEXT_RVA + (rel.site_offset as u32) + 4;
-        let disp = (slot_rva as i64 - site_rip as i64) as i32;
-        text[rel.site_offset..rel.site_offset + 4].copy_from_slice(&disp.to_le_bytes());
-    }
-
     let rdata_vsize = rdata.len() as u32;
     let rdata_raw_size = align_up_usize(rdata.len().max(1), FILE_ALIGN as usize) as u32;
     let text_raw_ptr = FILE_ALIGN;
     let rdata_raw_ptr = text_raw_ptr + text_raw_size;
     let img_size = rdata_rva + align_up_usize(rdata.len().max(1), SECT_ALIGN as usize) as u32;
 
-    let mut out = vec![0u8; FILE_ALIGN as usize];
+    // Pre-size final PE buffer once: copy `prog.code` directly and patch in place.
+    let mut out = vec![0u8; (rdata_raw_ptr + rdata_raw_size) as usize];
     // DOS header ("MZ") + e_lfanew = 0x80
     out[0] = b'M';
     out[1] = b'Z';
@@ -3609,11 +3347,40 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
     pos += 12;
     write_slice(&mut out, &mut pos, &0xC000_0040u32.to_le_bytes()); // INITIALIZED_DATA | READ | WRITE (IAT patched by loader)
 
-    // Write `.text` and `.rdata` payloads.
-    out.extend_from_slice(&text);
-    out.resize((text_raw_ptr + text_raw_size) as usize, 0);
-    out.extend_from_slice(&rdata);
-    out.resize((rdata_raw_ptr + rdata_raw_size) as usize, 0);
+    // Write `.text` directly into `out`, append `_start`, and patch IAT stubs in place.
+    let text_slice = &mut out[text_raw_ptr as usize..text_raw_ptr as usize + text_len];
+    text_slice[..prog.code.len()].copy_from_slice(&prog.code);
+    text_slice[prog.code.len()..start_off].fill(0x90);
+
+    let main_off = prog.entry_offset.unwrap_or(0);
+    let call_disp_off = start_off + 5;
+    let main_disp = (main_off as i64 - (call_disp_off as i64 + 4)) as i32;
+    let exit_disp_off = start_off + 13;
+    let exit_iat_rva = rdata_rva + iat_offsets[0] as u32;
+    let exit_rip = TEXT_RVA + (exit_disp_off as u32) + 4;
+    let exit_disp = (exit_iat_rva as i64 - exit_rip as i64) as i32;
+
+    // sub rsp, 40; call main; mov ecx, eax; call [rip + ExitProcess]; ud2
+    text_slice[start_off..start_off + 4].copy_from_slice(&[0x48, 0x83, 0xEC, 0x28]);
+    text_slice[start_off + 4] = 0xE8;
+    text_slice[call_disp_off..call_disp_off + 4].copy_from_slice(&main_disp.to_le_bytes());
+    text_slice[start_off + 9..start_off + 11].copy_from_slice(&[0x89, 0xC1]);
+    text_slice[start_off + 11..start_off + 13].copy_from_slice(&[0xFF, 0x15]);
+    text_slice[exit_disp_off..exit_disp_off + 4].copy_from_slice(&exit_disp.to_le_bytes());
+    text_slice[start_off + 17..start_off + 19].copy_from_slice(&[0x0F, 0x0B]);
+
+    for (idx, imp) in prog.imports.iter().enumerate() {
+        let (di, si) = imp_slot_loc[idx];
+        let slot_rva = rdata_rva + (iat_offsets[di] + si * 8) as u32;
+        let stub_rip = TEXT_RVA + (imp.stub_offset as u32) + 6;
+        let disp = (slot_rva as i64 - stub_rip as i64) as i32;
+        text_slice[imp.stub_offset] = 0xFF;
+        text_slice[imp.stub_offset + 1] = 0x25;
+        text_slice[imp.stub_offset + 2..imp.stub_offset + 6].copy_from_slice(&disp.to_le_bytes());
+    }
+
+    // Write `.rdata` payload.
+    out[rdata_raw_ptr as usize..rdata_raw_ptr as usize + rdata.len()].copy_from_slice(&rdata);
     out
 }
 
@@ -3657,8 +3424,7 @@ pub fn emit_stub_bundle(
         .map_err(|_| "compiled code exceeds 4 GiB".to_string())?;
     let entry_off = u32::try_from(prog.entry_offset.unwrap_or(0))
         .map_err(|_| "entry offset exceeds 4 GiB".to_string())?;
-    let fn_import_count = prog.imports.iter().filter(|i| !i.is_data).count();
-    let import_count = u32::try_from(fn_import_count + prog.data_got_relocs.len())
+    let import_count = u32::try_from(prog.imports.len())
         .map_err(|_| "import count exceeds u32".to_string())?;
     let lib_count = u32::try_from(load_libs.len())
         .map_err(|_| "loaded library count exceeds u32".to_string())?;
@@ -3670,12 +3436,7 @@ pub fn emit_stub_bundle(
         extra_cap += 2 + lib.len();
     }
     for imp in &prog.imports {
-        if !imp.is_data {
-            extra_cap += 6 + imp.name.len();
-        }
-    }
-    for rel in &prog.data_got_relocs {
-        extra_cap += 6 + prog.imports[rel.import_idx].name.len();
+        extra_cap += 6 + imp.name.len();
     }
     for s in syms {
         extra_cap += s.name.len().min(u16::MAX as usize) + s.file.len().min(u16::MAX as usize);
@@ -3691,29 +3452,12 @@ pub fn emit_stub_bundle(
         out.extend_from_slice(path_bytes);
     }
     for imp in &prog.imports {
-        if imp.is_data {
-            continue;
-        }
         let stub_off = u32::try_from(imp.stub_offset)
             .map_err(|_| "import stub offset exceeds 4 GiB".to_string())?;
         let name_bytes = imp.name.as_bytes();
         let name_len = u16::try_from(name_bytes.len())
             .map_err(|_| format!("import symbol name too long: `{}`", imp.name))?;
         out.extend_from_slice(&stub_off.to_le_bytes());
-        out.extend_from_slice(&name_len.to_le_bytes());
-        out.extend_from_slice(name_bytes);
-    }
-    for rel in &prog.data_got_relocs {
-        let site_off = u32::try_from(rel.site_offset)
-            .map_err(|_| "data got reloc offset exceeds 2 GiB".to_string())?;
-        if (site_off & 0x8000_0000) != 0 {
-            return Err("data got reloc offset exceeds 2 GiB".to_string());
-        }
-        let imp = &prog.imports[rel.import_idx];
-        let name_bytes = imp.name.as_bytes();
-        let name_len = u16::try_from(name_bytes.len())
-            .map_err(|_| format!("import symbol name too long: `{}`", imp.name))?;
-        out.extend_from_slice(&(site_off | 0x8000_0000).to_le_bytes());
         out.extend_from_slice(&name_len.to_le_bytes());
         out.extend_from_slice(name_bytes);
     }

@@ -1149,18 +1149,6 @@ impl<'a> Arm64Enc<'a> {
         asm!(self, "mov {}.16b, {}.16b", rd.v(), rn.v());
     }
 
-    /// `dup vd.4s, vn.s[0]` (broadcast lane 0 float/int across 4x32-bit lanes).
-    pub fn dup_4s_elem0(&mut self, rd: Fpr, rn: Fpr) {
-        self.emit(0x4E04_0400 | (rn.enc() << 5) | rd.enc());
-        asm!(self, "dup {}.4s, {}.s[0]", rd.v(), rn.v());
-    }
-
-    /// `dup vd.4s, wn` (broadcast 32-bit GP reg across 4x32-bit lanes).
-    pub fn dup_4s_gp(&mut self, rd: Fpr, rn: Gpr) {
-        self.emit(0x4E04_0C00 | (rn.enc() << 5) | rd.enc());
-        asm!(self, "dup {}.4s, {}", rd.v(), rn.w());
-    }
-
     pub fn fadd_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4E20_D400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
         asm!(self, "fadd {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
@@ -1177,57 +1165,10 @@ impl<'a> Arm64Enc<'a> {
         self.emit(0x6E20_FC00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
         asm!(self, "fdiv {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
-    pub fn add_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
-        self.emit(0x4EA0_8400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
-        asm!(self, "add {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
-    }
-    pub fn sub_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
-        self.emit(0x6EA0_8400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
-        asm!(self, "sub {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
-    }
-    pub fn mul_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
-        self.emit(0x4EA0_9C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
-        asm!(self, "mul {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
-    }
-    /// `cmeq vd.4s, vn.4s, vm.4s`
-    pub fn cmeq_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
-        self.emit(0x6EA0_8C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
-        asm!(self, "cmeq {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
-    }
-    /// `cmgt vd.4s, vn.4s, vm.4s` (signed int >)
-    pub fn cmgt_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
-        self.emit(0x4EA0_3400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
-        asm!(self, "cmgt {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
-    }
-    /// `fcmeq vd.4s, vn.4s, vm.4s`
-    pub fn fcmeq_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
-        self.emit(0x4E20_E400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
-        asm!(self, "fcmeq {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
-    }
-    /// `fcmgt vd.4s, vn.4s, vm.4s`
-    pub fn fcmgt_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
-        self.emit(0x6EA0_E400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
-        asm!(self, "fcmgt {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
-    }
     /// `bsl vd.16b, vn.16b, vm.16b` (bitwise select: `vd = (vd & vn) | (~vd & vm)`).
     pub fn bsl_16b(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x6E60_1C00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
         asm!(self, "bsl {}.16b, {}.16b, {}.16b", rd.v(), rn.v(), rm.v());
-    }
-    /// `uminv sd, vn.4s` (unsigned minimum across 4 lanes -> lane 0: 0xFFFF_FFFF iff all lanes equal).
-    pub fn uminv_4s(&mut self, rd: Fpr, rn: Fpr) {
-        self.emit(0x6EB1_A800 | (rn.enc() << 5) | rd.enc());
-        asm!(self, "uminv {}, {}.4s", rd.sd(false), rn.v());
-    }
-    /// `faddp vd.4s, vn.4s, vm.4s` (pairwise float add for deterministic tree reduction!).
-    pub fn faddp_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
-        self.emit(0x6E20_D400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
-        asm!(self, "faddp {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
-    }
-    /// `addp vd.4s, vn.4s, vm.4s` (pairwise integer add).
-    pub fn addp_4s(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
-        self.emit(0x4EA0_BC00 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
-        asm!(self, "addp {}.4s, {}.4s, {}.4s", rd.v(), rn.v(), rm.v());
     }
     pub fn fadd_2d(&mut self, rd: Fpr, rn: Fpr, rm: Fpr) {
         self.emit(0x4E60_D400 | (rm.enc() << 16) | (rn.enc() << 5) | rd.enc());
@@ -1376,18 +1317,6 @@ impl Arm64EmitScratch {
     }
 }
 
-pub fn emit_arm64(
-    func: &IrFunc,
-    target: &TargetDesc,
-    alloc: &RegAllocation,
-    frame: &FramePlan,
-    cfg: &OptConfig,
-    scratch: &mut Arm64EmitScratch,
-    buf: &mut CodeBuf,
-) -> Result<(), String> {
-    emit_arm64_with_mode(func, target, alloc, frame, cfg, false, scratch, buf)
-}
-
 #[allow(clippy::too_many_arguments)]
 pub fn emit_arm64_with_mode(
     func: &IrFunc,
@@ -1420,13 +1349,13 @@ pub fn emit_arm64_with_mode(
     let mut has_mem_op = false;
     scratch.idx_addrs.clear();
     scratch.def_inst.clear();
-    scratch.def_inst.resize(nvals, u32::MAX);
     scratch.def_block.clear();
-    scratch.def_block.resize(nvals, u32::MAX);
     scratch.fused_skip.clear();
-    scratch.fused_skip.resize(func.insts.len(), false);
 
     if cfg.addr_folding {
+        scratch.def_inst.resize(nvals, u32::MAX);
+        scratch.def_block.resize(nvals, u32::MAX);
+        scratch.fused_skip.resize(func.insts.len(), false);
         // O(N) pass: record def instruction, def block, constants, muls, and use counts.
         for (bi, b) in func.blocks.iter().enumerate() {
             for ii in b.insts_range() {
@@ -1930,7 +1859,7 @@ pub fn emit_arm64_with_mode(
         while ii < range.end {
             let cur_ii = ii;
             ii += 1;
-            if scratch.fused_skip[cur_ii] {
+            if cfg.addr_folding && scratch.fused_skip[cur_ii] {
                 continue;
             }
             let inst = func.insts[cur_ii];
@@ -2021,7 +1950,10 @@ pub fn emit_arm64_with_mode(
                             }
                             None => Loc::None,
                         };
-                        if !scratch.fused_skip[ii] && rinst.dst != ValueId::NONE && rloc != Loc::None {
+                        if (!cfg.addr_folding || !scratch.fused_skip[ii])
+                            && rinst.dst != ValueId::NONE
+                            && rloc != Loc::None
+                        {
                             let dloc = cur_locs[rinst.dst.0 as usize];
                             if dloc != Loc::None {
                                 scratch.tmp_copies.push((dloc, rloc, rinst.ty));
@@ -2269,7 +2201,7 @@ pub fn emit_arm64_with_mode(
                 else_args,
             } => {
                 let ci_v = cond.0 as usize;
-                if buf.inspect_enabled() && scratch.def_block[ci_v] == bi as u32 {
+                if buf.inspect_enabled() && cfg.addr_folding && scratch.def_block[ci_v] == bi as u32 {
                     let di = scratch.def_inst[ci_v] as usize;
                     if let Some(&(sp, orig)) = func.inst_meta.get(di) {
                         buf.set_inspect_ctx(di as u32, sp, orig);
@@ -3452,7 +3384,6 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).adr_fn_reloc(rd, fid);
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::RuntimeDataAddr(rd_sym) => match rd_sym {},
         Op::Memcpy { dst, src, size } => {
             let rd = load_gp_reg(loc_of(dst), S0, true, frame, buf);
             let rs = load_gp_reg(loc_of(src), S1, true, frame, buf);
@@ -3696,109 +3627,94 @@ fn emit_arm64_inst(
                     e.str_fp_uoff(vty == IrType::F64, fv, S0, 0);
                 }
             } else {
-                let rv = load_gp_reg(loc_of(val), S1, vty.is_64(), frame, buf);
                 let sz = vty.byte_size().trailing_zeros() as u8;
                 let align = 1u32 << sz;
                 if off % align == 0 && (off >> sz) < 4096 {
+                    let rv = load_gp_reg(loc_of(val), S1, vty.is_64(), frame, buf);
                     Arm64Enc::new(buf).str_uoff(sz, rv, rp, off);
                 } else {
-                    let mut e = Arm64Enc::new(buf);
-                    let mut base = rp;
-                    let mut rem = off;
-                    while rem > 0 {
-                        let step = rem.min(4095) as u16;
-                        e.add_imm(true, S0, base, step, false);
-                        base = S0;
-                        rem -= step as u32;
+                    {
+                        let mut e = Arm64Enc::new(buf);
+                        if off < (1 << 24) {
+                            let hi = (off >> 12) as u16;
+                            let lo = (off & 0xFFF) as u16;
+                            let base = if hi != 0 {
+                                e.add_imm(true, S0, rp, hi, true);
+                                S0
+                            } else {
+                                rp
+                            };
+                            if lo != 0 {
+                                e.add_imm(true, S0, base, lo, false);
+                            }
+                        } else {
+                            e.mov_imm64(S1, off as u64);
+                            e.add(true, S0, rp, S1);
+                        }
                     }
-                    e.str_uoff(sz, rv, S0, 0);
+                    let rv = load_gp_reg(loc_of(val), S1, vty.is_64(), frame, buf);
+                    Arm64Enc::new(buf).str_uoff(sz, rv, S0, 0);
                 }
             }
         }
-        Op::Call {
-            target_fn,
-            args,
-            call_conv,
-        } => {
-            emit_arm64_call_args(
-                func, target, locs, frame, cfg, args, None, call_conv, tmp_copies, resolved, buf,
-            );
-            Arm64Enc::new(buf).bl_reloc(target_fn);
+        Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. } => {
+            match inst.op {
+                Op::Call {
+                    target_fn,
+                    args,
+                    call_conv,
+                } => {
+                    emit_arm64_call_args(
+                        func, target, locs, frame, cfg, args, None, call_conv, tmp_copies,
+                        resolved, buf,
+                    );
+                    Arm64Enc::new(buf).bl_reloc(target_fn);
+                }
+                Op::CallIndirect { callee, args } => {
+                    emit_arm64_call_args(
+                        func,
+                        target,
+                        locs,
+                        frame,
+                        cfg,
+                        args,
+                        Some((loc_of(callee), Gpr::X9)),
+                        CallConv::Default,
+                        tmp_copies,
+                        resolved,
+                        buf,
+                    );
+                    Arm64Enc::new(buf).blr(Gpr::X9);
+                }
+                Op::CallRuntime { func: rt, args } => {
+                    emit_arm64_call_args(
+                        func,
+                        target,
+                        locs,
+                        frame,
+                        cfg,
+                        args,
+                        None,
+                        CallConv::ExternC,
+                        tmp_copies,
+                        resolved,
+                        buf,
+                    );
+                    let mut e = Arm64Enc::new(buf);
+                    if aot {
+                        e.bl_runtime_reloc(rt as u32);
+                    } else {
+                        e.mov_imm64(S0, rt.addr() as u64);
+                        e.blr(S0);
+                    }
+                }
+                _ => unreachable!(),
+            }
             if inst.dst != ValueId::NONE && dst_loc != Loc::None {
                 let ret_loc = match TargetDesc::reg_class(inst.ty) {
                     Some(RegClass::Gp) => {
                         // AAPCS64 narrow integer returns leave upper bits of W0 undefined;
                         // sanitize to 32-bit zero-extended before use.
-                        let r = Gpr(target.gp_ret);
-                        match inst.ty {
-                            IrType::I8 => Arm64Enc::new(buf).and_low_mask(false, r, r, 8),
-                            IrType::I16 => Arm64Enc::new(buf).and_low_mask(false, r, r, 16),
-                            _ => {}
-                        }
-                        Loc::Reg(PReg(target.gp_ret))
-                    }
-                    Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
-                    None => Loc::None,
-                };
-                emit_arm64_move(dst_loc, ret_loc, inst.ty, frame, cfg, buf);
-            }
-        }
-        Op::CallIndirect { callee, args } => {
-            emit_arm64_call_args(
-                func,
-                target,
-                locs,
-                frame,
-                cfg,
-                args,
-                Some((loc_of(callee), Gpr::X9)),
-                CallConv::Default,
-                tmp_copies,
-                resolved,
-                buf,
-            );
-            Arm64Enc::new(buf).blr(Gpr::X9);
-            if inst.dst != ValueId::NONE && dst_loc != Loc::None {
-                let ret_loc = match TargetDesc::reg_class(inst.ty) {
-                    Some(RegClass::Gp) => {
-                        let r = Gpr(target.gp_ret);
-                        match inst.ty {
-                            IrType::I8 => Arm64Enc::new(buf).and_low_mask(false, r, r, 8),
-                            IrType::I16 => Arm64Enc::new(buf).and_low_mask(false, r, r, 16),
-                            _ => {}
-                        }
-                        Loc::Reg(PReg(target.gp_ret))
-                    }
-                    Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
-                    None => Loc::None,
-                };
-                emit_arm64_move(dst_loc, ret_loc, inst.ty, frame, cfg, buf);
-            }
-        }
-        Op::CallRuntime { func: rt, args } => {
-            emit_arm64_call_args(
-                func,
-                target,
-                locs,
-                frame,
-                cfg,
-                args,
-                None,
-                CallConv::ExternC,
-                tmp_copies,
-                resolved,
-                buf,
-            );
-            let mut e = Arm64Enc::new(buf);
-            if aot {
-                e.bl_runtime_reloc(rt as u32);
-            } else {
-                e.mov_imm64(S0, rt.addr() as u64);
-                e.blr(S0);
-            }
-            if inst.dst != ValueId::NONE && dst_loc != Loc::None {
-                let ret_loc = match TargetDesc::reg_class(inst.ty) {
-                    Some(RegClass::Gp) => {
                         let r = Gpr(target.gp_ret);
                         match inst.ty {
                             IrType::I8 => Arm64Enc::new(buf).and_low_mask(false, r, r, 8),
@@ -4023,7 +3939,13 @@ fn emit_arm64_inst(
             }
             store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
-        Op::Arm64St4U8 { ptr, offset, v0, v1, v2, v3 } => {
+        Op::Arm64St4U8 { ptr, offset, vals_start } => {
+            let [v0, v1, v2, v3] = [
+                func.args[vals_start as usize],
+                func.args[vals_start as usize + 1],
+                func.args[vals_start as usize + 2],
+                func.args[vals_start as usize + 3],
+            ];
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
             let mut e = Arm64Enc::new(buf);
             let base = if offset == 0 {
@@ -4732,22 +4654,6 @@ fn emit_arm64_inst(
             }
             store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
-        Op::VEq(a, b) => {
-            let is_f32 = matches!(func.val_ty(a), IrType::V128(V128Lane::F32x4));
-            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
-            let fb = load_v128_reg(loc_of(b), FS1, frame, buf);
-            let rd = dst_gp_reg(dst_loc, S0);
-            let mut e = Arm64Enc::new(buf);
-            if is_f32 {
-                e.fcmeq_4s(FS0, fa, fb);
-            } else {
-                e.cmeq_4s(FS0, fa, fb);
-            }
-            e.uminv_4s(FS0, FS0);
-            e.fmov_fp_to_gp(false, rd, FS0);
-            e.and_low_mask(false, rd, rd, 1);
-            store_if_spilled_gp(dst_loc, rd, frame, buf);
-        }
         Op::VCmp(cc, a, b) => {
             let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
             let fb = load_v128_reg(loc_of(b), FS1, frame, buf);
@@ -4908,23 +4814,6 @@ fn emit_arm64_inst(
                 store_if_spilled_v128(dst_loc, fd, frame, buf);
             }
         }
-        Op::VReduceAdd(a) => {
-            let fa = load_v128_reg(loc_of(a), FS0, frame, buf);
-            if inst.ty == IrType::F32 {
-                let fd = dst_fp_reg(dst_loc, FS0);
-                let mut e = Arm64Enc::new(buf);
-                e.faddp_4s(fd, fa, fa);
-                e.faddp_4s(fd, fd, fd);
-                store_if_spilled_fp(dst_loc, fd, false, frame, buf);
-            } else {
-                let rd = dst_gp_reg(dst_loc, S0);
-                let mut e = Arm64Enc::new(buf);
-                e.addp_4s(FS0, fa, fa);
-                e.addp_4s(FS0, FS0, FS0);
-                e.fmov_fp_to_gp(false, rd, FS0);
-                store_if_spilled_gp(dst_loc, rd, frame, buf);
-            }
-        }
         Op::VReduce { op, val, unsigned } => {
             let fa = load_v128_reg(loc_of(val), FS0, frame, buf);
             let mut e = Arm64Enc::new(buf);
@@ -4964,7 +4853,6 @@ fn emit_arm64_inst(
                         e.ins_gp(8, dst, S0);
                     }
                     (V128Lane::I64x2, VReduceOp::Min | VReduceOp::Max) => {
-                        let cmp_op = if unsigned { 0x6EE0_3400 } else { 0x4EE0_3400 };
                         let (l, r) = if matches!(op, VReduceOp::Min) {
                             (rhs, lhs)
                         } else {
@@ -4972,7 +4860,6 @@ fn emit_arm64_inst(
                         };
                         e.umov_gp(true, 8, S0, l);
                         e.umov_gp(true, 8, S1, r);
-                        let _ = cmp_op;
                         e.cmp(true, S0, S1);
                         let cc = if unsigned { Cond::Hi } else { Cond::Gt };
                         e.umov_gp(true, 8, S0, lhs);

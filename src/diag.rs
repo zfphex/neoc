@@ -5,6 +5,7 @@
 use crate::span::{
     DiagBag, Diagnostic, FileId, LabelStyle, Severity, SourceFile, SourceMap, Span,
 };
+use std::borrow::Cow;
 use std::fmt::Write as _;
 
 const BOLD: &str = "\x1b[1m";
@@ -29,11 +30,37 @@ pub fn format_cli_error(msg: &str) -> String {
 
 /// Render a full `DiagBag` with sorting, deduplication, and a Rust-style summary footer.
 pub fn render_diagnostics(diags: &DiagBag, sources: &SourceMap) -> String {
-    let mut bag = diags.clone();
-    bag.sort_and_dedup();
+    let items = diags.items();
+    let mut order: Vec<usize> = (0..items.len()).collect();
+    order.sort_by(|&ai, &bi| {
+        let a = &items[ai];
+        let b = &items[bi];
+        (
+            a.span.file.0,
+            a.span.start,
+            a.span.end,
+            a.severity,
+            a.rule.unwrap_or(""),
+        )
+            .cmp(&(
+                b.span.file.0,
+                b.span.start,
+                b.span.end,
+                b.severity,
+                b.rule.unwrap_or(""),
+            ))
+    });
+    order.dedup_by(|&mut a, &mut b| items[a] == items[b]);
 
     let mut out = String::new();
-    for (idx, d) in bag.items().iter().enumerate() {
+    let mut errors = 0usize;
+    let mut warnings = 0usize;
+    for (idx, &di) in order.iter().enumerate() {
+        let d = &items[di];
+        match d.severity {
+            Severity::Error => errors += 1,
+            Severity::Warning => warnings += 1,
+        }
         if idx > 0 {
             out.push('\n');
         }
@@ -41,28 +68,28 @@ pub fn render_diagnostics(diags: &DiagBag, sources: &SourceMap) -> String {
         out.push('\n');
     }
 
-    let errors = bag.error_count();
-    let warnings = bag.warning_count();
-    let plural = |n, word| if n == 1 { word } else { match word { "error" => "errors", _ => "warnings" } };
     if (errors > 0 || warnings > 0) && !out.is_empty() {
         out.push('\n');
     }
     if errors > 0 {
-        let warn_tail = if warnings > 0 {
-            format!("; {warnings} {} emitted", plural(warnings, "warning"))
+        let err_word = if errors == 1 { "error" } else { "errors" };
+        if warnings > 0 {
+            let warn_word = if warnings == 1 { "warning" } else { "warnings" };
+            let _ = writeln!(
+                out,
+                "{BOLD_RED}error{RESET}: {BOLD}aborting due to {errors} previous {err_word}; {warnings} {warn_word} emitted{RESET}",
+            );
         } else {
-            String::new()
-        };
-        let _ = writeln!(
-            out,
-            "{BOLD_RED}error{RESET}: {BOLD}aborting due to {errors} previous {}{warn_tail}{RESET}",
-            plural(errors, "error"),
-        );
+            let _ = writeln!(
+                out,
+                "{BOLD_RED}error{RESET}: {BOLD}aborting due to {errors} previous {err_word}{RESET}",
+            );
+        }
     } else if warnings > 0 {
+        let warn_word = if warnings == 1 { "warning" } else { "warnings" };
         let _ = writeln!(
             out,
-            "{BOLD_YELLOW}warning{RESET}: {BOLD}{warnings} {} emitted{RESET}",
-            plural(warnings, "warning"),
+            "{BOLD_YELLOW}warning{RESET}: {BOLD}{warnings} {warn_word} emitted{RESET}",
         );
     }
 
@@ -83,9 +110,9 @@ struct ResolvedLabel<'a> {
 }
 
 /// Expand tabs to 4-space tab stops and return the visual string.
-fn expand_tabs(s: &str) -> String {
+fn expand_tabs(s: &str) -> Cow<'_, str> {
     if !s.contains('\t') {
-        return s.to_string();
+        return Cow::Borrowed(s);
     }
     let mut out = String::with_capacity(s.len() + 8);
     let mut col = 0usize;
@@ -101,7 +128,7 @@ fn expand_tabs(s: &str) -> String {
             col += 1;
         }
     }
-    out
+    Cow::Owned(out)
 }
 
 /// Convert a byte offset inside `file` to a 0-based visual column on its line
@@ -227,8 +254,20 @@ pub fn render_diagnostic(diag: &Diagnostic, sources: &SourceMap) -> String {
         return out;
     }
 
-    let gutter_w = max_line.to_string().len().max(1);
-    let pad = " ".repeat(gutter_w);
+    let mut gutter_w = 1usize;
+    let mut n = max_line;
+    while n >= 10 {
+        n /= 10;
+        gutter_w += 1;
+    }
+    const SPACES: &str = "                ";
+    let pad_owned;
+    let pad: &str = if gutter_w <= SPACES.len() {
+        &SPACES[..gutter_w]
+    } else {
+        pad_owned = " ".repeat(gutter_w);
+        &pad_owned
+    };
 
     for (f_idx, (fid, anchor_span, mut resolved)) in file_groups.into_iter().enumerate() {
         let file = sources.get(fid);
@@ -256,9 +295,9 @@ pub fn render_diagnostic(diag: &Diagnostic, sources: &SourceMap) -> String {
         let has_multiline = resolved.iter().any(|r| r.end_line > r.start_line);
 
         if has_multiline {
-            render_multiline_block(&mut out, file, &resolved, gutter_w, sev_color);
+            render_multiline_block(&mut out, file, &resolved, pad, sev_color);
         } else {
-            render_singleline_block(&mut out, file, &resolved, gutter_w, sev_color);
+            render_singleline_block(&mut out, file, &resolved, pad, sev_color);
         }
     }
 
@@ -299,10 +338,10 @@ fn render_singleline_block(
     out: &mut String,
     file: &SourceFile,
     labels: &[ResolvedLabel<'_>],
-    gutter_w: usize,
+    pad: &str,
     sev_color: &str,
 ) {
-    let pad = " ".repeat(gutter_w);
+    let gutter_w = pad.len();
     // Collect unique sorted line numbers.
     let mut lines: Vec<u32> = labels.iter().map(|l| l.start_line).collect();
     lines.sort_unstable();
@@ -365,10 +404,10 @@ fn render_multiline_block(
     out: &mut String,
     file: &SourceFile,
     labels: &[ResolvedLabel<'_>],
-    gutter_w: usize,
+    pad: &str,
     sev_color: &str,
 ) {
-    let pad = " ".repeat(gutter_w);
+    let gutter_w = pad.len();
     // Render each label cleanly; multi-line labels get the `rustc` left rail.
     for (idx, l) in labels.iter().enumerate() {
         if idx > 0 {
@@ -479,7 +518,11 @@ pub fn find_best_match<'a>(
     needle: &str,
     candidates: impl IntoIterator<Item = &'a str>,
 ) -> Option<&'a str> {
-    let nlen = needle.chars().count();
+    let nlen = if needle.is_ascii() {
+        needle.len()
+    } else {
+        needle.chars().count()
+    };
     if nlen < 2 {
         return None;
     }
@@ -489,7 +532,11 @@ pub fn find_best_match<'a>(
         if cand == needle || cand.is_empty() {
             continue;
         }
-        let clen = cand.chars().count();
+        let clen = if cand.is_ascii() {
+            cand.len()
+        } else {
+            cand.chars().count()
+        };
         if nlen.abs_diff(clen) > max_dist {
             continue;
         }

@@ -149,8 +149,22 @@ impl ChunkState {
                     self.flags | self.start_flag(),
                 ));
                 self.blocks_compressed += 1;
-                self.buf = [0; BLOCK_LEN];
                 self.buf_len = 0;
+            }
+            if self.buf_len == 0 {
+                while input.len() > BLOCK_LEN {
+                    let mut words = [0u32; 16];
+                    words_from_le_bytes(&input[..BLOCK_LEN], &mut words);
+                    self.cv = first_8(compress(
+                        &self.cv,
+                        &words,
+                        self.counter,
+                        BLOCK_LEN as u32,
+                        self.flags | self.start_flag(),
+                    ));
+                    self.blocks_compressed += 1;
+                    input = &input[BLOCK_LEN..];
+                }
             }
             let take = (BLOCK_LEN - self.buf_len as usize).min(input.len());
             self.buf[self.buf_len as usize..self.buf_len as usize + take].copy_from_slice(&input[..take]);
@@ -160,8 +174,10 @@ impl ChunkState {
     }
 
     fn output(&self) -> Output {
+        let mut block = [0u8; BLOCK_LEN];
+        block[..self.buf_len as usize].copy_from_slice(&self.buf[..self.buf_len as usize]);
         let mut words = [0u32; 16];
-        words_from_le_bytes(&self.buf, &mut words);
+        words_from_le_bytes(&block, &mut words);
         Output {
             cv: self.cv,
             block_words: words,

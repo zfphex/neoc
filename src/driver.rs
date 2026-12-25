@@ -5,7 +5,9 @@ use crate::aarch64::{Arm64EmitScratch, Arm64Enc, Gpr as ArmGpr, emit_arm64_with_
 use crate::ast::{AstArena, TopItem, remap_top_item};
 use crate::config::{CompileOptions, TargetArch};
 use crate::diag::render_diagnostics;
-use crate::ir::{IrFunc, VerifyScratch, verify_ir_with};
+use crate::ir::{IrFunc, VerifyScratch};
+#[cfg(any(debug_assertions, test))]
+use crate::ir::verify_ir_with;
 use crate::lexer::{Tokens, split_top_level_chunks};
 use crate::link::{
     CodeBuf, LineEntry, LinkedProgram, RelocKind, WORKER_THUNK_TAG, WorkerCodeChunk,
@@ -13,17 +15,18 @@ use crate::link::{
 };
 use crate::lower::lower_fn_with_outlining;
 use crate::lower::LowerScratch;
-use crate::opt::{OptScratch, pass_inline, run_ir_opts};
+use crate::opt::{OptScratch, pass_inline_with, run_ir_opts};
 use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::regalloc::{
-    FramePlan, RegAllocScratch, RegAllocation, TargetDesc, allocate_regs, plan_frame_into,
+    FramePlan, RegAllocScratch, RegAllocation, TargetDesc, allocate_regs_with_loops,
+    plan_frame_into,
 };
 use crate::sema::{
-    FnId, ProgramIndex, SemaScratch, TypedBody, check_body_with_scratch, collect_used_fns,
-    collect_used_fns_atomic, emit_unused_fn_warnings,
+    FnId, ProgramIndex, SemaScratch, TypedBody, check_body_with_scratch, collect_used_fns_atomic,
+    emit_unused_fn_warnings,
 };
 use crate::span::{DiagBag, FileId, Interner, LocalInterner, SourceMap, Span};
-use crate::x86_64::{Gpr as X64Gpr, X64Enc, emit_x64_with_mode};
+use crate::x86_64::{Gpr as X64Gpr, X64EmitScratch, X64Enc, emit_x64_with_mode};
 use std::time::{Duration, Instant};
 
 #[inline]
@@ -42,12 +45,13 @@ pub(crate) fn inline_required(
     ir: &mut IrFunc,
     callees: &[Option<IrFunc>],
     index: &ProgramIndex,
+    opt_scratch: &mut OptScratch,
     diags: &mut DiagBag,
 ) {
     if callees.is_empty() {
         return;
     }
-    pass_inline(ir, callees);
+    pass_inline_with(ir, callees, opt_scratch);
     for block in &ir.blocks {
         for i in block.insts_range() {
             let crate::ir::Op::Call { target_fn, .. } = ir.insts[i].op else {
@@ -282,32 +286,33 @@ fn precompile_inline_irs(
     }
 
     // Flatten nested `@inline` calls (e.g., rect_state -> rect_state_inner -> point_in_clipped).
+    // Take each caller out of `out` temporarily so `pass_inline_with` reads callees in place
+    // with zero `Vec<Option<IrFunc>>` snapshot allocations and zero `IrFunc` clones.
     let mut opt_scratch = OptScratch::new();
     for _ in 0..3 {
-        let needs_flatten = inline_fns.iter().any(|&fi| {
-            out[fi].as_ref().is_some_and(|ir| {
+        let mut any = false;
+        for &fi in &inline_fns {
+            let calls_inline = out[fi].as_ref().is_some_and(|ir| {
                 ir.insts.iter().any(|inst| {
                     matches!(
                         inst.op,
                         crate::ir::Op::Call { target_fn, .. }
-                            if out.get(target_fn as usize).is_some_and(|s| s.is_some())
+                            if target_fn != fi as u32
+                                && out.get(target_fn as usize).is_some_and(|s| s.is_some())
                     )
                 })
-            })
-        });
-        if !needs_flatten {
-            break;
-        }
-        let snap = out.clone();
-        let mut any = false;
-        for &fi in &inline_fns {
-            if let Some(ir) = out[fi].as_mut() {
+            });
+            if !calls_inline {
+                continue;
+            }
+            if let Some(mut ir) = out[fi].take() {
                 let before = ir.blocks.len() + ir.insts.len();
-                pass_inline(ir, &snap);
+                pass_inline_with(&mut ir, &out, &mut opt_scratch);
                 if ir.blocks.len() + ir.insts.len() != before {
-                    run_ir_opts(ir, &inline_opt, &mut opt_scratch);
+                    run_ir_opts(&mut ir, &inline_opt, &mut opt_scratch);
                     any = true;
                 }
+                out[fi] = Some(ir);
             }
         }
         if !any {
@@ -360,6 +365,7 @@ pub struct WorkerScratch {
     pub alloc: RegAllocation,
     pub frame: FramePlan,
     pub arm_emit: Arm64EmitScratch,
+    pub x64_emit: X64EmitScratch,
     pub diags: DiagBag,
     pub code: CodeBuf,
 }
@@ -519,7 +525,6 @@ fn strip_unreachable_fns(
                     | RelocKind::Arm64Branch26
                     | RelocKind::Arm64FnAdr
                     | RelocKind::X86FnRipRel32
-                    | RelocKind::Abs64
             ) {
                 let v = reloc.target_fn as usize;
                 if v < n && !live[v] {
@@ -610,6 +615,28 @@ impl std::fmt::Display for CompileError {
 
 impl std::error::Error for CompileError {}
 
+fn compile_source_multi(
+    name: &str,
+    src: &str,
+    opts: CompileOptions,
+    keep_ir: bool,
+) -> Result<(CompiledProgram, Vec<IrFunc>), CompileError> {
+    let mut sources = SourceMap::new();
+    let file_id = sources.add_file(name, src);
+    let mut diags = DiagBag::new();
+    let mut interner = Interner::with_capacity(256);
+
+    let t_p1 = Instant::now();
+    let items = scan_top_level(src, 0, src.len(), file_id, &mut interner, &mut diags);
+    let pass1_scan = t_p1.elapsed();
+    if diags.has_errors() {
+        return Err(CompileError::new(sources, diags));
+    }
+
+    let index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
+    compile_multi_files(sources, index, &items, opts, pass1_scan, diags, keep_ir)
+}
+
 /// Compiles a Neolang source string. Automatically engages parallel Pass 1 &
 /// Pass 1.5 when the input is large enough to benefit from multi-threading.
 pub fn compile_source(
@@ -620,7 +647,7 @@ pub fn compile_source(
     if !opts.aot && !opts.emit_asm && !opts.inspect && !opts.bench_mode && src.len() >= 128 * 1024 {
         compile_source_parallel(name, src, opts)
     } else {
-        let (prog, _) = compile_source_single(name, src, opts, false)?;
+        let (prog, _) = compile_source_multi(name, src, opts, false)?;
         Ok(prog)
     }
 }
@@ -632,7 +659,7 @@ pub fn compile_source_with_ir(
     src: &str,
     opts: CompileOptions,
 ) -> Result<(CompiledProgram, Vec<IrFunc>), CompileError> {
-    compile_source_single(name, src, opts, true)
+    compile_source_multi(name, src, opts, true)
 }
 
 /// Compilation output with code linked directly into executable `JitMemory`
@@ -755,39 +782,65 @@ fn compile_parallel_chunks(
     // --- Pass 1: Parallel Column-0 Byte-Range Scan (skips all function bodies!) ---
     let t_p1 = Instant::now();
     let byte_chunks = split_top_level_chunks(src.as_bytes(), num_threads);
-    let mut chunk_results: Vec<(Vec<TopItem>, Interner, DiagBag)> = std::thread::scope(|s| {
-        let handles: Vec<_> = byte_chunks
-            .iter()
-            .map(|&(start, end)| {
-                s.spawn(move || {
-                    let mut local_interner = Interner::with_capacity(1024);
-                    let mut local_diags = DiagBag::new();
-                    let items = scan_top_level(
-                        src,
-                        start,
-                        end,
-                        file_id,
-                        &mut local_interner,
-                        &mut local_diags,
-                    );
-                    (items, local_interner, local_diags)
-                })
+    let (all_items, master_interner) = if let Some((&(start0, end0), rest)) =
+        byte_chunks.split_first()
+    {
+        let (items0, mut master_interner, diags0, rest_results) = if rest.is_empty() {
+            let mut local_interner = Interner::with_capacity(1024);
+            let mut local_diags = DiagBag::new();
+            let items = scan_top_level(
+                src,
+                start0,
+                end0,
+                file_id,
+                &mut local_interner,
+                &mut local_diags,
+            );
+            (items, local_interner, local_diags, Vec::new())
+        } else {
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(rest.len());
+                for &(start, end) in rest {
+                    handles.push(s.spawn(move || {
+                        let mut local_interner = Interner::with_capacity(1024);
+                        let mut local_diags = DiagBag::new();
+                        let items = scan_top_level(
+                            src,
+                            start,
+                            end,
+                            file_id,
+                            &mut local_interner,
+                            &mut local_diags,
+                        );
+                        (items, local_interner, local_diags)
+                    }));
+                }
+                let mut int0 = Interner::with_capacity(1024);
+                let mut d0 = DiagBag::new();
+                let items0 = scan_top_level(src, start0, end0, file_id, &mut int0, &mut d0);
+                let mut rest_out = Vec::with_capacity(handles.len());
+                for h in handles {
+                    rest_out.push(h.join().unwrap());
+                }
+                (items0, int0, d0, rest_out)
             })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
-
-    let total_items: usize = chunk_results.iter().map(|(it, _, _)| it.len()).sum();
-    let mut master_interner = Interner::with_capacity(total_items + 256);
-    let mut all_items = Vec::with_capacity(total_items);
-    for (mut items, local_int, local_diags) in chunk_results.drain(..) {
-        diags.extend(local_diags);
-        let remap = master_interner.merge_from(&local_int);
-        for item in &mut items {
-            remap_top_item(item, &remap);
+        };
+        diags = diags0;
+        let extra_items: usize = rest_results.iter().map(|(it, _, _)| it.len()).sum();
+        let mut all_items = items0;
+        all_items.reserve(extra_items);
+        for (mut items, local_int, local_diags) in rest_results {
+            diags.extend(local_diags);
+            let remap = master_interner.merge_from(&local_int);
+            for item in &mut items {
+                remap_top_item(item, &remap);
+            }
+            all_items.extend(items);
         }
-        all_items.extend(items);
-    }
+        (all_items, master_interner)
+    } else {
+        (Vec::new(), Interner::with_capacity(256))
+    };
     let pass1_scan = t_p1.elapsed();
     if diags.has_errors() {
         return Err(diags);
@@ -826,345 +879,309 @@ fn compile_parallel_chunks(
         .collect();
     let used_ref = &used_fns;
 
-    let worker_outputs: Vec<(WorkerCodeChunk, DiagBag, [Duration; 6], Vec<usize>)> =
-        std::thread::scope(|s| {
-        let handles: Vec<_> = (0..workers)
-            .map(|w| {
-                s.spawn(move || {
-                    let target = TargetDesc::for_arch(opts.target);
-                    let mut scratch = WorkerScratch::new();
-                    let mut local_interner = LocalInterner::new(&index_ref.interner);
-                    let est_fns = num_fns.div_ceil(workers);
-                    let mut chunk = WorkerCodeChunk {
-                        code: Vec::with_capacity(est_fns * 1664),
-                        fn_offsets: Vec::with_capacity(est_fns),
-                        thunk_offsets: Vec::new(),
-                        relocs: Vec::with_capacity(est_fns),
-                        rodata: Vec::new(),
-                        total_spills: 0,
-                    };
-                    let mut worker_thunks: Vec<IrFunc> = Vec::new();
-                    let mut w_diags = DiagBag::new();
-                    let mut unresolved_externs: Vec<usize> = Vec::new();
-                    let mut sub = [Duration::ZERO; 6];
-                    let sample_worker = w == 0;
+    #[allow(clippy::too_many_arguments)]
+    fn run_parallel_worker(
+        w: usize,
+        workers: usize,
+        num_fns: usize,
+        batch_size: usize,
+        src: &str,
+        opts: CompileOptions,
+        index_ref: &ProgramIndex,
+        inline_irs_ref: &[Option<IrFunc>],
+        next_ref: &std::sync::atomic::AtomicUsize,
+        used_ref: &[std::sync::atomic::AtomicBool],
+    ) -> (WorkerCodeChunk, DiagBag, [Duration; 6], Vec<usize>) {
+        let target = TargetDesc::for_arch(opts.target);
+        let mut scratch = WorkerScratch::new();
+        let mut local_interner = LocalInterner::new(&index_ref.interner);
+        let est_fns = num_fns.div_ceil(workers);
+        let mut chunk = WorkerCodeChunk {
+            code: Vec::with_capacity(est_fns * 1664),
+            fn_offsets: Vec::with_capacity(est_fns),
+            thunk_offsets: Vec::new(),
+            relocs: Vec::with_capacity(est_fns),
+            rodata: Vec::new(),
+            total_spills: 0,
+        };
+        let mut worker_thunks: Vec<IrFunc> = Vec::new();
+        let mut w_diags = DiagBag::new();
+        let mut unresolved_externs: Vec<usize> = Vec::new();
+        let mut sub = [Duration::ZERO; 6];
+        let sample_worker = w == 0;
 
-                    loop {
-                        let rem = num_fns
-                            .saturating_sub(next_ref.load(std::sync::atomic::Ordering::Relaxed));
-                        let bs = if rem > workers * 64 {
-                            batch_size
-                        } else if rem > workers * 16 {
-                            4
-                        } else {
-                            1
-                        };
-                        let b_start =
-                            next_ref.fetch_add(bs, std::sync::atomic::Ordering::Relaxed);
-                        if b_start >= num_fns {
-                            break;
-                        }
-                        let b_end = (b_start + bs).min(num_fns);
-                        for fi in b_start..b_end {
-                            let fid = FnId(fi as u32);
-                            let sig = &index_ref.fns[fi];
-                            if (sig.test_name.is_some() && !opts.test_mode)
-                                || (sig.bench_name.is_some() && !opts.bench_mode)
-                                || sig.gpu_stage.is_some()
-                            {
-                                continue;
-                            }
-                            if sig.is_extern {
-                                while chunk.code.len() & 15 != 0 {
-                                    match opts.target {
-                                        TargetArch::X86_64 => chunk.code.push(0x90),
-                                        TargetArch::AArch64 => chunk
-                                            .code
-                                            .extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
-                                    }
-                                }
-                                chunk.fn_offsets.push((fi, chunk.code.len()));
-                                if !opts.aot {
-                                    let sym_name = index_ref.interner.resolve(sig.name);
-                                    if !emit_jit_extern_trampoline(
-                                        opts.target,
-                                        sym_name,
-                                        &mut scratch.code,
-                                    ) && opts.require_externs
-                                    {
-                                        unresolved_externs.push(fi);
-                                    }
-                                    chunk.code.extend_from_slice(scratch.code.bytes());
-                                }
-                                continue;
-                            }
-                            scratch.clear();
-                            local_interner.clear();
-                            let sample = sample_worker && (fi & 15) == 0;
-
-                            let t0 = if sample { Some(Instant::now()) } else { None };
-                            let parsed = parse_body_with_scratch(
-                                src,
-                                sig.body_span,
-                                &mut scratch.tokens,
-                                &mut scratch.ast,
-                                &mut scratch.parser,
-                                &mut local_interner,
-                                &mut scratch.diags,
-                            );
-                            if let Some(t) = t0 {
-                                sub[0] += t.elapsed() * 16;
-                            }
-                            if scratch.diags.has_errors() {
-                                w_diags.extend(std::mem::take(&mut scratch.diags));
-                                continue;
-                            }
-                            if !scratch.diags.items().is_empty() {
-                                w_diags.extend(std::mem::take(&mut scratch.diags));
-                            }
-
-                            let t1 = if sample { Some(Instant::now()) } else { None };
-                            check_body_with_scratch(
-                                src,
-                                index_ref,
-                                &local_interner,
-                                fid,
-                                &scratch.ast,
-                                parsed,
-                                &mut scratch.sema,
-                                &mut scratch.typed,
-                                &mut scratch.diags,
-                            );
-                            collect_used_fns_atomic(&scratch.typed, used_ref);
-                            if let Some(t) = t1 {
-                                sub[1] += t.elapsed() * 16;
-                            }
-                            if scratch.diags.has_errors() {
-                                w_diags.extend(std::mem::take(&mut scratch.diags));
-                                continue;
-                            }
-                            if !scratch.diags.items().is_empty() {
-                                w_diags.extend(std::mem::take(&mut scratch.diags));
-                            }
-
-                            let t2 = if sample { Some(Instant::now()) } else { None };
-                            if !asm_target_matches_opts(sig.kind, opts) {
-                                continue;
-                            }
-                            worker_thunks.clear();
-                            let thunk_base_id =
-                                WORKER_THUNK_TAG | (chunk.thunk_offsets.len() as u32);
-                            scratch.lower.enable_avx2 = opts.use_avx2();
-                            scratch.lower.target_arch = Some(opts.target);
-                            scratch.ir.record_meta = sig.contracts.needs_meta() || !scratch.ast.loop_requirements.is_empty();
-                            lower_fn_with_outlining(
-                                src,
-                                index_ref,
-                                &local_interner,
-                                fid,
-                                &scratch.ast,
-                                parsed,
-                                &mut scratch.typed,
-                                &mut scratch.lower,
-                                opts.enable_profiling,
-                                opts.overflow_checks_enabled(),
-                                &mut chunk.rodata,
-                                thunk_base_id,
-                                &mut worker_thunks,
-                                true,
-                                &mut scratch.ir,
-                            );
-                            if let Some(t) = t2 {
-                                sub[2] += t.elapsed() * 16;
-                            }
-
-                            if let Err(e) = verify_ir_with(&scratch.ir, &mut scratch.verify) {
-                                panic!("IR verifier failed fn #{fi}: {e}\n{}", scratch.ir.dump());
-                            }
-
-                            let t3 = if sample { Some(Instant::now()) } else { None };
-                            if opts.opt.inline {
-                                inline_required(&mut scratch.ir, inline_irs_ref, index_ref, &mut w_diags);
-                            }
-                            run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
-                            if let Some(t) = t3 {
-                                sub[3] += t.elapsed() * 16;
-                            }
-
-                            let t4 = if sample { Some(Instant::now()) } else { None };
-                            allocate_regs(
-                                &scratch.ir,
-                                &target,
-                                &opts.opt,
-                                &mut scratch.ra_scratch,
-                                &mut scratch.alloc,
-                            );
-                            chunk.total_spills += scratch.alloc.num_spills as usize;
-
-                            plan_frame_into(
-                                &scratch.ir,
-                                &target,
-                                &scratch.alloc,
-                                &opts.opt,
-                                &mut scratch.ra_scratch,
-                                &mut scratch.frame,
-                            );
-                            if let Some(t) = t4 {
-                                sub[4] += t.elapsed() * 16;
-                            }
-
-                            let t5 = if sample { Some(Instant::now()) } else { None };
-                            let emit_res = match opts.target {
-                                TargetArch::AArch64 => emit_arm64_with_mode(
-                                    &scratch.ir,
-                                    &target,
-                                    &scratch.alloc,
-                                    &scratch.frame,
-                                    &opts.opt,
-                                    opts.aot,
-                                    &mut scratch.arm_emit,
-                                    &mut scratch.code,
-                                ),
-                                TargetArch::X86_64 => emit_x64_with_mode(
-                                    &scratch.ir,
-                                    &target,
-                                    &scratch.alloc,
-                                    &scratch.frame,
-                                    &opts.opt,
-                                    opts.aot,
-                                    &mut scratch.code,
-                                ),
-                            };
-                            if let Some(t) = t5 {
-                                sub[5] += t.elapsed() * 16;
-                            }
-                            if let Err(e) = emit_res {
-                                w_diags.error(sig.header_span, "codegen.emit", e);
-                                continue;
-                            }
-                            crate::inspect::check_loop_contracts(
-                                &scratch.ast,
-                                &scratch.ir,
-                                &scratch.alloc,
-                                &mut w_diags,
-                            );
-                            if sig.contracts.needs_inspect() {
-                                crate::inspect::check_codegen_contracts_fast(
-                                    sig,
-                                    index_ref.interner.resolve(sig.name),
-                                    &scratch.ir,
-                                    &scratch.alloc,
-                                    scratch.code.len() as u32,
-                                    &mut w_diags,
-                                );
-                            }
-
-                            // Append function bytes into worker's single contiguous code chunk (16B aligned).
-                            while chunk.code.len() & 15 != 0 {
-                                match opts.target {
-                                    TargetArch::X86_64 => chunk.code.push(0x90),
-                                    TargetArch::AArch64 => {
-                                        chunk.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes())
-                                    }
-                                }
-                            }
-                            let fn_base = chunk.code.len();
-                            chunk.fn_offsets.push((fi, fn_base));
-                            chunk.code.extend_from_slice(scratch.code.bytes());
-                            for &rel in scratch.code.relocs() {
-                                chunk.relocs.push((
-                                    fn_base + rel.offset as usize,
-                                    rel.target_fn,
-                                    rel.kind,
-                                ));
-                            }
-
-                            // Immediately compile any worker-local outlined concurrency thunks
-                            // (`spawn`, `parallel:`, `par loop`) right after the
-                            // parent function so PC-relative relocs stay local and Pass 1.5
-                            // remains 100% lock-free and parallel!
-                            for mut thunk_ir in worker_thunks.drain(..) {
-                                if let Err(e) = verify_ir_with(&thunk_ir, &mut scratch.verify) {
-                                    panic!(
-                                        "IR verifier failed on worker thunk for fn #{fi}: {e}\n{}",
-                                        thunk_ir.dump()
-                                    );
-                                }
-                                if opts.opt.inline {
-                                    inline_required(&mut thunk_ir, inline_irs_ref, index_ref, &mut w_diags);
-                                }
-                                run_ir_opts(&mut thunk_ir, &opts.opt, &mut scratch.opt);
-                                allocate_regs(
-                                    &thunk_ir,
-                                    &target,
-                                    &opts.opt,
-                                    &mut scratch.ra_scratch,
-                                    &mut scratch.alloc,
-                                );
-                                chunk.total_spills += scratch.alloc.num_spills as usize;
-                                plan_frame_into(
-                                    &thunk_ir,
-                                    &target,
-                                    &scratch.alloc,
-                                    &opts.opt,
-                                    &mut scratch.ra_scratch,
-                                    &mut scratch.frame,
-                                );
-                                scratch.code.clear();
-                                let t_emit = match opts.target {
-                                    TargetArch::AArch64 => emit_arm64_with_mode(
-                                        &thunk_ir,
-                                        &target,
-                                        &scratch.alloc,
-                                        &scratch.frame,
-                                        &opts.opt,
-                                        opts.aot,
-                                        &mut scratch.arm_emit,
-                                        &mut scratch.code,
-                                    ),
-                                    TargetArch::X86_64 => emit_x64_with_mode(
-                                        &thunk_ir,
-                                        &target,
-                                        &scratch.alloc,
-                                        &scratch.frame,
-                                        &opts.opt,
-                                        opts.aot,
-                                        &mut scratch.code,
-                                    ),
-                                };
-                                if let Err(e) = t_emit {
-                                    w_diags.error(sig.header_span, "codegen.emit", e);
-                                    chunk.thunk_offsets.push(0);
-                                    continue;
-                                }
-                                while chunk.code.len() & 15 != 0 {
-                                    match opts.target {
-                                        TargetArch::X86_64 => chunk.code.push(0x90),
-                                        TargetArch::AArch64 => chunk
-                                            .code
-                                            .extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
-                                    }
-                                }
-                                let t_base = chunk.code.len();
-                                chunk.thunk_offsets.push(t_base);
-                                chunk.code.extend_from_slice(scratch.code.bytes());
-                                for &rel in scratch.code.relocs() {
-                                    chunk.relocs.push((
-                                        t_base + rel.offset as usize,
-                                        rel.target_fn,
-                                        rel.kind,
-                                    ));
-                                }
-                            }
+        loop {
+            let rem = num_fns
+                .saturating_sub(next_ref.load(std::sync::atomic::Ordering::Relaxed));
+            let bs = if rem > workers * 64 {
+                batch_size
+            } else if rem > workers * 16 {
+                4
+            } else {
+                1
+            };
+            let b_start = next_ref.fetch_add(bs, std::sync::atomic::Ordering::Relaxed);
+            if b_start >= num_fns {
+                break;
+            }
+            let b_end = (b_start + bs).min(num_fns);
+            for fi in b_start..b_end {
+                let fid = FnId(fi as u32);
+                let sig = &index_ref.fns[fi];
+                if (sig.test_name.is_some() && !opts.test_mode)
+                    || (sig.bench_name.is_some() && !opts.bench_mode)
+                    || sig.gpu_stage.is_some()
+                {
+                    continue;
+                }
+                if sig.is_extern {
+                    while chunk.code.len() & 15 != 0 {
+                        match opts.target {
+                            TargetArch::X86_64 => chunk.code.push(0x90),
+                            TargetArch::AArch64 => chunk
+                                .code
+                                .extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
                         }
                     }
+                    chunk.fn_offsets.push((fi, chunk.code.len()));
+                    if !opts.aot {
+                        let sym_name = index_ref.interner.resolve(sig.name);
+                        if !emit_jit_extern_trampoline(opts.target, sym_name, &mut scratch.code)
+                            && opts.require_externs
+                        {
+                            unresolved_externs.push(fi);
+                        }
+                        chunk.code.extend_from_slice(scratch.code.bytes());
+                    }
+                    continue;
+                }
+                scratch.clear();
+                local_interner.clear();
+                let sample = sample_worker && (fi & 15) == 0;
 
-                    (chunk, w_diags, sub, unresolved_externs)
-                })
+                let t0 = if sample { Some(Instant::now()) } else { None };
+                let parsed = parse_body_with_scratch(
+                    src,
+                    sig.body_span,
+                    &mut scratch.tokens,
+                    &mut scratch.ast,
+                    &mut scratch.parser,
+                    &mut local_interner,
+                    &mut scratch.diags,
+                );
+                if let Some(t) = t0 {
+                    sub[0] += t.elapsed() * 16;
+                }
+                if scratch.diags.has_errors() {
+                    w_diags.extend(std::mem::take(&mut scratch.diags));
+                    continue;
+                }
+                if !scratch.diags.items().is_empty() {
+                    w_diags.extend(std::mem::take(&mut scratch.diags));
+                }
+
+                let t1 = if sample { Some(Instant::now()) } else { None };
+                check_body_with_scratch(
+                    src,
+                    index_ref,
+                    &local_interner,
+                    fid,
+                    &scratch.ast,
+                    parsed,
+                    &mut scratch.sema,
+                    &mut scratch.typed,
+                    &mut scratch.diags,
+                );
+                collect_used_fns_atomic(&scratch.typed, used_ref);
+                if let Some(t) = t1 {
+                    sub[1] += t.elapsed() * 16;
+                }
+                if scratch.diags.has_errors() {
+                    w_diags.extend(std::mem::take(&mut scratch.diags));
+                    continue;
+                }
+                if !scratch.diags.items().is_empty() {
+                    w_diags.extend(std::mem::take(&mut scratch.diags));
+                }
+
+                let t2 = if sample { Some(Instant::now()) } else { None };
+                if !asm_target_matches_opts(sig.kind, opts) {
+                    continue;
+                }
+                worker_thunks.clear();
+                let thunk_base_id = WORKER_THUNK_TAG | (chunk.thunk_offsets.len() as u32);
+                scratch.lower.enable_avx2 = opts.use_avx2();
+                scratch.lower.target_arch = Some(opts.target);
+                scratch.ir.record_meta =
+                    sig.contracts.needs_meta() || !scratch.ast.loop_requirements.is_empty();
+                lower_fn_with_outlining(
+                    src,
+                    index_ref,
+                    &local_interner,
+                    fid,
+                    &scratch.ast,
+                    parsed,
+                    &mut scratch.typed,
+                    &mut scratch.lower,
+                    opts.enable_profiling,
+                    opts.overflow_checks_enabled(),
+                    &mut chunk.rodata,
+                    thunk_base_id,
+                    &mut worker_thunks,
+                    true,
+                    &mut scratch.ir,
+                );
+                if let Some(t) = t2 {
+                    sub[2] += t.elapsed() * 16;
+                }
+
+                let emit_res = compile_ir_to_code(
+                    &target,
+                    &opts,
+                    inline_irs_ref,
+                    index_ref,
+                    &mut scratch,
+                    &mut w_diags,
+                    if sample { Some(&mut sub) } else { None },
+                    16,
+                );
+                chunk.total_spills += scratch.alloc.num_spills as usize;
+                if let Err(e) = emit_res {
+                    w_diags.error(sig.header_span, "codegen.emit", e);
+                    continue;
+                }
+                crate::inspect::check_loop_contracts(
+                    &scratch.ast,
+                    &scratch.ir,
+                    &scratch.alloc,
+                    &mut w_diags,
+                );
+                if sig.contracts.needs_inspect() {
+                    crate::inspect::check_codegen_contracts_fast(
+                        sig,
+                        index_ref.interner.resolve(sig.name),
+                        &scratch.ir,
+                        &scratch.alloc,
+                        scratch.code.len() as u32,
+                        &mut w_diags,
+                    );
+                }
+
+                // Append function bytes into worker's single contiguous code chunk (16B aligned).
+                while chunk.code.len() & 15 != 0 {
+                    match opts.target {
+                        TargetArch::X86_64 => chunk.code.push(0x90),
+                        TargetArch::AArch64 => {
+                            chunk.code.extend_from_slice(&0xD503_201Fu32.to_le_bytes())
+                        }
+                    }
+                }
+                let fn_base = chunk.code.len();
+                chunk.fn_offsets.push((fi, fn_base));
+                chunk.code.extend_from_slice(scratch.code.bytes());
+                for &rel in scratch.code.relocs() {
+                    chunk
+                        .relocs
+                        .push((fn_base + rel.offset as usize, rel.target_fn, rel.kind));
+                }
+
+                // Immediately compile any worker-local outlined concurrency thunks
+                // (`spawn`, `parallel:`, `par loop`) right after the parent function so
+                // PC-relative relocs stay local and Pass 1.5 remains 100% lock-free!
+                for mut thunk_ir in worker_thunks.drain(..) {
+                    std::mem::swap(&mut scratch.ir, &mut thunk_ir);
+                    let t_emit = compile_ir_to_code(
+                        &target,
+                        &opts,
+                        inline_irs_ref,
+                        index_ref,
+                        &mut scratch,
+                        &mut w_diags,
+                        None,
+                        1,
+                    );
+                    chunk.total_spills += scratch.alloc.num_spills as usize;
+                    if let Err(e) = t_emit {
+                        w_diags.error(sig.header_span, "codegen.emit", e);
+                        chunk.thunk_offsets.push(0);
+                        continue;
+                    }
+                    while chunk.code.len() & 15 != 0 {
+                        match opts.target {
+                            TargetArch::X86_64 => chunk.code.push(0x90),
+                            TargetArch::AArch64 => chunk
+                                .code
+                                .extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
+                        }
+                    }
+                    let t_base = chunk.code.len();
+                    chunk.thunk_offsets.push(t_base);
+                    chunk.code.extend_from_slice(scratch.code.bytes());
+                    for &rel in scratch.code.relocs() {
+                        chunk
+                            .relocs
+                            .push((t_base + rel.offset as usize, rel.target_fn, rel.kind));
+                    }
+                }
+            }
+        }
+
+        (chunk, w_diags, sub, unresolved_externs)
+    }
+
+    let worker_outputs: Vec<(WorkerCodeChunk, DiagBag, [Duration; 6], Vec<usize>)> =
+        if workers == 1 {
+            vec![run_parallel_worker(
+                0,
+                1,
+                num_fns,
+                batch_size,
+                src,
+                opts,
+                index_ref,
+                inline_irs_ref,
+                next_ref,
+                used_ref,
+            )]
+        } else {
+            std::thread::scope(|s| {
+                let mut handles = Vec::with_capacity(workers - 1);
+                for w in 1..workers {
+                    handles.push(s.spawn(move || {
+                        run_parallel_worker(
+                            w,
+                            workers,
+                            num_fns,
+                            batch_size,
+                            src,
+                            opts,
+                            index_ref,
+                            inline_irs_ref,
+                            next_ref,
+                            used_ref,
+                        )
+                    }));
+                }
+                let first = run_parallel_worker(
+                    0,
+                    workers,
+                    num_fns,
+                    batch_size,
+                    src,
+                    opts,
+                    index_ref,
+                    inline_irs_ref,
+                    next_ref,
+                    used_ref,
+                );
+                let mut out = Vec::with_capacity(workers);
+                out.push(first);
+                for h in handles {
+                    out.push(h.join().unwrap());
+                }
+                out
             })
-            .collect();
-        handles.into_iter().map(|h| h.join().unwrap()).collect()
-    });
+        };
 
     let mut chunks = Vec::with_capacity(worker_outputs.len());
     let mut total_spills = 0usize;
@@ -1214,413 +1231,6 @@ fn compile_parallel_chunks(
         pass15_codegen,
         p15_sub,
         diags,
-    ))
-}
-
-fn compile_source_single(
-    name: &str,
-    src: &str,
-    opts: CompileOptions,
-    keep_ir: bool,
-) -> Result<(CompiledProgram, Vec<IrFunc>), CompileError> {
-    let mut sources = SourceMap::new();
-    let file_id = sources.add_file(name, src);
-    let mut diags = DiagBag::new();
-    let mut interner = Interner::with_capacity(256);
-
-    let t_p1 = Instant::now();
-    let items = scan_top_level(src, 0, src.len(), file_id, &mut interner, &mut diags);
-    let pass1_scan = t_p1.elapsed();
-    if diags.has_errors() {
-        return Err(CompileError::new(sources, diags));
-    }
-
-    let t_sema = Instant::now();
-    let mut index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
-    index.file_names.push(name.to_string());
-    index.register_items(src, &items, &mut diags);
-    if !diags.has_errors() && index.has_gpu_fns {
-        crate::gpu_msl::compile_all_gpu_shaders(&mut index, src, &mut diags);
-    }
-    let pass1_sema = t_sema.elapsed();
-    if diags.has_errors() {
-        return Err(CompileError::new(sources, diags));
-    }
-
-    let t_cg = Instant::now();
-    let target = TargetDesc::for_arch(opts.target);
-    let mut scratch = WorkerScratch::new();
-    let mut local_interner = LocalInterner::new(&index.interner);
-    let mut fn_bufs = Vec::with_capacity(index.fns.len());
-    let mut inspect_reports = Vec::new();
-    let mut fn_stats = vec![(0u32, 0u16); index.fns.len()];
-    let mut rodata: Vec<Vec<u8>> = Vec::new();
-    let mut ir_funcs = if keep_ir {
-        Vec::with_capacity(index.fns.len())
-    } else {
-        Vec::new()
-    };
-    let mut total_spills = 0usize;
-    let num_user_fns = index.fns.len() as u32;
-    let mut extra_funcs: Vec<IrFunc> = Vec::new();
-    let mut unresolved_externs: Vec<usize> = Vec::new();
-    let inline_irs = precompile_inline_irs(&index, &[src], opts, &mut rodata, true);
-
-    let mut used_fns = vec![false; index.fns.len()];
-    for fi in 0..index.fns.len() {
-        let fid = FnId(fi as u32);
-        let body_span = index.fns[fi].body_span;
-        if (index.fns[fi].test_name.is_some() && !opts.test_mode)
-            || (index.fns[fi].bench_name.is_some() && !opts.bench_mode)
-            || index.fns[fi].gpu_stage.is_some()
-        {
-            fn_bufs.push(CodeBuf::new());
-            if keep_ir {
-                ir_funcs.push(IrFunc::new());
-            }
-            continue;
-        }
-        if index.fns[fi].is_extern {
-            let mut ext_buf = CodeBuf::new();
-            if !opts.aot {
-                let sym_name = index.interner.resolve(index.fns[fi].name);
-                if !emit_jit_extern_trampoline(opts.target, sym_name, &mut ext_buf)
-                    && opts.require_externs
-                {
-                    unresolved_externs.push(fi);
-                }
-            }
-            fn_bufs.push(ext_buf);
-            if keep_ir {
-                ir_funcs.push(IrFunc::new());
-            }
-            continue;
-        }
-
-        scratch.clear();
-        local_interner.clear();
-        let parsed = parse_body_with_scratch(
-            src,
-            body_span,
-            &mut scratch.tokens,
-            &mut scratch.ast,
-            &mut scratch.parser,
-            &mut local_interner,
-            &mut scratch.diags,
-        );
-        if scratch.diags.has_errors() {
-            diags.extend(std::mem::take(&mut scratch.diags));
-            continue;
-        }
-        if !scratch.diags.items().is_empty() {
-            diags.extend(std::mem::take(&mut scratch.diags));
-        }
-
-        check_body_with_scratch(
-            src,
-            &index,
-            &local_interner,
-            fid,
-            &scratch.ast,
-            parsed,
-            &mut scratch.sema,
-            &mut scratch.typed,
-            &mut scratch.diags,
-        );
-        collect_used_fns(&scratch.typed, &mut used_fns);
-        if scratch.diags.has_errors() {
-            diags.extend(std::mem::take(&mut scratch.diags));
-            continue;
-        }
-        if !scratch.diags.items().is_empty() {
-            diags.extend(std::mem::take(&mut scratch.diags));
-        }
-
-        if !asm_target_matches_opts(index.fns[fi].kind, opts) {
-            fn_bufs.push(CodeBuf::new());
-            if keep_ir {
-                ir_funcs.push(IrFunc::new());
-            }
-            continue;
-        }
-        let contracts = index.fns[fi].contracts;
-        scratch.lower.enable_avx2 = opts.use_avx2();
-        scratch.lower.target_arch = Some(opts.target);
-        scratch.ir.record_meta = opts.inspect || contracts.needs_meta() || !scratch.ast.loop_requirements.is_empty();
-        lower_fn_with_outlining(
-            src,
-            &index,
-            &local_interner,
-            fid,
-            &scratch.ast,
-            parsed,
-            &mut scratch.typed,
-            &mut scratch.lower,
-            opts.enable_profiling,
-            opts.overflow_checks_enabled(),
-            &mut rodata,
-            num_user_fns,
-            &mut extra_funcs,
-            true,
-            &mut scratch.ir,
-        );
-
-        if let Err(e) = verify_ir_with(&scratch.ir, &mut scratch.verify) {
-            panic!(
-                "IR verifier failed after lowering fn #{fi}: {e}\n{}",
-                scratch.ir.dump()
-            );
-        }
-
-        if opts.opt.inline {
-            inline_required(&mut scratch.ir, &inline_irs, &index, &mut diags);
-        }
-        run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
-
-        if keep_ir {
-            ir_funcs.push(scratch.ir.clone());
-        }
-
-        allocate_regs(
-            &scratch.ir,
-            &target,
-            &opts.opt,
-            &mut scratch.ra_scratch,
-            &mut scratch.alloc,
-        );
-        total_spills += scratch.alloc.num_spills as usize;
-
-        plan_frame_into(
-            &scratch.ir,
-            &target,
-            &scratch.alloc,
-            &opts.opt,
-            &mut scratch.ra_scratch,
-            &mut scratch.frame,
-        );
-        if opts.emit_asm {
-            scratch.code.enable_asm();
-        }
-        if opts.inspect {
-            scratch.code.enable_inspect();
-        }
-        let emit_res = match opts.target {
-            TargetArch::AArch64 => emit_arm64_with_mode(
-                &scratch.ir,
-                &target,
-                &scratch.alloc,
-                &scratch.frame,
-                &opts.opt,
-                opts.aot,
-                &mut scratch.arm_emit,
-                &mut scratch.code,
-            ),
-            TargetArch::X86_64 => emit_x64_with_mode(
-                &scratch.ir,
-                &target,
-                &scratch.alloc,
-                &scratch.frame,
-                &opts.opt,
-                opts.aot,
-                &mut scratch.code,
-            ),
-        };
-        if let Err(e) = emit_res {
-            diags.error(index.fns[fi].header_span, "codegen.emit", e);
-            continue;
-        }
-        fn_stats[fi] = (scratch.code.len() as u32, scratch.alloc.num_spills);
-        crate::inspect::check_loop_contracts(&scratch.ast, &scratch.ir, &scratch.alloc, &mut diags);
-        if opts.inspect {
-            let fname = index.interner.resolve(index.fns[fi].name).to_string();
-            let mut rep = crate::inspect::build_fn_report(
-                fname,
-                fi as u32,
-                index.fns[fi].header_span,
-                &scratch.ir,
-                &target,
-                &scratch.alloc,
-                &scratch.frame,
-                &mut scratch.code,
-            );
-            rep.elisions = crate::inspect::collect_elision_summary(&index, &scratch.ast, &scratch.typed);
-            crate::inspect::check_codegen_contracts(&index.fns[fi], &rep, &mut diags);
-            inspect_reports.push(rep);
-        } else if contracts.needs_inspect() {
-            crate::inspect::check_codegen_contracts_fast(
-                &index.fns[fi],
-                index.interner.resolve(index.fns[fi].name),
-                &scratch.ir,
-                &scratch.alloc,
-                scratch.code.len() as u32,
-                &mut diags,
-            );
-        }
-        fn_bufs.push(std::mem::take(&mut scratch.code));
-    }
-
-    // Compile any outlined concurrency thunks (`spawn`, `parallel:`, `par loop`) appended to `extra_funcs`.
-    for (_ei, mut thunk_ir) in extra_funcs.into_iter().enumerate() {
-        if let Err(e) = verify_ir_with(&thunk_ir, &mut scratch.verify) {
-            panic!(
-                "IR verifier failed after outlining thunk #{_ei}: {e}\n{}",
-                thunk_ir.dump()
-            );
-        }
-        if opts.opt.inline {
-            inline_required(&mut thunk_ir, &inline_irs, &index, &mut diags);
-        }
-        run_ir_opts(&mut thunk_ir, &opts.opt, &mut scratch.opt);
-        if keep_ir {
-            ir_funcs.push(thunk_ir.clone());
-        }
-        allocate_regs(
-            &thunk_ir,
-            &target,
-            &opts.opt,
-            &mut scratch.ra_scratch,
-            &mut scratch.alloc,
-        );
-        total_spills += scratch.alloc.num_spills as usize;
-        plan_frame_into(
-            &thunk_ir,
-            &target,
-            &scratch.alloc,
-            &opts.opt,
-            &mut scratch.ra_scratch,
-            &mut scratch.frame,
-        );
-        if opts.emit_asm {
-            scratch.code.enable_asm();
-        }
-        let emit_res = match opts.target {
-            TargetArch::AArch64 => emit_arm64_with_mode(
-                &thunk_ir,
-                &target,
-                &scratch.alloc,
-                &scratch.frame,
-                &opts.opt,
-                opts.aot,
-                &mut scratch.arm_emit,
-                &mut scratch.code,
-            ),
-            TargetArch::X86_64 => emit_x64_with_mode(
-                &thunk_ir,
-                &target,
-                &scratch.alloc,
-                &scratch.frame,
-                &opts.opt,
-                opts.aot,
-                &mut scratch.code,
-            ),
-        };
-        if let Err(e) = emit_res {
-            diags.error(Span::DUMMY, "codegen.emit", e);
-            continue;
-        }
-        fn_bufs.push(std::mem::take(&mut scratch.code));
-    }
-    let pass15_codegen = t_cg.elapsed();
-
-    if diags.has_errors() {
-        return Err(CompileError::new(sources, diags));
-    }
-    emit_unused_fn_warnings(&index, |i| used_fns[i], None, &mut diags);
-
-    let t_link = Instant::now();
-    strip_unreachable_fns(&index, &mut fn_bufs, opts.test_mode, opts.bench_mode);
-    if !unresolved_externs.is_empty() {
-        for fi in unresolved_externs {
-            if !fn_bufs[fi].bytes().is_empty() {
-                let sig = &index.fns[fi];
-                let sym_name = index.interner.resolve(sig.name);
-                diags.error(
-                    sig.header_span,
-                    "link",
-                    format!(
-                        "unresolved extern symbol `{sym_name}` (pass `--load=<lib>` or check the exported name)"
-                    ),
-                );
-            }
-        }
-        if diags.has_errors() {
-            return Err(CompileError::new(sources, diags));
-        }
-    }
-    let entry_idx = index.entry_fn.map(|f| f.0 as usize);
-    let extern_fn_names: Vec<Option<String>> = index
-        .fns
-        .iter()
-        .map(|f| {
-            if f.is_extern {
-                Some(index.interner.resolve(f.name).to_string())
-            } else {
-                None
-            }
-        })
-        .collect();
-    let mut linked = match link_functions_full(
-        opts.target,
-        &fn_bufs,
-        &rodata,
-        entry_idx,
-        &extern_fn_names,
-        opts.aot,
-    ) {
-        Ok(l) => l,
-        Err(e) => {
-            diags.error(Span::DUMMY, "link", e);
-            return Err(CompileError::new(sources, diags));
-        }
-    };
-    linked.source_files.push(name.to_string());
-    for (fi, sig) in index.fns.iter().enumerate() {
-        if sig.is_extern {
-            continue;
-        }
-        if let Some(&pc_off) = linked.fn_offsets.get(fi) {
-            let fname = index.interner.resolve(sig.name).to_string();
-            linked.fn_symbols.push((fname, pc_off));
-            if let Some((_, lc)) = sources.line_col(sig.header_span) {
-                linked.line_entries.push(LineEntry {
-                    pc_offset: pc_off,
-                    line: lc.line,
-                    col: lc.col,
-                    file_idx: 0,
-                });
-            }
-        }
-    }
-    let asm_funcs = if opts.emit_asm {
-        collect_asm_funcs(&index, &fn_bufs)
-    } else {
-        Vec::new()
-    };
-    if opts.inspect {
-        crate::inspect::resolve_report_fn_refs(&mut inspect_reports, &index);
-    }
-    let link = t_link.elapsed();
-
-    Ok((
-        CompiledProgram {
-            sources,
-            index,
-            linked,
-            rodata,
-            asm_funcs,
-            inspect_reports,
-            fn_stats,
-            total_spills,
-            timings: CompileTimings {
-                pass1_scan,
-                pass1_sema,
-                pass15_codegen,
-                link,
-                p15_sub: [Duration::ZERO; 6],
-            },
-            diags,
-        },
-        ir_funcs,
     ))
 }
 
@@ -1898,7 +1508,6 @@ pub fn compile_package(
     let mut pkg_map: FxHashMap<PathBuf, PackageId> = FxHashMap::default();
     let mut file_pkgs: Vec<PackageId> = Vec::new();
     let mut file_imports: Vec<Vec<(crate::span::SymId, PackageId)>> = Vec::new();
-    let mut file_srcs_owned: Vec<String> = Vec::new();
     let mut all_items: Vec<TopItem> = Vec::new();
 
     fn resolve_pkg_target(root: &Path, segs: &[String]) -> Option<PathBuf> {
@@ -1925,7 +1534,6 @@ pub fn compile_package(
         sources: &mut SourceMap,
         file_pkgs: &mut Vec<PackageId>,
         file_imports: &mut Vec<Vec<(crate::span::SymId, PackageId)>>,
-        file_srcs_owned: &mut Vec<String>,
         all_items: &mut Vec<TopItem>,
         interner: &mut Interner,
         diags: &mut DiagBag,
@@ -1961,10 +1569,11 @@ pub fn compile_package(
             let Ok(text) = std::fs::read_to_string(&fpath) else {
                 continue;
             };
-            let fid = sources.add_file(fpath.display().to_string(), &text);
+            let fid = sources.add_file(fpath.display().to_string(), text);
             file_pkgs.push(pid);
             file_imports.push(Vec::new());
-            let items = scan_top_level(&text, 0, text.len(), fid, interner, diags);
+            let src_ref = sources.files()[fid.0 as usize].text.as_str();
+            let items = scan_top_level(src_ref, 0, src_ref.len(), fid, interner, diags);
             for item in &items {
                 if let TopItem::Use(u) = item {
                     if matches!(u.form, UseForm::Glob) {
@@ -1984,7 +1593,6 @@ pub fn compile_package(
                 }
             }
             all_items.extend(items);
-            file_srcs_owned.push(text);
         }
 
         for (fid, segs, alias, sp) in pending_uses {
@@ -1996,7 +1604,6 @@ pub fn compile_package(
                     sources,
                     file_pkgs,
                     file_imports,
-                    file_srcs_owned,
                     all_items,
                     interner,
                     diags,
@@ -2026,7 +1633,6 @@ pub fn compile_package(
         &mut sources,
         &mut file_pkgs,
         &mut file_imports,
-        &mut file_srcs_owned,
         &mut all_items,
         &mut interner,
         &mut diags,
@@ -2038,47 +1644,60 @@ pub fn compile_package(
 
     let mut index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
     index.configure_packages(file_pkgs, &file_imports);
-    compile_multi_files(
-        sources,
-        index,
-        &all_items,
-        opts,
-        pass1_scan,
-        diags,
-    )
+    let (prog, _) = compile_multi_files(sources, index, &all_items, opts, pass1_scan, diags, false)?;
+    Ok(prog)
 }
 
-/// Optimizes, allocates registers for, and emits machine code for `scratch.ir`.
-fn emit_scratch_ir(
+/// Runs mandatory inlining, IR verification (debug/test), IR optimizations,
+/// register allocation, frame planning, and machine code emission into `scratch.code`.
+#[allow(clippy::too_many_arguments)]
+fn compile_ir_to_code(
     target: &TargetDesc,
     opts: &CompileOptions,
+    inline_irs: &[Option<IrFunc>],
+    index: &ProgramIndex,
     scratch: &mut WorkerScratch,
-) -> Result<(CodeBuf, usize), String> {
+    diags: &mut DiagBag,
+    mut sub: Option<&mut [Duration; 6]>,
+    sample_mult: u32,
+) -> Result<(), String> {
+    let t3 = if sub.is_some() { Some(Instant::now()) } else { None };
+    if opts.opt.inline {
+        inline_required(&mut scratch.ir, inline_irs, index, &mut scratch.opt, diags);
+    }
+    #[cfg(any(debug_assertions, test))]
+    if let Err(e) = verify_ir_with(&scratch.ir, &mut scratch.verify) {
+        panic!("IR verifier failed: {e}\n{}", scratch.ir.dump());
+    }
     run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
-    allocate_regs(
+    if let (Some(t), Some(s)) = (t3, sub.as_deref_mut()) {
+        s[3] += t.elapsed() * sample_mult;
+    }
+
+    let t4 = if sub.is_some() { Some(Instant::now()) } else { None };
+    allocate_regs_with_loops(
         &scratch.ir,
         target,
         &opts.opt,
+        scratch.opt.loop_forest(),
         &mut scratch.ra_scratch,
         &mut scratch.alloc,
     );
-    let spills = scratch.alloc.num_spills as usize;
     plan_frame_into(
         &scratch.ir,
         target,
         &scratch.alloc,
         &opts.opt,
+        scratch.opt.loop_forest(),
         &mut scratch.ra_scratch,
         &mut scratch.frame,
     );
-    scratch.code.clear();
-    if opts.emit_asm {
-        scratch.code.enable_asm();
+    if let (Some(t), Some(s)) = (t4, sub.as_deref_mut()) {
+        s[4] += t.elapsed() * sample_mult;
     }
-    if opts.inspect {
-        scratch.code.enable_inspect();
-    }
-    let emit_res = match opts.target {
+
+    let t5 = if sub.is_some() { Some(Instant::now()) } else { None };
+    let res = match opts.target {
         TargetArch::AArch64 => emit_arm64_with_mode(
             &scratch.ir,
             target,
@@ -2096,14 +1715,37 @@ fn emit_scratch_ir(
             &scratch.frame,
             &opts.opt,
             opts.aot,
+            &mut scratch.x64_emit,
             &mut scratch.code,
         ),
     };
-    emit_res.map(|()| (std::mem::take(&mut scratch.code), spills))
+    if let (Some(t), Some(s)) = (t5, sub) {
+        s[5] += t.elapsed() * sample_mult;
+    }
+    res
 }
 
-/// Shared Pass 1.5 + codegen + link pipeline for multi-file compilations
-/// (`compile_package` and `compile_file`).
+fn remap_worker_relocs(buf: &mut CodeBuf, inline_ro_len: u32, ro_base: u32, thunk_base: u32) {
+    for r in buf.relocs_mut() {
+        if matches!(r.kind, RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32) {
+            if r.target_fn >= inline_ro_len {
+                r.target_fn = ro_base + (r.target_fn - inline_ro_len);
+            }
+        } else if matches!(
+            r.kind,
+            RelocKind::X86Rel32
+                | RelocKind::Arm64Branch26
+                | RelocKind::Arm64FnAdr
+                | RelocKind::X86FnRipRel32
+        ) && (r.target_fn & WORKER_THUNK_TAG) != 0
+        {
+            r.target_fn = thunk_base + (r.target_fn & !WORKER_THUNK_TAG);
+        }
+    }
+}
+
+/// Shared Pass 1.5 + codegen + link pipeline for single-file and multi-file compilations
+/// (`compile_source`, `compile_source_with_ir`, `compile_package`, and `compile_file`).
 fn compile_multi_files(
     sources: SourceMap,
     mut index: ProgramIndex,
@@ -2111,7 +1753,8 @@ fn compile_multi_files(
     opts: CompileOptions,
     pass1_scan: Duration,
     mut diags: DiagBag,
-) -> Result<CompiledProgram, CompileError> {
+    keep_ir: bool,
+) -> Result<(CompiledProgram, Vec<IrFunc>), CompileError> {
     let file_srcs: Vec<&str> = sources.files().iter().map(|f| f.text.as_str()).collect();
     index.file_names = sources.files().iter().map(|f| f.name.clone()).collect();
     index.file_line_starts = sources
@@ -2147,7 +1790,7 @@ fn compile_multi_files(
     let inline_irs = precompile_inline_irs(&index, &file_srcs, opts, &mut rodata, true);
     let inline_ro_len = rodata.len() as u32;
 
-    let workers = if num_fns < 16 {
+    let workers = if keep_ir || num_fns < 16 {
         1
     } else {
         std::thread::available_parallelism()
@@ -2181,6 +1824,7 @@ fn compile_multi_files(
         num_fns: usize,
         inline_ro_len: u32,
         opts: CompileOptions,
+        keep_ir: bool,
         index_ref: &ProgramIndex,
         file_srcs_ref: &[&str],
         inline_irs_ref: &[Option<IrFunc>],
@@ -2190,6 +1834,8 @@ fn compile_multi_files(
     ) -> (
         Vec<(usize, CodeBuf, (u32, u16))>,
         Vec<CodeBuf>,
+        Vec<(usize, IrFunc)>,
+        Vec<IrFunc>,
         Vec<Vec<u8>>,
         DiagBag,
         Vec<crate::inspect::FnLoweringReport>,
@@ -2199,18 +1845,33 @@ fn compile_multi_files(
     ) {
         let target = TargetDesc::for_arch(opts.target);
         let mut scratch = WorkerScratch::new();
+        if opts.emit_asm {
+            scratch.code.enable_asm();
+        }
+        if opts.inspect {
+            scratch.code.enable_inspect();
+        }
         let mut local_interner = LocalInterner::new(&index_ref.interner);
         let est_fns = num_fns.div_ceil(workers);
         let mut w_fns: Vec<(usize, CodeBuf, (u32, u16))> = Vec::with_capacity(est_fns);
         let mut w_thunk_bufs: Vec<CodeBuf> = Vec::new();
+        let mut w_fn_irs: Vec<(usize, IrFunc)> = if keep_ir {
+            Vec::with_capacity(est_fns)
+        } else {
+            Vec::new()
+        };
+        let mut w_thunk_irs: Vec<IrFunc> = Vec::new();
         let mut w_thunks: Vec<IrFunc> = Vec::new();
-        let mut w_rodata: Vec<Vec<u8>> = vec![Vec::new(); inline_ro_len as usize];
+        let mut w_rodata: Vec<Vec<u8>> = Vec::new();
         let mut w_diags = DiagBag::new();
         let mut w_inspect = Vec::new();
         let mut w_unresolved: Vec<usize> = Vec::new();
         let mut w_spills = 0usize;
         let mut sub = [Duration::ZERO; 6];
         let sample_worker = w == 0;
+        let sample_stride = num_fns >= 64;
+        let sample_mult: u32 = if sample_stride { 16 } else { 1 };
+        let mut w_fn_idx = 0usize;
 
         loop {
             let idx = next_ref.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
@@ -2218,263 +1879,223 @@ fn compile_multi_files(
                 break;
             }
             let fi = fn_order_ref[idx];
-                            let fid = FnId(fi as u32);
-                            let sig = &index_ref.fns[fi];
-                            let fsrc = file_srcs_ref
-                                .get(sig.header_span.file.0 as usize)
-                                .copied()
-                                .unwrap_or("");
-                            if (sig.test_name.is_some() && !opts.test_mode)
-                                || (sig.bench_name.is_some() && !opts.bench_mode)
-                                || sig.gpu_stage.is_some()
-                            {
-                                continue;
-                            }
-                            if sig.is_extern {
-                                let mut ext_buf = CodeBuf::new();
-                                if !opts.aot {
-                                    let sym_name = index_ref.interner.resolve(sig.name);
-                                    if !emit_jit_extern_trampoline(
-                                        opts.target,
-                                        sym_name,
-                                        &mut ext_buf,
-                                    ) && opts.require_externs
-                                    {
-                                        w_unresolved.push(fi);
-                                    }
-                                }
-                                w_fns.push((fi, ext_buf, (0, 0)));
-                                continue;
-                            }
+            let fid = FnId(fi as u32);
+            let sig = &index_ref.fns[fi];
+            let fsrc = file_srcs_ref
+                .get(sig.header_span.file.0 as usize)
+                .copied()
+                .unwrap_or("");
+            if (sig.test_name.is_some() && !opts.test_mode)
+                || (sig.bench_name.is_some() && !opts.bench_mode)
+                || sig.gpu_stage.is_some()
+            {
+                continue;
+            }
+            if sig.is_extern {
+                let mut ext_buf = CodeBuf::new();
+                if !opts.aot {
+                    let sym_name = index_ref.interner.resolve(sig.name);
+                    if !emit_jit_extern_trampoline(opts.target, sym_name, &mut ext_buf)
+                        && opts.require_externs
+                    {
+                        w_unresolved.push(fi);
+                    }
+                }
+                w_fns.push((fi, ext_buf, (0, 0)));
+                continue;
+            }
 
-                            scratch.clear();
-                            local_interner.clear();
-                            let t0 = if sample_worker { Some(Instant::now()) } else { None };
-                            let parsed = parse_body_with_scratch(
-                                fsrc,
-                                sig.body_span,
-                                &mut scratch.tokens,
-                                &mut scratch.ast,
-                                &mut scratch.parser,
-                                &mut local_interner,
-                                &mut scratch.diags,
-                            );
-                            if let Some(t) = t0 {
-                                sub[0] += t.elapsed();
-                            }
-                            let parse_err = scratch.diags.has_errors();
-                            if !scratch.diags.items().is_empty() {
-                                w_diags.extend(std::mem::take(&mut scratch.diags));
-                            }
-                            if parse_err {
-                                continue;
-                            }
+            scratch.clear();
+            local_interner.clear();
+            let sample = sample_worker && (!sample_stride || (w_fn_idx & 15) == 0);
+            w_fn_idx += 1;
 
-                            let t1 = if sample_worker { Some(Instant::now()) } else { None };
-                            check_body_with_scratch(
-                                fsrc,
-                                index_ref,
-                                &local_interner,
-                                fid,
-                                &scratch.ast,
-                                parsed,
-                                &mut scratch.sema,
-                                &mut scratch.typed,
-                                &mut scratch.diags,
-                            );
-                            collect_used_fns_atomic(&scratch.typed, used_ref);
-                            if let Some(t) = t1 {
-                                sub[1] += t.elapsed();
-                            }
-                            let sema_err = scratch.diags.has_errors();
-                            if !scratch.diags.items().is_empty() {
-                                w_diags.extend(std::mem::take(&mut scratch.diags));
-                            }
-                            if sema_err {
-                                continue;
-                            }
-                            if !asm_target_matches_opts(sig.kind, opts) {
-                                continue;
-                            }
+            let t0 = if sample { Some(Instant::now()) } else { None };
+            let parsed = parse_body_with_scratch(
+                fsrc,
+                sig.body_span,
+                &mut scratch.tokens,
+                &mut scratch.ast,
+                &mut scratch.parser,
+                &mut local_interner,
+                &mut scratch.diags,
+            );
+            if let Some(t) = t0 {
+                sub[0] += t.elapsed() * sample_mult;
+            }
+            let parse_err = scratch.diags.has_errors();
+            if !scratch.diags.items().is_empty() {
+                w_diags.extend(std::mem::take(&mut scratch.diags));
+            }
+            if parse_err {
+                continue;
+            }
 
-                            let contracts = sig.contracts;
-                            w_thunks.clear();
-                            let thunk_base_id = WORKER_THUNK_TAG | (w_thunk_bufs.len() as u32);
-                            scratch.lower.enable_avx2 = opts.use_avx2();
-                            scratch.lower.target_arch = Some(opts.target);
-                            scratch.ir.record_meta = opts.inspect
-                                || contracts.needs_meta()
-                                || !scratch.ast.loop_requirements.is_empty();
-                            let t2 = if sample_worker { Some(Instant::now()) } else { None };
-                            lower_fn_with_outlining(
-                                fsrc,
-                                index_ref,
-                                &local_interner,
-                                fid,
-                                &scratch.ast,
-                                parsed,
-                                &mut scratch.typed,
-                                &mut scratch.lower,
-                                opts.enable_profiling,
-                                opts.overflow_checks_enabled(),
-                                &mut w_rodata,
-                                thunk_base_id,
-                                &mut w_thunks,
-                                true,
-                                &mut scratch.ir,
-                            );
-                            if let Some(t) = t2 {
-                                sub[2] += t.elapsed();
-                            }
+            let t1 = if sample { Some(Instant::now()) } else { None };
+            check_body_with_scratch(
+                fsrc,
+                index_ref,
+                &local_interner,
+                fid,
+                &scratch.ast,
+                parsed,
+                &mut scratch.sema,
+                &mut scratch.typed,
+                &mut scratch.diags,
+            );
+            collect_used_fns_atomic(&scratch.typed, used_ref);
+            if let Some(t) = t1 {
+                sub[1] += t.elapsed() * sample_mult;
+            }
+            let sema_err = scratch.diags.has_errors();
+            if !scratch.diags.items().is_empty() {
+                w_diags.extend(std::mem::take(&mut scratch.diags));
+            }
+            if sema_err {
+                continue;
+            }
+            if !asm_target_matches_opts(sig.kind, opts) {
+                continue;
+            }
 
-                            let t3 = if sample_worker { Some(Instant::now()) } else { None };
-                            if opts.opt.inline {
-                                inline_required(
-                                    &mut scratch.ir,
-                                    inline_irs_ref,
-                                    index_ref,
-                                    &mut w_diags,
-                                );
-                            }
-                            if let Err(e) = verify_ir_with(&scratch.ir, &mut scratch.verify) {
-                                panic!(
-                                    "IR verifier failed fn #{fi}: {e}\n{}",
-                                    scratch.ir.dump()
-                                );
-                            }
-                            run_ir_opts(&mut scratch.ir, &opts.opt, &mut scratch.opt);
-                            if let Some(t) = t3 {
-                                sub[3] += t.elapsed();
-                            }
+            let contracts = sig.contracts;
+            w_thunks.clear();
+            let thunk_base_id = if keep_ir {
+                (num_fns + w_thunk_bufs.len()) as u32
+            } else {
+                WORKER_THUNK_TAG | (w_thunk_bufs.len() as u32)
+            };
+            scratch.lower.enable_avx2 = opts.use_avx2();
+            scratch.lower.target_arch = Some(opts.target);
+            scratch.ir.record_meta = opts.inspect
+                || contracts.needs_meta()
+                || !scratch.ast.loop_requirements.is_empty();
+            let t2 = if sample { Some(Instant::now()) } else { None };
+            lower_fn_with_outlining(
+                fsrc,
+                index_ref,
+                &local_interner,
+                fid,
+                &scratch.ast,
+                parsed,
+                &mut scratch.typed,
+                &mut scratch.lower,
+                opts.enable_profiling,
+                opts.overflow_checks_enabled(),
+                &mut w_rodata,
+                thunk_base_id,
+                &mut w_thunks,
+                true,
+                &mut scratch.ir,
+            );
+            if inline_ro_len != 0 && !w_rodata.is_empty() {
+                for inst in &mut scratch.ir.insts {
+                    if let crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d)) = inst.op {
+                        *d += inline_ro_len;
+                    }
+                }
+                for t in &mut w_thunks {
+                    for inst in &mut t.insts {
+                        if let crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d)) = inst.op {
+                            *d += inline_ro_len;
+                        }
+                    }
+                }
+            }
+            if let Some(t) = t2 {
+                sub[2] += t.elapsed() * sample_mult;
+            }
 
-                            let t4 = if sample_worker { Some(Instant::now()) } else { None };
-                            allocate_regs(
-                                &scratch.ir,
-                                &target,
-                                &opts.opt,
-                                &mut scratch.ra_scratch,
-                                &mut scratch.alloc,
-                            );
-                            let spills = scratch.alloc.num_spills as usize;
-                            plan_frame_into(
-                                &scratch.ir,
-                                &target,
-                                &scratch.alloc,
-                                &opts.opt,
-                                &mut scratch.ra_scratch,
-                                &mut scratch.frame,
-                            );
-                            if let Some(t) = t4 {
-                                sub[4] += t.elapsed();
-                            }
+            let emit_res = compile_ir_to_code(
+                &target,
+                &opts,
+                inline_irs_ref,
+                index_ref,
+                &mut scratch,
+                &mut w_diags,
+                if sample { Some(&mut sub) } else { None },
+                sample_mult,
+            );
+            match emit_res {
+                Ok(()) => {
+                    if keep_ir {
+                        w_fn_irs.push((fi, scratch.ir.clone()));
+                    }
+                    w_spills += scratch.alloc.num_spills as usize;
+                    let stat = (scratch.code.len() as u32, scratch.alloc.num_spills);
+                    crate::inspect::check_loop_contracts(
+                        &scratch.ast,
+                        &scratch.ir,
+                        &scratch.alloc,
+                        &mut w_diags,
+                    );
+                    if opts.inspect {
+                        let fname = index_ref.interner.resolve(sig.name).to_string();
+                        let mut rep = crate::inspect::build_fn_report(
+                            fname,
+                            fi as u32,
+                            sig.header_span,
+                            &scratch.ir,
+                            &target,
+                            &scratch.alloc,
+                            &scratch.frame,
+                            &mut scratch.code,
+                        );
+                        rep.elisions = crate::inspect::collect_elision_summary(
+                            index_ref,
+                            &scratch.ast,
+                            &scratch.typed,
+                        );
+                        crate::inspect::check_codegen_contracts(sig, &rep, &mut w_diags);
+                        w_inspect.push(rep);
+                    } else if contracts.needs_inspect() {
+                        crate::inspect::check_codegen_contracts_fast(
+                            sig,
+                            index_ref.interner.resolve(sig.name),
+                            &scratch.ir,
+                            &scratch.alloc,
+                            scratch.code.len() as u32,
+                            &mut w_diags,
+                        );
+                    }
+                    w_fns.push((fi, scratch.code.take_emitted(), stat));
+                }
+                Err(e) => w_diags.error(sig.header_span, "codegen.emit", e),
+            }
 
-                            let t5 = if sample_worker { Some(Instant::now()) } else { None };
-                            let mut buf = CodeBuf::new();
-                            if opts.emit_asm {
-                                buf.enable_asm();
-                            }
-                            if opts.inspect {
-                                buf.enable_inspect();
-                            }
-                            let emit_res = match opts.target {
-                                TargetArch::AArch64 => emit_arm64_with_mode(
-                                    &scratch.ir,
-                                    &target,
-                                    &scratch.alloc,
-                                    &scratch.frame,
-                                    &opts.opt,
-                                    opts.aot,
-                                    &mut scratch.arm_emit,
-                                    &mut buf,
-                                ),
-                                TargetArch::X86_64 => emit_x64_with_mode(
-                                    &scratch.ir,
-                                    &target,
-                                    &scratch.alloc,
-                                    &scratch.frame,
-                                    &opts.opt,
-                                    opts.aot,
-                                    &mut buf,
-                                ),
-                            };
-                            if let Some(t) = t5 {
-                                sub[5] += t.elapsed();
-                            }
-                            match emit_res {
-                                Ok(()) => {
-                                    w_spills += spills;
-                                    let stat = (buf.len() as u32, scratch.alloc.num_spills);
-                                    crate::inspect::check_loop_contracts(
-                                        &scratch.ast,
-                                        &scratch.ir,
-                                        &scratch.alloc,
-                                        &mut w_diags,
-                                    );
-                                    if opts.inspect {
-                                        let fname =
-                                            index_ref.interner.resolve(sig.name).to_string();
-                                        let mut rep = crate::inspect::build_fn_report(
-                                            fname,
-                                            fi as u32,
-                                            sig.header_span,
-                                            &scratch.ir,
-                                            &target,
-                                            &scratch.alloc,
-                                            &scratch.frame,
-                                            &mut buf,
-                                        );
-                                        rep.elisions = crate::inspect::collect_elision_summary(
-                                            index_ref,
-                                            &scratch.ast,
-                                            &scratch.typed,
-                                        );
-                                        crate::inspect::check_codegen_contracts(
-                                            sig,
-                                            &rep,
-                                            &mut w_diags,
-                                        );
-                                        w_inspect.push(rep);
-                                    } else if contracts.needs_inspect() {
-                                        crate::inspect::check_codegen_contracts_fast(
-                                            sig,
-                                            index_ref.interner.resolve(sig.name),
-                                            &scratch.ir,
-                                            &scratch.alloc,
-                                            buf.len() as u32,
-                                            &mut w_diags,
-                                        );
-                                    }
-                                    w_fns.push((fi, buf, stat));
-                                }
-                                Err(e) => w_diags.error(sig.header_span, "codegen.emit", e),
-                            }
-
-                            for mut thunk_ir in w_thunks.drain(..) {
-                                std::mem::swap(&mut scratch.ir, &mut thunk_ir);
-                                if opts.opt.inline {
-                                    inline_required(
-                                        &mut scratch.ir,
-                                        inline_irs_ref,
-                                        index_ref,
-                                        &mut w_diags,
-                                    );
-                                }
-                                match emit_scratch_ir(&target, &opts, &mut scratch) {
-                                    Ok((tbuf, tspills)) => {
-                                        w_spills += tspills;
-                                        w_thunk_bufs.push(tbuf);
-                                    }
-                                    Err(e) => {
-                                        w_diags.error(Span::DUMMY, "codegen.emit", e);
-                                        w_thunk_bufs.push(CodeBuf::new());
-                                    }
-                                }
-                            }
+            for mut thunk_ir in w_thunks.drain(..) {
+                std::mem::swap(&mut scratch.ir, &mut thunk_ir);
+                let t_emit = compile_ir_to_code(
+                    &target,
+                    &opts,
+                    inline_irs_ref,
+                    index_ref,
+                    &mut scratch,
+                    &mut w_diags,
+                    None,
+                    1,
+                );
+                if keep_ir {
+                    w_thunk_irs.push(scratch.ir.clone());
+                }
+                match t_emit {
+                    Ok(()) => {
+                        w_spills += scratch.alloc.num_spills as usize;
+                        w_thunk_bufs.push(scratch.code.take_emitted());
+                    }
+                    Err(e) => {
+                        w_diags.error(Span::DUMMY, "codegen.emit", e);
+                        w_thunk_bufs.push(CodeBuf::new());
+                    }
+                }
+            }
         }
 
         (
             w_fns,
             w_thunk_bufs,
+            w_fn_irs,
+            w_thunk_irs,
             w_rodata,
             w_diags,
             w_inspect,
@@ -2491,6 +2112,7 @@ fn compile_multi_files(
             num_fns,
             inline_ro_len,
             opts,
+            keep_ir,
             index_ref,
             file_srcs_ref,
             inline_irs_ref,
@@ -2500,31 +2122,32 @@ fn compile_multi_files(
         )]
     } else {
         std::thread::scope(|s| {
-            let handles: Vec<_> = (1..workers)
-                .map(|w| {
-                    s.spawn(move || {
-                        run_multi_worker(
-                            w,
-                            workers,
-                            num_fns,
-                            inline_ro_len,
-                            opts,
-                            index_ref,
-                            file_srcs_ref,
-                            inline_irs_ref,
-                            fn_order_ref,
-                            next_ref,
-                            used_ref,
-                        )
-                    })
-                })
-                .collect();
+            let mut handles = Vec::with_capacity(workers - 1);
+            for w in 1..workers {
+                handles.push(s.spawn(move || {
+                    run_multi_worker(
+                        w,
+                        workers,
+                        num_fns,
+                        inline_ro_len,
+                        opts,
+                        keep_ir,
+                        index_ref,
+                        file_srcs_ref,
+                        inline_irs_ref,
+                        fn_order_ref,
+                        next_ref,
+                        used_ref,
+                    )
+                }));
+            }
             let first = run_multi_worker(
                 0,
                 workers,
                 num_fns,
                 inline_ro_len,
                 opts,
+                keep_ir,
                 index_ref,
                 file_srcs_ref,
                 inline_irs_ref,
@@ -2543,65 +2166,63 @@ fn compile_multi_files(
 
     let mut fn_bufs: Vec<CodeBuf> = (0..num_fns).map(|_| CodeBuf::new()).collect();
     let mut all_thunk_bufs: Vec<CodeBuf> = Vec::new();
+    let mut ir_funcs: Vec<IrFunc> = if keep_ir {
+        (0..num_fns).map(|_| IrFunc::new()).collect()
+    } else {
+        Vec::new()
+    };
+    let mut all_thunk_irs: Vec<IrFunc> = Vec::new();
     let mut inspect_reports = Vec::new();
     let mut fn_stats = vec![(0u32, 0u16); num_fns];
     let mut total_spills = 0usize;
     let mut unresolved_externs: Vec<usize> = Vec::new();
-    let p15_sub = worker_outputs.first().map(|x| x.7).unwrap_or_default();
+    let p15_sub = worker_outputs.first().map(|x| x.9).unwrap_or_default();
 
-    for (w_fns, mut w_thunk_bufs, w_rodata, w_diags, w_inspect, w_unresolved, w_spills, _) in
-        worker_outputs
+    for (
+        w_fns,
+        mut w_thunk_bufs,
+        w_fn_irs,
+        w_thunk_irs,
+        w_rodata,
+        w_diags,
+        w_inspect,
+        w_unresolved,
+        w_spills,
+        _,
+    ) in worker_outputs
     {
         let ro_base = rodata.len() as u32;
         let thunk_base = num_user_fns + all_thunk_bufs.len() as u32;
+        let need_remap = inline_ro_len != 0 || ro_base != 0 || !w_thunk_bufs.is_empty();
         for (fi, mut buf, stat) in w_fns {
-            for r in buf.relocs_mut() {
-                if matches!(r.kind, RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32) {
-                    if r.target_fn >= inline_ro_len {
-                        r.target_fn = ro_base + (r.target_fn - inline_ro_len);
-                    }
-                } else if matches!(
-                    r.kind,
-                    RelocKind::X86Rel32
-                        | RelocKind::Arm64Branch26
-                        | RelocKind::Arm64FnAdr
-                        | RelocKind::X86FnRipRel32
-                        | RelocKind::Abs64
-                ) && (r.target_fn & WORKER_THUNK_TAG) != 0
-                {
-                    r.target_fn = thunk_base + (r.target_fn & !WORKER_THUNK_TAG);
-                }
+            if need_remap {
+                remap_worker_relocs(&mut buf, inline_ro_len, ro_base, thunk_base);
             }
             fn_bufs[fi] = buf;
             fn_stats[fi] = stat;
         }
-        for buf in &mut w_thunk_bufs {
-            for r in buf.relocs_mut() {
-                if matches!(r.kind, RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32) {
-                    if r.target_fn >= inline_ro_len {
-                        r.target_fn = ro_base + (r.target_fn - inline_ro_len);
-                    }
-                } else if matches!(
-                    r.kind,
-                    RelocKind::X86Rel32
-                        | RelocKind::Arm64Branch26
-                        | RelocKind::Arm64FnAdr
-                        | RelocKind::X86FnRipRel32
-                        | RelocKind::Abs64
-                ) && (r.target_fn & WORKER_THUNK_TAG) != 0
-                {
-                    r.target_fn = thunk_base + (r.target_fn & !WORKER_THUNK_TAG);
-                }
+        if need_remap {
+            for buf in &mut w_thunk_bufs {
+                remap_worker_relocs(buf, inline_ro_len, ro_base, thunk_base);
             }
         }
-        rodata.extend(w_rodata.into_iter().skip(inline_ro_len as usize));
+        rodata.extend(w_rodata);
         all_thunk_bufs.extend(w_thunk_bufs);
+        if keep_ir {
+            for (fi, ir) in w_fn_irs {
+                ir_funcs[fi] = ir;
+            }
+            all_thunk_irs.extend(w_thunk_irs);
+        }
         diags.extend(w_diags);
         inspect_reports.extend(w_inspect);
         unresolved_externs.extend(w_unresolved);
         total_spills += w_spills;
     }
     fn_bufs.extend(all_thunk_bufs);
+    if keep_ir {
+        ir_funcs.extend(all_thunk_irs);
+    }
     if opts.inspect {
         inspect_reports.sort_by_key(|r| r.fn_id);
     }
@@ -2637,12 +2258,12 @@ fn compile_multi_files(
         }
     }
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
-    let extern_fn_names: Vec<Option<String>> = index
+    let extern_fn_names: Vec<Option<&str>> = index
         .fns
         .iter()
         .map(|f| {
             if f.is_extern {
-                Some(index.interner.resolve(f.name).to_string())
+                Some(index.interner.resolve(f.name))
             } else {
                 None
             }
@@ -2692,24 +2313,27 @@ fn compile_multi_files(
     }
     let link = t_link.elapsed();
 
-    Ok(CompiledProgram {
-        sources,
-        index,
-        linked,
-        rodata,
-        asm_funcs,
-        inspect_reports,
-        fn_stats,
-        total_spills,
-        timings: CompileTimings {
-            pass1_scan,
-            pass1_sema,
-            pass15_codegen,
-            link,
-            p15_sub,
+    Ok((
+        CompiledProgram {
+            sources,
+            index,
+            linked,
+            rodata,
+            asm_funcs,
+            inspect_reports,
+            fn_stats,
+            total_spills,
+            timings: CompileTimings {
+                pass1_scan,
+                pass1_sema,
+                pass15_codegen,
+                link,
+                p15_sub,
+            },
+            diags,
         },
-        diags,
-    })
+        ir_funcs,
+    ))
 }
 
 /// Compiles a single `.neo` entry file while automatically resolving `use <mod>`
@@ -2781,13 +2405,25 @@ pub fn compile_file(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(base_dir);
-        for line in text.lines() {
-            let trimmed = line.trim();
-            let Some(rest) = trimmed.strip_prefix("use ") else {
+        let bytes = text.as_bytes();
+        let mut pos = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+            3usize
+        } else {
+            0usize
+        };
+        while pos < bytes.len() {
+            let nl = crate::lexer::find_newline(bytes, pos);
+            let mut s = pos;
+            while s < nl && matches!(bytes[s], b' ' | b'\t') {
+                s += 1;
+            }
+            if !bytes[s..nl].starts_with(b"use ") {
+                pos = nl + 1;
                 continue;
-            };
+            }
+            let rest = text[s + 4..nl].trim();
+            pos = nl + 1;
             let path_part = rest
-                .trim()
                 .strip_suffix(".*")
                 .unwrap_or_else(|| rest.split(" as ").next().unwrap_or(rest))
                 .trim();
@@ -2992,30 +2628,94 @@ pub fn compile_file(
 
     // Multi-file flat compilation with exact per-file SourceMap spans.
     let mut sources = SourceMap::new();
-    let mut interner = Interner::with_capacity(512);
-    let mut all_items: Vec<TopItem> = Vec::new();
+    for (path, text) in modules {
+        sources.add_file(path.display().to_string(), text);
+    }
+    let num_files = sources.files().len();
+    let total_bytes: usize = sources.files().iter().map(|f| f.text.len()).sum();
 
     let t_p1 = Instant::now();
-    for (path, text) in modules {
-        let fid = sources.add_file(path.display().to_string(), text);
-        let src_ref = sources.files()[fid.0 as usize].text.as_str();
-        let items = scan_top_level(src_ref, 0, src_ref.len(), fid, &mut interner, &mut diags);
-        all_items.extend(items);
-    }
+    let (interner, all_items) = if num_files < 4 || total_bytes < 64 * 1024 {
+        let mut interner = Interner::with_capacity(512);
+        let mut all_items: Vec<TopItem> = Vec::new();
+        for (i, sf) in sources.files().iter().enumerate() {
+            let items = scan_top_level(
+                sf.text.as_str(),
+                0,
+                sf.text.len(),
+                FileId(i as u32),
+                &mut interner,
+                &mut diags,
+            );
+            all_items.extend(items);
+        }
+        (interner, all_items)
+    } else {
+        fn scan_file_range(
+            files: &[crate::span::SourceFile],
+            start: usize,
+            end: usize,
+        ) -> (Vec<TopItem>, Interner, DiagBag) {
+            let mut local_int = Interner::with_capacity(512);
+            let mut local_diags = DiagBag::new();
+            let mut items = Vec::new();
+            for (i, sf) in files[start..end].iter().enumerate() {
+                let f_items = scan_top_level(
+                    sf.text.as_str(),
+                    0,
+                    sf.text.len(),
+                    FileId((start + i) as u32),
+                    &mut local_int,
+                    &mut local_diags,
+                );
+                items.extend(f_items);
+            }
+            (items, local_int, local_diags)
+        }
+
+        let files = sources.files();
+        let workers = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4)
+            .min(num_files);
+        let chunk_size = num_files.div_ceil(workers);
+        let (items0, mut master_int, diags0, rest) = std::thread::scope(|s| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            let mut start = chunk_size;
+            while start < num_files {
+                let end = (start + chunk_size).min(num_files);
+                handles.push(s.spawn(move || scan_file_range(files, start, end)));
+                start = end;
+            }
+            let (items0, int0, d0) = scan_file_range(files, 0, chunk_size.min(num_files));
+            let mut rest = Vec::with_capacity(handles.len());
+            for h in handles {
+                rest.push(h.join().unwrap());
+            }
+            (items0, int0, d0, rest)
+        });
+        diags.extend(diags0);
+        let extra: usize = rest.iter().map(|(it, _, _)| it.len()).sum();
+        let mut all_items = items0;
+        all_items.reserve(extra);
+        for (mut items, local_int, local_diags) in rest {
+            diags.extend(local_diags);
+            let remap = master_int.merge_from(&local_int);
+            for item in &mut items {
+                remap_top_item(item, &remap);
+            }
+            all_items.extend(items);
+        }
+        (master_int, all_items)
+    };
     let pass1_scan = t_p1.elapsed();
     if diags.has_errors() {
         return Err(CompileError::new(sources, diags));
     }
 
     let index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
-    compile_multi_files(
-        sources,
-        index,
-        &all_items,
-        opts,
-        pass1_scan,
-        diags,
-    )
+    let (prog, _) = compile_multi_files(sources, index, &all_items, opts, pass1_scan, diags, false)?;
+    Ok(prog)
 }
 
 #[cfg(test)]

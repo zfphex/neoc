@@ -9,7 +9,7 @@
 //!    multi-objective `Cost { badness, height, penalty }` lattice rather than greedy
 //!    left-to-right decisions.
 //! 4. **Neolang style rules**:
-//!    - 120-column target width (configurable via `FmtConfig`).
+//!    - 100-column target width (configurable via `FmtConfig`).
 //!    - Bin-packed / balanced wrapped fluent builder chains.
 //!    - Parenthesized dot-aligned multi-line `with (...)` / `if (...)` block headers.
 //!    - Strict comment preservation and transparent error reporting (never mangles
@@ -17,13 +17,15 @@
 
 use crate::ast::{
     ArrayLen, AssignOp, AstArena, Attr, AttrArg, AttrOp, BinOp, CallArg, CastKind, ConstHeader,
-    DistinctTypeHeader, EnumHeader, ExprId, ExprKind, ExternFnDecl, FlagsHeader, FnHeader, IdRange,
-    MatchArm, MultiTarget, ParamDecl, ParamMode, PatId, PatKind, ReduceOp, SetParam,
-    StaticAssertHeader, StmtId, StmtKind, StructHeader, StructSpread, TopItem, TypeRef,
+    DistinctTypeHeader, EnumHeader, ExprId, ExprKind, ExternFnDecl, FlagsHeader, FnHeader,
+    ForLoopData, IdRange, MatchArm, ParLoopData, ParamDecl, ParamMode, PatId, PatKind, ReduceOp,
+    SetParam, StaticAssertHeader, StmtId, StmtKind, StructHeader, StructSpread, TopItem, TypeRef,
     TypeRefKind, UnOp, UseForm, UseHeader, ViewHeader,
 };
 use crate::lexer::Tokens;
-use crate::parser::{parse_body, parse_expr_span, scan_top_level};
+use crate::parser::{
+    ParserScratch, parse_body_with_scratch, parse_expr_span_with_scratch, scan_top_level,
+};
 use crate::span::{DiagBag, FileId, Interner, Span};
 use rustc_hash::FxHashMap;
 use std::fmt::Write as _;
@@ -34,7 +36,7 @@ use std::fmt::Write as _;
 
 #[derive(Clone, Copy, Debug)]
 pub struct FmtConfig {
-    /// Target maximum line width in columns (default: 120).
+    /// Target maximum line width in columns (default: 100).
     pub max_width: u32,
     /// Spaces per indentation level (default: 4).
     pub indent_width: u32,
@@ -435,23 +437,32 @@ struct Measure {
     plan: u32,
 }
 
-struct ParetoSolver<'a> {
-    arena: &'a DocArena,
+struct ParetoSolver {
     max_width: u32,
     plans: Vec<Plan>,
-    memo: FxHashMap<(DocId, u32, u32), Vec<Measure>>,
+    measures: Vec<Measure>,
+    memo: FxHashMap<(DocId, u32, u32), (u32, u32)>,
+    emit_stack: Vec<u32>,
 }
 
-impl<'a> ParetoSolver<'a> {
-    fn new(arena: &'a DocArena, max_width: u32) -> Self {
+impl ParetoSolver {
+    fn new(max_width: u32) -> Self {
         let mut plans = Vec::with_capacity(256);
         plans.push(Plan::Empty);
         Self {
-            arena,
             max_width,
             plans,
+            measures: Vec::with_capacity(256),
             memo: FxHashMap::default(),
+            emit_stack: Vec::with_capacity(64),
         }
+    }
+
+    fn clear(&mut self) {
+        self.plans.clear();
+        self.plans.push(Plan::Empty);
+        self.measures.clear();
+        self.memo.clear();
     }
 
     #[inline]
@@ -473,46 +484,47 @@ impl<'a> ParetoSolver<'a> {
         new_over * new_over - prev_over * prev_over
     }
 
-    /// Prunes dominated measures in-place.
+    /// Prunes dominated measures in `measures[start..]` in-place, returning the kept count.
     ///
     /// Measure A dominates B iff `A.last_col <= B.last_col && A.cost <= B.cost`.
-    fn prune(measures: &mut Vec<Measure>) {
-        if measures.len() <= 1 {
-            return;
+    fn prune_tail(measures: &mut Vec<Measure>, start: usize) -> u32 {
+        let slice = &mut measures[start..];
+        if slice.len() <= 1 {
+            return slice.len() as u32;
         }
-        measures.sort_unstable_by(|a, b| a.last_col.cmp(&b.last_col).then(a.cost.cmp(&b.cost)));
+        slice.sort_unstable_by(|a, b| a.last_col.cmp(&b.last_col).then(a.cost.cmp(&b.cost)));
         let mut write = 0usize;
-        for read in 0..measures.len() {
-            let m = measures[read];
-            if write == 0 || m.cost < measures[write - 1].cost {
-                measures[write] = m;
+        for read in 0..slice.len() {
+            let m = slice[read];
+            if write == 0 || m.cost < slice[write - 1].cost {
+                slice[write] = m;
                 write += 1;
             }
         }
-        measures.truncate(write);
         // Cap frontier size to keep worst-case complexity bounded even on pathological inputs.
-        if measures.len() > 16 {
-            measures.truncate(16);
-        }
+        let kept = write.min(16);
+        measures.truncate(start + kept);
+        kept as u32
     }
 
-    fn resolve(&mut self, doc: DocId, indent: u32, col: u32) -> Vec<Measure> {
-        let key = (doc, indent, col);
-        if let Some(cached) = self.memo.get(&key) {
-            return cached.clone();
-        }
-
-        let res = match self.arena.docs[doc.0 as usize] {
-            Doc::Empty => vec![Measure {
-                last_col: col,
-                cost: Cost::default(),
-                plan: 0,
-            }],
+    fn resolve(&mut self, arena: &DocArena, doc: DocId, indent: u32, col: u32) -> (u32, u32) {
+        // Fast path for trivial leaf and transparent nodes: skip memo hashing entirely.
+        match arena.docs[doc.0 as usize] {
+            Doc::Empty => {
+                let start = self.measures.len() as u32;
+                self.measures.push(Measure {
+                    last_col: col,
+                    cost: Cost::default(),
+                    plan: 0,
+                });
+                return (start, 1);
+            }
             Doc::Text(start, len, width) => {
                 let end_col = col.saturating_add(width);
                 let badness = self.segment_badness(col, end_col);
                 let plan = self.alloc_plan(Plan::Text(start, len));
-                vec![Measure {
+                let m_start = self.measures.len() as u32;
+                self.measures.push(Measure {
                     last_col: end_col,
                     cost: Cost {
                         badness,
@@ -520,7 +532,8 @@ impl<'a> ParetoSolver<'a> {
                         penalty: 0,
                     },
                     plan,
-                }]
+                });
+                return (m_start, 1);
             }
             Doc::Hardline => {
                 let plan = self.alloc_plan(Plan::Hardline(indent));
@@ -532,7 +545,8 @@ impl<'a> ParetoSolver<'a> {
                 } else {
                     0
                 };
-                vec![Measure {
+                let m_start = self.measures.len() as u32;
+                self.measures.push(Measure {
                     last_col: indent,
                     cost: Cost {
                         badness: 0,
@@ -540,58 +554,87 @@ impl<'a> ParetoSolver<'a> {
                         penalty: short_penalty,
                     },
                     plan,
-                }]
+                });
+                return (m_start, 1);
             }
             Doc::Nest(delta, inner) => {
                 let new_indent = (indent as i64 + delta as i64).max(0) as u32;
-                self.resolve(inner, new_indent, col)
+                return self.resolve(arena, inner, new_indent, col);
             }
-            Doc::Align(inner) => self.resolve(inner, col, col),
+            Doc::Align(inner) => {
+                return self.resolve(arena, inner, col, col);
+            }
+            _ => {}
+        }
+
+        let key = (doc, indent, col);
+        if let Some(&cached) = self.memo.get(&key) {
+            return cached;
+        }
+
+        let res = match arena.docs[doc.0 as usize] {
             Doc::Penalize(p, inner) => {
-                let mut ms = self.resolve(inner, indent, col);
-                for m in &mut ms {
+                let (is, il) = self.resolve(arena, inner, indent, col);
+                let out_start = self.measures.len();
+                self.measures
+                    .extend_from_within(is as usize..(is + il) as usize);
+                for m in &mut self.measures[out_start..] {
                     m.cost.penalty = m.cost.penalty.saturating_add(p);
                 }
-                ms
+                (out_start as u32, il)
             }
             Doc::Concat(a, b) => {
-                let left = self.resolve(a, indent, col);
-                let mut combined = Vec::with_capacity(left.len() * 2);
-                for lm in left {
-                    let right = self.resolve(b, indent, lm.last_col);
-                    for rm in right {
+                let (ls, ll) = self.resolve(arena, a, indent, col);
+                let count = (ll as usize).min(16);
+                let mut right_ranges = [(0u32, 0u32); 16];
+                for i in 0..count {
+                    let lm = self.measures[ls as usize + i];
+                    right_ranges[i] = self.resolve(arena, b, indent, lm.last_col);
+                }
+                let out_start = self.measures.len();
+                for i in 0..count {
+                    let lm = self.measures[ls as usize + i];
+                    let (rs, rl) = right_ranges[i];
+                    for j in 0..rl as usize {
+                        let rm = self.measures[rs as usize + j];
                         let plan = self.alloc_plan(Plan::Concat(lm.plan, rm.plan));
-                        combined.push(Measure {
+                        self.measures.push(Measure {
                             last_col: rm.last_col,
                             cost: lm.cost.add(rm.cost),
                             plan,
                         });
                     }
                 }
-                Self::prune(&mut combined);
-                combined
+                let kept = Self::prune_tail(&mut self.measures, out_start);
+                (out_start as u32, kept)
             }
             Doc::Choice(a, b) => {
-                let mut ma = self.resolve(a, indent, col);
-                let mb = self.resolve(b, indent, col);
-                ma.extend(mb);
-                Self::prune(&mut ma);
-                ma
+                let (as_, al) = self.resolve(arena, a, indent, col);
+                let (bs, bl) = self.resolve(arena, b, indent, col);
+                let out_start = self.measures.len();
+                self.measures
+                    .extend_from_within(as_ as usize..(as_ + al) as usize);
+                self.measures
+                    .extend_from_within(bs as usize..(bs + bl) as usize);
+                let kept = Self::prune_tail(&mut self.measures, out_start);
+                (out_start as u32, kept)
             }
+            _ => unreachable!(),
         };
 
-        self.memo.insert(key, res.clone());
+        self.memo.insert(key, res);
         res
     }
 
-    fn emit_plan(&self, plan_id: u32, out: &mut String) {
+    fn emit_plan(&mut self, arena: &DocArena, plan_id: u32, out: &mut String) {
         // Iterative stack to avoid deep recursion on long chains.
-        let mut stack = vec![plan_id];
-        while let Some(id) = stack.pop() {
+        self.emit_stack.clear();
+        self.emit_stack.push(plan_id);
+        while let Some(id) = self.emit_stack.pop() {
             match self.plans[id as usize] {
                 Plan::Empty => {}
                 Plan::Text(start, len) => {
-                    let s = &self.arena.text_buf[start as usize..(start + len) as usize];
+                    let s = &arena.text_buf[start as usize..(start + len) as usize];
                     out.push_str(s);
                 }
                 Plan::Hardline(indent) => {
@@ -601,18 +644,49 @@ impl<'a> ParetoSolver<'a> {
                     }
                 }
                 Plan::Concat(a, b) => {
-                    stack.push(b);
-                    stack.push(a);
+                    self.emit_stack.push(b);
+                    self.emit_stack.push(a);
                 }
             }
         }
     }
 
-    fn render(&mut self, doc: DocId, initial_indent: u32, out: &mut String) {
-        let measures = self.resolve(doc, initial_indent, initial_indent);
-        if let Some(best) = measures.iter().min_by_key(|m| (m.cost, m.last_col)) {
-            self.emit_plan(best.plan, out);
+    fn render(&mut self, arena: &DocArena, doc: DocId, initial_indent: u32, out: &mut String) {
+        self.clear();
+        let (start, len) = self.resolve(arena, doc, initial_indent, initial_indent);
+        if let Some(best) = self.measures[start as usize..(start + len) as usize]
+            .iter()
+            .min_by_key(|m| (m.cost, m.last_col))
+            .copied()
+        {
+            self.emit_plan(arena, best.plan, out);
         }
+    }
+
+    fn try_render_single_line(
+        &mut self,
+        arena: &DocArena,
+        doc: DocId,
+        initial_indent: u32,
+        out: &mut String,
+    ) -> bool {
+        self.clear();
+        let (start, len) = self.resolve(arena, doc, initial_indent, initial_indent);
+        if let Some(best) = self.measures[start as usize..(start + len) as usize]
+            .iter()
+            .min_by_key(|m| (m.cost, m.last_col))
+            .copied()
+            && best.cost.height == 0
+            && best.last_col <= self.max_width
+        {
+            let mark = out.len();
+            self.emit_plan(arena, best.plan, out);
+            if !out[mark..].contains('\n') {
+                return true;
+            }
+            out.truncate(mark);
+        }
+        false
     }
 }
 
@@ -629,6 +703,11 @@ struct FileFormatter<'a> {
     next_comment: usize,
     out: String,
     doc: DocArena,
+    solver: ParetoSolver,
+    toks: Tokens,
+    arena: AstArena,
+    diags: DiagBag,
+    parser_scratch: ParserScratch,
 }
 
 impl<'a> FileFormatter<'a> {
@@ -646,6 +725,11 @@ impl<'a> FileFormatter<'a> {
             next_comment: 0,
             out: String::with_capacity(src.len() + src.len() / 8),
             doc: DocArena::new(),
+            solver: ParetoSolver::new(cfg.max_width),
+            toks: Tokens::with_capacity(256),
+            arena: AstArena::new(),
+            diags: DiagBag::new(),
+            parser_scratch: ParserScratch::new(),
         }
     }
 
@@ -660,8 +744,7 @@ impl<'a> FileFormatter<'a> {
     }
 
     fn render_doc(&mut self, doc_id: DocId, indent: u32) {
-        let mut solver = ParetoSolver::new(&self.doc, self.cfg.max_width);
-        solver.render(doc_id, indent, &mut self.out);
+        self.solver.render(&self.doc, doc_id, indent, &mut self.out);
         self.doc.clear();
     }
 
@@ -1048,6 +1131,38 @@ impl<'a> FileFormatter<'a> {
         Ok(())
     }
 
+    fn lower_fn_sig_doc(&mut self, head: &str, params: &[ParamDecl], tail: &str) -> DocId {
+        let mut flat = String::with_capacity(head.len() + tail.len() + params.len() * 16 + 2);
+        flat.push_str(head);
+        flat.push('(');
+        if params.is_empty() {
+            flat.push(')');
+            flat.push_str(tail);
+            return self.doc.text(&flat);
+        }
+        let open = self.doc.text(&flat);
+        let mut inner = self.doc.empty();
+        for (i, p) in params.iter().enumerate() {
+            if i > 0 {
+                flat.push_str(", ");
+            }
+            let p_start = flat.len();
+            self.write_param(p, &mut flat);
+            let hl = self.doc.hardline();
+            let pt = self.doc.text(&flat[p_start..]);
+            let comma = self.doc.text(",");
+            inner = self.doc.concat_all(&[inner, hl, pt, comma]);
+        }
+        flat.push(')');
+        flat.push_str(tail);
+        let flat_doc = self.doc.text(&flat);
+        let nested = self.doc.nest(self.cfg.indent_width as i32, inner);
+        let close_hl = self.doc.hardline();
+        let close = self.doc.text(&format!("){tail}"));
+        let multi = self.doc.concat_all(&[open, nested, close_hl, close]);
+        self.doc.choice(flat_doc, multi)
+    }
+
     fn format_extern_block(&mut self, fns: &[ExternFnDecl], sp: Span) -> Result<(), FmtError> {
         self.out.push_str("extern:");
         self.emit_trailing_comment_on_line(self.trivia.line_of(sp.start));
@@ -1063,44 +1178,7 @@ impl<'a> FileFormatter<'a> {
                 tail.push_str(" -> ");
                 self.write_type_ref(rt, &mut tail);
             }
-            let param_strs: Vec<String> = ef
-                .params
-                .iter()
-                .map(|p| {
-                    let mut s = String::new();
-                    self.write_param(p, &mut s);
-                    s
-                })
-                .collect();
-            let flat_doc = {
-                let mut s = format!("{head}(");
-                for (i, ps) in param_strs.iter().enumerate() {
-                    if i > 0 {
-                        s.push_str(", ");
-                    }
-                    s.push_str(ps);
-                }
-                s.push(')');
-                s.push_str(&tail);
-                self.doc.text(&s)
-            };
-            let decl_doc = if param_strs.is_empty() {
-                flat_doc
-            } else {
-                let open = self.doc.text(&format!("{head}("));
-                let mut inner = self.doc.empty();
-                for ps in &param_strs {
-                    let hl = self.doc.hardline();
-                    let pt = self.doc.text(ps);
-                    let comma = self.doc.text(",");
-                    inner = self.doc.concat_all(&[inner, hl, pt, comma]);
-                }
-                let nested = self.doc.nest(self.cfg.indent_width as i32, inner);
-                let close_hl = self.doc.hardline();
-                let close = self.doc.text(&format!("){tail}"));
-                let multi = self.doc.concat_all(&[open, nested, close_hl, close]);
-                self.doc.choice(flat_doc, multi)
-            };
+            let decl_doc = self.lower_fn_sig_doc(&head, &ef.params, &tail);
             self.render_doc(decl_doc, indent);
             self.emit_trailing_comment_on_line(
                 self.trivia.line_of(ef.span.end.saturating_sub(1)),
@@ -1156,70 +1234,30 @@ impl<'a> FileFormatter<'a> {
         }
         tail.push(':');
 
-        // Build Choice(flat_header, multiline_params_header)
-        let param_strs: Vec<String> = f
-            .params
-            .iter()
-            .map(|p| {
-                let mut s = String::new();
-                self.write_param(p, &mut s);
-                s
-            })
-            .collect();
-
-        let flat_doc = {
-            let mut s = format!("{head}(");
-            for (i, ps) in param_strs.iter().enumerate() {
-                if i > 0 {
-                    s.push_str(", ");
-                }
-                s.push_str(ps);
-            }
-            s.push(')');
-            s.push_str(&tail);
-            self.doc.text(&s)
-        };
-
-        let header_doc = if param_strs.is_empty() {
-            flat_doc
-        } else {
-            let open = self.doc.text(&format!("{head}("));
-            let mut inner = self.doc.empty();
-            for ps in &param_strs {
-                let hl = self.doc.hardline();
-                let pt = self.doc.text(ps);
-                let comma = self.doc.text(",");
-                inner = self.doc.concat_all(&[inner, hl, pt, comma]);
-            }
-            let nested = self.doc.nest(self.cfg.indent_width as i32, inner);
-            let close_hl = self.doc.hardline();
-            let close = self.doc.text(&format!("){tail}"));
-            let multi = self.doc.concat_all(&[open, nested, close_hl, close]);
-            self.doc.choice(flat_doc, multi)
-        };
-
+        let header_doc = self.lower_fn_sig_doc(&head, &f.params, &tail);
         self.render_doc(header_doc, 0);
         self.emit_trailing_comment_on_line(self.trivia.line_of(f.header_span.end.saturating_sub(1)));
         self.out.push('\n');
 
-        // Parse & format function body
-        let mut toks = Tokens::with_capacity(256);
-        let mut arena = AstArena::new();
-        let mut diags = DiagBag::new();
-        let body = parse_body(
+        // Parse & format function body reusing scratch buffers
+        let mut arena = std::mem::take(&mut self.arena);
+        self.diags.clear();
+        let body = parse_body_with_scratch(
             self.src,
             f.body_span,
-            &mut toks,
+            &mut self.toks,
             &mut arena,
+            &mut self.parser_scratch,
             self.interner,
-            &mut diags,
+            &mut self.diags,
         );
-        if diags.has_errors() {
+        if self.diags.has_errors() {
+            let errs = self.diags.error_count();
+            self.arena = arena;
             return Err(FmtError {
                 message: format!(
-                    "refusing to format fn `{}`: {} parse error(s) in body",
+                    "refusing to format fn `{}`: {errs} parse error(s) in body",
                     self.interner.resolve(f.name),
-                    diags.error_count()
                 ),
             });
         }
@@ -1230,6 +1268,7 @@ impl<'a> FileFormatter<'a> {
             prev_end = self.format_set_params(&arena, body.set_params, indent, prev_end);
         }
         self.format_stmt_block(&arena, body.stmts, indent, prev_end, f.body_span.end);
+        self.arena = arena;
         Ok(())
     }
 
@@ -1283,7 +1322,7 @@ impl<'a> FileFormatter<'a> {
                 self.write_type_ref(arena.type_ref(*ty), &mut prefix);
                 prefix.push_str(" = ");
                 let p_doc = self.doc.text(&prefix);
-                let e_doc = self.lower_expr(arena, *default_expr, 0);
+                let e_doc = self.lower_expr(arena, *default_expr, 0, false);
                 self.doc.concat(p_doc, e_doc)
             }
             SetParam::Spread {
@@ -1304,7 +1343,7 @@ impl<'a> FileFormatter<'a> {
                         if i > 0 {
                             parts.push(self.doc.text(", "));
                         }
-                        parts.push(self.lower_call_arg(arena, arg));
+                        parts.push(self.lower_call_arg(arena, arg, false));
                     }
                     if *has_default {
                         if !args.is_empty() {
@@ -1330,9 +1369,9 @@ impl<'a> FileFormatter<'a> {
         mut prev_end: u32,
         block_end: u32,
     ) {
-        let ids: Vec<StmtId> = arena.stmt_ids[stmts.as_usize()].to_vec();
-        for (idx, stmt_id) in ids.iter().enumerate() {
-            let stmt = arena.stmt(*stmt_id);
+        let ids = &arena.stmt_ids[stmts.as_usize()];
+        for (idx, &stmt_id) in ids.iter().enumerate() {
+            let stmt = arena.stmt(stmt_id);
             let before_c = self.next_comment;
             let after_c = self.emit_comments_before(stmt.span.start, indent, prev_end);
             let emitted_c = self.next_comment > before_c;
@@ -1353,7 +1392,7 @@ impl<'a> FileFormatter<'a> {
                 self.out.push('\n');
             }
 
-            self.format_stmt(arena, *stmt_id, indent);
+            self.format_stmt(arena, stmt_id, indent);
             prev_end = stmt.span.end;
         }
         // Emit any trailing comments that belong inside this block (indented at least to this block's level).
@@ -1390,7 +1429,7 @@ impl<'a> FileFormatter<'a> {
                 }
                 prefix.push_str(" = ");
                 let p_doc = self.doc.text(&prefix);
-                let e_doc = self.lower_expr(arena, *init, 0);
+                let e_doc = self.lower_expr(arena, *init, 0, false);
                 let full = self.doc.concat(p_doc, e_doc);
                 self.render_doc(full, indent);
                 self.emit_trailing_comment_on_line(
@@ -1409,9 +1448,9 @@ impl<'a> FileFormatter<'a> {
                     self.out.push_str("@stream\n");
                 }
                 self.push_indent(indent);
-                let lhs = self.lower_expr(arena, *target, 0);
+                let lhs = self.lower_expr(arena, *target, 0, false);
                 let op_doc = self.doc.text(&format!(" {} ", assign_op_str(*op)));
-                let rhs = self.lower_expr(arena, *value, 0);
+                let rhs = self.lower_expr(arena, *value, 0, false);
                 let full = self.doc.concat_all(&[lhs, op_doc, rhs]);
                 self.render_doc(full, indent);
                 self.emit_trailing_comment_on_line(
@@ -1500,7 +1539,7 @@ impl<'a> FileFormatter<'a> {
                     };
                     self.doc.choice(flat, multi)
                 };
-                let rhs = self.lower_expr(arena, *value, 0);
+                let rhs = self.lower_expr(arena, *value, 0, false);
                 let full = self.doc.concat_all(&[lhs_doc, rhs]);
                 self.render_doc(full, indent);
                 self.emit_trailing_comment_on_line(
@@ -1510,7 +1549,7 @@ impl<'a> FileFormatter<'a> {
             }
             StmtKind::MultiAssign { targets, values } => {
                 self.push_indent(indent);
-                let t_slice: Vec<MultiTarget> = arena.multi_targets[targets.as_usize()].to_vec();
+                let t_slice = &arena.multi_targets[targets.as_usize()];
                 let had_parens = self
                     .src
                     .as_bytes()
@@ -1543,12 +1582,12 @@ impl<'a> FileFormatter<'a> {
                 }
                 lhs.push_str(" = ");
                 let mut parts = vec![self.doc.text(&lhs)];
-                let v_ids: Vec<ExprId> = arena.expr_ids[values.as_usize()].to_vec();
-                for (i, v) in v_ids.iter().enumerate() {
+                let v_ids = &arena.expr_ids[values.as_usize()];
+                for (i, &v) in v_ids.iter().enumerate() {
                     if i > 0 {
                         parts.push(self.doc.text(", "));
                     }
-                    parts.push(self.lower_expr(arena, *v, 0));
+                    parts.push(self.lower_expr(arena, v, 0, false));
                 }
                 let full = self.doc.concat_all(&parts);
                 self.render_doc(full, indent);
@@ -1559,16 +1598,16 @@ impl<'a> FileFormatter<'a> {
             }
             StmtKind::Return(vals) => {
                 self.push_indent(indent);
-                let v_ids: Vec<ExprId> = arena.expr_ids[vals.as_usize()].to_vec();
+                let v_ids = &arena.expr_ids[vals.as_usize()];
                 if v_ids.is_empty() {
                     self.out.push_str("return");
                 } else {
                     let mut parts = vec![self.doc.text("return ")];
-                    for (i, v) in v_ids.iter().enumerate() {
+                    for (i, &v) in v_ids.iter().enumerate() {
                         if i > 0 {
                             parts.push(self.doc.text(", "));
                         }
-                        parts.push(self.lower_expr(arena, *v, 0));
+                        parts.push(self.lower_expr(arena, v, 0, false));
                     }
                     let full = self.doc.concat_all(&parts);
                     self.render_doc(full, indent);
@@ -1597,7 +1636,7 @@ impl<'a> FileFormatter<'a> {
             StmtKind::Defer(e) => {
                 self.push_indent(indent);
                 let kw = self.doc.text("defer ");
-                let ed = self.lower_expr(arena, *e, 0);
+                let ed = self.lower_expr(arena, *e, 0, false);
                 let full = self.doc.concat(kw, ed);
                 self.render_doc(full, indent);
                 self.emit_trailing_comment_on_line(
@@ -1660,17 +1699,18 @@ impl<'a> FileFormatter<'a> {
                     stmt.span.end,
                 );
             }
-            StmtKind::LoopFor {
-                is_simd,
-                is_stream,
-                uniform_skip,
-                simd_width,
-                var,
-                extra_vars,
-                iter,
-                filter,
-                body,
-            } => {
+            StmtKind::LoopFor(fl_idx) => {
+                let ForLoopData {
+                    is_simd,
+                    is_stream,
+                    uniform_skip,
+                    simd_width,
+                    var,
+                    extra_vars,
+                    iter,
+                    filter,
+                    body,
+                } = &arena.for_loops[*fl_idx as usize];
                 if *is_stream {
                     self.push_indent(indent);
                     self.out.push_str("@stream\n");
@@ -1713,10 +1753,10 @@ impl<'a> FileFormatter<'a> {
                     prefix.push(')');
                 }
                 prefix.push_str(" in ");
-                let mut parts = vec![self.doc.text(&prefix), self.lower_expr(arena, *iter, 0)];
+                let mut parts = vec![self.doc.text(&prefix), self.lower_expr(arena, *iter, 0, false)];
                 if let Some(flt) = filter {
                     parts.push(self.doc.text(" where "));
-                    parts.push(self.lower_expr(arena, *flt, 0));
+                    parts.push(self.lower_expr(arena, *flt, 0, false));
                 }
                 parts.push(self.doc.text(":"));
                 let full = self.doc.concat_all(&parts);
@@ -1734,19 +1774,20 @@ impl<'a> FileFormatter<'a> {
                     stmt.span.end,
                 );
             }
-            StmtKind::ParLoop {
-                is_simd,
-                is_stream,
-                uniform_skip,
-                simd_width,
-                index_var,
-                var_mut,
-                var,
-                iter,
-                filter,
-                reductions,
-                body,
-            } => {
+            StmtKind::ParLoop(pl_idx) => {
+                let ParLoopData {
+                    is_simd,
+                    is_stream,
+                    uniform_skip,
+                    simd_width,
+                    index_var,
+                    var_mut,
+                    var,
+                    iter,
+                    filter,
+                    reductions,
+                    body,
+                } = &arena.par_loops[*pl_idx as usize];
                 if *is_stream {
                     self.push_indent(indent);
                     self.out.push_str("@stream\n");
@@ -1774,10 +1815,10 @@ impl<'a> FileFormatter<'a> {
                 }
                 prefix.push_str(self.interner.resolve(*var));
                 prefix.push_str(" in ");
-                let mut parts = vec![self.doc.text(&prefix), self.lower_expr(arena, *iter, 0)];
+                let mut parts = vec![self.doc.text(&prefix), self.lower_expr(arena, *iter, 0, false)];
                 if let Some(flt) = filter {
                     parts.push(self.doc.text(" where "));
-                    parts.push(self.lower_expr(arena, *flt, 0));
+                    parts.push(self.lower_expr(arena, *flt, 0, false));
                 }
                 let reds = &arena.reductions[reductions.as_usize()];
                 if !reds.is_empty() {
@@ -1873,7 +1914,7 @@ impl<'a> FileFormatter<'a> {
             ExprKind::Match { scrutinee, arms } => {
                 self.push_indent(indent);
                 let kw = self.doc.text("match ");
-                let sc = self.lower_expr(arena, *scrutinee, 0);
+                let sc = self.lower_expr(arena, *scrutinee, 0, false);
                 let col = self.doc.text(":");
                 let full = self.doc.concat_all(&[kw, sc, col]);
                 self.render_doc(full, indent);
@@ -1883,9 +1924,9 @@ impl<'a> FileFormatter<'a> {
                 );
                 self.out.push('\n');
                 let arm_indent = indent + self.cfg.indent_width;
-                let arms_vec: Vec<MatchArm> = arena.match_arms[arms.as_usize()].to_vec();
+                let arms_slice = &arena.match_arms[arms.as_usize()];
                 let mut prev_end = arena.expr(*scrutinee).span.end;
-                for arm in &arms_vec {
+                for arm in arms_slice {
                     self.emit_comments_before(arm.span.start, arm_indent, prev_end);
                     self.format_match_arm(arena, arm, arm_indent);
                     prev_end = arm.span.end;
@@ -1893,7 +1934,7 @@ impl<'a> FileFormatter<'a> {
             }
             _ => {
                 self.push_indent(indent);
-                let doc = self.lower_expr(arena, eid, 0);
+                let doc = self.lower_expr(arena, eid, 0, false);
                 self.render_doc(doc, indent);
                 self.emit_trailing_comment_on_line(
                     self.trivia.line_of(stmt_end.saturating_sub(1)),
@@ -1945,7 +1986,7 @@ impl<'a> FileFormatter<'a> {
         );
 
         if else_stmts.len > 0 {
-            let else_ids: Vec<StmtId> = arena.stmt_ids[else_stmts.as_usize()].to_vec();
+            let else_ids = &arena.stmt_ids[else_stmts.as_usize()];
             if else_ids.len() == 1 {
                 if let StmtKind::Expr(eid) = arena.stmt(else_ids[0]).kind {
                     if let ExprKind::If {
@@ -1981,11 +2022,11 @@ impl<'a> FileFormatter<'a> {
         let mut head_parts = vec![pat_doc];
         if let Some(g) = arm.guard {
             head_parts.push(self.doc.text(" if "));
-            head_parts.push(self.lower_expr(arena, g, 0));
+            head_parts.push(self.lower_expr(arena, g, 0, false));
         }
         head_parts.push(self.doc.text(":"));
 
-        let body_ids: Vec<StmtId> = arena.stmt_ids[arm.body.as_usize()].to_vec();
+        let body_ids = &arena.stmt_ids[arm.body.as_usize()];
         // Single simple expression/return/break/continue arm can stay inline if it fits.
         let can_inline = body_ids.len() == 1
             && !matches!(
@@ -1993,8 +2034,8 @@ impl<'a> FileFormatter<'a> {
                 StmtKind::With { .. }
                     | StmtKind::LoopInfinite { .. }
                     | StmtKind::LoopCond { .. }
-                    | StmtKind::LoopFor { .. }
-                    | StmtKind::ParLoop { .. }
+                    | StmtKind::LoopFor(_)
+                    | StmtKind::ParLoop(_)
                     | StmtKind::Parallel { .. }
                     | StmtKind::Unsafe { .. }
                     | StmtKind::Profile { .. }
@@ -2006,19 +2047,13 @@ impl<'a> FileFormatter<'a> {
 
         if can_inline {
             if let Some(inline_doc) = self.try_lower_inline_stmt(arena, body_ids[0]) {
-                let mut inline_parts = head_parts.clone();
-                inline_parts.push(self.doc.text(" "));
-                inline_parts.push(inline_doc);
-                let inline = self.doc.concat_all(&inline_parts);
-
-                // Check if inline fits within max_width without breaking
-                let mut probe = String::new();
+                let head_doc = self.doc.concat_all(&head_parts);
+                let sp_doc = self.doc.text(" ");
+                let inline = self.doc.concat_all(&[head_doc, sp_doc, inline_doc]);
+                if self
+                    .solver
+                    .try_render_single_line(&self.doc, inline, indent, &mut self.out)
                 {
-                    let mut solver = ParetoSolver::new(&self.doc, self.cfg.max_width);
-                    solver.render(inline, indent, &mut probe);
-                }
-                if !probe.contains('\n') && (indent as usize + probe.len()) <= self.cfg.max_width as usize {
-                    self.out.push_str(&probe);
                     self.doc.clear();
                     self.emit_trailing_comment_on_line(
                         self.trivia.line_of(arm.span.end.saturating_sub(1)),
@@ -2046,18 +2081,18 @@ impl<'a> FileFormatter<'a> {
         match &stmt.kind {
             StmtKind::Break => Some(self.doc.text("break")),
             StmtKind::Continue => Some(self.doc.text("continue")),
-            StmtKind::Expr(e) => Some(self.lower_expr(arena, *e, 0)),
+            StmtKind::Expr(e) => Some(self.lower_expr(arena, *e, 0, false)),
             StmtKind::Return(vals) => {
-                let v_ids: Vec<ExprId> = arena.expr_ids[vals.as_usize()].to_vec();
+                let v_ids = &arena.expr_ids[vals.as_usize()];
                 if v_ids.is_empty() {
                     Some(self.doc.text("return"))
                 } else {
                     let mut parts = vec![self.doc.text("return ")];
-                    for (i, v) in v_ids.iter().enumerate() {
+                    for (i, &v) in v_ids.iter().enumerate() {
                         if i > 0 {
                             parts.push(self.doc.text(", "));
                         }
-                        parts.push(self.lower_expr(arena, *v, 0));
+                        parts.push(self.lower_expr(arena, v, 0, false));
                     }
                     Some(self.doc.concat_all(&parts))
                 }
@@ -2068,18 +2103,32 @@ impl<'a> FileFormatter<'a> {
                 value,
                 is_stream: false,
             } => {
-                let lhs = self.lower_expr(arena, *target, 0);
+                let lhs = self.lower_expr(arena, *target, 0, false);
                 let op_doc = self.doc.text(&format!(" {} ", assign_op_str(*op)));
-                let rhs = self.lower_expr(arena, *value, 0);
+                let rhs = self.lower_expr(arena, *value, 0, false);
                 Some(self.doc.concat_all(&[lhs, op_doc, rhs]))
             }
             _ => None,
         }
     }
 
+    fn lower_inline_block(&mut self, arena: &AstArena, stmts: IdRange) -> DocId {
+        let mut inner = self.doc.empty();
+        for &sid in &arena.stmt_ids[stmts.as_usize()] {
+            let hl = self.doc.hardline();
+            let sd = self.try_lower_inline_stmt(arena, sid).unwrap_or_else(|| {
+                let sp = arena.stmt(sid).span;
+                self.doc
+                    .text(self.src[sp.start as usize..sp.end as usize].trim())
+            });
+            inner = self.doc.concat_all(&[inner, hl, sd]);
+        }
+        self.doc.nest(self.cfg.indent_width as i32, inner)
+    }
+
     // -----------------------------------------------------------------------
     // Block Header Expressions (`with` / `if` / `loop`):
-    // Flat when fitting 120 cols; parenthesized + dot-aligned when multi-line!
+    // Flat when fitting max_width; parenthesized + dot-aligned when multi-line!
     // -----------------------------------------------------------------------
 
     fn lower_block_header_expr(
@@ -2097,7 +2146,7 @@ impl<'a> FileFormatter<'a> {
 
         // Option 1: Single-line flat (no parens)
         let flat_kw = self.doc.text(kw);
-        let flat_expr = self.lower_expr_flat(arena, inner, 0);
+        let flat_expr = self.lower_expr(arena, inner, 0, true);
         let flat_suf = self.doc.text(suffix);
         let flat = self.doc.concat_all(&[flat_kw, flat_expr, flat_suf]);
 
@@ -2120,7 +2169,7 @@ impl<'a> FileFormatter<'a> {
                 return self.lower_chain_doc(arena, root, &steps, true);
             }
         }
-        self.lower_expr(arena, expr, 0)
+        self.lower_expr(arena, expr, 0, false)
     }
 
     // -----------------------------------------------------------------------
@@ -2128,79 +2177,31 @@ impl<'a> FileFormatter<'a> {
     // -----------------------------------------------------------------------
 
     fn format_expr_span_doc(&mut self, sp: Span) -> DocId {
-        let mut toks = Tokens::with_capacity(32);
-        let mut arena = AstArena::new();
-        let mut diags = DiagBag::new();
-        if let Some(eid) = parse_expr_span(
+        let mut arena = std::mem::take(&mut self.arena);
+        arena.clear();
+        self.diags.clear();
+        let res = if let Some(eid) = parse_expr_span_with_scratch(
             self.src,
             sp,
-            &mut toks,
+            &mut self.toks,
             &mut arena,
+            &mut self.parser_scratch,
             self.interner,
-            &mut diags,
+            &mut self.diags,
         ) {
-            if !diags.has_errors() {
-                return self.lower_expr(&arena, eid, 0);
+            if !self.diags.has_errors() {
+                Some(self.lower_expr(&arena, eid, 0, false))
+            } else {
+                None
             }
-        }
-        self.doc
-            .text(self.src[sp.start as usize..sp.end as usize].trim())
-    }
-
-    /// Lowers an expression strictly flat (single line) for fast Choice comparisons.
-    fn lower_expr_flat(&mut self, arena: &AstArena, eid: ExprId, parent_prec: u8) -> DocId {
-        let expr = arena.expr(eid);
-        match &expr.kind {
-            ExprKind::Call { .. } | ExprKind::Field(_, _) => {
-                if let Some((root, steps)) = extract_chain(arena, eid) {
-                    if !steps.is_empty() {
-                        let mut parts = vec![self.lower_expr_flat(arena, root, 100)];
-                        for step in &steps {
-                            parts.push(self.lower_chain_step(arena, step, true));
-                        }
-                        return self.doc.concat_all(&parts);
-                    }
-                }
-                self.lower_expr_inner(arena, eid, parent_prec, true)
-            }
-            _ => self.lower_expr_inner(arena, eid, parent_prec, true),
-        }
-    }
-
-    fn lower_expr(&mut self, arena: &AstArena, eid: ExprId, parent_prec: u8) -> DocId {
-        let expr = arena.expr(eid);
-        if matches!(expr.kind, ExprKind::Call { .. } | ExprKind::Field(_, _)) {
-            if let Some((root, steps)) = extract_chain(arena, eid) {
-                // Only break fluent chains that have >= 2 steps starting from the first method call.
-                // Never split a plain field-prefix call like `app.out.played_frames()`.
-                if let Some(first_method) = steps
-                    .iter()
-                    .position(|s| matches!(s, ChainStep::Method { .. }))
-                {
-                    if steps.len() - first_method >= 2 {
-                        return self.lower_chain_doc(arena, root, &steps, false);
-                    }
-                }
-            }
-        }
-        // Long flat binary chains (`||`, `&&`, `|`) can wrap cleanly inside parentheses when
-        // they overflow `max_width`, avoiding awkward mid-field breaks.
-        if parent_prec == 0 {
-            let inner_id = match expr.kind {
-                ExprKind::Paren(inner) => inner,
-                _ => eid,
-            };
-            if let ExprKind::Binary(op, _, _) = arena.expr(inner_id).kind {
-                if matches!(op, BinOp::Or | BinOp::And | BinOp::BitOr) {
-                    let mut operands = Vec::new();
-                    collect_bin_chain(arena, inner_id, op, &mut operands);
-                    if operands.len() >= 3 {
-                        return self.lower_bin_chain_doc(arena, op, &operands);
-                    }
-                }
-            }
-        }
-        self.lower_expr_inner(arena, eid, parent_prec, false)
+        } else {
+            None
+        };
+        self.arena = arena;
+        res.unwrap_or_else(|| {
+            self.doc
+                .text(self.src[sp.start as usize..sp.end as usize].trim())
+        })
     }
 
     fn lower_bin_chain_doc(
@@ -2218,7 +2219,7 @@ impl<'a> FileFormatter<'a> {
             if i > 0 {
                 flat_parts.push(self.doc.text(&format!(" {op_str} ")));
             }
-            flat_parts.push(self.lower_expr_flat(arena, oid, prec));
+            flat_parts.push(self.lower_expr(arena, oid, prec, true));
         }
         let flat = self.doc.concat_all(&flat_parts);
 
@@ -2226,10 +2227,10 @@ impl<'a> FileFormatter<'a> {
         // (a || b
         //     || c || d)
         let open = self.doc.text("(");
-        let first = self.lower_expr(arena, operands[0], prec);
+        let first = self.lower_expr(arena, operands[0], prec, false);
         let mut rest = first;
         for &oid in &operands[1..] {
-            let od = self.lower_expr(arena, oid, prec);
+            let od = self.lower_expr(arena, oid, prec, false);
             let stay_sep = self.doc.text(&format!(" {op_str} "));
             let stay = self.doc.concat(stay_sep, od);
             let hl = self.doc.hardline();
@@ -2258,7 +2259,7 @@ impl<'a> FileFormatter<'a> {
         steps: &[ChainStep],
         in_paren_header: bool,
     ) -> DocId {
-        let root_doc = self.lower_expr(arena, root, 100);
+        let root_doc = self.lower_expr(arena, root, 100, false);
         let step_docs: Vec<DocId> = steps
             .iter()
             .map(|s| self.lower_chain_step(arena, s, false))
@@ -2322,7 +2323,7 @@ impl<'a> FileFormatter<'a> {
         spread: Option<StructSpread>,
         flat_only: bool,
     ) -> DocId {
-        let arg_slice: Vec<CallArg> = arena.call_args[args.as_usize()].to_vec();
+        let arg_slice = &arena.call_args[args.as_usize()];
         if arg_slice.is_empty() && spread.is_none() {
             return self.doc.text("()");
         }
@@ -2337,11 +2338,11 @@ impl<'a> FileFormatter<'a> {
                 has_prev = true;
             }
         }
-        for a in &arg_slice {
+        for a in arg_slice {
             if has_prev {
                 flat_parts.push(self.doc.text(", "));
             }
-            flat_parts.push(self.lower_call_arg_inner(arena, a, true));
+            flat_parts.push(self.lower_call_arg(arena, a, true));
             has_prev = true;
         }
         if !spread_first {
@@ -2371,9 +2372,9 @@ impl<'a> FileFormatter<'a> {
                 inner = self.doc.concat_all(&[inner, hl, sd, comma]);
             }
         }
-        for a in &arg_slice {
+        for a in arg_slice {
             let hl = self.doc.hardline();
-            let ad = self.lower_call_arg_inner(arena, a, false);
+            let ad = self.lower_call_arg(arena, a, false);
             if is_single_arg {
                 inner = self.doc.concat_all(&[inner, hl, ad]);
             } else {
@@ -2401,11 +2402,7 @@ impl<'a> FileFormatter<'a> {
         self.doc.choice(flat, multi)
     }
 
-    fn lower_call_arg(&mut self, arena: &AstArena, arg: &CallArg) -> DocId {
-        self.lower_call_arg_inner(arena, arg, false)
-    }
-
-    fn lower_call_arg_inner(&mut self, arena: &AstArena, arg: &CallArg, flat: bool) -> DocId {
+    fn lower_call_arg(&mut self, arena: &AstArena, arg: &CallArg, flat: bool) -> DocId {
         let mut prefix = String::new();
         if let Some(name) = arg.name {
             prefix.push_str(self.interner.resolve(name));
@@ -2417,11 +2414,7 @@ impl<'a> FileFormatter<'a> {
             ParamMode::Own => prefix.push_str("own "),
         }
         let p_doc = self.doc.text(&prefix);
-        let e_doc = if flat {
-            self.lower_expr_flat(arena, arg.expr, 0)
-        } else {
-            self.lower_expr(arena, arg.expr, 0)
-        };
+        let e_doc = self.lower_expr(arena, arg.expr, 0, flat);
         self.doc.concat(p_doc, e_doc)
     }
 
@@ -2430,17 +2423,13 @@ impl<'a> FileFormatter<'a> {
             StructSpread::Default => self.doc.text("..default"),
             StructSpread::Base(e) => {
                 let d = self.doc.text("..");
-                let ed = if flat {
-                    self.lower_expr_flat(arena, e, 0)
-                } else {
-                    self.lower_expr(arena, e, 0)
-                };
+                let ed = self.lower_expr(arena, e, 0, flat);
                 self.doc.concat(d, ed)
             }
         }
     }
 
-    fn lower_expr_inner(
+    fn lower_expr(
         &mut self,
         arena: &AstArena,
         eid: ExprId,
@@ -2448,8 +2437,52 @@ impl<'a> FileFormatter<'a> {
         flat: bool,
     ) -> DocId {
         let expr = arena.expr(eid);
+        if matches!(expr.kind, ExprKind::Call { .. } | ExprKind::Field(_, _)) {
+            if let Some((root, steps)) = extract_chain(arena, eid) {
+                if flat {
+                    let mut parts = Vec::with_capacity(steps.len() + 1);
+                    parts.push(self.lower_expr(arena, root, 100, true));
+                    for step in &steps {
+                        parts.push(self.lower_chain_step(arena, step, true));
+                    }
+                    return self.doc.concat_all(&parts);
+                }
+                // Only break fluent chains that have >= 2 steps starting from the first method call.
+                // Never split a plain field-prefix call like `app.out.played_frames()`.
+                if let Some(first_method) = steps
+                    .iter()
+                    .position(|s| matches!(s, ChainStep::Method { .. }))
+                {
+                    if steps.len() - first_method >= 2 {
+                        return self.lower_chain_doc(arena, root, &steps, false);
+                    }
+                }
+            }
+        }
+        // Long flat binary chains (`||`, `&&`, `|`) can wrap cleanly inside parentheses when
+        // they overflow `max_width`, avoiding awkward mid-field breaks.
+        if !flat && parent_prec == 0 {
+            let inner_id = match expr.kind {
+                ExprKind::Paren(inner) => inner,
+                _ => eid,
+            };
+            if let ExprKind::Binary(op, _, _) = arena.expr(inner_id).kind {
+                if matches!(op, BinOp::Or | BinOp::And | BinOp::BitOr) {
+                    let mut operands = Vec::new();
+                    collect_bin_chain(arena, inner_id, op, &mut operands);
+                    if operands.len() >= 3 {
+                        return self.lower_bin_chain_doc(arena, op, &operands);
+                    }
+                }
+            }
+        }
         match &expr.kind {
             ExprKind::Int(n) => {
+                let raw = self.raw_span_or(expr.span, || n.to_string());
+                self.doc.text(&raw)
+            }
+            ExprKind::IntWide(idx) => {
+                let n = arena.wide_ints[*idx as usize];
                 let raw = self.raw_span_or(expr.span, || n.to_string());
                 self.doc.text(&raw)
             }
@@ -2466,7 +2499,7 @@ impl<'a> FileFormatter<'a> {
             ExprKind::Ident(sym) => self.doc.text(self.interner.resolve(*sym)),
             ExprKind::Paren(inner) => {
                 let o = self.doc.text("(");
-                let i_flat = self.lower_expr_flat(arena, *inner, 0);
+                let i_flat = self.lower_expr(arena, *inner, 0, true);
                 let c = self.doc.text(")");
                 let flat_doc = self.doc.concat_all(&[o, i_flat, c]);
                 if flat {
@@ -2474,7 +2507,7 @@ impl<'a> FileFormatter<'a> {
                 }
                 let o2 = self.doc.text("(");
                 let hl1 = self.doc.hardline();
-                let i_multi = self.lower_expr(arena, *inner, 0);
+                let i_multi = self.lower_expr(arena, *inner, 0, false);
                 let inner_nl = self.doc.concat(hl1, i_multi);
                 let nested = self.doc.nest(self.cfg.indent_width as i32, inner_nl);
                 let hl2 = self.doc.hardline();
@@ -2490,25 +2523,13 @@ impl<'a> FileFormatter<'a> {
                     UnOp::BitNot => "~",
                 };
                 let o = self.doc.text(op_s);
-                let i = if flat {
-                    self.lower_expr_flat(arena, *inner, 90)
-                } else {
-                    self.lower_expr(arena, *inner, 90)
-                };
+                let i = self.lower_expr(arena, *inner, 90, flat);
                 self.doc.concat(o, i)
             }
             ExprKind::Binary(op, lhs, rhs) => {
                 let prec = bin_op_prec(*op);
-                let l = if flat {
-                    self.lower_expr_flat(arena, *lhs, prec)
-                } else {
-                    self.lower_expr(arena, *lhs, prec)
-                };
-                let r = if flat {
-                    self.lower_expr_flat(arena, *rhs, prec + 1)
-                } else {
-                    self.lower_expr(arena, *rhs, prec + 1)
-                };
+                let l = self.lower_expr(arena, *lhs, prec, flat);
+                let r = self.lower_expr(arena, *rhs, prec + 1, flat);
                 let sep = if matches!(op, BinOp::Range) {
                     self.doc.text("..")
                 } else {
@@ -2528,11 +2549,7 @@ impl<'a> FileFormatter<'a> {
                 args,
                 spread,
             } => {
-                let c = if flat {
-                    self.lower_expr_flat(arena, *callee, 100)
-                } else {
-                    self.lower_expr(arena, *callee, 100)
-                };
+                let c = self.lower_expr(arena, *callee, 100, flat);
                 let a = self.lower_arg_list(arena, *args, *spread, flat);
                 self.doc.concat(c, a)
             }
@@ -2557,26 +2574,14 @@ impl<'a> FileFormatter<'a> {
                 self.doc.concat(t, a)
             }
             ExprKind::Field(base, field) => {
-                let b = if flat {
-                    self.lower_expr_flat(arena, *base, 100)
-                } else {
-                    self.lower_expr(arena, *base, 100)
-                };
+                let b = self.lower_expr(arena, *base, 100, flat);
                 let f = self.doc.text(&format!(".{}", self.interner.resolve(*field)));
                 self.doc.concat(b, f)
             }
             ExprKind::Index(base, idx) => {
-                let b = if flat {
-                    self.lower_expr_flat(arena, *base, 100)
-                } else {
-                    self.lower_expr(arena, *base, 100)
-                };
+                let b = self.lower_expr(arena, *base, 100, flat);
                 let o = self.doc.text("[");
-                let i = if flat {
-                    self.lower_expr_flat(arena, *idx, 0)
-                } else {
-                    self.lower_expr(arena, *idx, 0)
-                };
+                let i = self.lower_expr(arena, *idx, 0, flat);
                 let c = self.doc.text("]");
                 self.doc.concat_all(&[b, o, i, c])
             }
@@ -2585,42 +2590,22 @@ impl<'a> FileFormatter<'a> {
                 match (lo, hi) {
                     (None, None) => dd,
                     (Some(l), None) => {
-                        let ld = if flat {
-                            self.lower_expr_flat(arena, *l, 10)
-                        } else {
-                            self.lower_expr(arena, *l, 10)
-                        };
-                        self.doc.concat_all(&[ld, dd])
+                        let ld = self.lower_expr(arena, *l, 42, flat);
+                        self.doc.concat(ld, dd)
                     }
                     (None, Some(h)) => {
-                        let hd = if flat {
-                            self.lower_expr_flat(arena, *h, 10)
-                        } else {
-                            self.lower_expr(arena, *h, 10)
-                        };
-                        self.doc.concat_all(&[dd, hd])
+                        let hd = self.lower_expr(arena, *h, 0, flat);
+                        self.doc.concat(dd, hd)
                     }
                     (Some(l), Some(h)) => {
-                        let ld = if flat {
-                            self.lower_expr_flat(arena, *l, 10)
-                        } else {
-                            self.lower_expr(arena, *l, 10)
-                        };
-                        let hd = if flat {
-                            self.lower_expr_flat(arena, *h, 10)
-                        } else {
-                            self.lower_expr(arena, *h, 10)
-                        };
+                        let ld = self.lower_expr(arena, *l, 42, flat);
+                        let hd = self.lower_expr(arena, *h, 43, flat);
                         self.doc.concat_all(&[ld, dd, hd])
                     }
                 }
             }
             ExprKind::Cast(inner, tr_id, kind) => {
-                let e = if flat {
-                    self.lower_expr_flat(arena, *inner, 80)
-                } else {
-                    self.lower_expr(arena, *inner, 80)
-                };
+                let e = self.lower_expr(arena, *inner, 80, flat);
                 let kw = match kind {
                     CastKind::Normal => " as ",
                     CastKind::Wrap => " as% ",
@@ -2632,81 +2617,71 @@ impl<'a> FileFormatter<'a> {
                 self.doc.concat(e, t)
             }
             ExprKind::Try(inner) => {
-                let e = if flat {
-                    self.lower_expr_flat(arena, *inner, 100)
-                } else {
-                    self.lower_expr(arena, *inner, 100)
-                };
+                let e = self.lower_expr(arena, *inner, 100, flat);
                 let q = self.doc.text("?");
                 self.doc.concat(e, q)
             }
             ExprKind::Coalesce(lhs, rhs) => {
-                let l = if flat {
-                    self.lower_expr_flat(arena, *lhs, 15)
-                } else {
-                    self.lower_expr(arena, *lhs, 15)
-                };
+                let l = self.lower_expr(arena, *lhs, 10, flat);
                 let op = self.doc.text(" or ");
-                let r = if flat {
-                    self.lower_expr_flat(arena, *rhs, 15)
+                let r = self.lower_expr(arena, *rhs, 11, flat);
+                let body = self.doc.concat_all(&[l, op, r]);
+                if 10 < parent_prec {
+                    let o = self.doc.text("(");
+                    let c = self.doc.text(")");
+                    self.doc.concat_all(&[o, body, c])
                 } else {
-                    self.lower_expr(arena, *rhs, 15)
-                };
-                self.doc.concat_all(&[l, op, r])
+                    body
+                }
             }
             ExprKind::CoalesceBlock(lhs, stmts) => {
-                let l = self.lower_expr(arena, *lhs, 15);
-                let body_ids: Vec<StmtId> = arena.stmt_ids[stmts.as_usize()].to_vec();
-                if body_ids.len() == 1 {
-                    if let Some(inline) = self.try_lower_inline_stmt(arena, body_ids[0]) {
-                        let op = self.doc.text(" or ");
-                        return self.doc.concat_all(&[l, op, inline]);
-                    }
+                let l = self.lower_expr(arena, *lhs, 10, false);
+                let body_ids = &arena.stmt_ids[stmts.as_usize()];
+                let body = if body_ids.len() == 1
+                    && let Some(inline) = self.try_lower_inline_stmt(arena, body_ids[0])
+                {
+                    let op = self.doc.text(" or ");
+                    self.doc.concat_all(&[l, op, inline])
+                } else {
+                    let op = self.doc.text(" or:");
+                    let nested = self.lower_inline_block(arena, *stmts);
+                    self.doc.concat_all(&[l, op, nested])
+                };
+                if 10 < parent_prec {
+                    let o = self.doc.text("(");
+                    let c = self.doc.text(")");
+                    self.doc.concat_all(&[o, body, c])
+                } else {
+                    body
                 }
-                let op = self.doc.text(" or:");
-                let mut inner = self.doc.empty();
-                for sid in body_ids {
-                    let hl = self.doc.hardline();
-                    let sd = self
-                        .try_lower_inline_stmt(arena, sid)
-                        .unwrap_or_else(|| self.doc.text("return"));
-                    inner = self.doc.concat_all(&[inner, hl, sd]);
-                }
-                let nested = self.doc.nest(self.cfg.indent_width as i32, inner);
-                self.doc.concat_all(&[l, op, nested])
             }
             ExprKind::Is { scrutinee, pat } => {
-                let s = if flat {
-                    self.lower_expr_flat(arena, *scrutinee, 40)
-                } else {
-                    self.lower_expr(arena, *scrutinee, 40)
-                };
+                let s = self.lower_expr(arena, *scrutinee, 40, flat);
                 let mut ps = String::from(" is ");
                 self.write_pat(arena, *pat, &mut ps);
                 let p = self.doc.text(&ps);
-                self.doc.concat(s, p)
+                let body = self.doc.concat(s, p);
+                if 40 < parent_prec {
+                    let o = self.doc.text("(");
+                    let c = self.doc.text(")");
+                    self.doc.concat_all(&[o, body, c])
+                } else {
+                    body
+                }
             }
             ExprKind::Spawn(inner) => {
                 let kw = self.doc.text("spawn ");
-                let e = if flat {
-                    self.lower_expr_flat(arena, *inner, 0)
-                } else {
-                    self.lower_expr(arena, *inner, 0)
-                };
+                let e = self.lower_expr(arena, *inner, 0, flat);
                 self.doc.concat(kw, e)
             }
             ExprKind::Tuple(range) => {
-                let ids: Vec<ExprId> = arena.expr_ids[range.as_usize()].to_vec();
+                let ids = &arena.expr_ids[range.as_usize()];
                 let mut parts = vec![self.doc.text("(")];
-                for (i, id) in ids.iter().enumerate() {
+                for (i, &id) in ids.iter().enumerate() {
                     if i > 0 {
                         parts.push(self.doc.text(", "));
                     }
-                    parts.push(if flat {
-                        self.lower_expr_flat(arena, *id, 0)
-                    } else {
-                        self.lower_expr(arena, *id, 0)
-                    });
+                    parts.push(self.lower_expr(arena, id, 0, flat));
                 }
                 if ids.len() == 1 {
                     parts.push(self.doc.text(","));
@@ -2715,16 +2690,16 @@ impl<'a> FileFormatter<'a> {
                 self.doc.concat_all(&parts)
             }
             ExprKind::ArrayLit(range) => {
-                let ids: Vec<ExprId> = arena.expr_ids[range.as_usize()].to_vec();
+                let ids = &arena.expr_ids[range.as_usize()];
                 if ids.is_empty() {
                     return self.doc.text("[]");
                 }
                 let mut flat_parts = vec![self.doc.text("[")];
-                for (i, id) in ids.iter().enumerate() {
+                for (i, &id) in ids.iter().enumerate() {
                     if i > 0 {
                         flat_parts.push(self.doc.text(", "));
                     }
-                    flat_parts.push(self.lower_expr_flat(arena, *id, 0));
+                    flat_parts.push(self.lower_expr(arena, id, 0, true));
                 }
                 flat_parts.push(self.doc.text("]"));
                 let flat_doc = self.doc.concat_all(&flat_parts);
@@ -2734,9 +2709,9 @@ impl<'a> FileFormatter<'a> {
 
                 let open = self.doc.text("[");
                 let mut inner = self.doc.empty();
-                for id in &ids {
+                for &id in ids {
                     let hl = self.doc.hardline();
-                    let ed = self.lower_expr(arena, *id, 0);
+                    let ed = self.lower_expr(arena, id, 0, false);
                     let comma = self.doc.text(",");
                     inner = self.doc.concat_all(&[inner, hl, ed, comma]);
                 }
@@ -2748,44 +2723,28 @@ impl<'a> FileFormatter<'a> {
             }
             ExprKind::Match { scrutinee, arms } => {
                 let kw = self.doc.text("match ");
-                let sc = self.lower_expr(arena, *scrutinee, 0);
+                let sc = self.lower_expr(arena, *scrutinee, 0, false);
                 let col = self.doc.text(":");
                 let mut inner = self.doc.empty();
-                let arms_vec: Vec<MatchArm> = arena.match_arms[arms.as_usize()].to_vec();
-                for arm in &arms_vec {
+                for arm in &arena.match_arms[arms.as_usize()] {
                     let hl = self.doc.hardline();
                     let mut ps = String::new();
                     self.write_pat(arena, arm.pat, &mut ps);
                     let mut arm_parts = vec![hl, self.doc.text(&ps)];
                     if let Some(g) = arm.guard {
                         arm_parts.push(self.doc.text(" if "));
-                        arm_parts.push(self.lower_expr(arena, g, 0));
+                        arm_parts.push(self.lower_expr(arena, g, 0, false));
                     }
-                    let body_ids: Vec<StmtId> = arena.stmt_ids[arm.body.as_usize()].to_vec();
-                    if body_ids.len() == 1 {
-                        if let Some(inline) = self.try_lower_inline_stmt(arena, body_ids[0]) {
-                            arm_parts.push(self.doc.text(": "));
-                            arm_parts.push(inline);
-                            let arm_doc = self.doc.concat_all(&arm_parts);
-                    inner = self.doc.concat(inner, arm_doc);
-                            continue;
-                        }
+                    let body_ids = &arena.stmt_ids[arm.body.as_usize()];
+                    if body_ids.len() == 1
+                        && let Some(inline) = self.try_lower_inline_stmt(arena, body_ids[0])
+                    {
+                        arm_parts.push(self.doc.text(": "));
+                        arm_parts.push(inline);
+                    } else {
+                        arm_parts.push(self.doc.text(":"));
+                        arm_parts.push(self.lower_inline_block(arena, arm.body));
                     }
-                    arm_parts.push(self.doc.text(":"));
-                    let mut bdoc = self.doc.empty();
-                    for sid in body_ids {
-                        let bhl = self.doc.hardline();
-                        let sd = self
-                            .try_lower_inline_stmt(arena, sid)
-                            .unwrap_or_else(|| {
-                                let sp = arena.stmt(sid).span;
-                                self.doc
-                                    .text(self.src[sp.start as usize..sp.end as usize].trim())
-                            });
-                        bdoc = self.doc.concat_all(&[bdoc, bhl, sd]);
-                    }
-                    let bnest = self.doc.nest(self.cfg.indent_width as i32, bdoc);
-                    arm_parts.push(bnest);
                     let arm_doc = self.doc.concat_all(&arm_parts);
                     inner = self.doc.concat(inner, arm_doc);
                 }
@@ -2794,20 +2753,7 @@ impl<'a> FileFormatter<'a> {
             }
             ExprKind::Unsafe { body } => {
                 let kw = self.doc.text("unsafe:");
-                let body_ids: Vec<StmtId> = arena.stmt_ids[body.as_usize()].to_vec();
-                let mut inner = self.doc.empty();
-                for sid in body_ids {
-                    let hl = self.doc.hardline();
-                    let sd = self
-                        .try_lower_inline_stmt(arena, sid)
-                        .unwrap_or_else(|| {
-                            let sp = arena.stmt(sid).span;
-                            self.doc
-                                .text(self.src[sp.start as usize..sp.end as usize].trim())
-                        });
-                    inner = self.doc.concat_all(&[inner, hl, sd]);
-                }
-                let nested = self.doc.nest(self.cfg.indent_width as i32, inner);
+                let nested = self.lower_inline_block(arena, *body);
                 self.doc.concat(kw, nested)
             }
             ExprKind::With {
@@ -2817,28 +2763,12 @@ impl<'a> FileFormatter<'a> {
                 body,
             } => {
                 let kw = self.doc.text(if *is_mut { "with mut " } else { "with " });
-                let ex = self.lower_expr(arena, *expr, 0);
+                let ex = self.lower_expr(arena, *expr, 0, false);
                 let suffix = match alias {
-                    Some(a) => {
-                        let s = format!(" as {}:", self.interner.resolve(*a));
-                        self.doc.text(&s)
-                    }
+                    Some(a) => self.doc.text(&format!(" as {}:", self.interner.resolve(*a))),
                     None => self.doc.text(":"),
                 };
-                let body_ids: Vec<StmtId> = arena.stmt_ids[body.as_usize()].to_vec();
-                let mut inner = self.doc.empty();
-                for sid in body_ids {
-                    let hl = self.doc.hardline();
-                    let sd = self
-                        .try_lower_inline_stmt(arena, sid)
-                        .unwrap_or_else(|| {
-                            let sp = arena.stmt(sid).span;
-                            self.doc
-                                .text(self.src[sp.start as usize..sp.end as usize].trim())
-                        });
-                    inner = self.doc.concat_all(&[inner, hl, sd]);
-                }
-                let nested = self.doc.nest(self.cfg.indent_width as i32, inner);
+                let nested = self.lower_inline_block(arena, *body);
                 self.doc.concat_all(&[kw, ex, suffix, nested])
             }
             ExprKind::If {
@@ -2848,34 +2778,14 @@ impl<'a> FileFormatter<'a> {
                 ..
             } => {
                 let kw = self.doc.text("if ");
-                let c = self.lower_expr(arena, *cond, 0);
+                let c = self.lower_expr(arena, *cond, 0, false);
                 let col = self.doc.text(":");
-                let mut parts = vec![kw, c, col];
-                let mut tdoc = self.doc.empty();
-                for &sid in &arena.stmt_ids[then_stmts.as_usize()].to_vec() {
-                    let hl = self.doc.hardline();
-                    let sd = self.try_lower_inline_stmt(arena, sid).unwrap_or_else(|| {
-                        let sp = arena.stmt(sid).span;
-                        self.doc
-                            .text(self.src[sp.start as usize..sp.end as usize].trim())
-                    });
-                    tdoc = self.doc.concat_all(&[tdoc, hl, sd]);
-                }
-                parts.push(self.doc.nest(self.cfg.indent_width as i32, tdoc));
+                let tnest = self.lower_inline_block(arena, *then_stmts);
+                let mut parts = vec![kw, c, col, tnest];
                 if else_stmts.len > 0 {
                     parts.push(self.doc.hardline());
                     parts.push(self.doc.text("else:"));
-                    let mut edoc = self.doc.empty();
-                    for &sid in &arena.stmt_ids[else_stmts.as_usize()].to_vec() {
-                        let hl = self.doc.hardline();
-                        let sd = self.try_lower_inline_stmt(arena, sid).unwrap_or_else(|| {
-                            let sp = arena.stmt(sid).span;
-                            self.doc
-                                .text(self.src[sp.start as usize..sp.end as usize].trim())
-                        });
-                        edoc = self.doc.concat_all(&[edoc, hl, sd]);
-                    }
-                    parts.push(self.doc.nest(self.cfg.indent_width as i32, edoc));
+                    parts.push(self.lower_inline_block(arena, *else_stmts));
                 }
                 self.doc.concat_all(&parts)
             }
@@ -2961,16 +2871,12 @@ impl<'a> FileFormatter<'a> {
                 }
                 out.push(')');
             }
-            TypeRefKind::FnPtr {
-                params,
-                ret,
-                is_extern,
-            } => {
-                if *is_extern {
+            TypeRefKind::FnPtr(fp) => {
+                if fp.is_extern {
                     out.push_str("extern ");
                 }
                 out.push_str("fn(");
-                for (i, (mode, pt)) in params.iter().enumerate() {
+                for (i, (mode, pt)) in fp.params.iter().enumerate() {
                     if i > 0 {
                         out.push_str(", ");
                     }
@@ -2982,7 +2888,7 @@ impl<'a> FileFormatter<'a> {
                     self.write_type_ref(pt, out);
                 }
                 out.push(')');
-                if let Some(r) = ret {
+                if let Some(r) = &fp.ret {
                     out.push_str(" -> ");
                     self.write_type_ref(r, out);
                 }
@@ -2994,7 +2900,11 @@ impl<'a> FileFormatter<'a> {
         let pat = arena.pat(pid);
         match &pat.kind {
             PatKind::Wildcard => out.push('_'),
-            PatKind::Int(lo, hi) => {
+            PatKind::Int(lo) => {
+                let _ = write!(out, "{lo}");
+            }
+            PatKind::IntRange(idx) => {
+                let (lo, hi) = arena.pat_int_ranges[*idx as usize];
                 let _ = write!(out, "{lo}");
                 if let Some(h) = hi {
                     let _ = write!(out, "..{h}");
@@ -3008,11 +2918,12 @@ impl<'a> FileFormatter<'a> {
                 out.push('.');
                 out.push_str(self.interner.resolve(*b));
             }
-            PatKind::Call(head, variant, sub) => {
-                out.push_str(self.interner.resolve(*head));
+            PatKind::Call(cidx) => {
+                let (head, variant, sub) = arena.pat_calls[*cidx as usize];
+                out.push_str(self.interner.resolve(head));
                 if let Some(v) = variant {
                     out.push('.');
-                    out.push_str(self.interner.resolve(*v));
+                    out.push_str(self.interner.resolve(v));
                 }
                 out.push('(');
                 let subs = &arena.pat_ids[sub.as_usize()];
@@ -3156,10 +3067,10 @@ fn bin_op_str(op: BinOp) -> &'static str {
 
 fn bin_op_prec(op: BinOp) -> u8 {
     match op {
-        BinOp::Range => 10,
         BinOp::Or => 20,
         BinOp::And => 30,
         BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge => 40,
+        BinOp::Range => 42,
         BinOp::BitOr => 45,
         BinOp::BitXor => 50,
         BinOp::BitAnd => 55,
@@ -3307,6 +3218,14 @@ fn normal(a: i32, b: i32) -> i32:
         let out = format_source(src, FmtConfig::default()).unwrap();
         assert!(out.contains("return a+b\n\nfn normal"), "skipped fn was modified:\n{out}");
         assert!(out.contains("return a + b\n"), "normal fn should be formatted:\n{out}");
+        assert_eq!(out, format_source(&out, FmtConfig::default()).unwrap());
+    }
+
+    #[test]
+    fn range_precedence_matches_parser() {
+        let src = "fn check(a: i32, b: i32, c: i32, d: i32) -> bool:\n    return a..b == c..d\n";
+        let out = format_source(src, FmtConfig::default()).unwrap();
+        assert!(out.contains("return a..b == c..d\n"), "got:\n{out}");
         assert_eq!(out, format_source(&out, FmtConfig::default()).unwrap());
     }
 

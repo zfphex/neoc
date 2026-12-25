@@ -42,6 +42,7 @@ const CK_AND_MASK: u8 = 10;
 const CK_URANGE_MAX: u8 = 11;
 const CK_SRANGE_POS_MAX: u8 = 12;
 const CK_SRANGE_SYM: u8 = 13;
+const CK_FN_ADDR: u8 = 14;
 
 #[derive(Debug)]
 pub struct OptScratch {
@@ -53,16 +54,17 @@ pub struct OptScratch {
     /// Clearing between basic blocks is a single `cse_gen += 1` (zero memset!).
     cse_table: Vec<CseSlot>,
     cse_gen: u32,
-    // Reusable SROA & LICM scratch buffers (zero per-function heap allocations!)
+    // Reusable SROA, LICM, and inline scratch buffers (zero per-function heap allocations!)
     val_slot: Vec<u32>,
     slot_block: Vec<u32>,
     slot_eligible: Vec<bool>,
-    slot_has_multiblock: Vec<bool>,
     sroa_fields: Vec<[(i32, IrType, bool); 16]>,
     sroa_nfields: Vec<u8>,
     sroa_cur_val: Vec<[ValueId; 16]>,
     dom: DomEulerScratch,
     loop_forest: LoopForest,
+    /// True when `loop_forest` matches the current `IrFunc` CFG (reusable by regalloc).
+    pub loop_forest_valid: bool,
     hdr_edge_head: Vec<u32>,
     hdr_edges: Vec<(u32, ArgRange, u32)>,
     licm_min_pred: Vec<u32>,
@@ -70,11 +72,12 @@ pub struct OptScratch {
     licm_in_loop: Vec<u32>,
     licm_def_inst: Vec<u32>,
     licm_gen: u32,
-    licm_hoisted: Vec<(u32, Inst, crate::span::Span, crate::link::OriginTag)>,
-    licm_pre_has_hoist: Vec<bool>,
+    licm_hoisted: Vec<(Inst, crate::span::Span, crate::link::OriginTag)>,
+    licm_hoist_next: Vec<u32>,
     licm_new_insts: Vec<Inst>,
     licm_new_meta: Vec<(crate::span::Span, crate::link::OriginTag)>,
     licm_pre_fconsts: Vec<(IrType, u64, ValueId)>,
+    inline_blocks: Vec<Block>,
     ebb_loads: Vec<(u32, i32, u8, ValueId)>,
     ebb_known: Vec<(ValueId, u8)>,
     /// Dominating branch-taken integer comparisons in the current EBB chain: `(cond, lhs, rhs, truth)`.
@@ -93,12 +96,12 @@ impl Default for OptScratch {
             val_slot: Vec::new(),
             slot_block: Vec::new(),
             slot_eligible: Vec::new(),
-            slot_has_multiblock: Vec::new(),
             sroa_fields: Vec::new(),
             sroa_nfields: Vec::new(),
             sroa_cur_val: Vec::new(),
             dom: DomEulerScratch::default(),
             loop_forest: LoopForest::default(),
+            loop_forest_valid: false,
             hdr_edge_head: Vec::new(),
             hdr_edges: Vec::new(),
             licm_min_pred: Vec::new(),
@@ -107,10 +110,11 @@ impl Default for OptScratch {
             licm_def_inst: Vec::new(),
             licm_gen: 1,
             licm_hoisted: Vec::new(),
-            licm_pre_has_hoist: Vec::new(),
+            licm_hoist_next: Vec::new(),
             licm_new_insts: Vec::new(),
             licm_new_meta: Vec::new(),
             licm_pre_fconsts: Vec::new(),
+            inline_blocks: Vec::new(),
             ebb_loads: Vec::new(),
             ebb_known: Vec::new(),
             ebb_cmp_guards: Vec::new(),
@@ -128,6 +132,12 @@ impl OptScratch {
         self.const_vals.clear();
         self.replacements.clear();
         self.use_counts.clear();
+        self.loop_forest_valid = false;
+    }
+
+    #[inline]
+    pub fn loop_forest(&self) -> Option<&LoopForest> {
+        self.loop_forest_valid.then_some(&self.loop_forest)
     }
 
     #[inline]
@@ -143,17 +153,14 @@ impl OptScratch {
 
 /// Runs all enabled IR passes according to `cfg`.
 pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
+    scratch.loop_forest_valid = false;
     let mut cfg_simplified = false;
     if cfg.sroa && !func.slots.is_empty() {
         pass_sroa(func, scratch);
         debug_verify(func, "sroa");
     }
-    if cfg.const_fold {
-        pass_devirtualize(func);
-        debug_verify(func, "devirtualize");
-    }
     if cfg.const_fold && cfg.cse {
-        // Single fused forward pass doing both constant folding + algebraic simplification + local CSE!
+        // Single fused forward pass doing devirtualization + constant folding + algebraic simplification + local CSE!
         cfg_simplified |= pass_const_fold_impl::<true>(func, scratch);
         debug_verify(func, "const_fold+cse");
     } else {
@@ -168,24 +175,36 @@ pub fn run_ir_opts(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch)
     }
     if cfg.licm && func.blocks.len() >= 3 {
         scratch.loop_forest.analyze(func);
+        scratch.loop_forest_valid = true;
         if scratch.loop_forest.loops.len() > 1 {
             build_header_pred_edges(func, scratch);
-            cfg_simplified |= pass_loop_bce(func, scratch);
+            let bce_changed = pass_loop_bce(func, scratch);
+            if bce_changed {
+                cfg_simplified = true;
+                scratch.loop_forest_valid = false;
+            }
             debug_verify(func, "loop_bce");
             pass_licm(func, scratch);
             debug_verify(func, "licm");
         }
     }
+    let mut has_slot_addr: Option<bool> = None;
     if cfg.dce {
-        pass_dce(func, scratch, cfg_simplified);
+        let (dce_cfg_changed, dce_has_slot_addr) = pass_dce(func, scratch, cfg_simplified);
+        if dce_cfg_changed {
+            scratch.loop_forest_valid = false;
+        }
+        has_slot_addr = Some(dce_has_slot_addr);
         debug_verify(func, "dce");
     }
     if cfg.tail_call {
-        pass_tail_call(func);
+        pass_tail_call(func, has_slot_addr);
         debug_verify(func, "tail_call");
     }
     if cfg.peephole && func.blocks.len() > 2 {
-        pass_jump_thread(func, scratch);
+        if pass_jump_thread(func, scratch) {
+            scratch.loop_forest_valid = false;
+        }
         debug_verify(func, "jump_thread");
     }
 }
@@ -241,15 +260,7 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
         return false;
     }
     let mut cfg_simplified = false;
-
-    // Map each ValueId -> instruction index in func.insts (u32::MAX if block param).
-    scratch.val_slot.clear();
-    scratch.val_slot.resize(nvals, u32::MAX);
-    for (ii, inst) in func.insts.iter().enumerate() {
-        if inst.dst != ValueId::NONE {
-            scratch.val_slot[inst.dst.0 as usize] = ii as u32;
-        }
-    }
+    let mut val_def_built = false;
 
     let op_of = |v: ValueId, val_def: &[u32], insts: &[Inst]| -> Option<Op> {
         let idx = *val_def.get(v.0 as usize)?;
@@ -289,6 +300,17 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
         // `then_bb` must be the sole loop-body entry from `hdr`, and `else_bb` must exit `lp`.
         if !lp.contains_lpos(then_lpos) || lp.contains_lpos(else_lpos) {
             continue;
+        }
+        // Build ValueId -> instruction index lazily on the first candidate loop.
+        if !val_def_built {
+            scratch.val_slot.clear();
+            scratch.val_slot.resize(nvals, u32::MAX);
+            for (ii, inst) in func.insts.iter().enumerate() {
+                if inst.dst != ValueId::NONE {
+                    scratch.val_slot[inst.dst.0 as usize] = ii as u32;
+                }
+            }
+            val_def_built = true;
         }
         let Some(Op::ICmp(cmp_cond, lhs, end_v)) = op_of(cond, &scratch.val_slot, &func.insts)
         else {
@@ -668,7 +690,37 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
     cfg_simplified
 }
 
-fn pass_jump_thread(func: &mut IrFunc, scratch: &mut OptScratch) {
+fn resolve_jump_target(bb: BlockId, redir: &mut [u32]) -> BlockId {
+    let mut cur = bb.0;
+    let next = redir[cur as usize];
+    if next == u32::MAX {
+        return bb;
+    }
+    if redir[next as usize] == u32::MAX {
+        return BlockId(next);
+    }
+    let mut root = next;
+    for _ in 0..redir.len() {
+        let n = redir[root as usize];
+        if n == u32::MAX || n == cur {
+            break;
+        }
+        root = n;
+    }
+    if redir[root as usize] == u32::MAX {
+        while cur != root {
+            let n = redir[cur as usize];
+            if n == u32::MAX || n == root {
+                break;
+            }
+            redir[cur as usize] = root;
+            cur = n;
+        }
+    }
+    BlockId(root)
+}
+
+fn pass_jump_thread(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
     let nblocks = func.blocks.len();
     scratch.licm_min_pred.clear();
     scratch.licm_min_pred.resize(nblocks, u32::MAX);
@@ -688,22 +740,17 @@ fn pass_jump_thread(func: &mut IrFunc, scratch: &mut OptScratch) {
         }
     }
     if !any {
-        return;
+        return false;
     }
-    let resolve = |mut bb: BlockId, redir: &[u32]| -> BlockId {
-        for _ in 0..redir.len() {
-            let next = redir[bb.0 as usize];
-            if next == u32::MAX {
-                break;
-            }
-            bb = BlockId(next);
-        }
-        bb
-    };
+    let mut changed = false;
     for b in &mut func.blocks {
         match &mut b.term {
             Term::Br { target, args } if args.len == 0 => {
-                *target = resolve(*target, &scratch.licm_min_pred);
+                let nt = resolve_jump_target(*target, &mut scratch.licm_min_pred);
+                if nt != *target {
+                    *target = nt;
+                    changed = true;
+                }
             }
             Term::BrIf {
                 then_bb,
@@ -713,15 +760,24 @@ fn pass_jump_thread(func: &mut IrFunc, scratch: &mut OptScratch) {
                 ..
             } => {
                 if then_args.len == 0 {
-                    *then_bb = resolve(*then_bb, &scratch.licm_min_pred);
+                    let nt = resolve_jump_target(*then_bb, &mut scratch.licm_min_pred);
+                    if nt != *then_bb {
+                        *then_bb = nt;
+                        changed = true;
+                    }
                 }
                 if else_args.len == 0 {
-                    *else_bb = resolve(*else_bb, &scratch.licm_min_pred);
+                    let nt = resolve_jump_target(*else_bb, &mut scratch.licm_min_pred);
+                    if nt != *else_bb {
+                        *else_bb = nt;
+                        changed = true;
+                    }
                 }
             }
             _ => {}
         }
     }
+    changed
 }
 
 // ---------------------------------------------------------------------------
@@ -756,12 +812,15 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
     scratch.slot_block.resize(nslots, u32::MAX);
     scratch.slot_eligible.clear();
     scratch.slot_eligible.resize(nslots, true);
-    scratch.slot_has_multiblock.clear();
-    scratch.slot_has_multiblock.resize(nslots, false);
+    // Reuse `licm_min_pred` as `slot_first_load_bb`: u32::MAX = no loads,
+    // bi = all loads so far in bb `bi`, u32::MAX - 1 = loads in >1 distinct blocks.
+    scratch.licm_min_pred.clear();
+    scratch.licm_min_pred.resize(nslots, u32::MAX);
 
-    // Up to 16 non-overlapping scalar fields `(offset, ty, stored)` per slot (reused in OptScratch: 0 allocs).
-    scratch.sroa_fields.clear();
-    scratch.sroa_fields.resize(nslots, [(0, IrType::Void, false); 16]);
+    // Up to 16 non-overlapping scalar fields `(offset, ty, stored)` per slot (lazy init via `sroa_nfields == 0`).
+    if scratch.sroa_fields.len() < nslots {
+        scratch.sroa_fields.resize(nslots, [(0, IrType::Void, false); 16]);
+    }
     scratch.sroa_nfields.clear();
     scratch.sroa_nfields.resize(nslots, 0);
 
@@ -812,9 +871,8 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
         true
     };
 
-    // Pass A: identify the single `write_bb` per slot, validate non-escaping Load/Store uses,
-    // and collect up to 16 non-overlapping scalar fields.
-    let mut any_multiblock = false;
+    // Pass A: identify the single `write_bb` per slot, track load blocks, validate non-escaping
+    // Load/Store uses, and collect up to 16 non-overlapping scalar fields.
     for (bi, b) in func.blocks.iter().enumerate() {
         for inst in &func.insts[b.insts_range()] {
             match inst.op {
@@ -823,9 +881,11 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
                     if !scratch.slot_eligible[s] {
                         continue;
                     }
-                    if scratch.slot_block[s] != u32::MAX && scratch.slot_block[s] != bi as u32 {
-                        scratch.slot_has_multiblock[s] = true;
-                        any_multiblock = true;
+                    let lb = scratch.licm_min_pred[s];
+                    if lb == u32::MAX {
+                        scratch.licm_min_pred[s] = bi as u32;
+                    } else if lb != bi as u32 {
+                        scratch.licm_min_pred[s] = u32::MAX - 1;
                     }
                     if !find_or_add_field(
                         &mut scratch.sroa_fields[s],
@@ -906,7 +966,9 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
         }
     }
 
-    // Reject slots with no stores or with any field that was loaded but never stored.
+    // Reject slots with no stores or with any field that was loaded but never stored,
+    // and determine whether any surviving slot has a load outside its `write_bb`.
+    let mut any_multiblock = false;
     for s in 0..nslots {
         if !scratch.slot_eligible[s] {
             continue;
@@ -920,25 +982,18 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
         if scratch.sroa_fields[s][..n].iter().any(|f| !f.2) {
             scratch.slot_eligible[s] = false;
             remaining_eligible -= 1;
+            continue;
+        }
+        let lb = scratch.licm_min_pred[s];
+        if lb != u32::MAX && lb != scratch.slot_block[s] {
+            any_multiblock = true;
         }
     }
     if remaining_eligible == 0 {
         return;
     }
 
-    // Pass B: verify dominance lazily if any load occurs in a different block from `write_bb`,
-    // and ensure loads inside `write_bb` itself follow a store to that field.
-    for (bi, b) in func.blocks.iter().enumerate() {
-        for inst in &func.insts[b.insts_range()] {
-            if let Op::Load { ptr, .. } = inst.op {
-                let s = scratch.val_slot[ptr.0 as usize];
-                if s != u32::MAX && scratch.slot_eligible[s as usize] && scratch.slot_block[s as usize] != bi as u32 {
-                    scratch.slot_has_multiblock[s as usize] = true;
-                    any_multiblock = true;
-                }
-            }
-        }
-    }
+    // Verify dominance lazily if any load occurs in a different block from `write_bb`.
     if any_multiblock {
         compute_dom_euler(func, &mut scratch.dom);
         for (bi, b) in func.blocks.iter().enumerate() {
@@ -960,34 +1015,55 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
         }
     }
 
-    // Verify in-block load-after-store ordering inside each slot's `write_bb`, and record
-    // final field SSA values at the end of `write_bb` for dominated multi-block loads.
-    scratch.sroa_cur_val.clear();
-    scratch.sroa_cur_val.resize(nslots, [ValueId::NONE; 16]);
+    // Verify in-block load-after-store ordering inside each slot's `write_bb` in a SINGLE
+    // O(I) pass over blocks that own at least one eligible slot.
+    let nblocks = func.blocks.len();
+    scratch.const_kind.clear();
+    scratch.const_kind.resize(nblocks, 0);
+    if scratch.sroa_cur_val.len() < nslots {
+        scratch.sroa_cur_val.resize(nslots, [ValueId::NONE; 16]);
+    }
     for s in 0..nslots {
-        if !scratch.slot_eligible[s] {
+        if scratch.slot_eligible[s] {
+            scratch.sroa_cur_val[s] = [ValueId::NONE; 16];
+            scratch.const_kind[scratch.slot_block[s] as usize] = 1;
+        }
+    }
+    for bi in 0..nblocks {
+        if scratch.const_kind[bi] == 0 {
             continue;
         }
-        let wb = scratch.slot_block[s] as usize;
-        let n = scratch.sroa_nfields[s] as usize;
-        for inst in &func.insts[func.blocks[wb].insts_range()] {
+        for inst in &func.insts[func.blocks[bi].insts_range()] {
             match inst.op {
-                Op::Store { ptr, offset, val } if scratch.val_slot[ptr.0 as usize] == s as u32 => {
-                    for fi in 0..n {
-                        if scratch.sroa_fields[s][fi].0 == offset {
-                            scratch.sroa_cur_val[s][fi] = val;
-                            break;
+                Op::Store { ptr, offset, val } => {
+                    let s = scratch.val_slot[ptr.0 as usize];
+                    if s != u32::MAX && scratch.slot_eligible[s as usize] {
+                        let si = s as usize;
+                        let n = scratch.sroa_nfields[si] as usize;
+                        for fi in 0..n {
+                            if scratch.sroa_fields[si][fi].0 == offset {
+                                scratch.sroa_cur_val[si][fi] = val;
+                                break;
+                            }
                         }
                     }
                 }
-                Op::Load { ptr, offset } if scratch.val_slot[ptr.0 as usize] == s as u32 => {
-                    for fi in 0..n {
-                        if scratch.sroa_fields[s][fi].0 == offset
-                            && scratch.sroa_cur_val[s][fi] == ValueId::NONE
-                        {
-                            scratch.slot_eligible[s] = false;
-                            remaining_eligible -= 1;
-                            break;
+                Op::Load { ptr, offset } => {
+                    let s = scratch.val_slot[ptr.0 as usize];
+                    if s != u32::MAX
+                        && scratch.slot_eligible[s as usize]
+                        && scratch.slot_block[s as usize] == bi as u32
+                    {
+                        let si = s as usize;
+                        let n = scratch.sroa_nfields[si] as usize;
+                        for fi in 0..n {
+                            if scratch.sroa_fields[si][fi].0 == offset {
+                                if scratch.sroa_cur_val[si][fi] == ValueId::NONE {
+                                    scratch.slot_eligible[si] = false;
+                                    remaining_eligible -= 1;
+                                }
+                                break;
+                            }
                         }
                     }
                 }
@@ -1000,69 +1076,65 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
     }
 
     // Pass C: substitute loads (in-block via running value; dominated blocks via final `write_bb` value)
-    // and NOP out promoted stores/loads.
+    // and NOP out promoted stores/loads in a SINGLE O(I) pass over write blocks.
     scratch.replacements.clear();
     scratch.replacements.resize(nvals, ValueId::NONE);
     let mut any_changed = false;
 
-    // First collect final values from `write_bb` for each eligible slot into `sroa_cur_val`,
-    // then walk `write_bb`s first so replacements for in-block loads are ready before dominated blocks.
-    let mut in_block_val: [ValueId; 16];
-    for bi in 0..func.blocks.len() {
-        let range = func.blocks[bi].insts_range();
-        // Fast path: check if any eligible slot has `write_bb == bi`.
-        let mut has_wb = false;
-        for s in 0..nslots {
-            if scratch.slot_eligible[s] && scratch.slot_block[s] as usize == bi {
-                has_wb = true;
-                break;
-            }
+    for s in 0..nslots {
+        if scratch.slot_eligible[s] {
+            scratch.sroa_cur_val[s] = [ValueId::NONE; 16];
         }
-        if has_wb {
-            // Re-track in-block values per slot written in `bi` using a small local map.
-            // (We update `sroa_cur_val` at end of `bi` after saving final values.)
-            for s in 0..nslots {
-                if scratch.slot_eligible[s] && scratch.slot_block[s] as usize == bi {
-                    in_block_val = [ValueId::NONE; 16];
-                    let n = scratch.sroa_nfields[s] as usize;
-                    for ii in range.clone() {
-                        let inst = func.insts[ii];
-                        match inst.op {
-                            Op::Store { ptr, offset, val }
-                                if scratch.val_slot[ptr.0 as usize] == s as u32 =>
-                            {
-                                let mut rval = val;
-                                while scratch.replacements[rval.0 as usize] != ValueId::NONE {
-                                    rval = scratch.replacements[rval.0 as usize];
-                                }
-                                for fi in 0..n {
-                                    if scratch.sroa_fields[s][fi].0 == offset {
-                                        in_block_val[fi] = rval;
-                                        func.insts[ii].op = Op::Nop;
-                                        any_changed = true;
-                                        break;
-                                    }
-                                }
+    }
+    for bi in 0..nblocks {
+        if scratch.const_kind[bi] == 0 {
+            continue;
+        }
+        let range = func.blocks[bi].insts_range();
+        for ii in range {
+            let inst = func.insts[ii];
+            match inst.op {
+                Op::Store { ptr, offset, val } => {
+                    let s = scratch.val_slot[ptr.0 as usize];
+                    if s != u32::MAX && scratch.slot_eligible[s as usize] {
+                        let si = s as usize;
+                        let mut rval = val;
+                        while scratch.replacements[rval.0 as usize] != ValueId::NONE {
+                            rval = scratch.replacements[rval.0 as usize];
+                        }
+                        let n = scratch.sroa_nfields[si] as usize;
+                        for fi in 0..n {
+                            if scratch.sroa_fields[si][fi].0 == offset {
+                                scratch.sroa_cur_val[si][fi] = rval;
+                                func.insts[ii].op = Op::Nop;
+                                any_changed = true;
+                                break;
                             }
-                            Op::Load { ptr, offset }
-                                if scratch.val_slot[ptr.0 as usize] == s as u32 =>
-                            {
-                                for fi in 0..n {
-                                    if scratch.sroa_fields[s][fi].0 == offset
-                                        && in_block_val[fi] != ValueId::NONE
-                                    {
-                                        scratch.replacements[inst.dst.0 as usize] = in_block_val[fi];
-                                        func.insts[ii].op = Op::Nop;
-                                        any_changed = true;
-                                        break;
-                                    }
-                                }
-                            }
-                            _ => {}
                         }
                     }
-                    scratch.sroa_cur_val[s] = in_block_val;
                 }
+                Op::Load { ptr, offset } => {
+                    let s = scratch.val_slot[ptr.0 as usize];
+                    if s != u32::MAX
+                        && scratch.slot_eligible[s as usize]
+                        && scratch.slot_block[s as usize] == bi as u32
+                    {
+                        let si = s as usize;
+                        let n = scratch.sroa_nfields[si] as usize;
+                        for fi in 0..n {
+                            if scratch.sroa_fields[si][fi].0 == offset
+                                && scratch.sroa_cur_val[si][fi] != ValueId::NONE
+                            {
+                                scratch.replacements[inst.dst.0 as usize] =
+                                    scratch.sroa_cur_val[si][fi];
+                                func.insts[ii].op = Op::Nop;
+                                any_changed = true;
+                                break;
+                            }
+                        }
+                    }
+                }
+                _ => {}
             }
         }
     }
@@ -1141,9 +1213,14 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
         return;
     }
 
+    // Per-preheader singly-linked buckets (head in `licm_min_pred`, tail in `licm_max_pred`,
+    // next links in `licm_hoist_next`) give O(B + H) rebuild and O(body) outer-loop re-hoisting.
     scratch.licm_hoisted.clear();
-    scratch.licm_pre_has_hoist.clear();
-    scratch.licm_pre_has_hoist.resize(nblocks, false);
+    scratch.licm_hoist_next.clear();
+    scratch.licm_min_pred.clear();
+    scratch.licm_min_pred.resize(nblocks, u32::MAX);
+    scratch.licm_max_pred.clear();
+    scratch.licm_max_pred.resize(nblocks, u32::MAX);
     if scratch.licm_in_loop.len() < nvals {
         scratch.licm_in_loop.resize(nvals, 0);
     }
@@ -1175,8 +1252,9 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
         if ext_preds != 1 {
             continue;
         }
+        let pre_idx = pre as usize;
         let is_preheader = matches!(
-            func.blocks[pre as usize].term,
+            func.blocks[pre_idx].term,
             Term::Br { target, .. } if target.0 == lp.header
         );
         if !is_preheader {
@@ -1191,6 +1269,7 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
             scratch.licm_gen = 1;
         }
         let epoch = scratch.licm_gen;
+        let mut has_inner_hoisted = false;
         for li in lp.begin as usize..lp.end as usize {
             let lb = scratch.loop_forest.layout[li] as usize;
             for &p in &func.block_params[func.blocks[lb].params_range()] {
@@ -1204,20 +1283,24 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                     scratch.licm_def_inst[inst.dst.0 as usize] = ii as u32;
                 }
             }
-        }
-        // Also mark values already hoisted into an inner preheader inside `lp` as defined in `lp`!
-        for entry in &scratch.licm_hoisted {
-            let p_lpos = scratch.loop_forest.block_lpos[entry.0 as usize];
-            if lp.contains_lpos(p_lpos) && entry.1.dst != ValueId::NONE {
-                scratch.licm_in_loop[entry.1.dst.0 as usize] = epoch;
-                scratch.licm_def_inst[entry.1.dst.0 as usize] = u32::MAX;
+            // Mark values already hoisted into an inner preheader inside `lp` as defined in `lp`.
+            let mut hi = scratch.licm_min_pred[lb];
+            if hi != u32::MAX {
+                has_inner_hoisted = true;
+                while hi != u32::MAX {
+                    let dst = scratch.licm_hoisted[hi as usize].0.dst;
+                    if dst != ValueId::NONE {
+                        scratch.licm_in_loop[dst.0 as usize] = epoch;
+                        scratch.licm_def_inst[dst.0 as usize] = u32::MAX;
+                    }
+                    hi = scratch.licm_hoist_next[hi as usize];
+                }
             }
         }
         let is_pure_licm_op = |op: Op, in_loop: &[u32], hoisted_splats: usize| -> bool {
             let inv = |v: ValueId| in_loop[v.0 as usize] != epoch;
             match op {
                 Op::ConstFloat(bits) => bits != 0,
-                Op::RuntimeDataAddr(_) => true,
                 Op::VSplat(s) => hoisted_splats < MAX_HOISTED_SPLATS && inv(s),
                 Op::FAdd(a, b)
                 | Op::FSub(a, b)
@@ -1282,23 +1365,49 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
         };
         let mut hoisted_splats = 0usize;
         // Re-hoist invariant instructions that an inner loop already hoisted into a preheader inside `lp`.
-        for entry in &mut scratch.licm_hoisted {
-            let p_lpos = scratch.loop_forest.block_lpos[entry.0 as usize];
-            if lp.contains_lpos(p_lpos) {
-                let can_rehoist = matches!(entry.1.op, Op::ConstInt(_) | Op::ConstFloat(0))
-                    || is_pure_licm_op(entry.1.op, &scratch.licm_in_loop, hoisted_splats);
-                if can_rehoist {
-                    if !matches!(
-                        entry.1.op,
-                        Op::ConstInt(_) | Op::ConstFloat(_) | Op::RuntimeDataAddr(_)
-                    ) {
-                        hoisted_splats += 1;
+        if has_inner_hoisted {
+            for li in lp.begin as usize..lp.end as usize {
+                let lb = scratch.loop_forest.layout[li] as usize;
+                let mut cur = scratch.licm_min_pred[lb];
+                if cur == u32::MAX {
+                    continue;
+                }
+                let mut prev = u32::MAX;
+                while cur != u32::MAX {
+                    let nxt = scratch.licm_hoist_next[cur as usize];
+                    let inst = scratch.licm_hoisted[cur as usize].0;
+                    let can_rehoist = matches!(inst.op, Op::ConstInt(_) | Op::ConstFloat(0))
+                        || is_pure_licm_op(inst.op, &scratch.licm_in_loop, hoisted_splats);
+                    if can_rehoist {
+                        if !matches!(inst.op, Op::ConstInt(_) | Op::ConstFloat(_)) {
+                            hoisted_splats += 1;
+                        }
+                        if inst.dst != ValueId::NONE {
+                            scratch.licm_in_loop[inst.dst.0 as usize] = 0;
+                        }
+                        // Detach `cur` from `lb`'s bucket.
+                        if prev == u32::MAX {
+                            scratch.licm_min_pred[lb] = nxt;
+                        } else {
+                            scratch.licm_hoist_next[prev as usize] = nxt;
+                        }
+                        if nxt == u32::MAX {
+                            scratch.licm_max_pred[lb] = prev;
+                        }
+                        // Append `cur` to `pre_idx`'s bucket (guaranteed `pre_idx != lb`).
+                        scratch.licm_hoist_next[cur as usize] = u32::MAX;
+                        if scratch.licm_min_pred[pre_idx] == u32::MAX {
+                            scratch.licm_min_pred[pre_idx] = cur;
+                            scratch.licm_max_pred[pre_idx] = cur;
+                        } else {
+                            let tail = scratch.licm_max_pred[pre_idx] as usize;
+                            scratch.licm_hoist_next[tail] = cur;
+                            scratch.licm_max_pred[pre_idx] = cur;
+                        }
+                    } else {
+                        prev = cur;
                     }
-                    if entry.1.dst != ValueId::NONE {
-                        scratch.licm_in_loop[entry.1.dst.0 as usize] = 0;
-                    }
-                    entry.0 = pre;
-                    scratch.licm_pre_has_hoist[pre as usize] = true;
+                    cur = nxt;
                 }
             }
         }
@@ -1328,10 +1437,17 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                                     crate::span::Span::DUMMY,
                                     crate::link::OriginTag::UserWork,
                                 ));
-                                scratch
-                                    .licm_hoisted
-                                    .push((pre, c_inst, c_meta.0, c_meta.1));
-                                scratch.licm_pre_has_hoist[pre as usize] = true;
+                                let hi = scratch.licm_hoisted.len() as u32;
+                                scratch.licm_hoisted.push((c_inst, c_meta.0, c_meta.1));
+                                scratch.licm_hoist_next.push(u32::MAX);
+                                if scratch.licm_min_pred[pre_idx] == u32::MAX {
+                                    scratch.licm_min_pred[pre_idx] = hi;
+                                    scratch.licm_max_pred[pre_idx] = hi;
+                                } else {
+                                    let tail = scratch.licm_max_pred[pre_idx] as usize;
+                                    scratch.licm_hoist_next[tail] = hi;
+                                    scratch.licm_max_pred[pre_idx] = hi;
+                                }
                                 func.insts[c_ii].dst = ValueId::NONE;
                                 func.insts[c_ii].op = Op::Nop;
                             }
@@ -1340,7 +1456,7 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                 }
                 let can_hoist = is_pure_licm_op(inst.op, &scratch.licm_in_loop, hoisted_splats);
                 if can_hoist {
-                    if !matches!(inst.op, Op::ConstFloat(_) | Op::RuntimeDataAddr(_)) {
+                    if !matches!(inst.op, Op::ConstFloat(_)) {
                         hoisted_splats += 1;
                     }
                     scratch.licm_in_loop[inst.dst.0 as usize] = 0;
@@ -1349,8 +1465,17 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                         .get(ii)
                         .copied()
                         .unwrap_or((crate::span::Span::DUMMY, crate::link::OriginTag::UserWork));
-                    scratch.licm_hoisted.push((pre, inst, meta.0, meta.1));
-                    scratch.licm_pre_has_hoist[pre as usize] = true;
+                    let hi = scratch.licm_hoisted.len() as u32;
+                    scratch.licm_hoisted.push((inst, meta.0, meta.1));
+                    scratch.licm_hoist_next.push(u32::MAX);
+                    if scratch.licm_min_pred[pre_idx] == u32::MAX {
+                        scratch.licm_min_pred[pre_idx] = hi;
+                        scratch.licm_max_pred[pre_idx] = hi;
+                    } else {
+                        let tail = scratch.licm_max_pred[pre_idx] as usize;
+                        scratch.licm_hoist_next[tail] = hi;
+                        scratch.licm_max_pred[pre_idx] = hi;
+                    }
                     func.insts[ii].dst = ValueId::NONE;
                     func.insts[ii].op = Op::Nop;
                 }
@@ -1382,36 +1507,36 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                     .licm_new_meta
                     .extend_from_slice(&func.inst_meta[old_range]);
             }
-            if scratch.licm_pre_has_hoist[bidx] {
-                let target_pre = bidx as u32;
+            let mut hi = scratch.licm_min_pred[bidx];
+            if hi != u32::MAX {
                 scratch.licm_pre_fconsts.clear();
-                for &(p, inst, sp, orig) in &scratch.licm_hoisted {
-                    if p == target_pre {
-                        if let Op::ConstFloat(bits) = inst.op {
-                            let mut dup = ValueId::NONE;
-                            for &(ty, b, v) in &scratch.licm_pre_fconsts {
-                                if ty == inst.ty && b == bits {
-                                    dup = v;
-                                    break;
-                                }
+                while hi != u32::MAX {
+                    let (inst, sp, orig) = scratch.licm_hoisted[hi as usize];
+                    hi = scratch.licm_hoist_next[hi as usize];
+                    if let Op::ConstFloat(bits) = inst.op {
+                        let mut dup = ValueId::NONE;
+                        for &(ty, b, v) in &scratch.licm_pre_fconsts {
+                            if ty == inst.ty && b == bits {
+                                dup = v;
+                                break;
                             }
-                            if dup != ValueId::NONE {
-                                if !any_remapped {
-                                    scratch.replacements.clear();
-                                    scratch
-                                        .replacements
-                                        .resize(func.value_types.len(), ValueId::NONE);
-                                    any_remapped = true;
-                                }
-                                scratch.replacements[inst.dst.0 as usize] = dup;
-                                continue;
+                        }
+                        if dup != ValueId::NONE {
+                            if !any_remapped {
+                                scratch.replacements.clear();
+                                scratch
+                                    .replacements
+                                    .resize(func.value_types.len(), ValueId::NONE);
+                                any_remapped = true;
                             }
-                            scratch.licm_pre_fconsts.push((inst.ty, bits, inst.dst));
+                            scratch.replacements[inst.dst.0 as usize] = dup;
+                            continue;
                         }
-                        scratch.licm_new_insts.push(inst);
-                        if has_meta {
-                            scratch.licm_new_meta.push((sp, orig));
-                        }
+                        scratch.licm_pre_fconsts.push((inst.ty, bits, inst.dst));
+                    }
+                    scratch.licm_new_insts.push(inst);
+                    if has_meta {
+                        scratch.licm_new_meta.push((sp, orig));
                     }
                 }
             }
@@ -1557,33 +1682,35 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
 
     let nblocks = func.blocks.len();
     if DO_CSE {
-        // Reuse licm_min_pred as pred_count and licm_max_pred as single_pred.
-        scratch.licm_min_pred.clear();
-        scratch.licm_min_pred.resize(nblocks, 0);
-        scratch.licm_max_pred.clear();
-        scratch.licm_max_pred.resize(nblocks, u32::MAX);
-        for (pi, b) in func.blocks.iter().enumerate() {
-            let p = pi as u32;
-            let mut add_edge = |succ: BlockId| {
-                let s = succ.0 as usize;
-                if s < nblocks {
-                    if scratch.licm_min_pred[s] == 0 {
-                        scratch.licm_max_pred[s] = p;
+        if nblocks > 1 {
+            // Reuse licm_min_pred as pred_count and licm_max_pred as single_pred.
+            scratch.licm_min_pred.clear();
+            scratch.licm_min_pred.resize(nblocks, 0);
+            scratch.licm_max_pred.clear();
+            scratch.licm_max_pred.resize(nblocks, u32::MAX);
+            for (pi, b) in func.blocks.iter().enumerate() {
+                let p = pi as u32;
+                let mut add_edge = |succ: BlockId| {
+                    let s = succ.0 as usize;
+                    if s < nblocks {
+                        if scratch.licm_min_pred[s] == 0 {
+                            scratch.licm_max_pred[s] = p;
+                        }
+                        scratch.licm_min_pred[s] = scratch.licm_min_pred[s].saturating_add(1);
                     }
-                    scratch.licm_min_pred[s] = scratch.licm_min_pred[s].saturating_add(1);
-                }
-            };
-            match b.term {
-                Term::Br { target, .. } => add_edge(target),
-                Term::BrIf {
-                    then_bb, else_bb, ..
-                } => {
-                    add_edge(then_bb);
-                    if else_bb != then_bb {
-                        add_edge(else_bb);
+                };
+                match b.term {
+                    Term::Br { target, .. } => add_edge(target),
+                    Term::BrIf {
+                        then_bb, else_bb, ..
+                    } => {
+                        add_edge(then_bb);
+                        if else_bb != then_bb {
+                            add_edge(else_bb);
+                        }
                     }
+                    _ => {}
                 }
-                _ => {}
             }
         }
         scratch.ebb_loads.clear();
@@ -1612,7 +1739,9 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                     if then_bb != else_bb {
                         let truth = then_bb.0 as usize == bi;
                         if truth || else_bb.0 as usize == bi {
-                            scratch.ebb_known.push((cond, truth as u8));
+                            if scratch.ebb_known.len() < 64 {
+                                scratch.ebb_known.push((cond, truth as u8));
+                            }
                             let pr = func.blocks[active_chain_bb as usize].insts_range();
                             for pii in pr.rev().take(3) {
                                 let pinst = func.insts[pii];
@@ -1640,6 +1769,17 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
             if any_replaced {
                 op = rewrite_op_uses(op, &scratch.replacements, &mut func.args);
                 func.insts[ii].op = op;
+            }
+            // Fused devirtualization: rewrite `CallIndirect` with known `FnAddr` (including void calls).
+            if let Op::CallIndirect { callee, args } = op {
+                if scratch.const_kind[callee.0 as usize] == CK_FN_ADDR {
+                    op = Op::Call {
+                        target_fn: scratch.const_vals[callee.0 as usize] as u32,
+                        args,
+                        call_conv: CallConv::Default,
+                    };
+                    func.insts[ii].op = op;
+                }
             }
             if DO_CSE
                 && matches!(
@@ -1678,6 +1818,11 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                 Op::ConstFloat(bits) => {
                     scratch.const_kind[d] = CK_FLOAT;
                     scratch.const_vals[d] = bits;
+                    None
+                }
+                Op::FnAddr(fid) => {
+                    scratch.const_kind[d] = CK_FN_ADDR;
+                    scratch.const_vals[d] = fid as u64;
                     None
                 }
                 Op::VSplat(s) => {
@@ -2914,16 +3059,22 @@ fn pass_local_cse(func: &mut IrFunc, scratch: &mut OptScratch) {
 // Pass 3: Tail-Call Optimization (`call f(args)` immediately followed by `ret v`)
 // ---------------------------------------------------------------------------
 
-fn pass_tail_call(func: &mut IrFunc) {
+fn pass_tail_call(func: &mut IrFunc, known_has_slot_addr: Option<bool>) {
     // Only safe when no live stack-slot address can escape to the callee.
-    if !func.slots.is_empty()
-        && func.blocks.iter().any(|b| {
-            func.insts[b.insts_range()]
-                .iter()
-                .any(|i| matches!(i.op, Op::SlotAddr(_)))
-        })
-    {
-        return;
+    match known_has_slot_addr {
+        Some(true) => return,
+        Some(false) => {}
+        None => {
+            if !func.slots.is_empty()
+                && func.blocks.iter().any(|b| {
+                    func.insts[b.insts_range()]
+                        .iter()
+                        .any(|i| matches!(i.op, Op::SlotAddr(_)))
+                })
+            {
+                return;
+            }
+        }
     }
     for bi in 0..func.blocks.len() {
         let Term::Ret(ret_args) = func.blocks[bi].term else {
@@ -2968,9 +3119,45 @@ fn pass_tail_call(func: &mut IrFunc) {
 // Pass 4: Dead Code Elimination (DCE, O(N) backward sweep)
 // ---------------------------------------------------------------------------
 
-fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool) {
+fn compact_dce_edge_args(
+    blocks: &[Block],
+    block_params: &[ValueId],
+    args_pool: &mut [ValueId],
+    has_dead_param: &[u8],
+    use_counts: &[u32],
+    dropped: &mut Vec<ValueId>,
+    target: BlockId,
+    args: &mut ArgRange,
+    mult: u32,
+) -> bool {
+    let ti = target.0 as usize;
+    if ti == 0 || ti >= blocks.len() || has_dead_param[ti] == 0 || args.len == 0 {
+        return false;
+    }
+    let pstart = blocks[ti].params_start as usize;
+    let astart = args.start as usize;
+    let alen = args.len as usize;
+    let mut w = 0usize;
+    for k in 0..alen {
+        let pv = block_params[pstart + k];
+        let av = args_pool[astart + k];
+        if use_counts[pv.0 as usize] > 0 {
+            args_pool[astart + w] = av;
+            w += 1;
+        } else {
+            for _ in 0..mult {
+                dropped.push(av);
+            }
+        }
+    }
+    args.len = w as u16;
+    true
+}
+
+fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool) -> (bool, bool) {
     // 1. Remove unreachable blocks (e.g. trap blocks orphaned by bounds-check elimination),
     //    only when an earlier pass actually folded a branch.
+    let mut cfg_changed = false;
     let nblocks = func.blocks.len();
     if prune_unreachable && nblocks > 1 {
         scratch.licm_min_pred.clear();
@@ -3001,6 +3188,7 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
             }
         }
         if scratch.licm_max_pred.len() < nblocks {
+            cfg_changed = true;
             let mut new_idx = 0u32;
             for bi in 0..nblocks {
                 if scratch.licm_min_pred[bi] != u32::MAX {
@@ -3086,36 +3274,23 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     scratch.const_kind[bi] = 1;
                 }
             }
-            // Compact incoming edge arguments for every block with dead params.
-            // Defer `use_counts` decrements until after both edge args and `block_params`
-            // are compacted, so all incoming edges to a block see the exact same dead-param
-            // mask within this wave (mutating `use_counts` in-place misaligns earlier vs
-            // later edges when a dead param's argument is itself another block's param).
             scratch.replacements.clear();
             for bi in 0..nb {
                 let mut term = func.blocks[bi].term;
                 let mut changed_term = false;
                 match &mut term {
                     Term::Br { target, args } => {
-                        let ti = target.0 as usize;
-                        if ti > 0 && ti < nb && scratch.const_kind[ti] != 0 && args.len > 0 {
-                            let pstart = func.blocks[ti].params_start as usize;
-                            let astart = args.start as usize;
-                            let alen = args.len as usize;
-                            let mut w = 0usize;
-                            for k in 0..alen {
-                                let pv = func.block_params[pstart + k];
-                                let av = func.args[astart + k];
-                                if scratch.use_counts[pv.0 as usize] > 0 {
-                                    func.args[astart + w] = av;
-                                    w += 1;
-                                } else {
-                                    scratch.replacements.push(av);
-                                }
-                            }
-                            args.len = w as u16;
-                            changed_term = true;
-                        }
+                        changed_term = compact_dce_edge_args(
+                            &func.blocks,
+                            &func.block_params,
+                            &mut func.args,
+                            &scratch.const_kind,
+                            &scratch.use_counts,
+                            &mut scratch.replacements,
+                            *target,
+                            args,
+                            1,
+                        );
                     }
                     Term::BrIf {
                         then_bb,
@@ -3127,52 +3302,36 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                         let shared = then_bb == else_bb
                             && then_args.start == else_args.start
                             && then_args.len > 0;
-                        let ti = then_bb.0 as usize;
-                        if ti > 0 && ti < nb && scratch.const_kind[ti] != 0 && then_args.len > 0 {
-                            let pstart = func.blocks[ti].params_start as usize;
-                            let astart = then_args.start as usize;
-                            let alen = then_args.len as usize;
-                            let mut w = 0usize;
-                            for k in 0..alen {
-                                let pv = func.block_params[pstart + k];
-                                let av = func.args[astart + k];
-                                if scratch.use_counts[pv.0 as usize] > 0 {
-                                    func.args[astart + w] = av;
-                                    w += 1;
-                                } else {
-                                    scratch.replacements.push(av);
-                                    if shared {
-                                        scratch.replacements.push(av);
-                                    }
-                                }
-                            }
-                            then_args.len = w as u16;
+                        if compact_dce_edge_args(
+                            &func.blocks,
+                            &func.block_params,
+                            &mut func.args,
+                            &scratch.const_kind,
+                            &scratch.use_counts,
+                            &mut scratch.replacements,
+                            *then_bb,
+                            then_args,
+                            if shared { 2 } else { 1 },
+                        ) {
                             if shared {
-                                else_args.len = w as u16;
+                                else_args.len = then_args.len;
                             }
                             changed_term = true;
                         }
-                        if !shared {
-                            let ei = else_bb.0 as usize;
-                            if ei > 0 && ei < nb && scratch.const_kind[ei] != 0 && else_args.len > 0
-                            {
-                                let pstart = func.blocks[ei].params_start as usize;
-                                let astart = else_args.start as usize;
-                                let alen = else_args.len as usize;
-                                let mut w = 0usize;
-                                for k in 0..alen {
-                                    let pv = func.block_params[pstart + k];
-                                    let av = func.args[astart + k];
-                                    if scratch.use_counts[pv.0 as usize] > 0 {
-                                        func.args[astart + w] = av;
-                                        w += 1;
-                                    } else {
-                                        scratch.replacements.push(av);
-                                    }
-                                }
-                                else_args.len = w as u16;
-                                changed_term = true;
-                            }
+                        if !shared
+                            && compact_dce_edge_args(
+                                &func.blocks,
+                                &func.block_params,
+                                &mut func.args,
+                                &scratch.const_kind,
+                                &scratch.use_counts,
+                                &mut scratch.replacements,
+                                *else_bb,
+                                else_args,
+                                1,
+                            )
+                        {
+                            changed_term = true;
                         }
                     }
                     _ => {}
@@ -3205,6 +3364,7 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
         }
     }
 
+    let mut has_slot_addr = false;
     for bi in (0..func.blocks.len()).rev() {
         let range = func.blocks[bi].insts_range();
         for ii in range.rev() {
@@ -3250,9 +3410,12 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                         scratch.use_counts[u.0 as usize].saturating_sub(1);
                 });
                 func.insts[ii].op = Op::Nop;
+            } else if matches!(inst.op, Op::SlotAddr(_)) {
+                has_slot_addr = true;
             }
         }
     }
+    (cfg_changed, has_slot_addr)
 }
 
 // ---------------------------------------------------------------------------
@@ -3274,268 +3437,10 @@ fn resolve_val(mut v: ValueId, repl: &[ValueId]) -> ValueId {
     v
 }
 
-fn rewrite_op_uses(op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
-    let r = |v: ValueId| resolve_val(v, repl);
-    match op {
-        Op::Nop
-        | Op::ConstInt(_)
-        | Op::ConstFloat(_)
-        | Op::SlotAddr(_)
-        | Op::DataAddr(_)
-        | Op::FnAddr(_)
-        | Op::RuntimeDataAddr(_)
-        | Op::CallRet(_)
-        | Op::StoreFence
-        | Op::Trap => op,
-        Op::Copy(a) => Op::Copy(r(a)),
-        Op::Add(a, b) => Op::Add(r(a), r(b)),
-        Op::Sub(a, b) => Op::Sub(r(a), r(b)),
-        Op::Mul(a, b) => Op::Mul(r(a), r(b)),
-        Op::SAddTrap(a, b) => Op::SAddTrap(r(a), r(b)),
-        Op::UAddTrap(a, b) => Op::UAddTrap(r(a), r(b)),
-        Op::SSubTrap(a, b) => Op::SSubTrap(r(a), r(b)),
-        Op::USubTrap(a, b) => Op::USubTrap(r(a), r(b)),
-        Op::SMulTrap(a, b) => Op::SMulTrap(r(a), r(b)),
-        Op::UMulTrap(a, b) => Op::UMulTrap(r(a), r(b)),
-        Op::SDiv(a, b) => Op::SDiv(r(a), r(b)),
-        Op::UDiv(a, b) => Op::UDiv(r(a), r(b)),
-        Op::SRem(a, b) => Op::SRem(r(a), r(b)),
-        Op::URem(a, b) => Op::URem(r(a), r(b)),
-        Op::And(a, b) => Op::And(r(a), r(b)),
-        Op::Or(a, b) => Op::Or(r(a), r(b)),
-        Op::Xor(a, b) => Op::Xor(r(a), r(b)),
-        Op::Shl(a, b) => Op::Shl(r(a), r(b)),
-        Op::LShr(a, b) => Op::LShr(r(a), r(b)),
-        Op::AShr(a, b) => Op::AShr(r(a), r(b)),
-        Op::Neg(a) => Op::Neg(r(a)),
-        Op::Not(a) => Op::Not(r(a)),
-        Op::Ctz(a) => Op::Ctz(r(a)),
-        Op::Clz(a) => Op::Clz(r(a)),
-        Op::Popcnt(a) => Op::Popcnt(r(a)),
-        Op::FAdd(a, b) => Op::FAdd(r(a), r(b)),
-        Op::FSub(a, b) => Op::FSub(r(a), r(b)),
-        Op::FMul(a, b) => Op::FMul(r(a), r(b)),
-        Op::FDiv(a, b) => Op::FDiv(r(a), r(b)),
-        Op::FNeg(a) => Op::FNeg(r(a)),
-        Op::FAbs(a) => Op::FAbs(r(a)),
-        Op::FMin(a, b) => Op::FMin(r(a), r(b)),
-        Op::FMax(a, b) => Op::FMax(r(a), r(b)),
-        Op::FSqrt(a) => Op::FSqrt(r(a)),
-        Op::FFloor(a) => Op::FFloor(r(a)),
-        Op::FCeil(a) => Op::FCeil(r(a)),
-        Op::FRound(a) => Op::FRound(r(a)),
-        Op::FTrunc(a) => Op::FTrunc(r(a)),
-        Op::FFma(a, b, c) => Op::FFma(r(a), r(b), r(c)),
-        Op::ICmp(c, a, b) => Op::ICmp(c, r(a), r(b)),
-        Op::FCmp(c, a, b) => Op::FCmp(c, r(a), r(b)),
-        Op::SExt(a) => Op::SExt(r(a)),
-        Op::ZExt(a) => Op::ZExt(r(a)),
-        Op::Trunc(a) => Op::Trunc(r(a)),
-        Op::IntToFloat { src, signed } => Op::IntToFloat {
-            src: r(src),
-            signed,
-        },
-        Op::FloatToInt { src, signed } => Op::FloatToInt {
-            src: r(src),
-            signed,
-        },
-        Op::FloatCast(a) => Op::FloatCast(r(a)),
-        Op::BitCast(a) => Op::BitCast(r(a)),
-        Op::Load { ptr, offset } => Op::Load {
-            ptr: r(ptr),
-            offset,
-        },
-        Op::Store { ptr, offset, val } => Op::Store {
-            ptr: r(ptr),
-            offset,
-            val: r(val),
-        },
-        Op::LoadRelaxed64 { ptr, offset } => Op::LoadRelaxed64 {
-            ptr: r(ptr),
-            offset,
-        },
-        Op::StoreRelaxed64 { ptr, offset, val } => Op::StoreRelaxed64 {
-            ptr: r(ptr),
-            offset,
-            val: r(val),
-        },
-        Op::StoreRelease64 { ptr, offset, val } => Op::StoreRelease64 {
-            ptr: r(ptr),
-            offset,
-            val: r(val),
-        },
-        Op::AtomicOrRelaxed64 { ptr, offset, val } => Op::AtomicOrRelaxed64 {
-            ptr: r(ptr),
-            offset,
-            val: r(val),
-        },
-        Op::Memcpy { dst, src, size } => Op::Memcpy {
-            dst: r(dst),
-            src: r(src),
-            size,
-        },
-        Op::MemZero { dst, size } => Op::MemZero { dst: r(dst), size },
-        Op::VLoad { ptr, offset } => Op::VLoad {
-            ptr: r(ptr),
-            offset,
-        },
-        Op::VStore { ptr, offset, val } => Op::VStore {
-            ptr: r(ptr),
-            offset,
-            val: r(val),
-        },
-        Op::VStreamStore {
-            ptr,
-            offset,
-            val,
-            aligned,
-        } => Op::VStreamStore {
-            ptr: r(ptr),
-            offset,
-            val: r(val),
-            aligned,
-        },
-        Op::VMoveMask(a) => Op::VMoveMask(r(a)),
-        Op::VPermuteU8 { lut, idx, bounded } => Op::VPermuteU8 {
-            lut: r(lut),
-            idx: r(idx),
-            bounded,
-        },
-        Op::Arm64UmlalLoU8 { acc, a, b } => Op::Arm64UmlalLoU8 {
-            acc: r(acc),
-            a: r(a),
-            b: r(b),
-        },
-        Op::Arm64UmlalHiU8 { acc, a, b } => Op::Arm64UmlalHiU8 {
-            acc: r(acc),
-            a: r(a),
-            b: r(b),
-        },
-        Op::Arm64ShrnLoU16 { src, shift } => Op::Arm64ShrnLoU16 {
-            src: r(src),
-            shift,
-        },
-        Op::Arm64ShrnHiU16 { lo, src, shift } => Op::Arm64ShrnHiU16 {
-            lo: r(lo),
-            src: r(src),
-            shift,
-        },
-        Op::Arm64Ld4U8 { ptr, offset } => Op::Arm64Ld4U8 {
-            ptr: r(ptr),
-            offset,
-        },
-        Op::Arm64Ld4Lane { ld4, lane } => Op::Arm64Ld4Lane {
-            ld4: r(ld4),
-            lane,
-        },
-        Op::Arm64St4U8 { ptr, offset, v0, v1, v2, v3 } => Op::Arm64St4U8 {
-            ptr: r(ptr),
-            offset,
-            v0: r(v0),
-            v1: r(v1),
-            v2: r(v2),
-            v3: r(v3),
-        },
-        Op::VSplat(a) => Op::VSplat(r(a)),
-        Op::VAdd(a, b) => Op::VAdd(r(a), r(b)),
-        Op::VSub(a, b) => Op::VSub(r(a), r(b)),
-        Op::VMul(a, b) => Op::VMul(r(a), r(b)),
-        Op::VDiv(a, b) => Op::VDiv(r(a), r(b)),
-        Op::VUAddSat(a, b) => Op::VUAddSat(r(a), r(b)),
-        Op::VSAddSat(a, b) => Op::VSAddSat(r(a), r(b)),
-        Op::VUSubSat(a, b) => Op::VUSubSat(r(a), r(b)),
-        Op::VSSubSat(a, b) => Op::VSSubSat(r(a), r(b)),
-        Op::VEq(a, b) => Op::VEq(r(a), r(b)),
-        Op::VCmp(c, a, b) => Op::VCmp(c, r(a), r(b)),
-        Op::Select { cond, a, b } => Op::Select {
-            cond: r(cond),
-            a: r(a),
-            b: r(b),
-        },
-        Op::VSelect { mask, a, b } => Op::VSelect {
-            mask: r(mask),
-            a: r(a),
-            b: r(b),
-        },
-        Op::VReduceAdd(a) => Op::VReduceAdd(r(a)),
-        Op::VNeg(a) => Op::VNeg(r(a)),
-        Op::VAnd(a, b) => Op::VAnd(r(a), r(b)),
-        Op::VOr(a, b) => Op::VOr(r(a), r(b)),
-        Op::VXor(a, b) => Op::VXor(r(a), r(b)),
-        Op::VNot(a) => Op::VNot(r(a)),
-        Op::VShl(a, b) => Op::VShl(r(a), r(b)),
-        Op::VLShr(a, b) => Op::VLShr(r(a), r(b)),
-        Op::VAShr(a, b) => Op::VAShr(r(a), r(b)),
-        Op::VShlImm(a, imm) => Op::VShlImm(r(a), imm),
-        Op::VLShrImm(a, imm) => Op::VLShrImm(r(a), imm),
-        Op::VAShrImm(a, imm) => Op::VAShrImm(r(a), imm),
-        Op::VFma(a, b, c) => Op::VFma(r(a), r(b), r(c)),
-        Op::VSqrt(a) => Op::VSqrt(r(a)),
-        Op::VAbs(a) => Op::VAbs(r(a)),
-        Op::VMin(a, b, u) => Op::VMin(r(a), r(b), u),
-        Op::VMax(a, b, u) => Op::VMax(r(a), r(b), u),
-        Op::VStep(a) => Op::VStep(r(a)),
-        Op::VLoadExtend {
-            ptr,
-            offset,
-            src_bytes,
-            signed,
-        } => Op::VLoadExtend {
-            ptr: r(ptr),
-            offset,
-            src_bytes,
-            signed,
-        },
-        Op::VTruncStore {
-            ptr,
-            offset,
-            val,
-            dst_bytes,
-        } => Op::VTruncStore {
-            ptr: r(ptr),
-            offset,
-            val: r(val),
-            dst_bytes,
-        },
-        Op::VCast { val, signed } => Op::VCast {
-            val: r(val),
-            signed,
-        },
-        Op::VReduce { op, val, unsigned } => Op::VReduce {
-            op,
-            val: r(val),
-            unsigned,
-        },
-        Op::Call {
-            target_fn,
-            args,
-            call_conv,
-        } => {
-            for a in &mut args_pool[args.as_usize()] {
-                *a = r(*a);
-            }
-            Op::Call {
-                target_fn,
-                args,
-                call_conv,
-            }
-        }
-        Op::CallIndirect { callee, args } => {
-            for a in &mut args_pool[args.as_usize()] {
-                *a = r(*a);
-            }
-            Op::CallIndirect {
-                callee: r(callee),
-                args,
-            }
-        }
-        Op::CallRuntime { func, args } => {
-            for a in &mut args_pool[args.as_usize()] {
-                *a = r(*a);
-            }
-            Op::CallRuntime { func, args }
-        }
-    }
+#[inline]
+fn rewrite_op_uses(mut op: Op, repl: &[ValueId], args_pool: &mut [ValueId]) -> Op {
+    op.visit_uses_mut(args_pool, |v| *v = resolve_val(*v, repl));
+    op
 }
 
 fn rewrite_term_uses(term: &mut Term, repl: &[ValueId], args_pool: &mut [ValueId]) {
@@ -3567,13 +3472,12 @@ fn rewrite_term_uses(term: &mut Term, repl: &[ValueId], args_pool: &mut [ValueId
 /// Clones a callee `Op` into `dst_func`, remapping `ValueId`s via `val_map`,
 /// `SlotId`s by `slot_off`, and copying `ArgRange` slices into `dst_func.args`.
 fn clone_callee_op(
-    op: Op,
+    mut op: Op,
     callee_args: &[ValueId],
     val_map: &[ValueId],
     slot_off: u32,
     dst_args: &mut Vec<ValueId>,
 ) -> Op {
-    let m = |v: ValueId| val_map[v.0 as usize];
     let copy_args = |range: ArgRange, dst_args: &mut Vec<ValueId>| -> ArgRange {
         if range.len == 0 {
             return ArgRange::EMPTY;
@@ -3588,235 +3492,23 @@ fn clone_callee_op(
         }
     };
     match op {
-        Op::Nop
-        | Op::ConstInt(_)
-        | Op::ConstFloat(_)
-        | Op::DataAddr(_)
-        | Op::FnAddr(_)
-        | Op::RuntimeDataAddr(_)
-        | Op::CallRet(_)
-        | Op::StoreFence
-        | Op::Trap => op,
         Op::SlotAddr(s) => Op::SlotAddr(SlotId(s.0 + slot_off)),
-        Op::Copy(a) => Op::Copy(m(a)),
-        Op::Add(a, b) => Op::Add(m(a), m(b)),
-        Op::Sub(a, b) => Op::Sub(m(a), m(b)),
-        Op::Mul(a, b) => Op::Mul(m(a), m(b)),
-        Op::SAddTrap(a, b) => Op::SAddTrap(m(a), m(b)),
-        Op::UAddTrap(a, b) => Op::UAddTrap(m(a), m(b)),
-        Op::SSubTrap(a, b) => Op::SSubTrap(m(a), m(b)),
-        Op::USubTrap(a, b) => Op::USubTrap(m(a), m(b)),
-        Op::SMulTrap(a, b) => Op::SMulTrap(m(a), m(b)),
-        Op::UMulTrap(a, b) => Op::UMulTrap(m(a), m(b)),
-        Op::SDiv(a, b) => Op::SDiv(m(a), m(b)),
-        Op::UDiv(a, b) => Op::UDiv(m(a), m(b)),
-        Op::SRem(a, b) => Op::SRem(m(a), m(b)),
-        Op::URem(a, b) => Op::URem(m(a), m(b)),
-        Op::And(a, b) => Op::And(m(a), m(b)),
-        Op::Or(a, b) => Op::Or(m(a), m(b)),
-        Op::Xor(a, b) => Op::Xor(m(a), m(b)),
-        Op::Shl(a, b) => Op::Shl(m(a), m(b)),
-        Op::LShr(a, b) => Op::LShr(m(a), m(b)),
-        Op::AShr(a, b) => Op::AShr(m(a), m(b)),
-        Op::Neg(a) => Op::Neg(m(a)),
-        Op::Not(a) => Op::Not(m(a)),
-        Op::Ctz(a) => Op::Ctz(m(a)),
-        Op::Clz(a) => Op::Clz(m(a)),
-        Op::Popcnt(a) => Op::Popcnt(m(a)),
-        Op::FAdd(a, b) => Op::FAdd(m(a), m(b)),
-        Op::FSub(a, b) => Op::FSub(m(a), m(b)),
-        Op::FMul(a, b) => Op::FMul(m(a), m(b)),
-        Op::FDiv(a, b) => Op::FDiv(m(a), m(b)),
-        Op::FNeg(a) => Op::FNeg(m(a)),
-        Op::FAbs(a) => Op::FAbs(m(a)),
-        Op::FMin(a, b) => Op::FMin(m(a), m(b)),
-        Op::FMax(a, b) => Op::FMax(m(a), m(b)),
-        Op::FSqrt(a) => Op::FSqrt(m(a)),
-        Op::FFloor(a) => Op::FFloor(m(a)),
-        Op::FCeil(a) => Op::FCeil(m(a)),
-        Op::FRound(a) => Op::FRound(m(a)),
-        Op::FTrunc(a) => Op::FTrunc(m(a)),
-        Op::FFma(a, b, c) => Op::FFma(m(a), m(b), m(c)),
-        Op::ICmp(c, a, b) => Op::ICmp(c, m(a), m(b)),
-        Op::FCmp(c, a, b) => Op::FCmp(c, m(a), m(b)),
-        Op::SExt(a) => Op::SExt(m(a)),
-        Op::ZExt(a) => Op::ZExt(m(a)),
-        Op::Trunc(a) => Op::Trunc(m(a)),
-        Op::IntToFloat { src, signed } => Op::IntToFloat {
-            src: m(src),
-            signed,
-        },
-        Op::FloatToInt { src, signed } => Op::FloatToInt {
-            src: m(src),
-            signed,
-        },
-        Op::FloatCast(a) => Op::FloatCast(m(a)),
-        Op::BitCast(a) => Op::BitCast(m(a)),
-        Op::Load { ptr, offset } => Op::Load {
-            ptr: m(ptr),
-            offset,
-        },
-        Op::Store { ptr, offset, val } => Op::Store {
-            ptr: m(ptr),
-            offset,
-            val: m(val),
-        },
-        Op::LoadRelaxed64 { ptr, offset } => Op::LoadRelaxed64 {
-            ptr: m(ptr),
-            offset,
-        },
-        Op::StoreRelaxed64 { ptr, offset, val } => Op::StoreRelaxed64 {
-            ptr: m(ptr),
-            offset,
-            val: m(val),
-        },
-        Op::StoreRelease64 { ptr, offset, val } => Op::StoreRelease64 {
-            ptr: m(ptr),
-            offset,
-            val: m(val),
-        },
-        Op::AtomicOrRelaxed64 { ptr, offset, val } => Op::AtomicOrRelaxed64 {
-            ptr: m(ptr),
-            offset,
-            val: m(val),
-        },
-        Op::Memcpy { dst, src, size } => Op::Memcpy {
-            dst: m(dst),
-            src: m(src),
-            size,
-        },
-        Op::MemZero { dst, size } => Op::MemZero { dst: m(dst), size },
-        Op::VLoad { ptr, offset } => Op::VLoad {
-            ptr: m(ptr),
-            offset,
-        },
-        Op::VStore { ptr, offset, val } => Op::VStore {
-            ptr: m(ptr),
-            offset,
-            val: m(val),
-        },
-        Op::VStreamStore {
+        Op::Arm64St4U8 {
             ptr,
             offset,
-            val,
-            aligned,
-        } => Op::VStreamStore {
-            ptr: m(ptr),
-            offset,
-            val: m(val),
-            aligned,
-        },
-        Op::VMoveMask(a) => Op::VMoveMask(m(a)),
-        Op::VPermuteU8 { lut, idx, bounded } => Op::VPermuteU8 {
-            lut: m(lut),
-            idx: m(idx),
-            bounded,
-        },
-        Op::Arm64UmlalLoU8 { acc, a, b } => Op::Arm64UmlalLoU8 {
-            acc: m(acc),
-            a: m(a),
-            b: m(b),
-        },
-        Op::Arm64UmlalHiU8 { acc, a, b } => Op::Arm64UmlalHiU8 {
-            acc: m(acc),
-            a: m(a),
-            b: m(b),
-        },
-        Op::Arm64ShrnLoU16 { src, shift } => Op::Arm64ShrnLoU16 {
-            src: m(src),
-            shift,
-        },
-        Op::Arm64ShrnHiU16 { lo, src, shift } => Op::Arm64ShrnHiU16 {
-            lo: m(lo),
-            src: m(src),
-            shift,
-        },
-        Op::Arm64Ld4U8 { ptr, offset } => Op::Arm64Ld4U8 {
-            ptr: m(ptr),
-            offset,
-        },
-        Op::Arm64Ld4Lane { ld4, lane } => Op::Arm64Ld4Lane {
-            ld4: m(ld4),
-            lane,
-        },
-        Op::Arm64St4U8 { ptr, offset, v0, v1, v2, v3 } => Op::Arm64St4U8 {
-            ptr: m(ptr),
-            offset,
-            v0: m(v0),
-            v1: m(v1),
-            v2: m(v2),
-            v3: m(v3),
-        },
-        Op::VSplat(a) => Op::VSplat(m(a)),
-        Op::VAdd(a, b) => Op::VAdd(m(a), m(b)),
-        Op::VSub(a, b) => Op::VSub(m(a), m(b)),
-        Op::VMul(a, b) => Op::VMul(m(a), m(b)),
-        Op::VDiv(a, b) => Op::VDiv(m(a), m(b)),
-        Op::VUAddSat(a, b) => Op::VUAddSat(m(a), m(b)),
-        Op::VSAddSat(a, b) => Op::VSAddSat(m(a), m(b)),
-        Op::VUSubSat(a, b) => Op::VUSubSat(m(a), m(b)),
-        Op::VSSubSat(a, b) => Op::VSSubSat(m(a), m(b)),
-        Op::VEq(a, b) => Op::VEq(m(a), m(b)),
-        Op::Select { cond, a, b } => Op::Select {
-            cond: m(cond),
-            a: m(a),
-            b: m(b),
-        },
-        Op::VSelect { mask, a, b } => Op::VSelect {
-            mask: m(mask),
-            a: m(a),
-            b: m(b),
-        },
-        Op::VCmp(c, a, b) => Op::VCmp(c, m(a), m(b)),
-        Op::VReduceAdd(a) => Op::VReduceAdd(m(a)),
-        Op::VNeg(a) => Op::VNeg(m(a)),
-        Op::VAnd(a, b) => Op::VAnd(m(a), m(b)),
-        Op::VOr(a, b) => Op::VOr(m(a), m(b)),
-        Op::VXor(a, b) => Op::VXor(m(a), m(b)),
-        Op::VNot(a) => Op::VNot(m(a)),
-        Op::VShl(a, b) => Op::VShl(m(a), m(b)),
-        Op::VLShr(a, b) => Op::VLShr(m(a), m(b)),
-        Op::VAShr(a, b) => Op::VAShr(m(a), m(b)),
-        Op::VShlImm(a, s) => Op::VShlImm(m(a), s),
-        Op::VLShrImm(a, s) => Op::VLShrImm(m(a), s),
-        Op::VAShrImm(a, s) => Op::VAShrImm(m(a), s),
-        Op::VFma(a, b, c) => Op::VFma(m(a), m(b), m(c)),
-        Op::VSqrt(a) => Op::VSqrt(m(a)),
-        Op::VAbs(a) => Op::VAbs(m(a)),
-        Op::VMin(a, b, u) => Op::VMin(m(a), m(b), u),
-        Op::VMax(a, b, u) => Op::VMax(m(a), m(b), u),
-        Op::VStep(a) => Op::VStep(m(a)),
-        Op::VLoadExtend {
-            ptr,
-            offset,
-            src_bytes,
-            signed,
-        } => Op::VLoadExtend {
-            ptr: m(ptr),
-            offset,
-            src_bytes,
-            signed,
-        },
-        Op::VTruncStore {
-            ptr,
-            offset,
-            val,
-            dst_bytes,
-        } => Op::VTruncStore {
-            ptr: m(ptr),
-            offset,
-            val: m(val),
-            dst_bytes,
-        },
-        Op::VCast { val, signed } => Op::VCast {
-            val: m(val),
-            signed,
-        },
-        Op::VReduce { op, val, unsigned } => Op::VReduce {
-            op,
-            val: m(val),
-            unsigned,
-        },
+            vals_start,
+        } => {
+            let start = dst_args.len() as u32;
+            let s = vals_start as usize;
+            for &a in &callee_args[s..s + 4] {
+                dst_args.push(val_map[a.0 as usize]);
+            }
+            Op::Arm64St4U8 {
+                ptr: val_map[ptr.0 as usize],
+                offset,
+                vals_start: start,
+            }
+        }
         Op::Call {
             target_fn,
             args,
@@ -3827,13 +3519,17 @@ fn clone_callee_op(
             call_conv,
         },
         Op::CallIndirect { callee, args } => Op::CallIndirect {
-            callee: m(callee),
+            callee: val_map[callee.0 as usize],
             args: copy_args(args, dst_args),
         },
         Op::CallRuntime { func, args } => Op::CallRuntime {
             func,
             args: copy_args(args, dst_args),
         },
+        _ => {
+            op.visit_uses_mut(&mut [], |v| *v = val_map[v.0 as usize]);
+            op
+        }
     }
 }
 
@@ -3901,332 +3597,471 @@ pub fn pass_inline(func: &mut IrFunc, inline_irs: &[Option<IrFunc>]) {
     if inline_irs.is_empty() {
         return;
     }
-    let mut fn_addr = Vec::new();
-    pass_devirtualize_with(func, &mut fn_addr);
+    let mut scratch = OptScratch::default();
+    pass_inline_with(func, inline_irs, &mut scratch);
+}
+
+/// Zero-allocation (once warmed) `@inline` inliner reusing `OptScratch` buffers.
+pub fn pass_inline_with(
+    func: &mut IrFunc,
+    inline_irs: &[Option<IrFunc>],
+    scratch: &mut OptScratch,
+) {
+    if inline_irs.is_empty() {
+        return;
+    }
+    pass_devirtualize_with(func, &mut scratch.val_slot);
     const MAX_INLINES: usize = 128;
     let mut inlined = 0usize;
-    let mut val_map: Vec<ValueId> = Vec::new();
+    let mut any_multiblock = false;
     let mut need_devirt = false;
+    let has_meta = !func.inst_meta.is_empty();
 
-    'outer: while inlined < MAX_INLINES {
-        if need_devirt {
-            pass_devirtualize_with(func, &mut fn_addr);
-        }
-        let mut found: Option<(usize, usize, u32, ArgRange)> = None;
-        'scan: for bi in 0..func.blocks.len() {
-            let range = func.blocks[bi].insts_range();
-            for ii in range.clone() {
+    let mut bi = 0usize;
+    loop {
+        while bi < func.blocks.len() && inlined < MAX_INLINES {
+            let bi_range = func.blocks[bi].insts_range();
+            // Fast pre-scan: skip blocks without eligible inlineable calls (zero copying).
+            let mut first_call = usize::MAX;
+            for ii in bi_range.clone() {
                 if let Op::Call {
-                    target_fn,
-                    args,
-                    ..
+                    target_fn, args, ..
                 } = func.insts[ii].op
                 {
-                    if target_fn == func.fn_id {
-                        continue;
-                    }
-                    let Some(callee) = inline_irs.get(target_fn as usize).and_then(|o| o.as_ref())
-                    else {
-                        continue;
-                    };
-                    if callee.blocks.is_empty() || callee.blocks[0].params_len != args.len {
-                        continue;
-                    }
-                    found = Some((bi, ii, target_fn, args));
-                    break 'scan;
-                }
-            }
-        }
-        let Some((bi, ii, target_fn, call_args)) = found else {
-            break 'outer;
-        };
-        let callee = inline_irs[target_fn as usize].as_ref().unwrap();
-        need_devirt = callee
-            .insts
-            .iter()
-            .any(|i| matches!(i.op, Op::CallIndirect { .. } | Op::FnAddr(_)));
-        let call_inst = func.insts[ii];
-        // Lowering emits the first result on Call and the rest as consecutive
-        // CallRet(1..n). Collect before cloning: appending can move `insts`.
-        let mut tail = ii + 1;
-        while tail < func.blocks[bi].insts_range().end
-            && matches!(func.insts[tail].op, Op::CallRet(_))
-        {
-            tail += 1;
-        }
-        let results = if call_inst.dst == ValueId::NONE { 0 } else { tail - ii };
-
-        let slot_off = func.slots.len() as u32;
-        func.slots.extend_from_slice(&callee.slots);
-
-        val_map.clear();
-        val_map.resize(callee.value_types.len(), ValueId::NONE);
-        for (pi, &cp) in callee.block_params[callee.blocks[0].params_range()]
-            .iter()
-            .enumerate()
-        {
-            val_map[cp.0 as usize] = func.args[call_args.start as usize + pi];
-        }
-        for (vi, &ty) in callee.value_types.iter().enumerate() {
-            if val_map[vi] == ValueId::NONE {
-                let nv = ValueId(func.value_types.len() as u32);
-                func.value_types.push(ty);
-                val_map[vi] = nv;
-            }
-        }
-
-        // Fast path: single-block callee ending in `Term::Ret` splices directly into `bi`.
-        let call_meta = if !func.inst_meta.is_empty() {
-            func.inst_meta.get(ii).copied().unwrap_or((crate::span::Span::DUMMY, crate::link::OriginTag::UserWork))
-        } else {
-            (crate::span::Span::DUMMY, crate::link::OriginTag::UserWork)
-        };
-        let has_meta = !func.inst_meta.is_empty();
-
-        if callee.blocks.len() == 1 {
-            if let Term::Ret(ret_args) = callee.blocks[0].term {
-                let bi_range = func.blocks[bi].insts_range();
-                let new_start = func.insts.len() as u32;
-                // Copy caller instructions before the call.
-                for idx in bi_range.start..ii {
-                    let ci = func.insts[idx];
-                    func.insts.push(ci);
-                    if has_meta {
-                        let m = func.inst_meta[idx];
-                        func.inst_meta.push(m);
+                    if target_fn != func.fn_id {
+                        if let Some(callee) =
+                            inline_irs.get(target_fn as usize).and_then(|o| o.as_ref())
+                        {
+                            if !callee.blocks.is_empty() && callee.blocks[0].params_len == args.len {
+                                first_call = ii;
+                                break;
+                            }
+                        }
                     }
                 }
-                // Append cloned callee instructions.
-                for (ci_idx, &ci) in callee.insts[callee.blocks[0].insts_range()].iter().enumerate() {
+            }
+            if first_call == usize::MAX {
+                bi += 1;
+                continue;
+            }
+
+            // Stream block `bi` once: inline all single-block `Ret` callees in O(I_block),
+            // stopping only on a multi-block (or non-Ret) callee to split `bi`.
+            scratch.licm_new_insts.clear();
+            scratch
+                .licm_new_insts
+                .extend_from_slice(&func.insts[bi_range.start..first_call]);
+            if has_meta {
+                scratch.licm_new_meta.clear();
+                scratch
+                    .licm_new_meta
+                    .extend_from_slice(&func.inst_meta[bi_range.start..first_call]);
+            }
+            let mut idx = first_call;
+        let mut did_single = false;
+        let mut did_split = false;
+
+        while idx < bi_range.end {
+            let mut eligible_callee: Option<(&IrFunc, ArgRange)> = None;
+            if inlined < MAX_INLINES {
+                if let Op::Call {
+                    target_fn, args, ..
+                } = func.insts[idx].op
+                {
+                    if target_fn != func.fn_id {
+                        if let Some(callee) =
+                            inline_irs.get(target_fn as usize).and_then(|o| o.as_ref())
+                        {
+                            if !callee.blocks.is_empty() && callee.blocks[0].params_len == args.len
+                            {
+                                eligible_callee = Some((callee, args));
+                            }
+                        }
+                    }
+                }
+            }
+
+            let Some((callee, call_args)) = eligible_callee else {
+                scratch.licm_new_insts.push(func.insts[idx]);
+                if has_meta {
+                    scratch.licm_new_meta.push(func.inst_meta[idx]);
+                }
+                idx += 1;
+                continue;
+            };
+
+            if !need_devirt
+                && callee
+                    .insts
+                    .iter()
+                    .any(|i| matches!(i.op, Op::CallIndirect { .. } | Op::FnAddr(_)))
+            {
+                need_devirt = true;
+            }
+            let call_inst = func.insts[idx];
+            let mut tail = idx + 1;
+            while tail < bi_range.end && matches!(func.insts[tail].op, Op::CallRet(_)) {
+                tail += 1;
+            }
+            let results = if call_inst.dst == ValueId::NONE {
+                0
+            } else {
+                tail - idx
+            };
+
+            let slot_off = func.slots.len() as u32;
+            func.slots.extend_from_slice(&callee.slots);
+
+            scratch.replacements.clear();
+            scratch
+                .replacements
+                .resize(callee.value_types.len(), ValueId::NONE);
+            for (pi, &cp) in callee.block_params[callee.blocks[0].params_range()]
+                .iter()
+                .enumerate()
+            {
+                scratch.replacements[cp.0 as usize] = func.args[call_args.start as usize + pi];
+            }
+            for (vi, &ty) in callee.value_types.iter().enumerate() {
+                if scratch.replacements[vi] == ValueId::NONE {
+                    let nv = ValueId(func.value_types.len() as u32);
+                    func.value_types.push(ty);
+                    scratch.replacements[vi] = nv;
+                }
+            }
+            let call_meta = if has_meta {
+                func.inst_meta
+                    .get(idx)
+                    .copied()
+                    .unwrap_or((crate::span::Span::DUMMY, crate::link::OriginTag::UserWork))
+            } else {
+                (crate::span::Span::DUMMY, crate::link::OriginTag::UserWork)
+            };
+
+            // Fast path: single-block callee ending in `Term::Ret` streams inline into `licm_new_insts`.
+            if callee.blocks.len() == 1 {
+                if let Term::Ret(ret_args) = callee.blocks[0].term {
+                    for (ci_idx, &ci) in callee.insts[callee.blocks[0].insts_range()]
+                        .iter()
+                        .enumerate()
+                    {
+                        if matches!(ci.op, Op::Nop) {
+                            continue;
+                        }
+                        let new_dst = if ci.dst == ValueId::NONE {
+                            ValueId::NONE
+                        } else {
+                            scratch.replacements[ci.dst.0 as usize]
+                        };
+                        let new_op = clone_callee_op(
+                            ci.op,
+                            &callee.args,
+                            &scratch.replacements,
+                            slot_off,
+                            &mut func.args,
+                        );
+                        scratch.licm_new_insts.push(Inst {
+                            dst: new_dst,
+                            ty: ci.ty,
+                            op: new_op,
+                        });
+                        if has_meta {
+                            let abs_ci = callee.blocks[0].insts_start as usize + ci_idx;
+                            let m = callee.inst_meta.get(abs_ci).copied().unwrap_or(call_meta);
+                            scratch.licm_new_meta.push((call_meta.0, m.1));
+                        }
+                    }
+                    for j in 0..results.min(ret_args.len as usize) {
+                        let result = func.insts[idx + j];
+                        let rv = scratch.replacements
+                            [callee.args[ret_args.start as usize + j].0 as usize];
+                        scratch.licm_new_insts.push(Inst {
+                            dst: result.dst,
+                            ty: result.ty,
+                            op: Op::Copy(rv),
+                        });
+                        if has_meta {
+                            scratch.licm_new_meta.push(call_meta);
+                        }
+                    }
+                    idx = tail;
+                    inlined += 1;
+                    did_single = true;
+                    continue;
+                }
+            }
+
+            // General multi-block path: append callee's `k` blocks + `cont_bb` at the end of
+            // `func.blocks` (O(k), zero `splice`, zero CFG target shifts; single O(B) RPO reorder at end).
+            let k = callee.blocks.len();
+            let callee_base = func.blocks.len() as u32;
+            let cont_id = BlockId(callee_base + k as u32);
+            let orig_term = func.blocks[bi].term;
+            let orig_cold = func.blocks[bi].is_cold;
+            let tail_start = tail as u32;
+            let tail_len = bi_range.end as u32 - tail_start;
+
+            if did_single {
+                let prefix_start = func.insts.len() as u32;
+                func.insts.extend_from_slice(&scratch.licm_new_insts);
+                if has_meta {
+                    func.inst_meta.extend_from_slice(&scratch.licm_new_meta);
+                }
+                func.blocks[bi].insts_start = prefix_start;
+                func.blocks[bi].insts_len = scratch.licm_new_insts.len() as u32;
+            } else {
+                func.blocks[bi].insts_len = (idx - bi_range.start) as u32;
+            }
+            func.blocks[bi].term = Term::Br {
+                target: BlockId(callee_base),
+                args: ArgRange::EMPTY,
+            };
+
+            func.blocks.reserve(k + 1);
+            for (cbi, cblk) in callee.blocks.iter().enumerate() {
+                let params_start = func.block_params.len() as u32;
+                let params_len = if cbi == 0 {
+                    0
+                } else {
+                    for &p in &callee.block_params[cblk.params_range()] {
+                        func.block_params.push(scratch.replacements[p.0 as usize]);
+                    }
+                    cblk.params_len
+                };
+                let insts_start = func.insts.len() as u32;
+                for (ci_idx, &ci) in callee.insts[cblk.insts_range()].iter().enumerate() {
                     if matches!(ci.op, Op::Nop) {
                         continue;
                     }
                     let new_dst = if ci.dst == ValueId::NONE {
                         ValueId::NONE
                     } else {
-                        val_map[ci.dst.0 as usize]
+                        scratch.replacements[ci.dst.0 as usize]
                     };
-                    let new_op =
-                        clone_callee_op(ci.op, &callee.args, &val_map, slot_off, &mut func.args);
+                    let new_op = clone_callee_op(
+                        ci.op,
+                        &callee.args,
+                        &scratch.replacements,
+                        slot_off,
+                        &mut func.args,
+                    );
                     func.insts.push(Inst {
                         dst: new_dst,
                         ty: ci.ty,
                         op: new_op,
                     });
                     if has_meta {
-                        let abs_ci = callee.blocks[0].insts_start as usize + ci_idx;
+                        let abs_ci = cblk.insts_start as usize + ci_idx;
                         let m = callee.inst_meta.get(abs_ci).copied().unwrap_or(call_meta);
                         func.inst_meta.push((call_meta.0, m.1));
                     }
                 }
-                for j in 0..results.min(ret_args.len as usize) {
-                    let result = func.insts[ii + j];
-                    let rv = val_map[callee.args[ret_args.start as usize + j].0 as usize];
-                    func.insts.push(Inst {
-                        dst: result.dst,
-                        ty: result.ty,
-                        op: Op::Copy(rv),
-                    });
-                    if has_meta {
-                        func.inst_meta.push(call_meta);
+                let insts_len = func.insts.len() as u32 - insts_start;
+                let copy_args = |range: ArgRange, dst_args: &mut Vec<ValueId>| -> ArgRange {
+                    if range.len == 0 {
+                        return ArgRange::EMPTY;
                     }
-                }
-                // Copy caller instructions after the call.
-                for idx in tail..bi_range.end {
-                    let ci = func.insts[idx];
-                    func.insts.push(ci);
-                    if has_meta {
-                        let m = func.inst_meta[idx];
-                        func.inst_meta.push(m);
+                    let start = dst_args.len() as u32;
+                    for &a in &callee.args[range.as_usize()] {
+                        dst_args.push(scratch.replacements[a.0 as usize]);
                     }
+                    ArgRange {
+                        start,
+                        len: range.len,
+                    }
+                };
+                let term = match cblk.term {
+                    Term::None => Term::None,
+                    Term::Unreachable => Term::Unreachable,
+                    Term::Br { target, args } => Term::Br {
+                        target: BlockId(callee_base + target.0),
+                        args: copy_args(args, &mut func.args),
+                    },
+                    Term::BrIf {
+                        cond,
+                        then_bb,
+                        then_args,
+                        else_bb,
+                        else_args,
+                    } => Term::BrIf {
+                        cond: scratch.replacements[cond.0 as usize],
+                        then_bb: BlockId(callee_base + then_bb.0),
+                        then_args: copy_args(then_args, &mut func.args),
+                        else_bb: BlockId(callee_base + else_bb.0),
+                        else_args: copy_args(else_args, &mut func.args),
+                    },
+                    Term::Ret(ret_args) => {
+                        let bargs = copy_args(
+                            ArgRange {
+                                start: ret_args.start,
+                                len: ret_args.len.min(results as u16),
+                            },
+                            &mut func.args,
+                        );
+                        Term::Br {
+                            target: cont_id,
+                            args: bargs,
+                        }
+                    }
+                    Term::TailCall {
+                        target_fn,
+                        args,
+                        call_conv,
+                    } => Term::TailCall {
+                        target_fn,
+                        args: copy_args(args, &mut func.args),
+                        call_conv,
+                    },
+                };
+                func.blocks.push(Block {
+                    params_start,
+                    params_len,
+                    insts_start,
+                    insts_len,
+                    term,
+                    is_cold: cblk.is_cold || orig_cold,
+                });
+            }
+
+            let cont_params_start = func.block_params.len() as u32;
+            for result in &func.insts[idx..idx + results] {
+                func.block_params.push(result.dst);
+            }
+            func.blocks.push(Block {
+                params_start: cont_params_start,
+                params_len: results as u16,
+                insts_start: tail_start,
+                insts_len: tail_len,
+                term: orig_term,
+                is_cold: orig_cold,
+            });
+
+            any_multiblock = true;
+            inlined += 1;
+            did_split = true;
+            break;
+        }
+
+        if !did_split && did_single {
+            let new_start = func.insts.len() as u32;
+            func.insts.extend_from_slice(&scratch.licm_new_insts);
+            if has_meta {
+                func.inst_meta.extend_from_slice(&scratch.licm_new_meta);
+            }
+            func.blocks[bi].insts_start = new_start;
+            func.blocks[bi].insts_len = scratch.licm_new_insts.len() as u32;
+        }
+
+        if !did_single {
+            bi += 1;
+        }
+        }
+
+        // Reorder blocks into RPO once (O(B)) if any multi-block split appended blocks out of order.
+        if any_multiblock {
+            any_multiblock = false;
+            scratch.loop_forest_valid = false;
+            let nblocks = func.blocks.len();
+            let dom = &mut scratch.dom;
+            dom.rpo_idx.clear();
+            dom.rpo_idx.resize(nblocks, u32::MAX);
+            dom.rpo.clear();
+            dom.dfs_stack.clear();
+            dom.dfs_stack.push((0, 0));
+            dom.rpo_idx[0] = 0;
+            while let Some((b, state)) = dom.dfs_stack.pop() {
+                if state == 1 {
+                    dom.rpo.push(b);
+                    continue;
                 }
-                func.blocks[bi].insts_start = new_start;
-                func.blocks[bi].insts_len = func.insts.len() as u32 - new_start;
-                inlined += 1;
+                dom.dfs_stack.push((b, 1));
+                match func.blocks[b as usize].term {
+                    Term::Br { target, .. } => {
+                        let t = target.0 as usize;
+                        if t < nblocks && dom.rpo_idx[t] == u32::MAX {
+                            dom.rpo_idx[t] = 0;
+                            dom.dfs_stack.push((target.0, 0));
+                        }
+                    }
+                    Term::BrIf {
+                        then_bb, else_bb, ..
+                    } => {
+                        for target in [else_bb, then_bb] {
+                            let t = target.0 as usize;
+                            if t < nblocks && dom.rpo_idx[t] == u32::MAX {
+                                dom.rpo_idx[t] = 0;
+                                dom.dfs_stack.push((target.0, 0));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            dom.rpo.reverse();
+            for b in 0..nblocks {
+                if dom.rpo_idx[b] == u32::MAX {
+                    dom.rpo.push(b as u32);
+                }
+            }
+            for (new_i, &old_b) in dom.rpo.iter().enumerate() {
+                dom.rpo_idx[old_b as usize] = new_i as u32;
+            }
+            scratch.inline_blocks.clear();
+            scratch.inline_blocks.reserve(nblocks);
+            for &old_b in &dom.rpo {
+                let mut blk = func.blocks[old_b as usize];
+                match &mut blk.term {
+                    Term::Br { target, .. } => {
+                        *target = BlockId(dom.rpo_idx[target.0 as usize]);
+                    }
+                    Term::BrIf {
+                        then_bb, else_bb, ..
+                    } => {
+                        *then_bb = BlockId(dom.rpo_idx[then_bb.0 as usize]);
+                        *else_bb = BlockId(dom.rpo_idx[else_bb.0 as usize]);
+                    }
+                    _ => {}
+                }
+                scratch.inline_blocks.push(blk);
+            }
+            std::mem::swap(&mut func.blocks, &mut scratch.inline_blocks);
+        }
+
+        if need_devirt && inlined < MAX_INLINES {
+            need_devirt = false;
+            if pass_devirtualize_with(func, &mut scratch.val_slot) {
+                bi = 0;
                 continue;
             }
         }
-
-        // General multi-block path: insert callee's `k` blocks + `cont_bb` right after `bi`.
-        let k = callee.blocks.len();
-        let shift = (k + 1) as u32;
-        let callee_base = (bi + 1) as u32;
-        let cont_id = BlockId(callee_base + k as u32);
-
-        // Shift existing block targets > `bi` by `k + 1`.
-        for b in &mut func.blocks {
-            match &mut b.term {
-                Term::Br { target, .. } => {
-                    if target.0 > bi as u32 {
-                        target.0 += shift;
-                    }
-                }
-                Term::BrIf {
-                    then_bb, else_bb, ..
-                } => {
-                    if then_bb.0 > bi as u32 {
-                        then_bb.0 += shift;
-                    }
-                    if else_bb.0 > bi as u32 {
-                        else_bb.0 += shift;
-                    }
-                }
-                _ => {}
-            }
-        }
-
-        let bi_range = func.blocks[bi].insts_range();
-        let orig_term = func.blocks[bi].term;
-        let tail_start = tail as u32;
-        let tail_len = bi_range.end as u32 - tail_start;
-
-        // Truncate `bi` before the call and branch to `callee_base`.
-        func.blocks[bi].insts_len = (ii - bi_range.start) as u32;
-        func.blocks[bi].term = Term::Br {
-            target: BlockId(callee_base),
-            args: ArgRange::EMPTY,
-        };
-
-        // Build cloned callee blocks.
-        let mut new_blocks: Vec<Block> = Vec::with_capacity(k + 1);
-        for (cbi, cblk) in callee.blocks.iter().enumerate() {
-            let params_start = func.block_params.len() as u32;
-            let params_len = if cbi == 0 {
-                0
-            } else {
-                for &p in &callee.block_params[cblk.params_range()] {
-                    func.block_params.push(val_map[p.0 as usize]);
-                }
-                cblk.params_len
-            };
-            let insts_start = func.insts.len() as u32;
-            for (ci_idx, &ci) in callee.insts[cblk.insts_range()].iter().enumerate() {
-                if matches!(ci.op, Op::Nop) {
-                    continue;
-                }
-                let new_dst = if ci.dst == ValueId::NONE {
-                    ValueId::NONE
-                } else {
-                    val_map[ci.dst.0 as usize]
-                };
-                let new_op =
-                    clone_callee_op(ci.op, &callee.args, &val_map, slot_off, &mut func.args);
-                func.insts.push(Inst {
-                    dst: new_dst,
-                    ty: ci.ty,
-                    op: new_op,
-                });
-                if has_meta {
-                    let abs_ci = cblk.insts_start as usize + ci_idx;
-                    let m = callee.inst_meta.get(abs_ci).copied().unwrap_or(call_meta);
-                    func.inst_meta.push((call_meta.0, m.1));
-                }
-            }
-            let insts_len = func.insts.len() as u32 - insts_start;
-            let copy_args = |range: ArgRange, dst_args: &mut Vec<ValueId>| -> ArgRange {
-                if range.len == 0 {
-                    return ArgRange::EMPTY;
-                }
-                let start = dst_args.len() as u32;
-                for &a in &callee.args[range.as_usize()] {
-                    dst_args.push(val_map[a.0 as usize]);
-                }
-                ArgRange {
-                    start,
-                    len: range.len,
-                }
-            };
-            let term = match cblk.term {
-                Term::None => Term::None,
-                Term::Unreachable => Term::Unreachable,
-                Term::Br { target, args } => Term::Br {
-                    target: BlockId(callee_base + target.0),
-                    args: copy_args(args, &mut func.args),
-                },
-                Term::BrIf {
-                    cond,
-                    then_bb,
-                    then_args,
-                    else_bb,
-                    else_args,
-                } => Term::BrIf {
-                    cond: val_map[cond.0 as usize],
-                    then_bb: BlockId(callee_base + then_bb.0),
-                    then_args: copy_args(then_args, &mut func.args),
-                    else_bb: BlockId(callee_base + else_bb.0),
-                    else_args: copy_args(else_args, &mut func.args),
-                },
-                Term::Ret(ret_args) => {
-                    let bargs = copy_args(ArgRange {
-                        start: ret_args.start,
-                        len: ret_args.len.min(results as u16),
-                    }, &mut func.args);
-                    Term::Br {
-                        target: cont_id,
-                        args: bargs,
-                    }
-                }
-                Term::TailCall {
-                    target_fn,
-                    args,
-                    call_conv,
-                } => Term::TailCall {
-                    target_fn,
-                    args: copy_args(args, &mut func.args),
-                    call_conv,
-                },
-            };
-            new_blocks.push(Block {
-                params_start,
-                params_len,
-                insts_start,
-                insts_len,
-                term,
-                is_cold: callee.blocks[cbi].is_cold || func.blocks[bi].is_cold,
-            });
-        }
-
-        // Each return edge supplies the complete tuple to the continuation.
-        let cont_params_start = func.block_params.len() as u32;
-        for result in &func.insts[ii..ii + results] {
-            func.block_params.push(result.dst);
-        }
-        let cont_params_len = results as u16;
-        new_blocks.push(Block {
-            params_start: cont_params_start,
-            params_len: cont_params_len,
-            insts_start: tail_start,
-            insts_len: tail_len,
-            term: orig_term,
-            is_cold: func.blocks[bi].is_cold,
-        });
-
-        func.blocks.splice((bi + 1)..(bi + 1), new_blocks);
-        inlined += 1;
+        break;
     }
 
-    // Compact `func.insts` in block order if we spliced multi-block callees.
+    // Compact `func.insts` in block order into reusable scratch buffers.
     if inlined > 0 {
-        let has_meta = !func.inst_meta.is_empty();
-        let mut compacted = Vec::with_capacity(func.insts.len());
-        let mut compacted_meta = if has_meta {
-            Vec::with_capacity(func.inst_meta.len())
-        } else {
-            Vec::new()
-        };
+        scratch.licm_new_insts.clear();
+        scratch.licm_new_insts.reserve(func.insts.len());
+        if has_meta {
+            scratch.licm_new_meta.clear();
+            scratch.licm_new_meta.reserve(func.inst_meta.len());
+        }
         for b in &mut func.blocks {
-            let start = compacted.len() as u32;
+            let start = scratch.licm_new_insts.len() as u32;
             let range = b.insts_range();
-            compacted.extend_from_slice(&func.insts[range.clone()]);
+            scratch
+                .licm_new_insts
+                .extend_from_slice(&func.insts[range.clone()]);
             if has_meta {
-                compacted_meta.extend_from_slice(&func.inst_meta[range]);
+                scratch
+                    .licm_new_meta
+                    .extend_from_slice(&func.inst_meta[range]);
             }
             b.insts_start = start;
-            b.insts_len = compacted.len() as u32 - start;
+            b.insts_len = scratch.licm_new_insts.len() as u32 - start;
         }
-        func.insts = compacted;
+        std::mem::swap(&mut func.insts, &mut scratch.licm_new_insts);
         if has_meta {
-            func.inst_meta = compacted_meta;
+            std::mem::swap(&mut func.inst_meta, &mut scratch.licm_new_meta);
         }
     }
 }

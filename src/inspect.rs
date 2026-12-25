@@ -5,18 +5,18 @@ use crate::ir::{IrFunc, Op};
 use crate::lexer::Tokens;
 use crate::link::{AsmInsn, CodeBuf, IsaClass, OriginTag};
 use crate::lower::{LowerScratch, lower_fn_with_outlining};
-use crate::opt::{OptScratch, pass_inline, run_ir_opts};
+use crate::opt::{OptScratch, pass_inline_with, run_ir_opts};
 use crate::parser::{ParserScratch, parse_body_with_scratch};
 use crate::regalloc::{
-    FramePlan, Loc, RegAllocScratch, RegAllocation, RegClass, TargetDesc, allocate_regs,
-    plan_frame_into,
+    FramePlan, Loc, RegAllocScratch, RegAllocation, RegClass, TargetDesc,
+    allocate_regs_with_loops, plan_frame_into,
 };
 use crate::sema::{
     FnId, FnSig, ProgramIndex, ResolvedCall, SemaScratch, StructMeta, TypeId, TypeKind, TypedBody,
     ViewMeta, check_body_with_scratch,
 };
 use crate::span::{DiagBag, LocalInterner, SourceMap, Span, SymInterner};
-use crate::x86_64::emit_x64_with_mode;
+use crate::x86_64::{X64EmitScratch, emit_x64_with_mode};
 use std::borrow::Cow;
 use std::fmt::Write as _;
 
@@ -939,6 +939,7 @@ pub struct InspectScratch {
     alloc: RegAllocation,
     frame: FramePlan,
     arm_emit: Arm64EmitScratch,
+    x64_emit: X64EmitScratch,
     code: CodeBuf,
     ir: IrFunc,
     rodata: Vec<Vec<u8>>,
@@ -959,6 +960,7 @@ impl Default for InspectScratch {
             alloc: RegAllocation::default(),
             frame: FramePlan::default(),
             arm_emit: Arm64EmitScratch::default(),
+            x64_emit: X64EmitScratch::default(),
             code: CodeBuf::new(),
             ir: IrFunc::new(),
             rodata: Vec::new(),
@@ -982,6 +984,8 @@ fn ensure_inline_callees(
     if inline_irs.len() < index.fns.len() {
         inline_irs.resize_with(index.fns.len(), || None);
     }
+    let mut c_interner: Option<LocalInterner<'_>> = None;
+    let mut c_diags = DiagBag::new();
     for rc in call_targets {
         let cfid = match *rc {
             ResolvedCall::DirectFn(f) | ResolvedCall::UfcsFn { fid: f, .. } => f,
@@ -997,15 +1001,21 @@ fn ensure_inline_callees(
         };
         sc.ast.clear();
         sc.typed.clear();
-        let mut c_interner = LocalInterner::new(&index.interner);
-        let mut c_diags = DiagBag::new();
+        let ci = match &mut c_interner {
+            Some(ci) => {
+                ci.clear();
+                ci
+            }
+            None => c_interner.insert(LocalInterner::new(&index.interner)),
+        };
+        c_diags.clear();
         let c_parsed = parse_body_with_scratch(
             combined_src,
             csig.body_span,
             &mut sc.toks,
             &mut sc.ast,
             &mut sc.parser,
-            &mut c_interner,
+            ci,
             &mut c_diags,
         );
         if c_diags.has_errors() {
@@ -1014,7 +1024,7 @@ fn ensure_inline_callees(
         check_body_with_scratch(
             combined_src,
             index,
-            &c_interner,
+            &*ci,
             cfid,
             &sc.ast,
             c_parsed,
@@ -1033,7 +1043,7 @@ fn ensure_inline_callees(
         lower_fn_with_outlining(
             combined_src,
             index,
-            &c_interner,
+            &*ci,
             cfid,
             &sc.ast,
             c_parsed,
@@ -1052,7 +1062,7 @@ fn ensure_inline_callees(
     }
 }
 
-pub fn inspect_typed_fn<I: SymInterner>(
+fn lower_and_alloc_typed_fn<I: SymInterner>(
     combined_src: &str,
     index: &ProgramIndex,
     interner: &I,
@@ -1061,19 +1071,23 @@ pub fn inspect_typed_fn<I: SymInterner>(
     parsed: ParsedBody,
     typed: &mut TypedBody,
     opts: CompileOptions,
+    record_meta: bool,
     inline_irs: &mut Vec<Option<IrFunc>>,
     sc: &mut InspectScratch,
-) -> Option<FnLoweringReport> {
-    let fi = fid.0 as usize;
-    let sig = index.fns.get(fi)?;
-    if sig.is_extern || sig.gpu_stage.is_some() || sig.body_span.start == sig.body_span.end {
-        return None;
-    }
-
-    ensure_inline_callees(combined_src, index, fi, &typed.call_targets, opts, inline_irs, sc);
+    diags: Option<&mut DiagBag>,
+) -> TargetDesc {
+    ensure_inline_callees(
+        combined_src,
+        index,
+        fid.0 as usize,
+        &typed.call_targets,
+        opts,
+        inline_irs,
+        sc,
+    );
 
     sc.ir.clear();
-    sc.ir.record_meta = true;
+    sc.ir.record_meta = record_meta;
     sc.lower.enable_avx2 = opts.use_avx2();
     sc.rodata.clear();
     sc.extra_funcs.clear();
@@ -1096,27 +1110,51 @@ pub fn inspect_typed_fn<I: SymInterner>(
     );
 
     if opts.opt.inline {
-        pass_inline(&mut sc.ir, inline_irs);
+        if let Some(d) = diags {
+            crate::driver::inline_required(&mut sc.ir, inline_irs, index, &mut sc.opt, d);
+        } else {
+            pass_inline_with(&mut sc.ir, inline_irs, &mut sc.opt);
+        }
     }
     run_ir_opts(&mut sc.ir, &opts.opt, &mut sc.opt);
 
     let target = TargetDesc::for_arch(opts.target);
-    allocate_regs(&sc.ir, &target, &opts.opt, &mut sc.ra, &mut sc.alloc);
+    allocate_regs_with_loops(
+        &sc.ir,
+        &target,
+        &opts.opt,
+        sc.opt.loop_forest(),
+        &mut sc.ra,
+        &mut sc.alloc,
+    );
     plan_frame_into(
         &sc.ir,
         &target,
         &sc.alloc,
         &opts.opt,
+        sc.opt.loop_forest(),
         &mut sc.ra,
         &mut sc.frame,
     );
+    target
+}
 
+fn emit_fn_code(
+    target: &TargetDesc,
+    opts: CompileOptions,
+    enable_inspect: bool,
+    sc: &mut InspectScratch,
+) -> bool {
     sc.code.clear();
-    sc.code.enable_inspect();
-    let emit_res = match opts.target {
+    if enable_inspect {
+        sc.code.enable_inspect();
+    } else {
+        sc.code.disable_inspect();
+    }
+    let res = match opts.target {
         TargetArch::AArch64 => emit_arm64_with_mode(
             &sc.ir,
-            &target,
+            target,
             &sc.alloc,
             &sc.frame,
             &opts.opt,
@@ -1124,11 +1162,52 @@ pub fn inspect_typed_fn<I: SymInterner>(
             &mut sc.arm_emit,
             &mut sc.code,
         ),
-        TargetArch::X86_64 => {
-            emit_x64_with_mode(&sc.ir, &target, &sc.alloc, &sc.frame, &opts.opt, true, &mut sc.code)
-        }
+        TargetArch::X86_64 => emit_x64_with_mode(
+            &sc.ir,
+            target,
+            &sc.alloc,
+            &sc.frame,
+            &opts.opt,
+            true,
+            &mut sc.x64_emit,
+            &mut sc.code,
+        ),
     };
-    if emit_res.is_err() {
+    res.is_ok()
+}
+
+pub fn inspect_typed_fn<I: SymInterner>(
+    combined_src: &str,
+    index: &ProgramIndex,
+    interner: &I,
+    fid: FnId,
+    ast: &AstArena,
+    parsed: ParsedBody,
+    typed: &mut TypedBody,
+    opts: CompileOptions,
+    inline_irs: &mut Vec<Option<IrFunc>>,
+    sc: &mut InspectScratch,
+) -> Option<FnLoweringReport> {
+    let sig = index.fns.get(fid.0 as usize)?;
+    if sig.is_extern || sig.gpu_stage.is_some() || sig.body_span.start == sig.body_span.end {
+        return None;
+    }
+
+    let target = lower_and_alloc_typed_fn(
+        combined_src,
+        index,
+        interner,
+        fid,
+        ast,
+        parsed,
+        typed,
+        opts,
+        true,
+        inline_irs,
+        sc,
+        None,
+    );
+    if !emit_fn_code(&target, opts, true, sc) {
         return None;
     }
 
@@ -1161,8 +1240,7 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
     sc: &mut InspectScratch,
     diags: &mut DiagBag,
 ) {
-    let fi = fid.0 as usize;
-    let Some(sig) = index.fns.get(fi) else {
+    let Some(sig) = index.fns.get(fid.0 as usize) else {
         return;
     };
     let check_loops = !ast.loop_requirements.is_empty();
@@ -1174,14 +1252,7 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
         return;
     }
 
-    ensure_inline_callees(combined_src, index, fi, &typed.call_targets, opts, inline_irs, sc);
-
-    sc.ir.clear();
-    sc.ir.record_meta = sig.contracts.needs_meta() || check_loops;
-    sc.lower.enable_avx2 = opts.use_avx2();
-    sc.rodata.clear();
-    sc.extra_funcs.clear();
-    lower_fn_with_outlining(
+    let target = lower_and_alloc_typed_fn(
         combined_src,
         index,
         interner,
@@ -1189,30 +1260,11 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
         ast,
         parsed,
         typed,
-        &mut sc.lower,
-        opts.enable_profiling,
-        opts.overflow_checks_enabled(),
-        &mut sc.rodata,
-        index.fns.len() as u32,
-        &mut sc.extra_funcs,
-        true,
-        &mut sc.ir,
-    );
-
-    if opts.opt.inline {
-        crate::driver::inline_required(&mut sc.ir, inline_irs, index, diags);
-    }
-    run_ir_opts(&mut sc.ir, &opts.opt, &mut sc.opt);
-
-    let target = TargetDesc::for_arch(opts.target);
-    allocate_regs(&sc.ir, &target, &opts.opt, &mut sc.ra, &mut sc.alloc);
-    plan_frame_into(
-        &sc.ir,
-        &target,
-        &sc.alloc,
-        &opts.opt,
-        &mut sc.ra,
-        &mut sc.frame,
+        opts,
+        sig.contracts.needs_meta() || check_loops,
+        inline_irs,
+        sc,
+        Some(diags),
     );
 
     if check_loops {
@@ -1220,29 +1272,7 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
     }
 
     let code_bytes = if sig.contracts.max_bytes.is_some() {
-        sc.code.clear();
-        let emit_res = match opts.target {
-            TargetArch::AArch64 => emit_arm64_with_mode(
-                &sc.ir,
-                &target,
-                &sc.alloc,
-                &sc.frame,
-                &opts.opt,
-                true,
-                &mut sc.arm_emit,
-                &mut sc.code,
-            ),
-            TargetArch::X86_64 => emit_x64_with_mode(
-                &sc.ir,
-                &target,
-                &sc.alloc,
-                &sc.frame,
-                &opts.opt,
-                true,
-                &mut sc.code,
-            ),
-        };
-        if emit_res.is_err() {
+        if !emit_fn_code(&target, opts, false, sc) {
             return;
         }
         sc.code.len() as u32
@@ -1258,66 +1288,6 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
         code_bytes,
         diags,
     );
-}
-
-pub fn inspect_single_fn(
-    combined_src: &str,
-    index: &ProgramIndex,
-    fid: FnId,
-    opts: CompileOptions,
-) -> Option<FnLoweringReport> {
-    let fi = fid.0 as usize;
-    let sig = index.fns.get(fi)?;
-    if sig.is_extern || sig.gpu_stage.is_some() || sig.body_span.start == sig.body_span.end {
-        return None;
-    }
-
-    let mut sc = InspectScratch::default();
-    let mut ast = AstArena::new();
-    let mut typed = TypedBody::new();
-    let mut local_interner = LocalInterner::new(&index.interner);
-    let mut diags = DiagBag::new();
-
-    let parsed = parse_body_with_scratch(
-        combined_src,
-        sig.body_span,
-        &mut sc.toks,
-        &mut ast,
-        &mut sc.parser,
-        &mut local_interner,
-        &mut diags,
-    );
-    if diags.has_errors() {
-        return None;
-    }
-    check_body_with_scratch(
-        combined_src,
-        index,
-        &local_interner,
-        fid,
-        &ast,
-        parsed,
-        &mut sc.sema,
-        &mut typed,
-        &mut diags,
-    );
-    if diags.has_errors() {
-        return None;
-    }
-
-    let mut inline_irs = Vec::new();
-    inspect_typed_fn(
-        combined_src,
-        index,
-        &local_interner,
-        fid,
-        &ast,
-        parsed,
-        &mut typed,
-        opts,
-        &mut inline_irs,
-        &mut sc,
-    )
 }
 
 pub(crate) fn profile_label(opts: CompileOptions) -> &'static str {
@@ -1675,6 +1645,166 @@ fn has_calls(func: &IrFunc) -> bool {
     })
 }
 
+struct ContractCheckInput<'a> {
+    has_calls: bool,
+    num_spills: u16,
+    spill_insns: Option<u32>,
+    spill_names: &'a str,
+    bounds_checks: u32,
+    overflow_traps: u32,
+    simd_tail: u32,
+    code_bytes: u32,
+    peak_gp: u32,
+    peak_fp: u32,
+    unit: &'static str,
+}
+
+fn peak_live_regs(alloc: &RegAllocation) -> (u32, u32) {
+    // Pack each event as (pos << 1 | is_end, (is_fp << 5) | reg_idx) so starts
+    // at `pos` sort before ends at `pos`, matching inclusive [start, end] liveness.
+    let mut events: Vec<(u64, u8)> = Vec::new();
+    for iv in &alloc.intervals {
+        if let Loc::Reg(preg) = alloc.loc(iv.val) {
+            if iv.start <= iv.end {
+                let tag = (u8::from(matches!(iv.cls, RegClass::Fp)) << 5) | (preg.0 & 31);
+                events.push(((iv.start as u64) << 1, tag));
+                events.push((((iv.end as u64) << 1) | 1, tag));
+            }
+        }
+    }
+    if events.is_empty() {
+        return (0, 0);
+    }
+    events.sort_unstable_by_key(|&(k, _)| k);
+    let mut gp_cnt = [0u32; 32];
+    let mut fp_cnt = [0u32; 32];
+    let (mut live_gp, mut peak_gp) = (0u32, 0u32);
+    let (mut live_fp, mut peak_fp) = (0u32, 0u32);
+    for (k, tag) in events {
+        let is_end = (k & 1) != 0;
+        let is_fp = (tag >> 5) != 0;
+        let r = (tag & 31) as usize;
+        if is_fp {
+            if !is_end {
+                if fp_cnt[r] == 0 {
+                    live_fp += 1;
+                    if live_fp > peak_fp {
+                        peak_fp = live_fp;
+                    }
+                }
+                fp_cnt[r] += 1;
+            } else {
+                fp_cnt[r] -= 1;
+                if fp_cnt[r] == 0 {
+                    live_fp -= 1;
+                }
+            }
+        } else if !is_end {
+            if gp_cnt[r] == 0 {
+                live_gp += 1;
+                if live_gp > peak_gp {
+                    peak_gp = live_gp;
+                }
+            }
+            gp_cnt[r] += 1;
+        } else {
+            gp_cnt[r] -= 1;
+            if gp_cnt[r] == 0 {
+                live_gp -= 1;
+            }
+        }
+    }
+    (peak_gp, peak_fp)
+}
+
+fn check_codegen_contracts_common(
+    sig: &FnSig,
+    fn_name: &str,
+    m: &ContractCheckInput<'_>,
+    diags: &mut DiagBag,
+) {
+    let c = sig.contracts;
+    if c.assert_no_calls && m.has_calls {
+        diags.error(
+            sig.header_span,
+            "codegen.contract",
+            format!("`@requires(no_calls)` violated in `{fn_name}`: call survived lowering"),
+        );
+    }
+    if c.assert_no_spills && m.num_spills > 0 {
+        let plural = if m.num_spills == 1 { "" } else { "s" };
+        let detail = if let Some(ops) = m.spill_insns {
+            format!("{ops} ops: {}", m.spill_names)
+        } else {
+            m.spill_names.to_string()
+        };
+        diags.error(
+            sig.header_span,
+            "codegen.contract",
+            format!(
+                "`@requires(no_spills)` violated in `{fn_name}`: {} register spill slot{plural} ({detail})",
+                m.num_spills,
+            ),
+        );
+    }
+    if c.assert_no_checks && (m.bounds_checks > 0 || m.overflow_traps > 0) {
+        diags.error(
+            sig.header_span,
+            "codegen.contract",
+            format!(
+                "`@requires(no_checks)` violated in `{fn_name}`: {} bounds check {}, {} overflow trap {} survived",
+                m.bounds_checks, m.unit, m.overflow_traps, m.unit
+            ),
+        );
+    }
+    if c.assert_no_tail && m.simd_tail > 0 {
+        diags.error(
+            sig.header_span,
+            "codegen.contract",
+            format!(
+                "`@requires(no_tail)` violated in `{fn_name}`: scalar SIMD tail emitted ({} {})",
+                m.simd_tail, m.unit
+            ),
+        );
+    }
+    if let Some(limit) = c.max_bytes {
+        if m.code_bytes > limit {
+            diags.error(
+                sig.header_span,
+                "codegen.contract",
+                format!(
+                    "`@requires(max_bytes({limit}))` violated in `{fn_name}`: emitted {} bytes",
+                    m.code_bytes
+                ),
+            );
+        }
+    }
+    if let Some(limit) = c.max_live_gp {
+        if m.peak_gp > limit {
+            diags.error(
+                sig.header_span,
+                "codegen.contract",
+                format!(
+                    "`@requires(max_live_gp({limit}))` violated in `{fn_name}`: peak {} live GP registers",
+                    m.peak_gp
+                ),
+            );
+        }
+    }
+    if let Some(limit) = c.max_live_vec {
+        if m.peak_fp > limit {
+            diags.error(
+                sig.header_span,
+                "codegen.contract",
+                format!(
+                    "`@requires(max_live_vec({limit}))` violated in `{fn_name}`: peak {} live vector/FP registers",
+                    m.peak_fp
+                ),
+            );
+        }
+    }
+}
+
 pub fn check_codegen_contracts_fast(
     sig: &FnSig,
     fn_name: &str,
@@ -1684,16 +1814,9 @@ pub fn check_codegen_contracts_fast(
     diags: &mut DiagBag,
 ) {
     let c = sig.contracts;
-    if c.assert_no_calls && has_calls(func) {
-        diags.error(
-            sig.header_span,
-            "codegen.contract",
-            format!("`@requires(no_calls)` violated in `{fn_name}`: call survived lowering"),
-        );
-    }
+    let mut spill_names = String::new();
     if c.assert_no_spills && alloc.num_spills > 0 {
         let mut seen = vec![false; alloc.num_spills as usize];
-        let mut names = String::new();
         let mut count = 0usize;
         for iv in &alloc.intervals {
             if let Loc::Spill(slot) = alloc.loc(iv.val) {
@@ -1702,12 +1825,12 @@ pub fn check_codegen_contracts_fast(
                     seen[si] = true;
                     if count < 6 {
                         if count > 0 {
-                            names.push_str(", ");
+                            spill_names.push_str(", ");
                         }
                         match func.val_name(iv.val) {
-                            Some(s) => names.push_str(s),
+                            Some(s) => spill_names.push_str(s),
                             None => {
-                                let _ = write!(names, "v{}", iv.val.0);
+                                let _ = write!(spill_names, "v{}", iv.val.0);
                             }
                         }
                     }
@@ -1715,167 +1838,70 @@ pub fn check_codegen_contracts_fast(
                 }
             }
         }
-        diags.error(
-            sig.header_span,
-            "codegen.contract",
-            format!(
-                "`@requires(no_spills)` violated in `{fn_name}`: {} register spill slot{} ({names})",
-                alloc.num_spills,
-                if alloc.num_spills == 1 { "" } else { "s" },
-            ),
-        );
     }
+    let mut bounds_checks = 0u32;
+    let mut overflow_traps = 0u32;
+    let mut simd_tail = 0u32;
     if (c.assert_no_checks || c.assert_no_tail) && !func.inst_meta.is_empty() {
-        let mut bounds = 0u32;
-        let mut overflow = 0u32;
-        let mut tail = 0u32;
         for (ii, inst) in func.insts.iter().enumerate() {
             if matches!(inst.op, Op::Nop) {
                 continue;
             }
             if let Some(&(_, orig)) = func.inst_meta.get(ii) {
                 match orig {
-                    OriginTag::BoundsCheck => bounds += 1,
-                    OriginTag::OverflowTrap => overflow += 1,
-                    OriginTag::SimdTail => tail += 1,
+                    OriginTag::BoundsCheck => bounds_checks += 1,
+                    OriginTag::OverflowTrap => overflow_traps += 1,
+                    OriginTag::SimdTail => simd_tail += 1,
                     _ => {}
                 }
             }
         }
-        if c.assert_no_checks && (bounds > 0 || overflow > 0) {
-            diags.error(
-                sig.header_span,
-                "codegen.contract",
-                format!(
-                    "`@requires(no_checks)` violated in `{fn_name}`: {bounds} bounds check ops, {overflow} overflow trap ops survived"
-                ),
-            );
-        }
-        if c.assert_no_tail && tail > 0 {
-            diags.error(
-                sig.header_span,
-                "codegen.contract",
-                format!(
-                    "`@requires(no_tail)` violated in `{fn_name}`: scalar SIMD tail emitted ({tail} ops)"
-                ),
-            );
-        }
     }
-    if let Some(limit) = c.max_bytes {
-        if code_bytes > limit {
-            diags.error(
-                sig.header_span,
-                "codegen.contract",
-                format!(
-                    "`@requires(max_bytes({limit}))` violated in `{fn_name}`: emitted {code_bytes} bytes"
-                ),
-            );
-        }
-    }
-    if c.max_live_gp.is_some() || c.max_live_vec.is_some() {
-        let mut gp_mask = 0u64;
-        let mut fp_mask = 0u64;
-        for (vi, &loc) in alloc.locs.iter().enumerate() {
-            if let Loc::Reg(p) = loc {
-                let ty = func.value_types.get(vi).copied().unwrap_or(crate::ir::IrType::Void);
-                if ty.is_float() || matches!(ty, crate::ir::IrType::V128(_) | crate::ir::IrType::V256(_)) {
-                    fp_mask |= 1u64 << (p.0 as u32 & 63);
-                } else if ty != crate::ir::IrType::Void {
-                    gp_mask |= 1u64 << (p.0 as u32 & 63);
-                }
-            }
-        }
-        if let Some(limit) = c.max_live_gp {
-            let used = gp_mask.count_ones();
-            if used > limit {
-                diags.error(
-                    sig.header_span,
-                    "codegen.contract",
-                    format!(
-                        "`@requires(max_live_gp({limit}))` violated in `{fn_name}`: used {used} GP registers"
-                    ),
-                );
-            }
-        }
-        if let Some(limit) = c.max_live_vec {
-            let used = fp_mask.count_ones();
-            if used > limit {
-                diags.error(
-                    sig.header_span,
-                    "codegen.contract",
-                    format!(
-                        "`@requires(max_live_vec({limit}))` violated in `{fn_name}`: used {used} vector/FP registers"
-                    ),
-                );
-            }
-        }
-    }
+    let (peak_gp, peak_fp) = if c.max_live_gp.is_some() || c.max_live_vec.is_some() {
+        peak_live_regs(alloc)
+    } else {
+        (0, 0)
+    };
+    let input = ContractCheckInput {
+        has_calls: c.assert_no_calls && has_calls(func),
+        num_spills: alloc.num_spills,
+        spill_insns: None,
+        spill_names: &spill_names,
+        bounds_checks,
+        overflow_traps,
+        simd_tail,
+        code_bytes,
+        peak_gp,
+        peak_fp,
+        unit: "ops",
+    };
+    check_codegen_contracts_common(sig, fn_name, &input, diags);
 }
 
 pub fn check_codegen_contracts(sig: &FnSig, r: &FnLoweringReport, diags: &mut DiagBag) {
-    let c = sig.contracts;
-    if c.assert_no_calls && r.has_calls {
-        diags.error(
-            sig.header_span,
-            "codegen.contract",
-            format!("`@requires(no_calls)` violated in `{}`: call survived lowering", r.name),
-        );
-    }
-    if c.assert_no_spills && r.num_spills > 0 {
-        let mut names = String::new();
+    let mut spill_names = String::new();
+    if sig.contracts.assert_no_spills && r.num_spills > 0 {
         for (i, (_, vname)) in r.spilled_vars.iter().take(6).enumerate() {
             if i > 0 {
-                names.push_str(", ");
+                spill_names.push_str(", ");
             }
-            names.push_str(vname);
-        }
-        diags.error(
-            sig.header_span,
-            "codegen.contract",
-            format!(
-                "`@requires(no_spills)` violated in `{}`: {} register spill slot{} ({} ops: {names})",
-                r.name,
-                r.num_spills,
-                if r.num_spills == 1 { "" } else { "s" },
-                r.spill_insns()
-            ),
-        );
-    }
-    if c.assert_no_checks && r.check_insns() > 0 {
-        let bounds = r.origin_counts[OriginTag::BoundsCheck.idx()];
-        let overflow = r.origin_counts[OriginTag::OverflowTrap.idx()];
-        diags.error(
-            sig.header_span,
-            "codegen.contract",
-            format!(
-                "`@requires(no_checks)` violated in `{}`: {bounds} bounds check insns, {overflow} overflow trap insns survived",
-                r.name
-            ),
-        );
-    }
-    if c.assert_no_tail && r.origin_counts[OriginTag::SimdTail.idx()] > 0 {
-        let tail = r.origin_counts[OriginTag::SimdTail.idx()];
-        diags.error(
-            sig.header_span,
-            "codegen.contract",
-            format!(
-                "`@requires(no_tail)` violated in `{}`: scalar SIMD tail emitted ({tail} insns)",
-                r.name
-            ),
-        );
-    }
-    if let Some(limit) = c.max_bytes {
-        if r.code_bytes > limit {
-            diags.error(
-                sig.header_span,
-                "codegen.contract",
-                format!(
-                    "`@requires(max_bytes({limit}))` violated in `{}`: emitted {} bytes",
-                    r.name, r.code_bytes
-                ),
-            );
+            spill_names.push_str(vname);
         }
     }
+    let input = ContractCheckInput {
+        has_calls: r.has_calls,
+        num_spills: r.num_spills,
+        spill_insns: Some(r.spill_insns()),
+        spill_names: &spill_names,
+        bounds_checks: r.origin_counts[OriginTag::BoundsCheck.idx()],
+        overflow_traps: r.origin_counts[OriginTag::OverflowTrap.idx()],
+        simd_tail: r.origin_counts[OriginTag::SimdTail.idx()],
+        code_bytes: r.code_bytes,
+        peak_gp: r.peak_gp as u32,
+        peak_fp: r.peak_fp as u32,
+        unit: "insns",
+    };
+    check_codegen_contracts_common(sig, &r.name, &input, diags);
 }
 
 #[derive(Clone, Debug)]

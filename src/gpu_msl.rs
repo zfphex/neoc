@@ -32,21 +32,21 @@ pub(crate) struct CheckedGpuFn {
     pub(crate) locals: LocalSymSnapshot,
 }
 
-/// Flat SoA lookup table for checked GPU functions and reachable POD helpers.
+/// Flat O(1)-indexed table for checked GPU functions and reachable POD helpers.
 pub(crate) struct CheckedGpuTable {
-    pub(crate) fids: Vec<FnId>,
+    pub(crate) by_fid: Vec<u32>,
     pub(crate) fns: Vec<CheckedGpuFn>,
 }
 
 impl CheckedGpuTable {
     #[inline]
     pub(crate) fn get(&self, fid: FnId) -> Option<&CheckedGpuFn> {
-        for i in 0..self.fids.len() {
-            if self.fids[i] == fid {
-                return Some(&self.fns[i]);
-            }
+        let slot = *self.by_fid.get(fid.0 as usize)?;
+        if slot == u32::MAX {
+            None
+        } else {
+            Some(&self.fns[slot as usize])
         }
-        None
     }
 }
 
@@ -118,7 +118,7 @@ pub fn compile_all_gpu_shaders_multi(
     }
 
     let mut checked = CheckedGpuTable {
-        fids: Vec::with_capacity(all_gpu_fids.len() * 2),
+        by_fid: vec![u32::MAX; index.fns.len()],
         fns: Vec::with_capacity(all_gpu_fids.len() * 2),
     };
     {
@@ -128,6 +128,10 @@ pub fn compile_all_gpu_shaders_multi(
         let mut local_interner = LocalInterner::new(&index.interner);
 
         // Check all `@gpu` functions (entries and helpers) and transitively discover called POD helpers.
+        let mut queued = vec![false; index.fns.len()];
+        for &fid in &all_gpu_fids {
+            queued[fid.0 as usize] = true;
+        }
         let mut queue: Vec<FnId> = all_gpu_fids;
         let mut q_idx = 0;
         while q_idx < queue.len() {
@@ -171,7 +175,9 @@ pub fn compile_all_gpu_shaders_multi(
             for call in &typed.call_targets {
                 match *call {
                     ResolvedCall::DirectFn(callee) | ResolvedCall::UfcsFn { fid: callee, .. } => {
-                        if !index.fns[callee.0 as usize].is_extern && !queue.contains(&callee) {
+                        let cidx = callee.0 as usize;
+                        if !index.fns[cidx].is_extern && !queued[cidx] {
+                            queued[cidx] = true;
                             queue.push(callee);
                         }
                     }
@@ -179,7 +185,7 @@ pub fn compile_all_gpu_shaders_multi(
                 }
             }
 
-            checked.fids.push(fid);
+            checked.by_fid[fid.0 as usize] = checked.fns.len() as u32;
             checked.fns.push(CheckedGpuFn {
                 fid,
                 ast,
@@ -192,23 +198,26 @@ pub fn compile_all_gpu_shaders_multi(
 
     let mut shaders: Vec<(FnId, CompiledShader)> = Vec::with_capacity(entry_fids.len());
     let mut usage = ShaderUsage::default();
-    let mut visiting_fns = Vec::new();
-    let mut visiting_structs = Vec::new();
+    let mut fn_state = vec![0u32; index.fns.len()];
+    let mut struct_state = vec![0u32; index.types.len()];
+    let mut slice_seen = vec![0u32; index.types.len()];
+    let mut stamp = 0u32;
     #[cfg(not(target_vendor = "apple"))]
     let mut spv_scratch = crate::gpu_spirv::SpvScratch::default();
 
     for &fid in &entry_fids {
         let stage = index.fns[fid.0 as usize].gpu_stage.unwrap();
         usage.clear();
-        visiting_fns.clear();
-        visiting_structs.clear();
+        stamp += 2;
         collect_fn_usage(
             index,
             &checked,
             fid,
             true,
-            &mut visiting_fns,
-            &mut visiting_structs,
+            stamp,
+            &mut fn_state,
+            &mut struct_state,
+            &mut slice_seen,
             &mut usage,
             diags,
         );
@@ -314,7 +323,9 @@ fn collect_type_deps(
     index: &ProgramIndex,
     typed: Option<&TypedBody>,
     tid: TypeId,
-    visiting_structs: &mut Vec<TypeId>,
+    stamp: u32,
+    struct_state: &mut Vec<u32>,
+    slice_seen: &mut Vec<u32>,
     usage: &mut ShaderUsage,
 ) {
     if tid.0 < 16 {
@@ -326,29 +337,42 @@ fn collect_type_deps(
     };
     match &meta.kind {
         TypeKind::Struct(sm) => {
-            if is_simd_vec(sm) || usage.structs.contains(&tid) || visiting_structs.contains(&tid) {
+            if is_simd_vec(sm) {
                 return;
             }
-            visiting_structs.push(tid);
+            let idx = tid.0 as usize;
+            if idx >= struct_state.len() {
+                struct_state.resize(idx + 1, 0);
+            }
+            if struct_state[idx] >= stamp {
+                return;
+            }
+            struct_state[idx] = stamp;
             for f in &sm.fields {
-                collect_type_deps(index, typed, f.ty, visiting_structs, usage);
+                collect_type_deps(index, typed, f.ty, stamp, struct_state, slice_seen, usage);
             }
-            visiting_structs.pop();
-            if !usage.structs.contains(&tid) {
-                usage.structs.push(tid);
-            }
+            struct_state[idx] = stamp + 1;
+            usage.structs.push(tid);
         }
         TypeKind::GpuPtr { elem, .. } => {
-            collect_type_deps(index, typed, *elem, visiting_structs, usage);
+            collect_type_deps(index, typed, *elem, stamp, struct_state, slice_seen, usage);
         }
         TypeKind::GpuSlice { elem, is_rw } => {
-            collect_type_deps(index, typed, *elem, visiting_structs, usage);
-            if !usage.slices.contains(&(*elem, *is_rw)) {
+            collect_type_deps(index, typed, *elem, stamp, struct_state, slice_seen, usage);
+            let idx = elem.0 as usize;
+            if idx >= slice_seen.len() {
+                slice_seen.resize(idx + 1, 0);
+            }
+            let cur = slice_seen[idx];
+            let bit = if *is_rw { 2u32 } else { 1u32 };
+            let prev_bits = if cur >> 2 == stamp >> 1 { cur & 3 } else { 0 };
+            if (prev_bits & bit) == 0 {
+                slice_seen[idx] = ((stamp >> 1) << 2) | prev_bits | bit;
                 usage.slices.push((*elem, *is_rw));
             }
         }
         TypeKind::Array { elem, .. } => {
-            collect_type_deps(index, typed, *elem, visiting_structs, usage);
+            collect_type_deps(index, typed, *elem, stamp, struct_state, slice_seen, usage);
         }
         _ => {}
     }
@@ -359,13 +383,16 @@ fn collect_fn_usage(
     checked: &CheckedGpuTable,
     fid: FnId,
     is_entry: bool,
-    visiting_fns: &mut Vec<FnId>,
-    visiting_structs: &mut Vec<TypeId>,
+    stamp: u32,
+    fn_state: &mut [u32],
+    struct_state: &mut Vec<u32>,
+    slice_seen: &mut Vec<u32>,
     usage: &mut ShaderUsage,
     diags: &mut DiagBag,
 ) {
-    let sig = &index.fns[fid.0 as usize];
-    if visiting_fns.contains(&fid) {
+    let fidx = fid.0 as usize;
+    let sig = &index.fns[fidx];
+    if fn_state[fidx] == stamp {
         diags.error(
             sig.header_span,
             "gpu.restrictions",
@@ -373,17 +400,28 @@ fn collect_fn_usage(
         );
         return;
     }
-    visiting_fns.push(fid);
+    if fn_state[fidx] == stamp + 1 {
+        return;
+    }
+    fn_state[fidx] = stamp;
 
     for p in &sig.params {
-        collect_type_deps(index, None, p.ty, visiting_structs, usage);
+        collect_type_deps(index, None, p.ty, stamp, struct_state, slice_seen, usage);
     }
-    collect_type_deps(index, None, sig.ret_ty, visiting_structs, usage);
+    collect_type_deps(index, None, sig.ret_ty, stamp, struct_state, slice_seen, usage);
 
     if let Some(cf) = checked.get(fid) {
         for &ty in &cf.typed.expr_types {
             if ty != TypeId::ERROR && ty != TypeId::VOID {
-                collect_type_deps(index, Some(&cf.typed), ty, visiting_structs, usage);
+                collect_type_deps(
+                    index,
+                    Some(&cf.typed),
+                    ty,
+                    stamp,
+                    struct_state,
+                    slice_seen,
+                    usage,
+                );
             }
         }
 
@@ -409,14 +447,16 @@ fn collect_fn_usage(
                     usage.uses_atomic_cas = true;
                 }
                 ResolvedCall::DirectFn(callee) | ResolvedCall::UfcsFn { fid: callee, .. } => {
-                    if !usage.helpers.contains(&callee) {
+                    if fn_state[callee.0 as usize] != stamp + 1 {
                         collect_fn_usage(
                             index,
                             checked,
                             callee,
                             false,
-                            visiting_fns,
-                            visiting_structs,
+                            stamp,
+                            fn_state,
+                            struct_state,
+                            slice_seen,
                             usage,
                             diags,
                         );
@@ -427,19 +467,10 @@ fn collect_fn_usage(
         }
     }
 
-    visiting_fns.pop();
-    if !is_entry && !usage.helpers.contains(&fid) {
+    fn_state[fidx] = stamp + 1;
+    if !is_entry {
         usage.helpers.push(fid);
     }
-}
-
-fn fields_are_offset_sorted(fields: &[StructFieldMeta]) -> bool {
-    for i in 1..fields.len() {
-        if fields[i - 1].offset > fields[i].offset {
-            return false;
-        }
-    }
-    true
 }
 
 fn sort_field_indices_by_offset(fields: &[StructFieldMeta], order: &mut [usize]) {
@@ -460,6 +491,16 @@ fn sort_field_indices_by_offset(fields: &[StructFieldMeta], order: &mut [usize])
     }
 }
 
+#[inline]
+fn fields_are_offset_sorted(fields: &[StructFieldMeta]) -> bool {
+    for i in 1..fields.len() {
+        if fields[i - 1].offset > fields[i].offset {
+            return false;
+        }
+    }
+    true
+}
+
 fn emit_struct_def(
     out: &mut String,
     index: &ProgramIndex,
@@ -470,15 +511,15 @@ fn emit_struct_def(
 ) {
     let _ = writeln!(out, "struct _neo_s_{} {{", stid.0);
     let mut stack_order = [0usize; 32];
-    let mut heap_order;
+    let mut heap_order = Vec::new();
     let sorted = fields_are_offset_sorted(fields);
-    let order: &[usize] = if sorted {
+    let order_slice: &[usize] = if sorted {
         &[]
-    } else if fields.len() <= stack_order.len() {
+    } else if fields.len() <= 32 {
         sort_field_indices_by_offset(fields, &mut stack_order[..fields.len()]);
         &stack_order[..fields.len()]
     } else {
-        heap_order = vec![0usize; fields.len()];
+        heap_order.resize(fields.len(), 0);
         sort_field_indices_by_offset(fields, &mut heap_order);
         &heap_order
     };
@@ -487,7 +528,7 @@ fn emit_struct_def(
     let mut pad_idx = 0u32;
     let mut marked_pos = false;
     for i in 0..fields.len() {
-        let f = if sorted { &fields[i] } else { &fields[order[i]] };
+        let f = &fields[if sorted { i } else { order_slice[i] }];
         if !is_stage_io && f.offset > cursor {
             let gap = f.offset - cursor;
             let _ = writeln!(out, "    uchar _pad{pad_idx}[{gap}];");
@@ -563,6 +604,13 @@ fn emit_entry_msl(
                  ulong id = table[slot];\n\
                  return (*(thread const _noapi_box<T>*)&id).t;\n\
              }\n\n",
+        );
+    }
+
+    if index.profile == CompileProfile::Sandbox && !usage.slices.is_empty() {
+        out.push_str(
+            "template<typename R, typename S>\n\
+             inline R _neo_slice_get(S s, ulong idx) { if (idx < s.len) return s.ptr[idx]; return R{}; }\n\n",
         );
     }
 
@@ -903,16 +951,17 @@ impl<'a> BodyEmitter<'a> {
                 self.write_indent();
                 self.out.push_str("}\n");
             }
-            StmtKind::LoopFor {
-                var,
-                iter,
-                filter,
-                body,
-                ..
-            } => {
-                if let ExprKind::Binary(BinOp::Range, lo, hi) = self.cf.ast.expr(*iter).kind {
+            StmtKind::LoopFor(fl_idx) => {
+                let crate::ast::ForLoopData {
+                    var,
+                    iter,
+                    filter,
+                    body,
+                    ..
+                } = self.cf.ast.for_loops[*fl_idx as usize];
+                if let ExprKind::Binary(BinOp::Range, lo, hi) = self.cf.ast.expr(iter).kind {
                     let vty = self.cf.typed.expr_types[lo.0 as usize];
-                    let vname = self.cf.locals.resolve(&self.index.interner, *var);
+                    let vname = self.cf.locals.resolve(&self.index.interner, var);
                     self.write_indent();
                     self.out.push_str("for (");
                     self.write_ty(vty);
@@ -925,10 +974,10 @@ impl<'a> BodyEmitter<'a> {
                     if let Some(flt) = filter {
                         self.write_indent();
                         self.out.push_str("if (!(");
-                        self.emit_expr(*flt);
+                        self.emit_expr(flt);
                         self.out.push_str(")) continue;\n");
                     }
-                    self.emit_stmts(*body);
+                    self.emit_stmts(body);
                     self.indent -= 1;
                     self.write_indent();
                     self.out.push_str("}\n");
@@ -965,6 +1014,15 @@ impl<'a> BodyEmitter<'a> {
         let expr = &self.cf.ast.expr(eid).kind;
         match expr {
             ExprKind::Int(v) => {
+                let _ = write!(self.out, "{v}");
+                if ety == TypeId::U32 {
+                    self.out.push('u');
+                } else if ety == TypeId::U64 {
+                    self.out.push_str("ul");
+                }
+            }
+            ExprKind::IntWide(idx) => {
+                let v = self.cf.ast.wide_ints[*idx as usize];
                 let _ = write!(self.out, "{v}");
                 if ety == TypeId::U32 {
                     self.out.push('u');
@@ -1078,17 +1136,13 @@ impl<'a> BodyEmitter<'a> {
                 let bty = self.cf.typed.expr_types[base.0 as usize];
                 if matches!(self.tmeta(bty).kind, TypeKind::GpuSlice { .. }) {
                     if self.index.profile == CompileProfile::Sandbox {
-                        self.out.push_str("((");
-                        self.emit_expr(*idx);
-                        self.out.push_str(") < (");
-                        self.emit_expr(*base);
-                        self.out.push_str(").len ? (");
-                        self.emit_expr(*base);
-                        self.out.push_str(").ptr[");
-                        self.emit_expr(*idx);
-                        self.out.push_str("] : ");
+                        self.out.push_str("_neo_slice_get<");
                         self.write_ty(ety);
-                        self.out.push_str("{})");
+                        self.out.push_str(">(");
+                        self.emit_expr(*base);
+                        self.out.push_str(", static_cast<ulong>(");
+                        self.emit_expr(*idx);
+                        self.out.push_str("))");
                     } else {
                         self.emit_expr(*base);
                         self.out.push_str(".ptr[");
@@ -1348,8 +1402,9 @@ impl<'a> BodyEmitter<'a> {
                         }
                     } else if sm.fields.len() <= 32 {
                         let mut order = [0usize; 32];
-                        sort_field_indices_by_offset(&sm.fields, &mut order[..sm.fields.len()]);
-                        for (out_i, &decl_i) in order[..sm.fields.len()].iter().enumerate() {
+                        let ord = &mut order[..sm.fields.len()];
+                        sort_field_indices_by_offset(&sm.fields, ord);
+                        for (out_i, &decl_i) in ord.iter().enumerate() {
                             self.emit_struct_init_field(
                                 out_i,
                                 decl_i,
@@ -1361,7 +1416,7 @@ impl<'a> BodyEmitter<'a> {
                     } else {
                         let mut order = vec![0usize; sm.fields.len()];
                         sort_field_indices_by_offset(&sm.fields, &mut order);
-                        for (out_i, decl_i) in order.into_iter().enumerate() {
+                        for (out_i, &decl_i) in order.iter().enumerate() {
                             self.emit_struct_init_field(
                                 out_i,
                                 decl_i,

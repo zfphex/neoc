@@ -71,12 +71,18 @@ pub struct SourceFile {
 impl SourceFile {
     pub fn new(id: FileId, name: impl Into<String>, text: impl Into<String>) -> Self {
         let text = text.into();
-        let mut line_starts = Vec::with_capacity(text.len() / 32 + 1);
+        let bytes = text.as_bytes();
+        let len = bytes.len();
+        let mut line_starts = Vec::with_capacity(len / 32 + 1);
         line_starts.push(0);
-        for (i, b) in text.bytes().enumerate() {
-            if b == b'\n' {
-                line_starts.push((i + 1) as u32);
+        let mut pos = 0;
+        while pos < len {
+            let nl = crate::lexer::find_newline(bytes, pos);
+            if nl >= len {
+                break;
             }
+            line_starts.push((nl + 1) as u32);
+            pos = nl + 1;
         }
         Self {
             id,
@@ -192,7 +198,8 @@ impl SymId {
 #[derive(Debug)]
 pub struct Interner {
     buf: String,
-    entries: Vec<(u32, u32)>,
+    /// `(start, len, hash)`
+    entries: Vec<(u32, u32, u32)>,
     /// Open-addressed table storing `SymId.0 + 1` (`0` = empty).
     table: Vec<u32>,
 }
@@ -219,24 +226,33 @@ impl Interner {
 
     pub fn intern(&mut self, s: &str) -> SymId {
         if (self.entries.len() + 1) * 10 >= self.table.len() * 7 {
-            self.grow();
+            self.grow_to((self.table.len() * 2).max(32));
         }
         let hash = fx_hash_bytes(s.as_bytes());
+        self.intern_with_hash(s, hash)
+    }
+
+    #[inline]
+    fn intern_with_hash(&mut self, s: &str, hash: u32) -> SymId {
         let mask = self.table.len() - 1;
         let mut slot = (hash as usize) & mask;
+        let sb = s.as_bytes();
         loop {
             let cell = self.table[slot];
             if cell == 0 {
                 let id = SymId(self.entries.len() as u32);
                 let start = self.buf.len() as u32;
                 self.buf.push_str(s);
-                self.entries.push((start, s.len() as u32));
+                self.entries.push((start, sb.len() as u32, hash));
                 self.table[slot] = id.0 + 1;
                 return id;
             }
-            let existing = SymId(cell - 1);
-            if self.resolve(existing) == s {
-                return existing;
+            let (start, len, eh) = self.entries[(cell - 1) as usize];
+            if eh == hash
+                && (len as usize) == sb.len()
+                && &self.buf.as_bytes()[start as usize..(start + len) as usize] == sb
+            {
+                return SymId(cell - 1);
             }
             slot = (slot + 1) & mask;
         }
@@ -246,14 +262,19 @@ impl Interner {
         let hash = fx_hash_bytes(s.as_bytes());
         let mask = self.table.len() - 1;
         let mut slot = (hash as usize) & mask;
+        let sb = s.as_bytes();
+        let buf_b = self.buf.as_bytes();
         loop {
             let cell = self.table[slot];
             if cell == 0 {
                 return None;
             }
-            let existing = SymId(cell - 1);
-            if self.resolve(existing) == s {
-                return Some(existing);
+            let (start, len, eh) = self.entries[(cell - 1) as usize];
+            if eh == hash
+                && (len as usize) == sb.len()
+                && &buf_b[start as usize..(start + len) as usize] == sb
+            {
+                return Some(SymId(cell - 1));
             }
             slot = (slot + 1) & mask;
         }
@@ -261,7 +282,7 @@ impl Interner {
 
     #[inline]
     pub fn resolve(&self, id: SymId) -> &str {
-        let (start, len) = self.entries[id.0 as usize];
+        let (start, len, _) = self.entries[id.0 as usize];
         &self.buf[start as usize..(start + len) as usize]
     }
 
@@ -275,13 +296,11 @@ impl Interner {
         self.entries.is_empty()
     }
 
-    fn grow(&mut self) {
-        let new_len = (self.table.len() * 2).max(32);
+    fn grow_to(&mut self, new_len: usize) {
         let mask = new_len - 1;
         let mut new_table = vec![0u32; new_len];
-        for (idx, &(start, len)) in self.entries.iter().enumerate() {
-            let bytes = &self.buf.as_bytes()[start as usize..(start + len) as usize];
-            let mut slot = (fx_hash_bytes(bytes) as usize) & mask;
+        for (idx, &(_, _, hash)) in self.entries.iter().enumerate() {
+            let mut slot = (hash as usize) & mask;
             while new_table[slot] != 0 {
                 slot = (slot + 1) & mask;
             }
@@ -293,10 +312,22 @@ impl Interner {
     /// Merges all symbols from `other` into `self`, returning a dense remap table
     /// where `remap[other_sym.0] = merged_sym`.
     pub fn merge_from(&mut self, other: &Interner) -> Vec<SymId> {
-        let mut remap = Vec::with_capacity(other.len());
-        for i in 0..other.len() {
-            let s = other.resolve(SymId(i as u32));
-            remap.push(self.intern(s));
+        if other.entries.is_empty() {
+            return Vec::new();
+        }
+        self.buf.reserve(other.buf.len());
+        self.entries.reserve(other.entries.len());
+        let max_entries = self.entries.len() + other.entries.len();
+        let min_table = ((max_entries + 1).saturating_mul(10) / 7 + 1)
+            .next_power_of_two()
+            .max(32);
+        if self.table.len() < min_table {
+            self.grow_to(min_table);
+        }
+        let mut remap = Vec::with_capacity(other.entries.len());
+        for &(start, len, hash) in &other.entries {
+            let s = &other.buf[start as usize..(start + len) as usize];
+            remap.push(self.intern_with_hash(s, hash));
         }
         remap
     }
@@ -306,9 +337,9 @@ impl Interner {
 ///
 /// Combines:
 /// 1. A per-function L1-hot `mini_table` (64 slots) for repeated local identifiers.
-/// 2. A worker-persistent L1-hot `base_cache` (1024 slots, ~16 KB) that caches BOTH
-///    hits (`Some(SymId)`) AND misses (`None`) from Pass 1's immutable `base` interner
-///    across all functions handled by this worker — eliminating >99% of L3 cache misses!
+/// 2. A worker-persistent L1-hot `base_cache` (1024 slots, 12 KB; allocated only when
+///    `base.len() > 512`) that caches BOTH hits (`Some(SymId)`) AND misses (`None`)
+///    from Pass 1's immutable `base` interner across all functions handled by this worker.
 pub struct LocalInterner<'a> {
     base: &'a Interner,
     base_len: u32,
@@ -322,12 +353,20 @@ pub struct LocalInterner<'a> {
     next_local: u32,
     /// Worker-persistent cache of `base.lookup(s)` results (`0` = empty, `u32::MAX` = None, `id + 1` = Some(id)).
     base_cache_buf: String,
-    base_cache: Box<[(u32, u16, u32); 4096]>,
+    base_cache: Option<Box<[(u32, u16, u32); 1024]>>,
 }
 
 impl<'a> LocalInterner<'a> {
     pub fn new(base: &'a Interner) -> Self {
         let base_len = base.len() as u32;
+        let (base_cache_buf, base_cache) = if base.len() > 512 {
+            (
+                String::with_capacity(16 * 1024),
+                Some(Box::new([(0, 0, 0); 1024])),
+            )
+        } else {
+            (String::new(), None)
+        };
         Self {
             base,
             base_len,
@@ -336,8 +375,8 @@ impl<'a> LocalInterner<'a> {
             local_entries: Vec::with_capacity(32),
             mini_table: [0; 64],
             next_local: base_len,
-            base_cache_buf: String::with_capacity(32 * 1024),
-            base_cache: Box::new([(0, 0, 0); 4096]),
+            base_cache_buf,
+            base_cache,
         }
     }
 
@@ -349,19 +388,24 @@ impl<'a> LocalInterner<'a> {
         self.mini_table = [0; 64];
         self.next_local = self.base_len;
         // Keep `base_cache` warm across functions! Reset only if its backing buffer grew huge.
-        if self.base_cache_buf.len() > 128 * 1024 {
+        if self.base_cache_buf.len() > 64 * 1024 {
             self.base_cache_buf.clear();
-            self.base_cache.fill((0, 0, 0));
+            if let Some(cache) = &mut self.base_cache {
+                cache.fill((0, 0, 0));
+            }
         }
     }
 
     #[inline]
     fn lookup_base_cached(&mut self, s: &str, h: usize) -> Option<SymId> {
+        let Some(cache) = &mut self.base_cache else {
+            return self.base.lookup(s);
+        };
         let sb = s.as_bytes();
         let slen = sb.len();
         if slen <= u16::MAX as usize {
-            let slot = h & 4095;
-            let (cs, cl, ctag) = self.base_cache[slot];
+            let slot = h & 1023;
+            let (cs, cl, ctag) = cache[slot];
             if ctag != 0 && (cl as usize) == slen {
                 let cbytes = &self.base_cache_buf.as_bytes()[cs as usize..(cs as usize) + slen];
                 if cbytes == sb {
@@ -379,7 +423,7 @@ impl<'a> LocalInterner<'a> {
                 Some(id) => id.0 + 1,
                 None => u32::MAX,
             };
-            self.base_cache[slot] = (new_start, slen as u16, tag);
+            cache[slot] = (new_start, slen as u16, tag);
             return res;
         }
         self.base.lookup(s)
@@ -477,8 +521,13 @@ impl<'a> LocalInterner<'a> {
         }
     }
 
+    #[inline]
+    pub fn local_slice(&self) -> (&str, &[(u32, u32)], u32) {
+        (&self.buf, &self.local_entries, self.base_len)
+    }
+
     /// Snapshots only the local-only symbols into a compact, lifetime-free table
-    /// so the 16 KB `LocalInterner` cache can be cleared and reused across functions.
+    /// so the `LocalInterner` cache can be cleared and reused across functions.
     pub fn snapshot_locals(&self) -> LocalSymSnapshot {
         let total_bytes: usize = self.local_entries.iter().map(|&(_, len)| len as usize).sum();
         let mut buf = String::with_capacity(total_bytes);
@@ -548,10 +597,11 @@ impl SymInterner for LocalInterner<'_> {
 }
 
 #[inline]
-fn fx_hash_bytes(bytes: &[u8]) -> u64 {
+fn fx_hash_bytes(bytes: &[u8]) -> u32 {
     let mut h = FxHasher::default();
     h.write(bytes);
-    h.finish()
+    let v = h.finish();
+    (v ^ (v >> 32)) as u32
 }
 
 // ---------------------------------------------------------------------------

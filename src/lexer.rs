@@ -235,18 +235,23 @@ impl TokKind {
     }
 }
 
-/// Compact 12-byte token record in a single contiguous vector (1 push, 1 cache line).
+/// Compact 8-byte token record in a single contiguous vector (8 tokens per 64B cache line).
 #[derive(Clone, Copy, Debug)]
 pub struct Tok {
     pub start: u32,
-    pub end: u32,
+    len_lo: u16,
+    len_hi: u8,
     pub kind: TokKind,
 }
+
+const _: () = assert!(std::mem::size_of::<Tok>() == 8);
+const TOK_LONG_LEN: u32 = 0x00FF_FFFF;
 
 /// Contiguous token stream reusable inside `WorkerScratch`.
 #[derive(Debug, Default)]
 pub struct Tokens {
     pub items: Vec<Tok>,
+    long_ends: Vec<(u32, u32)>,
     indent_stack: Vec<u16>,
 }
 
@@ -258,6 +263,7 @@ impl Tokens {
     pub fn with_capacity(cap: usize) -> Self {
         Self {
             items: Vec::with_capacity(cap),
+            long_ends: Vec::new(),
             indent_stack: Vec::with_capacity(32),
         }
     }
@@ -265,6 +271,7 @@ impl Tokens {
     #[inline]
     pub fn clear(&mut self) {
         self.items.clear();
+        self.long_ends.clear();
     }
 
     #[inline]
@@ -279,7 +286,24 @@ impl Tokens {
 
     #[inline]
     pub fn push(&mut self, kind: TokKind, start: u32, end: u32) {
-        self.items.push(Tok { start, end, kind });
+        let len = end.saturating_sub(start);
+        if len < TOK_LONG_LEN {
+            self.items.push(Tok {
+                start,
+                len_lo: len as u16,
+                len_hi: (len >> 16) as u8,
+                kind,
+            });
+        } else {
+            let idx = self.items.len() as u32;
+            self.long_ends.push((idx, end));
+            self.items.push(Tok {
+                start,
+                len_lo: 0xFFFF,
+                len_hi: 0xFF,
+                kind,
+            });
+        }
     }
 
     #[inline]
@@ -299,13 +323,30 @@ impl Tokens {
 
     #[inline]
     pub fn end(&self, idx: usize) -> u32 {
-        self.items[idx].end
+        let t = self.items[idx];
+        let len = (t.len_lo as u32) | ((t.len_hi as u32) << 16);
+        if len < TOK_LONG_LEN {
+            t.start + len
+        } else {
+            self.long_end_slow(idx as u32)
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn long_end_slow(&self, idx: u32) -> u32 {
+        for &(i, end) in &self.long_ends {
+            if i == idx {
+                return end;
+            }
+        }
+        0
     }
 
     #[inline]
     pub fn span(&self, idx: usize, file: FileId) -> Span {
         let t = self.items[idx];
-        Span::new(file, t.start, t.end)
+        Span::new(file, t.start, self.end(idx))
     }
 
     #[inline]
@@ -409,12 +450,8 @@ pub fn lex_slice(
                 continue;
             }
             if bytes[i] == b'#' {
-                while i < end && bytes[i] != b'\n' {
-                    i += 1;
-                }
-                if i < end {
-                    i += 1;
-                }
+                let nl = find_newline(&bytes[..end], i + 1);
+                i = if nl < end { nl + 1 } else { end };
                 continue;
             }
 
@@ -472,9 +509,7 @@ pub fn lex_slice(
                 i += 1;
             }
             b'#' => {
-                while i < end && bytes[i] != b'\n' {
-                    i += 1;
-                }
+                i = find_newline(&bytes[..end], i + 1);
             }
             b'\n' | b'\r' => {
                 let start = i as u32;
@@ -1071,12 +1106,31 @@ fn parse_int_literal_slow(bytes: &[u8]) -> Result<i128, &'static str> {
 
 /// Parses a Neolang float literal token slice (stripping `_`) into `f64`.
 pub fn parse_float_literal(text: &str) -> Result<f64, &'static str> {
-    if !text.as_bytes().contains(&b'_') {
-        text.parse::<f64>().map_err(|_| "invalid float literal")
-    } else {
-        let clean: String = text.chars().filter(|&c| c != '_').collect();
-        clean.parse::<f64>().map_err(|_| "invalid float literal")
+    let bytes = text.as_bytes();
+    if !bytes.contains(&b'_') {
+        return text.parse::<f64>().map_err(|_| "invalid float literal");
     }
+    if bytes.len() <= 64 {
+        let mut buf = [0u8; 64];
+        let mut n = 0usize;
+        for &b in bytes {
+            if b != b'_' {
+                buf[n] = b;
+                n += 1;
+            }
+        }
+        if let Ok(s) = std::str::from_utf8(&buf[..n]) {
+            return s.parse::<f64>().map_err(|_| "invalid float literal");
+        }
+        return Err("invalid float literal");
+    }
+    let mut clean = String::with_capacity(bytes.len());
+    for c in text.chars() {
+        if c != '_' {
+            clean.push(c);
+        }
+    }
+    clean.parse::<f64>().map_err(|_| "invalid float literal")
 }
 
 #[inline]
@@ -1525,11 +1579,9 @@ mod tests {
         let mut diags = DiagBag::new();
         lex_slice(src, 0, src.len() as u32, FileId(0), 0, &mut toks, &mut diags);
         assert!(!diags.has_errors(), "unexpected diags: {diags:?}");
-        let strs: Vec<String> = toks
-            .items
-            .iter()
-            .filter(|t| t.kind == TokKind::StrLit)
-            .map(|t| unescape_string_literal(&src[t.start as usize..t.end as usize]))
+        let strs: Vec<String> = (0..toks.len())
+            .filter(|&i| toks.kind(i) == TokKind::StrLit)
+            .map(|i| unescape_string_literal(&src[toks.start(i) as usize..toks.end(i) as usize]))
             .collect();
         assert_eq!(
             strs,

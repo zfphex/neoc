@@ -137,32 +137,6 @@ macro_rules! gpu_addr {
     };
 }
 
-/// Compiler-known runtime static data symbols addressed via `Op::RuntimeDataAddr`.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum RuntimeData {}
-
-impl RuntimeData {
-    pub const ALL: &'static [Self] = &[];
-
-    /// Returns the raw address of the static symbol for JIT emission.
-    pub fn addr(self) -> usize {
-        match self {}
-    }
-
-    /// Canonical C-ABI symbol name exported by `libneort` / `libneoc` for AOT linking.
-    pub const fn symbol_name(self) -> &'static str {
-        match self {}
-    }
-
-    pub fn from_u16(raw: u16) -> Option<Self> {
-        Self::ALL.get(raw as usize).copied()
-    }
-
-    pub fn from_symbol_name(name: &str) -> Option<Self> {
-        Self::ALL.iter().copied().find(|&d| d.symbol_name() == name)
-    }
-}
-
 define_runtime_fns! {
     // Vec[T]
     VecNew              => rt_vec_new,
@@ -455,9 +429,6 @@ pub fn resolve_extern_symbol(name: &str) -> Option<usize> {
     }
     if let Some(rt) = RuntimeFn::from_symbol_name(name) {
         return Some(rt.addr());
-    }
-    if let Some(rd) = RuntimeData::from_symbol_name(name) {
-        return Some(rd.addr());
     }
     #[cfg(unix)]
     {

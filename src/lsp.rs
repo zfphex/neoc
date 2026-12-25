@@ -114,20 +114,27 @@ const MOD_CONTROL_FLOW: u32 = 1 << 2;
 pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
     let stripped = uri.strip_prefix("file://")?;
     let stripped = stripped.split(['?', '#']).next().unwrap_or(stripped);
-    let mut decoded = String::with_capacity(stripped.len());
-    let mut chars = stripped.chars();
-    while let Some(c) = chars.next() {
-        if c == '%' {
-            let h1 = chars.next()?;
-            let h2 = chars.next()?;
-            let hex = [h1, h2].iter().collect::<String>();
-            if let Ok(byte) = u8::from_str_radix(&hex, 16) {
-                decoded.push(byte as char);
+    let bytes = stripped.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' {
+            if i + 2 >= bytes.len() {
+                return None;
             }
+            if let (Some(h1), Some(h2)) = (
+                (bytes[i + 1] as char).to_digit(16),
+                (bytes[i + 2] as char).to_digit(16),
+            ) {
+                out.push(((h1 << 4) | h2) as u8);
+            }
+            i += 3;
         } else {
-            decoded.push(c);
+            out.push(bytes[i]);
+            i += 1;
         }
     }
+    let mut decoded = String::from_utf8_lossy(&out).into_owned();
 
     #[cfg(windows)]
     {
@@ -328,18 +335,67 @@ impl IndexedFile {
 // Cached Document Analysis (Pass 1 + Pass 1.5)
 // ---------------------------------------------------------------------------
 
+struct LocalSymTable {
+    base_len: u32,
+    buf: String,
+    entries: Vec<(u32, u32)>,
+}
+
+impl LocalSymTable {
+    fn from_local_interner(li: &LocalInterner<'_>) -> Self {
+        let (src_buf, src_entries, base_len) = li.local_slice();
+        if src_entries.is_empty() {
+            return Self {
+                base_len,
+                buf: String::new(),
+                entries: Vec::new(),
+            };
+        }
+        let mut total = 0usize;
+        for &(_, len) in src_entries {
+            total += len as usize;
+        }
+        let mut buf = String::with_capacity(total);
+        let mut entries = Vec::with_capacity(src_entries.len());
+        for &(start, len) in src_entries {
+            let new_start = buf.len() as u32;
+            buf.push_str(&src_buf[start as usize..(start + len) as usize]);
+            entries.push((new_start, len));
+        }
+        Self {
+            base_len,
+            buf,
+            entries,
+        }
+    }
+
+    #[inline]
+    fn resolve<'a>(&'a self, base: &'a Interner, id: SymId) -> &'a str {
+        if id.0 < self.base_len {
+            base.resolve(id)
+        } else {
+            let lidx = (id.0 - self.base_len) as usize;
+            if let Some(&(start, len)) = self.entries.get(lidx) {
+                &self.buf[start as usize..(start + len) as usize]
+            } else {
+                ""
+            }
+        }
+    }
+}
+
 struct FnAnalysis {
     fid: FnId,
     parsed: ParsedBody,
     has_errors: bool,
     ast: AstArena,
     typed: TypedBody,
-    local_syms: FxHashMap<SymId, String>,
+    local_syms: LocalSymTable,
 }
 
 struct FnSymView<'a> {
     index: &'a ProgramIndex,
-    local_syms: &'a FxHashMap<SymId, String>,
+    local_syms: &'a LocalSymTable,
 }
 
 impl crate::span::SymInterner for FnSymView<'_> {
@@ -347,21 +403,14 @@ impl crate::span::SymInterner for FnSymView<'_> {
         SymId(0)
     }
     fn resolve_sym(&self, id: SymId) -> &str {
-        if (id.0 as usize) < self.index.interner.len() {
-            self.index.interner.resolve(id)
-        } else {
-            self.local_syms.get(&id).map(String::as_str).unwrap_or("")
-        }
+        self.local_syms.resolve(&self.index.interner, id)
     }
 }
 
 impl FnAnalysis {
+    #[inline]
     fn resolve_sym<'a>(&'a self, index: &'a ProgramIndex, sym: SymId) -> &'a str {
-        if (sym.0 as usize) < index.interner.len() {
-            index.interner.resolve(sym)
-        } else {
-            self.local_syms.get(&sym).map(|s| s.as_str()).unwrap_or("")
-        }
+        self.local_syms.resolve(&index.interner, sym)
     }
 }
 
@@ -405,154 +454,24 @@ impl DocAnalysis {
         })
     }
 
-    fn enclosing_fn(&self, offset: u32) -> Option<&FnAnalysis> {
-        self.fn_analyses.iter().find(|fa| {
+    fn enclosing_fn_idx(&self, offset: u32) -> Option<usize> {
+        for (i, fa) in self.fn_analyses.iter().enumerate() {
             let sig = &self.index.fns[fa.fid.0 as usize];
             let start = sig.header_span.start.min(sig.body_span.start);
             let end = sig.body_span.end.max(sig.header_span.end);
-            offset >= start && offset <= end
-        })
+            if offset >= start && offset <= end {
+                return Some(i);
+            }
+            if start > offset {
+                break;
+            }
+        }
+        None
     }
-}
 
-fn collect_local_syms(
-    ast: &AstArena,
-    typed: &TypedBody,
-    base_len: u32,
-    local_interner: &LocalInterner<'_>,
-) -> FxHashMap<SymId, String> {
-    let mut map = FxHashMap::default();
-    let mut record = |sym: SymId| {
-        if sym != SymId::INVALID && sym.0 >= base_len {
-            map.entry(sym)
-                .or_insert_with(|| local_interner.resolve(sym).to_string());
-        }
-    };
-    for l in &typed.locals {
-        record(l.name);
+    fn enclosing_fn(&self, offset: u32) -> Option<&FnAnalysis> {
+        self.enclosing_fn_idx(offset).map(|i| &self.fn_analyses[i])
     }
-    for e in &ast.exprs {
-        match &e.kind {
-            ExprKind::Ident(s) | ExprKind::Field(_, s) => record(*s),
-            _ => {}
-        }
-    }
-    for s in &ast.stmts {
-        match &s.kind {
-            StmtKind::VarDecl { name, .. } => record(*name),
-            StmtKind::LoopFor {
-                var, extra_vars, ..
-            } => {
-                record(*var);
-                for &v in &ast.loop_vars
-                    [extra_vars.start as usize..(extra_vars.start + extra_vars.len) as usize]
-                {
-                    record(v);
-                }
-            }
-            StmtKind::ParLoop { index_var, var, .. } => {
-                if let Some(iv) = index_var {
-                    record(*iv);
-                }
-                record(*var);
-            }
-            StmtKind::With { alias: Some(a), .. } => record(*a),
-            StmtKind::StructDestruct {
-                pkg_alias,
-                struct_name,
-                ..
-            } => {
-                if let Some(pkg) = pkg_alias {
-                    record(*pkg);
-                }
-                record(*struct_name);
-            }
-            _ => {}
-        }
-    }
-    for p in &ast.pats {
-        match &p.kind {
-            PatKind::Ident(s) => record(*s),
-            PatKind::Qualified(a, b) => {
-                record(*a);
-                record(*b);
-            }
-            PatKind::Call(a, b, _) => {
-                record(*a);
-                if let Some(b) = b {
-                    record(*b);
-                }
-            }
-            _ => {}
-        }
-    }
-    for a in &ast.call_args {
-        if let Some(n) = a.name {
-            record(n);
-        }
-    }
-    for mt in &ast.multi_targets {
-        record(mt.name);
-    }
-    for st in &ast.struct_targets {
-        record(st.field);
-        if !st.is_wildcard {
-            record(st.binding);
-        }
-    }
-    for r in &ast.reductions {
-        record(r.var);
-    }
-    for sp in &ast.set_params {
-        match sp {
-            SetParam::Field { name, .. } => record(*name),
-            SetParam::Spread {
-                struct_name, alias, ..
-            } => {
-                record(*struct_name);
-                if let Some(a) = alias {
-                    record(*a);
-                }
-            }
-        }
-    }
-    fn walk_tr(tr: &TypeRef, record: &mut impl FnMut(SymId)) {
-        match &tr.kind {
-            TypeRefKind::Named(s) => record(*s),
-            TypeRefKind::Qualified(_, s) => record(*s),
-            TypeRefKind::ConstInt(_) => {}
-            TypeRefKind::Generic(s, args) => {
-                record(*s);
-                for a in args {
-                    walk_tr(a, record);
-                }
-            }
-            TypeRefKind::Slice(i) | TypeRefKind::MutSlice(i) => walk_tr(i, record),
-            TypeRefKind::Array(i, len) => {
-                walk_tr(i, record);
-                if let ArrayLen::Const(s) = len {
-                    record(*s);
-                }
-            }
-            TypeRefKind::Tuple(ts) => {
-                for t in ts {
-                    walk_tr(t, record);
-                }
-            }
-            TypeRefKind::FnPtr { params, ret, .. } => {
-                for (_, p) in params {
-                    walk_tr(p, record);
-                }
-                if let Some(r) = ret {
-                    walk_tr(r, record);
-                }
-            }
-        }
-    }
-    for tr in &ast.type_refs {
-        walk_tr(tr, &mut record);
-    }
-    map
 }
 
 fn find_use_files(
@@ -651,12 +570,35 @@ fn source_has_main(src: &str) -> bool {
     })
 }
 
+fn read_source_path(
+    path: &Path,
+    open_docs: &FxHashMap<String, String>,
+    std_cache: &mut Option<&mut FxHashMap<PathBuf, String>>,
+) -> Option<(String, String)> {
+    let file_uri = path_to_uri(path);
+    if let Some(buf) = open_docs.get(&file_uri) {
+        return Some((file_uri, buf.clone()));
+    }
+    if file_uri.contains("/std/") {
+        if let Some(cache) = std_cache.as_deref_mut() {
+            if let Some(cached) = cache.get(path) {
+                return Some((file_uri, cached.clone()));
+            }
+            let content = std::fs::read_to_string(path).ok()?;
+            cache.insert(path.to_path_buf(), content.clone());
+            return Some((file_uri, content));
+        }
+    }
+    std::fs::read_to_string(path).ok().map(|s| (file_uri, s))
+}
+
 fn analyze_document(
     uri: &str,
     text: &str,
     open_docs: &FxHashMap<String, String>,
     workspace_root: Option<&Path>,
     workspace_idents: Option<&mut WorkspaceIdentCache>,
+    mut std_cache: Option<&mut FxHashMap<PathBuf, String>>,
     opts: CompileOptions,
     body_filter: Option<&str>,
 ) -> DocAnalysis {
@@ -671,14 +613,6 @@ fn analyze_document(
         let canon = p.canonicalize().unwrap_or_else(|_| p.clone());
         visited_paths.insert(canon);
     }
-
-    let read_path = |path: &Path| -> Option<(String, String)> {
-        let file_uri = path_to_uri(path);
-        if let Some(buf) = open_docs.get(&file_uri) {
-            return Some((file_uri, buf.clone()));
-        }
-        std::fs::read_to_string(path).ok().map(|s| (file_uri, s))
-    };
 
     // Only auto-include sibling `.neo` files when `doc_dir` looks like a single
     // multi-file package (at most one file defines `fn main`), rather than a folder
@@ -699,7 +633,7 @@ fn analyze_document(
                 if visited_paths.contains(&canon) {
                     continue;
                 }
-                if let Some((_, content)) = read_path(&p) {
+                if let Some((_, content)) = read_source_path(&p, open_docs, &mut std_cache) {
                     if source_has_main(&content) {
                         main_count += 1;
                         if main_count > 1 {
@@ -763,7 +697,7 @@ fn analyze_document(
     while idx < extra_paths.len() {
         let path = extra_paths[idx].clone();
         idx += 1;
-        let Some((file_uri, content)) = read_path(&path) else {
+        let Some((file_uri, content)) = read_source_path(&path, open_docs, &mut std_cache) else {
             continue;
         };
         if !combined_src.ends_with('\n') {
@@ -863,7 +797,7 @@ fn analyze_document(
     let mut toks = Tokens::new();
     let mut p_scratch = ParserScratch::default();
     let mut s_scratch = SemaScratch::default();
-    let base_len = index.interner.len() as u32;
+    let mut local_interner = LocalInterner::new(&index.interner);
 
     let mut inline_irs: Vec<Option<IrFunc>> = Vec::new();
     let mut inspect_scratch: Option<InspectScratch> = None;
@@ -886,7 +820,7 @@ fn analyze_document(
         let fid = FnId(fi as u32);
         let mut ast = AstArena::new();
         let mut typed = TypedBody::new();
-        let mut local_interner = LocalInterner::new(&index.interner);
+        local_interner.clear();
         let mut fn_diags = DiagBag::new();
 
         let parsed = parse_body_with_scratch(
@@ -928,7 +862,10 @@ fn analyze_document(
         {
             let mut c_opts = opts;
             c_opts.aot = true;
-            let sc = inspect_scratch.get_or_insert_with(InspectScratch::default);
+            let sc = match &mut inspect_scratch {
+                Some(sc) => sc,
+                None => inspect_scratch.insert(InspectScratch::default()),
+            };
             check_typed_fn_contracts(
                 &combined_src,
                 &index,
@@ -944,7 +881,7 @@ fn analyze_document(
             );
         }
 
-        let local_syms = collect_local_syms(&ast, &typed, base_len, &local_interner);
+        let local_syms = LocalSymTable::from_local_interner(&local_interner);
         fn_analyses.push(FnAnalysis {
             fid,
             parsed,
@@ -954,6 +891,11 @@ fn analyze_document(
             local_syms,
         });
     }
+    drop(local_interner);
+    fn_analyses.sort_unstable_by_key(|fa| {
+        let sig = &index.fns[fa.fid.0 as usize];
+        sig.header_span.start.min(sig.body_span.start)
+    });
     if body_filter.is_none()
         && !diags.has_errors()
         && !index.is_std_file(FileId(0))
@@ -1261,93 +1203,158 @@ fn format_type_hover(index: &ProgramIndex, tid: TypeId) -> String {
     }
 }
 
-fn builtin_hover(name: &str) -> Option<&'static str> {
-    let doc = match name {
-        "print" => "```neolang\nfn print(args...)\n```\n*(builtin)* Formats and prints arguments to stdout followed by a newline.",
-        "write" => "```neolang\nfn write(args...)\n```\n*(builtin)* Formats and writes arguments to stdout without a trailing newline.",
-        "format" => "```neolang\nfn format(template: str, args...) -> String\n```\n*(builtin)* Formats `template` with `args` into a newly allocated owned `String`.",
-        "debug" => "```neolang\nfn debug(val: T) -> T\n```\n*(builtin)* Prints the debug representation of `val` and returns it (also callable via UFCS `x.debug()`).",
-        "assert" => "```neolang\nfn assert(cond: bool, msg...)\n```\n*(builtin)* Traps if `cond` is false, printing comparison values on failure.",
-        "static_assert" => "```neolang\ncomptime fn static_assert(cond: bool, msg?)\n```\n*(builtin)* Fails compilation if `cond` evaluates to false at compile time.",
-        "as_bytes" => "```neolang\nfn as_bytes(val: T) -> [u8]\n```\n*(builtin)* Returns a zero-copy read-only byte slice viewing a POD value.",
-        "select" => "```neolang\nfn select(cond: bool, a: T, b: T) -> T\n```\n*(builtin)* Returns `a` if `cond` is true, otherwise `b`, evaluated inline.",
-        "splat" => "```neolang\nfn splat(val: T) -> [T, N]\n```\n*(builtin)* Creates a fixed-size array with every element set to `val`.",
-        "uninit" => "```neolang\nunsafe fn uninit() -> T\n```\n*(builtin)* Allocates uninitialized storage for a `Copy` type without zeroing.",
-        "reinterpret" => "```neolang\nfn reinterpret[T](val) -> T\n```\n*(builtin)* Reinterprets the raw bits of an equal-sized numeric scalar or SIMD value as type `T`.",
-        "simd_movemask" => "```neolang\nfn simd_movemask(v: Simd) -> u32\n```\n*(builtin)* Extracts the sign bit (MSB) of each lane of a `@simd` value into a `u32` bitmask.",
-        "simd_stream_fence" => "```neolang\nfn simd_stream_fence()\n```\n*(builtin)* Emits a store fence for prior `@stream(unfenced)` streaming stores (`sfence` on x86-64, no-op on AArch64).",
-        "ctz" => "```neolang\nfn ctz(x: Int) -> u32\n```\n*(builtin)* Counts trailing zero bits in `x` (returns bit-width for `0`).",
-        "clz" => "```neolang\nfn clz(x: Int) -> u32\n```\n*(builtin)* Counts leading zero bits in `x` (returns bit-width for `0`).",
-        "popcnt" => "```neolang\nfn popcnt(x: Int) -> u32\n```\n*(builtin)* Counts the number of set (`1`) bits in `x`.",
-        "slice_from_raw_parts" => "```neolang\nunsafe fn slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]\n```\n*(builtin)* Creates a read-only slice of `len` elements starting at raw pointer `ptr`.",
-        "slice_from_raw_parts_mut" => "```neolang\nunsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]\n```\n*(builtin)* Creates a mutable slice of `len` elements starting at raw pointer `ptr`.",
-        "String" => "```neolang\nString\n```\n*(builtin)* Owned, growable heap-allocated UTF-8 string (`with_capacity`, `from`, `from_utf8`, `push_str`, `push_fmt`, `as_str`).",
-        "Vec" => "```neolang\nVec[T]\n```\n*(builtin)* Owned, dynamically resizable contiguous array (`push`, `pop`, `insert`, `remove`, `len`, `clear`, `reserve`, `resize`, `as_mut_slice`).",
-        "Map" => "```neolang\nMap[K, V]\n```\n*(builtin)* Owned hash map (`insert`, `get`, `contains`, `remove`, `len`).",
-        "Table" => "```neolang\nTable[T]\n```\n*(builtin)* Owned 64B-aligned SIMD-padded SoA table (`push`, `spawn`, `destroy`, `get`, `set`, `row`, `row_assert`, `clear`, `reserve`, `append`, `count`, `rows`).",
-        "RowId" => "```neolang\nRowId[T]\n```\n*(builtin)* Zero-cost, lexically scoped verified row index into a `Table[T]` for bounds-check-free column access.",
-        "Soa" => "```neolang\nSoa[T, N]\n```\n*(builtin)* Register-resident Structure-of-Arrays block of `N` structs (`Soa[T, N].load(slice)`, `block.store(mut_slice)`).",
-        "Mask" => "```neolang\nMask[N]\n```\n*(builtin)* `N`-lane SIMD predicate mask (`select`, `bits`, `any`, `all`, `count`, `indices`).",
-        "Region" => "```neolang\nRegion(cap_bytes: u64)\n```\n*(builtin)* Linear bump allocator arena with `checkpoint()`, `format()`, and `with` scope rollback.",
-        "Option" => "```neolang\nOption[T]\n```\n*(builtin)* Optional value: `Some(val)` or `None` (also `Option.Some` / `Option.None`). Supports `?`, `or`, and `is`.",
-        "Result" => "```neolang\nResult[T, E]\n```\n*(builtin)* Fallible result: `Ok(val)` or `Err(err)` (also `Result.Ok` / `Result.Err`). Supports `?`, `or`, and `is`.",
-        "Handle" => "```neolang\nHandle[T]\n```\n*(builtin)* Generational slot-map handle referencing a row inside a `Table[T]`.",
-        "Task" => "```neolang\nTask[T]\n```\n*(builtin)* Asynchronous task returned by `spawn`; await with `.join()`, poll with `.try_take()`, or cancel with `.cancel()`.",
-        "Atomic" => "```neolang\nAtomic[T](init)\n```\n*(builtin)* Lock-free scalar atomic (`i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `bool`) with explicit `Ordering`, `.share()`, and `wait`/`notify_*` on `Atomic[u32]`.",
-        "Ordering" => "```neolang\nOrdering.{Relaxed | Acquire | Release | AcqRel | SeqCst}\n```\n*(builtin)* Explicit atomic memory ordering.",
-        "RingBuffer" => "```neolang\n(tx, rx) = RingBuffer[T](cap: u64)\n```\n*(builtin)* Cache-line-padded bounded lock-free SPSC ring buffer returning `(RingTx[T], RingRx[T])`.",
-        "RingTx" => "```neolang\nRingTx[T]\n```\n*(builtin)* Affine producer endpoint of a `RingBuffer[T]` (`write_slice`, `commit`, `available_write`, `capacity`).",
-        "RingRx" => "```neolang\nRingRx[T]\n```\n*(builtin)* Affine consumer endpoint of a `RingBuffer[T]` (`read_slice`, `consume`, `available_read`, `capacity`).",
-        "TripleBuffer" => "```neolang\n(writer, reader) = TripleBuffer[Vec[T] | Table[T]]()\n```\n*(builtin)* Wait-free triple-buffered container swap returning `(TripleWriter[C], TripleReader[C])`.",
-        "TripleWriter" => "```neolang\nTripleWriter[C]\n```\n*(builtin)* Affine producer endpoint of a `TripleBuffer[C]` (`back`, `publish`).",
-        "TripleReader" => "```neolang\nTripleReader[C]\n```\n*(builtin)* Affine consumer endpoint of a `TripleBuffer[C]` (`front`, `swap`).",
-        "Ptr" => "```neolang\nPtr[T]\n```\n*(builtin)* Raw pointer type for C-ABI FFI (`--profile=native` + `unsafe:` blocks).",
-        "sin" => "```neolang\nfn sin(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the sine of `x` in radians.",
-        "cos" => "```neolang\nfn cos(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the cosine of `x` in radians.",
-        "tan" => "```neolang\nfn tan(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the tangent of `x` in radians.",
-        "asin" => "```neolang\nfn asin(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the arcsine of `x` in radians.",
-        "acos" => "```neolang\nfn acos(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the arccosine of `x` in radians.",
-        "atan" => "```neolang\nfn atan(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the arctangent of `x` in radians.",
-        "atan2" => "```neolang\nfn atan2(y: f64 | f32, x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the four-quadrant arctangent of `y / x` in radians.",
-        "sqrt" => "```neolang\nfn sqrt(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the square root of `x`.",
-        "pow" => "```neolang\nfn pow(base: f64 | f32, exp: f64 | f32) -> f64 | f32\n```\n*(builtin)* Raises `base` to the power `exp`.",
-        "floor" => "```neolang\nfn floor(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Rounds `x` down to the nearest integer value.",
-        "ceil" => "```neolang\nfn ceil(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Rounds `x` up to the nearest integer value.",
-        "round" => "```neolang\nfn round(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Rounds `x` to the nearest integer value.",
-        "trunc" => "```neolang\nfn trunc(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Truncates the fractional part of `x` toward zero.",
-        "exp" => "```neolang\nfn exp(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes `e^x`.",
-        "log" => "```neolang\nfn log(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the natural logarithm `ln(x)`.",
-        "log10" => "```neolang\nfn log10(x: f64 | f32) -> f64 | f32\n```\n*(builtin)* Computes the base-10 logarithm `log10(x)`.",
-        "abs" => "```neolang\nfn abs(x: T) -> T\n```\n*(builtin)* Returns the absolute value of `x`.",
-        "min" => "```neolang\nfn min(a: T, b: T) -> T\n```\n*(builtin)* Returns the smaller of `a` and `b`.",
-        "max" => "```neolang\nfn max(a: T, b: T) -> T\n```\n*(builtin)* Returns the larger of `a` and `b`.",
-        "clamp" => "```neolang\nfn clamp(x: T, lo: T, hi: T) -> T\n```\n*(builtin)* Clamps `x` to the inclusive range `[lo, hi]`.",
-        "fma" => "```neolang\nfn fma(a: T, b: T, c: T) -> T\n```\n*(builtin)* Computes fused multiply-add `a * b + c`.",
-        "lerp" => "```neolang\nfn lerp(a: T, b: T, t: T) -> T\n```\n*(builtin)* Linearly interpolates between `a` and `b` by factor `t`.",
-        "sign" => "```neolang\nfn sign(x: T) -> T\n```\n*(builtin)* Returns `-1`, `0`, or `1` matching the sign of `x`.",
-        "sincos" => "```neolang\nfn sincos(x: f64 | f32) -> (f64 | f32, f64 | f32)\n```\n*(builtin)* Computes `(sin(x), cos(x))` simultaneously.",
-        "clock_cycles" => "```neolang\nfn clock_cycles() -> u64\n```\n*(builtin)* Reads the hardware CPU cycle counter.",
-        "clock_nanos" => "```neolang\nfn clock_nanos() -> u64\n```\n*(builtin)* Reads the monotonic clock in nanoseconds.",
-        "clock_seconds" => "```neolang\nfn clock_seconds() -> f64\n```\n*(builtin)* Reads the monotonic clock in seconds.",
-        "clock_frequency" => "```neolang\nfn clock_frequency() -> u64\n```\n*(builtin)* Returns the hardware cycle counter frequency in Hz.",
-        "timer_overhead" => "```neolang\nfn timer_overhead() -> u64\n```\n*(builtin)* Returns the measured cycle overhead of reading `clock_cycles()`.",
-        "size_of" => "```neolang\ncomptime fn size_of(T) -> u64\n```\n*(builtin)* Compile-time size of type `T` in bytes.",
-        "align_of" => "```neolang\ncomptime fn align_of(T) -> u64\n```\n*(builtin)* Compile-time alignment of type `T` in bytes.",
-        "type_id" => "```neolang\ncomptime fn type_id(T) -> u32\n```\n*(builtin)* Compile-time numeric ID of type `T`.",
-        "simd_lanes" => "```neolang\ncomptime fn simd_lanes(T) -> u32\n```\n*(builtin)* Compile-time lane count of `@simd` type `T`.",
-        "simd_registers" => "```neolang\ncomptime fn simd_registers(T) -> u32\n```\n*(builtin)* Compile-time SIMD register count needed for `@simd` type `T`.",
-        "field_count" => "```neolang\ncomptime fn field_count(T) -> u64\n```\n*(builtin)* Compile-time number of fields in struct `T`.",
-        "field_offset" => "```neolang\ncomptime fn field_offset(T, idx: u64) -> u64\n```\n*(builtin)* Compile-time byte offset of field `idx` in struct `T`.",
-        "field_name" => "```neolang\ncomptime fn field_name(T, idx: u64) -> str\n```\n*(builtin)* Compile-time name of field `idx` in struct `T`.",
-        "column_count" => "```neolang\ncomptime fn column_count(T) -> u64\n```\n*(builtin)* Compile-time number of flattened SoA columns in struct or `Table` type `T`.",
-        "column_name" => "```neolang\ncomptime fn column_name(T, idx: u64) -> str\n```\n*(builtin)* Compile-time name of flattened SoA column `idx` in struct or `Table` type `T`.",
-        "variant_count" => "```neolang\ncomptime fn variant_count(T) -> u64\n```\n*(builtin)* Compile-time number of variants in enum or flags type `T`.",
-        "variant_value" => "```neolang\ncomptime fn variant_value(T, idx: u64) -> u64\n```\n*(builtin)* Compile-time discriminant or bit value of variant `idx` in enum or flags type `T`.",
-        "variant_name" => "```neolang\ncomptime fn variant_name(T, idx: u64) -> str\n```\n*(builtin)* Compile-time name of variant `idx` in enum or flags type `T`.",
-        "type_name" => "```neolang\ncomptime fn type_name(T) -> str\n```\n*(builtin)* Compile-time name of type `T`.",
-        _ => return None,
-    };
-    Some(doc)
+/// Shared built-in generic/container type metadata: `(name, sig, desc)`.
+/// Used by `builtin_hover`, `push_type_completions`, and semantic token classification.
+const BUILTIN_TYPES: &[(&str, &str, &str)] = &[
+    ("String", "String", "Owned, growable heap-allocated UTF-8 string (`with_capacity`, `from`, `from_utf8`, `push_str`, `push_fmt`, `as_str`)."),
+    ("Vec", "Vec[T]", "Owned, dynamically resizable contiguous array (`push`, `pop`, `insert`, `remove`, `len`, `clear`, `reserve`, `resize`, `as_mut_slice`)."),
+    ("Map", "Map[K, V]", "Owned hash map (`insert`, `get`, `contains`, `remove`, `len`)."),
+    ("Table", "Table[T]", "Owned 64B-aligned SIMD-padded SoA table (`push`, `spawn`, `destroy`, `swap_remove`, `get`, `set`, `row`, `row_assert`, `clear`, `reserve`, `append`, `count`, `rows`)."),
+    ("RowId", "RowId[T]", "Zero-cost, lexically scoped verified row index into a `Table[T]` for bounds-check-free column access."),
+    ("Soa", "Soa[T, N]", "Register-resident Structure-of-Arrays block of `N` structs (`Soa[T, N].load(slice)`, `block.store(mut_slice)`)."),
+    ("Mask", "Mask[N]", "`N`-lane SIMD predicate mask (`select`, `bits`, `any`, `all`, `count`, `indices`)."),
+    ("Region", "Region(cap_bytes: u64)", "Linear bump allocator arena with `checkpoint()`, `format()`, `alloc()`, and `with` scope rollback."),
+    ("Option", "Option[T]", "Optional value: `Some(val)` or `None` (also `Option.Some` / `Option.None`). Supports `?`, `or`, and `is`."),
+    ("Result", "Result[T, E]", "Fallible result: `Ok(val)` or `Err(err)` (also `Result.Ok` / `Result.Err`). Supports `?`, `or`, and `is`."),
+    ("Handle", "Handle[T]", "Generational slot-map handle referencing a row inside a `Table[T]`."),
+    ("Task", "Task[T]", "Asynchronous task returned by `spawn`; await with `.join()`, poll with `.try_take()`, or cancel with `.cancel()`."),
+    ("Atomic", "Atomic[T](init)", "Lock-free scalar atomic (`i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `bool`) with explicit `Ordering`, `.share()`, and `wait`/`notify_*` on `Atomic[u32]`."),
+    ("Ordering", "Ordering.{Relaxed | Acquire | Release | AcqRel | SeqCst}", "Explicit atomic memory ordering."),
+    ("RingBuffer", "(tx, rx) = RingBuffer[T](cap: u64)", "Cache-line-padded bounded lock-free SPSC ring buffer returning `(RingTx[T], RingRx[T])`."),
+    ("RingTx", "RingTx[T]", "Affine producer endpoint of a `RingBuffer[T]` (`write_slice`, `commit`, `available_write`, `capacity`)."),
+    ("RingRx", "RingRx[T]", "Affine consumer endpoint of a `RingBuffer[T]` (`read_slice`, `consume`, `available_read`, `capacity`)."),
+    ("TripleBuffer", "(writer, reader) = TripleBuffer[Vec[T] | Table[T]]()", "Wait-free triple-buffered container swap returning `(TripleWriter[C], TripleReader[C])`."),
+    ("TripleWriter", "TripleWriter[C]", "Affine producer endpoint of a `TripleBuffer[C]` (`back`, `publish`)."),
+    ("TripleReader", "TripleReader[C]", "Affine consumer endpoint of a `TripleBuffer[C]` (`front`, `swap`)."),
+    ("Ptr", "Ptr[T]", "Raw pointer type for C-ABI FFI (`--profile=native` + `unsafe:` blocks)."),
+    ("Gpu", "Gpu[T]", "Read-only GPU device pointer (`addr`, `add`, `as_rw`)."),
+    ("GpuRw", "GpuRw[T]", "Read-write GPU device pointer (`addr`, `add`, `as_ro`, `atomic_*`)."),
+    ("GpuSlice", "GpuSlice[T]", "Read-only GPU device slice (`len`, `ptr`)."),
+    ("GpuSliceRw", "GpuSliceRw[T]", "Read-write GPU device slice (`len`, `ptr`, `as_ro`)."),
+    ("GpuBuffer", "GpuBuffer[T]", "Owned GPU device buffer (`ptr`, `ptr_rw`, `slice`, `slice_rw`, `len`, `block`, `write`, `read`, `free`)."),
+    ("GpuTable", "GpuTable[T]", "GPU-resident Structure-of-Arrays table."),
+];
+
+/// Shared built-in function/intrinsic metadata: `(name, sig, desc)`.
+const BUILTIN_FNS: &[(&str, &str, &str)] = &[
+    ("print", "fn print(args...)", "Formats and prints arguments to stdout followed by a newline."),
+    ("write", "fn write(args...)", "Formats and writes arguments to stdout without a trailing newline."),
+    ("format", "fn format(template: str, args...) -> String", "Formats `template` with `args` into a newly allocated owned `String`."),
+    ("fmt", "fn fmt(args...) -> String", "Concatenates displayable `args` (with optional `.f(n)`, `.pad(n)`, `.hex()`, `.HEX()`, `.bin()`, `.dbg()`) into a newly allocated owned `String`."),
+    ("debug", "fn debug(val: T) -> T", "Prints the debug representation of `val` and returns it (also callable via UFCS `x.debug()`)."),
+    ("assert", "fn assert(cond: bool, msg...)", "Traps if `cond` is false, printing comparison values on failure."),
+    ("static_assert", "comptime fn static_assert(cond: bool, msg?)", "Fails compilation if `cond` evaluates to false at compile time."),
+    ("as_bytes", "fn as_bytes(val: T) -> [u8]", "Returns a zero-copy read-only byte slice viewing a POD value."),
+    ("clone", "fn clone(val: T) -> T", "Deep-copies a cloneable value without consuming it."),
+    ("select", "fn select(cond: bool, a: T, b: T) -> T", "Returns `a` if `cond` is true, otherwise `b`, evaluated inline."),
+    ("splat", "fn splat(val: T) -> [T, N]", "Creates a fixed-size array with every element set to `val`."),
+    ("uninit", "unsafe fn uninit() -> T", "Allocates uninitialized storage for a `Copy` type without zeroing."),
+    ("reinterpret", "fn reinterpret[T](val) -> T", "Reinterprets the raw bits of an equal-sized numeric scalar or SIMD value as type `T`."),
+    ("simd_movemask", "fn simd_movemask(v: Simd) -> u32", "Extracts the sign bit (MSB) of each lane of a `@simd` value into a `u32` bitmask."),
+    ("simd_stream_fence", "fn simd_stream_fence()", "Emits a store fence for prior `@stream(unfenced)` streaming stores (`sfence` on x86-64, no-op on AArch64)."),
+    ("ctz", "fn ctz(x: Int) -> u32", "Counts trailing zero bits in `x` (returns bit-width for `0`)."),
+    ("clz", "fn clz(x: Int) -> u32", "Counts leading zero bits in `x` (returns bit-width for `0`)."),
+    ("popcnt", "fn popcnt(x: Int) -> u32", "Counts the number of set (`1`) bits in `x`."),
+    ("slice_from_raw_parts", "unsafe fn slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]", "Creates a read-only slice of `len` elements starting at raw pointer `ptr`."),
+    ("slice_from_raw_parts_mut", "unsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]", "Creates a mutable slice of `len` elements starting at raw pointer `ptr`."),
+    ("sin", "fn sin(x: f64 | f32) -> f64 | f32", "Computes the sine of `x` in radians."),
+    ("cos", "fn cos(x: f64 | f32) -> f64 | f32", "Computes the cosine of `x` in radians."),
+    ("tan", "fn tan(x: f64 | f32) -> f64 | f32", "Computes the tangent of `x` in radians."),
+    ("asin", "fn asin(x: f64 | f32) -> f64 | f32", "Computes the arcsine of `x` in radians."),
+    ("acos", "fn acos(x: f64 | f32) -> f64 | f32", "Computes the arccosine of `x` in radians."),
+    ("atan", "fn atan(x: f64 | f32) -> f64 | f32", "Computes the arctangent of `x` in radians."),
+    ("atan2", "fn atan2(y: f64 | f32, x: f64 | f32) -> f64 | f32", "Computes the four-quadrant arctangent of `y / x` in radians."),
+    ("sqrt", "fn sqrt(x: f64 | f32) -> f64 | f32", "Computes the square root of `x`."),
+    ("pow", "fn pow(base: f64 | f32, exp: f64 | f32) -> f64 | f32", "Raises `base` to the power `exp`."),
+    ("floor", "fn floor(x: f64 | f32) -> f64 | f32", "Rounds `x` down to the nearest integer value."),
+    ("ceil", "fn ceil(x: f64 | f32) -> f64 | f32", "Rounds `x` up to the nearest integer value."),
+    ("round", "fn round(x: f64 | f32) -> f64 | f32", "Rounds `x` to the nearest integer value."),
+    ("trunc", "fn trunc(x: f64 | f32) -> f64 | f32", "Truncates the fractional part of `x` toward zero."),
+    ("exp", "fn exp(x: f64 | f32) -> f64 | f32", "Computes `e^x`."),
+    ("log", "fn log(x: f64 | f32) -> f64 | f32", "Computes the natural logarithm `ln(x)`."),
+    ("log10", "fn log10(x: f64 | f32) -> f64 | f32", "Computes the base-10 logarithm `log10(x)`."),
+    ("abs", "fn abs(x: T) -> T", "Returns the absolute value of `x`."),
+    ("min", "fn min(a: T, b: T) -> T", "Returns the smaller of `a` and `b`."),
+    ("max", "fn max(a: T, b: T) -> T", "Returns the larger of `a` and `b`."),
+    ("clamp", "fn clamp(x: T, lo: T, hi: T) -> T", "Clamps `x` to the inclusive range `[lo, hi]`."),
+    ("fma", "fn fma(a: T, b: T, c: T) -> T", "Computes fused multiply-add `a * b + c`."),
+    ("lerp", "fn lerp(a: T, b: T, t: T) -> T", "Linearly interpolates between `a` and `b` by factor `t`."),
+    ("sign", "fn sign(x: T) -> T", "Returns `-1`, `0`, or `1` matching the sign of `x`."),
+    ("sincos", "fn sincos(x: f64 | f32) -> (f64 | f32, f64 | f32)", "Computes `(sin(x), cos(x))` simultaneously."),
+    ("clock_cycles", "fn clock_cycles() -> u64", "Reads the hardware CPU cycle counter."),
+    ("clock_nanos", "fn clock_nanos() -> u64", "Reads the monotonic clock in nanoseconds."),
+    ("clock_seconds", "fn clock_seconds() -> f64", "Reads the monotonic clock in seconds."),
+    ("clock_frequency", "fn clock_frequency() -> u64", "Returns the hardware cycle counter frequency in Hz."),
+    ("timer_overhead", "fn timer_overhead() -> u64", "Returns the measured cycle overhead of reading `clock_cycles()`."),
+    ("size_of", "comptime fn size_of(T) -> u64", "Compile-time size of type `T` in bytes."),
+    ("align_of", "comptime fn align_of(T) -> u64", "Compile-time alignment of type `T` in bytes."),
+    ("type_id", "comptime fn type_id(T) -> u32", "Compile-time numeric ID of type `T`."),
+    ("simd_lanes", "comptime fn simd_lanes(T) -> u32", "Compile-time lane count of `@simd` type `T`."),
+    ("simd_registers", "comptime fn simd_registers(T) -> u32", "Compile-time SIMD register count needed for `@simd` type `T`."),
+    ("field_count", "comptime fn field_count(T) -> u64", "Compile-time number of fields in struct `T`."),
+    ("field_offset", "comptime fn field_offset(T, idx: u64) -> u64", "Compile-time byte offset of field `idx` in struct `T`."),
+    ("field_name", "comptime fn field_name(T, idx: u64) -> str", "Compile-time name of field `idx` in struct `T`."),
+    ("column_count", "comptime fn column_count(T) -> u64", "Compile-time number of flattened SoA columns in struct or `Table` type `T`."),
+    ("column_name", "comptime fn column_name(T, idx: u64) -> str", "Compile-time name of flattened SoA column `idx` in struct or `Table` type `T`."),
+    ("variant_count", "comptime fn variant_count(T) -> u64", "Compile-time number of variants in enum or flags type `T`."),
+    ("variant_value", "comptime fn variant_value(T, idx: u64) -> u64", "Compile-time discriminant or bit value of variant `idx` in enum or flags type `T`."),
+    ("variant_name", "comptime fn variant_name(T, idx: u64) -> str", "Compile-time name of variant `idx` in enum or flags type `T`."),
+    ("type_name", "comptime fn type_name(T) -> str", "Compile-time name of type `T`."),
+];
+
+fn fmt_builtin_md(sig: &str, desc: &str) -> String {
+    format!("```neolang\n{sig}\n```\n*(builtin)* {desc}")
+}
+
+fn builtin_hover(name: &str) -> Option<String> {
+    for &(n, sig, desc) in BUILTIN_TYPES {
+        if n == name {
+            return Some(fmt_builtin_md(sig, desc));
+        }
+    }
+    for &(n, sig, desc) in BUILTIN_FNS {
+        if n == name {
+            return Some(fmt_builtin_md(sig, desc));
+        }
+    }
+    None
+}
+
+fn is_builtin_hover_name(name: &str) -> bool {
+    is_builtin_type_name(name) || BUILTIN_FNS.iter().any(|&(n, _, _)| n == name)
+}
+
+#[inline]
+fn is_builtin_type_name(name: &str) -> bool {
+    matches!(
+        name,
+        "i8" | "i16"
+            | "i32"
+            | "i64"
+            | "u8"
+            | "u16"
+            | "u32"
+            | "u64"
+            | "f32"
+            | "f64"
+            | "bool"
+            | "str"
+            | "String"
+            | "Vec"
+            | "Map"
+            | "Table"
+            | "Option"
+            | "Result"
+            | "Handle"
+            | "RowId"
+            | "Mask"
+            | "Soa"
+            | "Region"
+            | "Task"
+            | "Atomic"
+            | "Ptr"
+            | "GpuBuffer"
+    )
 }
 
 fn format_runtime_fn(rf: RuntimeFn) -> String {
@@ -1373,11 +1380,10 @@ fn format_runtime_fn(rf: RuntimeFn) -> String {
         RuntimeFn::ClockSeconds => "clock_seconds",
         RuntimeFn::ClockFrequency => "clock_frequency",
         RuntimeFn::TimerOverhead => "timer_overhead",
-        _ => return format!("```neolang\n(builtin) {:?}\n```\n*(builtin)* Runtime intrinsic.", rf),
+        _ => return format!("```neolang\n(builtin) {rf:?}\n```\n*(builtin)* Runtime intrinsic."),
     };
     builtin_hover(name)
-        .map(String::from)
-        .unwrap_or_else(|| format!("```neolang\n(builtin) {:?}\n```\n*(builtin)* Runtime intrinsic.", rf))
+        .unwrap_or_else(|| format!("```neolang\n(builtin) {rf:?}\n```\n*(builtin)* Runtime intrinsic."))
 }
 
 // ---------------------------------------------------------------------------
@@ -1451,7 +1457,7 @@ fn find_type_ref_at(tr: &TypeRef, offset: u32) -> Option<&TypeRef> {
     }
     match &tr.kind {
         TypeRefKind::Generic(_, args) => {
-            for a in args {
+            for a in args.iter() {
                 if let Some(found) = find_type_ref_at(a, offset) {
                     return Some(found);
                 }
@@ -1462,20 +1468,20 @@ fn find_type_ref_at(tr: &TypeRef, offset: u32) -> Option<&TypeRef> {
             find_type_ref_at(inner, offset).or(Some(tr))
         }
         TypeRefKind::Tuple(elems) => {
-            for e in elems {
+            for e in elems.iter() {
                 if let Some(found) = find_type_ref_at(e, offset) {
                     return Some(found);
                 }
             }
             Some(tr)
         }
-        TypeRefKind::FnPtr { params, ret, .. } => {
-            for (_, p) in params {
+        TypeRefKind::FnPtr(fp) => {
+            for (_, p) in &fp.params {
                 if let Some(found) = find_type_ref_at(p, offset) {
                     return Some(found);
                 }
             }
-            if let Some(r) = ret {
+            if let Some(r) = &fp.ret {
                 if let Some(found) = find_type_ref_at(r, offset) {
                     return Some(found);
                 }
@@ -1490,6 +1496,179 @@ fn find_type_ref_at(tr: &TypeRef, offset: u32) -> Option<&TypeRef> {
 // Hover
 // ---------------------------------------------------------------------------
 
+fn resolved_call_desc(call: ResolvedCall) -> &'static str {
+    match call {
+        ResolvedCall::VecMethod { op, .. } => match op {
+            VecOp::Push => "Appends `val` to the end of the vector, growing capacity if needed.",
+            VecOp::Pop => "Removes and returns the last element, or `Option.None` if empty.",
+            VecOp::Insert => "Inserts `val` at `idx`, shifting later elements right. Traps if `idx > len`.",
+            VecOp::Remove => "Removes and returns the element at `idx`, shifting later elements left. Traps if out of bounds.",
+            VecOp::SwapRemove => "Removes and returns the element at `idx` in O(1) by moving the last element into its slot. Traps if out of bounds.",
+            VecOp::Retain => "Retains only the elements for which `pred` returns `true`, dropping rejected elements in place.",
+            VecOp::RemoveFirst => "Removes and drops the first element for which `pred` returns `true`, shifting later elements left.",
+            VecOp::IndexOf => "Returns the index of the first element equal to `val`, or `Option.None`.",
+            VecOp::Contains => "Returns `true` if any element equals `val`.",
+            VecOp::Position => "Returns the index of the first element satisfying `pred`, or `Option.None`.",
+            VecOp::Any => "Returns `true` if any element satisfies `pred`.",
+            VecOp::All => "Returns `true` if every element satisfies `pred`.",
+            VecOp::Count => "Returns the number of elements satisfying `pred`.",
+            VecOp::Find => "Returns a copy of the first element satisfying `pred`, or `Option.None`.",
+            VecOp::Len => "Returns the number of elements in the vector.",
+            VecOp::Clear => "Removes all elements without freeing allocated capacity.",
+            VecOp::Reserve => "Ensures capacity for at least `cap` total elements.",
+            VecOp::Resize => "Resizes the vector to `len`, filling new slots with `val` or truncating excess elements.",
+            VecOp::SortBy => "Sorts elements in place using `cmp(a, b)` returning `true` when `a < b`.",
+            VecOp::Sort => "Sorts numeric elements in ascending order in place.",
+            VecOp::SortByKey(_) => "Sorts elements in place in ascending order of the numeric key returned by `key_fn`.",
+            VecOp::AsSlice => "Borrows all elements as a contiguous mutable slice.",
+            VecOp::AsPtr => "Returns a raw read-only pointer to the backing buffer (requires `unsafe:`).",
+            VecOp::AsMutPtr => "Returns a raw mutable pointer to the backing buffer (requires `unsafe:`).",
+            VecOp::GetUnchecked => "Reads the element at `idx` without a bounds check (requires `unsafe:`).",
+            VecOp::SetUnchecked => "Writes `val` at `idx` without a bounds check (requires `unsafe:`).",
+        },
+        ResolvedCall::MapMethod { op, .. } => match op {
+            MapOp::Insert => "Inserts or overwrites the value stored for `key`.",
+            MapOp::Get => "Returns a copy of the value for `key`, or `Option.None` if absent.",
+            MapOp::Contains => "Returns `true` if `key` is present in the map.",
+            MapOp::Remove => "Removes `key` from the map and returns `true` if it was present.",
+            MapOp::Len => "Returns the number of entries in the map.",
+        },
+        ResolvedCall::StringMethod { op, .. } | ResolvedCall::StringStatic(op) => match op {
+            StringOp::New => "Creates an empty heap-allocated UTF-8 `String`.",
+            StringOp::WithCapacity => "Creates an empty `String` with capacity for at least `cap` bytes.",
+            StringOp::FromStr => "Copies a `str` slice into a newly allocated owned `String`.",
+            StringOp::FromUtf8 => "Validates UTF-8 bytes and converts `Vec[u8]` into an owned `String` without copying, or returns `Utf8Error`.",
+            StringOp::Len => "Returns the byte length of the string.",
+            StringOp::Cap => "Returns the allocated byte capacity of the string.",
+            StringOp::IsEmpty => "Returns `true` if the string has zero bytes.",
+            StringOp::PushStr => "Appends a `str` slice to the end of the string.",
+            StringOp::Push => "Appends a single byte (`u8`) to the end of the string.",
+            StringOp::Pop => "Removes and returns the last byte (`u8`), or `None` if empty.",
+            StringOp::Truncate => "Shortens the string to at most `new_len` bytes.",
+            StringOp::PushFmt => "Formats `template` with `args` and appends the result to the string.",
+            StringOp::Reserve => "Ensures capacity for at least `cap` total bytes.",
+            StringOp::Clear => "Clears the string to empty without freeing its buffer.",
+            StringOp::AsStr => "Borrows the string contents as a read-only `str` slice.",
+            StringOp::AsBytes => "Borrows the UTF-8 bytes of the string as a `[u8]` slice.",
+            StringOp::IntoBytes => "Consumes the `String` and returns its backing `Vec[u8]` without copying.",
+        },
+        ResolvedCall::StrMethod { op, .. } => match op {
+            StrOp::Hash => "Computes a 64-bit hash of the string bytes.",
+            StrOp::CmpIgnoreAsciiCase => "Compares two strings ignoring ASCII case (`< 0`, `0`, or `> 0`).",
+            StrOp::EqIgnoreAsciiCase => "Returns `true` if two strings are equal ignoring ASCII case.",
+        },
+        ResolvedCall::AsciiMethod { op, .. } => match op {
+            AsciiOp::ToAsciiLower => "Converts an ASCII uppercase byte (`'A'..'Z'`) to lowercase.",
+            AsciiOp::ToAsciiUpper => "Converts an ASCII lowercase byte (`'a'..'z'`) to uppercase.",
+        },
+        ResolvedCall::RegionMethod { op, .. } => match op {
+            RegionOp::Checkpoint => "Saves the current bump offset so the region can be rolled back later.",
+            RegionOp::Format => "Formats `template` with `args` into the region arena and returns a `str` slice.",
+            RegionOp::Alloc(_) => "Allocates a zero-initialized `mut [T]` slice backed by the region arena.",
+        },
+        ResolvedCall::SliceMethod { op, .. } => match op {
+            SliceOp::Len => "Returns the number of elements in the slice.",
+            SliceOp::AsPtr => "Returns a raw read-only pointer to the first element (requires `unsafe:`).",
+            SliceOp::AsMutPtr => "Returns a raw mutable pointer to the first element (requires `unsafe:`).",
+            SliceOp::SplitAt => "Splits the slice into two slices at index `mid`. Traps if `mid > len`.",
+            SliceOp::Fill => "Sets every element in the slice to `val`.",
+            SliceOp::CopyFrom => "Copies all elements from `src` into `self`. Traps if lengths differ.",
+            SliceOp::AsBytes => "Reinterprets a slice of POD values as a read-only `[u8]` byte slice without copying.",
+            SliceOp::GetUnchecked => "Reads the element at `idx` without a bounds check (requires `unsafe:`).",
+            SliceOp::SetUnchecked => "Writes `val` at `idx` without a bounds check (requires `unsafe:`).",
+            SliceOp::IndexOf => "Returns the index of the first element equal to `val`, or `Option.None`.",
+            SliceOp::Contains => "Returns `true` if any element equals `val`.",
+            SliceOp::Position => "Returns the index of the first element satisfying `pred`, or `Option.None`.",
+            SliceOp::Any => "Returns `true` if any element satisfies `pred`.",
+            SliceOp::All => "Returns `true` if every element satisfies `pred`.",
+            SliceOp::Count => "Returns the number of elements satisfying `pred`.",
+            SliceOp::Find => "Returns a copy of the first element satisfying `pred`, or `Option.None`.",
+        },
+        ResolvedCall::GpuPtrMethod { op, .. } => match op {
+            GpuPtrOp::Addr => "Returns the 64-bit GPU device address of this pointer.",
+            GpuPtrOp::Add => "Offsets the GPU pointer forward by `offset` elements.",
+            GpuPtrOp::AsRw => "Converts a read-only GPU pointer into a read-write `GpuRw` pointer.",
+            GpuPtrOp::AsRo => "Converts a read-write GPU pointer into a read-only `Gpu` pointer.",
+            GpuPtrOp::AtomicAdd => "Atomically adds `val` to `self[offset]` on the GPU and returns the previous value.",
+            GpuPtrOp::AtomicSub => "Atomically subtracts `val` from `self[offset]` on the GPU and returns the previous value.",
+            GpuPtrOp::AtomicMin => "Atomically computes `min(self[offset], val)` on the GPU and returns the previous value.",
+            GpuPtrOp::AtomicMax => "Atomically computes `max(self[offset], val)` on the GPU and returns the previous value.",
+            GpuPtrOp::AtomicAnd => "Atomically computes `self[offset] & val` on the GPU and returns the previous value.",
+            GpuPtrOp::AtomicOr => "Atomically computes `self[offset] | val` on the GPU and returns the previous value.",
+            GpuPtrOp::AtomicXor => "Atomically computes `self[offset] ^ val` on the GPU and returns the previous value.",
+            GpuPtrOp::AtomicExchange => "Atomically replaces `self[offset]` with `val` on the GPU and returns the previous value.",
+            GpuPtrOp::AtomicCas => "Atomically compares `self[offset]` with `expected` and swaps in `desired` if equal.",
+        },
+        ResolvedCall::GpuSliceMethod { op, .. } => match op {
+            GpuSliceOp::AsRo => "Converts a read-write GPU slice into a read-only `GpuSlice`.",
+            GpuSliceOp::Len => "Returns the number of elements in the GPU slice.",
+            GpuSliceOp::Ptr => "Returns the base GPU pointer of the slice.",
+        },
+        ResolvedCall::GpuBufferMethod { op, .. } => match op {
+            GpuBufferOp::Ptr => "Returns a read-only `Gpu[T]` device pointer to the start of the buffer.",
+            GpuBufferOp::PtrRw => "Returns a read-write `GpuRw[T]` device pointer to the start of the buffer.",
+            GpuBufferOp::Slice => "Returns a read-only `GpuSlice[T]` covering the whole buffer.",
+            GpuBufferOp::SliceRw => "Returns a read-write `GpuSliceRw[T]` covering the whole buffer.",
+            GpuBufferOp::Len => "Returns the number of elements in the GPU buffer.",
+            GpuBufferOp::Block => "Returns the backing GPU block handle of the buffer.",
+            GpuBufferOp::Write => "Uploads `data` from CPU memory into the GPU buffer starting at element `offset`.",
+            GpuBufferOp::Read => "Copies the GPU buffer contents back to CPU memory as a `Vec[T]`.",
+            GpuBufferOp::Free => "Releases the GPU buffer allocation on `ctx`.",
+        },
+        ResolvedCall::TableMethod { op, .. } => match op {
+            TableOp::Push => "Appends `row` to the table's SoA columns and returns its dense row index.",
+            TableOp::Spawn => "Appends `row`, allocates a generational slot, and returns a `Handle` to it.",
+            TableOp::Destroy => "Invalidates `handle` and swap-removes its row. Returns `true` if the handle was live.",
+            TableOp::SwapRemove => "Swap-removes the row at `row` (`RowId[T]` or dense index) in O(1). Returns `true` if in bounds.",
+            TableOp::Clear => "Removes all rows from the table without freeing column capacity.",
+            TableOp::Reserve => "Ensures column capacity for at least `cap` total rows.",
+            TableOp::Append => "Bulk-copies all rows from `other` into the end of `self`.",
+            TableOp::Get => "Gathers all columns at dense row index `idx` into a `T` value. Traps if out of bounds.",
+            TableOp::Set => "Scatters `row` across all columns at dense row index `idx`. Traps if out of bounds.",
+            TableOp::Count => "Returns the number of live rows in the table.",
+            TableOp::Row => "Bounds-checks `idx` against `self.count` and returns `Option.Some(RowId)` for bounds-check-free column indexing, or `Option.None` if out of bounds.",
+            TableOp::RowAssert => "Bounds-checks `idx` against `self.count` and returns a verified `RowId` for bounds-check-free column indexing. Traps if out of bounds.",
+        },
+        ResolvedCall::AtomicMethod { op, .. } => match op {
+            AtomicOp::Load => "Atomically reads the current value with memory ordering `ord`.",
+            AtomicOp::Store => "Atomically writes `val` with memory ordering `ord`.",
+            AtomicOp::Swap => "Atomically replaces the value with `val` and returns the previous value.",
+            AtomicOp::FetchAdd => "Atomically adds `delta` and returns the previous value.",
+            AtomicOp::FetchSub => "Atomically subtracts `delta` and returns the previous value.",
+            AtomicOp::CompareExchange => "Atomically replaces `expected` with `new` if equal; returns `true` on success.",
+            AtomicOp::Share => "Returns a shared handle to the same atomic cell for cross-thread access.",
+            AtomicOp::Wait => "Blocks the calling thread while the atomic value equals `expected` (futex wait).",
+            AtomicOp::NotifyOne => "Wakes one thread blocked in `wait()` on this atomic.",
+            AtomicOp::NotifyAll => "Wakes all threads blocked in `wait()` on this atomic.",
+            AtomicOp::RawPtr => "Returns the raw handle pointer of this atomic cell for native FFI wake callbacks.",
+            AtomicOp::WakeFn => "Returns the C-ABI `extern \"C\" fn(*mut u8)` wake callback pointer for `Atomic[u32]`.",
+        },
+        ResolvedCall::RingBufferInit { .. } => "Allocates a bounded lock-free SPSC ring buffer of `cap` elements and returns its `(RingTx, RingRx)` pair.",
+        ResolvedCall::RingMethod { op, .. } => match op {
+            RingOp::WriteSlice => "Borrows up to `max` contiguous writable slots from the ring buffer.",
+            RingOp::Commit => "Publishes `count` written elements to the consumer.",
+            RingOp::AvailableWrite => "Returns the number of free slots available to write.",
+            RingOp::ReadSlice => "Borrows up to `max` contiguous readable elements from the ring buffer.",
+            RingOp::Consume => "Releases `count` read elements back to the producer.",
+            RingOp::AvailableRead => "Returns the number of committed elements available to read.",
+            RingOp::Capacity => "Returns the total slot capacity of the ring buffer.",
+        },
+        ResolvedCall::TripleBufferInit { .. } => "Allocates a wait-free triple-buffered container and returns its `(TripleWriter, TripleReader)` pair.",
+        ResolvedCall::TripleMethod { op, .. } => match op {
+            TripleOp::Back => "Returns a mutable reference to the writer's private back buffer.",
+            TripleOp::Publish => "Atomically publishes the back buffer for the reader to pick up on its next `swap()`.",
+            TripleOp::Front => "Returns a read-only reference to the reader's current front buffer.",
+            TripleOp::Swap => "Swaps in the latest published buffer if newer data is available; returns `true` if swapped.",
+        },
+        ResolvedCall::TaskJoin(_) => "Blocks until the task finishes and returns its result.",
+        ResolvedCall::TaskTryTake(_) => "Non-blocking poll; returns `Option.Some(result)` if finished, else `Option.None`.",
+        ResolvedCall::TaskCancel(_) => "Signals the task to cancel (cooperative; checked via `Task.is_cancelled()`).",
+        ResolvedCall::FlagsBits(_) => "Returns the underlying integer bitmask of the flags value.",
+        ResolvedCall::FlagsHas(_) => "Returns `true` if all bits in `flag` are set in `self`.",
+        _ => "",
+    }
+}
+
 fn hover_from_resolved_call(
     doc: &DocAnalysis,
     fa: &FnAnalysis,
@@ -1502,9 +1681,7 @@ fn hover_from_resolved_call(
         ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
             Some(format_fn_hover(index, &index.fns[fid.0 as usize]))
         }
-        ResolvedCall::SetOverride {
-            root_fn, field_idx, ..
-        } => {
+        ResolvedCall::SetOverride { root_fn, field_idx, .. } => {
             let sig = &index.fns[root_fn.0 as usize];
             let sf = sig.set_fields.get(field_idx as usize)?;
             Some(format!(
@@ -1515,12 +1692,7 @@ fn hover_from_resolved_call(
                 index.interner.resolve(sig.name)
             ))
         }
-        ResolvedCall::SetSpreadOverride {
-            root_fn,
-            spread_alias,
-            spread_struct,
-            ..
-        } => {
+        ResolvedCall::SetSpreadOverride { root_fn, spread_alias, spread_struct, .. } => {
             let sig = &index.fns[root_fn.0 as usize];
             Some(format!(
                 "```neolang\n(set spread) {}: {}\n```\nSpread builder parameter on `{}`",
@@ -1529,73 +1701,51 @@ fn hover_from_resolved_call(
                 index.interner.resolve(sig.name)
             ))
         }
-        ResolvedCall::StructInit(tid)
-        | ResolvedCall::DistinctInit(tid)
-        | ResolvedCall::SimdSplat(tid) => {
+        ResolvedCall::StructInit(tid) | ResolvedCall::DistinctInit(tid) | ResolvedCall::SimdSplat(tid) => {
             Some(format_type_hover(index, tid))
         }
         ResolvedCall::SimdLoad(tid) => {
             let st = format_type(index, Some(typed), tid);
-            Some(format!(
-                "```neolang\nfn {st}.load(src: [Scalar]) -> {st}\n```\n*(builtin)* Loads lanes from a slice or array into a `@simd` value."
-            ))
+            Some(fmt_builtin_md(&format!("fn {st}.load(src: [Scalar]) -> {st}"), "Loads lanes from a slice or array into a `@simd` value."))
         }
         ResolvedCall::ArrayAsSlice { elem_ty, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            Some(format!(
-                "```neolang\nfn as_mut_slice(mut self) -> mut [{et}]\n```\n*(builtin)* Borrows the fixed-size array as a contiguous mutable slice."
-            ))
+            Some(fmt_builtin_md(&format!("fn as_mut_slice(mut self) -> mut [{et}]"), "Borrows the fixed-size array as a contiguous mutable slice."))
         }
-        ResolvedCall::ArrayLen(n) => Some(format!(
-            "```neolang\nfn len(self) -> u64  // = {n}\n```\n*(builtin)* Returns the fixed compile-time element count (`{n}`)."
+        ResolvedCall::ArrayLen(n) => Some(fmt_builtin_md(
+            &format!("fn len(self) -> u64  // = {n}"),
+            &format!("Returns the fixed compile-time element count (`{n}`)."),
         )),
-        ResolvedCall::ArraySplat(arr_ty) => Some(format!(
-            "```neolang\nfn splat(val) -> {}\n```\n*(builtin)* Creates a fixed-size array with every element set to `val`.",
-            format_type(index, Some(typed), arr_ty)
+        ResolvedCall::ArraySplat(arr_ty) => Some(fmt_builtin_md(
+            &format!("fn splat(val) -> {}", format_type(index, Some(typed), arr_ty)),
+            "Creates a fixed-size array with every element set to `val`.",
         )),
-        ResolvedCall::Uninit(ty) => Some(format!(
-            "```neolang\nunsafe fn uninit() -> {}\n```\n*(builtin)* Allocates uninitialized storage for a `Copy` type without zeroing.",
-            format_type(index, Some(typed), ty)
+        ResolvedCall::Uninit(ty) => Some(fmt_builtin_md(
+            &format!("unsafe fn uninit() -> {}", format_type(index, Some(typed), ty)),
+            "Allocates uninitialized storage for a `Copy` type without zeroing.",
         )),
-        ResolvedCall::SimdMoveMask(vty) => Some(format!(
-            "```neolang\nfn simd_movemask(v: {}) -> u32\n```\n*(builtin)* Extracts the sign bit (MSB) of each lane of a `@simd` value into a `u32` bitmask.",
-            format_type(index, Some(typed), vty)
+        ResolvedCall::SimdMoveMask(vty) => Some(fmt_builtin_md(
+            &format!("fn simd_movemask(v: {}) -> u32", format_type(index, Some(typed), vty)),
+            "Extracts the sign bit (MSB) of each lane of a `@simd` value into a `u32` bitmask.",
         )),
-        ResolvedCall::SimdStreamFence => Some(
-            "```neolang\nfn simd_stream_fence()\n```\n*(builtin)* Emits a store fence for prior `@stream(unfenced)` non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64)."
-                .into(),
-        ),
+        ResolvedCall::SimdStreamFence => builtin_hover("simd_stream_fence"),
         ResolvedCall::BitIntrinsic { op, arg_ty, .. } => {
             let (name, desc) = match op {
                 BitOp::Ctz => ("ctz", "Counts trailing zero bits (returns bit-width for `0`)."),
                 BitOp::Clz => ("clz", "Counts leading zero bits (returns bit-width for `0`)."),
                 BitOp::Popcnt => ("popcnt", "Counts the number of set (`1`) bits."),
             };
-            Some(format!(
-                "```neolang\nfn {name}(x: {}) -> u32\n```\n*(builtin)* {desc}",
-                format_type(index, Some(typed), arg_ty)
-            ))
+            Some(fmt_builtin_md(&format!("fn {name}(x: {}) -> u32", format_type(index, Some(typed), arg_ty)), desc))
         }
-        ResolvedCall::Reinterpret => Some(
-            "```neolang\nfn reinterpret[T](value) -> T\n```\n*(builtin)* Preserves the raw bits of an equal-sized numeric scalar or SIMD value without numeric conversion.".into(),
-        ),
-        ResolvedCall::SliceFromRawParts { is_mut } => Some(if is_mut {
-            "```neolang\nunsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]\n```\n*(builtin)* Creates a mutable slice of `len` elements starting at raw pointer `ptr`.".into()
-        } else {
-            "```neolang\nunsafe fn slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]\n```\n*(builtin)* Creates a read-only slice of `len` elements starting at raw pointer `ptr`.".into()
-        }),
-        ResolvedCall::EnumInit {
-            enum_ty,
-            variant_idx,
-        } => {
+        ResolvedCall::Reinterpret => builtin_hover("reinterpret"),
+        ResolvedCall::SliceFromRawParts { is_mut } => {
+            builtin_hover(if is_mut { "slice_from_raw_parts_mut" } else { "slice_from_raw_parts" })
+        }
+        ResolvedCall::EnumInit { enum_ty, variant_idx } => {
             let meta = index.type_meta(enum_ty);
             if let TypeKind::Enum(em) = &meta.kind {
                 let v = em.variants.get(variant_idx as usize)?;
-                let ps: Vec<String> = v
-                    .payload
-                    .iter()
-                    .map(|&t| format_type(index, Some(typed), t))
-                    .collect();
+                let ps: Vec<String> = v.payload.iter().map(|&t| format_type(index, Some(typed), t)).collect();
                 Some(format!(
                     "```neolang\n{}.{}({})\n```\nEnum variant (tag = {})",
                     index.interner.resolve(meta.name),
@@ -1609,8 +1759,9 @@ fn hover_from_resolved_call(
         }
         ResolvedCall::EnumFromInt(tid) => {
             let ename = format_type(index, Some(typed), tid);
-            Some(format!(
-                "```neolang\nfn {ename}.from_int(val: i64) -> Option[{ename}]\n```\n*(builtin)* Converts an integer discriminant to `Option.Some(variant)`, or `Option.None` if invalid."
+            Some(fmt_builtin_md(
+                &format!("fn {ename}.from_int(val: i64) -> Option[{ename}]"),
+                "Converts an integer discriminant to `Option.Some(variant)`, or `Option.None` if invalid.",
             ))
         }
         ResolvedCall::ContainerInit(tid) => {
@@ -1622,10 +1773,7 @@ fn hover_from_resolved_call(
                 TypeKind::Atomic(_) => "Creates a lock-free `Atomic` initialized with the given value.",
                 _ => "Constructs a built-in container.",
             };
-            Some(format!(
-                "```neolang\n{}\n```\n*(builtin)* {desc}",
-                format_type(index, Some(typed), tid)
-            ))
+            Some(fmt_builtin_md(&format_type(index, Some(typed), tid), desc))
         }
         ResolvedCall::VecMethod { .. }
         | ResolvedCall::MapMethod { .. }
@@ -1650,386 +1798,90 @@ fn hover_from_resolved_call(
         | ResolvedCall::FlagsBits(_)
         | ResolvedCall::FlagsHas(_) => {
             let sig = index.format_resolved_call_sig(typed, call)?;
-            let desc = match call {
-                ResolvedCall::VecMethod { op, .. } => match op {
-                    VecOp::Push => "Appends `val` to the end of the vector, growing capacity if needed.",
-                    VecOp::Pop => "Removes and returns the last element, or `Option.None` if empty.",
-                    VecOp::Insert => "Inserts `val` at `idx`, shifting later elements right. Traps if `idx > len`.",
-                    VecOp::Remove => "Removes and returns the element at `idx`, shifting later elements left. Traps if out of bounds.",
-                    VecOp::SwapRemove => "Removes and returns the element at `idx` in O(1) by moving the last element into its slot. Traps if out of bounds.",
-                    VecOp::Retain => "Retains only the elements for which `pred` returns `true`, dropping rejected elements in place.",
-                    VecOp::RemoveFirst => "Removes and drops the first element for which `pred` returns `true`, shifting later elements left. Returns `true` if an element was removed.",
-                    VecOp::IndexOf => "Returns the index of the first element equal to `val`, or `Option.None`.",
-                    VecOp::Contains => "Returns `true` if any element equals `val`.",
-                    VecOp::Position => "Returns the index of the first element satisfying `pred`, or `Option.None`.",
-                    VecOp::Any => "Returns `true` if any element satisfies `pred`.",
-                    VecOp::All => "Returns `true` if every element satisfies `pred`.",
-                    VecOp::Count => "Returns the number of elements satisfying `pred`.",
-                    VecOp::Find => "Returns a copy of the first element satisfying `pred`, or `Option.None`.",
-                    VecOp::Len => "Returns the number of elements in the vector.",
-                    VecOp::Clear => "Removes all elements without freeing allocated capacity.",
-                    VecOp::Reserve => "Ensures capacity for at least `cap` total elements.",
-                    VecOp::Resize => "Resizes the vector to `len`, filling new slots with `val` or truncating excess elements.",
-                    VecOp::SortBy => "Sorts elements in place using `cmp(a, b)` returning `true` when `a < b`.",
-                    VecOp::Sort => "Sorts numeric elements in ascending order in place.",
-                    VecOp::SortByKey(_) => "Sorts elements in place in ascending order of the numeric key returned by `key_fn`.",
-                    VecOp::AsSlice => "Borrows all elements as a contiguous mutable slice.",
-                    VecOp::AsPtr => "Returns a raw read-only pointer to the backing buffer (requires `unsafe:`).",
-                    VecOp::AsMutPtr => "Returns a raw mutable pointer to the backing buffer (requires `unsafe:`).",
-                    VecOp::GetUnchecked => "Reads the element at `idx` without a bounds check (requires `unsafe:`).",
-                    VecOp::SetUnchecked => "Writes `val` at `idx` without a bounds check (requires `unsafe:`).",
-                },
-                ResolvedCall::MapMethod { op, .. } => match op {
-                    MapOp::Insert => "Inserts or overwrites the value stored for `key`.",
-                    MapOp::Get => "Returns a copy of the value for `key`, or `Option.None` if absent.",
-                    MapOp::Contains => "Returns `true` if `key` is present in the map.",
-                    MapOp::Remove => "Removes `key` from the map and returns `true` if it was present.",
-                    MapOp::Len => "Returns the number of entries in the map.",
-                },
-                ResolvedCall::StringMethod { op, .. } | ResolvedCall::StringStatic(op) => match op {
-                    StringOp::New => "Creates an empty heap-allocated UTF-8 `String`.",
-                    StringOp::WithCapacity => "Creates an empty `String` with capacity for at least `cap` bytes.",
-                    StringOp::FromStr => "Copies a `str` slice into a newly allocated owned `String`.",
-                    StringOp::FromUtf8 => "Validates UTF-8 bytes and converts `Vec[u8]` into an owned `String` without copying, or returns `Utf8Error`.",
-                    StringOp::Len => "Returns the byte length of the string.",
-                    StringOp::Cap => "Returns the allocated byte capacity of the string.",
-                    StringOp::IsEmpty => "Returns `true` if the string has zero bytes.",
-                    StringOp::PushStr => "Appends a `str` slice to the end of the string.",
-                    StringOp::Push => "Appends a single byte (`u8`) to the end of the string.",
-                    StringOp::Pop => "Removes and returns the last byte (`u8`), or `None` if empty.",
-                    StringOp::Truncate => "Shortens the string to at most `new_len` bytes.",
-                    StringOp::PushFmt => "Formats `template` with `args` and appends the result to the string.",
-                    StringOp::Reserve => "Ensures capacity for at least `cap` total bytes.",
-                    StringOp::Clear => "Clears the string to empty without freeing its buffer.",
-                    StringOp::AsStr => "Borrows the string contents as a read-only `str` slice.",
-                    StringOp::AsBytes => "Borrows the UTF-8 bytes of the string as a `[u8]` slice.",
-                    StringOp::IntoBytes => "Consumes the `String` and returns its backing `Vec[u8]` without copying.",
-                },
-                ResolvedCall::StrMethod { op, .. } => match op {
-                    StrOp::Hash => "Computes a 64-bit hash of the string bytes.",
-                    StrOp::CmpIgnoreAsciiCase => "Compares two strings ignoring ASCII case (`< 0`, `0`, or `> 0`).",
-                    StrOp::EqIgnoreAsciiCase => "Returns `true` if two strings are equal ignoring ASCII case.",
-                },
-                ResolvedCall::AsciiMethod { op, .. } => match op {
-                    AsciiOp::ToAsciiLower => "Converts an ASCII uppercase byte (`'A'..'Z'`) to lowercase; leaves other bytes unchanged.",
-                    AsciiOp::ToAsciiUpper => "Converts an ASCII lowercase byte (`'a'..'z'`) to uppercase; leaves other bytes unchanged.",
-                },
-                ResolvedCall::RegionMethod { op, .. } => match op {
-                    RegionOp::Checkpoint => "Saves the current bump offset so the region can be rolled back later.",
-                    RegionOp::Format => "Formats `template` with `args` into the region arena and returns a `str` slice.",
-                    RegionOp::Alloc(_) => "Allocates a zero-initialized `mut [T]` slice of `len` elements backed by the region arena.",
-                },
-                ResolvedCall::SliceMethod { op, .. } => match op {
-                    SliceOp::Len => "Returns the number of elements in the slice.",
-                    SliceOp::AsPtr => "Returns a raw read-only pointer to the first element (requires `unsafe:`).",
-                    SliceOp::AsMutPtr => "Returns a raw mutable pointer to the first element (requires `unsafe:`).",
-                    SliceOp::SplitAt => "Splits the slice into two slices at index `mid`. Traps if `mid > len`.",
-                    SliceOp::Fill => "Sets every element in the slice to `val`.",
-                    SliceOp::CopyFrom => "Copies all elements from `src` into `self`. Traps if lengths differ.",
-                    SliceOp::AsBytes => "Reinterprets a slice of POD values as a read-only `[u8]` byte slice without copying.",
-                    SliceOp::GetUnchecked => "Reads the element at `idx` without a bounds check (requires `unsafe:`).",
-                    SliceOp::SetUnchecked => "Writes `val` at `idx` without a bounds check (requires `unsafe:`).",
-                    SliceOp::IndexOf => "Returns the index of the first element equal to `val`, or `Option.None`.",
-                    SliceOp::Contains => "Returns `true` if any element equals `val`.",
-                    SliceOp::Position => "Returns the index of the first element satisfying `pred`, or `Option.None`.",
-                    SliceOp::Any => "Returns `true` if any element satisfies `pred`.",
-                    SliceOp::All => "Returns `true` if every element satisfies `pred`.",
-                    SliceOp::Count => "Returns the number of elements satisfying `pred`.",
-                    SliceOp::Find => "Returns a copy of the first element satisfying `pred`, or `Option.None`.",
-                },
-                ResolvedCall::GpuPtrMethod { op, .. } => match op {
-                    GpuPtrOp::Addr => "Returns the 64-bit GPU device address of this pointer.",
-                    GpuPtrOp::Add => "Offsets the GPU pointer forward by `offset` elements.",
-                    GpuPtrOp::AsRw => "Converts a read-only GPU pointer into a read-write `GpuRw` pointer.",
-                    GpuPtrOp::AsRo => "Converts a read-write GPU pointer into a read-only `Gpu` pointer.",
-                    GpuPtrOp::AtomicAdd => "Atomically adds `val` to `self[offset]` on the GPU device and returns the previous value.",
-                    GpuPtrOp::AtomicSub => "Atomically subtracts `val` from `self[offset]` on the GPU device and returns the previous value.",
-                    GpuPtrOp::AtomicMin => "Atomically computes `min(self[offset], val)` on the GPU device and returns the previous value.",
-                    GpuPtrOp::AtomicMax => "Atomically computes `max(self[offset], val)` on the GPU device and returns the previous value.",
-                    GpuPtrOp::AtomicAnd => "Atomically computes `self[offset] & val` on the GPU device and returns the previous value.",
-                    GpuPtrOp::AtomicOr => "Atomically computes `self[offset] | val` on the GPU device and returns the previous value.",
-                    GpuPtrOp::AtomicXor => "Atomically computes `self[offset] ^ val` on the GPU device and returns the previous value.",
-                    GpuPtrOp::AtomicExchange => "Atomically replaces `self[offset]` with `val` on the GPU device and returns the previous value.",
-                    GpuPtrOp::AtomicCas => "Atomically compares `self[offset]` with `expected` and swaps in `desired` if equal, returning the previous value.",
-                },
-                ResolvedCall::GpuSliceMethod { op, .. } => match op {
-                    GpuSliceOp::AsRo => "Converts a read-write GPU slice into a read-only `GpuSlice`.",
-                    GpuSliceOp::Len => "Returns the number of elements in the GPU slice.",
-                    GpuSliceOp::Ptr => "Returns the base GPU pointer of the slice.",
-                },
-                ResolvedCall::GpuBufferMethod { op, .. } => match op {
-                    GpuBufferOp::Ptr => "Returns a read-only `Gpu[T]` device pointer to the start of the buffer.",
-                    GpuBufferOp::PtrRw => "Returns a read-write `GpuRw[T]` device pointer to the start of the buffer.",
-                    GpuBufferOp::Slice => "Returns a read-only `GpuSlice[T]` covering the whole buffer.",
-                    GpuBufferOp::SliceRw => "Returns a read-write `GpuSliceRw[T]` covering the whole buffer.",
-                    GpuBufferOp::Len => "Returns the number of elements in the GPU buffer.",
-                    GpuBufferOp::Block => "Returns the backing GPU block handle of the buffer.",
-                    GpuBufferOp::Write => "Uploads `data` from CPU memory into the GPU buffer starting at element `offset`.",
-                    GpuBufferOp::Read => "Copies the GPU buffer contents back to CPU memory as a `Vec[T]`.",
-                    GpuBufferOp::Free => "Releases the GPU buffer allocation on `ctx`.",
-                },
-                ResolvedCall::TableMethod { op, .. } => match op {
-                    TableOp::Push => "Appends `row` to the table's SoA columns and returns its dense row index.",
-                    TableOp::Spawn => "Appends `row`, allocates a generational slot, and returns a `Handle` to it.",
-                    TableOp::Destroy => "Invalidates `handle` and swap-removes its row. Returns `true` if the handle was live.",
-                    TableOp::SwapRemove => "Swap-removes the row at `row` (`RowId[T]` or dense index) in O(1). Returns `true` if in bounds.",
-                    TableOp::Clear => "Removes all rows from the table without freeing column capacity.",
-                    TableOp::Reserve => "Ensures column capacity for at least `cap` total rows.",
-                    TableOp::Append => "Bulk-copies all rows from `other` into the end of `self`.",
-                    TableOp::Get => "Gathers all columns at dense row index `idx` into a `T` value. Traps if out of bounds.",
-                    TableOp::Set => "Scatters `row` across all columns at dense row index `idx`. Traps if out of bounds.",
-                    TableOp::Count => "Returns the number of live rows in the table.",
-                    TableOp::Row => "Bounds-checks `idx` against `self.count` and returns `Option.Some(RowId)` for bounds-check-free column indexing, or `Option.None` if out of bounds.",
-                    TableOp::RowAssert => "Bounds-checks `idx` against `self.count` and returns a verified `RowId` for bounds-check-free column indexing. Traps if out of bounds.",
-                },
-                ResolvedCall::AtomicMethod { op, .. } => match op {
-                    AtomicOp::Load => "Atomically reads the current value with memory ordering `ord`.",
-                    AtomicOp::Store => "Atomically writes `val` with memory ordering `ord`.",
-                    AtomicOp::Swap => "Atomically replaces the value with `val` and returns the previous value.",
-                    AtomicOp::FetchAdd => "Atomically adds `delta` and returns the previous value.",
-                    AtomicOp::FetchSub => "Atomically subtracts `delta` and returns the previous value.",
-                    AtomicOp::CompareExchange => "Atomically replaces `expected` with `new` if equal; returns `true` on success.",
-                    AtomicOp::Share => "Returns a shared handle to the same atomic cell for cross-thread access.",
-                    AtomicOp::Wait => "Blocks the calling thread while the atomic value equals `expected` (futex wait).",
-                    AtomicOp::NotifyOne => "Wakes one thread blocked in `wait()` on this atomic.",
-                    AtomicOp::NotifyAll => "Wakes all threads blocked in `wait()` on this atomic.",
-                    AtomicOp::RawPtr => "Returns the raw handle pointer of this atomic cell for native FFI wake callbacks.",
-                    AtomicOp::WakeFn => "Returns the C-ABI `extern \"C\" fn(*mut u8)` wake callback pointer for `Atomic[u32]`.",
-                },
-                ResolvedCall::RingBufferInit { .. } => {
-                    "Allocates a bounded lock-free SPSC ring buffer of `cap` elements and returns its `(RingTx, RingRx)` pair."
-                }
-                ResolvedCall::RingMethod { op, .. } => match op {
-                    RingOp::WriteSlice => "Borrows up to `max` contiguous writable slots from the ring buffer.",
-                    RingOp::Commit => "Publishes `count` written elements to the consumer.",
-                    RingOp::AvailableWrite => "Returns the number of free slots available to write.",
-                    RingOp::ReadSlice => "Borrows up to `max` contiguous readable elements from the ring buffer.",
-                    RingOp::Consume => "Releases `count` read elements back to the producer.",
-                    RingOp::AvailableRead => "Returns the number of committed elements available to read.",
-                    RingOp::Capacity => "Returns the total slot capacity of the ring buffer.",
-                },
-                ResolvedCall::TripleBufferInit { .. } => {
-                    "Allocates a wait-free triple-buffered container and returns its `(TripleWriter, TripleReader)` pair."
-                }
-                ResolvedCall::TripleMethod { op, .. } => match op {
-                    TripleOp::Back => "Returns a mutable reference to the writer's private back buffer.",
-                    TripleOp::Publish => "Atomically publishes the back buffer for the reader to pick up on its next `swap()`.",
-                    TripleOp::Front => "Returns a read-only reference to the reader's current front buffer.",
-                    TripleOp::Swap => "Swaps in the latest published buffer if newer data is available; returns `true` if swapped.",
-                },
-                ResolvedCall::TaskJoin(_) => "Blocks until the task finishes and returns its result.",
-                ResolvedCall::TaskTryTake(_) => "Non-blocking poll; returns `Option.Some(result)` if finished, else `Option.None`.",
-                ResolvedCall::TaskCancel(_) => "Signals the task to cancel (cooperative; checked via `Task.is_cancelled()`).",
-                ResolvedCall::FlagsBits(_) => "Returns the underlying integer bitmask of the flags value.",
-                ResolvedCall::FlagsHas(_) => "Returns `true` if all bits in `flag` are set in `self`.",
-                _ => "",
-            };
-            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
+            Some(fmt_builtin_md(&sig, resolved_call_desc(call)))
         }
-        ResolvedCall::OptionSome(ty) => Some(format!(
-            "```neolang\nOption.Some(val) -> {}\n```\n*(builtin)* Wraps a value in `Option.Some`.",
-            format_type(index, Some(typed), ty)
-        )),
-        ResolvedCall::ResultOk(ty) => Some(format!(
-            "```neolang\nResult.Ok(val) -> {}\n```\n*(builtin)* Wraps a success value in `Result.Ok`.",
-            format_type(index, Some(typed), ty)
-        )),
-        ResolvedCall::ResultErr(ty) => Some(format!(
-            "```neolang\nResult.Err(err) -> {}\n```\n*(builtin)* Wraps an error value in `Result.Err`.",
-            format_type(index, Some(typed), ty)
-        )),
-        ResolvedCall::Runtime(rf) | ResolvedCall::UfcsRuntime { func: rf, .. } => {
-            Some(format_runtime_fn(rf))
-        }
-        ResolvedCall::MathSinCos | ResolvedCall::UfcsMathSinCos(_) => {
-            builtin_hover("sincos").map(String::from)
-        }
+        ResolvedCall::OptionSome(ty) => Some(fmt_builtin_md(&format!("Option.Some(val) -> {}", format_type(index, Some(typed), ty)), "Wraps a value in `Option.Some`.")),
+        ResolvedCall::ResultOk(ty) => Some(fmt_builtin_md(&format!("Result.Ok(val) -> {}", format_type(index, Some(typed), ty)), "Wraps a success value in `Result.Ok`.")),
+        ResolvedCall::ResultErr(ty) => Some(fmt_builtin_md(&format!("Result.Err(err) -> {}", format_type(index, Some(typed), ty)), "Wraps an error value in `Result.Err`.")),
+        ResolvedCall::Runtime(rf) | ResolvedCall::UfcsRuntime { func: rf, .. } => Some(format_runtime_fn(rf)),
+        ResolvedCall::MathSinCos | ResolvedCall::UfcsMathSinCos(_) => builtin_hover("sincos"),
         ResolvedCall::PolyMath { op, ty, .. } => {
             let t = format_type(index, Some(typed), ty);
             let (sig, desc) = match op {
-                PolyMathOp::Min => (
-                    format!("fn min(a: {t}, b: {t}) -> {t}"),
-                    "Returns the smaller of `a` and `b`.",
-                ),
-                PolyMathOp::Max => (
-                    format!("fn max(a: {t}, b: {t}) -> {t}"),
-                    "Returns the larger of `a` and `b`.",
-                ),
-                PolyMathOp::Abs => (
-                    format!("fn abs(x: {t}) -> {t}"),
-                    "Returns the absolute value of `x`.",
-                ),
-                PolyMathOp::Clamp => (
-                    format!("fn clamp(x: {t}, lo: {t}, hi: {t}) -> {t}"),
-                    "Clamps `x` to the inclusive range `[lo, hi]`.",
-                ),
-                PolyMathOp::Fma => (
-                    format!("fn fma(a: {t}, b: {t}, c: {t}) -> {t}"),
-                    "Computes fused multiply-add `a * b + c`.",
-                ),
-                PolyMathOp::Lerp => (
-                    format!("fn lerp(a: {t}, b: {t}, t: {t}) -> {t}"),
-                    "Linearly interpolates between `a` and `b` by factor `t`.",
-                ),
-                PolyMathOp::Sign => (
-                    format!("fn sign(x: {t}) -> {t}"),
-                    "Returns `-1`, `0`, or `1` matching the sign of `x`.",
-                ),
+                PolyMathOp::Min => (format!("fn min(a: {t}, b: {t}) -> {t}"), "Returns the smaller of `a` and `b`."),
+                PolyMathOp::Max => (format!("fn max(a: {t}, b: {t}) -> {t}"), "Returns the larger of `a` and `b`."),
+                PolyMathOp::Abs => (format!("fn abs(x: {t}) -> {t}"), "Returns the absolute value of `x`."),
+                PolyMathOp::Clamp => (format!("fn clamp(x: {t}, lo: {t}, hi: {t}) -> {t}"), "Clamps `x` to the inclusive range `[lo, hi]`."),
+                PolyMathOp::Fma => (format!("fn fma(a: {t}, b: {t}, c: {t}) -> {t}"), "Computes fused multiply-add `a * b + c`."),
+                PolyMathOp::Lerp => (format!("fn lerp(a: {t}, b: {t}, t: {t}) -> {t}"), "Linearly interpolates between `a` and `b` by factor `t`."),
+                PolyMathOp::Sign => (format!("fn sign(x: {t}) -> {t}"), "Returns `-1`, `0`, or `1` matching the sign of `x`."),
             };
-            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
+            Some(fmt_builtin_md(&sig, desc))
         }
         ResolvedCall::Select(ty) => {
             let t = format_type(index, Some(typed), ty);
-            Some(format!(
-                "```neolang\nfn select(cond: bool, a: {t}, b: {t}) -> {t}\n```\n*(builtin)* Returns `a` if `cond` is true, otherwise `b`, evaluated inline."
-            ))
+            Some(fmt_builtin_md(&format!("fn select(cond: bool, a: {t}, b: {t}) -> {t}"), "Returns `a` if `cond` is true, otherwise `b`, evaluated inline."))
         }
-        ResolvedCall::BuiltinPrint { newline } => {
-            builtin_hover(if newline { "print" } else { "write" }).map(String::from)
-        }
-        ResolvedCall::BuiltinDebug | ResolvedCall::UfcsDebug(_) => {
-            builtin_hover("debug").map(String::from)
-        }
-        ResolvedCall::ComptimeInt(v) => Some(format!(
-            "```neolang\ncomptime -> {v}\n```\n*(builtin)* Compile-time reflection constant."
-        )),
+        ResolvedCall::BuiltinPrint { newline } => builtin_hover(if newline { "print" } else { "write" }),
+        ResolvedCall::BuiltinDebug | ResolvedCall::UfcsDebug(_) => builtin_hover("debug"),
+        ResolvedCall::ComptimeInt(v) => Some(fmt_builtin_md(&format!("comptime -> {v}"), "Compile-time reflection constant.")),
         ResolvedCall::TaskJoinAll { elem_ty } => {
             let sig = if elem_ty == TypeId::VOID {
                 "fn Task.join_all(own tasks: Vec[Task[void]])"
             } else {
                 "fn Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]"
             };
-            Some(format!(
-                "```neolang\n{sig}\n```\n*(builtin)* Blocks until every task completes and returns their results in original order."
-            ))
+            Some(fmt_builtin_md(sig, "Blocks until every task completes and returns their results in original order."))
         }
-        ResolvedCall::TaskIsCancelled => Some(
-            "```neolang\nfn Task.is_cancelled() -> bool\n```\n*(builtin)* Returns `true` if the currently executing background `Task` has been cancelled."
-                .to_string(),
-        ),
-        ResolvedCall::BuiltinAssert => Some(
-            "```neolang\nfn assert(cond: bool, msg...)\n```\n*(builtin)* Traps if `cond` is false, printing comparison values on failure."
-                .to_string(),
-        ),
-        ResolvedCall::Noop => Some(
-            "```neolang\ncomptime fn static_assert(cond: bool, msg?)\n```\n*(builtin)* Fails compilation if `cond` evaluates to false at compile time."
-                .to_string(),
-        ),
-        ResolvedCall::AsBytes { .. } => Some(
-            "```neolang\nfn as_bytes(val: T) -> [u8]\n```\n*(builtin)* Returns a zero-copy read-only byte slice viewing a POD value."
-                .to_string(),
-        ),
-        ResolvedCall::Clone { .. } => Some(
-            "```neolang\nfn clone(val: T) -> T\n```\n*(builtin)* Deep-copies a cloneable value without consuming it."
-                .to_string(),
-        ),
+        ResolvedCall::TaskIsCancelled => Some(fmt_builtin_md("fn Task.is_cancelled() -> bool", "Returns `true` if the currently executing background `Task` has been cancelled.")),
+        ResolvedCall::BuiltinAssert => builtin_hover("assert"),
+        ResolvedCall::Noop => builtin_hover("static_assert"),
+        ResolvedCall::AsBytes { .. } => builtin_hover("as_bytes"),
+        ResolvedCall::Clone { .. } => builtin_hover("clone"),
+        ResolvedCall::BuiltinFormat => builtin_hover("format"),
+        ResolvedCall::BuiltinFmt => builtin_hover("fmt"),
+        ResolvedCall::FmtMod { .. } => Some("*(builtin)* Inline formatting modifier for `fmt` / `print` / `write` (`.f(n)`, `.pad(n)`, `.hex()`, `.HEX()`, `.bin()`, `.dbg()`).".to_string()),
         ResolvedCall::GpuIntrinsic(op) => {
             let (sig, desc) = match op {
-                GpuIntrinsicOp::VertexId => (
-                    "fn gpu.vertex_id() -> u32",
-                    "Current vertex index in a `@gpu(vertex)` shader.",
-                ),
-                GpuIntrinsicOp::InstanceId => (
-                    "fn gpu.instance_id() -> u32",
-                    "Current instance index in a `@gpu(vertex)` shader.",
-                ),
-                GpuIntrinsicOp::BaseInstance => (
-                    "fn gpu.base_instance() -> u32",
-                    "Base instance offset of the current draw call.",
-                ),
-                GpuIntrinsicOp::FragCoord => (
-                    "fn gpu.frag_coord() -> f32x4",
-                    "Window-space fragment coordinates `(x, y, z, 1/w)` in a `@gpu(fragment)` shader.",
-                ),
-                GpuIntrinsicOp::ThreadId => (
-                    "fn gpu.thread_id() -> u32x3",
-                    "Global compute thread ID `(x, y, z)` across the dispatch grid.",
-                ),
-                GpuIntrinsicOp::GroupId => (
-                    "fn gpu.group_id() -> u32x3",
-                    "Workgroup ID `(x, y, z)` within the dispatch grid.",
-                ),
-                GpuIntrinsicOp::LocalId => (
-                    "fn gpu.local_id() -> u32x3",
-                    "Thread ID `(x, y, z)` local to its workgroup.",
-                ),
-                GpuIntrinsicOp::GroupBarrier => (
-                    "fn gpu.group_barrier()",
-                    "Synchronizes all threads and shared memory accesses within the current workgroup.",
-                ),
+                GpuIntrinsicOp::VertexId => ("fn gpu.vertex_id() -> u32", "Current vertex index in a `@gpu(vertex)` shader."),
+                GpuIntrinsicOp::InstanceId => ("fn gpu.instance_id() -> u32", "Current instance index in a `@gpu(vertex)` shader."),
+                GpuIntrinsicOp::BaseInstance => ("fn gpu.base_instance() -> u32", "Base instance offset of the current draw call."),
+                GpuIntrinsicOp::FragCoord => ("fn gpu.frag_coord() -> f32x4", "Window-space fragment coordinates `(x, y, z, 1/w)` in a `@gpu(fragment)` shader."),
+                GpuIntrinsicOp::ThreadId => ("fn gpu.thread_id() -> u32x3", "Global compute thread ID `(x, y, z)` across the dispatch grid."),
+                GpuIntrinsicOp::GroupId => ("fn gpu.group_id() -> u32x3", "Workgroup ID `(x, y, z)` within the dispatch grid."),
+                GpuIntrinsicOp::LocalId => ("fn gpu.local_id() -> u32x3", "Thread ID `(x, y, z)` local to its workgroup."),
+                GpuIntrinsicOp::GroupBarrier => ("fn gpu.group_barrier()", "Synchronizes all threads and shared memory accesses within the current workgroup."),
             };
-            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
+            Some(fmt_builtin_md(sig, desc))
         }
         ResolvedCall::GpuTexMethod { op, .. } => {
             let (sig, desc) = match op {
-                GpuTexOp::Sample => (
-                    "fn Tex2d.sample(self, sampler: SamplerId, uv: f32x2) -> f32x4",
-                    "Samples a 2D texture at normalized UV coordinates using `sampler`.",
-                ),
-                GpuTexOp::Sample3d => (
-                    "fn Tex3d.sample(self, sampler: SamplerId, uvw: f32x3) -> f32x4",
-                    "Samples a 3D texture at normalized UVW coordinates using `sampler`.",
-                ),
-                GpuTexOp::Sample2dArray => (
-                    "fn Tex2dArray.sample(self, sampler: SamplerId, uv: f32x2, layer: u32) -> f32x4",
-                    "Samples `layer` of a 2D texture array at normalized UV coordinates using `sampler`.",
-                ),
-                GpuTexOp::SampleCube => (
-                    "fn TexCube.sample(self, sampler: SamplerId, dir: f32x3) -> f32x4",
-                    "Samples a cube map along direction `dir` using `sampler`.",
-                ),
-                GpuTexOp::Read => (
-                    "fn Tex2dRw.read(self, coord: u32x2) -> f32x4",
-                    "Reads a texel from a read-write 2D texture at integer pixel coordinates.",
-                ),
-                GpuTexOp::Write => (
-                    "fn Tex2dRw.write(self, coord: u32x2, color: f32x4)",
-                    "Writes a texel to a read-write 2D texture at integer pixel coordinates.",
-                ),
+                GpuTexOp::Sample => ("fn Tex2d.sample(self, sampler: SamplerId, uv: f32x2) -> f32x4", "Samples a 2D texture at normalized UV coordinates using `sampler`."),
+                GpuTexOp::Sample3d => ("fn Tex3d.sample(self, sampler: SamplerId, uvw: f32x3) -> f32x4", "Samples a 3D texture at normalized UVW coordinates using `sampler`."),
+                GpuTexOp::Sample2dArray => ("fn Tex2dArray.sample(self, sampler: SamplerId, uv: f32x2, layer: u32) -> f32x4", "Samples `layer` of a 2D texture array at normalized UV coordinates using `sampler`."),
+                GpuTexOp::SampleCube => ("fn TexCube.sample(self, sampler: SamplerId, dir: f32x3) -> f32x4", "Samples a cube map along direction `dir` using `sampler`."),
+                GpuTexOp::Read => ("fn Tex2dRw.read(self, coord: u32x2) -> f32x4", "Reads a texel from a read-write 2D texture at integer pixel coordinates."),
+                GpuTexOp::Write => ("fn Tex2dRw.write(self, coord: u32x2, color: f32x4)", "Writes a texel to a read-write 2D texture at integer pixel coordinates."),
             };
-            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
+            Some(fmt_builtin_md(sig, desc))
         }
         ResolvedCall::GpuShaderCompile { fn_id, .. } => {
             let name = index.interner.resolve(index.fns[fn_id.0 as usize].name);
-            Some(format!(
-                "```neolang\nfn shader(gpu: Gpu, entry: {name}) -> GpuShader\n```\n*(builtin)* Loads the compiler-generated shader for `@gpu` entry point `{name}`."
-            ))
+            Some(fmt_builtin_md(&format!("fn shader(gpu: Gpu, entry: {name}) -> GpuShader"), &format!("Loads the compiler-generated shader for `@gpu` entry point `{name}`.")))
         }
-        ResolvedCall::BuiltinFormat => Some(
-            "```neolang\nfn format(template: str, args...) -> String\n```\n*(builtin)* Formats `template` with `args` into a newly allocated owned `String`.".to_string(),
-        ),
-        ResolvedCall::BuiltinFmt => Some(
-            "```neolang\nfn fmt(args...) -> String\n```\n*(builtin)* Concatenates displayable `args` (with optional `.f(n)`, `.pad(n)`, `.hex()`, `.HEX()`, `.bin()`, `.dbg()`) into a newly allocated owned `String`.".to_string(),
-        ),
-        ResolvedCall::FmtMod { .. } => Some(
-            "*(builtin)* Inline formatting modifier for `fmt` / `print` / `write` (`.f(n)`, `.pad(n)`, `.hex()`, `.HEX()`, `.bin()`, `.dbg()`).".to_string(),
-        ),
         ResolvedCall::ComptimeStr(idx) => {
-            let s = typed
-                .comptime_strs
-                .get(idx as usize)
-                .map(|s| s.as_str())
-                .unwrap_or("");
-            Some(format!(
-                "```neolang\n\"{s}\": str\n```\n*(builtin)* Compile-time reflection string constant."
-            ))
+            let s = typed.comptime_strs.get(idx as usize).map(String::as_str).unwrap_or("");
+            Some(fmt_builtin_md(&format!("\"{s}\": str"), "Compile-time reflection string constant."))
         }
         ResolvedCall::TableColAsSlice { col_ty, .. } => {
             let ct = format_type(index, Some(typed), col_ty);
-            Some(format!(
-                "```neolang\nfn as_mut_slice(col) -> mut [{ct}]\n```\n*(builtin)* Borrows a single `Table`/`view` column as a contiguous mutable slice."
-            ))
+            Some(fmt_builtin_md(&format!("fn as_mut_slice(col) -> mut [{ct}]"), "Borrows a single `Table`/`view` column as a contiguous mutable slice."))
         }
         ResolvedCall::IndirectFn { fn_ty, .. } => {
-            let ft = format_type(index, Some(typed), fn_ty);
-            Some(format!("```neolang\n{ft}\n```\nIndirect function pointer call."))
+            Some(format!("```neolang\n{}\n```\nIndirect function pointer call.", format_type(index, Some(typed), fn_ty)))
         }
         ResolvedCall::ColReduce { col_ty, op, .. } => {
-            let ct = if op == ColReduceOp::Count {
-                "u64".to_string()
-            } else {
-                format_type(index, Some(typed), col_ty)
-            };
+            let ct = if op == ColReduceOp::Count { "u64".to_string() } else { format_type(index, Some(typed), col_ty) };
             let (mname, desc) = match op {
                 ColReduceOp::Sum => ("sum", "Computes the deterministic sum of all elements in the column."),
                 ColReduceOp::Min => ("min", "Returns the minimum element in the column."),
@@ -2038,156 +1890,77 @@ fn hover_from_resolved_call(
                 ColReduceOp::All => ("all", "Returns `true` if every element in the boolean column is true."),
                 ColReduceOp::Count => ("count", "Returns the number of `true` elements in the boolean column."),
             };
-            Some(format!(
-                "```neolang\nfn {mname}(col) -> {ct}\n```\n*(builtin)* {desc}"
-            ))
+            Some(fmt_builtin_md(&format!("fn {mname}(col) -> {ct}"), desc))
         }
         ResolvedCall::ColMaskMethod { owner_ty, is_view, op, .. } => {
             let id_s = if !is_view {
                 if let TypeKind::Table(tm) = &index.type_meta(owner_ty).kind {
                     format!("RowId[{}]", format_type(index, Some(typed), tm.row_ty))
-                } else {
-                    "u64".to_string()
-                }
-            } else {
-                "u64".to_string()
-            };
+                } else { "u64".to_string() }
+            } else { "u64".to_string() };
             let (sig, desc) = match op {
-                ColMaskOp::Count => (
-                    "fn ColMask.count(self) -> u64".to_string(),
-                    "Counts rows matching the column predicate (SIMD-vectorized).",
-                ),
-                ColMaskOp::Any => (
-                    "fn ColMask.any(self) -> bool".to_string(),
-                    "Returns `true` if any row matches the column predicate (short-circuiting SIMD).",
-                ),
-                ColMaskOp::All => (
-                    "fn ColMask.all(self) -> bool".to_string(),
-                    "Returns `true` if every row matches the column predicate (short-circuiting SIMD).",
-                ),
-                ColMaskOp::First => (
-                    format!("fn ColMask.first(self) -> Option[{id_s}]"),
-                    "Returns the first matching row ID, or `Option.None`.",
-                ),
-                ColMaskOp::CollectIds => (
-                    format!("fn ColMask.collect_ids(self) -> Vec[{id_s}]"),
-                    "Collects all matching row IDs into a dense `Vec`.",
-                ),
+                ColMaskOp::Count => ("fn ColMask.count(self) -> u64".to_string(), "Counts rows matching the column predicate (SIMD-vectorized)."),
+                ColMaskOp::Any => ("fn ColMask.any(self) -> bool".to_string(), "Returns `true` if any row matches the column predicate (short-circuiting SIMD)."),
+                ColMaskOp::All => ("fn ColMask.all(self) -> bool".to_string(), "Returns `true` if every row matches the column predicate (short-circuiting SIMD)."),
+                ColMaskOp::First => (format!("fn ColMask.first(self) -> Option[{id_s}]"), "Returns the first matching row ID, or `Option.None`."),
+                ColMaskOp::CollectIds => (format!("fn ColMask.collect_ids(self) -> Vec[{id_s}]"), "Collects all matching row IDs into a dense `Vec`."),
             };
-            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
+            Some(fmt_builtin_md(&sig, desc))
         }
         ResolvedCall::SimdStore { ty, .. } => {
             let st = format_type(index, Some(typed), ty);
-            Some(format!(
-                "```neolang\nfn {st}.store(self, dst: mut [Scalar])\n```\n*(builtin)* Stores `@simd` lanes into a mutable slice or array."
-            ))
+            Some(fmt_builtin_md(&format!("fn {st}.store(self, dst: mut [Scalar])"), "Stores `@simd` lanes into a mutable slice or array."))
         }
         ResolvedCall::MaskMethod { lanes, op, .. } => {
             let (sig, desc) = match op {
-                MaskOp::Bits => {
-                    let ret = if lanes > 32 { "u64" } else { "u32" };
-                    (
-                        format!("fn Mask[{lanes}].bits(self) -> {ret}"),
-                        "Packs the mask lanes into an integer bitmask (one bit per lane).",
-                    )
-                }
-                MaskOp::Any => (
-                    format!("fn Mask[{lanes}].any(self) -> bool"),
-                    "Returns `true` if at least one lane in the mask is active.",
-                ),
-                MaskOp::All => (
-                    format!("fn Mask[{lanes}].all(self) -> bool"),
-                    "Returns `true` if every lane in the mask is active.",
-                ),
-                MaskOp::Count => (
-                    format!("fn Mask[{lanes}].count(self) -> u32"),
-                    "Returns the number of active lanes in the mask.",
-                ),
-                MaskOp::First => (
-                    format!("fn Mask[{lanes}].first(self) -> Option[u32]"),
-                    "Returns the index of the first active lane, or `Option.None` if empty.",
-                ),
-                MaskOp::Select => (
-                    format!("fn Mask[{lanes}].select(self, a: T, b: T) -> T"),
-                    "Selects lane-by-lane from `a` where the mask is true, otherwise from `b`.",
-                ),
+                MaskOp::Bits => (format!("fn Mask[{lanes}].bits(self) -> {}", if lanes > 32 { "u64" } else { "u32" }), "Packs the mask lanes into an integer bitmask (one bit per lane)."),
+                MaskOp::Any => (format!("fn Mask[{lanes}].any(self) -> bool"), "Returns `true` if at least one lane in the mask is active."),
+                MaskOp::All => (format!("fn Mask[{lanes}].all(self) -> bool"), "Returns `true` if every lane in the mask is active."),
+                MaskOp::Count => (format!("fn Mask[{lanes}].count(self) -> u32"), "Returns the number of active lanes in the mask."),
+                MaskOp::First => (format!("fn Mask[{lanes}].first(self) -> Option[u32]"), "Returns the index of the first active lane, or `Option.None` if empty."),
+                MaskOp::Select => (format!("fn Mask[{lanes}].select(self, a: T, b: T) -> T"), "Selects lane-by-lane from `a` where the mask is true, otherwise from `b`."),
             };
-            Some(format!("```neolang\n{sig}\n```\n*(builtin)* {desc}"))
+            Some(fmt_builtin_md(&sig, desc))
         }
         ResolvedCall::SimdCompact { ty, lanes, .. } => {
             let st = format_type(index, Some(typed), ty);
-            Some(format!(
-                "```neolang\nfn {st}.compact(self, mask: Mask[{lanes}]) -> ({st}, u32)\n```\n*(builtin)* Packs active lanes selected by `mask` into the front of the result and returns `(compacted, active_count)`."
-            ))
+            Some(fmt_builtin_md(&format!("fn {st}.compact(self, mask: Mask[{lanes}]) -> ({st}, u32)"), "Packs active lanes selected by `mask` into the front of the result and returns `(compacted, active_count)`."))
         }
         ResolvedCall::SimdMethod { ty, op, .. } => {
             let st = format_type(index, Some(typed), ty);
             let (m, desc) = match op {
-                SimdMethodOp::Dot => (
-                    "dot(self, other)",
-                    "Computes the dot product of two `@simd` vectors.",
-                ),
-                SimdMethodOp::Avg => (
-                    "avg(self, other)",
-                    "Computes the lane-wise rounding average `(a + b + 1) >> 1` of two integer `@simd` vectors.",
-                ),
-                SimdMethodOp::RcpApprox => (
-                    "rcp_approx(self)",
-                    "Computes a fast hardware lane-wise reciprocal approximation `1 / x`.",
-                ),
-                SimdMethodOp::RsqrtApprox => (
-                    "rsqrt_approx(self)",
-                    "Computes a fast hardware lane-wise reciprocal square root approximation `1 / sqrt(x)`.",
-                ),
-                SimdMethodOp::Lookup => (
-                    "lookup(self, idx)",
-                    "Performs a lane-wise byte table lookup using `idx` as indices into `self`.",
-                ),
-                SimdMethodOp::Slide => (
-                    "slide(self, next, k)",
-                    "Concatenates `self` and `next` and extracts lanes starting at constant offset `k`.",
-                ),
-                SimdMethodOp::Shuffle => (
-                    "shuffle(self, i0, ...)",
-                    "Permutes lanes of `self` according to compile-time constant lane indices.",
-                ),
+                SimdMethodOp::Dot => ("dot(self, other)", "Computes the dot product of two `@simd` vectors."),
+                SimdMethodOp::Avg => ("avg(self, other)", "Computes the lane-wise rounding average `(a + b + 1) >> 1` of two integer `@simd` vectors."),
+                SimdMethodOp::RcpApprox => ("rcp_approx(self)", "Computes a fast hardware lane-wise reciprocal approximation `1 / x`."),
+                SimdMethodOp::RsqrtApprox => ("rsqrt_approx(self)", "Computes a fast hardware lane-wise reciprocal square root approximation `1 / sqrt(x)`."),
+                SimdMethodOp::Lookup => ("lookup(self, idx)", "Performs a lane-wise byte table lookup using `idx` as indices into `self`."),
+                SimdMethodOp::Slide => ("slide(self, next, k)", "Concatenates `self` and `next` and extracts lanes starting at constant offset `k`."),
+                SimdMethodOp::Shuffle => ("shuffle(self, i0, ...)", "Permutes lanes of `self` according to compile-time constant lane indices."),
             };
-            Some(format!("```neolang\nfn {st}.{m}\n```\n*(builtin)* {desc}"))
+            Some(fmt_builtin_md(&format!("fn {st}.{m}"), desc))
         }
         ResolvedCall::SoaLoad { elem_ty, len, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            Some(format!(
-                "```neolang\nfn Soa[{et}, {len}].load(src: [{et}]) -> Soa[{et}, {len}]\n```\n*(builtin)* Loads and deinterleaves `{len}` structs from `src` into a register-resident SoA block."
-            ))
+            Some(fmt_builtin_md(&format!("fn Soa[{et}, {len}].load(src: [{et}]) -> Soa[{et}, {len}]"), &format!("Loads and deinterleaves `{len}` structs from `src` into a register-resident SoA block.")))
         }
         ResolvedCall::SoaStore { elem_ty, len, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            Some(format!(
-                "```neolang\nfn Soa[{et}, {len}].store(self, dst: mut [{et}])\n```\n*(builtin)* Interleaves and stores `{len}` structs from the SoA block into `dst`."
-            ))
+            Some(fmt_builtin_md(&format!("fn Soa[{et}, {len}].store(self, dst: mut [{et}])"), &format!("Interleaves and stores `{len}` structs from the SoA block into `dst`.")))
         }
         ResolvedCall::RowsMut { elem_ty, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            Some(format!(
-                "```neolang\n(builtin) fn rows_mut(mut self, width: u64) -> mut [{et}]\n```\n\nYields disjoint mutable row slices of length `width` for 2D `par loop (y, mut row)` iteration."
-            ))
+            Some(fmt_builtin_md(&format!("fn rows_mut(mut self, width: u64) -> mut [{et}]"), "Yields disjoint mutable row slices of length `width` for 2D `par loop (y, mut row)` iteration."))
         }
         ResolvedCall::CursorInit { elem_ty, is_mut, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
             let m = if is_mut { "mut " } else { "" };
-            Some(format!(
-                "```neolang\nfn [{et}].cursor(self) -> {m}Cursor[{et}]\n```\n*(asm)* Creates a statically verified memory cursor."
-            ))
+            Some(format!("```neolang\nfn [{et}].cursor(self) -> {m}Cursor[{et}]\n```\n*(asm)* Creates a statically verified memory cursor."))
         }
         ResolvedCall::CursorAdvance { elem_ty, .. } => {
             let et = format_type(index, Some(typed), elem_ty);
-            Some(format!(
-                "```neolang\nfn Cursor[{et}].advance(mut self, n: u64)\n```\n*(asm)* Advances cursor pointer by `n` elements and decrements `.remaining`."
-            ))
+            Some(format!("```neolang\nfn Cursor[{et}].advance(mut self, n: u64)\n```\n*(asm)* Advances cursor pointer by `n` elements and decrements `.remaining`."))
         }
-        ResolvedCall::AsmIntrinsic(op) => Some(format!(
-            "```neolang\n(asm intrinsic) {op:?}\n```\n1-to-1 hardware instruction."
-        )),
+        ResolvedCall::AsmIntrinsic(op) => Some(format!("```neolang\n(asm intrinsic) {op:?}\n```\n1-to-1 hardware instruction.")),
     }
 }
 
@@ -2327,26 +2100,633 @@ fn find_simd_loop_at_header(
             continue;
         }
         match st.kind {
-            StmtKind::LoopFor {
-                is_simd: true,
-                is_stream,
-                simd_width,
-                ..
-            } => {
-                best = Some((st.span, false, is_stream, simd_width, 1));
+            StmtKind::LoopFor(fl_idx) => {
+                let fl = ast.for_loops[fl_idx as usize];
+                if fl.is_simd {
+                    best = Some((st.span, false, fl.is_stream, fl.simd_width, 1));
+                }
             }
-            StmtKind::ParLoop {
-                is_simd: true,
-                is_stream,
-                simd_width,
-                ..
-            } => {
-                best = Some((st.span, true, is_stream, simd_width, 1));
+            StmtKind::ParLoop(pl_idx) => {
+                let pl = ast.par_loops[pl_idx as usize];
+                if pl.is_simd {
+                    best = Some((st.span, true, pl.is_stream, pl.simd_width, 1));
+                }
             }
             _ => {}
         }
     }
     best
+}
+
+enum CursorTarget<'a> {
+    UseImport(&'a str),
+    SimdLoopHeader {
+        fa_idx: usize,
+        loop_span: Span,
+        is_par: bool,
+        is_stream: bool,
+        simd_w: u8,
+        simd_u: u8,
+    },
+    Function {
+        fid: FnId,
+        call_span: Option<Span>,
+        is_header_def: bool,
+    },
+    HeaderParam {
+        fid: FnId,
+        param_idx: usize,
+        fa_idx: Option<usize>,
+    },
+    SetField {
+        root_fn: FnId,
+        field_idx: u16,
+        field_name: &'a str,
+    },
+    SetSpread {
+        root_fn: FnId,
+        spread_alias: SymId,
+        spread_struct: TypeId,
+    },
+    Local {
+        fa_idx: usize,
+        lid: LocalId,
+        expr_id: Option<ExprId>,
+    },
+    Type(TypeId),
+    StructField {
+        struct_tid: TypeId,
+        field_name: &'a str,
+        resolved: Option<(usize, ResolvedField)>,
+    },
+    EnumVariant {
+        enum_ty: TypeId,
+        variant_idx: Option<u32>,
+        variant_name: &'a str,
+        resolved_field: Option<(usize, ResolvedField)>,
+    },
+    FlagVariant {
+        flag_ty: TypeId,
+        variant_name: &'a str,
+        resolved_field: Option<(usize, ResolvedField)>,
+    },
+    ViewCol {
+        view_ty: TypeId,
+        col_name: &'a str,
+        resolved: (usize, ResolvedField),
+    },
+    Const {
+        sym: SymId,
+        name: &'a str,
+    },
+    ResolvedCallExpr {
+        fa_idx: usize,
+        call: ResolvedCall,
+    },
+    ResolvedFieldExpr {
+        fa_idx: usize,
+        field_name: &'a str,
+        field: ResolvedField,
+    },
+    BuiltinWord(&'a str),
+    TypedExpr {
+        fa_idx: usize,
+        expr_id: ExprId,
+        is_generic_init: bool,
+    },
+}
+
+fn resolve_type_ref_cursor<'a>(
+    doc: &'a DocAnalysis,
+    fa: Option<&'a FnAnalysis>,
+    tr: &TypeRef,
+    offset: u32,
+    word: &'a str,
+    word_span: Span,
+) -> Option<(CursorTarget<'a>, Span)> {
+    let inner = find_type_ref_at(tr, offset)?;
+    let (TypeRefKind::Named(sym)
+    | TypeRefKind::Generic(sym, _)
+    | TypeRefKind::Qualified(_, sym)) = inner.kind
+    else {
+        return None;
+    };
+    let tname = match fa {
+        Some(f) => f.resolve_sym(&doc.index, sym),
+        None => doc.index.interner.resolve(sym),
+    };
+    if tname != word {
+        return None;
+    }
+    if let Some(base_sym) = doc.index.interner.lookup(tname) {
+        if let Some(&tid) = doc.index.type_by_name.get(&base_sym) {
+            return Some((CursorTarget::Type(tid), word_span));
+        }
+    }
+    if is_builtin_hover_name(tname) {
+        return Some((CursorTarget::BuiltinWord(tname), word_span));
+    }
+    None
+}
+
+fn lookup_tid(doc: &DocAnalysis, name: &str) -> Option<TypeId> {
+    let sym = doc.index.interner.lookup(name)?;
+    doc.index.type_by_name.get(&sym).copied()
+}
+
+fn resolve_cursor_target<'a>(
+    doc: &'a DocAnalysis,
+    offset: u32,
+) -> Option<(CursorTarget<'a>, Span)> {
+    for (sp, target_uri) in &doc.use_targets {
+        if span_contains(*sp, offset) {
+            return Some((CursorTarget::UseImport(target_uri.as_str()), *sp));
+        }
+    }
+
+    let word_opt = word_at_offset(doc.active_src(), offset);
+    let src = &doc.combined_src;
+
+    // 1. Top-level declaration headers in `FileId(0)`.
+    if let Some((word, ws, we)) = word_opt {
+        let wsp = Span::new(FileId(0), ws, we);
+        for item in &doc.items {
+            match item {
+                TopItem::Callable(hdr)
+                    if hdr.header_span.file == FileId(0)
+                        && span_contains(hdr.header_span, offset) =>
+                {
+                    let fn_name = doc.index.interner.resolve(hdr.name);
+                    let owner_name = hdr.owner_type.map(|o| doc.index.interner.resolve(o));
+                    let fid = doc
+                        .index
+                        .fns
+                        .iter()
+                        .position(|s| s.header_span == hdr.header_span)
+                        .map(|i| FnId(i as u32));
+                    let fa_idx =
+                        fid.and_then(|f| doc.fn_analyses.iter().position(|fa| fa.fid == f));
+
+                    if let Some(oname) = owner_name
+                        && let Some(osp) = fn_header_ident_span(src, hdr.header_span, oname, true, true)
+                        && span_contains(osp, offset)
+                        && let Some(tid) = lookup_tid(doc, oname)
+                    {
+                        return Some((CursorTarget::Type(tid), osp));
+                    }
+                    if let Some(nsp) = fn_header_ident_span(src, hdr.header_span, fn_name, false, owner_name.is_some())
+                        && span_contains(nsp, offset)
+                        && let Some(fid) = fid
+                    {
+                        return Some((CursorTarget::Function { fid, call_span: None, is_header_def: true }, nsp));
+                    }
+                    for (pi, p) in hdr.params.iter().enumerate() {
+                        if !span_contains(p.span, offset) {
+                            continue;
+                        }
+                        if let Some(t) = resolve_type_ref_cursor(doc, None, &p.ty, offset, word, wsp) {
+                            return Some(t);
+                        }
+                        if word == doc.index.interner.resolve(p.name)
+                            && let Some(fid) = fid
+                        {
+                            return Some((CursorTarget::HeaderParam { fid, param_idx: pi, fa_idx }, wsp));
+                        }
+                    }
+                    if let Some(rt) = &hdr.ret_ty
+                        && let Some(t) = resolve_type_ref_cursor(doc, None, rt, offset, word, wsp)
+                    {
+                        return Some(t);
+                    }
+                }
+                TopItem::ExternBlock(fns, sp) if sp.file == FileId(0) && span_contains(*sp, offset) => {
+                    for ef in fns {
+                        if !span_contains(ef.span, offset) {
+                            continue;
+                        }
+                        let ename = doc.index.interner.resolve(ef.name);
+                        if let Some(nsp) = fn_header_ident_span(src, ef.span, ename, false, false)
+                            && span_contains(nsp, offset)
+                            && let Some(fi) = doc.index.fns.iter().position(|s| s.header_span == ef.span)
+                        {
+                            return Some((CursorTarget::Function { fid: FnId(fi as u32), call_span: None, is_header_def: false }, nsp));
+                        }
+                        for p in &ef.params {
+                            if let Some(t) = resolve_type_ref_cursor(doc, None, &p.ty, offset, word, wsp) {
+                                return Some(t);
+                            }
+                        }
+                        if let Some(rt) = &ef.ret_ty
+                            && let Some(t) = resolve_type_ref_cursor(doc, None, rt, offset, word, wsp)
+                        {
+                            return Some(t);
+                        }
+                    }
+                }
+                TopItem::Struct(s) if s.span.file == FileId(0) && span_contains(s.span, offset) => {
+                    for attr in &s.attrs {
+                        if span_contains(attr.span, offset) {
+                            for arg in &attr.args {
+                                if let AttrArg::Ident(arg_sym) = *arg
+                                    && word == doc.index.interner.resolve(arg_sym)
+                                    && let Some(&fid) = doc.index.fn_by_name.get(&arg_sym)
+                                {
+                                    return Some((CursorTarget::Function { fid, call_span: None, is_header_def: false }, wsp));
+                                }
+                            }
+                        }
+                    }
+                    for f in &s.fields {
+                        if !span_contains(f.span, offset) {
+                            continue;
+                        }
+                        if let Some(t) = resolve_type_ref_cursor(doc, None, &f.ty, offset, word, wsp) {
+                            return Some(t);
+                        }
+                        let fname = doc.index.interner.resolve(f.name);
+                        if let Some(fsp) = decl_header_ident_span(src, f.span, fname)
+                            && span_contains(fsp, offset)
+                            && let Some(&tid) = doc.index.type_by_name.get(&s.name)
+                        {
+                            return Some((CursorTarget::StructField { struct_tid: tid, field_name: fname, resolved: None }, fsp));
+                        }
+                    }
+                    let sname = doc.index.interner.resolve(s.name);
+                    if let Some(hsp) = decl_header_ident_span(src, s.span, sname)
+                        && span_contains(hsp, offset)
+                        && let Some(&tid) = doc.index.type_by_name.get(&s.name)
+                    {
+                        return Some((CursorTarget::Type(tid), hsp));
+                    }
+                }
+                TopItem::Enum(e) if e.span.file == FileId(0) && span_contains(e.span, offset) => {
+                    for (vi, v) in e.variants.iter().enumerate() {
+                        if !span_contains(v.span, offset) {
+                            continue;
+                        }
+                        for pt in &v.payload {
+                            if let Some(t) = resolve_type_ref_cursor(doc, None, pt, offset, word, wsp) {
+                                return Some(t);
+                            }
+                        }
+                        let vname = doc.index.interner.resolve(v.name);
+                        if let Some(vsp) = decl_header_ident_span(src, v.span, vname)
+                            && span_contains(vsp, offset)
+                            && let Some(&tid) = doc.index.type_by_name.get(&e.name)
+                        {
+                            return Some((CursorTarget::EnumVariant { enum_ty: tid, variant_idx: Some(vi as u32), variant_name: vname, resolved_field: None }, vsp));
+                        }
+                    }
+                    let ename = doc.index.interner.resolve(e.name);
+                    if let Some(hsp) = decl_header_ident_span(src, e.span, ename)
+                        && span_contains(hsp, offset)
+                        && let Some(&tid) = doc.index.type_by_name.get(&e.name)
+                    {
+                        return Some((CursorTarget::Type(tid), hsp));
+                    }
+                }
+                TopItem::Flags(f) if f.span.file == FileId(0) && span_contains(f.span, offset) => {
+                    for v in &f.variants {
+                        if !span_contains(v.span, offset) {
+                            continue;
+                        }
+                        let vname = doc.index.interner.resolve(v.name);
+                        if let Some(vsp) = decl_header_ident_span(src, v.span, vname)
+                            && span_contains(vsp, offset)
+                            && let Some(&tid) = doc.index.type_by_name.get(&f.name)
+                        {
+                            return Some((CursorTarget::FlagVariant { flag_ty: tid, variant_name: vname, resolved_field: None }, vsp));
+                        }
+                    }
+                    let fname = doc.index.interner.resolve(f.name);
+                    if let Some(hsp) = decl_header_ident_span(src, f.span, fname)
+                        && span_contains(hsp, offset)
+                        && let Some(&tid) = doc.index.type_by_name.get(&f.name)
+                    {
+                        return Some((CursorTarget::Type(tid), hsp));
+                    }
+                }
+                TopItem::View(v) if v.span.file == FileId(0) && span_contains(v.span, offset) => {
+                    let vname = doc.index.interner.resolve(v.name);
+                    if let Some(hsp) = decl_header_ident_span(src, v.span, vname)
+                        && span_contains(hsp, offset)
+                        && let Some(&tid) = doc.index.type_by_name.get(&v.name)
+                    {
+                        return Some((CursorTarget::Type(tid), hsp));
+                    }
+                }
+                TopItem::DistinctType(d) if d.span.file == FileId(0) && span_contains(d.span, offset) => {
+                    if let Some(t) = resolve_type_ref_cursor(doc, None, &d.underlying, offset, word, wsp) {
+                        return Some(t);
+                    }
+                    let dname = doc.index.interner.resolve(d.name);
+                    if let Some(hsp) = decl_header_ident_span(src, d.span, dname)
+                        && span_contains(hsp, offset)
+                        && let Some(&tid) = doc.index.type_by_name.get(&d.name)
+                    {
+                        return Some((CursorTarget::Type(tid), hsp));
+                    }
+                }
+                TopItem::Const(c) if c.span.file == FileId(0) && span_contains(c.span, offset) => {
+                    if let Some(ty) = &c.ty
+                        && let Some(t) = resolve_type_ref_cursor(doc, None, ty, offset, word, wsp)
+                    {
+                        return Some(t);
+                    }
+                    let cname = doc.index.interner.resolve(c.name);
+                    if let Some(hsp) = decl_header_ident_span(src, c.span, cname)
+                        && span_contains(hsp, offset)
+                    {
+                        return Some((CursorTarget::Const { sym: c.name, name: cname }, hsp));
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Inside a function body.
+    let fa_idx = doc.enclosing_fn_idx(offset)?;
+    let fa = &doc.fn_analyses[fa_idx];
+
+    if let Some((word, ws, we)) = word_opt {
+        let wsp = Span::new(FileId(0), ws, we);
+
+        // 2a. SIMD loop header keyword (`simd` / `loop` / `par`).
+        if matches!(word, "simd" | "loop" | "par")
+            && let Some((loop_span, is_par, is_stream, simd_w, simd_u)) =
+                find_simd_loop_at_header(doc.active_src(), &fa.ast, offset)
+        {
+            return Some((CursorTarget::SimdLoopHeader { fa_idx, loop_span, is_par, is_stream, simd_w, simd_u }, wsp));
+        }
+
+        // 2b. Type annotations inside the body.
+        for tr in &fa.ast.type_refs {
+            if let Some(t) = resolve_type_ref_cursor(doc, Some(fa), tr, offset, word, wsp) {
+                return Some(t);
+            }
+        }
+
+        // 2c. Match patterns (`Enum.Variant(binding)` / `binding`).
+        for pat in &fa.ast.pats {
+            if !span_contains(pat.span, offset) {
+                continue;
+            }
+            match &pat.kind {
+                PatKind::Qualified(ty_sym, var_sym) => {
+                    let tname = fa.resolve_sym(&doc.index, *ty_sym);
+                    let vname = fa.resolve_sym(&doc.index, *var_sym);
+                    if word == tname && let Some(tid) = lookup_tid(doc, tname) {
+                        return Some((CursorTarget::Type(tid), wsp));
+                    } else if word == vname && let Some(tid) = lookup_tid(doc, tname) {
+                        return Some((CursorTarget::EnumVariant { enum_ty: tid, variant_idx: None, variant_name: vname, resolved_field: None }, wsp));
+                    }
+                }
+                PatKind::Call(cidx) => {
+                    let (ty_sym, var_opt, _) = fa.ast.pat_calls[*cidx as usize];
+                    if let Some(var_sym) = var_opt {
+                        let tname = fa.resolve_sym(&doc.index, ty_sym);
+                        let vname = fa.resolve_sym(&doc.index, var_sym);
+                        if word == tname && let Some(tid) = lookup_tid(doc, tname) {
+                            return Some((CursorTarget::Type(tid), wsp));
+                        } else if word == vname && let Some(tid) = lookup_tid(doc, tname) {
+                            return Some((CursorTarget::EnumVariant { enum_ty: tid, variant_idx: None, variant_name: vname, resolved_field: None }, wsp));
+                        }
+                    }
+                }
+                PatKind::Ident(sym) => {
+                    let bname = fa.resolve_sym(&doc.index, *sym);
+                    if word == bname {
+                        for (li, l) in fa.typed.locals.iter().enumerate() {
+                            if fa.resolve_sym(&doc.index, l.name) == bname
+                                && span_contains(pat.span, l.span.start)
+                            {
+                                return Some((CursorTarget::Local { fa_idx, lid: LocalId(li as u32), expr_id: None }, wsp));
+                            }
+                        }
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        // 2d. Named `StructInit` arguments (`MyStruct(field: val)`).
+        let mut best_init: Option<(ExprId, u32)> = None;
+        for (ei, expr) in fa.ast.exprs.iter().enumerate() {
+            if matches!(expr.kind, ExprKind::Call { .. })
+                && span_contains(expr.span, offset)
+                && matches!(fa.typed.call_targets.get(ei), Some(ResolvedCall::StructInit(_)))
+            {
+                let len = expr.span.end.saturating_sub(expr.span.start);
+                if best_init.is_none_or(|(_, blen)| len < blen) {
+                    best_init = Some((ExprId(ei as u32), len));
+                }
+            }
+        }
+        if let Some((call_eid, _)) = best_init
+            && let (ExprKind::Call { args, .. }, Some(&ResolvedCall::StructInit(tid))) = (
+                &fa.ast.exprs[call_eid.0 as usize].kind,
+                fa.typed.call_targets.get(call_eid.0 as usize),
+            )
+        {
+            for arg in &fa.ast.call_args[args.as_usize()] {
+                if let Some(nsym) = arg.name {
+                    let aname = fa.resolve_sym(&doc.index, nsym);
+                    if span_contains(arg.span, offset)
+                        && offset < fa.ast.exprs[arg.expr.0 as usize].span.start
+                        && word == aname
+                    {
+                        return Some((CursorTarget::StructField { struct_tid: tid, field_name: aname, resolved: None }, wsp));
+                    }
+                }
+            }
+        }
+    }
+
+    // 2e. Enclosing call callee.
+    if let Some(call_eid) = find_enclosing_call(&fa.ast, offset)
+        && let Some(&rc) = fa.typed.call_targets.get(call_eid.0 as usize)
+        && let ExprKind::Call { callee, .. } = &fa.ast.exprs[call_eid.0 as usize].kind
+    {
+        let call_expr = &fa.ast.exprs[call_eid.0 as usize];
+        let callee_expr = &fa.ast.exprs[callee.0 as usize];
+        let on_callee = match &callee_expr.kind {
+            ExprKind::Field(recv, _) => offset >= fa.ast.exprs[recv.0 as usize].span.end,
+            _ => true,
+        };
+        let span = word_opt.map(|(_, ws, we)| Span::new(FileId(0), ws, we)).unwrap_or(callee_expr.span);
+        if on_callee {
+            match rc {
+                ResolvedCall::None => {}
+                ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
+                    return Some((CursorTarget::Function { fid, call_span: Some(call_expr.span), is_header_def: false }, span));
+                }
+                ResolvedCall::SetOverride { root_fn, field_idx, .. } => {
+                    if let Some(sf) = doc.index.fns[root_fn.0 as usize].set_fields.get(field_idx as usize) {
+                        return Some((CursorTarget::SetField { root_fn, field_idx, field_name: doc.index.interner.resolve(sf.name) }, span));
+                    }
+                }
+                ResolvedCall::SetSpreadOverride { root_fn, spread_alias, spread_struct, .. } => {
+                    return Some((CursorTarget::SetSpread { root_fn, spread_alias, spread_struct }, span));
+                }
+                ResolvedCall::StructInit(tid) | ResolvedCall::DistinctInit(tid) | ResolvedCall::SimdSplat(tid) => {
+                    return Some((CursorTarget::Type(tid), span));
+                }
+                ResolvedCall::EnumInit { enum_ty, variant_idx } => {
+                    if let TypeKind::Enum(em) = &doc.index.type_meta(enum_ty).kind
+                        && let Some(v) = em.variants.get(variant_idx as usize)
+                    {
+                        return Some((CursorTarget::EnumVariant { enum_ty, variant_idx: Some(variant_idx), variant_name: doc.index.interner.resolve(v.name), resolved_field: None }, span));
+                    }
+                }
+                other => return Some((CursorTarget::ResolvedCallExpr { fa_idx, call: other }, callee_expr.span)),
+            }
+        } else if let ExprKind::Field(recv, _) = &callee_expr.kind
+            && let (ExprKind::Ident(sym), Some((word, ws, we))) = (&fa.ast.exprs[recv.0 as usize].kind, word_opt)
+            && fa.typed.expr_locals.get(recv.0 as usize).copied().flatten().is_none()
+        {
+            let rname = fa.resolve_sym(&doc.index, *sym);
+            if word == rname && let Some(tid) = lookup_tid(doc, rname) {
+                return Some((CursorTarget::Type(tid), Span::new(FileId(0), ws, we)));
+            }
+        }
+    }
+
+    // 2f. Innermost expression (specific symbol/field/call expressions first).
+    let innermost_expr = find_innermost_expr(&fa.ast, offset);
+    if let Some(eid) = innermost_expr {
+        let expr = &fa.ast.exprs[eid.0 as usize];
+        let span = word_opt.map(|(_, ws, we)| Span::new(FileId(0), ws, we)).unwrap_or(expr.span);
+        match &expr.kind {
+            ExprKind::Field(recv, field_sym) if offset >= fa.ast.exprs[recv.0 as usize].span.end => {
+                let fname = fa.resolve_sym(&doc.index, *field_sym);
+                if let Some(&rf) = fa.typed.field_targets.get(eid.0 as usize) {
+                    match rf {
+                        ResolvedField::None => {}
+                        ResolvedField::StructField { .. } => {
+                            if let Some(&recv_ty) = fa.typed.expr_types.get(recv.0 as usize) {
+                                return Some((CursorTarget::StructField { struct_tid: recv_ty, field_name: fname, resolved: Some((fa_idx, rf)) }, span));
+                            }
+                        }
+                        ResolvedField::TableCol { tbl_ty, .. } => {
+                            if let TypeKind::Table(tm) = &fa.typed.type_meta(&doc.index, tbl_ty).kind {
+                                return Some((CursorTarget::StructField { struct_tid: tm.row_ty, field_name: fname, resolved: Some((fa_idx, rf)) }, span));
+                            }
+                        }
+                        ResolvedField::EnumUnitVariant { enum_ty, .. } => {
+                            return Some((CursorTarget::EnumVariant { enum_ty, variant_idx: None, variant_name: fname, resolved_field: Some((fa_idx, rf)) }, span));
+                        }
+                        ResolvedField::FlagVariant { flag_ty, .. } => {
+                            return Some((CursorTarget::FlagVariant { flag_ty, variant_name: fname, resolved_field: Some((fa_idx, rf)) }, span));
+                        }
+                        ResolvedField::ViewCol { view_ty, .. } => {
+                            return Some((CursorTarget::ViewCol { view_ty, col_name: fname, resolved: (fa_idx, rf) }, span));
+                        }
+                        other => return Some((CursorTarget::ResolvedFieldExpr { fa_idx, field_name: fname, field: other }, expr.span)),
+                    }
+                }
+            }
+            ExprKind::Ident(sym) => {
+                if let Some(Some(lid)) = fa.typed.expr_locals.get(eid.0 as usize)
+                    && (lid.0 as usize) < fa.typed.locals.len()
+                {
+                    return Some((CursorTarget::Local { fa_idx, lid: *lid, expr_id: Some(eid) }, span));
+                }
+                let name = fa.resolve_sym(&doc.index, *sym);
+                if let Some(csym) = doc.index.interner.lookup(name) {
+                    if doc.index.consts.contains_key(&csym) {
+                        return Some((CursorTarget::Const { sym: csym, name }, span));
+                    }
+                    if let Some(&fid) = doc.index.fn_by_name.get(&csym) {
+                        return Some((CursorTarget::Function { fid, call_span: None, is_header_def: false }, span));
+                    }
+                    if let Some(&tid) = doc.index.type_by_name.get(&csym) {
+                        return Some((CursorTarget::Type(tid), span));
+                    }
+                }
+                if is_builtin_hover_name(name) {
+                    return Some((CursorTarget::BuiltinWord(name), span));
+                }
+            }
+            ExprKind::Call { .. } => {
+                if let Some(&rc) = fa.typed.call_targets.get(eid.0 as usize) {
+                    match rc {
+                        ResolvedCall::None => {}
+                        ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
+                            return Some((CursorTarget::Function { fid, call_span: Some(expr.span), is_header_def: false }, expr.span));
+                        }
+                        other => return Some((CursorTarget::ResolvedCallExpr { fa_idx, call: other }, expr.span)),
+                    }
+                }
+            }
+            ExprKind::GenericInit { .. } => {
+                return Some((CursorTarget::TypedExpr { fa_idx, expr_id: eid, is_generic_init: true }, expr.span));
+            }
+            _ => {}
+        }
+    }
+
+    // 2g. Local declaration site (`x = ...`, `loop i in ...`, `with ... as a:`, `set x: T = ...`).
+    if let Some((word, ws, we)) = word_opt {
+        let wsp = Span::new(FileId(0), ws, we);
+        for (li, local) in fa.typed.locals.iter().enumerate() {
+            if span_contains(local.span, offset) && fa.resolve_sym(&doc.index, local.name) == word {
+                return Some((CursorTarget::Local { fa_idx, lid: LocalId(li as u32), expr_id: None }, wsp));
+            }
+        }
+    }
+
+    // 2h. General typed non-block expression (literals, binary/unary ops, indexing, etc.).
+    if let Some(eid) = innermost_expr {
+        let expr = &fa.ast.exprs[eid.0 as usize];
+        let is_block_expr = matches!(
+            expr.kind,
+            ExprKind::If { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::With { .. }
+                | ExprKind::Unsafe { .. }
+                | ExprKind::CoalesceBlock(_, _)
+                | ExprKind::Ident(_)
+                | ExprKind::Field(_, _)
+                | ExprKind::Call { .. }
+                | ExprKind::GenericInit { .. }
+        );
+        let on_ws = doc.active_src().as_bytes().get(offset as usize).is_some_and(|b| b.is_ascii_whitespace());
+        if !is_block_expr && !on_ws
+            && let Some(&ty) = fa.typed.expr_types.get(eid.0 as usize)
+            && ty != TypeId::ERROR && ty != TypeId::VOID
+        {
+            return Some((CursorTarget::TypedExpr { fa_idx, expr_id: eid, is_generic_init: false }, expr.span));
+        }
+    }
+
+    None
+}
+
+fn hover_target_needs_report(doc: &DocAnalysis, offset: u32) -> Option<FnId> {
+    let (target, _) = resolve_cursor_target(doc, offset)?;
+    match target {
+        CursorTarget::Function {
+            fid,
+            is_header_def: true,
+            ..
+        } => Some(fid),
+        CursorTarget::Function {
+            call_span: Some(_), ..
+        } => doc.enclosing_fn(offset).map(|fa| fa.fid),
+        CursorTarget::SimdLoopHeader { fa_idx, .. }
+        | CursorTarget::Local { fa_idx, .. }
+        | CursorTarget::TypedExpr {
+            fa_idx,
+            is_generic_init: false,
+            ..
+        } => Some(doc.fn_analyses[fa_idx].fid),
+        CursorTarget::HeaderParam {
+            fa_idx: Some(fa_idx),
+            ..
+        } => Some(doc.fn_analyses[fa_idx].fid),
+        _ => None,
+    }
 }
 
 fn get_hover(
@@ -2358,268 +2738,252 @@ fn get_hover(
 ) -> JsonValue {
     let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, character);
 
-    // 1. Inside a function body?
-    if let Some(fa) = doc.enclosing_fn(offset) {
-        let sig = &doc.index.fns[fa.fid.0 as usize];
-
-        // Check function header parameters / return type / function name first.
-        if span_contains(sig.header_span, offset) {
-            for p in &sig.params {
-                if span_contains(p.span, offset) {
-                    if let Some((word, ws, we)) = word_at_offset(doc.active_src(), offset) {
-                        let pname = doc.index.interner.resolve(p.name);
-                        if word == pname {
-                            let mut md = format!(
-                                "```neolang\n(parameter) {}{pname}: {}\n```",
-                                format_param_mode(p.mode),
-                                format_type(&doc.index, None, p.ty)
-                            );
-                            if let Some(r) = report {
-                                if let Some(sp) = format_hover_local_reg(r, pname) {
-                                    md.push_str(&sp);
-                                }
-                            }
-                            return make_hover_json(doc, md, Some(Span::new(FileId(0), ws, we)));
+    if let Some((target, span)) = resolve_cursor_target(doc, offset) {
+        let md: Option<String> = match target {
+            CursorTarget::UseImport(_) => None,
+            CursorTarget::SimdLoopHeader {
+                loop_span,
+                is_par,
+                is_stream,
+                simd_w,
+                simd_u,
+                ..
+            } => report.map(|r| {
+                format_hover_simd_loop(r, loop_span, is_par, is_stream, simd_w, simd_u, opts)
+            }),
+            CursorTarget::Function {
+                fid,
+                call_span,
+                is_header_def,
+            } => {
+                let sig = &doc.index.fns[fid.0 as usize];
+                let mut s = format_fn_hover(&doc.index, sig);
+                if let Some(r) = report {
+                    if is_header_def {
+                        s.push_str(&format_hover_fn_budget(r, opts));
+                    } else if let Some(cs) = call_span {
+                        if let Some(extra) = format_hover_call_site(r, cs, sig) {
+                            s.push_str(&extra);
                         }
                     }
                 }
+                Some(s)
             }
-            if let Some((word, ws, we)) = word_at_offset(doc.active_src(), offset) {
-                if word == doc.index.interner.resolve(sig.name) {
-                    let mut md = format_fn_hover(&doc.index, sig);
+            CursorTarget::HeaderParam { fid, param_idx, .. } => {
+                doc.index.fns[fid.0 as usize].params.get(param_idx).map(|p| {
+                    let pname = doc.index.interner.resolve(p.name);
+                    let mut s = format!(
+                        "```neolang\n(parameter) {}{pname}: {}\n```",
+                        format_param_mode(p.mode),
+                        format_type(&doc.index, None, p.ty)
+                    );
                     if let Some(r) = report {
-                        md.push_str(&format_hover_fn_budget(r, opts));
-                    }
-                    return make_hover_json(
-                        doc,
-                        md,
-                        Some(Span::new(FileId(0), ws, we)),
-                    );
-                }
-                if let Some(sym) = doc.index.interner.lookup(word) {
-                    if let Some(&tid) = doc.index.type_by_name.get(&sym) {
-                        return make_hover_json(
-                            doc,
-                            format_type_hover(&doc.index, tid),
-                            Some(Span::new(FileId(0), ws, we)),
-                        );
-                    }
-                }
-                if let Some(doc_str) = builtin_hover(word) {
-                    return make_hover_json(
-                        doc,
-                        doc_str.to_string(),
-                        Some(Span::new(FileId(0), ws, we)),
-                    );
-                }
-            }
-        }
-
-        // Check if hovering over `simd` / `loop` / `par` header of a SIMD loop.
-        if let Some(r) = report {
-            if let Some((word, ws, we)) = word_at_offset(doc.active_src(), offset) {
-                if matches!(word, "simd" | "loop" | "par") {
-                    if let Some((lspan, is_par, is_stream, simd_w, simd_u)) =
-                        find_simd_loop_at_header(doc.active_src(), &fa.ast, offset)
-                    {
-                        let md = format_hover_simd_loop(
-                            r, lspan, is_par, is_stream, simd_w, simd_u, opts,
-                        );
-                        return make_hover_json(doc, md, Some(Span::new(FileId(0), ws, we)));
-                    }
-                }
-            }
-        }
-
-        // Check if hovering over a local variable declaration name.
-        for l in &fa.typed.locals {
-            if span_contains(l.span, offset) {
-                let lname = fa.resolve_sym(&doc.index, l.name);
-                if let Some((word, ws, we)) = word_at_offset(doc.active_src(), offset) {
-                    if word == lname {
-                        let mut md = format_local_hover(doc, fa, l);
-                        if let Some(r) = report {
-                            if let Some(sp) = format_hover_local_reg(r, lname) {
-                                md.push_str(&sp);
-                            }
-                        }
-                        return make_hover_json(
-                            doc,
-                            md,
-                            Some(Span::new(FileId(0), ws, we)),
-                        );
-                    }
-                }
-            }
-        }
-
-        // Check if hovering over a type annotation inside the body.
-        for tr in &fa.ast.type_refs {
-            if let Some(inner) = find_type_ref_at(tr, offset) {
-                if let TypeRefKind::Named(sym) | TypeRefKind::Generic(sym, _) = inner.kind {
-                    let tname = fa.resolve_sym(&doc.index, sym);
-                    if let Some(base_sym) = doc.index.interner.lookup(tname) {
-                        if let Some(&tid) = doc.index.type_by_name.get(&base_sym) {
-                            return make_hover_json(
-                                doc,
-                                format_type_hover(&doc.index, tid),
-                                Some(inner.span),
-                            );
+                        if let Some(sp) = format_hover_local_reg(r, pname) {
+                            s.push_str(&sp);
                         }
                     }
-                    if let Some(doc_str) = builtin_hover(tname) {
-                        return make_hover_json(doc, doc_str.to_string(), Some(inner.span));
+                    s
+                })
+            }
+            CursorTarget::SetField {
+                root_fn, field_idx, ..
+            } => {
+                let sig = &doc.index.fns[root_fn.0 as usize];
+                sig.set_fields.get(field_idx as usize).map(|sf| {
+                    format!(
+                        "```neolang\n(set param) {}: {} = {}\n```\nBuilder parameter on `{}`",
+                        doc.index.interner.resolve(sf.name),
+                        format_type(&doc.index, None, sf.ty),
+                        format_const_val(sf.default_val),
+                        doc.index.interner.resolve(sig.name)
+                    )
+                })
+            }
+            CursorTarget::SetSpread {
+                root_fn,
+                spread_alias,
+                spread_struct,
+            } => {
+                let sig = &doc.index.fns[root_fn.0 as usize];
+                Some(format!(
+                    "```neolang\n(set spread) {}: {}\n```\nSpread builder parameter on `{}`",
+                    doc.index.interner.resolve(spread_alias),
+                    format_type(&doc.index, None, spread_struct),
+                    doc.index.interner.resolve(sig.name)
+                ))
+            }
+            CursorTarget::Local {
+                fa_idx,
+                lid,
+                expr_id,
+            } => {
+                let fa = &doc.fn_analyses[fa_idx];
+                fa.typed.locals.get(lid.0 as usize).map(|local| {
+                    let mut s = format_local_hover(doc, fa, local);
+                    if let Some(eid) = expr_id {
+                        if let Some(Some(cv)) = fa.typed.expr_consts.get(eid.0 as usize) {
+                            s.push_str(&format!("\n*Const value: `{}`*", format_const_val(*cv)));
+                        }
                     }
+                    if let Some(r) = report {
+                        let lname = fa.resolve_sym(&doc.index, local.name);
+                        if let Some(sp) = format_hover_local_reg(r, lname) {
+                            s.push_str(&sp);
+                        }
+                    }
+                    s
+                })
+            }
+            CursorTarget::Type(tid) => Some(format_type_hover(&doc.index, tid)),
+            CursorTarget::StructField {
+                struct_tid,
+                field_name,
+                resolved,
+            } => {
+                if let Some((fa_idx, rf)) = resolved {
+                    hover_from_resolved_field(doc, &doc.fn_analyses[fa_idx], field_name, rf)
+                } else if let TypeKind::Struct(sm) = &doc.index.type_meta(struct_tid).kind {
+                    sm.fields
+                        .iter()
+                        .find(|f| doc.index.interner.resolve(f.name) == field_name)
+                        .map(|f| {
+                            format!(
+                                "```neolang\n(field) {field_name}: {}\n```\n*Offset: {} bytes*",
+                                format_type(&doc.index, None, f.ty),
+                                f.offset
+                            )
+                        })
+                } else {
+                    None
                 }
             }
-        }
-
-        // Check innermost AST expression at cursor.
-        if let Some(eid) = find_innermost_expr(&fa.ast, offset) {
-            let expr = &fa.ast.exprs[eid.0 as usize];
-
-            // If this expr is the callee of a Call, prefer the ResolvedCall hover.
-            if let Some(call_eid) = find_enclosing_call(&fa.ast, offset) {
-                if let Some(&rc) = fa.typed.call_targets.get(call_eid.0 as usize) {
-                    // For `recv.method(...)`, only show call hover when cursor is on `.method`,
-                    // not on `recv`.
-                    let on_callee = match fa.ast.exprs[call_eid.0 as usize].kind {
-                        ExprKind::Call { callee, .. } => match fa.ast.exprs[callee.0 as usize].kind
-                        {
-                            ExprKind::Field(recv, _) => {
-                                offset >= fa.ast.exprs[recv.0 as usize].span.end
-                            }
-                            _ => true,
-                        },
-                        _ => false,
+            CursorTarget::EnumVariant {
+                enum_ty,
+                variant_idx,
+                variant_name,
+                resolved_field,
+            } => {
+                if let Some((fa_idx, rf)) = resolved_field {
+                    hover_from_resolved_field(doc, &doc.fn_analyses[fa_idx], variant_name, rf)
+                } else if let TypeKind::Enum(em) = &doc.index.type_meta(enum_ty).kind {
+                    let v = match variant_idx {
+                        Some(vi) => em.variants.get(vi as usize),
+                        None => em
+                            .variants
+                            .iter()
+                            .find(|v| doc.index.interner.resolve(v.name) == variant_name),
                     };
-                    if on_callee {
-                        if let Some(mut md) = hover_from_resolved_call(doc, fa, rc) {
-                            if let Some(r) = report {
-                                if let ResolvedCall::DirectFn(cfid)
-                                | ResolvedCall::UfcsFn { fid: cfid, .. } = rc
-                                {
-                                    let call_span = fa.ast.exprs[call_eid.0 as usize].span;
-                                    if let Some(extra) = format_hover_call_site(
-                                        r,
-                                        call_span,
-                                        &doc.index.fns[cfid.0 as usize],
-                                    ) {
-                                        md.push_str(&extra);
-                                    }
-                                }
-                            }
-                            return make_hover_json(doc, md, Some(expr.span));
+                    v.map(|v| {
+                        let ename = doc.index.interner.resolve(doc.index.type_meta(enum_ty).name);
+                        if v.payload.is_empty() {
+                            format!("```neolang\n{ename}.{variant_name} = {}\n```", v.tag)
+                        } else {
+                            let ps: Vec<String> = v
+                                .payload
+                                .iter()
+                                .map(|&t| format_type(&doc.index, None, t))
+                                .collect();
+                            format!(
+                                "```neolang\n{ename}.{variant_name}({})\n```\nEnum variant (tag = {})",
+                                ps.join(", "),
+                                v.tag
+                            )
                         }
-                    }
+                    })
+                } else {
+                    None
                 }
             }
-
-            match &expr.kind {
-                ExprKind::Field(recv, field_sym) => {
-                    if offset >= fa.ast.exprs[recv.0 as usize].span.end {
-                        if let Some(&rf) = fa.typed.field_targets.get(eid.0 as usize) {
-                            let fname = fa.resolve_sym(&doc.index, *field_sym);
-                            if let Some(md) = hover_from_resolved_field(doc, fa, fname, rf) {
-                                return make_hover_json(doc, md, Some(expr.span));
-                            }
-                        }
-                    }
-                }
-                ExprKind::Ident(sym) => {
-                    if let Some(Some(lid)) = fa.typed.expr_locals.get(eid.0 as usize) {
-                        if let Some(local) = fa.typed.locals.get(lid.0 as usize) {
-                            let mut md = format_local_hover(doc, fa, local);
-                            if let Some(Some(cv)) = fa.typed.expr_consts.get(eid.0 as usize) {
-                                md.push_str(&format!("\n*Const value: `{}`*", format_const_val(*cv)));
-                            }
-                            if let Some(r) = report {
-                                let lname = fa.resolve_sym(&doc.index, local.name);
-                                if let Some(sp) = format_hover_local_reg(r, lname) {
-                                    md.push_str(&sp);
-                                }
-                            }
-                            return make_hover_json(doc, md, Some(expr.span));
-                        }
-                    }
-                    let name = fa.resolve_sym(&doc.index, *sym);
-                    if let Some(md) = hover_top_level_symbol(doc, name) {
-                        return make_hover_json(doc, md, Some(expr.span));
-                    }
-                }
-                ExprKind::Call { .. } => {
-                    if let Some(&rc) = fa.typed.call_targets.get(eid.0 as usize) {
-                        if let Some(mut md) = hover_from_resolved_call(doc, fa, rc) {
-                            if let Some(r) = report {
-                                if let ResolvedCall::DirectFn(cfid)
-                                | ResolvedCall::UfcsFn { fid: cfid, .. } = rc
-                                {
-                                    if let Some(extra) = format_hover_call_site(
-                                        r,
-                                        expr.span,
-                                        &doc.index.fns[cfid.0 as usize],
-                                    ) {
-                                        md.push_str(&extra);
-                                    }
-                                }
-                            }
-                            return make_hover_json(doc, md, Some(expr.span));
-                        }
-                    }
-                }
-                ExprKind::GenericInit { .. } => {
-                    if let Some(&ty) = fa.typed.expr_types.get(eid.0 as usize) {
-                        if ty != TypeId::ERROR {
-                            let md = format!(
-                                "```neolang\n{}\n```",
-                                format_type(&doc.index, Some(&fa.typed), ty)
-                            );
-                            return make_hover_json(doc, md, Some(expr.span));
-                        }
-                    }
-                }
-                _ => {
-                    if let Some(&ty) = fa.typed.expr_types.get(eid.0 as usize) {
-                        if ty != TypeId::ERROR && ty != TypeId::VOID {
-                            let mut md = format!(
-                                "```neolang\n{}\n```",
-                                format_type(&doc.index, Some(&fa.typed), ty)
-                            );
-                            if let Some(r) = report {
-                                if let Some(asm_md) = format_hover_expr_insns(r, expr.span) {
-                                    md.push_str(&asm_md);
-                                }
-                            }
-                            if fa.typed.is_expr_in_bounds(eid) {
-                                md.push_str("\n\n*Bounds check elided* (`< len` local narrowing)");
-                            } else if crate::inspect::is_rowid_table_index(&doc.index, &fa.typed, expr) {
-                                md.push_str("\n\n*Bounds check elided* (`RowId[T]` proof)");
-                            } else if let ExprKind::Binary(BinOp::Div | BinOp::Rem, _, rhs) = expr.kind
-                                && fa.typed.is_expr_nonzero(rhs)
-                            {
-                                md.push_str("\n\n*Div-by-zero check elided* (`NonZero` narrowing)");
-                            }
-                            return make_hover_json(doc, md, Some(expr.span));
-                        }
-                    }
+            CursorTarget::FlagVariant {
+                flag_ty,
+                variant_name,
+                resolved_field,
+            } => {
+                if let Some((fa_idx, rf)) = resolved_field {
+                    hover_from_resolved_field(doc, &doc.fn_analyses[fa_idx], variant_name, rf)
+                } else if let TypeKind::Flags(fm) = &doc.index.type_meta(flag_ty).kind {
+                    fm.variants
+                        .iter()
+                        .find(|(vn, _)| doc.index.interner.resolve(*vn) == variant_name)
+                        .map(|(_, val)| {
+                            format!(
+                                "```neolang\n{}.{variant_name} = 0x{val:X}\n```",
+                                format_type(&doc.index, None, flag_ty)
+                            )
+                        })
+                } else {
+                    None
                 }
             }
+            CursorTarget::ViewCol {
+                col_name,
+                resolved: (fa_idx, rf),
+                ..
+            } => hover_from_resolved_field(doc, &doc.fn_analyses[fa_idx], col_name, rf),
+            CursorTarget::Const { sym, name } => doc.index.consts.get(&sym).map(|&(ty, val)| {
+                format!(
+                    "```neolang\nconst {name}: {} = {}\n```",
+                    format_type(&doc.index, None, ty),
+                    format_const_val(val)
+                )
+            }),
+            CursorTarget::ResolvedCallExpr { fa_idx, call } => {
+                hover_from_resolved_call(doc, &doc.fn_analyses[fa_idx], call)
+            }
+            CursorTarget::ResolvedFieldExpr {
+                fa_idx,
+                field_name,
+                field,
+            } => hover_from_resolved_field(doc, &doc.fn_analyses[fa_idx], field_name, field),
+            CursorTarget::BuiltinWord(word) => builtin_hover(word),
+            CursorTarget::TypedExpr {
+                fa_idx,
+                expr_id,
+                is_generic_init,
+            } => {
+                let fa = &doc.fn_analyses[fa_idx];
+                let expr = &fa.ast.exprs[expr_id.0 as usize];
+                fa.typed.expr_types.get(expr_id.0 as usize).and_then(|&ty| {
+                    if ty == TypeId::ERROR || (!is_generic_init && ty == TypeId::VOID) {
+                        return None;
+                    }
+                    let mut s = format!(
+                        "```neolang\n{}\n```",
+                        format_type(&doc.index, Some(&fa.typed), ty)
+                    );
+                    if !is_generic_init {
+                        if let Some(r) = report {
+                            if let Some(asm_md) = format_hover_expr_insns(r, expr.span) {
+                                s.push_str(&asm_md);
+                            }
+                        }
+                        if fa.typed.is_expr_in_bounds(expr_id) {
+                            s.push_str("\n\n*Bounds check elided* (`< len` local narrowing)");
+                        } else if crate::inspect::is_rowid_table_index(&doc.index, &fa.typed, expr) {
+                            s.push_str("\n\n*Bounds check elided* (`RowId[T]` proof)");
+                        } else if let ExprKind::Binary(BinOp::Div | BinOp::Rem, _, rhs) = expr.kind
+                            && fa.typed.is_expr_nonzero(rhs)
+                        {
+                            s.push_str("\n\n*Div-by-zero check elided* (`NonZero` narrowing)");
+                        }
+                    }
+                    Some(s)
+                })
+            }
+        };
+        if let Some(md) = md {
+            return make_hover_json(doc, md, Some(span));
         }
     }
 
-    // 2. Top-level items & fallback identifier lookup.
+    // Fallback identifier lookup for incomplete/broken lines.
     if let Some((word, ws, we)) = word_at_offset(doc.active_src(), offset) {
         let span = Some(Span::new(FileId(0), ws, we));
-        // Check enclosing function locals as fallback (handles incomplete/broken lines).
         if let Some(fa) = doc.enclosing_fn(offset) {
-            if let Some(local) = fa
-                .typed
-                .locals
-                .iter()
-                .rev()
-                .find(|l| fa.resolve_sym(&doc.index, l.name) == word)
-            {
-                return make_hover_json(doc, format_local_hover(doc, fa, local), span);
+            for local in fa.typed.locals.iter().rev() {
+                if fa.resolve_sym(&doc.index, local.name) == word {
+                    return make_hover_json(doc, format_local_hover(doc, fa, local), span);
+                }
             }
         }
         if let Some(md) = hover_top_level_symbol(doc, word) {
@@ -2646,7 +3010,7 @@ fn hover_top_level_symbol(doc: &DocAnalysis, name: &str) -> Option<String> {
             return Some(format_type_hover(&doc.index, tid));
         }
     }
-    builtin_hover(name).map(String::from)
+    builtin_hover(name)
 }
 
 // ---------------------------------------------------------------------------
@@ -2656,224 +3020,90 @@ fn hover_top_level_symbol(doc: &DocAnalysis, name: &str) -> Option<String> {
 fn get_definition(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
     let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, character);
 
-    // 1. `use ...` import jump to target `.neo` file.
-    for (sp, target_uri) in &doc.use_targets {
-        if span_contains(*sp, offset) {
-            return object! {
-                uri: target_uri.as_str(),
+    if let Some((target, _)) = resolve_cursor_target(doc, offset) {
+        let loc: Option<JsonValue> = match target {
+            CursorTarget::UseImport(target_uri) => Some(object! {
+                uri: target_uri,
                 range: {
                     start: { line: 0, character: 0 },
                     end: { line: 0, character: 0 },
                 },
-            };
-        }
-    }
-
-    // 2. Inside a function body?
-    if let Some(fa) = doc.enclosing_fn(offset) {
-        // Type annotations inside body (`x: MyStruct`, `x as MyType`, `Vec[MyStruct]()`).
-        for tr in &fa.ast.type_refs {
-            if let Some(inner) = find_type_ref_at(tr, offset) {
-                if let TypeRefKind::Named(sym) | TypeRefKind::Generic(sym, _) = inner.kind {
-                    let tname = fa.resolve_sym(&doc.index, sym);
-                    if let Some(loc) = def_for_type_name(doc, tname) {
-                        return loc;
-                    }
-                }
+            }),
+            CursorTarget::Function { fid, .. }
+            | CursorTarget::SetField { root_fn: fid, .. }
+            | CursorTarget::SetSpread { root_fn: fid, .. } => {
+                doc.span_to_location(doc.index.fns[fid.0 as usize].header_span)
             }
-        }
-
-        // Pattern enum/variant references (`State.Active(v)`).
-        for pat in &fa.ast.pats {
-            if span_contains(pat.span, offset) {
-                match &pat.kind {
-                    PatKind::Qualified(ty_sym, var_sym) | PatKind::Call(ty_sym, Some(var_sym), _) => {
-                        let tname = fa.resolve_sym(&doc.index, *ty_sym);
-                        let vname = fa.resolve_sym(&doc.index, *var_sym);
-                        if let Some((word, _, _)) = word_at_offset(doc.active_src(), offset) {
-                            if word == tname {
-                                if let Some(loc) = def_for_type_name(doc, tname) {
-                                    return loc;
-                                }
-                            } else if word == vname {
-                                if let Some(tsym) = doc.index.interner.lookup(tname) {
-                                    if let Some(&tid) = doc.index.type_by_name.get(&tsym) {
-                                        if let Some(vsym) = doc.index.interner.lookup(vname) {
-                                            if let Some(&sp) = doc.enum_variant_spans.get(&(tid, vsym)) {
-                                                if let Some(loc) = doc.span_to_location(sp) {
-                                                    return loc;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-
-        // Innermost expression at cursor.
-        if let Some(eid) = find_innermost_expr(&fa.ast, offset) {
-            let expr = &fa.ast.exprs[eid.0 as usize];
-
-            // Call target resolution (DirectFn, UfcsFn, SetOverride, StructInit, EnumInit).
-            if let Some(call_eid) = find_enclosing_call(&fa.ast, offset) {
-                if let Some(&rc) = fa.typed.call_targets.get(call_eid.0 as usize) {
-                    let on_callee = match fa.ast.exprs[call_eid.0 as usize].kind {
-                        ExprKind::Call { callee, .. } => match fa.ast.exprs[callee.0 as usize].kind
-                        {
-                            ExprKind::Field(recv, _) => {
-                                offset >= fa.ast.exprs[recv.0 as usize].span.end
-                            }
-                            _ => true,
-                        },
-                        _ => false,
-                    };
-                    if on_callee {
-                        match rc {
-                            ResolvedCall::DirectFn(fid)
-                            | ResolvedCall::UfcsFn { fid, .. }
-                            | ResolvedCall::SetOverride { root_fn: fid, .. }
-                            | ResolvedCall::SetSpreadOverride { root_fn: fid, .. } => {
-                                let sp = doc.index.fns[fid.0 as usize].header_span;
-                                if let Some(loc) = doc.span_to_location(sp) {
-                                    return loc;
-                                }
-                            }
-                            ResolvedCall::StructInit(tid) => {
-                                if let Some(&sp) = doc.type_spans.get(&tid) {
-                                    if let Some(loc) = doc.span_to_location(sp) {
-                                        return loc;
-                                    }
-                                }
-                            }
-                            ResolvedCall::EnumInit {
-                                enum_ty,
-                                variant_idx,
-                            } => {
-                                if let TypeKind::Enum(em) = &doc.index.type_meta(enum_ty).kind {
-                                    if let Some(v) = em.variants.get(variant_idx as usize) {
-                                        if let Some(&sp) =
-                                            doc.enum_variant_spans.get(&(enum_ty, v.name))
-                                        {
-                                            if let Some(loc) = doc.span_to_location(sp) {
-                                                return loc;
-                                            }
-                                        }
-                                    }
-                                }
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-            }
-
-            match &expr.kind {
-                ExprKind::Field(recv, field_sym) => {
-                    if offset >= fa.ast.exprs[recv.0 as usize].span.end {
-                        let fname = fa.resolve_sym(&doc.index, *field_sym);
-                        let fsym = doc.index.interner.lookup(fname);
-                        if let Some(&rf) = fa.typed.field_targets.get(eid.0 as usize) {
-                            match rf {
-                                ResolvedField::StructField { .. } => {
-                                    if let (Some(&recv_ty), Some(fsym)) =
-                                        (fa.typed.expr_types.get(recv.0 as usize), fsym)
-                                    {
-                                        if let Some(&sp) =
-                                            doc.struct_field_spans.get(&(recv_ty, fsym))
-                                        {
-                                            if let Some(loc) = doc.span_to_location(sp) {
-                                                return loc;
-                                            }
-                                        }
-                                    }
-                                }
-                                ResolvedField::EnumUnitVariant { enum_ty, .. } => {
-                                    if let Some(fsym) = fsym {
-                                        if let Some(&sp) =
-                                            doc.enum_variant_spans.get(&(enum_ty, fsym))
-                                        {
-                                            if let Some(loc) = doc.span_to_location(sp) {
-                                                return loc;
-                                            }
-                                        }
-                                    }
-                                }
-                                ResolvedField::FlagVariant { flag_ty, .. } => {
-                                    if let Some(fsym) = fsym {
-                                        if let Some(&sp) =
-                                            doc.flag_variant_spans.get(&(flag_ty, fsym))
-                                        {
-                                            if let Some(loc) = doc.span_to_location(sp) {
-                                                return loc;
-                                            }
-                                        }
-                                    }
-                                }
-                                ResolvedField::ViewCol { view_ty, .. } => {
-                                    if let Some(fsym) = fsym {
-                                        if let Some(&sp) = doc.view_col_spans.get(&(view_ty, fsym))
-                                        {
-                                            if let Some(loc) = doc.span_to_location(sp) {
-                                                return loc;
-                                            }
-                                        }
-                                    }
-                                }
-                                ResolvedField::TableCol { tbl_ty, .. } => {
-                                    if let TypeKind::Table(tm) =
-                                        &fa.typed.type_meta(&doc.index, tbl_ty).kind
-                                    {
-                                        if let Some(fsym) = fsym {
-                                            if let Some(&sp) =
-                                                doc.struct_field_spans.get(&(tm.row_ty, fsym))
-                                            {
-                                                if let Some(loc) = doc.span_to_location(sp) {
-                                                    return loc;
-                                                }
-                                            }
-                                        }
-                                    }
-                                }
-                                _ => {}
-                            }
-                        }
-                    }
-                }
-                ExprKind::Ident(sym) => {
-                    if let Some(Some(lid)) = fa.typed.expr_locals.get(eid.0 as usize) {
-                        if let Some(local) = fa.typed.locals.get(lid.0 as usize) {
-                            if let Some(loc) = doc.span_to_location(local.span) {
-                                return loc;
-                            }
-                        }
-                    }
-                    let name = fa.resolve_sym(&doc.index, *sym);
-                    if let Some(loc) = def_for_top_level_name(doc, name) {
-                        return loc;
-                    }
-                }
-                _ => {}
-            }
-        }
-    }
-
-    // 3. Fallback word lookup (handles type names in headers, struct fields, partial lines).
-    if let Some((word, _, _)) = word_at_offset(doc.active_src(), offset) {
-        if let Some(fa) = doc.enclosing_fn(offset) {
-            if let Some(local) = fa
+            CursorTarget::HeaderParam { fid, param_idx, .. } => doc.index.fns[fid.0 as usize]
+                .params
+                .get(param_idx)
+                .and_then(|p| doc.span_to_location(p.span)),
+            CursorTarget::Local { fa_idx, lid, .. } => doc.fn_analyses[fa_idx]
                 .typed
                 .locals
-                .iter()
-                .rev()
-                .find(|l| fa.resolve_sym(&doc.index, l.name) == word)
-            {
-                if let Some(loc) = doc.span_to_location(local.span) {
-                    return loc;
+                .get(lid.0 as usize)
+                .and_then(|l| doc.span_to_location(l.span)),
+            CursorTarget::Type(tid) => doc
+                .type_spans
+                .get(&tid)
+                .and_then(|&sp| doc.span_to_location(sp)),
+            CursorTarget::StructField {
+                struct_tid,
+                field_name,
+                ..
+            } => doc
+                .index
+                .interner
+                .lookup(field_name)
+                .and_then(|fsym| doc.struct_field_spans.get(&(struct_tid, fsym)))
+                .and_then(|&sp| doc.span_to_location(sp)),
+            CursorTarget::EnumVariant {
+                enum_ty,
+                variant_name,
+                ..
+            } => doc
+                .index
+                .interner
+                .lookup(variant_name)
+                .and_then(|vsym| doc.enum_variant_spans.get(&(enum_ty, vsym)))
+                .and_then(|&sp| doc.span_to_location(sp)),
+            CursorTarget::FlagVariant {
+                flag_ty,
+                variant_name,
+                ..
+            } => doc
+                .index
+                .interner
+                .lookup(variant_name)
+                .and_then(|vsym| doc.flag_variant_spans.get(&(flag_ty, vsym)))
+                .and_then(|&sp| doc.span_to_location(sp)),
+            CursorTarget::ViewCol {
+                view_ty, col_name, ..
+            } => doc
+                .index
+                .interner
+                .lookup(col_name)
+                .and_then(|csym| doc.view_col_spans.get(&(view_ty, csym)))
+                .and_then(|&sp| doc.span_to_location(sp)),
+            CursorTarget::Const { sym, .. } => doc
+                .const_spans
+                .get(&sym)
+                .and_then(|&sp| doc.span_to_location(sp)),
+            _ => None,
+        };
+        if let Some(loc) = loc {
+            return loc;
+        }
+    }
+
+    // Fallback word lookup (handles incomplete/broken lines).
+    if let Some((word, _, _)) = word_at_offset(doc.active_src(), offset) {
+        if let Some(fa) = doc.enclosing_fn(offset) {
+            for local in fa.typed.locals.iter().rev() {
+                if fa.resolve_sym(&doc.index, local.name) == word {
+                    if let Some(loc) = doc.span_to_location(local.span) {
+                        return loc;
+                    }
                 }
             }
         }
@@ -2883,13 +3113,6 @@ fn get_definition(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
     }
 
     JsonValue::Null
-}
-
-fn def_for_type_name(doc: &DocAnalysis, name: &str) -> Option<JsonValue> {
-    let sym = doc.index.interner.lookup(name)?;
-    let &tid = doc.index.type_by_name.get(&sym)?;
-    let &sp = doc.type_spans.get(&tid)?;
-    doc.span_to_location(sp)
 }
 
 fn def_for_top_level_name(doc: &DocAnalysis, name: &str) -> Option<JsonValue> {
@@ -3065,24 +3288,25 @@ fn resolve_dot_receiver(
         return None;
     }
 
-    // Single segment could be a static type name (`Option`, `Result`, `MyEnum`, `MyFlags`, `MyStruct`).
+    // Single segment could be a static type name (`Option`, `Result`, `String`, `Ordering`, `Task`, `MyEnum`, `MyFlags`, `MyStruct`).
     if !chain.contains('.') {
-        if chain == "Option" {
-            return Some(DotReceiver::StaticBuiltin("Option"));
-        }
-        if chain == "Result" {
-            return Some(DotReceiver::StaticBuiltin("Result"));
-        }
-        if let Some(sym) = doc.index.interner.lookup(chain) {
-            if let Some(&tid) = doc.index.type_by_name.get(&sym) {
-                // Only treat as static type if not shadowed by a local variable.
-                let is_local = fa.is_some_and(|f| {
-                    f.typed
-                        .locals
-                        .iter()
-                        .any(|l| f.resolve_sym(&doc.index, l.name) == chain)
-                });
-                if !is_local {
+        let is_local = fa.is_some_and(|f| {
+            f.typed
+                .locals
+                .iter()
+                .any(|l| f.resolve_sym(&doc.index, l.name) == chain)
+        });
+        if !is_local {
+            match chain {
+                "Option" => return Some(DotReceiver::StaticBuiltin("Option")),
+                "Result" => return Some(DotReceiver::StaticBuiltin("Result")),
+                "String" => return Some(DotReceiver::StaticBuiltin("String")),
+                "Ordering" => return Some(DotReceiver::StaticBuiltin("Ordering")),
+                "Task" => return Some(DotReceiver::StaticBuiltin("Task")),
+                _ => {}
+            }
+            if let Some(sym) = doc.index.interner.lookup(chain) {
+                if let Some(&tid) = doc.index.type_by_name.get(&sym) {
                     return Some(DotReceiver::StaticType(tid));
                 }
             }
@@ -3164,6 +3388,209 @@ fn resolve_dot_receiver(
     Some(DotReceiver::ValueType(ty))
 }
 
+fn push_method_table(
+    out: &mut CompletionCollector,
+    table: &[(&str, u32, &str)],
+    t1: &str,
+    t2: &str,
+) {
+    for &(name, kind, sig) in table {
+        if sig.contains('$') {
+            let s = sig.replace("$1", t1);
+            let s = if !t2.is_empty() && s.contains("$2") {
+                s.replace("$2", t2)
+            } else {
+                s
+            };
+            out.push(name, kind, s);
+        } else {
+            out.push(name, kind, sig);
+        }
+    }
+}
+
+const TABLE_METHODS: &[(&str, u32, &str)] = &[
+    ("count", completion_item_kind::FIELD, "u32"),
+    ("rows", completion_item_kind::FIELD, "Range[u32]"),
+    ("push", completion_item_kind::METHOD, "fn(row: $1) -> u32"),
+    ("spawn", completion_item_kind::METHOD, "fn(row: $1) -> Handle[$1]"),
+    ("destroy", completion_item_kind::METHOD, "fn(handle: Handle[$1]) -> bool"),
+    ("swap_remove", completion_item_kind::METHOD, "fn(row: RowId[$1]) -> bool"),
+    ("get", completion_item_kind::METHOD, "fn(idx: u32) -> $1"),
+    ("set", completion_item_kind::METHOD, "fn(idx: u32, row: $1)"),
+    ("row", completion_item_kind::METHOD, "fn(idx: u64) -> Option[RowId[$1]]"),
+    ("row_assert", completion_item_kind::METHOD, "fn(idx: u64) -> RowId[$1]"),
+    ("clear", completion_item_kind::METHOD, "fn()"),
+    ("reserve", completion_item_kind::METHOD, "fn(cap: u32)"),
+    ("append", completion_item_kind::METHOD, "fn(other: Table[$1])"),
+];
+
+const VEC_METHODS: &[(&str, u32, &str)] = &[
+    ("push", completion_item_kind::METHOD, "fn(val: $1)"),
+    ("pop", completion_item_kind::METHOD, "fn() -> Option[$1]"),
+    ("insert", completion_item_kind::METHOD, "fn(idx: u64, val: $1)"),
+    ("remove", completion_item_kind::METHOD, "fn(idx: u64) -> $1"),
+    ("swap_remove", completion_item_kind::METHOD, "fn(idx: u64) -> $1"),
+    ("retain", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool)"),
+    ("remove_first", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool) -> bool"),
+    ("index_of", completion_item_kind::METHOD, "fn(val: $1) -> Option[u64]"),
+    ("contains", completion_item_kind::METHOD, "fn(val: $1) -> bool"),
+    ("position", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool) -> Option[u64]"),
+    ("any", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool) -> bool"),
+    ("all", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool) -> bool"),
+    ("count", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool) -> u64"),
+    ("find", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool) -> Option[$1]"),
+    ("len", completion_item_kind::METHOD, "fn() -> u64"),
+    ("clear", completion_item_kind::METHOD, "fn()"),
+    ("reserve", completion_item_kind::METHOD, "fn(cap: u64)"),
+    ("resize", completion_item_kind::METHOD, "fn(len: u64, val: $1)"),
+    ("sort", completion_item_kind::METHOD, "fn()"),
+    ("sort_by", completion_item_kind::METHOD, "fn(cmp: fn($1, $1) -> bool)"),
+    ("sort_by_key", completion_item_kind::METHOD, "fn(key_fn: fn($1) -> K)"),
+    ("as_mut_slice", completion_item_kind::METHOD, "fn() -> mut [$1]"),
+    ("as_ptr", completion_item_kind::METHOD, "fn() -> Ptr[$1] (unsafe)"),
+    ("as_mut_ptr", completion_item_kind::METHOD, "fn() -> Ptr[$1] (unsafe)"),
+    ("get_unchecked", completion_item_kind::METHOD, "fn(idx: u64) -> $1 (unsafe)"),
+    ("set_unchecked", completion_item_kind::METHOD, "fn(idx: u64, val: $1) (unsafe)"),
+];
+
+const MAP_METHODS: &[(&str, u32, &str)] = &[
+    ("insert", completion_item_kind::METHOD, "fn(key: $1, val: $2)"),
+    ("get", completion_item_kind::METHOD, "fn(key: $1) -> Option[$2]"),
+    ("contains", completion_item_kind::METHOD, "fn(key: $1) -> bool"),
+    ("remove", completion_item_kind::METHOD, "fn(key: $1) -> bool"),
+    ("len", completion_item_kind::METHOD, "fn() -> u64"),
+];
+
+const STRING_STATIC_METHODS: &[(&str, u32, &str)] = &[
+    ("new", completion_item_kind::FUNCTION, "fn() -> String"),
+    ("with_capacity", completion_item_kind::FUNCTION, "fn(cap: u64) -> String"),
+    ("from", completion_item_kind::FUNCTION, "fn(s: str) -> String"),
+    ("from_utf8", completion_item_kind::FUNCTION, "fn(own bytes: Vec[u8]) -> Result[String, Utf8Error]"),
+];
+
+const STRING_METHODS: &[(&str, u32, &str)] = &[
+    ("len", completion_item_kind::METHOD, "fn() -> u64"),
+    ("cap", completion_item_kind::METHOD, "fn() -> u64"),
+    ("is_empty", completion_item_kind::METHOD, "fn() -> bool"),
+    ("push_str", completion_item_kind::METHOD, "fn(s: str)"),
+    ("push", completion_item_kind::METHOD, "fn(b: u8)"),
+    ("pop", completion_item_kind::METHOD, "fn() -> Option[u8]"),
+    ("truncate", completion_item_kind::METHOD, "fn(new_len: u64)"),
+    ("push_fmt", completion_item_kind::METHOD, "fn(template: str, args...)"),
+    ("reserve", completion_item_kind::METHOD, "fn(cap: u64)"),
+    ("clear", completion_item_kind::METHOD, "fn()"),
+    ("as_str", completion_item_kind::METHOD, "fn() -> str"),
+    ("as_bytes", completion_item_kind::METHOD, "fn() -> [u8]"),
+    ("into_bytes", completion_item_kind::METHOD, "fn() -> Vec[u8]"),
+];
+
+const STR_METHODS: &[(&str, u32, &str)] = &[
+    ("len", completion_item_kind::FIELD, "u64"),
+    ("as_ptr", completion_item_kind::METHOD, "fn() -> Ptr[u8] (unsafe, native)"),
+    ("hash", completion_item_kind::METHOD, "fn() -> u64"),
+    ("cmp_ignore_ascii_case", completion_item_kind::METHOD, "fn(other: str) -> i32"),
+    ("eq_ignore_ascii_case", completion_item_kind::METHOD, "fn(other: str) -> bool"),
+];
+
+const SLICE_METHODS: &[(&str, u32, &str)] = &[
+    ("len", completion_item_kind::FIELD, "u64"),
+    ("as_ptr", completion_item_kind::METHOD, "fn() -> Ptr[$1] (unsafe, native)"),
+    ("split_at", completion_item_kind::METHOD, "fn(mid: u64) -> ([$1], [$1])"),
+    ("as_bytes", completion_item_kind::METHOD, "fn() -> [u8]"),
+    ("get_unchecked", completion_item_kind::METHOD, "fn(idx: u64) -> $1 (unsafe)"),
+    ("index_of", completion_item_kind::METHOD, "fn(val: $1) -> Option[u64]"),
+    ("contains", completion_item_kind::METHOD, "fn(val: $1) -> bool"),
+    ("position", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool) -> Option[u64]"),
+    ("any", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool) -> bool"),
+    ("all", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool) -> bool"),
+    ("count", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool) -> u64"),
+    ("find", completion_item_kind::METHOD, "fn(pred: fn($1) -> bool) -> Option[$1]"),
+];
+
+const SLICE_MUT_METHODS: &[(&str, u32, &str)] = &[
+    ("as_mut_ptr", completion_item_kind::METHOD, "fn() -> Ptr[$1] (unsafe, native)"),
+    ("fill", completion_item_kind::METHOD, "fn(val: $1)"),
+    ("copy_from", completion_item_kind::METHOD, "fn(src: [$1])"),
+    ("set_unchecked", completion_item_kind::METHOD, "fn(idx: u64, val: $1) (unsafe)"),
+];
+
+const REGION_METHODS: &[(&str, u32, &str)] = &[
+    ("checkpoint", completion_item_kind::METHOD, "fn() -> u64"),
+    ("format", completion_item_kind::METHOD, "fn(template: str, args...) -> str"),
+    ("alloc", completion_item_kind::METHOD, "fn[T](len: u64) -> mut [T]"),
+];
+
+const ATOMIC_METHODS: &[(&str, u32, &str)] = &[
+    ("load", completion_item_kind::METHOD, "fn(ord: Ordering) -> $1"),
+    ("store", completion_item_kind::METHOD, "fn(val: $1, ord: Ordering)"),
+    ("swap", completion_item_kind::METHOD, "fn(val: $1, ord: Ordering) -> $1"),
+    ("compare_exchange", completion_item_kind::METHOD, "fn(expected: $1, new: $1, success: Ordering, failure: Ordering) -> bool"),
+    ("share", completion_item_kind::METHOD, "fn() -> Atomic[$1]"),
+    ("raw_ptr", completion_item_kind::METHOD, "fn() -> Ptr[u8]"),
+];
+
+const ATOMIC_U32_METHODS: &[(&str, u32, &str)] = &[
+    ("wait", completion_item_kind::METHOD, "fn(expected: u32)"),
+    ("notify_one", completion_item_kind::METHOD, "fn()"),
+    ("notify_all", completion_item_kind::METHOD, "fn()"),
+    ("wake_fn", completion_item_kind::METHOD, "fn() -> Ptr[u8]"),
+];
+
+const GPU_PTR_RW_METHODS: &[(&str, u32, &str)] = &[
+    ("as_ro", completion_item_kind::METHOD, "fn() -> Gpu[$1]"),
+    ("atomic_add", completion_item_kind::METHOD, "fn(offset: u64, val: $1) -> $1"),
+    ("atomic_sub", completion_item_kind::METHOD, "fn(offset: u64, val: $1) -> $1"),
+    ("atomic_min", completion_item_kind::METHOD, "fn(offset: u64, val: $1) -> $1"),
+    ("atomic_max", completion_item_kind::METHOD, "fn(offset: u64, val: $1) -> $1"),
+    ("atomic_and", completion_item_kind::METHOD, "fn(offset: u64, val: $1) -> $1"),
+    ("atomic_or", completion_item_kind::METHOD, "fn(offset: u64, val: $1) -> $1"),
+    ("atomic_xor", completion_item_kind::METHOD, "fn(offset: u64, val: $1) -> $1"),
+    ("atomic_exchange", completion_item_kind::METHOD, "fn(offset: u64, val: $1) -> $1"),
+    ("atomic_cas", completion_item_kind::METHOD, "fn(offset: u64, expected: $1, desired: $1) -> $1"),
+];
+
+const GPU_BUFFER_METHODS: &[(&str, u32, &str)] = &[
+    ("ptr", completion_item_kind::METHOD, "fn() -> Gpu[$1]"),
+    ("ptr_rw", completion_item_kind::METHOD, "fn() -> GpuRw[$1]"),
+    ("slice", completion_item_kind::METHOD, "fn() -> GpuSlice[$1]"),
+    ("slice_rw", completion_item_kind::METHOD, "fn() -> GpuSliceRw[$1]"),
+    ("len", completion_item_kind::METHOD, "fn() -> u64"),
+    ("block", completion_item_kind::METHOD, "fn() -> u32"),
+    ("write", completion_item_kind::METHOD, "fn(offset: u64, data: [$1])"),
+    ("read", completion_item_kind::METHOD, "fn() -> Vec[$1]"),
+    ("free", completion_item_kind::METHOD, "fn(ctx: GpuContext)"),
+];
+
+const TASK_METHODS: &[(&str, u32, &str)] = &[
+    ("join", completion_item_kind::METHOD, "fn() -> $1"),
+    ("await", completion_item_kind::METHOD, "fn() -> $1"),
+    ("try_take", completion_item_kind::METHOD, "fn() -> Option[$1]"),
+    ("cancel", completion_item_kind::METHOD, "fn()"),
+];
+
+const RING_TX_METHODS: &[(&str, u32, &str)] = &[
+    ("write_slice", completion_item_kind::METHOD, "fn(max: u64) -> mut [$1]"),
+    ("commit", completion_item_kind::METHOD, "fn(count: u64)"),
+    ("available_write", completion_item_kind::METHOD, "fn() -> u64"),
+    ("capacity", completion_item_kind::METHOD, "fn() -> u64"),
+];
+
+const RING_RX_METHODS: &[(&str, u32, &str)] = &[
+    ("read_slice", completion_item_kind::METHOD, "fn(max: u64) -> [$1]"),
+    ("consume", completion_item_kind::METHOD, "fn(count: u64)"),
+    ("available_read", completion_item_kind::METHOD, "fn() -> u64"),
+    ("capacity", completion_item_kind::METHOD, "fn() -> u64"),
+];
+
+const COL_MASK_METHODS: &[(&str, u32, &str)] = &[
+    ("count", completion_item_kind::METHOD, "fn() -> u64"),
+    ("any", completion_item_kind::METHOD, "fn() -> bool"),
+    ("all", completion_item_kind::METHOD, "fn() -> bool"),
+    ("first", completion_item_kind::METHOD, "fn() -> Option[RowId]"),
+    ("collect_ids", completion_item_kind::METHOD, "fn() -> Vec[RowId]"),
+];
+
 fn push_dot_completions(
     doc: &DocAnalysis,
     fa: Option<&FnAnalysis>,
@@ -3181,6 +3608,18 @@ fn push_dot_completions(
         DotReceiver::StaticBuiltin("Result") => {
             out.push("Ok", completion_item_kind::ENUM_MEMBER, "Result.Ok(val)");
             out.push("Err", completion_item_kind::ENUM_MEMBER, "Result.Err(err)");
+        }
+        DotReceiver::StaticBuiltin("String") => {
+            push_method_table(out, STRING_STATIC_METHODS, "", "");
+        }
+        DotReceiver::StaticBuiltin("Ordering") => {
+            for &ord in &["Relaxed", "Acquire", "Release", "AcqRel", "SeqCst"] {
+                out.push(ord, completion_item_kind::ENUM_MEMBER, format!("Ordering.{ord}"));
+            }
+        }
+        DotReceiver::StaticBuiltin("Task") => {
+            out.push("join_all", completion_item_kind::FUNCTION, "fn(own tasks: Vec[Task[T]]) -> Vec[T]");
+            out.push("is_cancelled", completion_item_kind::FUNCTION, "fn() -> bool");
         }
         DotReceiver::StaticBuiltin(_) => {}
         DotReceiver::SetBuilderFn(fid) => {
@@ -3213,32 +3652,26 @@ fn push_dot_completions(
                                 .collect();
                             format!("({})", ps.join(", "))
                         };
-                        out.push(
-                            index.interner.resolve(v.name),
-                            completion_item_kind::ENUM_MEMBER,
-                            detail,
-                        );
+                        out.push(index.interner.resolve(v.name), completion_item_kind::ENUM_MEMBER, detail);
                     }
                     out.push(
                         "from_int",
                         completion_item_kind::FUNCTION,
-                        format!(
-                            "fn(val: i64) -> Option[{}]",
-                            index.interner.resolve(meta.name)
-                        ),
+                        format!("fn(val: i64) -> Option[{}]", index.interner.resolve(meta.name)),
                     );
                 }
                 TypeKind::Flags(fm) => {
                     for (vname, val) in &fm.variants {
-                        out.push(
-                            index.interner.resolve(*vname),
-                            completion_item_kind::ENUM_MEMBER,
-                            format!("0x{val:X}"),
-                        );
+                        out.push(index.interner.resolve(*vname), completion_item_kind::ENUM_MEMBER, format!("0x{val:X}"));
+                    }
+                }
+                TypeKind::String => push_method_table(out, STRING_STATIC_METHODS, "", ""),
+                TypeKind::Ordering => {
+                    for &ord in &["Relaxed", "Acquire", "Release", "AcqRel", "SeqCst"] {
+                        out.push(ord, completion_item_kind::ENUM_MEMBER, format!("Ordering.{ord}"));
                     }
                 }
                 _ => {
-                    // Associated methods (`fn Type.name(...)`)
                     for (&(owner, mname), &fid) in &index.method_by_key {
                         if owner == tid {
                             out.push(
@@ -3259,11 +3692,7 @@ fn push_dot_completions(
             match &meta.kind {
                 TypeKind::Struct(sm) => {
                     for f in &sm.fields {
-                        out.push(
-                            index.interner.resolve(f.name),
-                            completion_item_kind::FIELD,
-                            format_type(index, typed, f.ty),
-                        );
+                        out.push(index.interner.resolve(f.name), completion_item_kind::FIELD, format_type(index, typed, f.ty));
                     }
                 }
                 TypeKind::View(vm) => {
@@ -3271,170 +3700,46 @@ fn push_dot_completions(
                     for c in &vm.columns {
                         if let Some(&last) = c.path.last() {
                             let m = if c.is_mut { "mut " } else { "" };
-                            out.push(
-                                index.interner.resolve(last),
-                                completion_item_kind::FIELD,
-                                format!("{m}[{}]", format_type(index, typed, c.ty)),
-                            );
+                            out.push(index.interner.resolve(last), completion_item_kind::FIELD, format!("{m}[{}]", format_type(index, typed, c.ty)));
                         }
                     }
                 }
                 TypeKind::Table(tm) => {
                     let r = format_type(index, typed, tm.row_ty);
-                    out.push("count", completion_item_kind::FIELD, "u32");
-                    out.push("rows", completion_item_kind::FIELD, "Range[u32]");
-                    out.push("push", completion_item_kind::METHOD, format!("fn(row: {r}) -> u32"));
-                    out.push(
-                        "spawn",
-                        completion_item_kind::METHOD,
-                        format!("fn(row: {r}) -> Handle[{r}]"),
-                    );
-                    out.push(
-                        "destroy",
-                        completion_item_kind::METHOD,
-                        format!("fn(handle: Handle[{r}]) -> bool"),
-                    );
-                    out.push(
-                        "get",
-                        completion_item_kind::METHOD,
-                        format!("fn(idx: u32) -> {r}"),
-                    );
-                    out.push(
-                        "set",
-                        completion_item_kind::METHOD,
-                        format!("fn(idx: u32, row: {r})"),
-                    );
-                    out.push(
-                        "row",
-                        completion_item_kind::METHOD,
-                        format!("fn(idx: u64) -> Option[RowId[{r}]]"),
-                    );
-                    out.push(
-                        "row_assert",
-                        completion_item_kind::METHOD,
-                        format!("fn(idx: u64) -> RowId[{r}]"),
-                    );
-                    out.push("clear", completion_item_kind::METHOD, "fn()");
-                    out.push("reserve", completion_item_kind::METHOD, "fn(cap: u32)");
-                    out.push(
-                        "append",
-                        completion_item_kind::METHOD,
-                        format!("fn(other: Table[{r}])"),
-                    );
+                    push_method_table(out, TABLE_METHODS, &r, "");
                     for col in &tm.cols {
                         if let Some(&last) = col.path.last() {
-                            out.push(
-                                index.interner.resolve(last),
-                                completion_item_kind::FIELD,
-                                format!("[{}]", format_type(index, typed, col.ty)),
-                            );
+                            out.push(index.interner.resolve(last), completion_item_kind::FIELD, format!("[{}]", format_type(index, typed, col.ty)));
                         }
                     }
                 }
                 TypeKind::Vec(elem) => {
                     let t = format_type(index, typed, *elem);
-                    out.push("push", completion_item_kind::METHOD, format!("fn(val: {t})"));
-                    out.push(
-                        "pop",
-                        completion_item_kind::METHOD,
-                        format!("fn() -> Option[{t}]"),
-                    );
-                    out.push("len", completion_item_kind::METHOD, "fn() -> u64");
-                    out.push("clear", completion_item_kind::METHOD, "fn()");
-                    out.push("reserve", completion_item_kind::METHOD, "fn(cap: u64)");
-                    out.push("remove", completion_item_kind::METHOD, format!("fn(idx: u64) -> {t}"));
-                    out.push("swap_remove", completion_item_kind::METHOD, format!("fn(idx: u64) -> {t}"));
-                    out.push("retain", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool)"));
-                    out.push("remove_first", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> bool"));
-                    out.push("index_of", completion_item_kind::METHOD, format!("fn(val: {t}) -> Option[u64]"));
-                    out.push("contains", completion_item_kind::METHOD, format!("fn(val: {t}) -> bool"));
-                    out.push("position", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> Option[u64]"));
-                    out.push("any", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> bool"));
-                    out.push("all", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> bool"));
-                    out.push("count", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> u64"));
-                    out.push("find", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> Option[{t}]"));
-                    out.push("sort", completion_item_kind::METHOD, "fn()");
-                    out.push("sort_by", completion_item_kind::METHOD, format!("fn(cmp: fn({t}, {t}) -> bool)"));
-                    out.push("sort_by_key", completion_item_kind::METHOD, format!("fn(key_fn: fn({t}) -> K)"));
-                    out.push(
-                        "as_mut_slice",
-                        completion_item_kind::METHOD,
-                        format!("fn() -> mut [{t}]"),
-                    );
+                    push_method_table(out, VEC_METHODS, &t, "");
                 }
                 TypeKind::Map(k, v) => {
                     let ks = format_type(index, typed, *k);
                     let vs = format_type(index, typed, *v);
-                    out.push(
-                        "insert",
-                        completion_item_kind::METHOD,
-                        format!("fn(key: {ks}, val: {vs})"),
-                    );
-                    out.push(
-                        "get",
-                        completion_item_kind::METHOD,
-                        format!("fn(key: {ks}) -> Option[{vs}]"),
-                    );
-                    out.push(
-                        "contains",
-                        completion_item_kind::METHOD,
-                        format!("fn(key: {ks}) -> bool"),
-                    );
-                    out.push(
-                        "remove",
-                        completion_item_kind::METHOD,
-                        format!("fn(key: {ks}) -> bool"),
-                    );
-                    out.push("len", completion_item_kind::METHOD, "fn() -> i64");
+                    push_method_table(out, MAP_METHODS, &ks, &vs);
                 }
+                TypeKind::String => push_method_table(out, STRING_METHODS, "", ""),
                 TypeKind::Slice { elem, is_mut } => {
                     let t = format_type(index, typed, *elem);
-                    out.push("len", completion_item_kind::FIELD, "i64");
-                    out.push(
-                        "as_ptr",
-                        completion_item_kind::METHOD,
-                        format!("fn() -> Ptr[{t}] (unsafe, native)"),
-                    );
-                    out.push(
-                        "split_at",
-                        completion_item_kind::METHOD,
-                        format!("fn(mid: u64) -> ([{t}], [{t}])"),
-                    );
-                    out.push("index_of", completion_item_kind::METHOD, format!("fn(val: {t}) -> Option[u64]"));
-                    out.push("contains", completion_item_kind::METHOD, format!("fn(val: {t}) -> bool"));
-                    out.push("position", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> Option[u64]"));
-                    out.push("any", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> bool"));
-                    out.push("all", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> bool"));
-                    out.push("count", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> u64"));
-                    out.push("find", completion_item_kind::METHOD, format!("fn(pred: fn({t}) -> bool) -> Option[{t}]"));
+                    push_method_table(out, SLICE_METHODS, &t, "");
                     if *is_mut {
-                        out.push("fill", completion_item_kind::METHOD, format!("fn(val: {t})"));
-                        out.push(
-                            "copy_from",
-                            completion_item_kind::METHOD,
-                            format!("fn(src: [{t}])"),
-                        );
+                        push_method_table(out, SLICE_MUT_METHODS, &t, "");
                     }
                 }
-                TypeKind::Primitive if tid == TypeId::STR => {
-                    out.push("len", completion_item_kind::FIELD, "u64");
-                    out.push(
-                        "as_ptr",
-                        completion_item_kind::METHOD,
-                        "fn() -> Ptr[u8] (unsafe, native)",
-                    );
+                TypeKind::Primitive if tid == TypeId::STR => push_method_table(out, STR_METHODS, "", ""),
+                TypeKind::Primitive if tid == TypeId::U8 => {
+                    out.push("to_ascii_lower", completion_item_kind::METHOD, "fn() -> u8");
+                    out.push("to_ascii_upper", completion_item_kind::METHOD, "fn() -> u8");
                 }
                 TypeKind::Flags(_) => {
                     out.push("bits", completion_item_kind::METHOD, "fn() -> u64");
                     out.push("has", completion_item_kind::METHOD, "fn(mask) -> bool");
                 }
-                TypeKind::ColMask { .. } => {
-                    out.push("count", completion_item_kind::METHOD, "fn() -> u64");
-                    out.push("any", completion_item_kind::METHOD, "fn() -> bool");
-                    out.push("all", completion_item_kind::METHOD, "fn() -> bool");
-                    out.push("first", completion_item_kind::METHOD, "fn() -> Option[RowId]");
-                    out.push("collect_ids", completion_item_kind::METHOD, "fn() -> Vec[RowId]");
-                }
+                TypeKind::ColMask { .. } => push_method_table(out, COL_MASK_METHODS, "", ""),
                 TypeKind::Mask(lanes) => {
                     let ret = if *lanes > 32 { "u64" } else { "u32" };
                     out.push("bits", completion_item_kind::METHOD, format!("fn() -> {ret}"));
@@ -3444,50 +3749,29 @@ fn push_dot_completions(
                     out.push("first", completion_item_kind::METHOD, "fn() -> Option[u32]");
                     out.push("select", completion_item_kind::METHOD, "fn(a: T, b: T) -> T");
                 }
-                TypeKind::Region => {
-                    out.push("checkpoint", completion_item_kind::METHOD, "fn() -> i64");
-                }
+                TypeKind::Region => push_method_table(out, REGION_METHODS, "", ""),
                 TypeKind::Task(inner) => {
                     let t = format_type(index, typed, *inner);
-                    out.push("join", completion_item_kind::METHOD, format!("fn() -> {t}"));
-                    out.push("await", completion_item_kind::METHOD, format!("fn() -> {t}"));
-                    out.push(
-                        "try_take",
-                        completion_item_kind::METHOD,
-                        format!("fn() -> Option[{t}]"),
-                    );
-                    out.push("cancel", completion_item_kind::METHOD, "fn()");
+                    push_method_table(out, TASK_METHODS, &t, "");
                 }
                 TypeKind::Atomic(inner) => {
                     let t = format_type(index, typed, *inner);
-                    out.push("load", completion_item_kind::METHOD, format!("fn(ord: Ordering) -> {t}"));
-                    out.push("store", completion_item_kind::METHOD, format!("fn(val: {t}, ord: Ordering)"));
-                    out.push("swap", completion_item_kind::METHOD, format!("fn(val: {t}, ord: Ordering) -> {t}"));
+                    push_method_table(out, ATOMIC_METHODS, &t, "");
                     if *inner != TypeId::BOOL {
                         out.push("fetch_add", completion_item_kind::METHOD, format!("fn(delta: {t}, ord: Ordering) -> {t}"));
                         out.push("fetch_sub", completion_item_kind::METHOD, format!("fn(delta: {t}, ord: Ordering) -> {t}"));
                     }
-                    out.push("compare_exchange", completion_item_kind::METHOD, format!("fn(expected: {t}, new: {t}, success: Ordering, failure: Ordering) -> bool"));
-                    out.push("share", completion_item_kind::METHOD, format!("fn() -> Atomic[{t}]"));
                     if *inner == TypeId::U32 {
-                        out.push("wait", completion_item_kind::METHOD, "fn(expected: u32)");
-                        out.push("notify_one", completion_item_kind::METHOD, "fn()");
-                        out.push("notify_all", completion_item_kind::METHOD, "fn()");
+                        push_method_table(out, ATOMIC_U32_METHODS, "", "");
                     }
                 }
                 TypeKind::RingTx(inner) => {
                     let t = format_type(index, typed, *inner);
-                    out.push("write_slice", completion_item_kind::METHOD, format!("fn(max: u64) -> mut [{t}]"));
-                    out.push("commit", completion_item_kind::METHOD, "fn(count: u64)");
-                    out.push("available_write", completion_item_kind::METHOD, "fn() -> u64");
-                    out.push("capacity", completion_item_kind::METHOD, "fn() -> u64");
+                    push_method_table(out, RING_TX_METHODS, &t, "");
                 }
                 TypeKind::RingRx(inner) => {
                     let t = format_type(index, typed, *inner);
-                    out.push("read_slice", completion_item_kind::METHOD, format!("fn(max: u64) -> [{t}]"));
-                    out.push("consume", completion_item_kind::METHOD, "fn(count: u64)");
-                    out.push("available_read", completion_item_kind::METHOD, "fn() -> u64");
-                    out.push("capacity", completion_item_kind::METHOD, "fn() -> u64");
+                    push_method_table(out, RING_RX_METHODS, &t, "");
                 }
                 TypeKind::TripleWriter(inner) => {
                     let c = format_type(index, typed, *inner);
@@ -3499,27 +3783,43 @@ fn push_dot_completions(
                     out.push("front", completion_item_kind::METHOD, format!("fn() -> {c}"));
                     out.push("swap", completion_item_kind::METHOD, "fn() -> bool");
                 }
+                TypeKind::GpuPtr { elem, is_rw } => {
+                    let t = format_type(index, typed, *elem);
+                    let ptr_ty = if *is_rw { "GpuRw" } else { "Gpu" };
+                    out.push("addr", completion_item_kind::METHOD, "fn() -> u64");
+                    out.push(
+                        "add",
+                        completion_item_kind::METHOD,
+                        format!("fn(offset: u64) -> {ptr_ty}[{t}]"),
+                    );
+                    if *is_rw {
+                        push_method_table(out, GPU_PTR_RW_METHODS, &t, "");
+                    } else {
+                        out.push("as_rw", completion_item_kind::METHOD, format!("fn() -> GpuRw[{t}]"));
+                    }
+                }
+                TypeKind::GpuSlice { elem, is_rw } => {
+                    let t = format_type(index, typed, *elem);
+                    let ptr_ty = if *is_rw { "GpuRw" } else { "Gpu" };
+                    out.push("len", completion_item_kind::METHOD, "fn() -> u64");
+                    out.push("ptr", completion_item_kind::METHOD, format!("fn() -> {ptr_ty}[{t}]"));
+                    if *is_rw {
+                        out.push("as_ro", completion_item_kind::METHOD, format!("fn() -> GpuSlice[{t}]"));
+                    }
+                }
+                TypeKind::GpuBuffer(elem) => {
+                    let t = format_type(index, typed, *elem);
+                    push_method_table(out, GPU_BUFFER_METHODS, &t, "");
+                }
                 _ => {}
             }
 
             // Built-in polymorphic & math UFCS intrinsics on numeric types
             if tid.is_numeric() {
                 let t = format_type(index, typed, tid);
-                out.push(
-                    "min",
-                    completion_item_kind::METHOD,
-                    format!("fn(other: {t}) -> {t}"),
-                );
-                out.push(
-                    "max",
-                    completion_item_kind::METHOD,
-                    format!("fn(other: {t}) -> {t}"),
-                );
-                out.push(
-                    "clamp",
-                    completion_item_kind::METHOD,
-                    format!("fn(lo: {t}, hi: {t}) -> {t}"),
-                );
+                out.push("min", completion_item_kind::METHOD, format!("fn(other: {t}) -> {t}"));
+                out.push("max", completion_item_kind::METHOD, format!("fn(other: {t}) -> {t}"));
+                out.push("clamp", completion_item_kind::METHOD, format!("fn(lo: {t}, hi: {t}) -> {t}"));
                 out.push("abs", completion_item_kind::METHOD, format!("fn() -> {t}"));
                 if tid.is_float() {
                     for &m in &["sin", "cos", "tan", "asin", "acos", "atan", "sqrt"] {
@@ -3563,33 +3863,12 @@ fn push_dot_completions(
 fn push_type_completions(doc: &DocAnalysis, out: &mut CompletionCollector) {
     const PRIMITIVES: &[&str] = &[
         "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "str", "void",
-        "Region",
     ];
     for &p in PRIMITIVES {
         out.push(p, completion_item_kind::TYPE_PARAMETER, "primitive type");
     }
-    const GENERICS: &[(&str, &str)] = &[
-        ("Vec", "Vec[T]"),
-        ("Map", "Map[K, V]"),
-        ("Table", "Table[T]"),
-        ("Soa", "Soa[T, N]"),
-        ("Mask", "Mask[N]"),
-        ("Option", "Option[T]"),
-        ("Result", "Result[T, E]"),
-        ("Handle", "Handle[T]"),
-        ("Task", "Task[T]"),
-        ("Atomic", "Atomic[T]"),
-        ("Ordering", "Ordering"),
-        ("RingBuffer", "RingBuffer[T]"),
-        ("RingTx", "RingTx[T]"),
-        ("RingRx", "RingRx[T]"),
-        ("TripleBuffer", "TripleBuffer[C]"),
-        ("TripleWriter", "TripleWriter[C]"),
-        ("TripleReader", "TripleReader[C]"),
-        ("Ptr", "Ptr[T]"),
-    ];
-    for &(g, detail) in GENERICS {
-        out.push(g, completion_item_kind::STRUCT, detail);
+    for &(name, detail, _) in BUILTIN_TYPES {
+        out.push(name, completion_item_kind::STRUCT, detail);
     }
     for (&sym, &tid) in &doc.index.type_by_name {
         if tid.0 < 16 {
@@ -3965,6 +4244,90 @@ fn is_operator_tok(kind: TokKind) -> bool {
     )
 }
 
+struct SemTokenEmitter<'a> {
+    src: &'a str,
+    line_starts: &'a [u32],
+    line: usize,
+    cur_byte: usize,
+    cur_utf16: u32,
+    prev_line: u32,
+    prev_col: u32,
+    data: JsonValue,
+}
+
+impl<'a> SemTokenEmitter<'a> {
+    fn new(src: &'a str, line_starts: &'a [u32]) -> Self {
+        Self {
+            src,
+            line_starts,
+            line: 0,
+            cur_byte: 0,
+            cur_utf16: 0,
+            prev_line: 0,
+            prev_col: 0,
+            data: array![],
+        }
+    }
+
+    #[inline]
+    fn advance_to(&mut self, byte_off: u32) -> (u32, u32) {
+        let mut target = (byte_off as usize).min(self.src.len());
+        while target > 0 && !self.src.is_char_boundary(target) {
+            target -= 1;
+        }
+        if target < self.cur_byte {
+            self.line = 0;
+            self.cur_byte = 0;
+            self.cur_utf16 = 0;
+        }
+        while self.line + 1 < self.line_starts.len()
+            && (self.line_starts[self.line + 1] as usize) <= target
+        {
+            self.line += 1;
+            self.cur_byte = self.line_starts[self.line] as usize;
+            self.cur_utf16 = 0;
+        }
+        if target > self.cur_byte {
+            let chunk = &self.src[self.cur_byte..target];
+            if chunk.is_ascii() {
+                self.cur_utf16 += chunk.len() as u32;
+            } else {
+                for ch in chunk.chars() {
+                    self.cur_utf16 += ch.len_utf16() as u32;
+                }
+            }
+            self.cur_byte = target;
+        }
+        (self.line as u32, self.cur_utf16)
+    }
+
+    #[inline]
+    fn emit(&mut self, s: u32, e: u32, tt: u32, tm: u32) {
+        if e <= s {
+            return;
+        }
+        let (start_line, start_col) = self.advance_to(s);
+        let (end_line, end_col) = self.advance_to(e);
+        if end_line != start_line || end_col <= start_col {
+            return;
+        }
+        let len = end_col - start_col;
+        let delta_line = start_line.saturating_sub(self.prev_line);
+        let delta_col = if delta_line == 0 {
+            start_col.saturating_sub(self.prev_col)
+        } else {
+            start_col
+        };
+        let _ = self.data.push(delta_line);
+        let _ = self.data.push(delta_col);
+        let _ = self.data.push(len);
+        let _ = self.data.push(tt);
+        let _ = self.data.push(tm);
+        self.prev_line = start_line;
+        self.prev_col = start_col;
+    }
+}
+
 fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
     let f = doc.active_file();
     let src = doc.active_src();
@@ -3972,36 +4335,41 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
     let mut diags = DiagBag::new();
     lex_slice(src, 0, src.len() as u32, FileId(0), 0, &mut toks, &mut diags);
 
-    let mut data = array![];
-    let mut prev_line = 0u32;
-    let mut prev_col = 0u32;
-
+    let mut emitter = SemTokenEmitter::new(src, &f.line_starts);
     let mut prev_sig_kind = TokKind::Newline;
     let mut in_attr_line = false;
     let mut attr_paren_depth = 0u32;
-    let items = &toks.items;
+    let mut fn_cursor = 0usize;
+    let n_toks = toks.len();
 
-    for (i, tok) in items.iter().enumerate() {
-        if matches!(tok.kind, TokKind::Newline | TokKind::Eof) {
+    for i in 0..n_toks {
+        let kind = toks.kind(i);
+        let start = toks.start(i);
+        let end = toks.end(i);
+        if matches!(kind, TokKind::Newline | TokKind::Eof) {
             in_attr_line = false;
             attr_paren_depth = 0;
         }
-        if tok.end <= tok.start {
+        if end <= start {
             continue;
         }
-        let next_kind = items.get(i + 1).map(|t| t.kind).unwrap_or(TokKind::Eof);
+        let next_kind = if i + 1 < n_toks {
+            toks.kind(i + 1)
+        } else {
+            TokKind::Eof
+        };
 
-        if tok.kind == TokKind::At {
+        if kind == TokKind::At {
             in_attr_line = true;
             attr_paren_depth = 0;
         } else if in_attr_line {
-            if tok.kind == TokKind::LParen {
+            if kind == TokKind::LParen {
                 attr_paren_depth += 1;
-            } else if tok.kind == TokKind::RParen {
+            } else if kind == TokKind::RParen {
                 attr_paren_depth = attr_paren_depth.saturating_sub(1);
             } else if attr_paren_depth == 0
-                && tok.kind != TokKind::Comma
-                && !((tok.kind == TokKind::Ident || is_keyword_tok(tok.kind))
+                && kind != TokKind::Comma
+                && !((kind == TokKind::Ident || is_keyword_tok(kind))
                     && matches!(prev_sig_kind, TokKind::At | TokKind::Comma))
             {
                 in_attr_line = false;
@@ -4009,9 +4377,8 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
         }
 
         let classified: Option<(u32, u32)> = if prev_sig_kind == TokKind::Dot
-            && (tok.kind == TokKind::Ident || is_keyword_tok(tok.kind))
+            && (kind == TokKind::Ident || is_keyword_tok(kind))
         {
-            // Member / method access after `.` (including keyword-named methods like `table.spawn(...)`).
             if next_kind == TokKind::LParen {
                 Some((ST_FUNCTION, 0))
             } else {
@@ -4019,13 +4386,13 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
             }
         } else if in_attr_line
             && attr_paren_depth == 0
-            && (tok.kind == TokKind::Ident || is_keyword_tok(tok.kind))
+            && (kind == TokKind::Ident || is_keyword_tok(kind))
             && matches!(prev_sig_kind, TokKind::At | TokKind::Comma)
         {
             Some((ST_KEYWORD, MOD_CONTROL_FLOW))
-        } else if is_keyword_tok(tok.kind) {
+        } else if is_keyword_tok(kind) {
             let mods = if matches!(
-                tok.kind,
+                kind,
                 TokKind::KwIf
                     | TokKind::KwElse
                     | TokKind::KwMatch
@@ -4045,74 +4412,67 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
                 0
             };
             Some((ST_KEYWORD, mods))
-        } else if matches!(tok.kind, TokKind::IntLit | TokKind::FloatLit) {
+        } else if matches!(kind, TokKind::IntLit | TokKind::FloatLit) {
             Some((ST_NUMBER, 0))
-        } else if matches!(tok.kind, TokKind::StrLit | TokKind::ByteLit) {
+        } else if matches!(kind, TokKind::StrLit | TokKind::ByteLit) {
             Some((ST_STRING, 0))
-        } else if is_operator_tok(tok.kind) {
+        } else if is_operator_tok(kind) {
             Some((ST_OPERATOR, 0))
-        } else if tok.kind == TokKind::Ident {
-            let word = &src[tok.start as usize..tok.end as usize];
-            classify_ident_token(doc, word, tok.start, prev_sig_kind, next_kind)
+        } else if kind == TokKind::Ident {
+            while fn_cursor < doc.fn_analyses.len() {
+                let sig = &doc.index.fns[doc.fn_analyses[fn_cursor].fid.0 as usize];
+                let fn_end = sig.body_span.end.max(sig.header_span.end);
+                if start > fn_end {
+                    fn_cursor += 1;
+                } else {
+                    break;
+                }
+            }
+            let cur_fa = if let Some(fa) = doc.fn_analyses.get(fn_cursor) {
+                let sig = &doc.index.fns[fa.fid.0 as usize];
+                let fn_start = sig.header_span.start.min(sig.body_span.start);
+                let fn_end = sig.body_span.end.max(sig.header_span.end);
+                if start >= fn_start && start <= fn_end {
+                    Some(fa)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+            let word = &src[start as usize..end as usize];
+            classify_ident_token(doc, cur_fa, word, prev_sig_kind, next_kind)
         } else {
             None
         };
 
         if !matches!(
-            tok.kind,
+            kind,
             TokKind::Newline | TokKind::Indent | TokKind::Dedent | TokKind::Eof
         ) {
-            prev_sig_kind = tok.kind;
+            prev_sig_kind = kind;
         }
 
         let Some((token_type, token_mods)) = classified else {
             continue;
         };
 
-        let mut emit_span = |s: u32, e: u32, tt: u32, tm: u32| {
-            if e <= s {
-                return;
-            }
-            let (start_line, start_col) = f.offset_to_lsp(&doc.combined_src, s);
-            let (end_line, end_col) = f.offset_to_lsp(&doc.combined_src, e);
-            if end_line != start_line || end_col <= start_col {
-                return;
-            }
-            let len = end_col - start_col;
-            let delta_line = start_line.saturating_sub(prev_line);
-            let delta_col = if delta_line == 0 {
-                start_col.saturating_sub(prev_col)
-            } else {
-                start_col
-            };
-            let _ = data.push(delta_line);
-            let _ = data.push(delta_col);
-            let _ = data.push(len);
-            let _ = data.push(tt);
-            let _ = data.push(tm);
-            prev_line = start_line;
-            prev_col = start_col;
-        };
-
-        if matches!(tok.kind, TokKind::StrLit | TokKind::ByteLit) {
-            let slice = &src[tok.start as usize..tok.end as usize];
-            if tok.kind == TokKind::StrLit && slice.starts_with('r') {
-                // Raw string: no escapes; split by newline so multiline raw strings highlight per line.
-                let mut line_start = tok.start;
+        if matches!(kind, TokKind::StrLit | TokKind::ByteLit) {
+            let slice = &src[start as usize..end as usize];
+            if kind == TokKind::StrLit && slice.starts_with('r') {
+                let mut line_start = start;
                 for (off, b) in slice.bytes().enumerate() {
                     if b == b'\n' {
-                        let line_end = tok.start + off as u32;
-                        emit_span(line_start, line_end, ST_STRING, 0);
+                        let line_end = start + off as u32;
+                        emitter.emit(line_start, line_end, ST_STRING, 0);
                         line_start = line_end + 1;
                     }
                 }
-                emit_span(line_start, tok.end, ST_STRING, 0);
+                emitter.emit(line_start, end, ST_STRING, 0);
             } else if slice.as_bytes().contains(&b'\\') {
-                // Regular string / byte literal: split around valid escape sequences so
-                // VS Code's TextMate `constant.character.escape.neo` scope styles them.
                 let bytes = slice.as_bytes();
                 let mut seg_start = 0usize;
-                let mut j = 1usize; // skip opening quote
+                let mut j = 1usize;
                 let limit = bytes.len().saturating_sub(1);
                 while j < limit {
                     if bytes[j] == b'\\' && j + 1 < limit {
@@ -4123,9 +4483,9 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
                             | crate::lexer::StringEscape::Unknown { .. } => None,
                         };
                         if let Some(el) = esc_len {
-                            emit_span(
-                                tok.start + seg_start as u32,
-                                tok.start + j as u32,
+                            emitter.emit(
+                                start + seg_start as u32,
+                                start + j as u32,
                                 ST_STRING,
                                 0,
                             );
@@ -4136,23 +4496,23 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
                     }
                     j += 1;
                 }
-                emit_span(tok.start + seg_start as u32, tok.end, ST_STRING, 0);
+                emitter.emit(start + seg_start as u32, end, ST_STRING, 0);
             } else {
-                emit_span(tok.start, tok.end, ST_STRING, 0);
+                emitter.emit(start, end, ST_STRING, 0);
             }
             continue;
         }
 
-        emit_span(tok.start, tok.end, token_type, token_mods);
+        emitter.emit(start, end, token_type, token_mods);
     }
 
-    object! { data: data }
+    object! { data: emitter.data }
 }
 
 fn classify_ident_token(
     doc: &DocAnalysis,
+    cur_fa: Option<&FnAnalysis>,
     word: &str,
-    offset: u32,
     prev_kind: TokKind,
     next_kind: TokKind,
 ) -> Option<(u32, u32)> {
@@ -4177,23 +4537,16 @@ fn classify_ident_token(
     }
 
     // Check enclosing function locals & parameters.
-    // Do NOT attach `MOD_READONLY` to regular immutable locals/params: VS Code themes
-    // (like Dark+) style `variable.readonly` as constants (dark blue) instead of normal
-    // variables (light blue). Reserve `MOD_READONLY | MOD_STATIC` strictly for `const`.
-    if let Some(fa) = doc.enclosing_fn(offset) {
-        if let Some(local) = fa
-            .typed
-            .locals
-            .iter()
-            .rev()
-            .find(|l| fa.resolve_sym(&doc.index, l.name) == word)
-        {
-            let kind = if local.is_param {
-                ST_PARAMETER
-            } else {
-                ST_VARIABLE
-            };
-            return Some((kind, 0));
+    if let Some(fa) = cur_fa {
+        for local in fa.typed.locals.iter().rev() {
+            if fa.resolve_sym(&doc.index, local.name) == word {
+                let kind = if local.is_param {
+                    ST_PARAMETER
+                } else {
+                    ST_VARIABLE
+                };
+                return Some((kind, 0));
+            }
         }
         // Named struct/call argument (`Foo(field: val)`), not a local/param.
         if next_kind == TokKind::Colon && matches!(prev_kind, TokKind::LParen | TokKind::Comma) {
@@ -4220,34 +4573,7 @@ fn classify_ident_token(
         }
     }
 
-    // Built-in generic containers
-    if matches!(
-        word,
-        "Vec"
-            | "Map"
-            | "Table"
-            | "Soa"
-            | "Mask"
-            | "Option"
-            | "Result"
-            | "Handle"
-            | "Task"
-            | "Atomic"
-            | "Ordering"
-            | "RingBuffer"
-            | "RingTx"
-            | "RingRx"
-            | "TripleBuffer"
-            | "TripleWriter"
-            | "TripleReader"
-            | "Ptr"
-            | "Gpu"
-            | "GpuRw"
-            | "GpuSlice"
-            | "GpuSliceRw"
-            | "GpuBuffer"
-            | "GpuTable"
-    ) {
+    if is_builtin_type_name(word) {
         return Some((ST_TYPE, 0));
     }
 
@@ -4461,12 +4787,6 @@ impl RenameTarget {
         Some(RenameTarget::Type { def_uri, name })
     }
 
-    fn from_type_name(doc: &DocAnalysis, name: &str) -> Option<Self> {
-        let sym = doc.index.interner.lookup(name)?;
-        let &tid = doc.index.type_by_name.get(&sym)?;
-        Self::from_type(doc, tid)
-    }
-
     fn struct_field(doc: &DocAnalysis, tid: TypeId, field_name: &str) -> Option<Self> {
         let (struct_uri, struct_name) = Self::type_uri_and_name(doc, tid)?;
         Some(RenameTarget::StructField {
@@ -4606,10 +4926,10 @@ fn is_valid_rename_ident(s: &str) -> bool {
     let mut diags = DiagBag::new();
     lex_slice(s, 0, s.len() as u32, FileId(0), 0, &mut toks, &mut diags);
     !diags.has_errors()
-        && toks
-            .items
-            .first()
-            .is_some_and(|t| t.kind == TokKind::Ident && t.start == 0 && t.end as usize == s.len())
+        && !toks.is_empty()
+        && toks.kind(0) == TokKind::Ident
+        && toks.start(0) == 0
+        && toks.end(0) as usize == s.len()
 }
 
 /// Parses a `Type.method` qualified rename target (e.g., renaming free `split_rect_h`
@@ -4640,24 +4960,33 @@ fn src_contains_ident(src: &str, name: &str) -> bool {
     false
 }
 
-/// Lexes `span` and returns the first (or last) `TokKind::Ident` matching `name`,
-/// ignoring comments and string literals.
-fn find_ident_span(src: &str, span: Span, name: &str, last: bool) -> Option<Span> {
+/// Returns the first (or last) `TokKind::Ident` matching `name` within `span`,
+/// skipping lexing completely when `span` already matches `name` verbatim.
+fn find_ident_span_scratch(
+    src: &str,
+    span: Span,
+    name: &str,
+    last: bool,
+    toks: &mut Tokens,
+    diags: &mut DiagBag,
+) -> Option<Span> {
     let start = (span.start as usize).min(src.len());
     let end = (span.end as usize).min(src.len());
     if start >= end || name.is_empty() {
         return None;
     }
-    let mut toks = Tokens::new();
-    let mut diags = DiagBag::new();
-    lex_slice(src, start as u32, end as u32, span.file, 0, &mut toks, &mut diags);
+    if end - start == name.len() && &src[start..end] == name {
+        return Some(Span::new(span.file, start as u32, end as u32));
+    }
+    toks.clear();
+    diags.clear();
+    lex_slice(src, start as u32, end as u32, span.file, 0, toks, diags);
     let mut found = None;
-    for tok in &toks.items {
-        if tok.kind == TokKind::Ident
-            && tok.end > tok.start
-            && &src[tok.start as usize..tok.end as usize] == name
-        {
-            let sp = Span::new(span.file, tok.start, tok.end);
+    for i in 0..toks.len() {
+        let s = toks.start(i);
+        let e = toks.end(i);
+        if toks.kind(i) == TokKind::Ident && e > s && &src[s as usize..e as usize] == name {
+            let sp = Span::new(span.file, s, e);
             if !last {
                 return Some(sp);
             }
@@ -4665,6 +4994,20 @@ fn find_ident_span(src: &str, span: Span, name: &str, last: bool) -> Option<Span
         }
     }
     found
+}
+
+fn find_ident_span(src: &str, span: Span, name: &str, last: bool) -> Option<Span> {
+    let start = (span.start as usize).min(src.len());
+    let end = (span.end as usize).min(src.len());
+    if start >= end || name.is_empty() {
+        return None;
+    }
+    if end - start == name.len() && &src[start..end] == name {
+        return Some(Span::new(span.file, start as u32, end as u32));
+    }
+    let mut toks = Tokens::new();
+    let mut diags = DiagBag::new();
+    find_ident_span_scratch(src, span, name, last, &mut toks, &mut diags)
 }
 
 /// Restricts search to the first header line of a top-level declaration (`struct Foo:`,
@@ -4698,31 +5041,38 @@ fn fn_header_ident_span(
     let mut diags = DiagBag::new();
     lex_slice(src, start as u32, end as u32, hdr_span.file, 0, &mut toks, &mut diags);
 
-    let prefix_end = toks
-        .items
-        .iter()
-        .position(|t| matches!(t.kind, TokKind::LParen | TokKind::Colon))
-        .unwrap_or(toks.items.len());
-    let prefix = &toks.items[..prefix_end];
+    let mut prefix_end = toks.len();
+    for i in 0..toks.len() {
+        if matches!(toks.kind(i), TokKind::LParen | TokKind::Colon) {
+            prefix_end = i;
+            break;
+        }
+    }
 
-    let search = if want_owner || has_owner {
-        let dot = prefix.iter().position(|t| t.kind == TokKind::Dot)?;
+    let (range_start, range_end) = if want_owner || has_owner {
+        let mut dot = None;
+        for i in 0..prefix_end {
+            if toks.kind(i) == TokKind::Dot {
+                dot = Some(i);
+                break;
+            }
+        }
+        let dot = dot?;
         if want_owner {
-            &prefix[..dot]
+            (0, dot)
         } else {
-            &prefix[dot + 1..]
+            (dot + 1, prefix_end)
         }
     } else {
-        prefix
+        (0, prefix_end)
     };
 
     let mut found = None;
-    for tok in search {
-        if tok.kind == TokKind::Ident
-            && tok.end > tok.start
-            && &src[tok.start as usize..tok.end as usize] == name
-        {
-            let sp = Span::new(hdr_span.file, tok.start, tok.end);
+    for i in range_start..range_end {
+        let s = toks.start(i);
+        let e = toks.end(i);
+        if toks.kind(i) == TokKind::Ident && e > s && &src[s as usize..e as usize] == name {
+            let sp = Span::new(hdr_span.file, s, e);
             if !want_owner && has_owner {
                 return Some(sp);
             }
@@ -4732,60 +5082,16 @@ fn fn_header_ident_span(
     found
 }
 
-fn field_member_span(src: &str, expr_span: Span, recv_span: Span, member_name: &str) -> Option<Span> {
+fn field_member_span_scratch(
+    src: &str,
+    expr_span: Span,
+    recv_span: Span,
+    member_name: &str,
+    toks: &mut Tokens,
+    diags: &mut DiagBag,
+) -> Option<Span> {
     let search = Span::new(expr_span.file, recv_span.end.min(expr_span.end), expr_span.end);
-    find_ident_span(src, search, member_name, true)
-}
-
-fn walk_type_ref(tr: &TypeRef, f: &mut impl FnMut(&TypeRef)) {
-    f(tr);
-    match &tr.kind {
-        TypeRefKind::Generic(_, args) => {
-            for a in args {
-                walk_type_ref(a, f);
-            }
-        }
-        TypeRefKind::Slice(inner) | TypeRefKind::MutSlice(inner) | TypeRefKind::Array(inner, _) => {
-            walk_type_ref(inner, f);
-        }
-        TypeRefKind::Tuple(elems) => {
-            for e in elems {
-                walk_type_ref(e, f);
-            }
-        }
-        TypeRefKind::FnPtr { params, ret, .. } => {
-            for (_, p) in params {
-                walk_type_ref(p, f);
-            }
-            if let Some(r) = ret {
-                walk_type_ref(r, f);
-            }
-        }
-        TypeRefKind::Named(_) | TypeRefKind::Qualified(_, _) | TypeRefKind::ConstInt(_) => {}
-    }
-}
-
-fn resolve_type_ref_target_at(
-    doc: &DocAnalysis,
-    fa: Option<&FnAnalysis>,
-    tr: &TypeRef,
-    offset: u32,
-    word: &str,
-) -> Option<RenameTarget> {
-    let inner = find_type_ref_at(tr, offset)?;
-    let (TypeRefKind::Named(sym)
-    | TypeRefKind::Generic(sym, _)
-    | TypeRefKind::Qualified(_, sym)) = inner.kind
-    else {
-        return None;
-    };
-    let tname = match fa {
-        Some(f) => f.resolve_sym(&doc.index, sym),
-        None => doc.index.interner.resolve(sym),
-    };
-    (tname == word)
-        .then(|| RenameTarget::from_type_name(doc, tname))
-        .flatten()
+    find_ident_span_scratch(src, search, member_name, true, toks, diags)
 }
 
 fn collect_local_uses(
@@ -4794,18 +5100,28 @@ fn collect_local_uses(
     lid: LocalId,
     name: &str,
     include_decl: bool,
+    toks: &mut Tokens,
+    diags: &mut DiagBag,
     out: &mut Vec<Span>,
 ) {
     if include_decl {
         if let Some(local) = fa.typed.locals.get(lid.0 as usize) {
-            if let Some(sp) = find_ident_span(src, local.span, name, false) {
+            if let Some(sp) = find_ident_span_scratch(src, local.span, name, false, toks, diags) {
                 out.push(sp);
             }
         }
     }
     for (ei, expr) in fa.ast.exprs.iter().enumerate() {
-        if matches!(expr.kind, ExprKind::Ident(_)) && fa.typed.expr_locals.get(ei) == Some(&Some(lid)) {
-            if let Some(sp) = find_ident_span(src, expr.span, name, false) {
+        if matches!(expr.kind, ExprKind::Ident(_))
+            && fa.typed.expr_locals.get(ei) == Some(&Some(lid))
+        {
+            let s = (expr.span.start as usize).min(src.len());
+            let e = (expr.span.end as usize).min(src.len());
+            if e > s && &src[s..e] == name {
+                out.push(expr.span);
+            } else if let Some(sp) =
+                find_ident_span_scratch(src, expr.span, name, false, toks, diags)
+            {
                 out.push(sp);
             }
         }
@@ -4813,463 +5129,80 @@ fn collect_local_uses(
 }
 
 fn resolve_rename_target(doc: &DocAnalysis, offset: u32) -> Option<(RenameTarget, Span)> {
-    let (word, wstart, wend) = word_at_offset(doc.active_src(), offset)?;
+    let (word, _, _) = word_at_offset(doc.active_src(), offset)?;
     if !is_valid_rename_ident(word) {
         return None;
     }
-    let word_span = Span::new(FileId(0), wstart, wend);
-    let src = &doc.combined_src;
-
-    // 1. Top-level declarations in FileId(0).
-    for item in &doc.items {
-        match item {
-            TopItem::Callable(hdr) if hdr.header_span.file == FileId(0) && span_contains(hdr.header_span, offset) => {
-                let fn_name = doc.index.interner.resolve(hdr.name);
-                let owner_name = hdr.owner_type.map(|o| doc.index.interner.resolve(o));
-                let fid = doc
-                    .index
-                    .fns
-                    .iter()
-                    .position(|s| s.header_span == hdr.header_span)
-                    .map(|i| FnId(i as u32));
-
-                if let Some(oname) = owner_name {
-                    if let Some(osp) = fn_header_ident_span(src, hdr.header_span, oname, true, true) {
-                        if span_contains(osp, offset) {
-                            return RenameTarget::from_type_name(doc, oname).map(|t| (t, osp));
-                        }
-                    }
-                }
-                if let Some(nsp) = fn_header_ident_span(src, hdr.header_span, fn_name, false, owner_name.is_some()) {
-                    if span_contains(nsp, offset) {
-                        return fid.and_then(|f| RenameTarget::from_fn(doc, f)).map(|t| (t, nsp));
-                    }
-                }
-                for (pi, p) in hdr.params.iter().enumerate() {
-                    if !span_contains(p.span, offset) {
-                        continue;
-                    }
-                    if let Some(t) = resolve_type_ref_target_at(doc, None, &p.ty, offset, word) {
-                        return Some((t, word_span));
-                    }
-                    let pname = doc.index.interner.resolve(p.name);
-                    if word == pname {
-                        if let Some(fid) = fid {
-                            if doc
-                                .fn_analyses
-                                .iter()
-                                .find(|f| f.fid == fid)
-                                .is_some_and(|fa| pi < fa.typed.locals.len())
-                            {
-                                return Some((
-                                    RenameTarget::Local {
-                                        fid,
-                                        lid: LocalId(pi as u32),
-                                        name: pname.to_string(),
-                                    },
-                                    word_span,
-                                ));
-                            }
-                        }
-                    }
-                }
-                if let Some(rt) = &hdr.ret_ty {
-                    if let Some(t) = resolve_type_ref_target_at(doc, None, rt, offset, word) {
-                        return Some((t, word_span));
-                    }
-                }
+    let (target, span) = resolve_cursor_target(doc, offset)?;
+    let rt = match target {
+        CursorTarget::Function { fid, .. } => RenameTarget::from_fn(doc, fid)?,
+        CursorTarget::HeaderParam {
+            fid,
+            param_idx,
+            fa_idx,
+        } => {
+            let fa = &doc.fn_analyses[fa_idx?];
+            if param_idx >= fa.typed.locals.len() {
+                return None;
             }
-            TopItem::ExternBlock(fns, sp) if sp.file == FileId(0) && span_contains(*sp, offset) => {
-                for ef in fns {
-                    if !span_contains(ef.span, offset) {
-                        continue;
-                    }
-                    let ename = doc.index.interner.resolve(ef.name);
-                    if let Some(nsp) = fn_header_ident_span(src, ef.span, ename, false, false) {
-                        if span_contains(nsp, offset) {
-                            return doc
-                                .index
-                                .fns
-                                .iter()
-                                .position(|s| s.header_span == ef.span)
-                                .and_then(|fi| RenameTarget::from_fn(doc, FnId(fi as u32)))
-                                .map(|t| (t, nsp));
-                        }
-                    }
-                    for p in &ef.params {
-                        if let Some(t) = resolve_type_ref_target_at(doc, None, &p.ty, offset, word) {
-                            return Some((t, word_span));
-                        }
-                    }
-                    if let Some(rt) = &ef.ret_ty {
-                        if let Some(t) = resolve_type_ref_target_at(doc, None, rt, offset, word) {
-                            return Some((t, word_span));
-                        }
-                    }
-                }
-            }
-            TopItem::Struct(s) if s.span.file == FileId(0) && span_contains(s.span, offset) => {
-                for attr in &s.attrs {
-                    if span_contains(attr.span, offset) {
-                        for arg in &attr.args {
-                            if let AttrArg::Ident(arg_sym) = *arg {
-                                if word == doc.index.interner.resolve(arg_sym) {
-                                    if let Some(&fid) = doc.index.fn_by_name.get(&arg_sym) {
-                                        return RenameTarget::from_fn(doc, fid).map(|t| (t, word_span));
-                                    }
-                                }
-                            }
-                        }
-                    }
-                }
-                for f in &s.fields {
-                    if !span_contains(f.span, offset) {
-                        continue;
-                    }
-                    if let Some(t) = resolve_type_ref_target_at(doc, None, &f.ty, offset, word) {
-                        return Some((t, word_span));
-                    }
-                    let fname = doc.index.interner.resolve(f.name);
-                    if let Some(fsp) = decl_header_ident_span(src, f.span, fname) {
-                        if span_contains(fsp, offset) {
-                            if let Some(&tid) = doc.index.type_by_name.get(&s.name) {
-                                return RenameTarget::struct_field(doc, tid, fname).map(|t| (t, fsp));
-                            }
-                        }
-                    }
-                }
-                let sname = doc.index.interner.resolve(s.name);
-                if let Some(hsp) = decl_header_ident_span(src, s.span, sname) {
-                    if span_contains(hsp, offset) {
-                        if let Some(&tid) = doc.index.type_by_name.get(&s.name) {
-                            return RenameTarget::from_type(doc, tid).map(|t| (t, hsp));
-                        }
-                    }
-                }
-            }
-            TopItem::Enum(e) if e.span.file == FileId(0) && span_contains(e.span, offset) => {
-                for v in &e.variants {
-                    if !span_contains(v.span, offset) {
-                        continue;
-                    }
-                    for pt in &v.payload {
-                        if let Some(t) = resolve_type_ref_target_at(doc, None, pt, offset, word) {
-                            return Some((t, word_span));
-                        }
-                    }
-                    let vname = doc.index.interner.resolve(v.name);
-                    if let Some(vsp) = decl_header_ident_span(src, v.span, vname) {
-                        if span_contains(vsp, offset) {
-                            if let Some(&tid) = doc.index.type_by_name.get(&e.name) {
-                                return RenameTarget::enum_variant(doc, tid, vname).map(|t| (t, vsp));
-                            }
-                        }
-                    }
-                }
-                let ename = doc.index.interner.resolve(e.name);
-                if let Some(hsp) = decl_header_ident_span(src, e.span, ename) {
-                    if span_contains(hsp, offset) {
-                        if let Some(&tid) = doc.index.type_by_name.get(&e.name) {
-                            return RenameTarget::from_type(doc, tid).map(|t| (t, hsp));
-                        }
-                    }
-                }
-            }
-            TopItem::Flags(f) if f.span.file == FileId(0) && span_contains(f.span, offset) => {
-                for v in &f.variants {
-                    if !span_contains(v.span, offset) {
-                        continue;
-                    }
-                    let vname = doc.index.interner.resolve(v.name);
-                    if let Some(vsp) = decl_header_ident_span(src, v.span, vname) {
-                        if span_contains(vsp, offset) {
-                            if let Some(&tid) = doc.index.type_by_name.get(&f.name) {
-                                return RenameTarget::flag_variant(doc, tid, vname).map(|t| (t, vsp));
-                            }
-                        }
-                    }
-                }
-                let fname = doc.index.interner.resolve(f.name);
-                if let Some(hsp) = decl_header_ident_span(src, f.span, fname) {
-                    if span_contains(hsp, offset) {
-                        if let Some(&tid) = doc.index.type_by_name.get(&f.name) {
-                            return RenameTarget::from_type(doc, tid).map(|t| (t, hsp));
-                        }
-                    }
-                }
-            }
-            TopItem::View(v) if v.span.file == FileId(0) && span_contains(v.span, offset) => {
-                let vname = doc.index.interner.resolve(v.name);
-                if let Some(hsp) = decl_header_ident_span(src, v.span, vname) {
-                    if span_contains(hsp, offset) {
-                        if let Some(&tid) = doc.index.type_by_name.get(&v.name) {
-                            return RenameTarget::from_type(doc, tid).map(|t| (t, hsp));
-                        }
-                    }
-                }
-            }
-            TopItem::DistinctType(d) if d.span.file == FileId(0) && span_contains(d.span, offset) => {
-                if let Some(t) = resolve_type_ref_target_at(doc, None, &d.underlying, offset, word) {
-                    return Some((t, word_span));
-                }
-                let dname = doc.index.interner.resolve(d.name);
-                if let Some(hsp) = decl_header_ident_span(src, d.span, dname) {
-                    if span_contains(hsp, offset) {
-                        if let Some(&tid) = doc.index.type_by_name.get(&d.name) {
-                            return RenameTarget::from_type(doc, tid).map(|t| (t, hsp));
-                        }
-                    }
-                }
-            }
-            TopItem::Const(c) if c.span.file == FileId(0) && span_contains(c.span, offset) => {
-                if let Some(ty) = &c.ty {
-                    if let Some(t) = resolve_type_ref_target_at(doc, None, ty, offset, word) {
-                        return Some((t, word_span));
-                    }
-                }
-                let cname = doc.index.interner.resolve(c.name);
-                if let Some(hsp) = decl_header_ident_span(src, c.span, cname) {
-                    if span_contains(hsp, offset) {
-                        return Some((
-                            RenameTarget::Const {
-                                def_uri: doc.active_file().uri.clone(),
-                                name: cname.to_string(),
-                            },
-                            hsp,
-                        ));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // 2. Inside a function body.
-    let fa = doc.enclosing_fn(offset)?;
-    let sig = &doc.index.fns[fa.fid.0 as usize];
-
-    for tr in &fa.ast.type_refs {
-        if let Some(t) = resolve_type_ref_target_at(doc, Some(fa), tr, offset, word) {
-            return Some((t, word_span));
-        }
-    }
-
-    for pat in &fa.ast.pats {
-        if !span_contains(pat.span, offset) {
-            continue;
-        }
-        match &pat.kind {
-            PatKind::Qualified(ty_sym, var_sym) | PatKind::Call(ty_sym, Some(var_sym), _) => {
-                let tname = fa.resolve_sym(&doc.index, *ty_sym);
-                let vname = fa.resolve_sym(&doc.index, *var_sym);
-                if word == tname {
-                    return RenameTarget::from_type_name(doc, tname).map(|t| (t, word_span));
-                } else if word == vname {
-                    let tsym = doc.index.interner.lookup(tname)?;
-                    let &tid = doc.index.type_by_name.get(&tsym)?;
-                    return RenameTarget::enum_variant(doc, tid, vname).map(|t| (t, word_span));
-                }
-            }
-            PatKind::Ident(sym) => {
-                let bname = fa.resolve_sym(&doc.index, *sym);
-                if word == bname {
-                    if let Some((li, _)) = fa.typed.locals.iter().enumerate().find(|(_, l)| {
-                        fa.resolve_sym(&doc.index, l.name) == bname
-                            && span_contains(pat.span, l.span.start)
-                    }) {
-                        return Some((
-                            RenameTarget::Local {
-                                fid: fa.fid,
-                                lid: LocalId(li as u32),
-                                name: bname.to_string(),
-                            },
-                            word_span,
-                        ));
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Enclosing call: named StructInit args or callee (`fn`, `Type.fn`, `x.ufcs`, `.set_field`, `Type(...)`, `Enum.Var(...)`).
-    if let Some(call_eid) = find_enclosing_call(&fa.ast, offset) {
-        if let Some(&rc) = fa.typed.call_targets.get(call_eid.0 as usize) {
-            if let ExprKind::Call { callee, args, .. } = fa.ast.exprs[call_eid.0 as usize].kind {
-                if let ResolvedCall::StructInit(tid) = rc {
-                    for arg in &fa.ast.call_args[args.as_usize()] {
-                        if let Some(nsym) = arg.name {
-                            let aname = fa.resolve_sym(&doc.index, nsym);
-                            if span_contains(arg.span, offset)
-                                && offset < fa.ast.exprs[arg.expr.0 as usize].span.start
-                                && word == aname
-                            {
-                                return RenameTarget::struct_field(doc, tid, aname).map(|t| (t, word_span));
-                            }
-                        }
-                    }
-                }
-                let callee_expr = &fa.ast.exprs[callee.0 as usize];
-                if span_contains(callee_expr.span, offset) {
-                    let on_member = match callee_expr.kind {
-                        ExprKind::Field(recv, _) => offset >= fa.ast.exprs[recv.0 as usize].span.end,
-                        _ => true,
-                    };
-                    if on_member {
-                        let target = match rc {
-                            ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
-                                RenameTarget::from_fn(doc, fid)
-                            }
-                            ResolvedCall::SetOverride { root_fn, field_idx, .. } => doc.index.fns
-                                [root_fn.0 as usize]
-                                .set_fields
-                                .get(field_idx as usize)
-                                .and_then(|sf| {
-                                    RenameTarget::set_field(
-                                        doc,
-                                        root_fn,
-                                        doc.index.interner.resolve(sf.name),
-                                    )
-                                }),
-                            ResolvedCall::StructInit(tid)
-        | ResolvedCall::DistinctInit(tid)
-        | ResolvedCall::SimdSplat(tid)
-        | ResolvedCall::SimdLoad(tid) => {
-                                RenameTarget::from_type(doc, tid)
-                            }
-                            ResolvedCall::EnumInit { enum_ty, variant_idx } => {
-                                match &doc.index.type_meta(enum_ty).kind {
-                                    TypeKind::Enum(em) => em.variants.get(variant_idx as usize).and_then(|v| {
-                                        RenameTarget::enum_variant(
-                                            doc,
-                                            enum_ty,
-                                            doc.index.interner.resolve(v.name),
-                                        )
-                                    }),
-                                    _ => None,
-                                }
-                            }
-                            _ => None,
-                        };
-                        if let Some(t) = target {
-                            return Some((t, word_span));
-                        }
-                    } else if let ExprKind::Field(recv, _) = callee_expr.kind {
-                        if let ExprKind::Ident(sym) = fa.ast.exprs[recv.0 as usize].kind {
-                            let rname = fa.resolve_sym(&doc.index, sym);
-                            if word == rname {
-                                if let Some(t) = RenameTarget::from_type_name(doc, rname) {
-                                    return Some((t, word_span));
-                                }
-                            }
-                        }
-                    }
-                }
+            let pname = doc.index.interner.resolve(doc.index.fns[fid.0 as usize].params[param_idx].name);
+            RenameTarget::Local {
+                fid,
+                lid: LocalId(param_idx as u32),
+                name: pname.to_string(),
             }
         }
-    }
-
-    // Innermost expression (field access, enum/flag variant, local, const, type, fn).
-    if let Some(eid) = find_innermost_expr(&fa.ast, offset) {
-        let expr = &fa.ast.exprs[eid.0 as usize];
-        match &expr.kind {
-            ExprKind::Field(recv, field_sym) if offset >= fa.ast.exprs[recv.0 as usize].span.end => {
-                let fname = fa.resolve_sym(&doc.index, *field_sym);
-                if let Some(&rf) = fa.typed.field_targets.get(eid.0 as usize) {
-                    let target = match rf {
-                        ResolvedField::StructField { .. } => fa
-                            .typed
-                            .expr_types
-                            .get(recv.0 as usize)
-                            .and_then(|&recv_ty| RenameTarget::struct_field(doc, recv_ty, fname)),
-                        ResolvedField::TableCol { tbl_ty, .. } => {
-                            match &fa.typed.type_meta(&doc.index, tbl_ty).kind {
-                                TypeKind::Table(tm) => RenameTarget::struct_field(doc, tm.row_ty, fname),
-                                _ => None,
-                            }
-                        }
-                        ResolvedField::EnumUnitVariant { enum_ty, .. } => {
-                            RenameTarget::enum_variant(doc, enum_ty, fname)
-                        }
-                        ResolvedField::FlagVariant { flag_ty, .. } => {
-                            RenameTarget::flag_variant(doc, flag_ty, fname)
-                        }
-                        _ => None,
-                    };
-                    if let Some(t) = target {
-                        return Some((t, word_span));
-                    }
-                }
-            }
-            ExprKind::Ident(sym) => {
-                if let Some(Some(lid)) = fa.typed.expr_locals.get(eid.0 as usize) {
-                    if let Some(local) = fa.typed.locals.get(lid.0 as usize) {
-                        let lname = fa.resolve_sym(&doc.index, local.name);
-                        if sig.set_fields.iter().any(|sf| doc.index.interner.resolve(sf.name) == lname) {
-                            if let Some(t) = RenameTarget::set_field(doc, fa.fid, lname) {
-                                return Some((t, word_span));
-                            }
-                        }
-                        return Some((
-                            RenameTarget::Local {
-                                fid: fa.fid,
-                                lid: *lid,
-                                name: lname.to_string(),
-                            },
-                            word_span,
-                        ));
-                    }
-                }
-                let name = fa.resolve_sym(&doc.index, *sym);
-                if let Some(csym) = doc.index.interner.lookup(name) {
-                    if let Some(&csp) = doc.const_spans.get(&csym) {
-                        if let Some(f) = doc.file_for(csp.file) {
-                            return Some((
-                                RenameTarget::Const {
-                                    def_uri: f.uri.clone(),
-                                    name: name.to_string(),
-                                },
-                                word_span,
-                            ));
-                        }
-                    }
-                    if let Some(t) = RenameTarget::from_type_name(doc, name) {
-                        return Some((t, word_span));
-                    }
-                    if let Some(&fid) = doc.index.fn_by_name.get(&csym) {
-                        if let Some(t) = RenameTarget::from_fn(doc, fid) {
-                            return Some((t, word_span));
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    // Local declaration site (`x = ...`, `loop i in ...`, `with ... as a:`, `set x: T = ...`).
-    for (li, local) in fa.typed.locals.iter().enumerate() {
-        if span_contains(local.span, offset) {
+        CursorTarget::SetField {
+            root_fn,
+            field_name,
+            ..
+        } => RenameTarget::set_field(doc, root_fn, field_name)?,
+        CursorTarget::Local { fa_idx, lid, .. } => {
+            let fa = &doc.fn_analyses[fa_idx];
+            let local = fa.typed.locals.get(lid.0 as usize)?;
             let lname = fa.resolve_sym(&doc.index, local.name);
-            if word == lname {
-                if sig.set_fields.iter().any(|sf| doc.index.interner.resolve(sf.name) == lname) {
-                    if let Some(t) = RenameTarget::set_field(doc, fa.fid, lname) {
-                        return Some((t, word_span));
-                    }
+            let sig = &doc.index.fns[fa.fid.0 as usize];
+            if sig
+                .set_fields
+                .iter()
+                .any(|sf| doc.index.interner.resolve(sf.name) == lname)
+            {
+                RenameTarget::set_field(doc, fa.fid, lname)?
+            } else {
+                RenameTarget::Local {
+                    fid: fa.fid,
+                    lid,
+                    name: lname.to_string(),
                 }
-                return Some((
-                    RenameTarget::Local {
-                        fid: fa.fid,
-                        lid: LocalId(li as u32),
-                        name: lname.to_string(),
-                    },
-                    word_span,
-                ));
             }
         }
-    }
-
-    None
+        CursorTarget::Type(tid) => RenameTarget::from_type(doc, tid)?,
+        CursorTarget::StructField {
+            struct_tid,
+            field_name,
+            ..
+        } => RenameTarget::struct_field(doc, struct_tid, field_name)?,
+        CursorTarget::EnumVariant {
+            enum_ty,
+            variant_name,
+            ..
+        } => RenameTarget::enum_variant(doc, enum_ty, variant_name)?,
+        CursorTarget::FlagVariant {
+            flag_ty,
+            variant_name,
+            ..
+        } => RenameTarget::flag_variant(doc, flag_ty, variant_name)?,
+        CursorTarget::Const { sym, name } => {
+            let csp = *doc.const_spans.get(&sym)?;
+            let f = doc.file_for(csp.file)?;
+            RenameTarget::Const {
+                def_uri: f.uri.clone(),
+                name: name.to_string(),
+            }
+        }
+        _ => return None,
+    };
+    Some((rt, span))
 }
 
 fn analyze_file_bodies(doc: &DocAnalysis, file_id: FileId, filter_name: &str) -> Vec<FnAnalysis> {
@@ -5277,7 +5210,7 @@ fn analyze_file_bodies(doc: &DocAnalysis, file_id: FileId, filter_name: &str) ->
     let mut toks = Tokens::new();
     let mut p_scratch = ParserScratch::default();
     let mut s_scratch = SemaScratch::default();
-    let base_len = doc.index.interner.len() as u32;
+    let mut local_interner = LocalInterner::new(&doc.index.interner);
 
     for (fi, sig) in doc.index.fns.iter().enumerate() {
         if sig.is_extern || sig.header_span.file != file_id {
@@ -5291,7 +5224,7 @@ fn analyze_file_bodies(doc: &DocAnalysis, file_id: FileId, filter_name: &str) ->
         let fid = FnId(fi as u32);
         let mut ast = AstArena::new();
         let mut typed = TypedBody::new();
-        let mut local_interner = LocalInterner::new(&doc.index.interner);
+        local_interner.clear();
         let mut fn_diags = DiagBag::new();
         let parsed = parse_body_with_scratch(
             &doc.combined_src,
@@ -5314,7 +5247,7 @@ fn analyze_file_bodies(doc: &DocAnalysis, file_id: FileId, filter_name: &str) ->
             &mut typed,
             &mut sema_diags,
         );
-        let local_syms = collect_local_syms(&ast, &typed, base_len, &local_interner);
+        let local_syms = LocalSymTable::from_local_interner(&local_interner);
         out.push(FnAnalysis {
             fid,
             parsed,
@@ -5332,6 +5265,8 @@ fn collect_spans_in_type_ref(
     fa: Option<&FnAnalysis>,
     tr: &TypeRef,
     dt: DocTarget<'_>,
+    toks: &mut Tokens,
+    diags: &mut DiagBag,
     out: &mut Vec<Span>,
 ) {
     let resolve = |sym: SymId| -> &str {
@@ -5340,31 +5275,61 @@ fn collect_spans_in_type_ref(
             None => doc.index.interner.resolve(sym),
         }
     };
-    walk_type_ref(tr, &mut |node| match dt {
-        DocTarget::Type { name, .. } => match &node.kind {
+    match dt {
+        DocTarget::Type { name, .. } => match &tr.kind {
             TypeRefKind::Named(sym) | TypeRefKind::Generic(sym, _) if resolve(*sym) == name => {
-                if let Some(sp) = find_ident_span(&doc.combined_src, node.span, name, false) {
+                if let Some(sp) =
+                    find_ident_span_scratch(&doc.combined_src, tr.span, name, false, toks, diags)
+                {
                     out.push(sp);
                 }
             }
             TypeRefKind::Qualified(_, sym) if resolve(*sym) == name => {
-                if let Some(sp) = find_ident_span(&doc.combined_src, node.span, name, true) {
+                if let Some(sp) =
+                    find_ident_span_scratch(&doc.combined_src, tr.span, name, true, toks, diags)
+                {
                     out.push(sp);
                 }
             }
             _ => {}
         },
         DocTarget::Const { name, .. } => {
-            if let TypeRefKind::Array(_, ArrayLen::Const(sym)) = &node.kind {
+            if let TypeRefKind::Array(_, ArrayLen::Const(sym)) = &tr.kind {
                 if resolve(*sym) == name {
-                    if let Some(sp) = find_ident_span(&doc.combined_src, node.span, name, true) {
+                    if let Some(sp) =
+                        find_ident_span_scratch(&doc.combined_src, tr.span, name, true, toks, diags)
+                    {
                         out.push(sp);
                     }
                 }
             }
         }
         _ => {}
-    });
+    }
+    match &tr.kind {
+        TypeRefKind::Generic(_, args) => {
+            for a in args.iter() {
+                collect_spans_in_type_ref(doc, fa, a, dt, toks, diags, out);
+            }
+        }
+        TypeRefKind::Slice(inner) | TypeRefKind::MutSlice(inner) | TypeRefKind::Array(inner, _) => {
+            collect_spans_in_type_ref(doc, fa, inner, dt, toks, diags, out);
+        }
+        TypeRefKind::Tuple(elems) => {
+            for e in elems.iter() {
+                collect_spans_in_type_ref(doc, fa, e, dt, toks, diags, out);
+            }
+        }
+        TypeRefKind::FnPtr(fp) => {
+            for (_, p) in &fp.params {
+                collect_spans_in_type_ref(doc, fa, p, dt, toks, diags, out);
+            }
+            if let Some(r) = &fp.ret {
+                collect_spans_in_type_ref(doc, fa, r, dt, toks, diags, out);
+            }
+        }
+        TypeRefKind::Named(_) | TypeRefKind::Qualified(_, _) | TypeRefKind::ConstInt(_) => {}
+    }
 }
 
 struct RenameSpans {
@@ -5388,11 +5353,13 @@ fn collect_rename_spans_in_file(
         return RenameSpans { full: out, ufcs: ufcs_out };
     };
     let src = &doc.combined_src;
+    let mut toks = Tokens::new();
+    let mut diags = DiagBag::new();
 
     if let DocTarget::Local { fid, lid, name } = dt {
         if file_id == FileId(0) {
             if let Some(fa) = fn_analyses.iter().find(|f| f.fid == fid) {
-                collect_local_uses(src, fa, lid, name, include_decl, &mut out);
+                collect_local_uses(src, fa, lid, name, include_decl, &mut toks, &mut diags, &mut out);
             }
         }
         return RenameSpans { full: out, ufcs: ufcs_out };
@@ -5422,18 +5389,18 @@ fn collect_rename_spans_in_file(
                         }
                     }
                     for p in &hdr.params {
-                        collect_spans_in_type_ref(doc, None, &p.ty, dt, &mut out);
+                        collect_spans_in_type_ref(doc, None, &p.ty, dt, &mut toks, &mut diags, &mut out);
                     }
                     if let Some(rt) = &hdr.ret_ty {
-                        collect_spans_in_type_ref(doc, None, rt, dt, &mut out);
+                        collect_spans_in_type_ref(doc, None, rt, dt, &mut toks, &mut diags, &mut out);
                     }
                 }
                 DocTarget::Const { .. } => {
                     for p in &hdr.params {
-                        collect_spans_in_type_ref(doc, None, &p.ty, dt, &mut out);
+                        collect_spans_in_type_ref(doc, None, &p.ty, dt, &mut toks, &mut diags, &mut out);
                     }
                     if let Some(rt) = &hdr.ret_ty {
-                        collect_spans_in_type_ref(doc, None, rt, dt, &mut out);
+                        collect_spans_in_type_ref(doc, None, rt, dt, &mut toks, &mut diags, &mut out);
                     }
                 }
                 _ => {}
@@ -5450,10 +5417,10 @@ fn collect_rename_spans_in_file(
                         }
                         DocTarget::Type { .. } | DocTarget::Const { .. } => {
                             for p in &ef.params {
-                                collect_spans_in_type_ref(doc, None, &p.ty, dt, &mut out);
+                                collect_spans_in_type_ref(doc, None, &p.ty, dt, &mut toks, &mut diags, &mut out);
                             }
                             if let Some(rt) = &ef.ret_ty {
-                                collect_spans_in_type_ref(doc, None, rt, dt, &mut out);
+                                collect_spans_in_type_ref(doc, None, rt, dt, &mut toks, &mut diags, &mut out);
                             }
                         }
                         _ => {}
@@ -5468,7 +5435,7 @@ fn collect_rename_spans_in_file(
                         }
                     }
                     for f in &s.fields {
-                        collect_spans_in_type_ref(doc, None, &f.ty, dt, &mut out);
+                        collect_spans_in_type_ref(doc, None, &f.ty, dt, &mut toks, &mut diags, &mut out);
                     }
                 }
                 DocTarget::StructField { tid, field_name }
@@ -5487,7 +5454,7 @@ fn collect_rename_spans_in_file(
                         for arg in &attr.args {
                             if let AttrArg::Ident(arg_sym) = *arg {
                                 if doc.index.fn_by_name.get(&arg_sym) == Some(&fid) {
-                                    if let Some(sp) = find_ident_span(src, attr.span, name, true) {
+                                    if let Some(sp) = find_ident_span_scratch(src, attr.span, name, true, &mut toks, &mut diags) {
                                         out.push(sp);
                                     }
                                 }
@@ -5497,7 +5464,7 @@ fn collect_rename_spans_in_file(
                 }
                 DocTarget::Const { .. } => {
                     for f in &s.fields {
-                        collect_spans_in_type_ref(doc, None, &f.ty, dt, &mut out);
+                        collect_spans_in_type_ref(doc, None, &f.ty, dt, &mut toks, &mut diags, &mut out);
                     }
                 }
                 _ => {}
@@ -5511,7 +5478,7 @@ fn collect_rename_spans_in_file(
                     }
                     for v in &e.variants {
                         for pt in &v.payload {
-                            collect_spans_in_type_ref(doc, None, pt, dt, &mut out);
+                            collect_spans_in_type_ref(doc, None, pt, dt, &mut toks, &mut diags, &mut out);
                         }
                     }
                 }
@@ -5529,7 +5496,7 @@ fn collect_rename_spans_in_file(
                 DocTarget::Const { .. } => {
                     for v in &e.variants {
                         for pt in &v.payload {
-                            collect_spans_in_type_ref(doc, None, pt, dt, &mut out);
+                            collect_spans_in_type_ref(doc, None, pt, dt, &mut toks, &mut diags, &mut out);
                         }
                     }
                 }
@@ -5570,10 +5537,10 @@ fn collect_rename_spans_in_file(
                             out.push(sp);
                         }
                     }
-                    collect_spans_in_type_ref(doc, None, &d.underlying, dt, &mut out);
+                    collect_spans_in_type_ref(doc, None, &d.underlying, dt, &mut toks, &mut diags, &mut out);
                 }
                 DocTarget::Const { .. } => {
-                    collect_spans_in_type_ref(doc, None, &d.underlying, dt, &mut out);
+                    collect_spans_in_type_ref(doc, None, &d.underlying, dt, &mut toks, &mut diags, &mut out);
                 }
                 _ => {}
             },
@@ -5585,7 +5552,7 @@ fn collect_rename_spans_in_file(
                 }
                 DocTarget::Type { .. } => {
                     if let Some(ty) = &c.ty {
-                        collect_spans_in_type_ref(doc, None, ty, dt, &mut out);
+                        collect_spans_in_type_ref(doc, None, ty, dt, &mut toks, &mut diags, &mut out);
                     }
                 }
                 _ => {}
@@ -5603,7 +5570,7 @@ fn collect_rename_spans_in_file(
         match dt {
             DocTarget::Type { .. } | DocTarget::Const { .. } => {
                 for tr in &fa.ast.type_refs {
-                    collect_spans_in_type_ref(doc, Some(fa), tr, dt, &mut out);
+                    collect_spans_in_type_ref(doc, Some(fa), tr, dt, &mut toks, &mut diags, &mut out);
                 }
             }
             DocTarget::SetField { fid, field_name } if fa.fid == fid => {
@@ -5614,7 +5581,7 @@ fn collect_rename_spans_in_file(
                     .enumerate()
                     .find(|(_, l)| fa.resolve_sym(&doc.index, l.name) == field_name)
                 {
-                    collect_local_uses(src, fa, LocalId(li as u32), field_name, include_decl, &mut out);
+                    collect_local_uses(src, fa, LocalId(li as u32), field_name, include_decl, &mut toks, &mut diags, &mut out);
                 }
             }
             _ => {}
@@ -5623,12 +5590,15 @@ fn collect_rename_spans_in_file(
         // Patterns
         if matches!(dt, DocTarget::Type { .. } | DocTarget::EnumVariant { .. }) {
             for pat in &fa.ast.pats {
-                let (PatKind::Qualified(ty_sym, var_sym) | PatKind::Call(ty_sym, Some(var_sym), _)) =
-                    &pat.kind
-                else {
-                    continue;
+                let (ty_sym, var_sym) = match &pat.kind {
+                    PatKind::Qualified(ty_sym, var_sym) => (*ty_sym, *var_sym),
+                    PatKind::Call(cidx) => match fa.ast.pat_calls[*cidx as usize] {
+                        (ty_sym, Some(var_sym), _) => (ty_sym, var_sym),
+                        _ => continue,
+                    },
+                    _ => continue,
                 };
-                let tname = fa.resolve_sym(&doc.index, *ty_sym);
+                let tname = fa.resolve_sym(&doc.index, ty_sym);
                 let pat_tid = doc
                     .index
                     .interner
@@ -5636,17 +5606,17 @@ fn collect_rename_spans_in_file(
                     .and_then(|s| doc.index.type_by_name.get(&s).copied());
                 match dt {
                     DocTarget::Type { tid, name } if pat_tid == Some(tid) => {
-                        if let Some(sp) = find_ident_span(src, pat.span, name, false) {
+                        if let Some(sp) = find_ident_span_scratch(src, pat.span, name, false, &mut toks, &mut diags) {
                             out.push(sp);
                         }
                     }
                     DocTarget::EnumVariant { tid, variant_name }
                         if pat_tid == Some(tid)
-                            && fa.resolve_sym(&doc.index, *var_sym) == variant_name =>
+                            && fa.resolve_sym(&doc.index, var_sym) == variant_name =>
                     {
                         let after_ty = (pat.span.start + tname.len() as u32).min(pat.span.end);
                         let search = Span::new(pat.span.file, after_ty, pat.span.end);
-                        if let Some(sp) = find_ident_span(src, search, variant_name, false) {
+                        if let Some(sp) = find_ident_span_scratch(src, search, variant_name, false, &mut toks, &mut diags) {
                             out.push(sp);
                         }
                     }
@@ -5669,13 +5639,15 @@ fn collect_rename_spans_in_file(
                             ResolvedCall::DirectFn(f),
                         ) if f == fid => {
                             let sp = match callee_expr.kind {
-                                ExprKind::Field(recv, _) => field_member_span(
+                                ExprKind::Field(recv, _) => field_member_span_scratch(
                                     src,
                                     callee_expr.span,
                                     fa.ast.exprs[recv.0 as usize].span,
                                     name,
+                                    &mut toks,
+                                    &mut diags,
                                 ),
-                                _ => find_ident_span(src, callee_expr.span, name, false),
+                                _ => find_ident_span_scratch(src, callee_expr.span, name, false, &mut toks, &mut diags),
                             };
                             if let Some(sp) = sp {
                                 out.push(sp);
@@ -5686,13 +5658,15 @@ fn collect_rename_spans_in_file(
                             ResolvedCall::UfcsFn { fid: f, .. },
                         ) if f == fid => {
                             let sp = match callee_expr.kind {
-                                ExprKind::Field(recv, _) => field_member_span(
+                                ExprKind::Field(recv, _) => field_member_span_scratch(
                                     src,
                                     callee_expr.span,
                                     fa.ast.exprs[recv.0 as usize].span,
                                     name,
+                                    &mut toks,
+                                    &mut diags,
                                 ),
-                                _ => find_ident_span(src, callee_expr.span, name, false),
+                                _ => find_ident_span_scratch(src, callee_expr.span, name, false, &mut toks, &mut diags),
                             };
                             if let Some(sp) = sp {
                                 ufcs_out.push(sp);
@@ -5708,11 +5682,13 @@ fn collect_rename_spans_in_file(
                                 .is_some_and(|sf| doc.index.interner.resolve(sf.name) == field_name);
                             if matches_sf {
                                 if let ExprKind::Field(recv, _) = callee_expr.kind {
-                                    if let Some(sp) = field_member_span(
+                                    if let Some(sp) = field_member_span_scratch(
                                         src,
                                         callee_expr.span,
                                         fa.ast.exprs[recv.0 as usize].span,
                                         field_name,
+                                        &mut toks,
+                                        &mut diags,
                                     ) {
                                         out.push(sp);
                                     }
@@ -5724,13 +5700,15 @@ fn collect_rename_spans_in_file(
                             ResolvedCall::StructInit(t) | ResolvedCall::DistinctInit(t),
                         ) if t == tid => {
                             let sp = match callee_expr.kind {
-                                ExprKind::Field(recv, _) => field_member_span(
+                                ExprKind::Field(recv, _) => field_member_span_scratch(
                                     src,
                                     callee_expr.span,
                                     fa.ast.exprs[recv.0 as usize].span,
                                     name,
+                                    &mut toks,
+                                    &mut diags,
                                 ),
-                                _ => find_ident_span(src, callee_expr.span, name, false),
+                                _ => find_ident_span_scratch(src, callee_expr.span, name, false, &mut toks, &mut diags),
                             };
                             if let Some(sp) = sp {
                                 out.push(sp);
@@ -5740,9 +5718,14 @@ fn collect_rename_spans_in_file(
                             if enum_ty == tid =>
                         {
                             if let ExprKind::Field(recv, _) = callee_expr.kind {
-                                if let Some(sp) =
-                                    find_ident_span(src, fa.ast.exprs[recv.0 as usize].span, name, true)
-                                {
+                                if let Some(sp) = find_ident_span_scratch(
+                                    src,
+                                    fa.ast.exprs[recv.0 as usize].span,
+                                    name,
+                                    true,
+                                    &mut toks,
+                                    &mut diags,
+                                ) {
                                     out.push(sp);
                                 }
                             }
@@ -5751,9 +5734,14 @@ fn collect_rename_spans_in_file(
                             if doc.index.fns[f.0 as usize].owner_type == Some(tid) =>
                         {
                             if let ExprKind::Field(recv, _) = callee_expr.kind {
-                                if let Some(sp) =
-                                    find_ident_span(src, fa.ast.exprs[recv.0 as usize].span, name, true)
-                                {
+                                if let Some(sp) = find_ident_span_scratch(
+                                    src,
+                                    fa.ast.exprs[recv.0 as usize].span,
+                                    name,
+                                    true,
+                                    &mut toks,
+                                    &mut diags,
+                                ) {
                                     out.push(sp);
                                 }
                             }
@@ -5765,7 +5753,7 @@ fn collect_rename_spans_in_file(
                                 if arg.name.is_some_and(|ns| fa.resolve_sym(&doc.index, ns) == field_name) {
                                     let aend = fa.ast.exprs[arg.expr.0 as usize].span.start;
                                     let search = Span::new(arg.span.file, arg.span.start, aend.max(arg.span.start));
-                                    if let Some(sp) = find_ident_span(src, search, field_name, false) {
+                                    if let Some(sp) = find_ident_span_scratch(src, search, field_name, false, &mut toks, &mut diags) {
                                         out.push(sp);
                                     }
                                 }
@@ -5784,11 +5772,13 @@ fn collect_rename_spans_in_file(
                             };
                             if matches_v {
                                 if let ExprKind::Field(recv, _) = callee_expr.kind {
-                                    if let Some(sp) = field_member_span(
+                                    if let Some(sp) = field_member_span_scratch(
                                         src,
                                         callee_expr.span,
                                         fa.ast.exprs[recv.0 as usize].span,
                                         variant_name,
+                                        &mut toks,
+                                        &mut diags,
                                     ) {
                                         out.push(sp);
                                     }
@@ -5809,7 +5799,7 @@ fn collect_rename_spans_in_file(
                             if fname == field_name
                                 && fa.typed.expr_types.get(recv.0 as usize) == Some(&tid) =>
                         {
-                            if let Some(sp) = field_member_span(src, expr.span, recv_span, field_name) {
+                            if let Some(sp) = field_member_span_scratch(src, expr.span, recv_span, field_name, &mut toks, &mut diags) {
                                 out.push(sp);
                             }
                         }
@@ -5818,7 +5808,7 @@ fn collect_rename_spans_in_file(
                         {
                             if let TypeKind::Table(tm) = &fa.typed.type_meta(&doc.index, tbl_ty).kind {
                                 if tm.row_ty == tid {
-                                    if let Some(sp) = field_member_span(src, expr.span, recv_span, field_name) {
+                                    if let Some(sp) = field_member_span_scratch(src, expr.span, recv_span, field_name, &mut toks, &mut diags) {
                                         out.push(sp);
                                     }
                                 }
@@ -5828,7 +5818,7 @@ fn collect_rename_spans_in_file(
                             DocTarget::EnumVariant { tid, variant_name },
                             ResolvedField::EnumUnitVariant { enum_ty, .. },
                         ) if enum_ty == tid && fname == variant_name => {
-                            if let Some(sp) = field_member_span(src, expr.span, recv_span, variant_name) {
+                            if let Some(sp) = field_member_span_scratch(src, expr.span, recv_span, variant_name, &mut toks, &mut diags) {
                                 out.push(sp);
                             }
                         }
@@ -5836,7 +5826,7 @@ fn collect_rename_spans_in_file(
                             DocTarget::FlagVariant { tid, variant_name },
                             ResolvedField::FlagVariant { flag_ty, .. },
                         ) if flag_ty == tid && fname == variant_name => {
-                            if let Some(sp) = field_member_span(src, expr.span, recv_span, variant_name) {
+                            if let Some(sp) = field_member_span_scratch(src, expr.span, recv_span, variant_name, &mut toks, &mut diags) {
                                 out.push(sp);
                             }
                         }
@@ -5845,7 +5835,7 @@ fn collect_rename_spans_in_file(
                             ResolvedField::EnumUnitVariant { enum_ty: t, .. }
                             | ResolvedField::FlagVariant { flag_ty: t, .. },
                         ) if t == tid => {
-                            if let Some(sp) = find_ident_span(src, recv_span, name, true) {
+                            if let Some(sp) = find_ident_span_scratch(src, recv_span, name, true, &mut toks, &mut diags) {
                                 out.push(sp);
                             }
                         }
@@ -5858,7 +5848,11 @@ fn collect_rename_spans_in_file(
                             && fa.typed.expr_locals.get(ei).copied().flatten().is_none()
                             && fa.typed.expr_consts.get(ei).copied().flatten().is_some()
                         {
-                            if let Some(sp) = find_ident_span(src, expr.span, name, false) {
+                            let s = (expr.span.start as usize).min(src.len());
+                            let e = (expr.span.end as usize).min(src.len());
+                            if e > s && &src[s..e] == name {
+                                out.push(expr.span);
+                            } else if let Some(sp) = find_ident_span_scratch(src, expr.span, name, false, &mut toks, &mut diags) {
                                 out.push(sp);
                             }
                         }
@@ -6050,10 +6044,30 @@ impl WorkspaceIdentCache {
     }
 }
 
+#[cfg(windows)]
+fn paths_match(a: &Path, b: &Path) -> bool {
+    let sa = a.to_string_lossy();
+    let sb = b.to_string_lossy();
+    if sa.len() != sb.len() {
+        return false;
+    }
+    sa.bytes().zip(sb.bytes()).all(|(x, y)| {
+        let nx = if x == b'/' { b'\\' } else { x.to_ascii_lowercase() };
+        let ny = if y == b'/' { b'\\' } else { y.to_ascii_lowercase() };
+        nx == ny
+    })
+}
+
+#[cfg(not(windows))]
+fn paths_match(a: &Path, b: &Path) -> bool {
+    a == b
+}
+
 pub struct LspServer<R = io::BufReader<io::Stdin>, W = io::Stdout> {
     transport: Transport<R, W>,
     documents: FxHashMap<String, String>,
     cache: FxHashMap<String, DocAnalysis>,
+    std_file_cache: FxHashMap<PathBuf, String>,
     workspace_idents: WorkspaceIdentCache,
     fn_reports: FxHashMap<(String, u32), Option<FnLoweringReport>>,
     inspect_opts: CompileOptions,
@@ -6074,6 +6088,7 @@ impl LspServer<io::BufReader<io::Stdin>, io::Stdout> {
             transport: Transport::new(),
             documents: FxHashMap::default(),
             cache: FxHashMap::default(),
+            std_file_cache: FxHashMap::default(),
             workspace_idents: WorkspaceIdentCache::default(),
             fn_reports: FxHashMap::default(),
             inspect_opts: default_lsp_inspect_opts(),
@@ -6095,6 +6110,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
             transport: Transport::with_io(reader, writer),
             documents: FxHashMap::default(),
             cache: FxHashMap::default(),
+            std_file_cache: FxHashMap::default(),
             workspace_idents: WorkspaceIdentCache::default(),
             fn_reports: FxHashMap::default(),
             inspect_opts: default_lsp_inspect_opts(),
@@ -6111,10 +6127,50 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
         if self.documents.get(uri).map(String::as_str) == Some(text.as_str()) {
             return false;
         }
+        let prev_had_main = self
+            .documents
+            .get(uri)
+            .is_some_and(|old| old.contains("fn main"));
+        let now_has_main = text.contains("fn main");
+        let is_new = !self.documents.contains_key(uri);
         self.documents.insert(uri.to_string(), text);
-        self.cache.clear();
-        self.fn_reports.clear();
+        self.invalidate_caches_for_uri(uri, is_new || prev_had_main != now_has_main);
         true
+    }
+
+    fn invalidate_caches_for_uri(&mut self, uri: &str, invalidate_same_dir: bool) {
+        let target_path = uri_to_path(uri);
+        let changed_dir = if invalidate_same_dir {
+            target_path.as_ref().and_then(|p| p.parent().map(|d| d.to_path_buf()))
+        } else {
+            None
+        };
+        self.cache.retain(|cached_uri, doc| {
+            if cached_uri == uri {
+                return false;
+            }
+            if doc.files.iter().any(|f| {
+                f.uri == uri
+                    || target_path.as_deref().is_some_and(|tp| {
+                        uri_to_path(&f.uri)
+                            .as_deref()
+                            .is_some_and(|fp| paths_match(fp, tp))
+                    })
+            }) {
+                return false;
+            }
+            if let Some(ref dir) = changed_dir {
+                if uri_to_path(cached_uri)
+                    .and_then(|p| p.parent().map(|d| d.to_path_buf()))
+                    .as_deref()
+                    .is_some_and(|cd| paths_match(cd, dir))
+                {
+                    return false;
+                }
+            }
+            true
+        });
+        self.fn_reports.retain(|(u, _), _| self.cache.contains_key(u));
     }
 
     fn ensure_analysis(&mut self, uri: &str) -> Option<&DocAnalysis> {
@@ -6126,6 +6182,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                 &self.documents,
                 self.workspace_root.as_deref(),
                 Some(&mut self.workspace_idents),
+                Some(&mut self.std_file_cache),
                 self.inspect_opts,
                 None,
             );
@@ -6180,22 +6237,19 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                 return JsonValue::Null;
             };
             let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, ch);
-            doc.enclosing_fn(offset).map(|fa| fa.fid)
+            hover_target_needs_report(doc, offset)
         };
         if let Some(fid) = fid_opt {
             self.ensure_fn_report(uri, fid);
-            let Some(doc) = self.cache.get(uri) else {
-                return JsonValue::Null;
-            };
-            let key = (uri.to_string(), fid.0);
-            let rep = self.fn_reports.get(&key).and_then(|o| o.as_ref());
-            get_hover(doc, rep, opts, line, ch)
-        } else {
-            let Some(doc) = self.cache.get(uri) else {
-                return JsonValue::Null;
-            };
-            get_hover(doc, None, opts, line, ch)
         }
+        let Some(doc) = self.cache.get(uri) else {
+            return JsonValue::Null;
+        };
+        let rep = fid_opt.and_then(|fid| {
+            let key = (uri.to_string(), fid.0);
+            self.fn_reports.get(&key).and_then(|o| o.as_ref())
+        });
+        get_hover(doc, rep, opts, line, ch)
     }
 
     fn handle_inspect_function(
@@ -6605,7 +6659,10 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                 "textDocument/didClose" => {
                     if let Some(uri) = msg["params"]["textDocument"]["uri"].as_str() {
                         self.documents.remove(uri);
-                        self.cache.remove(uri);
+                        self.invalidate_caches_for_uri(uri, true);
+                        if let Some(p) = uri_to_path(uri) {
+                            self.std_file_cache.retain(|k, _| !paths_match(k, &p));
+                        }
                         let clear = object! {
                             jsonrpc: "2.0",
                             method: "textDocument/publishDiagnostics",
@@ -6916,6 +6973,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                         &self.documents,
                         self.workspace_root.as_deref(),
                         None,
+                        Some(&mut self.std_file_cache),
                         self.inspect_opts,
                         Some(&target_name),
                     );

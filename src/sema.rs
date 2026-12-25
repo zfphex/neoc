@@ -11,11 +11,9 @@ use crate::ast::*;
 use crate::config::CompileProfile;
 use crate::diag::find_best_match;
 use crate::lexer::Tokens;
-use crate::parser::{ParserScratch, parse_body_with_scratch, parse_expr_span};
+use crate::parser::{ParserScratch, parse_body_with_scratch, parse_expr_span_with_scratch};
 use crate::runtime::RuntimeFn;
-use crate::span::{
-    DiagBag, Diagnostic, FileId, Interner, LocalInterner, Span, SymId, SymInterner,
-};
+use crate::span::{DiagBag, Diagnostic, FileId, Interner, Span, SymId, SymInterner};
 use rustc_hash::FxHashMap;
 
 // ---------------------------------------------------------------------------
@@ -45,6 +43,13 @@ impl TypeId {
     pub const STRING: Self = Self(16);
     pub const ORDERING: Self = Self(17);
     pub const UTF8_ERROR: Self = Self(18);
+    pub const ASM_U8X16: Self = Self(19);
+    pub const ASM_U16X8: Self = Self(20);
+    pub const ASM_U32X4: Self = Self(21);
+    pub const ASM_F32X4: Self = Self(22);
+    pub const ASM_U8X32: Self = Self(23);
+    pub const ASM_U32X8: Self = Self(24);
+    pub const ASM_F32X8: Self = Self(25);
 
     #[inline]
     pub const fn is_signed_int(self) -> bool {
@@ -395,6 +400,12 @@ pub struct ProgramIndex {
     /// Dense O(1) lookup tables indexed by `SymId.0` (`u32::MAX` = absent), built at end of Pass 1.
     type_by_sym: Vec<u32>,
     fn_by_sym: Vec<u32>,
+    /// Pre-interned builtin tag bits indexed by `SymId.0` (`TAG_BUILTIN_CALL` / `TAG_BUILTIN_NS`).
+    builtin_tags: Vec<u8>,
+    /// Cached GPU / SIMD stdlib type IDs resolved once at end of Pass 1.
+    cached_f32x4: Option<TypeId>,
+    cached_u32x3: Option<TypeId>,
+    cached_gpu_shader: Option<TypeId>,
     /// Precomputed `BorrowPresence` (mut_only = false) indexed by global `TypeId.0`.
     borrow_presence: Vec<u8>,
     pub entry_fn: Option<FnId>,
@@ -435,6 +446,9 @@ enum CompositeKey {
     SimdVec(TypeId, u8),
     Soa(TypeId, u8),
 }
+
+const TAG_BUILTIN_CALL: u8 = 1 << 0;
+const TAG_BUILTIN_NS: u8 = 1 << 1;
 
 impl ProgramIndex {
     pub fn new(mut interner: Interner, profile: CompileProfile, target_simd_bytes: u32) -> Self {
@@ -478,6 +492,66 @@ impl ProgramIndex {
             }
         }
 
+        // Fixed built-in SSA vector types (`TypeId(19..=25)`) for `asm` intrinsics;
+        // intentionally not added to `type_by_name` so user/stdlib structs (e.g. `f32x4`) never collide.
+        let asm_vecs: [(&str, u32, crate::ir::IrType); 7] = [
+            ("__asm_u8x16", 16, crate::ir::IrType::V128(crate::ir::V128Lane::I8x16)),
+            ("__asm_u16x8", 16, crate::ir::IrType::V128(crate::ir::V128Lane::I16x8)),
+            ("__asm_u32x4", 16, crate::ir::IrType::V128(crate::ir::V128Lane::I32x4)),
+            ("__asm_f32x4", 16, crate::ir::IrType::V128(crate::ir::V128Lane::F32x4)),
+            ("__asm_u8x32", 32, crate::ir::IrType::V256(crate::ir::V256Lane::I8x32)),
+            ("__asm_u32x8", 32, crate::ir::IrType::V256(crate::ir::V256Lane::I32x8)),
+            ("__asm_f32x8", 32, crate::ir::IrType::V256(crate::ir::V256Lane::F32x8)),
+        ];
+        for (name, sz, ir_ty) in asm_vecs {
+            let sym = interner.intern(name);
+            types.push(TypeMeta {
+                name: sym,
+                size: sz,
+                align: sz,
+                is_copy: true,
+                kind: TypeKind::AsmVec(ir_ty),
+            });
+        }
+
+        // Pre-intern builtin call and namespace names so `check_call` skips ~69 string checks on user calls.
+        let builtin_call_names: [&str; 69] = [
+            "assert", "static_assert",
+            "size_of", "align_of", "type_id", "simd_lanes", "simd_registers",
+            "field_count", "field_offset", "column_count", "variant_count", "variant_value",
+            "type_name", "field_name", "variant_name", "column_name",
+            "zip", "fields_of",
+            "String", "format", "fmt", "print", "write", "debug", "clone", "as_bytes", "Region",
+            "min", "max", "abs", "clamp", "fma", "lerp", "sign",
+            "Some", "Ok", "Err",
+            "select", "splat", "uninit", "simd_stream_fence", "simd_movemask",
+            "ctz", "clz", "popcnt",
+            "slice_from_raw_parts", "slice_from_raw_parts_mut",
+            "sincos",
+            "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
+            "sqrt", "pow", "floor", "ceil", "round", "trunc", "exp", "log", "log10",
+            "clock_cycles", "clock_nanos", "clock_seconds", "clock_frequency", "timer_overhead",
+        ];
+        let builtin_ns_names: [&str; 10] = [
+            "arm64", "neon", "x64", "sse", "avx2",
+            "String", "Task", "Option", "Result", "gpu",
+        ];
+        let mut call_syms = [SymId::INVALID; 69];
+        for (i, &s) in builtin_call_names.iter().enumerate() {
+            call_syms[i] = interner.intern(s);
+        }
+        let mut ns_syms = [SymId::INVALID; 10];
+        for (i, &s) in builtin_ns_names.iter().enumerate() {
+            ns_syms[i] = interner.intern(s);
+        }
+        let mut builtin_tags = vec![0u8; interner.len()];
+        for s in call_syms {
+            builtin_tags[s.0 as usize] |= TAG_BUILTIN_CALL;
+        }
+        for s in ns_syms {
+            builtin_tags[s.0 as usize] |= TAG_BUILTIN_NS;
+        }
+
         let mut consts = FxHashMap::default();
         let sym_simd_bytes = interner.intern("TARGET_SIMD_BYTES");
         consts.insert(sym_simd_bytes, (TypeId::U32, ConstVal::Int(target_simd_bytes as i64)));
@@ -508,6 +582,10 @@ impl ProgramIndex {
             pkg_consts: FxHashMap::default(),
             type_by_sym: Vec::new(),
             fn_by_sym: Vec::new(),
+            builtin_tags,
+            cached_f32x4: None,
+            cached_u32x3: None,
+            cached_gpu_shader: None,
             borrow_presence: Vec::new(),
             entry_fn: None,
             test_fns: Vec::new(),
@@ -518,6 +596,11 @@ impl ProgramIndex {
             target_simd_bytes,
             composite_cache: FxHashMap::default(),
         }
+    }
+
+    #[inline]
+    fn has_builtin_tag(&self, sym: SymId, bit: u8) -> bool {
+        (self.builtin_tags.get(sym.0 as usize).copied().unwrap_or(0) & bit) != 0
     }
 
     /// Resolves a `kernel <name>` `FnId` to the best matching `asm <target>.<name>`
@@ -1249,29 +1332,14 @@ impl ProgramIndex {
             | TypeKind::RingTx(_)
             | TypeKind::RingRx(_)
             | TypeKind::TripleWriter(_)
-            | TypeKind::TripleReader(_)
-            | TypeKind::Region => true,
+            | TypeKind::TripleReader(_) => true,
             _ => false,
         }
     }
 
     /// True if `tid` is a POD type safe to place in GPU device memory (no CPU pointers or heap handles).
     pub fn is_gpu_pod_type(&self, tid: TypeId) -> bool {
-        if tid == TypeId::BOOL || tid.is_numeric() {
-            return true;
-        }
-        match &self.type_meta(tid).kind {
-            TypeKind::Enum(em) => !em.has_payload,
-            TypeKind::Flags(_) | TypeKind::GpuPtr { .. } | TypeKind::GpuSlice { .. } => true,
-            TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
-                self.is_gpu_pod_type(*underlying)
-            }
-            TypeKind::Array { elem, .. } => self.is_gpu_pod_type(*elem),
-            TypeKind::Struct(sm) => {
-                sm.drop_fn.is_none() && sm.fields.iter().all(|f| self.is_gpu_pod_type(f.ty))
-            }
-            _ => false,
-        }
+        is_pod_type(self, &[], tid)
     }
 
     /// True if `ty` is a slice (`[T]` or `mut [T]`) or `view` (lexically borrowed).
@@ -1437,11 +1505,12 @@ impl ProgramIndex {
             if let TopItem::Const(c) = item {
                 let ann = c.ty.as_ref().map(|tr| self.resolve_type_ref(tr, diags));
                 scratch_ast.clear();
-                if let Some(eid) = parse_expr_span(
+                if let Some(eid) = parse_expr_span_with_scratch(
                     src_for(c.span.file),
                     c.expr_span,
                     &mut scratch_toks,
                     &mut scratch_ast,
+                    &mut scratch_parser,
                     &mut self.interner,
                     diags,
                 ) {
@@ -1469,10 +1538,24 @@ impl ProgramIndex {
         for item in items {
             match item {
                 TopItem::Enum(e) => {
-                    self.finish_enum(src_for(e.span.file), e, &mut scratch_toks, &mut scratch_ast, diags);
+                    self.finish_enum(
+                        src_for(e.span.file),
+                        e,
+                        &mut scratch_toks,
+                        &mut scratch_ast,
+                        &mut scratch_parser,
+                        diags,
+                    );
                 }
                 TopItem::Flags(f) => {
-                    self.finish_flags(src_for(f.span.file), f, &mut scratch_toks, &mut scratch_ast, diags);
+                    self.finish_flags(
+                        src_for(f.span.file),
+                        f,
+                        &mut scratch_toks,
+                        &mut scratch_ast,
+                        &mut scratch_parser,
+                        diags,
+                    );
                 }
                 _ => {}
             }
@@ -1495,7 +1578,13 @@ impl ProgramIndex {
         // Evaluate struct field defaults after all struct fields and layouts have converged,
         // resolving nested struct types recursively so forward-referenced and cross-module
         // struct defaults (e.g. `field: Scroll = Scroll(..default)`) see finalized fields.
-        self.resolve_all_struct_defaults(&src_for, &mut scratch_toks, &mut scratch_ast, diags);
+        self.resolve_all_struct_defaults(
+            &src_for,
+            &mut scratch_toks,
+            &mut scratch_ast,
+            &mut scratch_parser,
+            diags,
+        );
         let view_decls: FxHashMap<SymId, &ViewHeader> = items
             .iter()
             .filter_map(|it| match it {
@@ -1534,16 +1623,14 @@ impl ProgramIndex {
             if let TopItem::StaticAssert(sa) = item {
                 scratch_toks.clear();
                 scratch_ast.clear();
-                let mut parser_scratch = ParserScratch::default();
-                let mut local_int = LocalInterner::new(&self.interner);
                 let mut sa_diags = DiagBag::new();
                 let body = parse_body_with_scratch(
                     src_for(sa.span.file),
                     sa.expr_span,
                     &mut scratch_toks,
                     &mut scratch_ast,
-                    &mut parser_scratch,
-                    &mut local_int,
+                    &mut scratch_parser,
+                    &mut self.interner,
                     &mut sa_diags,
                 );
                 if sa_diags.has_errors() {
@@ -1554,14 +1641,13 @@ impl ProgramIndex {
                 if let Some(&sid) = stmts.first() {
                     if let StmtKind::Expr(call_eid) = scratch_ast.stmts[sid.0 as usize].kind {
                         if let ExprKind::Call { args, .. } = scratch_ast.expr(call_eid).kind {
-                            let call_args: Vec<CallArg> =
-                                scratch_ast.call_args[args.as_usize()].to_vec();
+                            let call_args = &scratch_ast.call_args[args.as_usize()];
                             eval_static_assert(
                                 self,
-                                &local_int,
+                                &self.interner,
                                 src_for(sa.span.file),
                                 &scratch_ast,
-                                &call_args,
+                                call_args,
                                 sa.span,
                                 diags,
                             );
@@ -2264,6 +2350,9 @@ impl ProgramIndex {
                 self.fn_by_sym[sym.0 as usize] = fid.0;
             }
         }
+        self.cached_f32x4 = self.lookup_type_by_str("f32x4");
+        self.cached_u32x3 = self.lookup_type_by_str("u32x3");
+        self.cached_gpu_shader = self.lookup_type_by_str("GpuShader");
         // Link every `asm <target>.<name>` to its matching `kernel <name>` and verify signatures.
         for (&(target, name), &asm_fid) in &self.asm_by_target_name {
             let asm_sig = &self.fns[asm_fid.0 as usize];
@@ -2398,6 +2487,7 @@ impl ProgramIndex {
         e: &EnumHeader,
         toks: &mut Tokens,
         ast: &mut AstArena,
+        parser_scratch: &mut ParserScratch,
         diags: &mut DiagBag,
     ) {
         let tid = self
@@ -2451,7 +2541,15 @@ impl ProgramIndex {
         for (idx, v) in e.variants.iter().enumerate() {
             let tag = if let Some(sp) = v.explicit_value_span {
                 ast.clear();
-                parse_expr_span(full_src, sp, toks, ast, &mut self.interner, diags)
+                parse_expr_span_with_scratch(
+                    full_src,
+                    sp,
+                    toks,
+                    ast,
+                    parser_scratch,
+                    &mut self.interner,
+                    diags,
+                )
                     .and_then(|eid| {
                         eval_const_expr(self, ast, eid, Some(repr_ty), &FxHashMap::default())
                     })
@@ -2537,6 +2635,7 @@ impl ProgramIndex {
         f: &FlagsHeader,
         toks: &mut Tokens,
         ast: &mut AstArena,
+        parser_scratch: &mut ParserScratch,
         diags: &mut DiagBag,
     ) {
         let tid = self
@@ -2564,7 +2663,15 @@ impl ProgramIndex {
         for fv in &f.variants {
             let val = if let Some(sp) = fv.value_span {
                 ast.clear();
-                parse_expr_span(full_src, sp, toks, ast, &mut self.interner, diags)
+                parse_expr_span_with_scratch(
+                    full_src,
+                    sp,
+                    toks,
+                    ast,
+                    parser_scratch,
+                    &mut self.interner,
+                    diags,
+                )
                     .and_then(|eid| eval_const_expr(self, ast, eid, Some(repr_ty), &prev_vals))
                     .and_then(|(_, cv)| match cv {
                         ConstVal::Int(n) => Some(n),
@@ -2797,8 +2904,38 @@ impl ProgramIndex {
                     }
                     TypeKind::Struct(sm) if !sm.is_simd => {
                         let repr_c = sm.repr_c;
+                        let needs_sort = !repr_c
+                            && sm.fields.windows(2).any(|w| {
+                                let aa = self.types[w[0].ty.0 as usize].align;
+                                let ba = self.types[w[1].ty.0 as usize].align;
+                                ba > aa || (ba == aa && w[1].decl_index < w[0].decl_index)
+                            });
+                        if !needs_sort {
+                            let mut offset = 0u32;
+                            let mut max_align = 1u32;
+                            let mut is_copy = self.types[ti].is_copy;
+                            let mut offsets_changed = false;
+                            for f in &sm.fields {
+                                let fm = &self.types[f.ty.0 as usize];
+                                max_align = max_align.max(fm.align);
+                                offset = align_up(offset, fm.align);
+                                if f.offset != offset {
+                                    offsets_changed = true;
+                                }
+                                offset += fm.size;
+                                is_copy &= fm.is_copy;
+                            }
+                            let total_size = align_up(offset, max_align);
+                            if !offsets_changed
+                                && self.types[ti].size == total_size
+                                && self.types[ti].align == max_align
+                                && self.types[ti].is_copy == is_copy
+                            {
+                                continue;
+                            }
+                        }
                         let mut fields = sm.fields.clone();
-                        if !repr_c {
+                        if needs_sort {
                             fields.sort_by(|a, b| {
                                 let aa = self.types[a.ty.0 as usize].align;
                                 let ba = self.types[b.ty.0 as usize].align;
@@ -2817,25 +2954,14 @@ impl ProgramIndex {
                             is_copy &= fm.is_copy;
                         }
                         let total_size = align_up(offset, max_align);
-                        let layout_changed = self.types[ti].size != total_size
-                            || self.types[ti].align != max_align
-                            || self.types[ti].is_copy != is_copy
-                            || sm.fields.len() != fields.len()
-                            || sm
-                                .fields
-                                .iter()
-                                .zip(fields.iter())
-                                .any(|(a, b)| a.name != b.name || a.offset != b.offset);
-                        if layout_changed {
-                            let meta = &mut self.types[ti];
-                            meta.size = total_size;
-                            meta.align = max_align;
-                            meta.is_copy = is_copy;
-                            if let TypeKind::Struct(sm_mut) = &mut meta.kind {
-                                sm_mut.fields = fields;
-                            }
-                            changed = true;
+                        let meta = &mut self.types[ti];
+                        meta.size = total_size;
+                        meta.align = max_align;
+                        meta.is_copy = is_copy;
+                        if let TypeKind::Struct(sm_mut) = &mut meta.kind {
+                            sm_mut.fields = fields;
                         }
+                        changed = true;
                     }
                     _ => {}
                 }
@@ -2903,6 +3029,7 @@ impl ProgramIndex {
         src_for: &impl Fn(FileId) -> &'a str,
         toks: &mut Tokens,
         ast: &mut AstArena,
+        parser_scratch: &mut ParserScratch,
         diags: &mut DiagBag,
     ) {
         let n = self.types.len();
@@ -2915,6 +3042,7 @@ impl ProgramIndex {
                     src_for,
                     toks,
                     ast,
+                    parser_scratch,
                     diags,
                 );
             }
@@ -2928,6 +3056,7 @@ impl ProgramIndex {
         src_for: &impl Fn(FileId) -> &'a str,
         toks: &mut Tokens,
         ast: &mut AstArena,
+        parser_scratch: &mut ParserScratch,
         diags: &mut DiagBag,
     ) {
         let idx = ty.0 as usize;
@@ -2942,35 +3071,91 @@ impl ProgramIndex {
         }
         match &self.types[idx].kind {
             TypeKind::Struct(_) => {
-                self.resolve_struct_defaults_rec(ty, state, src_for, toks, ast, diags);
+                self.resolve_struct_defaults_rec(
+                    ty,
+                    state,
+                    src_for,
+                    toks,
+                    ast,
+                    parser_scratch,
+                    diags,
+                );
                 return;
             }
             TypeKind::Distinct { underlying, .. } => {
                 state[idx] = 1;
                 let u = *underlying;
-                self.ensure_type_defaults_resolved(u, state, src_for, toks, ast, diags);
+                self.ensure_type_defaults_resolved(
+                    u,
+                    state,
+                    src_for,
+                    toks,
+                    ast,
+                    parser_scratch,
+                    diags,
+                );
             }
             TypeKind::Array { elem, .. } => {
                 state[idx] = 1;
                 let e = *elem;
-                self.ensure_type_defaults_resolved(e, state, src_for, toks, ast, diags);
+                self.ensure_type_defaults_resolved(
+                    e,
+                    state,
+                    src_for,
+                    toks,
+                    ast,
+                    parser_scratch,
+                    diags,
+                );
             }
             TypeKind::Option(inner) => {
                 state[idx] = 1;
                 let i = *inner;
-                self.ensure_type_defaults_resolved(i, state, src_for, toks, ast, diags);
+                self.ensure_type_defaults_resolved(
+                    i,
+                    state,
+                    src_for,
+                    toks,
+                    ast,
+                    parser_scratch,
+                    diags,
+                );
             }
             TypeKind::Result(ok, err) => {
                 state[idx] = 1;
                 let (o, e) = (*ok, *err);
-                self.ensure_type_defaults_resolved(o, state, src_for, toks, ast, diags);
-                self.ensure_type_defaults_resolved(e, state, src_for, toks, ast, diags);
+                self.ensure_type_defaults_resolved(
+                    o,
+                    state,
+                    src_for,
+                    toks,
+                    ast,
+                    parser_scratch,
+                    diags,
+                );
+                self.ensure_type_defaults_resolved(
+                    e,
+                    state,
+                    src_for,
+                    toks,
+                    ast,
+                    parser_scratch,
+                    diags,
+                );
             }
             TypeKind::Tuple(elems) => {
                 state[idx] = 1;
                 let es = elems.clone();
                 for e in es {
-                    self.ensure_type_defaults_resolved(e, state, src_for, toks, ast, diags);
+                    self.ensure_type_defaults_resolved(
+                        e,
+                        state,
+                        src_for,
+                        toks,
+                        ast,
+                        parser_scratch,
+                        diags,
+                    );
                 }
             }
             TypeKind::Enum(em) => {
@@ -2981,7 +3166,15 @@ impl ProgramIndex {
                     .flat_map(|v| v.payload.iter().copied())
                     .collect();
                 for pt in payload_tys {
-                    self.ensure_type_defaults_resolved(pt, state, src_for, toks, ast, diags);
+                    self.ensure_type_defaults_resolved(
+                        pt,
+                        state,
+                        src_for,
+                        toks,
+                        ast,
+                        parser_scratch,
+                        diags,
+                    );
                 }
             }
             _ => {}
@@ -2996,6 +3189,7 @@ impl ProgramIndex {
         src_for: &impl Fn(FileId) -> &'a str,
         toks: &mut Tokens,
         ast: &mut AstArena,
+        parser_scratch: &mut ParserScratch,
         diags: &mut DiagBag,
     ) {
         let idx = tid.0 as usize;
@@ -3028,7 +3222,15 @@ impl ProgramIndex {
                 }
             };
         for &(fty, _) in &field_info {
-            self.ensure_type_defaults_resolved(fty, state, src_for, toks, ast, diags);
+            self.ensure_type_defaults_resolved(
+                fty,
+                state,
+                src_for,
+                toks,
+                ast,
+                parser_scratch,
+                diags,
+            );
         }
         if has_defaults {
             for (i, &(fty, default_span)) in field_info.iter().enumerate() {
@@ -3041,7 +3243,15 @@ impl ProgramIndex {
                     Some(cv)
                 } else {
                     ast.clear();
-                    parse_expr_span(full_src, sp, toks, ast, &mut self.interner, diags)
+                    parse_expr_span_with_scratch(
+                        full_src,
+                        sp,
+                        toks,
+                        ast,
+                        parser_scratch,
+                        &mut self.interner,
+                        diags,
+                    )
                         .and_then(|eid| {
                             eval_const_expr(self, ast, eid, Some(fty), &FxHashMap::default())
                         })
@@ -3305,11 +3515,11 @@ impl ProgramIndex {
                         let Some(&stid) = self.type_by_name.get(&struct_name) else {
                             continue;
                         };
-                        let TypeKind::Struct(sm) = self.type_meta(stid).kind.clone() else {
-                            continue;
+                        let nfields = match &self.type_meta(stid).kind {
+                            TypeKind::Struct(sm) => sm.fields.len(),
+                            _ => continue,
                         };
                         let ov_args = &ast.call_args[overrides.as_usize()];
-                        let sname = self.interner.resolve(struct_name).to_string();
                         let mut seen_ov: Vec<SymId> = Vec::new();
                         for ov in ov_args {
                             match ov.name {
@@ -3322,6 +3532,7 @@ impl ProgramIndex {
                                 }
                                 Some(name) => {
                                     if seen_ov.contains(&name) {
+                                        let sname = self.interner.resolve(struct_name);
                                         let fname = self.interner.resolve(name);
                                         diags.error(
                                             ov.span,
@@ -3332,7 +3543,14 @@ impl ProgramIndex {
                                         );
                                     } else {
                                         seen_ov.push(name);
-                                        if !sm.fields.iter().any(|sf| sf.name == name) {
+                                        let has_field = match &self.type_meta(stid).kind {
+                                            TypeKind::Struct(sm) => {
+                                                sm.fields.iter().any(|sf| sf.name == name)
+                                            }
+                                            _ => false,
+                                        };
+                                        if !has_field {
+                                            let sname = self.interner.resolve(struct_name);
                                             let fname = self.interner.resolve(name);
                                             diags.error(
                                                 ov.span,
@@ -3347,28 +3565,35 @@ impl ProgramIndex {
                             }
                         }
                         let mut reported_missing_default = false;
-                        for sf in &sm.fields {
-                            if seen.contains(&sf.name) {
+                        for fi in 0..nfields {
+                            let (sf_name, sf_ty, sf_default_val) = match &self.type_meta(stid).kind {
+                                TypeKind::Struct(sm) => {
+                                    let sf = &sm.fields[fi];
+                                    (sf.name, sf.ty, sf.default_val)
+                                }
+                                _ => continue,
+                            };
+                            if seen.contains(&sf_name) {
                                 diags.error(
                                     span,
                                     "items.fn.set.errors",
                                     "duplicate `set` parameter name exposed by spread",
                                 );
                             } else {
-                                seen.push(sf.name);
+                                seen.push(sf_name);
                                 let default_val = if let Some(ov) =
-                                    ov_args.iter().find(|a| a.name == Some(sf.name))
+                                    ov_args.iter().find(|a| a.name == Some(sf_name))
                                 {
                                     match eval_const_expr(
                                         self,
                                         ast,
                                         ov.expr,
-                                        Some(sf.ty),
+                                        Some(sf_ty),
                                         &empty_consts,
                                     ) {
                                         Some((got_ty, cv))
-                                            if sf.ty == TypeId::ERROR
-                                                || const_type_compatible(self, got_ty, sf.ty) =>
+                                            if sf_ty == TypeId::ERROR
+                                                || const_type_compatible(self, got_ty, sf_ty) =>
                                         {
                                             cv
                                         }
@@ -3378,11 +3603,11 @@ impl ProgramIndex {
                                                 "items.fn.set.errors",
                                                 format!(
                                                     "`set` spread override type mismatch: expected `{}`, found `{}`",
-                                                    self.format_type(None, sf.ty),
+                                                    self.format_type(None, sf_ty),
                                                     self.format_type(None, got_ty)
                                                 ),
                                             );
-                                            sf.default_val.unwrap_or(ConstVal::Int(0))
+                                            sf_default_val.unwrap_or(ConstVal::Int(0))
                                         }
                                         None => {
                                             diags.error(
@@ -3390,13 +3615,14 @@ impl ProgramIndex {
                                                 "items.fn.set.errors",
                                                 "`set` spread override default must be a compile-time constant",
                                             );
-                                            sf.default_val.unwrap_or(ConstVal::Int(0))
+                                            sf_default_val.unwrap_or(ConstVal::Int(0))
                                         }
                                     }
-                                } else if let Some(dv) = sf.default_val {
+                                } else if let Some(dv) = sf_default_val {
                                     if has_parens && !has_default && !reported_missing_default {
                                         reported_missing_default = true;
-                                        let fname = self.interner.resolve(sf.name);
+                                        let sname = self.interner.resolve(struct_name);
+                                        let fname = self.interner.resolve(sf_name);
                                         diags.error(
                                             span,
                                             "items.fn.set.errors",
@@ -3407,7 +3633,8 @@ impl ProgramIndex {
                                     }
                                     dv
                                 } else {
-                                    let fname = self.interner.resolve(sf.name);
+                                    let sname = self.interner.resolve(struct_name);
+                                    let fname = self.interner.resolve(sf_name);
                                     diags.error(
                                         span,
                                         "items.fn.set.errors",
@@ -3418,8 +3645,8 @@ impl ProgramIndex {
                                     ConstVal::Int(0)
                                 };
                                 out.push(SetFieldSig {
-                                    name: sf.name,
-                                    ty: sf.ty,
+                                    name: sf_name,
+                                    ty: sf_ty,
                                     default_val,
                                     spread_alias: alias,
                                     spread_struct: Some(stid),
@@ -3647,475 +3874,8 @@ impl ProgramIndex {
     }
 
     pub fn resolve_type_ref(&mut self, tr: &TypeRef, diags: &mut DiagBag) -> TypeId {
-        match &tr.kind {
-            TypeRefKind::Named(sym) => {
-                if let Some(tid) = self.resolve_type_in_file(tr.span.file, *sym) {
-                    tid
-                } else {
-                    let name = self.interner.resolve(*sym).to_string();
-                    diags.error(tr.span, "types.resolve", format!("unknown type `{name}`"));
-                    TypeId::ERROR
-                }
-            }
-            TypeRefKind::Qualified(pkg_sym, ty_sym) => {
-                if let Some(tid) = self.resolve_qualified_type(tr.span.file, *pkg_sym, *ty_sym) {
-                    tid
-                } else {
-                    let p = self.interner.resolve(*pkg_sym);
-                    let t = self.interner.resolve(*ty_sym);
-                    diags.error(
-                        tr.span,
-                        "types.resolve",
-                        format!("unknown qualified type `{p}.{t}`"),
-                    );
-                    TypeId::ERROR
-                }
-            }
-            TypeRefKind::Slice(inner) => {
-                let elem = self.resolve_type_ref(inner, diags);
-                self.intern_slice(elem, false)
-            }
-            TypeRefKind::MutSlice(inner) => {
-                let elem = self.resolve_type_ref(inner, diags);
-                self.intern_slice(elem, true)
-            }
-            TypeRefKind::Array(inner, alen) => {
-                let elem = self.resolve_type_ref(inner, diags);
-                if self.type_contains_slice(elem) {
-                    diags.error(
-                        tr.span,
-                        "types.slice.scope",
-                        "lexically borrowed slice `[T]` cannot be stored in a fixed-size array",
-                    );
-                }
-                let len = self.resolve_array_len(*alen, tr.span, diags);
-                self.intern_array(elem, len)
-            }
-            TypeRefKind::Tuple(elems) => {
-                let tids: Vec<TypeId> = elems
-                    .iter()
-                    .map(|e| self.resolve_type_ref(e, diags))
-                    .collect();
-                let mut offset = 0u32;
-                let mut max_align = 1u32;
-                let mut is_copy = true;
-                for &t in &tids {
-                    let m = self.type_meta(t);
-                    max_align = max_align.max(m.align);
-                    offset = align_up(offset, m.align) + m.size;
-                    is_copy &= m.is_copy;
-                }
-                let size = align_up(offset, max_align);
-                self.intern_composite(TypeKind::Tuple(tids), size, max_align, is_copy)
-            }
-            TypeRefKind::FnPtr {
-                params,
-                ret,
-                is_extern,
-            } => {
-                if *is_extern && self.profile == CompileProfile::Sandbox {
-                    diags.error(
-                        tr.span,
-                        "ffi.profiles",
-                        "`extern fn` types are forbidden in the `sandbox` profile",
-                    );
-                }
-                let mut resolved_params = Vec::with_capacity(params.len());
-                for (mode, pt) in params {
-                    let pty = self.resolve_type_ref(pt, diags);
-                    if *is_extern && pty != TypeId::ERROR && !self.is_c_abi_compatible(pty) {
-                        diags.error(
-                            pt.span,
-                            "ffi.extern.abi",
-                            "`extern fn` parameter must be C-ABI-compatible",
-                        );
-                    }
-                    resolved_params.push((*mode, pty));
-                }
-                let ret_ty = ret
-                    .as_ref()
-                    .map(|r| self.resolve_type_ref(r, diags))
-                    .unwrap_or(TypeId::VOID);
-                if *is_extern && ret_ty != TypeId::ERROR && !self.is_c_abi_compatible(ret_ty) {
-                    diags.error(
-                        tr.span,
-                        "ffi.extern.abi",
-                        "`extern fn` return type must be C-ABI-compatible",
-                    );
-                }
-                self.intern_fn_ptr(FnPtrMeta {
-                    params: resolved_params,
-                    ret: ret_ty,
-                    is_extern: *is_extern,
-                })
-            }
-            TypeRefKind::ConstInt(_) => TypeId::ERROR,
-            TypeRefKind::Generic(name, args) => {
-                let gname = self.interner.resolve(*name).to_string();
-                if gname == "Mask" && args.len() == 1 {
-                    let n = match &args[0].kind {
-                        TypeRefKind::ConstInt(k) => Some(*k),
-                        TypeRefKind::Named(sym) => match self.consts.get(sym) {
-                            Some((_, ConstVal::Int(k))) if *k > 0 => Some(*k as u32),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    if let Some(lanes) = n.filter(|&k| (2..=64).contains(&k)) {
-                        let k = CompositeKey::Mask(lanes as u8);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::Mask(lanes as u8), 8, 8, true);
-                        self.composite_cache.insert(k, t);
-                        return t;
-                    }
-                    diags.error(
-                        tr.span,
-                        "types.simd.mask",
-                        "`Mask[N]` requires a constant lane count `N` in `2..=64`",
-                    );
-                    return TypeId::ERROR;
-                }
-                if gname == "Soa" && args.len() == 2 {
-                    let elem = self.resolve_type_ref(&args[0], diags);
-                    let n = match &args[1].kind {
-                        TypeRefKind::ConstInt(k) => Some(*k),
-                        TypeRefKind::Named(sym) => match self.consts.get(sym) {
-                            Some((_, ConstVal::Int(k))) if *k > 0 => Some(*k as u32),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    let Some(lanes) = n.filter(|&k| k >= 2 && k.is_power_of_two() && k <= 64) else {
-                        diags.error(
-                            tr.span,
-                            "types.simd.soa",
-                            "`Soa[T, N]` requires a power-of-two lane count `N` in `2..=64`",
-                        );
-                        return TypeId::ERROR;
-                    };
-                    let mut total_sz = 0u32;
-                    let elem_meta = self.type_meta(elem);
-                    let valid_struct = elem_meta.is_copy
-                        && match &elem_meta.kind {
-                            TypeKind::Struct(sm)
-                                if sm.drop_fn.is_none()
-                                    && (2..=4).contains(&sm.fields.len())
-                                    && sm.fields.iter().all(|f| f.ty.is_numeric())
-                                    && sm.fields.iter().all(|f| f.ty == sm.fields[0].ty) =>
-                            {
-                                let fsz = self.type_meta(sm.fields[0].ty).size;
-                                if lanes * fsz <= 64 {
-                                    total_sz = (sm.fields.len() as u32) * lanes * fsz;
-                                }
-                                total_sz > 0
-                            }
-                            _ => false,
-                        };
-                    if elem != TypeId::ERROR && !valid_struct {
-                        diags.error(
-                            tr.span,
-                            "types.simd.soa",
-                            "`Soa[T, N]` requires a POD struct `T` with 2..=4 homogeneous numeric scalar fields (each channel <= 64 bytes)",
-                        );
-                        return TypeId::ERROR;
-                    }
-                    let k = CompositeKey::Soa(elem, lanes as u8);
-                    if let Some(&t) = self.composite_cache.get(&k) {
-                        return t;
-                    }
-                    let t = self.intern_composite(
-                        TypeKind::Soa {
-                            elem,
-                            len: lanes as u8,
-                        },
-                        total_sz.max(1),
-                        16,
-                        true,
-                    );
-                    self.composite_cache.insert(k, t);
-                    return t;
-                }
-                let arg_tids: Vec<TypeId> = args
-                    .iter()
-                    .map(|a| self.resolve_type_ref(a, diags))
-                    .collect();
-                match gname.as_str() {
-                    "Vec" if arg_tids.len() == 1 => {
-                        if self.type_contains_slice(arg_tids[0]) {
-                            diags.error(
-                                tr.span,
-                                "types.slice.scope",
-                                "lexically borrowed slice `[T]` cannot be stored in `Vec[T]`",
-                            );
-                        }
-                        let k = CompositeKey::Vec(arg_tids[0]);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::Vec(arg_tids[0]), 24, 8, false);
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "Table" if arg_tids.len() == 1 => {
-                        let k = CompositeKey::Table(arg_tids[0]);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let row_ty = arg_tids[0];
-                        if !self.type_meta(row_ty).is_copy {
-                            diags.error(
-                                tr.span,
-                                "data.table.pod",
-                                "`Table[T]` element type `T` must be POD with no `@drop` destructor",
-                            );
-                        }
-                        let mut cols = Vec::new();
-                        self.flatten_table_columns(row_ty, 0, &mut Vec::new(), &mut cols);
-                        if cols.len() > 64 {
-                            diags.error(
-                                tr.span,
-                                "data.table.col-limit",
-                                format!(
-                                    "`Table[T]` has {} flattened columns (maximum is 64)",
-                                    cols.len()
-                                ),
-                            );
-                        }
-                        let t = self.intern_composite(
-                            TypeKind::Table(TableMeta { row_ty, cols }),
-                            8,
-                            8,
-                            false,
-                        );
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "Map" if arg_tids.len() == 2 => {
-                        if self.type_contains_slice(arg_tids[0])
-                            || self.type_contains_slice(arg_tids[1])
-                        {
-                            diags.error(
-                                tr.span,
-                                "types.slice.scope",
-                                "lexically borrowed slice `[T]` cannot be stored in `Map[K, V]`",
-                            );
-                        } else if (arg_tids[0] != TypeId::ERROR
-                            && arg_tids[0] != TypeId::STRING
-                            && !self.type_meta(arg_tids[0]).is_copy)
-                            || (arg_tids[1] != TypeId::ERROR
-                                && arg_tids[1] != TypeId::STRING
-                                && !self.type_meta(arg_tids[1]).is_copy)
-                        {
-                            diags.error(
-                                tr.span,
-                                "mem.own.affine",
-                                "`Map[K, V]` requires `Copy` or `String` key and value types",
-                            );
-                        }
-                        let k = CompositeKey::Map(arg_tids[0], arg_tids[1]);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(
-                            TypeKind::Map(arg_tids[0], arg_tids[1]),
-                            8,
-                            8,
-                            false,
-                        );
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "Option" if arg_tids.len() == 1 => self.intern_option(arg_tids[0]),
-                    "Result" if arg_tids.len() == 2 => self.intern_result(arg_tids[0], arg_tids[1]),
-                    "Handle" if arg_tids.len() == 1 => {
-                        let k = CompositeKey::Handle(arg_tids[0]);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::Handle(arg_tids[0]), 8, 4, true);
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "RowId" if arg_tids.len() == 1 => {
-                        let k = CompositeKey::RowId(arg_tids[0]);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::RowId(arg_tids[0]), 8, 8, true);
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "Task" if arg_tids.len() == 1 => {
-                        let k = CompositeKey::Task(arg_tids[0]);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::Task(arg_tids[0]), 8, 8, false);
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "Atomic" if arg_tids.len() == 1 => {
-                        let elem = arg_tids[0];
-                        if elem != TypeId::ERROR
-                            && !matches!(
-                                elem,
-                                TypeId::I32
-                                    | TypeId::I64
-                                    | TypeId::U32
-                                    | TypeId::U64
-                                    | TypeId::F32
-                                    | TypeId::F64
-                                    | TypeId::BOOL
-                            )
-                        {
-                            diags.error(
-                                tr.span,
-                                "conc.atomic.type",
-                                "`Atomic[T]` only supports `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, and `bool`",
-                            );
-                        }
-                        let k = CompositeKey::Atomic(elem);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::Atomic(elem), 8, 8, false);
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "RingTx" if arg_tids.len() == 1 => {
-                        let elem = arg_tids[0];
-                        let k = CompositeKey::RingTx(elem);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::RingTx(elem), 8, 8, false);
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "RingRx" if arg_tids.len() == 1 => {
-                        let elem = arg_tids[0];
-                        let k = CompositeKey::RingRx(elem);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::RingRx(elem), 8, 8, false);
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "TripleWriter" if arg_tids.len() == 1 => {
-                        let c = arg_tids[0];
-                        let k = CompositeKey::TripleWriter(c);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::TripleWriter(c), 8, 8, false);
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "TripleReader" if arg_tids.len() == 1 => {
-                        let c = arg_tids[0];
-                        let k = CompositeKey::TripleReader(c);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::TripleReader(c), 8, 8, false);
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "Ptr" if arg_tids.len() == 1 => {
-                        if self.profile == CompileProfile::Sandbox
-                            && !self.is_std_file(tr.span.file)
-                        {
-                            diags.error(
-                                tr.span,
-                                "ffi.profiles",
-                                "`Ptr[T]` is forbidden in the `sandbox` profile",
-                            );
-                        }
-                        let k = CompositeKey::Ptr(arg_tids[0]);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::Ptr(arg_tids[0]), 8, 8, true);
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "Gpu" | "GpuRw" if arg_tids.len() == 1 => {
-                        let elem = arg_tids[0];
-                        if elem != TypeId::ERROR && !self.is_gpu_pod_type(elem) {
-                            diags.error(
-                                tr.span,
-                                "gpu.types.ptrs",
-                                format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
-                            );
-                        }
-                        let is_rw = gname == "GpuRw";
-                        let k = CompositeKey::GpuPtr(elem, is_rw);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(
-                            TypeKind::GpuPtr { elem, is_rw },
-                            8,
-                            8,
-                            true,
-                        );
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "GpuSlice" | "GpuSliceRw" if arg_tids.len() == 1 => {
-                        let elem = arg_tids[0];
-                        if elem != TypeId::ERROR && !self.is_gpu_pod_type(elem) {
-                            diags.error(
-                                tr.span,
-                                "gpu.types.ptrs",
-                                format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
-                            );
-                        }
-                        let is_rw = gname == "GpuSliceRw";
-                        let k = CompositeKey::GpuSlice(elem, is_rw);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(
-                            TypeKind::GpuSlice { elem, is_rw },
-                            16,
-                            8,
-                            true,
-                        );
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    "GpuBuffer" if arg_tids.len() == 1 => {
-                        let elem = arg_tids[0];
-                        if elem != TypeId::ERROR && !self.is_gpu_pod_type(elem) {
-                            diags.error(
-                                tr.span,
-                                "gpu.types.ptrs",
-                                "`GpuBuffer[T]` requires a POD element type without CPU pointers or heap containers",
-                            );
-                        }
-                        let k = CompositeKey::GpuBuffer(elem);
-                        if let Some(&t) = self.composite_cache.get(&k) {
-                            return t;
-                        }
-                        let t = self.intern_composite(TypeKind::GpuBuffer(elem), 32, 8, true);
-                        self.composite_cache.insert(k, t);
-                        t
-                    }
-                    _ => {
-                        diags.error(
-                            tr.span,
-                            "items.generics.builtins",
-                            format!("unsupported generic type `{gname}`"),
-                        );
-                        TypeId::ERROR
-                    }
-                }
-            }
-        }
+        let mut sink = TypeSink::<Interner>::Global(self);
+        resolve_type_ref_shared(&mut sink, tr.span.file, tr, diags)
     }
 
     fn flatten_table_columns(
@@ -4125,7 +3885,18 @@ impl ProgramIndex {
         prefix: &mut Vec<SymId>,
         out: &mut Vec<FlatCol>,
     ) {
-        if let TypeKind::Struct(sm) = &self.type_meta(ty).kind {
+        self.flatten_table_columns_in(&[], ty, base_offset, prefix, out);
+    }
+
+    fn flatten_table_columns_in(
+        &self,
+        extra: &[TypeMeta],
+        ty: TypeId,
+        base_offset: u32,
+        prefix: &mut Vec<SymId>,
+        out: &mut Vec<FlatCol>,
+    ) {
+        if let TypeKind::Struct(sm) = &type_meta_slice(self, extra, ty).kind {
             for f in &sm.fields {
                 prefix.push(f.name);
                 if f.is_packed {
@@ -4133,10 +3904,10 @@ impl ProgramIndex {
                         path: prefix.clone(),
                         ty: f.ty,
                         struct_offset: base_offset + f.offset,
-                        elem_size: self.type_meta(f.ty).size,
+                        elem_size: type_meta_slice(self, extra, f.ty).size,
                     });
                 } else {
-                    self.flatten_table_columns(f.ty, base_offset + f.offset, prefix, out);
+                    self.flatten_table_columns_in(extra, f.ty, base_offset + f.offset, prefix, out);
                 }
                 prefix.pop();
             }
@@ -4145,7 +3916,7 @@ impl ProgramIndex {
                 path: prefix.clone(),
                 ty,
                 struct_offset: base_offset,
-                elem_size: self.type_meta(ty).size,
+                elem_size: type_meta_slice(self, extra, ty).size,
             });
         }
     }
@@ -4266,6 +4037,804 @@ impl ProgramIndex {
             sm.fields = fields;
             sm.simd_lane = simd_lane;
             sm.simd_lanes = simd_lanes;
+        }
+    }
+}
+
+#[inline]
+fn type_meta_slice<'a>(
+    index: &'a ProgramIndex,
+    extra: &'a [TypeMeta],
+    tid: TypeId,
+) -> &'a TypeMeta {
+    let i = tid.0 as usize;
+    if i < index.types.len() {
+        &index.types[i]
+    } else {
+        &extra[i - index.types.len()]
+    }
+}
+
+fn is_pod_type(index: &ProgramIndex, extra: &[TypeMeta], tid: TypeId) -> bool {
+    if tid == TypeId::BOOL || tid.is_numeric() {
+        return true;
+    }
+    match &type_meta_slice(index, extra, tid).kind {
+        TypeKind::Enum(em) => !em.has_payload,
+        TypeKind::Flags(_) | TypeKind::GpuPtr { .. } | TypeKind::GpuSlice { .. } => true,
+        TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
+            is_pod_type(index, extra, *underlying)
+        }
+        TypeKind::Array { elem, .. } => is_pod_type(index, extra, *elem),
+        TypeKind::Struct(sm) => {
+            sm.drop_fn.is_none()
+                && sm
+                    .fields
+                    .iter()
+                    .all(|f| is_pod_type(index, extra, f.ty))
+        }
+        _ => false,
+    }
+}
+
+fn is_c_abi_compatible_in(index: &ProgramIndex, extra: &[TypeMeta], ty: TypeId) -> bool {
+    if (ty.0 as usize) < index.types.len() {
+        return index.is_c_abi_compatible(ty);
+    }
+    match &type_meta_slice(index, extra, ty).kind {
+        TypeKind::Ptr(_) => true,
+        TypeKind::FnPtr(fp) => fp.is_extern,
+        TypeKind::Array { elem, .. } => is_c_abi_compatible_in(index, extra, *elem),
+        _ => false,
+    }
+}
+
+fn type_kind_eq(a: &TypeKind, b: &TypeKind) -> bool {
+    match (a, b) {
+        (
+            TypeKind::Slice {
+                elem: e1,
+                is_mut: m1,
+            },
+            TypeKind::Slice {
+                elem: e2,
+                is_mut: m2,
+            },
+        ) => e1 == e2 && m1 == m2,
+        (
+            TypeKind::Array { elem: e1, len: l1 },
+            TypeKind::Array { elem: e2, len: l2 },
+        ) => e1 == e2 && l1 == l2,
+        (TypeKind::Mask(a), TypeKind::Mask(b)) => a == b,
+        (
+            TypeKind::ColMask {
+                owner_ty: o1,
+                is_view: v1,
+            },
+            TypeKind::ColMask {
+                owner_ty: o2,
+                is_view: v2,
+            },
+        ) => o1 == o2 && v1 == v2,
+        (
+            TypeKind::SimdVec { elem: e1, len: l1 },
+            TypeKind::SimdVec { elem: e2, len: l2 },
+        ) => e1 == e2 && l1 == l2,
+        (
+            TypeKind::Soa { elem: e1, len: l1 },
+            TypeKind::Soa { elem: e2, len: l2 },
+        ) => e1 == e2 && l1 == l2,
+        (
+            TypeKind::Cursor {
+                elem: e1,
+                is_mut: m1,
+            },
+            TypeKind::Cursor {
+                elem: e2,
+                is_mut: m2,
+            },
+        ) => e1 == e2 && m1 == m2,
+        (TypeKind::AsmVec(a), TypeKind::AsmVec(b)) => a == b,
+        (TypeKind::Vec(a), TypeKind::Vec(b)) => a == b,
+        (TypeKind::Table(a), TypeKind::Table(b)) => a.row_ty == b.row_ty,
+        (TypeKind::Map(k1, v1), TypeKind::Map(k2, v2)) => k1 == k2 && v1 == v2,
+        (TypeKind::Option(a), TypeKind::Option(b)) => a == b,
+        (TypeKind::Result(o1, e1), TypeKind::Result(o2, e2)) => o1 == o2 && e1 == e2,
+        (TypeKind::Handle(a), TypeKind::Handle(b)) => a == b,
+        (TypeKind::RowId(a), TypeKind::RowId(b)) => a == b,
+        (TypeKind::Task(a), TypeKind::Task(b)) => a == b,
+        (TypeKind::Atomic(a), TypeKind::Atomic(b)) => a == b,
+        (TypeKind::RingTx(a), TypeKind::RingTx(b)) => a == b,
+        (TypeKind::RingRx(a), TypeKind::RingRx(b)) => a == b,
+        (TypeKind::TripleWriter(a), TypeKind::TripleWriter(b)) => a == b,
+        (TypeKind::TripleReader(a), TypeKind::TripleReader(b)) => a == b,
+        (TypeKind::Ptr(a), TypeKind::Ptr(b)) => a == b,
+        (
+            TypeKind::GpuPtr { elem: e1, is_rw: r1 },
+            TypeKind::GpuPtr { elem: e2, is_rw: r2 },
+        ) => e1 == e2 && r1 == r2,
+        (
+            TypeKind::GpuSlice { elem: e1, is_rw: r1 },
+            TypeKind::GpuSlice { elem: e2, is_rw: r2 },
+        ) => e1 == e2 && r1 == r2,
+        (TypeKind::GpuBuffer(a), TypeKind::GpuBuffer(b)) => a == b,
+        (TypeKind::Tuple(a), TypeKind::Tuple(b)) => a == b,
+        (TypeKind::FnPtr(a), TypeKind::FnPtr(b)) => a == b,
+        _ => false,
+    }
+}
+
+fn intern_local_type_into(
+    index: &ProgramIndex,
+    out: &mut TypedBody,
+    kind: TypeKind,
+    size: u32,
+    align: u32,
+    is_copy: bool,
+) -> TypeId {
+    let base = index.types.len();
+    for (i, m) in out.extra_types.iter().enumerate() {
+        if m.is_copy == is_copy
+            && m.size == size
+            && m.align == align
+            && type_kind_eq(&m.kind, &kind)
+        {
+            return TypeId((base + i) as u32);
+        }
+    }
+    let tid = TypeId((base + out.extra_types.len()) as u32);
+    out.extra_types.push(TypeMeta {
+        name: SymId::INVALID,
+        size,
+        align,
+        is_copy,
+        kind,
+    });
+    tid
+}
+
+enum TypeSink<'a, I: SymInterner> {
+    Global(&'a mut ProgramIndex),
+    Local {
+        index: &'a ProgramIndex,
+        interner: &'a I,
+        out: &'a mut TypedBody,
+    },
+}
+
+impl<'a, I: SymInterner> TypeSink<'a, I> {
+    #[inline]
+    fn index(&self) -> &ProgramIndex {
+        match self {
+            TypeSink::Global(idx) => idx,
+            TypeSink::Local { index, .. } => index,
+        }
+    }
+
+    #[inline]
+    fn extra(&self) -> &[TypeMeta] {
+        match self {
+            TypeSink::Global(_) => &[],
+            TypeSink::Local { out, .. } => &out.extra_types,
+        }
+    }
+
+    #[inline]
+    fn meta(&self, tid: TypeId) -> &TypeMeta {
+        type_meta_slice(self.index(), self.extra(), tid)
+    }
+
+    #[inline]
+    fn resolve_sym(&self, sym: SymId) -> &str {
+        match self {
+            TypeSink::Global(idx) => idx.interner.resolve(sym),
+            TypeSink::Local { interner, .. } => interner.resolve_sym(sym),
+        }
+    }
+
+    fn resolve_array_len(&self, alen: ArrayLen, span: Span, diags: &mut DiagBag) -> u32 {
+        match self {
+            TypeSink::Global(idx) => idx.resolve_array_len(alen, span, diags),
+            TypeSink::Local {
+                index, interner, ..
+            } => index.resolve_array_len_with(alen, span, *interner, diags),
+        }
+    }
+
+    fn lookup_const_int(&self, sym: SymId) -> Option<u32> {
+        let val = match self {
+            TypeSink::Global(idx) => idx.consts.get(&sym),
+            TypeSink::Local {
+                index, interner, ..
+            } => {
+                let cname = interner.resolve_sym(sym);
+                index.interner.lookup(cname).and_then(|ps| index.consts.get(&ps))
+            }
+        };
+        match val {
+            Some((_, ConstVal::Int(k))) if *k > 0 => Some(*k as u32),
+            _ => None,
+        }
+    }
+
+    fn format_type(&self, tid: TypeId) -> String {
+        match self {
+            TypeSink::Global(idx) => idx.format_type(None, tid),
+            TypeSink::Local { index, out, .. } => index.format_type(Some(out), tid),
+        }
+    }
+
+    fn contains_slice(&self, ty: TypeId) -> bool {
+        let index = self.index();
+        let extra = self.extra();
+        type_contains_slice_with(ty, false, &|t| type_meta_slice(index, extra, t))
+    }
+
+    #[inline]
+    fn lookup_cached(&self, key: &CompositeKey) -> Option<TypeId> {
+        self.index().composite_cache.get(key).copied()
+    }
+
+    fn intern(
+        &mut self,
+        key: Option<CompositeKey>,
+        kind: TypeKind,
+        size: u32,
+        align: u32,
+        is_copy: bool,
+    ) -> TypeId {
+        match self {
+            TypeSink::Global(idx) => {
+                if let Some(ref k) = key {
+                    if let Some(&t) = idx.composite_cache.get(k) {
+                        return t;
+                    }
+                }
+                let t = idx.intern_composite(kind, size, align, is_copy);
+                if let Some(k) = key {
+                    idx.composite_cache.insert(k, t);
+                }
+                t
+            }
+            TypeSink::Local { index, out, .. } => {
+                if let Some(ref k) = key {
+                    if let Some(&t) = index.composite_cache.get(k) {
+                        return t;
+                    }
+                }
+                intern_local_type_into(index, out, kind, size, align, is_copy)
+            }
+        }
+    }
+}
+
+fn resolve_type_ref_shared<I: SymInterner>(
+    sink: &mut TypeSink<'_, I>,
+    cur_file: FileId,
+    tr: &TypeRef,
+    diags: &mut DiagBag,
+) -> TypeId {
+    match &tr.kind {
+        TypeRefKind::Named(sym) => {
+            if let Some(tid) = sink.index().resolve_type_in_file(cur_file, *sym) {
+                tid
+            } else {
+                let name = sink.resolve_sym(*sym);
+                diags.error(tr.span, "types.resolve", format!("unknown type `{name}`"));
+                TypeId::ERROR
+            }
+        }
+        TypeRefKind::Qualified(pkg_sym, ty_sym) => {
+            if let Some(tid) = sink.index().resolve_qualified_type(cur_file, *pkg_sym, *ty_sym) {
+                tid
+            } else {
+                let p = sink.resolve_sym(*pkg_sym);
+                let t = sink.resolve_sym(*ty_sym);
+                diags.error(
+                    tr.span,
+                    "types.resolve",
+                    format!("unknown qualified type `{p}.{t}`"),
+                );
+                TypeId::ERROR
+            }
+        }
+        TypeRefKind::Slice(inner) => {
+            let elem = resolve_type_ref_shared(sink, cur_file, inner, diags);
+            sink.intern(
+                Some(CompositeKey::Slice(elem, false)),
+                TypeKind::Slice {
+                    elem,
+                    is_mut: false,
+                },
+                16,
+                8,
+                true,
+            )
+        }
+        TypeRefKind::MutSlice(inner) => {
+            let elem = resolve_type_ref_shared(sink, cur_file, inner, diags);
+            sink.intern(
+                Some(CompositeKey::Slice(elem, true)),
+                TypeKind::Slice { elem, is_mut: true },
+                16,
+                8,
+                false,
+            )
+        }
+        TypeRefKind::Array(inner, alen) => {
+            let elem = resolve_type_ref_shared(sink, cur_file, inner, diags);
+            if sink.contains_slice(elem) {
+                diags.error(
+                    tr.span,
+                    "types.slice.scope",
+                    "lexically borrowed slice `[T]` cannot be stored in a fixed-size array",
+                );
+            }
+            let len = sink.resolve_array_len(*alen, tr.span, diags);
+            let m = sink.meta(elem);
+            let (sz, al, cp) = (m.size.saturating_mul(len), m.align, m.is_copy);
+            sink.intern(
+                Some(CompositeKey::Array(elem, len)),
+                TypeKind::Array { elem, len },
+                sz,
+                al,
+                cp,
+            )
+        }
+        TypeRefKind::Tuple(elems) => {
+            let mut tids = Vec::with_capacity(elems.len());
+            for e in elems.iter() {
+                tids.push(resolve_type_ref_shared(sink, cur_file, e, diags));
+            }
+            let mut offset = 0u32;
+            let mut max_align = 1u32;
+            let mut is_copy = true;
+            for &t in &tids {
+                let m = sink.meta(t);
+                max_align = max_align.max(m.align);
+                offset = align_up(offset, m.align) + m.size;
+                is_copy &= m.is_copy;
+            }
+            let size = align_up(offset, max_align);
+            sink.intern(None, TypeKind::Tuple(tids), size, max_align, is_copy)
+        }
+        TypeRefKind::FnPtr(fp) => {
+            let FnPtrTypeRef {
+                params,
+                ret,
+                is_extern,
+            } = fp.as_ref();
+            if *is_extern && sink.index().profile == CompileProfile::Sandbox {
+                diags.error(
+                    tr.span,
+                    "ffi.profiles",
+                    "`extern fn` types are forbidden in the `sandbox` profile",
+                );
+            }
+            let mut resolved_params = Vec::with_capacity(params.len());
+            for (mode, pt) in params {
+                let pty = resolve_type_ref_shared(sink, cur_file, pt, diags);
+                if *is_extern
+                    && pty != TypeId::ERROR
+                    && !is_c_abi_compatible_in(sink.index(), sink.extra(), pty)
+                {
+                    diags.error(
+                        pt.span,
+                        "ffi.extern.abi",
+                        "`extern fn` parameter must be C-ABI-compatible",
+                    );
+                }
+                resolved_params.push((*mode, pty));
+            }
+            let ret_ty = match ret {
+                Some(r) => resolve_type_ref_shared(sink, cur_file, r, diags),
+                None => TypeId::VOID,
+            };
+            if *is_extern
+                && ret_ty != TypeId::ERROR
+                && !is_c_abi_compatible_in(sink.index(), sink.extra(), ret_ty)
+            {
+                diags.error(
+                    tr.span,
+                    "ffi.extern.abi",
+                    "`extern fn` return type must be C-ABI-compatible",
+                );
+            }
+            let meta = FnPtrMeta {
+                params: resolved_params,
+                ret: ret_ty,
+                is_extern: *is_extern,
+            };
+            let key = CompositeKey::FnPtr(meta);
+            if let Some(t) = sink.lookup_cached(&key) {
+                return t;
+            }
+            let CompositeKey::FnPtr(meta) = key else {
+                unreachable!()
+            };
+            match sink {
+                TypeSink::Global(idx) => {
+                    let t = idx.intern_composite(TypeKind::FnPtr(meta.clone()), 8, 8, true);
+                    idx.composite_cache.insert(CompositeKey::FnPtr(meta), t);
+                    t
+                }
+                TypeSink::Local { index, out, .. } => {
+                    intern_local_type_into(index, out, TypeKind::FnPtr(meta), 8, 8, true)
+                }
+            }
+        }
+        TypeRefKind::ConstInt(_) => TypeId::ERROR,
+        TypeRefKind::Generic(name, args) => {
+            let gname = sink.resolve_sym(*name);
+            if gname == "Mask" && args.len() == 1 {
+                let n = match &args[0].kind {
+                    TypeRefKind::ConstInt(k) => Some(*k),
+                    TypeRefKind::Named(sym) => sink.lookup_const_int(*sym),
+                    _ => None,
+                };
+                if let Some(lanes) = n.filter(|&k| (2..=64).contains(&k)) {
+                    let lanes = lanes as u8;
+                    return sink.intern(
+                        Some(CompositeKey::Mask(lanes)),
+                        TypeKind::Mask(lanes),
+                        8,
+                        8,
+                        true,
+                    );
+                }
+                diags.error(
+                    tr.span,
+                    "types.simd.mask",
+                    "`Mask[N]` requires a constant lane count `N` in `2..=64`",
+                );
+                return TypeId::ERROR;
+            }
+            if gname == "Soa" && args.len() == 2 {
+                let elem = resolve_type_ref_shared(sink, cur_file, &args[0], diags);
+                let n = match &args[1].kind {
+                    TypeRefKind::ConstInt(k) => Some(*k),
+                    TypeRefKind::Named(sym) => sink.lookup_const_int(*sym),
+                    _ => None,
+                };
+                let Some(lanes) = n.filter(|&k| k >= 2 && k.is_power_of_two() && k <= 64) else {
+                    diags.error(
+                        tr.span,
+                        "types.simd.soa",
+                        "`Soa[T, N]` requires a power-of-two lane count `N` in `2..=64`",
+                    );
+                    return TypeId::ERROR;
+                };
+                let mut total_sz = 0u32;
+                let elem_meta = sink.meta(elem);
+                let valid_struct = elem_meta.is_copy
+                    && match &elem_meta.kind {
+                        TypeKind::Struct(sm)
+                            if sm.drop_fn.is_none()
+                                && (2..=4).contains(&sm.fields.len())
+                                && sm.fields.iter().all(|f| f.ty.is_numeric())
+                                && sm.fields.iter().all(|f| f.ty == sm.fields[0].ty) =>
+                        {
+                            let fsz = sink.meta(sm.fields[0].ty).size;
+                            if lanes * fsz <= 64 {
+                                total_sz = (sm.fields.len() as u32) * lanes * fsz;
+                            }
+                            total_sz > 0
+                        }
+                        _ => false,
+                    };
+                if elem != TypeId::ERROR && !valid_struct {
+                    diags.error(
+                        tr.span,
+                        "types.simd.soa",
+                        "`Soa[T, N]` requires a POD struct `T` with 2..=4 homogeneous numeric scalar fields (each channel <= 64 bytes)",
+                    );
+                    return TypeId::ERROR;
+                }
+                let lanes_u8 = lanes as u8;
+                return sink.intern(
+                    Some(CompositeKey::Soa(elem, lanes_u8)),
+                    TypeKind::Soa {
+                        elem,
+                        len: lanes_u8,
+                    },
+                    total_sz.max(1),
+                    16,
+                    true,
+                );
+            }
+            let mut arg_buf = [TypeId::ERROR; 2];
+            let argc = args.len();
+            if argc <= 2 {
+                for (i, a) in args.iter().enumerate() {
+                    arg_buf[i] = resolve_type_ref_shared(sink, cur_file, a, diags);
+                }
+            }
+            let a0 = arg_buf[0];
+            let a1 = arg_buf[1];
+            match (sink.resolve_sym(*name), argc) {
+                ("Vec", 1) => {
+                    if sink.contains_slice(a0) {
+                        diags.error(
+                            tr.span,
+                            "types.slice.scope",
+                            "lexically borrowed slice `[T]` cannot be stored in `Vec[T]`",
+                        );
+                    }
+                    sink.intern(Some(CompositeKey::Vec(a0)), TypeKind::Vec(a0), 24, 8, false)
+                }
+                ("Table", 1) => {
+                    if let Some(t) = sink.lookup_cached(&CompositeKey::Table(a0)) {
+                        return t;
+                    }
+                    if !sink.meta(a0).is_copy {
+                        diags.error(
+                            tr.span,
+                            "data.table.pod",
+                            "`Table[T]` element type `T` must be POD with no `@drop` destructor",
+                        );
+                    }
+                    let mut cols = Vec::new();
+                    sink.index().flatten_table_columns_in(
+                        sink.extra(),
+                        a0,
+                        0,
+                        &mut Vec::new(),
+                        &mut cols,
+                    );
+                    if cols.len() > 64 {
+                        diags.error(
+                            tr.span,
+                            "data.table.col-limit",
+                            format!(
+                                "`Table[T]` has {} flattened columns (maximum is 64)",
+                                cols.len()
+                            ),
+                        );
+                    }
+                    sink.intern(
+                        Some(CompositeKey::Table(a0)),
+                        TypeKind::Table(TableMeta { row_ty: a0, cols }),
+                        8,
+                        8,
+                        false,
+                    )
+                }
+                ("Map", 2) => {
+                    if sink.contains_slice(a0) || sink.contains_slice(a1) {
+                        diags.error(
+                            tr.span,
+                            "types.slice.scope",
+                            "lexically borrowed slice `[T]` cannot be stored in `Map[K, V]`",
+                        );
+                    } else if (a0 != TypeId::ERROR
+                        && a0 != TypeId::STRING
+                        && !sink.meta(a0).is_copy)
+                        || (a1 != TypeId::ERROR
+                            && a1 != TypeId::STRING
+                            && !sink.meta(a1).is_copy)
+                    {
+                        diags.error(
+                            tr.span,
+                            "mem.own.affine",
+                            "`Map[K, V]` requires `Copy` or `String` key and value types",
+                        );
+                    }
+                    sink.intern(
+                        Some(CompositeKey::Map(a0, a1)),
+                        TypeKind::Map(a0, a1),
+                        8,
+                        8,
+                        false,
+                    )
+                }
+                ("Option", 1) => {
+                    let m = sink.meta(a0);
+                    let align = m.align.max(1);
+                    let size = align_up(align_up(1, align) + m.size, align);
+                    let is_copy = m.is_copy;
+                    sink.intern(
+                        Some(CompositeKey::Option(a0)),
+                        TypeKind::Option(a0),
+                        size,
+                        align,
+                        is_copy,
+                    )
+                }
+                ("Result", 2) => {
+                    let om = sink.meta(a0);
+                    let em = sink.meta(a1);
+                    let align = om.align.max(em.align).max(1);
+                    let size = align_up(align_up(1, align) + om.size.max(em.size), align);
+                    let is_copy = om.is_copy && em.is_copy;
+                    sink.intern(
+                        Some(CompositeKey::Result(a0, a1)),
+                        TypeKind::Result(a0, a1),
+                        size,
+                        align,
+                        is_copy,
+                    )
+                }
+                ("Handle", 1) => {
+                    sink.intern(Some(CompositeKey::Handle(a0)), TypeKind::Handle(a0), 8, 4, true)
+                }
+                ("RowId", 1) => {
+                    sink.intern(Some(CompositeKey::RowId(a0)), TypeKind::RowId(a0), 8, 8, true)
+                }
+                ("Task", 1) => {
+                    sink.intern(Some(CompositeKey::Task(a0)), TypeKind::Task(a0), 8, 8, false)
+                }
+                ("Atomic", 1) => {
+                    if a0 != TypeId::ERROR
+                        && !matches!(
+                            a0,
+                            TypeId::I32
+                                | TypeId::I64
+                                | TypeId::U32
+                                | TypeId::U64
+                                | TypeId::F32
+                                | TypeId::F64
+                                | TypeId::BOOL
+                        )
+                    {
+                        diags.error(
+                            tr.span,
+                            "conc.atomic.type",
+                            "`Atomic[T]` only supports `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, and `bool`",
+                        );
+                    }
+                    sink.intern(
+                        Some(CompositeKey::Atomic(a0)),
+                        TypeKind::Atomic(a0),
+                        8,
+                        8,
+                        false,
+                    )
+                }
+                ("RingTx", 1) => {
+                    sink.intern(Some(CompositeKey::RingTx(a0)), TypeKind::RingTx(a0), 8, 8, false)
+                }
+                ("RingRx", 1) => {
+                    sink.intern(Some(CompositeKey::RingRx(a0)), TypeKind::RingRx(a0), 8, 8, false)
+                }
+                ("RingBuffer", 1) => {
+                    if a0 != TypeId::ERROR && !sink.meta(a0).is_copy {
+                        let es = sink.format_type(a0);
+                        diags.error(
+                            tr.span,
+                            "conc.ring.copy",
+                            format!("`RingBuffer[{es}]` requires a `Copy` element type; use `TripleBuffer[Vec[{es}]]` or recyclable `Task` for owned types"),
+                        );
+                    }
+                    let tx = sink.intern(
+                        Some(CompositeKey::RingTx(a0)),
+                        TypeKind::RingTx(a0),
+                        8,
+                        8,
+                        false,
+                    );
+                    let rx = sink.intern(
+                        Some(CompositeKey::RingRx(a0)),
+                        TypeKind::RingRx(a0),
+                        8,
+                        8,
+                        false,
+                    );
+                    sink.intern(None, TypeKind::Tuple(vec![tx, rx]), 16, 8, false)
+                }
+                ("TripleWriter", 1) => sink.intern(
+                    Some(CompositeKey::TripleWriter(a0)),
+                    TypeKind::TripleWriter(a0),
+                    8,
+                    8,
+                    false,
+                ),
+                ("TripleReader", 1) => sink.intern(
+                    Some(CompositeKey::TripleReader(a0)),
+                    TypeKind::TripleReader(a0),
+                    8,
+                    8,
+                    false,
+                ),
+                ("TripleBuffer", 1) => {
+                    if a0 != TypeId::ERROR
+                        && !matches!(sink.meta(a0).kind, TypeKind::Vec(_) | TypeKind::Table(_))
+                    {
+                        let cs = sink.format_type(a0);
+                        diags.error(
+                            tr.span,
+                            "conc.triple.type",
+                            format!("`TripleBuffer[{cs}]` only supports `Vec[T]` or `Table[T]`"),
+                        );
+                    }
+                    let w = sink.intern(
+                        Some(CompositeKey::TripleWriter(a0)),
+                        TypeKind::TripleWriter(a0),
+                        8,
+                        8,
+                        false,
+                    );
+                    let r = sink.intern(
+                        Some(CompositeKey::TripleReader(a0)),
+                        TypeKind::TripleReader(a0),
+                        8,
+                        8,
+                        false,
+                    );
+                    sink.intern(None, TypeKind::Tuple(vec![w, r]), 16, 8, false)
+                }
+                ("Ptr", 1) => {
+                    if sink.index().profile == CompileProfile::Sandbox
+                        && !sink.index().is_std_file(tr.span.file)
+                    {
+                        diags.error(
+                            tr.span,
+                            "ffi.profiles",
+                            "`Ptr[T]` is forbidden in the `sandbox` profile",
+                        );
+                    }
+                    sink.intern(Some(CompositeKey::Ptr(a0)), TypeKind::Ptr(a0), 8, 8, true)
+                }
+                (g @ ("Gpu" | "GpuRw"), 1) => {
+                    let is_rw = g == "GpuRw";
+                    if a0 != TypeId::ERROR && !is_pod_type(sink.index(), sink.extra(), a0) {
+                        let gname = if is_rw { "GpuRw" } else { "Gpu" };
+                        diags.error(
+                            tr.span,
+                            "gpu.types.ptrs",
+                            format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
+                        );
+                    }
+                    sink.intern(
+                        Some(CompositeKey::GpuPtr(a0, is_rw)),
+                        TypeKind::GpuPtr { elem: a0, is_rw },
+                        8,
+                        8,
+                        true,
+                    )
+                }
+                (g @ ("GpuSlice" | "GpuSliceRw"), 1) => {
+                    let is_rw = g == "GpuSliceRw";
+                    if a0 != TypeId::ERROR && !is_pod_type(sink.index(), sink.extra(), a0) {
+                        let gname = if is_rw { "GpuSliceRw" } else { "GpuSlice" };
+                        diags.error(
+                            tr.span,
+                            "gpu.types.ptrs",
+                            format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
+                        );
+                    }
+                    sink.intern(
+                        Some(CompositeKey::GpuSlice(a0, is_rw)),
+                        TypeKind::GpuSlice { elem: a0, is_rw },
+                        16,
+                        8,
+                        true,
+                    )
+                }
+                ("GpuBuffer", 1) => {
+                    if a0 != TypeId::ERROR && !is_pod_type(sink.index(), sink.extra(), a0) {
+                        diags.error(
+                            tr.span,
+                            "gpu.types.ptrs",
+                            "`GpuBuffer[T]` requires a POD element type without CPU pointers or heap containers",
+                        );
+                    }
+                    sink.intern(
+                        Some(CompositeKey::GpuBuffer(a0)),
+                        TypeKind::GpuBuffer(a0),
+                        32,
+                        8,
+                        true,
+                    )
+                }
+                (gname, _) => {
+                    diags.error(
+                        tr.span,
+                        "items.generics.builtins",
+                        format!("unsupported generic type `{gname}`"),
+                    );
+                    TypeId::ERROR
+                }
+            }
         }
     }
 }
@@ -4553,12 +5122,25 @@ fn eval_const_expr_inner<I: SymInterner>(
             if expected.is_some_and(|t| t.is_float()) {
                 Some((expected.unwrap(), ConstVal::Float(*v as f64)))
             } else {
-                let default_ty = if *v >= i32::MIN as i128 && *v <= i32::MAX as i128 {
+                let default_ty = if *v <= i32::MAX as u64 {
                     TypeId::I32
                 } else {
                     TypeId::I64
                 };
                 Some((expected.unwrap_or(default_ty), ConstVal::Int(*v as i64)))
+            }
+        }
+        ExprKind::IntWide(idx) => {
+            let v = ast.wide_ints[*idx as usize];
+            if expected.is_some_and(|t| t.is_float()) {
+                Some((expected.unwrap(), ConstVal::Float(v as f64)))
+            } else {
+                let default_ty = if v >= i32::MIN as i128 && v <= i32::MAX as i128 {
+                    TypeId::I32
+                } else {
+                    TypeId::I64
+                };
+                Some((expected.unwrap_or(default_ty), ConstVal::Int(v as i64)))
             }
         }
         ExprKind::Float(v) => Some((expected.unwrap_or(TypeId::F64), ConstVal::Float(*v))),
@@ -5667,22 +6249,6 @@ pub enum TableOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlockCursorOp {
-    Load,
-    Store,
-    StreamStore,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlockOp {
-    Fma,
-    Min,
-    Max,
-    Abs,
-    Sqrt,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum AtomicOp {
     Load,
     Store,
@@ -6081,14 +6647,6 @@ pub enum ColMaskOp {
     All,
     First,
     CollectIds,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum BlockMaskOp {
-    Any,
-    All,
-    None,
-    Select,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6579,27 +7137,32 @@ impl TypedBody {
         if (tid.0 as usize) < index.types.len() {
             index.is_scalar_ir(tid)
         } else {
-            matches!(
-                self.type_meta(index, tid).kind,
-                TypeKind::Handle(_)
-                    | TypeKind::RowId(_)
-                    | TypeKind::AsmVec(_)
-                    | TypeKind::Mask(_)
-                    | TypeKind::Table(_)
-                    | TypeKind::Map(..)
-                    | TypeKind::Task(_)
+            is_scalar_ir_extra_kind(&self.type_meta(index, tid).kind)
+        }
+    }
+}
+
+#[inline]
+pub fn is_scalar_ir_extra_kind(kind: &TypeKind) -> bool {
+    matches!(
+        kind,
+        TypeKind::Handle(_)
+            | TypeKind::RowId(_)
+            | TypeKind::AsmVec(_)
+            | TypeKind::Mask(_)
+            | TypeKind::Table(_)
+            | TypeKind::Map(..)
+            | TypeKind::Task(_)
             | TypeKind::Atomic(_)
             | TypeKind::RingTx(_)
             | TypeKind::RingRx(_)
             | TypeKind::TripleWriter(_)
             | TypeKind::TripleReader(_)
-                    | TypeKind::Ptr(_)
-                    | TypeKind::FnPtr(_)
-                    | TypeKind::GpuPtr { .. }
-                    | TypeKind::Region
-            )
-        }
-    }
+            | TypeKind::Ptr(_)
+            | TypeKind::FnPtr(_)
+            | TypeKind::GpuPtr { .. }
+            | TypeKind::Region
+    )
 }
 
 /// Reusable scratch buffers for Pass 1.5 body type/borrow/move checking.
@@ -6788,6 +7351,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
         borrows: &mut scratch.borrows,
         call_borrows: &mut scratch.call_borrows,
         call_borrow_indices: &mut scratch.call_borrow_indices,
+        saved_moves: &mut scratch.saved_moves,
         accesses: &mut scratch.accesses,
         track_accesses: false,
         has_non_copy,
@@ -6885,6 +7449,7 @@ struct BodyChecker<'a, I: SymInterner> {
     borrows: &'a mut Vec<ActiveBorrow>,
     call_borrows: &'a mut Vec<(LocalId, FieldPath, bool, Option<(u64, u64)>)>,
     call_borrow_indices: &'a mut Vec<usize>,
+    saved_moves: &'a mut Vec<MoveState>,
     accesses: &'a mut Vec<(LocalId, FieldPath, u64, u64)>,
     track_accesses: bool,
     has_non_copy: bool,
@@ -7695,21 +8260,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn is_pod_bytes_type(&self, tid: TypeId) -> bool {
-        if tid == TypeId::BOOL || tid.is_numeric() {
-            return true;
-        }
-        match &self.tmeta(tid).kind {
-            TypeKind::Enum(em) => !em.has_payload,
-            TypeKind::Flags(_) | TypeKind::GpuPtr { .. } | TypeKind::GpuSlice { .. } => true,
-            TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
-                self.is_pod_bytes_type(*underlying)
-            }
-            TypeKind::Array { elem, .. } => self.is_pod_bytes_type(*elem),
-            TypeKind::Struct(sm) => {
-                sm.drop_fn.is_none() && sm.fields.iter().all(|f| self.is_pod_bytes_type(f.ty))
-            }
-            _ => false,
-        }
+        is_pod_type(self.index, &self.out.extra_types, tid)
     }
 
     fn intern_local_type(
@@ -7719,16 +8270,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         align: u32,
         is_copy: bool,
     ) -> TypeId {
-        let base = self.index.types.len();
-        let tid = TypeId((base + self.out.extra_types.len()) as u32);
-        self.out.extra_types.push(TypeMeta {
-            name: SymId::INVALID,
-            size,
-            align,
-            is_copy,
-            kind,
-        });
-        tid
+        intern_local_type_into(self.index, self.out, kind, size, align, is_copy)
     }
 
     fn intern_local_option(&mut self, inner: TypeId) -> TypeId {
@@ -7740,6 +8282,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let size = align_up(align_up(1, align) + m.size, align);
         let is_copy = m.is_copy;
         self.intern_local_type(TypeKind::Option(inner), size, align, is_copy)
+    }
+
+    fn intern_local_ptr(&mut self, elem: TypeId) -> TypeId {
+        if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Ptr(elem)) {
+            return t;
+        }
+        self.intern_local_type(TypeKind::Ptr(elem), 8, 8, true)
     }
 
     fn intern_local_slice(&mut self, elem: TypeId, is_mut: bool) -> TypeId {
@@ -7775,17 +8324,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.intern_local_type(TypeKind::GpuSlice { elem, is_rw }, 16, 8, true)
     }
 
-    fn intern_local_gpu_buffer(&mut self, elem: TypeId) -> TypeId {
-        if let Some(&t) = self
-            .index
-            .composite_cache
-            .get(&CompositeKey::GpuBuffer(elem))
-        {
-            return t;
-        }
-        self.intern_local_type(TypeKind::GpuBuffer(elem), 32, 8, true)
-    }
-
     fn intern_local_fn_ptr(&mut self, meta: FnPtrMeta) -> TypeId {
         if let Some(&t) = self
             .index
@@ -7793,14 +8331,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             .get(&CompositeKey::FnPtr(meta.clone()))
         {
             return t;
-        }
-        let base = self.index.types.len();
-        for (i, m) in self.out.extra_types.iter().enumerate() {
-            if let TypeKind::FnPtr(existing) = &m.kind {
-                if *existing == meta {
-                    return TypeId((base + i) as u32);
-                }
-            }
         }
         self.intern_local_type(TypeKind::FnPtr(meta), 8, 8, true)
     }
@@ -8309,9 +8839,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 }
                 StmtKind::LoopCond { body: sub, .. }
-                | StmtKind::LoopFor { body: sub, .. }
                 | StmtKind::LoopInfinite { body: sub } => {
                     if self.ast_stmts_modify_sym(*sub, hi_sym, seq_sym) {
+                        return false;
+                    }
+                }
+                StmtKind::LoopFor(fl_idx) => {
+                    let sub = self.ast.for_loops[*fl_idx as usize].body;
+                    if self.ast_stmts_modify_sym(sub, hi_sym, seq_sym) {
                         return false;
                     }
                 }
@@ -8397,13 +8932,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 }
                 StmtKind::LoopCond { body: sub, .. }
-                | StmtKind::LoopFor { body: sub, .. }
                 | StmtKind::LoopInfinite { body: sub }
-                | StmtKind::ParLoop { body: sub, .. }
                 | StmtKind::Unsafe { body: sub }
                 | StmtKind::Parallel { body: sub }
                 | StmtKind::Profile { body: sub, .. } => {
                     if self.ast_stmts_modify_sym(*sub, hi_sym, seq_sym) {
+                        return true;
+                    }
+                }
+                StmtKind::LoopFor(fl_idx) => {
+                    let sub = self.ast.for_loops[*fl_idx as usize].body;
+                    if self.ast_stmts_modify_sym(sub, hi_sym, seq_sym) {
+                        return true;
+                    }
+                }
+                StmtKind::ParLoop(pl_idx) => {
+                    let sub = self.ast.par_loops[*pl_idx as usize].body;
+                    if self.ast_stmts_modify_sym(sub, hi_sym, seq_sym) {
                         return true;
                     }
                 }
@@ -8478,12 +9023,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.invalidate_bounds_in_stmts(body);
                 }
                 StmtKind::LoopCond { body: sub, .. }
-                | StmtKind::LoopFor { body: sub, .. }
                 | StmtKind::LoopInfinite { body: sub }
-                | StmtKind::ParLoop { body: sub, .. }
                 | StmtKind::Unsafe { body: sub }
                 | StmtKind::Parallel { body: sub }
                 | StmtKind::Profile { body: sub, .. } => {
+                    self.invalidate_bounds_in_stmts(sub);
+                }
+                StmtKind::LoopFor(fl_idx) => {
+                    let sub = self.ast.for_loops[fl_idx as usize].body;
+                    self.invalidate_bounds_in_stmts(sub);
+                }
+                StmtKind::ParLoop(pl_idx) => {
+                    let sub = self.ast.par_loops[pl_idx as usize].body;
                     self.invalidate_bounds_in_stmts(sub);
                 }
                 _ => {}
@@ -8568,439 +9119,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn resolve_local_type_ref_node(&mut self, tr: &TypeRef) -> TypeId {
-        match &tr.kind {
-            TypeRefKind::Named(sym) => {
-                let cur_file = self.sig.header_span.file;
-                self.index
-                    .resolve_type_in_file(cur_file, *sym)
-                    .unwrap_or_else(|| {
-                        self.diags
-                            .error(tr.span, "types.resolve", "unknown type annotation");
-                        TypeId::ERROR
-                    })
-            }
-            TypeRefKind::Qualified(pkg_sym, ty_sym) => {
-                let cur_file = self.sig.header_span.file;
-                self.index
-                    .resolve_qualified_type(cur_file, *pkg_sym, *ty_sym)
-                    .unwrap_or_else(|| {
-                        self.diags
-                            .error(tr.span, "types.resolve", "unknown qualified type annotation");
-                        TypeId::ERROR
-                    })
-            }
-            TypeRefKind::Slice(inner) => {
-                let elem = self.resolve_local_type_ref_node(inner);
-                self.intern_local_slice(elem, false)
-            }
-            TypeRefKind::MutSlice(inner) => {
-                let elem = self.resolve_local_type_ref_node(inner);
-                self.intern_local_slice(elem, true)
-            }
-            TypeRefKind::Array(inner, alen) => {
-                let elem = self.resolve_local_type_ref_node(inner);
-                if matches!(
-                    self.tmeta(elem).kind,
-                    TypeKind::Slice { .. } | TypeKind::View(_)
-                ) || ((elem.0 as usize) < self.index.types.len()
-                    && self.index.type_contains_slice(elem))
-                {
-                    self.diags.error(
-                        tr.span,
-                        "types.slice.scope",
-                        "lexically borrowed slice `[T]` cannot be stored in a fixed-size array",
-                    );
-                }
-                let len = self
-                    .index
-                    .resolve_array_len_with(*alen, tr.span, self.interner, self.diags);
-                self.intern_local_array(elem, len)
-            }
-            TypeRefKind::Tuple(elems) => {
-                let tids: Vec<TypeId> = elems
-                    .iter()
-                    .map(|e| self.resolve_local_type_ref_node(e))
-                    .collect();
-                let mut offset = 0u32;
-                let mut max_align = 1u32;
-                let mut is_copy = true;
-                for &t in &tids {
-                    let m = self.tmeta(t);
-                    max_align = max_align.max(m.align);
-                    offset = align_up(offset, m.align) + m.size;
-                    is_copy &= m.is_copy;
-                }
-                let size = align_up(offset, max_align);
-                self.intern_local_type(TypeKind::Tuple(tids), size, max_align, is_copy)
-            }
-            TypeRefKind::FnPtr {
-                params,
-                ret,
-                is_extern,
-            } => {
-                if *is_extern && self.index.profile == CompileProfile::Sandbox {
-                    self.diags.error(
-                        tr.span,
-                        "ffi.profiles",
-                        "`extern fn` types are forbidden in the `sandbox` profile",
-                    );
-                }
-                let mut resolved_params = Vec::with_capacity(params.len());
-                for (mode, pt) in params {
-                    let pty = self.resolve_local_type_ref_node(pt);
-                    if *is_extern
-                        && pty != TypeId::ERROR
-                        && !((pty.0 as usize) < self.index.types.len()
-                            && self.index.is_c_abi_compatible(pty))
-                        && !matches!(
-                            self.tmeta(pty).kind,
-                            TypeKind::FnPtr(ref fp) if fp.is_extern
-                        )
-                    {
-                        self.diags.error(
-                            pt.span,
-                            "ffi.extern.abi",
-                            "`extern fn` parameter must be C-ABI-compatible",
-                        );
-                    }
-                    resolved_params.push((*mode, pty));
-                }
-                let ret_ty = ret
-                    .as_ref()
-                    .map(|r| self.resolve_local_type_ref_node(r))
-                    .unwrap_or(TypeId::VOID);
-                if *is_extern
-                    && ret_ty != TypeId::ERROR
-                    && !((ret_ty.0 as usize) < self.index.types.len()
-                        && self.index.is_c_abi_compatible(ret_ty))
-                    && !matches!(
-                        self.tmeta(ret_ty).kind,
-                        TypeKind::FnPtr(ref fp) if fp.is_extern
-                    )
-                {
-                    self.diags.error(
-                        tr.span,
-                        "ffi.extern.abi",
-                        "`extern fn` return type must be C-ABI-compatible",
-                    );
-                }
-                self.intern_local_fn_ptr(FnPtrMeta {
-                    params: resolved_params,
-                    ret: ret_ty,
-                    is_extern: *is_extern,
-                })
-            }
-            TypeRefKind::ConstInt(_) => TypeId::ERROR,
-            TypeRefKind::Generic(name, args) => {
-                let gname = self.interner.resolve_sym(*name).to_string();
-                if gname == "Mask" && args.len() == 1 {
-                    let n = match &args[0].kind {
-                        TypeRefKind::ConstInt(k) => Some(*k),
-                        TypeRefKind::Named(sym) => {
-                            let cname = self.interner.resolve_sym(*sym);
-                            self.index.interner.lookup(cname).and_then(|ps| {
-                                match self.index.consts.get(&ps) {
-                                    Some((_, ConstVal::Int(k))) if *k > 0 => Some(*k as u32),
-                                    _ => None,
-                                }
-                            })
-                        }
-                        _ => None,
-                    };
-                    if let Some(lanes) = n.filter(|&k| (2..=64).contains(&k)) {
-                        return self.intern_local_mask(lanes as u8);
-                    }
-                    self.diags.error(
-                        tr.span,
-                        "types.simd.mask",
-                        "`Mask[N]` requires a constant lane count `N` in `2..=64`",
-                    );
-                    return TypeId::ERROR;
-                }
-                if gname == "Soa" && args.len() == 2 {
-                    let elem = self.resolve_local_type_ref_node(&args[0]);
-                    let n = match &args[1].kind {
-                        TypeRefKind::ConstInt(k) => Some(*k),
-                        TypeRefKind::Named(sym) => {
-                            let cname = self.interner.resolve_sym(*sym);
-                            self.index.interner.lookup(cname).and_then(|ps| {
-                                match self.index.consts.get(&ps) {
-                                    Some((_, ConstVal::Int(k))) if *k > 0 => Some(*k as u32),
-                                    _ => None,
-                                }
-                            })
-                        }
-                        _ => None,
-                    };
-                    let Some(lanes) = n.filter(|&k| k >= 2 && k.is_power_of_two() && k <= 64) else {
-                        self.diags.error(
-                            tr.span,
-                            "types.simd.soa",
-                            "`Soa[T, N]` requires a power-of-two lane count `N` in `2..=64`",
-                        );
-                        return TypeId::ERROR;
-                    };
-                    let mut total_sz = 0u32;
-                    let elem_meta = self.tmeta(elem);
-                    let valid_struct = elem_meta.is_copy
-                        && match &elem_meta.kind {
-                            TypeKind::Struct(sm)
-                                if sm.drop_fn.is_none()
-                                    && (2..=4).contains(&sm.fields.len())
-                                    && sm.fields.iter().all(|f| f.ty.is_numeric())
-                                    && sm.fields.iter().all(|f| f.ty == sm.fields[0].ty) =>
-                            {
-                                let fsz = self.tmeta(sm.fields[0].ty).size;
-                                if lanes * fsz <= 64 {
-                                    total_sz = (sm.fields.len() as u32) * lanes * fsz;
-                                }
-                                total_sz > 0
-                            }
-                            _ => false,
-                        };
-                    if elem != TypeId::ERROR && !valid_struct {
-                        self.diags.error(
-                            tr.span,
-                            "types.simd.soa",
-                            "`Soa[T, N]` requires a POD struct `T` with 2..=4 homogeneous numeric scalar fields (each channel <= 64 bytes)",
-                        );
-                        return TypeId::ERROR;
-                    }
-                    if let Some(&t) = self
-                        .index
-                        .composite_cache
-                        .get(&CompositeKey::Soa(elem, lanes as u8))
-                    {
-                        return t;
-                    }
-                    return self.intern_local_type(
-                        TypeKind::Soa {
-                            elem,
-                            len: lanes as u8,
-                        },
-                        total_sz.max(1),
-                        16,
-                        true,
-                    );
-                }
-                let arg_tids: Vec<TypeId> = args
-                    .iter()
-                    .map(|a| self.resolve_local_type_ref_node(a))
-                    .collect();
-                match gname.as_str() {
-                    "Vec" if arg_tids.len() == 1 => {
-                        if let Some(&t) = self
-                            .index
-                            .composite_cache
-                            .get(&CompositeKey::Vec(arg_tids[0]))
-                        {
-                            return t;
-                        }
-                        self.intern_local_type(TypeKind::Vec(arg_tids[0]), 24, 8, false)
-                    }
-                    "Map" if arg_tids.len() == 2 => {
-                        if let Some(&t) = self
-                            .index
-                            .composite_cache
-                            .get(&CompositeKey::Map(arg_tids[0], arg_tids[1]))
-                        {
-                            return t;
-                        }
-                        if (arg_tids[0] != TypeId::ERROR
-                            && arg_tids[0] != TypeId::STRING
-                            && !self.tmeta(arg_tids[0]).is_copy)
-                            || (arg_tids[1] != TypeId::ERROR
-                                && arg_tids[1] != TypeId::STRING
-                                && !self.tmeta(arg_tids[1]).is_copy)
-                        {
-                            self.diags.error(
-                                tr.span,
-                                "mem.own.affine",
-                                "`Map[K, V]` requires `Copy` or `String` key and value types",
-                            );
-                        }
-                        self.intern_local_type(TypeKind::Map(arg_tids[0], arg_tids[1]), 8, 8, false)
-                    }
-                    "Table" if arg_tids.len() == 1 => {
-                        let row_ty = arg_tids[0];
-                        if let Some(&t) =
-                            self.index.composite_cache.get(&CompositeKey::Table(row_ty))
-                        {
-                            return t;
-                        }
-                        if !self.tmeta(row_ty).is_copy {
-                            self.diags.error(
-                                tr.span,
-                                "data.table.pod",
-                                "`Table[T]` element type `T` must be POD with no `@drop` destructor",
-                            );
-                        }
-                        let mut cols = Vec::new();
-                        self.index
-                            .flatten_table_columns(row_ty, 0, &mut Vec::new(), &mut cols);
-                        if cols.len() > 64 {
-                            self.diags.error(
-                                tr.span,
-                                "data.table.col-limit",
-                                format!(
-                                    "`Table[T]` has {} flattened columns (maximum is 64)",
-                                    cols.len()
-                                ),
-                            );
-                        }
-                        self.intern_local_type(
-                            TypeKind::Table(TableMeta { row_ty, cols }),
-                            8,
-                            8,
-                            false,
-                        )
-                    }
-                    "Option" if arg_tids.len() == 1 => self.intern_local_option(arg_tids[0]),
-                    "Result" if arg_tids.len() == 2 => {
-                        if let Some(&t) = self
-                            .index
-                            .composite_cache
-                            .get(&CompositeKey::Result(arg_tids[0], arg_tids[1]))
-                        {
-                            return t;
-                        }
-                        let om = self.tmeta(arg_tids[0]);
-                        let em = self.tmeta(arg_tids[1]);
-                        let align = om.align.max(em.align).max(1);
-                        let payload = om.size.max(em.size);
-                        let size = align_up(align_up(1, align) + payload, align);
-                        let is_copy = om.is_copy && em.is_copy;
-                        self.intern_local_type(
-                            TypeKind::Result(arg_tids[0], arg_tids[1]),
-                            size,
-                            align,
-                            is_copy,
-                        )
-                    }
-                    "Handle" if arg_tids.len() == 1 => self.intern_local_handle(arg_tids[0]),
-                    "Task" if arg_tids.len() == 1 => {
-                        self.intern_local_type(TypeKind::Task(arg_tids[0]), 8, 8, false)
-                    }
-                    "Atomic" if arg_tids.len() == 1 => {
-                        let elem = arg_tids[0];
-                        if elem != TypeId::ERROR
-                            && !matches!(
-                                elem,
-                                TypeId::I32
-                                    | TypeId::I64
-                                    | TypeId::U32
-                                    | TypeId::U64
-                                    | TypeId::F32
-                                    | TypeId::F64
-                                    | TypeId::BOOL
-                            )
-                        {
-                            self.diags.error(
-                                tr.span,
-                                "conc.atomic.type",
-                                "`Atomic[T]` only supports `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, and `bool`",
-                            );
-                        }
-                        self.intern_local_type(TypeKind::Atomic(elem), 8, 8, false)
-                    }
-                    "RingTx" if arg_tids.len() == 1 => {
-                        self.intern_local_type(TypeKind::RingTx(arg_tids[0]), 8, 8, false)
-                    }
-                    "RingRx" if arg_tids.len() == 1 => {
-                        self.intern_local_type(TypeKind::RingRx(arg_tids[0]), 8, 8, false)
-                    }
-                    "RingBuffer" if arg_tids.len() == 1 => {
-                        let elem = arg_tids[0];
-                        if elem != TypeId::ERROR && !self.tmeta(elem).is_copy {
-                            let es = self.fmt_ty(elem);
-                            self.diags.error(
-                                tr.span,
-                                "conc.ring.copy",
-                                format!("`RingBuffer[{es}]` requires a `Copy` element type; use `TripleBuffer[Vec[{es}]]` or recyclable `Task` for owned types"),
-                            );
-                        }
-                        let tx = self.intern_local_type(TypeKind::RingTx(elem), 8, 8, false);
-                        let rx = self.intern_local_type(TypeKind::RingRx(elem), 8, 8, false);
-                        self.intern_local_type(TypeKind::Tuple(vec![tx, rx]), 16, 8, false)
-                    }
-                    "TripleWriter" if arg_tids.len() == 1 => {
-                        self.intern_local_type(TypeKind::TripleWriter(arg_tids[0]), 8, 8, false)
-                    }
-                    "TripleReader" if arg_tids.len() == 1 => {
-                        self.intern_local_type(TypeKind::TripleReader(arg_tids[0]), 8, 8, false)
-                    }
-                    "TripleBuffer" if arg_tids.len() == 1 => {
-                        let c = arg_tids[0];
-                        if c != TypeId::ERROR
-                            && !matches!(self.tmeta(c).kind, TypeKind::Vec(_) | TypeKind::Table(_))
-                        {
-                            let cs = self.fmt_ty(c);
-                            self.diags.error(
-                                tr.span,
-                                "conc.triple.type",
-                                format!("`TripleBuffer[{cs}]` only supports `Vec[T]` or `Table[T]`"),
-                            );
-                        }
-                        let w = self.intern_local_type(TypeKind::TripleWriter(c), 8, 8, false);
-                        let r = self.intern_local_type(TypeKind::TripleReader(c), 8, 8, false);
-                        self.intern_local_type(TypeKind::Tuple(vec![w, r]), 16, 8, false)
-                    }
-                    "Ptr" if arg_tids.len() == 1 => {
-                        if self.index.profile == CompileProfile::Sandbox
-                            && !self.index.is_std_file(tr.span.file)
-                        {
-                            self.diags.error(
-                                tr.span,
-                                "ffi.profiles",
-                                "`Ptr[T]` is forbidden in the `sandbox` profile",
-                            );
-                        }
-                        self.intern_local_type(TypeKind::Ptr(arg_tids[0]), 8, 8, true)
-                    }
-                    "Gpu" | "GpuRw" if arg_tids.len() == 1 => {
-                        let elem = arg_tids[0];
-                        if elem != TypeId::ERROR && !self.is_pod_bytes_type(elem) {
-                            self.diags.error(
-                                tr.span,
-                                "gpu.types.ptrs",
-                                format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
-                            );
-                        }
-                        self.intern_local_gpu_ptr(elem, gname == "GpuRw")
-                    }
-                    "GpuSlice" | "GpuSliceRw" if arg_tids.len() == 1 => {
-                        let elem = arg_tids[0];
-                        if elem != TypeId::ERROR && !self.is_pod_bytes_type(elem) {
-                            self.diags.error(
-                                tr.span,
-                                "gpu.types.ptrs",
-                                format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
-                            );
-                        }
-                        self.intern_local_gpu_slice(elem, gname == "GpuSliceRw")
-                    }
-                    "GpuBuffer" if arg_tids.len() == 1 => {
-                        let elem = arg_tids[0];
-                        if elem != TypeId::ERROR && !self.is_pod_bytes_type(elem) {
-                            self.diags.error(
-                                tr.span,
-                                "gpu.types.ptrs",
-                                "`GpuBuffer[T]` requires a POD element type without CPU pointers or heap containers",
-                            );
-                        }
-                        self.intern_local_gpu_buffer(elem)
-                    }
-                    _ => {
-                        self.diags.error(
-                            tr.span,
-                            "items.generics.builtins",
-                            format!("unsupported generic type `{gname}`"),
-                        );
-                        TypeId::ERROR
-                    }
-                }
-            }
-        }
+        let mut sink = TypeSink::Local {
+            index: self.index,
+            interner: self.interner,
+            out: self.out,
+        };
+        resolve_type_ref_shared(&mut sink, self.sig.header_span.file, tr, self.diags)
     }
 
     fn check_block(&mut self, stmts: IdRange, expected_tail: Option<TypeId>) -> TypeId {
@@ -9049,13 +9173,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.check_collect_uses_expr(cond, collects);
                     self.check_collect_uses_stmts(body, collects);
                 }
-                StmtKind::LoopFor { iter, filter, body, .. }
-                | StmtKind::ParLoop { iter, filter, body, .. } => {
-                    self.check_collect_uses_expr(iter, collects);
-                    if let Some(f) = filter {
+                StmtKind::LoopFor(fl_idx) => {
+                    let fl = self.ast.for_loops[fl_idx as usize];
+                    self.check_collect_uses_expr(fl.iter, collects);
+                    if let Some(f) = fl.filter {
                         self.check_collect_uses_expr(f, collects);
                     }
-                    self.check_collect_uses_stmts(body, collects);
+                    self.check_collect_uses_stmts(fl.body, collects);
+                }
+                StmtKind::ParLoop(pl_idx) => {
+                    let pl = self.ast.par_loops[pl_idx as usize];
+                    self.check_collect_uses_expr(pl.iter, collects);
+                    if let Some(f) = pl.filter {
+                        self.check_collect_uses_expr(f, collects);
+                    }
+                    self.check_collect_uses_stmts(pl.body, collects);
                 }
                 StmtKind::With { expr, body, .. } => {
                     self.check_collect_uses_expr(expr, collects);
@@ -9248,12 +9380,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 StmtKind::LoopInfinite { body }
                 | StmtKind::LoopCond { body, .. }
-                | StmtKind::LoopFor { body, .. }
-                | StmtKind::ParLoop { body, .. }
                 | StmtKind::With { body, .. }
                 | StmtKind::Unsafe { body }
                 | StmtKind::Parallel { body }
                 | StmtKind::Profile { body, .. } => {
+                    self.check_par_loop_mutations(body, outer_local_limit, red_ops, collect_locals);
+                }
+                StmtKind::LoopFor(fl_idx) => {
+                    let body = self.ast.for_loops[fl_idx as usize].body;
+                    self.check_par_loop_mutations(body, outer_local_limit, red_ops, collect_locals);
+                }
+                StmtKind::ParLoop(pl_idx) => {
+                    let body = self.ast.par_loops[pl_idx as usize].body;
                     self.check_par_loop_mutations(body, outer_local_limit, red_ops, collect_locals);
                 }
                 _ => {}
@@ -9572,7 +9710,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 Some(l) if l.0 > var_lid.0 => 2,
                 _ => 0,
             },
-            ExprKind::Int(_) | ExprKind::Float(_) | ExprKind::Bool(_) | ExprKind::Byte(_) => 0,
+            ExprKind::Int(_)
+            | ExprKind::IntWide(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Byte(_) => 0,
             ExprKind::Paren(inner) => self.classify_simd_affine_iv(inner, var_lid),
             ExprKind::Binary(BinOp::Add | BinOp::WrappingAdd, l, r) => {
                 match (
@@ -9610,6 +9752,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         };
         match self.ast.expr(eid).kind {
             ExprKind::Int(_)
+            | ExprKind::IntWide(_)
             | ExprKind::Float(_)
             | ExprKind::Bool(_)
             | ExprKind::Byte(_)
@@ -10282,7 +10425,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.has_non_copy = true;
                 }
                 // Binding a `view` over a `Table` locks only the projected columns for the lexical scope of the view.
-                if let TypeKind::View(vm) = self.tmeta(final_ty).kind.clone() {
+                if (final_ty.0 as usize) < self.index.types.len()
+                    && let TypeKind::View(vm) = &self.index.types[final_ty.0 as usize].kind
+                {
                     let view_mut = vm.has_mut();
                     let init_ty = self.out.expr_types[init.0 as usize];
                     if matches!(self.tmeta(init_ty).kind, TypeKind::Table(_)) {
@@ -10502,15 +10647,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::VOID
             }
             StmtKind::MultiAssign { targets, values } => {
-                let tlist: Vec<MultiTarget> = self.ast.multi_targets[targets.as_usize()].to_vec();
-                let vlist: Vec<ExprId> = self.ast.expr_ids[values.as_usize()].to_vec();
+                let tlist = &self.ast.multi_targets[targets.as_usize()];
+                let vlist = &self.ast.expr_ids[values.as_usize()];
                 let rhs_borrow_mark = self.borrows.len();
-                let mut rhs_types = Vec::new();
+                let mut rhs_buf = [TypeId::ERROR; 16];
+                let mut rhs_len = 0usize;
+                let mut rhs_spill: Vec<TypeId> = Vec::new();
                 if vlist.len() == 1 && tlist.len() > 1 {
                     let vt = self.check_expr(vlist[0], None);
                     self.consume_expr(vlist[0]);
                     if let TypeKind::Tuple(elems) = &self.tmeta(vt).kind {
-                        rhs_types.extend_from_slice(elems);
+                        if elems.len() <= rhs_buf.len() {
+                            rhs_len = elems.len();
+                            rhs_buf[..rhs_len].copy_from_slice(elems);
+                        } else {
+                            rhs_spill.extend_from_slice(elems);
+                            rhs_len = elems.len();
+                        }
                     } else {
                         self.diags.error(
                             span,
@@ -10532,10 +10685,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 None
                             }
                         });
-                        rhs_types.push(self.check_expr(ve, expected));
+                        let ety = self.check_expr(ve, expected);
                         self.consume_expr(ve);
+                        if !rhs_spill.is_empty() {
+                            rhs_spill.push(ety);
+                        } else if rhs_len < rhs_buf.len() {
+                            rhs_buf[rhs_len] = ety;
+                        } else {
+                            rhs_spill.extend_from_slice(&rhs_buf);
+                            rhs_spill.push(ety);
+                        }
+                        rhs_len += 1;
                     }
                 }
+                let rhs_types: &[TypeId] = if !rhs_spill.is_empty() {
+                    &rhs_spill
+                } else {
+                    &rhs_buf[..rhs_len]
+                };
                 if !rhs_types.is_empty() && rhs_types.len() != tlist.len() {
                     self.diags.error(
                         span,
@@ -11033,15 +11200,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.scope_depth -= 1;
                 TypeId::VOID
             }
-            StmtKind::LoopFor {
-                is_simd,
-                var,
-                extra_vars,
-                iter,
-                filter,
-                body,
-                ..
-            } => {
+            StmtKind::LoopFor(fl_idx) => {
+                let ForLoopData {
+                    is_simd,
+                    var,
+                    extra_vars,
+                    iter,
+                    filter,
+                    body,
+                    ..
+                } = &self.ast.for_loops[*fl_idx as usize];
                 if self.simd_loop_depth > 0 {
                     self.diags.error(
                         span,
@@ -11117,15 +11285,25 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else if is_str_chars || is_mask_indices {
                     TypeId::U32
                 } else {
-                    match self.tmeta(iter_ty).kind.clone() {
+                    let iter_kind = match self.tmeta(iter_ty).kind {
                         TypeKind::Slice { elem, .. }
                         | TypeKind::Array { elem, .. }
-                        | TypeKind::Vec(elem) => elem,
+                        | TypeKind::Vec(elem) => Some((Some(elem), None)),
                         TypeKind::ColMask { owner_ty, is_view } => {
+                            Some((None, Some((owner_ty, is_view))))
+                        }
+                        _ => None,
+                    };
+                    match iter_kind {
+                        Some((Some(elem), None)) => elem,
+                        Some((None, Some((owner_ty, is_view)))) => {
                             if !is_view {
-                                if let TypeKind::Table(tm) = &self.tmeta(owner_ty).kind {
-                                    let row_ty = tm.row_ty;
-                                    self.intern_local_row_id(row_ty)
+                                let row_ty = match &self.tmeta(owner_ty).kind {
+                                    TypeKind::Table(tm) => Some(tm.row_ty),
+                                    _ => None,
+                                };
+                                if let Some(rt) = row_ty {
+                                    self.intern_local_row_id(rt)
                                 } else {
                                     TypeId::U64
                                 }
@@ -11149,42 +11327,63 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 };
                 self.scope_depth += 1;
                 let mark = self.scopes.len();
-                let extra_slice: Vec<SymId> = self.ast.loop_vars
-                    [extra_vars.start as usize..(extra_vars.start + extra_vars.len) as usize]
-                    .to_vec();
-                let (first_var_ty, extra_var_tys): (TypeId, Vec<TypeId>) =
-                    if !extra_slice.is_empty() {
-                        let expected_arity = 1 + extra_slice.len();
-                        match self.tmeta(elem_ty).kind.clone() {
-                            TypeKind::Tuple(elems) if elems.len() == expected_arity => {
-                                (elems[0], elems[1..].to_vec())
+                let extra_slice = &self.ast.loop_vars
+                    [extra_vars.start as usize..(extra_vars.start + extra_vars.len) as usize];
+                let mut extra_buf = [TypeId::ERROR; 16];
+                let mut extra_spill: Vec<TypeId> = Vec::new();
+                let first_var_ty = if !extra_slice.is_empty() {
+                    let expected_arity = 1 + extra_slice.len();
+                    let tuple_status = match &self.tmeta(elem_ty).kind {
+                        TypeKind::Tuple(elems) if elems.len() == expected_arity => {
+                            let first = elems[0];
+                            if extra_slice.len() <= extra_buf.len() {
+                                extra_buf[..extra_slice.len()].copy_from_slice(&elems[1..]);
+                            } else {
+                                extra_spill.extend_from_slice(&elems[1..]);
                             }
-                            TypeKind::Tuple(elems) => {
-                                self.diags.error(
-                                    span,
-                                    "stmt.loop.unified",
-                                    format!(
-                                        "loop destructuring binds {expected_arity} variables, but element tuple has {} elements",
-                                        elems.len()
-                                    ),
-                                );
-                                (TypeId::ERROR, vec![TypeId::ERROR; extra_slice.len()])
-                            }
-                            _ => {
-                                let es = self.fmt_ty(elem_ty);
-                                self.diags.error(
-                                    span,
-                                    "stmt.loop.unified",
-                                    format!(
-                                        "cannot destructure {expected_arity} loop variables from non-tuple element type `{es}`"
-                                    ),
-                                );
-                                (TypeId::ERROR, vec![TypeId::ERROR; extra_slice.len()])
-                            }
+                            Ok(first)
                         }
-                    } else {
-                        (elem_ty, Vec::new())
+                        TypeKind::Tuple(elems) => Err(Some(elems.len())),
+                        _ => Err(None),
                     };
+                    match tuple_status {
+                        Ok(first) => first,
+                        Err(Some(actual_len)) => {
+                            self.diags.error(
+                                span,
+                                "stmt.loop.unified",
+                                format!(
+                                    "loop destructuring binds {expected_arity} variables, but element tuple has {actual_len} elements"
+                                ),
+                            );
+                            if extra_slice.len() > extra_buf.len() {
+                                extra_spill.resize(extra_slice.len(), TypeId::ERROR);
+                            }
+                            TypeId::ERROR
+                        }
+                        Err(None) => {
+                            let es = self.fmt_ty(elem_ty);
+                            self.diags.error(
+                                span,
+                                "stmt.loop.unified",
+                                format!(
+                                    "cannot destructure {expected_arity} loop variables from non-tuple element type `{es}`"
+                                ),
+                            );
+                            if extra_slice.len() > extra_buf.len() {
+                                extra_spill.resize(extra_slice.len(), TypeId::ERROR);
+                            }
+                            TypeId::ERROR
+                        }
+                    }
+                } else {
+                    elem_ty
+                };
+                let extra_var_tys: &[TypeId] = if !extra_spill.is_empty() {
+                    &extra_spill
+                } else {
+                    &extra_buf[..extra_slice.len()]
+                };
                 if !self.tmeta(first_var_ty).is_copy {
                     self.has_non_copy = true;
                 }
@@ -11218,7 +11417,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if self.interner.resolve_sym(*var) != "_" {
                     self.scopes.push((*var, lid));
                 }
-                for (v_extra, v_ty) in extra_slice.into_iter().zip(extra_var_tys.into_iter()) {
+                for (&v_extra, &v_ty) in extra_slice.iter().zip(extra_var_tys.iter()) {
                     let lid_extra = LocalId(self.out.locals.len() as u32);
                     self.out.locals.push(LocalInfo {
                         name: v_extra,
@@ -11345,17 +11544,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_parallel_hazards(*body);
                 TypeId::VOID
             }
-            StmtKind::ParLoop {
-                is_simd,
-                index_var,
-                var_mut,
-                var,
-                iter,
-                filter,
-                reductions,
-                body,
-                ..
-            } => {
+            StmtKind::ParLoop(pl_idx) => {
+                let ParLoopData {
+                    is_simd,
+                    index_var,
+                    var_mut,
+                    var,
+                    iter,
+                    filter,
+                    reductions,
+                    body,
+                    ..
+                } = &self.ast.par_loops[*pl_idx as usize];
                 if self.simd_loop_depth > 0 {
                     self.diags.error(
                         span,
@@ -12249,7 +12449,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Int(val) => match expected {
                 Some(t) if t.is_numeric() => t,
                 _ => {
-                    if *val >= i32::MIN as i128 && *val <= i32::MAX as i128 {
+                    if *val <= i32::MAX as u64 {
+                        TypeId::I32
+                    } else {
+                        TypeId::I64
+                    }
+                }
+            },
+            ExprKind::IntWide(idx) => match expected {
+                Some(t) if t.is_numeric() => t,
+                _ => {
+                    let val = self.ast.wide_ints[*idx as usize];
+                    if val >= i32::MIN as i128 && val <= i32::MAX as i128 {
                         TypeId::I32
                     } else {
                         TypeId::I64
@@ -12356,7 +12567,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             ExprKind::Binary(BinOp::Range, l, r) => {
-                if matches!(self.ast.expr(*l).kind, ExprKind::Int(_)) {
+                if matches!(self.ast.expr(*l).kind, ExprKind::Int(_) | ExprKind::IntWide(_)) {
                     let rt = self.check_expr(*r, None);
                     if rt.is_int() {
                         self.check_expr(*l, Some(rt));
@@ -12486,52 +12697,54 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let exp = if i == 0 { atomic_elem } else { None };
                     arg_tys.push(self.check_expr(a.expr, exp));
                 }
-                if let TypeKind::Tuple(ref elems) = self.tmeta(tid).kind.clone() {
-                    if elems.len() == 2 {
-                        if let TypeKind::RingTx(elem_ty) = self.tmeta(elems[0]).kind {
-                            if alen != 1 {
-                                self.diags.error(
-                                    span,
-                                    "conc.ring.init",
-                                    "`RingBuffer[T](cap: N)` expects exactly 1 capacity argument",
-                                );
-                            } else if arg_tys[0] != TypeId::ERROR && !arg_tys[0].is_int() {
-                                let gs = self.fmt_ty(arg_tys[0]);
-                                self.diags.error(
-                                    self.ast.call_args[astart].span,
-                                    "conc.ring.init",
-                                    format!("`RingBuffer` capacity must be an integer, got `{gs}`"),
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::RingBufferInit {
-                                elem_ty,
-                                tuple_ty: tid,
-                            };
-                            self.out.expr_types[eid.0 as usize] = tid;
-                            return tid;
+                let first_tuple_elem = match &self.tmeta(tid).kind {
+                    TypeKind::Tuple(elems) if elems.len() == 2 => Some(elems[0]),
+                    _ => None,
+                };
+                if let Some(elem0) = first_tuple_elem {
+                    if let TypeKind::RingTx(elem_ty) = self.tmeta(elem0).kind {
+                        if alen != 1 {
+                            self.diags.error(
+                                span,
+                                "conc.ring.init",
+                                "`RingBuffer[T](cap: N)` expects exactly 1 capacity argument",
+                            );
+                        } else if arg_tys[0] != TypeId::ERROR && !arg_tys[0].is_int() {
+                            let gs = self.fmt_ty(arg_tys[0]);
+                            self.diags.error(
+                                self.ast.call_args[astart].span,
+                                "conc.ring.init",
+                                format!("`RingBuffer` capacity must be an integer, got `{gs}`"),
+                            );
                         }
-                        if let TypeKind::TripleWriter(container_ty) = self.tmeta(elems[0]).kind {
-                            if alen > 1 {
-                                self.diags.error(
-                                    span,
-                                    "conc.triple.init",
-                                    "`TripleBuffer[C]()` takes 0 arguments (or 1 optional initial capacity for `Table[T]`)",
-                                );
-                            } else if alen == 1 && arg_tys[0] != TypeId::ERROR && !arg_tys[0].is_int() {
-                                let gs = self.fmt_ty(arg_tys[0]);
-                                self.diags.error(
-                                    self.ast.call_args[astart].span,
-                                    "conc.triple.init",
-                                    format!("`TripleBuffer` capacity must be an integer, got `{gs}`"),
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TripleBufferInit {
-                                container_ty,
-                                tuple_ty: tid,
-                            };
-                            self.out.expr_types[eid.0 as usize] = tid;
-                            return tid;
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::RingBufferInit {
+                            elem_ty,
+                            tuple_ty: tid,
+                        };
+                        self.out.expr_types[eid.0 as usize] = tid;
+                        return tid;
+                    }
+                    if let TypeKind::TripleWriter(container_ty) = self.tmeta(elem0).kind {
+                        if alen > 1 {
+                            self.diags.error(
+                                span,
+                                "conc.triple.init",
+                                "`TripleBuffer[C]()` takes 0 arguments (or 1 optional initial capacity for `Table[T]`)",
+                            );
+                        } else if alen == 1 && arg_tys[0] != TypeId::ERROR && !arg_tys[0].is_int() {
+                            let gs = self.fmt_ty(arg_tys[0]);
+                            self.diags.error(
+                                self.ast.call_args[astart].span,
+                                "conc.triple.init",
+                                format!("`TripleBuffer` capacity must be an integer, got `{gs}`"),
+                            );
                         }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::TripleBufferInit {
+                            container_ty,
+                            tuple_ty: tid,
+                        };
+                        self.out.expr_types[eid.0 as usize] = tid;
+                        return tid;
                     }
                 }
                 if let TypeKind::Atomic(elem) = self.tmeta(tid).kind {
@@ -12557,7 +12770,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                 }
-                if let TypeKind::GpuBuffer(elem) = self.tmeta(tid).kind.clone() {
+                let gpu_buf_elem = match self.tmeta(tid).kind {
+                    TypeKind::GpuBuffer(elem) => Some(elem),
+                    _ => None,
+                };
+                if let Some(elem) = gpu_buf_elem {
                     if alen != 2 {
                         self.diags.error(
                             span,
@@ -12727,7 +12944,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                     _ => {
-                        if let TypeKind::Table(tm) = self.tmeta(bty).kind.clone() {
+                        let tbl_row_ty = match &self.tmeta(bty).kind {
+                            TypeKind::Table(tm) => Some(tm.row_ty),
+                            _ => None,
+                        };
+                        if let Some(row_ty) = tbl_row_ty {
                             let it = self.check_expr(*idx, None);
                             if it.is_int() {
                                 // `data.table.access`: bare `t[i]` with integer index is disallowed!
@@ -12739,7 +12960,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 TypeId::ERROR
                             } else {
                                 if it != TypeId::ERROR
-                                    && !matches!(self.tmeta(it).kind, TypeKind::Handle(r) if r == tm.row_ty)
+                                    && !matches!(self.tmeta(it).kind, TypeKind::Handle(r) if r == row_ty)
                                 {
                                     self.diags.error(
                                         span,
@@ -12754,7 +12975,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         "handle lookup `t[h]` is forbidden inside `simd loop`",
                                     );
                                 }
-                                self.intern_local_option(tm.row_ty)
+                                self.intern_local_option(row_ty)
                             }
                         } else if let TypeKind::Map(key_ty, val_ty) = self.tmeta(bty).kind {
                             let expected_key = if key_ty == TypeId::STRING {
@@ -12897,6 +13118,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let inner_expected = match self.ast.expr(*inner).kind {
                     ExprKind::Int(v) if dst_ty.is_int() => {
                         let fits = match dst_ty {
+                            TypeId::I8 => v <= i8::MAX as u64,
+                            TypeId::U8 => v <= u8::MAX as u64,
+                            TypeId::I16 => v <= i16::MAX as u64,
+                            TypeId::U16 => v <= u16::MAX as u64,
+                            TypeId::I32 => v <= i32::MAX as u64,
+                            TypeId::U32 => v <= u32::MAX as u64,
+                            TypeId::I64 => v <= i64::MAX as u64,
+                            TypeId::U64 => true,
+                            _ => false,
+                        };
+                        fits.then_some(dst_ty)
+                    }
+                    ExprKind::IntWide(idx) if dst_ty.is_int() => {
+                        let v = self.ast.wide_ints[idx as usize];
+                        let fits = match dst_ty {
                             TypeId::I8 => (i8::MIN as i128..=i8::MAX as i128).contains(&v),
                             TypeId::U8 => (0..=u8::MAX as i128).contains(&v),
                             TypeId::I16 => (i16::MIN as i128..=i16::MAX as i128).contains(&v),
@@ -13023,21 +13259,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 };
                 let ft = if self.has_non_copy {
-                    let saved_moves = self.move_states.clone();
+                    let mark = self.saved_moves.len();
+                    let n = self.move_states.len();
+                    self.saved_moves.extend_from_slice(self.move_states);
                     let ft = self.check_block(*stmts, Some(ok_ty));
                     if ft != TypeId::NEVER {
                         self.consume_block_tail(*stmts);
-                        for i in 0..saved_moves.len().min(self.move_states.len()) {
-                            if saved_moves[i] != self.move_states[i] {
+                        for i in 0..n {
+                            if self.saved_moves[mark + i] != self.move_states[i] {
                                 self.move_states[i] = MoveState::MaybeMoved;
                                 self.out.locals[i].needs_drop_flag = true;
                             }
                         }
                     } else {
-                        for (i, st) in saved_moves.into_iter().enumerate() {
-                            self.move_states[i] = st;
-                        }
+                        self.move_states[..n]
+                            .copy_from_slice(&self.saved_moves[mark..mark + n]);
                     }
+                    self.saved_moves.truncate(mark);
                     ft
                 } else {
                     self.check_block(*stmts, Some(ok_ty))
@@ -13366,9 +13604,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
     fn is_untyped_int_lit(&self, eid: ExprId) -> bool {
         match self.ast.expr(eid).kind {
-            ExprKind::Int(_) => true,
+            ExprKind::Int(_) | ExprKind::IntWide(_) => true,
             ExprKind::Unary(UnOp::Neg, inner) => {
-                matches!(self.ast.expr(inner).kind, ExprKind::Int(_))
+                matches!(self.ast.expr(inner).kind, ExprKind::Int(_) | ExprKind::IntWide(_))
             }
             _ => false,
         }
@@ -13389,14 +13627,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let mark = self.scopes.len();
                 self.check_cond_expr(lhs);
                 if self.has_non_copy {
-                    let saved = self.move_states.clone();
+                    let smark = self.saved_moves.len();
+                    let n = self.move_states.len();
+                    self.saved_moves.extend_from_slice(self.move_states);
                     self.check_expr(rhs, Some(TypeId::BOOL));
-                    for i in 0..saved.len().min(self.move_states.len()) {
-                        if saved[i] != self.move_states[i] {
+                    for i in 0..n {
+                        if self.saved_moves[smark + i] != self.move_states[i] {
                             self.move_states[i] = MoveState::MaybeMoved;
                             self.out.locals[i].needs_drop_flag = true;
                         }
                     }
+                    self.saved_moves.truncate(smark);
                 } else {
                     self.check_expr(rhs, Some(TypeId::BOOL));
                 }
@@ -13407,14 +13648,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             BinOp::Or => {
                 self.check_expr(lhs, Some(TypeId::BOOL));
                 if self.has_non_copy {
-                    let saved = self.move_states.clone();
+                    let smark = self.saved_moves.len();
+                    let n = self.move_states.len();
+                    self.saved_moves.extend_from_slice(self.move_states);
                     self.check_expr(rhs, Some(TypeId::BOOL));
-                    for i in 0..saved.len().min(self.move_states.len()) {
-                        if saved[i] != self.move_states[i] {
+                    for i in 0..n {
+                        if self.saved_moves[smark + i] != self.move_states[i] {
                             self.move_states[i] = MoveState::MaybeMoved;
                             self.out.locals[i].needs_drop_flag = true;
                         }
                     }
+                    self.saved_moves.truncate(smark);
                 } else {
                     self.check_expr(rhs, Some(TypeId::BOOL));
                 }
@@ -13507,7 +13751,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         && rt_eff != lane
                         && matches!(
                             self.ast.expr(rhs).kind,
-                            ExprKind::Int(_) | ExprKind::Float(_)
+                            ExprKind::Int(_) | ExprKind::IntWide(_) | ExprKind::Float(_)
                         )
                     {
                         rt_eff = self.check_expr(rhs, Some(lane));
@@ -13529,7 +13773,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if lt_eff != lane
                         && matches!(
                             self.ast.expr(lhs).kind,
-                            ExprKind::Int(_) | ExprKind::Float(_)
+                            ExprKind::Int(_) | ExprKind::IntWide(_) | ExprKind::Float(_)
                         )
                     {
                         lt_eff = self.check_expr(lhs, Some(lane));
@@ -13706,16 +13950,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         | BinOp::SaturatingSub
                         | BinOp::SaturatingMul
                 );
-                let rhs_exp = if let TypeKind::Struct(sm) = &self.tmeta(lt).kind {
-                    if sm.is_simd && is_broadcast_op {
-                        Some(lt)
-                    } else {
-                        Some(lt)
-                    }
-                } else {
-                    Some(lt)
-                };
-                let mut rt = self.check_expr(rhs, rhs_exp);
+                let mut rt = self.check_expr(rhs, Some(lt));
                 // Contextual float/int literal typing (`lex.lit.float`, `lex.lit.int`):
                 // `1.0 / x_f32` -> `f32`, `1 + x_f64` -> `f64`.
                 if expected.is_none()
@@ -13737,7 +13972,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             && rt != lane
                             && matches!(
                                 self.ast.expr(rhs).kind,
-                                ExprKind::Int(_) | ExprKind::Float(_)
+                                ExprKind::Int(_) | ExprKind::IntWide(_) | ExprKind::Float(_)
                             )
                         {
                             rt = self.check_expr(rhs, Some(lane));
@@ -13750,7 +13985,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         if lt != lane
                             && matches!(
                                 self.ast.expr(lhs).kind,
-                                ExprKind::Int(_) | ExprKind::Float(_)
+                                ExprKind::Int(_) | ExprKind::IntWide(_) | ExprKind::Float(_)
                             )
                         {
                             lt = self.check_expr(lhs, Some(lane));
@@ -14388,6 +14623,53 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         span: Span,
     ) -> TypeId {
         use crate::asm_verify::AsmIntrinsic as AI;
+        #[derive(Clone, Copy)]
+        enum AsmTy {
+            Void,
+            Bool,
+            U8,
+            U16,
+            U32,
+            I32,
+            U64,
+            I64,
+            F32,
+            Cursor,
+            U8x16,
+            U16x8,
+            U32x4,
+            F32x4,
+            U8x32,
+            U32x8,
+            F32x8,
+            U8x16x4,
+        }
+        impl AsmTy {
+            #[inline]
+            const fn to_type_id(self) -> TypeId {
+                match self {
+                    Self::Void => TypeId::VOID,
+                    Self::Bool => TypeId::BOOL,
+                    Self::U8 => TypeId::U8,
+                    Self::U16 => TypeId::U16,
+                    Self::U32 => TypeId::U32,
+                    Self::I32 => TypeId::I32,
+                    Self::U64 => TypeId::U64,
+                    Self::I64 => TypeId::I64,
+                    Self::F32 => TypeId::F32,
+                    Self::Cursor | Self::U8x16x4 => TypeId::ERROR,
+                    Self::U8x16 => TypeId::ASM_U8X16,
+                    Self::U16x8 => TypeId::ASM_U16X8,
+                    Self::U32x4 => TypeId::ASM_U32X4,
+                    Self::F32x4 => TypeId::ASM_F32X4,
+                    Self::U8x32 => TypeId::ASM_U8X32,
+                    Self::U32x8 => TypeId::ASM_U32X8,
+                    Self::F32x8 => TypeId::ASM_F32X8,
+                }
+            }
+        }
+        use AsmTy::*;
+
         if !op.is_allowed_on(target) {
             self.diags.error(
                 span,
@@ -14400,332 +14682,40 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         self.out.call_targets[eid.0 as usize] = ResolvedCall::AsmIntrinsic(op);
 
-        let u8x16 = self.intern_local_type(
-            TypeKind::AsmVec(crate::ir::IrType::V128(crate::ir::V128Lane::I8x16)),
-            16,
-            16,
-            true,
-        );
-        let u16x8 = self.intern_local_type(
-            TypeKind::AsmVec(crate::ir::IrType::V128(crate::ir::V128Lane::I16x8)),
-            16,
-            16,
-            true,
-        );
-        let u32x4 = self.intern_local_type(
-            TypeKind::AsmVec(crate::ir::IrType::V128(crate::ir::V128Lane::I32x4)),
-            16,
-            16,
-            true,
-        );
-        let i32x4 = u32x4;
-        let f32x4 = self.intern_local_type(
-            TypeKind::AsmVec(crate::ir::IrType::V128(crate::ir::V128Lane::F32x4)),
-            16,
-            16,
-            true,
-        );
-        let u8x32 = self.intern_local_type(
-            TypeKind::AsmVec(crate::ir::IrType::V256(crate::ir::V256Lane::I8x32)),
-            32,
-            32,
-            true,
-        );
-        let u32x8 = self.intern_local_type(
-            TypeKind::AsmVec(crate::ir::IrType::V256(crate::ir::V256Lane::I32x8)),
-            32,
-            32,
-            true,
-        );
-        let i32x8 = u32x8;
-        let f32x8 = self.intern_local_type(
-            TypeKind::AsmVec(crate::ir::IrType::V256(crate::ir::V256Lane::F32x8)),
-            32,
-            32,
-            true,
-        );
-
-        let check_arity = |this: &mut Self, want: usize| -> bool {
-            if arg_list.len() != want {
-                this.diags.error(
-                    span,
-                    "asm.intrinsic",
-                    format!("intrinsic expects {want} argument(s), found {}", arg_list.len()),
-                );
-                false
-            } else {
-                true
-            }
-        };
-
-        let check_cursor_arg = |this: &mut Self, idx: usize| {
-            let ct = this.check_expr(arg_list[idx].expr, None);
-            if !matches!(this.tmeta(ct).kind, TypeKind::Cursor { .. }) && ct != TypeId::ERROR {
-                this.diags.error(
-                    arg_list[idx].span,
-                    "asm.intrinsic",
-                    "expected a `Cursor[T]` argument",
-                );
-            }
-        };
-
-        let check_typed = |this: &mut Self, idx: usize, want: TypeId| {
-            let got = this.check_expr(arg_list[idx].expr, Some(want));
-            if got != TypeId::ERROR && !this.types_compatible(got, want) {
-                let ws = this.fmt_ty(want);
-                let gs = this.fmt_ty(got);
-                this.diags.error(
-                    arg_list[idx].span,
-                    "asm.intrinsic",
-                    format!("expected `{ws}`, found `{gs}`"),
-                );
-            }
-        };
-
-        match op {
-            // 0-arg
-            AI::X86Sfence => {
-                check_arity(self, 0);
-                TypeId::VOID
-            }
-            // Scalar loads: (cur, off) -> T
-            AI::Arm64LdrU8 | AI::X86LdrU8 => {
-                if check_arity(self, 2) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                TypeId::U8
-            }
-            AI::Arm64LdrU32 | AI::X86LdrU32 => {
-                if check_arity(self, 2) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                TypeId::U32
-            }
-            AI::Arm64LdrF32 | AI::X86LdrF32 => {
-                if check_arity(self, 2) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                TypeId::F32
-            }
-            AI::Arm64LdrU64 | AI::X86LdrU64 => {
-                if check_arity(self, 2) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                TypeId::U64
-            }
-            // Scalar stores: (cur, off, val) -> void
-            AI::Arm64StrU8 | AI::X86StrU8 => {
-                if check_arity(self, 3) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, TypeId::U8);
-                }
-                TypeId::VOID
-            }
-            AI::Arm64StrU32 | AI::X86StrU32 => {
-                if check_arity(self, 3) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, TypeId::U32);
-                }
-                TypeId::VOID
-            }
-            AI::Arm64StrF32 | AI::X86StrF32 => {
-                if check_arity(self, 3) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, TypeId::F32);
-                }
-                TypeId::VOID
-            }
-            AI::Arm64StrU64 | AI::X86StrU64 => {
-                if check_arity(self, 3) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, TypeId::U64);
-                }
-                TypeId::VOID
-            }
-            // Scalar float math
-            AI::Arm64FabsF32 | AI::Arm64FsqrtF32 => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, TypeId::F32);
-                }
-                TypeId::F32
-            }
-            AI::Arm64FmaxnmF32 | AI::Arm64FminnmF32 => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, TypeId::F32);
-                    check_typed(self, 1, TypeId::F32);
-                }
-                TypeId::F32
-            }
-            AI::Arm64FmaddF32 => {
-                if check_arity(self, 3) {
-                    check_typed(self, 0, TypeId::F32);
-                    check_typed(self, 1, TypeId::F32);
-                    check_typed(self, 2, TypeId::F32);
-                }
-                TypeId::F32
-            }
-            AI::Arm64CselU32 => {
-                if check_arity(self, 3) {
-                    check_typed(self, 0, TypeId::BOOL);
-                    check_typed(self, 1, TypeId::U32);
-                    check_typed(self, 2, TypeId::U32);
-                }
-                TypeId::U32
-            }
-            AI::Arm64CselI32 => {
-                if check_arity(self, 3) {
-                    check_typed(self, 0, TypeId::BOOL);
-                    check_typed(self, 1, TypeId::I32);
-                    check_typed(self, 2, TypeId::I32);
-                }
-                TypeId::I32
-            }
-            AI::Arm64CselF32 => {
-                if check_arity(self, 3) {
-                    check_typed(self, 0, TypeId::BOOL);
-                    check_typed(self, 1, TypeId::F32);
-                    check_typed(self, 2, TypeId::F32);
-                }
-                TypeId::F32
-            }
-
-            // V128 loads
-            AI::NeonLd1U8 | AI::SseMovdquLoadU8 => {
-                if check_arity(self, 2) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                u8x16
-            }
-            AI::NeonLd1U32 | AI::SseMovdquLoadU32 => {
-                if check_arity(self, 2) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                u32x4
-            }
-            AI::NeonLd1F32 | AI::SseMovdquLoadF32 => {
-                if check_arity(self, 2) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                f32x4
-            }
-            // V128 stores
-            AI::NeonSt1U8 | AI::SseMovdquStoreU8 => {
-                if check_arity(self, 3) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, u8x16);
-                }
-                TypeId::VOID
-            }
+        let (ret, arg_tys): (AsmTy, &'static [AsmTy]) = match op {
+            AI::X86Sfence => (Void, &[]),
+            AI::Arm64LdrU8 | AI::X86LdrU8 => (U8, &[Cursor, I64]),
+            AI::Arm64LdrU32 | AI::X86LdrU32 => (U32, &[Cursor, I64]),
+            AI::Arm64LdrF32 | AI::X86LdrF32 => (F32, &[Cursor, I64]),
+            AI::Arm64LdrU64 | AI::X86LdrU64 => (U64, &[Cursor, I64]),
+            AI::Arm64StrU8 | AI::X86StrU8 => (Void, &[Cursor, I64, U8]),
+            AI::Arm64StrU32 | AI::X86StrU32 => (Void, &[Cursor, I64, U32]),
+            AI::Arm64StrF32 | AI::X86StrF32 => (Void, &[Cursor, I64, F32]),
+            AI::Arm64StrU64 | AI::X86StrU64 => (Void, &[Cursor, I64, U64]),
+            AI::Arm64FabsF32 | AI::Arm64FsqrtF32 => (F32, &[F32]),
+            AI::Arm64FmaxnmF32 | AI::Arm64FminnmF32 => (F32, &[F32, F32]),
+            AI::Arm64FmaddF32 => (F32, &[F32, F32, F32]),
+            AI::Arm64CselU32 => (U32, &[Bool, U32, U32]),
+            AI::Arm64CselI32 => (I32, &[Bool, I32, I32]),
+            AI::Arm64CselF32 => (F32, &[Bool, F32, F32]),
+            AI::NeonLd1U8 | AI::SseMovdquLoadU8 => (U8x16, &[Cursor, I64]),
+            AI::NeonLd1U32 | AI::SseMovdquLoadU32 => (U32x4, &[Cursor, I64]),
+            AI::NeonLd1F32 | AI::SseMovdquLoadF32 => (F32x4, &[Cursor, I64]),
+            AI::NeonSt1U8 | AI::SseMovdquStoreU8 => (Void, &[Cursor, I64, U8x16]),
             AI::NeonSt1U32 | AI::SseMovdquStoreU32 | AI::SseMovntdqStoreU32 => {
-                if check_arity(self, 3) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, u32x4);
-                }
-                TypeId::VOID
+                (Void, &[Cursor, I64, U32x4])
             }
-            AI::NeonSt1F32 | AI::SseMovdquStoreF32 => {
-                if check_arity(self, 3) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, f32x4);
-                }
-                TypeId::VOID
-            }
-            // ARM64 stnp (pair store, 32 bytes)
-            AI::NeonStnpU32 => {
-                if check_arity(self, 4) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, u32x4);
-                    check_typed(self, 3, u32x4);
-                }
-                TypeId::VOID
-            }
-            // ARM64 ld4 / st4 (64 bytes RGBA de-interleave / re-interleave)
-            AI::NeonLd4U8 => {
-                if check_arity(self, 2) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                self.intern_local_type(
-                    TypeKind::Tuple(vec![u8x16, u8x16, u8x16, u8x16]),
-                    64,
-                    16,
-                    true,
-                )
-            }
-            AI::NeonSt4U8 => {
-                if check_arity(self, 6) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, u8x16);
-                    check_typed(self, 3, u8x16);
-                    check_typed(self, 4, u8x16);
-                    check_typed(self, 5, u8x16);
-                }
-                TypeId::VOID
-            }
-            // V128 splats
-            AI::NeonDupU8 | AI::SseSet1U8 => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, TypeId::U8);
-                }
-                u8x16
-            }
-            AI::NeonDupU16 => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, TypeId::U16);
-                }
-                u16x8
-            }
-            AI::NeonDupU32 | AI::SseSet1U32 => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, TypeId::U32);
-                }
-                u32x4
-            }
-            AI::NeonDupF32 | AI::SseSet1F32 => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, TypeId::F32);
-                }
-                f32x4
-            }
-            AI::NeonConstF32x4 => {
-                if check_arity(self, 4) {
-                    for i in 0..4 {
-                        check_typed(self, i, TypeId::F32);
-                    }
-                }
-                f32x4
-            }
-            AI::NeonLaneF32 => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, f32x4);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                TypeId::F32
-            }
-            AI::NeonLaneU32 => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, u32x4);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                TypeId::U32
-            }
-            // V128 u32 ALU
+            AI::NeonSt1F32 | AI::SseMovdquStoreF32 => (Void, &[Cursor, I64, F32x4]),
+            AI::NeonStnpU32 => (Void, &[Cursor, I64, U32x4, U32x4]),
+            AI::NeonLd4U8 => (U8x16x4, &[Cursor, I64]),
+            AI::NeonSt4U8 => (Void, &[Cursor, I64, U8x16, U8x16, U8x16, U8x16]),
+            AI::NeonDupU8 | AI::SseSet1U8 => (U8x16, &[U8]),
+            AI::NeonDupU16 => (U16x8, &[U16]),
+            AI::NeonDupU32 | AI::SseSet1U32 => (U32x4, &[U32]),
+            AI::NeonDupF32 | AI::SseSet1F32 => (F32x4, &[F32]),
+            AI::NeonConstF32x4 => (F32x4, &[F32, F32, F32, F32]),
+            AI::NeonLaneF32 => (F32, &[F32x4, I64]),
+            AI::NeonLaneU32 => (U32, &[U32x4, I64]),
             AI::NeonAddU32
             | AI::NeonSubU32
             | AI::NeonMulU32
@@ -14737,58 +14727,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             | AI::SsePmulld
             | AI::SsePand
             | AI::SsePor
-            | AI::SsePxor => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, u32x4);
-                    check_typed(self, 1, u32x4);
-                }
-                u32x4
-            }
+            | AI::SsePxor => (U32x4, &[U32x4, U32x4]),
             AI::NeonShrU32Imm | AI::NeonShlU32Imm | AI::SsePsrldImm | AI::SsePslldImm => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, u32x4);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                u32x4
+                (U32x4, &[U32x4, I64])
             }
             AI::NeonCmeqU8 | AI::NeonTblU8 | AI::SsePcmpeqb | AI::SsePshufb => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, u8x16);
-                    check_typed(self, 1, u8x16);
-                }
-                u8x16
+                (U8x16, &[U8x16, U8x16])
             }
-            AI::SsePmovmskb => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, u8x16);
-                }
-                TypeId::U32
-            }
-            // NEON widening multiply-add & narrowing shift
-            AI::NeonUmlalLoU8 | AI::NeonUmlalHiU8 => {
-                if check_arity(self, 3) {
-                    check_typed(self, 0, u16x8);
-                    check_typed(self, 1, u8x16);
-                    check_typed(self, 2, u8x16);
-                }
-                u16x8
-            }
-            AI::NeonShrnLoU16 => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, u16x8);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                u8x16
-            }
-            AI::NeonShrnHiU16 => {
-                if check_arity(self, 3) {
-                    check_typed(self, 0, u8x16);
-                    check_typed(self, 1, u16x8);
-                    check_typed(self, 2, TypeId::I64);
-                }
-                u8x16
-            }
-            // V128 f32 ALU
+            AI::SsePmovmskb => (U32, &[U8x16]),
+            AI::NeonUmlalLoU8 | AI::NeonUmlalHiU8 => (U16x8, &[U16x8, U8x16, U8x16]),
+            AI::NeonShrnLoU16 => (U8x16, &[U16x8, I64]),
+            AI::NeonShrnHiU16 => (U8x16, &[U8x16, U16x8, I64]),
             AI::NeonFaddF32
             | AI::NeonFsubF32
             | AI::NeonFmulF32
@@ -14799,172 +14748,523 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             | AI::SseSubps
             | AI::SseMulps
             | AI::SseMinps
-            | AI::SseMaxps => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, f32x4);
-                    check_typed(self, 1, f32x4);
-                }
-                f32x4
-            }
-            AI::NeonFabsF32 | AI::NeonFsqrtF32 | AI::SseSqrtps => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, f32x4);
-                }
-                f32x4
-            }
-            AI::NeonFmlaF32 => {
-                if check_arity(self, 3) {
-                    check_typed(self, 0, f32x4);
-                    check_typed(self, 1, f32x4);
-                    check_typed(self, 2, f32x4);
-                }
-                f32x4
-            }
-            AI::NeonFcvtzsI32 | AI::SseCvttps2dq => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, f32x4);
-                }
-                i32x4
-            }
-            AI::NeonFcvtzuU32 => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, f32x4);
-                }
-                u32x4
-            }
-            AI::NeonScvtfF32 => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, i32x4);
-                }
-                f32x4
-            }
-
-            // AVX2 V256 loads/stores
-            AI::Avx2VmovdquLoadU8 => {
-                if check_arity(self, 2) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                u8x32
-            }
-            AI::Avx2VmovdquLoadU32 => {
-                if check_arity(self, 2) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                u32x8
-            }
-            AI::Avx2VmovdquLoadF32 => {
-                if check_arity(self, 2) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                }
-                f32x8
-            }
-            AI::Avx2VmovdquStoreU8 => {
-                if check_arity(self, 3) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, u8x32);
-                }
-                TypeId::VOID
-            }
-            AI::Avx2VmovdquStoreU32 | AI::Avx2VmovntdqStoreU32 => {
-                if check_arity(self, 3) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, u32x8);
-                }
-                TypeId::VOID
-            }
-            AI::Avx2VmovdquStoreF32 => {
-                if check_arity(self, 3) {
-                    check_cursor_arg(self, 0);
-                    check_typed(self, 1, TypeId::I64);
-                    check_typed(self, 2, f32x8);
-                }
-                TypeId::VOID
-            }
-            // AVX2 splats
-            AI::Avx2Vpbroadcastb => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, TypeId::U8);
-                }
-                u8x32
-            }
-            AI::Avx2Vpbroadcastd => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, TypeId::U32);
-                }
-                u32x8
-            }
-            AI::Avx2Vbroadcastss => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, TypeId::F32);
-                }
-                f32x8
-            }
-            // AVX2 u32 ALU
+            | AI::SseMaxps => (F32x4, &[F32x4, F32x4]),
+            AI::NeonFabsF32 | AI::NeonFsqrtF32 | AI::SseSqrtps => (F32x4, &[F32x4]),
+            AI::NeonFmlaF32 => (F32x4, &[F32x4, F32x4, F32x4]),
+            AI::NeonFcvtzsI32 | AI::SseCvttps2dq | AI::NeonFcvtzuU32 => (U32x4, &[F32x4]),
+            AI::NeonScvtfF32 => (F32x4, &[U32x4]),
+            AI::Avx2VmovdquLoadU8 => (U8x32, &[Cursor, I64]),
+            AI::Avx2VmovdquLoadU32 => (U32x8, &[Cursor, I64]),
+            AI::Avx2VmovdquLoadF32 => (F32x8, &[Cursor, I64]),
+            AI::Avx2VmovdquStoreU8 => (Void, &[Cursor, I64, U8x32]),
+            AI::Avx2VmovdquStoreU32 | AI::Avx2VmovntdqStoreU32 => (Void, &[Cursor, I64, U32x8]),
+            AI::Avx2VmovdquStoreF32 => (Void, &[Cursor, I64, F32x8]),
+            AI::Avx2Vpbroadcastb => (U8x32, &[U8]),
+            AI::Avx2Vpbroadcastd => (U32x8, &[U32]),
+            AI::Avx2Vbroadcastss => (F32x8, &[F32]),
             AI::Avx2Vpaddd
             | AI::Avx2Vpsubd
             | AI::Avx2Vpmulld
             | AI::Avx2Vpand
             | AI::Avx2Vpor
-            | AI::Avx2Vpxor => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, u32x8);
-                    check_typed(self, 1, u32x8);
+            | AI::Avx2Vpxor => (U32x8, &[U32x8, U32x8]),
+            AI::Avx2VpsrldImm | AI::Avx2VpslldImm => (U32x8, &[U32x8, I64]),
+            AI::Avx2Vpcmpeqb => (U8x32, &[U8x32, U8x32]),
+            AI::Avx2Vpmovmskb => (U32, &[U8x32]),
+            AI::Avx2Vaddps
+            | AI::Avx2Vsubps
+            | AI::Avx2Vmulps
+            | AI::Avx2Vminps
+            | AI::Avx2Vmaxps => (F32x8, &[F32x8, F32x8]),
+            AI::Avx2Vsqrtps => (F32x8, &[F32x8]),
+            AI::Avx2Vfmadd231ps => (F32x8, &[F32x8, F32x8, F32x8]),
+            AI::Avx2Vcvttps2dq => (U32x8, &[F32x8]),
+        };
+
+        if arg_list.len() != arg_tys.len() {
+            self.diags.error(
+                span,
+                "asm.intrinsic",
+                format!(
+                    "intrinsic expects {} argument(s), found {}",
+                    arg_tys.len(),
+                    arg_list.len()
+                ),
+            );
+        } else {
+            for (idx, &want_kind) in arg_tys.iter().enumerate() {
+                if matches!(want_kind, Cursor) {
+                    let ct = self.check_expr(arg_list[idx].expr, None);
+                    if !matches!(self.tmeta(ct).kind, TypeKind::Cursor { .. })
+                        && ct != TypeId::ERROR
+                    {
+                        self.diags.error(
+                            arg_list[idx].span,
+                            "asm.intrinsic",
+                            "expected a `Cursor[T]` argument",
+                        );
+                    }
+                } else {
+                    let want = want_kind.to_type_id();
+                    let got = self.check_expr(arg_list[idx].expr, Some(want));
+                    if got != TypeId::ERROR && !self.types_compatible(got, want) {
+                        let ws = self.fmt_ty(want);
+                        let gs = self.fmt_ty(got);
+                        self.diags.error(
+                            arg_list[idx].span,
+                            "asm.intrinsic",
+                            format!("expected `{ws}`, found `{gs}`"),
+                        );
+                    }
                 }
-                u32x8
             }
-            AI::Avx2VpsrldImm | AI::Avx2VpslldImm => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, u32x8);
-                    check_typed(self, 1, TypeId::I64);
+        }
+
+        match ret {
+            U8x16x4 => self.intern_local_type(
+                TypeKind::Tuple(vec![
+                    TypeId::ASM_U8X16,
+                    TypeId::ASM_U8X16,
+                    TypeId::ASM_U8X16,
+                    TypeId::ASM_U8X16,
+                ]),
+                64,
+                16,
+                true,
+            ),
+            _ => ret.to_type_id(),
+        }
+    }
+
+    fn check_option_result_ctor(
+        &mut self,
+        eid: ExprId,
+        kind: u8, // 0 = Some, 1 = Ok, 2 = Err
+        arg_list: &[CallArg],
+        expected: Option<TypeId>,
+        infer_some: bool,
+    ) -> TypeId {
+        match kind {
+            0 => {
+                let inner_exp = expected.and_then(|t| match self.tmeta(t).kind {
+                    TypeKind::Option(inner) => Some(inner),
+                    _ => None,
+                });
+                let vty = self.check_expr(arg_list[0].expr, inner_exp);
+                self.consume_expr(arg_list[0].expr);
+                let opt_ty = match expected {
+                    Some(t) => t,
+                    None if infer_some => self.intern_local_option(vty),
+                    None => TypeId::ERROR,
+                };
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::OptionSome(opt_ty);
+                opt_ty
+            }
+            1 => {
+                let ok_exp = expected.and_then(|t| match self.tmeta(t).kind {
+                    TypeKind::Result(ok, _) => Some(ok),
+                    _ => None,
+                });
+                if let Some(arg) = arg_list.first() {
+                    self.check_expr(arg.expr, ok_exp);
+                    self.consume_expr(arg.expr);
                 }
-                u32x8
+                let rt = expected.unwrap_or(TypeId::ERROR);
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultOk(rt);
+                rt
             }
-            AI::Avx2Vpcmpeqb => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, u8x32);
-                    check_typed(self, 1, u8x32);
+            _ => {
+                let err_exp = expected.and_then(|t| match self.tmeta(t).kind {
+                    TypeKind::Result(_, err) => Some(err),
+                    _ => None,
+                });
+                self.check_expr(arg_list[0].expr, err_exp);
+                self.consume_expr(arg_list[0].expr);
+                let rt = expected.unwrap_or(TypeId::ERROR);
+                self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultErr(rt);
+                rt
+            }
+        }
+    }
+
+    fn check_as_bytes(&mut self, eid: ExprId, target_expr: ExprId, target_ty: TypeId, span: Span) -> TypeId {
+        let slice_elem = match self.tmeta(target_ty).kind {
+            TypeKind::Slice { elem, .. } => Some(elem),
+            TypeKind::Primitive if target_ty == TypeId::STR => Some(TypeId::U8),
+            _ => None,
+        };
+        if let Some(elem) = slice_elem {
+            if !self.is_pod_bytes_type(elem) {
+                self.diags.error(
+                    span,
+                    "builtins.as_bytes",
+                    "`as_bytes` requires a POD element type without pointers or heap handles",
+                );
+                return TypeId::ERROR;
+            }
+            self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
+                recv: target_expr,
+                elem_ty: elem,
+                op: SliceOp::AsBytes,
+            };
+        } else {
+            if !self.is_pod_bytes_type(target_ty) {
+                self.diags.error(
+                    span,
+                    "builtins.as_bytes",
+                    "`as_bytes` requires a POD value without pointers or heap handles",
+                );
+                return TypeId::ERROR;
+            }
+            self.out.call_targets[eid.0 as usize] = ResolvedCall::AsBytes {
+                arg: target_expr,
+                arg_ty: target_ty,
+            };
+        }
+        self.intern_local_slice(TypeId::U8, false)
+    }
+
+    fn check_sincos_call(&mut self, eid: ExprId, input_ty: TypeId, ufcs_recv: Option<ExprId>) -> TypeId {
+        let res_ty = if input_ty == TypeId::F32 {
+            TypeId::F32
+        } else {
+            TypeId::F64
+        };
+        let (sz, al) = if res_ty == TypeId::F32 { (8, 4) } else { (16, 8) };
+        self.out.call_targets[eid.0 as usize] = match ufcs_recv {
+            Some(base) => ResolvedCall::UfcsMathSinCos(base),
+            None => ResolvedCall::MathSinCos,
+        };
+        self.intern_local_type(TypeKind::Tuple(vec![res_ty, res_ty]), sz, al, true)
+    }
+
+    fn check_bit_intrinsic(
+        &mut self,
+        eid: ExprId,
+        name: &str,
+        op: BitOp,
+        ufcs_recv: Option<(ExprId, TypeId)>,
+        arg_list: &[CallArg],
+        span: Span,
+    ) -> TypeId {
+        let (aty, arg_span) = if let Some((_, rty)) = ufcs_recv {
+            if !arg_list.is_empty() {
+                self.diags
+                    .error(span, "expr.call", format!("`.{name}()` expects 0 arguments"));
+            }
+            (rty, span)
+        } else {
+            if arg_list.len() != 1 {
+                self.diags.error(
+                    span,
+                    "expr.call",
+                    format!("`{name}` expects exactly 1 integer argument: `{name}(x)`"),
+                );
+                return TypeId::U32;
+            }
+            let t = self.check_expr(arg_list[0].expr, None);
+            (t, self.ast.expr(arg_list[0].expr).span)
+        };
+        let base_ty = self.index.peel_distinct(aty);
+        if aty != TypeId::ERROR && !base_ty.is_int() {
+            let msg = if ufcs_recv.is_some() {
+                format!("`.{name}()` requires an integer receiver")
+            } else {
+                format!("`{name}` requires an integer argument")
+            };
+            self.diags.error(arg_span, "expr.call", msg);
+        }
+        self.out.call_targets[eid.0 as usize] = ResolvedCall::BitIntrinsic {
+            op,
+            arg_ty: base_ty,
+            ufcs_recv: ufcs_recv.map(|(r, _)| r),
+        };
+        TypeId::U32
+    }
+
+    fn check_map_key(&mut self, arg: CallArg, key_ty: TypeId, method: &str) -> TypeId {
+        let expected_key = if key_ty == TypeId::STRING {
+            None
+        } else {
+            Some(key_ty)
+        };
+        let kt = self.check_expr(arg.expr, expected_key);
+        let key_ok = if key_ty == TypeId::STRING {
+            kt == TypeId::STRING || kt == TypeId::STR || kt == TypeId::ERROR
+        } else {
+            self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
+        };
+        if !key_ok {
+            self.diags.error(
+                arg.span,
+                "types.map",
+                format!("`Map.{method}` key type does not match map key type"),
+            );
+        }
+        kt
+    }
+
+    fn check_atomic_ordering(&mut self, arg_expr: ExprId, arg_span: Span, kind: &str) {
+        let ot = self.check_expr(arg_expr, Some(TypeId::ORDERING));
+        if ot != TypeId::ERROR && ot != TypeId::ORDERING {
+            let gs = self.fmt_ty(ot);
+            self.diags.error(
+                arg_span,
+                "conc.atomic.ordering",
+                format!("expected `Ordering`, got `{gs}`"),
+            );
+            return;
+        }
+        if let ResolvedField::OrderingConst(v) = self.out.field_targets[arg_expr.0 as usize] {
+            let invalid = match kind {
+                "load" | "cas_fail" => v == 2 || v == 3, // Release or AcqRel
+                "store" => v == 1 || v == 3,             // Acquire or AcqRel
+                _ => false,
+            };
+            if invalid {
+                self.diags.error(
+                    arg_span,
+                    "conc.atomic.ordering",
+                    format!("invalid memory ordering for atomic `{kind}`"),
+                );
+            }
+        }
+    }
+
+    /// Unified handler for sequence methods shared between `Vec[T]` and `[T]`/`mut [T]`.
+    #[allow(clippy::too_many_arguments)]
+    fn check_seq_method(
+        &mut self,
+        eid: ExprId,
+        base: ExprId,
+        recv_ty: TypeId,
+        elem_ty: TypeId,
+        is_vec: bool,
+        is_mut_slice: bool,
+        mname: &str,
+        arg_list: &[CallArg],
+        span: Span,
+    ) -> Option<TypeId> {
+        let (rule, owner) = if is_vec {
+            ("types.vec", "Vec")
+        } else {
+            ("types.slice", "slice")
+        };
+        let mk_call = |vop: VecOp, sop: SliceOp| {
+            if is_vec {
+                ResolvedCall::VecMethod {
+                    recv: base,
+                    elem_ty,
+                    op: vop,
                 }
-                u8x32
-            }
-            AI::Avx2Vpmovmskb => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, u8x32);
+            } else {
+                ResolvedCall::SliceMethod {
+                    recv: base,
+                    elem_ty,
+                    op: sop,
                 }
-                TypeId::U32
             }
-            // AVX2 f32 ALU
-            AI::Avx2Vaddps | AI::Avx2Vsubps | AI::Avx2Vmulps | AI::Avx2Vminps | AI::Avx2Vmaxps => {
-                if check_arity(self, 2) {
-                    check_typed(self, 0, f32x8);
-                    check_typed(self, 1, f32x8);
+        };
+        match mname {
+            "len" => {
+                let call = mk_call(VecOp::Len, SliceOp::Len);
+                self.out.call_targets[eid.0 as usize] = call;
+                self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
+                Some(TypeId::U64)
+            }
+            "index_of" | "contains" => {
+                let is_idx = mname == "index_of";
+                let call = if is_idx {
+                    mk_call(VecOp::IndexOf, SliceOp::IndexOf)
+                } else {
+                    mk_call(VecOp::Contains, SliceOp::Contains)
+                };
+                self.out.call_targets[eid.0 as usize] = call;
+                if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                    let at = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                    if !self.types_compatible(at, elem_ty) {
+                        let elem_s = self.fmt_ty(elem_ty);
+                        let got_s = self.fmt_ty(at);
+                        self.diags.error(
+                            arg_list[0].span,
+                            rule,
+                            format!("`{owner}.{mname}` element type mismatch: expected `{elem_s}`, found `{got_s}`"),
+                        );
+                    }
                 }
-                f32x8
+                Some(if is_idx {
+                    self.intern_local_option(TypeId::U64)
+                } else {
+                    TypeId::BOOL
+                })
             }
-            AI::Avx2Vsqrtps => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, f32x8);
+            "position" | "any" | "all" | "count" | "find" => {
+                let (vop, sop) = match mname {
+                    "position" => (VecOp::Position, SliceOp::Position),
+                    "any" => (VecOp::Any, SliceOp::Any),
+                    "all" => (VecOp::All, SliceOp::All),
+                    "count" => (VecOp::Count, SliceOp::Count),
+                    "find" => (VecOp::Find, SliceOp::Find),
+                    _ => unreachable!(),
+                };
+                let call = mk_call(vop, sop);
+                self.out.call_targets[eid.0 as usize] = call;
+                if mname == "find" && elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
+                    self.diags.error(
+                        span,
+                        "mem.own.affine",
+                        format!("`{owner}.find` requires a `Copy` element type"),
+                    );
                 }
-                f32x8
-            }
-            AI::Avx2Vfmadd231ps => {
-                if check_arity(self, 3) {
-                    check_typed(self, 0, f32x8);
-                    check_typed(self, 1, f32x8);
-                    check_typed(self, 2, f32x8);
+                if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                    self.check_elem_pred_arg(arg_list[0], elem_ty, rule, owner, mname);
                 }
-                f32x8
+                Some(match mname {
+                    "position" => self.intern_local_option(TypeId::U64),
+                    "any" | "all" => TypeId::BOOL,
+                    "count" => TypeId::U64,
+                    "find" => self.intern_local_option(elem_ty),
+                    _ => unreachable!(),
+                })
             }
-            AI::Avx2Vcvttps2dq => {
-                if check_arity(self, 1) {
-                    check_typed(self, 0, f32x8);
+            "rows_mut" => {
+                if is_vec {
+                    if let Some((lid, _)) = self.resolve_place(base) {
+                        if !self.out.locals[lid.0 as usize].is_mut {
+                            self.diags.error(
+                                span,
+                                "conc.parloop.disjoint",
+                                "`Vec.rows_mut(width)` requires a `mut` binding",
+                            );
+                        }
+                    }
+                } else if !is_mut_slice {
+                    self.diags.error(
+                        span,
+                        "conc.parloop.disjoint",
+                        "`rows_mut(width)` requires a `mut [T]` slice",
+                    );
                 }
-                i32x8
+                Some(self.check_rows_mut(eid, base, elem_ty, arg_list, span))
             }
+            "as_ptr" | "as_mut_ptr" => {
+                let want_mut = mname == "as_mut_ptr";
+                let call = if want_mut {
+                    mk_call(VecOp::AsMutPtr, SliceOp::AsMutPtr)
+                } else {
+                    mk_call(VecOp::AsPtr, SliceOp::AsPtr)
+                };
+                self.out.call_targets[eid.0 as usize] = call;
+                self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                let mut slice_immut_err = false;
+                if want_mut {
+                    if is_vec {
+                        if let Some((lid, _)) = self.resolve_place(base) {
+                            if !self.out.locals[lid.0 as usize].is_mut {
+                                self.diags.error(
+                                    span,
+                                    "types.vec",
+                                    "cannot take `as_mut_ptr()` of immutable `Vec`",
+                                );
+                            }
+                        }
+                    } else if !is_mut_slice {
+                        slice_immut_err = true;
+                        self.diags
+                            .error(span, "types.slice", "`slice.as_mut_ptr()` requires `mut [T]`");
+                    }
+                }
+                if !slice_immut_err {
+                    if self.index.profile != CompileProfile::Native
+                        && !self.index.is_std_file(span.file)
+                    {
+                        self.diags.error(
+                            span,
+                            "ffi.profiles",
+                            format!("`{owner}.{mname}()` is forbidden in the `sandbox` profile"),
+                        );
+                    } else if self.unsafe_depth == 0 {
+                        self.diags.error(
+                            span,
+                            "ffi.ptr.quarantine",
+                            format!("`{owner}.{mname}()` requires an `unsafe:` block"),
+                        );
+                    }
+                }
+                Some(self.intern_local_ptr(elem_ty))
+            }
+            "get_unchecked" => {
+                let call = mk_call(VecOp::GetUnchecked, SliceOp::GetUnchecked);
+                self.out.call_targets[eid.0 as usize] = call;
+                if self.unsafe_depth == 0 {
+                    self.diags.error(
+                        span,
+                        "ffi.ptr.quarantine",
+                        format!("`{owner}.get_unchecked` requires an `unsafe:` block"),
+                    );
+                }
+                if self.check_builtin_arity(span, recv_ty, "get_unchecked", 1, arg_list.len(), call)
+                {
+                    let it = self.check_expr(arg_list[0].expr, None);
+                    if !it.is_int() && it != TypeId::ERROR {
+                        self.diags
+                            .error(span, "types.index", "index must be an integer");
+                    }
+                }
+                Some(elem_ty)
+            }
+            "set_unchecked" => {
+                let call = mk_call(VecOp::SetUnchecked, SliceOp::SetUnchecked);
+                self.out.call_targets[eid.0 as usize] = call;
+                if !is_vec && !is_mut_slice {
+                    self.diags.error(
+                        span,
+                        "types.slice",
+                        "`slice.set_unchecked` requires `mut [T]`",
+                    );
+                }
+                if self.unsafe_depth == 0 {
+                    self.diags.error(
+                        span,
+                        "ffi.ptr.quarantine",
+                        format!("`{owner}.set_unchecked` requires an `unsafe:` block"),
+                    );
+                }
+                if is_vec {
+                    if let Some((lid, _)) = self.resolve_place(base) {
+                        if !self.out.locals[lid.0 as usize].is_mut {
+                            self.diags.error(
+                                span,
+                                "types.vec",
+                                "cannot mutate immutable `Vec` via `set_unchecked`",
+                            );
+                        }
+                    }
+                }
+                if self.check_builtin_arity(span, recv_ty, "set_unchecked", 2, arg_list.len(), call)
+                {
+                    let it = self.check_expr(arg_list[0].expr, None);
+                    if !it.is_int() && it != TypeId::ERROR {
+                        self.diags
+                            .error(span, "types.index", "index must be an integer");
+                    }
+                    if is_vec {
+                        let vmark = self.borrows.len();
+                        self.check_expr(arg_list[1].expr, Some(elem_ty));
+                        self.check_container_store_borrow(
+                            base,
+                            arg_list[1].expr,
+                            elem_ty,
+                            vmark,
+                            arg_list[1].span,
+                        );
+                    } else {
+                        self.check_expr(arg_list[1].expr, Some(elem_ty));
+                    }
+                }
+                Some(TypeId::VOID)
+            }
+            _ => None,
         }
     }
 
@@ -15098,182 +15398,169 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                     return TypeId::ERROR;
                 }
-                // Structured-asm ISA intrinsics (`arm64.*`, `neon.*`, `x64.*`, `sse.*`, `avx2.*`)
-                // and direct target-namespaced calls (`arm64.foo(...)`, `x64.foo(...)`, `avx2.foo(...)`).
-                if matches!(bname, "arm64" | "neon" | "x64" | "sse" | "avx2") {
-                    if let crate::ast::FnKind::Asm(target) = self.sig.kind {
-                        if let Some(op) = crate::asm_verify::AsmIntrinsic::from_ns_name(bname, mname) {
-                            return self.check_asm_intrinsic(eid, op, target, arg_list, span);
+                // Fast-path skip all 10 builtin namespace checks for normal user variables/types.
+                if self.index.has_builtin_tag(bsym, TAG_BUILTIN_NS) {
+                    // Structured-asm ISA intrinsics (`arm64.*`, `neon.*`, `x64.*`, `sse.*`, `avx2.*`)
+                    // and direct target-namespaced calls (`arm64.foo(...)`, `x64.foo(...)`, `avx2.foo(...)`).
+                    if matches!(bname, "arm64" | "neon" | "x64" | "sse" | "avx2") {
+                        if let crate::ast::FnKind::Asm(target) = self.sig.kind {
+                            if let Some(op) =
+                                crate::asm_verify::AsmIntrinsic::from_ns_name(bname, mname)
+                            {
+                                return self.check_asm_intrinsic(eid, op, target, arg_list, span);
+                            }
+                            if matches!(bname, "neon" | "sse") {
+                                self.diags.error(
+                                    span,
+                                    "asm.intrinsic",
+                                    format!("unknown asm intrinsic `{bname}.{mname}`"),
+                                );
+                                return TypeId::ERROR;
+                            }
                         }
-                        if matches!(bname, "neon" | "sse") {
+                        if let Some(target) = crate::ast::AsmTarget::from_str(bname) {
+                            if let Some(&asm_fid) =
+                                self.index.asm_by_target_name.get(&(target, method_sym))
+                            {
+                                return self
+                                    .check_direct_fn_call(eid, asm_fid, None, arg_list, span);
+                            }
+                        }
+                    }
+                    // Built-in `String.with_capacity`, `String.from`, `String.from_utf8` (`types.string`)
+                    if bname == "String" && arg_list.len() == 1 {
+                        if mname == "with_capacity" {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            self.out.call_targets[eid.0 as usize] =
+                                ResolvedCall::StringStatic(StringOp::WithCapacity);
+                            return TypeId::STRING;
+                        }
+                        if mname == "from" {
+                            let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
+                            if !self.types_compatible(at, TypeId::STR) {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.string",
+                                    "`String.from` expects a `str` argument",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] =
+                                ResolvedCall::StringStatic(StringOp::FromStr);
+                            return TypeId::STRING;
+                        }
+                        if mname == "from_utf8" {
+                            let at = self.check_expr(arg_list[0].expr, None);
+                            if !matches!(self.tmeta(at).kind, TypeKind::Vec(TypeId::U8))
+                                && at != TypeId::ERROR
+                            {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.string",
+                                    "`String.from_utf8` expects an owned `Vec[u8]` argument",
+                                );
+                            }
+                            self.consume_expr(arg_list[0].expr);
+                            self.out.call_targets[eid.0 as usize] =
+                                ResolvedCall::StringStatic(StringOp::FromUtf8);
+                            if let Some(&t) = self
+                                .index
+                                .composite_cache
+                                .get(&CompositeKey::Result(TypeId::STRING, TypeId::UTF8_ERROR))
+                            {
+                                return t;
+                            }
+                            return self.intern_local_type(
+                                TypeKind::Result(TypeId::STRING, TypeId::UTF8_ERROR),
+                                32,
+                                8,
+                                false,
+                            );
+                        }
+                    }
+                    // Built-in `Task.is_cancelled() -> bool` and `Task.join_all(...)` (`conc.task.ops`)
+                    if bname == "Task" {
+                        if mname == "is_cancelled" && arg_list.is_empty() {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TaskIsCancelled;
+                            return TypeId::BOOL;
+                        }
+                        if mname == "join_all" && arg_list.len() == 1 {
+                            let arg_ty = self.check_expr(arg_list[0].expr, None);
+                            let inner_ty = match self.tmeta(arg_ty).kind {
+                                TypeKind::Vec(elem) => match self.tmeta(elem).kind {
+                                    TypeKind::Task(t) => Some(t),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
+                            let Some(elem_ty) = inner_ty else {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "conc.task.ops",
+                                    "`Task.join_all` expects a `Vec[Task[T]]` argument",
+                                );
+                                return TypeId::ERROR;
+                            };
+                            self.consume_expr(arg_list[0].expr);
+                            self.out.call_targets[eid.0 as usize] =
+                                ResolvedCall::TaskJoinAll { elem_ty };
+                            return if elem_ty == TypeId::VOID {
+                                TypeId::VOID
+                            } else {
+                                self.intern_local_vec(elem_ty)
+                            };
+                        }
+                    }
+                    // Built-in `Option.Some(v)`, `Result.Ok(v)`, `Result.Err(e)`
+                    if bname == "Option" && mname == "Some" && arg_list.len() == 1 {
+                        return self.check_option_result_ctor(eid, 0, arg_list, expected, false);
+                    }
+                    if bname == "Result"
+                        && ((mname == "Ok" && arg_list.len() <= 1)
+                            || (mname == "Err" && arg_list.len() == 1))
+                    {
+                        let is_user_result = self.index.get_type_fast(bsym).is_some();
+                        if !is_user_result
+                            || matches!(
+                                expected.map(|t| &self.tmeta(t).kind),
+                                Some(TypeKind::Result(..))
+                            )
+                        {
+                            let kind = if mname == "Ok" { 1 } else { 2 };
+                            return self
+                                .check_option_result_ctor(eid, kind, arg_list, expected, false);
+                        }
+                    }
+                    // Built-in `gpu.*` shader intrinsics (`gpu.intrinsics`)
+                    if bname == "gpu" && self.lookup_local(bsym).is_none() {
+                        if self.sig.gpu_stage.is_none() {
                             self.diags.error(
                                 span,
-                                "asm.intrinsic",
-                                format!("unknown asm intrinsic `{bname}.{mname}`"),
+                                "gpu.intrinsics",
+                                format!("`gpu.{mname}()` can only be called inside `@gpu` functions"),
                             );
                             return TypeId::ERROR;
                         }
-                    }
-                    if let Some(target) = crate::ast::AsmTarget::from_str(bname) {
-                        if let Some(&asm_fid) = self.index.asm_by_target_name.get(&(target, method_sym)) {
-                            return self.check_direct_fn_call(eid, asm_fid, None, arg_list, span);
+                        let f32x4 = self.index.cached_f32x4.unwrap_or(TypeId::ERROR);
+                        let u32x3 = self.index.cached_u32x3.unwrap_or(TypeId::ERROR);
+                        let intr = if arg_list.is_empty() {
+                            match mname {
+                                "vertex_id" => Some((GpuIntrinsicOp::VertexId, TypeId::U32)),
+                                "instance_id" => Some((GpuIntrinsicOp::InstanceId, TypeId::U32)),
+                                "base_instance" => Some((GpuIntrinsicOp::BaseInstance, TypeId::U32)),
+                                "frag_coord" => Some((GpuIntrinsicOp::FragCoord, f32x4)),
+                                "thread_id" => Some((GpuIntrinsicOp::ThreadId, u32x3)),
+                                "group_id" => Some((GpuIntrinsicOp::GroupId, u32x3)),
+                                "local_id" => Some((GpuIntrinsicOp::LocalId, u32x3)),
+                                "group_barrier" => Some((GpuIntrinsicOp::GroupBarrier, TypeId::VOID)),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        };
+                        if let Some((op, rty)) = intr {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuIntrinsic(op);
+                            return rty;
                         }
-                    }
-                }
-                // Built-in `String.with_capacity`, `String.from`, `String.from_utf8` (`types.string`)
-                if bname == "String" {
-                    if mname == "with_capacity" && arg_list.len() == 1 {
-                        self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                        self.out.call_targets[eid.0 as usize] =
-                            ResolvedCall::StringStatic(StringOp::WithCapacity);
-                        return TypeId::STRING;
-                    }
-                    if mname == "from" && arg_list.len() == 1 {
-                        let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
-                        if !self.types_compatible(at, TypeId::STR) {
-                            self.diags.error(
-                                arg_list[0].span,
-                                "types.string",
-                                "`String.from` expects a `str` argument",
-                            );
-                        }
-                        self.out.call_targets[eid.0 as usize] =
-                            ResolvedCall::StringStatic(StringOp::FromStr);
-                        return TypeId::STRING;
-                    }
-                    if mname == "from_utf8" && arg_list.len() == 1 {
-                        let at = self.check_expr(arg_list[0].expr, None);
-                        if !matches!(self.tmeta(at).kind, TypeKind::Vec(TypeId::U8))
-                            && at != TypeId::ERROR
-                        {
-                            self.diags.error(
-                                arg_list[0].span,
-                                "types.string",
-                                "`String.from_utf8` expects an owned `Vec[u8]` argument",
-                            );
-                        }
-                        self.consume_expr(arg_list[0].expr);
-                        self.out.call_targets[eid.0 as usize] =
-                            ResolvedCall::StringStatic(StringOp::FromUtf8);
-                        return self.intern_local_type(
-                            TypeKind::Result(TypeId::STRING, TypeId::UTF8_ERROR),
-                            32,
-                            8,
-                            false,
-                        );
-                    }
-                }
-                // Built-in `Task.is_cancelled() -> bool` (`conc.task.ops`)
-                if bname == "Task" && mname == "is_cancelled" && arg_list.is_empty() {
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::TaskIsCancelled;
-                    return TypeId::BOOL;
-                }
-                // Built-in `Task.join_all(own tasks: Vec[Task[T]]) -> Vec[T]` (or `void` for `Task[void]`) (`conc.task.ops`)
-                if bname == "Task" && mname == "join_all" && arg_list.len() == 1 {
-                    let arg_ty = self.check_expr(arg_list[0].expr, None);
-                    let inner_ty = match self.tmeta(arg_ty).kind {
-                        TypeKind::Vec(elem) => match self.tmeta(elem).kind {
-                            TypeKind::Task(t) => Some(t),
-                            _ => None,
-                        },
-                        _ => None,
-                    };
-                    let Some(elem_ty) = inner_ty else {
-                        self.diags.error(
-                            arg_list[0].span,
-                            "conc.task.ops",
-                            "`Task.join_all` expects a `Vec[Task[T]]` argument",
-                        );
-                        return TypeId::ERROR;
-                    };
-                    self.consume_expr(arg_list[0].expr);
-                    self.out.call_targets[eid.0 as usize] =
-                        ResolvedCall::TaskJoinAll { elem_ty };
-                    if elem_ty == TypeId::VOID {
-                        return TypeId::VOID;
-                    }
-                    let out_vec_ty =
-                        self.intern_local_type(TypeKind::Vec(elem_ty), 24, 8, false);
-                    return out_vec_ty;
-                }
-                // Built-in `Option.Some(v)`, `Result.Ok(v)`, `Result.Err(e)`
-                if bname == "Option" && mname == "Some" && arg_list.len() == 1 {
-                    let inner_exp = expected.and_then(|t| match self.tmeta(t).kind {
-                        TypeKind::Option(inner) => Some(inner),
-                        _ => None,
-                    });
-                    self.check_expr(arg_list[0].expr, inner_exp);
-                    self.consume_expr(arg_list[0].expr);
-                    let opt_ty = expected.unwrap_or(TypeId::ERROR);
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::OptionSome(opt_ty);
-                    return opt_ty;
-                }
-                let is_user_result = self.index.get_type_fast(bsym).is_some();
-                if bname == "Result"
-                    && ((mname == "Ok" && arg_list.len() <= 1)
-                        || (mname == "Err" && arg_list.len() == 1))
-                    && (!is_user_result
-                        || matches!(
-                            expected.map(|t| &self.tmeta(t).kind),
-                            Some(TypeKind::Result(..))
-                        ))
-                {
-                    let (ok_exp, err_exp) = match expected.map(|t| &self.tmeta(t).kind) {
-                        Some(TypeKind::Result(ok, err)) => (Some(*ok), Some(*err)),
-                        _ => (None, None),
-                    };
-                    if mname == "Ok" {
-                        if let Some(arg) = arg_list.first() {
-                            self.check_expr(arg.expr, ok_exp);
-                            self.consume_expr(arg.expr);
-                        }
-                        let rt = expected.unwrap_or(TypeId::ERROR);
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultOk(rt);
-                        return rt;
-                    } else {
-                        self.check_expr(arg_list[0].expr, err_exp);
-                        self.consume_expr(arg_list[0].expr);
-                        let rt = expected.unwrap_or(TypeId::ERROR);
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultErr(rt);
-                        return rt;
-                    }
-                }
-                // Built-in `gpu.*` shader intrinsics (`gpu.intrinsics`)
-                if bname == "gpu" && self.lookup_local(bsym).is_none() {
-                    if self.sig.gpu_stage.is_none() {
-                        self.diags.error(
-                            span,
-                            "gpu.intrinsics",
-                            format!("`gpu.{mname}()` can only be called inside `@gpu` functions"),
-                        );
-                        return TypeId::ERROR;
-                    }
-                    let intr = match mname {
-                        "vertex_id" if arg_list.is_empty() => Some((GpuIntrinsicOp::VertexId, TypeId::U32)),
-                        "instance_id" if arg_list.is_empty() => Some((GpuIntrinsicOp::InstanceId, TypeId::U32)),
-                        "base_instance" if arg_list.is_empty() => Some((GpuIntrinsicOp::BaseInstance, TypeId::U32)),
-                        "frag_coord" if arg_list.is_empty() => Some((
-                            GpuIntrinsicOp::FragCoord,
-                            self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR),
-                        )),
-                        "thread_id" if arg_list.is_empty() => Some((
-                            GpuIntrinsicOp::ThreadId,
-                            self.index.lookup_type_by_str("u32x3").unwrap_or(TypeId::ERROR),
-                        )),
-                        "group_id" if arg_list.is_empty() => Some((
-                            GpuIntrinsicOp::GroupId,
-                            self.index.lookup_type_by_str("u32x3").unwrap_or(TypeId::ERROR),
-                        )),
-                        "local_id" if arg_list.is_empty() => Some((
-                            GpuIntrinsicOp::LocalId,
-                            self.index.lookup_type_by_str("u32x3").unwrap_or(TypeId::ERROR),
-                        )),
-                        "group_barrier" if arg_list.is_empty() => Some((GpuIntrinsicOp::GroupBarrier, TypeId::VOID)),
-                        _ => None,
-                    };
-                    if let Some((op, rty)) = intr {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuIntrinsic(op);
-                        return rty;
                     }
                 }
                 // Static type-qualified `Type.method(...)` or `Enum.Variant(...)` or `Enum.from_int(...)`
@@ -15370,10 +15657,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             fn_id: fid,
                         };
                         self.out.used_fns.push(fid);
-                        return self
-                            .index
-                            .lookup_type_by_str("GpuShader")
-                            .unwrap_or(TypeId::U32);
+                        return self.index.cached_gpu_shader.unwrap_or(TypeId::U32);
                     }
                 }
             }
@@ -15385,59 +15669,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else {
                     ""
                 };
-                if rname == "Tex2d" && mname == "sample" && arg_list.len() == 2 {
-                    self.check_expr(arg_list[0].expr, None);
-                    self.check_expr(arg_list[1].expr, None);
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
-                        recv: base,
-                        op: GpuTexOp::Sample,
-                    };
-                    return self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR);
-                }
-                if rname == "Tex3d" && mname == "sample" && arg_list.len() == 2 {
-                    self.check_expr(arg_list[0].expr, None);
-                    self.check_expr(arg_list[1].expr, None);
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
-                        recv: base,
-                        op: GpuTexOp::Sample3d,
-                    };
-                    return self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR);
-                }
-                if rname == "Tex2dArray" && mname == "sample" && arg_list.len() == 3 {
-                    self.check_expr(arg_list[0].expr, None);
-                    self.check_expr(arg_list[1].expr, None);
-                    self.check_expr(arg_list[2].expr, Some(TypeId::U32));
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
-                        recv: base,
-                        op: GpuTexOp::Sample2dArray,
-                    };
-                    return self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR);
-                }
-                if rname == "TexCube" && mname == "sample" && arg_list.len() == 2 {
-                    self.check_expr(arg_list[0].expr, None);
-                    self.check_expr(arg_list[1].expr, None);
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
-                        recv: base,
-                        op: GpuTexOp::SampleCube,
-                    };
-                    return self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR);
-                }
-                if rname == "Tex2dRw" && mname == "read" && arg_list.len() == 1 {
-                    self.check_expr(arg_list[0].expr, None);
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
-                        recv: base,
-                        op: GpuTexOp::Read,
-                    };
-                    return self.index.lookup_type_by_str("f32x4").unwrap_or(TypeId::ERROR);
-                }
-                if rname == "Tex2dRw" && mname == "write" && arg_list.len() == 2 {
-                    self.check_expr(arg_list[0].expr, None);
-                    self.check_expr(arg_list[1].expr, None);
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuTexMethod {
-                        recv: base,
-                        op: GpuTexOp::Write,
-                    };
-                    return TypeId::VOID;
+                let f32x4 = self.index.cached_f32x4.unwrap_or(TypeId::ERROR);
+                if let Some((op, last_u32, ret_ty)) = match (rname, mname, arg_list.len()) {
+                    ("Tex2d", "sample", 2) => Some((GpuTexOp::Sample, false, f32x4)),
+                    ("Tex3d", "sample", 2) => Some((GpuTexOp::Sample3d, false, f32x4)),
+                    ("Tex2dArray", "sample", 3) => Some((GpuTexOp::Sample2dArray, true, f32x4)),
+                    ("TexCube", "sample", 2) => Some((GpuTexOp::SampleCube, false, f32x4)),
+                    ("Tex2dRw", "read", 1) => Some((GpuTexOp::Read, false, f32x4)),
+                    ("Tex2dRw", "write", 2) => Some((GpuTexOp::Write, false, TypeId::VOID)),
+                    _ => None,
+                } {
+                    for (i, a) in arg_list.iter().enumerate() {
+                        let exp = if last_u32 && i == 2 {
+                            Some(TypeId::U32)
+                        } else {
+                            None
+                        };
+                        self.check_expr(a.expr, exp);
+                    }
+                    self.out.call_targets[eid.0 as usize] =
+                        ResolvedCall::GpuTexMethod { recv: base, op };
+                    return ret_ty;
                 }
             }
 
@@ -15460,13 +15712,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 set_chain_root = chain_root;
                 if let Some(root_fid) = chain_root {
                     let root_sig = &self.index.fns[root_fid.0 as usize];
-                    if let Some((fi, sf)) = root_sig
+                    let set_match = if let Some((fi, sf)) = root_sig
                         .set_fields
                         .iter()
                         .enumerate()
                         .find(|(_, f)| f.name == method_sym)
                     {
-                        // Check duplicate override in chain (`items.fn.set.errors`)
+                        Some((Some(fi as u16), sf.ty))
+                    } else {
+                        root_sig
+                            .set_fields
+                            .iter()
+                            .find_map(|sf| {
+                                (sf.spread_alias == Some(method_sym))
+                                    .then_some(sf.spread_struct)
+                                    .flatten()
+                            })
+                            .map(|st| (None, st))
+                    };
+                    if let Some((field_idx_opt, target_ty)) = set_match {
+                        let is_spread = field_idx_opt.is_none();
+                        let label = if is_spread { "`set` spread override" } else { "`set` override" };
                         let mut cur = base;
                         loop {
                             match self.out.call_targets[cur.0 as usize] {
@@ -15475,25 +15741,34 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     base_expr,
                                     ..
                                 } => {
-                                    if field_idx == fi as u16 {
+                                    if field_idx_opt == Some(field_idx) {
                                         self.diags.error(
                                             span,
                                             "items.fn.set.errors",
-                                            format!(
-                                                "duplicate `set` override `.{mname}(...)` in call chain"
-                                            ),
+                                            format!("duplicate {label} `.{mname}(...)` in call chain"),
                                         );
                                         break;
                                     }
                                     cur = base_expr;
                                 }
-                                ResolvedCall::SetSpreadOverride { base_expr, .. } => {
+                                ResolvedCall::SetSpreadOverride {
+                                    spread_alias,
+                                    base_expr,
+                                    ..
+                                } => {
+                                    if is_spread && spread_alias == method_sym {
+                                        self.diags.error(
+                                            span,
+                                            "items.fn.set.errors",
+                                            format!("duplicate {label} `.{mname}(...)` in call chain"),
+                                        );
+                                        break;
+                                    }
                                     cur = base_expr;
                                 }
                                 _ => break,
                             }
                         }
-                        // Warn on `set_collision` if return type also has a method with this name.
                         if !root_sig.allow_set_collision
                             && self
                                 .index
@@ -15508,127 +15783,59 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 ),
                             );
                         }
-                        if arg_list.is_empty() && sf.ty == TypeId::BOOL {
+                        if !is_spread && arg_list.is_empty() && target_ty == TypeId::BOOL {
                             // 0-arg bool `set` flag shorthand: `.clip()` == `.clip(true)`
                         } else if arg_list.len() != 1 {
                             self.diags.error(
                                 span,
                                 "items.fn.set.errors",
-                                format!(
-                                    "`set` override `.{mname}(...)` expects exactly 1 argument"
-                                ),
+                                format!("{label} `.{mname}(...)` expects exactly 1 argument"),
                             );
                         } else {
-                            let opt_inner = match self.tmeta(sf.ty).kind {
-                                TypeKind::Option(inner) => Some(inner),
-                                _ => None,
+                            let opt_inner = if !is_spread {
+                                match self.tmeta(target_ty).kind {
+                                    TypeKind::Option(inner) => Some(inner),
+                                    _ => None,
+                                }
+                            } else {
+                                None
                             };
                             let arg_expr = arg_list[0].expr;
                             let check_expected = match opt_inner {
                                 Some(inner_ty) if !self.is_explicit_option_expr(arg_expr) => {
                                     Some(inner_ty)
                                 }
-                                _ => Some(sf.ty),
+                                _ => Some(target_ty),
                             };
                             let at = self.check_expr(arg_expr, check_expected);
-                            let ok = self.types_compatible(at, sf.ty)
+                            let ok = self.types_compatible(at, target_ty)
                                 || opt_inner.is_some_and(|inner_ty| {
                                     self.types_compatible(at, inner_ty)
                                 });
                             if !ok {
-                                let exp_s = self.fmt_ty(sf.ty);
+                                let exp_s = self.fmt_ty(target_ty);
                                 let got_s = self.fmt_ty(at);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "items.fn.set.errors",
                                     format!(
-                                        "`set` override type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                        "{label} type mismatch: expected `{exp_s}`, found `{got_s}`"
                                     ),
                                 );
                             }
                         }
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SetOverride {
-                            root_fn: root_fid,
-                            field_idx: fi as u16,
-                            base_expr: base,
-                        };
-                        return root_sig.ret_ty;
-                    }
-                    // Check `set ..Struct as alias` whole-struct override: `call().alias(struct_val)`.
-                    if let Some(spread_struct) = root_sig.set_fields.iter().find_map(|sf| {
-                        if sf.spread_alias == Some(method_sym) {
-                            sf.spread_struct
-                        } else {
-                            None
-                        }
-                    }) {
-                        let mut cur = base;
-                        loop {
-                            match self.out.call_targets[cur.0 as usize] {
-                                ResolvedCall::SetSpreadOverride {
-                                    spread_alias,
-                                    base_expr,
-                                    ..
-                                } => {
-                                    if spread_alias == method_sym {
-                                        self.diags.error(
-                                            span,
-                                            "items.fn.set.errors",
-                                            format!(
-                                                "duplicate `set` spread override `.{mname}(...)` in call chain"
-                                            ),
-                                        );
-                                        break;
-                                    }
-                                    cur = base_expr;
-                                }
-                                ResolvedCall::SetOverride { base_expr, .. } => {
-                                    cur = base_expr;
-                                }
-                                _ => break,
-                            }
-                        }
-                        if !root_sig.allow_set_collision
-                            && self
-                                .index
-                                .method_by_key
-                                .contains_key(&(root_sig.ret_ty, method_sym))
-                        {
-                            self.diags.warning(
-                                span,
-                                "items.fn.set.finalize",
-                                format!(
-                                    "`.{mname}(...)` collides with a method on the return type; wrap call in parentheses to invoke the method"
-                                ),
-                            );
-                        }
-                        if arg_list.len() != 1 {
-                            self.diags.error(
-                                span,
-                                "items.fn.set.errors",
-                                format!(
-                                    "`set` spread override `.{mname}(...)` expects exactly 1 argument"
-                                ),
-                            );
-                        } else {
-                            let at = self.check_expr(arg_list[0].expr, Some(spread_struct));
-                            if !self.types_compatible(at, spread_struct) {
-                                let exp_s = self.fmt_ty(spread_struct);
-                                let got_s = self.fmt_ty(at);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "items.fn.set.errors",
-                                    format!(
-                                        "`set` spread override type mismatch: expected `{exp_s}`, found `{got_s}`"
-                                    ),
-                                );
-                            }
-                        }
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SetSpreadOverride {
-                            root_fn: root_fid,
-                            spread_alias: method_sym,
-                            spread_struct,
-                            base_expr: base,
+                        self.out.call_targets[eid.0 as usize] = match field_idx_opt {
+                            Some(field_idx) => ResolvedCall::SetOverride {
+                                root_fn: root_fid,
+                                field_idx,
+                                base_expr: base,
+                            },
+                            None => ResolvedCall::SetSpreadOverride {
+                                root_fn: root_fid,
+                                spread_alias: method_sym,
+                                spread_struct: target_ty,
+                                base_expr: base,
+                            },
                         };
                         return root_sig.ret_ty;
                     }
@@ -15734,10 +15941,91 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
 
-            // Built-in container & slice methods (`Vec`, `Map`, `Region`, `Slice`, `Table`, `Channel`)
-            match self.tmeta(recv_ty).kind.clone() {
-                TypeKind::Vec(elem_ty) => {
-                    let is_mut_op = matches!(mname, "push" | "pop" | "insert" | "remove" | "swap_remove" | "retain" | "remove_first" | "clear" | "reserve" | "resize" | "sort_by" | "sort" | "sort_by_key");
+            // Built-in container & slice methods (`Vec`, `Map`, `Region`, `Slice`, `Table`, `Channel`).
+            // Project `&TypeKind` to a small `Copy` enum so NO `StructMeta`/`TableMeta`/`ViewMeta`/`FlagsMeta` is ever cloned!
+            #[derive(Clone, Copy)]
+            enum RecvKind {
+                Vec(TypeId),
+                Map(TypeId, TypeId),
+                Table(TypeId),
+                View,
+                Flags(TypeId),
+                Slice(TypeId, bool),
+                Array(TypeId, u32),
+                Region,
+                String,
+                Str,
+                U8,
+                Mask(u8),
+                ColMask(TypeId, bool),
+                Task(TypeId),
+                Atomic(TypeId),
+                RingTx(TypeId),
+                RingRx(TypeId),
+                TripleWriter(TypeId),
+                TripleReader(TypeId),
+                GpuPtr(TypeId, bool),
+                GpuSlice(TypeId, bool),
+                GpuBuffer(TypeId),
+                SimdTarget,
+                Soa(TypeId, u8),
+                Cursor(TypeId),
+                Other,
+            }
+            let recv_kind = match &self.tmeta(recv_ty).kind {
+                TypeKind::Vec(e) => RecvKind::Vec(*e),
+                TypeKind::Map(k, v) => RecvKind::Map(*k, *v),
+                TypeKind::Table(tm) => RecvKind::Table(tm.row_ty),
+                TypeKind::View(_) => RecvKind::View,
+                TypeKind::Flags(fm) => RecvKind::Flags(fm.repr_ty),
+                TypeKind::Slice { elem, is_mut } => RecvKind::Slice(*elem, *is_mut),
+                TypeKind::Array { elem, len } => RecvKind::Array(*elem, *len),
+                TypeKind::Region => RecvKind::Region,
+                TypeKind::String => RecvKind::String,
+                TypeKind::Primitive if recv_ty == TypeId::STR => RecvKind::Str,
+                TypeKind::Primitive if recv_ty == TypeId::U8 => RecvKind::U8,
+                TypeKind::Mask(n) => RecvKind::Mask(*n),
+                TypeKind::ColMask { owner_ty, is_view } => RecvKind::ColMask(*owner_ty, *is_view),
+                TypeKind::Task(t) => RecvKind::Task(*t),
+                TypeKind::Atomic(e) => RecvKind::Atomic(*e),
+                TypeKind::RingTx(e) => RecvKind::RingTx(*e),
+                TypeKind::RingRx(e) => RecvKind::RingRx(*e),
+                TypeKind::TripleWriter(c) => RecvKind::TripleWriter(*c),
+                TypeKind::TripleReader(c) => RecvKind::TripleReader(*c),
+                TypeKind::GpuPtr { elem, is_rw } => RecvKind::GpuPtr(*elem, *is_rw),
+                TypeKind::GpuSlice { elem, is_rw } => RecvKind::GpuSlice(*elem, *is_rw),
+                TypeKind::GpuBuffer(e) => RecvKind::GpuBuffer(*e),
+                TypeKind::Soa { elem, len } => RecvKind::Soa(*elem, *len),
+                TypeKind::Cursor { elem, .. } => RecvKind::Cursor(*elem),
+                TypeKind::Distinct { is_simd: true, .. }
+                | TypeKind::Struct(_)
+                | TypeKind::SimdVec { .. } => RecvKind::SimdTarget,
+                _ => RecvKind::Other,
+            };
+
+            match recv_kind {
+                RecvKind::Vec(elem_ty) => {
+                    if let Some(rt) = self.check_seq_method(
+                        eid, base, recv_ty, elem_ty, true, false, mname, arg_list, span,
+                    ) {
+                        return rt;
+                    }
+                    let is_mut_op = matches!(
+                        mname,
+                        "push"
+                            | "pop"
+                            | "insert"
+                            | "remove"
+                            | "swap_remove"
+                            | "retain"
+                            | "remove_first"
+                            | "clear"
+                            | "reserve"
+                            | "resize"
+                            | "sort_by"
+                            | "sort"
+                            | "sort_by_key"
+                    );
                     if is_mut_op {
                         if let Some((lid, field)) = self.resolve_place(base) {
                             if !self.out.locals[lid.0 as usize].is_mut {
@@ -15752,11 +16040,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     match mname {
                         "push" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::Push,
-                            };
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::Push };
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "push", 1, arg_list.len(), call) {
                                 let vmark = self.borrows.len();
@@ -15776,21 +16060,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return TypeId::VOID;
                         }
                         "pop" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::Pop,
-                            };
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::Pop };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "pop", 0, arg_list.len(), call);
                             return self.intern_local_option(elem_ty);
                         }
                         "insert" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::Insert,
-                            };
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::Insert };
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "insert", 2, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, None);
@@ -15813,29 +16089,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                             return TypeId::VOID;
                         }
-                        "remove" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::Remove,
-                            };
+                        "remove" | "swap_remove" => {
+                            let op = if mname == "remove" { VecOp::Remove } else { VecOp::SwapRemove };
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op };
                             self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "remove", 1, arg_list.len(), call) {
-                                let it = self.check_expr(arg_list[0].expr, None);
-                                if !it.is_int() && it != TypeId::ERROR {
-                                    self.diags.error(arg_list[0].span, "types.index", "index must be an integer");
-                                }
-                            }
-                            return elem_ty;
-                        }
-                        "swap_remove" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::SwapRemove,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "swap_remove", 1, arg_list.len(), call) {
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, None);
                                 if !it.is_int() && it != TypeId::ERROR {
                                     self.diags.error(arg_list[0].span, "types.index", "index must be an integer");
@@ -15845,130 +16103,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         "retain" | "remove_first" => {
                             let op = if mname == "retain" { VecOp::Retain } else { VecOp::RemoveFirst };
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op,
-                            };
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op };
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 self.check_elem_pred_arg(arg_list[0], elem_ty, "types.vec", "Vec", mname);
                             }
                             return if op == VecOp::Retain { TypeId::VOID } else { TypeId::BOOL };
                         }
-                        "index_of" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::IndexOf,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "index_of", 1, arg_list.len(), call) {
-                                let at = self.check_expr(arg_list[0].expr, Some(elem_ty));
-                                if !self.types_compatible(at, elem_ty) {
-                                    let elem_s = self.fmt_ty(elem_ty);
-                                    let got_s = self.fmt_ty(at);
-                                    self.diags.error(
-                                        arg_list[0].span,
-                                        "types.vec",
-                                        format!("`Vec.index_of` element type mismatch: expected `{elem_s}`, found `{got_s}`"),
-                                    );
-                                }
-                            }
-                            return self.intern_local_option(TypeId::U64);
-                        }
-                        "contains" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::Contains,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "contains", 1, arg_list.len(), call) {
-                                let at = self.check_expr(arg_list[0].expr, Some(elem_ty));
-                                if !self.types_compatible(at, elem_ty) {
-                                    let elem_s = self.fmt_ty(elem_ty);
-                                    let got_s = self.fmt_ty(at);
-                                    self.diags.error(
-                                        arg_list[0].span,
-                                        "types.vec",
-                                        format!("`Vec.contains` element type mismatch: expected `{elem_s}`, found `{got_s}`"),
-                                    );
-                                }
-                            }
-                            return TypeId::BOOL;
-                        }
-                        "position" | "any" | "all" | "count" | "find" => {
-                            let op = match mname {
-                                "position" => VecOp::Position,
-                                "any" => VecOp::Any,
-                                "all" => VecOp::All,
-                                "count" => VecOp::Count,
-                                "find" => VecOp::Find,
-                                _ => unreachable!(),
-                            };
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if op == VecOp::Find && elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
-                                self.diags.error(
-                                    span,
-                                    "mem.own.affine",
-                                    "`Vec.find` requires a `Copy` element type",
-                                );
-                            }
-                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
-                                self.check_elem_pred_arg(arg_list[0], elem_ty, "types.vec", "Vec", mname);
-                            }
-                            return match op {
-                                VecOp::Position => self.intern_local_option(TypeId::U64),
-                                VecOp::Any | VecOp::All => TypeId::BOOL,
-                                VecOp::Count => TypeId::U64,
-                                VecOp::Find => self.intern_local_option(elem_ty),
-                                _ => unreachable!(),
-                            };
-                        }
-                        "len" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::Len,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
-                            return TypeId::U64;
-                        }
                         "clear" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::Clear,
-                            };
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::Clear };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "clear", 0, arg_list.len(), call);
                             return TypeId::VOID;
                         }
-                        "rows_mut" => {
-                            if let Some((lid, _)) = self.resolve_place(base) {
-                                if !self.out.locals[lid.0 as usize].is_mut {
-                                    self.diags.error(
-                                        span,
-                                        "conc.parloop.disjoint",
-                                        "`Vec.rows_mut(width)` requires a `mut` binding",
-                                    );
-                                }
-                            }
-                            return self.check_rows_mut(eid, base, elem_ty, &arg_list, span);
-                        }
                         "reserve" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::Reserve,
-                            };
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::Reserve };
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "reserve", 1, arg_list.len(), call) {
                                 self.check_expr(arg_list[0].expr, Some(TypeId::U64));
@@ -15976,18 +16125,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return TypeId::VOID;
                         }
                         "resize" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::Resize,
-                            };
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::Resize };
                             self.out.call_targets[eid.0 as usize] = call;
                             if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
-                                self.diags.error(
-                                    span,
-                                    "mem.own.affine",
-                                    "`Vec.resize` requires a `Copy` element type",
-                                );
+                                self.diags.error(span, "mem.own.affine", "`Vec.resize` requires a `Copy` element type");
                             }
                             if self.check_builtin_arity(span, recv_ty, "resize", 2, arg_list.len(), call) {
                                 self.check_expr(arg_list[0].expr, Some(TypeId::U64));
@@ -16007,18 +16148,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return TypeId::VOID;
                         }
                         "sort_by" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::SortBy,
-                            };
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::SortBy };
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "sort_by", 1, arg_list.len(), call) {
                                 let expected_cmp = self.intern_local_fn_ptr(FnPtrMeta {
-                                    params: vec![
-                                        (ParamMode::Borrow, elem_ty),
-                                        (ParamMode::Borrow, elem_ty),
-                                    ],
+                                    params: vec![(ParamMode::Borrow, elem_ty), (ParamMode::Borrow, elem_ty)],
                                     ret: TypeId::BOOL,
                                     is_extern: false,
                                 });
@@ -16036,11 +16170,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return TypeId::VOID;
                         }
                         "sort" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::Sort,
-                            };
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::Sort };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "sort", 0, arg_list.len(), call);
                             if elem_ty != TypeId::ERROR && !Self::is_ord_prim(elem_ty) {
@@ -16063,11 +16193,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if self.check_builtin_arity(span, recv_ty, "sort_by_key", 1, arg_list.len(), dummy_call) {
                                 let kt = self.check_expr(arg_list[0].expr, None);
                                 if kt != TypeId::ERROR {
-                                    if let TypeKind::FnPtr(fpm) = self.tmeta(kt).kind.clone() {
-                                        if fpm.params.len() != 1
-                                            || fpm.params[0].0 != ParamMode::Borrow
-                                            || !self.types_exact_eq(fpm.params[0].1, elem_ty)
-                                            || fpm.is_extern
+                                    let fp_info = match &self.tmeta(kt).kind {
+                                        TypeKind::FnPtr(fpm) => Some((
+                                            fpm.params.len(),
+                                            fpm.params.first().copied(),
+                                            fpm.is_extern,
+                                            fpm.ret,
+                                        )),
+                                        _ => None,
+                                    };
+                                    if let Some((plen, p0, is_ext, ret)) = fp_info {
+                                        if plen != 1
+                                            || p0.is_none_or(|(m, t)| m != ParamMode::Borrow || !self.types_exact_eq(t, elem_ty))
+                                            || is_ext
                                         {
                                             let elem_s = self.fmt_ty(elem_ty);
                                             let got_s = self.fmt_ty(kt);
@@ -16076,15 +16214,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                                 "types.vec",
                                                 format!("`Vec.sort_by_key` expects `fn({elem_s}) -> K`, found `{got_s}`"),
                                             );
-                                        } else if !Self::is_ord_prim(fpm.ret) {
-                                            let ret_s = self.fmt_ty(fpm.ret);
+                                        } else if !Self::is_ord_prim(ret) {
+                                            let ret_s = self.fmt_ty(ret);
                                             self.diags.error(
                                                 arg_list[0].span,
                                                 "types.vec",
                                                 format!("`Vec.sort_by_key` key type must be an ordered numeric type (`i8..i64`, `u8..u64`, `f32`, `f64`), found `{ret_s}`"),
                                             );
                                         } else {
-                                            key_ty = fpm.ret;
+                                            key_ty = ret;
                                         }
                                     } else {
                                         let elem_s = self.fmt_ty(elem_ty);
@@ -16105,124 +16243,77 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return TypeId::VOID;
                         }
                         "as_mut_slice" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::AsSlice,
-                            };
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::AsSlice };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
-                            // Live slice locks `Vec` against structural mutation (`types.vec`)!
                             if let Some((lid, field)) = self.resolve_place(base) {
                                 if !self.out.locals[lid.0 as usize].is_mut {
-                                    self.diags.error(
-                                        span,
-                                        "types.vec",
-                                        "cannot borrow immutable `Vec` as `mut [T]`",
-                                    );
+                                    self.diags.error(span, "types.vec", "cannot borrow immutable `Vec` as `mut [T]`");
                                 }
                                 self.check_borrow_conflict(lid, field, true, span);
                                 self.push_borrow(lid, field, true, span);
                             }
                             return self.intern_local_slice(elem_ty, true);
                         }
-                        "as_ptr" | "as_mut_ptr" => {
-                            let want_mut = mname == "as_mut_ptr";
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: if want_mut { VecOp::AsMutPtr } else { VecOp::AsPtr },
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
-                            if want_mut {
-                                if let Some((lid, _)) = self.resolve_place(base) {
-                                    if !self.out.locals[lid.0 as usize].is_mut {
-                                        self.diags.error(
-                                            span,
-                                            "types.vec",
-                                            "cannot take `as_mut_ptr()` of immutable `Vec`",
-                                        );
-                                    }
-                                }
-                            }
-                            if self.index.profile != CompileProfile::Native
-                                && !self.index.is_std_file(span.file)
-                            {
+                        _ => {}
+                    }
+                }
+                RecvKind::Slice(elem, is_mut) => {
+                    if let Some(rt) = self.check_seq_method(
+                        eid, base, recv_ty, elem, false, is_mut, mname, arg_list, span,
+                    ) {
+                        return rt;
+                    }
+                    match mname {
+                        "cursor" => {
+                            if !matches!(self.sig.kind, crate::ast::FnKind::Asm(_)) {
                                 self.diags.error(
                                     span,
-                                    "ffi.profiles",
-                                    format!("`Vec.{mname}()` is forbidden in the `sandbox` profile"),
-                                );
-                            } else if self.unsafe_depth == 0 {
-                                self.diags.error(
-                                    span,
-                                    "ffi.ptr.quarantine",
-                                    format!("`Vec.{mname}()` requires an `unsafe:` block"),
+                                    "asm.cursor",
+                                    "`.cursor()` is only allowed inside `asm <target>.<name>` functions",
                                 );
                             }
-                            return self.intern_local_type(TypeKind::Ptr(elem_ty), 8, 8, true);
+                            if !arg_list.is_empty() {
+                                self.diags.error(span, "asm.cursor", "`slice.cursor()` expects 0 arguments");
+                            }
+                            self.out.call_targets[eid.0 as usize] =
+                                ResolvedCall::CursorInit { recv: base, elem_ty: elem, is_mut };
+                            return self.intern_local_type(TypeKind::Cursor { elem, is_mut }, 16, 8, false);
                         }
-                        "get_unchecked" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::GetUnchecked,
-                            };
+                        "fill" | "copy_from" => {
+                            let is_fill = mname == "fill";
+                            let op = if is_fill { SliceOp::Fill } else { SliceOp::CopyFrom };
+                            let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op };
                             self.out.call_targets[eid.0 as usize] = call;
-                            if self.unsafe_depth == 0 {
-                                self.diags.error(
-                                    span,
-                                    "ffi.ptr.quarantine",
-                                    "`Vec.get_unchecked` requires an `unsafe:` block",
-                                );
+                            if !is_mut {
+                                self.diags.error(span, "types.slice", format!("`slice.{mname}` requires `mut [T]`"));
                             }
-                            if self.check_builtin_arity(span, recv_ty, "get_unchecked", 1, arg_list.len(), call) {
-                                let it = self.check_expr(arg_list[0].expr, None);
-                                if !it.is_int() && it != TypeId::ERROR {
-                                    self.diags.error(span, "types.index", "index must be an integer");
-                                }
+                            if is_fill && elem != TypeId::ERROR && !self.tmeta(elem).is_copy {
+                                self.diags.error(span, "mem.own.affine", "`slice.fill` requires a `Copy` element type");
                             }
-                            return elem_ty;
-                        }
-                        "set_unchecked" => {
-                            let call = ResolvedCall::VecMethod {
-                                recv: base,
-                                elem_ty,
-                                op: VecOp::SetUnchecked,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.unsafe_depth == 0 {
-                                self.diags.error(
-                                    span,
-                                    "ffi.ptr.quarantine",
-                                    "`Vec.set_unchecked` requires an `unsafe:` block",
-                                );
-                            }
-                            if let Some((lid, _)) = self.resolve_place(base) {
-                                if !self.out.locals[lid.0 as usize].is_mut {
-                                    self.diags.error(
-                                        span,
-                                        "types.vec",
-                                        "cannot mutate immutable `Vec` via `set_unchecked`",
-                                    );
-                                }
-                            }
-                            if self.check_builtin_arity(span, recv_ty, "set_unchecked", 2, arg_list.len(), call) {
-                                let it = self.check_expr(arg_list[0].expr, None);
-                                if !it.is_int() && it != TypeId::ERROR {
-                                    self.diags.error(span, "types.index", "index must be an integer");
-                                }
-                                let vmark = self.borrows.len();
-                                self.check_expr(arg_list[1].expr, Some(elem_ty));
-                                self.check_container_store_borrow(base, arg_list[1].expr, elem_ty, vmark, arg_list[1].span);
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, if is_fill { Some(elem) } else { None });
                             }
                             return TypeId::VOID;
+                        }
+                        "split_at" => {
+                            let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::SplitAt };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "split_at", 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            }
+                            let s = self.intern_local_slice(elem, is_mut);
+                            return self.intern_local_type(TypeKind::Tuple(vec![s, s]), 32, 8, !is_mut);
+                        }
+                        "as_bytes" => {
+                            let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::AsBytes };
+                            self.check_builtin_arity(span, recv_ty, "as_bytes", 0, arg_list.len(), call);
+                            return self.check_as_bytes(eid, base, recv_ty, span);
                         }
                         _ => {}
                     }
                 }
-                TypeKind::Map(key_ty, val_ty) => {
+                RecvKind::Map(key_ty, val_ty) => {
                     if matches!(mname, "insert" | "remove") {
                         if let Some((lid, field)) = self.resolve_place(base) {
                             if !self.out.locals[lid.0 as usize].is_mut {
@@ -16236,337 +16327,242 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                     match mname {
-                    "insert" => {
-                        let call = ResolvedCall::MapMethod {
-                            recv: base,
-                            key_ty,
-                            val_ty,
-                            op: MapOp::Insert,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "insert", 2, arg_list.len(), call) {
-                            let expected_key = if key_ty == TypeId::STRING { None } else { Some(key_ty) };
-                            let kmark = self.borrows.len();
-                            let kt = self.check_expr(arg_list[0].expr, expected_key);
-                            if key_ty != TypeId::STRING {
-                                self.check_container_store_borrow(base, arg_list[0].expr, key_ty, kmark, arg_list[0].span);
+                        "insert" => {
+                            let call = ResolvedCall::MapMethod { recv: base, key_ty, val_ty, op: MapOp::Insert };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "insert", 2, arg_list.len(), call) {
+                                let kmark = self.borrows.len();
+                                let kt = self.check_map_key(arg_list[0], key_ty, "insert");
+                                if key_ty != TypeId::STRING {
+                                    self.check_container_store_borrow(base, arg_list[0].expr, key_ty, kmark, arg_list[0].span);
+                                }
+                                if kt == TypeId::STRING {
+                                    self.consume_expr(arg_list[0].expr);
+                                }
+                                let vmark = self.borrows.len();
+                                let vt = self.check_expr(arg_list[1].expr, Some(val_ty));
+                                self.check_container_store_borrow(base, arg_list[1].expr, val_ty, vmark, arg_list[1].span);
+                                if !self.types_compatible(vt, val_ty) && vt != TypeId::ERROR {
+                                    self.diags.error(
+                                        arg_list[1].span,
+                                        "types.map",
+                                        "`Map.insert` value type does not match map value type",
+                                    );
+                                }
+                                self.consume_expr(arg_list[1].expr);
                             }
-                            let key_ok = if key_ty == TypeId::STRING {
-                                kt == TypeId::STRING || kt == TypeId::STR || kt == TypeId::ERROR
-                            } else {
-                                self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
+                            return TypeId::VOID;
+                        }
+                        "get" | "contains" | "remove" => {
+                            let op = match mname {
+                                "get" => MapOp::Get,
+                                "contains" => MapOp::Contains,
+                                _ => MapOp::Remove,
                             };
-                            if !key_ok {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "types.map",
-                                    "`Map.insert` key type does not match map key type",
-                                );
+                            let call = ResolvedCall::MapMethod { recv: base, key_ty, val_ty, op };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                                self.check_map_key(arg_list[0], key_ty, mname);
                             }
-                            if kt == TypeId::STRING {
-                                self.consume_expr(arg_list[0].expr);
-                            }
-                            let vmark = self.borrows.len();
-                            let vt = self.check_expr(arg_list[1].expr, Some(val_ty));
-                            self.check_container_store_borrow(base, arg_list[1].expr, val_ty, vmark, arg_list[1].span);
-                            if !self.types_compatible(vt, val_ty) && vt != TypeId::ERROR {
-                                self.diags.error(
-                                    arg_list[1].span,
-                                    "types.map",
-                                    "`Map.insert` value type does not match map value type",
-                                );
-                            }
-                            self.consume_expr(arg_list[1].expr);
-                        }
-                        return TypeId::VOID;
-                    }
-                    "get" => {
-                        let call = ResolvedCall::MapMethod {
-                            recv: base,
-                            key_ty,
-                            val_ty,
-                            op: MapOp::Get,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "get", 1, arg_list.len(), call) {
-                            let expected_key = if key_ty == TypeId::STRING { None } else { Some(key_ty) };
-                            let kt = self.check_expr(arg_list[0].expr, expected_key);
-                            let key_ok = if key_ty == TypeId::STRING {
-                                kt == TypeId::STRING || kt == TypeId::STR || kt == TypeId::ERROR
+                            return if op == MapOp::Get {
+                                let ret_inner = if val_ty == TypeId::STRING { TypeId::STR } else { val_ty };
+                                self.intern_local_option(ret_inner)
                             } else {
-                                self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
+                                TypeId::BOOL
                             };
-                            if !key_ok {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "types.map",
-                                    "`Map.get` key type does not match map key type",
-                                );
-                            }
                         }
-                        let ret_inner = if val_ty == TypeId::STRING { TypeId::STR } else { val_ty };
-                        return self.intern_local_option(ret_inner);
-                    }
-                    "contains" => {
-                        let call = ResolvedCall::MapMethod {
-                            recv: base,
-                            key_ty,
-                            val_ty,
-                            op: MapOp::Contains,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "contains", 1, arg_list.len(), call) {
-                            let expected_key = if key_ty == TypeId::STRING { None } else { Some(key_ty) };
-                            let kt = self.check_expr(arg_list[0].expr, expected_key);
-                            let key_ok = if key_ty == TypeId::STRING {
-                                kt == TypeId::STRING || kt == TypeId::STR || kt == TypeId::ERROR
-                            } else {
-                                self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
-                            };
-                            if !key_ok {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "types.map",
-                                    "`Map.contains` key type does not match map key type",
-                                );
-                            }
-                        }
-                        return TypeId::BOOL;
-                    }
-                    "remove" => {
-                        let call = ResolvedCall::MapMethod {
-                            recv: base,
-                            key_ty,
-                            val_ty,
-                            op: MapOp::Remove,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "remove", 1, arg_list.len(), call) {
-                            let expected_key = if key_ty == TypeId::STRING { None } else { Some(key_ty) };
-                            let kt = self.check_expr(arg_list[0].expr, expected_key);
-                            let key_ok = if key_ty == TypeId::STRING {
-                                kt == TypeId::STRING || kt == TypeId::STR || kt == TypeId::ERROR
-                            } else {
-                                self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
-                            };
-                            if !key_ok {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "types.map",
-                                    "`Map.remove` key type does not match map key type",
-                                );
-                            }
-                        }
-                        return TypeId::BOOL;
-                    }
-                    "len" => {
-                        let call = ResolvedCall::MapMethod {
-                            recv: base,
-                            key_ty,
-                            val_ty,
-                            op: MapOp::Len,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
-                        return TypeId::U64;
-                    }
-                    _ => {}
-                }
-                }
-                TypeKind::String => {
-                    let is_mut_op = matches!(
-                        mname,
-                        "push_str" | "push" | "pop" | "truncate" | "push_fmt" | "reserve" | "clear"
-                    );
-                    let bmark = self.borrows.len();
-                    if is_mut_op {
-                        if let Some((lid, field)) = self.resolve_place(base) {
-                            if !self.out.locals[lid.0 as usize].is_mut {
-                                self.diags.error(
-                                    span,
-                                    "types.string",
-                                    format!("mutating `String` via `.{mname}` requires a `mut` binding"),
-                                );
-                            }
-                            self.check_borrow_conflict(lid, field, true, span);
-                            self.push_borrow(lid, field, true, span);
-                        }
-                    }
-                    let mut_ret = match mname {
                         "len" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Len };
+                            let call = ResolvedCall::MapMethod { recv: base, key_ty, val_ty, op: MapOp::Len };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
-                            Some(TypeId::U64)
+                            return TypeId::U64;
                         }
-                        "cap" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Cap };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, "cap", 0, arg_list.len(), call);
-                            Some(TypeId::U64)
-                        }
-                        "is_empty" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::IsEmpty };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, "is_empty", 0, arg_list.len(), call);
-                            Some(TypeId::BOOL)
-                        }
-                        "push_str" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::PushStr };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "push_str", 1, arg_list.len(), call) {
-                                let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
-                                if !self.types_compatible(at, TypeId::STR) {
-                                    let got_s = self.fmt_ty(at);
-                                    self.diags.error(
-                                        arg_list[0].span,
-                                        "types.string",
-                                        format!("`String.push_str` expects `str`, found `{got_s}`"),
-                                    );
-                                }
-                            }
-                            Some(TypeId::VOID)
-                        }
-                        "push" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Push };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "push", 1, arg_list.len(), call) {
-                                let at = self.check_expr(arg_list[0].expr, Some(TypeId::U8));
-                                if !self.types_compatible(at, TypeId::U8) {
-                                    let got_s = self.fmt_ty(at);
-                                    self.diags.error(
-                                        arg_list[0].span,
-                                        "types.string",
-                                        format!("`String.push` expects `u8`, found `{got_s}`"),
-                                    );
-                                }
-                            }
-                            Some(TypeId::VOID)
-                        }
-                        "pop" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Pop };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, "pop", 0, arg_list.len(), call);
-                            Some(self.intern_local_option(TypeId::U8))
-                        }
-                        "truncate" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Truncate };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "truncate", 1, arg_list.len(), call) {
-                                let at = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                                if !self.types_compatible(at, TypeId::U64) {
-                                    let got_s = self.fmt_ty(at);
-                                    self.diags.error(
-                                        arg_list[0].span,
-                                        "types.string",
-                                        format!("`String.truncate` expects `u64`, found `{got_s}`"),
-                                    );
-                                }
-                            }
-                            Some(TypeId::VOID)
-                        }
-                        "push_fmt" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::PushFmt };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_min_arity(span, recv_ty, "push_fmt", 1, arg_list.len(), call) {
-                                for a in arg_list {
-                                    self.check_expr(a.expr, None);
-                                }
-                            }
-                            Some(TypeId::VOID)
-                        }
-                        "reserve" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Reserve };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "reserve", 1, arg_list.len(), call) {
-                                self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                            }
-                            Some(TypeId::VOID)
-                        }
-                        "clear" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Clear };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, "clear", 0, arg_list.len(), call);
-                            Some(TypeId::VOID)
-                        }
-                        _ => None,
-                    };
-                    if is_mut_op {
-                        self.borrows.truncate(bmark);
+                        _ => {}
                     }
-                    if let Some(rt) = mut_ret {
-                        return rt;
-                    }
+                }
+                RecvKind::String | RecvKind::Str => {
+                    // Shared `String` & `str` methods: `hash`, `cmp_ignore_ascii_case`, `eq_ignore_ascii_case`.
                     match mname {
-                        "as_str" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::AsStr };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, "as_str", 0, arg_list.len(), call);
-                            if let Some((lid, field)) = self.resolve_place(base) {
-                                self.check_borrow_conflict(lid, field, false, span);
-                                self.push_borrow(lid, field, false, span);
-                            }
-                            return TypeId::STR;
-                        }
-                        "as_bytes" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::AsBytes };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, "as_bytes", 0, arg_list.len(), call);
-                            if let Some((lid, field)) = self.resolve_place(base) {
-                                self.check_borrow_conflict(lid, field, false, span);
-                                self.push_borrow(lid, field, false, span);
-                            }
-                            return self.intern_local_slice(TypeId::U8, false);
-                        }
-                        "into_bytes" => {
-                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::IntoBytes };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, "into_bytes", 0, arg_list.len(), call);
-                            self.consume_expr(base);
-                            return self.intern_local_vec(TypeId::U8);
-                        }
                         "hash" => {
                             let call = ResolvedCall::StrMethod { recv: base, op: StrOp::Hash };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "hash", 0, arg_list.len(), call);
                             return TypeId::U64;
                         }
-                        "cmp_ignore_ascii_case" => {
-                            let call = ResolvedCall::StrMethod { recv: base, op: StrOp::CmpIgnoreAsciiCase };
+                        "cmp_ignore_ascii_case" | "eq_ignore_ascii_case" => {
+                            let is_cmp = mname == "cmp_ignore_ascii_case";
+                            let op = if is_cmp { StrOp::CmpIgnoreAsciiCase } else { StrOp::EqIgnoreAsciiCase };
+                            let call = ResolvedCall::StrMethod { recv: base, op };
                             self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "cmp_ignore_ascii_case", 1, arg_list.len(), call) {
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
                                 if !self.types_compatible(at, TypeId::STR) {
                                     let got_s = self.fmt_ty(at);
+                                    let pfx = if matches!(recv_kind, RecvKind::Str) { "str." } else { "" };
                                     self.diags.error(
                                         arg_list[0].span,
                                         "types.string",
-                                        format!("`cmp_ignore_ascii_case` expects `str`, found `{got_s}`"),
+                                        format!("`{pfx}{mname}` expects `str`, found `{got_s}`"),
                                     );
                                 }
                             }
-                            return TypeId::I32;
-                        }
-                        "eq_ignore_ascii_case" => {
-                            let call = ResolvedCall::StrMethod { recv: base, op: StrOp::EqIgnoreAsciiCase };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "eq_ignore_ascii_case", 1, arg_list.len(), call) {
-                                let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
-                                if !self.types_compatible(at, TypeId::STR) {
-                                    let got_s = self.fmt_ty(at);
-                                    self.diags.error(
-                                        arg_list[0].span,
-                                        "types.string",
-                                        format!("`eq_ignore_ascii_case` expects `str`, found `{got_s}`"),
-                                    );
-                                }
-                            }
-                            return TypeId::BOOL;
+                            return if is_cmp { TypeId::I32 } else { TypeId::BOOL };
                         }
                         _ => {}
                     }
+                    if matches!(recv_kind, RecvKind::Str) {
+                        if mname == "len" {
+                            let call = ResolvedCall::SliceMethod { recv: base, elem_ty: TypeId::U8, op: SliceOp::Len };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
+                            return TypeId::U64;
+                        }
+                        if mname == "as_ptr" {
+                            let call = ResolvedCall::SliceMethod { recv: base, elem_ty: TypeId::U8, op: SliceOp::AsPtr };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "as_ptr", 0, arg_list.len(), call);
+                            if self.index.profile != CompileProfile::Native
+                                && !self.index.is_std_file(span.file)
+                            {
+                                self.diags.error(span, "ffi.profiles", "`str.as_ptr()` is forbidden in the `sandbox` profile");
+                            } else if self.unsafe_depth == 0 {
+                                self.diags.error(span, "ffi.ptr.quarantine", "`str.as_ptr()` requires an `unsafe:` block");
+                            }
+                            return self.intern_local_ptr(TypeId::U8);
+                        }
+                    } else {
+                        let is_mut_op = matches!(
+                            mname,
+                            "push_str" | "push" | "pop" | "truncate" | "push_fmt" | "reserve" | "clear"
+                        );
+                        let bmark = self.borrows.len();
+                        if is_mut_op {
+                            if let Some((lid, field)) = self.resolve_place(base) {
+                                if !self.out.locals[lid.0 as usize].is_mut {
+                                    self.diags.error(
+                                        span,
+                                        "types.string",
+                                        format!("mutating `String` via `.{mname}` requires a `mut` binding"),
+                                    );
+                                }
+                                self.check_borrow_conflict(lid, field, true, span);
+                                self.push_borrow(lid, field, true, span);
+                            }
+                        }
+                        let mut_ret = match mname {
+                            "len" => {
+                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Len };
+                                self.out.call_targets[eid.0 as usize] = call;
+                                self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
+                                Some(TypeId::U64)
+                            }
+                            "cap" => {
+                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Cap };
+                                self.out.call_targets[eid.0 as usize] = call;
+                                self.check_builtin_arity(span, recv_ty, "cap", 0, arg_list.len(), call);
+                                Some(TypeId::U64)
+                            }
+                            "is_empty" => {
+                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::IsEmpty };
+                                self.out.call_targets[eid.0 as usize] = call;
+                                self.check_builtin_arity(span, recv_ty, "is_empty", 0, arg_list.len(), call);
+                                Some(TypeId::BOOL)
+                            }
+                            "push_str" | "push" | "truncate" => {
+                                let (op, want_ty, want_name) = match mname {
+                                    "push_str" => (StringOp::PushStr, TypeId::STR, "str"),
+                                    "push" => (StringOp::Push, TypeId::U8, "u8"),
+                                    _ => (StringOp::Truncate, TypeId::U64, "u64"),
+                                };
+                                let call = ResolvedCall::StringMethod { recv: base, op };
+                                self.out.call_targets[eid.0 as usize] = call;
+                                if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                                    let at = self.check_expr(arg_list[0].expr, Some(want_ty));
+                                    if !self.types_compatible(at, want_ty) {
+                                        let got_s = self.fmt_ty(at);
+                                        self.diags.error(
+                                            arg_list[0].span,
+                                            "types.string",
+                                            format!("`String.{mname}` expects `{want_name}`, found `{got_s}`"),
+                                        );
+                                    }
+                                }
+                                Some(TypeId::VOID)
+                            }
+                            "pop" => {
+                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Pop };
+                                self.out.call_targets[eid.0 as usize] = call;
+                                self.check_builtin_arity(span, recv_ty, "pop", 0, arg_list.len(), call);
+                                Some(self.intern_local_option(TypeId::U8))
+                            }
+                            "push_fmt" => {
+                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::PushFmt };
+                                self.out.call_targets[eid.0 as usize] = call;
+                                if self.check_builtin_min_arity(span, recv_ty, "push_fmt", 1, arg_list.len(), call) {
+                                    for a in arg_list {
+                                        self.check_expr(a.expr, None);
+                                    }
+                                }
+                                Some(TypeId::VOID)
+                            }
+                            "reserve" => {
+                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Reserve };
+                                self.out.call_targets[eid.0 as usize] = call;
+                                if self.check_builtin_arity(span, recv_ty, "reserve", 1, arg_list.len(), call) {
+                                    self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                                }
+                                Some(TypeId::VOID)
+                            }
+                            "clear" => {
+                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Clear };
+                                self.out.call_targets[eid.0 as usize] = call;
+                                self.check_builtin_arity(span, recv_ty, "clear", 0, arg_list.len(), call);
+                                Some(TypeId::VOID)
+                            }
+                            _ => None,
+                        };
+                        if is_mut_op {
+                            self.borrows.truncate(bmark);
+                        }
+                        if let Some(rt) = mut_ret {
+                            return rt;
+                        }
+                        match mname {
+                            "as_str" | "as_bytes" => {
+                                let is_str = mname == "as_str";
+                                let op = if is_str { StringOp::AsStr } else { StringOp::AsBytes };
+                                let call = ResolvedCall::StringMethod { recv: base, op };
+                                self.out.call_targets[eid.0 as usize] = call;
+                                self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                                if let Some((lid, field)) = self.resolve_place(base) {
+                                    self.check_borrow_conflict(lid, field, false, span);
+                                    self.push_borrow(lid, field, false, span);
+                                }
+                                return if is_str { TypeId::STR } else { self.intern_local_slice(TypeId::U8, false) };
+                            }
+                            "into_bytes" => {
+                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::IntoBytes };
+                                self.out.call_targets[eid.0 as usize] = call;
+                                self.check_builtin_arity(span, recv_ty, "into_bytes", 0, arg_list.len(), call);
+                                self.consume_expr(base);
+                                return self.intern_local_vec(TypeId::U8);
+                            }
+                            _ => {}
+                        }
+                    }
                 }
-                TypeKind::Region => {
+                RecvKind::U8 if matches!(mname, "to_ascii_lower" | "to_ascii_upper") => {
+                    let op = if mname == "to_ascii_lower" {
+                        AsciiOp::ToAsciiLower
+                    } else {
+                        AsciiOp::ToAsciiUpper
+                    };
+                    let call = ResolvedCall::AsciiMethod { recv: base, op };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                    return TypeId::U8;
+                }
+                RecvKind::Region => {
                     if mname == "checkpoint" {
                         let call = ResolvedCall::RegionMethod { recv: base, op: RegionOp::Checkpoint };
                         self.out.call_targets[eid.0 as usize] = call;
@@ -16588,7 +16584,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return TypeId::STR;
                     }
                 }
-                TypeKind::Array { elem, len } => match mname {
+                RecvKind::Array(elem, len) => match mname {
                     "len" => {
                         let call = ResolvedCall::ArrayLen(len as u64);
                         self.out.call_targets[eid.0 as usize] = call;
@@ -16596,20 +16592,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return TypeId::U64;
                     }
                     "as_mut_slice" => {
-                        let call = ResolvedCall::ArrayAsSlice {
-                            recv: base,
-                            elem_ty: elem,
-                            len,
-                        };
+                        let call = ResolvedCall::ArrayAsSlice { recv: base, elem_ty: elem, len };
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
                         if let Some((lid, field)) = self.resolve_place(base) {
                             if !self.out.locals[lid.0 as usize].is_mut {
-                                self.diags.error(
-                                    span,
-                                    "types.array.ops",
-                                    "cannot borrow immutable array as `mut [T]`",
-                                );
+                                self.diags.error(span, "types.array.ops", "cannot borrow immutable array as `mut [T]`");
                             }
                             self.check_borrow_conflict(lid, field, true, span);
                             self.push_borrow(lid, field, true, span);
@@ -16618,278 +16606,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     _ => {}
                 },
-                TypeKind::Cursor { elem, .. } => match mname {
-                    "advance" => {
-                        if arg_list.len() != 1 {
-                            self.diags.error(
-                                span,
-                                "asm.cursor",
-                                "`cursor.advance(N)` expects 1 argument",
-                            );
-                        } else {
-                            let nt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                            if !nt.is_int() && nt != TypeId::ERROR {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "asm.cursor",
-                                    "`cursor.advance(N)` expects an integer count",
-                                );
-                            }
+                RecvKind::Cursor(elem) if mname == "advance" => {
+                    if arg_list.len() != 1 {
+                        self.diags.error(span, "asm.cursor", "`cursor.advance(N)` expects 1 argument");
+                    } else {
+                        let nt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        if !nt.is_int() && nt != TypeId::ERROR {
+                            self.diags.error(arg_list[0].span, "asm.cursor", "`cursor.advance(N)` expects an integer count");
                         }
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::CursorAdvance {
-                            recv: base,
-                            elem_ty: elem,
-                        };
-                        return TypeId::VOID;
                     }
-                    _ => {}
-                },
-                TypeKind::Slice { elem, is_mut } => match mname {
-                    "cursor" => {
-                        if !matches!(self.sig.kind, crate::ast::FnKind::Asm(_)) {
-                            self.diags.error(
-                                span,
-                                "asm.cursor",
-                                "`.cursor()` is only allowed inside `asm <target>.<name>` functions",
-                            );
-                        }
-                        if !arg_list.is_empty() {
-                            self.diags.error(span, "asm.cursor", "`slice.cursor()` expects 0 arguments");
-                        }
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::CursorInit {
-                            recv: base,
-                            elem_ty: elem,
-                            is_mut,
-                        };
-                        return self.intern_local_type(
-                            TypeKind::Cursor { elem, is_mut },
-                            16,
-                            8,
-                            false,
-                        );
-                    }
-                    "len" => {
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::Len };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
-                        return TypeId::U64;
-                    }
-                    "fill" => {
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::Fill };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if !is_mut {
-                            self.diags.error(span, "types.slice", "`slice.fill` requires `mut [T]`");
-                        }
-                        if elem != TypeId::ERROR && !self.tmeta(elem).is_copy {
-                            self.diags.error(
-                                span,
-                                "mem.own.affine",
-                                "`slice.fill` requires a `Copy` element type",
-                            );
-                        }
-                        if self.check_builtin_arity(span, recv_ty, "fill", 1, arg_list.len(), call) {
-                            self.check_expr(arg_list[0].expr, Some(elem));
-                        }
-                        return TypeId::VOID;
-                    }
-                    "copy_from" => {
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::CopyFrom };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if !is_mut {
-                            self.diags.error(span, "types.slice", "`slice.copy_from` requires `mut [T]`");
-                        }
-                        if self.check_builtin_arity(span, recv_ty, "copy_from", 1, arg_list.len(), call) {
-                            self.check_expr(arg_list[0].expr, None);
-                        }
-                        return TypeId::VOID;
-                    }
-                    "get_unchecked" => {
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::GetUnchecked };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.unsafe_depth == 0 {
-                            self.diags.error(
-                                span,
-                                "ffi.ptr.quarantine",
-                                "`slice.get_unchecked` requires an `unsafe:` block",
-                            );
-                        }
-                        if self.check_builtin_arity(span, recv_ty, "get_unchecked", 1, arg_list.len(), call) {
-                            let it = self.check_expr(arg_list[0].expr, None);
-                            if !it.is_int() && it != TypeId::ERROR {
-                                self.diags.error(span, "types.index", "index must be an integer");
-                            }
-                        }
-                        return elem;
-                    }
-                    "set_unchecked" => {
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::SetUnchecked };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if !is_mut {
-                            self.diags.error(span, "types.slice", "`slice.set_unchecked` requires `mut [T]`");
-                        }
-                        if self.unsafe_depth == 0 {
-                            self.diags.error(
-                                span,
-                                "ffi.ptr.quarantine",
-                                "`slice.set_unchecked` requires an `unsafe:` block",
-                            );
-                        }
-                        if self.check_builtin_arity(span, recv_ty, "set_unchecked", 2, arg_list.len(), call) {
-                            let it = self.check_expr(arg_list[0].expr, None);
-                            if !it.is_int() && it != TypeId::ERROR {
-                                self.diags.error(span, "types.index", "index must be an integer");
-                            }
-                            self.check_expr(arg_list[1].expr, Some(elem));
-                        }
-                        return TypeId::VOID;
-                    }
-                    "split_at" => {
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::SplitAt };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "split_at", 1, arg_list.len(), call) {
-                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                        }
-                        let s = self.intern_local_slice(elem, is_mut);
-                        return self.intern_local_type(TypeKind::Tuple(vec![s, s]), 32, 8, !is_mut);
-                    }
-                    "rows_mut" => {
-                        if !is_mut {
-                            self.diags.error(
-                                span,
-                                "conc.parloop.disjoint",
-                                "`rows_mut(width)` requires a `mut [T]` slice",
-                            );
-                        }
-                        return self.check_rows_mut(eid, base, elem, &arg_list, span);
-                    }
-                    "index_of" => {
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::IndexOf };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "index_of", 1, arg_list.len(), call) {
-                            let at = self.check_expr(arg_list[0].expr, Some(elem));
-                            if !self.types_compatible(at, elem) {
-                                let elem_s = self.fmt_ty(elem);
-                                let got_s = self.fmt_ty(at);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "types.slice",
-                                    format!("`slice.index_of` element type mismatch: expected `{elem_s}`, found `{got_s}`"),
-                                );
-                            }
-                        }
-                        return self.intern_local_option(TypeId::U64);
-                    }
-                    "contains" => {
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::Contains };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "contains", 1, arg_list.len(), call) {
-                            let at = self.check_expr(arg_list[0].expr, Some(elem));
-                            if !self.types_compatible(at, elem) {
-                                let elem_s = self.fmt_ty(elem);
-                                let got_s = self.fmt_ty(at);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "types.slice",
-                                    format!("`slice.contains` element type mismatch: expected `{elem_s}`, found `{got_s}`"),
-                                );
-                            }
-                        }
-                        return TypeId::BOOL;
-                    }
-                    "position" | "any" | "all" | "count" | "find" => {
-                        let op = match mname {
-                            "position" => SliceOp::Position,
-                            "any" => SliceOp::Any,
-                            "all" => SliceOp::All,
-                            "count" => SliceOp::Count,
-                            "find" => SliceOp::Find,
-                            _ => unreachable!(),
-                        };
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if op == SliceOp::Find && elem != TypeId::ERROR && !self.tmeta(elem).is_copy {
-                            self.diags.error(
-                                span,
-                                "mem.own.affine",
-                                "`slice.find` requires a `Copy` element type",
-                            );
-                        }
-                        if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
-                            self.check_elem_pred_arg(arg_list[0], elem, "types.slice", "slice", mname);
-                        }
-                        return match op {
-                            SliceOp::Position => self.intern_local_option(TypeId::U64),
-                            SliceOp::Any | SliceOp::All => TypeId::BOOL,
-                            SliceOp::Count => TypeId::U64,
-                            SliceOp::Find => self.intern_local_option(elem),
-                            _ => unreachable!(),
-                        };
-                    }
-                    "as_ptr" => {
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::AsPtr };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "as_ptr", 0, arg_list.len(), call);
-                        if self.index.profile != CompileProfile::Native
-                            && !self.index.is_std_file(span.file)
-                        {
-                            self.diags.error(
-                                span,
-                                "ffi.profiles",
-                                "`slice.as_ptr()` is forbidden in the `sandbox` profile",
-                            );
-                        } else if self.unsafe_depth == 0 {
-                            self.diags.error(
-                                span,
-                                "ffi.ptr.quarantine",
-                                "`slice.as_ptr()` requires an `unsafe:` block",
-                            );
-                        }
-                        return self.intern_local_type(TypeKind::Ptr(elem), 8, 8, true);
-                    }
-                    "as_mut_ptr" => {
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::AsMutPtr };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "as_mut_ptr", 0, arg_list.len(), call);
-                        if !is_mut {
-                            self.diags.error(
-                                span,
-                                "types.slice",
-                                "`slice.as_mut_ptr()` requires `mut [T]`",
-                            );
-                        } else if self.index.profile != CompileProfile::Native
-                            && !self.index.is_std_file(span.file)
-                        {
-                            self.diags.error(
-                                span,
-                                "ffi.profiles",
-                                "`slice.as_mut_ptr()` is forbidden in the `sandbox` profile",
-                            );
-                        } else if self.unsafe_depth == 0 {
-                            self.diags.error(
-                                span,
-                                "ffi.ptr.quarantine",
-                                "`slice.as_mut_ptr()` requires an `unsafe:` block",
-                            );
-                        }
-                        return self.intern_local_type(TypeKind::Ptr(elem), 8, 8, true);
-                    }
-                    "as_bytes" => {
-                        let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::AsBytes };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "as_bytes", 0, arg_list.len(), call);
-                        if !self.is_pod_bytes_type(elem) {
-                            self.diags.error(
-                                span,
-                                "builtins.as_bytes",
-                                "`as_bytes` requires a POD element type without pointers or heap handles",
-                            );
-                            return TypeId::ERROR;
-                        }
-                        return self.intern_local_slice(TypeId::U8, false);
-                    }
-                    _ => {}
-                },
-                TypeKind::GpuPtr { elem, is_rw } => match mname {
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::CursorAdvance { recv: base, elem_ty: elem };
+                    return TypeId::VOID;
+                }
+                RecvKind::GpuPtr(elem, is_rw) => match mname {
                     "addr" => {
                         let call = ResolvedCall::GpuPtrMethod { recv: base, elem_ty: elem, op: GpuPtrOp::Addr };
                         self.out.call_targets[eid.0 as usize] = call;
@@ -16916,89 +16645,118 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.check_builtin_arity(span, recv_ty, "as_ro", 0, arg_list.len(), call);
                         return self.intern_local_gpu_ptr(elem, false);
                     }
-                    "atomic_add"
-                    | "atomic_sub"
-                    | "atomic_min"
-                    | "atomic_max"
-                    | "atomic_and"
-                    | "atomic_or"
-                    | "atomic_xor"
-                    | "atomic_exchange"
-                    | "atomic_cas"
-                        if is_rw =>
-                    {
+                    _ if is_rw => {
                         let op = match mname {
-                            "atomic_add" => GpuPtrOp::AtomicAdd,
-                            "atomic_sub" => GpuPtrOp::AtomicSub,
-                            "atomic_min" => GpuPtrOp::AtomicMin,
-                            "atomic_max" => GpuPtrOp::AtomicMax,
-                            "atomic_and" => GpuPtrOp::AtomicAnd,
-                            "atomic_or" => GpuPtrOp::AtomicOr,
-                            "atomic_xor" => GpuPtrOp::AtomicXor,
-                            "atomic_exchange" => GpuPtrOp::AtomicExchange,
-                            "atomic_cas" => GpuPtrOp::AtomicCas,
+                            "atomic_add" => Some(GpuPtrOp::AtomicAdd),
+                            "atomic_sub" => Some(GpuPtrOp::AtomicSub),
+                            "atomic_min" => Some(GpuPtrOp::AtomicMin),
+                            "atomic_max" => Some(GpuPtrOp::AtomicMax),
+                            "atomic_and" => Some(GpuPtrOp::AtomicAnd),
+                            "atomic_or" => Some(GpuPtrOp::AtomicOr),
+                            "atomic_xor" => Some(GpuPtrOp::AtomicXor),
+                            "atomic_exchange" => Some(GpuPtrOp::AtomicExchange),
+                            "atomic_cas" => Some(GpuPtrOp::AtomicCas),
+                            _ => None,
+                        };
+                        if let Some(op) = op {
+                            if self.sig.gpu_stage.is_none() {
+                                self.diags.error(span, "gpu.types.ptrs", "GPU device atomics can only be called inside `@gpu` functions");
+                            }
+                            if elem != TypeId::U32 && elem != TypeId::I32 && elem != TypeId::ERROR {
+                                self.diags.error(span, "gpu.types.ptrs", "GPU device atomics require `GpuRw[u32]` or `GpuRw[i32]`");
+                            }
+                            let call = ResolvedCall::GpuPtrMethod { recv: base, elem_ty: elem, op };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            let want = if op == GpuPtrOp::AtomicCas { 3 } else { 2 };
+                            if self.check_builtin_arity(span, recv_ty, mname, want, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                                self.check_expr(arg_list[1].expr, Some(elem));
+                                if op == GpuPtrOp::AtomicCas {
+                                    self.check_expr(arg_list[2].expr, Some(elem));
+                                }
+                            }
+                            return elem;
+                        }
+                    }
+                    _ => {}
+                },
+                RecvKind::GpuSlice(elem, is_rw) => {
+                    let op = match mname {
+                        "as_ro" if is_rw => Some(GpuSliceOp::AsRo),
+                        "len" => Some(GpuSliceOp::Len),
+                        "ptr" => Some(GpuSliceOp::Ptr),
+                        _ => None,
+                    };
+                    if let Some(op) = op {
+                        let call = ResolvedCall::GpuSliceMethod { recv: base, elem_ty: elem, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                        return match op {
+                            GpuSliceOp::AsRo => self.intern_local_gpu_slice(elem, false),
+                            GpuSliceOp::Len => TypeId::U64,
+                            GpuSliceOp::Ptr => self.intern_local_gpu_ptr(elem, is_rw),
+                        };
+                    }
+                }
+                RecvKind::GpuBuffer(elem) => match mname {
+                    "ptr" | "ptr_rw" | "slice" | "slice_rw" | "len" | "block" | "read" => {
+                        let op = match mname {
+                            "ptr" => GpuBufferOp::Ptr,
+                            "ptr_rw" => GpuBufferOp::PtrRw,
+                            "slice" => GpuBufferOp::Slice,
+                            "slice_rw" => GpuBufferOp::SliceRw,
+                            "len" => GpuBufferOp::Len,
+                            "block" => GpuBufferOp::Block,
+                            _ => GpuBufferOp::Read,
+                        };
+                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                        return match op {
+                            GpuBufferOp::Ptr => self.intern_local_gpu_ptr(elem, false),
+                            GpuBufferOp::PtrRw => self.intern_local_gpu_ptr(elem, true),
+                            GpuBufferOp::Slice => self.intern_local_gpu_slice(elem, false),
+                            GpuBufferOp::SliceRw => self.intern_local_gpu_slice(elem, true),
+                            GpuBufferOp::Len => TypeId::U64,
+                            GpuBufferOp::Block => TypeId::U32,
+                            GpuBufferOp::Read => self.intern_local_vec(elem),
                             _ => unreachable!(),
                         };
-                        if self.sig.gpu_stage.is_none() {
-                            self.diags.error(
-                                span,
-                                "gpu.types.ptrs",
-                                "GPU device atomics can only be called inside `@gpu` functions",
-                            );
-                        }
-                        if elem != TypeId::U32 && elem != TypeId::I32 && elem != TypeId::ERROR {
-                            self.diags.error(
-                                span,
-                                "gpu.types.ptrs",
-                                "GPU device atomics require `GpuRw[u32]` or `GpuRw[i32]`",
-                            );
-                        }
-                        let call = ResolvedCall::GpuPtrMethod { recv: base, elem_ty: elem, op };
+                    }
+                    "write" => {
+                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Write };
                         self.out.call_targets[eid.0 as usize] = call;
-                        let expected_args = if op == GpuPtrOp::AtomicCas { 3 } else { 2 };
-                        if self.check_builtin_arity(span, recv_ty, mname, expected_args, arg_list.len(), call) {
+                        if self.check_builtin_arity(span, recv_ty, "write", 2, arg_list.len(), call) {
                             self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                            self.check_expr(arg_list[1].expr, Some(elem));
-                            if op == GpuPtrOp::AtomicCas {
-                                self.check_expr(arg_list[2].expr, Some(elem));
+                            let dty = self.check_expr(arg_list[1].expr, None);
+                            let ok = dty == TypeId::ERROR
+                                || match self.tmeta(dty).kind {
+                                    TypeKind::Slice { elem: e, .. }
+                                    | TypeKind::Array { elem: e, .. }
+                                    | TypeKind::Vec(e) => self.types_compatible(e, elem),
+                                    _ => false,
+                                };
+                            if !ok {
+                                self.diags.error(
+                                    span,
+                                    "gpu.types.ptrs",
+                                    "`GpuBuffer[T].write(offset, data)` requires `[T]`, `[T, N]`, or `Vec[T]`",
+                                );
                             }
                         }
-                        return elem;
+                        return TypeId::VOID;
                     }
-                    _ => {}
-                },
-                TypeKind::GpuSlice { elem, is_rw } => match mname {
-                    "as_ro" if is_rw => {
-                        let call = ResolvedCall::GpuSliceMethod { recv: base, elem_ty: elem, op: GpuSliceOp::AsRo };
+                    "free" => {
+                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Free };
                         self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "as_ro", 0, arg_list.len(), call);
-                        return self.intern_local_gpu_slice(elem, false);
-                    }
-                    "len" => {
-                        let call = ResolvedCall::GpuSliceMethod { recv: base, elem_ty: elem, op: GpuSliceOp::Len };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
-                        return TypeId::U64;
-                    }
-                    "ptr" => {
-                        let call = ResolvedCall::GpuSliceMethod { recv: base, elem_ty: elem, op: GpuSliceOp::Ptr };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "ptr", 0, arg_list.len(), call);
-                        return self.intern_local_gpu_ptr(elem, is_rw);
-                    }
-                    _ => {}
-                },
-                TypeKind::ColMask { owner_ty, is_view } => {
-                    let row_id_ty = if !is_view {
-                        if let TypeKind::Table(tm) = &self.tmeta(owner_ty).kind {
-                            let rt = tm.row_ty;
-                            self.intern_local_row_id(rt)
-                        } else {
-                            TypeId::U64
+                        if self.check_builtin_arity(span, recv_ty, "free", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, None);
                         }
-                    } else {
-                        TypeId::U64
-                    };
+                        return TypeId::VOID;
+                    }
+                    _ => {}
+                },
+                RecvKind::ColMask(owner_ty, is_view) => {
                     let op = match mname {
                         "count" => Some(ColMaskOp::Count),
                         "any" => Some(ColMaskOp::Any),
@@ -17008,64 +16766,54 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         _ => None,
                     };
                     if let Some(op) = op {
-                        let call = ResolvedCall::ColMaskMethod {
-                            mask_expr: base,
-                            owner_ty,
-                            is_view,
-                            op,
-                        };
+                        let call = ResolvedCall::ColMaskMethod { mask_expr: base, owner_ty, is_view, op };
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
                         return match op {
                             ColMaskOp::Count => TypeId::U64,
                             ColMaskOp::Any | ColMaskOp::All => TypeId::BOOL,
-                            ColMaskOp::First => self.intern_local_option(row_id_ty),
-                            ColMaskOp::CollectIds => self.intern_local_vec(row_id_ty),
+                            ColMaskOp::First | ColMaskOp::CollectIds => {
+                                let row_id_ty = if !is_view {
+                                    match &self.tmeta(owner_ty).kind {
+                                        TypeKind::Table(tm) => {
+                                            let rt = tm.row_ty;
+                                            self.intern_local_row_id(rt)
+                                        }
+                                        _ => TypeId::U64,
+                                    }
+                                } else {
+                                    TypeId::U64
+                                };
+                                if op == ColMaskOp::First {
+                                    self.intern_local_option(row_id_ty)
+                                } else {
+                                    self.intern_local_vec(row_id_ty)
+                                }
+                            }
                         };
                     }
                 }
-                TypeKind::Mask(lanes) => match mname {
-                    "bits" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
-                            recv: base,
-                            lanes,
-                            op: MaskOp::Bits,
+                RecvKind::Mask(lanes) => {
+                    if arg_list.is_empty() {
+                        let op = match mname {
+                            "bits" => Some(MaskOp::Bits),
+                            "any" => Some(MaskOp::Any),
+                            "all" => Some(MaskOp::All),
+                            "count" => Some(MaskOp::Count),
+                            "first" => Some(MaskOp::First),
+                            _ => None,
                         };
-                        return if lanes > 32 { TypeId::U64 } else { TypeId::U32 };
-                    }
-                    "any" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
-                            recv: base,
-                            lanes,
-                            op: MaskOp::Any,
-                        };
-                        return TypeId::BOOL;
-                    }
-                    "all" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
-                            recv: base,
-                            lanes,
-                            op: MaskOp::All,
-                        };
-                        return TypeId::BOOL;
-                    }
-                    "count" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
-                            recv: base,
-                            lanes,
-                            op: MaskOp::Count,
-                        };
-                        return TypeId::U32;
-                    }
-                    "first" if arg_list.is_empty() => {
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod {
-                            recv: base,
-                            lanes,
-                            op: MaskOp::First,
-                        };
-                        return self.intern_local_option(TypeId::U32);
-                    }
-                    "select" if arg_list.len() == 2 => {
+                        if let Some(op) = op {
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::MaskMethod { recv: base, lanes, op };
+                            return match op {
+                                MaskOp::Bits => if lanes > 32 { TypeId::U64 } else { TypeId::U32 },
+                                MaskOp::Any | MaskOp::All => TypeId::BOOL,
+                                MaskOp::Count => TypeId::U32,
+                                MaskOp::First => self.intern_local_option(TypeId::U32),
+                                MaskOp::Select => unreachable!(),
+                            };
+                        }
+                    } else if mname == "select" && arg_list.len() == 2 {
                         let tty = self.check_expr(arg_list[0].expr, expected);
                         let ety = self.check_expr(arg_list[1].expr, Some(tty));
                         if tty != TypeId::ERROR && ety != TypeId::ERROR {
@@ -17101,9 +16849,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         };
                         return tty;
                     }
-                    _ => {}
-                },
-                TypeKind::Soa { elem, len } if mname == "store" && arg_list.len() == 1 => {
+                }
+                RecvKind::Soa(elem, len) if mname == "store" && arg_list.len() == 1 => {
                     let at = self.check_expr(arg_list[0].expr, None);
                     let ok = at == TypeId::ERROR
                         || matches!(
@@ -17121,404 +16868,183 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             format!("`Soa[{es}, {len}].store(...)` expects a `mut [{es}]` slice or array"),
                         );
                     }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SoaStore {
-                        recv: base,
-                        soa_ty: recv_ty,
-                        elem_ty: elem,
-                        len,
-                    };
+                    self.out.call_targets[eid.0 as usize] =
+                        ResolvedCall::SoaStore { recv: base, soa_ty: recv_ty, elem_ty: elem, len };
                     return TypeId::VOID;
                 }
-                TypeKind::Distinct { is_simd: true, .. }
-                | TypeKind::Struct(_)
-                | TypeKind::SimdVec { .. }
-                    if matches!(
-                        mname,
-                        "dot" | "avg" | "rcp_approx" | "rsqrt_approx" | "lookup" | "slide" | "shuffle"
-                    ) && self.simd_shape(recv_ty).is_some() =>
-                {
-                    let (lane_ty, lanes) = self.simd_shape(recv_ty).unwrap();
-                    match mname {
-                        "lookup" if arg_list.len() == 1 => {
-                            let ity = self.check_expr(arg_list[0].expr, Some(recv_ty));
-                            let ok = ity == TypeId::ERROR
-                                || matches!(
-                                    self.simd_shape(ity),
-                                    Some((il, in_))
-                                        if matches!(lane_ty, TypeId::U8 | TypeId::I8)
-                                            && matches!(il, TypeId::U8 | TypeId::I8)
-                                            && in_ == lanes
-                                            && matches!(lanes, 16 | 32)
-                                );
-                            if !ok {
-                                self.diags.error(
-                                    span,
-                                    "expr.simd.ops",
-                                    "`.lookup(idx)` requires matching 16- or 32-byte `u8`/`i8` `@simd` types",
-                                );
+                RecvKind::SimdTarget => {
+                    if let Some((lane_ty, lanes)) = self.simd_shape(recv_ty) {
+                        match mname {
+                            "lookup" if arg_list.len() == 1 => {
+                                let ity = self.check_expr(arg_list[0].expr, Some(recv_ty));
+                                let ok = ity == TypeId::ERROR
+                                    || matches!(
+                                        self.simd_shape(ity),
+                                        Some((il, in_))
+                                            if matches!(lane_ty, TypeId::U8 | TypeId::I8)
+                                                && matches!(il, TypeId::U8 | TypeId::I8)
+                                                && in_ == lanes
+                                                && matches!(lanes, 16 | 32)
+                                    );
+                                if !ok {
+                                    self.diags.error(
+                                        span,
+                                        "expr.simd.ops",
+                                        "`.lookup(idx)` requires matching 16- or 32-byte `u8`/`i8` `@simd` types",
+                                    );
+                                }
+                                self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
+                                    recv: base,
+                                    ty: recv_ty,
+                                    op: SimdMethodOp::Lookup,
+                                };
+                                return recv_ty;
                             }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
-                                recv: base,
-                                ty: recv_ty,
-                                op: SimdMethodOp::Lookup,
-                            };
-                            return recv_ty;
-                        }
-                        "slide" if arg_list.len() == 2 => {
-                            let at = self.check_expr(arg_list[0].expr, Some(recv_ty));
-                            self.check_expr(arg_list[1].expr, Some(TypeId::U32));
-                            if at != TypeId::ERROR && !self.types_exact_eq(at, recv_ty) {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "expr.simd.ops",
-                                    "`.slide(next, k)` requires matching `@simd` types",
-                                );
+                            "slide" if arg_list.len() == 2 => {
+                                let at = self.check_expr(arg_list[0].expr, Some(recv_ty));
+                                self.check_expr(arg_list[1].expr, Some(TypeId::U32));
+                                if at != TypeId::ERROR && !self.types_exact_eq(at, recv_ty) {
+                                    self.diags.error(arg_list[0].span, "expr.simd.ops", "`.slide(next, k)` requires matching `@simd` types");
+                                }
+                                let k_cv = self.out.expr_consts[arg_list[1].expr.0 as usize]
+                                    .or_else(|| match self.ast.expr(arg_list[1].expr).kind {
+                                        ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
+                                        _ => None,
+                                    });
+                                if !matches!(k_cv, Some(ConstVal::Int(k)) if k >= 0 && k <= lanes as i64) {
+                                    self.diags.error(
+                                        arg_list[1].span,
+                                        "expr.simd.ops",
+                                        format!("`.slide(next, k)` offset `k` must be a compile-time constant in `0..={lanes}`"),
+                                    );
+                                }
+                                self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
+                                    recv: base,
+                                    ty: recv_ty,
+                                    op: SimdMethodOp::Slide,
+                                };
+                                return recv_ty;
                             }
-                            let k_cv = self.out.expr_consts[arg_list[1].expr.0 as usize]
-                                .or_else(|| match self.ast.expr(arg_list[1].expr).kind {
-                                    ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
-                                    _ => None,
-                                });
-                            if !matches!(k_cv, Some(ConstVal::Int(k)) if k >= 0 && k <= lanes as i64)
-                            {
-                                self.diags.error(
-                                    arg_list[1].span,
-                                    "expr.simd.ops",
-                                    format!("`.slide(next, k)` offset `k` must be a compile-time constant in `0..={lanes}`"),
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
-                                recv: base,
-                                ty: recv_ty,
-                                op: SimdMethodOp::Slide,
-                            };
-                            return recv_ty;
-                        }
-                        "shuffle" => {
-                            for a in arg_list {
-                                self.check_expr(a.expr, Some(TypeId::U32));
-                            }
-                            if arg_list.len() != lanes as usize {
-                                self.diags.error(
-                                    span,
-                                    "expr.simd.ops",
-                                    format!("`.shuffle(...)` expects {lanes} lane indices, got {}", arg_list.len()),
-                                );
-                            } else {
+                            "shuffle" => {
                                 for a in arg_list {
-                                    let cv = self.out.expr_consts[a.expr.0 as usize]
-                                        .or_else(|| match self.ast.expr(a.expr).kind {
-                                            ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
-                                            _ => None,
-                                        });
-                                    if !matches!(cv, Some(ConstVal::Int(k)) if k >= 0 && k < lanes as i64)
-                                    {
-                                        self.diags.error(
-                                            a.span,
-                                            "expr.simd.ops",
-                                            format!("`.shuffle(...)` index must be a compile-time constant in `0..{lanes}`"),
-                                        );
+                                    self.check_expr(a.expr, Some(TypeId::U32));
+                                }
+                                if arg_list.len() != lanes as usize {
+                                    self.diags.error(
+                                        span,
+                                        "expr.simd.ops",
+                                        format!("`.shuffle(...)` expects {lanes} lane indices, got {}", arg_list.len()),
+                                    );
+                                } else {
+                                    for a in arg_list {
+                                        let cv = self.out.expr_consts[a.expr.0 as usize]
+                                            .or_else(|| match self.ast.expr(a.expr).kind {
+                                                ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
+                                                _ => None,
+                                            });
+                                        if !matches!(cv, Some(ConstVal::Int(k)) if k >= 0 && k < lanes as i64) {
+                                            self.diags.error(
+                                                a.span,
+                                                "expr.simd.ops",
+                                                format!("`.shuffle(...)` index must be a compile-time constant in `0..{lanes}`"),
+                                            );
+                                        }
                                     }
                                 }
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
-                                recv: base,
-                                ty: recv_ty,
-                                op: SimdMethodOp::Shuffle,
-                            };
-                            return recv_ty;
-                        }
-                        "dot" if arg_list.len() == 1 => {
-                            let at = self.check_expr(arg_list[0].expr, Some(recv_ty));
-                            if at != TypeId::ERROR && !self.types_exact_eq(at, recv_ty) {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "expr.simd.ops",
-                                    "`.dot(other)` requires matching `@simd` types",
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
-                                recv: base,
-                                ty: recv_ty,
-                                op: SimdMethodOp::Dot,
-                            };
-                            return lane_ty;
-                        }
-                        "avg" if arg_list.len() == 1 => {
-                            let at = self.check_expr(arg_list[0].expr, Some(recv_ty));
-                            if !lane_ty.is_int() {
-                                self.diags.error(
-                                    span,
-                                    "expr.simd.ops",
-                                    "`.avg(other)` requires an integer `@simd` type",
-                                );
-                            } else if at != TypeId::ERROR && !self.types_exact_eq(at, recv_ty) {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "expr.simd.ops",
-                                    "`.avg(other)` requires matching `@simd` types",
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
-                                recv: base,
-                                ty: recv_ty,
-                                op: SimdMethodOp::Avg,
-                            };
-                            return recv_ty;
-                        }
-                        "rcp_approx" if arg_list.is_empty() => {
-                            if !lane_ty.is_float() {
-                                self.diags.error(
-                                    span,
-                                    "expr.simd.ops",
-                                    "`.rcp_approx()` requires a floating-point `@simd` type",
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
-                                recv: base,
-                                ty: recv_ty,
-                                op: SimdMethodOp::RcpApprox,
-                            };
-                            return recv_ty;
-                        }
-                        "rsqrt_approx" if arg_list.is_empty() => {
-                            if !lane_ty.is_float() {
-                                self.diags.error(
-                                    span,
-                                    "expr.simd.ops",
-                                    "`.rsqrt_approx()` requires a floating-point `@simd` type",
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
-                                recv: base,
-                                ty: recv_ty,
-                                op: SimdMethodOp::RsqrtApprox,
-                            };
-                            return recv_ty;
-                        }
-                        _ => {}
-                    }
-                }
-                TypeKind::Distinct { is_simd: true, .. }
-                | TypeKind::Struct(_)
-                | TypeKind::SimdVec { .. }
-                    if mname == "compact"
-                        && arg_list.len() == 1
-                        && self.simd_shape(recv_ty).is_some() =>
-                {
-                    let (_, lanes) = self.simd_shape(recv_ty).unwrap();
-                    let mty = self.check_expr(arg_list[0].expr, None);
-                    let mask_ok = mty == TypeId::ERROR
-                        || matches!(self.tmeta(mty).kind, TypeKind::Mask(n) if n == lanes);
-                    if !mask_ok {
-                        self.diags.error(
-                            arg_list[0].span,
-                            "types.simd.mask",
-                            format!("`.compact(mask)` expects a `Mask[{lanes}]` argument"),
-                        );
-                    }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdCompact {
-                        recv: base,
-                        ty: recv_ty,
-                        lanes,
-                    };
-                    let rm = self.tmeta(recv_ty);
-                    let (rsz, ral) = (rm.size, rm.align);
-                    let off2 = align_up(rsz, 4);
-                    let t_al = ral.max(4);
-                    let t_sz = align_up(off2 + 4, t_al);
-                    return self.intern_local_type(
-                        TypeKind::Tuple(vec![recv_ty, TypeId::U32]),
-                        t_sz,
-                        t_al,
-                        true,
-                    );
-                }
-                TypeKind::Distinct { is_simd: true, .. }
-                | TypeKind::Struct(_)
-                | TypeKind::SimdVec { .. }
-                    if mname == "store"
-                        && arg_list.len() == 1
-                        && self.simd_shape(recv_ty).is_some() =>
-                {
-                    let (lane_ty, _) = self.simd_shape(recv_ty).unwrap();
-                    let at = self.check_expr(arg_list[0].expr, None);
-                    let ok = at == TypeId::ERROR
-                        || matches!(
-                            self.tmeta(at).kind,
-                            TypeKind::Slice { elem, is_mut: true }
-                                | TypeKind::Array { elem, .. }
-                                | TypeKind::Vec(elem)
-                                if elem == lane_ty
-                        );
-                    if !ok {
-                        let l_s = self.fmt_ty(lane_ty);
-                        self.diags.error(
-                            arg_list[0].span,
-                            "types.struct.simd",
-                            format!("`@simd` `.store(...)` expects a `mut [{l_s}]` slice or array"),
-                        );
-                    }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdStore {
-                        recv: base,
-                        ty: recv_ty,
-                    };
-                    return TypeId::VOID;
-                }
-                TypeKind::GpuBuffer(elem) => match mname {
-                    "ptr" => {
-                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Ptr };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "ptr", 0, arg_list.len(), call);
-                        return self.intern_local_gpu_ptr(elem, false);
-                    }
-                    "ptr_rw" => {
-                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::PtrRw };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "ptr_rw", 0, arg_list.len(), call);
-                        return self.intern_local_gpu_ptr(elem, true);
-                    }
-                    "slice" => {
-                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Slice };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "slice", 0, arg_list.len(), call);
-                        return self.intern_local_gpu_slice(elem, false);
-                    }
-                    "slice_rw" => {
-                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::SliceRw };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "slice_rw", 0, arg_list.len(), call);
-                        return self.intern_local_gpu_slice(elem, true);
-                    }
-                    "len" => {
-                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Len };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
-                        return TypeId::U64;
-                    }
-                    "block" => {
-                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Block };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "block", 0, arg_list.len(), call);
-                        return TypeId::U32;
-                    }
-                    "write" => {
-                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Write };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "write", 2, arg_list.len(), call) {
-                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                            let dty = self.check_expr(arg_list[1].expr, None);
-                            let ok = dty == TypeId::ERROR
-                                || match self.tmeta(dty).kind {
-                                    TypeKind::Slice { elem: e, .. }
-                                    | TypeKind::Array { elem: e, .. }
-                                    | TypeKind::Vec(e) => self.types_compatible(e, elem),
-                                    _ => false,
+                                self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
+                                    recv: base,
+                                    ty: recv_ty,
+                                    op: SimdMethodOp::Shuffle,
                                 };
-                            if !ok {
-                                self.diags.error(
-                                    span,
-                                    "gpu.types.ptrs",
-                                    "`GpuBuffer[T].write(offset, data)` requires `[T]`, `[T, N]`, or `Vec[T]`",
+                                return recv_ty;
+                            }
+                            "dot" | "avg" if arg_list.len() == 1 => {
+                                let is_dot = mname == "dot";
+                                let at = self.check_expr(arg_list[0].expr, Some(recv_ty));
+                                if !is_dot && !lane_ty.is_int() {
+                                    self.diags.error(span, "expr.simd.ops", "`.avg(other)` requires an integer `@simd` type");
+                                } else if at != TypeId::ERROR && !self.types_exact_eq(at, recv_ty) {
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "expr.simd.ops",
+                                        format!("`.{mname}(other)` requires matching `@simd` types"),
+                                    );
+                                }
+                                self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
+                                    recv: base,
+                                    ty: recv_ty,
+                                    op: if is_dot { SimdMethodOp::Dot } else { SimdMethodOp::Avg },
+                                };
+                                return if is_dot { lane_ty } else { recv_ty };
+                            }
+                            "rcp_approx" | "rsqrt_approx" if arg_list.is_empty() => {
+                                if !lane_ty.is_float() {
+                                    self.diags.error(
+                                        span,
+                                        "expr.simd.ops",
+                                        format!("`.{mname}()` requires a floating-point `@simd` type"),
+                                    );
+                                }
+                                let op = if mname == "rcp_approx" {
+                                    SimdMethodOp::RcpApprox
+                                } else {
+                                    SimdMethodOp::RsqrtApprox
+                                };
+                                self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod { recv: base, ty: recv_ty, op };
+                                return recv_ty;
+                            }
+                            "compact" if arg_list.len() == 1 => {
+                                let mty = self.check_expr(arg_list[0].expr, None);
+                                let mask_ok = mty == TypeId::ERROR
+                                    || matches!(self.tmeta(mty).kind, TypeKind::Mask(n) if n == lanes);
+                                if !mask_ok {
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.simd.mask",
+                                        format!("`.compact(mask)` expects a `Mask[{lanes}]` argument"),
+                                    );
+                                }
+                                self.out.call_targets[eid.0 as usize] =
+                                    ResolvedCall::SimdCompact { recv: base, ty: recv_ty, lanes };
+                                let rm = self.tmeta(recv_ty);
+                                let (rsz, ral) = (rm.size, rm.align);
+                                let off2 = align_up(rsz, 4);
+                                let t_al = ral.max(4);
+                                let t_sz = align_up(off2 + 4, t_al);
+                                return self.intern_local_type(
+                                    TypeKind::Tuple(vec![recv_ty, TypeId::U32]),
+                                    t_sz,
+                                    t_al,
+                                    true,
                                 );
                             }
-                        }
-                        return TypeId::VOID;
-                    }
-                    "read" => {
-                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Read };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "read", 0, arg_list.len(), call);
-                        return self.intern_local_vec(elem);
-                    }
-                    "free" => {
-                        let call = ResolvedCall::GpuBufferMethod { recv: base, elem_ty: elem, op: GpuBufferOp::Free };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "free", 1, arg_list.len(), call) {
-                            self.check_expr(arg_list[0].expr, None);
-                        }
-                        return TypeId::VOID;
-                    }
-                    _ => {}
-                },
-                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "len" => {
-                    let call = ResolvedCall::SliceMethod { recv: base, elem_ty: TypeId::U8, op: SliceOp::Len };
-                    self.out.call_targets[eid.0 as usize] = call;
-                    self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
-                    return TypeId::U64;
-                }
-                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "hash" => {
-                    let call = ResolvedCall::StrMethod { recv: base, op: StrOp::Hash };
-                    self.out.call_targets[eid.0 as usize] = call;
-                    self.check_builtin_arity(span, recv_ty, "hash", 0, arg_list.len(), call);
-                    return TypeId::U64;
-                }
-                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "cmp_ignore_ascii_case" => {
-                    let call = ResolvedCall::StrMethod { recv: base, op: StrOp::CmpIgnoreAsciiCase };
-                    self.out.call_targets[eid.0 as usize] = call;
-                    if self.check_builtin_arity(span, recv_ty, "cmp_ignore_ascii_case", 1, arg_list.len(), call) {
-                        let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
-                        if !self.types_compatible(at, TypeId::STR) {
-                            let got_s = self.fmt_ty(at);
-                            self.diags.error(
-                                arg_list[0].span,
-                                "types.string",
-                                format!("`str.cmp_ignore_ascii_case` expects `str`, found `{got_s}`"),
-                            );
+                            "store" if arg_list.len() == 1 => {
+                                let at = self.check_expr(arg_list[0].expr, None);
+                                let ok = at == TypeId::ERROR
+                                    || matches!(
+                                        self.tmeta(at).kind,
+                                        TypeKind::Slice { elem, is_mut: true }
+                                            | TypeKind::Array { elem, .. }
+                                            | TypeKind::Vec(elem)
+                                            if elem == lane_ty
+                                    );
+                                if !ok {
+                                    let l_s = self.fmt_ty(lane_ty);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.struct.simd",
+                                        format!("`@simd` `.store(...)` expects a `mut [{l_s}]` slice or array"),
+                                    );
+                                }
+                                self.out.call_targets[eid.0 as usize] =
+                                    ResolvedCall::SimdStore { recv: base, ty: recv_ty };
+                                return TypeId::VOID;
+                            }
+                            _ => {}
                         }
                     }
-                    return TypeId::I32;
                 }
-                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "eq_ignore_ascii_case" => {
-                    let call = ResolvedCall::StrMethod { recv: base, op: StrOp::EqIgnoreAsciiCase };
-                    self.out.call_targets[eid.0 as usize] = call;
-                    if self.check_builtin_arity(span, recv_ty, "eq_ignore_ascii_case", 1, arg_list.len(), call) {
-                        let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
-                        if !self.types_compatible(at, TypeId::STR) {
-                            let got_s = self.fmt_ty(at);
-                            self.diags.error(
-                                arg_list[0].span,
-                                "types.string",
-                                format!("`str.eq_ignore_ascii_case` expects `str`, found `{got_s}`"),
-                            );
-                        }
-                    }
-                    return TypeId::BOOL;
-                }
-                TypeKind::Primitive if recv_ty == TypeId::U8 && mname == "to_ascii_lower" => {
-                    let call = ResolvedCall::AsciiMethod { recv: base, op: AsciiOp::ToAsciiLower };
-                    self.out.call_targets[eid.0 as usize] = call;
-                    self.check_builtin_arity(span, recv_ty, "to_ascii_lower", 0, arg_list.len(), call);
-                    return TypeId::U8;
-                }
-                TypeKind::Primitive if recv_ty == TypeId::U8 && mname == "to_ascii_upper" => {
-                    let call = ResolvedCall::AsciiMethod { recv: base, op: AsciiOp::ToAsciiUpper };
-                    self.out.call_targets[eid.0 as usize] = call;
-                    self.check_builtin_arity(span, recv_ty, "to_ascii_upper", 0, arg_list.len(), call);
-                    return TypeId::U8;
-                }
-                TypeKind::Primitive if recv_ty == TypeId::STR && mname == "as_ptr" => {
-                    let call = ResolvedCall::SliceMethod { recv: base, elem_ty: TypeId::U8, op: SliceOp::AsPtr };
-                    self.out.call_targets[eid.0 as usize] = call;
-                    self.check_builtin_arity(span, recv_ty, "as_ptr", 0, arg_list.len(), call);
-                    if self.index.profile != CompileProfile::Native
-                        && !self.index.is_std_file(span.file)
-                    {
-                        self.diags.error(
-                            span,
-                            "ffi.profiles",
-                            "`str.as_ptr()` is forbidden in the `sandbox` profile",
-                        );
-                    } else if self.unsafe_depth == 0 {
-                        self.diags.error(
-                            span,
-                            "ffi.ptr.quarantine",
-                            "`str.as_ptr()` requires an `unsafe:` block",
-                        );
-                    }
-                    return self.intern_local_type(TypeKind::Ptr(TypeId::U8), 8, 8, true);
-                }
-                TypeKind::Table(tm) => {
+                RecvKind::Table(row_ty) => {
                     let is_structural_mut = matches!(
                         mname,
                         "push" | "spawn" | "destroy" | "swap_remove" | "clear" | "reserve" | "append"
@@ -17553,27 +17079,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                     match mname {
-                        "push" => {
-                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Push };
+                        "push" | "spawn" => {
+                            let is_push = mname == "push";
+                            let op = if is_push { TableOp::Push } else { TableOp::Spawn };
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op };
                             self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "push", 1, arg_list.len(), call) {
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let vmark = self.borrows.len();
-                                self.check_expr(arg_list[0].expr, Some(tm.row_ty));
-                                self.check_container_store_borrow(base, arg_list[0].expr, tm.row_ty, vmark, arg_list[0].span);
+                                self.check_expr(arg_list[0].expr, Some(row_ty));
+                                self.check_container_store_borrow(base, arg_list[0].expr, row_ty, vmark, arg_list[0].span);
                                 self.consume_expr(arg_list[0].expr);
                             }
-                            return TypeId::U32;
-                        }
-                        "spawn" => {
-                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Spawn };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "spawn", 1, arg_list.len(), call) {
-                                let vmark = self.borrows.len();
-                                self.check_expr(arg_list[0].expr, Some(tm.row_ty));
-                                self.check_container_store_borrow(base, arg_list[0].expr, tm.row_ty, vmark, arg_list[0].span);
-                                self.consume_expr(arg_list[0].expr);
-                            }
-                            return self.intern_local_handle(tm.row_ty);
+                            return if is_push { TypeId::U32 } else { self.intern_local_handle(row_ty) };
                         }
                         "destroy" => {
                             let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Destroy };
@@ -17581,9 +17098,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if self.check_builtin_arity(span, recv_ty, "destroy", 1, arg_list.len(), call) {
                                 let hty = self.check_expr(arg_list[0].expr, None);
                                 let valid_handle = hty == TypeId::ERROR
-                                    || matches!(self.tmeta(hty).kind, TypeKind::Handle(r) if r == tm.row_ty);
+                                    || matches!(self.tmeta(hty).kind, TypeKind::Handle(r) if r == row_ty);
                                 if !valid_handle {
-                                    let row_s = self.fmt_ty(tm.row_ty);
+                                    let row_s = self.fmt_ty(row_ty);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "data.table.push-vs-spawn",
@@ -17600,9 +17117,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 let rty = self.check_expr(arg_list[0].expr, None);
                                 let valid = rty == TypeId::ERROR
                                     || rty.is_int()
-                                    || matches!(self.tmeta(rty).kind, TypeKind::RowId(r) if r == tm.row_ty);
+                                    || matches!(self.tmeta(rty).kind, TypeKind::RowId(r) if r == row_ty);
                                 if !valid {
-                                    let row_s = self.fmt_ty(tm.row_ty);
+                                    let row_s = self.fmt_ty(row_ty);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "data.table.access",
@@ -17632,7 +17149,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if self.check_builtin_arity(span, recv_ty, "append", 1, arg_list.len(), call) {
                                 let vmark = self.borrows.len();
                                 self.check_expr(arg_list[0].expr, Some(recv_ty));
-                                self.check_container_store_borrow(base, arg_list[0].expr, tm.row_ty, vmark, arg_list[0].span);
+                                self.check_container_store_borrow(base, arg_list[0].expr, row_ty, vmark, arg_list[0].span);
                             }
                             return TypeId::VOID;
                         }
@@ -17642,7 +17159,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if self.check_builtin_arity(span, recv_ty, "get", 1, arg_list.len(), call) {
                                 self.check_expr(arg_list[0].expr, Some(TypeId::U32));
                             }
-                            return tm.row_ty;
+                            return row_ty;
                         }
                         "set" => {
                             let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Set };
@@ -17650,8 +17167,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if self.check_builtin_arity(span, recv_ty, "set", 2, arg_list.len(), call) {
                                 self.check_expr(arg_list[0].expr, Some(TypeId::U32));
                                 let vmark = self.borrows.len();
-                                self.check_expr(arg_list[1].expr, Some(tm.row_ty));
-                                self.check_container_store_borrow(base, arg_list[1].expr, tm.row_ty, vmark, arg_list[1].span);
+                                self.check_expr(arg_list[1].expr, Some(row_ty));
+                                self.check_container_store_borrow(base, arg_list[1].expr, row_ty, vmark, arg_list[1].span);
                             }
                             return TypeId::VOID;
                         }
@@ -17661,521 +17178,246 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
                             return TypeId::U32;
                         }
-                        "row" => {
-                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Row };
+                        "row" | "row_assert" => {
+                            let is_opt = mname == "row";
+                            let op = if is_opt { TableOp::Row } else { TableOp::RowAssert };
+                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op };
                             self.out.call_targets[eid.0 as usize] = call;
                             if let Some((lid, field)) = self.resolve_place(base) {
                                 self.check_borrow_conflict(lid, field, false, span);
                                 self.push_borrow(lid, field, false, span);
                             }
-                            if self.check_builtin_arity(span, recv_ty, "row", 1, arg_list.len(), call) {
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
                                 if !it.is_int() && it != TypeId::ERROR {
-                                    self.diags.error(arg_list[0].span, "data.table.rowid", "`table.row(idx)` expects an integer index");
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "data.table.rowid",
+                                        format!("`table.{mname}(idx)` expects an integer index"),
+                                    );
                                 }
                             }
-                            let rid = self.intern_local_row_id(tm.row_ty);
-                            return self.intern_local_option(rid);
-                        }
-                        "row_assert" => {
-                            let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::RowAssert };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if let Some((lid, field)) = self.resolve_place(base) {
-                                self.check_borrow_conflict(lid, field, false, span);
-                                self.push_borrow(lid, field, false, span);
-                            }
-                            if self.check_builtin_arity(span, recv_ty, "row_assert", 1, arg_list.len(), call) {
-                                let it = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                                if !it.is_int() && it != TypeId::ERROR {
-                                    self.diags.error(arg_list[0].span, "data.table.rowid", "`table.row_assert(idx)` expects an integer index");
-                                }
-                            }
-                            return self.intern_local_row_id(tm.row_ty);
+                            let rid = self.intern_local_row_id(row_ty);
+                            return if is_opt { self.intern_local_option(rid) } else { rid };
                         }
                         _ => {}
                     }
                 }
-                TypeKind::View(_) => {
+                RecvKind::View => {
                     if mname == "len" || mname == "count" {
                         let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Count };
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
                         return TypeId::U32;
                     }
-                    if matches!(
-                        mname,
-                        "push" | "spawn" | "destroy" | "clear" | "reserve" | "append"
-                    ) {
+                    if matches!(mname, "push" | "spawn" | "destroy" | "clear" | "reserve" | "append") {
                         self.diags.error(
                             span,
                             "data.view.usage",
-                            format!(
-                                "structural table mutation `.{mname}` is forbidden on a `view`"
-                            ),
+                            format!("structural table mutation `.{mname}` is forbidden on a `view`"),
                         );
                         return TypeId::ERROR;
                     }
                 }
-                TypeKind::Atomic(elem_ty) => {
-                    let check_ord = |this: &mut Self, arg_expr: ExprId, arg_span: Span, kind: &str| {
-                        let ot = this.check_expr(arg_expr, Some(TypeId::ORDERING));
-                        if ot != TypeId::ERROR && ot != TypeId::ORDERING {
-                            let gs = this.fmt_ty(ot);
-                            this.diags.error(
-                                arg_span,
-                                "conc.atomic.ordering",
-                                format!("expected `Ordering`, got `{gs}`"),
-                            );
-                            return;
+                RecvKind::Atomic(elem_ty) => match mname {
+                    "load" => {
+                        let call = ResolvedCall::AtomicMethod { recv: base, elem_ty, op: AtomicOp::Load };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "load", 1, arg_list.len(), call) {
+                            self.check_atomic_ordering(arg_list[0].expr, arg_list[0].span, "load");
                         }
-                        if let ResolvedField::OrderingConst(v) =
-                            this.out.field_targets[arg_expr.0 as usize]
-                        {
-                            let invalid = match kind {
-                                "load" | "cas_fail" => v == 2 || v == 3, // Release or AcqRel
-                                "store" => v == 1 || v == 3,             // Acquire or AcqRel
-                                _ => false,
-                            };
-                            if invalid {
-                                this.diags.error(
-                                    arg_span,
-                                    "conc.atomic.ordering",
-                                    format!("invalid memory ordering for atomic `{kind}`"),
-                                );
-                            }
+                        return elem_ty;
+                    }
+                    "store" | "swap" | "fetch_add" | "fetch_sub" => {
+                        let (op, ord_kind, ret_ty) = match mname {
+                            "store" => (AtomicOp::Store, "store", TypeId::VOID),
+                            "swap" => (AtomicOp::Swap, "rmw", elem_ty),
+                            "fetch_add" => (AtomicOp::FetchAdd, "rmw", elem_ty),
+                            _ => (AtomicOp::FetchSub, "rmw", elem_ty),
+                        };
+                        if matches!(op, AtomicOp::FetchAdd | AtomicOp::FetchSub) && elem_ty == TypeId::BOOL {
+                            self.diags.error(span, "conc.atomic.type", format!("`Atomic[bool]` does not support `.{mname}`"));
                         }
-                    };
-                    match mname {
-                        "load" => {
-                            let call = ResolvedCall::AtomicMethod {
-                                recv: base,
-                                elem_ty,
-                                op: AtomicOp::Load,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "load", 1, arg_list.len(), call) {
-                                check_ord(self, arg_list[0].expr, arg_list[0].span, "load");
-                            }
-                            return elem_ty;
-                        }
-                        "store" => {
-                            let call = ResolvedCall::AtomicMethod {
-                                recv: base,
-                                elem_ty,
-                                op: AtomicOp::Store,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "store", 2, arg_list.len(), call) {
-                                let vt = self.check_expr(arg_list[0].expr, Some(elem_ty));
-                                if vt != TypeId::ERROR && elem_ty != TypeId::ERROR && !self.types_compatible(vt, elem_ty) {
-                                    let es = self.fmt_ty(elem_ty);
-                                    let gs = self.fmt_ty(vt);
-                                    self.diags.error(
-                                        arg_list[0].span,
-                                        "conc.atomic.type",
-                                        format!("`Atomic[{es}].store` expects `{es}`, got `{gs}`"),
-                                    );
-                                }
-                                check_ord(self, arg_list[1].expr, arg_list[1].span, "store");
-                            }
-                            return TypeId::VOID;
-                        }
-                        "swap" => {
-                            let call = ResolvedCall::AtomicMethod {
-                                recv: base,
-                                elem_ty,
-                                op: AtomicOp::Swap,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "swap", 2, arg_list.len(), call) {
-                                let vt = self.check_expr(arg_list[0].expr, Some(elem_ty));
-                                if vt != TypeId::ERROR && elem_ty != TypeId::ERROR && !self.types_compatible(vt, elem_ty) {
-                                    let es = self.fmt_ty(elem_ty);
-                                    let gs = self.fmt_ty(vt);
-                                    self.diags.error(
-                                        arg_list[0].span,
-                                        "conc.atomic.type",
-                                        format!("`Atomic[{es}].swap` expects `{es}`, got `{gs}`"),
-                                    );
-                                }
-                                check_ord(self, arg_list[1].expr, arg_list[1].span, "rmw");
-                            }
-                            return elem_ty;
-                        }
-                        "fetch_add" | "fetch_sub" => {
-                            let op = if mname == "fetch_add" {
-                                AtomicOp::FetchAdd
-                            } else {
-                                AtomicOp::FetchSub
-                            };
-                            if elem_ty == TypeId::BOOL {
+                        let call = ResolvedCall::AtomicMethod { recv: base, elem_ty, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, mname, 2, arg_list.len(), call) {
+                            let vt = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                            if vt != TypeId::ERROR && elem_ty != TypeId::ERROR && !self.types_compatible(vt, elem_ty) {
+                                let es = self.fmt_ty(elem_ty);
+                                let gs = self.fmt_ty(vt);
                                 self.diags.error(
-                                    span,
+                                    arg_list[0].span,
                                     "conc.atomic.type",
-                                    format!("`Atomic[bool]` does not support `.{mname}`"),
+                                    format!("`Atomic[{es}].{mname}` expects `{es}`, got `{gs}`"),
                                 );
                             }
-                            let call = ResolvedCall::AtomicMethod {
-                                recv: base,
-                                elem_ty,
-                                op,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, mname, 2, arg_list.len(), call) {
-                                let vt = self.check_expr(arg_list[0].expr, Some(elem_ty));
+                            self.check_atomic_ordering(arg_list[1].expr, arg_list[1].span, ord_kind);
+                        }
+                        return ret_ty;
+                    }
+                    "compare_exchange" => {
+                        let call = ResolvedCall::AtomicMethod { recv: base, elem_ty, op: AtomicOp::CompareExchange };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "compare_exchange", 4, arg_list.len(), call) {
+                            for idx in 0..2 {
+                                let vt = self.check_expr(arg_list[idx].expr, Some(elem_ty));
                                 if vt != TypeId::ERROR && elem_ty != TypeId::ERROR && !self.types_compatible(vt, elem_ty) {
                                     let es = self.fmt_ty(elem_ty);
                                     let gs = self.fmt_ty(vt);
                                     self.diags.error(
-                                        arg_list[0].span,
+                                        arg_list[idx].span,
                                         "conc.atomic.type",
-                                        format!("`Atomic[{es}].{mname}` expects `{es}`, got `{gs}`"),
+                                        format!("`Atomic[{es}].compare_exchange` expects `{es}`, got `{gs}`"),
                                     );
                                 }
-                                check_ord(self, arg_list[1].expr, arg_list[1].span, "rmw");
                             }
-                            return elem_ty;
+                            self.check_atomic_ordering(arg_list[2].expr, arg_list[2].span, "rmw");
+                            self.check_atomic_ordering(arg_list[3].expr, arg_list[3].span, "cas_fail");
                         }
-                        "compare_exchange" => {
-                            let call = ResolvedCall::AtomicMethod {
-                                recv: base,
-                                elem_ty,
-                                op: AtomicOp::CompareExchange,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(
+                        return TypeId::BOOL;
+                    }
+                    "wait" => {
+                        if elem_ty != TypeId::U32 && elem_ty != TypeId::ERROR {
+                            let es = self.fmt_ty(elem_ty);
+                            self.diags.error(
                                 span,
-                                recv_ty,
-                                "compare_exchange",
-                                4,
-                                arg_list.len(),
-                                call,
-                            ) {
-                                let e0 = self.check_expr(arg_list[0].expr, Some(elem_ty));
-                                let e1 = self.check_expr(arg_list[1].expr, Some(elem_ty));
-                                for (vt, sp) in [(e0, arg_list[0].span), (e1, arg_list[1].span)] {
-                                    if vt != TypeId::ERROR && elem_ty != TypeId::ERROR && !self.types_compatible(vt, elem_ty) {
-                                        let es = self.fmt_ty(elem_ty);
-                                        let gs = self.fmt_ty(vt);
-                                        self.diags.error(
-                                            sp,
-                                            "conc.atomic.type",
-                                            format!("`Atomic[{es}].compare_exchange` expects `{es}`, got `{gs}`"),
-                                        );
-                                    }
-                                }
-                                check_ord(self, arg_list[2].expr, arg_list[2].span, "rmw");
-                                check_ord(self, arg_list[3].expr, arg_list[3].span, "cas_fail");
-                            }
-                            return TypeId::BOOL;
+                                "conc.atomic.wait",
+                                format!("`.wait(...)` is only supported on `Atomic[u32]`, got `Atomic[{es}]`"),
+                            );
                         }
-                        "share" => {
-                            let call = ResolvedCall::AtomicMethod {
-                                recv: base,
-                                elem_ty,
-                                op: AtomicOp::Share,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, "share", 0, arg_list.len(), call);
-                            return recv_ty;
-                        }
-                        "wait" => {
-                            if elem_ty != TypeId::U32 && elem_ty != TypeId::ERROR {
-                                let es = self.fmt_ty(elem_ty);
-                                self.diags.error(
-                                    span,
-                                    "conc.atomic.wait",
-                                    format!("`.wait(...)` is only supported on `Atomic[u32]`, got `Atomic[{es}]`"),
-                                );
+                        let call = ResolvedCall::AtomicMethod { recv: base, elem_ty, op: AtomicOp::Wait };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "wait", 1, arg_list.len(), call) {
+                            let vt = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            if vt != TypeId::ERROR && !self.types_compatible(vt, TypeId::U32) {
+                                let gs = self.fmt_ty(vt);
+                                self.diags.error(arg_list[0].span, "conc.atomic.wait", format!("`Atomic[u32].wait` expects `u32`, got `{gs}`"));
                             }
-                            let call = ResolvedCall::AtomicMethod {
-                                recv: base,
-                                elem_ty,
-                                op: AtomicOp::Wait,
-                            };
+                        }
+                        return TypeId::VOID;
+                    }
+                    "share" | "notify_one" | "notify_all" | "raw_ptr" | "wake_fn" => {
+                        let (op, need_u32) = match mname {
+                            "share" => (AtomicOp::Share, false),
+                            "notify_one" => (AtomicOp::NotifyOne, true),
+                            "notify_all" => (AtomicOp::NotifyAll, true),
+                            "raw_ptr" => (AtomicOp::RawPtr, false),
+                            _ => (AtomicOp::WakeFn, true),
+                        };
+                        if need_u32 && elem_ty != TypeId::U32 && elem_ty != TypeId::ERROR {
+                            let es = self.fmt_ty(elem_ty);
+                            self.diags.error(
+                                span,
+                                "conc.atomic.wait",
+                                format!("`.{mname}()` is only supported on `Atomic[u32]`, got `Atomic[{es}]`"),
+                            );
+                        }
+                        let call = ResolvedCall::AtomicMethod { recv: base, elem_ty, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                        return match op {
+                            AtomicOp::Share => recv_ty,
+                            AtomicOp::RawPtr | AtomicOp::WakeFn => self.intern_local_ptr(TypeId::U8),
+                            _ => TypeId::VOID,
+                        };
+                    }
+                    _ => {}
+                },
+                RecvKind::RingTx(elem_ty) | RecvKind::RingRx(elem_ty) => {
+                    let is_tx = matches!(recv_kind, RecvKind::RingTx(_));
+                    match (is_tx, mname) {
+                        (true, "write_slice") | (false, "read_slice") => {
+                            let op = if is_tx { RingOp::WriteSlice } else { RingOp::ReadSlice };
+                            let call = ResolvedCall::RingMethod { recv: base, elem_ty, op };
                             self.out.call_targets[eid.0 as usize] = call;
-                            if self.check_builtin_arity(span, recv_ty, "wait", 1, arg_list.len(), call) {
-                                let vt = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
-                                if vt != TypeId::ERROR && !self.types_compatible(vt, TypeId::U32) {
-                                    let gs = self.fmt_ty(vt);
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                                let mt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                                if mt != TypeId::ERROR && !mt.is_int() {
+                                    let gs = self.fmt_ty(mt);
                                     self.diags.error(
                                         arg_list[0].span,
-                                        "conc.atomic.wait",
-                                        format!("`Atomic[u32].wait` expects `u32`, got `{gs}`"),
+                                        "conc.ring.slice",
+                                        format!("`{mname}(max)` expects an integer, got `{gs}`"),
+                                    );
+                                }
+                            }
+                            return self.intern_local_slice(elem_ty, is_tx);
+                        }
+                        (true, "commit") | (false, "consume") => {
+                            let op = if is_tx { RingOp::Commit } else { RingOp::Consume };
+                            let call = ResolvedCall::RingMethod { recv: base, elem_ty, op };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                                let ct = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                                if ct != TypeId::ERROR && !ct.is_int() {
+                                    let gs = self.fmt_ty(ct);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "conc.ring.slice",
+                                        format!("`{mname}(count)` expects an integer, got `{gs}`"),
                                     );
                                 }
                             }
                             return TypeId::VOID;
                         }
-                        "notify_one" | "notify_all" => {
-                            if elem_ty != TypeId::U32 && elem_ty != TypeId::ERROR {
-                                let es = self.fmt_ty(elem_ty);
-                                self.diags.error(
-                                    span,
-                                    "conc.atomic.wait",
-                                    format!("`.{mname}()` is only supported on `Atomic[u32]`, got `Atomic[{es}]`"),
-                                );
-                            }
-                            let op = if mname == "notify_one" {
-                                AtomicOp::NotifyOne
-                            } else {
-                                AtomicOp::NotifyAll
+                        (true, "available_write") | (false, "available_read") | (_, "capacity") => {
+                            let op = match mname {
+                                "available_write" => RingOp::AvailableWrite,
+                                "available_read" => RingOp::AvailableRead,
+                                _ => RingOp::Capacity,
                             };
-                            let call = ResolvedCall::AtomicMethod {
-                                recv: base,
-                                elem_ty,
-                                op,
-                            };
+                            let call = ResolvedCall::RingMethod { recv: base, elem_ty, op };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
-                            return TypeId::VOID;
-                        }
-                        "raw_ptr" => {
-                            let call = ResolvedCall::AtomicMethod {
-                                recv: base,
-                                elem_ty,
-                                op: AtomicOp::RawPtr,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, "raw_ptr", 0, arg_list.len(), call);
-                            return self.intern_local_type(TypeKind::Ptr(TypeId::U8), 8, 8, true);
-                        }
-                        "wake_fn" => {
-                            if elem_ty != TypeId::U32 && elem_ty != TypeId::ERROR {
-                                let es = self.fmt_ty(elem_ty);
-                                self.diags.error(
-                                    span,
-                                    "conc.atomic.wait",
-                                    format!("`.wake_fn()` is only supported on `Atomic[u32]`, got `Atomic[{es}]`"),
-                                );
-                            }
-                            let call = ResolvedCall::AtomicMethod {
-                                recv: base,
-                                elem_ty,
-                                op: AtomicOp::WakeFn,
-                            };
-                            self.out.call_targets[eid.0 as usize] = call;
-                            self.check_builtin_arity(span, recv_ty, "wake_fn", 0, arg_list.len(), call);
-                            return self.intern_local_type(TypeKind::Ptr(TypeId::U8), 8, 8, true);
+                            return TypeId::U64;
                         }
                         _ => {}
                     }
                 }
-                TypeKind::RingTx(elem_ty) => match mname {
-                    "write_slice" => {
-                        let call = ResolvedCall::RingMethod {
-                            recv: base,
-                            elem_ty,
-                            op: RingOp::WriteSlice,
-                        };
+                RecvKind::TripleWriter(container_ty) | RecvKind::TripleReader(container_ty) => {
+                    let is_w = matches!(recv_kind, RecvKind::TripleWriter(_));
+                    let matched = match (is_w, mname) {
+                        (true, "back") => Some((TripleOp::Back, container_ty)),
+                        (true, "publish") => Some((TripleOp::Publish, TypeId::VOID)),
+                        (false, "front") => Some((TripleOp::Front, container_ty)),
+                        (false, "swap") => Some((TripleOp::Swap, TypeId::BOOL)),
+                        _ => None,
+                    };
+                    if let Some((op, ret_ty)) = matched {
+                        let call = ResolvedCall::TripleMethod { recv: base, container_ty, op };
                         self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "write_slice", 1, arg_list.len(), call) {
-                            let mt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                            if mt != TypeId::ERROR && !mt.is_int() {
-                                let gs = self.fmt_ty(mt);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "conc.ring.slice",
-                                    format!("`write_slice(max)` expects an integer, got `{gs}`"),
-                                );
-                            }
-                        }
-                        return self.intern_local_type(
-                            TypeKind::Slice {
-                                elem: elem_ty,
-                                is_mut: true,
-                            },
-                            16,
-                            8,
-                            true,
-                        );
+                        self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                        return ret_ty;
                     }
-                    "commit" => {
-                        let call = ResolvedCall::RingMethod {
-                            recv: base,
-                            elem_ty,
-                            op: RingOp::Commit,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "commit", 1, arg_list.len(), call) {
-                            let ct = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                            if ct != TypeId::ERROR && !ct.is_int() {
-                                let gs = self.fmt_ty(ct);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "conc.ring.slice",
-                                    format!("`commit(count)` expects an integer, got `{gs}`"),
-                                );
-                            }
-                        }
-                        return TypeId::VOID;
-                    }
-                    "available_write" => {
-                        let call = ResolvedCall::RingMethod {
-                            recv: base,
-                            elem_ty,
-                            op: RingOp::AvailableWrite,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "available_write", 0, arg_list.len(), call);
-                        return TypeId::U64;
-                    }
-                    "capacity" => {
-                        let call = ResolvedCall::RingMethod {
-                            recv: base,
-                            elem_ty,
-                            op: RingOp::Capacity,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "capacity", 0, arg_list.len(), call);
-                        return TypeId::U64;
-                    }
-                    _ => {}
-                },
-                TypeKind::RingRx(elem_ty) => match mname {
-                    "read_slice" => {
-                        let call = ResolvedCall::RingMethod {
-                            recv: base,
-                            elem_ty,
-                            op: RingOp::ReadSlice,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "read_slice", 1, arg_list.len(), call) {
-                            let mt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                            if mt != TypeId::ERROR && !mt.is_int() {
-                                let gs = self.fmt_ty(mt);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "conc.ring.slice",
-                                    format!("`read_slice(max)` expects an integer, got `{gs}`"),
-                                );
-                            }
-                        }
-                        return self.intern_local_type(
-                            TypeKind::Slice {
-                                elem: elem_ty,
-                                is_mut: false,
-                            },
-                            16,
-                            8,
-                            true,
-                        );
-                    }
-                    "consume" => {
-                        let call = ResolvedCall::RingMethod {
-                            recv: base,
-                            elem_ty,
-                            op: RingOp::Consume,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, "consume", 1, arg_list.len(), call) {
-                            let ct = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                            if ct != TypeId::ERROR && !ct.is_int() {
-                                let gs = self.fmt_ty(ct);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "conc.ring.slice",
-                                    format!("`consume(count)` expects an integer, got `{gs}`"),
-                                );
-                            }
-                        }
-                        return TypeId::VOID;
-                    }
-                    "available_read" => {
-                        let call = ResolvedCall::RingMethod {
-                            recv: base,
-                            elem_ty,
-                            op: RingOp::AvailableRead,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "available_read", 0, arg_list.len(), call);
-                        return TypeId::U64;
-                    }
-                    "capacity" => {
-                        let call = ResolvedCall::RingMethod {
-                            recv: base,
-                            elem_ty,
-                            op: RingOp::Capacity,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "capacity", 0, arg_list.len(), call);
-                        return TypeId::U64;
-                    }
-                    _ => {}
-                },
-                TypeKind::TripleWriter(container_ty) => match mname {
-                    "back" => {
-                        let call = ResolvedCall::TripleMethod {
-                            recv: base,
-                            container_ty,
-                            op: TripleOp::Back,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "back", 0, arg_list.len(), call);
-                        return container_ty;
-                    }
-                    "publish" => {
-                        let call = ResolvedCall::TripleMethod {
-                            recv: base,
-                            container_ty,
-                            op: TripleOp::Publish,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "publish", 0, arg_list.len(), call);
-                        return TypeId::VOID;
-                    }
-                    _ => {}
-                },
-                TypeKind::TripleReader(container_ty) => match mname {
-                    "front" => {
-                        let call = ResolvedCall::TripleMethod {
-                            recv: base,
-                            container_ty,
-                            op: TripleOp::Front,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "front", 0, arg_list.len(), call);
-                        return container_ty;
-                    }
-                    "swap" => {
-                        let call = ResolvedCall::TripleMethod {
-                            recv: base,
-                            container_ty,
-                            op: TripleOp::Swap,
-                        };
-                        self.out.call_targets[eid.0 as usize] = call;
-                        self.check_builtin_arity(span, recv_ty, "swap", 0, arg_list.len(), call);
-                        return TypeId::BOOL;
-                    }
-                    _ => {}
-                },
-                TypeKind::Task(inner) => {
-                    if mname == "join" {
+                }
+                RecvKind::Task(inner) => match mname {
+                    "join" => {
                         let call = ResolvedCall::TaskJoin(base);
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
                         self.consume_expr(base);
                         return inner;
                     }
-                    if mname == "try_take" {
+                    "try_take" => {
                         let call = ResolvedCall::TaskTryTake(base);
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, "try_take", 0, arg_list.len(), call);
                         return self.intern_local_option(inner);
                     }
-                    if mname == "cancel" {
+                    "cancel" => {
                         let call = ResolvedCall::TaskCancel(base);
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, "cancel", 0, arg_list.len(), call);
                         return TypeId::VOID;
                     }
-                }
-                TypeKind::Flags(fm) => {
+                    _ => {}
+                },
+                RecvKind::Flags(repr_ty) => {
                     if mname == "bits" {
                         let call = ResolvedCall::FlagsBits(base);
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, "bits", 0, arg_list.len(), call);
-                        return fm.repr_ty;
+                        return repr_ty;
                     }
                     if mname == "has" {
                         let call = ResolvedCall::FlagsHas(base);
@@ -18214,45 +17456,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 return self.finish_clone_call(eid, base, recv_ty, span);
             }
             if mname == "as_bytes" && arg_list.is_empty() {
-                if recv_ty == TypeId::STR {
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
-                        recv: base,
-                        elem_ty: TypeId::U8,
-                        op: SliceOp::AsBytes,
-                    };
-                    return self.intern_local_slice(TypeId::U8, false);
-                }
-                if !self.is_pod_bytes_type(recv_ty) {
-                    self.diags.error(
-                        span,
-                        "builtins.as_bytes",
-                        "`as_bytes` requires a POD value without pointers or heap handles",
-                    );
-                    return TypeId::ERROR;
-                }
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::AsBytes {
-                    arg: base,
-                    arg_ty: recv_ty,
-                };
-                return self.intern_local_slice(TypeId::U8, false);
+                return self.check_as_bytes(eid, base, recv_ty, span);
             }
             if let Some(op) = lookup_poly_math(mname) {
                 return self.check_poly_math_call(eid, op, Some((base, recv_ty)), &arg_list, span);
             }
             if mname == "sincos" && arg_list.is_empty() && recv_ty.is_numeric() {
-                let res_ty = if recv_ty == TypeId::F32 {
-                    TypeId::F32
-                } else {
-                    TypeId::F64
-                };
-                let (sz, al) = if res_ty == TypeId::F32 { (8, 4) } else { (16, 8) };
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::UfcsMathSinCos(base);
-                return self.intern_local_type(
-                    TypeKind::Tuple(vec![res_ty, res_ty]),
-                    sz,
-                    al,
-                    true,
-                );
+                return self.check_sincos_call(eid, recv_ty, Some(base));
             }
             if let Some(rt) = lookup_math_intrinsic(mname) {
                 let res_ty = if recv_ty == TypeId::F32 {
@@ -18276,27 +17486,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 "popcnt" => Some(BitOp::Popcnt),
                 _ => None,
             } {
-                if !arg_list.is_empty() {
-                    self.diags.error(
-                        span,
-                        "expr.call",
-                        format!("`.{mname}()` expects 0 arguments"),
-                    );
-                }
-                let base_ty = self.index.peel_distinct(recv_ty);
-                if recv_ty != TypeId::ERROR && !base_ty.is_int() {
-                    self.diags.error(
-                        span,
-                        "expr.call",
-                        format!("`.{mname}()` requires an integer receiver"),
-                    );
-                }
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::BitIntrinsic {
-                    op: bit_op,
-                    arg_ty: base_ty,
-                    ufcs_recv: Some(base),
-                };
-                return TypeId::U32;
+                return self.check_bit_intrinsic(
+                    eid,
+                    mname,
+                    bit_op,
+                    Some((base, recv_ty)),
+                    arg_list,
+                    span,
+                );
             }
             // UFCS compile-time reflection intrinsics (`val.size_of()`, `val.field_name(0)`, etc.)
             if arg_list.len() <= 1 {
@@ -18366,525 +17563,440 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     return self.check_indirect_fn_call(eid, callee, cty, &arg_list, span);
                 }
             }
-            let name = self.interner.resolve_sym(sym);
 
-            // Built-in smart `assert(expr, msg...)` (`test.assert`)
-            if name == "assert" {
-                if arg_list.is_empty() {
-                    self.diags.error(
+            // Fast-path skip all ~69 builtin call checks for normal user function/struct calls!
+            if self.index.has_builtin_tag(sym, TAG_BUILTIN_CALL) {
+                let name = self.interner.resolve_sym(sym);
+
+                // Built-in smart `assert(expr, msg...)` (`test.assert`)
+                if name == "assert" {
+                    if arg_list.is_empty() {
+                        self.diags.error(
+                            span,
+                            "test.assert",
+                            "`assert` requires at least 1 argument: `assert(cond, msg...)`",
+                        );
+                        return TypeId::ERROR;
+                    }
+                    let cond_ty = self.check_expr(arg_list[0].expr, Some(TypeId::BOOL));
+                    if cond_ty != TypeId::BOOL && cond_ty != TypeId::ERROR {
+                        let got_s = self.fmt_ty(cond_ty);
+                        self.diags.error(
+                            arg_list[0].span,
+                            "test.assert",
+                            format!("`assert` condition must be `bool`, found `{got_s}`"),
+                        );
+                    }
+                    for a in &arg_list[1..] {
+                        self.check_expr(a.expr, None);
+                    }
+                    self.nonzero_mask |= self.collect_cmp_zero_mask(arg_list[0].expr, false);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinAssert;
+                    return TypeId::VOID;
+                }
+                // Comptime `static_assert(cond, "msg"?)` inside function bodies (`test.assert`)
+                if name == "static_assert" {
+                    eval_static_assert(
+                        self.index,
+                        self.interner,
+                        self.full_src,
+                        self.ast,
+                        &arg_list,
                         span,
-                        "test.assert",
-                        "`assert` requires at least 1 argument: `assert(cond, msg...)`",
+                        self.diags,
                     );
-                    return TypeId::ERROR;
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::Noop;
+                    return TypeId::VOID;
                 }
-                let cond_ty = self.check_expr(arg_list[0].expr, Some(TypeId::BOOL));
-                if cond_ty != TypeId::BOOL && cond_ty != TypeId::ERROR {
-                    let got_s = self.fmt_ty(cond_ty);
-                    self.diags.error(
-                        arg_list[0].span,
-                        "test.assert",
-                        format!("`assert` condition must be `bool`, found `{got_s}`"),
-                    );
-                }
-                for a in &arg_list[1..] {
-                    self.check_expr(a.expr, None);
-                }
-                self.nonzero_mask |= self.collect_cmp_zero_mask(arg_list[0].expr, false);
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinAssert;
-                return TypeId::VOID;
-            }
-            // Comptime `static_assert(cond, "msg"?)` inside function bodies (`test.assert`)
-            if name == "static_assert" {
-                eval_static_assert(
-                    self.index,
-                    self.interner,
-                    self.full_src,
-                    self.ast,
-                    &arg_list,
-                    span,
-                    self.diags,
-                );
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::Noop;
-                return TypeId::VOID;
-            }
-            // Comptime reflection intrinsics (`refl.comptime` — supports both type names and value expressions)
-            if matches!(
-                name,
-                "size_of"
-                    | "align_of"
-                    | "type_id"
-                    | "simd_lanes"
-                    | "simd_registers"
-                    | "field_count"
-                    | "field_offset"
-                    | "column_count"
-                    | "variant_count"
-                    | "variant_value"
-                    | "type_name"
-                    | "field_name"
-                    | "variant_name"
-                    | "column_name"
-            ) && !arg_list.is_empty()
-                && arg_list.len() <= 2
-            {
-                let extra = arg_list.get(1).map(|a| a.expr);
-                if let Some(tid) =
-                    resolve_comptime_type_arg(self.index, self.interner, self.ast, arg_list[0].expr)
+                // Comptime reflection intrinsics (`refl.comptime`)
+                if matches!(
+                    name,
+                    "size_of"
+                        | "align_of"
+                        | "type_id"
+                        | "simd_lanes"
+                        | "simd_registers"
+                        | "field_count"
+                        | "field_offset"
+                        | "column_count"
+                        | "variant_count"
+                        | "variant_value"
+                        | "type_name"
+                        | "field_name"
+                        | "variant_name"
+                        | "column_name"
+                ) && !arg_list.is_empty()
+                    && arg_list.len() <= 2
                 {
-                    if let Some(rty) = self.try_emit_comptime_reflection(eid, name, tid, extra) {
+                    let extra = arg_list.get(1).map(|a| a.expr);
+                    if let Some(tid) = resolve_comptime_type_arg(
+                        self.index,
+                        self.interner,
+                        self.ast,
+                        arg_list[0].expr,
+                    ) {
+                        if let Some(rty) = self.try_emit_comptime_reflection(eid, name, tid, extra)
+                        {
+                            return rty;
+                        }
+                    }
+                    let vty = self.check_expr(arg_list[0].expr, None);
+                    if let Some(rty) = self.try_emit_comptime_reflection(eid, name, vty, extra) {
                         return rty;
                     }
                 }
-                // Fall back to reflecting on the type of a value expression (`size_of(x)`).
-                let vty = self.check_expr(arg_list[0].expr, None);
-                if let Some(rty) = self.try_emit_comptime_reflection(eid, name, vty, extra) {
-                    return rty;
-                }
-            }
-            // Built-in I/O & Debug (`builtins.io`)
-            if name == "zip" {
-                self.diags.error(
-                    span,
-                    "data.simd-loop",
-                    "`zip(...)` is only valid as the iterator of `simd loop` or `par simd loop`",
-                );
-                return TypeId::ERROR;
-            }
-            if name == "fields_of" {
-                self.diags.error(
-                    span,
-                    "refl.unroll",
-                    "`fields_of(...)` is only valid as the iterator of `loop field in fields_of(...)`",
-                );
-                return TypeId::ERROR;
-            }
-            if name == "String" && arg_list.is_empty() {
-                if self.simd_loop_depth > 0 {
+                // Built-in I/O & Debug (`builtins.io`)
+                if name == "zip" {
                     self.diags.error(
                         span,
                         "data.simd-loop",
-                        "heap allocation (`String()`) is forbidden inside `simd loop`",
+                        "`zip(...)` is only valid as the iterator of `simd loop` or `par simd loop`",
                     );
+                    return TypeId::ERROR;
                 }
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::StringStatic(StringOp::New);
-                return TypeId::STRING;
-            }
-            if name == "format" && !arg_list.is_empty() {
-                if self.simd_loop_depth > 0 {
+                if name == "fields_of" {
                     self.diags.error(
                         span,
-                        "data.simd-loop",
-                        "heap allocation (`format`) is forbidden inside `simd loop`",
+                        "refl.unroll",
+                        "`fields_of(...)` is only valid as the iterator of `loop field in fields_of(...)`",
                     );
+                    return TypeId::ERROR;
                 }
-                self.check_print_args("format", arg_list);
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinFormat;
-                return TypeId::STRING;
-            }
-            if name == "fmt" {
-                if self.simd_loop_depth > 0 {
-                    self.diags.error(
-                        span,
-                        "data.simd-loop",
-                        "heap allocation (`fmt`) is forbidden inside `simd loop`",
-                    );
-                }
-                for a in arg_list {
-                    self.check_fmt_arg("fmt", a.expr, a.span, false);
-                }
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinFmt;
-                return TypeId::STRING;
-            }
-            if name == "print" || name == "write" {
-                if self.simd_loop_depth > 0 {
-                    self.diags.error(
-                        span,
-                        "data.simd-loop",
-                        "I/O (`print`/`write`) is forbidden inside `simd loop`",
-                    );
-                }
-                self.check_print_args(name, arg_list);
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinPrint {
-                    newline: name == "print",
-                };
-                return TypeId::VOID;
-            }
-            if name == "debug" && arg_list.len() == 1 {
-                let t = self.check_expr(arg_list[0].expr, None);
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinDebug;
-                return t;
-            }
-            if name == "clone" && arg_list.len() == 1 {
-                let arg = arg_list[0].expr;
-                let t = self.check_expr(arg, None);
-                return self.finish_clone_call(eid, arg, t, span);
-            }
-            if name == "as_bytes" && arg_list.len() == 1 {
-                let arg = arg_list[0].expr;
-                let t = self.check_expr(arg, None);
-                let slice_elem = match self.tmeta(t).kind {
-                    TypeKind::Slice { elem, .. } => Some(elem),
-                    TypeKind::Primitive if t == TypeId::STR => Some(TypeId::U8),
-                    _ => None,
-                };
-                if let Some(elem) = slice_elem {
-                    if !self.is_pod_bytes_type(elem) {
+                if name == "String" && arg_list.is_empty() {
+                    if self.simd_loop_depth > 0 {
                         self.diags.error(
                             span,
-                            "builtins.as_bytes",
-                            "`as_bytes` requires a POD element type without pointers or heap handles",
+                            "data.simd-loop",
+                            "heap allocation (`String()`) is forbidden inside `simd loop`",
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] =
+                        ResolvedCall::StringStatic(StringOp::New);
+                    return TypeId::STRING;
+                }
+                if name == "format" && !arg_list.is_empty() {
+                    if self.simd_loop_depth > 0 {
+                        self.diags.error(
+                            span,
+                            "data.simd-loop",
+                            "heap allocation (`format`) is forbidden inside `simd loop`",
+                        );
+                    }
+                    self.check_print_args("format", arg_list);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinFormat;
+                    return TypeId::STRING;
+                }
+                if name == "fmt" {
+                    if self.simd_loop_depth > 0 {
+                        self.diags.error(
+                            span,
+                            "data.simd-loop",
+                            "heap allocation (`fmt`) is forbidden inside `simd loop`",
+                        );
+                    }
+                    for a in arg_list {
+                        self.check_fmt_arg("fmt", a.expr, a.span, false);
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinFmt;
+                    return TypeId::STRING;
+                }
+                if name == "print" || name == "write" {
+                    if self.simd_loop_depth > 0 {
+                        self.diags.error(
+                            span,
+                            "data.simd-loop",
+                            "I/O (`print`/`write`) is forbidden inside `simd loop`",
+                        );
+                    }
+                    self.check_print_args(name, arg_list);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinPrint {
+                        newline: name == "print",
+                    };
+                    return TypeId::VOID;
+                }
+                if name == "debug" && arg_list.len() == 1 {
+                    let t = self.check_expr(arg_list[0].expr, None);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::BuiltinDebug;
+                    return t;
+                }
+                if name == "clone" && arg_list.len() == 1 {
+                    let arg = arg_list[0].expr;
+                    let t = self.check_expr(arg, None);
+                    return self.finish_clone_call(eid, arg, t, span);
+                }
+                if name == "as_bytes" && arg_list.len() == 1 {
+                    let arg = arg_list[0].expr;
+                    let t = self.check_expr(arg, None);
+                    return self.check_as_bytes(eid, arg, t, span);
+                }
+                if name == "Region" {
+                    for a in arg_list {
+                        self.check_expr(a.expr, Some(TypeId::U64));
+                    }
+                    self.out.call_targets[eid.0 as usize] =
+                        ResolvedCall::ContainerInit(TypeId::REGION);
+                    return TypeId::REGION;
+                }
+                if let Some(op) = lookup_poly_math(name) {
+                    return self.check_poly_math_call(eid, op, None, &arg_list, span);
+                }
+                // Built-in `Some(v)`, `Ok(v)`, `Err(e)` constructors
+                if name == "Some" && arg_list.len() == 1 {
+                    return self.check_option_result_ctor(eid, 0, arg_list, expected, true);
+                }
+                if (name == "Ok" && arg_list.len() <= 1) || (name == "Err" && arg_list.len() == 1) {
+                    let kind = if name == "Ok" { 1 } else { 2 };
+                    return self.check_option_result_ctor(eid, kind, arg_list, expected, false);
+                }
+                // Built-in `select(cond, a, b)` -> `T`
+                if name == "select" {
+                    if arg_list.len() != 3 {
+                        self.diags.error(
+                            span,
+                            "expr.control.value",
+                            "`select` expects exactly 3 arguments: `select(cond, a, b)`",
                         );
                         return TypeId::ERROR;
                     }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceMethod {
-                        recv: arg,
-                        elem_ty: elem,
-                        op: SliceOp::AsBytes,
-                    };
-                    return self.intern_local_slice(TypeId::U8, false);
-                }
-                if !self.is_pod_bytes_type(t) {
-                    self.diags.error(
-                        span,
-                        "builtins.as_bytes",
-                        "`as_bytes` requires a POD value without pointers or heap handles",
-                    );
-                    return TypeId::ERROR;
-                }
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::AsBytes {
-                    arg,
-                    arg_ty: t,
-                };
-                return self.intern_local_slice(TypeId::U8, false);
-            }
-            // `Region(cap)` constructor (`mem.region`) and `sincos(x) -> (f64, f64)` intrinsic
-            if name == "Region" {
-                for a in arg_list {
-                    self.check_expr(a.expr, Some(TypeId::U64));
-                }
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::ContainerInit(TypeId::REGION);
-                return TypeId::REGION;
-            }
-            if let Some(op) = lookup_poly_math(name) {
-                return self.check_poly_math_call(eid, op, None, &arg_list, span);
-            }
-            // Built-in `Some(v)`, `Ok(v)`, `Err(e)` constructors
-            if name == "Some" && arg_list.len() == 1 {
-                let inner_exp = expected.and_then(|t| match self.tmeta(t).kind {
-                    TypeKind::Option(inner) => Some(inner),
-                    _ => None,
-                });
-                let vty = self.check_expr(arg_list[0].expr, inner_exp);
-                self.consume_expr(arg_list[0].expr);
-                let opt_ty = expected.unwrap_or_else(|| {
-                    let vm = self.tmeta(vty).clone();
-                    let align = vm.align.max(1);
-                    let p_off = (1u32 + align - 1) & !(align - 1);
-                    let size = ((p_off + vm.size) + align - 1) & !(align - 1);
-                    self.intern_local_type(TypeKind::Option(vty), size, align, vm.is_copy)
-                });
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::OptionSome(opt_ty);
-                return opt_ty;
-            }
-            if (name == "Ok" && arg_list.len() <= 1) || (name == "Err" && arg_list.len() == 1) {
-                let (ok_exp, err_exp) = match expected.map(|t| &self.tmeta(t).kind) {
-                    Some(TypeKind::Result(ok, err)) => (Some(*ok), Some(*err)),
-                    _ => (None, None),
-                };
-                if name == "Ok" {
-                    if let Some(arg) = arg_list.first() {
-                        self.check_expr(arg.expr, ok_exp);
-                        self.consume_expr(arg.expr);
+                    let ct = self.check_expr(arg_list[0].expr, None);
+                    if ct != TypeId::BOOL && ct != TypeId::ERROR {
+                        self.diags.error(
+                            self.ast.expr(arg_list[0].expr).span,
+                            "expr.control.value",
+                            "`select` condition must have type `bool`",
+                        );
                     }
-                    let rt = expected.unwrap_or(TypeId::ERROR);
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultOk(rt);
-                    return rt;
-                } else {
-                    self.check_expr(arg_list[0].expr, err_exp);
-                    self.consume_expr(arg_list[0].expr);
-                    let rt = expected.unwrap_or(TypeId::ERROR);
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultErr(rt);
-                    return rt;
+                    let ta = self.check_expr(arg_list[1].expr, expected);
+                    let tb = self.check_expr(arg_list[2].expr, expected.or(Some(ta)));
+                    let res_ty = if ta == tb {
+                        ta
+                    } else if expected.is_none()
+                        && ta == TypeId::F64
+                        && tb == TypeId::F32
+                        && self.is_untyped_float_lit(arg_list[1].expr)
+                    {
+                        self.check_expr(arg_list[1].expr, Some(TypeId::F32));
+                        TypeId::F32
+                    } else if expected.is_none()
+                        && (ta == TypeId::I32 || ta == TypeId::I64)
+                        && tb.is_int()
+                        && matches!(
+                            self.ast.expr(arg_list[1].expr).kind,
+                            ExprKind::Int(_) | ExprKind::IntWide(_)
+                        )
+                    {
+                        self.check_expr(arg_list[1].expr, Some(tb));
+                        tb
+                    } else if ta.can_widen_to(tb) {
+                        tb
+                    } else if tb.can_widen_to(ta) {
+                        ta
+                    } else if self.types_compatible(tb, ta) {
+                        ta
+                    } else if self.types_compatible(ta, tb) {
+                        tb
+                    } else {
+                        let as_s = self.fmt_ty(ta);
+                        let bs_s = self.fmt_ty(tb);
+                        self.diags.error(
+                            span,
+                            "expr.control.value",
+                            format!("`select` branch types do not match: `{as_s}` vs `{bs_s}`"),
+                        );
+                        ta
+                    };
+                    self.consume_expr(arg_list[1].expr);
+                    self.consume_expr(arg_list[2].expr);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::Select(res_ty);
+                    return res_ty;
                 }
-            }
-            // Built-in `select(cond, a, b)` -> `T`
-            if name == "select" {
-                if arg_list.len() != 3 {
-                    self.diags.error(
-                        span,
-                        "expr.control.value",
-                        "`select` expects exactly 3 arguments: `select(cond, a, b)`",
-                    );
-                    return TypeId::ERROR;
-                }
-                let ct = self.check_expr(arg_list[0].expr, None);
-                if ct != TypeId::BOOL && ct != TypeId::ERROR {
-                    self.diags.error(
-                        self.ast.expr(arg_list[0].expr).span,
-                        "expr.control.value",
-                        "`select` condition must have type `bool`",
-                    );
-                }
-                let ta = self.check_expr(arg_list[1].expr, expected);
-                let tb = self.check_expr(arg_list[2].expr, expected.or(Some(ta)));
-                let res_ty = if ta == tb {
-                    ta
-                } else if expected.is_none()
-                    && ta == TypeId::F64
-                    && tb == TypeId::F32
-                    && self.is_untyped_float_lit(arg_list[1].expr)
-                {
-                    self.check_expr(arg_list[1].expr, Some(TypeId::F32));
-                    TypeId::F32
-                } else if expected.is_none()
-                    && (ta == TypeId::I32 || ta == TypeId::I64)
-                    && tb.is_int()
-                    && matches!(self.ast.expr(arg_list[1].expr).kind, ExprKind::Int(_))
-                {
-                    self.check_expr(arg_list[1].expr, Some(tb));
-                    tb
-                } else if ta.can_widen_to(tb) {
-                    tb
-                } else if tb.can_widen_to(ta) {
-                    ta
-                } else if self.types_compatible(tb, ta) {
-                    ta
-                } else if self.types_compatible(ta, tb) {
-                    tb
-                } else {
-                    let as_s = self.fmt_ty(ta);
-                    let bs_s = self.fmt_ty(tb);
-                    self.diags.error(
-                        span,
-                        "expr.control.value",
-                        format!("`select` branch types do not match: `{as_s}` vs `{bs_s}`"),
-                    );
-                    ta
-                };
-                self.consume_expr(arg_list[1].expr);
-                self.consume_expr(arg_list[2].expr);
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::Select(res_ty);
-                return res_ty;
-            }
-            // Built-in `splat(val)` -> `[T, N]` (`types.array.ops`)
-            if name == "splat" {
-                if arg_list.len() != 1 {
-                    self.diags.error(
-                        span,
-                        "types.array.ops",
-                        "`splat` expects exactly 1 argument: `splat(val)`",
-                    );
-                    return TypeId::ERROR;
-                }
-                let (exp_elem, resolved_len) = match expected.map(|t| self.tmeta(t).kind.clone()) {
-                    Some(TypeKind::Array { elem, len }) => (Some(elem), len),
-                    _ => {
+                // Built-in `splat(val)` -> `[T, N]` (`types.array.ops`)
+                if name == "splat" {
+                    if arg_list.len() != 1 {
                         self.diags.error(
                             span,
                             "types.array.ops",
-                            "`splat(val)` requires a known `[T, N]` target type",
+                            "`splat` expects exactly 1 argument: `splat(val)`",
                         );
-                        (None, 0)
-                    }
-                };
-                let val_expr = arg_list[0].expr;
-                let vty = self.check_expr(val_expr, exp_elem);
-                let elem_ty = exp_elem.unwrap_or(vty);
-                if !self.types_compatible(vty, elem_ty) {
-                    let exp_s = self.fmt_ty(elem_ty);
-                    let got_s = self.fmt_ty(vty);
-                    self.diags.error(
-                        self.ast.expr(val_expr).span,
-                        "types.array.ops",
-                        format!("splat value type mismatch: expected `{exp_s}`, found `{got_s}`"),
-                    );
-                }
-                if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
-                    self.diags.error(
-                        span,
-                        "types.array.ops",
-                        "`splat` requires a `Copy` element type",
-                    );
-                }
-                let arr_ty = self.intern_local_array(elem_ty, resolved_len);
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::ArraySplat(arr_ty);
-                return arr_ty;
-            }
-            // Built-in `uninit()` -> `T` (`ffi.ptr.quarantine`, `types.array.ops`)
-            if name == "uninit" {
-                if !arg_list.is_empty() {
-                    self.diags.error(
-                        span,
-                        "ffi.ptr.quarantine",
-                        "`uninit` takes no arguments: `uninit()`",
-                    );
-                }
-                if self.unsafe_depth == 0 {
-                    self.diags.error(
-                        span,
-                        "ffi.ptr.quarantine",
-                        "`uninit()` requires an `unsafe:` block or expression",
-                    );
-                }
-                let Some(target_ty) = expected.filter(|&t| t != TypeId::ERROR && t != TypeId::VOID) else {
-                    self.diags.error(
-                        span,
-                        "ffi.ptr.quarantine",
-                        "`uninit()` requires a known target type",
-                    );
-                    return TypeId::ERROR;
-                };
-                if !self.tmeta(target_ty).is_copy {
-                    let ts = self.fmt_ty(target_ty);
-                    self.diags.error(
-                        span,
-                        "ffi.ptr.quarantine",
-                        format!("`uninit()` requires a `Copy` type; `{ts}` is affine or has `@drop`"),
-                    );
-                    return TypeId::ERROR;
-                }
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::Uninit(target_ty);
-                return target_ty;
-            }
-            // Built-in `simd_stream_fence()` -> ()
-            if name == "simd_stream_fence" {
-                if !arg_list.is_empty() {
-                    self.diags.error(
-                        span,
-                        "data.simd-loop",
-                        "`simd_stream_fence` takes no arguments",
-                    );
-                }
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdStreamFence;
-                return TypeId::VOID;
-            }
-            // Built-in `simd_movemask(v)` -> u32
-            if name == "simd_movemask" {
-                if arg_list.len() != 1 {
-                    self.diags.error(
-                        span,
-                        "types.struct.simd",
-                        "`simd_movemask` expects exactly 1 argument: `simd_movemask(v)`",
-                    );
-                    return TypeId::U32;
-                }
-                let vty = self.check_expr(arg_list[0].expr, None);
-                let is_simd_ty = self.simd_shape(vty).is_some();
-                if vty != TypeId::ERROR && !is_simd_ty {
-                    self.diags.error(
-                        self.ast.expr(arg_list[0].expr).span,
-                        "types.struct.simd",
-                        "`simd_movemask` requires a `@simd` value argument",
-                    );
-                }
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMoveMask(vty);
-                return TypeId::U32;
-            }
-            // Built-in bit-scan / popcount intrinsics: `ctz(x)`, `clz(x)`, `popcnt(x)` -> `u32`
-            if let Some(bit_op) = match name {
-                "ctz" => Some(BitOp::Ctz),
-                "clz" => Some(BitOp::Clz),
-                "popcnt" => Some(BitOp::Popcnt),
-                _ => None,
-            } {
-                if arg_list.len() != 1 {
-                    self.diags.error(
-                        span,
-                        "expr.call",
-                        format!("`{name}` expects exactly 1 integer argument: `{name}(x)`"),
-                    );
-                    return TypeId::U32;
-                }
-                let aty = self.check_expr(arg_list[0].expr, None);
-                let base_ty = self.index.peel_distinct(aty);
-                if aty != TypeId::ERROR && !base_ty.is_int() {
-                    self.diags.error(
-                        self.ast.expr(arg_list[0].expr).span,
-                        "expr.call",
-                        format!("`{name}` requires an integer argument"),
-                    );
-                }
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::BitIntrinsic {
-                    op: bit_op,
-                    arg_ty: base_ty,
-                    ufcs_recv: None,
-                };
-                return TypeId::U32;
-            }
-            if (name == "slice_from_raw_parts" || name == "slice_from_raw_parts_mut")
-                && arg_list.len() == 2
-            {
-                let is_mut = name == "slice_from_raw_parts_mut";
-                if self.index.profile != CompileProfile::Native {
-                    self.diags.error(
-                        span,
-                        "ffi.profiles",
-                        format!("`{name}` is forbidden in the `sandbox` profile"),
-                    );
-                } else if self.unsafe_depth == 0 {
-                    self.diags.error(
-                        span,
-                        "ffi.ptr.quarantine",
-                        format!("`{name}` requires an `unsafe:` block"),
-                    );
-                }
-                let ptr_ty = self.check_expr(arg_list[0].expr, None);
-                self.check_expr(arg_list[1].expr, Some(TypeId::U64));
-                let elem_ty = match self.tmeta(ptr_ty).kind {
-                    TypeKind::Ptr(e) => e,
-                    _ => {
-                        if ptr_ty != TypeId::ERROR {
-                            self.diags.error(
-                                arg_list[0].span,
-                                "ffi.ptr.quarantine",
-                                format!("`{name}` expects a `Ptr[T]` first argument"),
-                            );
-                        }
                         return TypeId::ERROR;
                     }
-                };
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::SliceFromRawParts { is_mut };
-                return self.intern_local_slice(elem_ty, is_mut);
-            }
-            if name == "sincos" && arg_list.len() == 1 {
-                let a0 = self.check_expr(arg_list[0].expr, None);
-                let res_ty = if a0 == TypeId::F32 {
-                    TypeId::F32
-                } else {
-                    TypeId::F64
-                };
-                let (sz, al) = if res_ty == TypeId::F32 { (8, 4) } else { (16, 8) };
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::MathSinCos;
-                return self.intern_local_type(
-                    TypeKind::Tuple(vec![res_ty, res_ty]),
-                    sz,
-                    al,
-                    true,
-                );
-            }
-            // Hardware math & clock intrinsics
-            if let Some(rt) = lookup_math_intrinsic(name) {
-                let mut res_ty = TypeId::F64;
-                if let Some(first) = arg_list.first() {
-                    let a0 = self.check_expr(first.expr, expected.filter(|t| t.is_float()));
-                    if a0 == TypeId::F32 {
-                        res_ty = TypeId::F32;
+                    let arr_info = expected.and_then(|t| match self.tmeta(t).kind {
+                        TypeKind::Array { elem, len } => Some((elem, len)),
+                        _ => None,
+                    });
+                    let (exp_elem, resolved_len) = match arr_info {
+                        Some((elem, len)) => (Some(elem), len),
+                        None => {
+                            self.diags.error(
+                                span,
+                                "types.array.ops",
+                                "`splat(val)` requires a known `[T, N]` target type",
+                            );
+                            (None, 0)
+                        }
+                    };
+                    let val_expr = arg_list[0].expr;
+                    let vty = self.check_expr(val_expr, exp_elem);
+                    let elem_ty = exp_elem.unwrap_or(vty);
+                    if !self.types_compatible(vty, elem_ty) {
+                        let exp_s = self.fmt_ty(elem_ty);
+                        let got_s = self.fmt_ty(vty);
+                        self.diags.error(
+                            self.ast.expr(val_expr).span,
+                            "types.array.ops",
+                            format!("splat value type mismatch: expected `{exp_s}`, found `{got_s}`"),
+                        );
                     }
-                    for a in &arg_list[1..] {
-                        self.check_expr(a.expr, Some(res_ty));
+                    if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
+                        self.diags.error(
+                            span,
+                            "types.array.ops",
+                            "`splat` requires a `Copy` element type",
+                        );
                     }
+                    let arr_ty = self.intern_local_array(elem_ty, resolved_len);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ArraySplat(arr_ty);
+                    return arr_ty;
                 }
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
-                return res_ty;
-            }
-            if let Some(rt) = lookup_clock_intrinsic(name) {
-                self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
-                return if rt == RuntimeFn::ClockSeconds {
-                    TypeId::F64
-                } else {
-                    TypeId::U64
-                };
+                // Built-in `uninit()` -> `T` (`ffi.ptr.quarantine`, `types.array.ops`)
+                if name == "uninit" {
+                    if !arg_list.is_empty() {
+                        self.diags.error(
+                            span,
+                            "ffi.ptr.quarantine",
+                            "`uninit` takes no arguments: `uninit()`",
+                        );
+                    }
+                    if self.unsafe_depth == 0 {
+                        self.diags.error(
+                            span,
+                            "ffi.ptr.quarantine",
+                            "`uninit()` requires an `unsafe:` block or expression",
+                        );
+                    }
+                    let Some(target_ty) =
+                        expected.filter(|&t| t != TypeId::ERROR && t != TypeId::VOID)
+                    else {
+                        self.diags.error(
+                            span,
+                            "ffi.ptr.quarantine",
+                            "`uninit()` requires a known target type",
+                        );
+                        return TypeId::ERROR;
+                    };
+                    if !self.tmeta(target_ty).is_copy {
+                        let ts = self.fmt_ty(target_ty);
+                        self.diags.error(
+                            span,
+                            "ffi.ptr.quarantine",
+                            format!("`uninit()` requires a `Copy` type; `{ts}` is affine or has `@drop`"),
+                        );
+                        return TypeId::ERROR;
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::Uninit(target_ty);
+                    return target_ty;
+                }
+                if name == "simd_stream_fence" {
+                    if !arg_list.is_empty() {
+                        self.diags.error(
+                            span,
+                            "data.simd-loop",
+                            "`simd_stream_fence` takes no arguments",
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdStreamFence;
+                    return TypeId::VOID;
+                }
+                if name == "simd_movemask" {
+                    if arg_list.len() != 1 {
+                        self.diags.error(
+                            span,
+                            "types.struct.simd",
+                            "`simd_movemask` expects exactly 1 argument: `simd_movemask(v)`",
+                        );
+                        return TypeId::U32;
+                    }
+                    let vty = self.check_expr(arg_list[0].expr, None);
+                    if vty != TypeId::ERROR && self.simd_shape(vty).is_none() {
+                        self.diags.error(
+                            self.ast.expr(arg_list[0].expr).span,
+                            "types.struct.simd",
+                            "`simd_movemask` requires a `@simd` value argument",
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMoveMask(vty);
+                    return TypeId::U32;
+                }
+                if let Some(bit_op) = match name {
+                    "ctz" => Some(BitOp::Ctz),
+                    "clz" => Some(BitOp::Clz),
+                    "popcnt" => Some(BitOp::Popcnt),
+                    _ => None,
+                } {
+                    return self.check_bit_intrinsic(eid, name, bit_op, None, arg_list, span);
+                }
+                if (name == "slice_from_raw_parts" || name == "slice_from_raw_parts_mut")
+                    && arg_list.len() == 2
+                {
+                    let is_mut = name == "slice_from_raw_parts_mut";
+                    if self.index.profile != CompileProfile::Native {
+                        self.diags.error(
+                            span,
+                            "ffi.profiles",
+                            format!("`{name}` is forbidden in the `sandbox` profile"),
+                        );
+                    } else if self.unsafe_depth == 0 {
+                        self.diags.error(
+                            span,
+                            "ffi.ptr.quarantine",
+                            format!("`{name}` requires an `unsafe:` block"),
+                        );
+                    }
+                    let ptr_ty = self.check_expr(arg_list[0].expr, None);
+                    self.check_expr(arg_list[1].expr, Some(TypeId::U64));
+                    let elem_ty = match self.tmeta(ptr_ty).kind {
+                        TypeKind::Ptr(e) => e,
+                        _ => {
+                            if ptr_ty != TypeId::ERROR {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "ffi.ptr.quarantine",
+                                    format!("`{name}` expects a `Ptr[T]` first argument"),
+                                );
+                            }
+                            return TypeId::ERROR;
+                        }
+                    };
+                    self.out.call_targets[eid.0 as usize] =
+                        ResolvedCall::SliceFromRawParts { is_mut };
+                    return self.intern_local_slice(elem_ty, is_mut);
+                }
+                if name == "sincos" && arg_list.len() == 1 {
+                    let a0 = self.check_expr(arg_list[0].expr, None);
+                    return self.check_sincos_call(eid, a0, None);
+                }
+                if let Some(rt) = lookup_math_intrinsic(name) {
+                    let mut res_ty = TypeId::F64;
+                    if let Some(first) = arg_list.first() {
+                        let a0 = self.check_expr(first.expr, expected.filter(|t| t.is_float()));
+                        if a0 == TypeId::F32 {
+                            res_ty = TypeId::F32;
+                        }
+                        for a in &arg_list[1..] {
+                            self.check_expr(a.expr, Some(res_ty));
+                        }
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
+                    return res_ty;
+                }
+                if let Some(rt) = lookup_clock_intrinsic(name) {
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
+                    return if rt == RuntimeFn::ClockSeconds {
+                        TypeId::F64
+                    } else {
+                        TypeId::U64
+                    };
+                }
             }
             // Struct or Distinct newtype constructor `T(args...)`
             let cur_file = self.sig.header_span.file;
@@ -19077,29 +18189,38 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return tid;
                         }
                     }
-                    let mut seen_fields: Vec<SymId> = Vec::new();
+                    let mut seen_mask = 0u64;
+                    let mut seen_extra: Vec<u32> = Vec::new();
                     for (i, a) in arg_list.iter().enumerate() {
-                        if let Some(n) = a.name {
-                            if seen_fields.contains(&n) {
-                                self.diags.error(
-                                    a.span,
-                                    "types.struct.construct",
-                                    "duplicate field name in struct initializer",
-                                );
-                            } else {
-                                seen_fields.push(n);
-                            }
-                        }
                         let fty = if let Some(n) = a.name {
-                            let found = sm.fields.iter().find(|f| f.name == n).map(|f| f.ty);
-                            if found.is_none() {
+                            if let Some(fi) = sm.fields.iter().position(|f| f.name == n) {
+                                let dup = if fi < 64 {
+                                    let bit = 1u64 << fi;
+                                    let was = (seen_mask & bit) != 0;
+                                    seen_mask |= bit;
+                                    was
+                                } else if seen_extra.contains(&(fi as u32)) {
+                                    true
+                                } else {
+                                    seen_extra.push(fi as u32);
+                                    false
+                                };
+                                if dup {
+                                    self.diags.error(
+                                        a.span,
+                                        "types.struct.construct",
+                                        "duplicate field name in struct initializer",
+                                    );
+                                }
+                                Some(sm.fields[fi].ty)
+                            } else {
                                 self.diags.error(
                                     a.span,
                                     "types.struct.construct",
                                     "unknown struct field in initializer",
                                 );
+                                None
                             }
-                            found
                         } else {
                             sm.fields
                                 .iter()
@@ -19145,8 +18266,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             );
                         }
                         let moves_any_omitted = sm.drop_fn.is_some()
-                            || sm.fields.iter().any(|f| {
-                                !seen_fields.contains(&f.name) && !self.tmeta(f.ty).is_copy
+                            || sm.fields.iter().enumerate().any(|(fi, f)| {
+                                let seen = if fi < 64 {
+                                    (seen_mask & (1u64 << fi)) != 0
+                                } else {
+                                    seen_extra.contains(&(fi as u32))
+                                };
+                                !seen && !self.tmeta(f.ty).is_copy
                             });
                         if moves_any_omitted {
                             self.consume_expr(base_expr);
@@ -19156,9 +18282,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     let is_default_spread = matches!(spread, Some(StructSpread::Default));
                     if spread.is_none() || is_default_spread {
-                        for f in &sm.fields {
+                        for (fi, f) in sm.fields.iter().enumerate() {
                             let provided = if named {
-                                seen_fields.contains(&f.name)
+                                if fi < 64 {
+                                    (seen_mask & (1u64 << fi)) != 0
+                                } else {
+                                    seen_extra.contains(&(fi as u32))
+                                }
                             } else {
                                 (f.decl_index as usize) < arg_list.len()
                             };
@@ -19312,8 +18442,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         args: &[CallArg],
         span: Span,
     ) -> TypeId {
-        let TypeKind::FnPtr(fp) = self.tmeta(fn_ty).kind.clone() else {
-            return TypeId::ERROR;
+        let mut param_buf = [(ParamMode::Borrow, TypeId::ERROR); 16];
+        let mut param_spill: Vec<(ParamMode, TypeId)> = Vec::new();
+        let (is_extern, ret_ty, param_len) = match &self.tmeta(fn_ty).kind {
+            TypeKind::FnPtr(fp) => {
+                let n = fp.params.len();
+                if n <= param_buf.len() {
+                    param_buf[..n].copy_from_slice(&fp.params);
+                } else {
+                    param_spill.extend_from_slice(&fp.params);
+                }
+                (fp.is_extern, fp.ret, n)
+            }
+            _ => return TypeId::ERROR,
+        };
+        let params: &[(ParamMode, TypeId)] = if !param_spill.is_empty() {
+            &param_spill
+        } else {
+            &param_buf[..param_len]
         };
         if self.sig.gpu_stage.is_some() {
             self.diags.error(
@@ -19329,7 +18475,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 "calling function pointers is forbidden inside `simd loop`",
             );
         }
-        if fp.is_extern && self.unsafe_depth == 0 {
+        if is_extern && self.unsafe_depth == 0 {
             self.diags.error(
                 span,
                 "ffi.ptr.quarantine",
@@ -19338,14 +18484,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         self.out.call_targets[eid.0 as usize] = ResolvedCall::IndirectFn { callee, fn_ty };
 
-        if args.len() != fp.params.len() {
-            let exp = fp.params.len();
+        if args.len() != param_len {
             let got = args.len();
-            let noun = if exp == 1 { "argument" } else { "arguments" };
+            let noun = if param_len == 1 { "argument" } else { "arguments" };
             self.diags.error(
                 span,
                 "items.fn",
-                format!("this function pointer takes {exp} {noun} but {got} were supplied"),
+                format!("this function pointer takes {param_len} {noun} but {got} were supplied"),
             );
         }
 
@@ -19353,7 +18498,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let cb_mark = self.call_borrows.len();
 
         for (i, a) in args.iter().enumerate() {
-            let param = fp.params.get(i).copied();
+            let param = params.get(i).copied();
             let pt = param.map(|(_, t)| t);
             let at = self.check_expr(a.expr, pt);
             if let Some((mode, pty)) = param {
@@ -19362,7 +18507,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         self.call_borrows.truncate(cb_mark);
         self.borrows.truncate(call_borrow_mark);
-        fp.ret
+        ret_ty
     }
 
     /// Validates type compatibility, mutability, borrow conflicts, and call-scoped
@@ -19618,7 +18763,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             && let ExprKind::Field(base_expr, m_sym) = self.ast.expr(callee).kind
         {
             let mname = self.interner.resolve_sym(m_sym);
-            let m_args: Vec<CallArg> = self.ast.call_args[args.as_usize()].to_vec();
+            let m_args = &self.ast.call_args[args.as_usize()];
             if matches!(mname, "f" | "pad" | "hex" | "HEX" | "bin" | "dbg") {
                 let base_ty = self.check_expr(base_expr, None);
                 if base_ty == TypeId::ERROR {
@@ -20027,37 +19172,41 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     ) -> TypeId {
         let ity = self.check_expr(inner, None);
         self.consume_expr(inner);
-        let ret_kind = self.tmeta(self.sig.ret_ty).kind.clone();
-        match self.tmeta(ity).kind.clone() {
-            TypeKind::Option(ok) => {
+        let ret_is_opt = matches!(self.tmeta(self.sig.ret_ty).kind, TypeKind::Option(_));
+        let ret_res_err = match self.tmeta(self.sig.ret_ty).kind {
+            TypeKind::Result(_, err) => Some(err),
+            _ => None,
+        };
+        let in_kind = match self.tmeta(ity).kind {
+            TypeKind::Option(ok) => Some((ok, None)),
+            TypeKind::Result(ok, err) => Some((ok, Some(err))),
+            _ => None,
+        };
+        match in_kind {
+            Some((ok, None)) => {
                 if let Some(ov) = override_err {
-                    match ret_kind {
-                        TypeKind::Result(_, ret_err) => {
-                            let ov_ty = self.check_expr(ov, Some(ret_err));
-                            if !self.types_compatible(ov_ty, ret_err) {
-                                let exp_s = self.fmt_ty(ret_err);
-                                let got_s = self.fmt_ty(ov_ty);
-                                self.diags.error(
-                                    self.ast.expr(ov).span,
-                                    "expr.error.propagate",
-                                    format!(
-                                        "`or return` override error type mismatch: expected `{exp_s}`, found `{got_s}`"
-                                    ),
-                                );
-                            }
-                        }
-                        _ => {
-                            self.check_expr(ov, None);
+                    if let Some(ret_err) = ret_res_err {
+                        let ov_ty = self.check_expr(ov, Some(ret_err));
+                        if !self.types_compatible(ov_ty, ret_err) {
+                            let exp_s = self.fmt_ty(ret_err);
+                            let got_s = self.fmt_ty(ov_ty);
                             self.diags.error(
-                                span,
+                                self.ast.expr(ov).span,
                                 "expr.error.propagate",
-                                "`Option` `or return err` bridging requires an enclosing function returning `Result[T, E]`",
+                                format!(
+                                    "`or return` override error type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                ),
                             );
                         }
+                    } else {
+                        self.check_expr(ov, None);
+                        self.diags.error(
+                            span,
+                            "expr.error.propagate",
+                            "`Option` `or return err` bridging requires an enclosing function returning `Result[T, E]`",
+                        );
                     }
-                } else if !matches!(ret_kind, TypeKind::Option(_))
-                    && self.sig.ret_ty != TypeId::ERROR
-                {
+                } else if !ret_is_opt && self.sig.ret_ty != TypeId::ERROR {
                     self.diags.error(
                         span,
                         "expr.error.propagate",
@@ -20066,64 +19215,55 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 ok
             }
-            TypeKind::Result(ok, err_ty) => {
+            Some((ok, Some(err_ty))) => {
                 if let Some(ov) = override_err {
-                    match ret_kind {
-                        TypeKind::Result(_, ret_err) => {
-                            let ov_ty = self.check_expr(ov, Some(ret_err));
-                            if !self.types_compatible(ov_ty, ret_err) {
-                                let exp_s = self.fmt_ty(ret_err);
-                                let got_s = self.fmt_ty(ov_ty);
-                                self.diags.error(
-                                    self.ast.expr(ov).span,
-                                    "expr.error.propagate",
-                                    format!(
-                                        "`or return` override error type mismatch: expected `{exp_s}`, found `{got_s}`"
-                                    ),
-                                );
-                            }
-                        }
-                        _ => {
-                            self.check_expr(ov, None);
+                    if let Some(ret_err) = ret_res_err {
+                        let ov_ty = self.check_expr(ov, Some(ret_err));
+                        if !self.types_compatible(ov_ty, ret_err) {
+                            let exp_s = self.fmt_ty(ret_err);
+                            let got_s = self.fmt_ty(ov_ty);
                             self.diags.error(
-                                span,
+                                self.ast.expr(ov).span,
                                 "expr.error.propagate",
-                                "`or return err` requires an enclosing function returning `Result[T, E]`",
+                                format!(
+                                    "`or return` override error type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                ),
                             );
                         }
+                    } else {
+                        self.check_expr(ov, None);
+                        self.diags.error(
+                            span,
+                            "expr.error.propagate",
+                            "`or return err` requires an enclosing function returning `Result[T, E]`",
+                        );
                     }
-                } else {
-                    match ret_kind {
-                        TypeKind::Result(_, ret_err) => {
-                            if !self.types_compatible(err_ty, ret_err) {
-                                let exp_s = self.fmt_ty(ret_err);
-                                let got_s = self.fmt_ty(err_ty);
-                                self.diags.emit(
-                                    Diagnostic::error(
-                                        span,
-                                        format!(
-                                            "propagated error type mismatch: expected `{exp_s}`, found `{got_s}`"
-                                        ),
-                                    )
-                                    .with_rule("expr.error.propagate")
-                                    .with_primary_label(format!("expected `{exp_s}`, found `{got_s}`"))
-                                    .with_help("use `or return Result.Err(override_err)` to convert the error type"),
-                                );
-                            }
-                        }
-                        _ if self.sig.ret_ty != TypeId::ERROR => {
-                            self.diags.error(
+                } else if let Some(ret_err) = ret_res_err {
+                    if !self.types_compatible(err_ty, ret_err) {
+                        let exp_s = self.fmt_ty(ret_err);
+                        let got_s = self.fmt_ty(err_ty);
+                        self.diags.emit(
+                            Diagnostic::error(
                                 span,
-                                "expr.error.propagate",
-                                "propagating `Result[T, E]` requires an enclosing function returning `Result[U, E]`",
-                            );
-                        }
-                        _ => {}
+                                format!(
+                                    "propagated error type mismatch: expected `{exp_s}`, found `{got_s}`"
+                                ),
+                            )
+                            .with_rule("expr.error.propagate")
+                            .with_primary_label(format!("expected `{exp_s}`, found `{got_s}`"))
+                            .with_help("use `or return Result.Err(override_err)` to convert the error type"),
+                        );
                     }
+                } else if self.sig.ret_ty != TypeId::ERROR {
+                    self.diags.error(
+                        span,
+                        "expr.error.propagate",
+                        "propagating `Result[T, E]` requires an enclosing function returning `Result[U, E]`",
+                    );
                 }
                 ok
             }
-            _ => {
+            None => {
                 if let Some(ov) = override_err {
                     self.check_expr(ov, None);
                 }
@@ -20142,40 +19282,43 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     /// Type-checks a condition expression (`if cond:` / `loop cond:` / LHS of `&&`),
     /// leaving any `expr is Pat` bindings in `self.scopes` for the caller to truncate.
     fn check_cond_expr(&mut self, eid: ExprId) -> TypeId {
-        let expr = self.ast.expr(eid).clone();
-        let ty = match &expr.kind {
+        let span = self.ast.expr(eid).span;
+        let ty = match self.ast.expr(eid).kind {
             ExprKind::Is { scrutinee, pat } => {
                 if self.simd_loop_depth > 0 {
                     self.diags.error(
-                        expr.span,
+                        span,
                         "data.simd-loop",
                         "`is` pattern matching is forbidden inside `simd loop`",
                     );
                 }
-                let sty = self.check_expr(*scrutinee, None);
-                let sprov = self.infer_slice_provenance(*scrutinee);
+                let sty = self.check_expr(scrutinee, None);
+                let sprov = self.infer_slice_provenance(scrutinee);
                 let before = self.out.locals.len();
-                self.bind_pattern(*pat, sty, self.resolve_place(*scrutinee).is_some(), sprov);
-                self.record_pattern_rowid_origins(*scrutinee, before);
+                self.bind_pattern(pat, sty, self.resolve_place(scrutinee).is_some(), sprov);
+                self.record_pattern_rowid_origins(scrutinee, before);
                 TypeId::BOOL
             }
             ExprKind::Binary(BinOp::And, lhs, rhs) => {
-                self.check_cond_expr(*lhs);
+                self.check_cond_expr(lhs);
                 if self.has_non_copy {
-                    let saved = self.move_states.clone();
-                    self.check_cond_expr(*rhs);
-                    for i in 0..saved.len().min(self.move_states.len()) {
-                        if saved[i] != self.move_states[i] {
+                    let smark = self.saved_moves.len();
+                    let n = self.move_states.len();
+                    self.saved_moves.extend_from_slice(self.move_states);
+                    self.check_cond_expr(rhs);
+                    for i in 0..n {
+                        if self.saved_moves[smark + i] != self.move_states[i] {
                             self.move_states[i] = MoveState::MaybeMoved;
                             self.out.locals[i].needs_drop_flag = true;
                         }
                     }
+                    self.saved_moves.truncate(smark);
                 } else {
-                    self.check_cond_expr(*rhs);
+                    self.check_cond_expr(rhs);
                 }
                 TypeId::BOOL
             }
-            ExprKind::Paren(inner) => self.check_cond_expr(*inner),
+            ExprKind::Paren(inner) => self.check_cond_expr(inner),
             _ => {
                 let borrow_mark = self.borrows.len();
                 let t = self.check_expr(eid, Some(TypeId::BOOL));
@@ -20209,7 +19352,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let saved_bounds = self.save_bounds();
         let tb_mark = self.collect_lt_bounds_into_tmp(cond, false);
         let tb_end = self.tmp_bounds.len();
-        let saved_moves = self.has_non_copy.then(|| self.move_states.clone());
+        let saved_move_info = if self.has_non_copy {
+            let smark = self.saved_moves.len();
+            let slen = self.move_states.len();
+            self.saved_moves.extend_from_slice(self.move_states);
+            Some((smark, slen))
+        } else {
+            None
+        };
         self.nonzero_mask = saved_nonzero | then_nonzero_add;
         for idx in tb_mark..tb_end {
             let (i, s) = self.tmp_bounds[idx];
@@ -20220,13 +19370,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.nonzero_mask = saved_nonzero;
         self.scopes.truncate(mark);
         self.scope_depth -= 1;
-        let mut then_moves_opt = saved_moves.map(|saved| {
-            let then_moves = self.move_states.clone();
-            for (i, st) in saved.into_iter().enumerate() {
-                self.move_states[i] = st;
+        if let Some((smark, slen)) = saved_move_info {
+            for i in 0..slen {
+                std::mem::swap(&mut self.move_states[i], &mut self.saved_moves[smark + i]);
             }
-            then_moves
-        });
+        }
         let et = if else_stmts.len > 0 {
             self.restore_bounds(saved_bounds);
             self.check_block(else_stmts, expected.or(Some(tt)))
@@ -20314,51 +19462,56 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if let Some(te) = self.block_tail_expr(then_stmts) {
                     self.register_borrow_coercion(te, tt, res_ty, self.ast.expr(te).span);
                 }
-            } else if let Some(ref mut tm) = then_moves_opt
+            } else if let Some((smark, slen)) = saved_move_info
                 && tt != TypeId::VOID
                 && tt != TypeId::NEVER
             {
-                std::mem::swap(&mut *self.move_states, tm);
+                for i in 0..slen {
+                    std::mem::swap(&mut self.move_states[i], &mut self.saved_moves[smark + i]);
+                }
                 self.consume_block_tail(then_stmts);
-                std::mem::swap(&mut *self.move_states, tm);
+                for i in 0..slen {
+                    std::mem::swap(&mut self.move_states[i], &mut self.saved_moves[smark + i]);
+                }
             }
             if else_borrow {
                 if let Some(ee) = self.block_tail_expr(else_stmts) {
                     self.register_borrow_coercion(ee, et, res_ty, self.ast.expr(ee).span);
                 }
-            } else if then_moves_opt.is_some() && et != TypeId::VOID && et != TypeId::NEVER {
+            } else if saved_move_info.is_some() && et != TypeId::VOID && et != TypeId::NEVER {
                 self.consume_block_tail(else_stmts);
             }
         }
-        if let Some(then_moves) = then_moves_opt {
+        if let Some((smark, slen)) = saved_move_info {
             let then_diverges = tt == TypeId::NEVER || self.block_diverges(then_stmts);
             let else_diverges = else_stmts.len > 0
                 && (et == TypeId::NEVER || self.block_diverges(else_stmts));
             if then_diverges && !else_diverges {
                 // `then` never reaches the join point; keep `else`/fallthrough move states.
                 // Still arm drop flags if a diverging path (e.g. `break`) moved an outer local.
-                for i in 0..then_moves.len().min(self.move_states.len()) {
-                    if then_moves[i] != self.move_states[i] {
+                for i in 0..slen {
+                    if self.saved_moves[smark + i] != self.move_states[i] {
                         self.out.locals[i].needs_drop_flag = true;
                     }
                 }
             } else if else_diverges && !then_diverges {
                 // `else` never reaches the join point; restore `then` move states.
-                for i in 0..then_moves.len().min(self.move_states.len()) {
-                    if then_moves[i] != self.move_states[i] {
+                for i in 0..slen {
+                    if self.saved_moves[smark + i] != self.move_states[i] {
                         self.out.locals[i].needs_drop_flag = true;
                     }
-                    self.move_states[i] = then_moves[i];
+                    self.move_states[i] = self.saved_moves[smark + i];
                 }
             } else {
                 // Merge move states (`mem.own.drop-flags`): moved on one path -> `MaybeMoved` + drop flag!
-                for i in 0..then_moves.len().min(self.move_states.len()) {
-                    if then_moves[i] != self.move_states[i] {
+                for i in 0..slen {
+                    if self.saved_moves[smark + i] != self.move_states[i] {
                         self.move_states[i] = MoveState::MaybeMoved;
                         self.out.locals[i].needs_drop_flag = true;
                     }
                 }
             }
+            self.saved_moves.truncate(smark);
         }
 
         res_ty
@@ -20406,21 +19559,25 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let mut covered_bools = [false; 2];
         let mut result_ty = expected;
 
-        let saved_moves = if self.has_non_copy {
-            Some(self.move_states.clone())
+        let saved_match_moves = if self.has_non_copy {
+            let saved_mark = self.saved_moves.len();
+            let n = self.move_states.len();
+            self.saved_moves.extend_from_slice(self.move_states);
+            let merged_mark = self.saved_moves.len();
+            self.saved_moves.resize(merged_mark + n, MoveState::Live);
+            Some((saved_mark, merged_mark, n))
         } else {
             None
         };
-        let mut merged_moves: Option<Vec<MoveState>> = None;
+        let mut has_merged = false;
 
         let sprov = self.infer_slice_provenance(scrutinee);
 
         for i in 0..alen {
             let arm = self.ast.match_arms[astart + i];
-            if let Some(ref saved) = saved_moves {
-                for (idx, &st) in saved.iter().enumerate() {
-                    self.move_states[idx] = st;
-                }
+            if let Some((saved_mark, _, n)) = saved_match_moves {
+                self.move_states[..n]
+                    .copy_from_slice(&self.saved_moves[saved_mark..saved_mark + n]);
             }
             self.scope_depth += 1;
             let mark = self.scopes.len();
@@ -20468,27 +19625,30 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             if aty != TypeId::NEVER {
-                if let Some(ref saved) = saved_moves {
-                    let n = saved.len();
-                    if let Some(ref mut merged) = merged_moves {
+                if let Some((_, merged_mark, n)) = saved_match_moves {
+                    if has_merged {
                         for idx in 0..n {
-                            if merged[idx] != self.move_states[idx] {
-                                merged[idx] = MoveState::MaybeMoved;
+                            if self.saved_moves[merged_mark + idx] != self.move_states[idx] {
+                                self.saved_moves[merged_mark + idx] = MoveState::MaybeMoved;
                                 self.out.locals[idx].needs_drop_flag = true;
                             }
                         }
                     } else {
-                        merged_moves = Some(self.move_states[..n].to_vec());
+                        self.saved_moves[merged_mark..merged_mark + n]
+                            .copy_from_slice(&self.move_states[..n]);
+                        has_merged = true;
                     }
                 }
             }
             self.scopes.truncate(mark);
             self.scope_depth -= 1;
         }
-        if let Some(merged) = merged_moves {
-            for (idx, st) in merged.into_iter().enumerate() {
-                self.move_states[idx] = st;
+        if let Some((saved_mark, merged_mark, n)) = saved_match_moves {
+            if has_merged {
+                self.move_states[..n]
+                    .copy_from_slice(&self.saved_moves[merged_mark..merged_mark + n]);
             }
+            self.saved_moves.truncate(saved_mark);
         }
         self.borrows.truncate(borrow_mark);
 
@@ -20545,7 +19705,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.interner.resolve_sym(sym) != "None"
                     && self.index.resolve_const_in_file(self.sig.header_span.file, sym).is_none()
             }
-            PatKind::Call(_, _, sub_range) | PatKind::Tuple(sub_range) => {
+            PatKind::Call(cidx) => {
+                let sub_range = self.ast.pat_calls[cidx as usize].2;
+                let s = sub_range.start as usize;
+                let l = sub_range.len as usize;
+                (0..l).any(|i| self.pat_has_binding(self.ast.pat_ids[s + i]))
+            }
+            PatKind::Tuple(sub_range) => {
                 let s = sub_range.start as usize;
                 let l = sub_range.len as usize;
                 (0..l).any(|i| self.pat_has_binding(self.ast.pat_ids[s + i]))
@@ -20678,7 +19844,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.bind_pattern(sp, pt, scrutinee_is_place, scrutinee_prov);
                 }
             }
-            PatKind::Call(first, second, sub_range) => {
+            PatKind::Call(cidx) => {
+                let (first, second, sub_range) = self.ast.pat_calls[cidx as usize];
                 let vname_sym = second.unwrap_or(first);
                 let vname = self.interner.resolve_sym(vname_sym);
                 let mut payload_arr = [TypeId::ERROR; 8];
@@ -20778,7 +19945,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     push_sym(*v);
                 }
             }
-            PatKind::Call(first, second, _) => push_sym(second.unwrap_or(*first)),
+            PatKind::Call(cidx) => {
+                let (first, second, _) = self.ast.pat_calls[*cidx as usize];
+                push_sym(second.unwrap_or(first));
+            }
             PatKind::Tuple(sub_range) => {
                 let all_wild = self.ast.pat_ids[sub_range.as_usize()].iter().all(|&sp| {
                     matches!(self.ast.pat(sp).kind, PatKind::Wildcard)

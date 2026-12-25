@@ -104,20 +104,23 @@ pub enum ArrayLen {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct FnPtrTypeRef {
+    pub params: Vec<(ParamMode, TypeRef)>,
+    pub ret: Option<Box<TypeRef>>,
+    pub is_extern: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TypeRefKind {
     Named(SymId),
     Qualified(SymId, SymId),
     ConstInt(u32),
-    Generic(SymId, Vec<TypeRef>),
+    Generic(SymId, Box<[TypeRef]>),
     Slice(Box<TypeRef>),
     MutSlice(Box<TypeRef>),
     Array(Box<TypeRef>, ArrayLen),
-    Tuple(Vec<TypeRef>),
-    FnPtr {
-        params: Vec<(ParamMode, TypeRef)>,
-        ret: Option<Box<TypeRef>>,
-        is_extern: bool,
-    },
+    Tuple(Box<[TypeRef]>),
+    FnPtr(Box<FnPtrTypeRef>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -367,7 +370,7 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
                 if *s != SymId::INVALID {
                     *s = remap[s.0 as usize];
                 }
-                for a in args {
+                for a in args.iter_mut() {
                     remap_tr(a, remap);
                 }
             }
@@ -381,15 +384,15 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
                 }
             }
             TypeRefKind::Tuple(elems) => {
-                for e in elems {
+                for e in elems.iter_mut() {
                     remap_tr(e, remap);
                 }
             }
-            TypeRefKind::FnPtr { params, ret, .. } => {
-                for (_, p) in params {
+            TypeRefKind::FnPtr(fp) => {
+                for (_, p) in &mut fp.params {
                     remap_tr(p, remap);
                 }
-                if let Some(r) = ret {
+                if let Some(r) = &mut fp.ret {
                     remap_tr(r, remap);
                 }
             }
@@ -575,7 +578,8 @@ pub enum CastKind {
 
 #[derive(Clone, Debug)]
 pub enum ExprKind {
-    Int(i128),
+    Int(u64),
+    IntWide(u32), // into `wide_ints`
     Float(f64),
     Bool(bool),
     Byte(u8),
@@ -661,14 +665,15 @@ pub struct Pat {
 #[derive(Clone, Debug)]
 pub enum PatKind {
     Wildcard,
-    Int(i128, Option<i128>),
+    Int(i64),
+    IntRange(u32), // into `pat_int_ranges`
     Bool(bool),
     Str(Span),
     Ident(SymId),
     Qualified(SymId, SymId),
-    Call(SymId, Option<SymId>, IdRange), // `Name(pats...)` or `Enum.Variant(pats...)`
-    Tuple(IdRange),                      // `(p1, p2, ...)` into `pat_ids`
-    Or(IdRange),                         // into `pat_ids`
+    Call(u32),      // into `pat_calls`: `(head, variant, sub_pats)`
+    Tuple(IdRange), // `(p1, p2, ...)` into `pat_ids`
+    Or(IdRange),    // into `pat_ids`
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -725,6 +730,34 @@ pub enum SetParam {
     },
 }
 
+#[derive(Clone, Copy, Debug)]
+pub struct ForLoopData {
+    pub is_simd: bool,
+    pub is_stream: bool,
+    pub uniform_skip: bool,
+    pub simd_width: u8,
+    pub var: SymId,
+    pub extra_vars: IdRange, // into `loop_vars` (empty for single-var loops)
+    pub iter: ExprId,
+    pub filter: Option<ExprId>,
+    pub body: IdRange,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ParLoopData {
+    pub is_simd: bool,
+    pub is_stream: bool,
+    pub uniform_skip: bool,
+    pub simd_width: u8,
+    pub index_var: Option<SymId>,
+    pub var_mut: bool,
+    pub var: SymId,
+    pub iter: ExprId,
+    pub filter: Option<ExprId>,
+    pub reductions: IdRange, // into `reductions`
+    pub body: IdRange,
+}
+
 #[derive(Clone, Debug)]
 pub struct Stmt {
     pub kind: StmtKind,
@@ -767,30 +800,8 @@ pub enum StmtKind {
         cond: ExprId,
         body: IdRange,
     },
-    LoopFor {
-        is_simd: bool,
-        is_stream: bool,
-        uniform_skip: bool,
-        simd_width: u8,
-        var: SymId,
-        extra_vars: IdRange, // into `loop_vars` (empty for single-var loops)
-        iter: ExprId,
-        filter: Option<ExprId>,
-        body: IdRange,
-    },
-    ParLoop {
-        is_simd: bool,
-        is_stream: bool,
-        uniform_skip: bool,
-        simd_width: u8,
-        index_var: Option<SymId>,
-        var_mut: bool,
-        var: SymId,
-        iter: ExprId,
-        filter: Option<ExprId>,
-        reductions: IdRange, // into `reductions`
-        body: IdRange,
-    },
+    LoopFor(u32), // into `for_loops`
+    ParLoop(u32), // into `par_loops`
     Parallel {
         body: IdRange,
     },
@@ -838,6 +849,11 @@ pub struct AstArena {
     pub reductions: Vec<ReductionSpec>,
     pub set_params: Vec<SetParam>,
     pub loop_requirements: Vec<(StmtId, u8)>,
+    pub wide_ints: Vec<i128>,
+    pub pat_int_ranges: Vec<(i128, Option<i128>)>,
+    pub pat_calls: Vec<(SymId, Option<SymId>, IdRange)>,
+    pub for_loops: Vec<ForLoopData>,
+    pub par_loops: Vec<ParLoopData>,
 }
 
 pub const LOOP_REQ_NO_CALLS: u8 = 1 << 0;
@@ -865,6 +881,11 @@ impl AstArena {
         self.reductions.clear();
         self.set_params.clear();
         self.loop_requirements.clear();
+        self.wide_ints.clear();
+        self.pat_int_ranges.clear();
+        self.pat_calls.clear();
+        self.for_loops.clear();
+        self.par_loops.clear();
     }
 
     #[inline]
@@ -983,3 +1004,14 @@ impl AstArena {
         &self.type_refs[id.0 as usize]
     }
 }
+
+const _: () = {
+    assert!(std::mem::size_of::<ExprKind>() <= 24);
+    assert!(std::mem::size_of::<Expr>() <= 40);
+    assert!(std::mem::size_of::<PatKind>() <= 16);
+    assert!(std::mem::size_of::<Pat>() <= 32);
+    assert!(std::mem::size_of::<StmtKind>() <= 28);
+    assert!(std::mem::size_of::<Stmt>() <= 44);
+    assert!(std::mem::size_of::<TypeRefKind>() <= 24);
+    assert!(std::mem::size_of::<TypeRef>() <= 40);
+};

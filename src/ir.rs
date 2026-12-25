@@ -302,8 +302,6 @@ pub enum Op {
     DataAddr(DataId),
     /// Loads the code address of compiled function `fn_id` (PIC PC-relative in JIT & AOT).
     FnAddr(u32),
-    /// Loads the address of a runtime static data symbol (direct imm64 in JIT, GOT load in AOT).
-    RuntimeDataAddr(crate::runtime::RuntimeData),
     Load {
         ptr: ValueId,
         offset: i32,
@@ -392,8 +390,6 @@ pub enum Op {
     VUSubSat(ValueId, ValueId),
     /// Signed saturating vector sub (`SQSUB` on NEON, `PSUBSB`/`PSUBSW` on SSE2).
     VSSubSat(ValueId, ValueId),
-    /// Lane-wise equality mask (each lane all-1s or all-0s) / 16B whole-vector eq (`I8` 0/1).
-    VEq(ValueId, ValueId),
     /// Lane-wise select: `(mask & a) | (~mask & b)` (`where` lane masking in `sys`).
     VSelect {
         mask: ValueId,
@@ -402,8 +398,6 @@ pub enum Op {
     },
     /// Lane-wise compare producing a `V128` lane mask.
     VCmp(ICmpCond, ValueId, ValueId),
-    /// Deterministic tree horizontal sum of 4x `f32` or 4x `i32` lanes.
-    VReduceAdd(ValueId),
     /// Lane-wise unary negation.
     VNeg(ValueId),
     /// 128-bit bitwise AND / OR / XOR / NOT.
@@ -491,13 +485,11 @@ pub enum Op {
         lane: u8,
     },
     /// `st4 {vT.16b-vT+3.16b}, [ptr + offset]`: stores 4 vectors interleaved to `[ptr + offset]`.
+    /// The 4 vectors `[v0, v1, v2, v3]` are stored consecutively at `func.args[vals_start..vals_start+4]`.
     Arm64St4U8 {
         ptr: ValueId,
         offset: i32,
-        v0: ValueId,
-        v1: ValueId,
-        v2: ValueId,
-        v3: ValueId,
+        vals_start: u32,
     },
 
     // Calls, Multi-Return Reads & Traps
@@ -525,6 +517,9 @@ pub struct Inst {
     pub ty: IrType,
     pub op: Op,
 }
+
+const _: () = assert!(std::mem::size_of::<Op>() == 16);
+const _: () = assert!(std::mem::size_of::<Inst>() == 24);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CallConv {
@@ -775,7 +770,6 @@ impl IrFunc {
             | Op::SlotAddr(_)
             | Op::DataAddr(_)
             | Op::FnAddr(_)
-            | Op::RuntimeDataAddr(_)
             | Op::CallRet(_)
             | Op::StoreFence
             | Op::Trap => {}
@@ -814,7 +808,6 @@ impl IrFunc {
             | Op::VAbs(a)
             | Op::VStep(a)
             | Op::VCast { val: a, .. }
-            | Op::VReduceAdd(a)
             | Op::VMoveMask(a)
             | Op::VReduce { val: a, .. }
             | Op::Arm64ShrnLoU16 { src: a, .. }
@@ -828,12 +821,12 @@ impl IrFunc {
                 f(a);
                 f(b);
             }
-            Op::Arm64St4U8 { ptr, v0, v1, v2, v3, .. } => {
+            Op::Arm64St4U8 { ptr, vals_start, .. } => {
                 f(ptr);
-                f(v0);
-                f(v1);
-                f(v2);
-                f(v3);
+                let s = vals_start as usize;
+                for &v in &self.args[s..s + 4] {
+                    f(v);
+                }
             }
             Op::Add(a, b)
             | Op::Sub(a, b)
@@ -886,7 +879,6 @@ impl IrFunc {
             | Op::VAShr(a, b)
             | Op::VMin(a, b, _)
             | Op::VMax(a, b, _)
-            | Op::VEq(a, b)
             | Op::VCmp(_, a, b) => {
                 f(a);
                 f(b);
@@ -964,11 +956,159 @@ impl IrFunc {
                 } else {
                     s.push_str("    ");
                 }
-                let _ = writeln!(s, "{:?}", inst.op);
+                if let Op::Arm64St4U8 { ptr, offset, vals_start } = inst.op {
+                    let vs = &self.args[vals_start as usize..vals_start as usize + 4];
+                    let _ = writeln!(s, "Arm64St4U8 {{ ptr: {ptr:?}, offset: {offset}, vals: {vs:?} }}");
+                } else {
+                    let _ = writeln!(s, "{:?}", inst.op);
+                }
             }
             let _ = writeln!(s, "    {:?}", b.term);
         }
         s
+    }
+}
+
+impl Op {
+    /// Visits every `ValueId` operand of `self` mutably (including `args` entries for calls and `Arm64St4U8`).
+    #[inline]
+    pub fn visit_uses_mut(&mut self, args: &mut [ValueId], mut f: impl FnMut(&mut ValueId)) {
+        match self {
+            Op::Nop
+            | Op::ConstInt(_)
+            | Op::ConstFloat(_)
+            | Op::SlotAddr(_)
+            | Op::DataAddr(_)
+            | Op::FnAddr(_)
+            | Op::CallRet(_)
+            | Op::StoreFence
+            | Op::Trap => {}
+            Op::Copy(a)
+            | Op::Neg(a)
+            | Op::Not(a)
+            | Op::Ctz(a)
+            | Op::Clz(a)
+            | Op::Popcnt(a)
+            | Op::FNeg(a)
+            | Op::FAbs(a)
+            | Op::FSqrt(a)
+            | Op::FFloor(a)
+            | Op::FCeil(a)
+            | Op::FRound(a)
+            | Op::FTrunc(a)
+            | Op::SExt(a)
+            | Op::ZExt(a)
+            | Op::Trunc(a)
+            | Op::IntToFloat { src: a, .. }
+            | Op::FloatToInt { src: a, .. }
+            | Op::FloatCast(a)
+            | Op::BitCast(a)
+            | Op::Load { ptr: a, .. }
+            | Op::LoadRelaxed64 { ptr: a, .. }
+            | Op::MemZero { dst: a, .. }
+            | Op::VLoad { ptr: a, .. }
+            | Op::VLoadExtend { ptr: a, .. }
+            | Op::VSplat(a)
+            | Op::VNeg(a)
+            | Op::VNot(a)
+            | Op::VShlImm(a, _)
+            | Op::VLShrImm(a, _)
+            | Op::VAShrImm(a, _)
+            | Op::VSqrt(a)
+            | Op::VAbs(a)
+            | Op::VStep(a)
+            | Op::VCast { val: a, .. }
+            | Op::VMoveMask(a)
+            | Op::VReduce { val: a, .. }
+            | Op::Arm64ShrnLoU16 { src: a, .. }
+            | Op::Arm64Ld4U8 { ptr: a, .. }
+            | Op::Arm64Ld4Lane { ld4: a, .. } => f(a),
+            Op::VPermuteU8 { lut: a, idx: b, .. }
+            | Op::Arm64ShrnHiU16 { lo: a, src: b, .. }
+            | Op::Add(a, b)
+            | Op::Sub(a, b)
+            | Op::Mul(a, b)
+            | Op::SAddTrap(a, b)
+            | Op::UAddTrap(a, b)
+            | Op::SSubTrap(a, b)
+            | Op::USubTrap(a, b)
+            | Op::SMulTrap(a, b)
+            | Op::UMulTrap(a, b)
+            | Op::SDiv(a, b)
+            | Op::UDiv(a, b)
+            | Op::SRem(a, b)
+            | Op::URem(a, b)
+            | Op::And(a, b)
+            | Op::Or(a, b)
+            | Op::Xor(a, b)
+            | Op::Shl(a, b)
+            | Op::LShr(a, b)
+            | Op::AShr(a, b)
+            | Op::FAdd(a, b)
+            | Op::FSub(a, b)
+            | Op::FMul(a, b)
+            | Op::FDiv(a, b)
+            | Op::FMin(a, b)
+            | Op::FMax(a, b)
+            | Op::ICmp(_, a, b)
+            | Op::FCmp(_, a, b)
+            | Op::Store { ptr: a, val: b, .. }
+            | Op::StoreRelaxed64 { ptr: a, val: b, .. }
+            | Op::StoreRelease64 { ptr: a, val: b, .. }
+            | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
+            | Op::Memcpy { dst: a, src: b, .. }
+            | Op::VStore { ptr: a, val: b, .. }
+            | Op::VStreamStore { ptr: a, val: b, .. }
+            | Op::VTruncStore { ptr: a, val: b, .. }
+            | Op::VAdd(a, b)
+            | Op::VSub(a, b)
+            | Op::VMul(a, b)
+            | Op::VDiv(a, b)
+            | Op::VUAddSat(a, b)
+            | Op::VSAddSat(a, b)
+            | Op::VUSubSat(a, b)
+            | Op::VSSubSat(a, b)
+            | Op::VAnd(a, b)
+            | Op::VOr(a, b)
+            | Op::VXor(a, b)
+            | Op::VShl(a, b)
+            | Op::VLShr(a, b)
+            | Op::VAShr(a, b)
+            | Op::VMin(a, b, _)
+            | Op::VMax(a, b, _)
+            | Op::VCmp(_, a, b) => {
+                f(a);
+                f(b);
+            }
+            Op::FFma(a, b, c)
+            | Op::VFma(a, b, c)
+            | Op::Arm64UmlalLoU8 { acc: a, a: b, b: c }
+            | Op::Arm64UmlalHiU8 { acc: a, a: b, b: c }
+            | Op::Select { cond: a, a: b, b: c }
+            | Op::VSelect { mask: a, a: b, b: c } => {
+                f(a);
+                f(b);
+                f(c);
+            }
+            Op::Arm64St4U8 { ptr, vals_start, .. } => {
+                f(ptr);
+                let s = *vals_start as usize;
+                for v in &mut args[s..s + 4] {
+                    f(v);
+                }
+            }
+            Op::Call { args: ar, .. } | Op::CallRuntime { args: ar, .. } => {
+                for v in &mut args[ar.as_usize()] {
+                    f(v);
+                }
+            }
+            Op::CallIndirect { callee, args: ar } => {
+                f(callee);
+                for v in &mut args[ar.as_usize()] {
+                    f(v);
+                }
+            }
+        }
     }
 }
 
@@ -1019,135 +1159,10 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
         }
     }
 
-    // Fast path for single-block functions: skip dominator tree and verify in one pass.
-    if func.blocks.len() == 1 {
-        let b = &func.blocks[0];
-        for &v in &func.block_params[b.params_range()] {
-            let idx = v.0 as usize;
-            if sc.def_block[idx] != u32::MAX {
-                return Err(format!("SSA violation: v{} defined more than once", v.0));
-            }
-            sc.def_block[idx] = 0;
-            sc.def_pos[idx] = 0;
-        }
-        let end = (b.insts_start as usize) + (b.insts_len as usize);
-        if end > func.insts.len() {
-            return Err("bb0: inst slice out of bounds".into());
-        }
-        for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
-            let mut bad_use = ValueId::NONE;
-            let mut bad_kind: u8 = 0; // 1 = OOB, 2 = undef / use-before-def
-            func.for_each_op_use(inst.op, |u| {
-                if bad_kind == 0 {
-                    let idx = u.0 as usize;
-                    if idx >= nvals {
-                        bad_use = u;
-                        bad_kind = 1;
-                    } else if sc.def_block[idx] == u32::MAX {
-                        bad_use = u;
-                        bad_kind = 2;
-                    }
-                }
-            });
-            if bad_kind == 1 {
-                return Err(format!("bb0: use of out-of-range v{}", bad_use.0));
-            } else if bad_kind == 2 {
-                return Err(format!("bb0: use of undefined/uninitialized v{}", bad_use.0));
-            }
-            verify_inst_types(func, 0, inst)?;
-            if inst.dst != ValueId::NONE {
-                let idx = inst.dst.0 as usize;
-                if idx >= nvals {
-                    return Err(format!("bb0: dst v{} out of range", inst.dst.0));
-                }
-                if func.val_ty(inst.dst) != inst.ty {
-                    return Err(format!("bb0: dst v{} type mismatch", inst.dst.0));
-                }
-                if sc.def_block[idx] != u32::MAX {
-                    return Err(format!("SSA violation: v{} defined more than once", inst.dst.0));
-                }
-                sc.def_block[idx] = 0;
-                sc.def_pos[idx] = (ii as u32) + 1;
-            }
-        }
-        match b.term {
-            Term::None => return Err("bb0: missing terminator".into()),
-            Term::Unreachable => {}
-            Term::Ret(args) => {
-                let rvals = &func.args[args.as_usize()];
-                if rvals.len() != func.ret_types.len() {
-                    return Err(format!(
-                        "bb0: ret arity {} != expected {}",
-                        rvals.len(),
-                        func.ret_types.len()
-                    ));
-                }
-                for (i, (&v, &rt)) in rvals.iter().zip(&func.ret_types).enumerate() {
-                    let idx = v.0 as usize;
-                    if idx >= nvals || sc.def_block[idx] == u32::MAX {
-                        return Err(format!("bb0: ret[{i}] uses undefined v{}", v.0));
-                    }
-                    if func.val_ty(v) != rt {
-                        return Err(format!(
-                            "bb0: ret[{i}] v{} has type {:?}, expected {:?}",
-                            v.0,
-                            func.val_ty(v),
-                            rt
-                        ));
-                    }
-                }
-            }
-            Term::Br { target, args } => {
-                verify_edge(func, 0, target, args)?;
-                for &v in &func.args[args.as_usize()] {
-                    if sc.def_block[v.0 as usize] == u32::MAX {
-                        return Err(format!("bb0: br arg uses undefined v{}", v.0));
-                    }
-                }
-            }
-            Term::BrIf {
-                cond,
-                then_bb,
-                then_args,
-                else_bb,
-                else_args,
-            } => {
-                let cidx = cond.0 as usize;
-                if cidx >= nvals || sc.def_block[cidx] == u32::MAX {
-                    return Err(format!("bb0: br_if cond uses undefined v{}", cond.0));
-                }
-                if !func.val_ty(cond).is_int() {
-                    return Err(format!("bb0: br_if cond v{} must be integer/bool", cond.0));
-                }
-                verify_edge(func, 0, then_bb, then_args)?;
-                verify_edge(func, 0, else_bb, else_args)?;
-                for &v in &func.args[then_args.as_usize()] {
-                    if sc.def_block[v.0 as usize] == u32::MAX {
-                        return Err(format!("bb0: br_if then arg uses undefined v{}", v.0));
-                    }
-                }
-                for &v in &func.args[else_args.as_usize()] {
-                    if sc.def_block[v.0 as usize] == u32::MAX {
-                        return Err(format!("bb0: br_if else arg uses undefined v{}", v.0));
-                    }
-                }
-            }
-            Term::TailCall { args, .. } => {
-                for &a in &func.args[args.as_usize()] {
-                    let idx = a.0 as usize;
-                    if idx >= nvals {
-                        return Err(format!("bb0: tail_call arg v{} out of range", a.0));
-                    }
-                    if sc.def_block[idx] == u32::MAX {
-                        return Err(format!("bb0: tail_call arg uses undefined v{}", a.0));
-                    }
-                }
-            }
-        }
-        return Ok(());
-    }
+    let single_block = func.blocks.len() == 1;
 
     // Pass 1: single-definition tracking, bounds checks, instruction types, and terminators.
+    // For single-block functions, also verify def-before-use inline and skip dominators.
     for (bi, b) in func.blocks.iter().enumerate() {
         for &v in &func.block_params[b.params_range()] {
             let idx = v.0 as usize;
@@ -1165,6 +1180,31 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
             return Err(format!("bb{bi}: inst slice out of bounds"));
         }
         for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
+            if let Op::Arm64St4U8 { vals_start, .. } = inst.op {
+                if (vals_start as usize) + 4 > func.args.len() {
+                    return Err(format!("bb{bi}: Arm64St4U8 vals_start out of range"));
+                }
+            }
+            let mut bad_use = ValueId::NONE;
+            let mut bad_kind: u8 = 0; // 1 = OOB, 2 = undef / use-before-def (single-block)
+            func.for_each_op_use(inst.op, |u| {
+                if bad_kind == 0 {
+                    let idx = u.0 as usize;
+                    if idx >= nvals {
+                        bad_use = u;
+                        bad_kind = 1;
+                    } else if single_block && sc.def_block[idx] == u32::MAX {
+                        bad_use = u;
+                        bad_kind = 2;
+                    }
+                }
+            });
+            if bad_kind == 1 {
+                return Err(format!("bb{bi}: use of out-of-range v{}", bad_use.0));
+            } else if bad_kind == 2 {
+                return Err(format!("bb{bi}: use of undefined/uninitialized v{}", bad_use.0));
+            }
+            verify_inst_types(func, bi, inst)?;
             if inst.dst != ValueId::NONE {
                 let idx = inst.dst.0 as usize;
                 if idx >= nvals {
@@ -1179,16 +1219,6 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
                 sc.def_block[idx] = bi as u32;
                 sc.def_pos[idx] = (ii as u32) + 1;
             }
-            let mut oob_use = ValueId::NONE;
-            func.for_each_op_use(inst.op, |u| {
-                if oob_use == ValueId::NONE && (u.0 as usize) >= nvals {
-                    oob_use = u;
-                }
-            });
-            if oob_use != ValueId::NONE {
-                return Err(format!("bb{bi}: use of out-of-range v{}", oob_use.0));
-            }
-            verify_inst_types(func, bi, inst)?;
         }
 
         // Verify terminator & edge argument counts/types.
@@ -1205,8 +1235,12 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
                     ));
                 }
                 for (i, (&v, &rt)) in rvals.iter().zip(&func.ret_types).enumerate() {
-                    if (v.0 as usize) >= nvals {
+                    let idx = v.0 as usize;
+                    if idx >= nvals {
                         return Err(format!("bb{bi}: ret[{i}] v{} out of range", v.0));
+                    }
+                    if single_block && sc.def_block[idx] == u32::MAX {
+                        return Err(format!("bb{bi}: ret[{i}] uses undefined v{}", v.0));
                     }
                     if func.val_ty(v) != rt {
                         return Err(format!(
@@ -1218,7 +1252,16 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
                     }
                 }
             }
-            Term::Br { target, args } => verify_edge(func, bi, target, args)?,
+            Term::Br { target, args } => {
+                verify_edge(func, bi, target, args)?;
+                if single_block {
+                    for &v in &func.args[args.as_usize()] {
+                        if sc.def_block[v.0 as usize] == u32::MAX {
+                            return Err(format!("bb{bi}: br arg uses undefined v{}", v.0));
+                        }
+                    }
+                }
+            }
             Term::BrIf {
                 cond,
                 then_bb,
@@ -1226,8 +1269,12 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
                 else_bb,
                 else_args,
             } => {
-                if (cond.0 as usize) >= nvals {
+                let cidx = cond.0 as usize;
+                if cidx >= nvals {
                     return Err(format!("bb{bi}: br_if cond v{} out of range", cond.0));
+                }
+                if single_block && sc.def_block[cidx] == u32::MAX {
+                    return Err(format!("bb{bi}: br_if cond uses undefined v{}", cond.0));
                 }
                 if !func.val_ty(cond).is_int() {
                     return Err(format!(
@@ -1237,15 +1284,35 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
                 }
                 verify_edge(func, bi, then_bb, then_args)?;
                 verify_edge(func, bi, else_bb, else_args)?;
+                if single_block {
+                    for &v in &func.args[then_args.as_usize()] {
+                        if sc.def_block[v.0 as usize] == u32::MAX {
+                            return Err(format!("bb{bi}: br_if then arg uses undefined v{}", v.0));
+                        }
+                    }
+                    for &v in &func.args[else_args.as_usize()] {
+                        if sc.def_block[v.0 as usize] == u32::MAX {
+                            return Err(format!("bb{bi}: br_if else arg uses undefined v{}", v.0));
+                        }
+                    }
+                }
             }
             Term::TailCall { args, .. } => {
                 for &a in &func.args[args.as_usize()] {
-                    if (a.0 as usize) >= nvals {
+                    let idx = a.0 as usize;
+                    if idx >= nvals {
                         return Err(format!("bb{bi}: tail_call arg v{} out of range", a.0));
+                    }
+                    if single_block && sc.def_block[idx] == u32::MAX {
+                        return Err(format!("bb{bi}: tail_call arg uses undefined v{}", a.0));
                     }
                 }
             }
         }
+    }
+
+    if single_block {
+        return Ok(());
     }
 
     // Pass 2: compute dominators into reusable scratch and verify SSA dominance
@@ -1255,7 +1322,8 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
     let def_pos = &sc.def_pos;
     let dom = &sc.dom;
 
-    for &bi in &dom.rpo {
+    for &bi32 in &dom.rpo {
+        let bi = bi32 as usize;
         let b = &func.blocks[bi];
         for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
             let pos = (ii as u32) + 1;
@@ -1349,20 +1417,18 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
 /// Reusable scratch buffers for Cooper–Harvey–Kennedy immediate dominators + Euler tour `(dom_in, dom_out)`.
 #[derive(Debug, Default)]
 pub struct DomEulerScratch {
-    pub visited: Vec<bool>,
-    pub rpo: Vec<usize>,
-    pub dfs_stack: Vec<(usize, u8)>,
-    pub rpo_idx: Vec<usize>,
+    pub rpo: Vec<u32>,
+    pub dfs_stack: Vec<(u32, u8)>,
+    pub rpo_idx: Vec<u32>,
     pub pred_counts: Vec<u32>,
     pub pred_offsets: Vec<u32>,
     pub pred_cursor: Vec<u32>,
     pub pred_data: Vec<u32>,
-    pub idom: Vec<usize>,
+    pub idom: Vec<u32>,
     pub dom_first_child: Vec<u32>,
     pub dom_next_sib: Vec<u32>,
     pub dom_in: Vec<u32>,
     pub dom_out: Vec<u32>,
-    pub dom_gen: u32,
 }
 
 impl DomEulerScratch {
@@ -1388,24 +1454,24 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
         return;
     }
 
-    sc.visited.clear();
-    sc.visited.resize(nblocks, false);
+    sc.rpo_idx.clear();
+    sc.rpo_idx.resize(nblocks, u32::MAX);
     sc.rpo.clear();
     sc.dfs_stack.clear();
     sc.dfs_stack.push((0, 0));
-    sc.visited[0] = true;
+    sc.rpo_idx[0] = 0;
     while let Some((bi, state)) = sc.dfs_stack.pop() {
         if state == 1 {
             sc.rpo.push(bi);
             continue;
         }
         sc.dfs_stack.push((bi, 1));
-        match func.blocks[bi].term {
+        match func.blocks[bi as usize].term {
             Term::Br { target, .. } => {
                 let t = target.0 as usize;
-                if t < nblocks && !sc.visited[t] {
-                    sc.visited[t] = true;
-                    sc.dfs_stack.push((t, 0));
+                if t < nblocks && sc.rpo_idx[t] == u32::MAX {
+                    sc.rpo_idx[t] = 0;
+                    sc.dfs_stack.push((target.0, 0));
                 }
             }
             Term::BrIf {
@@ -1413,9 +1479,9 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
             } => {
                 for target in [else_bb, then_bb] {
                     let t = target.0 as usize;
-                    if t < nblocks && !sc.visited[t] {
-                        sc.visited[t] = true;
-                        sc.dfs_stack.push((t, 0));
+                    if t < nblocks && sc.rpo_idx[t] == u32::MAX {
+                        sc.rpo_idx[t] = 0;
+                        sc.dfs_stack.push((target.0, 0));
                     }
                 }
             }
@@ -1423,19 +1489,17 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
         }
     }
     sc.rpo.reverse();
-    sc.rpo_idx.clear();
-    sc.rpo_idx.resize(nblocks, usize::MAX);
     for (i, &bi) in sc.rpo.iter().enumerate() {
-        sc.rpo_idx[bi] = i;
+        sc.rpo_idx[bi as usize] = i as u32;
     }
 
     sc.pred_counts.clear();
     sc.pred_counts.resize(nblocks, 0);
     for &bi in &sc.rpo {
-        match func.blocks[bi].term {
+        match func.blocks[bi as usize].term {
             Term::Br { target, .. } => {
                 let t = target.0 as usize;
-                if t < nblocks && sc.rpo_idx[t] != usize::MAX {
+                if t < nblocks && sc.rpo_idx[t] != u32::MAX {
                     sc.pred_counts[t] += 1;
                 }
             }
@@ -1444,10 +1508,10 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
             } => {
                 let t1 = then_bb.0 as usize;
                 let t2 = else_bb.0 as usize;
-                if t1 < nblocks && sc.rpo_idx[t1] != usize::MAX {
+                if t1 < nblocks && sc.rpo_idx[t1] != u32::MAX {
                     sc.pred_counts[t1] += 1;
                 }
-                if t2 < nblocks && sc.rpo_idx[t2] != usize::MAX && t2 != t1 {
+                if t2 < nblocks && sc.rpo_idx[t2] != u32::MAX && t2 != t1 {
                     sc.pred_counts[t2] += 1;
                 }
             }
@@ -1465,12 +1529,12 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
     sc.pred_cursor.clear();
     sc.pred_cursor.extend_from_slice(&sc.pred_offsets[..nblocks]);
     for &bi in &sc.rpo {
-        match func.blocks[bi].term {
+        match func.blocks[bi as usize].term {
             Term::Br { target, .. } => {
                 let t = target.0 as usize;
-                if t < nblocks && sc.rpo_idx[t] != usize::MAX {
+                if t < nblocks && sc.rpo_idx[t] != u32::MAX {
                     let pos = sc.pred_cursor[t] as usize;
-                    sc.pred_data[pos] = bi as u32;
+                    sc.pred_data[pos] = bi;
                     sc.pred_cursor[t] += 1;
                 }
             }
@@ -1479,14 +1543,14 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
             } => {
                 let t1 = then_bb.0 as usize;
                 let t2 = else_bb.0 as usize;
-                if t1 < nblocks && sc.rpo_idx[t1] != usize::MAX {
+                if t1 < nblocks && sc.rpo_idx[t1] != u32::MAX {
                     let pos = sc.pred_cursor[t1] as usize;
-                    sc.pred_data[pos] = bi as u32;
+                    sc.pred_data[pos] = bi;
                     sc.pred_cursor[t1] += 1;
                 }
-                if t2 < nblocks && sc.rpo_idx[t2] != usize::MAX && t2 != t1 {
+                if t2 < nblocks && sc.rpo_idx[t2] != u32::MAX && t2 != t1 {
                     let pos = sc.pred_cursor[t2] as usize;
-                    sc.pred_data[pos] = bi as u32;
+                    sc.pred_data[pos] = bi;
                     sc.pred_cursor[t2] += 1;
                 }
             }
@@ -1495,15 +1559,15 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
     }
 
     sc.idom.clear();
-    sc.idom.resize(nblocks, usize::MAX);
+    sc.idom.resize(nblocks, u32::MAX);
     sc.idom[0] = 0;
-    let intersect = |mut a: usize, mut b: usize, idom: &[usize], rpo_idx: &[usize]| -> usize {
+    let intersect = |mut a: u32, mut b: u32, idom: &[u32], rpo_idx: &[u32]| -> u32 {
         while a != b {
-            while rpo_idx[a] > rpo_idx[b] {
-                a = idom[a];
+            while rpo_idx[a as usize] > rpo_idx[b as usize] {
+                a = idom[a as usize];
             }
-            while rpo_idx[b] > rpo_idx[a] {
-                b = idom[b];
+            while rpo_idx[b as usize] > rpo_idx[a as usize] {
+                b = idom[b as usize];
             }
         }
         a
@@ -1512,21 +1576,20 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
     while changed {
         changed = false;
         for i in 1..sc.rpo.len() {
-            let bi = sc.rpo[i];
-            let mut new_idom = usize::MAX;
+            let bi = sc.rpo[i] as usize;
+            let mut new_idom = u32::MAX;
             let pstart = sc.pred_offsets[bi] as usize;
             let pend = sc.pred_offsets[bi + 1] as usize;
-            for &p32 in &sc.pred_data[pstart..pend] {
-                let p = p32 as usize;
-                if sc.idom[p] != usize::MAX {
-                    new_idom = if new_idom == usize::MAX {
+            for &p in &sc.pred_data[pstart..pend] {
+                if sc.idom[p as usize] != u32::MAX {
+                    new_idom = if new_idom == u32::MAX {
                         p
                     } else {
                         intersect(p, new_idom, &sc.idom, &sc.rpo_idx)
                     };
                 }
             }
-            if new_idom != usize::MAX && sc.idom[bi] != new_idom {
+            if new_idom != u32::MAX && sc.idom[bi] != new_idom {
                 sc.idom[bi] = new_idom;
                 changed = true;
             }
@@ -1539,10 +1602,10 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
     sc.dom_next_sib.resize(nblocks, u32::MAX);
     for i in 1..sc.rpo.len() {
         let bi = sc.rpo[i];
-        let p = sc.idom[bi];
-        if p != usize::MAX {
-            sc.dom_next_sib[bi] = sc.dom_first_child[p];
-            sc.dom_first_child[p] = bi as u32;
+        let p = sc.idom[bi as usize];
+        if p != u32::MAX {
+            sc.dom_next_sib[bi as usize] = sc.dom_first_child[p as usize];
+            sc.dom_first_child[p as usize] = bi;
         }
     }
     let mut timer = 0u32;
@@ -1550,17 +1613,16 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
     sc.dfs_stack.push((0, 0));
     while let Some((bi, state)) = sc.dfs_stack.pop() {
         if state == 1 {
-            sc.dom_out[bi] = timer;
+            sc.dom_out[bi as usize] = timer;
             continue;
         }
         timer += 1;
-        sc.dom_in[bi] = timer;
+        sc.dom_in[bi as usize] = timer;
         sc.dfs_stack.push((bi, 1));
-        let mut child = sc.dom_first_child[bi];
+        let mut child = sc.dom_first_child[bi as usize];
         while child != u32::MAX {
-            let c = child as usize;
-            sc.dfs_stack.push((c, 0));
-            child = sc.dom_next_sib[c];
+            sc.dfs_stack.push((child, 0));
+            child = sc.dom_next_sib[child as usize];
         }
     }
 }
@@ -1678,7 +1740,7 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: memzero dst must have type Ptr"));
             }
         }
-        Op::DataAddr(_) | Op::FnAddr(_) | Op::RuntimeDataAddr(_) => {
+        Op::DataAddr(_) | Op::FnAddr(_) => {
             if inst.ty != IrType::Ptr {
                 return Err(format!("bb{bi}: data_addr/fn_addr must produce Ptr"));
             }
@@ -2164,7 +2226,6 @@ fn interp_call(
                     Op::SlotAddr(slot) => slot_addrs[slot.0 as usize],
                     Op::DataAddr(did) => data_addrs[did.0 as usize],
                     Op::FnAddr(fid) => fid as i64,
-                    Op::RuntimeDataAddr(rd) => rd.addr() as i64,
                     Op::Load { ptr, offset } | Op::LoadRelaxed64 { ptr, offset } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let sz = inst.ty.byte_size() as usize;
@@ -2324,16 +2385,17 @@ fn interp_call(
                         vecs[inst.dst.0 as usize] = ov;
                         0
                     }
-                    Op::Arm64St4U8 { ptr, offset, v0, v1, v2, v3 } => {
+                    Op::Arm64St4U8 { ptr, offset, vals_start } => {
                         let dst = (vals[ptr.0 as usize] + offset as i64) as usize;
-                        let chs = [v0, v1, v2, v3].map(|v| {
-                            let words = vecs[v.0 as usize];
-                            let mut bytes = [0u8; 16];
+                        let s = vals_start as usize;
+                        let vs = &func.args[s..s + 4];
+                        let mut chs = [[0u8; 16]; 4];
+                        for ch in 0..4 {
+                            let words = vecs[vs[ch].0 as usize];
                             for k in 0..4 {
-                                bytes[k * 4..k * 4 + 4].copy_from_slice(&words[k].to_le_bytes());
+                                chs[ch][k * 4..k * 4 + 4].copy_from_slice(&words[k].to_le_bytes());
                             }
-                            bytes
-                        });
+                        }
                         for i in 0..16 {
                             for ch in 0..4 {
                                 mem[dst + i * 4 + ch] = chs[ch][i];
@@ -2603,10 +2665,6 @@ fn interp_call(
                         }
                         vecs[inst.dst.0 as usize] = out;
                         0
-                    }
-                    Op::VEq(a, b) => {
-                        let n = if matches!(func.val_ty(a), IrType::V256(_)) { 8 } else { 4 };
-                        (vecs[a.0 as usize][..n] == vecs[b.0 as usize][..n]) as i64
                     }
                     Op::VCmp(cc, a, b) => {
                         let la = vecs[a.0 as usize];
@@ -3360,42 +3418,6 @@ fn interp_call(
                         vecs[inst.dst.0 as usize] = out;
                         0
                     }
-                    Op::VReduceAdd(a) => {
-                        let la = vecs[a.0 as usize];
-                        let is_v256 = matches!(func.val_ty(a), IrType::V256(_));
-                        if inst.ty == IrType::F32 {
-                            // Deterministic pairwise tree reduction
-                            let mut w = [
-                                f32::from_bits(la[0]),
-                                f32::from_bits(la[1]),
-                                f32::from_bits(la[2]),
-                                f32::from_bits(la[3]),
-                            ];
-                            if is_v256 {
-                                for k in 0..4 {
-                                    w[k] += f32::from_bits(la[k + 4]);
-                                }
-                            }
-                            let res = if is_v256 {
-                                (w[0] + w[2]) + (w[1] + w[3])
-                            } else {
-                                (w[0] + w[1]) + (w[2] + w[3])
-                            };
-                            res.to_bits() as u64 as i64
-                        } else {
-                            let s01 = (la[0] as i32).wrapping_add(la[1] as i32);
-                            let s23 = (la[2] as i32).wrapping_add(la[3] as i32);
-                            let lo = s01.wrapping_add(s23);
-                            let res = if is_v256 {
-                                let s45 = (la[4] as i32).wrapping_add(la[5] as i32);
-                                let s67 = (la[6] as i32).wrapping_add(la[7] as i32);
-                                lo.wrapping_add(s45.wrapping_add(s67))
-                            } else {
-                                lo
-                            };
-                            res as u32 as i64
-                        }
-                    }
                     Op::VReduce { op, val, unsigned } => {
                         let la = vecs[val.0 as usize];
                         match func.val_ty(val) {
@@ -3490,11 +3512,14 @@ fn interp_call(
                                     VReduceOp::BitOr => x | y,
                                     VReduceOp::BitAnd => x & y,
                                 };
-                                let mut cur = lanes.to_vec();
-                                while cur.len() > 1 {
-                                    cur = cur.chunks(2).map(|c| combine(c[0], c[1])).collect();
+                                let mut n = 8usize;
+                                while n > 1 {
+                                    n >>= 1;
+                                    for k in 0..n {
+                                        lanes[k] = combine(lanes[k * 2], lanes[k * 2 + 1]);
+                                    }
                                 }
-                                cur[0] as i64
+                                lanes[0] as i64
                             }
                             IrType::V128(V128Lane::I8x16) => {
                                 let mut lanes = [0u8; 16];
@@ -3522,11 +3547,14 @@ fn interp_call(
                                     VReduceOp::BitOr => x | y,
                                     VReduceOp::BitAnd => x & y,
                                 };
-                                let mut cur = lanes.to_vec();
-                                while cur.len() > 1 {
-                                    cur = cur.chunks(2).map(|c| combine(c[0], c[1])).collect();
+                                let mut n = 16usize;
+                                while n > 1 {
+                                    n >>= 1;
+                                    for k in 0..n {
+                                        lanes[k] = combine(lanes[k * 2], lanes[k * 2 + 1]);
+                                    }
                                 }
-                                cur[0] as i64
+                                lanes[0] as i64
                             }
                             _ => {
                                 let combine = |x: u32, y: u32| match op {

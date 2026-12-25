@@ -9,6 +9,10 @@ use crate::ir::*;
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub struct PReg(pub u8);
 
+impl PReg {
+    pub const NONE: Self = Self(u8::MAX);
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum RegClass {
     Gp,
@@ -198,8 +202,10 @@ pub struct LiveInterval {
     /// True when the value's ABI width exceeds the callee-saved portion of registers
     /// (`V256` on all targets; `V128` on AArch64 where AAPCS64 only preserves `d8..d15`).
     pub no_callee_save: bool,
-    pub hint: Option<PReg>,
+    pub hint: PReg,
 }
+
+const _: () = assert!(std::mem::size_of::<LiveInterval>() == 16);
 
 /// Output of either `LinearScan` or `ReverseSweep`.
 #[derive(Debug, Default)]
@@ -244,6 +250,7 @@ impl RegAllocation {
 pub struct RegAllocScratch {
     block_start: Vec<u32>,
     block_end: Vec<u32>,
+    cold_blocks: Vec<u32>,
     call_positions: Vec<u32>,
     val_start: Vec<u32>,
     val_end: Vec<u32>,
@@ -252,13 +259,13 @@ pub struct RegAllocScratch {
     val_ext_block: Vec<u32>,
     loop_forest: LoopForest,
     loop_forest_valid: bool,
-    val_hint: Vec<Option<PReg>>,
-    /// Coalescing peer: `peer[dst] = Some(src)` so `dst` inherits `src`'s assigned reg.
-    val_peer: Vec<Option<ValueId>>,
+    val_hint: Vec<PReg>,
+    /// Coalescing peer: `peer[dst] = src` (`ValueId::NONE` if none) so `dst` inherits `src`'s assigned reg.
+    val_peer: Vec<ValueId>,
     spill_ends: Vec<u32>,
-    active: Vec<(u32, u32, PReg, ValueId)>, // (start, end, preg, val)
     has_gp: bool,
     has_fp: bool,
+    has_arm64_ld4: bool,
     /// Bitmask of `SlotId(0..64)` seen via `Op::SlotAddr` during `compute_liveness`.
     slot_used_mask: u64,
     slot_used_valid: bool,
@@ -268,14 +275,18 @@ pub struct RegAllocScratch {
     slot_end: Vec<u32>,
     slot_escaping: Vec<bool>,
     slot_live: Vec<usize>,
-    slot_active: Vec<(u32, u32, u32)>, // (end_pos, byte_start, byte_end)
-    slot_conflicts: Vec<(u32, u32)>,
+    slot_active: Vec<(u32, u32, u32)>, // (end_pos, byte_start, byte_end), kept sorted by byte_start
     // Cold-path scratch for branch-aware regalloc (untouched when `num_spills == 0`).
     dom: DomEulerScratch,
     val_needed_arms: Vec<u64>,
     block_arm_mask: Vec<u64>,
     block_live_through_arms: Vec<u64>,
     call_arm_mask: Vec<u64>,
+    ba_old_locs: Vec<Loc>,
+    ba_old_remats: Vec<RematOp>,
+    ba_old_crosses: Vec<bool>,
+    ba_arm_stack: Vec<(u32, u32)>,
+    ba_parked: Vec<ParkedReg>,
     #[cfg(any(debug_assertions, test))]
     parked_ok: Vec<(ValueId, u32, u32)>,
 }
@@ -284,6 +295,7 @@ impl RegAllocScratch {
     pub fn clear(&mut self) {
         self.block_start.clear();
         self.block_end.clear();
+        self.cold_blocks.clear();
         self.call_positions.clear();
         self.val_start.clear();
         self.val_end.clear();
@@ -295,9 +307,9 @@ impl RegAllocScratch {
         self.val_hint.clear();
         self.val_peer.clear();
         self.spill_ends.clear();
-        self.active.clear();
         self.has_gp = false;
         self.has_fp = false;
+        self.has_arm64_ld4 = false;
         self.slot_used_mask = 0;
         self.slot_used_valid = false;
         self.slot_val.clear();
@@ -306,7 +318,11 @@ impl RegAllocScratch {
         self.slot_escaping.clear();
         self.slot_live.clear();
         self.slot_active.clear();
-        self.slot_conflicts.clear();
+        self.ba_old_locs.clear();
+        self.ba_old_remats.clear();
+        self.ba_old_crosses.clear();
+        self.ba_arm_stack.clear();
+        self.ba_parked.clear();
     }
 }
 
@@ -319,11 +335,24 @@ pub fn allocate_regs(
     scratch: &mut RegAllocScratch,
     out: &mut RegAllocation,
 ) {
+    allocate_regs_with_loops(func, target, cfg, None, scratch, out);
+}
+
+/// Same as `allocate_regs`, reusing an already-computed `LoopForest` (e.g. from `OptScratch`)
+/// when available to skip redundant loop-forest analysis.
+pub fn allocate_regs_with_loops(
+    func: &IrFunc,
+    target: &TargetDesc,
+    cfg: &OptConfig,
+    precomputed_loops: Option<&LoopForest>,
+    scratch: &mut RegAllocScratch,
+    out: &mut RegAllocation,
+) {
     out.clear();
     let nvals = func.value_types.len();
     out.locs.resize(nvals, Loc::None);
 
-    compute_liveness(func, target, cfg, scratch, out);
+    compute_liveness(func, target, cfg, precomputed_loops, scratch, out);
 
     #[cfg(any(debug_assertions, test))]
     scratch.parked_ok.clear();
@@ -341,7 +370,7 @@ pub fn allocate_regs(
         && func.blocks.len() >= 4
     {
         if let Some((gp_m, fp_m)) =
-            try_branch_aware_linear_scan(func, target, cfg, scratch, out)
+            try_branch_aware_linear_scan(func, target, cfg, precomputed_loops, scratch, out)
         {
             used_gp_mask = gp_m;
             used_fp_mask = fp_m;
@@ -376,6 +405,7 @@ fn compute_liveness(
     func: &IrFunc,
     target: &TargetDesc,
     cfg: &OptConfig,
+    precomputed_loops: Option<&LoopForest>,
     scratch: &mut RegAllocScratch,
     out: &mut RegAllocation,
 ) {
@@ -391,10 +421,13 @@ fn compute_liveness(
     scratch.val_end.resize(nvals, 0);
     scratch.val_weight.clear();
     scratch.val_weight.resize(nvals, 0);
-    scratch.val_hint.clear();
-    scratch.val_hint.resize(nvals, None);
-    scratch.val_peer.clear();
-    scratch.val_peer.resize(nvals, None);
+    if cfg.reg_hints {
+        scratch.val_hint.clear();
+        scratch.val_hint.resize(nvals, PReg::NONE);
+        scratch.val_peer.clear();
+        scratch.val_peer.resize(nvals, ValueId::NONE);
+    }
+    scratch.has_arm64_ld4 = false;
     scratch.slot_used_mask = 0;
     scratch.slot_used_valid = func.slots.len() <= 64;
     scratch.loop_forest_valid = false;
@@ -403,26 +436,37 @@ fn compute_liveness(
         return;
     }
 
-    // Build Wei et al. loop forest and loop-grouped RPO layout (O(B), zero bitsets).
-    scratch.loop_forest.analyze(func);
-    scratch.loop_forest_valid = true;
+    // Reuse precomputed loop forest when valid, or build Wei et al. loop forest (O(B), zero bitsets).
+    let lf: &LoopForest = match precomputed_loops {
+        Some(pre) => pre,
+        None => {
+            scratch.loop_forest.analyze(func);
+            scratch.loop_forest_valid = true;
+            &scratch.loop_forest
+        }
+    };
     out.block_order
-        .extend_from_slice(&scratch.loop_forest.layout[..scratch.loop_forest.num_reachable]);
-    if out.block_order.iter().any(|&bi| func.blocks[bi as usize].is_cold) {
-        let mut hot: Vec<u32> = Vec::with_capacity(out.block_order.len());
-        let mut cold: Vec<u32> = Vec::new();
-        for &bi in &out.block_order {
+        .extend_from_slice(&lf.layout[..lf.num_reachable]);
+    if out
+        .block_order
+        .iter()
+        .any(|&bi| bi != 0 && func.blocks[bi as usize].is_cold)
+    {
+        scratch.cold_blocks.clear();
+        let mut w = 0usize;
+        for i in 0..out.block_order.len() {
+            let bi = out.block_order[i];
             if bi == 0 || !func.blocks[bi as usize].is_cold {
-                hot.push(bi);
+                out.block_order[w] = bi;
+                w += 1;
             } else {
-                cold.push(bi);
+                scratch.cold_blocks.push(bi);
             }
         }
-        out.block_order.clear();
-        out.block_order.extend_from_slice(&hot);
-        out.block_order.extend_from_slice(&cold);
+        out.block_order.truncate(w);
+        out.block_order.extend_from_slice(&scratch.cold_blocks);
     }
-    let has_loops = scratch.loop_forest.loops.len() > 1;
+    let has_loops = lf.loops.len() > 1;
     if has_loops {
         scratch.val_def_lpos.clear();
         scratch.val_def_lpos.resize(nvals, u32::MAX);
@@ -435,11 +479,12 @@ fn compute_liveness(
     // - records def/use endpoints, call positions, register hints, and loop-weighted spill priority
     // - for any use inside a loop of a value defined outside that loop, extends the value's
     //   end to the end of the outermost loop containing the use but not the definition (Kohn et al.).
+    let is_win64 = target.arch == TargetArch::X86_64 && cfg!(windows);
     let mut pos = 0u32;
-    let layout = &scratch.loop_forest.layout;
-    let layout_loop = &scratch.loop_forest.layout_loop;
-    let block_depth = &scratch.loop_forest.block_depth;
-    let loops = &scratch.loop_forest.loops;
+    let layout = &lf.layout;
+    let layout_loop = &lf.layout_loop;
+    let block_depth = &lf.block_depth;
+    let loops = &lf.loops;
 
     for li in 0..layout.len() {
         let bi = layout[li] as usize;
@@ -447,6 +492,8 @@ fn compute_liveness(
         let u_loop = layout_loop[li];
         scratch.block_start.push(pos);
 
+        let mut e_gp = 0usize;
+        let mut e_fp = 0usize;
         for (pi, &pv) in func.block_params[b.params_range()].iter().enumerate() {
             let pvi = pv.0 as usize;
             scratch.val_start[pvi] = scratch.val_start[pvi].min(pos);
@@ -457,9 +504,17 @@ fn compute_liveness(
             if bi == 0 && cfg.reg_hints {
                 let ty = func.val_ty(pv);
                 let hint = match TargetDesc::reg_class(ty) {
-                    Some(RegClass::Gp) => target.gp_args.get(pi).copied().map(PReg),
-                    Some(RegClass::Fp) => target.fp_args.get(pi).copied().map(PReg),
-                    None => None,
+                    Some(RegClass::Gp) => {
+                        let idx = if is_win64 { pi } else { e_gp };
+                        e_gp += 1;
+                        target.gp_args.get(idx).copied().map_or(PReg::NONE, PReg)
+                    }
+                    Some(RegClass::Fp) => {
+                        let idx = if is_win64 { pi } else { e_fp };
+                        e_fp += 1;
+                        target.fp_args.get(idx).copied().map_or(PReg::NONE, PReg)
+                    }
+                    None => PReg::NONE,
                 };
                 scratch.val_hint[pvi] = hint;
             }
@@ -521,7 +576,6 @@ fn compute_liveness(
                 if !is_noreturn_trap {
                     scratch.call_positions.push(cur_pos);
                 }
-                let is_win64 = target.arch == TargetArch::X86_64 && cfg!(windows);
                 let mut gp_i = 0usize;
                 let mut fp_i = 0usize;
                 let mut stack_n = 0u32;
@@ -529,27 +583,35 @@ fn compute_liveness(
                 for &a in &func.args[args.as_usize()] {
                     match TargetDesc::reg_class(func.val_ty(a)) {
                         Some(RegClass::Gp) => {
-                            if is_win64 {
+                            let reg_idx = if is_win64 {
                                 win_pos += 1;
-                            } else if gp_i >= target.gp_args.len() {
-                                stack_n += 1;
-                            }
-                            if cfg.reg_hints && scratch.val_hint[a.0 as usize].is_none() {
-                                if let Some(&r) = target.gp_args.get(gp_i) {
-                                    scratch.val_hint[a.0 as usize] = Some(PReg(r));
+                                (win_pos - 1) as usize
+                            } else {
+                                if gp_i >= target.gp_args.len() {
+                                    stack_n += 1;
+                                }
+                                gp_i
+                            };
+                            if cfg.reg_hints && scratch.val_hint[a.0 as usize] == PReg::NONE {
+                                if let Some(&r) = target.gp_args.get(reg_idx) {
+                                    scratch.val_hint[a.0 as usize] = PReg(r);
                                 }
                             }
                             gp_i += 1;
                         }
                         Some(RegClass::Fp) => {
-                            if is_win64 {
+                            let reg_idx = if is_win64 {
                                 win_pos += 1;
-                            } else if fp_i >= target.fp_args.len() {
-                                stack_n += 1;
-                            }
-                            if cfg.reg_hints && scratch.val_hint[a.0 as usize].is_none() {
-                                if let Some(&r) = target.fp_args.get(fp_i) {
-                                    scratch.val_hint[a.0 as usize] = Some(PReg(r));
+                                (win_pos - 1) as usize
+                            } else {
+                                if fp_i >= target.fp_args.len() {
+                                    stack_n += 1;
+                                }
+                                fp_i
+                            };
+                            if cfg.reg_hints && scratch.val_hint[a.0 as usize] == PReg::NONE {
+                                if let Some(&r) = target.fp_args.get(reg_idx) {
+                                    scratch.val_hint[a.0 as usize] = PReg(r);
                                 }
                             }
                             fp_i += 1;
@@ -574,41 +636,58 @@ fn compute_liveness(
                 if has_loops {
                     scratch.val_def_lpos[di] = li as u32;
                 }
-                if let Op::SlotAddr(sid) = inst.op {
-                    if sid.0 < 64 {
-                        scratch.slot_used_mask |= 1u64 << sid.0;
+                match inst.op {
+                    Op::SlotAddr(sid) => {
+                        if sid.0 < 64 {
+                            scratch.slot_used_mask |= 1u64 << sid.0;
+                        }
                     }
+                    Op::Arm64Ld4U8 { .. } | Op::Arm64Ld4Lane { .. } => {
+                        scratch.has_arm64_ld4 = true;
+                    }
+                    Op::Arm64ShrnHiU16 { lo, src, .. } => {
+                        // Early-clobber `src` so `shrn2` never aliases `dst` with `src`
+                        // (required for correctness even when `cfg.reg_hints` is disabled).
+                        let si = src.0 as usize;
+                        scratch.val_end[si] = scratch.val_end[si].max(dpos + 1);
+                        if cfg.reg_hints {
+                            scratch.val_peer[di] = lo;
+                        }
+                    }
+                    Op::Arm64UmlalLoU8 { a, b, .. } | Op::Arm64UmlalHiU8 { a, b, .. } => {
+                        // Early-clobber `a` and `b` so `umlal`/`umlal2` never aliases `dst` with `a`/`b`.
+                        let ai = a.0 as usize;
+                        let bi_u = b.0 as usize;
+                        scratch.val_end[ai] = scratch.val_end[ai].max(dpos + 1);
+                        scratch.val_end[bi_u] = scratch.val_end[bi_u].max(dpos + 1);
+                    }
+                    _ => {}
                 }
                 if cfg.reg_hints {
                     match inst.op {
                         Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. } => {
                             let r = match TargetDesc::reg_class(inst.ty) {
-                                Some(RegClass::Gp) => Some(PReg(target.gp_ret)),
-                                Some(RegClass::Fp) => Some(PReg(target.fp_ret)),
-                                None => None,
+                                Some(RegClass::Gp) => PReg(target.gp_ret),
+                                Some(RegClass::Fp) => PReg(target.fp_ret),
+                                None => PReg::NONE,
                             };
                             scratch.val_hint[di] = r;
                         }
                         Op::CallRet(idx) => {
                             let r = match TargetDesc::reg_class(inst.ty) {
-                                Some(RegClass::Gp) => target.gp_rets.get(idx as usize).copied().map(PReg),
-                                Some(RegClass::Fp) => target.fp_rets.get(idx as usize).copied().map(PReg),
-                                None => None,
+                                Some(RegClass::Gp) => target
+                                    .gp_rets
+                                    .get(idx as usize)
+                                    .copied()
+                                    .map_or(PReg::NONE, PReg),
+                                Some(RegClass::Fp) => target
+                                    .fp_rets
+                                    .get(idx as usize)
+                                    .copied()
+                                    .map_or(PReg::NONE, PReg),
+                                None => PReg::NONE,
                             };
                             scratch.val_hint[di] = r;
-                        }
-                        Op::Arm64ShrnHiU16 { lo, src, .. } => {
-                            // Coalesce `shrn2` destination with `lo` and early-clobber `src`.
-                            scratch.val_peer[di] = Some(lo);
-                            let si = src.0 as usize;
-                            scratch.val_end[si] = scratch.val_end[si].max(dpos + 1);
-                        }
-                        Op::Arm64UmlalLoU8 { a, b, .. } | Op::Arm64UmlalHiU8 { a, b, .. } => {
-                            // Early-clobber `a` and `b` so `umlal`/`umlal2` never aliases `dst` with `a`/`b`.
-                            let ai = a.0 as usize;
-                            let bi_u = b.0 as usize;
-                            scratch.val_end[ai] = scratch.val_end[ai].max(dpos + 1);
-                            scratch.val_end[bi_u] = scratch.val_end[bi_u].max(dpos + 1);
                         }
                         _ => {}
                     }
@@ -650,28 +729,36 @@ fn compute_liveness(
                     let mut gp_i = 0;
                     let mut fp_i = 0;
                     for &v in &func.args[args.as_usize()] {
-                        if scratch.val_hint[v.0 as usize].is_none() {
+                        if scratch.val_hint[v.0 as usize] == PReg::NONE {
                             scratch.val_hint[v.0 as usize] =
                                 match TargetDesc::reg_class(func.val_ty(v)) {
                                     Some(RegClass::Gp) => {
-                                        let r = target.gp_rets.get(gp_i).copied().map(PReg);
+                                        let r = target
+                                            .gp_rets
+                                            .get(gp_i)
+                                            .copied()
+                                            .map_or(PReg::NONE, PReg);
                                         gp_i += 1;
                                         r
                                     }
                                     Some(RegClass::Fp) => {
-                                        let r = target.fp_rets.get(fp_i).copied().map(PReg);
+                                        let r = target
+                                            .fp_rets
+                                            .get(fp_i)
+                                            .copied()
+                                            .map_or(PReg::NONE, PReg);
                                         fp_i += 1;
                                         r
                                     }
-                                    None => None,
+                                    None => PReg::NONE,
                                 };
                         }
                     }
                 }
                 Term::Br { target: tb, args } => {
                     for (&a, &p) in func.args[args.as_usize()].iter().zip(func.block_params(tb)) {
-                        if scratch.val_peer[p.0 as usize].is_none() {
-                            scratch.val_peer[p.0 as usize] = Some(a);
+                        if scratch.val_peer[p.0 as usize] == ValueId::NONE {
+                            scratch.val_peer[p.0 as usize] = a;
                         }
                     }
                 }
@@ -734,7 +821,11 @@ fn compute_liveness(
             end,
             crosses_call,
             no_callee_save,
-            hint: scratch.val_hint[vi],
+            hint: if cfg.reg_hints {
+                scratch.val_hint[vi]
+            } else {
+                PReg::NONE
+            },
         });
     }
 }
@@ -812,9 +903,10 @@ struct BranchArm {
     end_li: usize,
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, Debug)]
 struct ParkedReg {
-    r: usize,
+    cls: u8,
+    r: u8,
     start: u32,
     end: u32,
     density: u64,
@@ -829,11 +921,13 @@ fn try_branch_aware_linear_scan(
     func: &IrFunc,
     target: &TargetDesc,
     cfg: &OptConfig,
+    precomputed_loops: Option<&LoopForest>,
     scratch: &mut RegAllocScratch,
     out: &mut RegAllocation,
 ) -> Option<(u64, u64)> {
     let nblocks = func.blocks.len();
-    let num_reach = scratch.loop_forest.num_reachable;
+    let lf = precomputed_loops.unwrap_or(&scratch.loop_forest);
+    let num_reach = lf.num_reachable;
     if num_reach < 4 || scratch.block_start.len() < num_reach {
         return None;
     }
@@ -856,8 +950,8 @@ fn try_branch_aware_linear_scan(
         if narms >= 64 {
             break;
         }
-        let p = scratch.loop_forest.layout[li] as usize;
-        if scratch.loop_forest.block_depth[p] != 0 {
+        let p = lf.layout[li] as usize;
+        if lf.block_depth[p] != 0 {
             continue;
         }
         let Term::BrIf {
@@ -875,14 +969,14 @@ fn try_branch_aware_linear_scan(
         if t_preds != 1 || scratch.dom.dom_in[t] == 0 {
             continue;
         }
-        let t_li = scratch.loop_forest.block_lpos[t] as usize;
+        let t_li = lf.block_lpos[t] as usize;
         if t_li != li + 1 || t_li >= num_reach {
             continue;
         }
         // Check contiguous RPO span of all blocks dominated by `t`.
         let mut end_li = t_li;
         while end_li < num_reach {
-            let bi = scratch.loop_forest.layout[end_li] as usize;
+            let bi = lf.layout[end_li] as usize;
             if !scratch.dom.dominates(t, bi) {
                 break;
             }
@@ -897,7 +991,7 @@ fn try_branch_aware_linear_scan(
         let mut reaches_outside = false;
         let mut has_back_jump = false;
         for k in t_li..end_li {
-            let bi = scratch.loop_forest.layout[k] as usize;
+            let bi = lf.layout[k] as usize;
             let succs: [Option<BlockId>; 2] = match func.blocks[bi].term {
                 Term::Br { target, .. } => [Some(target), None],
                 Term::BrIf {
@@ -909,7 +1003,7 @@ fn try_branch_aware_linear_scan(
                 if let Some(sb) = sopt {
                     let s = sb.0 as usize;
                     if s < nblocks && !scratch.dom.dominates(t, s) {
-                        let s_li = scratch.loop_forest.block_lpos[s] as usize;
+                        let s_li = lf.block_lpos[s] as usize;
                         if s_li < t_li {
                             has_back_jump = true;
                             break;
@@ -962,7 +1056,7 @@ fn try_branch_aware_linear_scan(
         }
         if arm.reaches_outside {
             for li in arm.end_li..num_reach {
-                let bi = scratch.loop_forest.layout[li] as usize;
+                let bi = lf.layout[li] as usize;
                 if !scratch.dom.dominates(arm.else_root, bi) {
                     scratch.block_live_through_arms[li] |= bit;
                 }
@@ -975,9 +1069,9 @@ fn try_branch_aware_linear_scan(
     scratch.val_needed_arms.clear();
     scratch.val_needed_arms.resize(nvals, 0);
     scratch.call_arm_mask.clear();
-    let has_loops = scratch.loop_forest.loops.len() > 1;
+    let has_loops = lf.loops.len() > 1;
     for li in 0..num_reach {
-        let bi = scratch.loop_forest.layout[li] as usize;
+        let bi = lf.layout[li] as usize;
         let b = &func.blocks[bi];
         let use_mask = scratch.block_arm_mask[li] | scratch.block_live_through_arms[li];
         let arm_mask = scratch.block_arm_mask[li];
@@ -1043,7 +1137,7 @@ fn try_branch_aware_linear_scan(
         return None;
     }
 
-    // 4. Snapshot previous allocation so we can revert cleanly if spills don't improve.
+    // 4. Snapshot previous allocation into reusable scratch buffers so we can revert cleanly.
     let old_spills = out.num_spills;
     let old_spill_cost: u64 = out
         .intervals
@@ -1051,9 +1145,14 @@ fn try_branch_aware_linear_scan(
         .filter(|iv| matches!(out.locs[iv.val.0 as usize], Loc::Spill(_)))
         .map(|iv| (scratch.val_weight[iv.val.0 as usize] as u64).max(1))
         .sum();
-    let old_locs = out.locs.clone();
-    let old_remats = out.remats.clone();
-    let old_crosses: Vec<bool> = out.intervals.iter().map(|iv| iv.crosses_call).collect();
+    scratch.ba_old_locs.clear();
+    scratch.ba_old_locs.extend_from_slice(&out.locs);
+    scratch.ba_old_remats.clear();
+    scratch.ba_old_remats.extend_from_slice(&out.remats);
+    scratch.ba_old_crosses.clear();
+    for iv in &out.intervals {
+        scratch.ba_old_crosses.push(iv.crosses_call);
+    }
 
     // Recompute `crosses_call` excluding calls inside arms where the value is dead.
     let ncalls = scratch.call_positions.len();
@@ -1093,8 +1192,6 @@ fn try_branch_aware_linear_scan(
         }
     }
 
-    // Compact valid arms into a tight slice (preserve original bit index via `root`? No: keep
-    // original indices and just skip invalid arms using `valid_mask`).
     let mut active_arm_list = [BranchArm {
         start_pos: 0,
         end_pos: 0,
@@ -1108,7 +1205,6 @@ fn try_branch_aware_linear_scan(
     for a in 0..narms {
         if (valid_mask & (1u64 << a)) != 0 {
             let mut arm = arms[a];
-            // Stash original bit index in `root` for O(1) lookup into `val_needed_arms`.
             arm.root = a;
             active_arm_list[active_narms] = arm;
             active_narms += 1;
@@ -1122,7 +1218,8 @@ fn try_branch_aware_linear_scan(
     #[cfg(any(debug_assertions, test))]
     scratch.parked_ok.clear();
 
-    let (gp_m, fp_m) = run_linear_scan(func, target, cfg, scratch, out, &active_arm_list[..active_narms]);
+    let (gp_m, fp_m) =
+        run_linear_scan(func, target, cfg, scratch, out, &active_arm_list[..active_narms]);
     let new_spill_cost: u64 = out
         .intervals
         .iter()
@@ -1134,16 +1231,46 @@ fn try_branch_aware_linear_scan(
     {
         Some((gp_m, fp_m))
     } else {
-        // Revert cleanly so we never regress.
-        out.locs = old_locs;
-        out.remats = old_remats;
+        // Revert cleanly so we never regress (zero heap allocs).
+        std::mem::swap(&mut out.locs, &mut scratch.ba_old_locs);
+        std::mem::swap(&mut out.remats, &mut scratch.ba_old_remats);
         out.num_spills = old_spills;
-        for (iv, old_cc) in out.intervals.iter_mut().zip(old_crosses) {
+        for (iv, &old_cc) in out.intervals.iter_mut().zip(&scratch.ba_old_crosses) {
             iv.crosses_call = old_cc;
         }
         #[cfg(any(debug_assertions, test))]
         scratch.parked_ok.clear();
         None
+    }
+}
+
+struct LinearScanClassState {
+    caller_mask: u64,
+    callee_mask: u64,
+    sw_entry_arg_mask: u64,
+    used_mask: u64,
+    ever_used: u64,
+    min_active_end: u32,
+    reg_start: [u32; 32],
+    reg_end: [u32; 32],
+    reg_density: [u64; 32],
+    reg_val: [ValueId; 32],
+}
+
+impl LinearScanClassState {
+    fn new(caller_mask: u64, callee_mask: u64, sw_entry_arg_mask: u64) -> Self {
+        Self {
+            caller_mask,
+            callee_mask,
+            sw_entry_arg_mask,
+            used_mask: 0,
+            ever_used: 0,
+            min_active_end: u32::MAX,
+            reg_start: [0u32; 32],
+            reg_end: [0u32; 32],
+            reg_density: [0u64; 32],
+            reg_val: [ValueId::NONE; 32],
+        }
     }
 }
 
@@ -1155,6 +1282,9 @@ fn run_linear_scan(
     out: &mut RegAllocation,
     branch_arms: &[BranchArm],
 ) -> (u64, u64) {
+    if !scratch.has_gp && !scratch.has_fp {
+        return (0, 0);
+    }
     let mut val_def_ready = false;
     // Linear scan only requires intervals sorted by `start` (O(N) fast path for SSA;
     // falls back to driftsort `sort_unstable_by_key` when out-of-order blocks pull starts earlier).
@@ -1163,361 +1293,428 @@ fn run_linear_scan(
         out.intervals.sort_unstable_by_key(|iv| iv.start);
     }
 
-    let mut ever_used_gp = 0u64;
-    let mut ever_used_fp = 0u64;
-
-    for cls in [RegClass::Gp, RegClass::Fp] {
-        if (cls == RegClass::Gp && !scratch.has_gp) || (cls == RegClass::Fp && !scratch.has_fp) {
-            continue;
-        }
-        let (caller_mask, callee_mask) = match cls {
-            RegClass::Gp => (target.gp_caller_mask, target.gp_callee_mask),
-            RegClass::Fp => (target.fp_caller_mask, target.fp_callee_mask),
-        };
-        // Avoid clobbering incoming ABI arg regs with `bb0` fast-exit temporaries so shrink-wrapping triggers!
-        let (bb0_end, sw_entry_arg_mask) = if cfg.shrink_wrap
-            && func.blocks.len() >= 3
-            && !scratch.block_end.is_empty()
-            && matches!(func.blocks[0].term, Term::BrIf { .. })
-        {
-            let mut m = 0u64;
-            let mut gp_i = 0usize;
-            let mut fp_i = 0usize;
-            for &pv in &func.block_params[func.blocks[0].params_range()] {
-                match (cls, TargetDesc::reg_class(func.val_ty(pv))) {
-                    (RegClass::Gp, Some(RegClass::Gp)) => {
-                        if let Some(&r) = target.gp_args.get(gp_i) {
-                            m |= 1u64 << r;
-                        }
-                        gp_i += 1;
+    // Avoid clobbering incoming ABI arg regs with `bb0` fast-exit temporaries so shrink-wrapping triggers!
+    let (bb0_end, sw_gp_mask, sw_fp_mask) = if cfg.shrink_wrap
+        && func.blocks.len() >= 3
+        && !scratch.block_end.is_empty()
+        && matches!(func.blocks[0].term, Term::BrIf { .. })
+    {
+        let mut gp_m = 0u64;
+        let mut fp_m = 0u64;
+        let mut gp_i = 0usize;
+        let mut fp_i = 0usize;
+        let mut pos = 0usize;
+        let is_win64 = target.arch == TargetArch::X86_64 && cfg!(windows);
+        for &pv in &func.block_params[func.blocks[0].params_range()] {
+            match TargetDesc::reg_class(func.val_ty(pv)) {
+                Some(RegClass::Gp) => {
+                    let idx = if is_win64 { pos } else { gp_i };
+                    if let Some(&r) = target.gp_args.get(idx) {
+                        gp_m |= 1u64 << r;
                     }
-                    (RegClass::Fp, Some(RegClass::Fp)) => {
-                        if let Some(&r) = target.fp_args.get(fp_i) {
-                            m |= 1u64 << r;
-                        }
-                        fp_i += 1;
-                    }
-                    _ => {}
+                    gp_i += 1;
+                    pos += 1;
                 }
-            }
-            (scratch.block_end[0], m)
-        } else {
-            (0, 0)
-        };
-        let mut reg_start = [0u32; 32];
-        let mut reg_end = [0u32; 32];
-        let mut reg_density = [0u64; 32];
-        let mut reg_val = [ValueId::NONE; 32];
-        let mut used_mask: u64 = 0;
-        let mut ever_used: u64 = 0;
-        let mut min_active_end: u32 = u32::MAX;
-        let slot_base = out.num_spills;
-        scratch.spill_ends.clear();
-        let mut next_arm = 0usize;
-        let mut arm_stack: Vec<(u32, Vec<ParkedReg>)> = Vec::new();
-
-        for idx in 0..out.intervals.len() {
-            let iv = out.intervals[idx];
-            if iv.cls != cls {
-                continue;
-            }
-            // Pop finished sibling arms and restore any outer registers parked on entry.
-            if !branch_arms.is_empty() {
-                while let Some(&(a_end, _)) = arm_stack.last() {
-                    if a_end > iv.start {
-                        break;
+                Some(RegClass::Fp) => {
+                    let idx = if is_win64 { pos } else { fp_i };
+                    if let Some(&r) = target.fp_args.get(idx) {
+                        fp_m |= 1u64 << r;
                     }
-                    // Expire all arm-local active regs (guaranteed `reg_end <= a_end`).
-                    let mut m = used_mask;
+                    fp_i += 1;
+                    pos += 1;
+                }
+                None => {}
+            }
+        }
+        (scratch.block_end[0], gp_m, fp_m)
+    } else {
+        (0, 0, 0)
+    };
+
+    let mut states = [
+        LinearScanClassState::new(target.gp_caller_mask, target.gp_callee_mask, sw_gp_mask),
+        LinearScanClassState::new(target.fp_caller_mask, target.fp_callee_mask, sw_fp_mask),
+    ];
+    scratch.spill_ends.clear();
+    scratch.ba_arm_stack.clear();
+    scratch.ba_parked.clear();
+    let mut next_arm = 0usize;
+    let has_arms = !branch_arms.is_empty();
+    let has_arm64_ld4 = scratch.has_arm64_ld4;
+
+    for idx in 0..out.intervals.len() {
+        let iv = out.intervals[idx];
+        let ci = match iv.cls {
+            RegClass::Gp => 0usize,
+            RegClass::Fp => 1usize,
+        };
+
+        // Pop finished sibling arms and restore any outer registers parked on entry.
+        if has_arms {
+            while let Some(&(a_end, parked_base)) = scratch.ba_arm_stack.last() {
+                if a_end > iv.start {
+                    break;
+                }
+                scratch.ba_arm_stack.pop();
+                for st in &mut states {
+                    let mut m = st.used_mask;
                     while m != 0 {
                         let r = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        if reg_end[r] <= a_end {
-                            used_mask &= !(1u64 << r);
+                        if st.reg_end[r] <= a_end {
+                            st.used_mask &= !(1u64 << r);
                         }
                     }
-                    let (_, parked) = arm_stack.pop().unwrap();
-                    for p in parked {
-                        used_mask |= 1u64 << p.r;
-                        reg_start[p.r] = p.start;
-                        reg_end[p.r] = p.end;
-                        reg_density[p.r] = p.density;
-                        reg_val[p.r] = p.val;
-                    }
-                    // Recompute `min_active_end`.
-                    let mut nm = used_mask;
+                }
+                let base = parked_base as usize;
+                for &p in &scratch.ba_parked[base..] {
+                    let st = &mut states[p.cls as usize];
+                    let r = p.r as usize;
+                    st.used_mask |= 1u64 << r;
+                    st.reg_start[r] = p.start;
+                    st.reg_end[r] = p.end;
+                    st.reg_density[r] = p.density;
+                    st.reg_val[r] = p.val;
+                }
+                scratch.ba_parked.truncate(base);
+                for st in &mut states {
+                    let mut nm = st.used_mask;
                     let mut next_min = u32::MAX;
                     while nm != 0 {
                         let r = nm.trailing_zeros() as usize;
                         nm &= nm - 1;
-                        if reg_end[r] < next_min {
-                            next_min = reg_end[r];
+                        if st.reg_end[r] < next_min {
+                            next_min = st.reg_end[r];
                         }
                     }
-                    min_active_end = next_min;
+                    st.min_active_end = next_min;
                 }
             }
-            // Expire active registers ending at or before `iv.start` via set-bit iteration.
-            if iv.start >= min_active_end {
-                let mut m = used_mask;
+        }
+
+        // Expire active registers ending at or before `iv.start` for current class.
+        {
+            let st = &mut states[ci];
+            if iv.start >= st.min_active_end {
+                let mut m = st.used_mask;
                 let mut next_min = u32::MAX;
                 while m != 0 {
                     let r = m.trailing_zeros() as usize;
                     m &= m - 1;
-                    let aend = reg_end[r];
+                    let aend = st.reg_end[r];
                     if aend <= iv.start {
-                        used_mask &= !(1u64 << r);
+                        st.used_mask &= !(1u64 << r);
                     } else if aend < next_min {
                         next_min = aend;
                     }
                 }
-                min_active_end = next_min;
+                st.min_active_end = next_min;
             }
-            // Enter any sibling arms starting at or before `iv.start` and park dead outer regs.
-            if !branch_arms.is_empty() {
-                while next_arm < branch_arms.len() && branch_arms[next_arm].start_pos <= iv.start {
-                    let arm = branch_arms[next_arm];
-                    next_arm += 1;
-                    if arm.end_pos <= iv.start {
-                        continue;
+        }
+
+        // Enter any sibling arms starting at or before `iv.start` and park dead outer regs.
+        if has_arms {
+            while next_arm < branch_arms.len() && branch_arms[next_arm].start_pos <= iv.start {
+                let arm = branch_arms[next_arm];
+                next_arm += 1;
+                if arm.end_pos <= iv.start {
+                    continue;
+                }
+                // Free expired regs in both classes before deciding what to park.
+                for st in &mut states {
+                    if iv.start >= st.min_active_end {
+                        let mut m = st.used_mask;
+                        let mut next_min = u32::MAX;
+                        while m != 0 {
+                            let r = m.trailing_zeros() as usize;
+                            m &= m - 1;
+                            let aend = st.reg_end[r];
+                            if aend <= iv.start {
+                                st.used_mask &= !(1u64 << r);
+                            } else if aend < next_min {
+                                next_min = aend;
+                            }
+                        }
+                        st.min_active_end = next_min;
                     }
-                    let arm_bit = 1u64 << arm.root;
-                    let mut parked = Vec::new();
-                    let mut m = used_mask;
+                }
+                let arm_bit = 1u64 << arm.root;
+                let parked_base = scratch.ba_parked.len() as u32;
+                for (sci, st) in states.iter_mut().enumerate() {
+                    let mut m = st.used_mask;
+                    let mut any_parked = false;
                     while m != 0 {
                         let r = m.trailing_zeros() as usize;
                         m &= m - 1;
-                        let v = reg_val[r];
-                        if reg_start[r] < arm.start_pos
+                        let v = st.reg_val[r];
+                        if st.reg_start[r] < arm.start_pos
                             && (scratch.val_needed_arms[v.0 as usize] & arm_bit) == 0
                         {
-                            parked.push(ParkedReg {
-                                r,
-                                start: reg_start[r],
-                                end: reg_end[r],
-                                density: reg_density[r],
+                            scratch.ba_parked.push(ParkedReg {
+                                cls: sci as u8,
+                                r: r as u8,
+                                start: st.reg_start[r],
+                                end: st.reg_end[r],
+                                density: st.reg_density[r],
                                 val: v,
                             });
-                            used_mask &= !(1u64 << r);
+                            st.used_mask &= !(1u64 << r);
+                            any_parked = true;
                             #[cfg(any(debug_assertions, test))]
                             scratch.parked_ok.push((v, arm.start_pos, arm.end_pos));
                         }
                     }
-                    if !parked.is_empty() {
-                        let mut nm = used_mask;
+                    if any_parked {
+                        let mut nm = st.used_mask;
                         let mut next_min = u32::MAX;
                         while nm != 0 {
                             let r = nm.trailing_zeros() as usize;
                             nm &= nm - 1;
-                            if reg_end[r] < next_min {
-                                next_min = reg_end[r];
+                            if st.reg_end[r] < next_min {
+                                next_min = st.reg_end[r];
                             }
                         }
-                        min_active_end = next_min;
-                    }
-                    arm_stack.push((arm.end_pos, parked));
-                }
-            }
-
-            // Pick a free register: try explicit hint or coalescing peer hint first.
-            let peer_hint = if cfg.reg_hints {
-                scratch.val_peer[iv.val.0 as usize].and_then(|p| match out.locs[p.0 as usize] {
-                    Loc::Reg(r) => Some(r),
-                    _ => None,
-                })
-            } else {
-                None
-            };
-            // Windows x64: upper 128 bits of YMM6..YMM15 are volatile across calls.
-            // AArch64 (AAPCS64): upper 64 bits of Q8..Q15 (V8..V15) are volatile across calls.
-            if iv.crosses_call && iv.no_callee_save {
-                let slot = out.num_spills;
-                out.num_spills += 1;
-                out.locs[iv.val.0 as usize] = Loc::Spill(slot);
-                continue;
-            }
-            let pref_caller_mask = if sw_entry_arg_mask != 0
-                && !iv.crosses_call
-                && iv.start > 0
-                && iv.start <= bb0_end
-                && ((caller_mask & !sw_entry_arg_mask) & !used_mask) != 0
-            {
-                caller_mask & !sw_entry_arg_mask
-            } else {
-                caller_mask
-            };
-            let def_op = if cls == RegClass::Fp {
-                ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
-                let di = scratch.slot_val[iv.val.0 as usize];
-                if di != u32::MAX {
-                    Some(func.insts[di as usize].op)
-                } else {
-                    None
-                }
-            } else {
-                None
-            };
-            let ld4_quad_reg = if matches!(def_op, Some(Op::Arm64Ld4U8 { .. })) {
-                let avail = (caller_mask | callee_mask) & !used_mask;
-                let mut found = None;
-                // Prefer high caller-saved FP regs (v18..v31) to keep v0..v7 free for constants,
-                // then fall back to v0..v15. Never overlap scratch v16/v17.
-                for r in (18u8..=28).chain(0u8..=12) {
-                    if ((avail >> r) & 0xFu64) == 0xFu64 {
-                        found = Some(PReg(r));
-                        break;
+                        st.min_active_end = next_min;
                     }
                 }
-                found
-            } else {
-                None
-            };
-            let ld4_lane_hint = if let Some(Op::Arm64Ld4Lane { ld4, lane }) = def_op {
-                match out.locs[ld4.0 as usize] {
-                    Loc::Reg(PReg(base)) => Some(PReg(base + lane)),
-                    _ => None,
-                }
-            } else {
-                None
-            };
-            let chosen = ld4_quad_reg.or_else(|| {
-                pick_free_reg(
-                    used_mask,
-                    iv.crosses_call,
-                    ld4_lane_hint.or(iv.hint).or(peer_hint),
-                    pref_caller_mask,
-                    callee_mask,
-                )
-            });
-
-            if let Some(reg) = chosen {
-                let r = reg.0 as usize;
-                let bit = 1u64 << r;
-                used_mask |= bit;
-                ever_used |= bit;
-                out.locs[iv.val.0 as usize] = Loc::Reg(reg);
-                let iv_len = (iv.end.saturating_sub(iv.start)).max(1) as u64;
-                let iv_d = (scratch.val_weight[iv.val.0 as usize] as u64 * 1024) / iv_len;
-                reg_start[r] = iv.start;
-                reg_end[r] = iv.end;
-                reg_density[r] = iv_d;
-                reg_val[r] = iv.val;
-                if iv.end < min_active_end {
-                    min_active_end = iv.end;
-                }
-            } else {
-                // First prefer evicting any rematerializable candidate (constants/SlotAddr/DataAddr)
-                // before ever spilling a real variable to the stack. Zero cost on non-spilling fns.
-                let elig_mask = if iv.crosses_call {
-                    used_mask & callee_mask
-                } else {
-                    used_mask
-                };
-                let iv_len = (iv.end.saturating_sub(iv.start)).max(1) as u64;
-                let iv_d = (scratch.val_weight[iv.val.0 as usize] as u64 * 1024) / iv_len;
-                if cfg.reg_hints && out.remats.len() < u16::MAX as usize {
-                    ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
-                    let iv_rop = remat_op_for(func, &scratch.slot_val, iv.val);
-                    let mut remat_r = usize::MAX;
-                    let mut remat_op = iv_rop;
-                    let mut remat_d = if iv_rop.is_some() { iv_d } else { u64::MAX };
-                    let mut remat_end = if iv_rop.is_some() { iv.end } else { 0 };
-                    let mut rm = elig_mask;
-                    while rm != 0 {
-                        let r = rm.trailing_zeros() as usize;
-                        rm &= rm - 1;
-                        if let Some(rop) = remat_op_for(func, &scratch.slot_val, reg_val[r]) {
-                            let rd = reg_density[r];
-                            if remat_op.is_none()
-                                || rd < remat_d
-                                || (rd == remat_d && reg_end[r] > remat_end)
-                            {
-                                remat_r = r;
-                                remat_op = Some(rop);
-                                remat_d = rd;
-                                remat_end = reg_end[r];
-                            }
-                        }
-                    }
-                    if let Some(rop) = remat_op {
-                        let idx = out.remats.len() as u16;
-                        out.remats.push(rop);
-                        if remat_r != usize::MAX {
-                            let ev = reg_val[remat_r];
-                            reg_start[remat_r] = iv.start;
-                            reg_end[remat_r] = iv.end;
-                            reg_density[remat_r] = iv_d;
-                            reg_val[remat_r] = iv.val;
-                            out.locs[iv.val.0 as usize] = Loc::Reg(PReg(remat_r as u8));
-                            out.locs[ev.0 as usize] = Loc::Remat(idx);
-                            if iv.end < min_active_end {
-                                min_active_end = iv.end;
-                            }
-                        } else {
-                            out.locs[iv.val.0 as usize] = Loc::Remat(idx);
-                        }
-                        continue;
-                    }
-                }
-                // Spill the lowest use-density interval (weight / length, tie-breaking by farthest end),
-                // respecting `crosses_call` eligibility so inner-loop values and hot pointers stay in regs.
-                let mut m = elig_mask;
-                let mut best_r = usize::MAX;
-                let mut best_d = iv_d;
-                let mut best_end = iv.end;
-                while m != 0 {
-                    let r = m.trailing_zeros() as usize;
-                    m &= m - 1;
-                    let rd = reg_density[r];
-                    if rd < best_d || (rd == best_d && reg_end[r] > best_end) {
-                        best_d = rd;
-                        best_end = reg_end[r];
-                        best_r = r;
-                    }
-                }
-                let (spill_val, sp_start, sp_end) = if best_r != usize::MAX {
-                    let ev = reg_val[best_r];
-                    let es = reg_start[best_r];
-                    let ee = reg_end[best_r];
-                    reg_start[best_r] = iv.start;
-                    reg_end[best_r] = iv.end;
-                    reg_density[best_r] = iv_d;
-                    reg_val[best_r] = iv.val;
-                    out.locs[iv.val.0 as usize] = Loc::Reg(PReg(best_r as u8));
-                    if iv.end < min_active_end {
-                        min_active_end = iv.end;
-                    }
-                    (ev, es, ee)
-                } else {
-                    (iv.val, iv.start, iv.end)
-                };
-                let mut slot = u16::MAX;
-                for (si, se) in scratch.spill_ends.iter_mut().enumerate() {
-                    if *se <= sp_start {
-                        *se = sp_end;
-                        slot = slot_base + si as u16;
-                        break;
-                    }
-                }
-                if slot == u16::MAX {
-                    slot = out.num_spills;
-                    out.num_spills += 1;
-                    scratch.spill_ends.push(sp_end);
-                }
-                out.locs[spill_val.0 as usize] = Loc::Spill(slot);
+                scratch.ba_arm_stack.push((arm.end_pos, parked_base));
             }
         }
-        match cls {
-            RegClass::Gp => ever_used_gp = ever_used,
-            RegClass::Fp => ever_used_fp = ever_used,
+
+        // Windows x64: upper 128 bits of YMM6..YMM15 are volatile across calls.
+        // AArch64 (AAPCS64): upper 64 bits of Q8..Q15 (V8..V15) are volatile across calls.
+        if iv.crosses_call && iv.no_callee_save {
+            let mut slot = u16::MAX;
+            for (si, se) in scratch.spill_ends.iter_mut().enumerate() {
+                if *se <= iv.start {
+                    *se = iv.end;
+                    slot = si as u16;
+                    break;
+                }
+            }
+            if slot == u16::MAX {
+                slot = scratch.spill_ends.len() as u16;
+                scratch.spill_ends.push(iv.end);
+                out.num_spills = scratch.spill_ends.len() as u16;
+            }
+            out.locs[iv.val.0 as usize] = Loc::Spill(slot);
+            continue;
+        }
+
+        let st = &mut states[ci];
+        let peer_hint = if cfg.reg_hints {
+            let pv = scratch.val_peer[iv.val.0 as usize];
+            if pv != ValueId::NONE {
+                match out.locs[pv.0 as usize] {
+                    Loc::Reg(r) => r,
+                    _ => PReg::NONE,
+                }
+            } else {
+                PReg::NONE
+            }
+        } else {
+            PReg::NONE
+        };
+        let pref_caller_mask = if st.sw_entry_arg_mask != 0
+            && !iv.crosses_call
+            && iv.start > 0
+            && iv.start <= bb0_end
+            && ((st.caller_mask & !st.sw_entry_arg_mask) & !st.used_mask) != 0
+        {
+            st.caller_mask & !st.sw_entry_arg_mask
+        } else {
+            st.caller_mask
+        };
+
+        let mut ld4_quad_reg = None;
+        let mut ld4_lane_hint = PReg::NONE;
+        if ci == 1 && has_arm64_ld4 {
+            ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
+            let di = scratch.slot_val[iv.val.0 as usize];
+            if di != u32::MAX {
+                match func.insts[di as usize].op {
+                    Op::Arm64Ld4U8 { .. } => {
+                        let avail = (st.caller_mask | st.callee_mask) & !st.used_mask;
+                        for r in (18u8..=28).chain(0u8..=12) {
+                            if ((avail >> r) & 0xFu64) == 0xFu64 {
+                                ld4_quad_reg = Some(PReg(r));
+                                break;
+                            }
+                        }
+                    }
+                    Op::Arm64Ld4Lane { ld4, lane } => {
+                        if let Loc::Reg(PReg(base)) = out.locs[ld4.0 as usize] {
+                            ld4_lane_hint = PReg(base + lane);
+                        }
+                    }
+                    _ => {}
+                }
+            }
+        }
+        let hint = if ld4_lane_hint != PReg::NONE {
+            ld4_lane_hint
+        } else if iv.hint != PReg::NONE {
+            iv.hint
+        } else {
+            peer_hint
+        };
+        let chosen = ld4_quad_reg.or_else(|| {
+            pick_free_reg(
+                st.used_mask,
+                iv.crosses_call,
+                hint,
+                pref_caller_mask,
+                st.callee_mask,
+            )
+        });
+
+        if let Some(reg) = chosen {
+            let r = reg.0 as usize;
+            let bit = 1u64 << r;
+            st.used_mask |= bit;
+            st.ever_used |= bit;
+            out.locs[iv.val.0 as usize] = Loc::Reg(reg);
+            let iv_len = (iv.end.saturating_sub(iv.start)).max(1) as u64;
+            let iv_d = (scratch.val_weight[iv.val.0 as usize] as u64 * 1024) / iv_len;
+            st.reg_start[r] = iv.start;
+            st.reg_end[r] = iv.end;
+            st.reg_density[r] = iv_d;
+            st.reg_val[r] = iv.val;
+            if iv.end < st.min_active_end {
+                st.min_active_end = iv.end;
+            }
+        } else {
+            // First prefer evicting any rematerializable candidate (constants/SlotAddr/DataAddr)
+            // before ever spilling a real variable to the stack. Zero cost on non-spilling fns.
+            let elig_mask = if iv.crosses_call {
+                st.used_mask & st.callee_mask
+            } else {
+                st.used_mask
+            };
+            let iv_len = (iv.end.saturating_sub(iv.start)).max(1) as u64;
+            let iv_d = (scratch.val_weight[iv.val.0 as usize] as u64 * 1024) / iv_len;
+            if cfg.reg_hints && out.remats.len() < u16::MAX as usize {
+                ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
+                let iv_rop = remat_op_for(func, &scratch.slot_val, iv.val);
+                let mut remat_r = usize::MAX;
+                let mut remat_op = iv_rop;
+                let mut remat_d = if iv_rop.is_some() { iv_d } else { u64::MAX };
+                let mut remat_end = if iv_rop.is_some() { iv.end } else { 0 };
+                let mut rm = elig_mask;
+                while rm != 0 {
+                    let r = rm.trailing_zeros() as usize;
+                    rm &= rm - 1;
+                    if let Some(rop) = remat_op_for(func, &scratch.slot_val, st.reg_val[r]) {
+                        let rd = st.reg_density[r];
+                        if remat_op.is_none()
+                            || rd < remat_d
+                            || (rd == remat_d && st.reg_end[r] > remat_end)
+                        {
+                            remat_r = r;
+                            remat_op = Some(rop);
+                            remat_d = rd;
+                            remat_end = st.reg_end[r];
+                        }
+                    }
+                }
+                if let Some(rop) = remat_op {
+                    let ridx = out.remats.len() as u16;
+                    out.remats.push(rop);
+                    if remat_r != usize::MAX {
+                        let ev = st.reg_val[remat_r];
+                        st.reg_start[remat_r] = iv.start;
+                        st.reg_end[remat_r] = iv.end;
+                        st.reg_density[remat_r] = iv_d;
+                        st.reg_val[remat_r] = iv.val;
+                        out.locs[iv.val.0 as usize] = Loc::Reg(PReg(remat_r as u8));
+                        out.locs[ev.0 as usize] = Loc::Remat(ridx);
+                        if iv.end < st.min_active_end {
+                            st.min_active_end = iv.end;
+                        }
+                    } else {
+                        out.locs[iv.val.0 as usize] = Loc::Remat(ridx);
+                    }
+                    continue;
+                }
+            }
+            // Spill the lowest use-density interval (weight / length, tie-breaking by farthest end),
+            // respecting `crosses_call` eligibility so inner-loop values and hot pointers stay in regs.
+            let mut m = elig_mask;
+            let mut best_r = usize::MAX;
+            let mut best_d = iv_d;
+            let mut best_end = iv.end;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let rd = st.reg_density[r];
+                if rd < best_d || (rd == best_d && st.reg_end[r] > best_end) {
+                    best_d = rd;
+                    best_end = st.reg_end[r];
+                    best_r = r;
+                }
+            }
+            let (spill_val, sp_start, sp_end) = if best_r != usize::MAX {
+                let ev = st.reg_val[best_r];
+                let es = st.reg_start[best_r];
+                let ee = st.reg_end[best_r];
+                st.reg_start[best_r] = iv.start;
+                st.reg_end[best_r] = iv.end;
+                st.reg_density[best_r] = iv_d;
+                st.reg_val[best_r] = iv.val;
+                out.locs[iv.val.0 as usize] = Loc::Reg(PReg(best_r as u8));
+                if iv.end < st.min_active_end {
+                    st.min_active_end = iv.end;
+                }
+                (ev, es, ee)
+            } else {
+                (iv.val, iv.start, iv.end)
+            };
+            let mut slot = u16::MAX;
+            for (si, se) in scratch.spill_ends.iter_mut().enumerate() {
+                if *se <= sp_start {
+                    *se = sp_end;
+                    slot = si as u16;
+                    break;
+                }
+            }
+            if slot == u16::MAX {
+                slot = scratch.spill_ends.len() as u16;
+                scratch.spill_ends.push(sp_end);
+                out.num_spills = scratch.spill_ends.len() as u16;
+            }
+            out.locs[spill_val.0 as usize] = Loc::Spill(slot);
         }
     }
-    (ever_used_gp, ever_used_fp)
+    (states[0].ever_used, states[1].ever_used)
 }
 
 // ---------------------------------------------------------------------------
 // Strategy 2: Hinted Reverse-Sweep Allocator (Backward Liveness Scan)
 // ---------------------------------------------------------------------------
+
+struct ReverseSweepClassState {
+    caller_mask: u64,
+    callee_mask: u64,
+    used_mask: u64,
+    ever_used: u64,
+    max_active_start: u32,
+    reg_start: [u32; 32],
+    reg_val: [ValueId; 32],
+}
+
+impl ReverseSweepClassState {
+    fn new(caller_mask: u64, callee_mask: u64) -> Self {
+        Self {
+            caller_mask,
+            callee_mask,
+            used_mask: 0,
+            ever_used: 0,
+            max_active_start: 0,
+            reg_start: [0u32; 32],
+            reg_val: [ValueId::NONE; 32],
+        }
+    }
+}
 
 fn run_reverse_sweep(
     func: &IrFunc,
@@ -1526,119 +1723,131 @@ fn run_reverse_sweep(
     scratch: &mut RegAllocScratch,
     out: &mut RegAllocation,
 ) -> (u64, u64) {
+    if !scratch.has_gp && !scratch.has_fp {
+        return (0, 0);
+    }
     let mut val_def_ready = false;
     // Sweep backward from highest `end` to lowest `end`.
     out.intervals
         .sort_unstable_by(|a, b| b.end.cmp(&a.end).then(b.start.cmp(&a.start)));
 
-    let mut ever_used_gp = 0u64;
-    let mut ever_used_fp = 0u64;
+    let mut states = [
+        ReverseSweepClassState::new(target.gp_caller_mask, target.gp_callee_mask),
+        ReverseSweepClassState::new(target.fp_caller_mask, target.fp_callee_mask),
+    ];
 
-    for cls in [RegClass::Gp, RegClass::Fp] {
-        if (cls == RegClass::Gp && !scratch.has_gp) || (cls == RegClass::Fp && !scratch.has_fp) {
+    for idx in 0..out.intervals.len() {
+        let iv = out.intervals[idx];
+        let ci = match iv.cls {
+            RegClass::Gp => 0usize,
+            RegClass::Fp => 1usize,
+        };
+        let st = &mut states[ci];
+
+        // Expire intervals whose `start >= iv.end` (defined after `iv` dies).
+        if st.max_active_start >= iv.end {
+            let mut m = st.used_mask;
+            let mut next_max = 0u32;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                let astart = st.reg_start[r];
+                if astart >= iv.end {
+                    st.used_mask &= !(1u64 << r);
+                } else if astart > next_max {
+                    next_max = astart;
+                }
+            }
+            st.max_active_start = next_max;
+        }
+
+        if iv.crosses_call && iv.no_callee_save {
+            let slot = out.num_spills;
+            out.num_spills += 1;
+            out.locs[iv.val.0 as usize] = Loc::Spill(slot);
             continue;
         }
-        scratch.active.clear();
-        let (caller_mask, callee_mask) = match cls {
-            RegClass::Gp => (target.gp_caller_mask, target.gp_callee_mask),
-            RegClass::Fp => (target.fp_caller_mask, target.fp_callee_mask),
-        };
-        let mut used_mask: u64 = 0;
-        let mut ever_used: u64 = 0;
-
-        for idx in 0..out.intervals.len() {
-            let iv = out.intervals[idx];
-            if iv.cls != cls {
-                continue;
+        if let Some(reg) = pick_free_reg(
+            st.used_mask,
+            iv.crosses_call,
+            iv.hint,
+            st.caller_mask,
+            st.callee_mask,
+        ) {
+            let r = reg.0 as usize;
+            let bit = 1u64 << r;
+            st.used_mask |= bit;
+            st.ever_used |= bit;
+            st.reg_start[r] = iv.start;
+            st.reg_val[r] = iv.val;
+            if iv.start > st.max_active_start {
+                st.max_active_start = iv.start;
             }
-            // Expire intervals whose `start >= iv.end` (defined after `iv` dies).
-            let mut i = 0;
-            while i < scratch.active.len() {
-                if scratch.active[i].0 >= iv.end {
-                    used_mask &= !(1u64 << scratch.active[i].2.0);
-                    scratch.active.swap_remove(i);
-                } else {
-                    i += 1;
-                }
-            }
-
-            if iv.crosses_call && iv.no_callee_save {
-                let slot = out.num_spills;
-                out.num_spills += 1;
-                out.locs[iv.val.0 as usize] = Loc::Spill(slot);
-                continue;
-            }
-            if let Some(reg) = pick_free_reg(
-                used_mask,
-                iv.crosses_call,
-                iv.hint,
-                caller_mask,
-                callee_mask,
-            ) {
-                let bit = 1u64 << reg.0;
-                used_mask |= bit;
-                ever_used |= bit;
-                out.locs[iv.val.0 as usize] = Loc::Reg(reg);
-                scratch.active.push((iv.start, iv.end, reg, iv.val));
+            out.locs[iv.val.0 as usize] = Loc::Reg(reg);
+        } else {
+            // Spill whichever interval starts earliest (longest remaining backward span).
+            let elig_mask = if iv.crosses_call {
+                st.used_mask & st.callee_mask
             } else {
-                // Spill whichever interval starts earliest (longest remaining backward span).
-                let spill_candidate = scratch
-                    .active
-                    .iter()
-                    .enumerate()
-                    .filter(|(_, (_, _, r, _))| !iv.crosses_call || target.is_callee_saved(cls, *r))
-                    .min_by_key(|(_, (start, _, _, _))| *start);
-
-                let spill_val = if let Some((ai, &(astart, _, areg, aval))) = spill_candidate {
-                    if astart < iv.start {
-                        scratch.active[ai] = (iv.start, iv.end, areg, iv.val);
-                        out.locs[iv.val.0 as usize] = Loc::Reg(areg);
-                        aval
-                    } else {
-                        iv.val
-                    }
-                } else {
-                    iv.val
-                };
-                if cfg.reg_hints && out.remats.len() < u16::MAX as usize {
-                    ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
-                    if let Some(rop) = remat_op_for(func, &scratch.slot_val, spill_val) {
-                        let idx = out.remats.len() as u16;
-                        out.remats.push(rop);
-                        out.locs[spill_val.0 as usize] = Loc::Remat(idx);
-                        continue;
-                    }
+                st.used_mask
+            };
+            let mut m = elig_mask;
+            let mut best_r = usize::MAX;
+            let mut best_start = iv.start;
+            while m != 0 {
+                let r = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if st.reg_start[r] < best_start {
+                    best_start = st.reg_start[r];
+                    best_r = r;
                 }
-                let slot = out.num_spills;
-                out.num_spills += 1;
-                out.locs[spill_val.0 as usize] = Loc::Spill(slot);
             }
-        }
-        match cls {
-            RegClass::Gp => ever_used_gp = ever_used,
-            RegClass::Fp => ever_used_fp = ever_used,
+            let spill_val = if best_r != usize::MAX {
+                let aval = st.reg_val[best_r];
+                st.reg_start[best_r] = iv.start;
+                st.reg_val[best_r] = iv.val;
+                if iv.start > st.max_active_start {
+                    st.max_active_start = iv.start;
+                }
+                out.locs[iv.val.0 as usize] = Loc::Reg(PReg(best_r as u8));
+                aval
+            } else {
+                iv.val
+            };
+            if cfg.reg_hints && out.remats.len() < u16::MAX as usize {
+                ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
+                if let Some(rop) = remat_op_for(func, &scratch.slot_val, spill_val) {
+                    let ridx = out.remats.len() as u16;
+                    out.remats.push(rop);
+                    out.locs[spill_val.0 as usize] = Loc::Remat(ridx);
+                    continue;
+                }
+            }
+            let slot = out.num_spills;
+            out.num_spills += 1;
+            out.locs[spill_val.0 as usize] = Loc::Spill(slot);
         }
     }
-    (ever_used_gp, ever_used_fp)
+    (states[0].ever_used, states[1].ever_used)
 }
 
 #[inline]
 fn pick_free_reg(
     used_mask: u64,
     crosses_call: bool,
-    hint: Option<PReg>,
+    hint: PReg,
     caller_mask: u64,
     callee_mask: u64,
 ) -> Option<PReg> {
-    if let Some(h) = hint {
-        let bit = 1u64 << h.0;
+    if hint != PReg::NONE {
+        let bit = 1u64 << hint.0;
         let allowed_mask = if crosses_call {
             callee_mask
         } else {
             caller_mask | callee_mask
         };
         if (allowed_mask & bit) != 0 && (used_mask & bit) == 0 {
-            return Some(h);
+            return Some(hint);
         }
     }
     if !crosses_call {
@@ -1701,29 +1910,63 @@ fn verify_regalloc_with(
         }
     }
 
-    // Check pairwise non-overlap for every physical register.
-    for i in 0..alloc.intervals.len() {
-        let a = alloc.intervals[i];
-        let Loc::Reg(ra) = alloc.loc(a.val) else {
-            continue;
-        };
-        for j in (i + 1)..alloc.intervals.len() {
-            let b = alloc.intervals[j];
-            if a.cls != b.cls {
+    // O(N) active-register sweep for non-overlap (sorts indices only when not already by `start`).
+    let already_sorted = alloc.intervals.windows(2).all(|w| w[0].start <= w[1].start);
+    let mut order: Vec<usize> = Vec::new();
+    if !already_sorted {
+        order.extend(0..alloc.intervals.len());
+        order.sort_unstable_by_key(|&i| alloc.intervals[i].start);
+    }
+
+    if parked_ok.is_empty() {
+        let mut last_end = [[0u32; 32]; 2];
+        let mut last_val = [[(ValueId::NONE, 0u32); 32]; 2];
+        for step in 0..alloc.intervals.len() {
+            let iv = alloc.intervals[if already_sorted { step } else { order[step] }];
+            let Loc::Reg(r) = alloc.loc(iv.val) else {
                 continue;
+            };
+            let ci = match iv.cls {
+                RegClass::Gp => 0usize,
+                RegClass::Fp => 1usize,
+            };
+            let ri = r.0 as usize;
+            if iv.start < last_end[ci][ri] {
+                let (pv, pstart) = last_val[ci][ri];
+                return Err(format!(
+                    "register overlap on {:?} {:?}: v{} [{}..{}] vs v{} [{}..{}]",
+                    iv.cls, r, pv.0, pstart, last_end[ci][ri], iv.val.0, iv.start, iv.end
+                ));
             }
-            if alloc.loc(b.val) == Loc::Reg(ra) && a.start < b.end && b.start < a.end {
+            last_end[ci][ri] = iv.end;
+            last_val[ci][ri] = (iv.val, iv.start);
+        }
+    } else {
+        let mut active: [Vec<(ValueId, u32, u32)>; 64] = std::array::from_fn(|_| Vec::new());
+        for step in 0..alloc.intervals.len() {
+            let iv = alloc.intervals[if already_sorted { step } else { order[step] }];
+            let Loc::Reg(r) = alloc.loc(iv.val) else {
+                continue;
+            };
+            let ci = match iv.cls {
+                RegClass::Gp => 0usize,
+                RegClass::Fp => 1usize,
+            };
+            let slot = &mut active[ci * 32 + r.0 as usize];
+            slot.retain(|&(_, _, end)| end > iv.start);
+            for &(av, a_start, a_end) in slot.iter() {
                 let sheltered = parked_ok.iter().any(|&(pv, s, e)| {
-                    (pv == a.val && b.start >= s && b.end <= e)
-                        || (pv == b.val && a.start >= s && a.end <= e)
+                    (pv == av && iv.start >= s && iv.end <= e)
+                        || (pv == iv.val && a_start >= s && a_end <= e)
                 });
                 if !sheltered {
                     return Err(format!(
                         "register overlap on {:?} {:?}: v{} [{}..{}] vs v{} [{}..{}]",
-                        a.cls, ra, a.val.0, a.start, a.end, b.val.0, b.start, b.end
+                        iv.cls, r, av.0, a_start, a_end, iv.val.0, iv.start, iv.end
                     ));
                 }
             }
+            slot.push((iv.val, iv.start, iv.end));
         }
     }
 
@@ -1775,7 +2018,7 @@ pub fn plan_frame(
 ) -> FramePlan {
     let mut scratch = RegAllocScratch::default();
     let mut out = FramePlan::default();
-    plan_frame_into(func, target, alloc, cfg, &mut scratch, &mut out);
+    plan_frame_into(func, target, alloc, cfg, None, &mut scratch, &mut out);
     out
 }
 
@@ -1785,6 +2028,7 @@ pub fn plan_frame_into(
     target: &TargetDesc,
     alloc: &RegAllocation,
     cfg: &OptConfig,
+    precomputed_loops: Option<&LoopForest>,
     scratch: &mut RegAllocScratch,
     out: &mut FramePlan,
 ) {
@@ -1843,7 +2087,14 @@ pub fn plan_frame_into(
     // Use lifetime-based interval coloring when enabled (`cfg.sroa`) and the function
     // has blocks so non-overlapping temporaries (e.g. per-callsite `set` props / sret)
     // share stack space and dead SROA'd slots consume 0 bytes.
-    off = layout_stack_slots(func, off, cfg.sroa, scratch, &mut out.slot_offsets);
+    off = layout_stack_slots(
+        func,
+        off,
+        cfg.sroa,
+        precomputed_loops,
+        scratch,
+        &mut out.slot_offsets,
+    );
 
     let stack_size = (off + 15) & !15;
 
@@ -1874,6 +2125,7 @@ fn layout_stack_slots(
     func: &IrFunc,
     base_off: u32,
     enable_coloring: bool,
+    precomputed_loops: Option<&LoopForest>,
     scratch: &mut RegAllocScratch,
     slot_offsets: &mut Vec<u32>,
 ) -> u32 {
@@ -1946,9 +2198,15 @@ fn layout_stack_slots(
     scratch.slot_end.resize(nslots, 0);
     scratch.slot_escaping.clear();
     scratch.slot_escaping.resize(nslots, false);
-    if !scratch.loop_forest_valid || scratch.loop_forest.layout.len() != nblocks {
-        scratch.loop_forest.analyze(func);
-    }
+    let lf: &LoopForest = if let Some(lf) = precomputed_loops.filter(|lf| lf.layout.len() == nblocks) {
+        lf
+    } else {
+        if !scratch.loop_forest_valid || scratch.loop_forest.layout.len() != nblocks {
+            scratch.loop_forest.analyze(func);
+            scratch.loop_forest_valid = true;
+        }
+        &scratch.loop_forest
+    };
     scratch.block_start.clear();
     scratch.block_start.resize(nblocks, 0);
     scratch.block_end.clear();
@@ -1960,7 +2218,7 @@ fn layout_stack_slots(
     let slot_escaping = &mut scratch.slot_escaping;
     let block_start = &mut scratch.block_start;
     let block_end = &mut scratch.block_end;
-    let layout = &scratch.loop_forest.layout;
+    let layout = &lf.layout;
 
     let mut pos = 0u32;
     for li in 0..layout.len() {
@@ -2097,8 +2355,8 @@ fn layout_stack_slots(
     let total_pos = pos;
 
     // Extend slots live across loop headers using the exact loop forest (innermost-to-outermost).
-    if scratch.loop_forest.loops.len() > 1 {
-        for lp in scratch.loop_forest.loops[1..].iter().rev() {
+    if lf.loops.len() > 1 {
+        for lp in lf.loops[1..].iter().rev() {
             let hdr_p = block_start[lp.begin as usize];
             let back_p = block_end[(lp.end - 1) as usize];
             for s in 0..nslots {
@@ -2150,25 +2408,14 @@ fn layout_stack_slots(
         let s_lo = slot_start[s];
         let s_hi = slot_end[s];
 
-        // Expire slots that died strictly before `s` starts.
-        let mut ai = 0;
-        while ai < scratch.slot_active.len() {
-            if scratch.slot_active[ai].0 < s_lo {
-                scratch.slot_active.swap_remove(ai);
-            } else {
-                ai += 1;
-            }
-        }
-
-        scratch.slot_conflicts.clear();
-        for &(_, t_off, t_end) in &scratch.slot_active {
-            scratch.slot_conflicts.push((t_off, t_end));
-        }
-        scratch.slot_conflicts.sort_unstable_by_key(|&(o, _)| o);
+        // Expire slots that died strictly before `s` starts while keeping `slot_active` sorted by offset.
+        scratch.slot_active.retain(|&(e, _, _)| e >= s_lo);
 
         let mut cand = (base_off + al - 1) & !(al - 1);
-        for &(co, ce) in &scratch.slot_conflicts {
+        let mut ins = scratch.slot_active.len();
+        for (idx, &(_, co, ce)) in scratch.slot_active.iter().enumerate() {
             if cand + sz <= co {
+                ins = idx;
                 break;
             }
             if cand < ce {
@@ -2180,7 +2427,7 @@ fn layout_stack_slots(
         if end > max_off {
             max_off = end;
         }
-        scratch.slot_active.push((s_hi, cand, end));
+        scratch.slot_active.insert(ins, (s_hi, cand, end));
     }
 
     max_off
@@ -2206,6 +2453,11 @@ fn detect_shrink_wrap(
         return None;
     };
     if then_args.len != 0 || else_args.len != 0 || then_bb == else_bb {
+        return None;
+    }
+    if !matches!(func.blocks[then_bb.0 as usize].term, Term::Ret(_))
+        && !matches!(func.blocks[else_bb.0 as usize].term, Term::Ret(_))
+    {
         return None;
     }
     // Collect entry block parameters (live in ABI arg registers before prologue!).
@@ -2274,9 +2526,47 @@ fn detect_shrink_wrap(
         return None;
     }
 
-    let is_fast_ret = |bb: BlockId| -> Option<BlockId> {
+    // Both `then_bb` and `else_bb` must have predecessor count == 1 (computed in a single pass).
+    let mut then_preds = 0usize;
+    let mut else_preds = 0usize;
+    for b in &func.blocks {
+        match b.term {
+            Term::Br { target, .. } => {
+                if target == then_bb {
+                    then_preds += 1;
+                } else if target == else_bb {
+                    else_preds += 1;
+                }
+            }
+            Term::BrIf {
+                then_bb: tb,
+                else_bb: eb,
+                ..
+            } => {
+                if tb == then_bb {
+                    then_preds += 1;
+                } else if tb == else_bb {
+                    else_preds += 1;
+                }
+                if eb == then_bb {
+                    then_preds += 1;
+                } else if eb == else_bb {
+                    else_preds += 1;
+                }
+            }
+            _ => {}
+        }
+        if then_preds > 1 || else_preds > 1 {
+            return None;
+        }
+    }
+    if then_preds != 1 || else_preds != 1 {
+        return None;
+    }
+
+    let is_fast_ret = |bb: BlockId| -> bool {
         let cbi = bb.0 as usize;
-        if matches!(func.blocks[cbi].term, Term::Ret(_))
+        matches!(func.blocks[cbi].term, Term::Ret(_))
             && block_is_shrink_wrap_safe(
                 func,
                 target,
@@ -2287,29 +2577,19 @@ fn detect_shrink_wrap(
                 entry_fp_mask,
                 true,
             )
-            && count_predecessors(func, bb) == 1
-        {
-            Some(bb)
-        } else {
-            None
-        }
     };
 
-    if let Some(fast) = is_fast_ret(then_bb) {
-        if count_predecessors(func, else_bb) == 1 {
-            return Some(ShrinkWrapPlan {
-                fast_exit_bb: fast,
-                slow_entry_bb: else_bb,
-            });
-        }
+    if is_fast_ret(then_bb) {
+        return Some(ShrinkWrapPlan {
+            fast_exit_bb: then_bb,
+            slow_entry_bb: else_bb,
+        });
     }
-    if let Some(fast) = is_fast_ret(else_bb) {
-        if count_predecessors(func, then_bb) == 1 {
-            return Some(ShrinkWrapPlan {
-                fast_exit_bb: fast,
-                slow_entry_bb: then_bb,
-            });
-        }
+    if is_fast_ret(else_bb) {
+        return Some(ShrinkWrapPlan {
+            fast_exit_bb: else_bb,
+            slow_entry_bb: then_bb,
+        });
     }
     None
 }
@@ -2401,27 +2681,6 @@ fn block_is_shrink_wrap_safe(
     term_ok
 }
 
-fn count_predecessors(func: &IrFunc, target: BlockId) -> usize {
-    let mut count = 0;
-    for b in &func.blocks {
-        match b.term {
-            Term::Br { target: t, .. } if t == target => count += 1,
-            Term::BrIf {
-                then_bb, else_bb, ..
-            } => {
-                if then_bb == target {
-                    count += 1;
-                }
-                if else_bb == target {
-                    count += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    count
-}
-
 // ---------------------------------------------------------------------------
 // Cycle-Safe Parallel Copy Resolver (Shared by AArch64 & x86-64)
 // ---------------------------------------------------------------------------
@@ -2476,64 +2735,39 @@ pub fn resolve_parallel_copies(
         }
     }
 
-    if !use_heap {
-        if stack_len == 0 {
-            return;
-        }
-        if stack_len == 1 {
-            let (dst, src, ty) = stack_buf[0];
-            out.push(CopyMove { dst, src, ty });
-            return;
-        }
-        while stack_len > 0 {
-            let mut found = None;
-            for i in 0..stack_len {
-                let (d, _, dty) = stack_buf[i];
-                if !stack_buf[..stack_len]
-                    .iter()
-                    .any(|&(_, s, sty)| loc_conflicts(s, sty, d, dty))
-                {
-                    found = Some(i);
-                    break;
-                }
-            }
-            if let Some(idx) = found {
-                let (dst, src, ty) = stack_buf[idx];
-                stack_len -= 1;
-                stack_buf[idx] = stack_buf[stack_len];
-                out.push(CopyMove { dst, src, ty });
-            } else {
-                let (_, src, ty) = stack_buf[0];
-                let scratch = match TargetDesc::reg_class(ty) {
-                    Some(RegClass::Fp) => Loc::Reg(scratch_fp),
-                    _ => Loc::Reg(scratch_gp),
-                };
-                out.push(CopyMove {
-                    dst: scratch,
-                    src,
-                    ty,
-                });
-                for item in &mut stack_buf[..stack_len] {
-                    if loc_conflicts(item.1, item.2, src, ty) {
-                        item.1 = scratch;
-                    }
-                }
-            }
-        }
+    let (buf, mut len): (&mut [(Loc, Loc, IrType)], usize) = if use_heap {
+        let n = overflow.len();
+        (&mut overflow[..], n)
+    } else {
+        (&mut stack_buf[..stack_len], stack_len)
+    };
+    if len == 0 {
         return;
     }
-
-    let mut pending = overflow;
-    while !pending.is_empty() {
-        if let Some(idx) = pending.iter().position(|&(d, _, dty)| {
-            !pending
+    if len == 1 {
+        let (dst, src, ty) = buf[0];
+        out.push(CopyMove { dst, src, ty });
+        return;
+    }
+    while len > 0 {
+        let mut found = None;
+        for i in 0..len {
+            let (d, _, dty) = buf[i];
+            if !buf[..len]
                 .iter()
                 .any(|&(_, s, sty)| loc_conflicts(s, sty, d, dty))
-        }) {
-            let (dst, src, ty) = pending.swap_remove(idx);
+            {
+                found = Some(i);
+                break;
+            }
+        }
+        if let Some(idx) = found {
+            let (dst, src, ty) = buf[idx];
+            len -= 1;
+            buf[idx] = buf[len];
             out.push(CopyMove { dst, src, ty });
         } else {
-            let (_, src, ty) = pending[0];
+            let (_, src, ty) = buf[0];
             let scratch = match TargetDesc::reg_class(ty) {
                 Some(RegClass::Fp) => Loc::Reg(scratch_fp),
                 _ => Loc::Reg(scratch_gp),
@@ -2543,7 +2777,7 @@ pub fn resolve_parallel_copies(
                 src,
                 ty,
             });
-            for item in &mut pending {
+            for item in &mut buf[..len] {
                 if loc_conflicts(item.1, item.2, src, ty) {
                     item.1 = scratch;
                 }

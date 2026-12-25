@@ -85,14 +85,21 @@ pub extern "C" fn rt_vec_reserve(v: *mut NeoVec, elem_size: u64, new_cap: u64) {
             eprintln!("neoc runtime abort: Vec byte-size overflow");
             std::process::abort();
         };
-        let new_ptr = alloc_zeroed_checked(new_bytes, 16);
-        if !v.ptr.is_null() {
-            if v.len > 0 {
-                std::ptr::copy_nonoverlapping(v.ptr, new_ptr, v.len as usize * esz);
-            }
+        let new_layout = layout_checked(new_bytes, 16);
+        let new_ptr = if !v.ptr.is_null() {
             let old_layout = Layout::from_size_align_unchecked(v.cap as usize * esz, 16);
-            dealloc(v.ptr, old_layout);
-        }
+            let p = std::alloc::realloc(v.ptr, old_layout, new_layout.size());
+            if p.is_null() {
+                std::alloc::handle_alloc_error(new_layout);
+            }
+            p
+        } else {
+            let p = alloc(new_layout);
+            if p.is_null() {
+                std::alloc::handle_alloc_error(new_layout);
+            }
+            p
+        };
         v.ptr = new_ptr;
         v.cap = cap;
     }
@@ -258,10 +265,10 @@ pub extern "C" fn rt_vec_append(dst: *mut NeoVec, src: *const NeoVec, elem_size:
 }
 
 #[inline(always)]
-unsafe fn cmp_less(a: *const u8, b: *const u8, cmp: *const u8, k: u8) -> bool {
+unsafe fn cmp_less<const KIND: u8>(a: *const u8, b: *const u8, cmp: *const u8) -> bool {
     unsafe {
         use std::mem::transmute as tr;
-        match k {
+        match KIND {
             1 => tr::<_, extern "C" fn(u8, u8) -> u8>(cmp)(*a, *b) != 0,
             2 => tr::<_, extern "C" fn(u16, u16) -> u8>(cmp)(*(a as *const u16), *(b as *const u16)) != 0,
             3 => tr::<_, extern "C" fn(u32, u32) -> u8>(cmp)(*(a as *const u32), *(b as *const u32)) != 0,
@@ -273,14 +280,9 @@ unsafe fn cmp_less(a: *const u8, b: *const u8, cmp: *const u8, k: u8) -> bool {
     }
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_vec_sort_by(v: *mut NeoVec, elem_size: u64, cmp: *const u8, scalar_kind: u8) {
-    if v.is_null() || cmp.is_null() { return; }
+unsafe fn introsort_by<const KIND: u8>(base: *mut u8, len: usize, esz: usize, cmp: *const u8) {
     unsafe {
         use std::ptr::swap_nonoverlapping as swap;
-        let rv = &mut *v;
-        let (base, len, esz) = (rv.ptr, rv.len as usize, elem_size as usize);
-        if len <= 1 || esz == 0 || base.is_null() { return; }
         let mut stack = [(0usize, 0usize, 0u32); 64];
         let (mut sp, mut lo, mut hi) = (0usize, 0usize, len);
         let mut depth = 2 * (usize::BITS - len.leading_zeros());
@@ -290,7 +292,7 @@ pub extern "C" fn rt_vec_sort_by(v: *mut NeoVec, elem_size: u64, cmp: *const u8,
             if n <= 16 {
                 for i in (lo + 1)..hi {
                     let mut j = i;
-                    while j > lo && cmp_less(base.add(j * esz), base.add((j - 1) * esz), cmp, scalar_kind) {
+                    while j > lo && cmp_less::<KIND>(base.add(j * esz), base.add((j - 1) * esz), cmp) {
                         swap(base.add(j * esz), base.add((j - 1) * esz), esz);
                         j -= 1;
                     }
@@ -308,10 +310,10 @@ pub extern "C" fn rt_vec_sort_by(v: *mut NeoVec, elem_size: u64, cmp: *const u8,
                     let mut root = start;
                     while root * 2 + 1 < end {
                         let mut c = root * 2 + 1;
-                        if c + 1 < end && cmp_less(p.add(c * esz), p.add((c + 1) * esz), cmp, scalar_kind) {
+                        if c + 1 < end && cmp_less::<KIND>(p.add(c * esz), p.add((c + 1) * esz), cmp) {
                             c += 1;
                         }
-                        if !cmp_less(p.add(root * esz), p.add(c * esz), cmp, scalar_kind) {
+                        if !cmp_less::<KIND>(p.add(root * esz), p.add(c * esz), cmp) {
                             break;
                         }
                         swap(p.add(root * esz), p.add(c * esz), esz);
@@ -321,13 +323,13 @@ pub extern "C" fn rt_vec_sort_by(v: *mut NeoVec, elem_size: u64, cmp: *const u8,
             } else {
                 let (mid, last) = (lo + n / 2, hi - 1);
                 let (p_lo, p_mid, pivot) = (base.add(lo * esz), base.add(mid * esz), base.add(last * esz));
-                if cmp_less(p_mid, p_lo, cmp, scalar_kind) { swap(p_lo, p_mid, esz); }
-                if cmp_less(pivot, p_lo, cmp, scalar_kind) { swap(p_lo, pivot, esz); }
-                if cmp_less(p_mid, pivot, cmp, scalar_kind) { swap(p_mid, pivot, esz); }
+                if cmp_less::<KIND>(p_mid, p_lo, cmp) { swap(p_lo, p_mid, esz); }
+                if cmp_less::<KIND>(pivot, p_lo, cmp) { swap(p_lo, pivot, esz); }
+                if cmp_less::<KIND>(p_mid, pivot, cmp) { swap(p_mid, pivot, esz); }
                 let (mut i, mut j) = (lo, last);
                 loop {
-                    while i < j && cmp_less(base.add(i * esz), pivot, cmp, scalar_kind) { i += 1; }
-                    while i < j && cmp_less(pivot, base.add((j - 1) * esz), cmp, scalar_kind) { j -= 1; }
+                    while i < j && cmp_less::<KIND>(base.add(i * esz), pivot, cmp) { i += 1; }
+                    while i < j && cmp_less::<KIND>(pivot, base.add((j - 1) * esz), cmp) { j -= 1; }
                     if i + 1 >= j { break; }
                     j -= 1;
                     swap(base.add(i * esz), base.add(j * esz), esz);
@@ -347,6 +349,25 @@ pub extern "C" fn rt_vec_sort_by(v: *mut NeoVec, elem_size: u64, cmp: *const u8,
             if sp == 0 { break; }
             sp -= 1;
             (lo, hi, depth) = stack[sp];
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_vec_sort_by(v: *mut NeoVec, elem_size: u64, cmp: *const u8, scalar_kind: u8) {
+    if v.is_null() || cmp.is_null() { return; }
+    unsafe {
+        let rv = &mut *v;
+        let (base, len, esz) = (rv.ptr, rv.len as usize, elem_size as usize);
+        if len <= 1 || esz == 0 || base.is_null() { return; }
+        match scalar_kind {
+            1 => introsort_by::<1>(base, len, esz, cmp),
+            2 => introsort_by::<2>(base, len, esz, cmp),
+            3 => introsort_by::<3>(base, len, esz, cmp),
+            4 => introsort_by::<4>(base, len, esz, cmp),
+            5 => introsort_by::<5>(base, len, esz, cmp),
+            6 => introsort_by::<6>(base, len, esz, cmp),
+            _ => introsort_by::<0>(base, len, esz, cmp),
         }
     }
 }
@@ -376,7 +397,7 @@ pub extern "C" fn rt_vec_sort(v: *mut NeoVec, _elem_size: u64, prim_kind: u8) {
     }
 }
 
-unsafe fn permute_in_place(base: *mut u8, esz: usize, order: &mut [usize]) {
+unsafe fn permute_in_place<K>(base: *mut u8, esz: usize, pairs: &mut [(K, usize)]) {
     unsafe {
         use std::ptr::copy_nonoverlapping as copy;
         let mut stack_tmp = [0u8; 128];
@@ -387,15 +408,15 @@ unsafe fn permute_in_place(base: *mut u8, esz: usize, order: &mut [usize]) {
             heap_tmp.resize(esz, 0);
             heap_tmp.as_mut_ptr()
         };
-        for i in 0..order.len() {
-            if order[i] == i || order[i] == usize::MAX {
+        for i in 0..pairs.len() {
+            if pairs[i].1 == i || pairs[i].1 == usize::MAX {
                 continue;
             }
             copy(base.add(i * esz), tmp, esz);
             let mut cur = i;
             loop {
-                let next = order[cur];
-                order[cur] = usize::MAX;
+                let next = pairs[cur].1;
+                pairs[cur].1 = usize::MAX;
                 if next == i {
                     copy(tmp, base.add(cur * esz), esz);
                     break;
@@ -461,8 +482,7 @@ unsafe fn sort_by_ord_key<K: Ord>(
     unsafe {
         let mut pairs: Vec<(K, usize)> = collect_keys(base, len, esz, key_fn, elem_sk);
         pairs.sort_unstable_by(|a, b| a.0.cmp(&b.0));
-        let mut order: Vec<usize> = pairs.into_iter().map(|(_, idx)| idx).collect();
-        permute_in_place(base, esz, &mut order);
+        permute_in_place(base, esz, &mut pairs);
     }
 }
 
@@ -491,14 +511,12 @@ pub extern "C" fn rt_vec_sort_by_key(
             9 => {
                 let mut pairs: Vec<(f32, usize)> = collect_keys(base, len, esz, key_fn, elem_sk);
                 pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                let mut order: Vec<usize> = pairs.into_iter().map(|(_, idx)| idx).collect();
-                permute_in_place(base, esz, &mut order);
+                permute_in_place(base, esz, &mut pairs);
             }
             10 => {
                 let mut pairs: Vec<(f64, usize)> = collect_keys(base, len, esz, key_fn, elem_sk);
                 pairs.sort_unstable_by(|a, b| a.0.total_cmp(&b.0));
-                let mut order: Vec<usize> = pairs.into_iter().map(|(_, idx)| idx).collect();
-                permute_in_place(base, esz, &mut order);
+                permute_in_place(base, esz, &mut pairs);
             }
             _ => {}
         }
@@ -532,17 +550,41 @@ const CTRL_DELETED: u8 = 0x01;
 
 #[inline]
 fn map_hash_bytes(bytes: &[u8]) -> u64 {
-    // FNV-1a 64-bit followed by Murmur3 finalizer avalanche for strong H1/H2 separation.
-    let mut h: u64 = 0xcbf29ce484222325;
-    for &b in bytes {
-        h ^= b as u64;
-        h = h.wrapping_mul(0x100000001b3);
+    const K: u64 = 0x517c_c1b7_2722_0a95;
+    let mut rem = bytes.len();
+    let mut h: u64 = (rem as u64).wrapping_mul(K);
+    if rem == 0 {
+        return h;
+    }
+    let mut p = bytes.as_ptr();
+    unsafe {
+        while rem >= 8 {
+            let w = (p as *const u64).read_unaligned();
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            p = p.add(8);
+            rem -= 8;
+        }
+        if rem >= 4 {
+            let w = (p as *const u32).read_unaligned() as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            p = p.add(4);
+            rem -= 4;
+        }
+        if rem >= 2 {
+            let w = (p as *const u16).read_unaligned() as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+            p = p.add(2);
+            rem -= 2;
+        }
+        if rem >= 1 {
+            let w = *p as u64;
+            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
+        }
     }
     h ^= h >> 33;
-    h = h.wrapping_mul(0xff51afd7ed558ccd);
+    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
     h ^= h >> 33;
-    h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
-    h ^ (h >> 33)
+    h
 }
 
 #[inline]
@@ -582,6 +624,7 @@ struct NeoMapImpl {
     keys: Vec<u8>,               // used when !key_is_string (len * key_size)
     str_arena: Vec<u8>,          // used when key_is_string
     str_spans: Vec<(u32, u32)>,  // used when key_is_string (offset, len) per dense entry
+    str_dead_bytes: usize,       // dead bytes in str_arena from removed string keys
     // Dense SoA value storage (len * val_size):
     vals: Vec<u8>,
 }
@@ -646,14 +689,17 @@ impl NeoMapImpl {
         self.tombstones = 0;
     }
 
-    fn ensure_capacity_for_insert(&mut self) {
-        let cap = self.ctrl.len();
-        if cap == 0 {
-            self.rehash(16);
-        } else if (self.len + self.tombstones + 1) * 8 >= cap * 7 {
-            let target = if (self.len + 1) * 2 > cap { cap * 2 } else { cap };
-            self.rehash(target);
+    fn compact_str_arena(&mut self) {
+        let live_bytes = self.str_arena.len().saturating_sub(self.str_dead_bytes);
+        let mut new_arena = Vec::with_capacity(live_bytes);
+        for span in &mut self.str_spans {
+            let (off, len) = *span;
+            let new_off = new_arena.len() as u32;
+            new_arena.extend_from_slice(&self.str_arena[off as usize..off as usize + len as usize]);
+            *span = (new_off, len);
         }
+        self.str_arena = new_arena;
+        self.str_dead_bytes = 0;
     }
 }
 
@@ -683,6 +729,7 @@ pub extern "C" fn rt_map_new(key_size: u64, val_size: u64, flags: u64) -> *mut u
         keys: Vec::new(),
         str_arena: Vec::new(),
         str_spans: Vec::new(),
+        str_dead_bytes: 0,
         vals: Vec::new(),
     });
     Box::into_raw(m) as *mut u8
@@ -694,45 +741,70 @@ pub extern "C" fn rt_map_insert(map: *mut u8, key_ptr: *const u8, val_ptr: *cons
         let m = &mut *(map as *mut NeoMapImpl);
         let key = map_key_slice(key_ptr, m.key_size, m.key_is_string);
         let hash = map_hash_bytes(key);
-        if let Some(bucket) = m.find_bucket(key, hash) {
-            let dense = m.slots[bucket] as usize;
-            let voff = dense * m.val_size;
-            if m.val_is_string {
-                rt_vec_drop(m.vals.as_mut_ptr().add(voff) as *mut NeoVec, 1);
-            }
-            std::ptr::copy_nonoverlapping(val_ptr, m.vals.as_mut_ptr().add(voff), m.val_size);
-            return;
+        let tag = map_h2(hash);
+        if m.ctrl.is_empty() {
+            m.rehash(16);
         }
-        m.ensure_capacity_for_insert();
         let cap = m.ctrl.len();
         let mask = cap - 1;
-        let tag = map_h2(hash);
         let mut idx = (hash as usize) & mask;
         let mut step = 1usize;
+        let mut insert_idx = usize::MAX;
         loop {
             let c = m.ctrl[idx];
-            if c == CTRL_EMPTY || c == CTRL_DELETED {
-                if c == CTRL_DELETED {
-                    m.tombstones -= 1;
+            if c == CTRL_EMPTY {
+                if insert_idx == usize::MAX {
+                    insert_idx = idx;
                 }
-                let dense = m.len;
-                if m.key_is_string {
-                    let off = m.str_arena.len() as u32;
-                    m.str_arena.extend_from_slice(key);
-                    m.str_spans.push((off, key.len() as u32));
-                } else {
-                    m.keys.extend_from_slice(key);
+                break;
+            }
+            if c == CTRL_DELETED {
+                if insert_idx == usize::MAX {
+                    insert_idx = idx;
                 }
-                let vbytes = std::slice::from_raw_parts(val_ptr, m.val_size);
-                m.vals.extend_from_slice(vbytes);
-                m.ctrl[idx] = tag;
-                m.slots[idx] = dense as u32;
-                m.len += 1;
-                return;
+            } else if c == tag {
+                let dense = m.slots[idx] as usize;
+                if m.dense_key_bytes(dense) == key {
+                    let voff = dense * m.val_size;
+                    if m.val_is_string {
+                        rt_vec_drop(m.vals.as_mut_ptr().add(voff) as *mut NeoVec, 1);
+                    }
+                    std::ptr::copy_nonoverlapping(val_ptr, m.vals.as_mut_ptr().add(voff), m.val_size);
+                    return;
+                }
             }
             idx = (idx + step) & mask;
             step += 1;
         }
+
+        if m.ctrl[insert_idx] == CTRL_EMPTY && (m.len + m.tombstones + 1) * 8 >= cap * 7 {
+            let target = if (m.len + 1) * 2 > cap { cap * 2 } else { cap };
+            m.rehash(target);
+            let new_mask = m.ctrl.len() - 1;
+            let mut nidx = (hash as usize) & new_mask;
+            let mut nstep = 1usize;
+            while m.ctrl[nidx] != CTRL_EMPTY {
+                nidx = (nidx + nstep) & new_mask;
+                nstep += 1;
+            }
+            insert_idx = nidx;
+        } else if m.ctrl[insert_idx] == CTRL_DELETED {
+            m.tombstones -= 1;
+        }
+
+        let dense = m.len;
+        if m.key_is_string {
+            let off = m.str_arena.len() as u32;
+            m.str_arena.extend_from_slice(key);
+            m.str_spans.push((off, key.len() as u32));
+        } else {
+            m.keys.extend_from_slice(key);
+        }
+        let vbytes = std::slice::from_raw_parts(val_ptr, m.val_size);
+        m.vals.extend_from_slice(vbytes);
+        m.ctrl[insert_idx] = tag;
+        m.slots[insert_idx] = dense as u32;
+        m.len += 1;
     }
 }
 
@@ -781,6 +853,11 @@ pub extern "C" fn rt_map_remove(map: *mut u8, key_ptr: *const u8) -> u8 {
         };
         let dense = m.slots[bucket] as usize;
         let last = m.len - 1;
+        let removed_str_len = if m.key_is_string {
+            m.str_spans[dense].1 as usize
+        } else {
+            0
+        };
         m.ctrl[bucket] = CTRL_DELETED;
         m.tombstones += 1;
 
@@ -819,6 +896,12 @@ pub extern "C" fn rt_map_remove(map: *mut u8, key_ptr: *const u8) -> u8 {
             m.str_spans.pop();
             if m.len == 0 {
                 m.str_arena.clear();
+                m.str_dead_bytes = 0;
+            } else {
+                m.str_dead_bytes += removed_str_len;
+                if m.str_dead_bytes > m.str_arena.len() / 2 && m.str_arena.len() > 4096 {
+                    m.compact_str_arena();
+                }
             }
         } else {
             m.keys.truncate(m.len * m.key_size);
@@ -868,6 +951,7 @@ pub extern "C" fn rt_map_clone(map: *const u8) -> *mut u8 {
             keys: src.keys.clone(),
             str_arena: src.str_arena.clone(),
             str_spans: src.str_spans.clone(),
+            str_dead_bytes: src.str_dead_bytes,
             vals,
         });
         Box::into_raw(cloned) as *mut u8
@@ -896,7 +980,7 @@ struct NeoRegion {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_region_new(cap_bytes: u64) -> *mut u8 {
     let cap = (cap_bytes as usize).max(4096);
-    let buf = unsafe { alloc_zeroed_checked(cap, 64) };
+    let buf = unsafe { alloc_checked(cap, 64) };
     Box::into_raw(Box::new(NeoRegion {
         buf,
         cap,
@@ -992,6 +1076,8 @@ const _: () = assert!(std::mem::size_of::<NeoTableHeader>() == TABLE_COL_PTRS_OF
 pub struct NeoTableCold {
     pub free_head: u32,
     pub dirty_end: u32,
+    pub slab_ptr: *mut u8,
+    pub slab_bytes: usize,
     pub slots: Vec<TableSlot>,
     pub dense_to_slot: Vec<u32>,
     pub col_elem_sizes: Vec<u32>,
@@ -1061,6 +1147,8 @@ pub extern "C" fn rt_table_new(
     let cold = Box::into_raw(Box::new(NeoTableCold {
         free_head: u32::MAX,
         dirty_end: 0,
+        slab_ptr: std::ptr::null_mut(),
+        slab_bytes: 0,
         slots: Vec::new(),
         dense_to_slot: Vec::new(),
         col_elem_sizes: elem_sizes.to_vec(),
@@ -1099,7 +1187,8 @@ pub extern "C" fn rt_table_clone(src_tbl: *const u8) -> *mut u8 {
                 let esz = cold.col_elem_sizes[c] as usize;
                 std::ptr::copy_nonoverlapping(s_ptrs[c], d_ptrs[c], s.count as usize * esz);
             }
-            (*(dst as *mut NeoTableHeader)).count = s.count;
+            let d_hdr = &mut *(dst as *mut NeoTableHeader);
+            d_hdr.count = s.count;
         }
         dst
     }
@@ -1131,35 +1220,79 @@ pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
             }
             (t.count, t.capacity, t.num_cols, t.cold)
         };
-        let cold = &*cold_ptr;
+        let cold = &mut *cold_ptr;
         let col_ptrs = table_col_ptrs_mut(tbl, num_cols);
         let new_cap = pad_capacity(needed.max(capacity.saturating_mul(2)));
         let mask = TABLE_COL_ALIGN - 1;
-        for c in 0..num_cols as usize {
-            let esz = cold.col_elem_sizes[c] as usize;
-            let Some(raw_bytes) = (new_cap as usize).checked_mul(esz) else {
-                eprintln!("neoc runtime abort: Table column byte-size overflow");
-                std::process::abort();
-            };
-            let Some(padded) = raw_bytes.checked_add(mask) else {
-                eprintln!("neoc runtime abort: Table column padding overflow");
-                std::process::abort();
-            };
-            let new_bytes = (padded & !mask).max(TABLE_COL_ALIGN);
-            let new_ptr = alloc_zeroed_checked(new_bytes, TABLE_COL_ALIGN);
-            if !col_ptrs[c].is_null() {
-                if count > 0 {
-                    std::ptr::copy_nonoverlapping(col_ptrs[c], new_ptr, count as usize * esz);
-                }
-                let old_bytes = ((capacity as usize * esz) + mask) & !mask;
-                let old_layout =
-                    Layout::from_size_align_unchecked(old_bytes.max(TABLE_COL_ALIGN), TABLE_COL_ALIGN);
-                dealloc(col_ptrs[c], old_layout);
+        let ncols = num_cols as usize;
+
+        if ncols > 0 {
+            let mut total_bytes: usize = 0;
+            for c in 0..ncols {
+                let esz = cold.col_elem_sizes[c] as usize;
+                let Some(raw_bytes) = (new_cap as usize).checked_mul(esz) else {
+                    eprintln!("neoc runtime abort: Table column byte-size overflow");
+                    std::process::abort();
+                };
+                let Some(padded) = raw_bytes.checked_add(mask) else {
+                    eprintln!("neoc runtime abort: Table column padding overflow");
+                    std::process::abort();
+                };
+                let raw_col = (padded & !mask).max(TABLE_COL_ALIGN);
+                // Add 1 cache line of stagger on 1 KB+ multiples to avoid L1d set & 4 KB aliasing across columns.
+                let col_bytes = if (raw_col & 1023) == 0 {
+                    raw_col + TABLE_COL_ALIGN
+                } else {
+                    raw_col
+                };
+                let Some(next_total) = total_bytes.checked_add(col_bytes) else {
+                    eprintln!("neoc runtime abort: Table slab byte-size overflow");
+                    std::process::abort();
+                };
+                total_bytes = next_total;
             }
-            col_ptrs[c] = new_ptr;
+
+            let new_slab = if count == 0 {
+                alloc_zeroed_checked(total_bytes, TABLE_COL_ALIGN)
+            } else {
+                alloc_checked(total_bytes, TABLE_COL_ALIGN)
+            };
+            let tail_rows = (new_cap - count) as usize;
+            let mut offset: usize = 0;
+            for c in 0..ncols {
+                let esz = cold.col_elem_sizes[c] as usize;
+                let raw_col = (((new_cap as usize * esz) + mask) & !mask).max(TABLE_COL_ALIGN);
+                let col_bytes = if (raw_col & 1023) == 0 {
+                    raw_col + TABLE_COL_ALIGN
+                } else {
+                    raw_col
+                };
+                let new_ptr = new_slab.add(offset);
+                if count > 0 {
+                    if !col_ptrs[c].is_null() {
+                        std::ptr::copy_nonoverlapping(col_ptrs[c], new_ptr, count as usize * esz);
+                    }
+                    if tail_rows > 0 {
+                        std::ptr::write_bytes(
+                            new_ptr.add(count as usize * esz),
+                            0,
+                            tail_rows * esz,
+                        );
+                    }
+                }
+                col_ptrs[c] = new_ptr;
+                offset += col_bytes;
+            }
+            if !cold.slab_ptr.is_null() && cold.slab_bytes > 0 {
+                let old_layout = Layout::from_size_align_unchecked(cold.slab_bytes, TABLE_COL_ALIGN);
+                dealloc(cold.slab_ptr, old_layout);
+            }
+            cold.slab_ptr = new_slab;
+            cold.slab_bytes = total_bytes;
         }
+
         (*(tbl as *mut NeoTableHeader)).capacity = new_cap;
-        (*cold_ptr).dirty_end = 0;
+        cold.dirty_end = 0;
     }
 }
 
@@ -1269,51 +1402,11 @@ pub extern "C" fn rt_table_resolve_handle(tbl: *mut u8, handle: u64) -> i64 {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_table_destroy_handle(tbl: *mut u8, handle: u64) -> u8 {
-    unsafe {
-        let (count, num_cols, cold_ptr) = {
-            let t = &*(tbl as *const NeoTableHeader);
-            (t.count, t.num_cols, t.cold)
-        };
-        let cold = &mut *cold_ptr;
-        let slot_idx = (handle & 0xFFFF_FFFF) as u32;
-        let generation = (handle >> 32) as u32;
-        let Some(slot) = cold.slots.get(slot_idx as usize) else {
-            return 0;
-        };
-        if slot.generation != generation || slot.dense_idx >= count {
-            return 0;
-        }
-        let dead_dense = slot.dense_idx as usize;
-        let last_dense = (count - 1) as usize;
-        let col_ptrs = table_col_ptrs(tbl, num_cols);
-
-        if dead_dense != last_dense {
-            // Swap-and-pop every column.
-            for c in 0..num_cols as usize {
-                let esz = cold.col_elem_sizes[c] as usize;
-                let dst = col_ptrs[c].add(dead_dense * esz);
-                let src = col_ptrs[c].add(last_dense * esz);
-                std::ptr::copy_nonoverlapping(src, dst, esz);
-                std::ptr::write_bytes(src, 0, esz);
-            }
-            let moved_slot = cold.dense_to_slot[last_dense];
-            cold.dense_to_slot[dead_dense] = moved_slot;
-            if (moved_slot as usize) < cold.slots.len() {
-                cold.slots[moved_slot as usize].dense_idx = dead_dense as u32;
-            }
-        } else {
-            for c in 0..num_cols as usize {
-                let esz = cold.col_elem_sizes[c] as usize;
-                std::ptr::write_bytes(col_ptrs[c].add(last_dense * esz), 0, esz);
-            }
-        }
-        let hdr = &mut *(tbl as *mut NeoTableHeader);
-        hdr.count -= 1;
-        cold.slots[slot_idx as usize].generation = generation.wrapping_add(1);
-        cold.slots[slot_idx as usize].dense_idx = cold.free_head;
-        cold.free_head = slot_idx;
-        1
+    let dense = rt_table_resolve_handle(tbl, handle);
+    if dense < 0 {
+        return 0;
     }
+    rt_table_swap_remove(tbl, dense as u64)
 }
 
 #[unsafe(no_mangle)]
@@ -1340,14 +1433,12 @@ pub extern "C" fn rt_table_swap_remove(tbl: *mut u8, dense_idx: u64) -> u8 {
                 std::ptr::copy_nonoverlapping(src, dst, esz);
                 std::ptr::write_bytes(src, 0, esz);
             }
-            if last_dense < cold.dense_to_slot.len() {
-                let moved_slot = cold.dense_to_slot[last_dense];
-                if dead_dense < cold.dense_to_slot.len() {
-                    cold.dense_to_slot[dead_dense] = moved_slot;
-                }
-                if (moved_slot as usize) < cold.slots.len() {
-                    cold.slots[moved_slot as usize].dense_idx = dead_dense as u32;
-                }
+            let moved_slot = cold.dense_to_slot.get(last_dense).copied().unwrap_or(u32::MAX);
+            if dead_dense < cold.dense_to_slot.len() {
+                cold.dense_to_slot[dead_dense] = moved_slot;
+            }
+            if (moved_slot as usize) < cold.slots.len() {
+                cold.slots[moved_slot as usize].dense_idx = dead_dense as u32;
             }
         } else {
             for c in 0..num_cols as usize {
@@ -1424,24 +1515,14 @@ pub extern "C" fn rt_table_drop(tbl: *mut u8) {
         return;
     }
     unsafe {
-        let (capacity, num_cols, cold_ptr) = {
+        let (num_cols, cold_ptr) = {
             let t = &*(tbl as *const NeoTableHeader);
-            (t.capacity, t.num_cols, t.cold)
+            (t.num_cols, t.cold)
         };
         let cold = Box::from_raw(cold_ptr);
-        if capacity > 0 {
-            let col_ptrs = table_col_ptrs(tbl, num_cols);
-            for c in 0..num_cols as usize {
-                if !col_ptrs[c].is_null() {
-                    let esz = cold.col_elem_sizes[c] as usize;
-                    let mask = TABLE_COL_ALIGN - 1;
-                    let bytes = ((capacity as usize * esz) + mask) & !mask;
-                    let layout =
-                        Layout::from_size_align(bytes.max(TABLE_COL_ALIGN), TABLE_COL_ALIGN)
-                            .unwrap();
-                    dealloc(col_ptrs[c], layout);
-                }
-            }
+        if !cold.slab_ptr.is_null() && cold.slab_bytes > 0 {
+            let layout = Layout::from_size_align_unchecked(cold.slab_bytes, TABLE_COL_ALIGN);
+            dealloc(cold.slab_ptr, layout);
         }
         drop(cold);
         let hdr_layout = table_header_layout(num_cols);
@@ -1485,9 +1566,37 @@ fn decode_store_ordering(ord: u8) -> Ordering {
 struct NeoAtomic32 {
     val: AtomicU32,
     refcount: AtomicU32,
+}
+
+const ATOMIC_PARK_BUCKETS: usize = 64;
+
+struct ParkWaiter {
+    key: usize,
+    thread: std::thread::Thread,
+    notified: *const AtomicBool,
+}
+// SAFETY: `notified` points to a stack-local `AtomicBool` in `rt_atomic_wait_32`, which
+// only returns after either observing `notified == true` (set under `slot.queue` lock after
+// removal) or acquiring `slot.queue` and removing its own entry.
+unsafe impl Send for ParkWaiter {}
+
+#[repr(align(64))]
+struct AtomicParkSlot {
     waiters: AtomicU32,
-    wait_lock: Mutex<()>,
-    wait_cvar: Condvar,
+    queue: Mutex<Vec<ParkWaiter>>,
+}
+
+static ATOMIC_PARK_TABLE: [AtomicParkSlot; ATOMIC_PARK_BUCKETS] = [const {
+    AtomicParkSlot {
+        waiters: AtomicU32::new(0),
+        queue: Mutex::new(Vec::new()),
+    }
+}; ATOMIC_PARK_BUCKETS];
+
+#[inline]
+fn atomic_park_slot(ptr: *const u8) -> &'static AtomicParkSlot {
+    let h = (ptr as usize >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as usize);
+    &ATOMIC_PARK_TABLE[(h >> (usize::BITS - 6)) & (ATOMIC_PARK_BUCKETS - 1)]
 }
 
 struct NeoAtomic64 {
@@ -1500,9 +1609,6 @@ pub extern "C" fn rt_atomic_new_32(init: u32) -> *mut u8 {
     let cell = Box::new(NeoAtomic32 {
         val: AtomicU32::new(init),
         refcount: AtomicU32::new(1),
-        waiters: AtomicU32::new(0),
-        wait_lock: Mutex::new(()),
-        wait_cvar: Condvar::new(),
     });
     Box::into_raw(cell) as *mut u8
 }
@@ -1752,41 +1858,127 @@ pub extern "C" fn rt_atomic_cas_64(
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_atomic_wait_32(ptr: *mut u8, expected: u32) {
+    if ptr.is_null() {
+        return;
+    }
     unsafe {
         let cell = &*(ptr as *const NeoAtomic32);
         if cell.val.load(Ordering::Acquire) != expected {
             return;
         }
-        let mut g = cell.wait_lock.lock().unwrap();
-        cell.waiters.fetch_add(1, Ordering::SeqCst);
-        while cell.val.load(Ordering::Acquire) == expected {
-            g = cell.wait_cvar.wait(g).unwrap();
+        let slot = atomic_park_slot(ptr);
+        let key = ptr as usize;
+        let cur = std::thread::current();
+        loop {
+            let notified = AtomicBool::new(false);
+            let flag_ptr: *const AtomicBool = &notified;
+            {
+                let mut q = slot.queue.lock().unwrap();
+                slot.waiters.fetch_add(1, Ordering::Relaxed);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if cell.val.load(Ordering::Acquire) != expected {
+                    slot.waiters.fetch_sub(1, Ordering::Relaxed);
+                    return;
+                }
+                q.push(ParkWaiter {
+                    key,
+                    thread: cur.clone(),
+                    notified: flag_ptr,
+                });
+            }
+            std::thread::park();
+            if !notified.load(Ordering::Acquire) {
+                let mut q = slot.queue.lock().unwrap();
+                if !notified.load(Ordering::Acquire) {
+                    let mut i = 0;
+                    while i < q.len() {
+                        if q[i].notified == flag_ptr {
+                            q.swap_remove(i);
+                            slot.waiters.fetch_sub(1, Ordering::Relaxed);
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            if cell.val.load(Ordering::Acquire) != expected {
+                return;
+            }
         }
-        cell.waiters.fetch_sub(1, Ordering::Relaxed);
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_atomic_notify_one_32(ptr: *mut u8) {
-    unsafe {
-        let cell = &*(ptr as *const NeoAtomic32);
-        if cell.waiters.load(Ordering::SeqCst) == 0 {
-            return;
+    if ptr.is_null() {
+        return;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let slot = atomic_park_slot(ptr);
+    if slot.waiters.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let key = ptr as usize;
+    let mut wake: Option<std::thread::Thread> = None;
+    {
+        let mut q = slot.queue.lock().unwrap();
+        let mut i = 0;
+        while i < q.len() {
+            if q[i].key == key {
+                let w = q.remove(i);
+                slot.waiters.fetch_sub(1, Ordering::Relaxed);
+                unsafe { (*w.notified).store(true, Ordering::Release) };
+                wake = Some(w.thread);
+                break;
+            }
+            i += 1;
         }
-        let _g = cell.wait_lock.lock().unwrap();
-        cell.wait_cvar.notify_one();
+    }
+    if let Some(t) = wake {
+        t.unpark();
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_atomic_notify_all_32(ptr: *mut u8) {
-    unsafe {
-        let cell = &*(ptr as *const NeoAtomic32);
-        if cell.waiters.load(Ordering::SeqCst) == 0 {
-            return;
+    if ptr.is_null() {
+        return;
+    }
+    std::sync::atomic::fence(Ordering::SeqCst);
+    let slot = atomic_park_slot(ptr);
+    if slot.waiters.load(Ordering::Relaxed) == 0 {
+        return;
+    }
+    let key = ptr as usize;
+    let mut batch: [Option<std::thread::Thread>; 8] = [const { None }; 8];
+    let mut n = 0usize;
+    let mut overflow: Vec<std::thread::Thread> = Vec::new();
+    {
+        let mut q = slot.queue.lock().unwrap();
+        let mut i = 0;
+        while i < q.len() {
+            if q[i].key == key {
+                let w = q.swap_remove(i);
+                slot.waiters.fetch_sub(1, Ordering::Relaxed);
+                unsafe { (*w.notified).store(true, Ordering::Release) };
+                if n < batch.len() {
+                    batch[n] = Some(w.thread);
+                    n += 1;
+                } else {
+                    overflow.push(w.thread);
+                }
+            } else {
+                i += 1;
+            }
         }
-        let _g = cell.wait_lock.lock().unwrap();
-        cell.wait_cvar.notify_all();
+    }
+    for slot_t in &mut batch[..n] {
+        if let Some(t) = slot_t.take() {
+            t.unpark();
+        }
+    }
+    for t in overflow {
+        t.unpark();
     }
 }
 
@@ -2352,25 +2544,36 @@ pub extern "C" fn rt_trap_overflow() -> ! {
 use std::cell::{Cell, RefCell};
 
 thread_local! {
+    static FMT_CAPTURE_DEPTH: Cell<u32> = const { Cell::new(0) };
     static FMT_CAPTURE_STACK: RefCell<Vec<String>> = const { RefCell::new(Vec::new()) };
     static TEST_JMP_BUF: Cell<*mut u8> = const { Cell::new(std::ptr::null_mut()) };
     static TEST_FAILURE_MSG: RefCell<Option<String>> = const { RefCell::new(None) };
 }
 
 fn emit_print(args: std::fmt::Arguments<'_>) {
-    let captured = FMT_CAPTURE_STACK.with(|st| {
-        let mut st = st.borrow_mut();
-        if let Some(top) = st.last_mut() {
+    if FMT_CAPTURE_DEPTH.get() == 0 {
+        print!("{args}");
+        return;
+    }
+    FMT_CAPTURE_STACK.with(|st| {
+        if let Some(top) = st.borrow_mut().last_mut() {
             use std::fmt::Write;
             let _ = top.write_fmt(args);
-            true
         } else {
-            false
+            print!("{args}");
         }
     });
-    if !captured {
-        print!("{args}");
+}
+
+fn fmt_capture_pop() -> String {
+    let d = FMT_CAPTURE_DEPTH.get();
+    if d == 0 {
+        return String::new();
     }
+    FMT_CAPTURE_DEPTH.set(d - 1);
+    FMT_CAPTURE_STACK
+        .with(|st| st.borrow_mut().pop())
+        .unwrap_or_default()
 }
 
 #[unsafe(no_mangle)]
@@ -2440,41 +2643,11 @@ pub extern "C" fn rt_str_cmp_ci(a_ptr: *const u8, a_len: u64, b_ptr: *const u8, 
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_str_hash(ptr: *const u8, len: u64) -> u64 {
-    const K: u64 = 0x517c_c1b7_2722_0a95;
-    let mut h: u64 = len.wrapping_mul(K);
     if len == 0 || ptr.is_null() {
-        return h;
+        return len.wrapping_mul(0x517c_c1b7_2722_0a95);
     }
-    let mut p = ptr;
-    let mut rem = len as usize;
-    unsafe {
-        while rem >= 8 {
-            let w = (p as *const u64).read_unaligned();
-            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-            p = p.add(8);
-            rem -= 8;
-        }
-        if rem >= 4 {
-            let w = (p as *const u32).read_unaligned() as u64;
-            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-            p = p.add(4);
-            rem -= 4;
-        }
-        if rem >= 2 {
-            let w = (p as *const u16).read_unaligned() as u64;
-            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-            p = p.add(2);
-            rem -= 2;
-        }
-        if rem >= 1 {
-            let w = *p as u64;
-            h = (h.rotate_left(5) ^ w).wrapping_mul(K);
-        }
-    }
-    h ^= h >> 33;
-    h = h.wrapping_mul(0xff51_afd7_ed55_8ccd);
-    h ^= h >> 33;
-    h
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    map_hash_bytes(bytes)
 }
 
 #[unsafe(no_mangle)]
@@ -2589,13 +2762,12 @@ pub extern "C" fn rt_string_from_utf8(bytes: *const NeoVec) -> u8 {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_fmt_begin() {
     FMT_CAPTURE_STACK.with(|st| st.borrow_mut().push(String::new()));
+    FMT_CAPTURE_DEPTH.set(FMT_CAPTURE_DEPTH.get() + 1);
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_fmt_end_string(out: *mut NeoVec) {
-    let buf = FMT_CAPTURE_STACK
-        .with(|st| st.borrow_mut().pop())
-        .unwrap_or_default();
+    let buf = fmt_capture_pop();
     rt_vec_new(out);
     if !buf.is_empty() {
         rt_string_push_str(out, buf.as_ptr(), buf.len() as u64);
@@ -2604,9 +2776,7 @@ pub extern "C" fn rt_fmt_end_string(out: *mut NeoVec) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_fmt_end_push(dst: *mut NeoVec) {
-    let buf = FMT_CAPTURE_STACK
-        .with(|st| st.borrow_mut().pop())
-        .unwrap_or_default();
+    let buf = fmt_capture_pop();
     if !buf.is_empty() {
         rt_string_push_str(dst, buf.as_ptr(), buf.len() as u64);
     }
@@ -2620,9 +2790,7 @@ pub struct NeoStrSlice {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_fmt_end_region(reg: *mut u8, out: *mut NeoStrSlice) {
-    let buf = FMT_CAPTURE_STACK
-        .with(|st| st.borrow_mut().pop())
-        .unwrap_or_default();
+    let buf = fmt_capture_pop();
     let len = buf.len() as u64;
     let dst_ptr = if len > 0 {
         unsafe {
@@ -2655,6 +2823,7 @@ unsafe extern "C" {
 struct TestJmpBuf([u64; 64]);
 
 fn fail_active_test_or_panic(msg: String) -> ! {
+    FMT_CAPTURE_DEPTH.set(0);
     FMT_CAPTURE_STACK.with(|st| st.borrow_mut().clear());
     #[cfg(any(unix, windows))]
     {
@@ -2676,6 +2845,7 @@ fn fail_active_test_or_panic(msg: String) -> ! {
 /// checks the tag byte (`0 = Ok`, `1 = Err`).
 pub fn run_jit_test_catching(fn_ptr: usize, result_size: Option<usize>) -> Result<(), String> {
     TEST_FAILURE_MSG.with(|f| *f.borrow_mut() = None);
+    FMT_CAPTURE_DEPTH.set(0);
     FMT_CAPTURE_STACK.with(|st| st.borrow_mut().clear());
 
     let mut jmp_buf = TestJmpBuf([0u64; 64]);
@@ -2715,6 +2885,7 @@ pub fn run_jit_test_catching(fn_ptr: usize, result_size: Option<usize>) -> Resul
     }
 
     TEST_JMP_BUF.with(|c| c.set(prev_jmp));
+    FMT_CAPTURE_DEPTH.set(0);
     FMT_CAPTURE_STACK.with(|st| st.borrow_mut().clear());
 
     if let Some(msg) = TEST_FAILURE_MSG.with(|f| f.borrow_mut().take()) {
@@ -2729,7 +2900,7 @@ pub fn run_jit_test_catching(fn_ptr: usize, result_size: Option<usize>) -> Resul
 }
 
 fn take_assert_msg() -> String {
-    FMT_CAPTURE_STACK.with(|st| st.borrow_mut().pop()).unwrap_or_default()
+    fmt_capture_pop()
 }
 
 struct MetaReader<'a>(&'a [u8]);
@@ -3111,15 +3282,24 @@ pub extern "C" fn rt_assert_fail_cmp(
 // 7. Work-Stealing ThreadPool & Structured/Background Concurrency (`spec/08`)
 // ---------------------------------------------------------------------------
 
-type WorkJob = Box<dyn FnOnce() + Send + 'static>;
+#[derive(Clone, Copy)]
+pub struct WorkItem {
+    pub func: fn(*mut u8, usize),
+    pub ctx: *mut u8,
+    pub arg: usize,
+}
+
+unsafe impl Send for WorkItem {}
 
 /// Lightweight multi-core work-stealing thread pool with per-worker deques,
 /// global injection queue, and zero-busy-wait Condvar parking.
 pub struct ThreadPool {
     workers: usize,
-    queues: Vec<Mutex<VecDeque<WorkJob>>>,
-    global: Mutex<VecDeque<WorkJob>>,
+    queues: Vec<Mutex<VecDeque<WorkItem>>>,
+    global: Mutex<VecDeque<WorkItem>>,
     pending: AtomicUsize,
+    parked: AtomicUsize,
+    help_cursor: AtomicUsize,
     park_lock: Mutex<()>,
     park_cvar: Condvar,
 }
@@ -3139,15 +3319,25 @@ impl ThreadPool {
     }
 
     pub fn spawn_replacement_worker() {
-        let idx = EXTRA_POOL_WORKERS.fetch_add(1, Ordering::AcqRel);
-        if idx >= 8 {
-            EXTRA_POOL_WORKERS.fetch_sub(1, Ordering::AcqRel);
-            return;
+        let mut cur = EXTRA_POOL_WORKERS.load(Ordering::Relaxed);
+        loop {
+            if cur >= 8 {
+                return;
+            }
+            match EXTRA_POOL_WORKERS.compare_exchange_weak(
+                cur,
+                cur + 1,
+                Ordering::AcqRel,
+                Ordering::Relaxed,
+            ) {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
         }
         let pool = Arc::clone(Self::global());
-        let wid = idx % pool.workers;
+        let wid = cur % pool.workers;
         let _ = std::thread::Builder::new()
-            .name(format!("neort-worker-ext-{idx}"))
+            .name(format!("neort-worker-ext-{cur}"))
             .spawn(move || pool.worker_loop(wid));
     }
 
@@ -3161,6 +3351,8 @@ impl ThreadPool {
             queues,
             global: Mutex::new(VecDeque::new()),
             pending: AtomicUsize::new(0),
+            parked: AtomicUsize::new(0),
+            help_cursor: AtomicUsize::new(0),
             park_lock: Mutex::new(()),
             park_cvar: Condvar::new(),
         });
@@ -3177,36 +3369,61 @@ impl ThreadPool {
         self.workers
     }
 
-    pub fn submit<F: FnOnce() + Send + 'static>(&self, job: F) {
-        self.global.lock().unwrap().push_back(Box::new(job));
+    pub fn submit(&self, item: WorkItem) {
         self.pending.fetch_add(1, Ordering::Release);
-        let _g = self.park_lock.lock().unwrap();
-        self.park_cvar.notify_one();
+        self.global.lock().unwrap().push_back(item);
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.parked.load(Ordering::SeqCst) > 0 {
+            let _g = self.park_lock.lock().unwrap();
+            self.park_cvar.notify_one();
+        }
     }
 
-    pub fn submit_batch(&self, jobs: Vec<WorkJob>) {
-        if jobs.is_empty() {
+    pub fn submit_batch(&self, items: &[WorkItem]) {
+        if items.is_empty() {
             return;
         }
-        let count = jobs.len();
-        {
-            let mut g = self.global.lock().unwrap();
-            for (i, job) in jobs.into_iter().enumerate() {
+        let count = items.len();
+        self.pending.fetch_add(count, Ordering::Release);
+        let start = self.help_cursor.fetch_add(1, Ordering::Relaxed);
+        if count <= 64 {
+            let mut spill_mask: u64 = 0;
+            for (i, &item) in items.iter().enumerate() {
                 if i < self.workers {
-                    if let Ok(mut lq) = self.queues[i].try_lock() {
-                        lq.push_back(job);
+                    let wid = (start + i) % self.workers;
+                    if let Ok(mut lq) = self.queues[wid].try_lock() {
+                        lq.push_back(item);
                         continue;
                     }
                 }
-                g.push_back(job);
+                spill_mask |= 1u64 << i;
+            }
+            if spill_mask != 0 {
+                let mut g = self.global.lock().unwrap();
+                for (i, &item) in items.iter().enumerate() {
+                    if (spill_mask & (1u64 << i)) != 0 {
+                        g.push_back(item);
+                    }
+                }
+            }
+        } else {
+            let mut g = self.global.lock().unwrap();
+            for &item in items {
+                g.push_back(item);
             }
         }
-        self.pending.fetch_add(count, Ordering::Release);
-        let _g = self.park_lock.lock().unwrap();
-        self.park_cvar.notify_all();
+        std::sync::atomic::fence(Ordering::SeqCst);
+        if self.parked.load(Ordering::SeqCst) > 0 {
+            let _g = self.park_lock.lock().unwrap();
+            if count == 1 {
+                self.park_cvar.notify_one();
+            } else {
+                self.park_cvar.notify_all();
+            }
+        }
     }
 
-    fn try_pop_for(&self, wid: usize) -> Option<WorkJob> {
+    fn try_pop_for(&self, wid: usize) -> Option<WorkItem> {
         // 1. Try own local deque (LIFO for cache locality).
         if let Ok(mut q) = self.queues[wid].try_lock() {
             if let Some(job) = q.pop_back() {
@@ -3240,8 +3457,9 @@ impl ThreadPool {
         if self.pending.load(Ordering::Acquire) == 0 {
             return false;
         }
-        if let Some(job) = self.try_pop_for(0) {
-            job();
+        let start = self.help_cursor.fetch_add(1, Ordering::Relaxed) % self.workers;
+        if let Some(job) = self.try_pop_for(start) {
+            (job.func)(job.ctx, job.arg);
             true
         } else {
             false
@@ -3251,15 +3469,55 @@ impl ThreadPool {
     fn worker_loop(&self, wid: usize) {
         loop {
             if let Some(job) = self.try_pop_for(wid) {
-                job();
+                (job.func)(job.ctx, job.arg);
+                continue;
+            }
+            // Brief spin before parking avoids kernel wakeups on back-to-back `par loop`s.
+            let mut found = None;
+            for _ in 0..256 {
+                std::hint::spin_loop();
+                if self.pending.load(Ordering::Acquire) > 0 {
+                    if let Some(job) = self.try_pop_for(wid) {
+                        found = Some(job);
+                        break;
+                    }
+                }
+            }
+            if let Some(job) = found {
+                (job.func)(job.ctx, job.arg);
                 continue;
             }
             let guard = self.park_lock.lock().unwrap();
+            self.parked.fetch_add(1, Ordering::SeqCst);
+            std::sync::atomic::fence(Ordering::SeqCst);
             if self.pending.load(Ordering::Acquire) == 0 {
-                drop(self.park_cvar.wait(guard).unwrap());
+                let _g = self.park_cvar.wait(guard).unwrap();
             }
+            self.parked.fetch_sub(1, Ordering::Relaxed);
         }
     }
+}
+
+struct ParForState {
+    thunk: extern "C" fn(i64, i64, i64, *mut u8),
+    env_ptr: *mut u8,
+    count: i64,
+    step: i64,
+    max_c: i64,
+    done: AtomicUsize,
+}
+
+fn par_for_worker(ctx: *mut u8, chunk_idx: usize) {
+    let st = unsafe { &*(ctx as *const ParForState) };
+    let ci = chunk_idx as i64;
+    let start = ci * st.step;
+    let end = if ci + 1 >= st.max_c {
+        st.count
+    } else {
+        (start + st.step).min(st.count)
+    };
+    (st.thunk)(ci, start, end, st.env_ptr);
+    st.done.fetch_add(1, Ordering::Release);
 }
 
 /// Executes `[0, count)` across the work-stealing thread pool in contiguous chunks
@@ -3288,52 +3546,69 @@ pub extern "C" fn rt_par_for(
         return 1;
     }
 
-    let desired = (workers * 2).min(max_c).min((count + min_grain - 1) / min_grain).max(1);
-    let raw_step = (count + desired - 1) / desired;
+    let desired = (workers * 2)
+        .min(max_c)
+        .min((count - 1) / min_grain + 1)
+        .max(1);
+    let raw_step = (count - 1) / desired + 1;
     // Round step up to `align` so SIMD chunks start on exact lane boundaries.
-    let step = ((raw_step + align - 1) / align) * align;
+    let step = ((raw_step - 1) / align + 1) * align;
 
-    let mut ranges: Vec<(i64, i64, i64)> = Vec::with_capacity(desired as usize);
-    let mut s = 0i64;
-    let mut cidx = 0i64;
-    while s < count {
-        let e = if cidx + 1 >= max_c {
-            count
-        } else {
-            (s + step).min(count)
-        };
-        ranges.push((cidx, s, e));
-        s = e;
-        cidx += 1;
-    }
-
-    let num_chunks = ranges.len();
+    let num_chunks = (((count - 1) / step + 1).min(max_c)) as usize;
     if num_chunks <= 1 {
         thunk(0, 0, count, env_ptr);
         return 1;
     }
 
-    let env_addr = env_ptr as usize;
-    let remaining = Arc::new(AtomicUsize::new(num_chunks - 1));
-    let mut jobs: Vec<WorkJob> = Vec::with_capacity(num_chunks - 1);
-    for &(ci, start, end) in &ranges[1..] {
-        let rem = Arc::clone(&remaining);
-        jobs.push(Box::new(move || {
-            thunk(ci, start, end, env_addr as *mut u8);
-            rem.fetch_sub(1, Ordering::Release);
-        }));
+    let state = ParForState {
+        thunk,
+        env_ptr,
+        count,
+        step,
+        max_c,
+        done: AtomicUsize::new(0),
+    };
+    let remote = num_chunks - 1;
+    let ctx = &state as *const ParForState as *mut u8;
+    let mut items = [WorkItem {
+        func: par_for_worker,
+        ctx,
+        arg: 0,
+    }; 64];
+    for i in 0..remote {
+        items[i].arg = i + 1;
     }
-    pool.submit_batch(jobs);
+    pool.submit_batch(&items[..remote]);
 
     // Calling thread executes chunk 0 immediately, then helps steal remaining work.
-    let (c0, s0, e0) = ranges[0];
-    thunk(c0, s0, e0, env_ptr);
-    while remaining.load(Ordering::Acquire) > 0 {
-        if !pool.help_one() {
+    let e0 = if 1 >= max_c { count } else { step.min(count) };
+    thunk(0, 0, e0, env_ptr);
+    let mut spins = 0u32;
+    while state.done.load(Ordering::Acquire) < remote {
+        if pool.help_one() {
+            spins = 0;
+        } else if spins < 128 {
+            spins += 1;
+            std::hint::spin_loop();
+        } else {
+            spins = 0;
             std::thread::yield_now();
         }
     }
     num_chunks as i64
+}
+
+struct ParallelRunState {
+    env_ptr: *mut u8,
+    thunks_ptr: *const extern "C" fn(*mut u8),
+    done: AtomicUsize,
+}
+
+fn parallel_run_worker(ctx: *mut u8, branch_idx: usize) {
+    let st = unsafe { &*(ctx as *const ParallelRunState) };
+    let f = unsafe { *st.thunks_ptr.add(branch_idx) };
+    f(st.env_ptr);
+    st.done.fetch_add(1, Ordering::Release);
 }
 
 /// Executes `num_branches` independent thunks `thunks[0..num_branches]` concurrently
@@ -3347,44 +3622,82 @@ pub extern "C" fn rt_parallel_run(
     if num_branches <= 0 || thunks_ptr.is_null() {
         return;
     }
-    let thunks = unsafe { std::slice::from_raw_parts(thunks_ptr, num_branches as usize) };
-    if thunks.len() == 1 {
-        thunks[0](env_ptr);
+    let n = num_branches as usize;
+    if n == 1 {
+        let f = unsafe { *thunks_ptr };
+        f(env_ptr);
         return;
     }
     let pool = ThreadPool::global();
-    let env_addr = env_ptr as usize;
-    let remaining = Arc::new(AtomicUsize::new(thunks.len() - 1));
-    let mut jobs: Vec<WorkJob> = Vec::with_capacity(thunks.len() - 1);
-    for &f in &thunks[1..] {
-        let rem = Arc::clone(&remaining);
-        jobs.push(Box::new(move || {
-            f(env_addr as *mut u8);
-            rem.fetch_sub(1, Ordering::Release);
-        }));
+    let state = ParallelRunState {
+        env_ptr,
+        thunks_ptr,
+        done: AtomicUsize::new(0),
+    };
+    let remote = n - 1;
+    let ctx = &state as *const ParallelRunState as *mut u8;
+    if remote <= 64 {
+        let mut items = [WorkItem {
+            func: parallel_run_worker,
+            ctx,
+            arg: 0,
+        }; 64];
+        for i in 0..remote {
+            items[i].arg = i + 1;
+        }
+        pool.submit_batch(&items[..remote]);
+    } else {
+        let mut items = Vec::with_capacity(remote);
+        for i in 0..remote {
+            items.push(WorkItem {
+                func: parallel_run_worker,
+                ctx,
+                arg: i + 1,
+            });
+        }
+        pool.submit_batch(&items);
     }
-    pool.submit_batch(jobs);
 
-    thunks[0](env_ptr);
-    while remaining.load(Ordering::Acquire) > 0 {
+    let f0 = unsafe { *thunks_ptr };
+    f0(env_ptr);
+    while state.done.load(Ordering::Acquire) < remote {
         if !pool.help_one() {
             std::thread::yield_now();
         }
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum TaskStatus {
-    Running,
-    Completed,
-    Taken,
-}
+const TASK_RUNNING: u8 = 0;
+const TASK_COMPLETED: u8 = 1;
+const TASK_TAKEN: u8 = 2;
 
 struct NeoTask {
-    status: Mutex<TaskStatus>,
-    cvar: Condvar,
+    status: AtomicU8,
     cancelled: AtomicBool,
-    result: Mutex<Vec<u8>>,
+    wait_lock: Mutex<()>,
+    cvar: Condvar,
+    result: std::cell::UnsafeCell<Vec<u8>>,
+}
+
+unsafe impl Sync for NeoTask {}
+
+struct TaskWork {
+    task: Arc<NeoTask>,
+    thunk: extern "C" fn(*mut u8, *mut u8),
+    env_copy: Vec<u8>,
+}
+
+fn task_worker(ctx: *mut u8, _arg: usize) {
+    let mut work = unsafe { Box::from_raw(ctx as *mut TaskWork) };
+    if !work.task.cancelled.load(Ordering::Acquire) {
+        let out_ptr = unsafe { (*work.task.result.get()).as_mut_ptr() };
+        let prev = CURRENT_TASK_CANCEL.replace(&work.task.cancelled as *const AtomicBool);
+        (work.thunk)(work.env_copy.as_mut_ptr(), out_ptr);
+        CURRENT_TASK_CANCEL.set(prev);
+    }
+    work.task.status.store(TASK_COMPLETED, Ordering::Release);
+    let _g = work.task.wait_lock.lock().unwrap();
+    work.task.cvar.notify_all();
 }
 
 thread_local! {
@@ -3400,30 +3713,28 @@ pub extern "C" fn rt_task_spawn(
     env_size: u64,
     ret_size: u64,
 ) -> *mut u8 {
-    let mut env_copy = if env_size > 0 && !env_ptr.is_null() {
+    let env_copy = if env_size > 0 && !env_ptr.is_null() {
         unsafe { std::slice::from_raw_parts(env_ptr, env_size as usize).to_vec() }
     } else {
         Vec::new()
     };
     let rsize = (ret_size as usize).max(8);
     let task = Arc::new(NeoTask {
-        status: Mutex::new(TaskStatus::Running),
-        cvar: Condvar::new(),
+        status: AtomicU8::new(TASK_RUNNING),
         cancelled: AtomicBool::new(false),
-        result: Mutex::new(vec![0u8; rsize]),
+        wait_lock: Mutex::new(()),
+        cvar: Condvar::new(),
+        result: std::cell::UnsafeCell::new(vec![0u8; rsize]),
     });
-    let worker_task = Arc::clone(&task);
-    ThreadPool::global().submit(move || {
-        if !worker_task.cancelled.load(Ordering::Acquire) {
-            let mut out = vec![0u8; rsize];
-            let prev = CURRENT_TASK_CANCEL.replace(&worker_task.cancelled as *const AtomicBool);
-            thunk(env_copy.as_mut_ptr(), out.as_mut_ptr());
-            CURRENT_TASK_CANCEL.set(prev);
-            *worker_task.result.lock().unwrap() = out;
-        }
-        let mut st = worker_task.status.lock().unwrap();
-        *st = TaskStatus::Completed;
-        worker_task.cvar.notify_all();
+    let work = Box::into_raw(Box::new(TaskWork {
+        task: Arc::clone(&task),
+        thunk,
+        env_copy,
+    }));
+    ThreadPool::global().submit(WorkItem {
+        func: task_worker,
+        ctx: work as *mut u8,
+        arg: 0,
     });
     Arc::into_raw(task) as *mut u8
 }
@@ -3436,26 +3747,27 @@ pub extern "C" fn rt_task_join(task_ptr: *mut u8, out_ptr: *mut u8, ret_size: u6
         return;
     }
     let task = unsafe { Arc::from_raw(task_ptr as *const NeoTask) };
-    let mut st = task.status.lock().unwrap();
-    while *st == TaskStatus::Running {
-        // Help drain pool while waiting if possible to avoid pool starvation.
-        drop(st);
+    while task.status.load(Ordering::Acquire) == TASK_RUNNING {
         if !ThreadPool::global().help_one() {
-            st = task.status.lock().unwrap();
-            if *st == TaskStatus::Running {
-                st = task.cvar.wait(st).unwrap();
+            let guard = task.wait_lock.lock().unwrap();
+            if task.status.load(Ordering::Acquire) == TASK_RUNNING {
+                drop(task.cvar.wait(guard).unwrap());
             }
-        } else {
-            st = task.status.lock().unwrap();
         }
     }
-    if ret_size > 0 && !out_ptr.is_null() && *st != TaskStatus::Taken {
-        let res = task.result.lock().unwrap();
-        unsafe {
-            std::ptr::copy_nonoverlapping(res.as_ptr(), out_ptr, ret_size as usize);
+    if task
+        .status
+        .compare_exchange(TASK_COMPLETED, TASK_TAKEN, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
+        if ret_size > 0 && !out_ptr.is_null() {
+            unsafe {
+                let res = &*task.result.get();
+                let n = (ret_size as usize).min(res.len());
+                std::ptr::copy_nonoverlapping(res.as_ptr(), out_ptr, n);
+            }
         }
     }
-    *st = TaskStatus::Taken;
 }
 
 /// Non-blocking poll of `Task[T]`. Returns `1` and copies `ret_size` bytes into `out_ptr`
@@ -3466,15 +3778,18 @@ pub extern "C" fn rt_task_try_take(task_ptr: *mut u8, out_ptr: *mut u8, ret_size
         return 0;
     }
     let task = unsafe { &*(task_ptr as *const NeoTask) };
-    let mut st = task.status.lock().unwrap();
-    if *st == TaskStatus::Completed {
+    if task
+        .status
+        .compare_exchange(TASK_COMPLETED, TASK_TAKEN, Ordering::AcqRel, Ordering::Acquire)
+        .is_ok()
+    {
         if ret_size > 0 && !out_ptr.is_null() {
-            let res = task.result.lock().unwrap();
             unsafe {
-                std::ptr::copy_nonoverlapping(res.as_ptr(), out_ptr, ret_size as usize);
+                let res = &*task.result.get();
+                let n = (ret_size as usize).min(res.len());
+                std::ptr::copy_nonoverlapping(res.as_ptr(), out_ptr, n);
             }
         }
-        *st = TaskStatus::Taken;
         1
     } else {
         0
@@ -3521,7 +3836,9 @@ pub extern "C" fn rt_task_join_all(tasks_vec: *mut NeoVec, out_vec: *mut NeoVec,
         }
         let task_ptrs = ptr as *const *mut u8;
         let out_data = if has_out {
-            unsafe { (*out_vec).ptr }
+            let p = unsafe { (*out_vec).ptr };
+            unsafe { std::ptr::write_bytes(p, 0, len * elem_size as usize) };
+            p
         } else {
             std::ptr::null_mut()
         };

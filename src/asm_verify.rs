@@ -8,9 +8,11 @@
 use crate::ast::{AsmTarget, AstArena, BinOp, ExprId, ExprKind, IdRange, StmtId, StmtKind};
 use crate::sema::{ConstVal, FnSig, LocalId, ProgramIndex, ResolvedCall, ResolvedField, TypeKind, TypedBody};
 use crate::span::{DiagBag, SymInterner};
-use rustc_hash::FxHashMap;
 
 /// 1-to-1 target-scoped hardware instructions callable inside `asm <target>.<name>`.
+/// Variants MUST remain grouped by target (`Arm64`/`Neon`, `X86`/`Sse`, `Avx2`) because
+/// `is_allowed_on` relies on contiguous `u8` discriminant ranges.
+#[repr(u8)]
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
 pub enum AsmIntrinsic {
     // --- AArch64 Scalar (`arm64.*`) ---
@@ -287,132 +289,13 @@ impl AsmIntrinsic {
     }
 
     pub const fn is_allowed_on(self, target: AsmTarget) -> bool {
-        match self {
-            Self::Arm64LdrU8
-            | Self::Arm64LdrU32
-            | Self::Arm64LdrF32
-            | Self::Arm64LdrU64
-            | Self::Arm64StrU8
-            | Self::Arm64StrU32
-            | Self::Arm64StrF32
-            | Self::Arm64StrU64
-            | Self::Arm64FabsF32
-            | Self::Arm64FsqrtF32
-            | Self::Arm64FmaddF32
-            | Self::Arm64FmaxnmF32
-            | Self::Arm64FminnmF32
-            | Self::Arm64CselU32
-            | Self::Arm64CselI32
-            | Self::Arm64CselF32
-            | Self::NeonLd1U8
-            | Self::NeonLd1U32
-            | Self::NeonLd1F32
-            | Self::NeonSt1U8
-            | Self::NeonSt1U32
-            | Self::NeonSt1F32
-            | Self::NeonStnpU32
-            | Self::NeonLd4U8
-            | Self::NeonSt4U8
-            | Self::NeonDupU8
-            | Self::NeonDupU16
-            | Self::NeonDupU32
-            | Self::NeonDupF32
-            | Self::NeonConstF32x4
-            | Self::NeonLaneF32
-            | Self::NeonLaneU32
-            | Self::NeonAddU32
-            | Self::NeonSubU32
-            | Self::NeonMulU32
-            | Self::NeonAndU32
-            | Self::NeonOrU32
-            | Self::NeonXorU32
-            | Self::NeonShrU32Imm
-            | Self::NeonShlU32Imm
-            | Self::NeonCmeqU8
-            | Self::NeonTblU8
-            | Self::NeonUmlalLoU8
-            | Self::NeonUmlalHiU8
-            | Self::NeonShrnLoU16
-            | Self::NeonShrnHiU16
-            | Self::NeonFaddF32
-            | Self::NeonFsubF32
-            | Self::NeonFmulF32
-            | Self::NeonFdivF32
-            | Self::NeonFabsF32
-            | Self::NeonFsqrtF32
-            | Self::NeonFmaxnmF32
-            | Self::NeonFminnmF32
-            | Self::NeonFmlaF32
-            | Self::NeonFcvtzsI32
-            | Self::NeonFcvtzuU32
-            | Self::NeonScvtfF32 => matches!(target, AsmTarget::Arm64),
-
-            Self::X86LdrU8
-            | Self::X86LdrU32
-            | Self::X86LdrF32
-            | Self::X86LdrU64
-            | Self::X86StrU8
-            | Self::X86StrU32
-            | Self::X86StrF32
-            | Self::X86StrU64
-            | Self::X86Sfence
-            | Self::SseMovdquLoadU8
-            | Self::SseMovdquLoadU32
-            | Self::SseMovdquLoadF32
-            | Self::SseMovdquStoreU8
-            | Self::SseMovdquStoreU32
-            | Self::SseMovdquStoreF32
-            | Self::SseMovntdqStoreU32
-            | Self::SseSet1U8
-            | Self::SseSet1U32
-            | Self::SseSet1F32
-            | Self::SsePaddd
-            | Self::SsePsubd
-            | Self::SsePmulld
-            | Self::SsePand
-            | Self::SsePor
-            | Self::SsePxor
-            | Self::SsePsrldImm
-            | Self::SsePslldImm
-            | Self::SsePcmpeqb
-            | Self::SsePmovmskb
-            | Self::SsePshufb
-            | Self::SseAddps
-            | Self::SseSubps
-            | Self::SseMulps
-            | Self::SseMinps
-            | Self::SseMaxps
-            | Self::SseSqrtps
-            | Self::SseCvttps2dq => matches!(target, AsmTarget::X64 | AsmTarget::Avx2),
-
-            Self::Avx2VmovdquLoadU8
-            | Self::Avx2VmovdquLoadU32
-            | Self::Avx2VmovdquLoadF32
-            | Self::Avx2VmovdquStoreU8
-            | Self::Avx2VmovdquStoreU32
-            | Self::Avx2VmovdquStoreF32
-            | Self::Avx2VmovntdqStoreU32
-            | Self::Avx2Vpbroadcastb
-            | Self::Avx2Vpbroadcastd
-            | Self::Avx2Vbroadcastss
-            | Self::Avx2Vpaddd
-            | Self::Avx2Vpsubd
-            | Self::Avx2Vpmulld
-            | Self::Avx2Vpand
-            | Self::Avx2Vpor
-            | Self::Avx2Vpxor
-            | Self::Avx2VpsrldImm
-            | Self::Avx2VpslldImm
-            | Self::Avx2Vpcmpeqb
-            | Self::Avx2Vpmovmskb
-            | Self::Avx2Vaddps
-            | Self::Avx2Vsubps
-            | Self::Avx2Vmulps
-            | Self::Avx2Vminps
-            | Self::Avx2Vmaxps
-            | Self::Avx2Vsqrtps
-            | Self::Avx2Vfmadd231ps
-            | Self::Avx2Vcvttps2dq => matches!(target, AsmTarget::Avx2),
+        let d = self as u8;
+        if d <= Self::NeonScvtfF32 as u8 {
+            matches!(target, AsmTarget::Arm64)
+        } else if d <= Self::SseCvttps2dq as u8 {
+            matches!(target, AsmTarget::X64 | AsmTarget::Avx2)
+        } else {
+            matches!(target, AsmTarget::Avx2)
         }
     }
 
@@ -465,6 +348,45 @@ struct CursorState {
     advanced: bool,
 }
 
+#[derive(Clone, Debug, Default)]
+struct CursorEnv(Vec<(LocalId, CursorState)>);
+
+impl CursorEnv {
+    fn new() -> Self {
+        Self(Vec::new())
+    }
+
+    fn insert(&mut self, id: LocalId, state: CursorState) {
+        if let Some(cs) = self.get_mut(id) {
+            *cs = state;
+            return;
+        }
+        self.0.push((id, state));
+    }
+
+    #[inline]
+    fn get(&self, id: LocalId) -> Option<CursorState> {
+        for &(k, v) in &self.0 {
+            if k == id {
+                return Some(v);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn get_mut(&mut self, id: LocalId) -> Option<&mut CursorState> {
+        for (k, v) in &mut self.0 {
+            if *k == id {
+                return Some(v);
+            }
+        }
+        None
+    }
+}
+
+type GuardList = Vec<(LocalId, u64)>;
+
 struct AsmVerifier<'a, I: SymInterner> {
     interner: &'a I,
     ast: &'a AstArena,
@@ -484,7 +406,7 @@ pub fn verify_asm_body<I: SymInterner>(
     _sig: &FnSig,
     diags: &mut DiagBag,
 ) {
-    let mut env: FxHashMap<LocalId, CursorState> = FxHashMap::default();
+    let mut env = CursorEnv::new();
     // Pre-register any cursor locals (their initial remaining guarantee is 0 until refined).
     for (i, loc) in typed.locals.iter().enumerate() {
         if let TypeKind::Cursor { elem, is_mut } = typed.type_meta(index, loc.ty).kind {
@@ -516,6 +438,7 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
         }
         match self.ast.expr(eid).kind {
             ExprKind::Int(v) => Some(v as i64),
+            ExprKind::IntWide(idx) => i64::try_from(self.ast.wide_ints[idx as usize]).ok(),
             ExprKind::Unary(crate::ast::UnOp::Neg, inner) => {
                 self.const_int(inner).map(|n| -n)
             }
@@ -529,7 +452,7 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
 
     /// Extracts `(cursor_local, min_n)` from guard expressions like
     /// `cur.remaining >= N`, `cur.remaining > N`, or `N <= cur.remaining`.
-    fn extract_cursor_guards(&self, cond: ExprId, out: &mut Vec<(LocalId, u64)>) {
+    fn extract_cursor_guards(&self, cond: ExprId, out: &mut GuardList) {
         match self.ast.expr(cond).kind {
             ExprKind::Binary(BinOp::And, lhs, rhs) => {
                 self.extract_cursor_guards(lhs, out);
@@ -570,14 +493,14 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
         None
     }
 
-    fn verify_stmts(&mut self, stmts: IdRange, env: &mut FxHashMap<LocalId, CursorState>) {
+    fn verify_stmts(&mut self, stmts: IdRange, env: &mut CursorEnv) {
         let sids = &self.ast.stmt_ids[stmts.as_usize()];
         for &sid in sids {
             self.verify_stmt(sid, env);
         }
     }
 
-    fn verify_stmt(&mut self, sid: StmtId, env: &mut FxHashMap<LocalId, CursorState>) {
+    fn verify_stmt(&mut self, sid: StmtId, env: &mut CursorEnv) {
         let st = self.ast.stmt(sid);
         match st.kind {
             StmtKind::VarDecl { init, .. } => {
@@ -604,11 +527,11 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
             }
             StmtKind::LoopCond { cond, body } => {
                 self.verify_expr(cond, env);
-                let mut guards = Vec::new();
+                let mut guards = GuardList::new();
                 self.extract_cursor_guards(cond, &mut guards);
                 let mut body_env = env.clone();
                 for &(cid, min_n) in &guards {
-                    if let Some(cs) = body_env.get_mut(&cid) {
+                    if let Some(cs) = body_env.get_mut(cid) {
                         cs.min_remaining = min_n;
                         cs.advanced = false;
                     }
@@ -616,7 +539,7 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                 self.verify_stmts(body, &mut body_env);
                 // Require strict forward progress on guarded cursors so loops cannot spin forever.
                 for &(cid, _) in &guards {
-                    if let Some(cs) = body_env.get(&cid)
+                    if let Some(cs) = body_env.get(cid)
                         && !cs.advanced
                     {
                         let cname = self
@@ -633,19 +556,21 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                 }
                 // After loop exits, reset guarded cursors to 0 (conservative).
                 for &(cid, _) in &guards {
-                    if let Some(cs) = env.get_mut(&cid) {
+                    if let Some(cs) = env.get_mut(cid) {
                         cs.min_remaining = 0;
                     }
                 }
             }
-            StmtKind::LoopFor { iter, body, .. } => {
-                self.verify_expr(iter, env);
+            StmtKind::LoopFor(fl_idx) => {
+                let fl = self.ast.for_loops[fl_idx as usize];
+                self.verify_expr(fl.iter, env);
                 let mut body_env = env.clone();
-                self.verify_stmts(body, &mut body_env);
-                for (cid, cs) in env.iter_mut() {
-                    cs.min_remaining = body_env
-                        .get(cid)
-                        .map_or(0, |s| s.min_remaining.min(cs.min_remaining));
+                self.verify_stmts(fl.body, &mut body_env);
+                for (i, entry) in env.0.iter_mut().enumerate() {
+                    entry.1.min_remaining = entry
+                        .1
+                        .min_remaining
+                        .min(body_env.0[i].1.min_remaining);
                 }
             }
             StmtKind::LoopInfinite { body } | StmtKind::Unsafe { body } => {
@@ -657,7 +582,7 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
         }
     }
 
-    fn verify_expr(&mut self, eid: ExprId, env: &mut FxHashMap<LocalId, CursorState>) {
+    fn verify_expr(&mut self, eid: ExprId, env: &mut CursorEnv) {
         let e = self.ast.expr(eid);
         match e.kind {
             ExprKind::If {
@@ -667,11 +592,11 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                 ..
             } => {
                 self.verify_expr(cond, env);
-                let mut guards = Vec::new();
+                let mut guards = GuardList::new();
                 self.extract_cursor_guards(cond, &mut guards);
                 let mut then_env = env.clone();
                 for &(cid, min_n) in &guards {
-                    if let Some(cs) = then_env.get_mut(&cid) {
+                    if let Some(cs) = then_env.get_mut(cid) {
                         cs.min_remaining = cs.min_remaining.max(min_n);
                     }
                 }
@@ -682,12 +607,11 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                     self.verify_stmts(else_stmts, &mut else_env);
                 }
                 // Conservative join after `if`: minimum guaranteed remaining across branches.
-                for (cid, cs) in env.iter_mut() {
-                    let t_rem = then_env.get(cid).map_or(0, |s| s.min_remaining);
-                    let e_rem = else_env.get(cid).map_or(0, |s| s.min_remaining);
-                    cs.min_remaining = t_rem.min(e_rem);
-                    cs.advanced |= then_env.get(cid).is_some_and(|s| s.advanced)
-                        && else_env.get(cid).is_some_and(|s| s.advanced);
+                for (i, entry) in env.0.iter_mut().enumerate() {
+                    let t = then_env.0[i].1;
+                    let el = else_env.0[i].1;
+                    entry.1.min_remaining = t.min_remaining.min(el.min_remaining);
+                    entry.1.advanced |= t.advanced && el.advanced;
                 }
             }
             ExprKind::Call { callee, args, .. } => {
@@ -728,7 +652,7 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                             return;
                         }
                         let k = k as u64;
-                        if let Some(cs) = env.get_mut(&cid) {
+                        if let Some(cs) = env.get_mut(cid) {
                             if k > cs.min_remaining {
                                 self.diags.error(
                                     e.span,
@@ -775,7 +699,7 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                                 );
                                 return;
                             }
-                            if let Some(&cs) = env.get(&cid) {
+                            if let Some(cs) = env.get(cid) {
                                 if is_store && !cs.is_mut {
                                     self.diags.error(
                                         e.span,
