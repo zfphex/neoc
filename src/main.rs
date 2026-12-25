@@ -236,6 +236,9 @@ fn main() {
                     cfg_dir = Some(dir.to_path_buf());
                     break;
                 }
+                if dir.join(".git").exists() || dir.join(".hg").exists() || dir.join(".svn").exists() {
+                    break;
+                }
                 cur = dir.parent();
             }
         }
@@ -265,14 +268,36 @@ fn main() {
                 } else {
                     v
                 };
+                let check_cfg_rel = |val: &str, key: &str| {
+                    let p = Path::new(val);
+                    if p.is_absolute()
+                        || p.components().any(|c| {
+                            matches!(
+                                c,
+                                std::path::Component::ParentDir
+                                    | std::path::Component::Prefix(_)
+                                    | std::path::Component::RootDir
+                            )
+                        })
+                    {
+                        eprintln!(
+                            "error: neo.cfg:{}: `{key}` path `{val}` must be relative without `..`",
+                            line_idx + 1
+                        );
+                        process::exit(1);
+                    }
+                };
                 match k {
                     "entry" => {
+                        check_cfg_rel(v, "entry");
                         file_path = Some(dir.join(v).to_string_lossy().into_owned());
                     }
                     "load" => {
+                        check_cfg_rel(v, "load");
                         cfg_loads.push(resolve_load_lib(dir.join(v)));
                     }
                     "out" => {
+                        check_cfg_rel(v, "out");
                         if out_path.is_none() {
                             out_path = Some(dir.join(v).to_string_lossy().into_owned());
                         }
@@ -347,6 +372,7 @@ fn main() {
                         }
                     }
                     "runtime-lib" => {
+                        check_cfg_rel(v, "runtime-lib");
                         if runtime_lib_override.is_none() {
                             runtime_lib_override = Some(dir.join(v).to_string_lossy().into_owned());
                         }
@@ -384,6 +410,10 @@ fn main() {
 
     if matches!(cmd, "run" | "test" | "bench") {
         opts.require_externs = true;
+        if !load_libs.is_empty() && opts.profile == CompileProfile::Sandbox {
+            eprintln!("error: `--load` / `neo.cfg` `load` is forbidden under `--profile=sandbox`");
+            process::exit(1);
+        }
         for dll in &load_libs {
             if let Err(e) = neort::load_dynamic_library(dll) {
                 eprintln!("error: {e}");

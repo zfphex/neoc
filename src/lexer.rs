@@ -1222,10 +1222,22 @@ pub fn parse_string_escape(bytes: &[u8], i: usize) -> StringEscape {
                 }
             }
         }
-        other => StringEscape::Unknown {
-            len: 2,
-            byte: other,
-        },
+        other => {
+            let ch_len = if other < 0x80 {
+                1
+            } else if other < 0xE0 {
+                2
+            } else if other < 0xF0 {
+                3
+            } else {
+                4
+            }
+            .min(bytes.len() - (i + 1));
+            StringEscape::Unknown {
+                len: 1 + ch_len,
+                byte: other,
+            }
+        }
     }
 }
 
@@ -1457,7 +1469,11 @@ fn prev_line_is_attr(bytes: &[u8], pos: usize) -> bool {
             line_start -= 1;
         }
         let line = &bytes[line_start..line_end];
-        if line.is_empty() || line.iter().all(|&b| b == b' ' || b == b'\t') {
+        let mut first = 0usize;
+        while first < line.len() && (line[first] == b' ' || line[first] == b'\t') {
+            first += 1;
+        }
+        if first == line.len() || line[first] == b'#' {
             end = line_start;
             continue;
         }

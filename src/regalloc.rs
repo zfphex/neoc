@@ -578,17 +578,24 @@ fn compute_liveness(
                 }
                 let mut gp_i = 0usize;
                 let mut fp_i = 0usize;
-                let mut stack_n = 0u32;
-                let mut win_pos = 0u32;
+                let mut stack_bytes = 0u32;
+                let mut win_bytes = 0u32;
                 for &a in &func.args[args.as_usize()] {
-                    match TargetDesc::reg_class(func.val_ty(a)) {
+                    let aty = func.val_ty(a);
+                    let slot_sz: u32 = match aty {
+                        IrType::V128(_) => 16,
+                        IrType::V256(_) => 32,
+                        _ => 8,
+                    };
+                    match TargetDesc::reg_class(aty) {
                         Some(RegClass::Gp) => {
                             let reg_idx = if is_win64 {
-                                win_pos += 1;
-                                (win_pos - 1) as usize
+                                let idx = (win_bytes / 8) as usize;
+                                win_bytes += slot_sz;
+                                idx
                             } else {
                                 if gp_i >= target.gp_args.len() {
-                                    stack_n += 1;
+                                    stack_bytes += slot_sz;
                                 }
                                 gp_i
                             };
@@ -601,11 +608,12 @@ fn compute_liveness(
                         }
                         Some(RegClass::Fp) => {
                             let reg_idx = if is_win64 {
-                                win_pos += 1;
-                                (win_pos - 1) as usize
+                                let idx = (win_bytes / 8) as usize;
+                                win_bytes += slot_sz;
+                                idx
                             } else {
                                 if fp_i >= target.fp_args.len() {
-                                    stack_n += 1;
+                                    stack_bytes += slot_sz;
                                 }
                                 fp_i
                             };
@@ -620,9 +628,9 @@ fn compute_liveness(
                     }
                 }
                 let call_out = if is_win64 {
-                    win_pos.max(4) * 8
+                    win_bytes.max(32)
                 } else {
-                    stack_n * 8
+                    stack_bytes
                 };
                 if call_out > out.max_out_bytes {
                     out.max_out_bytes = call_out;
@@ -1572,7 +1580,11 @@ fn run_linear_scan(
             let r = reg.0 as usize;
             let bit = 1u64 << r;
             st.used_mask |= bit;
-            st.ever_used |= bit;
+            if ld4_quad_reg.is_some() {
+                st.ever_used |= 0xFu64 << r;
+            } else {
+                st.ever_used |= bit;
+            }
             out.locs[iv.val.0 as usize] = Loc::Reg(reg);
             let iv_len = (iv.end.saturating_sub(iv.start)).max(1) as u64;
             let iv_d = (scratch.val_weight[iv.val.0 as usize] as u64 * 1024) / iv_len;
@@ -2305,12 +2317,10 @@ fn layout_stack_slots(
                 | Op::Memcpy { .. }
                 | Op::MemZero { .. }
                 | Op::ICmp(_, _, _) => {}
-                Op::Call { .. } => {
-                    // A direct call that returns a pointer may return a pointer derived from
-                    // a stack slot argument; conservatively mark such slot args escaping.
-                    if matches!(inst.ty, IrType::Ptr | IrType::I64) {
-                        op_escapes_uses = inst.ty == IrType::Ptr;
-                    }
+                Op::Call { call_conv, .. } => {
+                    // Internal Neo calls returning non-Ptr values cannot escape lexical stack-slot
+                    // borrows past the call; C ABI calls or Ptr-returning calls may capture pointers.
+                    op_escapes_uses = inst.ty == IrType::Ptr || call_conv != CallConv::Default;
                 }
                 // Any other op (Bitcast, PtrToInt, IntToPtr, CallIndirect, CallRuntime,
                 // bitwise ops on pointers, etc.) conservatively marks slot-derived uses escaping.

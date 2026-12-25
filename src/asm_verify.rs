@@ -509,15 +509,41 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
             StmtKind::Assign { target, value, .. } => {
                 self.verify_expr(target, env);
                 self.verify_expr(value, env);
+                if let Some(cid) = self.cursor_local(target) {
+                    if let Some(cs) = env.get_mut(cid) {
+                        cs.min_remaining = 0;
+                    }
+                }
             }
-            StmtKind::MultiAssign { values, .. } => {
+            StmtKind::MultiAssign { targets, values } => {
                 let eids = &self.ast.expr_ids[values.as_usize()];
                 for &eid in eids {
                     self.verify_expr(eid, env);
                 }
+                for ti in targets.as_usize() {
+                    if let Some(lid) = self.typed.multi_target_locals.get(ti).copied().flatten() {
+                        if let Some(cs) = env.get_mut(lid) {
+                            cs.min_remaining = 0;
+                        }
+                    }
+                }
             }
-            StmtKind::Expr(e) | StmtKind::Defer(e) => {
+            StmtKind::StructDestruct { value, .. } => {
+                self.verify_expr(value, env);
+            }
+            StmtKind::Expr(e) => {
                 self.verify_expr(e, env);
+            }
+            StmtKind::Defer(e) => {
+                if env.0.is_empty() {
+                    self.verify_expr(e, env);
+                } else {
+                    let mut defer_env = env.clone();
+                    for entry in &mut defer_env.0 {
+                        entry.1.min_remaining = 0;
+                    }
+                    self.verify_expr(e, &mut defer_env);
+                }
             }
             StmtKind::Return(vals) => {
                 let eids = &self.ast.expr_ids[vals.as_usize()];
@@ -530,6 +556,11 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                 let mut guards = GuardList::new();
                 self.extract_cursor_guards(cond, &mut guards);
                 let mut body_env = env.clone();
+                // Zero all unguarded cursors before entering the loop so multi-iteration
+                // walks cannot rely on pre-loop bounds.
+                for entry in &mut body_env.0 {
+                    entry.1.min_remaining = 0;
+                }
                 for &(cid, min_n) in &guards {
                     if let Some(cs) = body_env.get_mut(cid) {
                         cs.min_remaining = min_n;
@@ -554,31 +585,59 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                         );
                     }
                 }
-                // After loop exits, reset guarded cursors to 0 (conservative).
-                for &(cid, _) in &guards {
-                    if let Some(cs) = env.get_mut(cid) {
-                        cs.min_remaining = 0;
-                    }
+                // After loop exits, reset all cursors conservatively.
+                for entry in &mut env.0 {
+                    entry.1.min_remaining = 0;
                 }
             }
             StmtKind::LoopFor(fl_idx) => {
                 let fl = self.ast.for_loops[fl_idx as usize];
                 self.verify_expr(fl.iter, env);
+                if let Some(f) = fl.filter {
+                    self.verify_expr(f, env);
+                }
                 let mut body_env = env.clone();
+                for entry in &mut body_env.0 {
+                    entry.1.min_remaining = 0;
+                }
                 self.verify_stmts(fl.body, &mut body_env);
-                for (i, entry) in env.0.iter_mut().enumerate() {
-                    entry.1.min_remaining = entry
-                        .1
-                        .min_remaining
-                        .min(body_env.0[i].1.min_remaining);
+                for entry in &mut env.0 {
+                    entry.1.min_remaining = 0;
                 }
             }
-            StmtKind::LoopInfinite { body } | StmtKind::Unsafe { body } => {
+            StmtKind::ParLoop(pl_idx) => {
+                let pl = self.ast.par_loops[pl_idx as usize];
+                self.verify_expr(pl.iter, env);
+                if let Some(f) = pl.filter {
+                    self.verify_expr(f, env);
+                }
                 let mut body_env = env.clone();
+                for entry in &mut body_env.0 {
+                    entry.1.min_remaining = 0;
+                }
+                self.verify_stmts(pl.body, &mut body_env);
+                for entry in &mut env.0 {
+                    entry.1.min_remaining = 0;
+                }
+            }
+            StmtKind::LoopInfinite { body } => {
+                let mut body_env = env.clone();
+                for entry in &mut body_env.0 {
+                    entry.1.min_remaining = 0;
+                }
                 self.verify_stmts(body, &mut body_env);
+                for entry in &mut env.0 {
+                    entry.1.min_remaining = 0;
+                }
+            }
+            StmtKind::Unsafe { body } | StmtKind::Parallel { body } | StmtKind::Profile { body, .. } => {
+                self.verify_stmts(body, env);
+            }
+            StmtKind::With { expr, body, .. } => {
+                self.verify_expr(expr, env);
+                self.verify_stmts(body, env);
             }
             StmtKind::Break | StmtKind::Continue => {}
-            _ => {}
         }
     }
 
@@ -691,11 +750,11 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                                 );
                                 return;
                             };
-                            if off < 0 {
+                            if off < 0 || off > (i32::MAX as i64 - 64) {
                                 self.diags.error(
                                     e.span,
                                     "asm.safety",
-                                    format!("negative byte offset `{off}` is not allowed"),
+                                    format!("byte offset `{off}` out of valid range [0, i32::MAX - 64]"),
                                 );
                                 return;
                             }
@@ -731,12 +790,67 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                 self.verify_expr(l, env);
                 self.verify_expr(r, env);
             }
-            ExprKind::Unary(_, inner) | ExprKind::Cast(inner, _, _) | ExprKind::Field(inner, _) => {
+            ExprKind::Unary(_, inner)
+            | ExprKind::Cast(inner, _, _)
+            | ExprKind::Field(inner, _)
+            | ExprKind::Paren(inner)
+            | ExprKind::Try(inner)
+            | ExprKind::Spawn(inner)
+            | ExprKind::Is { scrutinee: inner, .. } => {
                 self.verify_expr(inner, env);
             }
-            ExprKind::Index(a, b) => {
+            ExprKind::Index(a, b) | ExprKind::Coalesce(a, b) => {
                 self.verify_expr(a, env);
                 self.verify_expr(b, env);
+            }
+            ExprKind::CoalesceBlock(a, stmts) => {
+                self.verify_expr(a, env);
+                let mut fb_env = env.clone();
+                self.verify_stmts(stmts, &mut fb_env);
+                for (i, entry) in env.0.iter_mut().enumerate() {
+                    entry.1.min_remaining = entry.1.min_remaining.min(fb_env.0[i].1.min_remaining);
+                }
+            }
+            ExprKind::Unsafe { body } => {
+                self.verify_stmts(body, env);
+            }
+            ExprKind::With { expr, body, .. } => {
+                self.verify_expr(expr, env);
+                self.verify_stmts(body, env);
+            }
+            ExprKind::Match { scrutinee, arms } => {
+                self.verify_expr(scrutinee, env);
+                let arm_list = &self.ast.match_arms[arms.as_usize()];
+                if env.0.is_empty() {
+                    for arm in arm_list {
+                        if let Some(g) = arm.guard {
+                            self.verify_expr(g, env);
+                        }
+                        self.verify_stmts(arm.body, env);
+                    }
+                } else if !arm_list.is_empty() {
+                    let saved = env.clone();
+                    let mut joined: Option<CursorEnv> = None;
+                    for arm in arm_list {
+                        let mut arm_env = saved.clone();
+                        if let Some(g) = arm.guard {
+                            self.verify_expr(g, &mut arm_env);
+                        }
+                        self.verify_stmts(arm.body, &mut arm_env);
+                        if let Some(ref mut j) = joined {
+                            for (i, entry) in j.0.iter_mut().enumerate() {
+                                entry.1.min_remaining =
+                                    entry.1.min_remaining.min(arm_env.0[i].1.min_remaining);
+                                entry.1.advanced &= arm_env.0[i].1.advanced;
+                            }
+                        } else {
+                            joined = Some(arm_env);
+                        }
+                    }
+                    if let Some(j) = joined {
+                        *env = j;
+                    }
+                }
             }
             ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) => {
                 let eids = &self.ast.expr_ids[elems.as_usize()];
@@ -744,7 +858,26 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                     self.verify_expr(id, env);
                 }
             }
-            _ => {}
+            ExprKind::GenericInit { args, .. } => {
+                for a in &self.ast.call_args[args.as_usize()] {
+                    self.verify_expr(a.expr, env);
+                }
+            }
+            ExprKind::SliceRange { lo, hi } => {
+                if let Some(l) = lo {
+                    self.verify_expr(l, env);
+                }
+                if let Some(h) = hi {
+                    self.verify_expr(h, env);
+                }
+            }
+            ExprKind::Int(_)
+            | ExprKind::IntWide(_)
+            | ExprKind::Float(_)
+            | ExprKind::Bool(_)
+            | ExprKind::Byte(_)
+            | ExprKind::Str(_)
+            | ExprKind::Ident(_) => {}
         }
     }
 }

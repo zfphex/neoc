@@ -194,18 +194,37 @@ impl<R: BufRead, W: Write> Transport<R, W> {
     }
 
     pub fn read_message(&mut self) -> io::Result<Option<String>> {
+        const MAX_CONTENT_LENGTH: usize = 32 * 1024 * 1024;
+        const MAX_HEADERS: usize = 64;
+        const MAX_HEADER_LINE: u64 = 8192;
+
         let mut content_length = None;
         let mut line = String::new();
+        let mut header_count = 0usize;
 
         loop {
             line.clear();
-            let bytes_read = self.reader.read_line(&mut line)?;
+            let bytes_read = std::io::Read::take(self.reader.by_ref(), MAX_HEADER_LINE + 1)
+                .read_line(&mut line)?;
             if bytes_read == 0 {
                 return Ok(None);
+            }
+            if bytes_read as u64 > MAX_HEADER_LINE {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "LSP header line exceeds limit",
+                ));
             }
             let trimmed = line.trim();
             if trimmed.is_empty() {
                 break;
+            }
+            header_count += 1;
+            if header_count > MAX_HEADERS {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "LSP header count exceeds limit",
+                ));
             }
             if let Some((name, val)) = trimmed.split_once(':') {
                 if name.eq_ignore_ascii_case("Content-Length") {
@@ -215,6 +234,12 @@ impl<R: BufRead, W: Write> Transport<R, W> {
         }
 
         if let Some(len) = content_length {
+            if len > MAX_CONTENT_LENGTH {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidData,
+                    "LSP Content-Length exceeds limit",
+                ));
+            }
             let mut body = vec![0u8; len];
             self.reader.read_exact(&mut body)?;
             let text = String::from_utf8(body)

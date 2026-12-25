@@ -1299,6 +1299,25 @@ impl ProgramIndex {
                 None
             }
             TypeKind::Distinct { underlying, .. } => self.find_unzeroable_type(*underlying),
+            TypeKind::Result(ok_ty, _) => self.find_unzeroable_type(*ok_ty),
+            TypeKind::Enum(em) => {
+                if em.has_payload {
+                    if let Some(v0) = em.variants.first() {
+                        for &pt in &v0.payload {
+                            if let Some(bt) = self.find_unzeroable_type(pt) {
+                                return Some(bt);
+                            }
+                        }
+                    }
+                    None
+                } else if em.has_explicit_discriminants
+                    && !em.variants.iter().any(|v| v.tag == 0)
+                {
+                    Some(ty)
+                } else {
+                    None
+                }
+            }
             _ => None,
         }
     }
@@ -1517,6 +1536,15 @@ impl ProgramIndex {
                     if let Some((ty, val)) =
                         eval_const_expr(self, &scratch_ast, eid, ann, &FxHashMap::default())
                     {
+                        if let Some(a) = ann {
+                            if !const_type_compatible(self, ty, a) {
+                                diags.error(
+                                    c.span,
+                                    "items.const",
+                                    "const initializer type does not match annotation",
+                                );
+                            }
+                        }
                         let pkg = self.file_pkg(c.span.file);
                         if self.multi_package {
                             self.pkg_consts.insert((pkg, c.name), (ann.unwrap_or(ty), val));
@@ -1574,7 +1602,7 @@ impl ProgramIndex {
         // options, results, tuples) to fixed-point convergence so arbitrary forward
         // references (`struct Outer { inner: Inner }` before `struct Inner`, `type MyPt = Point`,
         // `enum Shape: At(Point)`, and `@drop` non-Copy propagation) all resolve identically.
-        self.recompute_all_layouts();
+        self.recompute_all_layouts(diags);
         // Evaluate struct field defaults after all struct fields and layouts have converged,
         // resolving nested struct types recursively so forward-referenced and cross-module
         // struct defaults (e.g. `field: Scroll = Scroll(..default)`) see finalized fields.
@@ -2767,8 +2795,101 @@ impl ProgramIndex {
         };
     }
 
-    fn recompute_all_layouts(&mut self) {
+    fn recompute_all_layouts(&mut self, diags: &mut DiagBag) {
         let n = self.types.len();
+        // 3-color iterative DFS over by-value edges to detect and break cyclic value types.
+        // Stack entry: (type_idx, edge_or_variant_idx, payload_idx_for_enum).
+        let mut color = vec![0u8; n]; // 0 = unvisited, 1 = visiting, 2 = done
+        let mut stack: Vec<(usize, usize, usize)> = Vec::new();
+        for start in 0..n {
+            if color[start] != 0 {
+                continue;
+            }
+            color[start] = 1;
+            stack.push((start, 0, 0));
+            while let Some((u, i0, i1)) = stack.last_mut() {
+                let u = *u;
+                let mut cycle_detected = false;
+                let next_tid: Option<TypeId> = {
+                    let edge_slot: Option<&mut TypeId> = match &mut self.types[u].kind {
+                        TypeKind::Distinct { underlying, .. } => {
+                            let idx = *i0;
+                            *i0 += 1;
+                            if idx == 0 { Some(underlying) } else { None }
+                        }
+                        TypeKind::Array { elem, .. } | TypeKind::Option(elem) => {
+                            let idx = *i0;
+                            *i0 += 1;
+                            if idx == 0 { Some(elem) } else { None }
+                        }
+                        TypeKind::Result(ok, err) => {
+                            let idx = *i0;
+                            *i0 += 1;
+                            match idx {
+                                0 => Some(ok),
+                                1 => Some(err),
+                                _ => None,
+                            }
+                        }
+                        TypeKind::Tuple(tids) => {
+                            let idx = *i0;
+                            *i0 += 1;
+                            tids.get_mut(idx)
+                        }
+                        TypeKind::Struct(sm) => {
+                            let idx = *i0;
+                            *i0 += 1;
+                            sm.fields.get_mut(idx).map(|f| &mut f.ty)
+                        }
+                        TypeKind::Enum(em) => {
+                            while *i0 < em.variants.len() && *i1 >= em.variants[*i0].payload.len() {
+                                *i0 += 1;
+                                *i1 = 0;
+                            }
+                            if *i0 < em.variants.len() {
+                                let slot = &mut em.variants[*i0].payload[*i1];
+                                *i1 += 1;
+                                Some(slot)
+                            } else {
+                                None
+                            }
+                        }
+                        _ => None,
+                    };
+                    if let Some(slot) = edge_slot {
+                        let v_tid = *slot;
+                        let v = v_tid.0 as usize;
+                        if v < n && v_tid != TypeId::ERROR && color[v] == 1 {
+                            // Break the cyclic edge in place so downstream walkers terminate.
+                            *slot = TypeId::ERROR;
+                            cycle_detected = true;
+                        }
+                        Some(v_tid)
+                    } else {
+                        None
+                    }
+                };
+                if cycle_detected {
+                    let name = self.types[u].name;
+                    let tname = self.interner.resolve(name).to_string();
+                    diags.error(
+                        Span::DUMMY,
+                        "types.cycle",
+                        format!("recursive value type `{tname}` has infinite size"),
+                    );
+                } else if let Some(v_tid) = next_tid {
+                    let v = v_tid.0 as usize;
+                    if v < n && v_tid != TypeId::ERROR && color[v] == 0 {
+                        color[v] = 1;
+                        stack.push((v, 0, 0));
+                    }
+                } else {
+                    color[u] = 2;
+                    stack.pop();
+                }
+            }
+        }
+        let mut overflowed_arrays: Vec<usize> = Vec::new();
         for _ in 0..16 {
             let mut changed = false;
             for ti in 0..n {
@@ -2794,7 +2915,21 @@ impl ProgramIndex {
                     TypeKind::Array { elem, len } => {
                         let (elem, len) = (*elem, *len);
                         let em = &self.types[elem.0 as usize];
-                        let (sz, al, cp) = (em.size.saturating_mul(len), em.align, em.is_copy);
+                        let sz = match em.size.checked_mul(len) {
+                            Some(s) if s <= i32::MAX as u32 => s,
+                            _ => {
+                                if !overflowed_arrays.contains(&ti) {
+                                    overflowed_arrays.push(ti);
+                                    diags.error(
+                                        Span::DUMMY,
+                                        "types.array.size",
+                                        "array type size exceeds maximum (2 GiB)",
+                                    );
+                                }
+                                0
+                            }
+                        };
+                        let (al, cp) = (em.align, em.is_copy);
                         let m = &mut self.types[ti];
                         if m.size != sz || m.align != al || m.is_copy != cp {
                             m.size = sz;
@@ -5119,31 +5254,46 @@ fn eval_const_expr_inner<I: SymInterner>(
             eval_const_expr_inner(index, interner, ast, *inner, expected, local_consts, aggs)
         }
         ExprKind::Int(v) => {
-            if expected.is_some_and(|t| t.is_float()) {
-                Some((expected.unwrap(), ConstVal::Float(*v as f64)))
-            } else {
-                let default_ty = if *v <= i32::MAX as u64 {
-                    TypeId::I32
-                } else {
-                    TypeId::I64
-                };
-                Some((expected.unwrap_or(default_ty), ConstVal::Int(*v as i64)))
+            if let Some(exp) = expected {
+                let ep = index.peel_distinct(exp);
+                if ep.is_float() {
+                    return Some((exp, ConstVal::Float(*v as f64)));
+                }
+                if ep.is_int() {
+                    return Some((exp, ConstVal::Int(*v as i64)));
+                }
             }
+            let default_ty = if *v <= i32::MAX as u64 {
+                TypeId::I32
+            } else {
+                TypeId::I64
+            };
+            Some((default_ty, ConstVal::Int(*v as i64)))
         }
         ExprKind::IntWide(idx) => {
             let v = ast.wide_ints[*idx as usize];
-            if expected.is_some_and(|t| t.is_float()) {
-                Some((expected.unwrap(), ConstVal::Float(v as f64)))
-            } else {
-                let default_ty = if v >= i32::MIN as i128 && v <= i32::MAX as i128 {
-                    TypeId::I32
-                } else {
-                    TypeId::I64
-                };
-                Some((expected.unwrap_or(default_ty), ConstVal::Int(v as i64)))
+            if let Some(exp) = expected {
+                let ep = index.peel_distinct(exp);
+                if ep.is_float() {
+                    return Some((exp, ConstVal::Float(v as f64)));
+                }
+                if ep.is_int() {
+                    return Some((exp, ConstVal::Int(v as i64)));
+                }
             }
+            let default_ty = if v >= i32::MIN as i128 && v <= i32::MAX as i128 {
+                TypeId::I32
+            } else {
+                TypeId::I64
+            };
+            Some((default_ty, ConstVal::Int(v as i64)))
         }
-        ExprKind::Float(v) => Some((expected.unwrap_or(TypeId::F64), ConstVal::Float(*v))),
+        ExprKind::Float(v) => {
+            let ty = expected
+                .filter(|&t| index.peel_distinct(t).is_float())
+                .unwrap_or(TypeId::F64);
+            Some((ty, ConstVal::Float(*v)))
+        }
         ExprKind::Bool(b) => Some((TypeId::BOOL, ConstVal::Bool(*b))),
         ExprKind::Byte(b) => Some((TypeId::U8, ConstVal::Int(*b as i64))),
         ExprKind::Str(sp) => Some((TypeId::STR, ConstVal::Str(*sp))),
@@ -7833,6 +7983,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         if let Some(lid) = self.out.expr_locals[eid.0 as usize] {
             let ty = self.out.locals[lid.0 as usize].ty;
             if !self.tmeta(ty).is_copy {
+                self.has_non_copy = true;
                 let span = self.ast.expr(eid).span;
                 self.record_move(lid, span);
                 if self.out.expr_moves.is_empty() {
@@ -7843,6 +7994,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         } else if let ExprKind::Field(_, field_sym) = self.ast.expr(eid).kind {
             let ty = self.out.expr_types[eid.0 as usize];
             if !self.tmeta(ty).is_copy {
+                self.has_non_copy = true;
                 let span = self.ast.expr(eid).span;
                 if let Some((lid, field)) = self.resolve_place(eid) {
                     let loc = self.out.locals[lid.0 as usize];
@@ -7887,10 +8039,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         } else if let ExprKind::Index(base_e, idx_e) = self.ast.expr(eid).kind {
             let ty = self.out.expr_types[eid.0 as usize];
-            if !self.tmeta(ty).is_copy
-                && self.ast.as_slice_range(idx_e).is_none()
-                && !matches!(self.tmeta(ty).kind, TypeKind::Slice { .. })
-            {
+            if !self.tmeta(ty).is_copy && self.ast.as_slice_range(idx_e).is_none() {
+                self.has_non_copy = true;
                 let span = self.ast.expr(eid).span;
                 let ty_s = self.fmt_ty(ty);
                 let base_ty = self.out.expr_types[base_e.0 as usize];
@@ -8358,6 +8508,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 span,
                 "types.fnptr.restrictions",
                 "cannot take a function pointer to a function with `from` return origin tracking",
+            );
+            return TypeId::ERROR;
+        }
+        if sig.requires_with || sig.scope_exit_fn.is_some() {
+            self.diags.error(
+                span,
+                "types.fnptr.restrictions",
+                "cannot take a function pointer to a function with `@with` / scope-exit contracts",
+            );
+            return TypeId::ERROR;
+        }
+        if sig.requires_offthread {
+            self.diags.error(
+                span,
+                "types.fnptr.restrictions",
+                "cannot take a function pointer to an `@requires(offthread)` function",
             );
             return TypeId::ERROR;
         }
@@ -9378,9 +9544,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 StmtKind::VarDecl { init, .. } | StmtKind::Expr(init) | StmtKind::Defer(init) => {
                     self.check_par_loop_expr_mutations(init, outer_local_limit, red_ops, collect_locals);
                 }
+                StmtKind::With { is_mut, expr, body, .. } => {
+                    if is_mut {
+                        if let Some((alid, _)) = self.resolve_place(expr) {
+                            if alid.0 < outer_local_limit && !collect_locals.contains(&alid) {
+                                self.diags.error(
+                                    span,
+                                    "conc.parloop.disjoint",
+                                    "`with mut` on an outer variable inside `par loop` is a data race",
+                                );
+                            }
+                        }
+                    }
+                    self.check_par_loop_expr_mutations(expr, outer_local_limit, red_ops, collect_locals);
+                    self.check_par_loop_mutations(body, outer_local_limit, red_ops, collect_locals);
+                }
                 StmtKind::LoopInfinite { body }
                 | StmtKind::LoopCond { body, .. }
-                | StmtKind::With { body, .. }
                 | StmtKind::Unsafe { body }
                 | StmtKind::Parallel { body }
                 | StmtKind::Profile { body, .. } => {
@@ -10183,13 +10363,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     "cannot take `with mut` borrow of an immutable binding",
                 );
             }
-            self.check_borrow_conflict(lid, field, is_mut, span);
+            let place_has_mut_borrow = matches!(
+                self.tmeta(place_ty).kind,
+                TypeKind::Slice { is_mut: true, .. }
+            ) || matches!(&self.tmeta(place_ty).kind, TypeKind::View(vm) if vm.has_mut());
+            let lock_mut = is_mut || place_has_mut_borrow;
+            self.check_borrow_conflict(lid, field, lock_mut, span);
             // Lock the original place for `with [mut] x as a:` and immutable `with x:`.
             // For alias-less `with mut x:`, `x` itself is the exclusive handle inside the block.
             if alias.is_some() || !is_mut {
-                self.push_borrow(lid, field, is_mut, self.ast.expr(expr).span);
+                self.push_borrow(lid, field, lock_mut, self.ast.expr(expr).span);
             }
             if let Some(a) = alias {
+                if !self.tmeta(place_ty).is_copy {
+                    self.has_non_copy = true;
+                }
+                let target_loc = self.out.locals[lid.0 as usize];
                 let alid = LocalId(self.out.locals.len() as u32);
                 self.out.locals.push(LocalInfo {
                     name: a,
@@ -10198,9 +10387,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     is_param: false,
                     borrow_origin: BorrowOrigin::WithAlias,
                     needs_drop_flag: false,
-                    slice_origin: None,
-                    scope_depth: self.scope_depth as u32,
-                    borrow_depth: self.scope_depth as u32,
+                    slice_origin: target_loc.slice_origin,
+                    scope_depth: target_loc.scope_depth,
+                    borrow_depth: target_loc.borrow_depth,
                     span,
                 });
                 self.move_states.push(MoveState::Live);
@@ -10310,6 +10499,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 );
             }
             if let Some(a) = alias {
+                if !self.tmeta(ret_ty).is_copy {
+                    self.has_non_copy = true;
+                }
                 let alid = LocalId(self.out.locals.len() as u32);
                 self.out.locals.push(LocalInfo {
                     name: a,
@@ -11074,6 +11266,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             Vec::new()
                         }
                     };
+                    if !expected_elems.is_empty() && vlen != expected_elems.len() {
+                        self.diags.error(
+                            span,
+                            "items.fn.multi-return",
+                            format!(
+                                "multi-value `return` has {vlen} value(s), expected {}",
+                                expected_elems.len()
+                            ),
+                        );
+                    }
                     for i in 0..vlen {
                         let vid = self.ast.expr_ids[vstart + i];
                         let exp = expected_elems.get(i).copied();
@@ -11418,13 +11620,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.scopes.push((*var, lid));
                 }
                 for (&v_extra, &v_ty) in extra_slice.iter().zip(extra_var_tys.iter()) {
+                    let is_copy = self.tmeta(v_ty).is_copy;
+                    if !is_copy {
+                        self.has_non_copy = true;
+                    }
                     let lid_extra = LocalId(self.out.locals.len() as u32);
                     self.out.locals.push(LocalInfo {
                         name: v_extra,
                         ty: v_ty,
                         is_mut: false,
                         is_param: false,
-                        borrow_origin: if !self.tmeta(v_ty).is_copy {
+                        borrow_origin: if !is_copy {
                             BorrowOrigin::LoopItem
                         } else {
                             BorrowOrigin::None
@@ -11689,13 +11895,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.par_loop_index_locals.push((sid, ilid));
                     self.scopes.push((*iv, ilid));
                 }
+                let elem_is_copy = self.tmeta(elem_ty).is_copy;
+                if !elem_is_copy {
+                    self.has_non_copy = true;
+                }
                 let vlid = LocalId(self.out.locals.len() as u32);
                 self.out.locals.push(LocalInfo {
                     name: *var,
                     ty: elem_ty,
                     is_mut: *var_mut,
                     is_param: false,
-                    borrow_origin: if !self.tmeta(elem_ty).is_copy {
+                    borrow_origin: if !elem_is_copy {
                         BorrowOrigin::LoopItem
                     } else {
                         BorrowOrigin::None
@@ -11801,10 +12011,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let prev_track = self.track_accesses;
         self.track_accesses = true;
         let base = self.accesses.len();
+        let scopes_base = self.scopes.len();
+        let mut deferred_scopes: Vec<(SymId, LocalId)> = Vec::new();
         for i in 0..stmts.len() {
             let sid = self.ast.stmt_ids[stmts.start + i];
             let stmt_start = self.accesses.len();
             self.check_stmt(sid, None);
+            if self.scopes.len() > scopes_base {
+                deferred_scopes.extend_from_slice(&self.scopes[scopes_base..]);
+                self.scopes.truncate(scopes_base);
+            }
             let stmt_end = self.accesses.len();
             let mut conflict = false;
             'chk: for p in base..stmt_start {
@@ -11825,6 +12041,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 );
             }
         }
+        self.scopes.extend(deferred_scopes);
         self.track_accesses = prev_track;
         if !prev_track {
             self.accesses.truncate(base);
@@ -12050,8 +12267,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 allowed_mask |= 1u64 << p;
             }
         }
-        match self.infer_slice_provenance(eid).0 {
-            Some(mask) if (mask & !allowed_mask) == 0 => {}
+        match self.infer_slice_provenance(eid) {
+            (Some(mask), 0) if (mask & !allowed_mask) == 0 => {}
             _ => {
                 self.diags.error(
                     span,
@@ -12253,6 +12470,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 acc
             }
+            ExprKind::GenericInit { .. } => match self.out.call_targets[eid.0 as usize] {
+                ResolvedCall::ContainerInit(cty) if self.local_type_contains_borrow(cty) => {
+                    (Some(0), 0)
+                }
+                _ => (None, self.scope_depth as u32),
+            },
             ExprKind::Call { args, spread, .. } => {
                 let arg_list = &self.ast.call_args[args.as_usize()];
                 match self.out.call_targets[eid.0 as usize] {
@@ -12339,17 +12562,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             (Some(0), 0)
                         }
                     }),
+                    ResolvedCall::AsBytes { arg, .. } => self.infer_slice_provenance(arg),
+                    ResolvedCall::MapMethod { recv, .. }
+                    | ResolvedCall::StrMethod { recv, .. }
+                    | ResolvedCall::RingMethod { recv, .. }
+                    | ResolvedCall::TripleMethod { recv, .. } => self.infer_slice_provenance(recv),
+                    ResolvedCall::Select(_) => {
+                        let p1 = arg_list
+                            .get(1)
+                            .map_or((None, self.scope_depth as u32), |a| self.infer_slice_provenance(a.expr));
+                        let p2 = arg_list
+                            .get(2)
+                            .map_or((None, self.scope_depth as u32), |a| self.infer_slice_provenance(a.expr));
+                        Self::merge_provenance(p1, p2)
+                    }
                     ResolvedCall::ContainerInit(cty) => {
                         if self.local_type_contains_borrow(cty) {
                             (Some(0), 0)
                         } else {
-                            (None, 0)
+                            (None, self.scope_depth as u32)
                         }
                     }
-                    _ => (None, 0),
+                    _ => (None, self.scope_depth as u32),
                 }
             }
-            _ => (None, 0),
+            _ => (None, self.scope_depth as u32),
         }
     }
 
@@ -12361,7 +12598,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let (origin, mut depth) = self.infer_slice_provenance(eid);
         if borrow_mark < self.borrows.len() {
             for b in &self.borrows[borrow_mark..] {
-                depth = depth.max(self.out.locals[b.local.0 as usize].scope_depth);
+                let loc = self.out.locals[b.local.0 as usize];
+                let b_depth = if self.local_type_contains_borrow(loc.ty) {
+                    loc.borrow_depth
+                } else if loc.ty == TypeId::REGION {
+                    loc.scope_depth.max(loc.borrow_depth)
+                } else {
+                    loc.scope_depth
+                };
+                depth = depth.max(b_depth);
             }
         }
         (origin, depth)
@@ -12494,7 +12739,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     lty
                 } else if self.interner.resolve_sym(*sym) == "None" {
-                    let ty = expected.unwrap_or(TypeId::ERROR);
+                    let ty = match expected {
+                        Some(t)
+                            if t == TypeId::ERROR
+                                || matches!(self.tmeta(t).kind, TypeKind::Option(_)) =>
+                        {
+                            t
+                        }
+                        Some(t) => {
+                            let gs = self.fmt_ty(t);
+                            self.diags.error(
+                                span,
+                                "types.option",
+                                format!("`None` cannot construct non-Option type `{gs}`"),
+                            );
+                            TypeId::ERROR
+                        }
+                        None => {
+                            self.diags.error(
+                                span,
+                                "types.option",
+                                "cannot infer type for `None` without an `Option[T]` context",
+                            );
+                            TypeId::ERROR
+                        }
+                    };
                     self.out.field_targets[eid.0 as usize] =
                         ResolvedField::EnumUnitVariant { enum_ty: ty, tag: 0 };
                     ty
@@ -12622,6 +12891,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 }
                 self.active_simd = saved_simd;
+                if !self.tmeta(res).is_copy {
+                    self.has_non_copy = true;
+                }
                 res
             }
             ExprKind::Paren(inner) => self.check_expr(*inner, expected),
@@ -13111,6 +13383,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 };
                 self.active_simd = saved_simd;
+                if !self.tmeta(res).is_copy {
+                    self.has_non_copy = true;
+                }
                 res
             }
             ExprKind::Cast(inner, tr, _kind) => {
@@ -13148,66 +13423,125 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     _ => None,
                 };
                 let src_ty = self.check_expr(*inner, inner_expected);
-                // `types.enum.cast`: check enum cast rules strictly!
-                if let TypeKind::Enum(em) = &self.tmeta(src_ty).kind {
-                    if !em.has_explicit_discriminants || em.has_payload {
-                        self.diags.error(
-                            span,
-                            "types.enum.cast",
-                            "only fieldless explicit-discriminant enums may be cast to integers",
-                        );
-                    }
-                }
-                if matches!(self.tmeta(dst_ty).kind, TypeKind::Enum(_)) {
-                    self.diags.error(
-                        span,
-                        "types.enum.cast",
-                        "raw integer-to-enum casts are forbidden; use `EnumName.from_int(val)`",
-                    );
-                }
-                if let (
-                    TypeKind::Distinct { underlying: su, .. },
-                    TypeKind::Distinct { underlying: du, .. },
-                ) = (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind)
+                self.consume_expr(*inner);
+                if src_ty != TypeId::ERROR
+                    && dst_ty != TypeId::ERROR
+                    && !self.types_exact_eq(src_ty, dst_ty)
                 {
-                    let simd_match = matches!(
-                        (self.simd_shape(src_ty), self.simd_shape(dst_ty)),
-                        (Some((_, sl)), Some((_, dl))) if sl == dl
-                    );
-                    if src_ty != dst_ty && *su != dst_ty && *du != src_ty && !simd_match {
-                        self.diags.error(
-                            span,
-                            "types.distinct.typing",
-                            "cannot cast directly between unrelated distinct types; cast via the underlying type",
-                        );
-                    }
-                }
-                // `types.fnptr.restrictions`: forbid casting function pointers to/from integers in safe code.
-                let src_is_fn = matches!(self.tmeta(src_ty).kind, TypeKind::FnPtr(_));
-                let dst_is_fn = matches!(self.tmeta(dst_ty).kind, TypeKind::FnPtr(_));
-                if src_is_fn || dst_is_fn {
-                    let distinct_wrap_or_unwrap = matches!(
-                        (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind),
-                        (TypeKind::Distinct { underlying, .. }, _) if self.types_exact_eq(*underlying, dst_ty)
-                    ) || matches!(
-                        (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind),
-                        (_, TypeKind::Distinct { underlying, .. }) if self.types_exact_eq(src_ty, *underlying)
-                    );
-                    let unsafe_ptr_cast = self.unsafe_depth > 0
-                        && self.index.profile == CompileProfile::Native
-                        && matches!(
+                    'cast: {
+                        // `types.enum.cast`: check enum cast rules strictly!
+                        if let TypeKind::Enum(em) = &self.tmeta(src_ty).kind {
+                            if !em.has_explicit_discriminants || em.has_payload {
+                                self.diags.error(
+                                    span,
+                                    "types.enum.cast",
+                                    "only fieldless explicit-discriminant enums may be cast to integers",
+                                );
+                                break 'cast;
+                            }
+                            if dst_ty.is_int() {
+                                break 'cast;
+                            }
+                        }
+                        if matches!(self.tmeta(dst_ty).kind, TypeKind::Enum(_)) {
+                            self.diags.error(
+                                span,
+                                "types.enum.cast",
+                                "raw integer-to-enum casts are forbidden; use `EnumName.from_int(val)`",
+                            );
+                            break 'cast;
+                        }
+                        if let (
+                            TypeKind::Distinct { underlying: su, .. },
+                            TypeKind::Distinct { underlying: du, .. },
+                        ) = (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind)
+                        {
+                            let simd_match = matches!(
+                                (self.simd_shape(src_ty), self.simd_shape(dst_ty)),
+                                (Some((_, sl)), Some((_, dl))) if sl == dl
+                            );
+                            if src_ty != dst_ty && *su != dst_ty && *du != src_ty && !simd_match {
+                                self.diags.error(
+                                    span,
+                                    "types.distinct.typing",
+                                    "cannot cast directly between unrelated distinct types; cast via the underlying type",
+                                );
+                            }
+                            break 'cast;
+                        }
+                        let distinct_wrap_or_unwrap = matches!(
                             (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind),
-                            (TypeKind::FnPtr(_), TypeKind::Ptr(p)) if *p == TypeId::VOID
+                            (TypeKind::Distinct { underlying, .. }, _)
+                                if self.types_exact_eq(*underlying, dst_ty)
+                        ) || matches!(
+                            (&self.tmeta(src_ty).kind, &self.tmeta(dst_ty).kind),
+                            (_, TypeKind::Distinct { underlying, .. })
+                                if self.types_exact_eq(src_ty, *underlying)
                         );
-                    if !self.types_exact_eq(src_ty, dst_ty)
-                        && !distinct_wrap_or_unwrap
-                        && !unsafe_ptr_cast
-                    {
-                        self.diags.error(
-                            span,
-                            "types.fnptr.restrictions",
-                            "cannot cast function pointer to or from this type",
-                        );
+                        if distinct_wrap_or_unwrap {
+                            break 'cast;
+                        }
+                        // Allowlist of valid casts:
+                        let src_kind = &self.tmeta(src_ty).kind;
+                        let dst_kind = &self.tmeta(dst_ty).kind;
+                        let numeric_cast = src_ty.is_numeric() && dst_ty.is_numeric();
+                        let bool_to_int = src_ty == TypeId::BOOL && dst_ty.is_int();
+                        let flags_to_int = matches!(src_kind, TypeKind::Flags(_)) && dst_ty.is_int();
+                        let src_is_ptr = matches!(src_kind, TypeKind::Ptr(_));
+                        let dst_is_ptr = matches!(dst_kind, TypeKind::Ptr(_));
+                        let src_is_fn = matches!(src_kind, TypeKind::FnPtr(_));
+                        let dst_is_fn = matches!(dst_kind, TypeKind::FnPtr(_));
+                        let is_native = self.index.profile == CompileProfile::Native
+                            || self.index.is_std_file(span.file);
+                        let in_native_unsafe = self.unsafe_depth > 0 && is_native;
+                        let fnptr_cast = in_native_unsafe
+                            && (matches!(
+                                (src_kind, dst_kind),
+                                (TypeKind::FnPtr(_), TypeKind::Ptr(p)) if *p == TypeId::VOID
+                            ) || matches!(
+                                (src_kind, dst_kind),
+                                (TypeKind::Ptr(p), TypeKind::FnPtr(fm)) if *p == TypeId::VOID && fm.is_extern
+                            ));
+                        let null_ptr_lit = dst_is_ptr
+                            && matches!(self.ast.expr(*inner).kind, ExprKind::Int(0))
+                            && is_native;
+                        let ptr_to_int = src_is_ptr && dst_ty.is_int() && is_native;
+                        let ptr_cast = null_ptr_lit
+                            || ptr_to_int
+                            || (in_native_unsafe
+                                && ((src_is_ptr && dst_is_ptr)
+                                    || (dst_is_ptr && src_ty.is_int())));
+                        let simd_cast = !(numeric_cast
+                            || bool_to_int
+                            || flags_to_int
+                            || ptr_cast
+                            || fnptr_cast)
+                            && matches!(
+                                (self.simd_shape(src_ty), self.simd_shape(dst_ty)),
+                                (Some((_, sl)), Some((_, dl))) if sl == dl
+                            );
+                        if !(numeric_cast
+                            || bool_to_int
+                            || flags_to_int
+                            || simd_cast
+                            || ptr_cast
+                            || fnptr_cast)
+                        {
+                            let src_s = self.fmt_ty(src_ty);
+                            let dst_s = self.fmt_ty(dst_ty);
+                            let rule = if src_is_fn || dst_is_fn {
+                                "types.fnptr.restrictions"
+                            } else if src_is_ptr || dst_is_ptr {
+                                "ffi.ptr.quarantine"
+                            } else {
+                                "types.cast"
+                            };
+                            self.diags.error(
+                                span,
+                                rule,
+                                format!("cannot cast `{src_s}` to `{dst_s}`"),
+                            );
+                        }
                     }
                 }
                 dst_ty
@@ -13359,14 +13693,50 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.intern_local_type(TypeKind::Task(inner_ty), 8, 8, false)
             }
             ExprKind::Tuple(elems) => {
-                let mut elem_tys = Vec::with_capacity(elems.len as usize);
-                for &e in &self.ast.expr_ids[elems.as_usize()] {
-                    elem_tys.push(self.check_expr(e, None));
-                    self.consume_expr(e);
-                }
-                if let Some(exp) = expected {
+                let exp_tuple_len = expected.and_then(|exp| match &self.tmeta(exp).kind {
+                    TypeKind::Tuple(es) => Some(es.len()),
+                    _ => None,
+                });
+                if let Some(exp_len) = exp_tuple_len {
+                    let exp = expected.unwrap();
+                    let n = elems.len as usize;
+                    for i in 0..n {
+                        let e = self.ast.expr_ids[elems.start as usize + i];
+                        let exp_i = match &self.tmeta(exp).kind {
+                            TypeKind::Tuple(es) => es.get(i).copied(),
+                            _ => None,
+                        };
+                        let et = self.check_expr(e, exp_i);
+                        self.consume_expr(e);
+                        if let Some(exp_ty) = exp_i {
+                            if !self.types_compatible(et, exp_ty) {
+                                let es = self.fmt_ty(exp_ty);
+                                let gs = self.fmt_ty(et);
+                                self.diags.error(
+                                    self.ast.expr(e).span,
+                                    "types.tuple",
+                                    format!("tuple element {i} mismatch: expected `{es}`, found `{gs}`"),
+                                );
+                            }
+                        }
+                    }
+                    if exp_len != n {
+                        self.diags.error(
+                            span,
+                            "types.tuple",
+                            format!(
+                                "tuple arity mismatch: expected {exp_len} element(s), found {n}",
+                            ),
+                        );
+                    }
                     exp
                 } else {
+                    let mut elem_tys = Vec::with_capacity(elems.len as usize);
+                    for &e in &self.ast.expr_ids[elems.as_usize()] {
+                        let et = self.check_expr(e, None);
+                        self.consume_expr(e);
+                        elem_tys.push(et);
+                    }
                     let mut offset = 0u32;
                     let mut max_align = 1u32;
                     let mut is_copy = true;
@@ -13561,6 +13931,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.check_spawn_captures(sp, false);
                 }
             }
+            ExprKind::Index(base, idx) => {
+                self.check_spawn_captures(base, in_mut_arg);
+                self.check_spawn_captures(idx, false);
+            }
             ExprKind::Paren(inner)
             | ExprKind::Unary(_, inner)
             | ExprKind::Field(inner, _)
@@ -13569,11 +13943,60 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_spawn_captures(inner, in_mut_arg);
             }
             _ => {
-                for_each_expr_child(self.ast, eid, |child| {
-                    if let AstChild::Expr(e) = child {
-                        self.check_spawn_captures(e, false);
-                    }
+                let ast = self.ast;
+                for_each_expr_child(ast, eid, |child| match child {
+                    AstChild::Expr(e) => self.check_spawn_captures(e, false),
+                    AstChild::Stmts(sr) => self.check_spawn_stmts(sr),
                 });
+            }
+        }
+    }
+
+    fn check_spawn_stmts(&mut self, sr: IdRange) {
+        for j in 0..sr.len as usize {
+            let sid = self.ast.stmt_ids[sr.start as usize + j];
+            match self.ast.stmt(sid).kind {
+                StmtKind::VarDecl { init, .. }
+                | StmtKind::Expr(init)
+                | StmtKind::Defer(init)
+                | StmtKind::StructDestruct { value: init, .. } => {
+                    self.check_spawn_captures(init, false);
+                }
+                StmtKind::Assign { target, value, .. } => {
+                    self.check_spawn_captures(target, true);
+                    self.check_spawn_captures(value, false);
+                }
+                StmtKind::MultiAssign { values, .. } | StmtKind::Return(values) => {
+                    for k in 0..values.len as usize {
+                        let ve = self.ast.expr_ids[values.start as usize + k];
+                        self.check_spawn_captures(ve, false);
+                    }
+                }
+                StmtKind::LoopInfinite { body }
+                | StmtKind::Unsafe { body }
+                | StmtKind::Parallel { body }
+                | StmtKind::Profile { body, .. } => {
+                    self.check_spawn_stmts(body);
+                }
+                StmtKind::LoopCond { cond, body } => {
+                    self.check_spawn_captures(cond, false);
+                    self.check_spawn_stmts(body);
+                }
+                StmtKind::With { expr, body, is_mut, .. } => {
+                    self.check_spawn_captures(expr, is_mut);
+                    self.check_spawn_stmts(body);
+                }
+                StmtKind::LoopFor(fl_idx) => {
+                    let fl = self.ast.for_loops[fl_idx as usize];
+                    self.check_spawn_captures(fl.iter, false);
+                    self.check_spawn_stmts(fl.body);
+                }
+                StmtKind::ParLoop(pl_idx) => {
+                    let pl = self.ast.par_loops[pl_idx as usize];
+                    self.check_spawn_captures(pl.iter, false);
+                    self.check_spawn_stmts(pl.body);
+                }
+                StmtKind::Break | StmtKind::Continue => {}
             }
         }
     }
@@ -14170,7 +14593,31 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let cur_file = self.sig.header_span.file;
         if let ExprKind::Ident(bsym) = self.ast.expr(base).kind {
             if self.interner.resolve_sym(bsym) == "Option" && field_name == "None" {
-                let ty = expected.unwrap_or(TypeId::ERROR);
+                let ty = match expected {
+                    Some(t)
+                        if t == TypeId::ERROR
+                            || matches!(self.tmeta(t).kind, TypeKind::Option(_)) =>
+                    {
+                        t
+                    }
+                    Some(t) => {
+                        let gs = self.fmt_ty(t);
+                        self.diags.error(
+                            span,
+                            "types.option",
+                            format!("`Option.None` cannot construct non-Option type `{gs}`"),
+                        );
+                        TypeId::ERROR
+                    }
+                    None => {
+                        self.diags.error(
+                            span,
+                            "types.option",
+                            "cannot infer type for `Option.None` without an `Option[T]` context",
+                        );
+                        TypeId::ERROR
+                    }
+                };
                 self.out.field_targets[eid.0 as usize] = ResolvedField::OptionNone(ty);
                 return ty;
             }
@@ -14220,6 +14667,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 match &self.index.type_meta(tid).kind {
                     TypeKind::Enum(em) => {
                         if let Some(v) = em.variants.iter().find(|v| v.name == field_sym) {
+                            if !v.payload.is_empty() {
+                                self.diags.error(
+                                    span,
+                                    "types.enum",
+                                    format!(
+                                        "enum variant `.{field_name}` requires {} payload argument(s)",
+                                        v.payload.len()
+                                    ),
+                                );
+                            }
                             self.out.field_targets[eid.0 as usize] =
                                 ResolvedField::EnumUnitVariant {
                                     enum_ty: tid,
@@ -14844,6 +15301,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         expected: Option<TypeId>,
         infer_some: bool,
     ) -> TypeId {
+        let span = self.ast.expr(eid).span;
         match kind {
             0 => {
                 let inner_exp = expected.and_then(|t| match self.tmeta(t).kind {
@@ -14852,8 +15310,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 });
                 let vty = self.check_expr(arg_list[0].expr, inner_exp);
                 self.consume_expr(arg_list[0].expr);
+                if let Some(exp_inner) = inner_exp {
+                    if !self.types_compatible(vty, exp_inner) {
+                        let es = self.fmt_ty(exp_inner);
+                        let gs = self.fmt_ty(vty);
+                        self.diags.error(
+                            arg_list[0].span,
+                            "types.option",
+                            format!("`Some` payload mismatch: expected `{es}`, found `{gs}`"),
+                        );
+                    }
+                }
                 let opt_ty = match expected {
-                    Some(t) => t,
+                    Some(t)
+                        if t == TypeId::ERROR
+                            || matches!(self.tmeta(t).kind, TypeKind::Option(_)) =>
+                    {
+                        t
+                    }
+                    Some(t) => {
+                        let gs = self.fmt_ty(t);
+                        self.diags.error(
+                            span,
+                            "types.option",
+                            format!("`Some` cannot construct non-Option type `{gs}`"),
+                        );
+                        TypeId::ERROR
+                    }
                     None if infer_some => self.intern_local_option(vty),
                     None => TypeId::ERROR,
                 };
@@ -14866,10 +15349,47 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     _ => None,
                 });
                 if let Some(arg) = arg_list.first() {
-                    self.check_expr(arg.expr, ok_exp);
+                    let vty = self.check_expr(arg.expr, ok_exp);
                     self.consume_expr(arg.expr);
+                    if let Some(exp_ok) = ok_exp {
+                        if !self.types_compatible(vty, exp_ok) {
+                            let es = self.fmt_ty(exp_ok);
+                            let gs = self.fmt_ty(vty);
+                            self.diags.error(
+                                arg.span,
+                                "types.result",
+                                format!("`Ok` payload mismatch: expected `{es}`, found `{gs}`"),
+                            );
+                        }
+                    }
+                } else if let Some(exp_ok) = ok_exp {
+                    if exp_ok != TypeId::VOID && exp_ok != TypeId::ERROR {
+                        let es = self.fmt_ty(exp_ok);
+                        self.diags.error(
+                            span,
+                            "types.result",
+                            format!("`Ok()` with no value requires `Result[void, E]`, expected `{es}`"),
+                        );
+                    }
                 }
-                let rt = expected.unwrap_or(TypeId::ERROR);
+                let rt = match expected {
+                    Some(t)
+                        if t == TypeId::ERROR
+                            || matches!(self.tmeta(t).kind, TypeKind::Result(_, _)) =>
+                    {
+                        t
+                    }
+                    Some(t) => {
+                        let gs = self.fmt_ty(t);
+                        self.diags.error(
+                            span,
+                            "types.result",
+                            format!("`Ok` cannot construct non-Result type `{gs}`"),
+                        );
+                        TypeId::ERROR
+                    }
+                    None => TypeId::ERROR,
+                };
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultOk(rt);
                 rt
             }
@@ -14878,9 +15398,37 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     TypeKind::Result(_, err) => Some(err),
                     _ => None,
                 });
-                self.check_expr(arg_list[0].expr, err_exp);
+                let vty = self.check_expr(arg_list[0].expr, err_exp);
                 self.consume_expr(arg_list[0].expr);
-                let rt = expected.unwrap_or(TypeId::ERROR);
+                if let Some(exp_err) = err_exp {
+                    if !self.types_compatible(vty, exp_err) {
+                        let es = self.fmt_ty(exp_err);
+                        let gs = self.fmt_ty(vty);
+                        self.diags.error(
+                            arg_list[0].span,
+                            "types.result",
+                            format!("`Err` payload mismatch: expected `{es}`, found `{gs}`"),
+                        );
+                    }
+                }
+                let rt = match expected {
+                    Some(t)
+                        if t == TypeId::ERROR
+                            || matches!(self.tmeta(t).kind, TypeKind::Result(_, _)) =>
+                    {
+                        t
+                    }
+                    Some(t) => {
+                        let gs = self.fmt_ty(t);
+                        self.diags.error(
+                            span,
+                            "types.result",
+                            format!("`Err` cannot construct non-Result type `{gs}`"),
+                        );
+                        TypeId::ERROR
+                    }
+                    None => TypeId::ERROR,
+                };
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::ResultErr(rt);
                 rt
             }
@@ -15250,7 +15798,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     if is_vec {
                         let vmark = self.borrows.len();
-                        self.check_expr(arg_list[1].expr, Some(elem_ty));
+                        let vt = self.check_expr(arg_list[1].expr, Some(elem_ty));
                         self.check_container_store_borrow(
                             base,
                             arg_list[1].expr,
@@ -15258,8 +15806,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             vmark,
                             arg_list[1].span,
                         );
+                        self.consume_expr(arg_list[1].expr);
+                        if !self.types_compatible(vt, elem_ty) {
+                            let es = self.fmt_ty(elem_ty);
+                            let gs = self.fmt_ty(vt);
+                            self.diags.error(
+                                arg_list[1].span,
+                                "types.vec",
+                                format!("`set_unchecked` value mismatch: expected `{es}`, found `{gs}`"),
+                            );
+                        }
                     } else {
-                        self.check_expr(arg_list[1].expr, Some(elem_ty));
+                        let vt = self.check_expr(arg_list[1].expr, Some(elem_ty));
+                        self.consume_expr(arg_list[1].expr);
+                        if !self.types_compatible(vt, elem_ty) {
+                            let es = self.fmt_ty(elem_ty);
+                            let gs = self.fmt_ty(vt);
+                            self.diags.error(
+                                arg_list[1].span,
+                                "types.slice",
+                                format!("`set_unchecked` value mismatch: expected `{es}`, found `{gs}`"),
+                            );
+                        }
                     }
                 }
                 Some(TypeId::VOID)
@@ -15593,7 +16161,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 return tid;
                             }
                         }
-                        if let TypeKind::Enum(em) = &self.index.type_meta(tid).kind {
+                        let index = self.index;
+                        if let TypeKind::Enum(em) = &index.type_meta(tid).kind {
                             if mname == "from_int"
                                 && em.has_explicit_discriminants
                                 && arg_list.len() == 1
@@ -15611,9 +16180,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 .enumerate()
                                 .find(|(_, v)| v.name == method_sym)
                             {
+                                let payload = &v.payload;
+                                if arg_list.len() != payload.len() {
+                                    self.diags.error(
+                                        span,
+                                        "types.enum",
+                                        format!(
+                                            "enum variant expects {} argument(s), found {}",
+                                            payload.len(),
+                                            arg_list.len()
+                                        ),
+                                    );
+                                }
                                 for (i, a) in arg_list.iter().enumerate() {
-                                    self.check_expr(a.expr, v.payload.get(i).copied());
+                                    let exp = payload.get(i).copied();
+                                    let aty = self.check_expr(a.expr, exp);
                                     self.consume_expr(a.expr);
+                                    if let Some(et) = exp {
+                                        if !self.types_compatible(aty, et) {
+                                            let es = self.fmt_ty(et);
+                                            let gs = self.fmt_ty(aty);
+                                            self.diags.error(
+                                                a.span,
+                                                "types.enum",
+                                                format!("enum payload argument {i} mismatch: expected `{es}`, found `{gs}`"),
+                                            );
+                                        }
+                                    }
                                 }
                                 self.out.call_targets[eid.0 as usize] = ResolvedCall::EnumInit {
                                     enum_ty: tid,
@@ -16288,17 +16881,51 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if !is_mut {
                                 self.diags.error(span, "types.slice", format!("`slice.{mname}` requires `mut [T]`"));
                             }
-                            if is_fill && elem != TypeId::ERROR && !self.tmeta(elem).is_copy {
-                                self.diags.error(span, "mem.own.affine", "`slice.fill` requires a `Copy` element type");
+                            if elem != TypeId::ERROR && !self.tmeta(elem).is_copy {
+                                self.diags.error(span, "mem.own.affine", format!("`slice.{mname}` requires a `Copy` element type"));
                             }
                             if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
-                                self.check_expr(arg_list[0].expr, if is_fill { Some(elem) } else { None });
+                                let aty = self.check_expr(arg_list[0].expr, if is_fill { Some(elem) } else { None });
+                                if is_fill {
+                                    if !self.types_compatible(aty, elem) {
+                                        let es = self.fmt_ty(elem);
+                                        let gs = self.fmt_ty(aty);
+                                        self.diags.error(
+                                            arg_list[0].span,
+                                            "types.slice",
+                                            format!("`slice.fill` value mismatch: expected `{es}`, found `{gs}`"),
+                                        );
+                                    }
+                                } else if aty != TypeId::ERROR {
+                                    let src_elem = match self.tmeta(aty).kind {
+                                        TypeKind::Slice { elem: e, .. }
+                                        | TypeKind::Array { elem: e, .. }
+                                        | TypeKind::Vec(e) => Some(e),
+                                        TypeKind::Primitive if aty == TypeId::STR => Some(TypeId::U8),
+                                        _ => None,
+                                    };
+                                    if !src_elem.is_some_and(|e| self.types_exact_eq(e, elem)) {
+                                        let es = self.fmt_ty(elem);
+                                        let gs = self.fmt_ty(aty);
+                                        self.diags.error(
+                                            arg_list[0].span,
+                                            "types.slice",
+                                            format!("`slice.copy_from` expects a slice/array/Vec of `{es}`, found `{gs}`"),
+                                        );
+                                    }
+                                }
                             }
                             return TypeId::VOID;
                         }
                         "split_at" => {
                             let call = ResolvedCall::SliceMethod { recv: base, elem_ty: elem, op: SliceOp::SplitAt };
                             self.out.call_targets[eid.0 as usize] = call;
+                            if is_mut {
+                                if let Some((lid, field)) = self.resolve_place(base) {
+                                    self.check_borrow_conflict(lid, field, true, span);
+                                    self.push_borrow(lid, field, true, span);
+                                }
+                            }
                             if self.check_builtin_arity(span, recv_ty, "split_at", 1, arg_list.len(), call) {
                                 self.check_expr(arg_list[0].expr, Some(TypeId::U64));
                             }
@@ -17086,9 +17713,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let vmark = self.borrows.len();
-                                self.check_expr(arg_list[0].expr, Some(row_ty));
+                                let aty = self.check_expr(arg_list[0].expr, Some(row_ty));
                                 self.check_container_store_borrow(base, arg_list[0].expr, row_ty, vmark, arg_list[0].span);
                                 self.consume_expr(arg_list[0].expr);
+                                if !self.types_compatible(aty, row_ty) {
+                                    let es = self.fmt_ty(row_ty);
+                                    let gs = self.fmt_ty(aty);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "data.table.access",
+                                        format!("`Table.{mname}` row mismatch: expected `{es}`, found `{gs}`"),
+                                    );
+                                }
                             }
                             return if is_push { TypeId::U32 } else { self.intern_local_handle(row_ty) };
                         }
@@ -17148,8 +17784,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "append", 1, arg_list.len(), call) {
                                 let vmark = self.borrows.len();
-                                self.check_expr(arg_list[0].expr, Some(recv_ty));
+                                let aty = self.check_expr(arg_list[0].expr, Some(recv_ty));
                                 self.check_container_store_borrow(base, arg_list[0].expr, row_ty, vmark, arg_list[0].span);
+                                if !self.types_compatible(aty, recv_ty) {
+                                    let es = self.fmt_ty(recv_ty);
+                                    let gs = self.fmt_ty(aty);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "data.table.access",
+                                        format!("`Table.append` source mismatch: expected `{es}`, found `{gs}`"),
+                                    );
+                                }
                             }
                             return TypeId::VOID;
                         }
@@ -17165,10 +17810,26 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let call = ResolvedCall::TableMethod { recv: base, tbl_ty: recv_ty, op: TableOp::Set };
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "set", 2, arg_list.len(), call) {
-                                self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                                let it = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                                if it != TypeId::ERROR
+                                    && !it.is_int()
+                                    && !matches!(self.tmeta(it).kind, TypeKind::RowId(r) if r == row_ty)
+                                {
+                                    self.diags.error(arg_list[0].span, "data.table.access", "`Table.set` index must be an integer or `RowId`");
+                                }
                                 let vmark = self.borrows.len();
-                                self.check_expr(arg_list[1].expr, Some(row_ty));
+                                let aty = self.check_expr(arg_list[1].expr, Some(row_ty));
                                 self.check_container_store_borrow(base, arg_list[1].expr, row_ty, vmark, arg_list[1].span);
+                                self.consume_expr(arg_list[1].expr);
+                                if !self.types_compatible(aty, row_ty) {
+                                    let es = self.fmt_ty(row_ty);
+                                    let gs = self.fmt_ty(aty);
+                                    self.diags.error(
+                                        arg_list[1].span,
+                                        "data.table.access",
+                                        format!("`Table.set` row mismatch: expected `{es}`, found `{gs}`"),
+                                    );
+                                }
                             }
                             return TypeId::VOID;
                         }
@@ -17311,6 +17972,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 "conc.atomic.wait",
                                 format!("`.{mname}()` is only supported on `Atomic[u32]`, got `Atomic[{es}]`"),
                             );
+                        }
+                        if matches!(op, AtomicOp::RawPtr | AtomicOp::WakeFn)
+                            && !self.index.is_std_file(span.file)
+                        {
+                            if self.index.profile != CompileProfile::Native {
+                                self.diags.error(
+                                    span,
+                                    "ffi.profiles",
+                                    format!("`Atomic.{mname}()` is forbidden under `--profile=sandbox`"),
+                                );
+                            }
+                            if self.unsafe_depth == 0 {
+                                self.diags.error(
+                                    span,
+                                    "ffi.ptr.quarantine",
+                                    format!("`Atomic.{mname}()` requires an `unsafe:` block"),
+                                );
+                            }
                         }
                         let call = ResolvedCall::AtomicMethod { recv: base, elem_ty, op };
                         self.out.call_targets[eid.0 as usize] = call;
@@ -18558,7 +19237,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         if let Some((lid, field)) = self.resolve_place(aexpr) {
             match mode {
-                ParamMode::Own => self.consume_expr(aexpr),
+                ParamMode::Own => {
+                    self.consume_expr(aexpr);
+                    if self.track_accesses {
+                        self.accesses.push((lid, field, u64::MAX, u64::MAX));
+                    }
+                }
                 ParamMode::Mut => {
                     if !self.place_is_mutable(aexpr) {
                         if !self.out.locals[lid.0 as usize].is_mut {
@@ -18605,6 +19289,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if track_borrow_indices {
                         self.call_borrow_indices.push(self.borrows.len());
                     }
+                    // Two-phase reservation: push Shared during arg eval so temporary read-only
+                    // sub-calls (`f(ui, current_clip(ui))`) work while mutations (`f(v, v.push(1))`)
+                    // conflict; Phase 2 in `check_call` rejects any escaping borrow (`f(v, v.as_slice())`).
                     self.push_borrow(lid, field, false, aspan);
                     self.call_borrows.push((lid, field, true, None));
                     if self.track_accesses {
@@ -18656,7 +19343,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                     if !by_val_copy {
-                        self.check_borrow_conflict(lid, field, borrow_is_mut, aspan);
+                        if let Some((rm, wm)) = view_mask {
+                            let mut bits = rm | wm;
+                            while bits != 0 {
+                                let ci = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                self.check_borrow_conflict(
+                                    lid,
+                                    FieldPath::EMPTY.push(SymId(0xFFFF_FF00 | ci)),
+                                    (wm & (1u64 << ci)) != 0,
+                                    aspan,
+                                );
+                            }
+                        } else {
+                            self.check_borrow_conflict(lid, field, borrow_is_mut, aspan);
+                        }
                         for &(bl, bf, bmut, bmask) in &self.call_borrows[cb_mark..] {
                             let disjoint = match (bmask, view_mask) {
                                 (Some((pr, pw)), Some((rm, wm))) => {
@@ -18672,11 +19373,26 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 );
                             }
                         }
-                        if view_mask.is_none() {
+                        if let Some((rm, wm)) = view_mask {
+                            let mut bits = rm | wm;
+                            while bits != 0 {
+                                let ci = bits.trailing_zeros();
+                                bits &= bits - 1;
+                                if track_borrow_indices {
+                                    self.call_borrow_indices.push(self.borrows.len());
+                                }
+                                self.push_borrow(
+                                    lid,
+                                    FieldPath::EMPTY.push(SymId(0xFFFF_FF00 | ci)),
+                                    (wm & (1u64 << ci)) != 0,
+                                    aspan,
+                                );
+                            }
+                        } else {
                             if track_borrow_indices {
                                 self.call_borrow_indices.push(self.borrows.len());
                             }
-                            self.push_borrow(lid, field, false, aspan);
+                            self.push_borrow(lid, field, borrow_is_mut, aspan);
                         }
                         self.call_borrows
                             .push((lid, field, borrow_is_mut, view_mask));
@@ -19002,6 +19718,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let has_origins = !target_sig.origin_params.is_empty();
         let n_recv = usize::from(ufcs_recv.is_some());
 
+        let mut mut_reservations: [(LocalId, FieldPath, usize, Span); 8] =
+            [(LocalId(0), FieldPath::EMPTY, 0, Span::DUMMY); 8];
+        let mut mut_res_len = 0usize;
         for i in 0..(args.len() + n_recv) {
             let (aexpr, aspan) = if i == 0 && ufcs_recv.is_some() {
                 let r = ufcs_recv.unwrap();
@@ -19019,6 +19738,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             };
             if let Some(p) = param {
                 let is_origin = has_origins && target_sig.origin_params.contains(&(i as u32));
+                let b_before = self.borrows.len();
                 self.check_call_arg(
                     aexpr,
                     aspan,
@@ -19030,6 +19750,38 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     is_origin,
                     Some((target_sig.name, p.name, target_sig.header_span)),
                 );
+                if p.mode == ParamMode::Mut && self.borrows.len() > b_before && mut_res_len < 8 {
+                    let b = &self.borrows[b_before];
+                    mut_reservations[mut_res_len] = (b.local, b.field, b_before, aspan);
+                    mut_res_len += 1;
+                }
+            }
+        }
+        // Phase 2 of two-phase borrows: activate each `mut` reservation and reject if any
+        // escaping borrow from another argument (e.g. `foo(v, v.as_slice())`) is still active.
+        for &(mlid, mfield, res_idx, mspan) in &mut_reservations[..mut_res_len] {
+            for (bi, b) in self.borrows[call_borrow_mark..].iter().enumerate() {
+                if call_borrow_mark + bi == res_idx {
+                    continue;
+                }
+                if b.local == mlid && !b.field.is_disjoint(mfield) {
+                    let lname = self
+                        .interner
+                        .resolve_sym(self.out.locals[mlid.0 as usize].name)
+                        .to_string();
+                    self.diags.emit(
+                        Diagnostic::error(
+                            mspan,
+                            format!(
+                                "cannot borrow `{lname}` as mutable because it is also borrowed by another argument"
+                            ),
+                        )
+                        .with_rule("mem.borrow.aliasing")
+                        .with_primary_label("mutable borrow activates here")
+                        .with_label(b.span, "conflicting borrow occurs here"),
+                    );
+                    break;
+                }
             }
         }
 
@@ -19585,7 +20337,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             self.bind_pattern(arm.pat, sty, !consumes_scrutinee && scrutinee_is_place, sprov);
             self.record_pattern_rowid_origins(scrutinee, before);
             if let Some(g) = arm.guard {
-                self.check_expr(g, Some(TypeId::BOOL));
+                let gty = self.check_expr(g, Some(TypeId::BOOL));
+                if gty != TypeId::BOOL && gty != TypeId::ERROR {
+                    let gs = self.fmt_ty(gty);
+                    self.diags.error(
+                        self.ast.expr(g).span,
+                        "stmt.match",
+                        format!("`match` guard must be `bool`, found `{gs}`"),
+                    );
+                }
+                // Guard moves happen before testing subsequent arms.
+                if let Some((saved_mark, _, n)) = saved_match_moves {
+                    self.saved_moves[saved_mark..saved_mark + n]
+                        .copy_from_slice(&self.move_states[..n]);
+                }
             } else {
                 self.record_pattern_coverage(
                     arm.pat,
@@ -19887,7 +20652,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let astart = alts.start as usize;
                 let alen = alts.len as usize;
                 let first = self.ast.pat_ids[astart];
+                let first_scopes_start = self.scopes.len();
                 self.bind_pattern(first, scrutinee_ty, scrutinee_is_place, scrutinee_prov);
+                let first_scopes_end = self.scopes.len();
                 if alen > 1 {
                     let locals_mark = self.out.locals.len();
                     let scopes_mark = self.scopes.len();
@@ -19895,10 +20662,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     for i in 1..alen {
                         let alt = self.ast.pat_ids[astart + i];
                         self.bind_pattern(alt, scrutinee_ty, scrutinee_is_place, scrutinee_prov);
+                        let first_syms = &self.scopes[first_scopes_start..first_scopes_end];
+                        let alt_syms = &self.scopes[scopes_mark..];
+                        let same_bindings = alt_syms.len() == first_syms.len()
+                            && first_syms
+                                .iter()
+                                .all(|&(s, _)| alt_syms.iter().any(|&(as_, _)| as_ == s));
+                        if !same_bindings {
+                            self.diags.error(
+                                self.ast.pat(alt).span,
+                                "pat.or",
+                                "all alternatives in an `|` pattern must bind the exact same variables",
+                            );
+                        }
+                        self.out.locals.truncate(locals_mark);
+                        self.scopes.truncate(scopes_mark);
+                        self.move_states.truncate(moves_mark);
                     }
-                    self.out.locals.truncate(locals_mark);
-                    self.scopes.truncate(scopes_mark);
-                    self.move_states.truncate(moves_mark);
                 }
             }
             _ => {}
@@ -19946,8 +20726,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             PatKind::Call(cidx) => {
-                let (first, second, _) = self.ast.pat_calls[*cidx as usize];
-                push_sym(second.unwrap_or(first));
+                let (first, second, sub_range) = self.ast.pat_calls[*cidx as usize];
+                let all_irrefutable = self.ast.pat_ids[sub_range.as_usize()].iter().all(|&sp| {
+                    matches!(self.ast.pat(sp).kind, PatKind::Wildcard)
+                        || (matches!(self.ast.pat(sp).kind, PatKind::Ident(s) if self.interner.resolve_sym(s) != "None")
+                            && self.out.pat_consts[sp.0 as usize].is_none())
+                });
+                if all_irrefutable {
+                    push_sym(second.unwrap_or(first));
+                }
             }
             PatKind::Tuple(sub_range) => {
                 let all_wild = self.ast.pat_ids[sub_range.as_usize()].iter().all(|&sp| {

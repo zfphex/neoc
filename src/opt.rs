@@ -453,7 +453,7 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
         let ubs = &upper_bounds[..ub_len];
 
         let mut end_const: Option<i64> = None;
-        let mut raw_end_loads = [(ValueId::NONE, 0i64); 8];
+        let mut raw_end_loads = [(ValueId::NONE, 0i64, IrType::Void); 8];
         let mut raw_loads_len = 0usize;
         // Collect `base` values where `hi - base` is in `ubs` (e.g. `avail = total - start; n = count.min(avail)`),
         // proving `base + iv < hi <= u64::MAX` cannot overflow unsigned inside the loop body.
@@ -468,15 +468,16 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                     });
                 }
                 Some(Op::Load { ptr, offset }) => {
-                    let addr = norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts);
-                    if !raw_end_loads[..raw_loads_len].contains(&addr)
+                    let (ap, ao) = norm_addr(ptr, offset as i64, &scratch.val_slot, &func.insts);
+                    let key = (ap, ao, func.val_ty(ub));
+                    if !raw_end_loads[..raw_loads_len].contains(&key)
                         && raw_loads_len < raw_end_loads.len()
                     {
-                        raw_end_loads[raw_loads_len] = addr;
+                        raw_end_loads[raw_loads_len] = key;
                         raw_loads_len += 1;
                     }
                 }
-                Some(Op::Sub(_, base) | Op::USubTrap(_, base)) => {
+                Some(Op::USubTrap(_, base)) => {
                     if cmp_cond == ICmpCond::Ult
                         && !sub_bases[..sub_bases_len].contains(&base)
                         && sub_bases_len < sub_bases.len()
@@ -506,7 +507,11 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                         | Op::CallIndirect { .. }
                         | Op::CallRuntime { .. }
                         | Op::Memcpy { .. }
-                        | Op::MemZero { .. } => {
+                        | Op::MemZero { .. }
+                        | Op::StoreRelaxed64 { .. }
+                        | Op::StoreRelease64 { .. }
+                        | Op::AtomicOrRelaxed64 { .. }
+                        | Op::Arm64St4U8 { .. } => {
                             alive_loads = 0;
                         }
                         Op::Store { ptr, offset, .. }
@@ -519,12 +524,35 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                                 &scratch.val_slot,
                                 &func.insts,
                             );
+                            let sp_slot = match op_of(sp, &scratch.val_slot, &func.insts) {
+                                Some(Op::SlotAddr(s)) => Some(s),
+                                _ => None,
+                            };
+                            let sp_base_load_ptr = match op_of(sp, &scratch.val_slot, &func.insts) {
+                                Some(Op::Load { ptr: p, offset: 0 }) => Some(p),
+                                Some(Op::Add(a, _)) => match op_of(a, &scratch.val_slot, &func.insts) {
+                                    Some(Op::Load { ptr: p, offset: 0 }) => Some(p),
+                                    _ => None,
+                                },
+                                _ => None,
+                            };
                             let mut m = alive_loads;
                             while m != 0 {
                                 let li = m.trailing_zeros() as usize;
                                 m &= m - 1;
-                                let (lp, lo) = raw_end_loads[li];
-                                if sp == lp && (so - lo).abs() < 16 {
+                                let (lp, lo, _) = raw_end_loads[li];
+                                let lp_slot = match op_of(lp, &scratch.val_slot, &func.insts) {
+                                    Some(Op::SlotAddr(s)) => Some(s),
+                                    _ => None,
+                                };
+                                let proven_disjoint = match (sp_slot, lp_slot) {
+                                    (Some(a), Some(b)) if a != b => true,
+                                    _ => {
+                                        (sp == lp && (so - lo).abs() >= 32)
+                                            || (lo == 8 && sp_base_load_ptr.is_some())
+                                    }
+                                };
+                                if !proven_disjoint {
                                     alive_loads &= !(1u8 << li);
                                 }
                             }
@@ -573,7 +601,7 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                 }
             }
         }
-        let mut end_loads = [(ValueId::NONE, 0i64); 8];
+        let mut end_loads = [(ValueId::NONE, 0i64, IrType::Void); 8];
         let mut end_loads_len = 0usize;
         while alive_loads != 0 {
             let li = alive_loads.trailing_zeros() as usize;
@@ -621,10 +649,16 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
             }
             if !inv_loads.is_empty() {
                 let load_addr = match op_of(bound_v, val_def, insts) {
-                    Some(Op::Load { ptr, offset }) => Some(norm_addr(ptr, offset as i64, val_def, insts)),
+                    Some(Op::Load { ptr, offset }) => {
+                        let (ap, ao) = norm_addr(ptr, offset as i64, val_def, insts);
+                        let ty = insts[val_def[bound_v.0 as usize] as usize].ty;
+                        Some((ap, ao, ty))
+                    }
                     Some(Op::ZExt(s) | Op::SExt(s)) => match op_of(s, val_def, insts) {
                         Some(Op::Load { ptr, offset }) => {
-                            Some(norm_addr(ptr, offset as i64, val_def, insts))
+                            let (ap, ao) = norm_addr(ptr, offset as i64, val_def, insts);
+                            let ty = insts[val_def[s.0 as usize] as usize].ty;
+                            Some((ap, ao, ty))
                         }
                         _ => None,
                     },
@@ -1599,7 +1633,14 @@ fn val_signed_range(
         }
         CK_URANGE_MAX => {
             let umax = const_vals[vi];
-            if umax <= i64::MAX as u64 {
+            let smax: u64 = match ty {
+                IrType::I8 => i8::MAX as u64,
+                IrType::I16 => i16::MAX as u64,
+                IrType::I32 => i32::MAX as u64,
+                IrType::I64 => i64::MAX as u64,
+                _ => return None,
+            };
+            if umax <= smax {
                 Some((0, umax as i128))
             } else {
                 None

@@ -481,6 +481,9 @@ fn render_multiline_block(
 /// Computes optimal string alignment (restricted Damerau-Levenshtein) distance.
 /// Only called on the error path, so zero cost on valid compilations.
 pub fn edit_distance(a: &str, b: &str) -> usize {
+    if a.len() > 64 || b.len() > 64 {
+        return usize::MAX;
+    }
     let a: Vec<char> = a.chars().collect();
     let b: Vec<char> = b.chars().collect();
     let m = a.len();

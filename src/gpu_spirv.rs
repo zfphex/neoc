@@ -771,7 +771,10 @@ impl<'a, 's> SpvModule<'a, 's> {
                 let elem_ty = *elem;
                 let len_val = *len;
                 let elem_spv = self.ty_neolang(typed, elem_ty, layout);
-                let key = TY_TAG_ARRAY | ((elem_spv as u64) << 28) | (len_val as u64);
+                let key = TY_TAG_ARRAY
+                    | ((layout as u64) << 55)
+                    | ((elem_spv as u64) << 28)
+                    | (len_val as u64);
                 if let Some(id) = self.find_dyn_type(key) {
                     return id;
                 }
@@ -1626,14 +1629,18 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
             }
             StmtKind::LoopCond { cond, body } => {
                 let header_bb = self.m.alloc_id();
+                let cond_bb = self.m.alloc_id();
                 let body_bb = self.m.alloc_id();
                 let cont_bb = self.m.alloc_id();
                 let merge_bb = self.m.alloc_id();
 
                 self.emit_branch(header_bb);
                 self.emit_label(header_bb);
-                let cv = self.emit_expr(cond);
                 push_inst(&mut self.m.s.body, OP_LOOP_MERGE, &[merge_bb, cont_bb, 0]);
+                self.emit_branch(cond_bb);
+
+                self.emit_label(cond_bb);
+                let cv = self.emit_expr(cond);
                 push_inst(
                     &mut self.m.s.body,
                     OP_BRANCH_CONDITIONAL,
@@ -2511,13 +2518,19 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
     }
 
     fn load_bindless_descriptor(&mut self, arr_var: u32, elem_ty: u32, slot: u32) -> u32 {
-        self.m.decorate(slot, DEC_NON_UNIFORM, &[]);
+        // Copy slot via OpCopyObject (opcode 83) before decorating NonUniform so we never
+        // illegally decorate a module-wide deduplicated OpConstant ID.
+        const OP_COPY_OBJECT: u16 = 83;
+        let u32_ty = self.m.ty_u32();
+        let nu_slot = self.m.alloc_id();
+        push_inst(&mut self.m.s.body, OP_COPY_OBJECT, &[u32_ty, nu_slot, slot]);
+        self.m.decorate(nu_slot, DEC_NON_UNIFORM, &[]);
         let ptr_ty = self.m.ty_ptr(SC_UNIFORM_CONSTANT, elem_ty);
         let ptr = self.m.alloc_id();
         push_inst(
             &mut self.m.s.body,
             OP_ACCESS_CHAIN,
-            &[ptr_ty, ptr, arr_var, slot],
+            &[ptr_ty, ptr, arr_var, nu_slot],
         );
         self.m.decorate(ptr, DEC_NON_UNIFORM, &[]);
         let val = self.m.alloc_id();

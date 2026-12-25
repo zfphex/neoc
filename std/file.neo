@@ -217,6 +217,7 @@ fn walk_dir(path: str, depth: u64) -> DirList:
     mut ptr_buf: [u64, 1] = [0]
     mut len_buf: [u64, 1] = [0]
     mut h: Ptr[u8] = 0 as Ptr[u8]
+    mut entries_ptr: Ptr[DirEntry] = 0 as Ptr[DirEntry]
     unsafe:
         h = neolang_dir_walk(
             path.as_ptr(),
@@ -225,7 +226,8 @@ fn walk_dir(path: str, depth: u64) -> DirList:
             ptr_buf.as_mut_slice().as_ptr(),
             len_buf.as_mut_slice().as_ptr(),
         )
-    return DirList(handle: h, entries_ptr: ptr_buf[0] as Ptr[DirEntry], entries_len: len_buf[0])
+        entries_ptr = ptr_buf[0] as Ptr[DirEntry]
+    return DirList(handle: h, entries_ptr: entries_ptr, entries_len: len_buf[0])
 
 fn dir_list_destroy(mut list: DirList):
     if list.handle != (0 as Ptr[u8]):
@@ -250,6 +252,7 @@ fn FileMap.open(path: str) -> Result[FileMap, FileError]:
     mut len_buf: [u64, 1] = [0]
     mut err_buf: [i64, 1] = [0]
     mut h: Ptr[u8] = 0 as Ptr[u8]
+    mut data_ptr: Ptr[u8] = 0 as Ptr[u8]
     unsafe:
         h = neolang_mmap_open(
             path.as_ptr(),
@@ -258,9 +261,10 @@ fn FileMap.open(path: str) -> Result[FileMap, FileError]:
             len_buf.as_mut_slice().as_ptr(),
             err_buf.as_mut_slice().as_ptr(),
         )
+        data_ptr = ptr_buf[0] as Ptr[u8]
     if h == (0 as Ptr[u8]):
         return Result.Err(file_err(err_buf[0]))
-    return Result.Ok(FileMap(handle: h, ptr: ptr_buf[0] as Ptr[u8], len: len_buf[0]))
+    return Result.Ok(FileMap(handle: h, ptr: data_ptr, len: len_buf[0]))
 
 fn FileMap.from_raw(handle: Ptr[u8], ptr: Ptr[u8], len: u64) -> FileMap:
     return FileMap(handle: handle, ptr: ptr, len: len)

@@ -932,11 +932,25 @@ impl<'a> Arm64Enc<'a> {
         asm!(self, "scvtf {}, {}", rd.sd(dst_f64), rn.name(src_64));
     }
 
+    pub fn ucvtf(&mut self, src_64: bool, dst_f64: bool, rd: Fpr, rn: Gpr) {
+        self.emit(
+            Self::sf(src_64) | 0x1E23_0000 | Self::ftype(dst_f64) | (rn.enc() << 5) | rd.enc(),
+        );
+        asm!(self, "ucvtf {}, {}", rd.sd(dst_f64), rn.name(src_64));
+    }
+
     pub fn fcvtzs(&mut self, dst_64: bool, src_f64: bool, rd: Gpr, rn: Fpr) {
         self.emit(
             Self::sf(dst_64) | 0x1E38_0000 | Self::ftype(src_f64) | (rn.enc() << 5) | rd.enc(),
         );
         asm!(self, "fcvtzs {}, {}", rd.name(dst_64), rn.sd(src_f64));
+    }
+
+    pub fn fcvtzu(&mut self, dst_64: bool, src_f64: bool, rd: Gpr, rn: Fpr) {
+        self.emit(
+            Self::sf(dst_64) | 0x1E39_0000 | Self::ftype(src_f64) | (rn.enc() << 5) | rd.enc(),
+        );
+        asm!(self, "fcvtzu {}, {}", rd.name(dst_64), rn.sd(src_f64));
     }
 
     pub fn fmov_gp_to_fp(&mut self, is_64: bool, rd: Fpr, rn: Gpr) {
@@ -3308,19 +3322,49 @@ fn emit_arm64_inst(
             }
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::IntToFloat { src, .. } => {
-            let src_64 = func.val_ty(src).is_64();
+        Op::IntToFloat { src, signed } => {
+            let src_ty = func.val_ty(src);
+            let src_64 = src_ty.is_64();
             let dst_f64 = inst.ty == IrType::F64;
             let ra = load_gp_reg(loc_of(src), S0, src_64, frame, buf);
             let fd = dst_fp_reg(dst_loc, FS0);
-            Arm64Enc::new(buf).scvtf(src_64, dst_f64, fd, ra);
+            let mut e = Arm64Enc::new(buf);
+            let cvt_reg = match src_ty {
+                IrType::I8 => {
+                    if signed {
+                        e.sxtb(false, S0, ra);
+                    } else {
+                        e.emit(0x5300_1C00 | (ra.enc() << 5) | S0.enc()); // uxtb w16, w_ra
+                    }
+                    S0
+                }
+                IrType::I16 => {
+                    if signed {
+                        e.sxth(false, S0, ra);
+                    } else {
+                        e.emit(0x5300_3C00 | (ra.enc() << 5) | S0.enc()); // uxth w16, w_ra
+                    }
+                    S0
+                }
+                _ => ra,
+            };
+            if signed {
+                e.scvtf(src_64, dst_f64, fd, cvt_reg);
+            } else {
+                e.ucvtf(src_64, dst_f64, fd, cvt_reg);
+            }
             store_if_spilled_fp(dst_loc, fd, dst_f64, frame, buf);
         }
-        Op::FloatToInt { src, .. } => {
+        Op::FloatToInt { src, signed } => {
             let src_f64 = func.val_ty(src) == IrType::F64;
             let fa = load_fp_reg(loc_of(src), FS0, src_f64, frame, buf);
             let rd = dst_gp_reg(dst_loc, S0);
-            Arm64Enc::new(buf).fcvtzs(is_64, src_f64, rd, fa);
+            let mut e = Arm64Enc::new(buf);
+            if signed {
+                e.fcvtzs(is_64, src_f64, rd, fa);
+            } else {
+                e.fcvtzu(is_64, src_f64, rd, fa);
+            }
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::FloatCast(a) => {
@@ -3770,7 +3814,9 @@ fn emit_arm64_inst(
             asm!(e, "stnp d{}, d{}, [{}, #{}]", fv.0, FS1.0, base.name(true), if offset % 8 == 0 && (-512..=504).contains(&offset) { offset } else { 0 });
         }
         Op::StoreFence => {
-            // ARMv8 `stnp` is coherent on the same core without an explicit fence.
+            let mut e = Arm64Enc::new(buf);
+            e.emit(0xD503_3A9Fu32); // dmb ishst
+            asm!(e, "dmb ishst");
         }
         Op::LoadRelaxed64 { ptr, offset } => {
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
@@ -3791,26 +3837,46 @@ fn emit_arm64_inst(
             let mut e = Arm64Enc::new(buf);
             if offset >= 0 && (offset as u32) % 8 == 0 && ((offset as u32) / 8) < 4096 {
                 e.str_uoff(3, rv, rp, offset as u32);
-            } else {
+            } else if offset > 0 && offset < 4096 {
                 e.add_imm(true, S0, rp, offset as u16, false);
                 e.str_uoff(3, rv, S0, 0);
+            } else {
+                // Save rv if it aliases S1, or use S1 when rv != S1.
+                if rv != S1 {
+                    e.mov_imm64(S1, offset as i64 as u64);
+                    e.add(true, S0, rp, S1);
+                    e.str_uoff(3, rv, S0, 0);
+                } else {
+                    // Both ptr (S0) and val (S1) were spilled; reload val after computing base.
+                    e.mov_imm64(S1, offset as i64 as u64);
+                    e.add(true, S0, rp, S1);
+                    let rv2 = load_gp_reg(loc_of(val), S1, true, frame, buf);
+                    Arm64Enc::new(buf).str_uoff(3, rv2, S0, 0);
+                }
             }
         }
         Op::StoreRelease64 { ptr, offset, val } => {
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
-            let rv = load_gp_reg(loc_of(val), S1, true, frame, buf);
-            let mut e = Arm64Enc::new(buf);
+            let mut rv = load_gp_reg(loc_of(val), S1, true, frame, buf);
             let base = if offset == 0 {
                 rp
             } else if offset > 0 && offset < 4096 {
-                e.add_imm(true, S0, rp, offset as u16, false);
+                Arm64Enc::new(buf).add_imm(true, S0, rp, offset as u16, false);
                 S0
             } else {
-                e.mov_imm64(S0, offset as i64 as u64);
-                e.add(true, S0, rp, S0);
+                let mut e = Arm64Enc::new(buf);
+                if rv != S1 {
+                    e.mov_imm64(S1, offset as i64 as u64);
+                    e.add(true, S0, rp, S1);
+                } else {
+                    e.mov_imm64(S1, offset as i64 as u64);
+                    e.add(true, S0, rp, S1);
+                    rv = load_gp_reg(loc_of(val), S1, true, frame, buf);
+                }
                 S0
             };
             // `stlr x_rv, [base]`
+            let mut e = Arm64Enc::new(buf);
             let insn = 0xC89F_FC00u32 | ((base.enc() as u32) << 5) | (rv.enc() as u32);
             e.emit(insn);
             asm!(e, "stlr {}, [{}]", rv.name(true), base.name(true));

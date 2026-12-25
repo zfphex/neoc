@@ -132,6 +132,8 @@ pub enum Cond {
     Ne = 0x5, // !=
     Be = 0x6, // unsigned <=
     A = 0x7,  // unsigned >
+    P = 0xA,  // parity (PF=1, NaN after ucomisd/ucomiss)
+    Np = 0xB, // no parity (PF=0, ordered after ucomisd/ucomiss)
     L = 0xC,  // signed <
     Ge = 0xD, // signed >=
     Le = 0xE, // signed <=
@@ -148,6 +150,8 @@ impl Cond {
             Cond::Ne => Cond::E,
             Cond::Be => Cond::A,
             Cond::A => Cond::Be,
+            Cond::P => Cond::Np,
+            Cond::Np => Cond::P,
             Cond::L => Cond::Ge,
             Cond::Ge => Cond::L,
             Cond::Le => Cond::G,
@@ -164,6 +168,8 @@ impl Cond {
             Cond::Ne => "ne",
             Cond::Be => "be",
             Cond::A => "a",
+            Cond::P => "p",
+            Cond::Np => "np",
             Cond::L => "l",
             Cond::Ge => "ge",
             Cond::Le => "le",
@@ -2773,13 +2779,44 @@ fn emit_x64_inst(
             let xb = x64_load_fp(locs[b.0 as usize], XFS1, f64, frame, buf);
             let rd = x64_dst_gp(dst_loc, XS0);
             let mut e = X64Enc::new(buf);
-            if f64 {
-                e.ucomisd(xa, xb);
-            } else {
-                e.ucomiss(xa, xb);
+            match cc {
+                FCmpCond::Lt => {
+                    // Swap operands: `xb > xa` (seta: CF=0 && ZF=0) is false on NaN.
+                    if f64 { e.ucomisd(xb, xa); } else { e.ucomiss(xb, xa); }
+                    e.setcc(Cond::A, rd);
+                    e.movzx_r8(rd, rd);
+                }
+                FCmpCond::Le => {
+                    // Swap operands: `xb >= xa` (setae: CF=0) is false on NaN.
+                    if f64 { e.ucomisd(xb, xa); } else { e.ucomiss(xb, xa); }
+                    e.setcc(Cond::Ae, rd);
+                    e.movzx_r8(rd, rd);
+                }
+                FCmpCond::Gt => {
+                    if f64 { e.ucomisd(xa, xb); } else { e.ucomiss(xa, xb); }
+                    e.setcc(Cond::A, rd);
+                    e.movzx_r8(rd, rd);
+                }
+                FCmpCond::Ge => {
+                    if f64 { e.ucomisd(xa, xb); } else { e.ucomiss(xa, xb); }
+                    e.setcc(Cond::Ae, rd);
+                    e.movzx_r8(rd, rd);
+                }
+                FCmpCond::Eq => {
+                    if f64 { e.ucomisd(xa, xb); } else { e.ucomiss(xa, xb); }
+                    e.setcc(Cond::E, rd);
+                    e.setcc(Cond::Np, XS1);
+                    e.and(false, rd, XS1);
+                    e.movzx_r8(rd, rd);
+                }
+                FCmpCond::Ne => {
+                    if f64 { e.ucomisd(xa, xb); } else { e.ucomiss(xa, xb); }
+                    e.setcc(Cond::Ne, rd);
+                    e.setcc(Cond::P, XS1);
+                    e.or(false, rd, XS1);
+                    e.movzx_r8(rd, rd);
+                }
             }
-            e.setcc(fcmp_to_x64(cc), rd);
-            e.movzx_r8(rd, rd);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::SExt(a) => {
@@ -2820,39 +2857,60 @@ fn emit_x64_inst(
             let src_ty = func.val_ty(src);
             let ra = x64_load_gp(locs[src.0 as usize], XS0, src_ty.is_64(), frame, buf);
             let xd = x64_dst_fp(dst_loc, XFS0);
+            let dst_f64 = inst.ty == IrType::F64;
             let mut e = X64Enc::new(buf);
-            let (use_64, cvt_reg) = match src_ty {
-                IrType::I8 => {
-                    if signed {
-                        e.movsx_r8(false, XS0, ra);
-                    } else {
-                        e.movzx_r8(XS0, ra);
+            if !signed && src_ty == IrType::I32 {
+                // Zero-extend u32 to 64-bit signed i64 (exact fit) and convert.
+                e.mov(false, XS0, ra);
+                e.cvtsi2fp(true, dst_f64, xd, XS0);
+            } else if !signed && src_ty == IrType::I64 {
+                // Unsigned u64 -> f64/f32: if MSB clear, direct cvtsi2fp; else halve-with-sticky-bit and double.
+                let lbl_big = e.buf.new_label();
+                let lbl_done = e.buf.new_label();
+                e.test(true, ra, ra);
+                e.jcc(Cond::L, lbl_big);
+                e.cvtsi2fp(true, dst_f64, xd, ra);
+                e.jmp(lbl_done);
+                e.buf.bind_label(lbl_big);
+                e.mov(true, XS1, ra);
+                e.shr_imm(true, XS1, 1);
+                e.mov(true, XS0, ra);
+                e.and_imm(true, XS0, 1);
+                e.or(true, XS1, XS0);
+                e.cvtsi2fp(true, dst_f64, xd, XS1);
+                e.addfp(dst_f64, xd, xd);
+                e.buf.bind_label(lbl_done);
+            } else {
+                let (use_64, cvt_reg) = match src_ty {
+                    IrType::I8 => {
+                        if signed {
+                            e.movsx_r8(false, XS0, ra);
+                        } else {
+                            e.movzx_r8(XS0, ra);
+                        }
+                        (false, XS0)
                     }
-                    (false, XS0)
-                }
-                IrType::I16 => {
-                    if signed {
-                        e.movsx_r16(false, XS0, ra);
-                    } else {
-                        e.movzx_r16(XS0, ra);
+                    IrType::I16 => {
+                        if signed {
+                            e.movsx_r16(false, XS0, ra);
+                        } else {
+                            e.movzx_r16(XS0, ra);
+                        }
+                        (false, XS0)
                     }
-                    (false, XS0)
-                }
-                _ => (src_ty.is_64(), ra),
-            };
-            e.cvtsi2fp(use_64, inst.ty == IrType::F64, xd, cvt_reg);
-            x64_store_if_spilled_fp(dst_loc, xd, inst.ty == IrType::F64, frame, buf);
+                    _ => (src_ty.is_64(), ra),
+                };
+                e.cvtsi2fp(use_64, dst_f64, xd, cvt_reg);
+            }
+            x64_store_if_spilled_fp(dst_loc, xd, dst_f64, frame, buf);
         }
-        Op::FloatToInt { src, .. } => {
-            let xa = x64_load_fp(
-                locs[src.0 as usize],
-                XFS0,
-                func.val_ty(src) == IrType::F64,
-                frame,
-                buf,
-            );
+        Op::FloatToInt { src, signed } => {
+            let src_f64 = func.val_ty(src) == IrType::F64;
+            let xa = x64_load_fp(locs[src.0 as usize], XFS0, src_f64, frame, buf);
             let rd = x64_dst_gp(dst_loc, XS0);
-            X64Enc::new(buf).cvttfp2si(is_64, func.val_ty(src) == IrType::F64, rd, xa);
+            // For unsigned u32/u16/u8, convert to 64-bit signed (covers full [0, 2^32-1]).
+            let cvt_64 = is_64 || !signed;
+            X64Enc::new(buf).cvttfp2si(cvt_64, src_f64, rd, xa);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::SlotAddr(slot) => {
@@ -5282,18 +5340,6 @@ fn icmp_to_x64(c: ICmpCond) -> Cond {
         ICmpCond::Ule => Cond::Be,
         ICmpCond::Ugt => Cond::A,
         ICmpCond::Uge => Cond::Ae,
-    }
-}
-
-#[inline]
-fn fcmp_to_x64(c: FCmpCond) -> Cond {
-    match c {
-        FCmpCond::Eq => Cond::E,
-        FCmpCond::Ne => Cond::Ne,
-        FCmpCond::Lt => Cond::B,
-        FCmpCond::Le => Cond::Be,
-        FCmpCond::Gt => Cond::A,
-        FCmpCond::Ge => Cond::Ae,
     }
 }
 

@@ -1766,11 +1766,15 @@ fn verify_edge(
             target.0, args.len, tb.params_len
         ));
     }
-    for (i, (&arg, &param)) in func.args[args.as_usize()]
-        .iter()
-        .zip(&func.block_params[tb.params_range()])
-        .enumerate()
-    {
+    let arg_slice = func
+        .args
+        .get(args.as_usize())
+        .ok_or_else(|| format!("bb{from_bb} -> bb{}: arg range out of bounds", target.0))?;
+    let param_slice = func
+        .block_params
+        .get(tb.params_range())
+        .ok_or_else(|| format!("bb{from_bb} -> bb{}: param range out of bounds", target.0))?;
+    for (i, (&arg, &param)) in arg_slice.iter().zip(param_slice).enumerate() {
         if func.val_ty(arg) != func.val_ty(param) {
             return Err(format!(
                 "bb{from_bb} -> bb{} arg {i}: type {:?} != param type {:?}",

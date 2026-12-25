@@ -843,7 +843,11 @@ pub mod jit {
             buf: *mut u8,
             size: u32,
         ) -> u32;
-        fn LoadLibraryA(name: *const u8) -> *mut core::ffi::c_void;
+        fn LoadLibraryExA(
+            name: *const u8,
+            file: *mut core::ffi::c_void,
+            flags: u32,
+        ) -> *mut core::ffi::c_void;
         fn GetProcAddress(
             module: *mut core::ffi::c_void,
             name: *const u8,
@@ -938,8 +942,17 @@ pub mod jit {
             }
         }
         #[cfg(all(unix, not(target_os = "macos")))]
-        if unsafe { mprotect(ptr, cap, PROT_READ | PROT_EXEC) } != 0 {
-            return Err("mprotect RX failed for JIT memory".into());
+        {
+            if unsafe { mprotect(ptr, cap, PROT_READ | PROT_EXEC) } != 0 {
+                return Err("mprotect RX failed for JIT memory".into());
+            }
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                unsafe extern "C" {
+                    fn __clear_cache(start: *mut u8, end: *mut u8);
+                }
+                __clear_cache(ptr, ptr.add(code_len));
+            }
         }
         #[cfg(windows)]
         unsafe {
@@ -980,7 +993,11 @@ pub mod jit {
     impl JitMemory {
         pub fn from_code(code: &[u8]) -> Result<Self, String> {
             let page = 16384usize;
-            let cap = code.len().max(1).div_ceil(page) * page;
+            let cap = code
+                .len()
+                .max(1)
+                .checked_next_multiple_of(page)
+                .ok_or_else(|| "JIT code size overflow".to_string())?;
             let ptr = unsafe { alloc_jit_mem(cap)? };
             unsafe {
                 #[cfg(target_os = "macos")]
@@ -1306,8 +1323,28 @@ pub mod jit {
             core::cell::Cell::new(CrashCtx::EMPTY)
         };
     }
-    static GLOBAL_CRASH_CTX: std::sync::atomic::AtomicPtr<CrashCtx> =
-        std::sync::atomic::AtomicPtr::new(core::ptr::null_mut());
+    const CRASH_SLOTS: usize = 16;
+
+    struct CrashSlot {
+        state: std::sync::atomic::AtomicU8,
+        ctx: core::cell::UnsafeCell<CrashCtx>,
+    }
+
+    // SAFETY: `ctx` is only written while `state == 1` (exclusively claimed) and read while `state == 2`.
+    unsafe impl Sync for CrashSlot {}
+
+    impl CrashSlot {
+        const fn new() -> Self {
+            Self {
+                state: std::sync::atomic::AtomicU8::new(0),
+                ctx: core::cell::UnsafeCell::new(CrashCtx::EMPTY),
+            }
+        }
+    }
+
+    static GLOBAL_CRASH_SLOTS: [CrashSlot; CRASH_SLOTS] = [const { CrashSlot::new() }; CRASH_SLOTS];
+    static GLOBAL_CRASH_SLOT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(usize::MAX);
     static CRASH_HANDLER_INSTALLED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
@@ -1317,11 +1354,16 @@ pub mod jit {
         if local.trampoline.is_some() {
             return local;
         }
-        let ptr = GLOBAL_CRASH_CTX.load(std::sync::atomic::Ordering::Acquire);
-        if ptr.is_null() {
-            return CrashCtx::EMPTY;
+        let idx = GLOBAL_CRASH_SLOT.load(std::sync::atomic::Ordering::Acquire);
+        if idx < CRASH_SLOTS
+            && GLOBAL_CRASH_SLOTS[idx]
+                .state
+                .load(std::sync::atomic::Ordering::Acquire)
+                == 2
+        {
+            return unsafe { *GLOBAL_CRASH_SLOTS[idx].ctx.get() };
         }
-        unsafe { *ptr }
+        CrashCtx::EMPTY
     }
 
     /// RAII guard that registers a JIT image with the OS crash handler on the current
@@ -1329,8 +1371,8 @@ pub mod jit {
     /// and restores the previous context on drop.
     pub struct CrashGuard<'a> {
         prev: CrashCtx,
-        prev_global: *mut CrashCtx,
-        boxed: *mut CrashCtx,
+        slot: usize,
+        prev_slot: usize,
         _borrow: core::marker::PhantomData<&'a ()>,
     }
 
@@ -1369,12 +1411,37 @@ pub mod jit {
                 trampoline: Some(trampoline::<T>),
             };
             let prev = ACTIVE_CRASH_CTX.with(|c| c.replace(cur));
-            let boxed = Box::into_raw(Box::new(cur));
-            let prev_global = GLOBAL_CRASH_CTX.swap(boxed, std::sync::atomic::Ordering::AcqRel);
+            let mut slot = usize::MAX;
+            let mut i = 0;
+            while i < CRASH_SLOTS {
+                if GLOBAL_CRASH_SLOTS[i]
+                    .state
+                    .compare_exchange(
+                        0,
+                        1,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    unsafe { *GLOBAL_CRASH_SLOTS[i].ctx.get() = cur };
+                    GLOBAL_CRASH_SLOTS[i]
+                        .state
+                        .store(2, std::sync::atomic::Ordering::Release);
+                    slot = i;
+                    break;
+                }
+                i += 1;
+            }
+            let prev_slot = if slot < CRASH_SLOTS {
+                GLOBAL_CRASH_SLOT.swap(slot, std::sync::atomic::Ordering::AcqRel)
+            } else {
+                usize::MAX
+            };
             Self {
                 prev,
-                prev_global,
-                boxed,
+                slot,
+                prev_slot,
                 _borrow: core::marker::PhantomData,
             }
         }
@@ -1383,8 +1450,17 @@ pub mod jit {
     impl Drop for CrashGuard<'_> {
         fn drop(&mut self) {
             ACTIVE_CRASH_CTX.with(|c| c.set(self.prev));
-            GLOBAL_CRASH_CTX.store(self.prev_global, std::sync::atomic::Ordering::Release);
-            unsafe { drop(Box::from_raw(self.boxed)) };
+            if self.slot < CRASH_SLOTS {
+                let _ = GLOBAL_CRASH_SLOT.compare_exchange(
+                    self.slot,
+                    self.prev_slot,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Relaxed,
+                );
+                GLOBAL_CRASH_SLOTS[self.slot]
+                    .state
+                    .store(0, std::sync::atomic::Ordering::Release);
+            }
         }
     }
 
@@ -1587,9 +1663,16 @@ pub mod jit {
         }
         pos = 0;
 
-        // Dynamically load dbghelp.dll only on crash so normal runs pay zero cost.
+        // Dynamically load dbghelp.dll from System32 only on crash so normal runs pay zero cost.
         let proc_h = unsafe { GetCurrentProcess() };
-        let dbghelp = unsafe { LoadLibraryA(b"dbghelp.dll\0".as_ptr()) };
+        const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+        let dbghelp = unsafe {
+            LoadLibraryExA(
+                b"dbghelp.dll\0".as_ptr(),
+                ptr::null_mut(),
+                LOAD_LIBRARY_SEARCH_SYSTEM32,
+            )
+        };
         let mut sym_from_addr: Option<
             unsafe extern "system" fn(*mut core::ffi::c_void, u64, *mut u64, *mut DbgSymbolInfo) -> i32,
         > = None;
@@ -2702,6 +2785,9 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
             3,
             1,
         );
+        // Set SG_READ_ONLY (0x10) on __DATA_CONST so dyld makes the GOT read-only after bind.
+        let seg_flags_off = cmds.len() - 4;
+        cmds[seg_flags_off..seg_flags_off + 4].copy_from_slice(&0x10u32.to_le_bytes());
         push_macho_section(
             &mut cmds,
             "__got",
@@ -2826,7 +2912,7 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         2, // MH_EXECUTE
         ncmds,
         cmds.len() as u32,
-        0x0020_0085, // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE
+        0x0120_0085, // MH_NOUNDEFS | MH_DYLDLINK | MH_TWOLEVEL | MH_PIE | MH_NO_HEAP_EXECUTION
     );
     out.extend_from_slice(&cmds);
 
@@ -3081,13 +3167,27 @@ pub fn link_macho_static(
     static COUNTER: AtomicU64 = AtomicU64::new(0);
     let obj_bytes = emit_macho_object(prog);
     let unique = COUNTER.fetch_add(1, Ordering::Relaxed);
+    if rt_staticlib.to_string_lossy().starts_with('-') {
+        return Err(format!(
+            "refusing runtime staticlib path starting with `-`: `{}`",
+            rt_staticlib.display()
+        ));
+    }
     let tmp_obj = std::env::temp_dir().join(format!(
         "neoc_obj_{}_{}.o",
         std::process::id(),
         unique
     ));
-    std::fs::write(&tmp_obj, &obj_bytes)
-        .map_err(|e| format!("failed to write temporary object `{}`: {e}", tmp_obj.display()))?;
+    {
+        use std::io::Write;
+        let mut f = std::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&tmp_obj)
+            .map_err(|e| format!("failed to create temporary object `{}`: {e}", tmp_obj.display()))?;
+        f.write_all(&obj_bytes)
+            .map_err(|e| format!("failed to write temporary object `{}`: {e}", tmp_obj.display()))?;
+    }
 
     let needs_window = prog
         .imports
@@ -3168,6 +3268,11 @@ pub fn link_macho_static(
 /// `.rdata` (Import Directory Table + ILT + IAT for `KERNEL32.dll` and `neoc.dll`).
 /// Requires ZERO external `link.exe` / `lld`.
 pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
+    assert_eq!(
+        prog.arch,
+        TargetArch::X86_64,
+        "emit_pe_64 only supports x86-64"
+    );
     const TEXT_RVA: u32 = 0x1000;
     const FILE_ALIGN: u32 = 0x200;
     const SECT_ALIGN: u32 = 0x1000;
@@ -3317,6 +3422,8 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
     write_slice(&mut out, &mut pos, &FILE_ALIGN.to_le_bytes()); // SizeOfHeaders
     pos = opt_start + 68;
     write_slice(&mut out, &mut pos, &3u16.to_le_bytes()); // IMAGE_SUBSYSTEM_WINDOWS_CUI
+    // DllCharacteristics: HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | NO_SEH
+    write_slice(&mut out, &mut pos, &0x0560u16.to_le_bytes());
     pos = opt_start + 108;
     write_slice(&mut out, &mut pos, &16u32.to_le_bytes()); // NumberOfRvaAndSizes = 16
     // DataDirectory[1]: Import Directory Table
@@ -3345,7 +3452,7 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
     write_slice(&mut out, &mut pos, &rdata_raw_size.to_le_bytes());
     write_slice(&mut out, &mut pos, &rdata_raw_ptr.to_le_bytes());
     pos += 12;
-    write_slice(&mut out, &mut pos, &0xC000_0040u32.to_le_bytes()); // INITIALIZED_DATA | READ | WRITE (IAT patched by loader)
+    write_slice(&mut out, &mut pos, &0x4000_0040u32.to_le_bytes()); // INITIALIZED_DATA | READ
 
     // Write `.text` directly into `out`, append `_start`, and patch IAT stubs in place.
     let text_slice = &mut out[text_raw_ptr as usize..text_raw_ptr as usize + text_len];

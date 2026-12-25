@@ -350,6 +350,7 @@ pub struct LocalInterner<'a> {
     local_entries: Vec<(u32, u32)>,
     /// 64-slot open-addressed index into `entries` (`entry_idx + 1`, `0` = empty).
     mini_table: [u16; 64],
+    mini_overflow: bool,
     next_local: u32,
     /// Worker-persistent cache of `base.lookup(s)` results (`0` = empty, `u32::MAX` = None, `id + 1` = Some(id)).
     base_cache_buf: String,
@@ -374,6 +375,7 @@ impl<'a> LocalInterner<'a> {
             entries: Vec::with_capacity(64),
             local_entries: Vec::with_capacity(32),
             mini_table: [0; 64],
+            mini_overflow: false,
             next_local: base_len,
             base_cache_buf,
             base_cache,
@@ -386,6 +388,7 @@ impl<'a> LocalInterner<'a> {
         self.entries.clear();
         self.local_entries.clear();
         self.mini_table = [0; 64];
+        self.mini_overflow = false;
         self.next_local = self.base_len;
         // Keep `base_cache` warm across functions! Reset only if its backing buffer grew huge.
         if self.base_cache_buf.len() > 64 * 1024 {
@@ -481,8 +484,8 @@ impl<'a> LocalInterner<'a> {
             slot = (slot + 1) & 63;
             probed += 1;
         }
-        // Fallback linear scan only if mini_table had >8 collisions (very rare >40 locals/fn).
-        if probed == 8 {
+        // Fallback linear scan if mini_table had >8 collisions or overflowed.
+        if probed == 8 || self.mini_overflow {
             for &(start, len, id) in &self.entries {
                 if len == slen && &buf_b[start as usize..(start + len) as usize] == sb {
                     return id;
@@ -503,6 +506,8 @@ impl<'a> LocalInterner<'a> {
         self.entries.push((start, slen, id));
         if probed < 8 && idx < (u16::MAX as usize) {
             self.mini_table[slot] = (idx + 1) as u16;
+        } else {
+            self.mini_overflow = true;
         }
         id
     }

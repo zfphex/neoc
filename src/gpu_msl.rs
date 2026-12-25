@@ -313,6 +313,11 @@ fn write_msl_type(
                     let rw = if *is_rw { "rw" } else { "ro" };
                     let _ = write!(out, "_neo_slice_{rw}_{}", elem.0);
                 }
+                TypeKind::Array { elem, len } => {
+                    out.push_str("array<");
+                    write_msl_type(out, index, typed, *elem, packed_3);
+                    let _ = write!(out, ", {len}>");
+                }
                 _ => out.push_str("uint"),
             }
         }
@@ -842,6 +847,36 @@ impl<'a> BodyEmitter<'a> {
                 self.out.push_str(";\n");
             }
             StmtKind::Assign { target, op, value, .. } => {
+                let sandbox_slice_guard = if self.index.profile == CompileProfile::Sandbox {
+                    let mut cur = *target;
+                    let mut found = None;
+                    loop {
+                        match self.cf.ast.expr(cur).kind {
+                            ExprKind::Index(base, idx) => {
+                                let bty = self.cf.typed.expr_types[base.0 as usize];
+                                if matches!(self.tmeta(bty).kind, TypeKind::GpuSlice { .. }) {
+                                    found = Some((base, idx));
+                                    break;
+                                }
+                                cur = base;
+                            }
+                            ExprKind::Field(base, _) => cur = base,
+                            _ => break,
+                        }
+                    }
+                    found
+                } else {
+                    None
+                };
+                if let Some((sbase, sidx)) = sandbox_slice_guard {
+                    self.write_indent();
+                    self.out.push_str("if ((ulong)(");
+                    self.emit_expr(sidx);
+                    self.out.push_str(") < (");
+                    self.emit_expr(sbase);
+                    self.out.push_str(").len) {\n");
+                    self.indent += 1;
+                }
                 self.write_indent();
                 // Both implicit declarations and reassignments have a local ID.
                 // Only the binding statement should introduce a new MSL variable.
@@ -869,6 +904,11 @@ impl<'a> BodyEmitter<'a> {
                 self.out.push_str(op_s);
                 self.emit_expr(*value);
                 self.out.push_str(";\n");
+                if sandbox_slice_guard.is_some() {
+                    self.indent -= 1;
+                    self.write_indent();
+                    self.out.push_str("}\n");
+                }
             }
             StmtKind::MultiAssign { values, .. } => {
                 for &ve in &self.cf.ast.expr_ids[values.as_usize()] {

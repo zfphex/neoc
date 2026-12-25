@@ -2413,15 +2413,11 @@ pub fn compile_file(
         };
         while pos < bytes.len() {
             let nl = crate::lexer::find_newline(bytes, pos);
-            let mut s = pos;
-            while s < nl && matches!(bytes[s], b' ' | b'\t') {
-                s += 1;
-            }
-            if !bytes[s..nl].starts_with(b"use ") {
+            if !bytes[pos..nl].starts_with(b"use ") {
                 pos = nl + 1;
                 continue;
             }
-            let rest = text[s + 4..nl].trim();
+            let rest = text[pos + 4..nl].trim();
             pos = nl + 1;
             let path_part = rest
                 .strip_suffix(".*")
@@ -2471,26 +2467,33 @@ pub fn compile_file(
             });
 
             let mut rel = PathBuf::new();
-            for s in path_part.split('.') {
-                let s = s.trim();
-                if !s.is_empty() {
-                    rel.push(s);
+            let mut valid_path = true;
+            for seg in path_part.split('.') {
+                let seg = seg.trim();
+                let sb = seg.as_bytes();
+                if sb.is_empty()
+                    || !(sb[0].is_ascii_alphabetic() || sb[0] == b'_')
+                    || !sb.iter().all(|&b| b.is_ascii_alphanumeric() || b == b'_')
+                {
+                    valid_path = false;
+                    break;
                 }
+                rel.push(seg);
             }
-            if rel.as_os_str().is_empty() {
+            if !valid_path || rel.as_os_str().is_empty() {
                 continue;
             }
             let rel_neo = rel.with_extension("neo");
-            let mut candidates = Vec::with_capacity(3 + sdirs.len());
-            candidates.push(cur_dir.join(&rel_neo));
+            let mut candidates: Vec<(PathBuf, bool)> = Vec::with_capacity(3 + sdirs.len());
+            candidates.push((cur_dir.join(&rel_neo), false));
             if base_dir != cur_dir {
-                candidates.push(base_dir.join(&rel_neo));
+                candidates.push((base_dir.join(&rel_neo), false));
             }
-            candidates.push(cur_dir.join(&rel));
+            candidates.push((cur_dir.join(&rel), true));
             for sd in sdirs.iter() {
-                candidates.push(sd.join(&rel_neo));
+                candidates.push((sd.join(&rel_neo), false));
             }
-            for cand in candidates {
+            for (cand, dir_only) in candidates {
                 let (Some(parent), Some(name)) = (cand.parent(), cand.file_name()) else {
                     continue;
                 };
@@ -2500,12 +2503,13 @@ pub fn compile_file(
                     parent
                 };
                 match lookup_dir_entry(dir_cache, parent, name) {
-                    Some(false) => {
+                    Some(false) if !dir_only => {
                         if visited.insert(cand.clone()) {
                             next_wave.push(cand);
                         }
                         break;
                     }
+                    Some(false) => {}
                     Some(true) => {
                         let _ = lookup_dir_entry(dir_cache, &cand, std::ffi::OsStr::new(""));
                         if let Some(Some(map)) = dir_cache.get(&cand) {

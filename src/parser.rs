@@ -311,6 +311,16 @@ pub fn scan_top_level(
         }
     }
 
+    if !pending_attrs.is_empty() {
+        for a in &pending_attrs {
+            diags.error(
+                a.span,
+                "items.attr",
+                "dangling attribute with no following item",
+            );
+        }
+    }
+
     items
 }
 
@@ -1436,6 +1446,8 @@ pub fn parse_leading_set_params<I: SymInterner>(
         cur: TokCursor::new(toks, full_src, body_span.file, interner, diags),
         arena,
         scratch,
+        forbid_as_cast: false,
+        expr_depth: 0,
     };
     p.skip_newlines();
     let _ = p.eat(TokKind::Indent);
@@ -1470,6 +1482,8 @@ pub fn parse_body_with_scratch<I: SymInterner>(
         cur: TokCursor::new(toks, full_src, body_span.file, interner, diags),
         arena,
         scratch,
+        forbid_as_cast: false,
+        expr_depth: 0,
     };
     p.skip_newlines();
     let indented = p.eat(TokKind::Indent);
@@ -1551,6 +1565,8 @@ pub fn parse_expr_span_with_scratch<I: SymInterner>(
         cur: TokCursor::new(toks, full_src, expr_span.file, interner, diags),
         arena,
         scratch,
+        forbid_as_cast: false,
+        expr_depth: 0,
     };
     p.skip_newlines();
     p.parse_expr(0)
@@ -1560,6 +1576,8 @@ struct BodyParser<'a, I: SymInterner> {
     cur: TokCursor<'a, I>,
     arena: &'a mut AstArena,
     scratch: &'a mut ParserScratch,
+    forbid_as_cast: bool,
+    expr_depth: u16,
 }
 
 impl<'a, I: SymInterner> std::ops::Deref for BodyParser<'a, I> {
@@ -2795,20 +2813,16 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             }
             let item_start = self.cur_span();
             let mut is_mut = self.eat(TokKind::KwMut);
-            let Some(mut expr) = self.parse_expr(0) else {
+            let prev_forbid_as = self.forbid_as_cast;
+            self.forbid_as_cast = true;
+            let expr_opt = self.parse_expr(0);
+            self.forbid_as_cast = prev_forbid_as;
+            let Some(expr) = expr_opt else {
                 self.scratch.with_buf.truncate(with_mark);
                 return None;
             };
             let mut alias = None;
-            // Because `as` is a postfix cast operator in `parse_expr`, a trailing `as alias`
-            // on a `with` item is parsed as `ExprKind::Cast(inner, Named(alias))`; unwrap it.
-            if let ExprKind::Cast(inner, tr_id, CastKind::Normal) = self.arena.expr(expr).kind {
-                if let TypeRefKind::Named(sym) = self.arena.type_ref(tr_id).kind {
-                    expr = inner;
-                    alias = Some(sym);
-                }
-            }
-            if alias.is_none() && self.eat(TokKind::KwAs) {
+            if self.eat(TokKind::KwAs) {
                 if self.eat(TokKind::KwMut) {
                     is_mut = true;
                 }
@@ -2882,7 +2896,24 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     // Pratt Expression Parser (`spec/05` exact 13-level precedence)
     // -----------------------------------------------------------------------
 
+    #[inline(always)]
     fn parse_expr(&mut self, min_bp: u8) -> Option<ExprId> {
+        if self.expr_depth >= 256 {
+            let sp = self.cur_span();
+            self.diags.error(
+                sp,
+                "expr.depth",
+                "expression nesting exceeds maximum depth (256)",
+            );
+            return None;
+        }
+        self.expr_depth += 1;
+        let res = self.parse_expr_inner(min_bp);
+        self.expr_depth -= 1;
+        res
+    }
+
+    fn parse_expr_inner(&mut self, min_bp: u8) -> Option<ExprId> {
         let mut lhs = self.parse_prefix()?;
         if matches!(
             self.arena.expr(lhs).kind,
@@ -2899,7 +2930,11 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             // Postfix operators (Level 1 — highest precedence)
             match tok {
                 TokKind::LParen => {
-                    lhs = self.parse_call_postfix(lhs)?;
+                    let prev = self.forbid_as_cast;
+                    self.forbid_as_cast = false;
+                    let res = self.parse_call_postfix(lhs);
+                    self.forbid_as_cast = prev;
+                    lhs = res?;
                     continue;
                 }
                 TokKind::Dot => {
@@ -2966,38 +3001,43 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 }
                 TokKind::LBracket => {
                     self.bump();
-                    let idx = if self.peek() == TokKind::DotDot {
+                    let prev = self.forbid_as_cast;
+                    self.forbid_as_cast = false;
+                    let idx_opt = if self.peek() == TokKind::DotDot {
                         let dd_sp = self.bump().1;
                         if self.peek() == TokKind::RBracket {
-                            self.arena.alloc_expr(
+                            Some(self.arena.alloc_expr(
                                 ExprKind::SliceRange { lo: None, hi: None },
                                 dd_sp,
-                            )
+                            ))
                         } else {
-                            let hi = self.parse_expr(0)?;
-                            if matches!(
-                                self.arena.expr(hi).kind,
-                                ExprKind::Binary(BinOp::Range, _, _)
-                                    | ExprKind::SliceRange { .. }
-                            ) {
-                                self.diags.error(
-                                    dd_sp,
-                                    "expr.precedence",
-                                    "range operator `..` is non-associative",
-                                );
-                            }
-                            let sp = dd_sp.merge(self.arena.expr(hi).span);
-                            self.arena.alloc_expr(
-                                ExprKind::SliceRange {
-                                    lo: None,
-                                    hi: Some(hi),
-                                },
-                                sp,
-                            )
+                            self.parse_expr(0).map(|hi| {
+                                if matches!(
+                                    self.arena.expr(hi).kind,
+                                    ExprKind::Binary(BinOp::Range, _, _)
+                                        | ExprKind::SliceRange { .. }
+                                ) {
+                                    self.diags.error(
+                                        dd_sp,
+                                        "expr.precedence",
+                                        "range operator `..` is non-associative",
+                                    );
+                                }
+                                let sp = dd_sp.merge(self.arena.expr(hi).span);
+                                self.arena.alloc_expr(
+                                    ExprKind::SliceRange {
+                                        lo: None,
+                                        hi: Some(hi),
+                                    },
+                                    sp,
+                                )
+                            })
                         }
                     } else {
-                        self.parse_expr(0)?
+                        self.parse_expr(0)
                     };
+                    self.forbid_as_cast = prev;
+                    let idx = idx_opt?;
                     let rb = self.expect(TokKind::RBracket, "expr.index")?;
                     let sp = self.arena.expr(lhs).span.merge(rb);
                     lhs = self.arena.alloc_expr(ExprKind::Index(lhs, idx), sp);
@@ -3009,7 +3049,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     lhs = self.arena.alloc_expr(ExprKind::Try(lhs), sp);
                     continue;
                 }
-                TokKind::KwAs if self.peek_at(1) != TokKind::KwMut => {
+                TokKind::KwAs if !self.forbid_as_cast => {
                     self.bump();
                     let kind = if self.eat(TokKind::Percent) {
                         CastKind::Wrap
@@ -3300,34 +3340,44 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             }
             TokKind::LParen => {
                 self.bump();
-                let first = self.parse_expr(0)?;
-                if self.eat(TokKind::Comma) {
-                    let mark = self.scratch.expr_buf.len();
-                    self.scratch.expr_buf.push(first);
-                    while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
-                        let Some(e) = self.parse_expr(0) else {
-                            self.scratch.expr_buf.truncate(mark);
-                            return None;
-                        };
-                        self.scratch.expr_buf.push(e);
-                        if !self.eat(TokKind::Comma) {
-                            break;
-                        }
-                    }
-                    let Some(rp) = self.expect(TokKind::RParen, "expr.tuple") else {
-                        self.scratch.expr_buf.truncate(mark);
-                        return None;
+                let prev = self.forbid_as_cast;
+                self.forbid_as_cast = false;
+                let res = 'paren: {
+                    let Some(first) = self.parse_expr(0) else {
+                        break 'paren None;
                     };
-                    let r = self.arena.push_expr_ids(&self.scratch.expr_buf[mark..]);
-                    self.scratch.expr_buf.truncate(mark);
-                    Some(self.arena.alloc_expr(ExprKind::Tuple(r), start.merge(rp)))
-                } else {
-                    let rp = self.expect(TokKind::RParen, "expr.paren")?;
-                    Some(
-                        self.arena
-                            .alloc_expr(ExprKind::Paren(first), start.merge(rp)),
-                    )
-                }
+                    if self.eat(TokKind::Comma) {
+                        let mark = self.scratch.expr_buf.len();
+                        self.scratch.expr_buf.push(first);
+                        while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                            let Some(e) = self.parse_expr(0) else {
+                                self.scratch.expr_buf.truncate(mark);
+                                break 'paren None;
+                            };
+                            self.scratch.expr_buf.push(e);
+                            if !self.eat(TokKind::Comma) {
+                                break;
+                            }
+                        }
+                        let Some(rp) = self.expect(TokKind::RParen, "expr.tuple") else {
+                            self.scratch.expr_buf.truncate(mark);
+                            break 'paren None;
+                        };
+                        let r = self.arena.push_expr_ids(&self.scratch.expr_buf[mark..]);
+                        self.scratch.expr_buf.truncate(mark);
+                        Some(self.arena.alloc_expr(ExprKind::Tuple(r), start.merge(rp)))
+                    } else {
+                        let Some(rp) = self.expect(TokKind::RParen, "expr.paren") else {
+                            break 'paren None;
+                        };
+                        Some(
+                            self.arena
+                                .alloc_expr(ExprKind::Paren(first), start.merge(rp)),
+                        )
+                    }
+                };
+                self.forbid_as_cast = prev;
+                res
             }
             _ => {
                 let found = describe_found(self.peek(), self.cur_text());
