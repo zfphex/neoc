@@ -999,7 +999,7 @@ fn draw_controls(mut ui: Ui, mut app: AppState, queue: Vec[i32], songs: Table[So
                 ui.text(songs.title[sid]).font_size(16.0).fg(TEXT)
                 ui.text(songs.artist_album[sid]).font_size(14.0).fg(TEXT_MUTED)
 
-    with ui.flow_down().bounds(center_r).padtb(12).gap(4).align(Anchor.CenterLeft).clip():
+    with ui.flow_down().bounds(center_r).padtb(12).gap(4).align(Anchor.TopCenter).clip():
         with ui.flow_right().w(200).h(36).gap(10).align(Anchor.CenterLeft).clip():
             if icon(ui, Icon.Shuffle).fg(select(app.shuffle, ACCENT, TEXT_TERTIARY)).clicked:
                 app.shuffle = !app.shuffle
