@@ -1000,6 +1000,7 @@ impl ProgramIndex {
                     VecOp::Clear => format!("fn Vec[{t}].clear(mut self)"),
                     VecOp::Reserve => format!("fn Vec[{t}].reserve(mut self, cap: u64)"),
                     VecOp::Resize => format!("fn Vec[{t}].resize(mut self, len: u64, val: {t})"),
+                    VecOp::Extend => format!("fn Vec[{t}].extend(mut self, src: [{t}])"),
                     VecOp::SortBy => format!("fn Vec[{t}].sort_by(mut self, cmp: fn({t}, {t}) -> bool)"),
                     VecOp::Sort => format!("fn Vec[{t}].sort(mut self)"),
                     VecOp::SortByKey(kt) => {
@@ -1094,6 +1095,13 @@ impl ProgramIndex {
                     SliceOp::All => format!("fn [{t}].all(self, pred: fn({t}) -> bool) -> bool"),
                     SliceOp::Count => format!("fn [{t}].count(self, pred: fn({t}) -> bool) -> u64"),
                     SliceOp::Find => format!("fn [{t}].find(self, pred: fn({t}) -> bool) -> Option[{t}]"),
+                })
+            }
+            ResolvedCall::PtrMethod { elem_ty, op, .. } => {
+                let t = fmt(elem_ty);
+                Some(match op {
+                    PtrOp::Add => format!("unsafe fn Ptr[{t}].add(self, count: u64) -> Ptr[{t}]"),
+                    PtrOp::ByteAdd => format!("unsafe fn Ptr[{t}].byte_add(self, bytes: u64) -> Ptr[{t}]"),
                 })
             }
             ResolvedCall::GpuPtrMethod { elem_ty, op, .. } => {
@@ -6305,6 +6313,7 @@ pub enum VecOp {
     Clear,
     Reserve,
     Resize,
+    Extend,
     SortBy,
     Sort,
     SortByKey(TypeId),
@@ -6553,6 +6562,11 @@ pub enum ResolvedCall {
         recv: ExprId,
         container_ty: TypeId,
         op: TripleOp,
+    },
+    PtrMethod {
+        recv: ExprId,
+        elem_ty: TypeId,
+        op: PtrOp,
     },
     GpuPtrMethod {
         recv: ExprId,
@@ -6810,6 +6824,12 @@ pub enum ColReduceOp {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PtrOp {
+    Add,
+    ByteAdd,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum GpuPtrOp {
     Addr,
     Add,
@@ -6987,6 +7007,7 @@ impl ResolvedCall {
                         | VecOp::Clear
                         | VecOp::Reserve
                         | VecOp::Resize
+                        | VecOp::Extend
                         | VecOp::SortBy
                         | VecOp::Sort
                         | VecOp::SortByKey(_)
@@ -9036,7 +9057,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if let ExprKind::Field(base, m) = self.ast.expr(callee).kind {
                 if matches!(self.ast.expr(base).kind, ExprKind::Ident(s) if s == sym) {
                     let mn = self.interner.resolve_sym(m);
-                    return matches!(mn, "push" | "pop" | "insert" | "remove" | "swap_remove" | "retain" | "remove_first" | "clear" | "reserve" | "resize" | "sort_by" | "sort" | "sort_by_key");
+                    return matches!(mn, "push" | "pop" | "insert" | "remove" | "swap_remove" | "retain" | "remove_first" | "clear" | "reserve" | "resize" | "extend" | "sort_by" | "sort" | "sort_by_key");
                 }
             }
         }
@@ -16557,6 +16578,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 RingRx(TypeId),
                 TripleWriter(TypeId),
                 TripleReader(TypeId),
+                Ptr(TypeId),
                 GpuPtr(TypeId, bool),
                 GpuSlice(TypeId, bool),
                 GpuBuffer(TypeId),
@@ -16585,6 +16607,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::RingRx(e) => RecvKind::RingRx(*e),
                 TypeKind::TripleWriter(c) => RecvKind::TripleWriter(*c),
                 TypeKind::TripleReader(c) => RecvKind::TripleReader(*c),
+                TypeKind::Ptr(e) => RecvKind::Ptr(*e),
                 TypeKind::GpuPtr { elem, is_rw } => RecvKind::GpuPtr(*elem, *is_rw),
                 TypeKind::GpuSlice { elem, is_rw } => RecvKind::GpuSlice(*elem, *is_rw),
                 TypeKind::GpuBuffer(e) => RecvKind::GpuBuffer(*e),
@@ -16615,6 +16638,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             | "clear"
                             | "reserve"
                             | "resize"
+                            | "extend"
                             | "sort_by"
                             | "sort"
                             | "sort_by_key"
@@ -16736,6 +16760,35 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         "types.vec",
                                         format!("`Vec.resize` fill type mismatch: expected `{elem_s}`, found `{got_s}`"),
                                     );
+                                }
+                            }
+                            return TypeId::VOID;
+                        }
+                        "extend" => {
+                            let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::Extend };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
+                                self.diags.error(span, "mem.own.affine", "`Vec.extend` requires a `Copy` element type");
+                            }
+                            if self.check_builtin_arity(span, recv_ty, "extend", 1, arg_list.len(), call) {
+                                let aty = self.check_expr(arg_list[0].expr, None);
+                                if aty != TypeId::ERROR {
+                                    let src_elem = match self.tmeta(aty).kind {
+                                        TypeKind::Slice { elem: e, .. }
+                                        | TypeKind::Array { elem: e, .. }
+                                        | TypeKind::Vec(e) => Some(e),
+                                        TypeKind::Primitive if aty == TypeId::STR => Some(TypeId::U8),
+                                        _ => None,
+                                    };
+                                    if !src_elem.is_some_and(|e| self.types_exact_eq(e, elem_ty)) {
+                                        let es = self.fmt_ty(elem_ty);
+                                        let gs = self.fmt_ty(aty);
+                                        self.diags.error(
+                                            arg_list[0].span,
+                                            "types.vec",
+                                            format!("`Vec.extend` expects a slice/array/Vec of `{es}`, found `{gs}`"),
+                                        );
+                                    }
                                 }
                             }
                             return TypeId::VOID;
@@ -17245,6 +17298,38 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::CursorAdvance { recv: base, elem_ty: elem };
                     return TypeId::VOID;
                 }
+                RecvKind::Ptr(elem) => match mname {
+                    "add" | "byte_add" => {
+                        let op = if mname == "add" { PtrOp::Add } else { PtrOp::ByteAdd };
+                        if self.index.profile != CompileProfile::Native {
+                            self.diags.error(
+                                span,
+                                "ffi.profiles",
+                                format!("`Ptr.{mname}` is forbidden in the `sandbox` profile"),
+                            );
+                        } else if self.unsafe_depth == 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                format!("`Ptr.{mname}` requires an `unsafe:` block"),
+                            );
+                        }
+                        if op == PtrOp::Add && elem == TypeId::VOID {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "`Ptr[void].add` is invalid because `void` has no element size; use `byte_add`",
+                            );
+                        }
+                        let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        }
+                        return recv_ty;
+                    }
+                    _ => {}
+                },
                 RecvKind::GpuPtr(elem, is_rw) => match mname {
                     "addr" => {
                         let call = ResolvedCall::GpuPtrMethod { recv: base, elem_ty: elem, op: GpuPtrOp::Addr };

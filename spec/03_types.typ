@@ -503,13 +503,15 @@ SliceType :
   - `Vec[T]` supports `push(val)`, `pop() -> Option[T]`, `insert(idx: u64, val: T)`,
     `remove(idx: u64) -> T`, `len() -> u64`, `index_of(val: T) -> Option[u64]`,
     `contains(val: T) -> bool`, `clear()`, `reserve(cap: u64)`, `resize(len: u64, val: T)`
-    (which extends with copies of `val` or truncates to `len`), `sort_by(cmp: fn(T, T) -> bool)`
+    (which extends with copies of `val` or truncates to `len`), `extend(src: [T])`
+    (for `Copy` types `T`, appending elements from a slice, array, `Vec[T]`, or `str` when
+    `T` is `u8` in a single reserve + copy), `sort_by(cmp: fn(T, T) -> bool)`
     (in-place sort using a non-null comparator function pointer), `as_ptr() -> Ptr[T]`, and
     `as_mut_ptr() -> Ptr[T]`.
   - `Vec[T]` borrows as a lexically scoped slice `[T]` via `[..]` (or sub-slicing
     `v[a..b]`, `v[..b]`, `v[a..]`, and implicit coercion at call sites, typed bindings, and
     `if`/`else` branches) and as `mut [T]` via `.as_mut_slice()` (requiring a `mut` binding);
-    mutating capacity or length (`push`, `pop`, `reserve`, `resize`, `sort_by`, `clear`) is a
+    mutating capacity or length (`push`, `pop`, `reserve`, `resize`, `extend`, `sort_by`, `clear`) is a
     compile-time error while a slice borrow is live.
 ]
 

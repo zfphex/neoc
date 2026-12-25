@@ -29,7 +29,7 @@ use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
     AsciiOp, AtomicOp, BitOp, ColMaskOp, ColReduceOp, ConstVal, FnId,
-    FnSig, GpuBufferOp, GpuIntrinsicOp, GpuPtrOp, GpuSliceOp, GpuTexOp, LocalId, LocalInfo, MapOp,
+    FnSig, GpuBufferOp, GpuIntrinsicOp, GpuPtrOp, GpuSliceOp, GpuTexOp, LocalId, LocalInfo, MapOp, PtrOp,
     MaskOp, PolyMathOp, ProgramIndex, RegionOp, ResolvedCall, ResolvedField, RingOp, SemaScratch,
     SimdMethodOp, SliceOp, StrOp, StringOp, TableOp, TripleOp, TypeId, TypeKind, TypedBody, VecOp,
     check_body_with_scratch, collect_used_fns, emit_unused_fn_warnings, has_unused_fn_entry,
@@ -1542,6 +1542,7 @@ fn resolved_call_desc(call: ResolvedCall) -> &'static str {
             VecOp::Clear => "Removes all elements without freeing allocated capacity.",
             VecOp::Reserve => "Ensures capacity for at least `cap` total elements.",
             VecOp::Resize => "Resizes the vector to `len`, filling new slots with `val` or truncating excess elements.",
+            VecOp::Extend => "Appends all elements from a slice, array, Vec, or `str` (for `Vec[u8]`) to the end of the vector.",
             VecOp::SortBy => "Sorts elements in place using `cmp(a, b)` returning `true` when `a < b`.",
             VecOp::Sort => "Sorts numeric elements in ascending order in place.",
             VecOp::SortByKey(_) => "Sorts elements in place in ascending order of the numeric key returned by `key_fn`.",
@@ -1608,6 +1609,10 @@ fn resolved_call_desc(call: ResolvedCall) -> &'static str {
             SliceOp::All => "Returns `true` if every element satisfies `pred`.",
             SliceOp::Count => "Returns the number of elements satisfying `pred`.",
             SliceOp::Find => "Returns a copy of the first element satisfying `pred`, or `Option.None`.",
+        },
+        ResolvedCall::PtrMethod { op, .. } => match op {
+            PtrOp::Add => "Advances the raw pointer by `count` elements (`count * sizeof(T)` bytes). Requires `unsafe:` in the `native` profile.",
+            PtrOp::ByteAdd => "Advances the raw pointer by `bytes` bytes regardless of element type. Requires `unsafe:` in the `native` profile.",
         },
         ResolvedCall::GpuPtrMethod { op, .. } => match op {
             GpuPtrOp::Addr => "Returns the 64-bit GPU device address of this pointer.",
@@ -1808,6 +1813,7 @@ fn hover_from_resolved_call(
         | ResolvedCall::AsciiMethod { .. }
         | ResolvedCall::RegionMethod { .. }
         | ResolvedCall::SliceMethod { .. }
+        | ResolvedCall::PtrMethod { .. }
         | ResolvedCall::GpuPtrMethod { .. }
         | ResolvedCall::GpuSliceMethod { .. }
         | ResolvedCall::GpuBufferMethod { .. }
@@ -3469,6 +3475,7 @@ const VEC_METHODS: &[(&str, u32, &str)] = &[
     ("clear", completion_item_kind::METHOD, "fn()"),
     ("reserve", completion_item_kind::METHOD, "fn(cap: u64)"),
     ("resize", completion_item_kind::METHOD, "fn(len: u64, val: $1)"),
+    ("extend", completion_item_kind::METHOD, "fn(src: [$1])"),
     ("sort", completion_item_kind::METHOD, "fn()"),
     ("sort_by", completion_item_kind::METHOD, "fn(cmp: fn($1, $1) -> bool)"),
     ("sort_by_key", completion_item_kind::METHOD, "fn(key_fn: fn($1) -> K)"),
@@ -3807,6 +3814,21 @@ fn push_dot_completions(
                     let c = format_type(index, typed, *inner);
                     out.push("front", completion_item_kind::METHOD, format!("fn() -> {c}"));
                     out.push("swap", completion_item_kind::METHOD, "fn() -> bool");
+                }
+                TypeKind::Ptr(elem) => {
+                    let t = format_type(index, typed, *elem);
+                    if *elem != TypeId::VOID {
+                        out.push(
+                            "add",
+                            completion_item_kind::METHOD,
+                            format!("fn(count: u64) -> Ptr[{t}] (unsafe)"),
+                        );
+                    }
+                    out.push(
+                        "byte_add",
+                        completion_item_kind::METHOD,
+                        format!("fn(bytes: u64) -> Ptr[{t}] (unsafe)"),
+                    );
                 }
                 TypeKind::GpuPtr { elem, is_rw } => {
                     let t = format_type(index, typed, *elem);

@@ -794,3 +794,138 @@ fn main():
         "got:\n{err}"
     );
 }
+
+#[test]
+fn vec_extend_and_ptr_add_builtins() {
+    let src = r#"struct Pair:
+    a: i32
+    b: f32
+
+fn main() -> i32:
+    # Vec[f32].extend from slice, array, Vec, empty slice, and self-aliasing
+    mut vf = Vec[f32]()
+    vf.push(1.0)
+    arr: [f32, 3] = [2.0, 3.0, 4.0]
+    vf.extend(arr)
+    assert(vf.len() == 4)
+    assert(vf[0] == 1.0)
+    assert(vf[3] == 4.0)
+
+    mut vf2 = Vec[f32]()
+    vf2.push(5.0)
+    vf2.push(6.0)
+    vf.extend(vf2)
+    assert(vf.len() == 6)
+    assert(vf[4] == 5.0)
+    assert(vf[5] == 6.0)
+
+    # Empty sub-slice
+    vf.extend(vf2[0..0])
+    assert(vf.len() == 6)
+
+    # Sub-slice extend
+    vf.extend(vf2[1..2])
+    assert(vf.len() == 7)
+    assert(vf[6] == 6.0)
+
+    # Self-extending Vec (must survive reallocation without dangling)
+    vf.extend(vf)
+    assert(vf.len() == 14)
+    assert(vf[7] == 1.0)
+    assert(vf[13] == 6.0)
+
+    # Vec[u8].extend from str and slice
+    mut vb = Vec[u8]()
+    vb.extend("hel")
+    vb.extend("lo!")
+    assert(vb.len() == 6)
+    assert(vb[0] == ('h' as u8))
+    assert(vb[5] == ('!' as u8))
+
+    # Vec[Pair].extend with struct elements
+    mut vp = Vec[Pair]()
+    pa: [Pair, 2] = [Pair(a: 10, b: 1.5), Pair(a: 20, b: 2.5)]
+    vp.extend(pa)
+    assert(vp.len() == 2)
+    assert(vp[0].a == 10)
+    assert(vp[1].a == 20)
+    assert(vp[1].b == 2.5)
+
+    # Ptr[T].add and Ptr[T].byte_add
+    unsafe:
+        pf = vf.as_ptr()
+        pf_off = pf.add(2)
+        s = slice_from_raw_parts(pf_off, 2)
+        assert(s[0] == 3.0)
+        assert(s[1] == 4.0)
+
+        # byte_add on Ptr[u8] and Ptr[void]
+        pb = vb.as_ptr()
+        pb_off = pb.byte_add(3)
+        sb = slice_from_raw_parts(pb_off, 3)
+        assert(sb[0] == ('l' as u8))
+        assert(sb[1] == ('o' as u8))
+        assert(sb[2] == ('!' as u8))
+
+        pv = pb as Ptr[void]
+        pv_off = pv.byte_add(2) as Ptr[u8]
+        sb2 = slice_from_raw_parts(pv_off, 1)
+        assert(sb2[0] == ('l' as u8))
+
+        # add on struct pointer scales by sizeof(Pair) == 8
+        pp = vp.as_ptr()
+        pp1 = pp.add(1)
+        sp1 = slice_from_raw_parts(pp1, 1)
+        assert(sp1[0].a == 20)
+        assert(sp1[0].b == 2.5)
+
+    return 0
+"#;
+    assert_eq!(run_neo("vec_extend_and_ptr_add_builtins", src), 0);
+
+    // Compile-time rejections for Ptr.add / Ptr.byte_add quarantine rules
+    let dir = std::env::temp_dir().join("neolang_builtins_extended_test");
+    std::fs::create_dir_all(&dir).unwrap();
+
+    // 1. Ptr.add outside unsafe: must fail
+    let bad_unsafe = r#"fn main():
+    mut v = Vec[f32]()
+    mut p: Ptr[f32] = 0 as Ptr[f32]
+    unsafe:
+        p = v.as_ptr()
+    _ = p.add(1)
+"#;
+    let p1 = dir.join("reject_ptr_add_safe.neo");
+    std::fs::write(&p1, bad_unsafe).unwrap();
+    let err1 = match compile_file(
+        &p1,
+        CompileOptions {
+            profile: CompileProfile::Native,
+            ..CompileOptions::default()
+        },
+    ) {
+        Err(e) => e.render(),
+        Ok(_) => panic!("Ptr.add outside unsafe must fail"),
+    };
+    assert!(err1.contains("requires an `unsafe:` block"), "got:\n{err1}");
+
+    // 2. Ptr[void].add must fail and suggest byte_add
+    let bad_void = r#"fn main():
+    unsafe:
+        p = 0 as Ptr[void]
+        _ = p.add(1)
+"#;
+    let p2 = dir.join("reject_ptr_void_add.neo");
+    std::fs::write(&p2, bad_void).unwrap();
+    let err2 = match compile_file(
+        &p2,
+        CompileOptions {
+            profile: CompileProfile::Native,
+            ..CompileOptions::default()
+        },
+    ) {
+        Err(e) => e.render(),
+        Ok(_) => panic!("Ptr[void].add must fail"),
+    };
+    assert!(err2.contains("use `byte_add`"), "got:\n{err2}");
+}

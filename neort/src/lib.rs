@@ -147,6 +147,7 @@ define_runtime_fns! {
     VecReserve          => rt_vec_reserve,
     VecClear            => rt_vec_clear,
     VecResize           => rt_vec_resize,
+    VecExtend           => rt_vec_extend,
     VecSortBy           => rt_vec_sort_by,
     VecSort             => rt_vec_sort,
     VecSortByKey        => rt_vec_sort_by_key,

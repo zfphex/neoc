@@ -14506,6 +14506,49 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         ValueId::NONE
                     }
+                    VecOp::Extend => {
+                        let src_expr = call_args[0].expr;
+                        let src_ty = self.typed.expr_types[src_expr.0 as usize];
+                        let src_v = self.lower_expr(src_expr);
+                        let (src_dp, src_ln) = match self.tmeta(src_ty).kind {
+                            TypeKind::Array { len, .. } => (
+                                src_v,
+                                self.ir
+                                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(len as i64)),
+                            ),
+                            _ => (
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::Ptr,
+                                    Op::Load {
+                                        ptr: src_v,
+                                        offset: 0,
+                                    },
+                                ),
+                                self.ir.push_inst(
+                                    self.cur_bb,
+                                    IrType::I64,
+                                    Op::Load {
+                                        ptr: src_v,
+                                        offset: 8,
+                                    },
+                                ),
+                            ),
+                        };
+                        let eszv = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                        let r = self.ir.push_args(&[vp, eszv, src_dp, src_ln]);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::CallRuntime {
+                                func: RuntimeFn::VecExtend,
+                                args: r,
+                            },
+                        );
+                        ValueId::NONE
+                    }
                     VecOp::SortBy => {
                         let cmp_v = self.lower_expr(call_args[0].expr);
                         let eszv = self
@@ -14705,6 +14748,28 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         out_p
                     }
                 }
+            }
+            ResolvedCall::PtrMethod { recv, elem_ty, op } => {
+                let pv = self.lower_expr(recv);
+                let cnt = self.lower_expr(call_args[0].expr);
+                let cnt64 = self.coerce_value(cnt, TypeId::U64);
+                let byte_off = match op {
+                    PtrOp::ByteAdd => cnt64,
+                    PtrOp::Add => {
+                        let esz = self.tmeta(elem_ty).size.max(1) as i64;
+                        if esz == 1 {
+                            cnt64
+                        } else {
+                            let esz_v =
+                                self.ir
+                                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::I64, Op::Mul(cnt64, esz_v))
+                        }
+                    }
+                };
+                self.ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::Add(pv, byte_off))
             }
             ResolvedCall::GpuPtrMethod { recv, elem_ty, op } => {
                 let pv = self.lower_expr(recv);

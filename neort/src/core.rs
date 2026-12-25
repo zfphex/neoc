@@ -217,6 +217,44 @@ pub extern "C" fn rt_vec_resize(v: *mut NeoVec, elem_size: u64, new_len: u64, va
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_vec_extend(v: *mut NeoVec, elem_size: u64, src_ptr: *const u8, src_len: u64) {
+    unsafe {
+        if src_len == 0 {
+            return;
+        }
+        let esz = elem_size as usize;
+        let old_len = (*v).len;
+        let Some(new_len) = old_len.checked_add(src_len) else {
+            eprintln!("neoc runtime abort: Vec length overflow");
+            std::process::abort();
+        };
+        let old_ptr = (*v).ptr as usize;
+        let old_cap_bytes = ((*v).cap as usize).saturating_mul(esz);
+        let src_addr = src_ptr as usize;
+        let alias_off = if !(*v).ptr.is_null()
+            && src_addr >= old_ptr
+            && src_addr < old_ptr.saturating_add(old_cap_bytes)
+        {
+            Some(src_addr - old_ptr)
+        } else {
+            None
+        };
+        rt_vec_reserve(v, elem_size, new_len);
+        let rv = &mut *v;
+        if esz > 0 {
+            let dst = rv.ptr.add(old_len as usize * esz);
+            let bytes = src_len as usize * esz;
+            if let Some(off) = alias_off {
+                std::ptr::copy(rv.ptr.add(off), dst, bytes);
+            } else {
+                std::ptr::copy_nonoverlapping(src_ptr, dst, bytes);
+            }
+        }
+        rv.len = new_len;
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_clone_copy(dst: *mut NeoVec, src: *const NeoVec, elem_size: u64) {
     unsafe {
         let s = &*src;
