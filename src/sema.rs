@@ -20770,6 +20770,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
+    fn pat_is_irrefutable(&self, pid: PatId) -> bool {
+        match &self.ast.pat(pid).kind {
+            PatKind::Wildcard => true,
+            PatKind::Ident(s) => {
+                self.interner.resolve_sym(*s) != "None" && self.out.pat_consts[pid.0 as usize].is_none()
+            }
+            PatKind::Tuple(sub_range) => self.ast.pat_ids[sub_range.as_usize()]
+                .iter()
+                .all(|&sp| self.pat_is_irrefutable(sp)),
+            PatKind::Or(alts) => self.ast.pat_ids[alts.as_usize()]
+                .iter()
+                .any(|&a| self.pat_is_irrefutable(a)),
+            _ => false,
+        }
+    }
+
     fn record_pattern_coverage(
         &self,
         pid: PatId,
@@ -20812,22 +20828,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             PatKind::Call(cidx) => {
                 let (first, second, sub_range) = self.ast.pat_calls[*cidx as usize];
-                let all_irrefutable = self.ast.pat_ids[sub_range.as_usize()].iter().all(|&sp| {
-                    matches!(self.ast.pat(sp).kind, PatKind::Wildcard)
-                        || (matches!(self.ast.pat(sp).kind, PatKind::Ident(s) if self.interner.resolve_sym(s) != "None")
-                            && self.out.pat_consts[sp.0 as usize].is_none())
-                });
-                if all_irrefutable {
+                if self.ast.pat_ids[sub_range.as_usize()]
+                    .iter()
+                    .all(|&sp| self.pat_is_irrefutable(sp))
+                {
                     push_sym(second.unwrap_or(first));
                 }
             }
             PatKind::Tuple(sub_range) => {
-                let all_wild = self.ast.pat_ids[sub_range.as_usize()].iter().all(|&sp| {
-                    matches!(self.ast.pat(sp).kind, PatKind::Wildcard)
-                        || (matches!(self.ast.pat(sp).kind, PatKind::Ident(s) if self.interner.resolve_sym(s) != "None")
-                            && self.out.pat_consts[sp.0 as usize].is_none())
-                });
-                if all_wild {
+                if self.ast.pat_ids[sub_range.as_usize()]
+                    .iter()
+                    .all(|&sp| self.pat_is_irrefutable(sp))
+                {
                     *has_wildcard = true;
                 }
             }
