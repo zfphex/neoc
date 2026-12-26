@@ -92,8 +92,10 @@ Identifier :
   - Immediately following `.` for built-in methods and member access (`.spawn`, `.set`,
     `.from`, `.in`, `.where`, `.profile`, `.match`).
   - Immediately following `@` as an attribute name (any reserved keyword is permitted, e.g. `@with`).
-  `static_assert` is a contextual keyword recognized at top-level column 0. A lone `_` is
-  tokenized as `Underscore` and serves as a wildcard pattern or discarded assignment target.
+  `static_assert`, `flags`, `view`, `vtable`, and `objc` are contextual keywords
+  recognized at top-level column 0 and remain valid as identifiers (such as struct fields,
+  parameters, and locals) elsewhere. A lone `_` is tokenized as `Underscore` and serves as
+  a wildcard pattern or discarded assignment target.
 ]
 
 == Keywords
@@ -107,7 +109,7 @@ Identifier :
   inset: 5pt,
   stroke: 0.5pt + luma(210),
   [*Category*], [*Keywords*],
-  [Declarations], [`use`, `fn`, `kernel`, `asm`, `const`, `type`, `struct`, `enum`, `flags`, `view`, `extern`],
+  [Declarations], [`use`, `fn`, `kernel`, `asm`, `const`, `type`, `struct`, `enum`, `extern`],
   [Control Flow], [`if`, `else`, `or`, `is`, `match`, `loop`, `in`, `break`, `continue`, `return`, `defer`, `with`, `unsafe`],
   [Ownership & Views], [`mut`, `own`, `from`, `as`, `set`],
   [Data & Concurrency], [`where`, `simd`, `spawn`, `parallel`, `par`],

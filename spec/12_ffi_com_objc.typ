@@ -11,9 +11,9 @@ Objective-C frameworks, execution-domain capabilities, and cross-process shared 
 #rule("ffi.profiles")[
   Every compilation targets one of two profiles:
   - *`sandbox` profile:* Rejects `extern:`, `unsafe:`, `Ptr[T]`, `vtable`, `Com[V]`,
-    `ComRef[V]`, `Vtbl[V]`, `objc`, `Id[Tag]`, `Objc[Tag]`, `Volatile[T]`, `@link`,
-    `@shared`, and `@fault_boundary` at compile time. External interaction uses safe host
-    packages (`use host.window`, `use host.http`).
+    `ComRef[V]`, `Vtbl[V]`, `objc`, `Id[Tag]`, `Objc[Tag]`, `Volatile[T]`, `@link`, and
+    `@shared` at compile time. External interaction uses safe host packages
+    (`use host.window`, `use host.http`).
   - *`native` profile:* Permits foreign interoperability declarations, `unsafe:` blocks,
     and `Ptr[T]` pointers.
 ]
@@ -27,19 +27,21 @@ UnsafeStmt :
 ]
 
 #rule("ffi.ptr.quarantine")[
-  `Ptr[T]` and `Ptr[void]` are 8-byte raw pointers available only in the `native` profile:
-  - Dereferencing, indexing, and bulk fill/copy methods on `Ptr[T]` are not supported.
-  - Pointer offsetting is available inside `unsafe:` blocks via `ptr.add(count: u64) -> Ptr[T]`
-    (advancing by `count * size_of(T)` bytes; rejected on `Ptr[void]`) and
-    `ptr.byte_add(bytes: u64) -> Ptr[T]` (advancing by `bytes` bytes for any `T`,
-    including `Ptr[void]`).
-  - Calling raw `extern:` functions, obtaining raw pointers via `slice.as_ptr()` or
-    `str.as_ptr()`, offsetting pointers via `ptr.add(...)` or `ptr.byte_add(...)`,
-    forming slices via `slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]` or
-    `slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]`, and allocating
-    uninitialized `Copy` storage via `uninit()` MUST occur inside an `unsafe:` block.
-  - `uninit()` is restricted to `Copy` types (rejected on affine or `@drop` types) and
-    emits no zero-initialization writes for stack aggregates.
+  `Ptr[T]` (read-only `const T*`), `mut Ptr[T]` (mutable `T*`), and `Ptr[void]` /
+  `mut Ptr[void]` are 8-byte raw pointers available only in the `native` profile. Every
+  operation on `Ptr[T]` / `mut Ptr[T]` MUST occur inside an `unsafe:` block:
+  - Field access (`ptr.field`), indexing (`ptr[i]`), scalar load/store (`ptr.read() -> T`,
+    `ptr.write(val: T)`), and pointer offsetting (`ptr.add(count: u64) -> Ptr[T]` advancing
+    by `count * size_of(T)` bytes, rejected on `Ptr[void]`; `ptr.byte_add(bytes: u64) -> Ptr[T]`
+    advancing by `bytes` bytes). Writes (`ptr.field = ...`, `ptr[i] = ...`, `ptr.write(...)`)
+    require `mut Ptr[T]`.
+  - Obtaining raw pointers via `val.as_ptr() -> Ptr[T]` (for any value, slice, or `str`)
+    and `val.as_mut_ptr() -> mut Ptr[T]` (requiring a `mut` binding or `mut [T]`).
+  - Forming bounded slices via `slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]` and
+    `slice_from_raw_parts_mut(ptr: mut Ptr[T], len: u64) -> mut [T]`.
+  - Invoking any foreign declaration (`extern:`, `vtable`, or `objc`) and allocating
+    uninitialized `Copy` storage via `uninit()` (restricted to `Copy` types; emits no
+    zero-initialization writes for stack aggregates).
 ]
 
 == Foreign Declarations (`extern:`), Linking (`@link`), and OS Targeting (`@os`)
@@ -51,10 +53,10 @@ ExternDecl :
     INDENT ExternFn+ DEDENT
 
 ExternFn :
-    Attribute* "fn" Identifier "(" ExternParamList? ")" ( "->" Type )? NEWLINE
+    Attribute* "fn" Identifier "(" ExternParamList? ")" ( "->" Type FromClause? )? NEWLINE
 
 ExternParam :
-    Attribute* ( "out" | "mut" )? Identifier ":" Type ( "=" DerivedLenExpr )?
+    Attribute* Identifier ":" "mut"? Type ( "=" DerivedLenExpr )?
 
 DerivedLenExpr :
       Identifier "." ( "len" | "byte_len" )
@@ -70,9 +72,9 @@ DerivedLenExpr :
   functions use the target platform's standard 64-bit C ABI. Parameters and return types
   in `extern:` declarations MUST be `AbiSafe` (primitives, `@repr(c)` structs of `AbiSafe`
   fields, `[T, N]` arrays of `AbiSafe` types, `@open` enums, `flags`, distinct `type`
-  wrappers over `AbiSafe` types, `extern fn(...)` function pointers, `Ptr[T]`, `Ptr[void]`,
-  `Com[V]`, `ComRef[V]`, `Id[Tag]`, `CStr`, or `WStr`), or lowered by a parameter contract
-  (`ffi.extern.contracts`).
+  wrappers over `AbiSafe` types, `extern fn(...)` function pointers, `Ptr[T]`,
+  `mut Ptr[T]`, `Ptr[void]`, `mut Ptr[void]`, `Com[V]`, `ComRef[V]`, `Id[Tag]`, `CStr`,
+  or `WStr`), or lowered by a parameter contract (`ffi.extern.contracts`).
 ]
 
 #rule("ffi.gate.sanitize")[
@@ -121,51 +123,72 @@ DerivedLenExpr :
 ]
 
 ```neo
-@inline fn zero_ok(rc: i32) -> bool:    return rc == 0
-@inline fn hresult_ok(hr: i32) -> bool: return hr >= 0
+@inline
+fn zero_ok(rc: i32) -> bool:
+    return rc == 0
 
-@ok(zero_ok)    type OSStatus = i32
-@ok(hresult_ok) type HResult  = i32
-@ok(zero_ok)    type TResult  = i32
+@inline
+fn hresult_ok(hr: i32) -> bool:
+    return hr >= 0
+
+@ok(zero_ok)
+type OSStatus = i32
+
+@ok(hresult_ok)
+type HResult = i32
+
+@ok(zero_ok)
+type TResult = i32
 
 @os(macos), link("CoreAudio.framework")
 extern:
+    @cname("AudioDeviceCreateIOProcID")
     fn audio_device_create_io_proc(
         dev: u32,
-        @callback(async) proc: extern fn(u32, Ptr[void], Ptr[void], Ptr[void], Ptr[void], Ptr[void], Ptr[void]) -> i32,
-        out proc_id: Ptr[void],
-    ) -> OSStatus @cname("AudioDeviceCreateIOProcID")
+        @callback(async)
+        proc: extern fn(u32, Ptr[void], Ptr[void], Ptr[void], Ptr[void], Ptr[void], Ptr[void]) -> i32,
+        proc_id: mut Ptr[Ptr[void]],
+    ) -> Result[Ptr[void], OSStatus] from proc_id
 
 @os(windows), link("ole32.dll")
 extern:
-    fn co_initialize_ex(reserved: Ptr[void], coinit: u32) -> HResult @cname("CoInitializeEx")
-    fn co_uninitialize() @cname("CoUninitialize")
+    @cname("CoInitializeEx")
+    fn co_initialize_ex(reserved: Ptr[void], coinit: u32) -> Result[void, HResult]
+    @cname("CoUninitialize")
+    fn co_uninitialize()
 
 @os(windows), link("kernel32.dll")
 extern:
-    fn load_library_w(path: WStr) -> Option[Ptr[void]] @cname("LoadLibraryW")
-    fn free_library(module: Ptr[void]) -> i32 @cname("FreeLibrary")
+    @cname("LoadLibraryW")
+    fn load_library_w(path: WStr) -> Option[Ptr[void]]
+    @cname("FreeLibrary")
+    fn free_library(module: Ptr[void]) -> i32
 
 @os(linux), link("libasound.so.2")
 extern:
-    fn snd_pcm_open(out pcm: Ptr[void], name: CStr, stream: i32, mode: i32) -> i32
+    fn snd_pcm_open(pcm: mut Ptr[Ptr[void]], name: CStr, stream: i32, mode: i32) -> i32
 ```
 
 === Parameter and Call Lowering Contracts #status("v2")
 
 #rule("ffi.extern.contracts")[
   The following attributes lower at the call site in $O("args")$ time:
-  - *Symbol name (`@cname("Symbol")`):* Binds a Neolang identifier to an exact foreign
-    symbol name. When omitted, the Neolang identifier is used verbatim.
-  - *Status types (`@ok(fn_name)`) & `out` parameters:* Annotating a distinct `AbiSafe`
-    status type (`@ok(pred) type Status = Base`, where `pred` is a normal `fn(Base) -> bool`)
-    lifts calls returning `Status` into a `Result` at the call site:
-    - With no `out` parameters: returns `Result[void, Status]`.
-    - With one or more `out name: T` parameters: allocates uninitialized stack storage for
-      each `out` parameter, passes `Ptr[T]` to the callee, evaluates `pred(raw_ret)`, and
-      returns `Result[T, Status]` (or `Result[(T1, T2, ...), Status]`), discarding
-      uninitialized `out` slots on failure.
-    - Plain return types without `@ok(...)` are not lifted.
+  - *Symbol name (`@cname("Symbol")`):* Prefix attribute binding a Neolang `fn` or struct
+    field to an exact foreign symbol or field name. When omitted, the Neolang identifier
+    is used verbatim.
+  - *Status lifting (`@ok(fn_name)`) & `from` out-parameters:* Annotating a distinct
+    `AbiSafe` status type (`@ok(pred) type Status = Base`, where `pred` is a normal
+    `fn(Base) -> bool`) allows foreign declarations to return `Result[..., Status]`:
+    - `-> Result[void, Status]`: evaluates `pred(raw_ret)` at the call site and returns
+      `Result.Ok(())` or `Result.Err(raw_ret)`.
+    - `-> Result[T, Status] from p` (or `-> Result[(T1, T2, ...), Status] from (p1, p2, ...)`):
+      each named `p: mut Ptr[T]` parameter is omitted at the call site; the compiler
+      allocates uninitialized stack storage for `T`, passes its address in `p`'s ABI slot,
+      evaluates `pred(raw_ret)`, and exposes the initialized `T` only on the `Ok` branch.
+    - Any `mut Ptr[T]` parameter not listed in `from` remains a normal caller-passed
+      parameter (`x.as_mut_ptr()`).
+    - Foreign declarations returning plain `Status` (not `Result[..., Status]`), as well as
+      Neolang `@com_fn` implementations, return raw `Status` directly without lifting.
   - *Derived slice lengths (`len: IntType = buf.len` / `buf.byte_len`):* A `[T]` or
     `mut [T]` parameter in `extern:` or `vtable` passes `buf.ptr` in its ABI slot and is
     valid only when referenced by a companion integer parameter (`= buf.len`,
@@ -240,13 +263,14 @@ VtableMember :
 #rule("ffi.vtable.layout")[
   A `vtable V` (optionally extending one base `vtable Base` by prefixing `Base`'s slots in
   declaration order) defines a binary dispatch table layout in Pass 1:
-  - *COM mode (`@vtable(com, id = <const [u8, 16]>, ...)`):* Both `Com[V]` and `ComRef[V]`
+  - *COM mode (`@vtable(com, id(<const [u8, 16]>), ...)`):* Both `Com[V]` and `ComRef[V]`
     are 8-byte non-null pointers to a vtable pointer (`obj -> vtbl -> fn[slot]`):
-    - `id` accepts any compile-time `[u8, 16]` constant, including plain byte arrays or the
-      $O(1)$ compile-time intrinsics `guid("...")` (mixed-endian Microsoft GUID) and
-      `uuid("...")` (big-endian RFC 4122 UUID).
-    - A root COM `vtable` specifies `no_interface = <const i32>` (inherited by derived
-      vtables) for the return code emitted by synthesized `QueryInterface` on miss.
+    - `id(...)` accepts any compile-time `[u8, 16]` constant, including plain byte arrays
+      or the $O(1)$ compile-time intrinsic `uuid("...")` (canonical RFC 4122 big-endian).
+    - A root COM `vtable` specifies `iid_order(be)` (default) or `iid_order(ms)`
+      (mixed-endian Microsoft GUID layout: `u32 LE, u16 LE, u16 LE, [u8, 8] BE`) and
+      `no_interface(<const i32>)`; both are inherited by every derived `vtable` so derived
+      interfaces always declare canonical `uuid("...")` IDs once.
     - `Com[V]` is an owned affine (non-`Copy`) handle with `@drop(com_release)` calling
       `release` on scope exit when not moved. Cloning calls `add_ref`.
     - `ComRef[V]` is a borrowed `Copy`, `AbiSafe` handle with no `add_ref` or `release`
@@ -255,9 +279,9 @@ VtableMember :
     - Teardown order with dynamic libraries (`DynLib`) follows Neolang's LIFO field and
       local drop order (`mem.own.drop`): declaring `DynLib` before `Com[V]` fields ensures
       all COM interfaces are released before the library is unloaded.
-  - *Inline mode (`@vtable(inline)` or `@vtable(inline, id = <const CStr>)`):* The struct
+  - *Inline mode (`@vtable(inline)` or `@vtable(inline, id(<const CStr>))`):* The struct
     stores data fields and function pointers directly (`obj -> fn[slot]`).
-  - *Nullable slots (`@nullable`):* Calling a `@nullable fn` slot checks the slot pointer
+  - *Nullable slots (`@nullable`):* Calling a `@nullable` `fn` slot checks the slot pointer
     for null and returns `Option[Ret]` (or performs a no-op for `void` returns).
 ]
 
@@ -280,23 +304,24 @@ VtableMember :
 ]
 
 ```neo
-@vtable(com, id = IID_FUNKNOWN, no_interface = K_NO_INTERFACE)
+@vtable(com, id(IID_FUNKNOWN), no_interface(K_NO_INTERFACE))
 vtable FUnknown:
-    fn query_interface(p: ComRef[FUnknown], iid: Ptr[[u8, 16]], out obj: Ptr[void]) -> TResult
+    fn query_interface(p: ComRef[FUnknown], iid: Ptr[[u8, 16]], obj: mut Ptr[Ptr[void]]) -> Result[Ptr[void], TResult] from obj
     fn add_ref(p: ComRef[FUnknown]) -> u32
     fn release(p: ComRef[FUnknown]) -> u32
 
-@vtable(com, id = IID_IAUDIO_PROCESSOR)
+@vtable(com, id(IID_IAUDIO_PROCESSOR))
 vtable IAudioProcessor : FUnknown:
     fn set_bus_arrangements(
         p: ComRef[IAudioProcessor],
         ins: [u64],  n_in: i32 = ins.len,
         outs: [u64], n_out: i32 = outs.len,
-    ) -> TResult
+    ) -> Result[void, TResult]
     fn get_latency_samples(p: ComRef[IAudioProcessor]) -> u32
-    fn setup_processing(p: ComRef[IAudioProcessor], setup: Ptr[ProcessSetup]) -> TResult
-    fn set_processing(p: ComRef[IAudioProcessor], state: u8) -> TResult
-    @requires(no_alloc, no_lock, no_io) fn process(p: ComRef[IAudioProcessor], mut data: Ptr[ProcessData]) -> TResult
+    fn setup_processing(p: ComRef[IAudioProcessor], setup: Ptr[ProcessSetup]) -> Result[void, TResult]
+    fn set_processing(p: ComRef[IAudioProcessor], state: u8) -> Result[void, TResult]
+    @requires(no_alloc, no_lock, no_io)
+    fn process(p: ComRef[IAudioProcessor], data: mut Ptr[ProcessData]) -> Result[void, TResult]
 
 @vtable(inline)
 vtable ClapPlugin:
@@ -304,14 +329,16 @@ vtable ClapPlugin:
     plugin_data: Ptr[void]
     fn init(p: Ptr[ClapPlugin]) -> bool
     fn destroy(p: Ptr[ClapPlugin])
-    @requires(no_alloc, no_lock, no_io) fn process(p: Ptr[ClapPlugin], data: Ptr[ClapProcess]) -> i32
+    @requires(no_alloc, no_lock, no_io)
+    fn process(p: Ptr[ClapPlugin], data: Ptr[ClapProcess]) -> i32
     fn get_extension(p: Ptr[ClapPlugin], id: CStr) -> Ptr[void]
-    @nullable fn on_main_thread(p: Ptr[ClapPlugin])
+    @nullable
+    fn on_main_thread(p: Ptr[ClapPlugin])
 
-@vtable(inline, id = "clap.gui")
+@vtable(inline, id("clap.gui"))
 vtable ClapPluginGui:
     fn is_api_supported(p: Ptr[ClapPlugin], api: CStr, is_floating: bool) -> bool
-    fn get_size(p: Ptr[ClapPlugin], out w: u32, out h: u32) -> bool
+    fn get_size(p: Ptr[ClapPlugin], w: mut Ptr[u32], h: mut Ptr[u32]) -> Result[(u32, u32), ClapOk] from (w, h)
 ```
 
 === Implementing COM Objects (`Vtbl[V]` and `@com_fn`)
@@ -322,7 +349,7 @@ vtable ClapPluginGui:
   - Each `Vtbl[V]` field is an 8-byte pointer to the static vtable generated for
     `(Struct, field)`.
   - Top-level functions bind to vtable slots with `@com_fn(Struct.vtbl_field, V.slot_name)`
-    and take `h: Ptr[Struct]` as their first parameter.
+    and take `mut h: Struct` (or `h: Struct`) as their first parameter.
   - For any `Vtbl[V]` field at non-zero byte offset `delta = field_offset(Struct, vtbl_field)`,
     Pass 1.5 emits a 2-instruction tail-call thunk (`sub arg0, delta; jmp target`).
   - `QueryInterface` is synthesized at the end of Pass 1 over a static table of
@@ -350,15 +377,16 @@ struct Vst3HostObj:
     gen:      u32
 
 @com_fn(Vst3HostObj.handler, IComponentHandler.perform_edit)
-fn vst3_perform_edit(h: Ptr[Vst3HostObj], id: u32, norm: f64) -> i32:
+fn vst3_perform_edit(h: Vst3HostObj, id: u32, norm: f64) -> TResult:
     queue_param_edit(h.slot, h.gen, id, norm)
-    return 0
+    return TResult(0)
 
 @com_fn(Vst3HostObj.frame, IPlugFrame.resize_view)
 @requires(main_thread)
-fn vst3_resize_view(h: Ptr[Vst3HostObj], view: ComRef[IPlugView], r: Ptr[ViewRect]) -> i32:
-    queue_gui_resize(h.slot, h.gen, r.right - r.left, r.bottom - r.top)
-    return 0
+fn vst3_resize_view(h: Vst3HostObj, view: ComRef[IPlugView], r: Ptr[ViewRect]) -> TResult:
+    unsafe:
+        queue_gui_resize(h.slot, h.gen, r.right - r.left, r.bottom - r.top)
+    return TResult(0)
 ```
 
 == Objective-C Interoperability (`objc`) #status("v2")
@@ -408,22 +436,25 @@ ObjcMember :
     `objc_registerClassPair`), incurring zero app-startup overhead while producing the
     same runtime `objc_class` dispatch speed as static classes.
   - `@ivar(StateStruct)` attaches a plain Neolang struct as a real Objective-C instance
-    variable on `Name`, with automatic cleanup in `dealloc`.
-  - Each `fn` body carries `@sel("...")` and takes `(v: Id[Super], st: Ptr[StateStruct], ...)`
-    explicitly (or `(v: Id[Super], ...)` when `@ivar` is omitted). The compiler emits a
-    2-instruction ivar-offset thunk passing `st` directly.
+    variable on `Name`, with automatic cleanup in `dealloc`. External code reads or mutates
+    the ivar via `with Name.ivar(v) as st:` / `with mut Name.ivar(v) as st:`.
+  - Each `fn` body carries `@sel("...")` and takes `(v: Id[Super], mut st: StateStruct, ...)`
+    (or `(v: Id[Super], st: StateStruct, ...)` / `(v: Id[Super], ...)` when `@ivar` is
+    omitted). The compiler emits a 2-instruction ivar-offset thunk passing `st` directly.
   - `objc_super(Super.method, v, args...)` lowers directly to `objc_msgSendSuper`.
 ]
 
 ```neo
 @os(macos), link("AppKit.framework")
 objc NSView : NSObject:
-    @sel("alloc")          fn alloc() -> Objc[NSView]
-    @sel("initWithFrame:") fn init(own v: Objc[NSView], r: NSRect) -> Objc[NSView]
+    @sel("alloc")
+    fn alloc() -> Objc[NSView]
+    @sel("initWithFrame:")
+    fn init(own v: Objc[NSView], r: NSRect) -> Objc[NSView]
     @sel("hitTest:"), requires(main_thread)
-                           fn hit_test(v: Id[NSView], pt: NSPoint) -> Option[Id[NSView]]
+    fn hit_test(v: Id[NSView], pt: NSPoint) -> Option[Id[NSView]]
     @sel("setFrame:"), requires(main_thread)
-                           fn set_frame(v: Id[NSView], r: NSRect)
+    fn set_frame(v: Id[NSView], r: NSRect)
 
 @os(macos)
 struct ClipViewState:
@@ -434,14 +465,15 @@ struct ClipViewState:
 @os(macos), ivar(ClipViewState)
 objc DawnClipView : NSView:
     @sel("isFlipped")
-    fn is_flipped(v: Id[NSView], st: Ptr[ClipViewState]) -> bool:
+    fn is_flipped(v: Id[NSView], st: ClipViewState) -> bool:
         return true
 
     @sel("hitTest:")
-    fn hit_test(v: Id[NSView], st: Ptr[ClipViewState], pt: NSPoint) -> Option[Id[NSView]]:
+    fn hit_test(v: Id[NSView], st: ClipViewState, pt: NSPoint) -> Option[Id[NSView]]:
         if !rect_contains(st.clip_rect, pt):
             return Option.None
-        return objc_super(NSView.hit_test, v, pt)
+        unsafe:
+            return objc_super(NSView.hit_test, v, pt)
 ```
 
 == Execution-Domain Capabilities (`@requires` Bitmask) #status("v2")
@@ -456,10 +488,11 @@ objc DawnClipView : NSView:
   - If `(callee.uses & scope_forbids) != 0`, compilation fails.
   - If `(callee.needs & ~scope_grants) != 0`, compilation fails.
 
-  Function pointer types MAY carry optional `@requires(...)` masks (such as
-  `@requires(no_alloc, no_lock, no_io) fn(mut [f32])`). Assigning a function to a
-  qualified `fn(...)` pointer checks compatibility against the target mask in $O(1)$, and
-  indirect calls check the pointer type's mask against the active scope in $O(1)$.
+  Distinct `fn(...)` pointer type declarations MAY carry `@requires(...)` masks above the
+  `type` item (such as `@requires(no_alloc, no_lock, no_io)` above
+  `type RtDspFn = fn(mut [f32])`). Assigning a function to a qualified `fn(...)` pointer
+  checks compatibility against the target mask in $O(1)$, and indirect calls check the
+  pointer type's mask against the active scope in $O(1)$.
 ]
 
 #rule("ffi.cap.mint")[
@@ -500,25 +533,29 @@ objc DawnClipView : NSView:
 
 #rule("ffi.overlay")[
   Two $O(1)$ zero-copy view primitives support variable-length foreign records:
-  - *Flexible array members (`@flex(len = field_name)`):* A trailing slice field on a
+  - *Flexible array members (`@flex(len(field_name))`):* A trailing slice field on a
     `@repr(c)` struct yields a lexically scoped `view` slice (`from hdr`) at
     `ptr + field_offset` of length `hdr.field_name`.
   - *Size-checked header overlays (`overlay_as[Variant](hdr, expected_tag)`):* Checks
     `hdr.tag == expected_tag && hdr.size >= size_of(Variant)` and returns
-    `Option[Ptr[Variant]]`.
+    `Option[Variant]` (for `Copy` types) or binds a scoped borrow via
+    `with overlay_ref[Variant](hdr, expected_tag) as v:`.
 ]
 
-== Fault Boundaries and Sidecar ABI Verification #status("v2")
+== Fault Isolation (`std.fault`) and Sidecar ABI Verification #status("v2")
 
 #rule("ffi.fault")[
-  A `@fault_boundary` block wraps a foreign call to catch hardware faults (access
-  violations, divide-by-zero, illegal instructions) and returns
-  `Result[T, ForeignFault]`:
-  - Inside a `@fault_boundary` expression, acquiring locks and creating or moving owned
-    non-`Copy` / `@drop` locals are compile-time errors. Only `Copy` / `AbiSafe` / `@shared`
-    values may cross the boundary.
-  - Lowers to Win64 SEH (`__try`/`__except`) on Windows and thread-local Mach exception or
-    `sigaltstack` recovery on macOS and Linux.
+  Hardware fault recovery for closed-source foreign binaries (access violations,
+  divide-by-zero, illegal instructions) is provided by the `native`-profile standard
+  library module `std.fault` (`try_fault`), backed by a small `neort` trampoline rather
+  than compiler codegen:
+  - `try_fault(f, mut ctx) -> Result[Ret, ForeignFault]` invokes `f(mut ctx)` inside a
+    dedicated recovery frame, where `Ret` is `Copy` and `f` carries `@requires(no_lock)`
+    (and creates no `@drop` locals across the protected call).
+  - On Windows, `neort` uses table-driven Win64 SEH (`__try`/`__except`, zero happy-path
+    setup overhead). On macOS and Linux, `neort` uses `_setjmp` / `sigsetjmp(..., 0)` with
+    a thread-local jump slot and a one-time `SA_SIGINFO | SA_ONSTACK` signal handler
+    (zero syscalls, zero allocations, zero locks on the happy path).
 ]
 
 #rule("ffi.verify")[
@@ -549,6 +586,6 @@ objc DawnClipView : NSView:
   [`Com[V]` / `ComRef[V]` / `Objc[T]`], [Affine move + `@drop` + `Copy` borrowed handles], [$O(1)$ per stmt],
   [`@requires` capabilities], [64-bit `forbids` / `needs` bitmask on `fn` and `fn(...)` types], [$O(1)$ per call],
   [`Volatile[T]`, `@shared` & `@overlay`], [Linear field scan + volatile bulk ops], [$O("fields")$],
-  [`out` / derived len / `CStr` / `WStr`], [Direct call-site arg lowering + `Region` scratch + validity gate], [$O("args")$],
+  [`from` out-params / derived len / `CStr` / `WStr`], [Direct call-site arg lowering + `Region` scratch + validity gate], [$O("args")$],
   [`@abi_verify`], [Opt-in sidecar `static_assert` emitter], [$O(N)$ opt-in],
 )

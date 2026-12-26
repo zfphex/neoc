@@ -1,0 +1,577 @@
+# Mockup: DAWn Native Modules in Neolang (Chapter 12 FFI / COM / ObjC Spec Stress-Test)
+# NOTE: Design mockup for evaluating Chapter 12 syntax and ergonomics; not compiled by Core v1.
+
+# ==============================================================================
+# 1. Status Types, OS Linking, CStr/WStr, and Region.stack
+# ==============================================================================
+
+@inline
+fn zero_ok(rc: i32) -> bool:
+    return rc == 0
+
+@inline
+fn hresult_ok(hr: i32) -> bool:
+    return hr >= 0
+
+@inline
+fn nonzero_ok(b: i32) -> bool:
+    return b != 0
+
+@inline
+fn bool_ok(b: bool) -> bool:
+    return b
+
+@ok(zero_ok)
+type OSStatus = i32
+
+@ok(hresult_ok)
+type HResult = i32
+
+@ok(zero_ok)
+type TResult = i32
+
+@ok(nonzero_ok)
+type WinBool = i32
+
+@ok(bool_ok)
+type ClapOk = bool
+
+const COINIT_MULTITHREADED: u32     = 0x0
+const COINIT_APARTMENTTHREADED: u32 = 0x2
+const CLSCTX_ALL: u32               = 23
+
+@os(windows), link("ole32.dll"), abi_verify("objbase.h")
+extern:
+    @cname("CoInitializeEx")
+    fn co_initialize_ex(reserved: Ptr[void], coinit: u32) -> Result[void, HResult]
+    @cname("CoUninitialize")
+    fn co_uninitialize()
+    @cname("CLSIDFromString")
+    fn clsid_from_string(s: WStr, clsid: mut Ptr[[u8, 16]]) -> Result[[u8, 16], HResult] from clsid
+    @cname("CoCreateInstance")
+    fn co_create_instance(
+        clsid: Ptr[[u8, 16]],
+        outer: Ptr[void],
+        ctx: u32,
+        iid: Ptr[[u8, 16]],
+        obj: mut Ptr[Ptr[void]],
+    ) -> Result[Ptr[void], HResult] from obj
+
+@os(windows), link("kernel32.dll"), abi_verify("libloaderapi.h")
+extern:
+    @cname("LoadLibraryW")
+    fn load_library_w(path: WStr) -> Option[Ptr[void]]
+    @cname("GetProcAddress")
+    fn get_proc_address(module: Ptr[void], name: CStr) -> Option[Ptr[void]]
+    @cname("FreeLibrary")
+    fn free_library(module: Ptr[void]) -> Result[void, WinBool]
+
+@os(windows), link("advapi32.dll")
+extern:
+    @cname("RegOpenKeyExW")
+    fn reg_open_key_ex_w(
+        hkey: i64,
+        subkey: WStr,
+        opts: u32,
+        sam: u32,
+        result: mut Ptr[i64],
+    ) -> Result[i64, TResult] from result
+    @cname("RegCloseKey")
+    fn reg_close_key(hkey: i64) -> i32
+
+# Lexical COM apartment capability guard (`@with` + `@grants`)
+@os(windows)
+struct ComStaGuard:
+    active: bool = true
+
+@os(windows)
+fn com_sta_exit(mut g: ComStaGuard):
+    if g.active:
+        unsafe:
+            co_uninitialize()
+
+@os(windows), with(com_sta_exit), grants(com_sta)
+fn com_sta() -> Result[ComStaGuard, HResult]:
+    unsafe:
+        co_initialize_ex(0 as Ptr[void], COINIT_APARTMENTTHREADED)?
+    return Result.Ok(ComStaGuard(active = true))
+
+# Dynamic DLL open using stack-backed Region + WStr
+@os(windows)
+fn win_load_dll(path: str) -> Option[Ptr[void]]:
+    mut scratch = Region.stack[512]()
+    unsafe:
+        return load_library_w(scratch.wstr(path))
+
+# ==============================================================================
+# 2. CoreAudio (macOS): @flex Flexible Array Members, Derived Byte Lengths,
+#    Async Callbacks, and @requires(no_alloc, no_lock, no_io)
+# ==============================================================================
+
+@os(macos), repr(c), abi_verify("CoreAudio/AudioHardware.h", "AudioObjectPropertyAddress")
+struct AudioPropAddr:
+    selector: u32 = 0
+    scope: u32    = 0
+    element: u32  = 0
+
+@os(macos), repr(c)
+struct AudioBuffer:
+    num_channels: u32   = 2
+    data_byte_size: u32 = 0
+    data: mut Ptr[f32]  = 0 as mut Ptr[f32]
+
+@os(macos), repr(c), abi_verify("CoreAudioTypes/CoreAudioBaseTypes.h", "AudioBufferList")
+struct AudioBufferList:
+    num_buffers: u32
+    @flex(len(num_buffers))
+    buffers: [AudioBuffer]
+
+@os(macos), requires(no_alloc, no_lock, no_io)
+type CoreAudioIoProc = extern fn(
+    u32, Ptr[void], Ptr[AudioBufferList], Ptr[void],
+    mut Ptr[AudioBufferList], Ptr[void], Ptr[void],
+) -> i32
+
+@os(macos), link("CoreAudio.framework"), abi_verify("CoreAudio/AudioHardware.h")
+extern:
+    @cname("AudioObjectGetPropertyDataSize")
+    fn audio_object_get_property_size(
+        obj: u32,
+        addr: Ptr[AudioPropAddr],
+        qual_size: u32 = qual.byte_len,
+        qual: [u8],
+        size: mut Ptr[u32],
+    ) -> Result[u32, OSStatus] from size
+
+    @cname("AudioObjectGetPropertyData")
+    fn audio_object_get_property(
+        obj: u32,
+        addr: Ptr[AudioPropAddr],
+        qual_size: u32 = qual.byte_len,
+        qual: [u8],
+        io_size: mut Ptr[u32],
+        out_data: mut Ptr[void],
+    ) -> Result[void, OSStatus]
+
+    @cname("AudioDeviceCreateIOProcID")
+    fn audio_device_create_io_proc(
+        dev: u32,
+        @callback(async)
+        proc: CoreAudioIoProc,
+        client_data: Ptr[void],
+        proc_id: mut Ptr[Ptr[void]],
+    ) -> Result[Ptr[void], OSStatus] from proc_id
+
+@os(macos), extern, requires(no_alloc, no_lock, no_io)
+fn coreaudio_io_proc(
+    dev: u32,
+    now: Ptr[void],
+    in_data: Ptr[AudioBufferList],
+    in_time: Ptr[void],
+    out_data: mut Ptr[AudioBufferList],
+    out_time: Ptr[void],
+    user_data: Ptr[void],
+) -> i32:
+    unsafe:
+        bufs = out_data.buffers
+        loop i in 0..bufs.len():
+            frames = (bufs[i].data_byte_size / 4) as u64
+            mut samples = slice_from_raw_parts_mut(bufs[i].data, frames)
+            simd loop j in 0..samples.len():
+                samples[j] = 0.0
+    return 0
+
+# ==============================================================================
+# 3. ASIO (Windows): Context-Less Callback via @trampoline(4)
+# ==============================================================================
+
+@os(windows), trampoline(4), requires(no_alloc, no_lock, no_io)
+type AsioBufferSwitch = extern fn(buf_idx: i32, direct: i32)
+
+@os(windows), repr(c)
+struct AsioCallbacks:
+    buffer_switch: AsioBufferSwitch
+    sample_rate_changed: extern fn(f64)
+    asio_message: extern fn(i32, i32, Ptr[void], Ptr[f64]) -> i32
+    buffer_switch_time_info: Ptr[void]
+
+@os(windows), requires(no_alloc, no_lock, no_io)
+fn dawn_asio_switch(buf_idx: i32, direct: i32, ctx: Handle[AudioEngine]):
+    _ = buf_idx
+    _ = direct
+    _ = ctx
+
+# ==============================================================================
+# 4. VST3 COM: Single uuid(...) + Root iid_order, Client VTables, Multi-Interface Vtbl[V]
+# ==============================================================================
+
+@os(windows)
+const K_NO_INTERFACE: i32 = -2147467262   # 0x80004002
+
+@os(macos, linux)
+const K_NO_INTERFACE: i32 = -1
+
+const IID_FUNKNOWN:          [u8, 16] = uuid("00000000-0000-0000-C000-000000000046")
+const IID_IPLUGIN_BASE:      [u8, 16] = uuid("22888DDB-156E-45AE-8358-B34808190625")
+const IID_ICOMPONENT:        [u8, 16] = uuid("E831FF31-F2D5-4301-928E-BBEE25697802")
+const IID_IAUDIO_PROCESSOR:  [u8, 16] = uuid("42043F99-B7DA-453C-A569-E79D9AAEC33D")
+const IID_IPLUG_VIEW:        [u8, 16] = uuid("5BC32507-D060-49EA-A615-1B522B755B29")
+const IID_IPLUG_FRAME:       [u8, 16] = uuid("367FAF01-AFA9-4693-8D4D-A2A0ED0882A3")
+const IID_ICOMPONENT_HANDLER:  [u8, 16] = uuid("93A0BEA3-0BD0-45DB-8E89-0B0CC1E46AC6")
+const IID_ICOMPONENT_HANDLER2: [u8, 16] = uuid("F040B4B3-A360-45EC-ABCDC045-B4D5A2CC")
+const IID_IBSTREAM:          [u8, 16] = uuid("C3BF6EA2-3099-4752-9B6B-F9901EE33E9B")
+const IID_IEVENT_LIST:       [u8, 16] = uuid("3A2C4214-3463-49FE-B2C4-F397B9695A44")
+
+@repr(c)
+struct ViewRect:
+    left: i32   = 0
+    top: i32    = 0
+    right: i32  = 0
+    bottom: i32 = 0
+
+@repr(c)
+struct ProcessSetup:
+    process_mode: i32          = 0
+    symbolic_sample_size: i32  = 0
+    max_samples_per_block: i32 = 256
+    sample_rate: f64           = 48000.0
+
+@repr(c), abi_verify("pluginterfaces/vst/ivstaudioprocessor.h", "Steinberg::Vst::ProcessData")
+struct ProcessData:
+    @cname("processMode")
+    process_mode: i32 = 0
+    @cname("symbolicSampleSize")
+    symbolic_sample_size: i32 = 0
+    @cname("numSamples")
+    num_samples: i32 = 0
+    @cname("numInputs")
+    num_inputs: i32 = 0
+    @cname("numOutputs")
+    num_outputs: i32 = 0
+    inputs: Ptr[void] = 0 as Ptr[void]
+    outputs: mut Ptr[void] = 0 as mut Ptr[void]
+    @cname("inputEvents")
+    input_events: Option[ComRef[IEventList]] = Option.None
+
+@os(windows)
+@vtable(com, id(IID_FUNKNOWN), iid_order(ms), no_interface(K_NO_INTERFACE))
+vtable FUnknown:
+    fn query_interface(p: ComRef[FUnknown], iid: Ptr[[u8, 16]], obj: mut Ptr[Ptr[void]]) -> Result[Ptr[void], TResult] from obj
+    fn add_ref(p: ComRef[FUnknown]) -> u32
+    fn release(p: ComRef[FUnknown]) -> u32
+
+@os(macos, linux)
+@vtable(com, id(IID_FUNKNOWN), iid_order(be), no_interface(K_NO_INTERFACE))
+vtable FUnknown:
+    fn query_interface(p: ComRef[FUnknown], iid: Ptr[[u8, 16]], obj: mut Ptr[Ptr[void]]) -> Result[Ptr[void], TResult] from obj
+    fn add_ref(p: ComRef[FUnknown]) -> u32
+    fn release(p: ComRef[FUnknown]) -> u32
+
+@vtable(com, id(IID_IPLUGIN_BASE))
+vtable IPluginBase : FUnknown:
+    fn initialize(p: ComRef[IPluginBase], context: ComRef[FUnknown]) -> Result[void, TResult]
+    fn terminate(p: ComRef[IPluginBase]) -> Result[void, TResult]
+
+@vtable(com, id(IID_ICOMPONENT))
+vtable IComponent : IPluginBase:
+    fn get_controller_class_id(p: ComRef[IComponent], cid: mut Ptr[[u8, 16]]) -> Result[[u8, 16], TResult] from cid
+    fn set_io_mode(p: ComRef[IComponent], mode: i32) -> Result[void, TResult]
+    fn get_bus_count(p: ComRef[IComponent], media_type: i32, dir: i32) -> i32
+    fn activate_bus(p: ComRef[IComponent], media_type: i32, dir: i32, idx: i32, state: u8) -> Result[void, TResult]
+    fn set_active(p: ComRef[IComponent], state: u8) -> Result[void, TResult]
+    fn set_state(p: ComRef[IComponent], state: ComRef[IBStream]) -> Result[void, TResult]
+    fn get_state(p: ComRef[IComponent], state: ComRef[IBStream]) -> Result[void, TResult]
+
+@vtable(com, id(IID_IAUDIO_PROCESSOR)), abi_verify("pluginterfaces/vst/ivstaudioprocessor.h", "Steinberg::Vst::IAudioProcessor")
+vtable IAudioProcessor : FUnknown:
+    fn set_bus_arrangements(
+        p: ComRef[IAudioProcessor],
+        ins: [u64],  n_in: i32 = ins.len,
+        outs: [u64], n_out: i32 = outs.len,
+    ) -> Result[void, TResult]
+    fn get_bus_arrangement(p: ComRef[IAudioProcessor], dir: i32, idx: i32, arr: mut Ptr[u64]) -> Result[u64, TResult] from arr
+    fn can_process_sample_size(p: ComRef[IAudioProcessor], kind: i32) -> Result[void, TResult]
+    fn get_latency_samples(p: ComRef[IAudioProcessor]) -> u32
+    fn setup_processing(p: ComRef[IAudioProcessor], setup: Ptr[ProcessSetup]) -> Result[void, TResult]
+    fn set_processing(p: ComRef[IAudioProcessor], state: u8) -> Result[void, TResult]
+    @requires(no_alloc, no_lock, no_io)
+    fn process(p: ComRef[IAudioProcessor], data: mut Ptr[ProcessData]) -> Result[void, TResult]
+    fn get_tail_samples(p: ComRef[IAudioProcessor]) -> u32
+
+@vtable(com, id(IID_IPLUG_VIEW))
+vtable IPlugView : FUnknown:
+    fn is_platform_type_supported(p: ComRef[IPlugView], kind: CStr) -> Result[void, TResult]
+    @requires(main_thread)
+    fn attached(p: ComRef[IPlugView], parent: Ptr[void], kind: CStr) -> Result[void, TResult]
+    @requires(main_thread)
+    fn removed(p: ComRef[IPlugView]) -> Result[void, TResult]
+    @requires(main_thread)
+    fn get_size(p: ComRef[IPlugView], rect: mut Ptr[ViewRect]) -> Result[ViewRect, TResult] from rect
+    @requires(main_thread)
+    fn set_frame(p: ComRef[IPlugView], frame: ComRef[IPlugFrame]) -> Result[void, TResult]
+
+@vtable(com, id(IID_IPLUG_FRAME))
+vtable IPlugFrame : FUnknown:
+    @requires(main_thread)
+    fn resize_view(p: ComRef[IPlugFrame], view: ComRef[IPlugView], r: Ptr[ViewRect]) -> Result[void, TResult]
+
+@vtable(com, id(IID_ICOMPONENT_HANDLER))
+vtable IComponentHandler : FUnknown:
+    fn begin_edit(p: ComRef[IComponentHandler], id: u32) -> Result[void, TResult]
+    fn perform_edit(p: ComRef[IComponentHandler], id: u32, norm: f64) -> Result[void, TResult]
+    fn end_edit(p: ComRef[IComponentHandler], id: u32) -> Result[void, TResult]
+    fn restart_component(p: ComRef[IComponentHandler], flags: i32) -> Result[void, TResult]
+
+@vtable(com, id(IID_ICOMPONENT_HANDLER2))
+vtable IComponentHandler2 : FUnknown:
+    fn set_dirty(p: ComRef[IComponentHandler2], state: u8) -> Result[void, TResult]
+    fn request_open_editor(p: ComRef[IComponentHandler2], name: CStr) -> Result[void, TResult]
+    fn start_group_edit(p: ComRef[IComponentHandler2]) -> Result[void, TResult]
+    fn finish_group_edit(p: ComRef[IComponentHandler2]) -> Result[void, TResult]
+
+@vtable(com, id(IID_IBSTREAM))
+vtable IBStream : FUnknown:
+    fn read(p: ComRef[IBStream], buf: mut [u8], num_bytes: i32 = buf.len, num_read: mut Ptr[i32]) -> Result[i32, TResult] from num_read
+    fn write(p: ComRef[IBStream], buf: [u8], num_bytes: i32 = buf.len, num_written: mut Ptr[i32]) -> Result[i32, TResult] from num_written
+    fn seek(p: ComRef[IBStream], pos: i64, mode: i32, result: mut Ptr[i64]) -> Result[i64, TResult] from result
+    fn tell(p: ComRef[IBStream], pos: mut Ptr[i64]) -> Result[i64, TResult] from pos
+
+@vtable(com, id(IID_IEVENT_LIST))
+vtable IEventList : FUnknown:
+    fn get_event_count(p: ComRef[IEventList]) -> i32
+
+# --- Host-Owned Flat-Array Multi-Interface COM Object (No @com_refs -> no-op AddRef/Release) ---
+
+@repr(c)
+struct Vst3HostObj:
+    handler:  Vtbl[IComponentHandler]    # +0x00 (primary / FUnknown)
+    handler2: Vtbl[IComponentHandler2]   # +0x08
+    frame:    Vtbl[IPlugFrame]           # +0x10
+    slot:     u32 = 0
+    gen:      u32 = 0
+
+@com_fn(Vst3HostObj.handler, IComponentHandler.begin_edit)
+fn vst3_begin_edit(h: Vst3HostObj, id: u32) -> TResult:
+    _ = h.slot; _ = id
+    return TResult(0)
+
+@com_fn(Vst3HostObj.handler, IComponentHandler.perform_edit)
+fn vst3_perform_edit(h: Vst3HostObj, id: u32, norm: f64) -> TResult:
+    _ = h.slot; _ = id; _ = norm
+    return TResult(0)
+
+@com_fn(Vst3HostObj.handler, IComponentHandler.end_edit)
+fn vst3_end_edit(h: Vst3HostObj, id: u32) -> TResult:
+    _ = h.slot; _ = id
+    return TResult(0)
+
+@com_fn(Vst3HostObj.handler, IComponentHandler.restart_component)
+fn vst3_restart_component(h: Vst3HostObj, flags: i32) -> TResult:
+    _ = h.slot; _ = flags
+    return TResult(0)
+
+@com_fn(Vst3HostObj.frame, IPlugFrame.resize_view)
+@requires(main_thread)
+fn vst3_resize_view(h: Vst3HostObj, view: ComRef[IPlugView], r: Ptr[ViewRect]) -> TResult:
+    unsafe:
+        _ = h.slot; _ = view; _ = r.right - r.left
+    return TResult(0)
+
+# --- Heap-Allocated Refcounted COM Object (IBStream with @com_refs + @com_drop) ---
+
+@repr(c), com_drop(free_mem_stream)
+struct MemStream:
+    stream: Vtbl[IBStream]
+    @com_refs
+    refs: Atomic[u32]
+    data: Vec[u8]
+    pos: u64
+
+fn free_mem_stream(p: mut Ptr[MemStream]):
+    _ = p   # drops `data: Vec[u8]` and frees allocation
+
+# --- Real-Time Processing with std.fault `try_fault` + LIFO DynLib Teardown ---
+
+struct Vst3Instance:
+    lib:  DynLib                    # dropped LAST (LIFO order)
+    comp: Com[IComponent]           # dropped before `lib`
+    proc: Com[IAudioProcessor]      # dropped FIRST
+
+struct Vst3ProcCtx:
+    proc: ComRef[IAudioProcessor]
+    data: mut Ptr[ProcessData]
+
+@requires(no_alloc, no_lock, no_io)
+fn vst3_process_trampoline(mut ctx: Vst3ProcCtx) -> i32:
+    unsafe:
+        match ctx.proc.process(ctx.data):
+            Ok(_): return 0
+            Err(e): return e as i32
+
+@requires(no_alloc, no_lock, no_io)
+fn vst3_process_block(inst: Vst3Instance, mut data: ProcessData) -> Result[i32, ForeignFault]:
+    unsafe:
+        mut ctx = Vst3ProcCtx(proc = inst.proc.as_ref(), data = data.as_mut_ptr())
+        return try_fault(vst3_process_trampoline, mut ctx)
+
+# ==============================================================================
+# 5. CLAP: Inline VTables, @nullable Slots, ext_query, and overlay_as Events
+# ==============================================================================
+
+const CLAP_EVENT_NOTE_ON: u16 = 0
+
+@repr(c)
+struct ClapEventHeader:
+    size: u32     = 0
+    time: u32     = 0
+    space_id: u16 = 0
+    kind: u16     = 0
+    flags: u32    = 0
+
+@repr(c)
+struct ClapEventNote:
+    header: ClapEventHeader
+    note_id: i32    = -1
+    port_index: i16 = 0
+    channel: i16    = 0
+    key: i16        = 60
+    velocity: f64   = 1.0
+
+@vtable(inline)
+vtable ClapPlugin:
+    desc: Ptr[void]
+    plugin_data: Ptr[void]
+    fn init(p: Ptr[ClapPlugin]) -> Result[void, ClapOk]
+    fn destroy(p: Ptr[ClapPlugin])
+    @requires(no_alloc, no_lock, no_io)
+    fn process(p: Ptr[ClapPlugin], data: Ptr[void]) -> i32
+    fn get_extension(p: Ptr[ClapPlugin], id: CStr) -> Ptr[void]
+    @nullable
+    fn on_main_thread(p: Ptr[ClapPlugin])
+
+@vtable(inline, id("clap.gui"))
+vtable ClapPluginGui:
+    fn is_api_supported(p: Ptr[ClapPlugin], api: CStr, floating: bool) -> bool
+    fn get_size(p: Ptr[ClapPlugin], w: mut Ptr[u32], h: mut Ptr[u32]) -> Result[(u32, u32), ClapOk] from (w, h)
+
+fn clap_query_gui_size(plugin: Ptr[ClapPlugin]) -> Option[(u32, u32)]:
+    unsafe:
+        plugin.on_main_thread()   # @nullable: safe no-op if NULL
+        gui = ext_query[ClapPluginGui](plugin)?
+        (w, h) = gui.get_size(plugin) or return None
+        return Some((w, h))
+
+fn handle_clap_event(hdr: Ptr[ClapEventHeader]):
+    unsafe:
+        if overlay_as[ClapEventNote](hdr, CLAP_EVENT_NOTE_ON) is Some(note):
+            _ = note.key
+            _ = note.velocity
+
+# ==============================================================================
+# 6. Objective-C (macOS): Zero-Overhead AppKit + Metal + Lazy @ivar Subclass
+# ==============================================================================
+
+@os(macos), repr(c)
+struct NSPoint:
+    x: f64 = 0.0
+    y: f64 = 0.0
+
+@os(macos), repr(c)
+struct NSSize:
+    w: f64 = 0.0
+    h: f64 = 0.0
+
+@os(macos), repr(c)
+struct NSRect:
+    origin: NSPoint = NSPoint(..default)
+    size: NSSize    = NSSize(..default)
+
+@os(macos), link("Foundation.framework")
+objc NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NSObject]
+
+@os(macos), link("AppKit.framework")
+objc NSView : NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NSView]
+    @sel("initWithFrame:")
+    fn init(own v: Objc[NSView], r: NSRect) -> Objc[NSView]
+    @sel("addSubview:"), requires(main_thread)
+    fn add_subview(v: Id[NSView], sub: Id[NSView])
+    @sel("hitTest:"), requires(main_thread)
+    fn hit_test(v: Id[NSView], pt: NSPoint) -> Option[Id[NSView]]
+    @sel("setFrame:"), requires(main_thread)
+    fn set_frame(v: Id[NSView], r: NSRect)
+
+@os(macos)
+struct ClipViewState:
+    plugin_slot: u32  = 0
+    plugin_gen: u32   = 0
+    clip_rect: NSRect = NSRect(..default)
+
+# Lazy one-time runtime class registration (0 ns app startup!)
+@os(macos), ivar(ClipViewState)
+objc DawnClipView : NSView:
+    @sel("isFlipped")
+    fn is_flipped(v: Id[NSView], st: ClipViewState) -> bool:
+        return true
+
+    @sel("hitTest:")
+    fn hit_test(v: Id[NSView], st: ClipViewState, pt: NSPoint) -> Option[Id[NSView]]:
+        r = st.clip_rect
+        if pt.x < r.origin.x || pt.y < r.origin.y:
+            return Option.None
+        unsafe:
+            return objc_super(NSView.hit_test, v, pt)
+
+@os(macos), requires(main_thread)
+fn update_clip_view(view: Id[DawnClipView], new_clip: NSRect):
+    with mut DawnClipView.ivar(view) as st:
+        st.clip_rect = new_clip
+
+# Metal hot-loop IMP caching
+@os(macos), link("Metal.framework")
+objc MTLRenderCommandEncoder : NSObject:
+    @sel("drawPrimitives:vertexStart:vertexCount:")
+    fn draw(enc: Id[MTLRenderCommandEncoder], prim: u64, start: u64, count: u64)
+
+@os(macos)
+fn metal_draw_batch(enc: Id[MTLRenderCommandEncoder], count: u64):
+    unsafe:
+        draw_imp = objc_imp(enc, MTLRenderCommandEncoder.draw)
+        loop i in 0..count:
+            draw_imp(enc, 3, i * 6, 6)
+
+# ==============================================================================
+# 7. Cross-Process Shared Memory (@shared + Volatile[T]) & Real-Time Fn Pointers
+# ==============================================================================
+
+@shared
+struct SandboxShm:
+    magic: u32
+    version: u32
+    child_pid: Atomic[u32]
+    state: Atomic[u32]
+    frames: Atomic[u32]
+    playing: u8
+    _pad0: [u8, 3]          # required: @shared forbids implicit padding holes
+    in_l:  [f32, 2048]      # implicitly Volatile[f32]
+    in_r:  [f32, 2048]
+    out_l: [f32, 2048]
+    out_r: [f32, 2048]
+
+@requires(no_alloc, no_lock, no_io)
+fn sandbox_pull_audio(shm: Ptr[SandboxShm], mut dst_l: mut [f32], mut dst_r: mut [f32]):
+    unsafe:
+        n = shm.frames.load().min(dst_l.len() as u32).min(2048) as u64
+        volatile_copy_in(mut dst_l, shm.out_l, n)
+        volatile_copy_in(mut dst_r, shm.out_r, n)
+
+# Real-time qualified indirect DSP callback
+@requires(no_alloc, no_lock, no_io)
+type RtDspFn = fn(mut [f32], mut [f32])
+
+@requires(no_alloc, no_lock, no_io)
+fn run_dsp_stage(cb: RtDspFn, mut l: mut [f32], mut r: mut [f32]):
+    cb(mut l, mut r)

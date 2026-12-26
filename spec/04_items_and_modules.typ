@@ -24,7 +24,7 @@ AttrName :
     Identifier | Keyword
 
 AttrArg :
-      Identifier "(" IntLiteral ")"
+      Identifier "(" AttrArg ")"
     | Identifier ( "." Identifier )*
     | "with"
     | StringLiteral
