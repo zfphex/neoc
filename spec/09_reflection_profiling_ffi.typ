@@ -1,6 +1,6 @@
 #import "template.typ": *
 
-= Reflection, Profiling, and Interoperability
+= Reflection, Profiling, and Tooling
 
 == Reflection #status("Core v1")
 
@@ -151,70 +151,11 @@ TestAttr :
   `@test`, it prints the diagnostic to stderr and traps cleanly.
 ]
 
-== Compilation Profiles (`sandbox` vs. `native`) & FFI #status("Core v1")
+== Standard Library Modules & Codegen Tooling #status("Core v1")
 
-Neolang supports both *fully memory-safe sandboxed applications* (e.g., untrusted code
-running inside a future browser platform) and *native desktop/host applications*
-interoperating with Rust or C libraries through two compiler profiles.
-
-=== Compilation Profiles
-
-#rule("ffi.profiles")[
-  Every compilation targets one of two profiles:
-  - *`sandbox` profile:* Guarantees complete memory safety. `extern:`, `unsafe:`, and
-    `Ptr[T]` are *rejected at compile time*. Programs interact with the outside world
-    exclusively through safe host packages (`use host.window`, `use host.http`).
-  - *`native` profile:* Permits `extern:` declarations, `unsafe:` blocks, and `Ptr[T]`
-    pointers strictly for calling platform C-ABI / Rust `extern "C"` functions and
-    wrapping them in safe `@drop` types.
-]
-
-=== Foreign Function Declarations (`extern:`)
-
-#syntax[
-```
-ExternDecl :
-    "extern" ":" NEWLINE
-    INDENT ExternFn+ DEDENT
-
-ExternFn :
-    "fn" Identifier "(" ParamList? ")" ( "->" Type )? NEWLINE
-
-UnsafeStmt :
-    "unsafe" ":" NEWLINE
-    INDENT Statement+ DEDENT
-```
-]
-
-#rule("ffi.extern.abi")[
-  Because Neolang targets 64-bit x86-64 and AArch64 exclusively, `extern:` always uses
-  the target platform's standard C ABI (SysV / Win64 on x86-64, AAPCS64 on AArch64).
-  Parameters and return types in `extern:` declarations MUST be C-ABI-compatible:
-  primitives, `@repr(c)` structs, `[T, N]` arrays of C-ABI types, distinct `type` wrappers
-  over C-ABI types, `extern fn(...)` function pointers, or `Ptr[T]` / `Ptr[void]`.
-]
-
-#rule("ffi.ptr.quarantine")[
-  `Ptr[T]` (and opaque `Ptr[void]`) is an 8-byte raw pointer available *only* in the
-  `native` profile for crossing FFI boundaries:
-  - Raw pointer dereferencing, indexing, and bulk pointer fill/copy methods are NOT
-    supported (use `kernel` + `asm <target>.<name>` with `Cursor[T]`, or `RowId[T]`, for safe,
-    zero-overhead memory kernels). Forward pointer offsetting is available inside `unsafe:`
-    blocks via `ptr.add(count: u64) -> Ptr[T]` (advancing by `count * sizeof(T)` bytes;
-    rejected on `Ptr[void]`) and `ptr.byte_add(bytes: u64) -> Ptr[T]` (advancing by `bytes`
-    bytes for any `T`, including `Ptr[void]`).
-  - Invoking any `extern:` function, obtaining a raw pointer via `slice.as_ptr()` /
-    `str.as_ptr()`, offsetting a raw pointer via `ptr.add(...)` / `ptr.byte_add(...)`,
-    bridging a raw FFI buffer into a lexically scoped, bounds-checked
-    slice via `slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]` /
-    `slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]`, or allocating
-    uninitialized `Copy` storage via the target-typed `uninit()` intrinsic MUST occur
-    inside an indented `unsafe:` block. `uninit()` is restricted to `Copy` types (rejected
-    on affine or `@drop` types) and emits no zero-initialization writes for stack
-    aggregates.
-  - Idiomatic native libraries quarantine all `extern:` and `unsafe:` code inside a small
-    wrapper module exposing safe `@drop` structs and bounded slices so application and UI
-    code remains 100% safe and portable to the `sandbox` profile.
+#note[
+  Compilation profiles (`sandbox` vs. `native`), `extern:`, `unsafe:`, `Ptr[T]`, COM, and
+  Objective-C interoperability are specified in Chapter 12.
 ]
 
 === Standard File & Environment Module (`std/file.neo`)
