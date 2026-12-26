@@ -6,7 +6,7 @@ use std::fs::{File, OpenOptions};
 use std::io::{ErrorKind, Read, Write};
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicU32, Ordering};
 use std::time::UNIX_EPOCH;
 
 static PROGRAM_ARGS: OnceLock<Vec<String>> = OnceLock::new();
@@ -37,6 +37,7 @@ mod mmap_os {
     use super::*;
     use std::ffi::c_void;
     use std::os::windows::io::AsRawHandle;
+    use std::sync::atomic::AtomicUsize;
 
     const PAGE_READONLY: u32 = 0x02;
     const FILE_MAP_READ: u32 = 0x04;

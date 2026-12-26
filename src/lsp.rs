@@ -134,6 +134,7 @@ pub fn uri_to_path(uri: &str) -> Option<PathBuf> {
             i += 1;
         }
     }
+    #[cfg_attr(not(windows), allow(unused_mut))]
     let mut decoded = String::from_utf8_lossy(&out).into_owned();
 
     #[cfg(windows)]
