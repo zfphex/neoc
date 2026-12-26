@@ -97,7 +97,7 @@ StructField :
     resolving to a local variable named `default`) and MUST appear *last* when combined
     with named arguments. Any omitted field MUST have a default value or be
     zero-initialized under `..default`. Types with non-zero invariants or runtime handles
-    (`Table`, `Map`, `Region`, `Atomic`, `Task`, `RingTx`, `RingRx`, `TripleWriter`,
+    (`Table`, `Map`, `Region`, `Shared`, `Task`, `RingTx`, `RingRx`, `TripleWriter`,
     `TripleReader`, and `fn(...)` function pointers, or aggregates containing them without
     explicit defaults) CANNOT be zero-initialized under `..default`.
   - *Struct update (`..base`):* `..base` MUST appear *first*, followed by one or more

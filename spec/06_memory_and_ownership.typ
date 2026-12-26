@@ -44,14 +44,14 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
   - All `Copy` types (trivial copy), `String`, `Vec[T]`, `Map[K, V]`, `Table[T]`,
     and composite `struct`s (without `@drop`), `enum`s, tuples, arrays, `Option[T]`,
     `Result[T, E]`, and `distinct` wrappers whose fields/elements are recursively cloneable.
-  - Non-cloneable resources (`Region`, `Task`, `Atomic`, `RingTx`/`RingRx`,
+  - Non-cloneable resources (`Region`, `Task`, `Atomic`, `Shared`, `RingTx`/`RingRx`,
     `TripleWriter`/`TripleReader`, mutable borrows, and `@drop` structs) are rejected at
     compile time.
 ]
 
 #rule("mem.own.drop")[
   When an owned non-Copy value (a built-in owned container such as `String`, `Vec`,
-  `Table`, `Map`, `Region`, `Task`, `Atomic`, `RingTx`/`RingRx`, or
+  `Table`, `Map`, `Region`, `Task`, `Shared`, `RingTx`/`RingRx`, or
   `TripleWriter`/`TripleReader`, a struct annotated with `@drop(fn_name)`, or a
   composite containing owned fields/elements) leaves scope without having been moved, the
   compiler drops it in LIFO order interleaved with `defer` statements. For composite

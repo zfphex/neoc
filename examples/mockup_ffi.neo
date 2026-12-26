@@ -94,7 +94,7 @@ fn com_sta_exit(mut g: ComStaGuard):
 fn com_sta() -> Result[ComStaGuard, HResult]:
     unsafe:
         co_initialize_ex(0 as Ptr[void], COINIT_APARTMENTTHREADED)?
-    return Result.Ok(ComStaGuard(active = true))
+    return Ok(ComStaGuard(active: true))
 
 # Dynamic DLL open using stack-backed Region + WStr
 @os(windows)
@@ -186,7 +186,10 @@ fn coreaudio_io_proc(
 # ==============================================================================
 
 @os(windows), trampoline(4), requires(no_alloc, no_lock, no_io)
-type AsioBufferSwitch = extern fn(buf_idx: i32, direct: i32)
+type AsioBufferSwitch = extern fn(i32, i32)
+
+struct AudioEngine:
+    sample_rate: u32 = 48000
 
 @os(windows), repr(c)
 struct AsioCallbacks:
@@ -352,29 +355,36 @@ struct Vst3HostObj:
 
 @com_fn(Vst3HostObj.handler, IComponentHandler.begin_edit)
 fn vst3_begin_edit(h: Vst3HostObj, id: u32) -> TResult:
-    _ = h.slot; _ = id
+    _ = h.slot
+    _ = id
     return TResult(0)
 
 @com_fn(Vst3HostObj.handler, IComponentHandler.perform_edit)
 fn vst3_perform_edit(h: Vst3HostObj, id: u32, norm: f64) -> TResult:
-    _ = h.slot; _ = id; _ = norm
+    _ = h.slot
+    _ = id
+    _ = norm
     return TResult(0)
 
 @com_fn(Vst3HostObj.handler, IComponentHandler.end_edit)
 fn vst3_end_edit(h: Vst3HostObj, id: u32) -> TResult:
-    _ = h.slot; _ = id
+    _ = h.slot
+    _ = id
     return TResult(0)
 
 @com_fn(Vst3HostObj.handler, IComponentHandler.restart_component)
 fn vst3_restart_component(h: Vst3HostObj, flags: i32) -> TResult:
-    _ = h.slot; _ = flags
+    _ = h.slot
+    _ = flags
     return TResult(0)
 
 @com_fn(Vst3HostObj.frame, IPlugFrame.resize_view)
 @requires(main_thread)
 fn vst3_resize_view(h: Vst3HostObj, view: ComRef[IPlugView], r: Ptr[ViewRect]) -> TResult:
     unsafe:
-        _ = h.slot; _ = view; _ = r.right - r.left
+        _ = h.slot
+        _ = view
+        _ = r.right - r.left
     return TResult(0)
 
 # --- Heap-Allocated Refcounted COM Object (IBStream with @com_refs + @com_drop) ---
@@ -411,8 +421,8 @@ fn vst3_process_trampoline(mut ctx: Vst3ProcCtx) -> i32:
 @requires(no_alloc, no_lock, no_io)
 fn vst3_process_block(inst: Vst3Instance, mut data: ProcessData) -> Result[i32, ForeignFault]:
     unsafe:
-        mut ctx = Vst3ProcCtx(proc = inst.proc.as_ref(), data = data.as_mut_ptr())
-        return try_fault(vst3_process_trampoline, mut ctx)
+        mut ctx = Vst3ProcCtx(proc: inst.proc.as_ref(), data: data.as_mut_ptr())
+        return try_fault(vst3_process_trampoline, ctx)
 
 # ==============================================================================
 # 5. CLAP: Inline VTables, @nullable Slots, ext_query, and overlay_as Events
@@ -517,11 +527,11 @@ objc DawnClipView : NSView:
     fn is_flipped(v: Id[NSView], st: ClipViewState) -> bool:
         return true
 
-    @sel("hitTest:")
+    @sel("hitTest:"), requires(main_thread)
     fn hit_test(v: Id[NSView], st: ClipViewState, pt: NSPoint) -> Option[Id[NSView]]:
         r = st.clip_rect
         if pt.x < r.origin.x || pt.y < r.origin.y:
-            return Option.None
+            return None
         unsafe:
             return objc_super(NSView.hit_test, v, pt)
 
@@ -564,9 +574,9 @@ struct SandboxShm:
 @requires(no_alloc, no_lock, no_io)
 fn sandbox_pull_audio(shm: Ptr[SandboxShm], mut dst_l: mut [f32], mut dst_r: mut [f32]):
     unsafe:
-        n = shm.frames.load().min(dst_l.len() as u32).min(2048) as u64
-        volatile_copy_in(mut dst_l, shm.out_l, n)
-        volatile_copy_in(mut dst_r, shm.out_r, n)
+        n = shm.frames.load(Ordering.Acquire).min(dst_l.len() as u32).min(2048) as u64
+        volatile_copy_in(dst_l, shm.out_l, n)
+        volatile_copy_in(dst_r, shm.out_r, n)
 
 # Real-time qualified indirect DSP callback
 @requires(no_alloc, no_lock, no_io)
@@ -574,4 +584,4 @@ type RtDspFn = fn(mut [f32], mut [f32])
 
 @requires(no_alloc, no_lock, no_io)
 fn run_dsp_stage(cb: RtDspFn, mut l: mut [f32], mut r: mut [f32]):
-    cb(mut l, mut r)
+    cb(l, r)

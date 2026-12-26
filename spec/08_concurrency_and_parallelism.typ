@@ -7,7 +7,7 @@ Neolang divides concurrent execution into two clean, orthogonal mechanisms with 
 - *Structured fork-join (`parallel:`, `par loop`):* All concurrent work
   completes before the enclosing block exits, so lexical borrows remain statically safe.
 - *Non-blocking background tasks (`spawn` → `Task[T]`), `RingBuffer[T]`, `TripleBuffer[C]`,
-  and `Atomic[T]`:* Work that outlives a single frame (asset loading, audio streaming,
+  `Atomic[T]`, and `Shared[T]`:* Work that outlives a single frame (asset loading, audio streaming,
   background indexing) captures owned data only and communicates via lock-free/wait-free
   primitives or recyclable `Task[T]` batch buffers.
 
@@ -38,7 +38,7 @@ ParallelStmt :
     inline table loops (`conflict(A, B) == 0`).
 ]
 
-== Background Tasks & Lock-Free Primitives (`spawn`, `Task[T]`, `RingBuffer[T]`, `TripleBuffer[C]`, `Atomic[T]`) #status("Core v1")
+== Background Tasks & Lock-Free Primitives (`spawn`, `Task[T]`, `RingBuffer[T]`, `TripleBuffer[C]`, `Atomic[T]`, `Shared[T]`) #status("Core v1")
 
 #syntax[
 ```
@@ -99,16 +99,30 @@ SpawnExpr :
 ]
 
 #rule("conc.atomic.ops")[
-  `Atomic[T](init)` provides lock-free scalar atomics for `T ∈ {i32, i64, u32, u64, f32, f64, bool}`
-  across both `sandbox` and `native` profiles. All memory-ordering arguments are explicit
+  `Atomic[T](init)` is an inline, non-`Copy`, zero-allocation lock-free scalar atomic for
+  `T ∈ {i32, i64, u32, u64, f32, f64, bool}` (`size_of(Atomic[T]) == size_of(T)`,
+  `align_of(Atomic[T]) == align_of(T)`), valid inside regular structs, `@repr(c)` structs,
+  `@shared` structs, and `parallel:` scopes across both `sandbox` and `native` profiles.
+  All operations work through an immutable borrow with explicit memory orderings
   (`Ordering.Relaxed`, `Ordering.Acquire`, `Ordering.Release`, `Ordering.AcqRel`,
   `Ordering.SeqCst`):
-  - `load(ord)`, `store(val, ord)`, `swap(val, ord)`, `compare_exchange(expected, new, succ, fail) -> bool`,
-    and `share() -> Atomic[T]` (refcounted handle for `spawn`).
+  - `load(ord)`, `store(val, ord)`, `swap(val, ord)`, and
+    `compare_exchange(expected, new, succ, fail) -> bool`.
   - Numeric `Atomic[T]` additionally supports `fetch_add(delta, ord)` and `fetch_sub(delta, ord)`
     (via lock-free CAS loop for `f32`/`f64`).
   - `Atomic[u32]` additionally supports `wait(expected: u32)`, `notify_one()`, and
     `notify_all()` for sleeping/waking background workers without spin-polling.
+]
+
+#rule("conc.shared.ops")[
+  `Shared[T](own val)` allocates an atomically reference-counted read-only handle
+  (available in both `sandbox` and `native` profiles) for sharing owned data—such as
+  `Shared[Atomic[u32]]` or immutable buffers—across `spawn` tasks without copying:
+  - `s.share() -> Shared[T]` increments the atomic reference count and returns a new owned
+    handle to the same allocation.
+  - `Shared[T]` grants immutable borrows to the inner `T` (so `Shared[Atomic[T]]` supports
+    atomic operations directly while preventing unsynchronized mutation of non-atomic fields).
+  - Dropping the final `Shared[T]` handle runs `T`'s destructor and frees the allocation.
 ]
 
 #note[

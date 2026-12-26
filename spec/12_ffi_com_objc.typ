@@ -520,9 +520,9 @@ objc DawnClipView : NSView:
 #rule("ffi.shared.struct")[
   `@shared` on a `struct` implies `@repr(c)` and enforces three Pass 1 rules in
   $O("fields")$:
-  - Every field MUST be a fixed-size POD primitive, `Atomic[T]`, `Volatile[T]`, or another
-    `@shared` struct or fixed array. Pointers, slices, `String`, `Vec`, and `@drop` types
-    are rejected.
+  - Every field MUST be a fixed-size POD primitive, inline `Atomic[T]`, `Volatile[T]`, or
+    another `@shared` struct or fixed array. Pointers, slices, `String`, `Vec`, `Shared[T]`,
+    and `@drop` types are rejected.
   - Every field's byte offset MUST equal the exact end offset of the previous field
     (`offset == prev_end`). Implicit alignment padding is a compile-time error; explicit
     `_pad: [u8, K]` fields are required.
