@@ -8,9 +8,9 @@ use window
 use font
 use font_renderer
 
-const TILE_W: i32 = 64
+const TILE_W: i32 = 32
 const TILE_H: i32 = 32
-const TILE_W_SHIFT: i32 = 6
+const TILE_W_SHIFT: i32 = 5
 const TILE_H_SHIFT: i32 = 5
 
 const CMD_RECT: u32 = 0
@@ -531,13 +531,42 @@ fn fb_fill_rect(mut fb: mut [u32], fb_w: i32, x0: i32, y0: i32, x1: i32, y1: i32
     a = col_alpha(col)
     if a == 0 || x1 <= x0 || y1 <= y0 || x0 < 0 || y0 < 0 || fb_w <= 0:
         return
+    fb_w_u = fb_w as u64
+    last_end = ((y1 -% 1) as u64) *% fb_w_u +% (x1 as u64)
+    if last_end > fb.len():
+        return
     a256 = alpha_to_256(a)
-    mut row_off = y0 *% fb_w
+    w_u = (x1 -% x0) as u64
+    mut idx = (y0 as u64) *% fb_w_u +% (x0 as u64)
     mut rem = y1 -% y0
-    loop rem > 0:
-        fb_fill_span_a(fb, row_off, x0, x1, col, a256)
-        row_off = row_off +% fb_w
-        rem = rem -% 1
+    if w_u == 1:
+        if a256 >= 256:
+            loop rem > 0:
+                fb[idx] = col
+                idx = idx +% fb_w_u
+                rem = rem -% 1
+        else:
+            inv_a = (256 as u32) - a256
+            sr_b = (col & 0x00FF00FF) *% a256
+            sg = (col & 0x0000FF00) *% a256
+            loop rem > 0:
+                bg = fb[idx]
+                rb = (sr_b +% ((bg & 0x00FF00FF) *% inv_a)) & 0xFF00FF00
+                g = (sg +% ((bg & 0x0000FF00) *% inv_a)) & 0x00FF0000
+                fb[idx] = (0xFF000000 as u32) | ((rb | g) >> 8)
+                idx = idx +% fb_w_u
+                rem = rem -% 1
+        return
+    if a256 >= 256:
+        loop rem > 0:
+            fill_span_u32(fb[idx..(idx +% w_u)], col)
+            idx = idx +% fb_w_u
+            rem = rem -% 1
+    else:
+        loop rem > 0:
+            blend_span_u32(fb[idx..(idx +% w_u)], col, a256)
+            idx = idx +% fb_w_u
+            rem = rem -% 1
 
 fn sample_grad(g: GradCmd, t: f32) -> u32:
     sc = g.stop_count as i32
@@ -1805,13 +1834,19 @@ fn RenderCache.render_buffer(
         cache.rows = rows
         cache.force_full = true
 
-    prep_rects_simd(rects, s, fb_w, fb_h)
-    prep_circles_simd(circles, s, fb_w, fb_h)
-    prep_tris_simd(tris, s, fb_w, fb_h)
-    prep_lines_simd(lines, s, fb_w, fb_h)
-    prep_curves_simd(curves, s, fb_w, fb_h)
-    prep_blits_simd(blits, s, fb_w, fb_h)
-    if has_font:
+    if rects.len() > 0:
+        prep_rects_simd(rects, s, fb_w, fb_h)
+    if circles.len() > 0:
+        prep_circles_simd(circles, s, fb_w, fb_h)
+    if tris.len() > 0:
+        prep_tris_simd(tris, s, fb_w, fb_h)
+    if lines.len() > 0:
+        prep_lines_simd(lines, s, fb_w, fb_h)
+    if curves.len() > 0:
+        prep_curves_simd(curves, s, fb_w, fb_h)
+    if blits.len() > 0:
+        prep_blits_simd(blits, s, fb_w, fb_h)
+    if has_font && texts.len() > 0:
         prep_texts_simd(texts, s, fb_w, fb_h)
 
     use_sorted = max_depth > 0
@@ -1983,7 +2018,15 @@ fn RenderCache.render_buffer(
         ty0_u = (vy0 >> TILE_H_SHIFT) as u64
         tx1_u = min(((vx1 -% 1) >> TILE_W_SHIFT) as u64, cols_u -% 1)
         ty1_u = min(((vy1 -% 1) >> TILE_H_SHIFT) as u64, rows_u -% 1)
-        if tx0_u <= tx1_u && ty0_u <= ty1_u:
+        if tx0_u == tx1_u && ty0_u <= ty1_u:
+            mut idx = ty0_u *% cols_u +% tx0_u
+            mut rem_ty = ty1_u -% ty0_u +% 1
+            loop rem_ty > 0:
+                v = curr_h[idx]
+                curr_h[idx] = ((v << 7) +% v) ^ (v >> 9) ^ h
+                idx = idx +% cols_u
+                rem_ty = rem_ty -% 1
+        else if tx0_u < tx1_u && ty0_u <= ty1_u:
             span_len = (tx1_u -% tx0_u +% 1) as i32
             mut ty = ty0_u
             loop ty <= ty1_u:
@@ -2076,7 +2119,7 @@ fn RenderCache.render_buffer(
 
         if dirty_count == 0:
             return 0, any_hot
-        if dirty_count *% 100 >= tile_count *% 60 || (cache.damage_rects.len() as i32) > 64:
+        if dirty_count *% 100 >= tile_count *% 95 || (cache.damage_rects.len() as i32) > 64:
             cache.damage_rects.clear()
             cache.damage_rects.push(DamageRect(x: 0, y: 0, w: fb_w, h: fb_h))
 
