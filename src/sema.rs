@@ -514,8 +514,8 @@ impl ProgramIndex {
             });
         }
 
-        // Pre-intern builtin call and namespace names so `check_call` skips ~69 string checks on user calls.
-        let builtin_call_names: [&str; 69] = [
+        // Pre-intern builtin call and namespace names so `check_call` skips string checks on user calls.
+        let builtin_call_names: [&str; 71] = [
             "assert", "static_assert",
             "size_of", "align_of", "type_id", "simd_lanes", "simd_registers",
             "field_count", "field_offset", "column_count", "variant_count", "variant_value",
@@ -530,13 +530,13 @@ impl ProgramIndex {
             "sincos",
             "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
             "sqrt", "pow", "floor", "ceil", "round", "trunc", "exp", "log", "log10",
-            "clock_cycles", "clock_nanos", "clock_seconds", "clock_frequency", "timer_overhead",
+            "clock_cycles", "clock_nanos", "clock_seconds", "clock_unix_seconds", "clock_utc_offset", "clock_frequency", "timer_overhead",
         ];
         let builtin_ns_names: [&str; 10] = [
             "arm64", "neon", "x64", "sse", "avx2",
             "String", "Task", "Option", "Result", "gpu",
         ];
-        let mut call_syms = [SymId::INVALID; 69];
+        let mut call_syms = [SymId::INVALID; 71];
         for (i, &s) in builtin_call_names.iter().enumerate() {
             call_syms[i] = interner.intern(s);
         }
@@ -18755,10 +18755,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 if let Some(rt) = lookup_clock_intrinsic(name) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
-                    return if rt == RuntimeFn::ClockSeconds {
-                        TypeId::F64
-                    } else {
-                        TypeId::U64
+                    return match rt {
+                        RuntimeFn::ClockSeconds => TypeId::F64,
+                        RuntimeFn::ClockUnixSeconds | RuntimeFn::ClockUtcOffset => TypeId::I64,
+                        _ => TypeId::U64,
                     };
                 }
             }
@@ -20945,6 +20945,8 @@ fn lookup_clock_intrinsic(name: &str) -> Option<RuntimeFn> {
         "clock_cycles" => RuntimeFn::ClockCycles,
         "clock_nanos" => RuntimeFn::ClockNanos,
         "clock_seconds" => RuntimeFn::ClockSeconds,
+        "clock_unix_seconds" => RuntimeFn::ClockUnixSeconds,
+        "clock_utc_offset" => RuntimeFn::ClockUtcOffset,
         "clock_frequency" => RuntimeFn::ClockFrequency,
         "timer_overhead" => RuntimeFn::TimerOverhead,
         _ => return None,

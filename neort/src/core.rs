@@ -2364,6 +2364,90 @@ pub extern "C" fn rt_clock_seconds() -> f64 {
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_clock_unix_seconds() -> i64 {
+    match std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH) {
+        Ok(d) => d.as_secs() as i64,
+        Err(e) => -(e.duration().as_secs() as i64),
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_clock_utc_offset() -> i64 {
+    #[cfg(windows)]
+    {
+        #[repr(C)]
+        struct SystemTimeWin {
+            year: u16,
+            month: u16,
+            dow: u16,
+            day: u16,
+            hour: u16,
+            minute: u16,
+            second: u16,
+            ms: u16,
+        }
+        #[repr(C)]
+        struct TimeZoneInfoWin {
+            bias: i32,
+            standard_name: [u16; 32],
+            standard_date: SystemTimeWin,
+            standard_bias: i32,
+            daylight_name: [u16; 32],
+            daylight_date: SystemTimeWin,
+            daylight_bias: i32,
+        }
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetTimeZoneInformation(lpTimeZoneInformation: *mut TimeZoneInfoWin) -> u32;
+        }
+        let mut tzi = std::mem::MaybeUninit::<TimeZoneInfoWin>::zeroed();
+        let id = unsafe { GetTimeZoneInformation(tzi.as_mut_ptr()) };
+        if id == 0xFFFF_FFFF {
+            return 0;
+        }
+        let tzi = unsafe { tzi.assume_init() };
+        let extra = match id {
+            1 => tzi.standard_bias,
+            2 => tzi.daylight_bias,
+            _ => 0,
+        };
+        -((tzi.bias as i64) + (extra as i64)) * 60
+    }
+    #[cfg(unix)]
+    {
+        #[repr(C)]
+        struct Tm {
+            tm_sec: i32,
+            tm_min: i32,
+            tm_hour: i32,
+            tm_mday: i32,
+            tm_mon: i32,
+            tm_year: i32,
+            tm_wday: i32,
+            tm_yday: i32,
+            tm_isdst: i32,
+            tm_gmtoff: isize,
+            tm_zone: *const i8,
+        }
+        unsafe extern "C" {
+            fn time(tloc: *mut i64) -> i64;
+            fn localtime_r(timep: *const i64, result: *mut Tm) -> *mut Tm;
+        }
+        let now = unsafe { time(std::ptr::null_mut()) };
+        let mut tm = std::mem::MaybeUninit::<Tm>::zeroed();
+        let res = unsafe { localtime_r(&now, tm.as_mut_ptr()) };
+        if res.is_null() {
+            return 0;
+        }
+        unsafe { tm.assume_init().tm_gmtoff as i64 }
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        0
+    }
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_clock_cycles() -> u64 {
     #[cfg(target_arch = "aarch64")]
     unsafe {

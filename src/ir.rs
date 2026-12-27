@@ -3851,6 +3851,8 @@ fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, St
         RuntimeFn::ClockCycles => crate::runtime::rt_clock_cycles() as i64,
         RuntimeFn::ClockNanos => crate::runtime::rt_clock_nanos() as i64,
         RuntimeFn::ClockSeconds => crate::runtime::rt_clock_seconds().to_bits() as i64,
+        RuntimeFn::ClockUnixSeconds => crate::runtime::rt_clock_unix_seconds(),
+        RuntimeFn::ClockUtcOffset => crate::runtime::rt_clock_utc_offset(),
         RuntimeFn::ClockFrequency => crate::runtime::rt_clock_frequency() as i64,
         RuntimeFn::TimerOverhead => crate::runtime::rt_timer_overhead() as i64,
         RuntimeFn::ProfileEnter | RuntimeFn::ProfileExit => 0,

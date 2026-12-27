@@ -256,6 +256,8 @@ define_runtime_fns! {
     ClockCycles         => rt_clock_cycles,
     ClockNanos          => rt_clock_nanos,
     ClockSeconds        => rt_clock_seconds,
+    ClockUnixSeconds    => rt_clock_unix_seconds,
+    ClockUtcOffset      => rt_clock_utc_offset,
     ClockFrequency      => rt_clock_frequency,
     TimerOverhead       => rt_timer_overhead,
     ProfileEnter        => rt_profile_enter,
