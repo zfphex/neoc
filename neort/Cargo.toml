@@ -8,7 +8,7 @@ crate-type = ["rlib", "staticlib"]
 
 [dependencies]
 neoaudio = { path = "../neoaudio", optional = true }
-noapi = { path = "../../noapi", optional = true }
+noapi = { optional = true, git = "https://github.com/zfphex/noapi", version = "0.1.0" }
 ttf-parser = { version = "0.25", optional = true }
 
 [features]

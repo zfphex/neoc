@@ -54,6 +54,11 @@ impl TypeId {
     pub const WSTR: Self = Self(27);
     pub const FOREIGN_FAULT: Self = Self(28);
     pub const TRAMPOLINE_SLOT: Self = Self(29);
+    pub const ASM_U64X2: Self = Self(30);
+    pub const ASM_F64X2: Self = Self(31);
+    pub const ASM_U16X16: Self = Self(32);
+    pub const ASM_U64X4: Self = Self(33);
+    pub const ASM_F64X4: Self = Self(34);
 
     #[inline]
     pub const fn is_signed_int(self) -> bool {
@@ -738,6 +743,25 @@ impl ProgramIndex {
                 kind,
             });
             type_by_name.insert(sym, tid);
+        }
+
+        // Extra built-in SSA vector types (`TypeId(30..=34)`) for 64-bit / AVX2 `asm` intrinsics.
+        let asm_vecs_extra: [(&str, u32, crate::ir::IrType); 5] = [
+            ("__asm_u64x2", 16, crate::ir::IrType::V128(crate::ir::V128Lane::I64x2)),
+            ("__asm_f64x2", 16, crate::ir::IrType::V128(crate::ir::V128Lane::F64x2)),
+            ("__asm_u16x16", 32, crate::ir::IrType::V256(crate::ir::V256Lane::I16x16)),
+            ("__asm_u64x4", 32, crate::ir::IrType::V256(crate::ir::V256Lane::I64x4)),
+            ("__asm_f64x4", 32, crate::ir::IrType::V256(crate::ir::V256Lane::F64x4)),
+        ];
+        for (name, sz, ir_ty) in asm_vecs_extra {
+            let sym = interner.intern(name);
+            types.push(TypeMeta {
+                name: sym,
+                size: sz,
+                align: sz,
+                is_copy: true,
+                kind: TypeKind::AsmVec(ir_ty),
+            });
         }
 
         // Pre-intern builtin call and namespace names so `check_call` skips string checks on user calls.
@@ -18213,6 +18237,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.out.call_targets[eid.0 as usize] = ResolvedCall::AsmIntrinsic { op, recv };
 
         let meta = op.meta();
+        let mut bound_v128: Option<TypeId> = if let Some(r) = recv
+            && meta.params.first().is_some_and(|&(_, pt)| pt == AsmTy::SameV128)
+        {
+            Some(self.out.expr_types[r.0 as usize])
+        } else {
+            None
+        };
+        let mut bound_v256: Option<TypeId> = if let Some(r) = recv
+            && meta.params.first().is_some_and(|&(_, pt)| pt == AsmTy::SameV256)
+        {
+            Some(self.out.expr_types[r.0 as usize])
+        } else {
+            None
+        };
         let expected_params = if recv.is_some() {
             &meta.params[1..]
         } else {
@@ -18233,46 +18271,144 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             );
         } else {
             for (idx, &(_, want_kind)) in expected_params.iter().enumerate() {
-                if matches!(want_kind, AsmTy::Cursor) {
-                    let ct = self.check_expr(arg_list[idx].expr, None);
-                    if !matches!(self.tmeta(ct).kind, TypeKind::Cursor { .. })
-                        && ct != TypeId::ERROR
-                    {
-                        let ct_s = self.fmt_ty(ct);
-                        self.diags.error(
-                            arg_list[idx].span,
-                            "asm.intrinsic",
-                            format!("expected a `Cursor[T]` argument, got `{ct_s}`"),
-                        );
+                match want_kind {
+                    AsmTy::Cursor => {
+                        let ct = self.check_expr(arg_list[idx].expr, None);
+                        if !matches!(self.tmeta(ct).kind, TypeKind::Cursor { .. })
+                            && ct != TypeId::ERROR
+                        {
+                            let ct_s = self.fmt_ty(ct);
+                            self.diags.error(
+                                arg_list[idx].span,
+                                "asm.intrinsic",
+                                format!("expected a `Cursor[T]` argument, got `{ct_s}`"),
+                            );
+                        }
                     }
-                } else {
-                    let want = want_kind.to_type_id();
-                    let got = self.check_expr(arg_list[idx].expr, Some(want));
-                    if got != TypeId::ERROR && !self.types_compatible(got, want) {
-                        let ws = self.fmt_ty(want);
-                        let gs = self.fmt_ty(got);
-                        self.diags.error(
-                            arg_list[idx].span,
-                            "asm.intrinsic",
-                            format!("expected `{ws}`, found `{gs}`"),
-                        );
+                    AsmTy::AnyV128 => {
+                        let got = self.check_expr(arg_list[idx].expr, None);
+                        if got != TypeId::ERROR
+                            && !matches!(
+                                self.tmeta(got).kind,
+                                TypeKind::AsmVec(crate::ir::IrType::V128(_))
+                            )
+                        {
+                            let gs = self.fmt_ty(got);
+                            self.diags.error(
+                                arg_list[idx].span,
+                                "asm.intrinsic",
+                                format!("expected a 128-bit vector (`v128`), found `{gs}`"),
+                            );
+                        }
+                    }
+                    AsmTy::SameV128 => {
+                        if let Some(want) = bound_v128 {
+                            let got = self.check_expr(arg_list[idx].expr, Some(want));
+                            if got != TypeId::ERROR && !self.types_compatible(got, want) {
+                                let ws = self.fmt_ty(want);
+                                let gs = self.fmt_ty(got);
+                                self.diags.error(
+                                    arg_list[idx].span,
+                                    "asm.intrinsic",
+                                    format!("expected `{ws}`, found `{gs}`"),
+                                );
+                            }
+                        } else {
+                            let got = self.check_expr(arg_list[idx].expr, None);
+                            if got != TypeId::ERROR {
+                                if matches!(
+                                    self.tmeta(got).kind,
+                                    TypeKind::AsmVec(crate::ir::IrType::V128(_))
+                                ) {
+                                    bound_v128 = Some(got);
+                                } else {
+                                    let gs = self.fmt_ty(got);
+                                    self.diags.error(
+                                        arg_list[idx].span,
+                                        "asm.intrinsic",
+                                        format!("expected a 128-bit vector (`v128`), found `{gs}`"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    AsmTy::AnyV256 => {
+                        let got = self.check_expr(arg_list[idx].expr, None);
+                        if got != TypeId::ERROR
+                            && !matches!(
+                                self.tmeta(got).kind,
+                                TypeKind::AsmVec(crate::ir::IrType::V256(_))
+                            )
+                        {
+                            let gs = self.fmt_ty(got);
+                            self.diags.error(
+                                arg_list[idx].span,
+                                "asm.intrinsic",
+                                format!("expected a 256-bit vector (`v256`), found `{gs}`"),
+                            );
+                        }
+                    }
+                    AsmTy::SameV256 => {
+                        if let Some(want) = bound_v256 {
+                            let got = self.check_expr(arg_list[idx].expr, Some(want));
+                            if got != TypeId::ERROR && !self.types_compatible(got, want) {
+                                let ws = self.fmt_ty(want);
+                                let gs = self.fmt_ty(got);
+                                self.diags.error(
+                                    arg_list[idx].span,
+                                    "asm.intrinsic",
+                                    format!("expected `{ws}`, found `{gs}`"),
+                                );
+                            }
+                        } else {
+                            let got = self.check_expr(arg_list[idx].expr, None);
+                            if got != TypeId::ERROR {
+                                if matches!(
+                                    self.tmeta(got).kind,
+                                    TypeKind::AsmVec(crate::ir::IrType::V256(_))
+                                ) {
+                                    bound_v256 = Some(got);
+                                } else {
+                                    let gs = self.fmt_ty(got);
+                                    self.diags.error(
+                                        arg_list[idx].span,
+                                        "asm.intrinsic",
+                                        format!("expected a 256-bit vector (`v256`), found `{gs}`"),
+                                    );
+                                }
+                            }
+                        }
+                    }
+                    _ => {
+                        let want = want_kind.to_type_id();
+                        let got = self.check_expr(arg_list[idx].expr, Some(want));
+                        if got != TypeId::ERROR && !self.types_compatible(got, want) {
+                            let ws = self.fmt_ty(want);
+                            let gs = self.fmt_ty(got);
+                            self.diags.error(
+                                arg_list[idx].span,
+                                "asm.intrinsic",
+                                format!("expected `{ws}`, found `{gs}`"),
+                            );
+                        }
                     }
                 }
             }
         }
 
         match meta.ret {
-            AsmTy::U8x16x4 => self.intern_local_type(
-                TypeKind::Tuple(vec![
-                    TypeId::ASM_U8X16,
-                    TypeId::ASM_U8X16,
-                    TypeId::ASM_U8X16,
-                    TypeId::ASM_U8X16,
-                ]),
-                64,
-                16,
-                true,
-            ),
+            AsmTy::SameV128 => bound_v128.unwrap_or(TypeId::ERROR),
+            AsmTy::SameV256 => bound_v256.unwrap_or(TypeId::ERROR),
+            AsmTy::TupleV128(lane, count) => {
+                let elem_tid = AsmTy::from_ir_vec(crate::ir::IrType::V128(lane))
+                    .map_or(TypeId::ERROR, AsmTy::to_type_id);
+                self.intern_local_type(
+                    TypeKind::Tuple(vec![elem_tid; count as usize]),
+                    16 * (count as u32),
+                    16,
+                    true,
+                )
+            }
             ret => ret.to_type_id(),
         }
     }

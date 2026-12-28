@@ -517,7 +517,10 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                         | Op::AtomicStore { .. }
                         | Op::AtomicRmw { .. }
                         | Op::AtomicFence(_)
-                        | Op::Arm64St4U8 { .. } => {
+                        | Op::Arm64StN { .. } => {
+                            alive_loads = 0;
+                        }
+                        Op::AsmOp { op, .. } if !op.is_pure() => {
                             alive_loads = 0;
                         }
                         Op::Store { ptr, offset, .. }
@@ -1337,7 +1340,7 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                 }
             }
         }
-        let is_pure_licm_op = |op: Op, in_loop: &[u32], hoisted_splats: usize| -> bool {
+        let is_pure_licm_op = |op: Op, in_loop: &[u32], hoisted_splats: usize, args: &[ValueId]| -> bool {
             let inv = |v: ValueId| in_loop[v.0 as usize] != epoch;
             match op {
                 Op::ConstFloat(bits) => bits != 0,
@@ -1396,9 +1399,15 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                 | Op::VLShrImm(a, _)
                 | Op::VAShrImm(a, _)
                 | Op::VStep(a)
-                | Op::VCast { val: a, .. } => hoisted_splats < MAX_HOISTED_SPLATS * 2 && inv(a),
-                Op::VPermuteU8 { lut: a, idx: b, .. } => {
+                | Op::VCast { val: a, .. }
+                | Op::VExtractLane { vec: a, .. } => hoisted_splats < MAX_HOISTED_SPLATS * 2 && inv(a),
+                Op::VPermuteU8 { lut: a, idx: b, .. } | Op::VInsertLane { vec: a, val: b, .. } => {
                     hoisted_splats < MAX_HOISTED_SPLATS * 2 && inv(a) && inv(b)
+                }
+                Op::AsmOp { op, args_start, argc, .. } if op.is_pure() => {
+                    let s = args_start as usize;
+                    hoisted_splats < MAX_HOISTED_SPLATS * 2
+                        && args[s..s + (argc as usize)].iter().all(|&v| inv(v))
                 }
                 _ => false,
             }
@@ -1417,7 +1426,7 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                     let nxt = scratch.licm_hoist_next[cur as usize];
                     let inst = scratch.licm_hoisted[cur as usize].0;
                     let can_rehoist = matches!(inst.op, Op::ConstInt(_) | Op::ConstFloat(0))
-                        || is_pure_licm_op(inst.op, &scratch.licm_in_loop, hoisted_splats);
+                        || is_pure_licm_op(inst.op, &scratch.licm_in_loop, hoisted_splats, &func.args);
                     if can_rehoist {
                         if !matches!(inst.op, Op::ConstInt(_) | Op::ConstFloat(_)) {
                             hoisted_splats += 1;
@@ -1494,7 +1503,7 @@ fn pass_licm(func: &mut IrFunc, scratch: &mut OptScratch) {
                         }
                     }
                 }
-                let can_hoist = is_pure_licm_op(inst.op, &scratch.licm_in_loop, hoisted_splats);
+                let can_hoist = is_pure_licm_op(inst.op, &scratch.licm_in_loop, hoisted_splats, &func.args);
                 if can_hoist {
                     if !matches!(inst.op, Op::ConstFloat(_)) {
                         hoisted_splats += 1;
@@ -1846,8 +1855,9 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         | Op::VStore { .. }
                         | Op::VStreamStore { .. }
                         | Op::VTruncStore { .. }
-                        | Op::Arm64Ld4U8 { .. }
-                        | Op::Arm64St4U8 { .. }
+                        | Op::Arm64LdN { .. }
+                        | Op::Arm64StN { .. }
+                        | Op::AsmOp { .. }
                         | Op::Call { .. }
                         | Op::CallIndirect { .. }
                         | Op::CallRuntime { .. }
@@ -3485,8 +3495,8 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::StoreFence
                     | Op::CpuRelax
                     | Op::VTruncStore { .. }
-                    | Op::Arm64Ld4U8 { .. }
-                    | Op::Arm64St4U8 { .. }
+                    | Op::Arm64LdN { .. }
+                    | Op::Arm64StN { .. }
                     | Op::Memcpy { .. }
                     | Op::MemZero { .. }
                     | Op::Trap
@@ -3500,7 +3510,7 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::UDiv(..)
                     | Op::SRem(..)
                     | Op::URem(..)
-            );
+            ) || matches!(inst.op, Op::AsmOp { op, .. } if !op.is_pure());
             if matches!(inst.op, Op::AtomicRmw { .. })
                 && scratch.use_counts[inst.dst.0 as usize] == 0
             {
@@ -3599,20 +3609,40 @@ fn clone_callee_op(
     };
     match op {
         Op::SlotAddr(s) => Op::SlotAddr(SlotId(s.0 + slot_off)),
-        Op::Arm64St4U8 {
+        Op::Arm64StN {
             ptr,
             offset,
             vals_start,
+            count,
         } => {
             let start = dst_args.len() as u32;
             let s = vals_start as usize;
-            for &a in &callee_args[s..s + 4] {
+            for &a in &callee_args[s..s + (count as usize)] {
                 dst_args.push(val_map[a.0 as usize]);
             }
-            Op::Arm64St4U8 {
+            Op::Arm64StN {
                 ptr: val_map[ptr.0 as usize],
                 offset,
                 vals_start: start,
+                count,
+            }
+        }
+        Op::AsmOp {
+            op,
+            args_start,
+            argc,
+            imm,
+        } => {
+            let start = dst_args.len() as u32;
+            let s = args_start as usize;
+            for &a in &callee_args[s..s + (argc as usize)] {
+                dst_args.push(val_map[a.0 as usize]);
+            }
+            Op::AsmOp {
+                op,
+                args_start: start,
+                argc,
+                imm,
             }
         }
         Op::Call {

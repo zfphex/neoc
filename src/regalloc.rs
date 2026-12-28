@@ -651,24 +651,35 @@ fn compute_liveness(
                             scratch.slot_used_mask |= 1u64 << sid.0;
                         }
                     }
-                    Op::Arm64Ld4U8 { .. } | Op::Arm64Ld4Lane { .. } => {
+                    Op::Arm64LdN { .. } | Op::Arm64LdNLane { .. } => {
                         scratch.has_arm64_ld4 = true;
                     }
-                    Op::Arm64ShrnHiU16 { lo, src, .. } => {
-                        // Early-clobber `src` so `shrn2` never aliases `dst` with `src`
-                        // (required for correctness even when `cfg.reg_hints` is disabled).
-                        let si = src.0 as usize;
-                        scratch.val_end[si] = scratch.val_end[si].max(dpos + 1);
+                    Op::VInsertLane { vec, val, .. } => {
+                        let vi = val.0 as usize;
+                        scratch.val_end[vi] = scratch.val_end[vi].max(dpos + 1);
                         if cfg.reg_hints {
-                            scratch.val_peer[di] = lo;
+                            scratch.val_peer[di] = vec;
                         }
                     }
-                    Op::Arm64UmlalLoU8 { a, b, .. } | Op::Arm64UmlalHiU8 { a, b, .. } => {
-                        // Early-clobber `a` and `b` so `umlal`/`umlal2` never aliases `dst` with `a`/`b`.
-                        let ai = a.0 as usize;
-                        let bi_u = b.0 as usize;
-                        scratch.val_end[ai] = scratch.val_end[ai].max(dpos + 1);
-                        scratch.val_end[bi_u] = scratch.val_end[bi_u].max(dpos + 1);
+                    Op::VSelect { mask, .. } => {
+                        if cfg.reg_hints {
+                            scratch.val_peer[di] = mask;
+                        }
+                    }
+                    Op::AsmOp { op, args_start, argc, .. } => {
+                        if op.reg_constraint() == crate::asm_verify::AsmRegConstraint::TiedArg0
+                            && argc >= 1
+                        {
+                            let s = args_start as usize;
+                            let tied = func.args[s];
+                            for &other in &func.args[s + 1..s + (argc as usize)] {
+                                let oi = other.0 as usize;
+                                scratch.val_end[oi] = scratch.val_end[oi].max(dpos + 1);
+                            }
+                            if cfg.reg_hints {
+                                scratch.val_peer[di] = tied;
+                            }
+                        }
                     }
                     _ => {}
                 }
@@ -1535,39 +1546,42 @@ fn run_linear_scan(
             st.caller_mask
         };
 
-        let mut ld4_quad_reg = None;
-        let mut ld4_lane_hint = PReg::NONE;
+        let mut ldn_group_reg: Option<(PReg, u8)> = None;
+        let mut ldn_lane_hint = PReg::NONE;
         if ci == 1 && has_arm64_ld4 {
             ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
             let di = scratch.slot_val[iv.val.0 as usize];
             if di != u32::MAX {
                 match func.insts[di as usize].op {
-                    Op::Arm64Ld4U8 { .. } => {
+                    Op::Arm64LdN { count, .. } => {
                         let avail = (st.caller_mask | st.callee_mask) & !st.used_mask;
-                        for r in (18u8..=28).chain(0u8..=12) {
-                            if ((avail >> r) & 0xFu64) == 0xFu64 {
-                                ld4_quad_reg = Some(PReg(r));
+                        let group_mask = (1u64 << count) - 1;
+                        let hi_end = 32u8.saturating_sub(count);
+                        let lo_end = 16u8.saturating_sub(count);
+                        for r in (18u8..=hi_end).chain(0u8..=lo_end) {
+                            if ((avail >> r) & group_mask) == group_mask {
+                                ldn_group_reg = Some((PReg(r), count));
                                 break;
                             }
                         }
                     }
-                    Op::Arm64Ld4Lane { ld4, lane } => {
-                        if let Loc::Reg(PReg(base)) = out.locs[ld4.0 as usize] {
-                            ld4_lane_hint = PReg(base + lane);
+                    Op::Arm64LdNLane { ld, lane } => {
+                        if let Loc::Reg(PReg(base)) = out.locs[ld.0 as usize] {
+                            ldn_lane_hint = PReg(base + lane);
                         }
                     }
                     _ => {}
                 }
             }
         }
-        let hint = if ld4_lane_hint != PReg::NONE {
-            ld4_lane_hint
+        let hint = if ldn_lane_hint != PReg::NONE {
+            ldn_lane_hint
         } else if iv.hint != PReg::NONE {
             iv.hint
         } else {
             peer_hint
         };
-        let chosen = ld4_quad_reg.or_else(|| {
+        let chosen = ldn_group_reg.map(|(r, _)| r).or_else(|| {
             pick_free_reg(
                 st.used_mask,
                 iv.crosses_call,
@@ -1581,8 +1595,8 @@ fn run_linear_scan(
             let r = reg.0 as usize;
             let bit = 1u64 << r;
             st.used_mask |= bit;
-            if ld4_quad_reg.is_some() {
-                st.ever_used |= 0xFu64 << r;
+            if let Some((_, count)) = ldn_group_reg {
+                st.ever_used |= ((1u64 << count) - 1) << r;
             } else {
                 st.ever_used |= bit;
             }

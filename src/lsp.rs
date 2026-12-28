@@ -10064,11 +10064,16 @@ asm avx2.single_number(nums: [u32]) -> u32:
         assert!(!cur_items.contains(&"debug".to_string()), "cur should not suggest debug: {cur_items:?}");
         assert_eq!(labels(5), vec!["advance".to_string()]);
 
-        // `acc.` (u32x4) offers target-valid UFCS NEON methods and NOT `debug`.
+        // `acc.` (u32x4) offers target-valid UFCS NEON methods (including polymorphic SameV128/AnyV128) and NOT `debug`.
         let acc_items = labels(6);
         assert!(acc_items.contains(&"xor_u32".to_string()), "acc got: {acc_items:?}");
+        assert!(acc_items.contains(&"xor".to_string()), "acc got: {acc_items:?}");
+        assert!(acc_items.contains(&"bsl".to_string()), "acc got: {acc_items:?}");
+        assert!(acc_items.contains(&"as_u8x16".to_string()), "acc got: {acc_items:?}");
         assert!(acc_items.contains(&"add_u32".to_string()), "acc got: {acc_items:?}");
         assert!(acc_items.contains(&"lane_u32".to_string()), "acc got: {acc_items:?}");
+        assert!(acc_items.contains(&"set_lane_u32".to_string()), "acc got: {acc_items:?}");
+        assert!(acc_items.contains(&"addv_u32".to_string()), "acc got: {acc_items:?}");
         assert!(!acc_items.contains(&"debug".to_string()), "acc should not suggest debug: {acc_items:?}");
 
         // `neon.` offers full NEON catalog with rich markdown docs.
@@ -10076,8 +10081,13 @@ asm avx2.single_number(nums: [u32]) -> u32:
         assert!(neon_items.contains(&"dup_u32".to_string()), "neon got: {neon_items:?}");
         assert!(neon_items.contains(&"ld1_u32".to_string()), "neon got: {neon_items:?}");
         assert!(neon_items.contains(&"xor_u32".to_string()), "neon got: {neon_items:?}");
-        assert_eq!(labels(8), vec!["xor_u32".to_string()]);
-        let xor_item = &by_id(8)["result"][0];
+        assert_eq!(labels(8), vec!["xor".to_string(), "xor_u32".to_string()]);
+        let xor_item = by_id(8)["result"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|it| it["label"].as_str() == Some("xor_u32"))
+            .unwrap();
         assert!(
             xor_item["detail"].as_str().unwrap_or("").contains("u32x4"),
             "xor detail: {xor_item}"

@@ -504,46 +504,43 @@ pub enum Op {
         unsigned: bool,
     },
 
-    // Target-specific AArch64 NEON ops (for `asm arm64.*` kernels)
-    /// `umlal vD.8h, vA.8b, vB.8b`: widening unsigned multiply-add of low 8 bytes into `acc`.
-    Arm64UmlalLoU8 {
-        acc: ValueId,
-        a: ValueId,
-        b: ValueId,
-    },
-    /// `umlal2 vD.8h, vA.16b, vB.16b`: widening unsigned multiply-add of high 8 bytes into `acc`.
-    Arm64UmlalHiU8 {
-        acc: ValueId,
-        a: ValueId,
-        b: ValueId,
-    },
-    /// `shrn vD.8b, vS.8h, #shift`: narrowing right shift into low 8 bytes.
-    Arm64ShrnLoU16 {
-        src: ValueId,
-        shift: u8,
-    },
-    /// `shrn2 vD.16b, vS.8h, #shift`: narrowing right shift into high 8 bytes, preserving `lo`.
-    Arm64ShrnHiU16 {
-        lo: ValueId,
-        src: ValueId,
-        shift: u8,
-    },
-    /// `ld4 {vT.16b-vT+3.16b}, [ptr + offset]`: loads 64B interleaved RGBA; returns channel 0 (`vT`).
-    Arm64Ld4U8 {
-        ptr: ValueId,
-        offset: i32,
-    },
-    /// Extracts channel `lane` (`1..=3`) from a preceding `Arm64Ld4U8` (`vT + lane`, zero instructions).
-    Arm64Ld4Lane {
-        ld4: ValueId,
+    /// Extracts a single scalar lane `lane` from a `V128` vector in-register (`DUP`/`UMOV` on ARM64).
+    VExtractLane {
+        vec: ValueId,
         lane: u8,
     },
-    /// `st4 {vT.16b-vT+3.16b}, [ptr + offset]`: stores 4 vectors interleaved to `[ptr + offset]`.
-    /// The 4 vectors `[v0, v1, v2, v3]` are stored consecutively at `func.args[vals_start..vals_start+4]`.
-    Arm64St4U8 {
+    /// Inserts scalar `val` into lane `lane` of `vec` in-register (`INS` on ARM64).
+    VInsertLane {
+        vec: ValueId,
+        val: ValueId,
+        lane: u8,
+    },
+    /// Generic target-specific assembly intrinsic (`args` stored in `func.args[args_start..args_start+argc]`).
+    AsmOp {
+        op: crate::asm_verify::AsmIntrinsic,
+        args_start: u32,
+        argc: u8,
+        imm: u8,
+    },
+    /// `ld2`/`ld3`/`ld4` (or `ldnp` pair when `non_temporal` is true): returns channel/reg 0 (`vT`).
+    Arm64LdN {
+        ptr: ValueId,
+        offset: i32,
+        count: u8,
+        non_temporal: bool,
+    },
+    /// Extracts channel `lane` (`1..count`) from a preceding `Arm64LdN` (`vT + lane`, zero instructions).
+    Arm64LdNLane {
+        ld: ValueId,
+        lane: u8,
+    },
+    /// `st2`/`st3`/`st4 {vT.<T>..vT+count-1.<T>}, [ptr + offset]`: interleaving store of `count` vectors.
+    /// The vectors are stored consecutively at `func.args[vals_start..vals_start+count]`.
+    Arm64StN {
         ptr: ValueId,
         offset: i32,
         vals_start: u32,
+        count: u8,
     },
 
     // Calls, Multi-Return Reads & Traps
@@ -872,21 +869,27 @@ impl IrFunc {
             | Op::VCast { val: a, .. }
             | Op::VMoveMask(a)
             | Op::VReduce { val: a, .. }
-            | Op::Arm64ShrnLoU16 { src: a, .. }
-            | Op::Arm64Ld4U8 { ptr: a, .. }
-            | Op::Arm64Ld4Lane { ld4: a, .. } => f(a),
+            | Op::VExtractLane { vec: a, .. }
+            | Op::Arm64LdN { ptr: a, .. }
+            | Op::Arm64LdNLane { ld: a, .. } => f(a),
             Op::VPermuteU8 { lut, idx, .. } => {
                 f(lut);
                 f(idx);
             }
-            Op::Arm64ShrnHiU16 { lo: a, src: b, .. } => {
-                f(a);
-                f(b);
+            Op::VInsertLane { vec, val, .. } => {
+                f(vec);
+                f(val);
             }
-            Op::Arm64St4U8 { ptr, vals_start, .. } => {
+            Op::AsmOp { args_start, argc, .. } => {
+                let s = args_start as usize;
+                for &v in &self.args[s..s + (argc as usize)] {
+                    f(v);
+                }
+            }
+            Op::Arm64StN { ptr, vals_start, count, .. } => {
                 f(ptr);
                 let s = vals_start as usize;
-                for &v in &self.args[s..s + 4] {
+                for &v in &self.args[s..s + (count as usize)] {
                     f(v);
                 }
             }
@@ -948,10 +951,7 @@ impl IrFunc {
                 f(a);
                 f(b);
             }
-            Op::FFma(a, b, c)
-            | Op::VFma(a, b, c)
-            | Op::Arm64UmlalLoU8 { acc: a, a: b, b: c }
-            | Op::Arm64UmlalHiU8 { acc: a, a: b, b: c } => {
+            Op::FFma(a, b, c) | Op::VFma(a, b, c) => {
                 f(a);
                 f(b);
                 f(c);
@@ -1021,11 +1021,18 @@ impl IrFunc {
                 } else {
                     s.push_str("    ");
                 }
-                if let Op::Arm64St4U8 { ptr, offset, vals_start } = inst.op {
-                    let vs = &self.args[vals_start as usize..vals_start as usize + 4];
-                    let _ = writeln!(s, "Arm64St4U8 {{ ptr: {ptr:?}, offset: {offset}, vals: {vs:?} }}");
-                } else {
-                    let _ = writeln!(s, "{:?}", inst.op);
+                match inst.op {
+                    Op::Arm64StN { ptr, offset, vals_start, count } => {
+                        let vs = &self.args[vals_start as usize..vals_start as usize + (count as usize)];
+                        let _ = writeln!(s, "Arm64StN({count}) {{ ptr: {ptr:?}, offset: {offset}, vals: {vs:?} }}");
+                    }
+                    Op::AsmOp { op, args_start, argc, imm } => {
+                        let vs = &self.args[args_start as usize..args_start as usize + (argc as usize)];
+                        let _ = writeln!(s, "AsmOp({op:?}, args: {vs:?}, imm: {imm})");
+                    }
+                    _ => {
+                        let _ = writeln!(s, "{:?}", inst.op);
+                    }
                 }
             }
             let _ = writeln!(s, "    {:?}", b.term);
@@ -1092,11 +1099,11 @@ impl Op {
             | Op::VCast { val: a, .. }
             | Op::VMoveMask(a)
             | Op::VReduce { val: a, .. }
-            | Op::Arm64ShrnLoU16 { src: a, .. }
-            | Op::Arm64Ld4U8 { ptr: a, .. }
-            | Op::Arm64Ld4Lane { ld4: a, .. } => f(a),
+            | Op::VExtractLane { vec: a, .. }
+            | Op::Arm64LdN { ptr: a, .. }
+            | Op::Arm64LdNLane { ld: a, .. } => f(a),
             Op::VPermuteU8 { lut: a, idx: b, .. }
-            | Op::Arm64ShrnHiU16 { lo: a, src: b, .. }
+            | Op::VInsertLane { vec: a, val: b, .. }
             | Op::Add(a, b)
             | Op::Sub(a, b)
             | Op::Mul(a, b)
@@ -1157,18 +1164,22 @@ impl Op {
             }
             Op::FFma(a, b, c)
             | Op::VFma(a, b, c)
-            | Op::Arm64UmlalLoU8 { acc: a, a: b, b: c }
-            | Op::Arm64UmlalHiU8 { acc: a, a: b, b: c }
             | Op::Select { cond: a, a: b, b: c }
             | Op::VSelect { mask: a, a: b, b: c } => {
                 f(a);
                 f(b);
                 f(c);
             }
-            Op::Arm64St4U8 { ptr, vals_start, .. } => {
+            Op::AsmOp { args_start, argc, .. } => {
+                let s = *args_start as usize;
+                for v in &mut args[s..s + (*argc as usize)] {
+                    f(v);
+                }
+            }
+            Op::Arm64StN { ptr, vals_start, count, .. } => {
                 f(ptr);
                 let s = *vals_start as usize;
-                for v in &mut args[s..s + 4] {
+                for v in &mut args[s..s + (*count as usize)] {
                     f(v);
                 }
             }
@@ -1255,10 +1266,18 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
             return Err(format!("bb{bi}: inst slice out of bounds"));
         }
         for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
-            if let Op::Arm64St4U8 { vals_start, .. } = inst.op {
-                if (vals_start as usize) + 4 > func.args.len() {
-                    return Err(format!("bb{bi}: Arm64St4U8 vals_start out of range"));
+            match inst.op {
+                Op::Arm64StN { vals_start, count, .. } => {
+                    if (vals_start as usize) + (count as usize) > func.args.len() {
+                        return Err(format!("bb{bi}: Arm64StN vals_start out of range"));
+                    }
                 }
+                Op::AsmOp { args_start, argc, .. } => {
+                    if (args_start as usize) + (argc as usize) > func.args.len() {
+                        return Err(format!("bb{bi}: AsmOp args_start out of range"));
+                    }
+                }
+                _ => {}
             }
             let mut bad_use = ValueId::NONE;
             let mut bad_kind: u8 = 0; // 1 = OOB, 2 = undef / use-before-def (single-block)
@@ -2438,107 +2457,158 @@ fn interp_call(
                         0
                     }
                     Op::StoreFence | Op::CpuRelax | Op::AtomicFence(_) => 0,
-                    Op::Arm64UmlalLoU8 { acc, a, b } | Op::Arm64UmlalHiU8 { acc, a, b } => {
-                        let is_hi = matches!(inst.op, Op::Arm64UmlalHiU8 { .. });
-                        let acc_v = vecs[acc.0 as usize];
-                        let av = vecs[a.0 as usize];
-                        let bv = vecs[b.0 as usize];
-                        let mut ab = [0u8; 16];
-                        let mut bb = [0u8; 16];
-                        let mut acc_h = [0u16; 8];
-                        for k in 0..4 {
-                            ab[k * 4..k * 4 + 4].copy_from_slice(&av[k].to_le_bytes());
-                            bb[k * 4..k * 4 + 4].copy_from_slice(&bv[k].to_le_bytes());
-                            let w = acc_v[k];
-                            acc_h[k * 2] = (w & 0xFFFF) as u16;
-                            acc_h[k * 2 + 1] = (w >> 16) as u16;
+                    Op::VExtractLane { vec, lane } => {
+                        let l = lane as usize;
+                        match func.val_ty(vec) {
+                            IrType::V128(V128Lane::I8x16) => {
+                                let b = crate::asm_interp::v128_to_bytes(vecs[vec.0 as usize]);
+                                b[l] as i64
+                            }
+                            IrType::V128(V128Lane::I16x8) => {
+                                let b = crate::asm_interp::v128_to_bytes(vecs[vec.0 as usize]);
+                                u16::from_le_bytes([b[l * 2], b[l * 2 + 1]]) as i64
+                            }
+                            IrType::V128(V128Lane::I32x4 | V128Lane::F32x4) => {
+                                let b = crate::asm_interp::v128_to_bytes(vecs[vec.0 as usize]);
+                                u32::from_le_bytes([b[l * 4], b[l * 4 + 1], b[l * 4 + 2], b[l * 4 + 3]]) as i64
+                            }
+                            IrType::V128(V128Lane::I64x2 | V128Lane::F64x2) => {
+                                let b = crate::asm_interp::v128_to_bytes(vecs[vec.0 as usize]);
+                                let o = l * 8;
+                                u64::from_le_bytes([
+                                    b[o], b[o + 1], b[o + 2], b[o + 3], b[o + 4], b[o + 5], b[o + 6], b[o + 7],
+                                ]) as i64
+                            }
+                            IrType::V256(V256Lane::I8x32) => {
+                                let b = crate::asm_interp::v256_to_bytes(vecs[vec.0 as usize]);
+                                b[l] as i64
+                            }
+                            IrType::V256(V256Lane::I16x16) => {
+                                let b = crate::asm_interp::v256_to_bytes(vecs[vec.0 as usize]);
+                                u16::from_le_bytes([b[l * 2], b[l * 2 + 1]]) as i64
+                            }
+                            IrType::V256(V256Lane::I32x8 | V256Lane::F32x8) => {
+                                vecs[vec.0 as usize][l] as i64
+                            }
+                            IrType::V256(V256Lane::I64x4 | V256Lane::F64x4) => {
+                                let v = vecs[vec.0 as usize];
+                                ((v[l * 2] as u64) | ((v[l * 2 + 1] as u64) << 32)) as i64
+                            }
+                            _ => 0,
                         }
-                        let base = if is_hi { 8 } else { 0 };
-                        for i in 0..8 {
-                            acc_h[i] = acc_h[i].wrapping_add((ab[base + i] as u16) * (bb[base + i] as u16));
+                    }
+                    Op::VInsertLane { vec, val, lane } => {
+                        let raw = vals[val.0 as usize] as u64;
+                        let l = lane as usize;
+                        if matches!(inst.ty, IrType::V256(_)) {
+                            let mut b = crate::asm_interp::v256_to_bytes(vecs[vec.0 as usize]);
+                            match inst.ty {
+                                IrType::V256(V256Lane::I8x32) => b[l] = raw as u8,
+                                IrType::V256(V256Lane::I16x16) => {
+                                    b[l * 2..l * 2 + 2].copy_from_slice(&(raw as u16).to_le_bytes());
+                                }
+                                IrType::V256(V256Lane::I32x8 | V256Lane::F32x8) => {
+                                    b[l * 4..l * 4 + 4].copy_from_slice(&(raw as u32).to_le_bytes());
+                                }
+                                IrType::V256(V256Lane::I64x4 | V256Lane::F64x4) => {
+                                    b[l * 8..l * 8 + 8].copy_from_slice(&raw.to_le_bytes());
+                                }
+                                _ => {}
+                            }
+                            vecs[inst.dst.0 as usize] = crate::asm_interp::bytes_to_v256(b);
+                        } else {
+                            let mut b = crate::asm_interp::v128_to_bytes(vecs[vec.0 as usize]);
+                            match inst.ty {
+                                IrType::V128(V128Lane::I8x16) => b[l] = raw as u8,
+                                IrType::V128(V128Lane::I16x8) => {
+                                    b[l * 2..l * 2 + 2].copy_from_slice(&(raw as u16).to_le_bytes());
+                                }
+                                IrType::V128(V128Lane::I32x4 | V128Lane::F32x4) => {
+                                    b[l * 4..l * 4 + 4].copy_from_slice(&(raw as u32).to_le_bytes());
+                                }
+                                IrType::V128(V128Lane::I64x2 | V128Lane::F64x2) => {
+                                    b[l * 8..l * 8 + 8].copy_from_slice(&raw.to_le_bytes());
+                                }
+                                _ => {}
+                            }
+                            vecs[inst.dst.0 as usize] = crate::asm_interp::bytes_to_v128(b);
                         }
-                        let mut ov = [0u32; 8];
-                        for k in 0..4 {
-                            ov[k] = (acc_h[k * 2] as u32) | ((acc_h[k * 2 + 1] as u32) << 16);
-                        }
-                        vecs[inst.dst.0 as usize] = ov;
                         0
                     }
-                    Op::Arm64ShrnLoU16 { src, shift } => {
-                        let sv = vecs[src.0 as usize];
-                        let mut out = [0u8; 16];
-                        for k in 0..4 {
-                            let w = sv[k];
-                            out[k * 2] = ((w & 0xFFFF) >> shift) as u8;
-                            out[k * 2 + 1] = ((w >> 16) >> shift) as u8;
-                        }
-                        let mut ov = [0u32; 8];
-                        for k in 0..4 {
-                            ov[k] = u32::from_le_bytes(out[k * 4..k * 4 + 4].try_into().unwrap());
-                        }
-                        vecs[inst.dst.0 as usize] = ov;
-                        0
+                    Op::AsmOp { op, args_start, argc, imm } => {
+                        let s = args_start as usize;
+                        let arg_ids = &func.args[s..s + (argc as usize)];
+                        crate::asm_interp::eval_asm_op(op, arg_ids, imm, inst.dst, &vals, &mut vecs)?
                     }
-                    Op::Arm64ShrnHiU16 { lo, src, shift } => {
-                        let lv = vecs[lo.0 as usize];
-                        let sv = vecs[src.0 as usize];
-                        let mut out = [0u8; 16];
-                        for k in 0..2 {
-                            out[k * 4..k * 4 + 4].copy_from_slice(&lv[k].to_le_bytes());
-                        }
-                        for k in 0..4 {
-                            let w = sv[k];
-                            out[8 + k * 2] = ((w & 0xFFFF) >> shift) as u8;
-                            out[8 + k * 2 + 1] = ((w >> 16) >> shift) as u8;
-                        }
-                        let mut ov = [0u32; 8];
-                        for k in 0..4 {
-                            ov[k] = u32::from_le_bytes(out[k * 4..k * 4 + 4].try_into().unwrap());
-                        }
-                        vecs[inst.dst.0 as usize] = ov;
-                        0
-                    }
-                    Op::Arm64Ld4U8 { ptr, offset } => {
+                    Op::Arm64LdN {
+                        ptr,
+                        offset,
+                        count,
+                        non_temporal,
+                    } => {
                         let src = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let mut ch0 = [0u8; 16];
-                        for i in 0..16 {
-                            ch0[i] = mem[src + i * 4];
-                        }
-                        let mut ov = [0u32; 8];
-                        for k in 0..4 {
-                            ov[k] = u32::from_le_bytes(ch0[k * 4..k * 4 + 4].try_into().unwrap());
-                        }
-                        vecs[inst.dst.0 as usize] = ov;
-                        vals[inst.dst.0 as usize] = src as i64;
-                        0
-                    }
-                    Op::Arm64Ld4Lane { ld4, lane } => {
-                        let src = vals[ld4.0 as usize] as usize;
-                        let mut ch = [0u8; 16];
-                        for i in 0..16 {
-                            ch[i] = mem[src + i * 4 + (lane as usize)];
-                        }
-                        let mut ov = [0u32; 8];
-                        for k in 0..4 {
-                            ov[k] = u32::from_le_bytes(ch[k * 4..k * 4 + 4].try_into().unwrap());
-                        }
-                        vecs[inst.dst.0 as usize] = ov;
-                        0
-                    }
-                    Op::Arm64St4U8 { ptr, offset, vals_start } => {
-                        let dst = (vals[ptr.0 as usize] + offset as i64) as usize;
-                        let s = vals_start as usize;
-                        let vs = &func.args[s..s + 4];
-                        let mut chs = [[0u8; 16]; 4];
-                        for ch in 0..4 {
-                            let words = vecs[vs[ch].0 as usize];
-                            for k in 0..4 {
-                                chs[ch][k * 4..k * 4 + 4].copy_from_slice(&words[k].to_le_bytes());
+                        if non_temporal {
+                            ch0.copy_from_slice(&mem[src..src + 16]);
+                        } else {
+                            let elem_bytes = match inst.ty {
+                                IrType::V128(l) => l.elem_bytes(),
+                                _ => 1,
+                            };
+                            let lanes = 16 / elem_bytes;
+                            let c = count as usize;
+                            for i in 0..lanes {
+                                let off = src + i * c * elem_bytes;
+                                ch0[i * elem_bytes..(i + 1) * elem_bytes]
+                                    .copy_from_slice(&mem[off..off + elem_bytes]);
                             }
                         }
-                        for i in 0..16 {
-                            for ch in 0..4 {
-                                mem[dst + i * 4 + ch] = chs[ch][i];
+                        vecs[inst.dst.0 as usize] = crate::asm_interp::bytes_to_v128(ch0);
+                        ((non_temporal as i64) << 56) | ((count as i64) << 48) | (src as i64)
+                    }
+                    Op::Arm64LdNLane { ld, lane } => {
+                        let packed = vals[ld.0 as usize];
+                        let non_temporal = ((packed >> 56) & 1) != 0;
+                        let c = ((packed >> 48) & 0xFF) as usize;
+                        let src = (packed & 0xFFFF_FFFF_FFFF) as usize;
+                        let mut ch = [0u8; 16];
+                        if non_temporal {
+                            let off = src + (lane as usize) * 16;
+                            ch.copy_from_slice(&mem[off..off + 16]);
+                        } else {
+                            let elem_bytes = match inst.ty {
+                                IrType::V128(l) => l.elem_bytes(),
+                                _ => 1,
+                            };
+                            let lanes = 16 / elem_bytes;
+                            for i in 0..lanes {
+                                let off = src + (i * c + (lane as usize)) * elem_bytes;
+                                ch[i * elem_bytes..(i + 1) * elem_bytes]
+                                    .copy_from_slice(&mem[off..off + elem_bytes]);
+                            }
+                        }
+                        vecs[inst.dst.0 as usize] = crate::asm_interp::bytes_to_v128(ch);
+                        0
+                    }
+                    Op::Arm64StN { ptr, offset, vals_start, count } => {
+                        let dst = (vals[ptr.0 as usize] + offset as i64) as usize;
+                        let s = vals_start as usize;
+                        let c = count as usize;
+                        let vs = &func.args[s..s + c];
+                        let elem_bytes = match func.val_ty(vs[0]) {
+                            IrType::V128(l) => l.elem_bytes(),
+                            _ => 1,
+                        };
+                        let lanes = 16 / elem_bytes;
+                        let mut chs = [[0u8; 16]; 4];
+                        for ch in 0..c {
+                            chs[ch] = crate::asm_interp::v128_to_bytes(vecs[vs[ch].0 as usize]);
+                        }
+                        for i in 0..lanes {
+                            for ch in 0..c {
+                                let off = dst + (i * c + ch) * elem_bytes;
+                                mem[off..off + elem_bytes]
+                                    .copy_from_slice(&chs[ch][i * elem_bytes..(i + 1) * elem_bytes]);
                             }
                         }
                         0
@@ -2600,6 +2670,23 @@ fn interp_call(
                                 }
                                 if (la[3] & 0x8000_0000) != 0 {
                                     mask |= 2;
+                                }
+                            }
+                            IrType::V256(V256Lane::I8x32) => {
+                                for k in 0..8 {
+                                    let b = la[k].to_le_bytes();
+                                    for j in 0..4 {
+                                        if (b[j] & 0x80) != 0 {
+                                            mask |= 1u32 << (k * 4 + j);
+                                        }
+                                    }
+                                }
+                            }
+                            IrType::V256(V256Lane::I64x4 | V256Lane::F64x4) => {
+                                for k in 0..4 {
+                                    if (la[k * 2 + 1] & 0x8000_0000) != 0 {
+                                        mask |= 1u32 << k;
+                                    }
                                 }
                             }
                             IrType::V256(_) => {
@@ -2827,8 +2914,9 @@ fn interp_call(
                                     out[k] = if ok { u32::MAX } else { 0 };
                                 }
                             }
-                            IrType::V128(V128Lane::F64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::F64x2) | IrType::V256(V256Lane::F64x4) => {
+                                let n = if matches!(func.val_ty(a), IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let x = f64::from_bits(
                                         (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32),
                                     );
@@ -2848,8 +2936,9 @@ fn interp_call(
                                     out[k * 2 + 1] = m;
                                 }
                             }
-                            IrType::V128(V128Lane::I64x2) => {
-                                for k in 0..2 {
+                            IrType::V128(V128Lane::I64x2) | IrType::V256(V256Lane::I64x4) => {
+                                let n = if matches!(func.val_ty(a), IrType::V256(_)) { 4 } else { 2 };
+                                for k in 0..n {
                                     let x = (la[k * 2] as u64) | ((la[k * 2 + 1] as u64) << 32);
                                     let y = (lb[k * 2] as u64) | ((lb[k * 2 + 1] as u64) << 32);
                                     let ok = match cc {
@@ -2869,8 +2958,9 @@ fn interp_call(
                                     out[k * 2 + 1] = m;
                                 }
                             }
-                            IrType::V128(V128Lane::I16x8) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I16x8) | IrType::V256(V256Lane::I16x16) => {
+                                let words = if matches!(func.val_ty(a), IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let ba = la[k].to_le_bytes();
                                     let bb = lb[k].to_le_bytes();
                                     let mut bo = [0u8; 4];
@@ -2896,8 +2986,9 @@ fn interp_call(
                                     out[k] = u32::from_le_bytes(bo);
                                 }
                             }
-                            IrType::V128(V128Lane::I8x16) => {
-                                for k in 0..4 {
+                            IrType::V128(V128Lane::I8x16) | IrType::V256(V256Lane::I8x32) => {
+                                let words = if matches!(func.val_ty(a), IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
                                     let ba = la[k].to_le_bytes();
                                     let bb = lb[k].to_le_bytes();
                                     let mut bo = [0u8; 4];
@@ -3106,6 +3197,22 @@ fn interp_call(
                                             _ => (x as i16).wrapping_shr(s) as u16,
                                         };
                                         word |= (r as u32) << (h * 16);
+                                    }
+                                    out[k] = word;
+                                }
+                            }
+                            IrType::V128(V128Lane::I8x16) | IrType::V256(V256Lane::I8x32) => {
+                                let words = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                                for k in 0..words {
+                                    let mut word = 0u32;
+                                    for b in 0..4 {
+                                        let x = ((la[k] >> (b * 8)) & 0xFF) as u8;
+                                        let r = match inst.op {
+                                            Op::VShlImm(..) => x.wrapping_shl(s),
+                                            Op::VLShrImm(..) => x.wrapping_shr(s),
+                                            _ => (x as i8).wrapping_shr(s) as u8,
+                                        };
+                                        word |= (r as u32) << (b * 8);
                                     }
                                     out[k] = word;
                                 }

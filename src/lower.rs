@@ -3863,13 +3863,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         rhs_stack[1] = (cv, sc_ty);
                         rhs_len = 2;
                     } else {
-                        let is_ld4 = matches!(
+                        let is_ldn = matches!(
                             self.typed.call_targets[vlist[0].0 as usize],
-                            ResolvedCall::AsmIntrinsic { op: crate::asm_verify::AsmIntrinsic::NeonLd4U8, .. }
+                            ResolvedCall::AsmIntrinsic { op, .. }
+                                if matches!(op.reg_constraint(), crate::asm_verify::AsmRegConstraint::Consecutive(_))
+                                    && op.mem_access().is_some_and(|(_, is_store)| !is_store)
                         );
                         let v0 = self.lower_expr(vlist[0]);
                         let vt = self.typed.expr_types[vlist[0].0 as usize];
-                        if is_ld4 {
+                        if is_ldn {
                             if let TypeKind::Tuple(elems) = &self.tmeta(vt).kind {
                                 rhs_stack[0] = (v0, elems[0]);
                                 rhs_len = 1;
@@ -3877,8 +3879,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                     let vk = self.ir.push_inst(
                                         self.cur_bb,
                                         self.scalar_ty(et),
-                                        Op::Arm64Ld4Lane {
-                                            ld4: v0,
+                                        Op::Arm64LdNLane {
+                                            ld: v0,
                                             lane: k as u8,
                                         },
                                     );
@@ -20531,7 +20533,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         ir_ty: IrType,
         _dest: Option<(ValueId, TypeId)>,
     ) -> ValueId {
-        use crate::asm_verify::AsmIntrinsic as AI;
+        use crate::asm_verify::{AsmLower as L, AsmTy};
+        let meta = op.meta();
         let arg_expr = |idx: usize| -> ExprId {
             match recv {
                 Some(r) if idx == 0 => r,
@@ -20539,452 +20542,216 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 None => call_args[idx].expr,
             }
         };
-        match op {
-            AI::X86Sfence => {
+        let imm_u8 = |this: &Self| -> u8 {
+            let (idx, lo, hi) = meta.imm_arg.unwrap_or((1, 0, 31));
+            this.const_int_expr(arg_expr(idx as usize))
+                .unwrap_or(lo)
+                .clamp(lo, hi) as u8
+        };
+
+        match meta.lower {
+            L::StoreFence => {
                 self.ir.push_inst(self.cur_bb, IrType::Void, Op::StoreFence);
                 ValueId::NONE
             }
-            // Scalar loads
-            AI::Arm64LdrU8
-            | AI::X86LdrU8
-            | AI::Arm64LdrU32
-            | AI::X86LdrU32
-            | AI::Arm64LdrF32
-            | AI::X86LdrF32
-            | AI::Arm64LdrU64
-            | AI::X86LdrU64 => {
+            L::Prefetch => {
                 let p = self.asm_cursor_ptr(arg_expr(0));
-                let off = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
-                let ld_ty = match op {
-                    AI::Arm64LdrU8 | AI::X86LdrU8 => IrType::I8,
-                    AI::Arm64LdrU32 | AI::X86LdrU32 => IrType::I32,
-                    AI::Arm64LdrF32 | AI::X86LdrF32 => IrType::F32,
-                    _ => IrType::I64,
-                };
-                self.ir
-                    .push_inst(self.cur_bb, ld_ty, Op::Load { ptr: p, offset: off })
-            }
-            // Scalar stores
-            AI::Arm64StrU8
-            | AI::X86StrU8
-            | AI::Arm64StrU32
-            | AI::X86StrU32
-            | AI::Arm64StrF32
-            | AI::X86StrF32
-            | AI::Arm64StrU64
-            | AI::X86StrU64 => {
-                let p = self.asm_cursor_ptr(arg_expr(0));
-                let off = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
-                let v = self.lower_expr(arg_expr(2));
-                let v = match op {
-                    AI::Arm64StrU8 | AI::X86StrU8 => self.coerce_value(v, TypeId::U8),
-                    AI::Arm64StrU32 | AI::X86StrU32 => self.coerce_value(v, TypeId::U32),
-                    AI::Arm64StrU64 | AI::X86StrU64 => self.coerce_value(v, TypeId::U64),
-                    _ => v,
-                };
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Void,
-                    Op::Store {
-                        ptr: p,
-                        offset: off,
-                        val: v,
-                    },
-                );
+                let off = self.const_int_expr(arg_expr(1)).unwrap_or(0);
+                let off_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(off));
+                let args_start = self.ir.push_args(&[p, off_v]).start;
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::AsmOp { op, args_start, argc: 2, imm: 0 });
                 ValueId::NONE
             }
-            // Scalar float math & select
-            AI::Arm64FabsF32 | AI::Arm64FsqrtF32 => {
-                let x = self.lower_expr(arg_expr(0));
-                let iop = if matches!(op, AI::Arm64FabsF32) {
-                    Op::FAbs(x)
-                } else {
-                    Op::FSqrt(x)
-                };
-                self.ir.push_inst(self.cur_bb, IrType::F32, iop)
+            L::Load => {
+                let ptr = self.asm_cursor_ptr(arg_expr(0));
+                let offset = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::Load { ptr, offset })
             }
-            AI::Arm64FmaddF32 => {
+            L::Store => {
+                let ptr = self.asm_cursor_ptr(arg_expr(0));
+                let offset = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
+                let v = self.lower_expr(arg_expr(2));
+                let val = self.coerce_value(v, meta.params[2].1.to_type_id());
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr, offset, val });
+                ValueId::NONE
+            }
+            L::VLoad => {
+                let ptr = self.asm_cursor_ptr(arg_expr(0));
+                let offset = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VLoad { ptr, offset })
+            }
+            L::VStore => {
+                let ptr = self.asm_cursor_ptr(arg_expr(0));
+                let offset = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
+                let val = self.lower_expr(arg_expr(2));
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStore { ptr, offset, val });
+                ValueId::NONE
+            }
+            L::VStreamStore => {
+                let ptr = self.asm_cursor_ptr(arg_expr(0));
+                let offset = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
+                let val = self.lower_expr(arg_expr(2));
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr, offset, val, aligned: false });
+                ValueId::NONE
+            }
+            L::VStnp => {
+                let ptr = self.asm_cursor_ptr(arg_expr(0));
+                let offset = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
+                let v0 = self.lower_expr(arg_expr(2));
+                let v1 = self.lower_expr(arg_expr(3));
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr, offset, val: v0, aligned: true });
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr, offset: offset + 16, val: v1, aligned: true });
+                ValueId::NONE
+            }
+            L::Arm64LdN { count, non_temporal } => {
+                let ptr = self.asm_cursor_ptr(arg_expr(0));
+                let offset = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
+                let lane = match meta.ret {
+                    AsmTy::TupleV128(l, _) => l,
+                    _ => V128Lane::I8x16,
+                };
+                self.ir.push_inst(self.cur_bb, IrType::V128(lane), Op::Arm64LdN { ptr, offset, count, non_temporal })
+            }
+            L::Arm64StN(count) => {
+                let ptr = self.asm_cursor_ptr(arg_expr(0));
+                let offset = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
+                let mut vs = [ValueId::NONE; 4];
+                for i in 0..count as usize {
+                    vs[i] = self.lower_expr(arg_expr(2 + i));
+                }
+                let vals_start = self.ir.push_args(&vs[..count as usize]).start;
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Arm64StN { ptr, offset, vals_start, count });
+                ValueId::NONE
+            }
+            L::VConstF32x4 => {
+                let slot = self.ir.new_slot(16, 16);
+                let sptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                for i in 0..4 {
+                    let val = self.lower_expr(arg_expr(i));
+                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: sptr, offset: (i * 4) as i32, val });
+                }
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VLoad { ptr: sptr, offset: 0 })
+            }
+            L::VConstF64x2 => {
+                let v0 = self.lower_expr(arg_expr(0));
+                let v1 = self.lower_expr(arg_expr(1));
+                let vec = self.ir.push_inst(self.cur_bb, ir_ty, Op::VSplat(v0));
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VInsertLane { vec, val: v1, lane: 1 })
+            }
+            L::SelectFloat => {
+                let cond = self.lower_expr(arg_expr(0));
+                let a = self.lower_expr(arg_expr(1));
+                let b = self.lower_expr(arg_expr(2));
+                let ity = if ir_ty == IrType::F64 { IrType::I64 } else { IrType::I32 };
+                let ab = self.ir.push_inst(self.cur_bb, ity, Op::BitCast(a));
+                let bb = self.ir.push_inst(self.cur_bb, ity, Op::BitCast(b));
+                let sel = self.ir.push_inst(self.cur_bb, ity, Op::Select { cond, a: ab, b: bb });
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::BitCast(sel))
+            }
+            // Unary portable IR ops
+            L::BitCast | L::FAbs | L::FSqrt | L::Clz | L::Ctz | L::Popcnt | L::VSplat
+            | L::VMoveMask | L::VAbs | L::VNeg | L::VNot | L::VSqrt | L::VCast { .. } => {
+                let a = self.lower_expr(arg_expr(0));
+                let iop = match meta.lower {
+                    L::BitCast => Op::BitCast(a),
+                    L::FAbs => Op::FAbs(a),
+                    L::FSqrt => Op::FSqrt(a),
+                    L::Clz => Op::Clz(a),
+                    L::Ctz => Op::Ctz(a),
+                    L::Popcnt => Op::Popcnt(a),
+                    L::VSplat => Op::VSplat(a),
+                    L::VMoveMask => Op::VMoveMask(a),
+                    L::VAbs => Op::VAbs(a),
+                    L::VNeg => Op::VNeg(a),
+                    L::VNot => Op::VNot(a),
+                    L::VSqrt => Op::VSqrt(a),
+                    L::VCast { signed } => Op::VCast { val: a, signed },
+                    _ => unreachable!(),
+                };
+                self.ir.push_inst(self.cur_bb, ir_ty, iop)
+            }
+            // Unary + immediate portable IR ops
+            L::VExtractLane | L::VShlImm | L::VLShrImm | L::VAShrImm => {
+                let a = self.lower_expr(arg_expr(0));
+                let imm = imm_u8(self);
+                let iop = match meta.lower {
+                    L::VExtractLane => Op::VExtractLane { vec: a, lane: imm },
+                    L::VShlImm => Op::VShlImm(a, imm),
+                    L::VLShrImm => Op::VLShrImm(a, imm),
+                    L::VAShrImm => Op::VAShrImm(a, imm),
+                    _ => unreachable!(),
+                };
+                self.ir.push_inst(self.cur_bb, ir_ty, iop)
+            }
+            L::VInsertLane => {
+                let vec = self.lower_expr(arg_expr(0));
+                let val = self.lower_expr(arg_expr(1));
+                let lane = imm_u8(self);
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::VInsertLane { vec, val, lane })
+            }
+            // Binary portable IR ops
+            L::FMax | L::FMin | L::VAdd | L::VSub | L::VMul | L::VDiv | L::VUAddSat
+            | L::VSAddSat | L::VUSubSat | L::VSSubSat | L::VAnd | L::VOr | L::VXor
+            | L::VShl | L::VLShr | L::VAShr | L::VCmp(_) | L::VPermuteU8 | L::VMin { .. }
+            | L::VMax { .. } => {
+                let a = self.lower_expr(arg_expr(0));
+                let b = self.lower_expr(arg_expr(1));
+                let iop = match meta.lower {
+                    L::FMax => Op::FMax(a, b),
+                    L::FMin => Op::FMin(a, b),
+                    L::VAdd => Op::VAdd(a, b),
+                    L::VSub => Op::VSub(a, b),
+                    L::VMul => Op::VMul(a, b),
+                    L::VDiv => Op::VDiv(a, b),
+                    L::VUAddSat => Op::VUAddSat(a, b),
+                    L::VSAddSat => Op::VSAddSat(a, b),
+                    L::VUSubSat => Op::VUSubSat(a, b),
+                    L::VSSubSat => Op::VSSubSat(a, b),
+                    L::VAnd => Op::VAnd(a, b),
+                    L::VOr => Op::VOr(a, b),
+                    L::VXor => Op::VXor(a, b),
+                    L::VShl => Op::VShl(a, b),
+                    L::VLShr => Op::VLShr(a, b),
+                    L::VAShr => Op::VAShr(a, b),
+                    L::VCmp(cc) => Op::VCmp(cc, a, b),
+                    L::VPermuteU8 => Op::VPermuteU8 { lut: a, idx: b, bounded: true },
+                    L::VMin { unsigned } => Op::VMin(a, b, unsigned),
+                    L::VMax { unsigned } => Op::VMax(a, b, unsigned),
+                    _ => unreachable!(),
+                };
+                self.ir.push_inst(self.cur_bb, ir_ty, iop)
+            }
+            // Ternary portable IR ops
+            L::FFma | L::Select | L::VSelect | L::VFma => {
                 let a = self.lower_expr(arg_expr(0));
                 let b = self.lower_expr(arg_expr(1));
                 let c = self.lower_expr(arg_expr(2));
-                self.ir
-                    .push_inst(self.cur_bb, IrType::F32, Op::FFma(a, b, c))
-            }
-            AI::Arm64FmaxnmF32 | AI::Arm64FminnmF32 => {
-                let a = self.lower_expr(arg_expr(0));
-                let b = self.lower_expr(arg_expr(1));
-                let iop = if matches!(op, AI::Arm64FmaxnmF32) {
-                    Op::FMax(a, b)
-                } else {
-                    Op::FMin(a, b)
+                let iop = match meta.lower {
+                    L::FFma => Op::FFma(a, b, c),
+                    L::Select => Op::Select { cond: a, a: b, b: c },
+                    L::VSelect => Op::VSelect { mask: a, a: b, b: c },
+                    L::VFma => Op::VFma(b, c, a), // intrinsic signature is (acc, a, b)
+                    _ => unreachable!(),
                 };
-                self.ir.push_inst(self.cur_bb, IrType::F32, iop)
+                self.ir.push_inst(self.cur_bb, ir_ty, iop)
             }
-            AI::Arm64CselU32 | AI::Arm64CselI32 => {
-                let c = self.lower_expr(arg_expr(0));
-                let a = self.lower_expr(arg_expr(1));
-                let b = self.lower_expr(arg_expr(2));
-                self.ir
-                    .push_inst(self.cur_bb, IrType::I32, Op::Select { cond: c, a, b })
-            }
-            AI::Arm64CselF32 => {
-                let c = self.lower_expr(arg_expr(0));
-                let a = self.lower_expr(arg_expr(1));
-                let b = self.lower_expr(arg_expr(2));
-                let ab = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(a));
-                let bb = self.ir.push_inst(self.cur_bb, IrType::I32, Op::BitCast(b));
-                let sel = self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::I32,
-                    Op::Select {
-                        cond: c,
-                        a: ab,
-                        b: bb,
-                    },
-                );
-                self.ir.push_inst(self.cur_bb, IrType::F32, Op::BitCast(sel))
-            }
-            // Vector loads (V128 & V256)
-            AI::NeonLd1U8
-            | AI::NeonLd1U32
-            | AI::NeonLd1F32
-            | AI::SseMovdquLoadU8
-            | AI::SseMovdquLoadU32
-            | AI::SseMovdquLoadF32
-            | AI::Avx2VmovdquLoadU8
-            | AI::Avx2VmovdquLoadU32
-            | AI::Avx2VmovdquLoadF32 => {
-                let p = self.asm_cursor_ptr(arg_expr(0));
-                let off = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
-                self.ir
-                    .push_inst(self.cur_bb, ir_ty, Op::VLoad { ptr: p, offset: off })
-            }
-            // Vector stores (V128 & V256)
-            AI::NeonSt1U8
-            | AI::NeonSt1U32
-            | AI::NeonSt1F32
-            | AI::SseMovdquStoreU8
-            | AI::SseMovdquStoreU32
-            | AI::SseMovdquStoreF32
-            | AI::Avx2VmovdquStoreU8
-            | AI::Avx2VmovdquStoreU32
-            | AI::Avx2VmovdquStoreF32 => {
-                let p = self.asm_cursor_ptr(arg_expr(0));
-                let off = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
-                let v = self.lower_expr(arg_expr(2));
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Void,
-                    Op::VStore {
-                        ptr: p,
-                        offset: off,
-                        val: v,
-                    },
-                );
-                ValueId::NONE
-            }
-            // Non-temporal streaming stores
-            AI::SseMovntdqStoreU32 | AI::Avx2VmovntdqStoreU32 => {
-                let p = self.asm_cursor_ptr(arg_expr(0));
-                let off = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
-                let v = self.lower_expr(arg_expr(2));
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Void,
-                    Op::VStreamStore {
-                        ptr: p,
-                        offset: off,
-                        val: v,
-                        aligned: false,
-                    },
-                );
-                ValueId::NONE
-            }
-            AI::NeonStnpU32 => {
-                let p = self.asm_cursor_ptr(arg_expr(0));
-                let off = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
-                let v0 = self.lower_expr(arg_expr(2));
-                let v1 = self.lower_expr(arg_expr(3));
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Void,
-                    Op::VStreamStore {
-                        ptr: p,
-                        offset: off,
-                        val: v0,
-                        aligned: true,
-                    },
-                );
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Void,
-                    Op::VStreamStore {
-                        ptr: p,
-                        offset: off + 16,
-                        val: v1,
-                        aligned: true,
-                    },
-                );
-                ValueId::NONE
-            }
-            // ARM64 ld4 / st4 (64 bytes RGBA de-interleave / re-interleave)
-            AI::NeonLd4U8 => {
-                let p = self.asm_cursor_ptr(arg_expr(0));
-                let off = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::V128(V128Lane::I8x16),
-                    Op::Arm64Ld4U8 { ptr: p, offset: off },
-                )
-            }
-            AI::NeonSt4U8 => {
-                let p = self.asm_cursor_ptr(arg_expr(0));
-                let off = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
-                let v0 = self.lower_expr(arg_expr(2));
-                let v1 = self.lower_expr(arg_expr(3));
-                let v2 = self.lower_expr(arg_expr(4));
-                let v3 = self.lower_expr(arg_expr(5));
-                let vals_start = self.ir.push_args(&[v0, v1, v2, v3]).start;
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Void,
-                    Op::Arm64St4U8 {
-                        ptr: p,
-                        offset: off,
-                        vals_start,
-                    },
-                );
-                ValueId::NONE
-            }
-            // Unary vector ops (splats, abs, sqrt, casts, movemask)
-            AI::NeonDupU8
-            | AI::NeonDupU16
-            | AI::NeonDupU32
-            | AI::NeonDupF32
-            | AI::SseSet1U8
-            | AI::SseSet1U32
-            | AI::SseSet1F32
-            | AI::Avx2Vpbroadcastb
-            | AI::Avx2Vpbroadcastd
-            | AI::Avx2Vbroadcastss
-            | AI::SsePmovmskb
-            | AI::Avx2Vpmovmskb
-            | AI::NeonFabsF32
-            | AI::NeonFsqrtF32
-            | AI::SseSqrtps
-            | AI::Avx2Vsqrtps
-            | AI::NeonFcvtzsI32
-            | AI::SseCvttps2dq
-            | AI::Avx2Vcvttps2dq
-            | AI::NeonFcvtzuU32
-            | AI::NeonScvtfF32 => {
-                let a = self.lower_expr(arg_expr(0));
-                let (dst_ty, vop) = match op {
-                    AI::SsePmovmskb | AI::Avx2Vpmovmskb => (IrType::I32, Op::VMoveMask(a)),
-                    AI::NeonFabsF32 => (ir_ty, Op::VAbs(a)),
-                    AI::NeonFsqrtF32 | AI::SseSqrtps | AI::Avx2Vsqrtps => (ir_ty, Op::VSqrt(a)),
-                    AI::NeonFcvtzuU32 => (
-                        ir_ty,
-                        Op::VCast {
-                            val: a,
-                            signed: false,
-                        },
-                    ),
-                    AI::NeonFcvtzsI32
-                    | AI::SseCvttps2dq
-                    | AI::Avx2Vcvttps2dq
-                    | AI::NeonScvtfF32 => (
-                        ir_ty,
-                        Op::VCast {
-                            val: a,
-                            signed: true,
-                        },
-                    ),
-                    _ => (ir_ty, Op::VSplat(a)),
-                };
-                self.ir.push_inst(self.cur_bb, dst_ty, vop)
-            }
-            AI::NeonConstF32x4 => {
-                let slot = self.ir.new_slot(16, 16);
-                let sptr = self
-                    .ir
-                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                for i in 0..4 {
-                    let v = self.lower_expr(arg_expr(i));
-                    self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::Void,
-                        Op::Store {
-                            ptr: sptr,
-                            offset: (i * 4) as i32,
-                            val: v,
-                        },
-                    );
-                }
-                self.ir
-                    .push_inst(self.cur_bb, ir_ty, Op::VLoad { ptr: sptr, offset: 0 })
-            }
-            AI::NeonLaneF32 | AI::NeonLaneU32 => {
-                let v = self.lower_expr(arg_expr(0));
-                let idx = (self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32).clamp(0, 3);
-                let slot = self.ir.new_slot(16, 16);
-                let sptr = self
-                    .ir
-                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Void,
-                    Op::VStore {
-                        ptr: sptr,
-                        offset: 0,
-                        val: v,
-                    },
-                );
-                let lane_ty = if matches!(op, AI::NeonLaneF32) {
-                    IrType::F32
-                } else {
-                    IrType::I32
-                };
-                self.ir.push_inst(
-                    self.cur_bb,
-                    lane_ty,
-                    Op::Load {
-                        ptr: sptr,
-                        offset: idx * 4,
-                    },
-                )
-            }
-            // Binary vector ALU
-            AI::NeonAddU32
-            | AI::SsePaddd
-            | AI::Avx2Vpaddd
-            | AI::NeonFaddF32
-            | AI::SseAddps
-            | AI::Avx2Vaddps
-            | AI::NeonSubU32
-            | AI::SsePsubd
-            | AI::Avx2Vpsubd
-            | AI::NeonFsubF32
-            | AI::SseSubps
-            | AI::Avx2Vsubps
-            | AI::NeonMulU32
-            | AI::SsePmulld
-            | AI::Avx2Vpmulld
-            | AI::NeonFmulF32
-            | AI::SseMulps
-            | AI::Avx2Vmulps
-            | AI::NeonFdivF32
-            | AI::NeonAndU32
-            | AI::SsePand
-            | AI::Avx2Vpand
-            | AI::NeonOrU32
-            | AI::SsePor
-            | AI::Avx2Vpor
-            | AI::NeonXorU32
-            | AI::SsePxor
-            | AI::Avx2Vpxor
-            | AI::NeonCmeqU8
-            | AI::SsePcmpeqb
-            | AI::Avx2Vpcmpeqb
-            | AI::NeonTblU8
-            | AI::SsePshufb
-            | AI::NeonFmaxnmF32
-            | AI::SseMaxps
-            | AI::Avx2Vmaxps
-            | AI::NeonFminnmF32
-            | AI::SseMinps
-            | AI::Avx2Vminps => {
-                let a = self.lower_expr(arg_expr(0));
-                let b = self.lower_expr(arg_expr(1));
-                let vop = match op {
-                    AI::NeonAddU32
-                    | AI::SsePaddd
-                    | AI::Avx2Vpaddd
-                    | AI::NeonFaddF32
-                    | AI::SseAddps
-                    | AI::Avx2Vaddps => Op::VAdd(a, b),
-                    AI::NeonSubU32
-                    | AI::SsePsubd
-                    | AI::Avx2Vpsubd
-                    | AI::NeonFsubF32
-                    | AI::SseSubps
-                    | AI::Avx2Vsubps => Op::VSub(a, b),
-                    AI::NeonMulU32
-                    | AI::SsePmulld
-                    | AI::Avx2Vpmulld
-                    | AI::NeonFmulF32
-                    | AI::SseMulps
-                    | AI::Avx2Vmulps => Op::VMul(a, b),
-                    AI::NeonFdivF32 => Op::VDiv(a, b),
-                    AI::NeonAndU32 | AI::SsePand | AI::Avx2Vpand => Op::VAnd(a, b),
-                    AI::NeonOrU32 | AI::SsePor | AI::Avx2Vpor => Op::VOr(a, b),
-                    AI::NeonXorU32 | AI::SsePxor | AI::Avx2Vpxor => Op::VXor(a, b),
-                    AI::NeonCmeqU8 | AI::SsePcmpeqb | AI::Avx2Vpcmpeqb => {
-                        Op::VCmp(ICmpCond::Eq, a, b)
+            // Target-specific op via `Op::AsmOp`
+            L::AsmOp => {
+                let mut vals_buf = [ValueId::NONE; 4];
+                let mut argc = 0u8;
+                let mut imm = 0u8;
+                for (i, _) in meta.params.iter().enumerate() {
+                    if let Some((imm_idx, lo, hi)) = meta.imm_arg
+                        && i == imm_idx as usize
+                    {
+                        imm = self.const_int_expr(arg_expr(i)).unwrap_or(lo).clamp(lo, hi) as u8;
+                    } else {
+                        vals_buf[argc as usize] = self.lower_expr(arg_expr(i));
+                        argc += 1;
                     }
-                    AI::NeonTblU8 | AI::SsePshufb => Op::VPermuteU8 {
-                        lut: a,
-                        idx: b,
-                        bounded: true,
-                    },
-                    AI::NeonFmaxnmF32 | AI::SseMaxps | AI::Avx2Vmaxps => Op::VMax(a, b, false),
-                    _ => Op::VMin(a, b, false),
-                };
-                self.ir.push_inst(self.cur_bb, ir_ty, vop)
-            }
-            // Immediate vector shifts
-            AI::NeonShrU32Imm
-            | AI::SsePsrldImm
-            | AI::Avx2VpsrldImm
-            | AI::NeonShlU32Imm
-            | AI::SsePslldImm
-            | AI::Avx2VpslldImm => {
-                let a = self.lower_expr(arg_expr(0));
-                let sh = (self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32).clamp(0, 31)
-                    as u8;
-                let vop = if matches!(
-                    op,
-                    AI::NeonShrU32Imm | AI::SsePsrldImm | AI::Avx2VpsrldImm
-                ) {
-                    Op::VLShrImm(a, sh)
-                } else {
-                    Op::VShlImm(a, sh)
-                };
-                self.ir.push_inst(self.cur_bb, ir_ty, vop)
-            }
-            // Ternary / narrowing ARM64 & FMA ops
-            AI::NeonUmlalLoU8 | AI::NeonUmlalHiU8 => {
-                let acc = self.lower_expr(arg_expr(0));
-                let a = self.lower_expr(arg_expr(1));
-                let b = self.lower_expr(arg_expr(2));
-                let vop = if matches!(op, AI::NeonUmlalLoU8) {
-                    Op::Arm64UmlalLoU8 { acc, a, b }
-                } else {
-                    Op::Arm64UmlalHiU8 { acc, a, b }
-                };
-                self.ir.push_inst(self.cur_bb, ir_ty, vop)
-            }
-            AI::NeonShrnLoU16 => {
-                let src = self.lower_expr(arg_expr(0));
-                let shift =
-                    (self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32).clamp(1, 8) as u8;
-                self.ir
-                    .push_inst(self.cur_bb, ir_ty, Op::Arm64ShrnLoU16 { src, shift })
-            }
-            AI::NeonShrnHiU16 => {
-                let lo = self.lower_expr(arg_expr(0));
-                let src = self.lower_expr(arg_expr(1));
-                let shift =
-                    (self.const_int_expr(arg_expr(2)).unwrap_or(0) as i32).clamp(1, 8) as u8;
-                self.ir
-                    .push_inst(self.cur_bb, ir_ty, Op::Arm64ShrnHiU16 { lo, src, shift })
-            }
-            AI::NeonFmlaF32 | AI::Avx2Vfmadd231ps => {
-                let acc = self.lower_expr(arg_expr(0));
-                let a = self.lower_expr(arg_expr(1));
-                let b = self.lower_expr(arg_expr(2));
-                self.ir
-                    .push_inst(self.cur_bb, ir_ty, Op::VFma(a, b, acc))
+                }
+                let args_start = self.ir.push_args(&vals_buf[..argc as usize]).start;
+                self.ir.push_inst(self.cur_bb, ir_ty, Op::AsmOp { op, args_start, argc, imm })
             }
         }
     }

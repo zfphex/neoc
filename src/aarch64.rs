@@ -4077,98 +4077,153 @@ fn emit_arm64_inst(
             e.buf.emit_u32(insn);
             store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
-        Op::Arm64UmlalLoU8 { acc, a, b } | Op::Arm64UmlalHiU8 { acc, a, b } => {
-            let is_hi = matches!(inst.op, Op::Arm64UmlalHiU8 { .. });
-            let mut fa = load_v128_reg(loc_of(a), FS0, frame, buf);
-            let mut fb = load_v128_reg(loc_of(b), FS1, frame, buf);
-            let fd = dst_fp_reg(dst_loc, FS0);
+        Op::VExtractLane { vec, lane } => {
+            let fv = load_v128_reg(loc_of(vec), FS0, frame, buf);
             let mut e = Arm64Enc::new(buf);
-            if fd == fa && fa != FS0 {
-                e.mov_v128(FS0, fa);
-                fa = FS0;
+            match func.val_ty(vec) {
+                IrType::V128(V128Lane::F32x4) => {
+                    let fd = dst_fp_reg(dst_loc, FS0);
+                    let imm5 = ((lane as u32) << 3) | 4;
+                    if lane != 0 || fd != fv {
+                        e.emit(0x5E00_0400 | (imm5 << 16) | (fv.enc() << 5) | fd.enc());
+                        asm!(e, "dup s{}, {}.s[{}]", fd.0, fv.v(), lane);
+                    }
+                    store_if_spilled_fp(dst_loc, fd, false, frame, buf);
+                }
+                IrType::V128(V128Lane::F64x2) => {
+                    let fd = dst_fp_reg(dst_loc, FS0);
+                    let imm5 = ((lane as u32) << 4) | 8;
+                    if lane != 0 || fd != fv {
+                        e.emit(0x5E00_0400 | (imm5 << 16) | (fv.enc() << 5) | fd.enc());
+                        asm!(e, "dup d{}, {}.d[{}]", fd.0, fv.v(), lane);
+                    }
+                    store_if_spilled_fp(dst_loc, fd, true, frame, buf);
+                }
+                IrType::V128(v_lane) => {
+                    let rd = dst_gp_reg(dst_loc, S0);
+                    let (q, imm5) = match v_lane {
+                        V128Lane::I8x16 => (false, ((lane as u32) << 1) | 1),
+                        V128Lane::I16x8 => (false, ((lane as u32) << 2) | 2),
+                        V128Lane::I32x4 => (false, ((lane as u32) << 3) | 4),
+                        V128Lane::I64x2 => (true, ((lane as u32) << 4) | 8),
+                        _ => (false, 4),
+                    };
+                    e.umov_gp(q, imm5, rd, fv);
+                    store_if_spilled_gp(dst_loc, rd, frame, buf);
+                }
+                _ => {}
             }
-            if fd == fb && fb != FS1 {
-                e.mov_v128(FS1, fb);
-                fb = FS1;
-            }
-            let facc = load_v128_reg(loc_of(acc), fd, frame, e.buf);
-            if fd != facc {
-                e.mov_v128(fd, facc);
-            }
-            // `umlal vd.8h, vn.8b, vm.8b` (0x2E20_8000) / `umlal2 vd.8h, vn.16b, vm.16b` (0x6E20_8000)
-            let base = if is_hi { 0x6E20_8000u32 } else { 0x2E20_8000u32 };
-            let insn = base | ((fb.0 as u32) << 16) | ((fa.0 as u32) << 5) | (fd.0 as u32);
-            e.buf.emit_u32(insn);
-            asm!(
-                e,
-                "{} v{}.8h, v{}.{}, v{}.{}",
-                if is_hi { "umlal2" } else { "umlal" },
-                fd.0,
-                fa.0,
-                if is_hi { "16b" } else { "8b" },
-                fb.0,
-                if is_hi { "16b" } else { "8b" }
-            );
-            store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
-        Op::Arm64ShrnLoU16 { src, shift } => {
-            let fsrc = load_v128_reg(loc_of(src), FS0, frame, buf);
+        Op::VInsertLane { vec, val, lane } => {
+            let fv = load_v128_reg(loc_of(vec), FS0, frame, buf);
             let fd = dst_fp_reg(dst_loc, FS0);
-            let e = Arm64Enc::new(buf);
-            let imm7 = (16u8.saturating_sub(shift).clamp(8, 15)) as u32;
-            let insn = 0x0F00_8400u32 | (imm7 << 16) | ((fsrc.0 as u32) << 5) | (fd.0 as u32);
-            e.buf.emit_u32(insn);
-            asm!(e, "shrn v{}.8b, v{}.8h, #{}", fd.0, fsrc.0, shift);
+            match inst.ty {
+                IrType::V128(V128Lane::F32x4 | V128Lane::F64x2) => {
+                    let is_f64 = matches!(inst.ty, IrType::V128(V128Lane::F64x2));
+                    let mut fval = load_fp_reg(loc_of(val), FS1, is_f64, frame, buf);
+                    let mut e = Arm64Enc::new(buf);
+                    if fd == fval && fval != FS1 {
+                        e.mov_v128(FS1, fval);
+                        fval = FS1;
+                    }
+                    if fd != fv {
+                        e.mov_v128(fd, fv);
+                    }
+                    let (imm5, elem) = if is_f64 {
+                        (((lane as u32) << 4) | 8, "d")
+                    } else {
+                        (((lane as u32) << 3) | 4, "s")
+                    };
+                    e.emit(0x6E00_0400 | (imm5 << 16) | (fval.enc() << 5) | fd.enc());
+                    asm!(e, "ins {}.{}[{}], {}.{}[0]", fd.v(), elem, lane, fval.v(), elem);
+                }
+                IrType::V128(v_lane) => {
+                    let is_64 = matches!(v_lane, V128Lane::I64x2);
+                    let rval = load_gp_reg(loc_of(val), S0, is_64, frame, buf);
+                    let mut e = Arm64Enc::new(buf);
+                    if fd != fv {
+                        e.mov_v128(fd, fv);
+                    }
+                    let imm5 = match v_lane {
+                        V128Lane::I8x16 => ((lane as u32) << 1) | 1,
+                        V128Lane::I16x8 => ((lane as u32) << 2) | 2,
+                        V128Lane::I32x4 => ((lane as u32) << 3) | 4,
+                        V128Lane::I64x2 => ((lane as u32) << 4) | 8,
+                        _ => 4,
+                    };
+                    e.ins_gp(imm5, fd, rval);
+                }
+                _ => {}
+            }
             store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
-        Op::Arm64ShrnHiU16 { lo, src, shift } => {
-            let mut fsrc = load_v128_reg(loc_of(src), FS0, frame, buf);
-            let flo = load_v128_reg(loc_of(lo), FS1, frame, buf);
-            let fd = dst_fp_reg(dst_loc, FS0);
-            let mut e = Arm64Enc::new(buf);
-            if fd == fsrc && fsrc != FS0 {
-                e.mov_v128(FS0, fsrc);
-                fsrc = FS0;
-            }
-            if fd != flo {
-                e.mov_v128(fd, flo);
-            }
-            let imm7 = (16u8.saturating_sub(shift).clamp(8, 15)) as u32;
-            let insn = 0x4F00_8400u32 | (imm7 << 16) | ((fsrc.0 as u32) << 5) | (fd.0 as u32);
-            e.buf.emit_u32(insn);
-            asm!(e, "shrn2 v{}.16b, v{}.8h, #{}", fd.0, fsrc.0, shift);
-            store_if_spilled_v128(dst_loc, fd, frame, buf);
+        Op::AsmOp {
+            op,
+            args_start,
+            argc,
+            imm,
+        } => {
+            emit_arm64_asm_op(func, locs, frame, const_ints, op, args_start, argc, imm, dst_loc, buf);
         }
-        Op::Arm64Ld4U8 { ptr, offset } => {
+        Op::Arm64LdN {
+            ptr,
+            offset,
+            count,
+            non_temporal,
+        } => {
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
             let fd = dst_fp_reg(dst_loc, FS0);
             let mut e = Arm64Enc::new(buf);
-            let base = if offset == 0 {
-                rp
-            } else if offset > 0 && offset < 4096 {
-                e.add_imm(true, S0, rp, offset as u16, false);
-                S0
+            if non_temporal {
+                // `ldnp qT, q(T+1), [base, #imm]` (`0xAC40_0000 | (imm7 << 15) | (rt2 << 10) | (rn << 5) | rt`)
+                let (base, imm7) = if offset % 16 == 0 && (-1024..=1008).contains(&offset) {
+                    (rp, ((offset / 16) as u32) & 0x7F)
+                } else if offset > 0 && offset < 4096 {
+                    e.add_imm(true, S0, rp, offset as u16, false);
+                    (S0, 0)
+                } else {
+                    e.mov_imm64(S0, offset as i64 as u64);
+                    e.add(true, S0, rp, S0);
+                    (S0, 0)
+                };
+                let rt = fd.0 as u32;
+                let rt2 = (rt + 1) & 31;
+                e.buf.emit_u32(
+                    0xAC40_0000 | (imm7 << 15) | (rt2 << 10) | ((base.enc() as u32) << 5) | rt,
+                );
+                asm!(e, "ldnp q{}, q{}, [{}, #{}]", rt, rt2, base.name(true), if imm7 == 0 { 0 } else { offset });
             } else {
-                e.mov_imm64(S0, offset as i64 as u64);
-                e.add(true, S0, rp, S0);
-                S0
-            };
-            let rt = fd.0 as u32;
-            e.buf.emit_u32(0x4C40_0000 | ((base.enc() as u32) << 5) | rt);
-            asm!(
-                e,
-                "ld4 {{v{}.16b, v{}.16b, v{}.16b, v{}.16b}}, [{}]",
-                rt,
-                (rt + 1) & 31,
-                (rt + 2) & 31,
-                (rt + 3) & 31,
-                base.name(true)
-            );
+                let base = if offset == 0 {
+                    rp
+                } else if offset > 0 && offset < 4096 {
+                    e.add_imm(true, S0, rp, offset as u16, false);
+                    S0
+                } else {
+                    e.mov_imm64(S0, offset as i64 as u64);
+                    e.add(true, S0, rp, S0);
+                    S0
+                };
+                let (sz_bits, arr) = match inst.ty {
+                    IrType::V128(V128Lane::I8x16) => (0u32, "16b"),
+                    IrType::V128(V128Lane::I16x8) => (1u32, "8h"),
+                    IrType::V128(V128Lane::I32x4 | V128Lane::F32x4) => (2u32, "4s"),
+                    IrType::V128(V128Lane::I64x2 | V128Lane::F64x2) => (3u32, "2d"),
+                    _ => (0u32, "16b"),
+                };
+                let opc: u32 = match count {
+                    2 => 0x8000,
+                    3 => 0x4000,
+                    _ => 0x0000,
+                };
+                let rt = fd.0 as u32;
+                e.buf.emit_u32(0x4C40_0000 | opc | (sz_bits << 10) | ((base.enc() as u32) << 5) | rt);
+                asm!(e, "ld{} {{v{}.{}..v{}.{}}}, [{}]", count, rt, arr, (rt + (count as u32) - 1) & 31, arr, base.name(true));
+            }
             store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
-        Op::Arm64Ld4Lane { ld4, lane } => {
+        Op::Arm64LdNLane { ld, lane } => {
             let fd = dst_fp_reg(dst_loc, FS0);
-            if let Loc::Reg(PReg(base_r)) = loc_of(ld4) {
+            if let Loc::Reg(PReg(base_r)) = loc_of(ld) {
                 let src_r = Fpr((base_r + lane) & 31);
                 if fd != src_r {
                     Arm64Enc::new(buf).mov_v128(fd, src_r);
@@ -4176,13 +4231,26 @@ fn emit_arm64_inst(
             }
             store_if_spilled_v128(dst_loc, fd, frame, buf);
         }
-        Op::Arm64St4U8 { ptr, offset, vals_start } => {
-            let [v0, v1, v2, v3] = [
-                func.args[vals_start as usize],
-                func.args[vals_start as usize + 1],
-                func.args[vals_start as usize + 2],
-                func.args[vals_start as usize + 3],
-            ];
+        Op::Arm64StN {
+            ptr,
+            offset,
+            vals_start,
+            count,
+        } => {
+            let c = count as usize;
+            let vs = &func.args[vals_start as usize..vals_start as usize + c];
+            let (sz_bits, arr) = match func.val_ty(vs[0]) {
+                IrType::V128(V128Lane::I8x16) => (0u32, "16b"),
+                IrType::V128(V128Lane::I16x8) => (1u32, "8h"),
+                IrType::V128(V128Lane::I32x4 | V128Lane::F32x4) => (2u32, "4s"),
+                IrType::V128(V128Lane::I64x2 | V128Lane::F64x2) => (3u32, "2d"),
+                _ => (0u32, "16b"),
+            };
+            let opc: u32 = match count {
+                2 => 0x8000,
+                3 => 0x4000,
+                _ => 0x0000,
+            };
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
             let mut e = Arm64Enc::new(buf);
             let base = if offset == 0 {
@@ -4195,36 +4263,37 @@ fn emit_arm64_inst(
                 e.add(true, S0, rp, S0);
                 S0
             };
-            // Fast path: if v0..v3 are already in 4 consecutive registers, emit a single `st4` directly!
-            if let (Loc::Reg(PReg(r0)), Loc::Reg(PReg(r1)), Loc::Reg(PReg(r2)), Loc::Reg(PReg(r3))) =
-                (loc_of(v0), loc_of(v1), loc_of(v2), loc_of(v3))
-                && r1 == ((r0 + 1) & 31)
-                && r2 == ((r0 + 2) & 31)
-                && r3 == ((r0 + 3) & 31)
-            {
-                let rt = r0 as u32;
-                e.buf.emit_u32(0x4C00_0000 | ((base.enc() as u32) << 5) | rt);
-                asm!(
-                    e,
-                    "st4 {{v{}.16b, v{}.16b, v{}.16b, v{}.16b}}, [{}]",
-                    r0,
-                    r1,
-                    r2,
-                    r3,
-                    base.name(true)
-                );
+            // Fast path: if v0..v(c-1) are already in consecutive registers, emit a single `stN` directly!
+            let consec_base = if let Loc::Reg(PReg(r0)) = loc_of(vs[0]) {
+                let mut ok = true;
+                for (i, &vi) in vs.iter().enumerate().skip(1) {
+                    if loc_of(vi) != Loc::Reg(PReg((r0 + i as u8) & 31)) {
+                        ok = false;
+                        break;
+                    }
+                }
+                if ok { Some(r0) } else { None }
             } else {
-                // Fallback: save q18, q19 on stack, move v0..v3 into q16..q19, execute `st4`, restore q18, q19.
-                e.buf.emit_u32(0xADBF_4FF2); // stp q18, q19, [sp, #-32]!
-                let srcs = [v0, v1, v2, v3];
-                for (idx, &sv) in srcs.iter().enumerate() {
+                None
+            };
+            if let Some(r0) = consec_base {
+                let rt = r0 as u32;
+                e.buf.emit_u32(0x4C00_0000 | opc | (sz_bits << 10) | ((base.enc() as u32) << 5) | rt);
+                asm!(e, "st{} {{v{}.{}..v{}.{}}}, [{}]", count, r0, arr, (r0 as u32 + count as u32 - 1) & 31, arr, base.name(true));
+            } else {
+                // Fallback: move into consecutive q16..q(16+c-1); save/restore q18, q19 if c > 2.
+                let need_save = c > 2;
+                if need_save {
+                    e.buf.emit_u32(0xADBF_4FF2); // stp q18, q19, [sp, #-32]!
+                }
+                for (idx, &sv) in vs.iter().enumerate() {
                     let dst_r = Fpr(16 + idx as u8);
                     match loc_of(sv) {
                         Loc::Reg(p) => {
                             let pr = p.0;
-                            if pr == 18 {
+                            if need_save && pr == 18 {
                                 e.buf.emit_u32(0x3DC0_03E0 | (dst_r.0 as u32));
-                            } else if pr == 19 {
+                            } else if need_save && pr == 19 {
                                 e.buf.emit_u32(0x3DC0_07E0 | (dst_r.0 as u32));
                             } else if pr != dst_r.0 {
                                 e.mov_v128(dst_r, Fpr(pr));
@@ -4238,9 +4307,11 @@ fn emit_arm64_inst(
                         }
                     }
                 }
-                e.buf.emit_u32(0x4C00_0000 | ((base.enc() as u32) << 5) | 16);
-                asm!(e, "st4 {{v16.16b, v17.16b, v18.16b, v19.16b}}, [{}]", base.name(true));
-                e.buf.emit_u32(0xACC1_4FF2); // ldp q18, q19, [sp], #32
+                e.buf.emit_u32(0x4C00_0000 | opc | (sz_bits << 10) | ((base.enc() as u32) << 5) | 16);
+                asm!(e, "st{} {{v16.{}..v{}.{}}}, [{}]", count, arr, 16 + c - 1, arr, base.name(true));
+                if need_save {
+                    e.buf.emit_u32(0xACC1_4FF2); // ldp q18, q19, [sp], #32
+                }
             }
         }
         Op::VMoveMask(a) => {
@@ -5011,8 +5082,19 @@ fn emit_arm64_inst(
             let lb = loc_of(b);
             let fd = dst_fp_reg(dst_loc, FS0);
             if let (Loc::Reg(rm), Loc::Reg(ra), Loc::Reg(rb), Loc::Reg(rd)) = (lm, la, lb, dst_loc) {
+                let mut e = Arm64Enc::new(buf);
                 if rd == rm {
-                    Arm64Enc::new(buf).bsl_16b(fd, Fpr(ra.0), Fpr(rb.0));
+                    e.bsl_16b(fd, Fpr(ra.0), Fpr(rb.0));
+                    return;
+                } else if rd == rb {
+                    // `bit vd.16b, va.16b, vm.16b`: vd = (vm & va) | (~vm & vd)
+                    e.emit(0x6EA0_1C00 | ((rm.0 as u32) << 16) | ((ra.0 as u32) << 5) | (rd.0 as u32));
+                    asm!(e, "bit v{}.16b, v{}.16b, v{}.16b", rd.0, ra.0, rm.0);
+                    return;
+                } else if rd == ra {
+                    // `bif vd.16b, vb.16b, vm.16b`: vd = (~vm & vb) | (vm & vd)
+                    e.emit(0x6EE0_1C00 | ((rm.0 as u32) << 16) | ((rb.0 as u32) << 5) | (rd.0 as u32));
+                    asm!(e, "bif v{}.16b, v{}.16b, v{}.16b", rd.0, rb.0, rm.0);
                     return;
                 }
             }
@@ -5651,6 +5733,423 @@ fn encode_pair_imm7(imm_bytes: i16) -> u32 {
         "pair offset out of range: {imm_bytes}"
     );
     (scaled as u32) & 0x7F
+}
+
+/// Table-driven encoding templates for AArch64/NEON `Op::AsmOp` instructions.
+#[derive(Clone, Copy)]
+enum Arm64EncKind {
+    /// 3-register vector instruction: `base | (Rm << 16) | (Rn << 5) | Rd`.
+    /// When `tied_arg0` is true, `arg[0]` is moved into `Rd` first (accumulating/destructive ops
+    /// like `umlal`, `mla`, `mls`, `fmls`, `udot`), and `Rn = arg[1]`, `Rm = arg[2]`.
+    Same3 {
+        base: u32,
+        tied_arg0: bool,
+        mnem: &'static str,
+        dst_arr: &'static str,
+        src_arr: &'static str,
+    },
+    /// 2-register vector misc / unary instruction: `base | (Rn << 5) | Rd`.
+    /// When `tied_arg0` is true, `arg[0]` is moved into `Rd` first (`xtn2`/`uqxtn2`/`sqxtn2`),
+    /// and `Rn = arg[1]`.
+    Misc2 {
+        base: u32,
+        tied_arg0: bool,
+        mnem: &'static str,
+        dst_arr: &'static str,
+        src_arr: &'static str,
+    },
+    /// Narrowing right-shift immediate (`shrn`/`shrn2`/`rshrn`/`rshrn2`):
+    /// `base | (imm7 << 16) | (Rn << 5) | Rd` where `imm7 = (2 * dst_bits) - shift`.
+    ShiftNarrow {
+        base: u32,
+        tied_arg0: bool,
+        dst_bits: u8,
+        mnem: &'static str,
+        dst_arr: &'static str,
+        src_arr: &'static str,
+    },
+    /// Across-lane reduction into a GP scalar register (`addv`, `uaddlv`, `umaxv`, `uminv`, `smaxv`, `sminv`).
+    AcrossGp {
+        base: u32,
+        umov_q: bool,
+        umov_imm5: u32,
+        mnem: &'static str,
+        dst_scalar: &'static str,
+        src_arr: &'static str,
+    },
+    /// Across-lane FP reduction directly into `Sd` (`fmaxnmv`, `fminnmv`).
+    AcrossFp {
+        base: u32,
+        mnem: &'static str,
+        src_arr: &'static str,
+    },
+    /// Non-uniform encoding handled explicitly in `emit_arm64_asm_op`.
+    Custom,
+}
+
+fn arm64_enc(op: crate::asm_verify::AsmIntrinsic) -> Arm64EncKind {
+    use crate::asm_verify::AsmIntrinsic as I;
+    use Arm64EncKind as E;
+    match op {
+        // --- Multiply-accumulate / subtract ---
+        I::NeonMlaU8 => E::Same3 { base: 0x4E20_9400, tied_arg0: true, mnem: "mla", dst_arr: "16b", src_arr: "16b" },
+        I::NeonMlaU16 => E::Same3 { base: 0x4E60_9400, tied_arg0: true, mnem: "mla", dst_arr: "8h", src_arr: "8h" },
+        I::NeonMlaU32 => E::Same3 { base: 0x4EA0_9400, tied_arg0: true, mnem: "mla", dst_arr: "4s", src_arr: "4s" },
+        I::NeonMlsU8 => E::Same3 { base: 0x6E20_9400, tied_arg0: true, mnem: "mls", dst_arr: "16b", src_arr: "16b" },
+        I::NeonMlsU16 => E::Same3 { base: 0x6E60_9400, tied_arg0: true, mnem: "mls", dst_arr: "8h", src_arr: "8h" },
+        I::NeonMlsU32 => E::Same3 { base: 0x6EA0_9400, tied_arg0: true, mnem: "mls", dst_arr: "4s", src_arr: "4s" },
+        I::NeonFmlsF32 => E::Same3 { base: 0x4EA0_CC00, tied_arg0: true, mnem: "fmls", dst_arr: "4s", src_arr: "4s" },
+        I::NeonFmlsF64 => E::Same3 { base: 0x4EE0_CC00, tied_arg0: true, mnem: "fmls", dst_arr: "2d", src_arr: "2d" },
+
+        // --- Widening multiply / multiply-add / add ---
+        I::NeonUmullLoU8 => E::Same3 { base: 0x2E20_C000, tied_arg0: false, mnem: "umull", dst_arr: "8h", src_arr: "8b" },
+        I::NeonUmullHiU8 => E::Same3 { base: 0x6E20_C000, tied_arg0: false, mnem: "umull2", dst_arr: "8h", src_arr: "16b" },
+        I::NeonUmullLoU16 => E::Same3 { base: 0x2E60_C000, tied_arg0: false, mnem: "umull", dst_arr: "4s", src_arr: "4h" },
+        I::NeonUmullHiU16 => E::Same3 { base: 0x6E60_C000, tied_arg0: false, mnem: "umull2", dst_arr: "4s", src_arr: "8h" },
+        I::NeonUmullLoU32 => E::Same3 { base: 0x2EA0_C000, tied_arg0: false, mnem: "umull", dst_arr: "2d", src_arr: "2s" },
+        I::NeonUmullHiU32 => E::Same3 { base: 0x6EA0_C000, tied_arg0: false, mnem: "umull2", dst_arr: "2d", src_arr: "4s" },
+        I::NeonSmullLoI8 => E::Same3 { base: 0x0E20_C000, tied_arg0: false, mnem: "smull", dst_arr: "8h", src_arr: "8b" },
+        I::NeonSmullHiI8 => E::Same3 { base: 0x4E20_C000, tied_arg0: false, mnem: "smull2", dst_arr: "8h", src_arr: "16b" },
+        I::NeonSmullLoI16 => E::Same3 { base: 0x0E60_C000, tied_arg0: false, mnem: "smull", dst_arr: "4s", src_arr: "4h" },
+        I::NeonSmullHiI16 => E::Same3 { base: 0x4E60_C000, tied_arg0: false, mnem: "smull2", dst_arr: "4s", src_arr: "8h" },
+        I::NeonSmullLoI32 => E::Same3 { base: 0x0EA0_C000, tied_arg0: false, mnem: "smull", dst_arr: "2d", src_arr: "2s" },
+        I::NeonSmullHiI32 => E::Same3 { base: 0x4EA0_C000, tied_arg0: false, mnem: "smull2", dst_arr: "2d", src_arr: "4s" },
+        I::NeonUmlalLoU8 => E::Same3 { base: 0x2E20_8000, tied_arg0: true, mnem: "umlal", dst_arr: "8h", src_arr: "8b" },
+        I::NeonUmlalHiU8 => E::Same3 { base: 0x6E20_8000, tied_arg0: true, mnem: "umlal2", dst_arr: "8h", src_arr: "16b" },
+        I::NeonUmlalLoU16 => E::Same3 { base: 0x2E60_8000, tied_arg0: true, mnem: "umlal", dst_arr: "4s", src_arr: "4h" },
+        I::NeonUmlalHiU16 => E::Same3 { base: 0x6E60_8000, tied_arg0: true, mnem: "umlal2", dst_arr: "4s", src_arr: "8h" },
+        I::NeonUmlalLoU32 => E::Same3 { base: 0x2EA0_8000, tied_arg0: true, mnem: "umlal", dst_arr: "2d", src_arr: "2s" },
+        I::NeonUmlalHiU32 => E::Same3 { base: 0x6EA0_8000, tied_arg0: true, mnem: "umlal2", dst_arr: "2d", src_arr: "4s" },
+        I::NeonSmlalLoI8 => E::Same3 { base: 0x0E20_8000, tied_arg0: true, mnem: "smlal", dst_arr: "8h", src_arr: "8b" },
+        I::NeonSmlalHiI8 => E::Same3 { base: 0x4E20_8000, tied_arg0: true, mnem: "smlal2", dst_arr: "8h", src_arr: "16b" },
+        I::NeonSmlalLoI16 => E::Same3 { base: 0x0E60_8000, tied_arg0: true, mnem: "smlal", dst_arr: "4s", src_arr: "4h" },
+        I::NeonSmlalHiI16 => E::Same3 { base: 0x4E60_8000, tied_arg0: true, mnem: "smlal2", dst_arr: "4s", src_arr: "8h" },
+        I::NeonSmlalLoI32 => E::Same3 { base: 0x0EA0_8000, tied_arg0: true, mnem: "smlal", dst_arr: "2d", src_arr: "2s" },
+        I::NeonSmlalHiI32 => E::Same3 { base: 0x4EA0_8000, tied_arg0: true, mnem: "smlal2", dst_arr: "2d", src_arr: "4s" },
+        I::NeonUaddlLoU8 => E::Same3 { base: 0x2E20_0000, tied_arg0: false, mnem: "uaddl", dst_arr: "8h", src_arr: "8b" },
+        I::NeonUaddlHiU8 => E::Same3 { base: 0x6E20_0000, tied_arg0: false, mnem: "uaddl2", dst_arr: "8h", src_arr: "16b" },
+        I::NeonUaddlLoU16 => E::Same3 { base: 0x2E60_0000, tied_arg0: false, mnem: "uaddl", dst_arr: "4s", src_arr: "4h" },
+        I::NeonUaddlHiU16 => E::Same3 { base: 0x6E60_0000, tied_arg0: false, mnem: "uaddl2", dst_arr: "4s", src_arr: "8h" },
+        I::NeonUaddlLoU32 => E::Same3 { base: 0x2EA0_0000, tied_arg0: false, mnem: "uaddl", dst_arr: "2d", src_arr: "2s" },
+        I::NeonUaddlHiU32 => E::Same3 { base: 0x6EA0_0000, tied_arg0: false, mnem: "uaddl2", dst_arr: "2d", src_arr: "4s" },
+
+        // --- Narrowing ---
+        I::NeonXtnLoU16 => E::Misc2 { base: 0x0E21_2800, tied_arg0: false, mnem: "xtn", dst_arr: "8b", src_arr: "8h" },
+        I::NeonXtnHiU16 => E::Misc2 { base: 0x4E21_2800, tied_arg0: true, mnem: "xtn2", dst_arr: "16b", src_arr: "8h" },
+        I::NeonXtnLoU32 => E::Misc2 { base: 0x0E61_2800, tied_arg0: false, mnem: "xtn", dst_arr: "4h", src_arr: "4s" },
+        I::NeonXtnHiU32 => E::Misc2 { base: 0x4E61_2800, tied_arg0: true, mnem: "xtn2", dst_arr: "8h", src_arr: "4s" },
+        I::NeonXtnLoU64 => E::Misc2 { base: 0x0EA1_2800, tied_arg0: false, mnem: "xtn", dst_arr: "2s", src_arr: "2d" },
+        I::NeonXtnHiU64 => E::Misc2 { base: 0x4EA1_2800, tied_arg0: true, mnem: "xtn2", dst_arr: "4s", src_arr: "2d" },
+        I::NeonUqxtnLoU16 => E::Misc2 { base: 0x2E21_4800, tied_arg0: false, mnem: "uqxtn", dst_arr: "8b", src_arr: "8h" },
+        I::NeonUqxtnHiU16 => E::Misc2 { base: 0x6E21_4800, tied_arg0: true, mnem: "uqxtn2", dst_arr: "16b", src_arr: "8h" },
+        I::NeonUqxtnLoU32 => E::Misc2 { base: 0x2E61_4800, tied_arg0: false, mnem: "uqxtn", dst_arr: "4h", src_arr: "4s" },
+        I::NeonUqxtnHiU32 => E::Misc2 { base: 0x6E61_4800, tied_arg0: true, mnem: "uqxtn2", dst_arr: "8h", src_arr: "4s" },
+        I::NeonUqxtnLoU64 => E::Misc2 { base: 0x2EA1_4800, tied_arg0: false, mnem: "uqxtn", dst_arr: "2s", src_arr: "2d" },
+        I::NeonUqxtnHiU64 => E::Misc2 { base: 0x6EA1_4800, tied_arg0: true, mnem: "uqxtn2", dst_arr: "4s", src_arr: "2d" },
+        I::NeonShrnLoU16 => E::ShiftNarrow { base: 0x0F00_8400, tied_arg0: false, dst_bits: 8, mnem: "shrn", dst_arr: "8b", src_arr: "8h" },
+        I::NeonShrnHiU16 => E::ShiftNarrow { base: 0x4F00_8400, tied_arg0: true, dst_bits: 8, mnem: "shrn2", dst_arr: "16b", src_arr: "8h" },
+        I::NeonShrnLoU32 => E::ShiftNarrow { base: 0x0F00_8400, tied_arg0: false, dst_bits: 16, mnem: "shrn", dst_arr: "4h", src_arr: "4s" },
+        I::NeonShrnHiU32 => E::ShiftNarrow { base: 0x4F00_8400, tied_arg0: true, dst_bits: 16, mnem: "shrn2", dst_arr: "8h", src_arr: "4s" },
+        I::NeonShrnLoU64 => E::ShiftNarrow { base: 0x0F00_8400, tied_arg0: false, dst_bits: 32, mnem: "shrn", dst_arr: "2s", src_arr: "2d" },
+        I::NeonShrnHiU64 => E::ShiftNarrow { base: 0x4F00_8400, tied_arg0: true, dst_bits: 32, mnem: "shrn2", dst_arr: "4s", src_arr: "2d" },
+
+        // --- Float rounding ---
+        I::NeonFrintnF32 => E::Misc2 { base: 0x4E21_8800, tied_arg0: false, mnem: "frintn", dst_arr: "4s", src_arr: "4s" },
+        I::NeonFrintnF64 => E::Misc2 { base: 0x4E61_8800, tied_arg0: false, mnem: "frintn", dst_arr: "2d", src_arr: "2d" },
+        I::NeonFrintmF32 => E::Misc2 { base: 0x4E21_9800, tied_arg0: false, mnem: "frintm", dst_arr: "4s", src_arr: "4s" },
+        I::NeonFrintmF64 => E::Misc2 { base: 0x4E61_9800, tied_arg0: false, mnem: "frintm", dst_arr: "2d", src_arr: "2d" },
+        I::NeonFrintpF32 => E::Misc2 { base: 0x4EA1_8800, tied_arg0: false, mnem: "frintp", dst_arr: "4s", src_arr: "4s" },
+        I::NeonFrintpF64 => E::Misc2 { base: 0x4EE1_8800, tied_arg0: false, mnem: "frintp", dst_arr: "2d", src_arr: "2d" },
+        I::NeonFrintzF32 => E::Misc2 { base: 0x4EA1_9800, tied_arg0: false, mnem: "frintz", dst_arr: "4s", src_arr: "4s" },
+        I::NeonFrintzF64 => E::Misc2 { base: 0x4EE1_9800, tied_arg0: false, mnem: "frintz", dst_arr: "2d", src_arr: "2d" },
+
+        // --- Bitwise & bit-ops ---
+        I::NeonBic => E::Same3 { base: 0x4E60_1C00, tied_arg0: false, mnem: "bic", dst_arr: "16b", src_arr: "16b" },
+        I::NeonCntU8 => E::Misc2 { base: 0x4E20_5800, tied_arg0: false, mnem: "cnt", dst_arr: "16b", src_arr: "16b" },
+        I::NeonRev16U8 => E::Misc2 { base: 0x4E20_1800, tied_arg0: false, mnem: "rev16", dst_arr: "16b", src_arr: "16b" },
+        I::NeonRev32U8 => E::Misc2 { base: 0x6E20_0800, tied_arg0: false, mnem: "rev32", dst_arr: "16b", src_arr: "16b" },
+        I::NeonRev32U16 => E::Misc2 { base: 0x6E60_0800, tied_arg0: false, mnem: "rev32", dst_arr: "8h", src_arr: "8h" },
+        I::NeonRev64U8 => E::Misc2 { base: 0x4E20_0800, tied_arg0: false, mnem: "rev64", dst_arr: "16b", src_arr: "16b" },
+        I::NeonRev64U16 => E::Misc2 { base: 0x4E60_0800, tied_arg0: false, mnem: "rev64", dst_arr: "8h", src_arr: "8h" },
+        I::NeonRev64U32 => E::Misc2 { base: 0x4EA0_0800, tied_arg0: false, mnem: "rev64", dst_arr: "4s", src_arr: "4s" },
+
+        // --- Pairwise & across-lane horizontal reductions ---
+        I::NeonFaddpF32 => E::Same3 { base: 0x6E20_D400, tied_arg0: false, mnem: "faddp", dst_arr: "4s", src_arr: "4s" },
+        I::NeonFaddpF64 => E::Same3 { base: 0x6E60_D400, tied_arg0: false, mnem: "faddp", dst_arr: "2d", src_arr: "2d" },
+        I::NeonAddpU8 => E::Same3 { base: 0x4E20_BC00, tied_arg0: false, mnem: "addp", dst_arr: "16b", src_arr: "16b" },
+        I::NeonAddpU16 => E::Same3 { base: 0x4E60_BC00, tied_arg0: false, mnem: "addp", dst_arr: "8h", src_arr: "8h" },
+        I::NeonAddpU32 => E::Same3 { base: 0x4EA0_BC00, tied_arg0: false, mnem: "addp", dst_arr: "4s", src_arr: "4s" },
+        I::NeonAddpU64 => E::Same3 { base: 0x4EE0_BC00, tied_arg0: false, mnem: "addp", dst_arr: "2d", src_arr: "2d" },
+        I::NeonAddvU8 => E::AcrossGp { base: 0x4E31_B800, umov_q: false, umov_imm5: 1, mnem: "addv", dst_scalar: "b", src_arr: "16b" },
+        I::NeonAddvU16 => E::AcrossGp { base: 0x4E71_B800, umov_q: false, umov_imm5: 2, mnem: "addv", dst_scalar: "h", src_arr: "8h" },
+        I::NeonAddvU32 => E::AcrossGp { base: 0x4EB1_B800, umov_q: false, umov_imm5: 4, mnem: "addv", dst_scalar: "s", src_arr: "4s" },
+        I::NeonUaddlvU8 => E::AcrossGp { base: 0x6E30_3800, umov_q: false, umov_imm5: 2, mnem: "uaddlv", dst_scalar: "h", src_arr: "16b" },
+        I::NeonUaddlvU16 => E::AcrossGp { base: 0x6E70_3800, umov_q: false, umov_imm5: 4, mnem: "uaddlv", dst_scalar: "s", src_arr: "8h" },
+        I::NeonUaddlvU32 => E::AcrossGp { base: 0x6EB0_3800, umov_q: true, umov_imm5: 8, mnem: "uaddlv", dst_scalar: "d", src_arr: "4s" },
+        I::NeonUmaxvU8 => E::AcrossGp { base: 0x6E30_A800, umov_q: false, umov_imm5: 1, mnem: "umaxv", dst_scalar: "b", src_arr: "16b" },
+        I::NeonUmaxvU16 => E::AcrossGp { base: 0x6E70_A800, umov_q: false, umov_imm5: 2, mnem: "umaxv", dst_scalar: "h", src_arr: "8h" },
+        I::NeonUmaxvU32 => E::AcrossGp { base: 0x6EB0_A800, umov_q: false, umov_imm5: 4, mnem: "umaxv", dst_scalar: "s", src_arr: "4s" },
+        I::NeonUminvU8 => E::AcrossGp { base: 0x6E31_A800, umov_q: false, umov_imm5: 1, mnem: "uminv", dst_scalar: "b", src_arr: "16b" },
+        I::NeonUminvU16 => E::AcrossGp { base: 0x6E71_A800, umov_q: false, umov_imm5: 2, mnem: "uminv", dst_scalar: "h", src_arr: "8h" },
+        I::NeonUminvU32 => E::AcrossGp { base: 0x6EB1_A800, umov_q: false, umov_imm5: 4, mnem: "uminv", dst_scalar: "s", src_arr: "4s" },
+        I::NeonSmaxvI8 => E::AcrossGp { base: 0x4E30_A800, umov_q: false, umov_imm5: 1, mnem: "smaxv", dst_scalar: "b", src_arr: "16b" },
+        I::NeonSmaxvI16 => E::AcrossGp { base: 0x4E70_A800, umov_q: false, umov_imm5: 2, mnem: "smaxv", dst_scalar: "h", src_arr: "8h" },
+        I::NeonSmaxvI32 => E::AcrossGp { base: 0x4EB0_A800, umov_q: false, umov_imm5: 4, mnem: "smaxv", dst_scalar: "s", src_arr: "4s" },
+        I::NeonSminvI8 => E::AcrossGp { base: 0x4E31_A800, umov_q: false, umov_imm5: 1, mnem: "sminv", dst_scalar: "b", src_arr: "16b" },
+        I::NeonSminvI16 => E::AcrossGp { base: 0x4E71_A800, umov_q: false, umov_imm5: 2, mnem: "sminv", dst_scalar: "h", src_arr: "8h" },
+        I::NeonSminvI32 => E::AcrossGp { base: 0x4EB1_A800, umov_q: false, umov_imm5: 4, mnem: "sminv", dst_scalar: "s", src_arr: "4s" },
+        I::NeonFmaxnmvF32 => E::AcrossFp { base: 0x6E30_C800, mnem: "fmaxnmv", src_arr: "4s" },
+        I::NeonFminnmvF32 => E::AcrossFp { base: 0x6EB0_C800, mnem: "fminnmv", src_arr: "4s" },
+
+        // --- Permutes & shuffles ---
+        I::NeonTbxU8 => E::Same3 { base: 0x4E00_1000, tied_arg0: true, mnem: "tbx", dst_arr: "16b", src_arr: "16b" },
+        I::NeonZip1U8 => E::Same3 { base: 0x4E00_3800, tied_arg0: false, mnem: "zip1", dst_arr: "16b", src_arr: "16b" },
+        I::NeonZip1U16 => E::Same3 { base: 0x4E40_3800, tied_arg0: false, mnem: "zip1", dst_arr: "8h", src_arr: "8h" },
+        I::NeonZip1U32 | I::NeonZip1F32 => E::Same3 { base: 0x4E80_3800, tied_arg0: false, mnem: "zip1", dst_arr: "4s", src_arr: "4s" },
+        I::NeonZip1U64 | I::NeonZip1F64 => E::Same3 { base: 0x4EC0_3800, tied_arg0: false, mnem: "zip1", dst_arr: "2d", src_arr: "2d" },
+        I::NeonZip2U8 => E::Same3 { base: 0x4E00_7800, tied_arg0: false, mnem: "zip2", dst_arr: "16b", src_arr: "16b" },
+        I::NeonZip2U16 => E::Same3 { base: 0x4E40_7800, tied_arg0: false, mnem: "zip2", dst_arr: "8h", src_arr: "8h" },
+        I::NeonZip2U32 | I::NeonZip2F32 => E::Same3 { base: 0x4E80_7800, tied_arg0: false, mnem: "zip2", dst_arr: "4s", src_arr: "4s" },
+        I::NeonZip2U64 | I::NeonZip2F64 => E::Same3 { base: 0x4EC0_7800, tied_arg0: false, mnem: "zip2", dst_arr: "2d", src_arr: "2d" },
+        I::NeonUzp1U8 => E::Same3 { base: 0x4E00_1800, tied_arg0: false, mnem: "uzp1", dst_arr: "16b", src_arr: "16b" },
+        I::NeonUzp1U16 => E::Same3 { base: 0x4E40_1800, tied_arg0: false, mnem: "uzp1", dst_arr: "8h", src_arr: "8h" },
+        I::NeonUzp1U32 | I::NeonUzp1F32 => E::Same3 { base: 0x4E80_1800, tied_arg0: false, mnem: "uzp1", dst_arr: "4s", src_arr: "4s" },
+        I::NeonUzp1U64 | I::NeonUzp1F64 => E::Same3 { base: 0x4EC0_1800, tied_arg0: false, mnem: "uzp1", dst_arr: "2d", src_arr: "2d" },
+        I::NeonUzp2U8 => E::Same3 { base: 0x4E00_5800, tied_arg0: false, mnem: "uzp2", dst_arr: "16b", src_arr: "16b" },
+        I::NeonUzp2U16 => E::Same3 { base: 0x4E40_5800, tied_arg0: false, mnem: "uzp2", dst_arr: "8h", src_arr: "8h" },
+        I::NeonUzp2U32 | I::NeonUzp2F32 => E::Same3 { base: 0x4E80_5800, tied_arg0: false, mnem: "uzp2", dst_arr: "4s", src_arr: "4s" },
+        I::NeonUzp2U64 | I::NeonUzp2F64 => E::Same3 { base: 0x4EC0_5800, tied_arg0: false, mnem: "uzp2", dst_arr: "2d", src_arr: "2d" },
+        I::NeonTrn1U8 => E::Same3 { base: 0x4E00_2800, tied_arg0: false, mnem: "trn1", dst_arr: "16b", src_arr: "16b" },
+        I::NeonTrn1U16 => E::Same3 { base: 0x4E40_2800, tied_arg0: false, mnem: "trn1", dst_arr: "8h", src_arr: "8h" },
+        I::NeonTrn1U32 | I::NeonTrn1F32 => E::Same3 { base: 0x4E80_2800, tied_arg0: false, mnem: "trn1", dst_arr: "4s", src_arr: "4s" },
+        I::NeonTrn1U64 | I::NeonTrn1F64 => E::Same3 { base: 0x4EC0_2800, tied_arg0: false, mnem: "trn1", dst_arr: "2d", src_arr: "2d" },
+        I::NeonTrn2U8 => E::Same3 { base: 0x4E00_6800, tied_arg0: false, mnem: "trn2", dst_arr: "16b", src_arr: "16b" },
+        I::NeonTrn2U16 => E::Same3 { base: 0x4E40_6800, tied_arg0: false, mnem: "trn2", dst_arr: "8h", src_arr: "8h" },
+        I::NeonTrn2U32 | I::NeonTrn2F32 => E::Same3 { base: 0x4E80_6800, tied_arg0: false, mnem: "trn2", dst_arr: "4s", src_arr: "4s" },
+        I::NeonTrn2U64 | I::NeonTrn2F64 => E::Same3 { base: 0x4EC0_6800, tied_arg0: false, mnem: "trn2", dst_arr: "2d", src_arr: "2d" },
+
+        _ => E::Custom,
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn emit_arm64_asm_op(
+    func: &IrFunc,
+    locs: &[Loc],
+    frame: &FramePlan,
+    const_ints: &[Option<i64>],
+    op: crate::asm_verify::AsmIntrinsic,
+    args_start: u32,
+    argc: u8,
+    imm: u8,
+    dst_loc: Loc,
+    buf: &mut CodeBuf,
+) {
+    use crate::asm_verify::AsmIntrinsic as I;
+    let loc_of = |v: ValueId| locs[v.0 as usize];
+    let s = args_start as usize;
+    let args = &func.args[s..s + (argc as usize)];
+
+    match arm64_enc(op) {
+        Arm64EncKind::Same3 {
+            base,
+            tied_arg0,
+            mnem,
+            dst_arr,
+            src_arr,
+        } => {
+            if tied_arg0 {
+                let mut fa = load_v128_reg(loc_of(args[1]), FS0, frame, buf);
+                let mut fb = load_v128_reg(loc_of(args[2]), FS1, frame, buf);
+                let fd = dst_fp_reg(dst_loc, FS0);
+                let mut e = Arm64Enc::new(buf);
+                if fd == fa && fa != FS0 {
+                    e.mov_v128(FS0, fa);
+                    fa = FS0;
+                }
+                if fd == fb && fb != FS1 {
+                    e.mov_v128(FS1, fb);
+                    fb = FS1;
+                }
+                let facc = load_v128_reg(loc_of(args[0]), fd, frame, e.buf);
+                if fd != facc {
+                    e.mov_v128(fd, facc);
+                }
+                e.emit(base | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                asm!(
+                    e,
+                    "{} {}.{}, {}.{}, {}.{}",
+                    mnem,
+                    fd.v(),
+                    dst_arr,
+                    fa.v(),
+                    src_arr,
+                    fb.v(),
+                    src_arr
+                );
+                store_if_spilled_v128(dst_loc, fd, frame, buf);
+            } else {
+                let fa = load_v128_reg(loc_of(args[0]), FS0, frame, buf);
+                let fb = load_v128_reg(loc_of(args[1]), FS1, frame, buf);
+                let fd = dst_fp_reg(dst_loc, FS0);
+                let mut e = Arm64Enc::new(buf);
+                e.emit(base | (fb.enc() << 16) | (fa.enc() << 5) | fd.enc());
+                asm!(
+                    e,
+                    "{} {}.{}, {}.{}, {}.{}",
+                    mnem,
+                    fd.v(),
+                    dst_arr,
+                    fa.v(),
+                    src_arr,
+                    fb.v(),
+                    src_arr
+                );
+                store_if_spilled_v128(dst_loc, fd, frame, buf);
+            }
+        }
+        Arm64EncKind::Misc2 {
+            base,
+            tied_arg0,
+            mnem,
+            dst_arr,
+            src_arr,
+        } => {
+            if tied_arg0 {
+                let mut fsrc = load_v128_reg(loc_of(args[1]), FS0, frame, buf);
+                let flo = load_v128_reg(loc_of(args[0]), FS1, frame, buf);
+                let fd = dst_fp_reg(dst_loc, FS0);
+                let mut e = Arm64Enc::new(buf);
+                if fd == fsrc && fsrc != FS0 {
+                    e.mov_v128(FS0, fsrc);
+                    fsrc = FS0;
+                }
+                if fd != flo {
+                    e.mov_v128(fd, flo);
+                }
+                e.emit(base | (fsrc.enc() << 5) | fd.enc());
+                asm!(e, "{} {}.{}, {}.{}", mnem, fd.v(), dst_arr, fsrc.v(), src_arr);
+                store_if_spilled_v128(dst_loc, fd, frame, buf);
+            } else {
+                let fa = load_v128_reg(loc_of(args[0]), FS0, frame, buf);
+                let fd = dst_fp_reg(dst_loc, FS0);
+                let mut e = Arm64Enc::new(buf);
+                e.emit(base | (fa.enc() << 5) | fd.enc());
+                asm!(e, "{} {}.{}, {}.{}", mnem, fd.v(), dst_arr, fa.v(), src_arr);
+                store_if_spilled_v128(dst_loc, fd, frame, buf);
+            }
+        }
+        Arm64EncKind::ShiftNarrow {
+            base,
+            tied_arg0,
+            dst_bits,
+            mnem,
+            dst_arr,
+            src_arr,
+        } => {
+            let imm7 = ((dst_bits as u32) * 2).saturating_sub(imm as u32) & 0x7F;
+            if tied_arg0 {
+                let mut fsrc = load_v128_reg(loc_of(args[1]), FS0, frame, buf);
+                let flo = load_v128_reg(loc_of(args[0]), FS1, frame, buf);
+                let fd = dst_fp_reg(dst_loc, FS0);
+                let mut e = Arm64Enc::new(buf);
+                if fd == fsrc && fsrc != FS0 {
+                    e.mov_v128(FS0, fsrc);
+                    fsrc = FS0;
+                }
+                if fd != flo {
+                    e.mov_v128(fd, flo);
+                }
+                e.emit(base | (imm7 << 16) | (fsrc.enc() << 5) | fd.enc());
+                asm!(e, "{} {}.{}, {}.{}, #{}", mnem, fd.v(), dst_arr, fsrc.v(), src_arr, imm);
+                store_if_spilled_v128(dst_loc, fd, frame, buf);
+            } else {
+                let fsrc = load_v128_reg(loc_of(args[0]), FS0, frame, buf);
+                let fd = dst_fp_reg(dst_loc, FS0);
+                let mut e = Arm64Enc::new(buf);
+                e.emit(base | (imm7 << 16) | (fsrc.enc() << 5) | fd.enc());
+                asm!(e, "{} {}.{}, {}.{}, #{}", mnem, fd.v(), dst_arr, fsrc.v(), src_arr, imm);
+                store_if_spilled_v128(dst_loc, fd, frame, buf);
+            }
+        }
+        Arm64EncKind::AcrossGp {
+            base,
+            umov_q,
+            umov_imm5,
+            mnem,
+            dst_scalar,
+            src_arr,
+        } => {
+            let fa = load_v128_reg(loc_of(args[0]), FS0, frame, buf);
+            let rd = dst_gp_reg(dst_loc, S0);
+            let mut e = Arm64Enc::new(buf);
+            e.emit(base | (fa.enc() << 5) | FS0.enc());
+            asm!(e, "{} {}{}, {}.{}", mnem, dst_scalar, FS0.0, fa.v(), src_arr);
+            e.umov_gp(umov_q, umov_imm5, rd, FS0);
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Arm64EncKind::AcrossFp {
+            base,
+            mnem,
+            src_arr,
+        } => {
+            let fa = load_v128_reg(loc_of(args[0]), FS0, frame, buf);
+            let fd = dst_fp_reg(dst_loc, FS0);
+            let mut e = Arm64Enc::new(buf);
+            e.emit(base | (fa.enc() << 5) | fd.enc());
+            asm!(e, "{} s{}, {}.{}", mnem, fd.0, fa.v(), src_arr);
+            store_if_spilled_fp(dst_loc, fd, false, frame, buf);
+        }
+        Arm64EncKind::Custom => match op {
+            I::NeonExt => {
+                let fa = load_v128_reg(loc_of(args[0]), FS0, frame, buf);
+                let fb = load_v128_reg(loc_of(args[1]), FS1, frame, buf);
+                let fd = dst_fp_reg(dst_loc, FS0);
+                Arm64Enc::new(buf).ext_16b(fd, fa, fb, imm as u32);
+                store_if_spilled_v128(dst_loc, fd, frame, buf);
+            }
+            I::Arm64RbitU32 | I::Arm64RbitU64 => {
+                let is_64 = matches!(op, I::Arm64RbitU64);
+                let ra = load_gp_reg(loc_of(args[0]), S0, is_64, frame, buf);
+                let rd = dst_gp_reg(dst_loc, S0);
+                Arm64Enc::new(buf).rbit(is_64, rd, ra);
+                store_if_spilled_gp(dst_loc, rd, frame, buf);
+            }
+            I::Arm64RevU32 | I::Arm64RevU64 => {
+                let is_64 = matches!(op, I::Arm64RevU64);
+                let ra = load_gp_reg(loc_of(args[0]), S0, is_64, frame, buf);
+                let rd = dst_gp_reg(dst_loc, S0);
+                let mut e = Arm64Enc::new(buf);
+                let base = if is_64 { 0xDAC0_0C00u32 } else { 0x5AC0_0800u32 };
+                e.emit(base | (ra.enc() << 5) | rd.enc());
+                asm!(e, "rev {}, {}", rd.name(is_64), ra.name(is_64));
+                store_if_spilled_gp(dst_loc, rd, frame, buf);
+            }
+            I::Arm64PrfmPldl1Keep | I::Arm64PrfmPldl1Strm => {
+                let prfop = if matches!(op, I::Arm64PrfmPldl1Strm) { 1u32 } else { 0u32 };
+                let prf_name = if prfop == 1 { "pldl1strm" } else { "pldl1keep" };
+                let rp = load_gp_reg(loc_of(args[0]), S0, true, frame, buf);
+                let off_const = const_ints.get(args[1].0 as usize).copied().flatten();
+                let mut e = Arm64Enc::new(buf);
+                if let Some(off) = off_const
+                    && off >= 0
+                    && off % 8 == 0
+                    && (off / 8) < 4096
+                {
+                    let imm12 = (off / 8) as u32;
+                    e.emit(0xF980_0000 | (imm12 << 10) | (rp.enc() << 5) | prfop);
+                    asm!(e, "prfm {}, [{}, #{}]", prf_name, rp.name(true), off);
+                } else {
+                    let roff = load_gp_reg(loc_of(args[1]), S1, true, frame, e.buf);
+                    e.emit(0xF8A0_6800 | (roff.enc() << 16) | (rp.enc() << 5) | prfop);
+                    asm!(e, "prfm {}, [{}, {}]", prf_name, rp.name(true), roff.name(true));
+                }
+            }
+            _ => {
+                Arm64Enc::new(buf).brk(3);
+            }
+        },
+    }
 }
 
 #[cfg(test)]

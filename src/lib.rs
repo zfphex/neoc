@@ -7,6 +7,7 @@
 #![deny(unsafe_code)]
 
 pub mod aarch64;
+pub mod asm_interp;
 pub mod asm_verify;
 pub mod ast;
 pub mod config;
