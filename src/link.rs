@@ -4045,7 +4045,6 @@ pub fn link_macho_static(
         .imports
         .iter()
         .any(|i| i.name.starts_with("neolang_gpu_"));
-    let needs_objc = !prog.objc_selref_patches.is_empty() || !prog.objc_classref_patches.is_empty();
 
     let cc_bin = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let run_cc = |extra_sysroot: Option<&str>| -> Result<std::process::Output, String> {
@@ -4061,12 +4060,11 @@ pub fn link_macho_static(
         }
 
         // Forward all `@link(...)` frameworks and dylibs declared by the program.
+        // `libneort.a` always embeds `neort::core`'s Objective-C runtime helpers on macOS.
         let mut seen_fw: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
         let mut seen_lib: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
-        if needs_objc || needs_window || needs_gpu {
-            seen_lib.insert("objc".to_string());
-            cmd.arg("-lobjc");
-        }
+        seen_lib.insert("objc".to_string());
+        cmd.arg("-lobjc");
         for (target, weak) in &prog.link_libs {
             if let Some(fw) = target.strip_suffix(".framework") {
                 if seen_fw.insert(fw.to_string()) {

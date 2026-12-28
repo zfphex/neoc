@@ -1261,11 +1261,11 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         {
-            // Hardware PMU counters (`ri_instructions` / `ri_cycles`) are 0 inside macOS VMs (e.g. GitHub Actions).
-            assert!(snap.ins_per_frame >= 0.0, "expected valid instructions/frame on macOS");
-            assert!(snap.cyc_per_frame >= 0.0, "expected valid cycles/frame on macOS");
-            assert!(snap.power_mw >= 0.0, "expected valid power_mw on macOS");
-            assert!(snap.gpu_pct >= 0.0, "expected valid gpu_pct on macOS");
+            // Hardware PMU/GPU/energy counters may be unavailable (0.0 or -1.0) inside macOS VMs (e.g. GitHub Actions).
+            assert!(snap.ins_per_frame.is_finite() && snap.ins_per_frame >= 0.0, "expected valid instructions/frame on macOS");
+            assert!(snap.cyc_per_frame.is_finite() && snap.cyc_per_frame >= 0.0, "expected valid cycles/frame on macOS");
+            assert!(snap.power_mw == -1.0 || (snap.power_mw.is_finite() && snap.power_mw >= 0.0), "expected valid power_mw on macOS");
+            assert!(snap.gpu_pct == -1.0 || (snap.gpu_pct.is_finite() && snap.gpu_pct >= 0.0), "expected valid gpu_pct on macOS");
             assert!(snap.mem_mb > 0.0, "expected non-zero mem_mb on macOS");
         }
 
