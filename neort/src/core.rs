@@ -2090,6 +2090,7 @@ pub extern "C" fn rt_try_fault(
 
 #[cfg(target_vendor = "apple")]
 mod objc_ffi {
+    #[link(name = "objc")]
     unsafe extern "C" {
         pub fn objc_release(obj: *mut u8);
         pub fn sel_registerName(name: *const i8) -> *mut u8;

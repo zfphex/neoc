@@ -3121,12 +3121,12 @@ pub fn run_abi_verify(index: &ProgramIndex, include_dirs: &[String]) -> Result<u
         for &(exe, is_msvc) in candidates {
             let mut cmd = std::process::Command::new(exe);
             if is_msvc {
-                cmd.args(["/nologo", "/std:c++20", "/Zs", "/TP"]);
+                cmd.args(["/nologo", "/std:c++20", "/Zs", "/TP", "/D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]);
                 for dir in include_dirs {
                     cmd.arg(format!("/I{dir}"));
                 }
             } else {
-                cmd.args(["-x", "c++", "-std=c++20", "-fsyntax-only"]);
+                cmd.args(["-x", "c++", "-std=c++20", "-fsyntax-only", "-D_ALLOW_COMPILER_AND_STL_VERSION_MISMATCH"]);
                 for dir in include_dirs {
                     cmd.arg(format!("-I{dir}"));
                 }
