@@ -565,7 +565,7 @@ struct Anim:
 
 @drop(ui_destroy)
 struct Ui:
-    window: Window
+    window: Option[Window]
     cache: RenderCache
     rects: Table[RectCmd]
     grads: Vec[GradCmd]
@@ -679,7 +679,7 @@ fn ui_destroy(mut ui: Ui):
     ui.owns_font = false
     ui.font_renderer = font_renderer_empty()
 
-fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
+fn _ui_init(own win: Option[Window], win_w: i32, win_h: i32) -> Ui:
     frames: [Frame, 32] = splat(Frame(..default))
     tw_keys: [u64, 256] = splat(0)
     tw_lens: [i32, 256] = splat(0)
@@ -721,9 +721,12 @@ fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
         font_renderer: font_renderer_empty(),
         ..default
     )
-    if ui.window.handle != (0 as Ptr[u8]):
+    if ui.window is Some(_):
         begin_frame_from_window(ui)
     return ui
+
+fn Ui.from_window(own win: Window, win_w: i32, win_h: i32) -> Ui:
+    return _ui_init(Some(win), win_w, win_h)
 
 @requires(offthread)
 fn Ui.create(title: str, width: i32, height: i32) -> Ui:
@@ -731,7 +734,7 @@ fn Ui.create(title: str, width: i32, height: i32) -> Ui:
     return Ui.from_window(win, width, height)
 
 fn Ui.headless(win_w: i32, win_h: i32) -> Ui:
-    return Ui.from_window(Window(handle: 0 as Ptr[u8]), win_w, win_h)
+    return _ui_init(None, win_w, win_h)
 
 fn Ui.set_font(mut ui: Ui, f: Font):
     ui.font_attempted = true
@@ -916,7 +919,7 @@ fn Ui.begin_raw(
     ui.cmd_down = false
     ui.scroll_dy = s_dy
     ui.scroll_events.clear()
-    if ui.window.handle == (0 as Ptr[u8]) && s_dy != 0:
+    if ui.window is None && s_dy != 0:
         ui.scroll_events.push(
             ScrollEvent(
                 delta_x: 0.0,
@@ -948,10 +951,14 @@ fn Ui.begin_raw(
             ui.has_drag_start = false
 
 fn begin_frame_from_window(mut ui: Ui):
+    if ui.window is None:
+        return
     now = clock_seconds()
     dt = (now - ui.last_time) as f32
     ui.last_time = now
-    fi = ui.window.poll_frame()
+    mut fi = FrameInput(..default)
+    if ui.window is Some(w):
+        fi = w.poll_frame()
     ui.win_fb_w = fi.scaled_w
     ui.win_fb_h = fi.scaled_h
     ui.win_scale = max(1, fi.scale)
@@ -972,20 +979,24 @@ fn begin_frame_from_window(mut ui: Ui):
     ui.right_pressed = (fi.mouse_pressed & 2) != 0
     ui.middle_down = (fi.mouse_down & 4) != 0
     ui.middle_pressed = (fi.mouse_pressed & 4) != 0
-    ui.shift_down = ui.window.is_key_down(KeyCode.Shift)
-    ui.ctrl_down = ui.window.is_key_down(KeyCode.Control)
-    ui.alt_down = ui.window.is_key_down(KeyCode.Alt)
-    ui.cmd_down = ui.window.is_key_down(KeyCode.Logo)
-    evs = ui.window.scroll_events()
-    ev_len = evs.len() as i32
-    loop i in 0..ev_len:
-        ui.scroll_events.push(evs[i])
+    mut ev_len: i32 = 0
+    mut key_activity = false
+    if ui.window is Some(w):
+        ui.shift_down = w.is_key_down(KeyCode.Shift)
+        ui.ctrl_down = w.is_key_down(KeyCode.Control)
+        ui.alt_down = w.is_key_down(KeyCode.Alt)
+        ui.cmd_down = w.is_key_down(KeyCode.Logo)
+        evs = w.scroll_events()
+        ev_len = evs.len() as i32
+        loop i in 0..ev_len:
+            ui.scroll_events.push(evs[i])
+        key_activity = w.pressed_keys().len() > 0 || w.typed_chars().len() > 0
     other_btn = (fi.mouse_down >> 1) != 0 || (fi.mouse_pressed >> 1) != 0 || fi.mouse_down != ui.prev_mouse_buttons
     ui.prev_mouse_buttons = fi.mouse_down
     if ev_len > 0 || other_btn:
         ui.input_dirty = true
         ui.prev_had_action = true
-    if ui.window.pressed_keys().len() > 0 || ui.window.typed_chars().len() > 0:
+    if key_activity:
         ui.input_dirty = true
     cur_drop_hover = (fi.drop_flags & 1) != 0
     cur_has_drop = (fi.drop_flags & 2) != 0
@@ -1008,7 +1019,7 @@ fn begin_frame_from_window(mut ui: Ui):
 
 @inline
 fn ensure_frame(mut ui: Ui):
-    if !ui.frame_begun && ui.window.handle != (0 as Ptr[u8]):
+    if !ui.frame_begun && ui.window is Some(_):
         begin_frame_from_window(ui)
 
 # ------------------------------------------------------------------------------
@@ -1364,15 +1375,13 @@ fn Ui.image_free(mut ui: Ui, img_id: i32):
         return
     iu = img_id as u64
     mut freed = false
-    with mut ui.images.as_mut_slice() as imgs:
-        if imgs[iu].alive:
-            imgs[iu].alive = false
-            imgs[iu].w = 0
-            imgs[iu].h = 0
-            imgs[iu].gen = imgs[iu].gen +% (1 as u32)
-            if imgs[iu].gen == 0:
-                imgs[iu].gen = 1
-            imgs[iu].pixels = Vec[u32]()
+    with mut ui.images[iu] as img:
+        if img.alive:
+            img.alive = false
+            img.w = 0
+            img.h = 0
+            img.gen = max(img.gen +% 1, 1)
+            img.pixels = Vec[u32]()
             freed = true
     if freed:
         ui.image_free_list.push(img_id)
@@ -1381,26 +1390,23 @@ fn Ui.image_pixels(mut ui: Ui, img_id: i32, pw: i32, ph: i32) -> mut [u32] from 
     set:
         clear: bool = false
     if img_id < 0 || (img_id as u64) >= ui.images.len() || pw <= 0 || ph <= 0:
-        unsafe:
-            return slice_from_raw_parts_mut(0 as Ptr[u32], 0)
+        return []
     need = (pw as u64) * (ph as u64)
     iu = img_id as u64
-    mut ptr: Ptr[u32] = 0 as Ptr[u32]
-    with mut ui.images.as_mut_slice() as imgs:
-        if !imgs[iu].alive:
-            unsafe:
-                return slice_from_raw_parts_mut(0 as Ptr[u32], 0)
-        if imgs[iu].pixels.len() < need:
-            imgs[iu].pixels.resize(need, 0)
-        imgs[iu].w = pw
-        imgs[iu].h = ph
-        imgs[iu].gen = imgs[iu].gen +% (1 as u32)
-        if imgs[iu].gen == 0:
-            imgs[iu].gen = 1
+    mut ptr: Option[mut Ptr[u32]] = None
+    with mut ui.images[iu] as img:
+        if !img.alive:
+            return []
+        if img.pixels.len() < need:
+            img.pixels.resize(need, 0)
+        img.w = pw
+        img.h = ph
+        img.gen = max(img.gen +% 1, 1)
         unsafe:
-            ptr = imgs[iu].pixels.as_ptr()
+            ptr = Some(img.pixels.as_mut_ptr())
+    p = ptr or return []
     unsafe:
-        mut out = slice_from_raw_parts_mut(ptr, need)
+        mut out = slice_from_raw_parts_mut(p, need)
         if clear:
             fill_span_u32(out, 0)
         return out
@@ -1666,16 +1672,37 @@ fn rect_state_inner(mut ui: Ui, b: Rect, inner: Rect) -> State:
     return rect_state_at(ui, b, inner, current_clip(ui), current_depth(ui))
 
 @inline
+fn Ui.is_open(ui: Ui) -> bool:
+    if ui.window is Some(w):
+        return w.is_open()
+    return false
+
+fn Ui.close(ui: Ui):
+    if ui.window is Some(w):
+        w.close()
+
+fn Ui.pressed_keys(ui: Ui) -> [KeyCode] from ui:
+    if ui.window is Some(w):
+        return w.pressed_keys()
+    return []
+
+@inline
 fn Ui.is_key_down(ui: Ui, key: KeyCode) -> bool:
-    return ui.window.is_key_down(key)
+    if ui.window is Some(w):
+        return w.is_key_down(key)
+    return false
 
 @inline
 fn Ui.is_key_pressed(ui: Ui, key: KeyCode) -> bool:
-    return ui.window.is_key_pressed(key)
+    if ui.window is Some(w):
+        return w.is_key_pressed(key)
+    return false
 
 @inline
 fn Ui.is_key_repeated(ui: Ui, key: KeyCode) -> bool:
-    return ui.window.is_key_repeated(key)
+    if ui.window is Some(w):
+        return w.is_key_repeated(key)
+    return false
 
 @inline
 fn Ui.wants_keyboard(ui: Ui) -> bool:
@@ -1717,16 +1744,14 @@ fn Ui.file_dropped_in(ui: Ui, r: Rect) -> bool:
     return ui.has_drop && point_in_clipped(ui, ui.drop_x, ui.drop_y, r)
 
 fn Ui.hovered_files(ui: Ui) -> [str] from ui:
-    if ui.window.handle == (0 as Ptr[u8]):
-        unsafe:
-            return slice_from_raw_parts(0 as Ptr[str], 0)
-    return ui.window.hovered_files()
+    if ui.window is Some(w):
+        return w.hovered_files()
+    return []
 
 fn Ui.dropped_files(ui: Ui) -> [str] from ui:
-    if ui.window.handle == (0 as Ptr[u8]):
-        unsafe:
-            return slice_from_raw_parts(0 as Ptr[str], 0)
-    return ui.window.dropped_files()
+    if ui.window is Some(w):
+        return w.dropped_files()
+    return []
 
 fn Ui.drag_percentage_x(ui: Ui, r: Rect) -> Option[f32]:
     if !ui.dragged(r) || r.w <= 0:
@@ -3140,9 +3165,9 @@ fn Ui.text_input(
         if ui.ti_anchor > buf.len():
             ui.ti_anchor = buf.len()
 
-        if ui.window.handle != (0 as Ptr[u8]):
-            ctrl = ui.window.is_key_down(KeyCode.Control) || ui.window.is_key_down(KeyCode.Logo)
-            shift = ui.window.is_key_down(KeyCode.Shift)
+        if ui.window is Some(win):
+            ctrl = win.is_key_down(KeyCode.Control) || win.is_key_down(KeyCode.Logo)
+            shift = win.is_key_down(KeyCode.Shift)
 
             # Compute current scroll for accurate mouse hit-testing
             mut pre_cx: f32 = 0.0
@@ -3187,18 +3212,18 @@ fn Ui.text_input(
                 ui.ti_dragging = false
 
             # Keyboard shortcuts: Ctrl+A/C/X/V, navigation, word jump, Backspace/Delete
-            if ctrl && ui.window.is_key_pressed(KeyCode.A):
+            if ctrl && win.is_key_pressed(KeyCode.A):
                 ui.ti_anchor = 0
                 ui.ti_caret = buf.len()
 
-            if ctrl && ui.window.is_key_pressed(KeyCode.C):
+            if ctrl && win.is_key_pressed(KeyCode.C):
                 s_lo = min(ui.ti_caret, ui.ti_anchor)
                 s_hi = max(ui.ti_caret, ui.ti_anchor)
                 if s_hi > s_lo:
                     with buf.as_str() as bsc:
                         _ = clipboard_set(bsc[s_lo..s_hi])
 
-            if ctrl && ui.window.is_key_pressed(KeyCode.X):
+            if ctrl && win.is_key_pressed(KeyCode.X):
                 s_lo = min(ui.ti_caret, ui.ti_anchor)
                 s_hi = max(ui.ti_caret, ui.ti_anchor)
                 if s_hi > s_lo:
@@ -3209,7 +3234,7 @@ fn Ui.text_input(
                     ui.ti_anchor = s_lo
                     changed = true
 
-            if ctrl && ui.window.is_key_pressed(KeyCode.V):
+            if ctrl && win.is_key_pressed(KeyCode.V):
                 clip = clipboard_get()
                 if clip.len() > 0:
                     mut clean = String.with_capacity(clip.len())
@@ -3228,7 +3253,7 @@ fn Ui.text_input(
                         ui.ti_anchor = new_pos
                         changed = true
 
-            if ui.window.is_key_repeated(KeyCode.Left):
+            if win.is_key_repeated(KeyCode.Left):
                 if !shift && ui.ti_caret != ui.ti_anchor:
                     ui.ti_caret = min(ui.ti_caret, ui.ti_anchor)
                     ui.ti_anchor = ui.ti_caret
@@ -3238,7 +3263,7 @@ fn Ui.text_input(
                     if !shift:
                         ui.ti_anchor = ui.ti_caret
 
-            if ui.window.is_key_repeated(KeyCode.Right):
+            if win.is_key_repeated(KeyCode.Right):
                 if !shift && ui.ti_caret != ui.ti_anchor:
                     ui.ti_caret = max(ui.ti_caret, ui.ti_anchor)
                     ui.ti_anchor = ui.ti_caret
@@ -3248,17 +3273,17 @@ fn Ui.text_input(
                     if !shift:
                         ui.ti_anchor = ui.ti_caret
 
-            if ui.window.is_key_pressed(KeyCode.Home):
+            if win.is_key_pressed(KeyCode.Home):
                 ui.ti_caret = 0
                 if !shift:
                     ui.ti_anchor = 0
 
-            if ui.window.is_key_pressed(KeyCode.End):
+            if win.is_key_pressed(KeyCode.End):
                 ui.ti_caret = buf.len()
                 if !shift:
                     ui.ti_anchor = buf.len()
 
-            if ui.window.is_key_repeated(KeyCode.Backspace):
+            if win.is_key_repeated(KeyCode.Backspace):
                 mut d_lo = min(ui.ti_caret, ui.ti_anchor)
                 mut d_hi = max(ui.ti_caret, ui.ti_anchor)
                 if d_lo == d_hi && ui.ti_caret > 0:
@@ -3271,7 +3296,7 @@ fn Ui.text_input(
                     ui.ti_anchor = d_lo
                     changed = true
 
-            if ui.window.is_key_repeated(KeyCode.Delete):
+            if win.is_key_repeated(KeyCode.Delete):
                 mut d_lo = min(ui.ti_caret, ui.ti_anchor)
                 mut d_hi = max(ui.ti_caret, ui.ti_anchor)
                 if d_lo == d_hi && ui.ti_caret < buf.len():
@@ -3286,7 +3311,7 @@ fn Ui.text_input(
 
             # Typed characters (ignore control codes and Ctrl-modified shortcuts)
             if !ctrl:
-                chars = ui.window.typed_chars()
+                chars = win.typed_chars()
                 clen = chars.len() as i32
                 loop ci in 0..clen:
                     cp = chars[ci as u64]
@@ -3300,11 +3325,11 @@ fn Ui.text_input(
                         ui.ti_anchor = new_pos
                         changed = true
 
-            if ui.window.is_key_pressed(KeyCode.Enter):
+            if win.is_key_pressed(KeyCode.Enter):
                 submitted = true
                 ui.ti_focus_key = 0
                 ui.ti_dragging = false
-            if ui.window.is_key_pressed(KeyCode.Escape):
+            if win.is_key_pressed(KeyCode.Escape):
                 is_focused = false
                 cancelled = true
                 ui.ti_focus_key = 0
@@ -3460,22 +3485,36 @@ fn Ui.render_to_buffer(
     return dirty_count
 
 fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
-    fb_w = select(ui.win_fb_w > 0, ui.win_fb_w, ui.window.scaled_width())
-    fb_h = select(ui.win_fb_h > 0, ui.win_fb_h, ui.window.scaled_height())
+    if ui.window is None:
+        ui.cache.force_full = true
+        return false
+    mut fb_w = ui.win_fb_w
+    mut fb_h = ui.win_fb_h
+    if ui.window is Some(w):
+        if fb_w <= 0:
+            fb_w = w.scaled_width()
+        if fb_h <= 0:
+            fb_h = w.scaled_height()
     if fb_w <= 0 || fb_h <= 0:
         ui.cache.force_full = true
         return false
     win_scale = max(1, ui.win_scale)
     mut dirty_count = 0
-    with ui.window.framebuffer_slice() as fb:
-        mut fb_s = fb
-        if (fb_s.len() as i64) < (fb_w as i64) * (fb_h as i64):
+    if ui.window is Some(w):
+        fb_ptr = w.framebuffer() or:
             ui.cache.force_full = true
             return false
-        dirty_count = ui.render_to_buffer(fb_s, fb_w, fb_h, win_scale, bg_color)
-    if dirty_count > 0 && ui.cache.damage_rects.len() > 0:
-        ui.window.present_rects(ui.cache.damage_rects)
-        return true
+        sw = w.scaled_width()
+        sh = w.scaled_height()
+        if (sw as i64) * (sh as i64) < (fb_w as i64) * (fb_h as i64):
+            ui.cache.force_full = true
+            return false
+        unsafe:
+            mut fb_s = slice_from_raw_parts_mut(fb_ptr as mut Ptr[u32], (sw as u64) * (sh as u64))
+            dirty_count = ui.render_to_buffer(fb_s, fb_w, fb_h, win_scale, bg_color)
+        if dirty_count > 0 && ui.cache.damage_rects.len() > 0:
+            w.present_rects(ui.cache.damage_rects)
+            return true
     return false
 
 fn Ui.input_changed(ui: Ui) -> bool:
@@ -3515,15 +3554,19 @@ fn write_argb_png(path: str, pixels: [u32], width: i32, height: i32) -> bool:
 # Dumps the current UI frame to a PNG file. Works for both live windows and `Ui.headless(...)`.
 fn Ui.dump_png(mut ui: Ui, path: str) -> bool:
     set bg: u32 = 0xFF000000
-    if ui.window.handle != (0 as Ptr[u8]) && !ui.frame_begun:
-        fb_w = select(ui.win_fb_w > 0, ui.win_fb_w, ui.window.scaled_width())
-        fb_h = select(ui.win_fb_h > 0, ui.win_fb_h, ui.window.scaled_height())
+    if !ui.frame_begun && ui.window is Some(w):
+        fb_w = select(ui.win_fb_w > 0, ui.win_fb_w, w.scaled_width())
+        fb_h = select(ui.win_fb_h > 0, ui.win_fb_h, w.scaled_height())
         if fb_w <= 0 || fb_h <= 0:
             return false
-        mut ok = false
-        with ui.window.framebuffer_slice() as fb:
-            ok = write_argb_png(path, fb, fb_w, fb_h)
-        return ok
+        fb_ptr = w.framebuffer() or return false
+        sw = w.scaled_width()
+        sh = w.scaled_height()
+        if sw <= 0 || sh <= 0:
+            return false
+        unsafe:
+            fb = slice_from_raw_parts(fb_ptr, (sw as u64) * (sh as u64))
+            return write_argb_png(path, fb, fb_w, fb_h)
     ensure_frame(ui)
     win_scale = max(1, ui.win_scale)
     fb_w = select(ui.win_fb_w > 0, ui.win_fb_w, ui.win_w * win_scale)
@@ -3538,24 +3581,30 @@ fn Ui.dump_png(mut ui: Ui, path: str) -> bool:
     ui.frame_begun = false
     return write_argb_png(path, buf[..], fb_w, fb_h)
 
-fn Ui.waker(ui: Ui) -> WindowWaker:
-    return ui.window.waker()
+fn Ui.waker(ui: Ui) -> Option[WindowWaker]:
+    if ui.window is Some(w):
+        return Some(w.waker())
+    return None
 
 fn Ui.wait(mut ui: Ui):
     set:
         vsync: bool = false
         timeout_ms: i32 = -1
-    if ui.window.handle == (0 as Ptr[u8]) || !ui.window.is_open():
+    mut open = false
+    if ui.window is Some(w):
+        open = w.is_open()
+    if !open:
         return
     if ui.frame_begun:
         ui.skip_frame()
     if vsync:
         ui.animating = true
-    if (ui.animating || (ui.consec_renders >= 2 && timeout_ms < 0)) && ui.vsync:
-        ui.window.wait_for_vsync()
-    else if !ui.prev_had_action:
-        if timeout_ms >= 0:
-            ui.window.wait_for_event_timeout(timeout_ms)
-        else:
-            ui.window.wait_for_event()
+    if ui.window is Some(w):
+        if (ui.animating || (ui.consec_renders >= 2 && timeout_ms < 0)) && ui.vsync:
+            w.wait_for_vsync()
+        else if !ui.prev_had_action:
+            if timeout_ms >= 0:
+                w.wait_for_event_timeout(timeout_ms)
+            else:
+                w.wait_for_event()
     begin_frame_from_window(ui)

@@ -105,13 +105,20 @@ SpawnExpr :
   `@shared` structs, and `parallel:` scopes across both `sandbox` and `native` profiles.
   All operations work through an immutable borrow with explicit memory orderings
   (`Ordering.Relaxed`, `Ordering.Acquire`, `Ordering.Release`, `Ordering.AcqRel`,
-  `Ordering.SeqCst`):
+  `Ordering.SeqCst`); compile-time constant orderings lower directly to inline hardware
+  atomic instructions (`ldr`/`ldar`/`str`/`stlr`/`ldadd`/`ldset`/`ldclr`/`swp`/`dmb` on
+  AArch64 LSE; `mov`/`xchg`/`lock xadd`/`lock or`/`lock and`/`mfence` on x86-64):
   - `load(ord)`, `store(val, ord)`, `swap(val, ord)`, and
     `compare_exchange(expected, new, succ, fail) -> bool`.
-  - Numeric `Atomic[T]` additionally supports `fetch_add(delta, ord)` and `fetch_sub(delta, ord)`
-    (via lock-free CAS loop for `f32`/`f64`).
-  - `Atomic[u32]` additionally supports `wait(expected: u32)`, `notify_one()`, and
+  - Numeric `Atomic[T]` supports `fetch_add(delta, ord)` and `fetch_sub(delta, ord)`
+    (via lock-free CAS loop for `f32`/`f64`); integer `Atomic[T]` additionally supports
+    bitwise `fetch_or(mask, ord)` and `fetch_and(mask, ord)`.
+  - `Atomic[u32]` additionally supports `wait(expected: u32)`,
+    `wait_timeout(expected: u32, timeout_ms: i32) -> bool`, `notify_one()`, and
     `notify_all()` for sleeping/waking background workers without spin-polling.
+  - Built-in `atomic_fence(ord: Ordering)` emits a standalone memory fence, and
+    `cpu_relax()` emits a spin-loop pause/yield hint (`yield` on AArch64, `pause` on
+    x86-64).
 ]
 
 #rule("conc.shared.ops")[
@@ -122,6 +129,9 @@ SpawnExpr :
     handle to the same allocation.
   - `Shared[T]` grants immutable borrows to the inner `T` (so `Shared[Atomic[T]]` supports
     atomic operations directly while preventing unsynchronized mutation of non-atomic fields).
+  - In the `native` profile inside `unsafe:`, `s.as_ptr() -> Ptr[T]` borrows the payload
+    pointer, and `shared_into_raw` / `shared_from_raw` / `shared_clone_raw` transfer or
+    clone reference-counted ownership across opaque C callback `void*` boundaries.
   - Dropping the final `Shared[T]` handle runs `T`'s destructor and frees the allocation.
 ]
 

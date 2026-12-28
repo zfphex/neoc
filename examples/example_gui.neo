@@ -20,10 +20,10 @@ fn main():
     accent = rgb(0, 122, 204)
 
     mut width: i32 = 320
-    loop ui.window.is_open():
-        loop key in ui.window.pressed_keys():
+    loop ui.is_open():
+        loop key in ui.pressed_keys():
             match key:
-                KeyCode.Escape: ui.window.close()
+                KeyCode.Escape: ui.close()
                 KeyCode.Left: width -= 4
                 KeyCode.Right: width += 4
                 _: continue

@@ -5,20 +5,20 @@
 @os(macos), link("libobjc.A.dylib")
 extern:
     @cname("objc_autoreleasePoolPush")
-    fn _objc_autorelease_pool_push() -> Ptr[void]
+    fn _objc_autorelease_pool_push() -> Option[Ptr[void]]
     @cname("objc_autoreleasePoolPop")
     fn _objc_autorelease_pool_pop(pool: Ptr[void])
 
 @os(macos)
 struct ObjcAutoreleasePoolGuard:
-    pool: Ptr[void]
+    pool: Option[Ptr[void]]
 
 @os(macos)
 fn _objc_autorelease_pool_exit(mut g: ObjcAutoreleasePoolGuard):
-    if g.pool != (0 as Ptr[void]):
+    if g.pool is Some(p):
         unsafe:
-            _objc_autorelease_pool_pop(g.pool)
-        g.pool = 0 as Ptr[void]
+            _objc_autorelease_pool_pop(p)
+        g.pool = None
 
 @os(macos), with(_objc_autorelease_pool_exit)
 fn objc_autoreleasepool() -> ObjcAutoreleasePoolGuard:

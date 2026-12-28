@@ -237,7 +237,7 @@ fn main() -> i32:
         if ptr_checked[EvNote](hp, 4 as u32) is Some(_):
             out = -1
         # Null pointer -> None
-        null_p = 0 as Ptr[EvHdr]
+        null_p: Option[Ptr[EvHdr]] = None
         if ptr_checked[EvNote](null_p, 64 as u32) is Some(_):
             out = -2
     return out
@@ -311,7 +311,7 @@ fn audio_cb():
 fn try_fault_recovers_ok_and_sigsegv() {
     let src = r#"
 struct Ctx:
-    ptr: Ptr[i32]
+    addr: u64
     val: i32
     out: i32
 
@@ -322,16 +322,16 @@ fn good_fn(mut c: Ctx):
 @requires(no_lock)
 fn crash_fn(mut c: Ctx):
     unsafe:
-        c.out = c.ptr.read()
+        c.out = (c.addr as Ptr[i32]).read()
 
 fn main() -> i32:
-    mut c1 = Ctx(ptr: 0 as Ptr[i32], val: 40, out: 0)
+    mut c1 = Ctx(addr: 0, val: 40, out: 0)
     mut r1: i32 = 0
     match try_fault(good_fn, c1):
         Ok(_): r1 = c1.out
         Err(_): r1 = -1
 
-    mut c2 = Ctx(ptr: 0 as Ptr[i32], val: 0, out: 0)
+    mut c2 = Ctx(addr: 0, val: 0, out: 0)
     mut faulted: i32 = 0
     match try_fault(crash_fn, c2):
         Ok(_): faulted = 0
@@ -460,7 +460,7 @@ vtable MyOps:
 @repr(c)
 struct MyOpsImpl:
     sum_buf: fn(Ptr[MyOps], Ptr[i32], i32) -> i32
-    maybe_add: Ptr[void]
+    maybe_add: Option[Ptr[void]]
 
 fn impl_sum(p: Ptr[MyOps], data: Ptr[i32], n: i32) -> i32:
     mut acc: i32 = 0
@@ -478,7 +478,7 @@ fn main() -> i32:
     mut arr: [i32, 3] = [4, 5, 6]
     mut ops = MyOpsImpl(
         sum_buf: impl_sum,
-        maybe_add: 0 as Ptr[void],
+        maybe_add: None,
     )
     mut res: i32 = 0
     unsafe:
@@ -488,7 +488,7 @@ fn main() -> i32:
             res += v
         else:
             res += 1
-        ops.maybe_add = impl_add as Ptr[void]
+        ops.maybe_add = Some(impl_add as Ptr[void])
         if p.maybe_add(7) is Some(v):
             res += v
     return res
@@ -774,11 +774,11 @@ fn link_libs_emitted_for_macho_elf_and_pe() {
     let linux_src = r#"
 @os(linux), link("libasound.so.2")
 extern:
-    fn snd_pcm_open(pcm: mut Ptr[Ptr[void]], name: CStr, stream: i32, mode: i32) -> i32
+    fn snd_pcm_open(pcm: mut Ptr[Option[Ptr[void]]], name: CStr, stream: i32, mode: i32) -> i32
 
 @os(linux)
 fn call_alsa() -> i32:
-    mut p: Ptr[void] = 0 as Ptr[void]
+    mut p: Option[Ptr[void]] = None
     unsafe:
         return snd_pcm_open(p.as_mut_ptr(), "default", 0, 0)
 
@@ -1257,14 +1257,14 @@ objc NSView : NSObject:
 
 @os(macos), drop(drop_flag_guard)
 struct DropFlagGuard:
-    flag: mut Ptr[i32]
+    flag: Option[mut Ptr[i32]]
 
 @os(macos)
 fn drop_flag_guard(mut g: DropFlagGuard):
-    if g.flag != (0 as mut Ptr[i32]):
+    if g.flag is Some(f):
         unsafe:
-            g.flag.write(77)
-        g.flag = 0 as mut Ptr[i32]
+            f.write(77)
+        g.flag = None
 
 @os(macos)
 struct TrackedIvar:
@@ -1278,7 +1278,7 @@ objc NeoDropTestObj : NSObject:
     fn init(own v: Objc[NeoDropTestObj]) -> Objc[NeoDropTestObj]
     @sel("setFlagPtr:")
     fn set_flag_ptr(v: Id[NSObject], mut st: TrackedIvar, p: mut Ptr[i32]):
-        st.guard = DropFlagGuard(flag: p)
+        st.guard = DropFlagGuard(flag: Some(p))
 
 @os(macos)
 type OptIdNSObj = Option[Id[NSObject]]
@@ -1296,7 +1296,7 @@ fn main() -> i32:
         assert(b.size.w == 320.0 && b.size.h == 240.0)
         assert(v.window() is None)
         raw_p = v as Ptr[u8]
-        assert(raw_p != (0 as Ptr[u8]))
+        assert((raw_p as u64) != 0)
         sum += (b.size.w as i32) + (b.size.h as i32)
         if true:
             obj = NeoDropTestObj.init(NeoDropTestObj.alloc())
@@ -1403,11 +1403,11 @@ fn main() -> i32:
         q = _dispatch_main_q.as_ptr()
         w = kIOSurfaceWidth
         h = kIOSurfaceHeight
-        if q != (0 as Ptr[u8]):
+        if (q as u64) != 0:
             ok += 1
-        if w != (0 as Ptr[void]):
+        if (w as u64) != 0:
             ok += 10
-        if h != (0 as Ptr[void]) && h != w:
+        if (h as u64) != 0 && h != w:
             ok += 100
     return ok
 "#;
@@ -1620,4 +1620,159 @@ fn main() -> i32:
     assert!(!asm.contains("sub sp,"), "unexpected stack frame in read_third:\n{asm}");
     let insns = asm.lines().filter(|l| l.starts_with("    ")).count();
     assert!(insns <= 8, "expected tiny read_third, got {insns} insns:\n{asm}");
+}
+
+#[test]
+fn box_drop_into_from_raw_and_option_niche() {
+    let src = r#"
+@drop(tracked_drop)
+struct Tracked:
+    val: i32
+    counter: mut Ptr[i32]
+
+fn tracked_drop(mut t: Tracked):
+    unsafe:
+        t.counter.write(t.counter.read() + t.val)
+
+type BoxTracked = Box[Tracked]
+type OptBox = Option[Box[Tracked]]
+static_assert(size_of(BoxTracked) == 8)
+static_assert(align_of(BoxTracked) == 8)
+static_assert(size_of(OptBox) == 8)
+
+fn main() -> i32:
+    mut drops: [i32, 1] = [0]
+    unsafe:
+        cp = drops.as_mut_slice().as_mut_ptr()
+
+        # 1. Box(val) + auto-deref reads & mut field writes + automatic @drop
+        if true:
+            mut b = Box(Tracked(val: 10, counter: cp))
+            assert(b.val == 10)
+            b.val = 12
+            assert(b.as_ptr().val == 12)
+            b.as_mut_ptr().val = 15
+            assert(b.val == 15)
+        assert(drops[0] == 15)
+
+        # 2. box_into_raw / box_from_raw roundtrip
+        if true:
+            b2 = Box[Tracked](Tracked(val: 20, counter: cp))
+            raw = box_into_raw(b2)
+            assert((raw as u64) != 0)
+            assert(drops[0] == 15)
+            b2_back = box_from_raw(raw)
+            assert(b2_back.val == 20)
+        assert(drops[0] == 35)
+
+        # 3. Option[Box[T]] 8-byte null-niche (None does not drop, Some drops)
+        if true:
+            none_b: Option[Box[Tracked]] = None
+            assert(none_b is None)
+            some_b: Option[Box[Tracked]] = Some(Box(Tracked(val: 7, counter: cp)))
+            assert(some_b is Some(_))
+        assert(drops[0] == 42)
+
+    return drops[0]
+"#;
+    assert_eq!(run_jit_i32(src), 42);
+}
+
+#[test]
+fn nonnull_ptr_rejects_zero_cast_and_allows_nonzero() {
+    expect_compile_err(
+        r#"
+fn main():
+    p = 0 as Ptr[i32]
+    _ = p
+"#,
+        native_opts(),
+        "is non-null",
+    );
+
+    expect_compile_err(
+        r#"
+fn main():
+    unsafe:
+        p = 0 as mut Ptr[u8]
+        _ = p
+"#,
+        native_opts(),
+        "is non-null",
+    );
+
+    expect_compile_err(
+        r#"
+fn main():
+    unsafe:
+        p = 0 as CStr
+        _ = p
+"#,
+        native_opts(),
+        "is non-null",
+    );
+
+    // Non-zero pseudo-handles (e.g. Win32 -4 / -3 / 32512) remain allowed inside `unsafe:`.
+    let ok_src = r#"
+fn main() -> i32:
+    unsafe:
+        h1 = (-4 as i64) as Ptr[void]
+        h2 = (32512 as u64) as Ptr[u16]
+        if (h1 as i64) == -4 && (h2 as u64) == 32512:
+            return 1
+    return 0
+"#;
+    assert_eq!(run_jit_i32(ok_src), 1);
+}
+
+#[test]
+fn dangling_nonnull_empty_vec_string_str_and_slice() {
+    let src = r#"
+fn empty_slice(dummy: [u64]) -> [u64] from dummy:
+    _ = dummy
+    return []
+
+fn empty_mut_slice(mut dummy: mut [u32]) -> mut [u32] from dummy:
+    _ = dummy.len()
+    return []
+
+fn main() -> i32:
+    mut v = Vec[u64]()
+    mut s = String()
+    lit: str = ""
+    mut seed: [u32, 1] = [0]
+    sl: [u64] = empty_slice([])
+    msl: mut [u32] = empty_mut_slice(seed.as_mut_slice())
+
+    unsafe:
+        vp = v.as_ptr() as u64
+        sp = s.as_str().as_ptr() as u64
+        lp = lit.as_ptr() as u64
+        slp = sl.as_ptr() as u64
+        mslp = msl.as_ptr() as u64
+
+        assert(vp != 0 && (vp % 8) == 0)
+        assert(sp != 0)
+        assert(lp != 0)
+        assert(slp != 0 && (slp % 8) == 0 && sl.len() == 0)
+        assert(mslp != 0 && (mslp % 4) == 0 && msl.len() == 0)
+
+    # Pushing, extending, cloning, and dropping from dangling empty state work cleanly.
+    v.push(100)
+    v.push(200)
+    extra: [u64, 2] = [300, 400]
+    v.extend(extra)
+    assert(v.len() == 4 && v[0] == 100 && v[3] == 400)
+
+    s.push_str("ok")
+    assert(s.len() == 2 && s.as_str() == "ok")
+
+    mut v_empty = Vec[u32]()
+    v_clone = v_empty.clone()
+    unsafe:
+        assert((v_clone.as_ptr() as u64) != 0)
+
+    return 42
+"#;
+    assert_eq!(run_jit_i32(src), 42);
 }

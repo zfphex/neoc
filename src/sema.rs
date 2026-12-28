@@ -156,6 +156,7 @@ pub enum TypeKind {
     Task(TypeId),
     Atomic(TypeId),
     Shared(TypeId),
+    Box(TypeId),
     RingTx(TypeId),
     RingRx(TypeId),
     TripleWriter(TypeId),
@@ -631,6 +632,7 @@ enum CompositeKey {
     Task(TypeId),
     Atomic(TypeId),
     Shared(TypeId),
+    Box(TypeId),
     Volatile(TypeId),
     Com(TypeId),
     ComRef(TypeId),
@@ -739,7 +741,7 @@ impl ProgramIndex {
         }
 
         // Pre-intern builtin call and namespace names so `check_call` skips string checks on user calls.
-        let builtin_call_names: [&str; 89] = [
+        let builtin_call_names: [&str; 92] = [
             "assert", "static_assert",
             "size_of", "align_of", "type_id", "simd_lanes", "simd_registers",
             "field_count", "field_offset", "column_count", "variant_count", "variant_value",
@@ -756,6 +758,7 @@ impl ProgramIndex {
             "volatile_copy", "ptr_checked", "try_fault",
             "atomic_fence", "cpu_relax", "heap_alloc", "heap_free",
             "shared_into_raw", "shared_from_raw", "shared_clone_raw",
+            "Box", "box_into_raw", "box_from_raw",
             "sincos",
             "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
             "sqrt", "pow", "floor", "ceil", "round", "trunc", "exp", "log", "log10",
@@ -765,7 +768,7 @@ impl ProgramIndex {
             "arm64", "neon", "x64", "sse", "avx2",
             "String", "Task", "Option", "Result", "gpu", "Region",
         ];
-        let mut call_syms = [SymId::INVALID; 89];
+        let mut call_syms = [SymId::INVALID; 92];
         for (i, &s) in builtin_call_names.iter().enumerate() {
             call_syms[i] = interner.intern(s);
         }
@@ -1228,6 +1231,7 @@ impl ProgramIndex {
             TypeKind::Task(e) => format!("Task[{}]", self.format_type(typed, *e)),
             TypeKind::Atomic(e) => format!("Atomic[{}]", self.format_type(typed, *e)),
             TypeKind::Shared(e) => format!("Shared[{}]", self.format_type(typed, *e)),
+            TypeKind::Box(e) => format!("Box[{}]", self.format_type(typed, *e)),
             TypeKind::RingTx(e) => format!("RingTx[{}]", self.format_type(typed, *e)),
             TypeKind::RingRx(e) => format!("RingRx[{}]", self.format_type(typed, *e)),
             TypeKind::TripleWriter(c) => format!("TripleWriter[{}]", self.format_type(typed, *c)),
@@ -1624,7 +1628,13 @@ impl ProgramIndex {
             | TypeKind::Map(_, _)
             | TypeKind::Region
             | TypeKind::Shared(_)
+            | TypeKind::Box(_)
             | TypeKind::Task(_)
+            | TypeKind::Ptr { .. }
+            | TypeKind::CStr
+            | TypeKind::WStr
+            | TypeKind::Id(_)
+            | TypeKind::ComRef(_)
             | TypeKind::Com(_)
             | TypeKind::Objc(_)
             | TypeKind::TrampolineSlot(_)
@@ -1710,6 +1720,7 @@ impl ProgramIndex {
             | TypeKind::Map(..)
             | TypeKind::Task(_)
             | TypeKind::Shared(_)
+            | TypeKind::Box(_)
             | TypeKind::RingTx(_)
             | TypeKind::RingRx(_)
             | TypeKind::TripleWriter(_)
@@ -3011,30 +3022,35 @@ impl ProgramIndex {
                 let sig = &self.fns[fid.0 as usize];
                 (sig.owner_type, sig.params.first().map(|p| p.ty), sig.ret_ty)
             };
-            let guard_ty = match first_param_ty {
-                Some(t) => t,
-                None => match self.type_meta(ret_ty).kind {
-                    TypeKind::Result(ok, _) | TypeKind::Option(ok) if ok != TypeId::VOID => ok,
-                    _ if ret_ty != TypeId::VOID && ret_ty != TypeId::ERROR => ret_ty,
-                    _ => {
-                        diags.error(
-                            span,
-                            "items.hooks.scope",
-                            "`@with(fn_name)` function must take a receiver parameter or return a guard type",
-                        );
-                        continue;
-                    }
-                },
+            let ret_guard_ty = match self.type_meta(ret_ty).kind {
+                TypeKind::Result(ok, _) | TypeKind::Option(ok) if ok != TypeId::VOID => Some(ok),
+                _ if ret_ty != TypeId::VOID && ret_ty != TypeId::ERROR => Some(ret_ty),
+                _ => None,
             };
+            if first_param_ty.is_none() && ret_guard_ty.is_none() {
+                diags.error(
+                    span,
+                    "items.hooks.scope",
+                    "`@with(fn_name)` function must take a receiver parameter or return a guard type",
+                );
+                continue;
+            }
             let resolved_exit = owner_type
                 .and_then(|ot| self.method_by_key.get(&(ot, exit_sym)).copied())
                 .or_else(|| self.resolve_fn_in_file(span.file, exit_sym));
             if let Some(exit_fid) = resolved_exit {
                 let exit_sig = &self.fns[exit_fid.0 as usize];
-                let ok = (exit_sig.params.len() == 1 || exit_sig.params.len() == 2)
-                    && exit_sig.params[0].mode == ParamMode::Mut
-                    && exit_sig.params[0].ty == guard_ty;
-                if !ok {
+                let recv_ok = first_param_ty.is_some_and(|gt| {
+                    (exit_sig.params.len() == 1 || exit_sig.params.len() == 2)
+                        && exit_sig.params[0].mode == ParamMode::Mut
+                        && exit_sig.params[0].ty == gt
+                });
+                let guard_ok = ret_guard_ty.is_some_and(|gt| {
+                    exit_sig.params.len() == 1
+                        && exit_sig.params[0].mode == ParamMode::Mut
+                        && exit_sig.params[0].ty == gt
+                });
+                if !recv_ok && !guard_ok {
                     diags.error(
                         span,
                         "items.hooks.scope",
@@ -5612,7 +5628,8 @@ pub fn is_option_null_niche_in(index: &ProgramIndex, extra: &[TypeMeta], elem: T
             | TypeKind::ComRef(_)
             | TypeKind::Id(_)
             | TypeKind::Objc(_)
-            | TypeKind::TrampolineSlot(_) => return true,
+            | TypeKind::TrampolineSlot(_)
+            | TypeKind::Box(_) => return true,
             TypeKind::FnPtr(fp) => return fp.is_extern,
             _ => return false,
         }
@@ -5640,7 +5657,10 @@ fn is_c_abi_compatible_in(index: &ProgramIndex, extra: &[TypeMeta], ty: TypeId) 
             if !is_option_null_niche_in(index, extra, *inner) {
                 return false;
             }
-            !matches!(type_meta_slice(index, extra, *inner).kind, TypeKind::TrampolineSlot(_))
+            !matches!(
+                type_meta_slice(index, extra, *inner).kind,
+                TypeKind::TrampolineSlot(_) | TypeKind::Box(_)
+            )
         }
         TypeKind::FnPtr(fp) => fp.is_extern,
         TypeKind::Struct(sm) => {
@@ -5715,6 +5735,7 @@ fn type_kind_eq(a: &TypeKind, b: &TypeKind) -> bool {
         (TypeKind::Task(a), TypeKind::Task(b)) => a == b,
         (TypeKind::Atomic(a), TypeKind::Atomic(b)) => a == b,
         (TypeKind::Shared(a), TypeKind::Shared(b)) => a == b,
+        (TypeKind::Box(a), TypeKind::Box(b)) => a == b,
         (TypeKind::RingTx(a), TypeKind::RingTx(b)) => a == b,
         (TypeKind::RingRx(a), TypeKind::RingRx(b)) => a == b,
         (TypeKind::TripleWriter(a), TypeKind::TripleWriter(b)) => a == b,
@@ -6330,6 +6351,15 @@ fn resolve_type_ref_shared<I: SymInterner>(
                         false,
                     )
                 }
+                ("Box", 1) => {
+                    sink.intern(
+                        Some(CompositeKey::Box(a0)),
+                        TypeKind::Box(a0),
+                        8,
+                        8,
+                        false,
+                    )
+                }
                 ("RingTx", 1) => {
                     sink.intern(Some(CompositeKey::RingTx(a0)), TypeKind::RingTx(a0), 8, 8, false)
                 }
@@ -6545,7 +6575,7 @@ fn default_zero_const(
     }
     match &index.type_meta(ty).kind {
         TypeKind::Distinct { underlying, .. } => default_zero_const(index, *underlying, aggs),
-        TypeKind::Flags(_) | TypeKind::Ptr { .. } | TypeKind::Option(_) => Some(ConstVal::Int(0)),
+        TypeKind::Flags(_) | TypeKind::Option(_) => Some(ConstVal::Int(0)),
         TypeKind::Enum(em) if !em.has_payload => Some(ConstVal::Int(0)),
         TypeKind::Struct(sm) if index.type_meta(ty).is_copy => {
             let mut vals = Vec::with_capacity(sm.fields.len());
@@ -6839,7 +6869,9 @@ fn eval_const_expr_inner<I: SymInterner>(
                     aggs,
                 )?;
                 if let ConstVal::Int(n) = cv {
-                    return Some((exp, ConstVal::Int(n)));
+                    if n != 0 {
+                        return Some((exp, ConstVal::Int(n)));
+                    }
                 }
             }
             None
@@ -8392,6 +8424,22 @@ pub enum ResolvedCall {
         arg: ExprId,
         inner_ty: TypeId,
     },
+    BoxAsPtr {
+        recv: ExprId,
+        inner_ty: TypeId,
+    },
+    BoxAsMutPtr {
+        recv: ExprId,
+        inner_ty: TypeId,
+    },
+    BoxIntoRaw {
+        arg: ExprId,
+        inner_ty: TypeId,
+    },
+    BoxFromRaw {
+        arg: ExprId,
+        inner_ty: TypeId,
+    },
     AtomicFence {
         ord: ExprId,
     },
@@ -9285,6 +9333,7 @@ pub fn is_scalar_ir_extra_kind(kind: &TypeKind) -> bool {
             | TypeKind::Map(..)
             | TypeKind::Task(_)
             | TypeKind::Shared(_)
+            | TypeKind::Box(_)
             | TypeKind::RingTx(_)
             | TypeKind::RingRx(_)
             | TypeKind::TripleWriter(_)
@@ -9964,6 +10013,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (TypeKind::Task(a), TypeKind::Task(b)) => self.types_exact_eq(*a, *b),
             (TypeKind::Atomic(a), TypeKind::Atomic(b)) => self.types_exact_eq(*a, *b),
             (TypeKind::Shared(a), TypeKind::Shared(b)) => self.types_exact_eq(*a, *b),
+            (TypeKind::Box(a), TypeKind::Box(b)) => self.types_exact_eq(*a, *b),
             (TypeKind::RingTx(a), TypeKind::RingTx(b)) => self.types_exact_eq(*a, *b),
             (TypeKind::RingRx(a), TypeKind::RingRx(b)) => self.types_exact_eq(*a, *b),
             (TypeKind::TripleWriter(a), TypeKind::TripleWriter(b)) => self.types_exact_eq(*a, *b),
@@ -10417,6 +10467,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let bty = self.out.expr_types[base.0 as usize];
                 match self.tmeta(bty).kind {
                     TypeKind::Shared(_) => false,
+                    TypeKind::Box(_) => self.place_is_mutable(base),
                     TypeKind::Ptr { is_mut, .. } => is_mut,
                     _ => self.place_is_mutable(base),
                 }
@@ -10641,6 +10692,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
     fn intern_local_ptr(&mut self, elem: TypeId) -> TypeId {
         self.intern_local_ptr_mut(elem, false)
+    }
+
+    fn intern_local_box(&mut self, elem: TypeId) -> TypeId {
+        self.intern_local_cached(CompositeKey::Box(elem), TypeKind::Box(elem), 8, 8, false)
     }
 
     fn intern_local_com(&mut self, vty: TypeId) -> TypeId {
@@ -12647,11 +12702,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         | ResolvedCall::ObjcIvar { .. }
                 );
             let mut scope_root = expr;
-            while let ResolvedCall::SetOverride { base_expr, .. }
-            | ResolvedCall::SetSpreadOverride { base_expr, .. } =
-                self.out.call_targets[scope_root.0 as usize]
-            {
-                scope_root = base_expr;
+            loop {
+                if let ExprKind::Try(inner) = self.ast.expr(scope_root).kind {
+                    scope_root = inner;
+                    continue;
+                }
+                match self.out.call_targets[scope_root.0 as usize] {
+                    ResolvedCall::SetOverride { base_expr, .. }
+                    | ResolvedCall::SetSpreadOverride { base_expr, .. } => {
+                        scope_root = base_expr;
+                    }
+                    _ => break,
+                }
             }
             match self.out.call_targets[scope_root.0 as usize] {
                 ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
@@ -12669,26 +12731,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 _ => None,
             };
-            if let ExprKind::Call { callee, args, .. } = self.ast.expr(scope_root).kind {
-                let recv_opt = match self.ast.expr(callee).kind {
-                    ExprKind::Field(recv, _) => Some(recv),
-                    _ => match self.out.call_targets[scope_root.0 as usize] {
-                        ResolvedCall::DirectFn(fid)
-                            if self.index.fns[fid.0 as usize].requires_with && args.len >= 1 =>
-                        {
-                            Some(self.ast.call_args[args.start as usize].expr)
-                        }
-                        _ => None,
-                    },
-                };
-                if let Some(_recv) = recv_opt {
-                    if let Some(exit_fn) = fn_exit_opt {
-                        is_valid_scoped = true;
-                        let exit_ret = self.index.fns[exit_fn.0 as usize].ret_ty;
-                        if exit_ret != TypeId::VOID {
-                            scope_exit_ret_ty = Some(exit_ret);
-                        }
-                    }
+            if let Some(exit_fn) = fn_exit_opt {
+                is_valid_scoped = true;
+                let exit_ret = self.index.fns[exit_fn.0 as usize].ret_ty;
+                if exit_ret != TypeId::VOID {
+                    scope_exit_ret_ty = Some(exit_ret);
                 }
             }
             if !is_valid_scoped && ret_ty != TypeId::ERROR {
@@ -14672,7 +14719,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     return (None, 0);
                 };
                 let loc = self.out.locals[lid.0 as usize];
-                let depth = if self.local_type_contains_borrow(loc.ty) {
+                let depth = if self.local_type_contains_borrow(loc.ty)
+                    || matches!(loc.borrow_origin, BorrowOrigin::IsPattern)
+                {
                     loc.borrow_depth
                 } else if loc.ty == TypeId::REGION {
                     loc.scope_depth.max(loc.borrow_depth)
@@ -15303,12 +15352,25 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let avail_ty = self.check_expr(avail_e, Some(TypeId::U64));
                             let is_mut_ptr = match self.tmeta(ptr_ty).kind {
                                 TypeKind::Ptr { is_mut, .. } => is_mut,
+                                TypeKind::Option(inner) => match self.tmeta(inner).kind {
+                                    TypeKind::Ptr { is_mut, .. } => is_mut,
+                                    _ => {
+                                        if ptr_ty != TypeId::ERROR {
+                                            self.diags.error(
+                                                self.ast.call_args[astart].span,
+                                                "ffi.overlay",
+                                                "`ptr_checked` first argument must be a `Ptr[U]` or `Option[Ptr[U]]`",
+                                            );
+                                        }
+                                        false
+                                    }
+                                },
                                 _ => {
                                     if ptr_ty != TypeId::ERROR {
                                         self.diags.error(
                                             self.ast.call_args[astart].span,
                                             "ffi.overlay",
-                                            "`ptr_checked` first argument must be a `Ptr[U]`",
+                                            "`ptr_checked` first argument must be a `Ptr[U]` or `Option[Ptr[U]]`",
                                         );
                                     }
                                     false
@@ -15391,6 +15453,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             | TypeKind::Map(..)
                             | TypeKind::Table(_)
                             | TypeKind::Shared(_)
+                            | TypeKind::Box(_)
                     )
                 {
                     self.diags.error(
@@ -15416,7 +15479,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let astart = args.start as usize;
                 let alen = args.len as usize;
                 let atomic_elem = match self.tmeta(tid).kind {
-                    TypeKind::Atomic(elem) | TypeKind::Shared(elem) => Some(elem),
+                    TypeKind::Atomic(elem) | TypeKind::Shared(elem) | TypeKind::Box(elem) => Some(elem),
                     _ => None,
                 };
                 let mut arg_tys = Vec::with_capacity(alen);
@@ -15494,6 +15557,32 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 self.ast.call_args[astart].span,
                                 "conc.shared.ops",
                                 format!("`Shared[{es}]` expects `{es}`, got `{gs}`"),
+                            );
+                        }
+                        if !self.tmeta(inner).is_copy {
+                            self.consume_expr(self.ast.call_args[astart].expr);
+                        }
+                    }
+                }
+                if let TypeKind::Box(inner) = self.tmeta(tid).kind {
+                    if alen != 1 {
+                        self.diags.error(
+                            span,
+                            "types.box.init",
+                            "`Box[T](val)` expects exactly 1 value argument",
+                        );
+                    } else {
+                        let init_ty = arg_tys[0];
+                        if init_ty != TypeId::ERROR
+                            && inner != TypeId::ERROR
+                            && !self.types_compatible(init_ty, inner)
+                        {
+                            let es = self.fmt_ty(inner);
+                            let gs = self.fmt_ty(init_ty);
+                            self.diags.error(
+                                self.ast.call_args[astart].span,
+                                "types.box.init",
+                                format!("`Box[{es}]` expects `{es}`, got `{gs}`"),
                             );
                         }
                         if !self.tmeta(inner).is_copy {
@@ -16035,12 +16124,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 (src_kind, dst_kind),
                                 (TypeKind::Ptr { elem: p, .. }, TypeKind::FnPtr(fm)) if *p == TypeId::VOID && fm.is_extern
                             ));
-                        let null_ptr_lit = dst_is_ptr
-                            && matches!(self.ast.expr(*inner).kind, ExprKind::Int(0))
-                            && is_native;
+                        let mut zero_inner = *inner;
+                        while let ExprKind::Paren(p) = self.ast.expr(zero_inner).kind {
+                            zero_inner = p;
+                        }
+                        let is_zero_lit = match self.ast.expr(zero_inner).kind {
+                            ExprKind::Int(0) => true,
+                            ExprKind::IntWide(idx) => self.ast.wide_ints[idx as usize] == 0,
+                            _ => false,
+                        };
+                        if dst_is_ptr && is_zero_lit {
+                            let dst_s = self.fmt_ty(dst_ty);
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.nonnull",
+                                format!(
+                                    "`{dst_s}` is non-null; `0 as {dst_s}` is forbidden — use `Option[{dst_s}]` with `None` instead"
+                                ),
+                            );
+                            break 'cast;
+                        }
                         let ptr_to_int = src_is_ptr && dst_ty.is_int() && is_native;
-                        let ptr_cast = null_ptr_lit
-                            || ptr_to_int
+                        let ptr_cast = ptr_to_int
                             || (in_native_unsafe
                                 && ((src_is_ptr && dst_is_ptr)
                                     || (dst_is_ptr && src_ty.is_int())));
@@ -16290,7 +16395,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 });
                 let n = elems_range.len;
                 if n == 0 {
-                    if let Some(et) = exp_elem {
+                    if let Some(exp) = expected
+                        && matches!(self.tmeta(exp).kind, TypeKind::Slice { .. })
+                    {
+                        exp
+                    } else if let Some(et) = exp_elem {
                         self.intern_local_array(et, 0)
                     } else {
                         self.diags.error(
@@ -17310,7 +17419,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         let eff_bty = match self.tmeta(bty).kind {
             TypeKind::GpuPtr { elem, .. } if self.sig.gpu_stage.is_some() => elem,
-            TypeKind::Shared(inner) => inner,
+            TypeKind::Shared(inner) | TypeKind::Box(inner) => inner,
             TypeKind::Ptr { elem, .. } => elem,
             _ => bty,
         };
@@ -19363,6 +19472,30 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, "as_ptr", 0, arg_list.len(), call);
                         return self.intern_local_ptr(inner);
+                    }
+                    inner
+                }
+                TypeKind::Box(inner) => {
+                    if mname == "as_ptr" {
+                        self.require_native(span, "`Box[T].as_ptr()`", true);
+                        let call = ResolvedCall::BoxAsPtr { recv: base, inner_ty: inner };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "as_ptr", 0, arg_list.len(), call);
+                        return self.intern_local_ptr(inner);
+                    }
+                    if mname == "as_mut_ptr" {
+                        self.require_native(span, "`Box[T].as_mut_ptr()`", true);
+                        if !self.place_is_mutable(base) {
+                            self.diags.error(
+                                span,
+                                "types.box.mut",
+                                "`Box[T].as_mut_ptr()` requires a `mut` binding",
+                            );
+                        }
+                        let call = ResolvedCall::BoxAsMutPtr { recv: base, inner_ty: inner };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "as_mut_ptr", 0, arg_list.len(), call);
+                        return self.intern_local_ptr_mut(inner, true);
                     }
                     inner
                 }
@@ -21737,6 +21870,112 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     };
                     return self.intern_local_type(TypeKind::Shared(inner_ty), 8, 8, false);
                 }
+                if name == "Box"
+                    && self
+                        .index
+                        .resolve_type_in_file(self.sig.header_span.file, sym)
+                        .is_none()
+                    && !arg_list.first().is_some_and(|a| a.name.is_some())
+                {
+                    if (self.scope_forbids & crate::config::CAP_NO_ALLOC) != 0 {
+                        self.diags.error(
+                            span,
+                            "ffi.cap.mask",
+                            "heap allocation is forbidden inside `@requires(no_alloc)` scope",
+                        );
+                    }
+                    if self.simd_loop_depth > 0 {
+                        self.diags.error(
+                            span,
+                            "data.simd-loop",
+                            "allocations are forbidden inside `simd loop`",
+                        );
+                    }
+                    if self.sig.gpu_stage.is_some() {
+                        self.diags.error(
+                            span,
+                            "gpu.restrictions",
+                            "heap container allocation is forbidden inside `@gpu` functions",
+                        );
+                    }
+                    if arg_list.len() != 1 {
+                        self.diags.error(
+                            span,
+                            "types.box.init",
+                            "`Box(val)` expects exactly 1 value argument",
+                        );
+                        return TypeId::ERROR;
+                    }
+                    let exp_inner = expected.and_then(|t| match self.tmeta(t).kind {
+                        TypeKind::Box(inner) => Some(inner),
+                        _ => None,
+                    });
+                    let vt = self.check_expr(arg_list[0].expr, exp_inner);
+                    let elem_ty = exp_inner.unwrap_or(vt);
+                    if vt != TypeId::ERROR
+                        && elem_ty != TypeId::ERROR
+                        && !self.types_compatible(vt, elem_ty)
+                    {
+                        let es = self.fmt_ty(elem_ty);
+                        let gs = self.fmt_ty(vt);
+                        self.diags.error(
+                            arg_list[0].span,
+                            "types.box.init",
+                            format!("`Box[{es}]` expects `{es}`, got `{gs}`"),
+                        );
+                    }
+                    if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
+                        self.consume_expr(arg_list[0].expr);
+                    }
+                    let box_ty = self.intern_local_box(elem_ty);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ContainerInit(box_ty);
+                    return box_ty;
+                }
+                if name == "box_into_raw" && arg_list.len() == 1 {
+                    self.require_native(span, "`box_into_raw`", true);
+                    let bt = self.check_expr(arg_list[0].expr, None);
+                    self.consume_expr(arg_list[0].expr);
+                    let inner_ty = match self.tmeta(bt).kind {
+                        TypeKind::Box(inner) => inner,
+                        _ => {
+                            if bt != TypeId::ERROR {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "ffi.ptr.quarantine",
+                                    "`box_into_raw` expects a `Box[T]`",
+                                );
+                            }
+                            TypeId::ERROR
+                        }
+                    };
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::BoxIntoRaw {
+                        arg: arg_list[0].expr,
+                        inner_ty,
+                    };
+                    return self.intern_local_ptr_mut(inner_ty, true);
+                }
+                if name == "box_from_raw" && arg_list.len() == 1 {
+                    self.require_native(span, "`box_from_raw`", true);
+                    let pt = self.check_expr(arg_list[0].expr, None);
+                    let inner_ty = match self.tmeta(pt).kind {
+                        TypeKind::Ptr { elem, is_mut: true } => elem,
+                        _ => {
+                            if pt != TypeId::ERROR {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "ffi.ptr.quarantine",
+                                    "`box_from_raw` expects a `mut Ptr[T]`",
+                                );
+                            }
+                            TypeId::ERROR
+                        }
+                    };
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::BoxFromRaw {
+                        arg: arg_list[0].expr,
+                        inner_ty,
+                    };
+                    return self.intern_local_box(inner_ty);
+                }
                 if name == "com_init" && arg_list.len() == 1 {
                     self.require_native(span, "`com_init`", true);
                     let raw_ty = self.check_expr(arg_list[0].expr, None);
@@ -24012,21 +24251,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.has_non_copy = true;
                 }
                 let has_borrow = self.local_type_contains_borrow(scrutinee_ty);
+                let is_pat_borrow = scrutinee_is_place && !self.tmeta(scrutinee_ty).is_copy;
+                let inherit_prov = has_borrow || is_pat_borrow;
                 let lid = LocalId(self.out.locals.len() as u32);
                 self.out.locals.push(LocalInfo {
                     name: sym,
                     ty: scrutinee_ty,
                     is_mut: false,
                     is_param: false,
-                    borrow_origin: if scrutinee_is_place && !self.tmeta(scrutinee_ty).is_copy {
+                    borrow_origin: if is_pat_borrow {
                         BorrowOrigin::IsPattern
                     } else {
                         BorrowOrigin::None
                     },
                     needs_drop_flag: false,
-                    slice_origin: if has_borrow { scrutinee_prov.0 } else { None },
+                    slice_origin: if inherit_prov { scrutinee_prov.0 } else { None },
                     scope_depth: self.scope_depth as u32,
-                    borrow_depth: if has_borrow {
+                    borrow_depth: if inherit_prov {
                         scrutinee_prov.1
                     } else {
                         self.scope_depth as u32

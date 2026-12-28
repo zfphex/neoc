@@ -20,9 +20,9 @@ fn _win_platform_create(title: str, width: i32, height: i32, gpu: bool) -> (Plat
     return PlatformWindow(..default), win_shared_state_new(width, height, 1)
 
 @os(linux)
-fn _win_platform_native_handle(pw: PlatformWindow) -> Ptr[u8]:
+fn _win_platform_native_handle(pw: PlatformWindow) -> Option[Ptr[u8]]:
     _ = pw
-    return 0 as Ptr[u8]
+    return None
 
 @os(linux)
 fn _win_platform_sync_framebuffer(mut pw: PlatformWindow, w: i32, h: i32):
@@ -31,9 +31,9 @@ fn _win_platform_sync_framebuffer(mut pw: PlatformWindow, w: i32, h: i32):
     _ = h
 
 @os(linux)
-fn _win_platform_framebuffer_ptr(pw: PlatformWindow) -> mut Ptr[u32]:
+fn _win_platform_framebuffer_ptr(pw: PlatformWindow) -> Option[mut Ptr[u32]]:
     _ = pw
-    return 0 as mut Ptr[u32]
+    return None
 
 @os(linux)
 fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):

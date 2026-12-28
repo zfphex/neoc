@@ -36,9 +36,11 @@ layout trees, and zero UI-specific compiler intrinsics.
     `inner`). `TextStyle` supports single-line `.ellipsis(bool)` truncation, and
     `CircleStyle` / `paint_circle` support `border` and `border_thickness`. Immediate paint
     helpers (`paint_rect`, `paint_rect_f`, `paint_circle`, `paint_circle_at`,
-    `paint_triangle`, `paint_text`, `paint_gradient`), headless-safe input queries
-    (`is_key_down`, `is_key_pressed`, `wants_keyboard`, modifier flags `shift_down` /
-    `ctrl_down` / `alt_down` / `cmd_down`, and `right_down` / `right_pressed`), and frame
+    `paint_triangle`, `paint_text`, `paint_gradient`), headless-safe window/input queries
+    (`Ui.window: Option[Window]` with `Ui.headless` storing `None`; `ui.is_open()`,
+    `ui.close()`, `ui.pressed_keys()`, `ui.waker() -> Option[WindowWaker]`, `is_key_down`,
+    `is_key_pressed`, `wants_keyboard`, modifier flags `shift_down` / `ctrl_down` /
+    `alt_down` / `cmd_down`, and `right_down` / `right_pressed`), and frame
     animation helpers (`animate_f32`, `animate_i32`) are also provided.
     `clicked` is the single-frame press edge matching `ui.mouse_pressed`; `down` tracks the
     held button matching `ui.mouse_down`.

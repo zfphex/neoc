@@ -45,7 +45,7 @@ const CLSCTX_ALL: u32               = 23
 @os(windows), link("ole32.dll"), abi_verify("objbase.h")
 extern:
     @cname("CoInitializeEx")
-    fn co_initialize_ex(reserved: Ptr[void], coinit: u32) -> Result[void, HResult]
+    fn co_initialize_ex(reserved: Option[Ptr[void]], coinit: u32) -> Result[void, HResult]
     @cname("CoUninitialize")
     fn co_uninitialize()
     @cname("CLSIDFromString")
@@ -95,7 +95,7 @@ fn com_sta_exit(mut g: ComStaGuard):
 @os(windows), with(com_sta_exit), grants(com_sta)
 fn com_sta() -> Result[ComStaGuard, HResult]:
     unsafe:
-        co_initialize_ex(0 as Ptr[void], COINIT_APARTMENTTHREADED)?
+        co_initialize_ex(None, COINIT_APARTMENTTHREADED)?
     return Ok(ComStaGuard(active: true))
 
 # Dynamic DLL open using stack-backed Region + WStr
@@ -120,7 +120,7 @@ struct AudioPropAddr:
 struct AudioBuffer:
     num_channels: u32   = 2
     data_byte_size: u32 = 0
-    data: mut Ptr[f32]  = 0 as mut Ptr[f32]
+    data: Option[mut Ptr[f32]] = None
 
 @os(macos), repr(c), abi_verify("CoreAudioTypes/CoreAudioBaseTypes.h", "AudioBufferList")
 struct AudioBufferList:
@@ -176,10 +176,11 @@ fn coreaudio_io_proc(
     unsafe:
         bufs = out_data.buffers
         loop i in 0..bufs.len():
-            frames = (bufs[i].data_byte_size / 4) as u64
-            mut samples = slice_from_raw_parts_mut(bufs[i].data, frames)
-            simd loop j in 0..samples.len():
-                samples[j] = 0.0
+            if bufs[i].data is Some(dp):
+                frames = (bufs[i].data_byte_size / 4) as u64
+                mut samples = slice_from_raw_parts_mut(dp, frames)
+                simd loop j in 0..samples.len():
+                    samples[j] = 0.0
     return 0
 
 # ==============================================================================
@@ -252,8 +253,8 @@ struct ProcessData:
     num_inputs: i32 = 0
     @cname("numOutputs")
     num_outputs: i32 = 0
-    inputs: Ptr[void] = 0 as Ptr[void]
-    outputs: mut Ptr[void] = 0 as mut Ptr[void]
+    inputs: Option[Ptr[void]] = None
+    outputs: Option[mut Ptr[void]] = None
     @cname("inputEvents")
     input_events: Option[ComRef[IEventList]] = Option.None
 

@@ -264,43 +264,45 @@ struct WinDropQueue:
     drop_pending: Atomic[bool]
     drop_xy: Atomic[u64]
     drop_mods: Atomic[u32]
-    bufs: Option[mut Ptr[WinDropBuffers]]
+    bufs: Box[WinDropBuffers]
 
 fn win_drop_queue_new() -> WinDropQueue:
-    unsafe:
-        bufs_ptr = heap_alloc(WinDropBuffers(
+    return WinDropQueue(
+        lock_flag: Atomic[bool](false),
+        hover_active: Atomic[bool](false),
+        hover_xy: Atomic[u64](win_pack_xy(-1, -1)),
+        hover_mods: Atomic[u32](0),
+        hover_dirty: Atomic[bool](false),
+        drop_pending: Atomic[bool](false),
+        drop_xy: Atomic[u64](win_pack_xy(-1, -1)),
+        drop_mods: Atomic[u32](0),
+        bufs: Box(WinDropBuffers(
             hover_paths: Vec[String](),
             drop_paths: Vec[String](),
-        ))
-        return WinDropQueue(
-            lock_flag: Atomic[bool](false),
-            hover_active: Atomic[bool](false),
-            hover_xy: Atomic[u64](win_pack_xy(-1, -1)),
-            hover_mods: Atomic[u32](0),
-            hover_dirty: Atomic[bool](false),
-            drop_pending: Atomic[bool](false),
-            drop_xy: Atomic[u64](win_pack_xy(-1, -1)),
-            drop_mods: Atomic[u32](0),
-            bufs: Some(bufs_ptr),
-        )
+        )),
+    )
+
+struct WinDropGuard:
+    shared: Ptr[WinSharedState]
+    bufs: mut Ptr[WinDropBuffers]
 
 @inline
-fn win_drop_lock_ptr(s: Ptr[WinSharedState]):
+fn _win_drop_unlock_guard(mut g: WinDropGuard):
+    unsafe:
+        g.shared.drop.lock_flag.store(false, Ordering.Release)
+
+@inline, with(_win_drop_unlock_guard)
+fn win_drop_lock(s: Ptr[WinSharedState]) -> WinDropGuard:
     unsafe:
         loop s.drop.lock_flag.swap(true, Ordering.Acquire):
             loop s.drop.lock_flag.load(Ordering.Relaxed):
                 cpu_relax()
-
-@inline
-fn win_drop_unlock_ptr(s: Ptr[WinSharedState]):
-    unsafe:
-        s.drop.lock_flag.store(false, Ordering.Release)
+        return WinDropGuard(shared: s, bufs: s.drop.bufs.as_ptr() as mut Ptr[WinDropBuffers])
 
 # ------------------------------------------------------------------------------
 # Lock-Free Shared Window State (owned via `Shared[WinSharedState]`)
 # ------------------------------------------------------------------------------
 
-@drop(win_shared_state_drop)
 struct WinSharedState:
     open: Atomic[bool]
     needs_full_present: Atomic[bool]
@@ -323,12 +325,6 @@ struct WinSharedState:
     cmd_held_kc: [Atomic[u64], 2]
     high_surrogate: Atomic[u32]
     event_seq: Atomic[u32]
-
-fn win_shared_state_drop(mut s: WinSharedState):
-    if s.drop.bufs is Some(p):
-        unsafe:
-            heap_free(p)
-        s.drop.bufs = None
 
 fn win_shared_state_new(width: i32, height: i32, scale: i32) -> Shared[WinSharedState]:
     s = max(scale, 1)
@@ -425,13 +421,10 @@ fn win_shared_set_drop_hover_ptr(s: Ptr[WinSharedState], x: i32, y: i32, mods: u
     unsafe:
         s.drop.hover_xy.store(win_pack_xy(x, y), Ordering.Relaxed)
         s.drop.hover_mods.store(mods, Ordering.Relaxed)
-        win_drop_lock_ptr(s)
-        defer win_drop_unlock_ptr(s)
-        if s.drop.bufs is Some(bufs):
-            mut bp = bufs
-            bp.hover_paths = paths
-        s.drop.hover_active.store(true, Ordering.Release)
-        s.drop.hover_dirty.store(true, Ordering.Release)
+        with win_drop_lock(s) as g:
+            g.bufs.hover_paths = paths
+            s.drop.hover_active.store(true, Ordering.Release)
+            s.drop.hover_dirty.store(true, Ordering.Release)
     win_shared_set_mouse_pos_ptr(s, x, y)
 
 @inline
@@ -443,30 +436,26 @@ fn win_shared_update_drop_hover_ptr(s: Ptr[WinSharedState], x: i32, y: i32, mods
 
 fn win_shared_clear_drop_hover_ptr(s: Ptr[WinSharedState]):
     unsafe:
-        win_drop_lock_ptr(s)
-        defer win_drop_unlock_ptr(s)
-        s.drop.hover_active.store(false, Ordering.Release)
-        s.drop.hover_mods.store(0, Ordering.Relaxed)
-        if s.drop.bufs is Some(bufs):
-            mut bp = bufs
+        with win_drop_lock(s) as g:
+            s.drop.hover_active.store(false, Ordering.Release)
+            s.drop.hover_mods.store(0, Ordering.Relaxed)
+            mut bp = g.bufs
             bp.hover_paths.clear()
-        s.drop.hover_dirty.store(true, Ordering.Release)
+            s.drop.hover_dirty.store(true, Ordering.Release)
     win_shared_bump_event_ptr(s)
 
 fn win_shared_push_drop_ptr(s: Ptr[WinSharedState], x: i32, y: i32, mods: u32, own paths: Vec[String]):
     unsafe:
-        win_drop_lock_ptr(s)
-        defer win_drop_unlock_ptr(s)
-        s.drop.hover_active.store(false, Ordering.Release)
-        s.drop.hover_mods.store(0, Ordering.Relaxed)
-        if s.drop.bufs is Some(bufs):
-            mut bp = bufs
+        with win_drop_lock(s) as g:
+            s.drop.hover_active.store(false, Ordering.Release)
+            s.drop.hover_mods.store(0, Ordering.Relaxed)
+            mut bp = g.bufs
             bp.hover_paths.clear()
             bp.drop_paths = paths
-        s.drop.hover_dirty.store(true, Ordering.Release)
-        s.drop.drop_xy.store(win_pack_xy(x, y), Ordering.Relaxed)
-        s.drop.drop_mods.store(mods, Ordering.Relaxed)
-        s.drop.drop_pending.store(true, Ordering.Release)
+            s.drop.hover_dirty.store(true, Ordering.Release)
+            s.drop.drop_xy.store(win_pack_xy(x, y), Ordering.Relaxed)
+            s.drop.drop_mods.store(mods, Ordering.Relaxed)
+            s.drop.drop_pending.store(true, Ordering.Release)
     win_shared_set_mouse_pos_ptr(s, x, y)
 
 # ------------------------------------------------------------------------------

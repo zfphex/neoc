@@ -890,10 +890,11 @@ fn main() -> i32:
     // 1. Ptr.add outside unsafe: must fail
     let bad_unsafe = r#"fn main():
     mut v = Vec[f32]()
-    mut p: Ptr[f32] = 0 as Ptr[f32]
+    mut p: Option[Ptr[f32]] = None
     unsafe:
-        p = v.as_ptr()
-    _ = p.add(1)
+        p = Some(v.as_ptr())
+    if p is Some(q):
+        _ = q.add(1)
 "#;
     let p1 = dir.join("reject_ptr_add_safe.neo");
     std::fs::write(&p1, bad_unsafe).unwrap();
@@ -911,8 +912,9 @@ fn main() -> i32:
 
     // 2. Ptr[void].add must fail and suggest byte_add
     let bad_void = r#"fn main():
+    mut x: u8 = 0
     unsafe:
-        p = 0 as Ptr[void]
+        p = x.as_ptr() as Ptr[void]
         _ = p.add(1)
 "#;
     let p2 = dir.join("reject_ptr_void_add.neo");

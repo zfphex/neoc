@@ -871,7 +871,7 @@ fn main() -> i32:
         return 3
 
     mut g = gpu_create()
-    if g.handle == (0 as Ptr[u8]):
+    if g.handle is None:
         return 0
     cs = g.shader(atomic_sum_kernel)
     _ = prewarm_compute(g, cs)

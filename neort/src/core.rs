@@ -26,10 +26,12 @@ pub struct NeoVec {
     pub cap: u64,
 }
 
+const DANGLING_VEC_PTR: *mut u8 = 16 as *mut u8;
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_new(out: *mut NeoVec) {
     unsafe {
-        (*out).ptr = std::ptr::null_mut();
+        (*out).ptr = DANGLING_VEC_PTR;
         (*out).len = 0;
         (*out).cap = 0;
     }
@@ -86,7 +88,7 @@ pub extern "C" fn rt_vec_reserve(v: *mut NeoVec, elem_size: u64, new_cap: u64) {
             std::process::abort();
         };
         let new_layout = layout_checked(new_bytes, 16);
-        let new_ptr = if !v.ptr.is_null() {
+        let new_ptr = if v.cap > 0 {
             let old_layout = Layout::from_size_align_unchecked(v.cap as usize * esz, 16);
             let p = std::alloc::realloc(v.ptr, old_layout, new_layout.size());
             if p.is_null() {
@@ -231,7 +233,7 @@ pub extern "C" fn rt_vec_extend(v: *mut NeoVec, elem_size: u64, src_ptr: *const 
         let old_ptr = (*v).ptr as usize;
         let old_cap_bytes = ((*v).cap as usize).saturating_mul(esz);
         let src_addr = src_ptr as usize;
-        let alias_off = if !(*v).ptr.is_null()
+        let alias_off = if (*v).cap > 0
             && src_addr >= old_ptr
             && src_addr < old_ptr.saturating_add(old_cap_bytes)
         {
@@ -260,7 +262,7 @@ pub extern "C" fn rt_vec_clone_copy(dst: *mut NeoVec, src: *const NeoVec, elem_s
         let s = &*src;
         let d = &mut *dst;
         if s.len == 0 {
-            d.ptr = std::ptr::null_mut();
+            d.ptr = DANGLING_VEC_PTR;
             d.len = 0;
             d.cap = 0;
             return;
@@ -565,12 +567,12 @@ pub extern "C" fn rt_vec_sort_by_key(
 pub extern "C" fn rt_vec_drop(v: *mut NeoVec, elem_size: u64) {
     unsafe {
         let rv = &mut *v;
-        if !rv.ptr.is_null() && rv.cap > 0 {
+        if rv.cap > 0 && !rv.ptr.is_null() {
             let esz = (elem_size as usize).max(1);
             let layout = Layout::from_size_align(rv.cap as usize * esz, 16).unwrap();
             dealloc(rv.ptr, layout);
         }
-        rv.ptr = std::ptr::null_mut();
+        rv.ptr = DANGLING_VEC_PTR;
         rv.len = 0;
         rv.cap = 0;
     }
@@ -3833,7 +3835,7 @@ struct NeoTripleBuffer {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_triple_new_vec(elem_size: u64) -> *mut u8 {
     let empty = NeoVec {
-        ptr: std::ptr::null_mut(),
+        ptr: DANGLING_VEC_PTR,
         len: 0,
         cap: 0,
     };
@@ -4457,7 +4459,7 @@ pub extern "C" fn rt_str_next_line(
     };
     unsafe {
         let line_ptr = if data.is_null() {
-            std::ptr::null()
+            1 as *const u8
         } else {
             data.add(start)
         };
@@ -4522,7 +4524,7 @@ pub extern "C" fn rt_fmt_end_region(reg: *mut u8, out: *mut NeoStrSlice) {
             p as *const u8
         }
     } else {
-        std::ptr::null()
+        1 as *const u8
     };
     unsafe {
         (*out).ptr = dst_ptr;

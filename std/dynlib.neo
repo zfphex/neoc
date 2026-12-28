@@ -24,14 +24,14 @@ extern:
 @repr(c)
 @drop(dynlib_close)
 struct DynLib:
-    handle: Ptr[void]
+    handle: Option[Ptr[void]]
 
 @os(macos, linux)
 fn dynlib_open(path: str) -> Option[DynLib]:
     mut scratch = Region.stack[512]()
     unsafe:
         if _dynlib_dlopen(scratch.cstr(path), 2) is Some(h):
-            return Option.Some(DynLib(handle: h))
+            return Option.Some(DynLib(handle: Some(h)))
     return Option.None
 
 @os(windows)
@@ -39,18 +39,17 @@ fn dynlib_open(path: str) -> Option[DynLib]:
     mut scratch = Region.stack[512]()
     unsafe:
         if _dynlib_load_library_w(scratch.wstr(path)) is Some(h):
-            return Option.Some(DynLib(handle: h))
+            return Option.Some(DynLib(handle: Some(h)))
     return Option.None
 
 fn sym(lib: DynLib, name: str) -> Option[Ptr[void]]:
-    if lib.handle == (0 as Ptr[void]):
-        return Option.None
+    h = lib.handle or return Option.None
     mut scratch = Region.stack[256]()
     unsafe:
-        return _dynlib_sym(lib.handle, scratch.cstr(name))
+        return _dynlib_sym(h, scratch.cstr(name))
 
 fn dynlib_close(mut lib: DynLib):
-    if lib.handle != (0 as Ptr[void]):
+    if lib.handle is Some(h):
         unsafe:
-            _ = _dynlib_close(lib.handle)
-        lib.handle = 0 as Ptr[void]
+            _ = _dynlib_close(h)
+        lib.handle = None

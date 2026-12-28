@@ -1263,7 +1263,8 @@ const BUILTIN_TYPES: &[(&str, &str, &str)] = &[
     ("TripleBuffer", "(writer, reader) = TripleBuffer[Vec[T] | Table[T]]()", "Wait-free triple-buffered container swap returning `(TripleWriter[C], TripleReader[C])`."),
     ("TripleWriter", "TripleWriter[C]", "Affine producer endpoint of a `TripleBuffer[C]` (`back`, `publish`)."),
     ("TripleReader", "TripleReader[C]", "Affine consumer endpoint of a `TripleBuffer[C]` (`front`, `swap`)."),
-    ("Ptr", "Ptr[T]", "Raw pointer type for C-ABI FFI (`--profile=native` + `unsafe:` blocks)."),
+    ("Ptr", "Ptr[T]", "Non-null raw pointer type for C-ABI FFI (`--profile=native` + `unsafe:` blocks). Wrap in `Option[Ptr[T]]` for nullable pointers."),
+    ("Box", "Box[T]", "Owned single-value heap allocation (`Box(val)` / `Box[T](val)`). Automatically drops inner `T` and frees memory on scope exit."),
     ("Gpu", "Gpu[T]", "Read-only GPU device pointer (`addr`, `add`, `as_rw`)."),
     ("GpuRw", "GpuRw[T]", "Read-write GPU device pointer (`addr`, `add`, `as_ro`, `atomic_*`)."),
     ("GpuSlice", "GpuSlice[T]", "Read-only GPU device slice (`len`, `ptr`)."),
@@ -1294,6 +1295,8 @@ const BUILTIN_FNS: &[(&str, &str, &str)] = &[
     ("popcnt", "fn popcnt(x: Int) -> u32", "Counts the number of set (`1`) bits in `x`."),
     ("slice_from_raw_parts", "unsafe fn slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]", "Creates a read-only slice of `len` elements starting at raw pointer `ptr`."),
     ("slice_from_raw_parts_mut", "unsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]", "Creates a mutable slice of `len` elements starting at raw pointer `ptr`."),
+    ("box_into_raw", "unsafe fn box_into_raw(own b: Box[T]) -> mut Ptr[T]", "Consumes a `Box[T]` and returns its raw heap pointer without freeing it."),
+    ("box_from_raw", "unsafe fn box_from_raw(p: mut Ptr[T]) -> Box[T]", "Reconstructs an owning `Box[T]` from a raw heap pointer previously returned by `box_into_raw`."),
     ("sin", "fn sin(x: f64 | f32) -> f64 | f32", "Computes the sine of `x` in radians."),
     ("cos", "fn cos(x: f64 | f32) -> f64 | f32", "Computes the cosine of `x` in radians."),
     ("tan", "fn tan(x: f64 | f32) -> f64 | f32", "Computes the tangent of `x` in radians."),
@@ -2098,6 +2101,22 @@ fn hover_from_resolved_call(
         ResolvedCall::SharedCloneRaw { inner_ty, .. } => {
             let t = index.format_type(Some(typed), inner_ty);
             Some(format!("```neolang\nunsafe fn shared_clone_raw(p: Ptr[{t}]) -> Shared[{t}]\n```"))
+        }
+        ResolvedCall::BoxAsPtr { inner_ty, .. } => {
+            let t = index.format_type(Some(typed), inner_ty);
+            Some(format!("```neolang\nunsafe fn Box[{t}].as_ptr(self) -> Ptr[{t}]\n```"))
+        }
+        ResolvedCall::BoxAsMutPtr { inner_ty, .. } => {
+            let t = index.format_type(Some(typed), inner_ty);
+            Some(format!("```neolang\nunsafe fn Box[{t}].as_mut_ptr(mut self) -> mut Ptr[{t}]\n```"))
+        }
+        ResolvedCall::BoxIntoRaw { inner_ty, .. } => {
+            let t = index.format_type(Some(typed), inner_ty);
+            Some(format!("```neolang\nunsafe fn box_into_raw(own b: Box[{t}]) -> mut Ptr[{t}]\n```"))
+        }
+        ResolvedCall::BoxFromRaw { inner_ty, .. } => {
+            let t = index.format_type(Some(typed), inner_ty);
+            Some(format!("```neolang\nunsafe fn box_from_raw(p: mut Ptr[{t}]) -> Box[{t}]\n```"))
         }
         ResolvedCall::AtomicFence { .. } => {
             Some("```neolang\nfn atomic_fence(ord: Ordering)\n```".into())
@@ -3997,6 +4016,11 @@ fn push_dot_completions(
                     let c = format_type(index, typed, *inner);
                     out.push("front", completion_item_kind::METHOD, format!("fn() -> {c}"));
                     out.push("swap", completion_item_kind::METHOD, "fn() -> bool");
+                }
+                TypeKind::Box(elem) => {
+                    let t = format_type(index, typed, *elem);
+                    out.push("as_ptr", completion_item_kind::METHOD, format!("fn() -> Ptr[{t}] (unsafe)"));
+                    out.push("as_mut_ptr", completion_item_kind::METHOD, format!("fn() -> mut Ptr[{t}] (unsafe)"));
                 }
                 TypeKind::Ptr { elem, .. } => {
                     let t = format_type(index, typed, *elem);

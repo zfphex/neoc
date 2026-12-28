@@ -309,9 +309,9 @@ SetSpreadArgs :
 
 #rule("items.generics.builtins")[
   Type parameterization `[T]` is restricted to the compiler's built-in generic types:
-  `[T]`, `Vec[T]`, `Table[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]`, `Handle[T]`,
+  `[T]`, `Vec[T]`, `Box[T]`, `Table[T]`, `Map[K, V]`, `Option[T]`, `Result[T, E]`, `Handle[T]`,
   `RowId[T]`, `Mask[N]`, `Soa[T, N]`, `Cursor[T]`, `Ptr[T]`, `Task[T]`, `Atomic[T]`,
-  `RingTx[T]`, `RingRx[T]`, `TripleWriter[C]`, `TripleReader[C]`, `Gpu[T]`, `GpuRw[T]`,
+  `Shared[T]`, `RingTx[T]`, `RingRx[T]`, `TripleWriter[C]`, `TripleReader[C]`, `Gpu[T]`, `GpuRw[T]`,
   `GpuSlice[T]`, `GpuSliceRw[T]`, and `GpuBuffer[T]` (with `RingBuffer[T](cap)` and
   `TripleBuffer[C]()` as built-in pair constructors). Common polymorphic operations
   (`min`, `max`, `clamp`, `splat`, slice `.fill`, `.copy_from`, `.split_at`, and table
@@ -338,11 +338,17 @@ SetSpreadArgs :
 
 #rule("items.hooks.scope")[
   Annotating a function with `@with(fn_name)` requires calls to appear as a `with`
-  container resource and attaches `fn_name` as its scope-exit hook (where `T` is the
-  function's first parameter type). `fn_name` MUST have signature `fn(mut x: T) -> R` or
-  `fn(mut x: T, s: S) -> R` (where `R` may be `void` or any value type). On block exit,
-  the compiler unconditionally invokes `fn_name(r)` (or `fn_name(r, state)` if `fn_name`
-  takes a second parameter matching the entry call's return type; see Chapter 5). When
-  `with` is used in expression position and `R` is non-`void`, the `with` expression yields
-  the value returned by `fn_name`; in statement position the return value is discarded.
+  container resource and attaches `fn_name` as its scope-exit hook in one of two forms:
+  - *Receiver-based:* `T` is the entry function's first parameter type, and `fn_name` has
+    signature `fn(mut x: T) -> R` or `fn(mut x: T, s: S) -> R`. On block exit, the compiler
+    unconditionally invokes `fn_name(r)` (or `fn_name(r, state)` where `state` is the entry
+    call's return value).
+  - *Guard-returning:* `G` is the entry function's return type (or the unwrapped `Ok`/`Some`
+    payload type when the call uses `?`), and `fn_name` has signature `fn(mut g: G) -> R`.
+    Works for both zero-argument (`with objc_autoreleasepool():`) and parameterized
+    (`with win_drop_lock(s) as g:`) guard constructors; on block exit, the compiler
+    unconditionally invokes `fn_name(guard)`.
+  When `with` is used in expression position and `R` is non-`void`, the `with` expression
+  yields the value returned by `fn_name`; in statement position the return value is
+  discarded.
 ]

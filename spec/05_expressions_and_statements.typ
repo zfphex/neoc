@@ -249,6 +249,15 @@ From highest to lowest precedence:
   - *Scaled-index addressing:* Loads and stores at `base + (idx << k)` (where `1 << k`
     matches the element byte size) fuse into `ldr`/`str [base, idx, lsl #k]` on AArch64 and
     SIB addressing `[base + idx*scale]` on x86-64.
+  - *Unsigned range propagation & check elision:* Unsigned upper bounds proven by bitmasks
+    (`x & (N - 1)`), logical right shifts, `ctz`/`clz`/`popcnt`, zero-extensions, and
+    non-negative sign-extensions fold provably-false unsigned range traps statically
+    (eliding shift-width traps on `1 << (x & 63)` and bounds checks on masked array
+    indices).
+  - *Direct `.rodata` byte tables & dense `match` LUTs:* Immutable 1-byte-aligned `const`
+    arrays (`[u8, N]`/`[i8, N]`) address `.rodata` directly without stack copies, and dense
+    integer `match` expressions returning compile-time integer constants lower to `.rodata`
+    lookup tables.
 ]
 
 #rule("expr.arith.overflow")[

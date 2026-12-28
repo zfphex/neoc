@@ -2,7 +2,7 @@
 
 @repr(c)
 struct Font:
-    handle: Ptr[u8]
+    handle: Option[Ptr[u8]] = None
 
 @repr(c)
 struct FontMetrics:
@@ -22,16 +22,16 @@ struct GlyphMetrics:
     has_outline: bool = false
 
 extern:
-    fn neolang_font_load_file(path_ptr: Ptr[u8], path_len: i64) -> Ptr[u8]
-    fn neolang_font_destroy(handle: Ptr[u8])
-    fn neolang_font_metrics(handle: Ptr[u8], out_metrics: Ptr[i32]) -> i32
-    fn neolang_font_glyph_id(handle: Ptr[u8], codepoint: u32) -> u32
-    fn neolang_font_glyph_metrics(handle: Ptr[u8], gid: u32, out_metrics: Ptr[i32]) -> i32
-    fn neolang_font_kerning(handle: Ptr[u8], left_gid: u32, right_gid: u32) -> i32
-    fn neolang_font_fill_ascii_gids(handle: Ptr[u8], out_gids: Ptr[u32]) -> i32
-    fn neolang_font_fill_ascii_kern(handle: Ptr[u8], ascii_gids: Ptr[u32], out_kern: Ptr[i32]) -> i32
+    fn neolang_font_load_file(path_ptr: Ptr[u8], path_len: i64) -> Option[Ptr[u8]]
+    fn neolang_font_destroy(handle: Option[Ptr[u8]])
+    fn neolang_font_metrics(handle: Option[Ptr[u8]], out_metrics: Ptr[i32]) -> i32
+    fn neolang_font_glyph_id(handle: Option[Ptr[u8]], codepoint: u32) -> u32
+    fn neolang_font_glyph_metrics(handle: Option[Ptr[u8]], gid: u32, out_metrics: Ptr[i32]) -> i32
+    fn neolang_font_kerning(handle: Option[Ptr[u8]], left_gid: u32, right_gid: u32) -> i32
+    fn neolang_font_fill_ascii_gids(handle: Option[Ptr[u8]], out_gids: Ptr[u32]) -> i32
+    fn neolang_font_fill_ascii_kern(handle: Option[Ptr[u8]], ascii_gids: Ptr[u32], out_kern: Ptr[i32]) -> i32
     fn neolang_font_glyph_outline(
-        handle: Ptr[u8],
+        handle: Option[Ptr[u8]],
         gid: u32,
         x0: Ptr[f32],
         y0: Ptr[f32],
@@ -43,13 +43,13 @@ extern:
     ) -> i32
 
 fn font_load(path: str) -> Font:
-    mut h: Ptr[u8] = 0 as Ptr[u8]
+    mut h: Option[Ptr[u8]] = None
     unsafe:
         h = neolang_font_load_file(path.as_ptr(), path.len() as i64)
     return Font(handle: h)
 
 fn font_is_valid(f: Font) -> bool:
-    return f.handle != (0 as Ptr[u8])
+    return f.handle is Some(_)
 
 fn font_destroy(f: Font):
     unsafe:

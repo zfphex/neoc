@@ -170,11 +170,18 @@ struct FormatEtc:
     lindex: i32 = 0
     tymed: u32 = 0
 
-@os(windows), repr(c)
+@os(windows), repr(c), drop(_win32_stg_medium_drop)
 struct StgMedium:
     tymed: u32 = 0
     hglobal: Option[Hglobal] = None
     unk_for_release: Option[Ptr[void]] = None
+
+@os(windows)
+fn _win32_stg_medium_drop(mut m: StgMedium):
+    if m.tymed != 0:
+        unsafe:
+            ReleaseStgMedium(m.as_mut_ptr())
+        m.tymed = 0
 
 static_assert(size_of(WinPoint) == 8)
 static_assert(size_of(WinRect) == 16)
@@ -263,7 +270,7 @@ extern:
 extern:
     fn CreateCompatibleDC(hdc: Hdc) -> Option[Hdc]
     fn DeleteDC(hdc: Hdc) -> i32
-    fn CreateDIBSection(hdc: Hdc, bmi: Ptr[BitmapInfo], usage: u32, bits: mut Ptr[mut Ptr[void]], section: Option[Ptr[void]], offset: u32) -> Option[Hbitmap]
+    fn CreateDIBSection(hdc: Hdc, bmi: Ptr[BitmapInfo], usage: u32, bits: mut Ptr[Option[mut Ptr[void]]], section: Option[Ptr[void]], offset: u32) -> Option[Hbitmap]
     fn SelectObject(hdc: Hdc, obj: Ptr[void]) -> Option[Ptr[void]]
     fn DeleteObject(obj: Ptr[void]) -> i32
     fn BitBlt(dst: Hdc, x: i32, y: i32, w: i32, h: i32, src: Hdc, sx: i32, sy: i32, rop: u32) -> i32
@@ -343,9 +350,9 @@ fn _win32_dispatch_main_async(f: extern fn(mut Ptr[void]), data: mut Ptr[void]):
         if coord_raw == 0:
             f(data)
             return
-        cmd = heap_alloc(WinMainCmd(f: f, data: data))
+        cmd = box_into_raw(Box(WinMainCmd(f: f, data: data)))
         if PostMessageW(Hwnd(coord_raw as Ptr[void]), WIN_WM_APP_CMD_ASYNC, 0, cmd as i64) == 0:
-            heap_free(cmd)
+            _ = box_from_raw(cmd)
 
 # ------------------------------------------------------------------------------
 # Native COM `IDropTarget` Implementation
@@ -363,7 +370,7 @@ struct Win32DropTarget:
 @os(windows)
 fn _win32_drop_target_free(p: mut Ptr[Win32DropTarget]):
     unsafe:
-        heap_free(p)
+        _ = box_from_raw(p)
 
 @os(windows)
 fn _win32_extract_hdrop_paths(data_obj: Option[ComRef[WinIDataObject]]) -> Vec[String]:
@@ -373,8 +380,8 @@ fn _win32_extract_hdrop_paths(data_obj: Option[ComRef[WinIDataObject]]) -> Vec[S
     mut med = StgMedium(..default)
     unsafe:
         if obj.get_data(fmt.as_ptr(), med.as_mut_ptr()) != WIN_S_OK:
+            med.tymed = 0
             return out
-        defer ReleaseStgMedium(med.as_mut_ptr())
         if med.tymed != WIN_TYMED_HGLOBAL:
             return out
         hdrop = med.hglobal or return out
@@ -482,10 +489,12 @@ fn _win32_wnd_proc(hwnd: Hwnd, msg: u32, wparam: u64, lparam: i64) -> i64:
                 (cmd.f)(cmd.data)
                 return 0
             WIN_WM_APP_CMD_ASYNC:
-                cmd = lparam as mut Ptr[WinMainCmd]
-                f = cmd.f
-                d = cmd.data
-                heap_free(cmd)
+                mut f: extern fn(mut Ptr[void]) = _win32_destroy_on_main
+                mut d = lparam as mut Ptr[void]
+                if true:
+                    cmd = box_from_raw(lparam as mut Ptr[WinMainCmd])
+                    f = cmd.f
+                    d = cmd.data
                 f(d)
                 return 0
             WIN_WM_APP_EXIT:
@@ -659,13 +668,13 @@ fn _win32_register_drop_on_main(raw: mut Ptr[void]):
         if rt_host_get_ctx() is Some(hp_raw):
             if !(hp_raw as Ptr[WinHostState]).ole_initialized.swap(true, Ordering.AcqRel):
                 _ = OleInitialize(None)
-        target = heap_alloc(Win32DropTarget(
+        target = box_into_raw(Box(Win32DropTarget(
             vtbl: uninit(),
             refs: Atomic[u32](1),
             hwnd: hwnd,
             shared: raw_shared as Ptr[WinSharedState],
             valid: false,
-        ))
+        )))
         com_init(target)
         cref = com_ptr(target.vtbl)
         _ = RegisterDragDrop(hwnd, cref)
@@ -688,8 +697,7 @@ struct Win32SetTitleArgs:
 @os(windows), extern
 fn _win32_set_title_on_main(raw: mut Ptr[void]):
     unsafe:
-        args = raw as mut Ptr[Win32SetTitleArgs]
-        defer heap_free(args)
+        args = box_from_raw(raw as mut Ptr[Win32SetTitleArgs])
         mut scratch = Region.stack[512]()
         _ = SetWindowTextW(args.hwnd, scratch.wstr(args.title.as_str()))
 
@@ -753,6 +761,61 @@ fn _win32_open_clipboard() -> Win32ClipboardGuard:
     unsafe:
         return Win32ClipboardGuard(opened: OpenClipboard(None) != 0)
 
+@os(windows)
+struct Win32DcGuard:
+    hwnd: Hwnd
+    hdc: Hdc
+
+@os(windows)
+fn _win32_dc_exit(mut g: Win32DcGuard):
+    unsafe:
+        _ = ReleaseDC(g.hwnd, g.hdc)
+
+@os(windows), with(_win32_dc_exit)
+fn _win32_dc(hwnd: Hwnd) -> Win32DcGuard:
+    unsafe:
+        return Win32DcGuard(hwnd: hwnd, hdc: GetDC(hwnd))
+
+@os(windows)
+struct Win32GlobalLockGuard:
+    h: Hglobal
+    ptr: Option[mut Ptr[void]]
+
+@os(windows)
+fn _win32_global_unlock_exit(mut g: Win32GlobalLockGuard):
+    if g.ptr is Some(_):
+        unsafe:
+            _ = GlobalUnlock(g.h)
+        g.ptr = None
+
+@os(windows), with(_win32_global_unlock_exit)
+fn _win32_global_lock(h: Hglobal) -> Win32GlobalLockGuard:
+    unsafe:
+        return Win32GlobalLockGuard(h: h, ptr: GlobalLock(h))
+
+@os(windows)
+struct Win32HostScopeGuard:
+    active: bool
+
+@os(windows)
+fn _win32_host_scope_exit(mut g: Win32HostScopeGuard):
+    if g.active:
+        unsafe:
+            rt_host_register_dispatch(None, None, 0)
+            rt_host_set_ctx(None)
+        g.active = false
+
+@os(windows), with(_win32_host_scope_exit)
+fn _win32_host_scope(host: Ptr[WinHostState]) -> Win32HostScopeGuard:
+    unsafe:
+        rt_host_set_ctx(Some(host))
+        rt_host_register_dispatch(
+            Some(_win32_dispatch_main_sync as Ptr[void]),
+            Some(_win32_dispatch_main_async as Ptr[void]),
+            1,
+        )
+    return Win32HostScopeGuard(active: true)
+
 # ------------------------------------------------------------------------------
 # Platform Hooks Implemented for `std/window.neo` (`@os(windows)`)
 # ------------------------------------------------------------------------------
@@ -765,61 +828,57 @@ fn _win_platform_run_main(entry: extern fn() -> i32) -> i32:
         ole_initialized: Atomic[bool](false),
     )
     unsafe:
-        rt_host_set_ctx(Some(host.as_ptr()))
-        defer rt_host_set_ctx(None)
-        rt_host_register_dispatch(Some(_win32_dispatch_main_sync as Ptr[void]), Some(_win32_dispatch_main_async as Ptr[void]), 1)
-        defer rt_host_register_dispatch(None, None, 0)
+        with _win32_host_scope(host.as_ptr()):
+            _ = SetProcessDpiAwarenessContext((-4 as i64) as Ptr[void])
+            host.main_thread_id.store(GetCurrentThreadId(), Ordering.Release)
 
-        _ = SetProcessDpiAwarenessContext((-4 as i64) as Ptr[void])
-        host.main_thread_id.store(GetCurrentThreadId(), Ordering.Release)
+            hinst = GetModuleHandleW(None)
+            cls_w: WStr = "NeoWinClass"
+            wc = WndClassExW(
+                cb_size: size_of(WndClassExW) as u32,
+                lpfn_wnd_proc: _win32_wnd_proc,
+                h_instance: hinst,
+                h_cursor: LoadCursorW(None, (32512 as u64) as Ptr[u16]),
+                lpsz_class_name: Some(cls_w as Ptr[u16]),
+                ..default
+            )
+            _ = RegisterClassExW(wc.as_ptr())
 
-        hinst = GetModuleHandleW(None)
-        cls_w: WStr = "NeoWinClass"
-        wc = WndClassExW(
-            cb_size: size_of(WndClassExW) as u32,
-            lpfn_wnd_proc: _win32_wnd_proc,
-            h_instance: hinst,
-            h_cursor: LoadCursorW(None, (32512 as u64) as Ptr[u16]),
-            lpsz_class_name: Some(cls_w as Ptr[u16]),
-            ..default
-        )
-        _ = RegisterClassExW(wc.as_ptr())
+            coord = CreateWindowExW(
+                0,
+                "NeoWinClass",
+                None,
+                WinStyle.None,
+                0,
+                0,
+                0,
+                0,
+                Some(Hwnd((-3 as i64) as Ptr[void])),
+                None,
+                hinst,
+                None,
+            )
+            if coord is Some(c):
+                host.coord_hwnd.store((c as Ptr[void]) as u64, Ordering.Release)
 
-        coord = CreateWindowExW(
-            0,
-            "NeoWinClass",
-            None,
-            WinStyle.None,
-            0,
-            0,
-            0,
-            0,
-            Some(Hwnd((-3 as i64) as Ptr[void])),
-            None,
-            hinst,
-            None,
-        )
-        if coord is Some(c):
-            host.coord_hwnd.store((c as Ptr[void]) as u64, Ordering.Release)
+            mut ctx = WinAppThreadCtx(entry: entry, exit_code: 0, coord: coord)
+            mut tid: u32 = 0
+            th = CreateThread(None, 8 * 1024 * 1024, _win32_app_thread_entry, ctx.as_mut_ptr(), 0, tid.as_mut_ptr()) or return -1
 
-        mut ctx = WinAppThreadCtx(entry: entry, exit_code: 0, coord: coord)
-        mut tid: u32 = 0
-        th = CreateThread(None, 8 * 1024 * 1024, _win32_app_thread_entry, ctx.as_mut_ptr(), 0, tid.as_mut_ptr()) or return -1
+            mut msg = WinMsg(..default)
+            loop GetMessageW(msg.as_mut_ptr(), None, 0, 0) > 0:
+                _ = TranslateMessage(msg.as_ptr())
+                _ = DispatchMessageW(msg.as_ptr())
 
-        mut msg = WinMsg(..default)
-        loop GetMessageW(msg.as_mut_ptr(), None, 0, 0) > 0:
-            _ = TranslateMessage(msg.as_ptr())
-            _ = DispatchMessageW(msg.as_ptr())
-
-        _ = WaitForSingleObject(th, WIN_INFINITE)
-        _ = CloseHandle(th)
-        if coord is Some(c):
-            _ = DestroyWindow(c)
-        host.coord_hwnd.store(0, Ordering.Release)
-        host.main_thread_id.store(0, Ordering.Release)
-        if host.ole_initialized.swap(false, Ordering.AcqRel):
-            OleUninitialize()
-        return ctx.exit_code
+            _ = WaitForSingleObject(th, WIN_INFINITE)
+            _ = CloseHandle(th)
+            if coord is Some(c):
+                _ = DestroyWindow(c)
+            host.coord_hwnd.store(0, Ordering.Release)
+            host.main_thread_id.store(0, Ordering.Release)
+            if host.ole_initialized.swap(false, Ordering.AcqRel):
+                OleUninitialize()
+            return ctx.exit_code
 
 @os(windows)
 fn _win_platform_create(title: str, width: i32, height: i32, gpu: bool) -> (PlatformWindow, Shared[WinSharedState]):
@@ -862,10 +921,10 @@ fn _win_platform_create(title: str, width: i32, height: i32, gpu: bool) -> (Plat
         return pw, shared_ret
 
 @os(windows)
-fn _win_platform_native_handle(pw: PlatformWindow) -> Ptr[u8]:
-    h = pw.hwnd or return 0 as Ptr[u8]
+fn _win_platform_native_handle(pw: PlatformWindow) -> Option[Ptr[u8]]:
+    h = pw.hwnd or return None
     unsafe:
-        return (h as Ptr[void]) as Ptr[u8]
+        return Some((h as Ptr[void]) as Ptr[u8])
 
 @os(windows)
 fn _win_platform_sync_framebuffer(mut pw: PlatformWindow, w: i32, h: i32):
@@ -877,9 +936,8 @@ fn _win_platform_sync_framebuffer(mut pw: PlatformWindow, w: i32, h: i32):
             _ = DeleteObject(d as Ptr[void])
             pw.dib = None
         if pw.mem_dc is None:
-            hdc = GetDC(hwnd)
-            pw.mem_dc = CreateCompatibleDC(hdc)
-            _ = ReleaseDC(hwnd, hdc)
+            with _win32_dc(hwnd) as dc_guard:
+                pw.mem_dc = CreateCompatibleDC(dc_guard.hdc)
         dc = pw.mem_dc or return
         bmi = BitmapInfo(
             bmi_header: BitmapInfoHeader(
@@ -893,17 +951,20 @@ fn _win_platform_sync_framebuffer(mut pw: PlatformWindow, w: i32, h: i32):
             ),
             bmi_colors: [0 as u32],
         )
-        mut bits: mut Ptr[void] = 0 as mut Ptr[void]
+        mut bits: Option[mut Ptr[void]] = None
         dib = CreateDIBSection(dc, bmi.as_ptr(), WIN_DIB_RGB_COLORS, bits.as_mut_ptr(), None, 0) or return
+        b = bits or:
+            _ = DeleteObject(dib as Ptr[void])
+            return
         _ = SelectObject(dc, dib as Ptr[void])
         pw.dib = Some(dib)
-        pw.fb_ptr = Some(bits as mut Ptr[u32])
+        pw.fb_ptr = Some(b as mut Ptr[u32])
         pw.fb_w = w
         pw.fb_h = h
 
 @os(windows)
-fn _win_platform_framebuffer_ptr(pw: PlatformWindow) -> mut Ptr[u32]:
-    return pw.fb_ptr or (0 as mut Ptr[u32])
+fn _win_platform_framebuffer_ptr(pw: PlatformWindow) -> Option[mut Ptr[u32]]:
+    return pw.fb_ptr
 
 @os(windows)
 fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):
@@ -913,14 +974,13 @@ fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):
     dc = pw.mem_dc or return
     unsafe:
         full = pw.shared.needs_full_present.swap(false, Ordering.AcqRel) || rects.len() == 0
-        hdc = GetDC(hwnd)
-        defer ReleaseDC(hwnd, hdc)
-        if full:
-            _ = BitBlt(hdc, 0, 0, pw.fb_w, pw.fb_h, dc, 0, 0, WIN_SRCCOPY)
-        else:
-            loop r in rects:
-                if r.w > 0 && r.h > 0:
-                    _ = BitBlt(hdc, r.x, r.y, r.w, r.h, dc, r.x, r.y, WIN_SRCCOPY)
+        with _win32_dc(hwnd) as dc_guard:
+            if full:
+                _ = BitBlt(dc_guard.hdc, 0, 0, pw.fb_w, pw.fb_h, dc, 0, 0, WIN_SRCCOPY)
+            else:
+                loop r in rects:
+                    if r.w > 0 && r.h > 0:
+                        _ = BitBlt(dc_guard.hdc, r.x, r.y, r.w, r.h, dc, r.x, r.y, WIN_SRCCOPY)
         if !pw.drop_registered:
             pw.drop_registered = true
             _win32_dispatch_main_async(_win32_register_drop_on_main, (hwnd as Ptr[void]) as mut Ptr[void])
@@ -954,7 +1014,7 @@ fn _win_platform_poll_extra(shared: Ptr[WinSharedState]):
 fn _win_platform_set_title(pw: PlatformWindow, title: str):
     hwnd = pw.hwnd or return
     unsafe:
-        args = heap_alloc(Win32SetTitleArgs(hwnd: hwnd, title: String.from(title)))
+        args = box_into_raw(Box(Win32SetTitleArgs(hwnd: hwnd, title: String.from(title))))
         _win32_dispatch_main_async(_win32_set_title_on_main, args)
 
 @os(windows)
@@ -971,10 +1031,10 @@ fn _win_platform_clipboard_get() -> String:
             return String()
         unsafe:
             h = GetClipboardData(WIN_CF_UNICODETEXT) or return String()
-            raw = GlobalLock(h) or return String()
-            defer GlobalUnlock(h)
-            p = raw as Ptr[u16]
-            return win_utf16_to_string(p, win_wstr_len(p))
+            with _win32_global_lock(h) as locked:
+                raw = locked.ptr or return String()
+                p = raw as Ptr[u16]
+                return win_utf16_to_string(p, win_wstr_len(p))
 
 @os(windows)
 fn _win_platform_clipboard_set(text: str) -> bool:
@@ -987,12 +1047,15 @@ fn _win_platform_clipboard_set(text: str) -> bool:
             wp = scratch.wstr(text) as Ptr[u16]
             total_u16 = win_wstr_len(wp) + 1
             h = GlobalAlloc(WIN_GMEM_MOVEABLE, total_u16 * 2) or return false
-            dst_raw = GlobalLock(h) or:
+            mut copied = false
+            with _win32_global_lock(h) as locked:
+                if locked.ptr is Some(dst_raw):
+                    mut dst = slice_from_raw_parts_mut(dst_raw as mut Ptr[u16], total_u16)
+                    dst.copy_from(slice_from_raw_parts(wp, total_u16))
+                    copied = true
+            if !copied:
                 _ = GlobalFree(h)
                 return false
-            mut dst = slice_from_raw_parts_mut(dst_raw as mut Ptr[u16], total_u16)
-            dst.copy_from(slice_from_raw_parts(wp, total_u16))
-            _ = GlobalUnlock(h)
             if SetClipboardData(WIN_CF_UNICODETEXT, h) is Some(_):
                 return true
             _ = GlobalFree(h)

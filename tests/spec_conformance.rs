@@ -1471,7 +1471,7 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
             );
         }
 
-        // Live JIT execution of native `std/window.neo` with null handle (headless-safe).
+        // Live JIT execution of native `std/window.neo` + `Option[Window]` (headless-safe).
         let tmp_dir = std::env::temp_dir().join(format!("neoc_win_null_{}", std::process::id()));
         let _ = std::fs::create_dir_all(&tmp_dir);
         let null_neo = tmp_dir.join("null_win.neo");
@@ -1480,11 +1480,10 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
             r#"use window
 
 fn main() -> i32:
-    w = Window(handle: 0 as Ptr[u8])
-    h = w.native_handle()
-    k = w.is_key_down(KeyCode.Escape)
-    o = w.is_open()
-    return (h as i32) + select(k, 1, 0) + select(o, 2, 0) + 11
+    w: Option[Window] = None
+    has_w = w is Some(_)
+    reloading = window_is_reloading()
+    return select(has_w, 1, 0) + select(reloading, 2, 0) + 11
 "#,
         )
         .expect("write null_win.neo");

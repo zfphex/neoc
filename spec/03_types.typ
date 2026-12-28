@@ -397,7 +397,9 @@ SliceType :
 #rule("types.slice.repr")[
   A slice `[T]` is a non-owning fat pointer `{ ptr: *T, len: u64 }` (16 bytes, passed and
   returned in two 64-bit registers) referencing a contiguous sequence of elements of
-  type `T`.
+  type `T`. Empty slices (`[]`) and empty string literals (`""`) initialize `ptr` to a
+  non-null dangling pointer aligned to `align_of(T)` (with `len = 0`), so `.as_ptr()` is
+  always non-null and properly aligned.
 ]
 
 #rule("types.slice.ops")[
@@ -408,7 +410,10 @@ SliceType :
     `parallel:` blocks.
   - Built-in slice methods include `.len() -> u64`, `.index_of(val: T) -> Option[u64]`,
     `.contains(val: T) -> bool`, `.as_bytes() -> [u8]` (for POD `T`), `.as_ptr() -> Ptr[T]`,
-    and on `mut [T]`: `.fill(val: T)`, `.copy_from(src: [T])`, `.as_mut_ptr() -> Ptr[T]`.
+    and on `mut [T]`: `.fill(val: T)`, `.copy_from(src: [T])`, `.as_mut_ptr() -> mut Ptr[T]`.
+  - The empty array literal `[]` coerces directly to an empty `[T]` or `mut [T]` (with
+    dangling `align_of(T)` pointer and `len = 0`) wherever the expected slice type is known
+    (typed bindings, function arguments, and `return []`).
   - Table columns, fixed-size arrays `[T, N]`, and `Vec[T]` borrow as `[T]` via `[..]`
     (and `Vec[T]` / `[T, N]` also implicitly coerce to `[T]` at call sites, typed bindings,
     and `if`/`else` branches), and as `mut [T]` via `.as_mut_slice()` (requiring a `mut`
@@ -462,12 +467,13 @@ SliceType :
     caller's corresponding arguments (see Chapter 6).
 ]
 
-== Built-In Containers (`String`, `Vec[T]`, `Table[T]`, `Map[K, V]`) #status("Core v1")
+== Built-In Containers (`String`, `Vec[T]`, `Box[T]`, `Table[T]`, `Map[K, V]`) #status("Core v1")
 
 #rule("types.string")[
   `String` is a compiler built-in, owned, growable, valid UTF-8 byte buffer
   `{ ptr: *u8, len: u64, cap: u64 }` (24 bytes, layout-compatible with `Vec[u8]` and Rust's
-  `String`). Unlike non-owning `str` slices, `String` MAY be stored in `struct` fields,
+  `String`). Empty `String()` values initialize `ptr` to a non-null dangling pointer (`1`)
+  with `len = 0, cap = 0`. Unlike non-owning `str` slices, `String` MAY be stored in `struct` fields,
   `Vec[String]`, and `Map[K, V]` keys or values.
   - *Ownership:* `String` follows affine ownership and frees its backing buffer
     automatically on scope exit (`Drop`).
@@ -495,7 +501,9 @@ SliceType :
 
 #rule("types.vec")[
   `Vec[T]` is a compiler built-in, owned, growable contiguous Array-of-Structures (AoS)
-  buffer `{ ptr: *T, len: u64, cap: u64 }` (24 bytes). It is intended for single-column
+  buffer `{ ptr: *T, len: u64, cap: u64 }` (24 bytes). Empty `Vec[T]()` values initialize
+  `ptr` to a non-null dangling pointer aligned to `align_of(T)` with `len = 0, cap = 0`
+  (reallocation and deallocation are guarded on `cap > 0`). It is intended for single-column
   dynamic buffers (such as pixel buffers `Vec[u32]`, byte buffers `Vec[u8]`, or handle
   queues `Vec[Handle[T]]`) where SoA layout is unnecessary.
   - `Vec[T]` follows affine ownership and frees its backing buffer automatically on scope
@@ -507,12 +515,33 @@ SliceType :
     (for `Copy` types `T`, appending elements from a slice, array, `Vec[T]`, or `str` when
     `T` is `u8` in a single reserve + copy), `sort_by(cmp: fn(T, T) -> bool)`
     (in-place sort using a non-null comparator function pointer), `as_ptr() -> Ptr[T]`, and
-    `as_mut_ptr() -> Ptr[T]`.
+    `as_mut_ptr() -> mut Ptr[T]`.
   - `Vec[T]` borrows as a lexically scoped slice `[T]` via `[..]` (or sub-slicing
     `v[a..b]`, `v[..b]`, `v[a..]`, and implicit coercion at call sites, typed bindings, and
     `if`/`else` branches) and as `mut [T]` via `.as_mut_slice()` (requiring a `mut` binding);
     mutating capacity or length (`push`, `pop`, `reserve`, `resize`, `extend`, `sort_by`, `clear`) is a
     compile-time error while a slice borrow is live.
+]
+
+#rule("types.box")[
+  `Box[T]` is a compiler built-in, uniquely owned, single-value heap allocation (8 bytes,
+  8-byte aligned, non-`Copy`, non-null). It is forbidden inside `@requires(no_alloc)`,
+  `simd loop`, and `@gpu` functions:
+  - *Construction:* `Box[T](val)` or type-inferred `Box(val)` allocates storage on the
+    heap, moves `val` into it, and returns an owned `Box[T]`. (If a user-defined `struct Box`
+    is in scope, bare `Box(...)` resolves to that struct.)
+  - *Auto-deref:* Accessing fields (`b.field`) and built-in methods on `b: Box[T]`
+    automatically dereferences the inner `T`; mutating fields (`b.field = v`) requires a
+    `mut b: Box[T]` binding.
+  - *Null-pointer niche:* `Option[Box[T]]` uses the null-pointer niche (8 bytes, `0` =
+    `None`, non-zero = `Some(b)`), conditionally dropping the inner `T` and freeing memory
+    only when `Some`.
+  - *Destruction:* Dropping a `Box[T]` automatically drops the inner `T` (if non-`Copy`)
+    and frees the heap allocation.
+  - *Raw FFI handoff (`native` profile + `unsafe:`):* `b.as_ptr() -> Ptr[T]`,
+    `b.as_mut_ptr() -> mut Ptr[T]` (requiring `mut b`),
+    `box_into_raw(own b: Box[T]) -> mut Ptr[T]` (consumes `b` without freeing), and
+    `box_from_raw(p: mut Ptr[T]) -> Box[T]` (reclaims ownership).
 ]
 
 #rule("types.table")[

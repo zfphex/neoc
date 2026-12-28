@@ -3560,6 +3560,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                             | "Table"
                             | "Atomic"
                             | "Shared"
+                            | "Box"
                             | "Volatile"
                             | "RingBuffer"
                             | "TripleBuffer"

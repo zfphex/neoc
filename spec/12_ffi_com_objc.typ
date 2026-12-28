@@ -28,20 +28,42 @@ UnsafeStmt :
 
 #rule("ffi.ptr.quarantine")[
   `Ptr[T]` (read-only `const T*`), `mut Ptr[T]` (mutable `T*`), and `Ptr[void]` /
-  `mut Ptr[void]` are 8-byte raw pointers available only in the `native` profile. Every
-  operation on `Ptr[T]` / `mut Ptr[T]` MUST occur inside an `unsafe:` block:
+  `mut Ptr[void]` are 8-byte *non-null* raw pointers available only in the `native`
+  profile. Every operation on `Ptr[T]` / `mut Ptr[T]` MUST occur inside an `unsafe:` block:
   - Field access (`ptr.field`), indexing (`ptr[i]`), scalar load/store (`ptr.read() -> T`,
     `ptr.write(val: T)`), and pointer offsetting (`ptr.add(count: u64) -> Ptr[T]` advancing
     by `count * size_of(T)` bytes, rejected on `Ptr[void]`; `ptr.byte_add(bytes: u64) -> Ptr[T]`
     advancing by `bytes` bytes). Writes (`ptr.field = ...`, `ptr[i] = ...`, `ptr.write(...)`)
     require `mut Ptr[T]`.
-  - Obtaining raw pointers via `val.as_ptr() -> Ptr[T]` (for any value, slice, or `str`)
-    and `val.as_mut_ptr() -> mut Ptr[T]` (requiring a `mut` binding or `mut [T]`).
-  - Forming bounded slices via `slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]` and
-    `slice_from_raw_parts_mut(ptr: mut Ptr[T], len: u64) -> mut [T]`.
+  - Obtaining raw pointers via `val.as_ptr() -> Ptr[T]` (for any value, slice, `Vec[T]`,
+    `Box[T]`, `Shared[T]`, or `str`) and `val.as_mut_ptr() -> mut Ptr[T]` (requiring a `mut`
+    binding, `mut [T]`, or `mut Box[T]`). Empty containers and empty slices return non-null
+    dangling pointers aligned to `align_of(T)`.
+  - Forming bounded slices via `slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]`,
+    `slice_from_raw_parts_mut(ptr: mut Ptr[T], len: u64) -> mut [T]`, and borrowed UTF-8
+    strings via `str_from_raw_parts(ptr: Ptr[u8], len: u64) -> str`.
+  - Owned single-value heap handoff (`box_into_raw(own b: Box[T]) -> mut Ptr[T]`,
+    `box_from_raw(ptr: mut Ptr[T]) -> Box[T]`), raw heap allocation
+    (`heap_alloc(own val: T) -> mut Ptr[T]`, `heap_free(ptr: mut Ptr[T])`), and raw
+    `Shared[T]` ownership handoff across opaque C callbacks
+    (`shared_into_raw(own s: Shared[T]) -> Ptr[T]`,
+    `shared_from_raw(ptr: Ptr[T]) -> Shared[T]`,
+    `shared_clone_raw(ptr: Ptr[T]) -> Shared[T]`).
   - Invoking any foreign declaration (`extern:`, `vtable`, or `objc`) and allocating
     uninitialized `Copy` storage via `uninit()` (restricted to `Copy` types; emits no
     zero-initialization writes for stack aggregates).
+]
+
+#rule("ffi.ptr.nonnull")[
+  `Ptr[T]`, `mut Ptr[T]`, `CStr`, `WStr`, `Id[Tag]`, and `ComRef[V]` are strictly non-null
+  so that `Option[Ptr[T]]` (and `Option[Box[T]]`) null-pointer niche optimization is sound:
+  - Casting literal `0` to any pointer or borrowed handle type (`0 as Ptr[T]`,
+    `0 as mut Ptr[T]`, `0 as CStr`, `0 as WStr`, `0 as Id[Tag]`, `0 as ComRef[V]`) is a
+    compile-time error both inside and outside `unsafe:`; nullable pointers MUST use
+    `Option[Ptr[T]]` with `None`.
+  - Non-null pointer fields and `Box[T]` fields cannot be zero-initialized via `..default`.
+  - Non-zero integer-to-pointer casts (such as Win32 pseudo-handles `(-4 as i64) as Ptr[void]`
+    or `(32512 as u64) as Ptr[u16]`) remain permitted inside `unsafe:`.
 ]
 
 == Foreign Declarations (`extern:`), Linking (`@link`), and OS Targeting (`@os`)
@@ -50,7 +72,10 @@ UnsafeStmt :
 ```
 ExternDecl :
     Attribute* "extern" ":" NEWLINE
-    INDENT ExternFn+ DEDENT
+    INDENT ( ExternFn | ExternStatic )+ DEDENT
+
+ExternStatic :
+    Attribute* "static" Identifier ":" Type NEWLINE
 
 ExternFn :
     Attribute* "fn" Identifier "(" ExternParamList? ")" ( "->" Type FromClause? )? NEWLINE
@@ -73,15 +98,25 @@ DerivedLenExpr :
   wrappers over `AbiSafe` types, `extern fn(...)` and `Option[extern fn(...)]` function
   pointers, `Ptr[T]`, `mut Ptr[T]`, `Ptr[void]`, `mut Ptr[void]`, `Com[V]`, `ComRef[V]`,
   `Id[Tag]`, `CStr`, or `WStr`), or lowered by a parameter contract (`ffi.extern.contracts`).
+  External C global data symbols (`extern: static sym: T`, supporting `@os`, `@link`, and
+  `@cname`) declare `AbiSafe` foreign globals accessed inside `unsafe:` by value or by
+  address (`sym.as_ptr()`), lowering to GOT/indirect symbol loads (`_dispatch_main_q`,
+  `kIOSurface*`, etc.).
 ]
 
 #rule("ffi.gate.sanitize")[
   Values returning from foreign code pass through a compiler-emitted validity gate at the
   call site:
   - Foreign `bool` returns (marshaled as `u8` or `i32`) are normalized with `val != 0`.
-  - Foreign pointer, function-pointer, and handle returns typed `Option[Ptr[T]]`,
-    `Option[extern fn(...)]`, `Option[Com[V]]`, `Option[ComRef[V]]`, `Option[Id[Tag]]`,
-    `Option[CStr]`, or `Option[WStr]` map `0` to `Option.None`.
+  - Null-pointer-niche `Option[T]` (`Option[Ptr[T]]`, `Option[mut Ptr[T]]`,
+    `Option[DistinctHandle]` over pointer types, `Option[extern fn(...)]`,
+    `Option[Com[V]]`, `Option[ComRef[V]]`, `Option[Id[Tag]]`, `Option[Objc[Tag]]`,
+    `Option[CStr]`, and `Option[WStr]`) is an 8-byte `AbiSafe` type for both foreign
+    parameters and returns mapping `0` to `Option.None`, and is covariant across
+    compatible null-niche inner types (e.g., `Option[mut Ptr[T]]` to `Option[Ptr[void]]`
+    or `Option[Objc[Sub]]` to `Option[Id[Super]]`). (`Option[Box[T]]` and
+    `Option[TrampolineSlot[F]]` also use the 8-byte null-pointer niche internally but are
+    not `AbiSafe`.)
   - Enums annotated `@open` accept arbitrary underlying integer values and require a
     wildcard `_` arm in `match`.
 ]
@@ -110,12 +145,18 @@ DerivedLenExpr :
 
 #rule("ffi.os")[
   `@os(target)` (`macos`, `windows`, `linux`, or a comma-separated list such as
-  `@os(macos, linux)`) scopes a top-level `extern:`, `fn`, `struct`, `const`, or `vtable`
-  to the listed operating system(s):
+  `@os(macos, linux)`) scopes a top-level `extern:`, `fn`, `struct`, `enum`, `flags`,
+  `type`, `const`, `vtable`, or `objc` item to the listed operating system(s):
   - All `@os(...)` declarations and function bodies are parsed and type-checked on every
     host platform.
-  - Calling an `@os(X)` function from portable code or from a different `@os(Y)` function
-    is a compile-time error (`ffi.cap.mask`).
+  - Multiple declarations with *disjoint* `@os(...)` masks (e.g., `@os(macos)`,
+    `@os(windows)`, and `@os(linux)` definitions of `struct PlatformWindow` or
+    `fn _win_platform_create`) MAY share the same name. Inside an `@os(X)` item, type and
+    function lookup resolves against `X`'s OS variant; portable items resolve the active
+    target OS variant, allowing portable structs to embed OS-specific types directly by
+    value without `Ptr[void]` type erasure.
+  - Calling an `@os(X)` function without a matching disjoint overload covering the active
+    OS scope is a compile-time error (`ffi.cap.mask`).
   - Code generation and `@link(...)` imports are emitted only for items matching the active
     target OS.
   - Built-in compile-time `u8` constants `TARGET_OS`, `OS_MACOS`, `OS_WINDOWS`, and
@@ -152,7 +193,7 @@ extern:
 @os(windows), link("ole32.dll")
 extern:
     @cname("CoInitializeEx")
-    fn co_initialize_ex(reserved: Ptr[void], coinit: u32) -> Result[void, HResult]
+    fn co_initialize_ex(reserved: Option[Ptr[void]], coinit: u32) -> Result[void, HResult]
     @cname("CoUninitialize")
     fn co_uninitialize()
 
@@ -165,7 +206,7 @@ extern:
 
 @os(linux), link("libasound.so.2")
 extern:
-    fn snd_pcm_open(pcm: mut Ptr[Ptr[void]], name: CStr, stream: i32, mode: i32) -> i32
+    fn snd_pcm_open(pcm: mut Ptr[Option[Ptr[void]]], name: CStr, stream: i32, mode: i32) -> i32
 ```
 
 === Parameter and Call Lowering Contracts #status("v2")
@@ -444,6 +485,10 @@ ObjcMember :
   - Each `fn` body carries `@sel("...")` and takes `(v: Id[Super], mut st: StateStruct, ...)`
     (or `(v: Id[Super], st: StateStruct, ...)` / `(v: Id[Super], ...)` when `@ivar` is
     omitted). The compiler emits a 2-instruction ivar-offset thunk passing `st` directly.
+  - `@grants(...)` MAY be placed on an `objc` subclass block (inheriting across all
+    subclass method bodies) or on individual method bodies—for example,
+    `@grants(main_thread)` on an `NSView` subclass whose callbacks AppKit guarantees run
+    on Thread 0.
   - `objc_super(Super.method, v, args...)` lowers directly to `objc_msgSendSuper`.
 ]
 
@@ -499,7 +544,8 @@ objc DawnClipView : NSView:
 ]
 
 #rule("ffi.cap.mint")[
-  Domain capabilities are granted lexically by `@with` functions annotated `@grants(cap)`:
+  Domain capabilities are granted lexically by `@with` functions annotated `@grants(cap)`,
+  or directly inside `@grants(cap)` `objc` subclass blocks/methods:
   - `with com_sta():` calls `CoInitializeEx(..., COINIT_APARTMENTTHREADED)` on entry, adds
     `com_sta` to `scope_grants`, and calls `CoUninitialize()` on exit.
   - A function annotated `@requires(cap)` or `@os(target)` grants that capability inside
@@ -524,8 +570,8 @@ objc DawnClipView : NSView:
   `@shared` on a `struct` implies `@repr(c)` and enforces three Pass 1 rules in
   $O("fields")$:
   - Every field MUST be a fixed-size POD primitive, inline `Atomic[T]`, `Volatile[T]`, or
-    another `@shared` struct or fixed array. Pointers, slices, `String`, `Vec`, `Shared[T]`,
-    and `@drop` types are rejected.
+    another `@shared` struct or fixed array. Pointers, slices, `String`, `Vec`, `Box[T]`,
+    `Shared[T]`, and `@drop` types are rejected.
   - Every field's byte offset MUST equal the exact end offset of the previous field
     (`offset == prev_end`). Implicit alignment padding is a compile-time error; explicit
     `_pad: [u8, K]` fields are required.
@@ -540,10 +586,10 @@ objc DawnClipView : NSView:
     `@repr(c)` struct yields a lexically scoped `view` slice (`from hdr`) at
     `ptr + field_offset` of length `hdr.field_name`.
   - *Checked pointer casts (`ptr_checked[T](ptr, avail_bytes) -> Option[Ptr[T]]` /
-    `Option[mut Ptr[T]]`):* Inside `unsafe:`, verifies `ptr != 0`,
-    `avail_bytes >= size_of(T)`, and `(ptr & (align_of(T) - 1)) == 0` in branchless
-    arithmetic, preserving `mut` qualification and returning `Option.None` if any check
-    fails.
+    `Option[mut Ptr[T]]`):* Inside `unsafe:`, accepts either `Ptr[U]` or `Option[Ptr[U]]`,
+    verifies `ptr != 0`, `avail_bytes >= size_of(T)`, and `(ptr & (align_of(T) - 1)) == 0`
+    in branchless arithmetic, preserving `mut` qualification and returning `Option.None` if
+    any check fails.
 ]
 
 == Fault Isolation (`std.fault`) and Sidecar ABI Verification #status("v2")
