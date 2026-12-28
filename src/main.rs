@@ -941,12 +941,23 @@ fn main() {
                             }
                         }
                         stub_syms.truncate(write);
+                        let mut stub_libs = load_libs.clone();
+                        for (target, _weak) in &prog.linked.link_libs {
+                            let resolved = if target.ends_with(".dll") || target.ends_with(".DLL") {
+                                target.clone()
+                            } else {
+                                format!("{target}.dll")
+                            };
+                            if !stub_libs.iter().any(|l| l.eq_ignore_ascii_case(&resolved)) {
+                                stub_libs.push(resolved);
+                            }
+                        }
                         let total_bytes = emit_stub_bundle(
                             &prog.linked,
                             &stub_path,
                             Path::new(&out_file),
                             subsystem,
-                            &load_libs,
+                            &stub_libs,
                             &stub_syms,
                         )
                         .unwrap_or_else(|e| {
