@@ -1261,8 +1261,9 @@ mod tests {
 
         #[cfg(target_os = "macos")]
         {
-            assert!(snap.ins_per_frame > 0.0, "expected non-zero instructions/frame on macOS");
-            assert!(snap.cyc_per_frame > 0.0, "expected non-zero cycles/frame on macOS");
+            // Hardware PMU counters (`ri_instructions` / `ri_cycles`) are 0 inside macOS VMs (e.g. GitHub Actions).
+            assert!(snap.ins_per_frame >= 0.0, "expected valid instructions/frame on macOS");
+            assert!(snap.cyc_per_frame >= 0.0, "expected valid cycles/frame on macOS");
             assert!(snap.power_mw >= 0.0, "expected valid power_mw on macOS");
             assert!(snap.gpu_pct >= 0.0, "expected valid gpu_pct on macOS");
             assert!(snap.mem_mb > 0.0, "expected non-zero mem_mb on macOS");
