@@ -11,7 +11,7 @@ use crate::sema::{
     ConstVal, FnSig, LocalId, ProgramIndex, ResolvedCall, ResolvedField, TypeId, TypeKind,
     TypedBody,
 };
-use crate::span::{DiagBag, SymInterner};
+use crate::span::{DiagBag, Diagnostic, Span, SymInterner};
 
 /// Operand / return type descriptor shared between `sema` type-checking and LSP docs/completions.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -762,6 +762,8 @@ struct CursorState {
     min_remaining: u64,
     is_mut: bool,
     advanced: bool,
+    decl_span: Span,
+    guard_span: Span,
 }
 
 #[derive(Clone, Debug, Default)]
@@ -801,7 +803,7 @@ impl CursorEnv {
     }
 }
 
-type GuardList = Vec<(LocalId, u64)>;
+type GuardList = Vec<(LocalId, u64, Span)>;
 
 struct AsmVerifier<'a, I: SymInterner> {
     interner: &'a I,
@@ -834,6 +836,8 @@ pub fn verify_asm_body<I: SymInterner>(
                     min_remaining: 0,
                     is_mut,
                     advanced: false,
+                    decl_span: loc.span,
+                    guard_span: Span::DUMMY,
                 },
             );
         }
@@ -866,9 +870,10 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
         self.typed.expr_locals.get(eid.0 as usize).copied().flatten()
     }
 
-    /// Extracts `(cursor_local, min_n)` from guard expressions like
+    /// Extracts `(cursor_local, min_n, guard_span)` from guard expressions like
     /// `cur.remaining >= N`, `cur.remaining > N`, or `N <= cur.remaining`.
     fn extract_cursor_guards(&self, cond: ExprId, out: &mut GuardList) {
+        let cond_span = self.ast.expr(cond).span;
         match self.ast.expr(cond).kind {
             ExprKind::Binary(BinOp::And, lhs, rhs) => {
                 self.extract_cursor_guards(lhs, out);
@@ -880,7 +885,7 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                 {
                     let min_n = if op == BinOp::Gt { n + 1 } else { n };
                     if min_n > 0 {
-                        out.push((cid, min_n as u64));
+                        out.push((cid, min_n as u64, cond_span));
                     }
                 }
             }
@@ -890,7 +895,7 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                 {
                     let min_n = if op == BinOp::Lt { n + 1 } else { n };
                     if min_n > 0 {
-                        out.push((cid, min_n as u64));
+                        out.push((cid, min_n as u64, cond_span));
                     }
                 }
             }
@@ -976,34 +981,42 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                 // walks cannot rely on pre-loop bounds.
                 for entry in &mut body_env.0 {
                     entry.1.min_remaining = 0;
+                    entry.1.guard_span = Span::DUMMY;
                 }
-                for &(cid, min_n) in &guards {
+                for &(cid, min_n, gspan) in &guards {
                     if let Some(cs) = body_env.get_mut(cid) {
                         cs.min_remaining = min_n;
+                        cs.guard_span = gspan;
                         cs.advanced = false;
                     }
                 }
                 self.verify_stmts(body, &mut body_env);
                 // Require strict forward progress on guarded cursors so loops cannot spin forever.
-                for &(cid, _) in &guards {
+                for &(cid, _, gspan) in &guards {
                     if let Some(cs) = body_env.get(cid)
                         && !cs.advanced
                     {
                         let cname = self
                             .interner
                             .resolve_sym(self.typed.locals[cid.0 as usize].name);
-                        self.diags.error(
+                        let mut diag = Diagnostic::error(
                             st.span,
-                            "asm.safety",
                             format!(
                                 "cursor `{cname}` guards this loop but is never advanced with `{cname}.advance(N)` inside the loop body"
                             ),
-                        );
+                        )
+                        .with_rule("asm.safety")
+                        .with_primary_label(format!("missing `{cname}.advance(N)`"));
+                        if gspan != Span::DUMMY {
+                            diag = diag.with_label(gspan, format!("`{cname}` guards this loop here"));
+                        }
+                        self.diags.emit(diag);
                     }
                 }
                 // After loop exits, reset all cursors conservatively.
                 for entry in &mut env.0 {
                     entry.1.min_remaining = 0;
+                    entry.1.guard_span = Span::DUMMY;
                 }
             }
             StmtKind::LoopFor(fl_idx) => {
@@ -1070,9 +1083,12 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                 let mut guards = GuardList::new();
                 self.extract_cursor_guards(cond, &mut guards);
                 let mut then_env = env.clone();
-                for &(cid, min_n) in &guards {
-                    if let Some(cs) = then_env.get_mut(cid) {
-                        cs.min_remaining = cs.min_remaining.max(min_n);
+                for &(cid, min_n, gspan) in &guards {
+                    if let Some(cs) = then_env.get_mut(cid)
+                        && min_n > cs.min_remaining
+                    {
+                        cs.min_remaining = min_n;
+                        cs.guard_span = gspan;
                     }
                 }
                 self.verify_stmts(then_stmts, &mut then_env);
@@ -1085,7 +1101,13 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                 for (i, entry) in env.0.iter_mut().enumerate() {
                     let t = then_env.0[i].1;
                     let el = else_env.0[i].1;
-                    entry.1.min_remaining = t.min_remaining.min(el.min_remaining);
+                    if t.min_remaining <= el.min_remaining {
+                        entry.1.min_remaining = t.min_remaining;
+                        entry.1.guard_span = t.guard_span;
+                    } else {
+                        entry.1.min_remaining = el.min_remaining;
+                        entry.1.guard_span = el.guard_span;
+                    }
                     entry.1.advanced |= t.advanced && el.advanced;
                 }
             }
@@ -1129,14 +1151,30 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                         let k = k as u64;
                         if let Some(cs) = env.get_mut(cid) {
                             if k > cs.min_remaining {
-                                self.diags.error(
+                                let mut diag = Diagnostic::error(
                                     e.span,
-                                    "asm.safety",
                                     format!(
                                         "cannot prove `.advance({k})` is in bounds; cursor is only guaranteed >= {} elements here",
                                         cs.min_remaining
                                     ),
-                                );
+                                )
+                                .with_rule("asm.safety")
+                                .with_primary_label(format!("needs >= {k} elements"));
+                                if cs.guard_span != Span::DUMMY {
+                                    diag = diag.with_label(
+                                        cs.guard_span,
+                                        format!(
+                                            "enclosing guard only proves >= {} remaining elements here",
+                                            cs.min_remaining
+                                        ),
+                                    );
+                                } else if cs.decl_span != Span::DUMMY {
+                                    diag = diag.with_label(
+                                        cs.decl_span,
+                                        "cursor declared here (no enclosing `remaining >= N` guard)",
+                                    );
+                                }
+                                self.diags.emit(diag);
                             } else {
                                 cs.min_remaining -= k;
                                 cs.advanced = true;
@@ -1179,23 +1217,49 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                             }
                             if let Some(cs) = env.get(cid) {
                                 if is_store && !cs.is_mut {
-                                    self.diags.error(
+                                    let mut diag = Diagnostic::error(
                                         e.span,
-                                        "asm.safety",
                                         "cannot store through an immutable cursor",
-                                    );
+                                    )
+                                    .with_rule("asm.safety")
+                                    .with_primary_label("store requires a mutable cursor");
+                                    if cs.decl_span != Span::DUMMY {
+                                        diag = diag.with_label(
+                                            cs.decl_span,
+                                            "cursor created from immutable slice here",
+                                        );
+                                    }
+                                    self.diags.emit(diag);
                                     return;
                                 }
                                 let avail_bytes = cs.min_remaining.saturating_mul(cs.elem_bytes as u64);
                                 let req_bytes = (off as u64).saturating_add(access_bytes as u64);
                                 if req_bytes > avail_bytes {
-                                    self.diags.error(
+                                    let mut diag = Diagnostic::error(
                                         e.span,
-                                        "asm.safety",
                                         format!(
                                             "cannot prove {access_bytes}-byte memory access at byte offset {off} is in bounds; cursor is only guaranteed >= {avail_bytes} bytes here (guard with `loop cur.remaining >= N:`)"
                                         ),
-                                    );
+                                    )
+                                    .with_rule("asm.safety")
+                                    .with_primary_label(format!(
+                                        "requires {req_bytes} bytes, only >= {avail_bytes} bytes proven"
+                                    ));
+                                    if cs.guard_span != Span::DUMMY {
+                                        diag = diag.with_label(
+                                            cs.guard_span,
+                                            format!(
+                                                "enclosing guard only proves >= {} elements ({avail_bytes} bytes)",
+                                                cs.min_remaining
+                                            ),
+                                        );
+                                    } else if cs.decl_span != Span::DUMMY {
+                                        diag = diag.with_label(
+                                            cs.decl_span,
+                                            "cursor declared here (add a `cur.remaining >= N` guard)",
+                                        );
+                                    }
+                                    self.diags.emit(diag);
                                 }
                             }
                         }

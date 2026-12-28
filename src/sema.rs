@@ -3178,10 +3178,14 @@ impl ProgramIndex {
             if ksig.kind != crate::ast::FnKind::Kernel {
                 let tstr = target.as_str();
                 let fname = self.interner.resolve(name);
-                diags.error(
-                    asm_sig.header_span,
-                    "asm.kernel.missing",
-                    format!("`asm {tstr}.{fname}` requires `{fname}` to be declared with `kernel {fname}` (not `fn`)"),
+                diags.emit(
+                    Diagnostic::error(
+                        asm_sig.header_span,
+                        format!("`asm {tstr}.{fname}` requires `{fname}` to be declared with `kernel {fname}` (not `fn`)"),
+                    )
+                    .with_rule("asm.kernel.missing")
+                    .with_primary_label(format!("expected `kernel {fname}`"))
+                    .with_label(ksig.header_span, format!("`{fname}` declared as `fn` here")),
                 );
                 continue;
             }
@@ -3195,11 +3199,18 @@ impl ProgramIndex {
             if !sig_matches {
                 let tstr = target.as_str();
                 let fname = self.interner.resolve(name);
-                diags.error(
-                    asm_sig.header_span,
-                    "asm.sig.mismatch",
-                    format!(
-                        "`asm {tstr}.{fname}` signature does not match `kernel {fname}`"
+                diags.emit(
+                    Diagnostic::error(
+                        asm_sig.header_span,
+                        format!(
+                            "`asm {tstr}.{fname}` signature does not match `kernel {fname}`"
+                        ),
+                    )
+                    .with_rule("asm.sig.mismatch")
+                    .with_primary_label("signature mismatch")
+                    .with_label(
+                        ksig.header_span,
+                        format!("`kernel {fname}` signature declared here"),
                     ),
                 );
                 continue;
@@ -13182,9 +13193,56 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                 }
+                let target_span = target_expr.span;
                 let lhs_ty = self.check_lvalue(*target, *op == AssignOp::Assign, span);
                 let rhs_borrow_mark = self.borrows.len();
                 let rhs_ty = self.check_expr(*value, Some(lhs_ty));
+                let mut suppress_type_err = false;
+                if *op == AssignOp::Assign
+                    && let ExprKind::Ident(_) = target_expr.kind
+                    && let Some(lid) = self.out.expr_locals[target.0 as usize]
+                    && !self.out.locals[lid.0 as usize].is_mut
+                {
+                    let info = self.out.locals[lid.0 as usize];
+                    let lname = self.interner.resolve_sym(info.name).to_string();
+                    if lhs_ty != TypeId::ERROR
+                        && rhs_ty != TypeId::ERROR
+                        && !self.types_compatible(rhs_ty, lhs_ty)
+                    {
+                        let lhs_s = self.fmt_ty(lhs_ty);
+                        let rhs_s = self.fmt_ty(rhs_ty);
+                        self.diags.emit(
+                            Diagnostic::error(
+                                target_span,
+                                format!(
+                                    "cannot assign `{rhs_s}` to immutable binding `{lname}` of type `{lhs_s}`"
+                                ),
+                            )
+                            .with_rule("stmt.var.immutable")
+                            .with_primary_label(format!(
+                                "`{lname}` is already declared as `{lhs_s}`"
+                            ))
+                            .with_label(info.span, format!("`{lname}` declared immutable here"))
+                            .with_help(format!(
+                                "Neolang does not shadow existing bindings with `=`; choose a different variable name (or make `{lname}` mutable if you meant to reassign it)"
+                            )),
+                        );
+                        suppress_type_err = true;
+                    } else {
+                        self.diags.emit(
+                            Diagnostic::error(
+                                target_span,
+                                format!("cannot assign to immutable binding `{lname}`"),
+                            )
+                            .with_rule("stmt.var.immutable")
+                            .with_primary_label("cannot assign")
+                            .with_label(info.span, format!("`{lname}` declared immutable here"))
+                            .with_help(format!(
+                                "consider making this binding mutable: `mut {lname}`"
+                            )),
+                        );
+                    }
+                }
                 if let ExprKind::Ident(_) = target_expr.kind
                     && let Some(lid) = self.out.expr_locals[target.0 as usize]
                 {
@@ -13213,7 +13271,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else {
                     false
                 };
-                if !has_op_compound && !self.types_compatible(rhs_ty, lhs_ty) {
+                let rhs_compat = self.types_compatible(rhs_ty, lhs_ty);
+                if !suppress_type_err && !has_op_compound && !rhs_compat {
                     let lhs_s = self.fmt_ty(lhs_ty);
                     let rhs_s = self.fmt_ty(rhs_ty);
                     self.diags.emit(
@@ -13337,12 +13396,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             {
                                 self.out.locals[lid.0 as usize].needs_drop_flag = true;
                             }
-                            if self.local_type_contains_borrow(lhs_ty) {
+                            if rhs_compat && self.local_type_contains_borrow(lhs_ty) {
                                 self.check_slice_assign_escape(lid, *value, rhs_borrow_mark, span);
                             }
                             self.out.stmt_locals[sid.0 as usize] = Some(lid);
                         }
-                    } else if self.local_type_contains_borrow(lhs_ty) {
+                    } else if rhs_compat && self.local_type_contains_borrow(lhs_ty) {
                         if let Some((lid, _)) = self.resolve_place(*target) {
                             self.check_slice_assign_escape(lid, *value, rhs_borrow_mark, span);
                         }
@@ -14548,8 +14607,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let base = self.accesses.len();
         let scopes_base = self.scopes.len();
         let mut deferred_scopes: Vec<(SymId, LocalId)> = Vec::new();
+        let mut branch_spans: Vec<(usize, Span)> = Vec::new();
         for i in 0..stmts.len() {
             let sid = self.ast.stmt_ids[stmts.start + i];
+            let stmt_span = self.ast.stmt(sid).span;
             let stmt_start = self.accesses.len();
             self.check_stmt(sid, None);
             if self.scopes.len() > scopes_base {
@@ -14557,23 +14618,43 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.scopes.truncate(scopes_base);
             }
             let stmt_end = self.accesses.len();
-            let mut conflict = false;
+            let mut conflict: Option<(LocalId, Span)> = None;
             'chk: for p in base..stmt_start {
                 let (la, fa, ra, wa) = self.accesses[p];
                 for c in stmt_start..stmt_end {
                     let (lb, fb, rb, wb) = self.accesses[c];
                     if la == lb && !fa.is_disjoint(fb) && ((wa & (rb | wb)) | (wb & ra)) != 0 {
-                        conflict = true;
+                        let prev_span = branch_spans
+                            .iter()
+                            .find(|&&(end, _)| p < end)
+                            .map(|&(_, sp)| sp)
+                            .unwrap_or(Span::DUMMY);
+                        conflict = Some((la, prev_span));
                         break 'chk;
                     }
                 }
             }
-            if conflict {
-                self.diags.error(
-                    self.ast.stmt(sid).span,
-                    "conc.parallel.safety",
-                    "data hazard between parallel branches on the same table or mutable binding",
-                );
+            branch_spans.push((stmt_end, stmt_span));
+            if let Some((lid, prev_span)) = conflict {
+                let lname = self
+                    .interner
+                    .resolve_sym(self.out.locals[lid.0 as usize].name)
+                    .to_string();
+                let mut diag = Diagnostic::error(
+                    stmt_span,
+                    format!(
+                        "data hazard between parallel branches on `{lname}` (same table or mutable binding)"
+                    ),
+                )
+                .with_rule("conc.parallel.safety")
+                .with_primary_label(format!("conflicting access to `{lname}` here"));
+                if prev_span != Span::DUMMY {
+                    diag = diag.with_label(
+                        prev_span,
+                        format!("previous parallel branch accesses `{lname}` here"),
+                    );
+                }
+                self.diags.emit(diag);
             }
         }
         self.scopes.extend(deferred_scopes);
@@ -14591,21 +14672,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let info = self.out.locals[lid.0 as usize];
                     self.out.expr_types[target.0 as usize] = info.ty;
                     self.out.expr_locals[target.0 as usize] = Some(lid);
-                    if !info.is_mut {
-                        let lname = self.interner.resolve_sym(info.name).to_string();
-                        self.diags.emit(
-                            Diagnostic::error(
-                                span,
-                                format!("cannot assign to immutable binding `{lname}`"),
-                            )
-                            .with_rule("stmt.var.immutable")
-                            .with_primary_label("cannot assign")
-                            .with_label(info.span, format!("`{lname}` declared immutable here"))
-                            .with_help(format!(
-                                "consider making this binding mutable: `mut {lname}`"
-                            )),
-                        );
-                    }
+                    // Plain `ident = rhs` immutability diagnostic is emitted in `StmtKind::Assign`
+                    // once `rhs_ty` is known so accidental shadowing gets a tailored message and
+                    // doesn't cascade into spurious type/borrow errors.
                     self.check_borrow_conflict(lid, FieldPath::EMPTY, true, span);
                     if self.track_accesses {
                         self.accesses.push((lid, FieldPath::EMPTY, 0, u64::MAX));
@@ -14792,9 +14861,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             {
                 let loc = self.out.locals[lid.0 as usize];
                 let lname = self.interner.resolve_sym(loc.name).to_string();
+                let target_span = self.ast.expr(target).span;
                 self.diags.emit(
                     Diagnostic::error(
-                        span,
+                        target_span,
                         format!("cannot assign to immutable binding `{lname}`"),
                     )
                     .with_rule("stmt.var.immutable")

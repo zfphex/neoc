@@ -7411,6 +7411,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                                 textDocumentSync: 1,
                                 definitionProvider: true,
                                 referencesProvider: true,
+                                documentHighlightProvider: true,
                                 hoverProvider: true,
                                 renameProvider: {
                                     prepareProvider: true,
@@ -7588,6 +7589,19 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                                 .as_bool()
                                 .unwrap_or(true);
                             self.handle_references(uri, line, ch, include_decl)
+                        }
+                        None => JsonValue::Null,
+                    };
+                    self.send_response(id, result)?;
+                }
+                "textDocument/documentHighlight" => {
+                    let result = match msg["params"]["textDocument"]["uri"].as_str() {
+                        Some(uri) => {
+                            let line = msg["params"]["position"]["line"].as_u32().unwrap_or(0);
+                            let ch = msg["params"]["position"]["character"]
+                                .as_u32()
+                                .unwrap_or(0);
+                            self.handle_document_highlight(uri, line, ch)
                         }
                         None => JsonValue::Null,
                     };
@@ -7819,6 +7833,41 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
             .collect();
         results.sort_by(|a, b| a.0.cmp(&b.0));
         results
+    }
+
+    fn handle_document_highlight(&mut self, uri: &str, line: u32, ch: u32) -> JsonValue {
+        let Some(doc) = self.ensure_analysis(uri) else {
+            return JsonValue::Null;
+        };
+        let active = doc.active_file();
+        let offset = active.lsp_to_offset(&doc.combined_src, line, ch);
+        let Some((target, _)) = resolve_rename_target(doc, offset) else {
+            return JsonValue::Null;
+        };
+        let spans =
+            collect_rename_spans_in_file(doc, &target, FileId(0), &doc.fn_analyses, true);
+        let mut all: Vec<(u32, u32)> = spans
+            .full
+            .into_iter()
+            .chain(spans.ufcs)
+            .filter(|s| s.file == FileId(0))
+            .map(|s| (s.start, s.end))
+            .collect();
+        all.sort_unstable();
+        all.dedup();
+        let mut highlights = array![];
+        for (start, end) in all {
+            let (sl, sc) = active.offset_to_lsp(&doc.combined_src, start);
+            let (el, ec) = active.offset_to_lsp(&doc.combined_src, end);
+            let _ = highlights.push(object! {
+                range: {
+                    start: { line: sl, character: sc },
+                    end: { line: el, character: ec },
+                },
+                kind: 2,
+            });
+        }
+        highlights
     }
 
     fn handle_references(
@@ -9231,6 +9280,152 @@ asm arm64.single_number(nums: [u32]) -> u32:
             r6["insns"].dump(),
             r3["insns"].dump(),
             "editing `asm arm64.single_number` should update its inspected assembly"
+        );
+    }
+
+    #[test]
+    fn lsp_shadowing_diagnostic_and_document_highlight() {
+        let src = "\
+kernel dot_product(a: [f32], b: [f32]) -> f32:
+    return 0.0
+
+asm arm64.dot_product(a: [f32], b: [f32]) -> f32:
+    mut ca = a.cursor()
+    loop ca.remaining >= 4:
+        a = neon.dup_f32(0.0)
+        ca.advance(4)
+    return 0.0
+";
+        let uri = "file:///tmp/shadow_and_highlight.neo";
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, languageId: "neolang", version: 1, text: src } },
+            },
+            // Highlight `a` on line 6 (`a = neon.dup_f32(0.0)`)
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "textDocument/documentHighlight",
+                params: { textDocument: { uri: uri }, position: { line: 6, character: 8 } },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        // 1. Check capability
+        let init = responses.iter().find(|r| r["id"].as_i32() == Some(1)).unwrap();
+        assert_eq!(
+            init["result"]["capabilities"]["documentHighlightProvider"],
+            JsonValue::Boolean(true)
+        );
+
+        // 2. Check diagnostic: single crisp `stmt.var.immutable` on just `a` (no spurious borrow/type cascades)
+        let diag_notif = responses
+            .iter()
+            .find(|r| r["method"].as_str() == Some("textDocument/publishDiagnostics"))
+            .expect("publishDiagnostics");
+        let diags = &diag_notif["params"]["diagnostics"];
+        assert_eq!(diags.len(), 1, "expected 1 clean diagnostic, got: {}", diags.dump());
+        let d0 = &diags[0];
+        assert_eq!(d0["code"].as_str(), Some("stmt.var.immutable"));
+        assert_eq!(d0["range"]["start"]["line"].as_u32(), Some(6));
+        assert_eq!(d0["range"]["start"]["character"].as_u32(), Some(8));
+        assert_eq!(d0["range"]["end"]["character"].as_u32(), Some(9));
+        assert!(
+            d0["message"].as_str().unwrap_or("").contains("immutable binding `a`"),
+            "unexpected message: {}",
+            d0["message"]
+        );
+        assert_eq!(d0["relatedInformation"].len(), 1);
+        assert_eq!(
+            d0["relatedInformation"][0]["location"]["range"]["start"]["line"].as_u32(),
+            Some(3)
+        );
+
+        // 3. Check documentHighlight: highlights param `a` (line 3), `a.cursor()` (line 4), and `a = ...` (line 6)
+        let hl = &responses
+            .iter()
+            .find(|r| r["id"].as_i32() == Some(2))
+            .expect("highlight response")["result"];
+        let lines: Vec<u32> = hl
+            .members()
+            .filter_map(|h| h["range"]["start"]["line"].as_u32())
+            .collect();
+        assert_eq!(lines, vec![3, 4, 6], "highlights: {}", hl.dump());
+    }
+
+    #[test]
+    fn lsp_related_info_for_asm_and_parallel_diagnostics() {
+        let src = "\
+kernel foo(a: [u32], b: u32) -> u32:
+    return b
+
+asm arm64.foo(a: [u32]) -> u32:
+    return 0
+
+kernel oob(a: [u32]) -> u32:
+    return 0
+
+asm arm64.oob(a: [u32]) -> u32:
+    mut cur = a.cursor()
+    loop cur.remaining >= 2:
+        _ = neon.ld1_u32(cur, 0)
+        cur.advance(2)
+    return 0
+
+fn bad_par():
+    mut x: i32 = 0
+    parallel:
+        x = 1
+        x = 2
+";
+        let uri = "file:///tmp/related_info_test.neo";
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, languageId: "neolang", version: 1, text: src } },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        let diag_notif = responses
+            .iter()
+            .find(|r| r["method"].as_str() == Some("textDocument/publishDiagnostics"))
+            .expect("publishDiagnostics");
+        let diags = &diag_notif["params"]["diagnostics"];
+
+        let sig_d = diags
+            .members()
+            .find(|d| d["code"].as_str() == Some("asm.sig.mismatch"))
+            .expect("asm.sig.mismatch");
+        assert_eq!(
+            sig_d["relatedInformation"][0]["location"]["range"]["start"]["line"].as_u32(),
+            Some(0),
+            "asm.sig.mismatch should point to kernel foo on line 0"
+        );
+
+        let oob_d = diags
+            .members()
+            .find(|d| d["code"].as_str() == Some("asm.safety"))
+            .expect("asm.safety");
+        assert_eq!(
+            oob_d["relatedInformation"][0]["location"]["range"]["start"]["line"].as_u32(),
+            Some(11),
+            "asm.safety OOB should point to enclosing guard on line 11"
+        );
+
+        let par_d = diags
+            .members()
+            .find(|d| d["code"].as_str() == Some("conc.parallel.safety"))
+            .expect("conc.parallel.safety");
+        assert_eq!(
+            par_d["relatedInformation"][0]["location"]["range"]["start"]["line"].as_u32(),
+            Some(19),
+            "conc.parallel.safety should point to earlier conflicting branch on line 19"
         );
     }
 

@@ -10,15 +10,24 @@ asm arm64.dot_product(a: [f32], b: [f32]) -> f32:
     mut ca = a.cursor()
     mut cb = b.cursor()
 
+    mut acc = neon.dup_f32(0)
     loop ca.remaining >= 4 && cb.remaining >= 4:
-        r1 = neon.dup_f32(0)
         f1 = neon.ld1_f32(ca, 0)
         f2 = neon.ld1_f32(cb, 0)
-
+        acc = neon.fmla_f32(acc, f1, f2)
         ca.advance(4)
         cb.advance(4)
 
-    return 0.0
+    mut result: f32 = acc.lane_f32(0) + acc.lane_f32(1) + acc.lane_f32(2) + acc.lane_f32(3)
+
+    loop ca.remaining >= 1 && cb.remaining >= 1:
+        f1 = arm64.ldr_f32(ca, 0)
+        f2 = arm64.ldr_f32(cb, 0)
+        result = arm64.fmadd_f32(f1, f2, result)
+        ca.advance(1)
+        cb.advance(1)
+
+    return result
 
 fn main():
     a1: [f32, 3] = [1.0, 2.0, 3.0]

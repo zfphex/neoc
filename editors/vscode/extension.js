@@ -24,6 +24,7 @@ let perfLensEmitter = null;
 let decoSpill = null;
 let decoCheck = null;
 let decoSimd = null;
+let decoRelated = null;
 
 class RpcClient {
   constructor(proc) {
@@ -220,6 +221,10 @@ function activate(context) {
         return diag;
       });
       diagnosticCollection.set(targetUri, diags);
+      const activeEd = vscode.window.activeTextEditor;
+      if (activeEd && activeEd.document.uri.toString() === targetUri.toString()) {
+        refreshRelatedDecorations(activeEd);
+      }
     });
 
     // Initialize handshake
@@ -313,7 +318,39 @@ function activate(context) {
     gutterIconPath: svgDotUri('#38bdf8'),
     gutterIconSize: 'contain'
   });
-  context.subscriptions.push(decoSpill, decoCheck, decoSimd);
+  decoRelated = vscode.window.createTextEditorDecorationType({
+    borderWidth: '0 0 1.5px 0',
+    borderStyle: 'dotted',
+    borderColor: new vscode.ThemeColor('editorInfo.foreground'),
+    overviewRulerColor: new vscode.ThemeColor('editorInfo.foreground'),
+    overviewRulerLane: vscode.OverviewRulerLane.Right
+  });
+  context.subscriptions.push(decoSpill, decoCheck, decoSimd, decoRelated);
+
+  function refreshRelatedDecorations(editor) {
+    if (!decoRelated) return;
+    if (!editor || editor.document.languageId !== 'neolang') {
+      if (editor) editor.setDecorations(decoRelated, []);
+      return;
+    }
+    const uri = editor.document.uri;
+    const uriStr = uri.toString();
+    const diags = diagnosticCollection?.get(uri) || [];
+    const cursorLine = editor.selection?.active?.line ?? -1;
+    const items = [];
+    for (const d of diags) {
+      if (cursorLine < d.range.start.line || cursorLine > d.range.end.line) continue;
+      for (const ri of (d.relatedInformation || [])) {
+        if (ri.location.uri.toString() === uriStr) {
+          items.push({
+            range: ri.location.range,
+            hoverMessage: ri.message
+          });
+        }
+      }
+    }
+    editor.setDecorations(decoRelated, items);
+  }
 
   perfLensEmitter = new vscode.EventEmitter();
   context.subscriptions.push(perfLensEmitter);
@@ -897,6 +934,9 @@ function activate(context) {
       }, 50);
     }),
     vscode.window.onDidChangeTextEditorSelection(event => {
+      if (event.textEditor.document.languageId === 'neolang') {
+        refreshRelatedDecorations(event.textEditor);
+      }
       if (!inspectPanel || !inspectFollowCursor || event.textEditor.document.languageId !== 'neolang') return;
       const uri = event.textEditor.document.uri.toString();
       const line = event.selections[0]?.active?.line ?? -1;
@@ -908,6 +948,7 @@ function activate(context) {
     }),
     vscode.window.onDidChangeActiveTextEditor(editor => {
       if (perfLensEnabled) refreshPerfMarkers();
+      refreshRelatedDecorations(editor);
       if (inspectPanel && inspectFollowCursor && editor && editor.document.languageId === 'neolang') {
         followEditorCursor(editor);
       }
@@ -958,6 +999,32 @@ function activate(context) {
             res.range.end.line, res.range.end.character
           )
         );
+      }
+    })
+  );
+
+  // Document Highlight Provider (Semantic Same-Symbol Highlights)
+  context.subscriptions.push(
+    vscode.languages.registerDocumentHighlightProvider(docSelector, {
+      async provideDocumentHighlights(doc, pos) {
+        if (!rpc) return null;
+        syncDocument(doc);
+        const res = await rpc.request('textDocument/documentHighlight', {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: pos.line, character: pos.character }
+        });
+        if (!Array.isArray(res)) return null;
+        return res
+          .filter(h => h?.range)
+          .map(h => new vscode.DocumentHighlight(
+            new vscode.Range(
+              h.range.start.line, h.range.start.character,
+              h.range.end.line, h.range.end.character
+            ),
+            h.kind === 3
+              ? vscode.DocumentHighlightKind.Write
+              : (h.kind === 2 ? vscode.DocumentHighlightKind.Read : vscode.DocumentHighlightKind.Text)
+          ));
       }
     })
   );
