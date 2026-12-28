@@ -17,7 +17,7 @@ let statusBarItem = null;
 let inspectTarget = process.arch === 'arm64' ? 'aarch64-neon' : 'x86_64-avx2';
 let inspectProfile = 'native-debug';
 let inspectPanel = null;
-let inspectState = { uri: null, fnName: null, line: 0, ch: 0 };
+let inspectState = { uri: null, fnName: null, headerLine: -1, line: 0, ch: 0 };
 let inspectFollowCursor = true;
 let perfLensEnabled = false;
 let perfLensEmitter = null;
@@ -789,6 +789,7 @@ function activate(context) {
       const report = await rpc.request('neolang/inspectFunction', params);
       if (report && report.name) {
         inspectState.fnName = report.name;
+        inspectState.headerLine = report.headerLine ?? -1;
         inspectPanel.title = `Asm: ${report.name}`;
       }
       inspectPanel.webview.postMessage({ type: 'report', report });
@@ -806,6 +807,7 @@ function activate(context) {
       inspectState = {
         uri,
         fnName: fnNameArg || null,
+        headerLine: -1,
         line: editor?.selection?.active?.line || 0,
         ch: editor?.selection?.active?.character || 0
       };
@@ -864,8 +866,12 @@ function activate(context) {
       });
       if (!inspectPanel || !inspectFollowCursor) return;
       if (report && report.name) {
-        const changed = inspectState.uri !== uri || inspectState.fnName !== report.name;
-        inspectState = { uri, fnName: report.name, line: pos.line, ch: pos.character };
+        const hdrLine = report.headerLine ?? -1;
+        const changed =
+          inspectState.uri !== uri ||
+          inspectState.fnName !== report.name ||
+          inspectState.headerLine !== hdrLine;
+        inspectState = { uri, fnName: report.name, headerLine: hdrLine, line: pos.line, ch: pos.character };
         if (changed) {
           inspectPanel.title = `Asm: ${report.name}`;
           inspectPanel.webview.postMessage({ type: 'report', report });
@@ -993,10 +999,45 @@ function activate(context) {
         return items.map(item => {
           const ci = new vscode.CompletionItem(item.label, item.kind);
           ci.detail = item.detail;
+          if (item.documentation) {
+            ci.documentation = typeof item.documentation === 'string'
+              ? item.documentation
+              : new vscode.MarkdownString(item.documentation.value || '');
+          }
           return ci;
         });
       }
     }, '.', ':', ' ')
+  );
+
+  // Signature Help Provider
+  context.subscriptions.push(
+    vscode.languages.registerSignatureHelpProvider(docSelector, {
+      async provideSignatureHelp(doc, pos) {
+        syncDocument(doc);
+        const res = await rpc.request('textDocument/signatureHelp', {
+          textDocument: { uri: doc.uri.toString() },
+          position: { line: pos.line, character: pos.character }
+        });
+        if (!res || !Array.isArray(res.signatures) || res.signatures.length === 0) return null;
+        const sh = new vscode.SignatureHelp();
+        sh.activeSignature = res.activeSignature || 0;
+        sh.activeParameter = res.activeParameter || 0;
+        sh.signatures = res.signatures.map(sig => {
+          const docMd = sig.documentation
+            ? (typeof sig.documentation === 'string'
+                ? sig.documentation
+                : new vscode.MarkdownString(sig.documentation.value || ''))
+            : undefined;
+          const si = new vscode.SignatureInformation(sig.label, docMd);
+          if (Array.isArray(sig.parameters)) {
+            si.parameters = sig.parameters.map(p => new vscode.ParameterInformation(p.label));
+          }
+          return si;
+        });
+        return sh;
+      }
+    }, '(', ',')
   );
 
   // Hover Provider

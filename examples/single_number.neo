@@ -1,0 +1,45 @@
+kernel single_number(nums: [u32]) -> u32:
+    mut total: u32 = 0
+    loop n in nums:
+        total ^= n 
+    return total
+
+@requires(no_calls, no_checks, no_spills)
+asm arm64.single_number(nums: [u32]) -> u32:
+    mut acc0 = neon.dup_u32(0)
+    mut acc1 = neon.dup_u32(0)
+    mut cur = nums.cursor()
+
+    loop cur.remaining >= 8:
+        a = neon.ld1_u32(cur, 0) # first 4
+        b = neon.ld1_u32(cur, 16) # last 4
+        acc0 = neon.xor_u32(acc0, a)
+        acc1 = neon.xor_u32(acc1, b)
+        cur.advance(8)
+
+    mut acc = neon.xor_u32(acc0, acc1)
+
+    if cur.remaining >= 4:
+        a = neon.ld1_u32(cur, 0)
+        acc = neon.xor_u32(acc, a)
+        cur.advance(4)
+    
+    mut res: u32 = neon.lane_u32(acc, 0) ^ neon.lane_u32(acc, 1) ^ neon.lane_u32(acc, 2) ^ neon.lane_u32(acc, 3)
+
+    loop cur.remaining >= 1:
+        res ^= arm64.ldr_u32(cur, 0)
+        cur.advance(1)
+
+    return res
+
+fn main():
+    a: [u32, 1] = [42]
+    b: [u32, 3] = [2, 2, 1]
+    c: [u32, 5] = [4, 1, 2, 1, 2]
+    d: [u32, 11] = [10, 20, 30, 40, 50, 10, 20, 30, 40, 99, 50]
+
+    assert(single_number(a) == 42)
+    assert(single_number(b) == 1)
+    assert(single_number(c) == 4)
+    assert(single_number(d) == 99)
+    print("All assertions passed.")

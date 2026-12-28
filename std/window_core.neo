@@ -164,88 +164,86 @@ fn win_unpack_xy(v: u64) -> (i32, i32):
 # Lock-Free SPSC Rings (Cache-Line-Separated Producer/Consumer Indices)
 # ------------------------------------------------------------------------------
 
+@align(64)
+struct WinCacheLineU64:
+    val: Atomic[u64]
+
 const WIN_SCROLL_RING_CAP: u64 = 128
 const WIN_SCROLL_RING_MASK: u64 = 127
 
-@repr(c)
 struct WinScrollRing:
     buf: [Volatile[ScrollEvent], 128]
-    head: Atomic[u64]
-    _pad_head: [u8, 56]
-    tail: Atomic[u64]
+    head: WinCacheLineU64
+    tail: WinCacheLineU64
 
 fn win_scroll_ring_new() -> WinScrollRing:
     unsafe:
         return WinScrollRing(
             buf: uninit(),
-            head: Atomic[u64](0),
-            _pad_head: uninit(),
-            tail: Atomic[u64](0),
+            head: WinCacheLineU64(val: Atomic[u64](0)),
+            tail: WinCacheLineU64(val: Atomic[u64](0)),
         )
 
 @inline
 fn win_scroll_ring_push_ptr(s: Ptr[WinSharedState], ev: ScrollEvent):
     unsafe:
-        tail = s.scroll_events.tail.load(Ordering.Relaxed)
-        head = s.scroll_events.head.load(Ordering.Acquire)
+        tail = s.scroll_events.tail.val.load(Ordering.Relaxed)
+        head = s.scroll_events.head.val.load(Ordering.Acquire)
         is_ended = ev.phase == ScrollPhase.Ended || ev.phase == ScrollPhase.MomentumEnded
         if (tail -% head) >= select(is_ended, WIN_SCROLL_RING_CAP, WIN_SCROLL_RING_CAP - 1):
             return
         s.scroll_events.buf[tail & WIN_SCROLL_RING_MASK].store(ev)
-        s.scroll_events.tail.store(tail +% 1, Ordering.Release)
+        s.scroll_events.tail.val.store(tail +% 1, Ordering.Release)
 
 @inline
 fn win_scroll_ring_drain_ptr(s: Ptr[WinSharedState], mut out: Vec[ScrollEvent]):
     unsafe:
-        mut head = s.scroll_events.head.load(Ordering.Relaxed)
-        tail = s.scroll_events.tail.load(Ordering.Acquire)
+        mut head = s.scroll_events.head.val.load(Ordering.Relaxed)
+        tail = s.scroll_events.tail.val.load(Ordering.Acquire)
         if head == tail:
             return
         loop head != tail:
             out.push(s.scroll_events.buf[head & WIN_SCROLL_RING_MASK].load())
             head = head +% 1
-        s.scroll_events.head.store(head, Ordering.Release)
+        s.scroll_events.head.val.store(head, Ordering.Release)
 
 const WIN_CHAR_RING_CAP: u64 = 64
 const WIN_CHAR_RING_MASK: u64 = 63
 
-@repr(c)
 struct WinCharRing:
     buf: [Volatile[u32], 64]
-    head: Atomic[u64]
-    _pad_head: [u8, 56]
-    tail: Atomic[u64]
+    head: WinCacheLineU64
+    tail: WinCacheLineU64
 
 fn win_char_ring_new() -> WinCharRing:
     unsafe:
         return WinCharRing(
             buf: uninit(),
-            head: Atomic[u64](0),
-            _pad_head: uninit(),
-            tail: Atomic[u64](0),
+            head: WinCacheLineU64(val: Atomic[u64](0)),
+            tail: WinCacheLineU64(val: Atomic[u64](0)),
         )
 
 @inline
 fn win_char_ring_push_ptr(s: Ptr[WinSharedState], cp: u32):
     unsafe:
-        tail = s.typed_chars.tail.load(Ordering.Relaxed)
-        head = s.typed_chars.head.load(Ordering.Acquire)
+        tail = s.typed_chars.tail.val.load(Ordering.Relaxed)
+        head = s.typed_chars.head.val.load(Ordering.Acquire)
         if (tail -% head) >= WIN_CHAR_RING_CAP:
             return
         s.typed_chars.buf[tail & WIN_CHAR_RING_MASK].store(cp)
-        s.typed_chars.tail.store(tail +% 1, Ordering.Release)
+        s.typed_chars.tail.val.store(tail +% 1, Ordering.Release)
 
 @inline
 fn win_char_ring_drain_ptr(s: Ptr[WinSharedState], mut out: Vec[u32]):
     unsafe:
-        mut head = s.typed_chars.head.load(Ordering.Relaxed)
-        tail = s.typed_chars.tail.load(Ordering.Acquire)
+        mut head = s.typed_chars.head.val.load(Ordering.Relaxed)
+        tail = s.typed_chars.tail.val.load(Ordering.Acquire)
         if head == tail:
             return
         loop head != tail:
             out.push(s.typed_chars.buf[head & WIN_CHAR_RING_MASK].load())
             head = head +% 1
-        s.typed_chars.head.store(head, Ordering.Release)
+        s.typed_chars.head.val.store(head, Ordering.Release)
 
 # ------------------------------------------------------------------------------
 # Spinlock-Guarded Drag-and-Drop Path Queue
@@ -459,16 +457,8 @@ fn win_shared_push_drop_ptr(s: Ptr[WinSharedState], x: i32, y: i32, mods: u32, o
     win_shared_set_mouse_pos_ptr(s, x, y)
 
 # ------------------------------------------------------------------------------
-# Pure-Neolang CStr (UTF-8) and UTF-16 Inbound String Decoders
+# Pure-Neolang UTF-8 / UTF-16 Inbound String Decoders
 # ------------------------------------------------------------------------------
-
-@inline
-fn win_cstr_len(p: Ptr[u8]) -> u64:
-    mut n: u64 = 0
-    unsafe:
-        loop p[n] != 0:
-            n +=% 1
-    return n
 
 @inline
 fn win_wstr_len(p: Ptr[u16]) -> u64:
@@ -478,15 +468,9 @@ fn win_wstr_len(p: Ptr[u16]) -> u64:
             n +=% 1
     return n
 
-fn win_cstr_to_string(c: CStr) -> String:
-    unsafe:
-        p = c as Ptr[u8]
-        return String.from(str_from_raw_parts(p, win_cstr_len(p)))
-
 fn win_push_utf8_cstr_chars(s: Ptr[WinSharedState], c: CStr):
     unsafe:
-        p = c as Ptr[u8]
-        loop cp in str_from_raw_parts(p, win_cstr_len(p)).chars():
+        loop cp in c.as_str().chars():
             if cp >= 0x20 && cp != 0x7F && !(cp >= 0xF700 && cp <= 0xF8FF):
                 win_shared_push_char_ptr(s, cp)
 

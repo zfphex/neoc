@@ -30,9 +30,10 @@ fn _win_platform_sync_framebuffer(mut pw: PlatformWindow, w: i32, h: i32):
     _ = w
     _ = h
 
-@os(linux)
-fn _win_platform_framebuffer_ptr(pw: PlatformWindow) -> Option[mut Ptr[u32]]:
+@os(linux), inline
+fn _win_platform_framebuffer_ptr(pw: PlatformWindow, discard: bool) -> Option[mut Ptr[u32]]:
     _ = pw
+    _ = discard
     return None
 
 @os(linux)
@@ -48,13 +49,13 @@ fn _win_platform_signal_present(pw: PlatformWindow):
 fn _win_platform_wait_vsync(pw: PlatformWindow):
     _ = pw
 
-@os(linux)
+@os(linux), inline
 fn _win_platform_wait_event(shared: Ptr[WinSharedState], expected: u32, timeout_ms: i32):
     _ = shared
     _ = expected
     _ = timeout_ms
 
-@os(linux)
+@os(linux), inline
 fn _win_platform_poll_extra(shared: Ptr[WinSharedState]):
     _ = shared
 

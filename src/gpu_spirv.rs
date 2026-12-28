@@ -1816,6 +1816,12 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 BinOp::Mul
             }
             AssignOp::DivAssign => BinOp::Div,
+            AssignOp::RemAssign => BinOp::Rem,
+            AssignOp::BitAndAssign => BinOp::BitAnd,
+            AssignOp::BitOrAssign => BinOp::BitOr,
+            AssignOp::BitXorAssign => BinOp::BitXor,
+            AssignOp::ShlAssign => BinOp::Shl,
+            AssignOp::ShrAssign => BinOp::Shr,
         };
         self.emit_binop(bin, lhs, ty, rhs, ty, ty)
     }

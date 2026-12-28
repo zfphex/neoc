@@ -633,8 +633,9 @@ mover[accent="true" i] > :not(:first-child) {
     "mut"? Identifier ( ":" Type )? "=" Expr NEWLINE
 
 AssignStmt :
-    LValue ( "=" | "+=" | "-=" | "*=" | "/="
-           | "+=%" | "-=%" | "*=%" | "+=|" | "-=|" | "*=|" ) Expr NEWLINE
+    LValue ( "=" | "+=" | "-=" | "*=" | "/=" | "%="
+           | "+=%" | "-=%" | "*=%" | "+=|" | "-=|" | "*=|"
+           | "&amp;=" | "|=" | "^=" | "&lt;&lt;=" | ">>=" ) Expr NEWLINE
 
 MultiAssignStmt :
       "_" "=" Expr NEWLINE

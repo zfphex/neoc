@@ -8764,6 +8764,369 @@ fn main() -> i32:
     );
 }
 
+#[test]
+fn test_bitwise_and_rem_compound_assigns() {
+    let src = r#"
+flags Perms: u32:
+    Read = 1
+    Write = 2
+    Exec = 4
+
+type Bits = u32
+
+@simd
+struct I32x4:
+    x: i32
+    y: i32
+    z: i32
+    w: i32
+
+@op(^, box_xor)
+@op(%, box_rem)
+@op(<<, box_shl)
+struct BoxInt:
+    v: i32
+
+fn box_xor(a: BoxInt, b: BoxInt) -> BoxInt:
+    return BoxInt(a.v ^ b.v)
+
+fn box_rem(a: BoxInt, b: BoxInt) -> BoxInt:
+    return BoxInt(a.v % b.v)
+
+fn box_shl(a: BoxInt, b: BoxInt) -> BoxInt:
+    return BoxInt(a.v << b.v)
+
+struct Row:
+    val: u32
+
+fn main() -> i32:
+    # 1. Scalar integers (signed & unsigned, logical vs arithmetic right shift)
+    mut u: u32 = 0xF0
+    u |= 0x0F
+    u &= 0x5A
+    u ^= 0xFF
+    u <<= 2
+    u >>= 1
+    u %= 100
+    # 0xF0 | 0x0F = 0xFF; & 0x5A = 0x5A; ^ 0xFF = 0xA5 (165); << 2 = 660; >> 1 = 330; % 100 = 30
+    if u != 30:
+        return -1
+
+    mut s: i32 = -64
+    s >>= 2
+    if s != -16:
+        return -2
+    s %= 5
+    if s != -1:
+        return -3
+
+    # 2. Array element and struct field lvalues
+    mut arr: [u32, 2] = [12, 25]
+    arr[0] ^= 5
+    arr[1] %= 7
+    if arr[0] != 9 || arr[1] != 4:
+        return -4
+
+    mut r0 = Row(val: 0b1010)
+    r0.val |= 0b0101
+    r0.val &= 0b1100
+    if r0.val != 0b1100:
+        return -5
+
+    # 3. `flags` compound bitwise assigns
+    mut p = Perms.Read
+    p |= Perms.Write
+    p |= Perms.Exec
+    p ^= Perms.Write
+    p &= Perms.Read | Perms.Exec
+    if p.bits() != 5:
+        return -6
+
+    # 4. `Mask[N]` compound bitwise assigns
+    a_vec = I32x4(1, 2, 3, 4)
+    b_vec = I32x4(1, 9, 3, 9)
+    mut m = a_vec == b_vec
+    m2 = a_vec == I32x4(9, 2, 9, 4)
+    m |= m2
+    if !m.all():
+        return -7
+    m ^= m2
+    if m.count() != 2:
+        return -8
+
+    # 5. Distinct integer newtype compound assigns
+    mut d = Bits(0b1100)
+    d |= Bits(0b0011)
+    d ^= Bits(0b0101)
+    d <<= Bits(1)
+    d >>= Bits(1)
+    d %= Bits(7)
+    # 0b1111 ^ 0b0101 = 10; << 1 = 20; >> 1 = 10; % 7 = 3
+    if (d as u32) != 3:
+        return -9
+
+    # 6. `@simd` integer compound assigns
+    mut sv = I32x4(15, 14, 13, 12)
+    sv &= I32x4(7, 7, 7, 7)
+    sv ^= I32x4(1, 2, 3, 4)
+    sv |= I32x4(8, 8, 8, 8)
+    if sv.x != 14 || sv.y != 12 || sv.z != 14 || sv.w != 8:
+        return -10
+
+    # 7. Custom `@op` struct compound assigns
+    mut bi = BoxInt(10)
+    bi ^= BoxInt(3)
+    bi <<= BoxInt(1)
+    bi %= BoxInt(7)
+    # (10 ^ 3) = 9; << 1 = 18; % 7 = 4
+    if bi.v != 4:
+        return -11
+
+    return 42
+"#;
+    verify_differential_i32(src, 42);
+
+    // 8. Table column, `simd loop`, and `par loop` reductions using `|=` / `&=` / `^=` / `<<=` / `>>=`
+    let par_src = r#"
+struct Row:
+    val: u32
+
+fn main() -> i32:
+    mut tbl = Table[Row]()
+    tbl.push(Row(val: 0b1010))
+    tbl.push(Row(val: 0b1100))
+    tbl.val[0] |= 0b0101
+    tbl.val[1] &= 0b1010
+    if tbl.val[0] != 0b1111 || tbl.val[1] != 0b1000:
+        return -1
+
+    mut data = Table[Row]()
+    loop i in 0..8:
+        data.push(Row(val: (i as u32) + 1))
+    simd loop r in data.rows:
+        data.val[r] ^= 0xFF
+        data.val[r] |= 0x100
+        data.val[r] &= 0x1FF
+    if data.val[0] != (0x100 | (1 ^ 0xFF)):
+        return -2
+
+    mut acc_or: u32 = 0
+    mut acc_and: u32 = 0xFF
+    par loop i in 0..8 with bit_or(acc_or), bit_and(acc_and):
+        acc_or |= (1 as u32) << (i as u32)
+        acc_and &= (0xF0 as u32) | (i as u32)
+    if acc_or != 0xFF || acc_and != 0xF0:
+        return -3
+    return 100
+"#;
+    let par_res = run_jit_i32(par_src, CompileOptions::default()).expect("par loop |= / &= JIT");
+    assert_eq!(par_res, 100);
+
+    // 10. Formatter round-trip for all 6 new compound assignment operators
+    let fmt_in = "fn f(mut x: u32, y: u32):\n    x %= y\n    x &= y\n    x |= y\n    x ^= y\n    x <<= y\n    x >>= y\n";
+    let fmt_out = neoc::fmt::format_source(fmt_in, neoc::fmt::FmtConfig::default())
+        .expect("format compound assigns");
+    assert_eq!(fmt_out, fmt_in);
+
+    // 11. Negative type-check cases with forwarded types
+    let neg_cases: &[(&str, &str, &[&str])] = &[
+        (
+            "fn main():\n    mut f: f64 = 1.0\n    f ^= 2.0\n",
+            "expr.bitwise.operands",
+            &["`^=`", "`f64`"],
+        ),
+        (
+            "fn main():\n    mut f: f64 = 1.0\n    f %= 2.0\n",
+            "expr.arith.overflow",
+            &["`%=`", "`f64`"],
+        ),
+        (
+            "fn main():\n    mut b = true\n    b &= false\n",
+            "expr.bitwise.operands",
+            &["`&=`", "`bool`"],
+        ),
+        (
+            "flags F: u32:\n    A = 1\nfn main():\n    mut f = F.A\n    f <<= F.A\n",
+            "expr.arith.overflow",
+            &["`<<=`", "`F`"],
+        ),
+        (
+            "fn main():\n    mut u: u32 = 1\n    s: i32 = 2\n    u ^= s\n",
+            "types.prim.widening",
+            &["`i32`", "`u32`"],
+        ),
+    ];
+    for &(code, rule, expected_substrs) in neg_cases {
+        let err = compile_source("neg.neo", code, CompileOptions::default())
+            .err()
+            .unwrap_or_else(|| panic!("expected error `{rule}` for:\n{code}"));
+        assert!(err.has_rule(rule), "expected rule `{rule}`, got:\n{}", err.render());
+        let rendered = err.render();
+        for &sub in expected_substrs {
+            assert!(
+                rendered.contains(sub),
+                "expected `{sub}` in diagnostic:\n{rendered}"
+            );
+        }
+    }
+}
+
+#[test]
+fn test_diagnostics_forward_relevant_types() {
+    let cases: &[(&str, &str, &str, &[&str])] = &[
+        (
+            "bitwise_signed_unsigned",
+            "fn main():\n    a: i32 = 1\n    b: u32 = 2\n    _ = a ^ b\n",
+            "expr.bitwise.operands",
+            &["`i32`", "`u32`"],
+        ),
+        (
+            "bitwise_floats",
+            "fn main():\n    a: f64 = 1.0\n    b: f64 = 2.0\n    _ = a & b\n",
+            "expr.bitwise.operands",
+            &["`f64`"],
+        ),
+        (
+            "modulo_floats",
+            "fn main():\n    a: f32 = 1.0\n    b: f32 = 2.0\n    _ = a % b\n",
+            "expr.arith.overflow",
+            &["`f32`"],
+        ),
+        (
+            "flags_int_bitwise",
+            "flags F: u32:\n    A = 1\nfn main():\n    _ = F.A | 1\n",
+            "types.flags.typing",
+            &["`F`", "`i32`"],
+        ),
+        (
+            "distinct_cast",
+            "type A = i32\ntype B = i32\nfn main():\n    x = A(1)\n    _ = x as B\n",
+            "types.distinct.typing",
+            &["`A`", "`B`"],
+        ),
+        (
+            "int_to_enum_cast",
+            "enum Color: u8:\n    Red = 1\nfn main():\n    _ = 1 as Color\n",
+            "types.enum.cast",
+            &["`i32`", "`Color`", "Color.from_int"],
+        ),
+        (
+            "if_non_bool",
+            "fn main():\n    if 42:\n        return\n",
+            "expr.control.value",
+            &["`bool`", "`i32`"],
+        ),
+        (
+            "loop_non_bool",
+            "fn main():\n    loop \"hi\":\n        break\n",
+            "stmt.loop.unified",
+            &["`bool`", "`str`"],
+        ),
+        (
+            "select_non_bool",
+            "fn main():\n    _ = select(123, 1, 2)\n",
+            "expr.control.value",
+            &["`bool`", "`i32`"],
+        ),
+        (
+            "or_non_option",
+            "fn main():\n    _ = 42 or 0\n",
+            "expr.error.propagate",
+            &["`i32`"],
+        ),
+        (
+            "or_fallback_mismatch",
+            "fn main():\n    x: Option[i32] = Some(1)\n    _ = x or \"bad\"\n",
+            "expr.error.propagate",
+            &["`i32`", "`str`"],
+        ),
+        (
+            "try_non_option",
+            "fn f() -> Option[i32]:\n    _ = 42?\n    return None\nfn main():\n    _ = f()\n",
+            "expr.error.propagate",
+            &["`i32`"],
+        ),
+        (
+            "try_wrong_enclosing_return",
+            "fn f(x: Option[i32]) -> u64:\n    _ = x?\n    return 0\nfn main():\n    _ = f(None)\n",
+            "expr.error.propagate",
+            &["`u64`"],
+        ),
+        (
+            "missing_return_value",
+            "fn f() -> u64:\n    return\nfn main():\n    _ = f()\n",
+            "items.fn.tail-return",
+            &["`u64`"],
+        ),
+        (
+            "multi_assign_non_tuple",
+            "fn main():\n    a, b = 42\n    _ = a\n    _ = b\n",
+            "items.fn.multi-return",
+            &["`i32`"],
+        ),
+        (
+            "map_index_key_mismatch",
+            "fn main():\n    m = Map[String, i32]()\n    _ = m[123]\n",
+            "types.map",
+            &["`String`", "`i32`"],
+        ),
+        (
+            "vec_remove_non_int",
+            "fn main():\n    mut v = Vec[i32]()\n    _ = v.remove(\"x\")\n",
+            "types.index",
+            &["`str`"],
+        ),
+        (
+            "reinterpret_size_mismatch",
+            "fn main():\n    x: f32 = 1.0\n    _ = reinterpret[u64](x)\n",
+            "expr.reinterpret",
+            &["`f32`", "4 bytes", "`u64`", "8 bytes"],
+        ),
+        (
+            "const_type_mismatch",
+            "const X: u32 = \"hi\"\nfn main():\n    return\n",
+            "items.const",
+            &["`u32`", "`str`"],
+        ),
+        (
+            "atomic_unsupported_type",
+            "fn f(a: Atomic[u8]):\n    _ = a\nfn main():\n    return\n",
+            "conc.atomic.type",
+            &["`Atomic[u8]`"],
+        ),
+        (
+            "main_invalid_return",
+            "fn main() -> f64:\n    return 0.0\n",
+            "items.fn.main",
+            &["`f64`"],
+        ),
+        (
+            "unknown_struct_field",
+            "struct P:\n    x: i32\nfn main():\n    _ = P(nope: 1)\n",
+            "types.struct.construct",
+            &["`nope`", "`P`"],
+        ),
+    ];
+
+    for &(name, code, rule, expected_substrs) in cases {
+        let err = compile_source("diag.neo", code, CompileOptions::default())
+            .err()
+            .unwrap_or_else(|| panic!("{name}: expected compile error `{rule}`, but succeeded"));
+        assert!(
+            err.has_rule(rule),
+            "{name}: expected rule `{rule}`, got:\n{}",
+            err.render()
+        );
+        let rendered = err.render();
+        for &sub in expected_substrs {
+            assert!(
+                rendered.contains(sub),
+                "{name}: expected `{sub}` in rendered diagnostic:\n{rendered}"
+            );
+        }
+    }
+}
+
 
 
 

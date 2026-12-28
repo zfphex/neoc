@@ -29,8 +29,9 @@ VarDeclStmt :
     "mut"? Identifier ( ":" Type )? "=" Expr NEWLINE
 
 AssignStmt :
-    LValue ( "=" | "+=" | "-=" | "*=" | "/="
-           | "+=%" | "-=%" | "*=%" | "+=|" | "-=|" | "*=|" ) Expr NEWLINE
+    LValue ( "=" | "+=" | "-=" | "*=" | "/=" | "%="
+           | "+=%" | "-=%" | "*=%" | "+=|" | "-=|" | "*=|"
+           | "&=" | "|=" | "^=" | "<<=" | ">>=" ) Expr NEWLINE
 
 MultiAssignStmt :
       "_" "=" Expr NEWLINE

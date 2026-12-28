@@ -100,30 +100,6 @@ fn _mac_surface_lock(surf: mut Ptr[void], opts: u32) -> MacSurfaceLockGuard:
             )
     return MacSurfaceLockGuard(surf: surf, opts: opts, base: None)
 
-@os(macos)
-struct MacHostScopeGuard:
-    has_host: bool
-
-@os(macos)
-fn _mac_host_scope_exit(mut g: MacHostScopeGuard):
-    unsafe:
-        rt_host_register_dispatch(None, None, 0)
-        if g.has_host:
-            rt_host_set_ctx(None)
-
-@os(macos), with(_mac_host_scope_exit)
-fn _mac_host_scope(host: Option[Ptr[MacHostState]]) -> MacHostScopeGuard:
-    unsafe:
-        has_host = host is Some(_)
-        if host is Some(h):
-            rt_host_set_ctx(Some(h))
-        rt_host_register_dispatch(
-            Some(_mac_dispatch_main_sync as Ptr[void]),
-            Some(_mac_dispatch_main_async as Ptr[void]),
-            1,
-        )
-        return MacHostScopeGuard(has_host: has_host)
-
 static_assert(size_of(NSPoint) == 16)
 static_assert(size_of(NSSize) == 16)
 static_assert(size_of(NSRect) == 32)
@@ -196,7 +172,7 @@ const MAC_KC_TO_VK: [u8, 128] = [
 struct MacMainThreadGuard:
     dummy: u8 = 0
 
-@os(macos)
+@os(macos), inline
 fn _mac_main_thread_exit(mut g: MacMainThreadGuard):
     _ = g
 
@@ -228,6 +204,7 @@ extern:
 extern:
     static kCFTypeDictionaryKeyCallBacks: u8
     static kCFTypeDictionaryValueCallBacks: u8
+    fn CFRetain(cf: Ptr[void]) -> Ptr[void]
     fn CFRelease(cf: Ptr[void])
     fn CFDictionaryCreateMutable(allocator: Option[Ptr[void]], capacity: i64, key_callbacks: Ptr[void], value_callbacks: Ptr[void]) -> Option[mut Ptr[void]]
     fn CFDictionarySetValue(dict: mut Ptr[void], key: Ptr[void], value: Ptr[void])
@@ -243,6 +220,8 @@ extern:
     fn IOSurfaceCreate(properties: Ptr[void]) -> Option[mut Ptr[void]]
     fn IOSurfaceGetBaseAddress(surface: mut Ptr[void]) -> mut Ptr[void]
     fn IOSurfaceGetBytesPerRow(surface: mut Ptr[void]) -> u64
+    fn IOSurfaceGetWidth(surface: mut Ptr[void]) -> u64
+    fn IOSurfaceGetHeight(surface: mut Ptr[void]) -> u64
     fn IOSurfaceLock(surface: mut Ptr[void], options: u32, seed: Option[mut Ptr[u32]]) -> Result[void, IOReturn]
     fn IOSurfaceUnlock(surface: mut Ptr[void], options: u32, seed: Option[mut Ptr[u32]]) -> Result[void, IOReturn]
     fn IOSurfaceIsInUse(surface: mut Ptr[void]) -> u8
@@ -476,7 +455,7 @@ objc NSApplication : NSObject:
 
 @os(macos)
 struct MacHostState:
-    app_id: Atomic[u64]
+    app_id: Atomic[Option[Id[NSApplication]]]
     run_gen: Atomic[u64]
     stop_requested: Atomic[bool]
     vsync_seq: Atomic[u32]
@@ -502,9 +481,7 @@ fn _mac_stop_app_on_main(raw: mut Ptr[void]):
             hp = hp_raw as Ptr[MacHostState]
             if (raw as u64) != hp.run_gen.load(Ordering.Acquire):
                 return
-            app_bits = hp.app_id.load(Ordering.Acquire)
-            if app_bits != 0:
-                app = app_bits as Id[NSApplication]
+            if hp.app_id.load(Ordering.Acquire) is Some(app):
                 app.stop(None)
                 if NSEvent.other_event(15, NSPoint(..default), 0, 0.0, 0, None, 0, 0, 0) is Some(ev):
                     app.post_event(ev, true)
@@ -559,7 +536,7 @@ fn _mac_dispatch_main_sync(f: extern fn(mut Ptr[void]), data: mut Ptr[void]):
             return
         hp_raw = rt_host_get_ctx() or return
         hp = hp_raw as Ptr[MacHostState]
-        assert(hp.app_id.load(Ordering.Acquire) != 0)
+        assert(hp.app_id.load(Ordering.Acquire) is Some(_))
         mut ctx = MacDispatchCtx(f: f, data: data)
         dispatch_sync_f(_dispatch_main_q.as_ptr(), ctx.as_mut_ptr(), _mac_dispatch_sync_trampoline)
 
@@ -622,7 +599,7 @@ fn _mac_extract_drag_paths(sender: Id[NSDraggingInfo]) -> Vec[String]:
                 target = url.file_path_url() or url
                 path_ns = target.path() or continue
                 c = path_ns.utf8_string() or continue
-                out.push(win_cstr_to_string(c))
+                out.push(String.from(c.as_str()))
     return out
 
 @os(macos), requires(main_thread)
@@ -925,6 +902,7 @@ struct MacCreateArgs:
     shared_raw: Ptr[WinSharedState]
     out_win: mut Ptr[Option[Objc[NSWindow]]]
     out_view: mut Ptr[Option[Objc[NeoWinView]]]
+    out_layer: Option[Id[CALayer]]
     out_scale: i32
     out_sw: i32
     out_sh: i32
@@ -959,22 +937,56 @@ fn _mac_create_on_main(raw: mut Ptr[void]):
             _ = win.make_first_responder(Some(view_obj))
 
             if rt_host_get_ctx() is Some(hp_raw):
-                app_bits = (hp_raw as Ptr[MacHostState]).app_id.load(Ordering.Acquire)
-                if app_bits != 0:
-                    (app_bits as Id[NSApplication]).activate_ignoring_other_apps(true)
+                if (hp_raw as Ptr[MacHostState]).app_id.load(Ordering.Acquire) is Some(app):
+                    app.activate_ignoring_other_apps(true)
 
             sw, sh, scale = _mac_view_backing_size(view)
+            args.out_layer = view.layer()
             args.out_scale = scale
             args.out_sw = sw
             args.out_sh = sh
             args.out_win.write(Some(win))
             args.out_view.write(Some(view))
 
+@os(macos)
+struct MacPresentSlot:
+    layer: Option[Id[CALayer]]
+    shared: Ptr[WinSharedState]
+    pending_surf: Atomic[Option[mut Ptr[void]]]
+    in_flight_surf: Atomic[Option[mut Ptr[void]]]
+    dispatched: Atomic[bool]
+
+@os(macos), inline
+fn _mac_opt_ptr_eq(p: mut Ptr[void], opt: Option[mut Ptr[void]]) -> bool:
+    if opt is Some(other):
+        return p == other
+    return false
+
+@os(macos), extern
+fn _mac_present_async_on_main(raw: mut Ptr[void]):
+    with _mac_assume_main_thread():
+        unsafe:
+            slot = raw as mut Ptr[MacPresentSlot]
+            slot.dispatched.store(false, Ordering.SeqCst)
+            surf = slot.pending_surf.take(Ordering.SeqCst) or return
+            slot.in_flight_surf.store(Some(surf), Ordering.Release)
+            if slot.layer is Some(layer):
+                sw = IOSurfaceGetWidth(surf) as i32
+                sh = IOSurfaceGetHeight(surf) as i32
+                if slot.shared.scaled_wh.load(Ordering.Acquire) == win_pack_xy(sw, sh):
+                    CATransaction.begin()
+                    CATransaction.set_disable_actions(true)
+                    layer.set_contents(surf)
+                    CATransaction.commit()
+            slot.in_flight_surf.store(None, Ordering.Release)
+            CFRelease(surf)
+
 @os(macos), repr(c)
 struct MacPresentArgs:
     view: Id[NSView]
+    layer: Option[Id[CALayer]]
+    shared: Ptr[WinSharedState]
     pixels: Ptr[u32]
-    io_surface: Option[mut Ptr[void]]
     w: u64
     h: u64
 
@@ -983,15 +995,11 @@ fn _mac_present_on_main(raw: mut Ptr[void]):
     with _mac_assume_main_thread():
         unsafe:
             args = raw as Ptr[MacPresentArgs]
-            layer = args.view.layer() or return
-            cur_w, cur_h, _ = _mac_view_backing_size(args.view)
-            if args.w != (cur_w as u64) || args.h != (cur_h as u64):
-                return
-            if args.io_surface is Some(surf):
-                CATransaction.begin()
-                CATransaction.set_disable_actions(true)
-                layer.set_contents(surf)
-                CATransaction.commit()
+            layer = if args.layer is Some(l):
+                l
+            else:
+                args.view.layer() or return
+            if args.shared.scaled_wh.load(Ordering.Acquire) != win_pack_xy(args.w as i32, args.h as i32):
                 return
             cs = CGColorSpace(ptr: CGColorSpaceCreateDeviceRGB())
             provider = CGDataProvider(ptr: CGDataProviderCreateWithData(None, args.pixels, args.w * args.h * 4, None))
@@ -1018,12 +1026,16 @@ fn _mac_present_on_main(raw: mut Ptr[void]):
 struct MacDestroyArgs:
     win: mut Ptr[Option[Objc[NSWindow]]]
     view: mut Ptr[Option[Objc[NeoWinView]]]
+    slot: mut Ptr[MacPresentSlot]
 
 @os(macos), extern
 fn _mac_destroy_on_main(raw: mut Ptr[void]):
     with _mac_assume_main_thread():
         unsafe:
             args = raw as Ptr[MacDestroyArgs]
+            args.slot.layer = None
+            if args.slot.pending_surf.take(Ordering.SeqCst) is Some(pending):
+                CFRelease(pending)
             old_view = args.view.read()
             args.view.write(None)
             old_win = args.win.read()
@@ -1054,6 +1066,7 @@ fn _mac_set_title_on_main(raw: mut Ptr[void]):
 struct PlatformWindow:
     ns_window: Option[Objc[NSWindow]]
     ns_view: Option[Objc[NeoWinView]]
+    present_slot: Box[MacPresentSlot]
     gpu: bool
     fb: Vec[u32]
     surfaces: [MacIoSurfaceSlot, 3]
@@ -1061,6 +1074,7 @@ struct PlatformWindow:
     front_surface: i64
     back_surface: i64
     back_base: Option[mut Ptr[u32]]
+    back_cleared: bool
     fb_w: i32
     fb_h: i32
 
@@ -1093,20 +1107,30 @@ fn _mac_release_surfaces(mut pw: PlatformWindow):
 fn mac_platform_window_drop(mut pw: PlatformWindow):
     if pw.ns_window is Some(_):
         unsafe:
-            mut args = MacDestroyArgs(win: pw.ns_window.as_mut_ptr(), view: pw.ns_view.as_mut_ptr())
+            mut args = MacDestroyArgs(
+                win: pw.ns_window.as_mut_ptr(),
+                view: pw.ns_view.as_mut_ptr(),
+                slot: pw.present_slot.as_ptr() as mut Ptr[MacPresentSlot],
+            )
             _mac_dispatch_main_sync(_mac_destroy_on_main, args.as_mut_ptr())
     _mac_release_surfaces(pw)
 
 @os(macos)
-fn _mac_acquire_backbuffer(mut pw: PlatformWindow) -> Option[mut Ptr[u32]]:
+fn _mac_acquire_backbuffer(mut pw: PlatformWindow, discard: bool) -> Option[mut Ptr[u32]]:
     unsafe:
         n = min(pw.surface_count, 3)
+        in_flight = pw.present_slot.in_flight_surf.load(Ordering.Acquire)
+        pending = pw.present_slot.pending_surf.load(Ordering.Acquire)
         mut target_idx: i64 = -1
+        mut fallback_idx: i64 = -1
         loop i in 0..n:
             if (i as i64) != pw.front_surface:
-                if pw.surfaces[i & 3].surface is Some(s) && IOSurfaceIsInUse(s) == 0:
-                    target_idx = i as i64
-                    break
+                if pw.surfaces[i & 3].surface is Some(s) && !_mac_opt_ptr_eq(s, in_flight) && !_mac_opt_ptr_eq(s, pending):
+                    if IOSurfaceIsInUse(s) == 0:
+                        target_idx = i as i64
+                        break
+                    if fallback_idx < 0:
+                        fallback_idx = i as i64
         if target_idx < 0 && n < 3:
             if _mac_create_io_surface(pw.fb_w, pw.fb_h) is Some(surf):
                 target_idx = n as i64
@@ -1115,14 +1139,18 @@ fn _mac_acquire_backbuffer(mut pw: PlatformWindow) -> Option[mut Ptr[u32]]:
                 pw.surfaces[n & 3].dirty_rects.clear()
                 pw.surface_count = n + 1
         if target_idx < 0:
-            target_idx = select(pw.front_surface == 0 && pw.surface_count > 1, 1 as i64, 0 as i64)
+            target_idx = select(fallback_idx >= 0, fallback_idx, select(pw.front_surface == 0 && pw.surface_count > 1, 1 as i64, 0 as i64))
 
         ti = (target_idx as u64) & 3
         dst_surf = pw.surfaces[ti].surface or return None
         assert(IOSurfaceLock(dst_surf, 0, None) is Ok(_))
         dst_base = IOSurfaceGetBaseAddress(dst_surf) as mut Ptr[u32]
 
-        if pw.front_surface >= 0 && pw.front_surface != target_idx && (pw.surfaces[ti].full_dirty || pw.surfaces[ti].dirty_rects.len() > 0):
+        if discard:
+            pw.surfaces[ti].full_dirty = false
+            pw.surfaces[ti].dirty_rects.clear()
+            pw.back_cleared = true
+        else if pw.front_surface >= 0 && pw.front_surface != target_idx && (pw.surfaces[ti].full_dirty || pw.surfaces[ti].dirty_rects.len() > 0):
             if pw.surfaces[(pw.front_surface as u64) & 3].surface is Some(src_surf):
                 with _mac_surface_lock(src_surf, MAC_KIO_SURFACE_LOCK_READ_ONLY) as locked:
                     if locked.base is Some(src_base):
@@ -1154,57 +1182,64 @@ fn _mac_acquire_backbuffer(mut pw: PlatformWindow) -> Option[mut Ptr[u32]]:
 fn _win_platform_run_main(entry: extern fn() -> i32) -> i32:
     unsafe:
         if pthread_main_np() == 0:
-            with _mac_host_scope(None):
-                mut ctx = MacAppThreadCtx(entry: entry, exit_code: 0, notify_main: false, run_gen: 0, host: None)
-                _ = pthread_join(_mac_spawn_app_thread(ctx.as_mut_ptr()), None)
-                return ctx.exit_code
+            rt_host_register_dispatch(Some(_mac_dispatch_main_sync as Ptr[void]), Some(_mac_dispatch_main_async as Ptr[void]), 1)
+            defer rt_host_register_dispatch(None, None, 0)
+            mut ctx = MacAppThreadCtx(entry: entry, exit_code: 0, notify_main: false, run_gen: 0, host: None)
+            _ = pthread_join(_mac_spawn_app_thread(ctx.as_mut_ptr()), None)
+            return ctx.exit_code
 
     mut host = MacHostState(
-        app_id: Atomic[u64](0),
+        app_id: Atomic[Option[Id[NSApplication]]](None),
         run_gen: Atomic[u64](1),
         stop_requested: Atomic[bool](false),
         vsync_seq: Atomic[u32](0),
     )
     with _mac_assume_main_thread():
         unsafe:
-            with _mac_host_scope(Some(host.as_ptr())):
-                app = NSApplication.shared_application()
-                run_gen = host.run_gen.fetch_add(1, Ordering.AcqRel) +% 1
-                host.stop_requested.store(false, Ordering.Release)
-                host.app_id.store((app as Ptr[void]) as u64, Ordering.Release)
-                if rt_host_claim_app_launched() != 0:
-                    _ = app.set_activation_policy(0)
-                    app.finish_launching()
+            rt_host_set_ctx(Some(host.as_ptr()))
+            defer rt_host_set_ctx(None)
+            rt_host_register_dispatch(Some(_mac_dispatch_main_sync as Ptr[void]), Some(_mac_dispatch_main_async as Ptr[void]), 1)
+            defer rt_host_register_dispatch(None, None, 0)
 
-                mut dlink: Option[mut Ptr[void]] = None
-                if CVDisplayLinkCreateWithActiveCGDisplays() is Ok(opt_dl):
-                    if opt_dl is Some(dl):
-                        dlink = Some(dl)
-                        _ = CVDisplayLinkSetOutputCallback(dl, _mac_display_link_cb, Some(host.as_mut_ptr()))
-                        _ = CVDisplayLinkStart(dl)
+            app = NSApplication.shared_application()
+            run_gen = host.run_gen.fetch_add(1, Ordering.AcqRel) +% 1
+            host.stop_requested.store(false, Ordering.Release)
+            host.app_id.store(Some(app), Ordering.Release)
+            if rt_host_claim_app_launched() != 0:
+                _ = app.set_activation_policy(0)
+                app.finish_launching()
 
-                mut ctx = MacAppThreadCtx(entry: entry, exit_code: 0, notify_main: true, run_gen: run_gen, host: Some(host.as_mut_ptr()))
-                tid = _mac_spawn_app_thread(ctx.as_mut_ptr())
+            mut dlink: Option[mut Ptr[void]] = None
+            if CVDisplayLinkCreateWithActiveCGDisplays() is Ok(opt_dl):
+                if opt_dl is Some(dl):
+                    dlink = Some(dl)
+                    _ = CVDisplayLinkSetOutputCallback(dl, _mac_display_link_cb, Some(host.as_mut_ptr()))
+                    _ = CVDisplayLinkStart(dl)
 
-                if !host.stop_requested.load(Ordering.Acquire):
-                    app.run()
-                _ = pthread_join(tid, None)
+            mut ctx = MacAppThreadCtx(entry: entry, exit_code: 0, notify_main: true, run_gen: run_gen, host: Some(host.as_mut_ptr()))
+            tid = _mac_spawn_app_thread(ctx.as_mut_ptr())
 
-                if dlink is Some(dl):
-                    _ = CVDisplayLinkStop(dl)
-                    CVDisplayLinkRelease(dl)
-                _ = host.run_gen.fetch_add(1, Ordering.AcqRel)
-                host.app_id.store(0, Ordering.Release)
-                return ctx.exit_code
+            if !host.stop_requested.load(Ordering.Acquire):
+                app.run()
+            _ = pthread_join(tid, None)
+
+            if dlink is Some(dl):
+                _ = CVDisplayLinkStop(dl)
+                CVDisplayLinkRelease(dl)
+            _ = host.run_gen.fetch_add(1, Ordering.AcqRel)
+            host.app_id.store(None, Ordering.Release)
+            return ctx.exit_code
 
 @os(macos)
 fn _win_platform_create(title: str, width: i32, height: i32, gpu: bool) -> (PlatformWindow, Shared[WinSharedState]):
     shared = win_shared_state_new(width, height, 1)
     mut out_win: Option[Objc[NSWindow]] = None
     mut out_view: Option[Objc[NeoWinView]] = None
+    mut out_layer: Option[Id[CALayer]] = None
     mut sw: i32 = width
     mut sh: i32 = height
     unsafe:
+        shared_ptr = shared.as_ptr()
         mut args = MacCreateArgs(
             title_ptr: title.as_ptr(),
             title_len: title.len(),
@@ -1213,35 +1248,45 @@ fn _win_platform_create(title: str, width: i32, height: i32, gpu: bool) -> (Plat
             shared_raw: shared_into_raw(shared.share()),
             out_win: out_win.as_mut_ptr(),
             out_view: out_view.as_mut_ptr(),
+            out_layer: None,
             out_scale: 1,
             out_sw: 0,
             out_sh: 0,
         )
         _mac_dispatch_main_sync(_mac_create_on_main, args.as_mut_ptr())
+        out_layer = args.out_layer
         sw = max(args.out_sw, 1)
         sh = max(args.out_sh, 1)
-        win_shared_set_size_ptr(shared.as_ptr(), sw, sh, args.out_scale)
+        win_shared_set_size_ptr(shared_ptr, sw, sh, args.out_scale)
 
-    mut pw = PlatformWindow(
-        ns_window: out_win,
-        ns_view: out_view,
-        gpu: gpu,
-        fb: Vec[u32](),
-        surfaces: [
-            MacIoSurfaceSlot(surface: None, full_dirty: false, dirty_rects: Vec[DamageRect]()),
-            MacIoSurfaceSlot(surface: None, full_dirty: false, dirty_rects: Vec[DamageRect]()),
-            MacIoSurfaceSlot(surface: None, full_dirty: false, dirty_rects: Vec[DamageRect]()),
-        ],
-        surface_count: 0,
-        front_surface: -1,
-        back_surface: -1,
-        back_base: None,
-        fb_w: 0,
-        fb_h: 0,
-    )
-    if !gpu:
-        _win_platform_sync_framebuffer(pw, sw, sh)
-    return pw, shared
+        mut pw = PlatformWindow(
+            ns_window: out_win,
+            ns_view: out_view,
+            present_slot: Box(MacPresentSlot(
+                layer: out_layer,
+                shared: shared_ptr,
+                pending_surf: Atomic[Option[mut Ptr[void]]](None),
+                in_flight_surf: Atomic[Option[mut Ptr[void]]](None),
+                dispatched: Atomic[bool](false),
+            )),
+            gpu: gpu,
+            fb: Vec[u32](),
+            surfaces: [
+                MacIoSurfaceSlot(surface: None, full_dirty: false, dirty_rects: Vec[DamageRect]()),
+                MacIoSurfaceSlot(surface: None, full_dirty: false, dirty_rects: Vec[DamageRect]()),
+                MacIoSurfaceSlot(surface: None, full_dirty: false, dirty_rects: Vec[DamageRect]()),
+            ],
+            surface_count: 0,
+            front_surface: -1,
+            back_surface: -1,
+            back_base: None,
+            back_cleared: false,
+            fb_w: 0,
+            fb_h: 0,
+        )
+        if !gpu:
+            _win_platform_sync_framebuffer(pw, sw, sh)
+        return pw, shared
 
 @os(macos)
 fn _win_platform_native_handle(pw: PlatformWindow) -> Option[Ptr[u8]]:
@@ -1266,15 +1311,17 @@ fn _win_platform_sync_framebuffer(mut pw: PlatformWindow, w: i32, h: i32):
     pw.fb_h = h
 
 @os(macos)
-fn _win_platform_framebuffer_ptr(mut pw: PlatformWindow) -> Option[mut Ptr[u32]]:
+fn _win_platform_framebuffer_ptr(mut pw: PlatformWindow, discard: bool) -> Option[mut Ptr[u32]]:
     if pw.surface_count == 0:
         if pw.fb.len() == 0:
             return None
         unsafe:
             return Some(pw.fb.as_mut_ptr())
     if pw.back_surface >= 0:
+        if discard:
+            pw.back_cleared = true
         return pw.back_base
-    return _mac_acquire_backbuffer(pw)
+    return _mac_acquire_backbuffer(pw, discard)
 
 @os(macos)
 fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):
@@ -1286,12 +1333,14 @@ fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):
             target_idx = _mac_unlock_backbuffer(pw)
             if target_idx < 0:
                 return
+            full_damage = rects.len() == 0 || pw.back_cleared
+            pw.back_cleared = false
             n = min(pw.surface_count, 3)
             loop i in 0..n:
                 if (i as i64) == target_idx:
                     pw.surfaces[i & 3].full_dirty = false
                     pw.surfaces[i & 3].dirty_rects.clear()
-                else if rects.len() == 0:
+                else if full_damage:
                     pw.surfaces[i & 3].full_dirty = true
                     pw.surfaces[i & 3].dirty_rects.clear()
                 else:
@@ -1300,11 +1349,21 @@ fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):
             present_surface = pw.surfaces[(target_idx as u64) & 3].surface
             pw.front_surface = target_idx
 
+        if present_surface is Some(surf):
+            unsafe:
+                _ = CFRetain(surf)
+                if pw.present_slot.pending_surf.swap(Some(surf), Ordering.SeqCst) is Some(old):
+                    CFRelease(old)
+                if !pw.present_slot.dispatched.swap(true, Ordering.SeqCst):
+                    dispatch_async_f(_dispatch_main_q.as_ptr(), pw.present_slot.as_ptr() as mut Ptr[void], _mac_present_async_on_main)
+            return
+
         unsafe:
             mut args = MacPresentArgs(
                 view: v as Id[NSView],
+                layer: pw.present_slot.layer,
+                shared: pw.present_slot.shared,
                 pixels: pw.fb.as_ptr(),
-                io_surface: present_surface,
                 w: pw.fb_w as u64,
                 h: pw.fb_h as u64,
             )
@@ -1322,7 +1381,7 @@ fn _win_platform_wait_vsync(pw: PlatformWindow):
         hp = hp_raw as Ptr[MacHostState]
         _ = hp.vsync_seq.wait_timeout(hp.vsync_seq.load(Ordering.Acquire), 32)
 
-@os(macos)
+@os(macos), inline
 fn _win_platform_wait_event(shared: Ptr[WinSharedState], expected: u32, timeout_ms: i32):
     unsafe:
         if shared.event_seq.load(Ordering.Acquire) != expected:
@@ -1333,7 +1392,7 @@ fn _win_platform_wait_event(shared: Ptr[WinSharedState], expected: u32, timeout_
             _ = shared.event_seq.wait_timeout(expected, timeout_ms)
 
 @os(macos)
-fn _win_platform_poll_extra(shared: Ptr[WinSharedState]):
+fn _mac_poll_cmd_held_keys_slow(shared: Ptr[WinSharedState]):
     loop w in (0 as u64)..2:
         unsafe:
             mut bits = shared.cmd_held_kc[w].load(Ordering.Relaxed)
@@ -1346,6 +1405,12 @@ fn _win_platform_poll_extra(shared: Ptr[WinSharedState]):
                     if vk >= 0:
                         win_shared_set_key_ptr(shared, vk, false)
                 bits = bits & (bits - 1)
+
+@os(macos), inline
+fn _win_platform_poll_extra(shared: Ptr[WinSharedState]):
+    unsafe:
+        if (shared.cmd_held_kc[0].load(Ordering.Relaxed) | shared.cmd_held_kc[1].load(Ordering.Relaxed)) != 0:
+            _mac_poll_cmd_held_keys_slow(shared)
 
 @os(macos)
 fn _win_platform_set_title(pw: PlatformWindow, title: str):
@@ -1369,7 +1434,7 @@ fn _win_platform_clipboard_get() -> String:
             ptype = NSString.string_with_utf8("public.utf8-plain-text") or return String()
             ns = pb.string_for_type(ptype) or return String()
             c = ns.utf8_string() or return String()
-            return win_cstr_to_string(c)
+            return String.from(c.as_str())
 
 @os(macos)
 fn _win_platform_clipboard_set(text: str) -> bool:

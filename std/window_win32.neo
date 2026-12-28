@@ -962,8 +962,9 @@ fn _win_platform_sync_framebuffer(mut pw: PlatformWindow, w: i32, h: i32):
         pw.fb_w = w
         pw.fb_h = h
 
-@os(windows)
-fn _win_platform_framebuffer_ptr(pw: PlatformWindow) -> Option[mut Ptr[u32]]:
+@os(windows), inline
+fn _win_platform_framebuffer_ptr(pw: PlatformWindow, discard: bool) -> Option[mut Ptr[u32]]:
+    _ = discard
     return pw.fb_ptr
 
 @os(windows)
@@ -996,7 +997,7 @@ fn _win_platform_wait_vsync(pw: PlatformWindow):
     unsafe:
         _ = DwmFlush()
 
-@os(windows)
+@os(windows), inline
 fn _win_platform_wait_event(shared: Ptr[WinSharedState], expected: u32, timeout_ms: i32):
     unsafe:
         if shared.event_seq.load(Ordering.Acquire) != expected:
@@ -1006,7 +1007,7 @@ fn _win_platform_wait_event(shared: Ptr[WinSharedState], expected: u32, timeout_
         else:
             _ = shared.event_seq.wait_timeout(expected, timeout_ms)
 
-@os(windows)
+@os(windows), inline
 fn _win_platform_poll_extra(shared: Ptr[WinSharedState]):
     _ = shared
 

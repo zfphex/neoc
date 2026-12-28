@@ -60,26 +60,12 @@ fn _win_set_title_raw(handle: Option[mut Ptr[WindowInner]], ptr: Option[Ptr[u8]]
     unsafe:
         _win_platform_set_title(inner.platform, str_from_raw_parts(p, len as u64))
 
-struct _WinTitleScope:
-    active: bool
-
-fn _win_title_scope_exit(mut s: _WinTitleScope):
-    if s.active:
-        unsafe:
-            rt_host_register_title_fn(None)
-        s.active = false
-
-@with(_win_title_scope_exit)
-fn _win_title_scope() -> _WinTitleScope:
-    unsafe:
-        rt_host_register_title_fn(Some(_win_set_title_raw as Ptr[void]))
-    return _WinTitleScope(active: true)
-
 fn window_run_main(entry: extern fn() -> i32) -> i32:
     unsafe:
         if rt_host_is_offthread_active() != 0:
             return entry()
-    with _win_title_scope():
+        rt_host_register_title_fn(Some(_win_set_title_raw as Ptr[void]))
+        defer rt_host_register_title_fn(None)
         return _win_platform_run_main(entry)
 
 @extern
@@ -144,7 +130,7 @@ fn _win_inner_create(title: str, width: i32, height: i32, gpu: bool) -> mut Ptr[
             last_event_seq: 0,
         )))
 
-fn _win_inner_poll(mut inner: mut Ptr[WindowInner]) -> FrameInput:
+fn _win_inner_poll(mut inner: mut Ptr[WindowInner]):
     unsafe:
         s = inner.shared.as_ptr()
         inner.last_event_seq = s.event_seq.load(Ordering.Acquire)
@@ -154,9 +140,9 @@ fn _win_inner_poll(mut inner: mut Ptr[WindowInner]) -> FrameInput:
         sc = max(s.scale.load(Ordering.Relaxed), 1)
         mx, my = win_unpack_xy(s.mouse_xy.load(Ordering.Relaxed))
         mdown = s.mouse_down.load(Ordering.Relaxed) as i32
-        mpressed = s.mouse_pressed.swap(0, Ordering.Relaxed) as i32
-        sdx = s.scroll_dx.swap(0, Ordering.Relaxed)
-        sdy = s.scroll_dy.swap(0, Ordering.Relaxed)
+        mpressed = s.mouse_pressed.take(Ordering.Relaxed) as i32
+        sdx = s.scroll_dx.take(Ordering.Relaxed)
+        sdy = s.scroll_dy.take(Ordering.Relaxed)
 
         inner.scroll_events.clear()
         win_scroll_ring_drain_ptr(s, inner.scroll_events)
@@ -164,15 +150,12 @@ fn _win_inner_poll(mut inner: mut Ptr[WindowInner]) -> FrameInput:
         win_char_ring_drain_ptr(s, inner.typed_chars)
 
         mut drop_hover = false
-        if s.drop.hover_dirty.swap(false, Ordering.AcqRel):
+        if s.drop.hover_dirty.take(Ordering.AcqRel):
             mut hp = Vec[String]()
             mut active = false
             with win_drop_lock(s) as g:
                 active = s.drop.hover_active.load(Ordering.Relaxed)
-                mut bp = g.bufs
-                loop p in bp.hover_paths:
-                    hp.push(String.from(p.as_str()))
-                bp.hover_paths.clear()
+                swap(hp, g.bufs.hover_paths)
             if active:
                 _win_sync_file_slices(inner.hovered_strings, inner.hovered_files, hp)
             else:
@@ -190,14 +173,11 @@ fn _win_inner_poll(mut inner: mut Ptr[WindowInner]) -> FrameInput:
         mut dx_drop: i32 = -1
         mut dy_drop: i32 = -1
         mut drop_mods: u32 = 0
-        if s.drop.drop_pending.swap(false, Ordering.AcqRel):
+        if s.drop.drop_pending.take(Ordering.AcqRel):
             mut dp = Vec[String]()
             mut xy: u64 = 0
             with win_drop_lock(s) as g:
-                mut bp = g.bufs
-                loop p in bp.drop_paths:
-                    dp.push(String.from(p.as_str()))
-                bp.drop_paths.clear()
+                swap(dp, g.bufs.drop_paths)
                 xy = s.drop.drop_xy.load(Ordering.Relaxed)
                 drop_mods = s.drop.drop_mods.load(Ordering.Relaxed)
             _win_sync_file_slices(inner.dropped_strings, inner.dropped_files, dp)
@@ -214,8 +194,8 @@ fn _win_inner_poll(mut inner: mut Ptr[WindowInner]) -> FrameInput:
         loop wi in (0 as u64)..4:
             prev_down = inner.key_down[wi]
             inner.key_down[wi] = s.key_down[wi].load(Ordering.Relaxed)
-            p = s.key_pressed[wi].swap(0, Ordering.Relaxed)
-            r = s.key_released[wi].swap(0, Ordering.Relaxed)
+            p = s.key_pressed[wi].take(Ordering.Relaxed)
+            r = s.key_released[wi].take(Ordering.Relaxed)
             inner.key_pressed[wi] = p
             inner.key_released[wi] = r
             inner.key_just_pressed[wi] = p & ((~prev_down) | r)
@@ -224,29 +204,25 @@ fn _win_inner_poll(mut inner: mut Ptr[WindowInner]) -> FrameInput:
                 inner.pressed_list.push(((wi as i32) * 64) + (bits.ctz() as i32))
                 bits = bits & (bits - 1)
 
-        st = FrameInput(
-            open: select(rt_watch_is_reloading() != 0, 0 as i32, open_val),
-            width: max(sw / sc, 1),
-            height: max(sh / sc, 1),
-            scaled_w: sw,
-            scaled_h: sh,
-            scale: sc,
-            mouse_x: mx,
-            mouse_y: my,
-            mouse_down: mdown,
-            mouse_pressed: mpressed,
-            scroll_dx: sdx,
-            scroll_dy: sdy,
-            drop_flags: drop_flags,
-            drop_x: dx_drop,
-            drop_y: dy_drop,
-        )
-        inner.state = st
+        inner.state.open = select(rt_watch_is_reloading() != 0, 0 as i32, open_val)
+        if sw != inner.state.scaled_w || sh != inner.state.scaled_h || sc != inner.state.scale:
+            inner.state.width = max(sw / sc, 1)
+            inner.state.height = max(sh / sc, 1)
+            inner.state.scaled_w = sw
+            inner.state.scaled_h = sh
+            inner.state.scale = sc
+        inner.state.mouse_x = mx
+        inner.state.mouse_y = my
+        inner.state.mouse_down = mdown
+        inner.state.mouse_pressed = mpressed
+        inner.state.scroll_dx = sdx
+        inner.state.scroll_dy = sdy
+        inner.state.drop_flags = drop_flags
+        inner.state.drop_x = dx_drop
+        inner.state.drop_y = dy_drop
 
-        if s.presented_wh.load(Ordering.Acquire) == win_pack_xy(sw, sh) && s.needs_full_present.swap(false, Ordering.AcqRel):
+        if s.needs_full_present.load(Ordering.Acquire) && s.presented_wh.load(Ordering.Acquire) == win_pack_xy(sw, sh) && s.needs_full_present.take(Ordering.AcqRel):
             _win_platform_present(inner.platform, [])
-
-        return st
 
 fn _win_create_impl(title: str, width: i32, height: i32, gpu: bool) -> Window:
     unsafe:
@@ -256,7 +232,7 @@ fn _win_create_impl(title: str, width: i32, height: i32, gpu: bool) -> Window:
             mut h = parked as mut Ptr[WindowInner]
             _win_platform_set_title(h.platform, title)
             h.state.open = 1
-            _ = _win_inner_poll(h)
+            _win_inner_poll(h)
             h
         else:
             _win_inner_create(title, width, height, gpu)
@@ -295,11 +271,13 @@ fn window_is_reloading() -> bool:
 
 fn poll_events(win: Window):
     mut inner = win.inner
-    _ = _win_inner_poll(inner)
+    _win_inner_poll(inner)
 
 fn poll_frame(win: Window) -> FrameInput:
     mut inner = win.inner
-    return _win_inner_poll(inner)
+    _win_inner_poll(inner)
+    unsafe:
+        return inner.state
 
 fn present(win: Window):
     unsafe:
@@ -336,11 +314,16 @@ fn wait_for_vsync(win: Window):
 fn wait_for_event(win: Window):
     win.wait_for_event_timeout(-1)
 
+@inline
 fn wait_for_event_timeout(win: Window, timeout_ms: i32):
     unsafe:
+        s = win.inner.shared.as_ptr()
+        expected = win.inner.last_event_seq
+        if s.event_seq.load(Ordering.Acquire) != expected:
+            return
         if rt_watch_is_reloading() != 0:
             return
-        _win_platform_wait_event(win.inner.shared.as_ptr(), win.inner.last_event_seq, timeout_ms)
+        _win_platform_wait_event(s, expected, timeout_ms)
 
 fn wait(win: Window):
     set:
@@ -381,7 +364,7 @@ fn scaled_height(win: Window) -> i32:
 fn framebuffer(win: Window) -> Option[Ptr[u32]]:
     unsafe:
         _win_platform_sync_framebuffer(win.inner.platform, win.inner.state.scaled_w, win.inner.state.scaled_h)
-        p = _win_platform_framebuffer_ptr(win.inner.platform) or return None
+        p = _win_platform_framebuffer_ptr(win.inner.platform, false) or return None
         return Some(p)
 
 fn framebuffer_slice(mut win: Window) -> mut [u32] from win:
@@ -391,7 +374,7 @@ fn framebuffer_slice(mut win: Window) -> mut [u32] from win:
         if sw <= 0 || sh <= 0:
             return []
         _win_platform_sync_framebuffer(win.inner.platform, sw, sh)
-        ptr = _win_platform_framebuffer_ptr(win.inner.platform) or return []
+        ptr = _win_platform_framebuffer_ptr(win.inner.platform, false) or return []
         return slice_from_raw_parts_mut(ptr, (sw as u64) * (sh as u64))
 
 fn clear(win: Window, color: u32):
@@ -401,7 +384,7 @@ fn clear(win: Window, color: u32):
         if sw <= 0 || sh <= 0:
             return
         _win_platform_sync_framebuffer(win.inner.platform, sw, sh)
-        ptr = _win_platform_framebuffer_ptr(win.inner.platform) or return
+        ptr = _win_platform_framebuffer_ptr(win.inner.platform, true) or return
         mut fb = slice_from_raw_parts_mut(ptr, (sw as u64) * (sh as u64))
         fb.fill(color)
 
@@ -412,7 +395,7 @@ fn set_pixel(win: Window, x: i32, y: i32, color: u32):
         if (x as u32) >= (sw as u32) || (y as u32) >= (sh as u32):
             return
         _win_platform_sync_framebuffer(win.inner.platform, sw, sh)
-        ptr = _win_platform_framebuffer_ptr(win.inner.platform) or return
+        ptr = _win_platform_framebuffer_ptr(win.inner.platform, false) or return
         ptr[((y as u32) as u64) * ((sw as u32) as u64) + ((x as u32) as u64)] = color
 
 fn fill_rect(win: Window, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
@@ -428,7 +411,7 @@ fn fill_rect(win: Window, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
         if x0 >= x1 || y0 >= y1:
             return
         _win_platform_sync_framebuffer(win.inner.platform, w, h)
-        ptr = _win_platform_framebuffer_ptr(win.inner.platform) or return
+        ptr = _win_platform_framebuffer_ptr(win.inner.platform, false) or return
         mut fb = slice_from_raw_parts_mut(ptr, (w as u64) * (h as u64))
         span_w = x1 - x0
         loop y in y0..y1:

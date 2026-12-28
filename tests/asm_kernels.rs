@@ -329,3 +329,71 @@ fn main() -> i32:
         .unwrap_or_else(|e| panic!("differential test failed:\n{e}"));
     assert_eq!(rc, 0);
 }
+
+#[test]
+fn asm_kernel_ufcs_vec_methods_single_number() {
+    let src = r#"
+kernel single_number(nums: [u32]) -> u32:
+    mut total: u32 = 0
+    loop n in nums:
+        total ^= n
+    return total
+
+@requires(no_calls, no_checks, no_spills)
+asm arm64.single_number(nums: [u32]) -> u32:
+    mut acc = neon.dup_u32(0)
+    mut cur = nums.cursor()
+    loop cur.remaining >= 4:
+        acc = acc.xor_u32(neon.ld1_u32(cur, 0))
+        cur.advance(4)
+    mut res: u32 = acc.lane_u32(0) ^ acc.lane_u32(1) ^ acc.lane_u32(2) ^ acc.lane_u32(3)
+    loop cur.remaining >= 1:
+        res ^= arm64.ldr_u32(cur, 0)
+        cur.advance(1)
+    return res
+
+@requires(no_calls, no_checks, no_spills)
+asm avx2.single_number(nums: [u32]) -> u32:
+    mut acc = avx2.vpbroadcastd(0)
+    mut cur = nums.cursor()
+    loop cur.remaining >= 8:
+        acc = acc.vpxor(avx2.vmovdqu_load_u32(cur, 0))
+        cur.advance(8)
+    mut res: u32 = 0
+    loop cur.remaining >= 1:
+        res ^= x64.ldr_u32(cur, 0)
+        cur.advance(1)
+    return res
+
+fn main() -> i32:
+    a: [u32, 1] = [42]
+    b: [u32, 3] = [2, 2, 1]
+    c: [u32, 5] = [4, 1, 2, 1, 2]
+    d: [u32, 11] = [10, 20, 30, 40, 50, 10, 20, 30, 40, 99, 50]
+    if single_number(a) != 42:
+        return 1
+    if single_number(b) != 1:
+        return 2
+    if single_number(c) != 4:
+        return 3
+    if single_number(d) != 99:
+        return 4
+    return 0
+"#;
+    let rc = run_jit_i32(src, CompileOptions::default())
+        .unwrap_or_else(|e| panic!("UFCS single_number JIT failed:\n{e}"));
+    assert_eq!(rc, 0);
+
+    let x86_opts = CompileOptions {
+        target: TargetArch::X86_64,
+        target_simd_bytes: 32,
+        emit_asm: true,
+        ..Default::default()
+    };
+    let p_x86 = compile_source("ufcs_single_number.neo", src, x86_opts)
+        .unwrap_or_else(|e| panic!("x86_64 AVX2 UFCS compile failed:\n{e}"));
+    assert!(
+        p_x86.asm_funcs.iter().any(|(n, body)| n.contains("single_number") && body.contains("vpxor")),
+        "expected AVX2 vpxor in compiled asm"
+    );
+}

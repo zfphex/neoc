@@ -741,7 +741,7 @@ impl ProgramIndex {
         }
 
         // Pre-intern builtin call and namespace names so `check_call` skips string checks on user calls.
-        let builtin_call_names: [&str; 92] = [
+        let builtin_call_names: [&str; 93] = [
             "assert", "static_assert",
             "size_of", "align_of", "type_id", "simd_lanes", "simd_registers",
             "field_count", "field_offset", "column_count", "variant_count", "variant_value",
@@ -758,7 +758,7 @@ impl ProgramIndex {
             "volatile_copy", "ptr_checked", "try_fault",
             "atomic_fence", "cpu_relax", "heap_alloc", "heap_free",
             "shared_into_raw", "shared_from_raw", "shared_clone_raw",
-            "Box", "box_into_raw", "box_from_raw",
+            "Box", "box_into_raw", "box_from_raw", "swap",
             "sincos",
             "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
             "sqrt", "pow", "floor", "ceil", "round", "trunc", "exp", "log", "log10",
@@ -768,7 +768,7 @@ impl ProgramIndex {
             "arm64", "neon", "x64", "sse", "avx2",
             "String", "Task", "Option", "Result", "gpu", "Region",
         ];
-        let mut call_syms = [SymId::INVALID; 92];
+        let mut call_syms = [SymId::INVALID; 93];
         for (i, &s) in builtin_call_names.iter().enumerate() {
             call_syms[i] = interner.intern(s);
         }
@@ -1227,7 +1227,9 @@ impl ProgramIndex {
                 let m = if *is_mut { "mut " } else { "" };
                 format!("{m}Cursor[{}]", self.format_type(typed, *elem))
             }
-            TypeKind::AsmVec(it) => format!("{it:?}"),
+            TypeKind::AsmVec(it) => crate::asm_verify::AsmTy::from_ir_vec(*it)
+                .map(|t| t.display_name().to_string())
+                .unwrap_or_else(|| format!("{it:?}")),
             TypeKind::Task(e) => format!("Task[{}]", self.format_type(typed, *e)),
             TypeKind::Atomic(e) => format!("Atomic[{}]", self.format_type(typed, *e)),
             TypeKind::Shared(e) => format!("Shared[{}]", self.format_type(typed, *e)),
@@ -1517,12 +1519,21 @@ impl ProgramIndex {
                     TableOp::RowAssert => format!("fn Table[{row}].row_assert(self, idx: u64) -> RowId[{row}]"),
                 })
             }
+            ResolvedCall::CStrMethod { op, .. } => Some(match op {
+                CStrOp::Len => "unsafe fn CStr.len(self) -> u64".to_string(),
+                CStrOp::AsStr => "unsafe fn CStr.as_str(self) -> str".to_string(),
+            }),
+            ResolvedCall::MemSwap { elem_ty, .. } => {
+                let t = fmt(elem_ty);
+                Some(format!("fn swap(mut a: {t}, mut b: {t})"))
+            }
             ResolvedCall::AtomicMethod { elem_ty, op, .. } => {
                 let t = fmt(elem_ty);
                 Some(match op {
                     AtomicOp::Load => format!("fn Atomic[{t}].load(self, ord: Ordering) -> {t}"),
                     AtomicOp::Store => format!("fn Atomic[{t}].store(self, val: {t}, ord: Ordering)"),
                     AtomicOp::Swap => format!("fn Atomic[{t}].swap(self, val: {t}, ord: Ordering) -> {t}"),
+                    AtomicOp::Take => format!("fn Atomic[{t}].take(self, ord: Ordering) -> {t}"),
                     AtomicOp::FetchAdd => format!("fn Atomic[{t}].fetch_add(self, delta: {t}, ord: Ordering) -> {t}"),
                     AtomicOp::FetchSub => format!("fn Atomic[{t}].fetch_sub(self, delta: {t}, ord: Ordering) -> {t}"),
                     AtomicOp::FetchOr => format!("fn Atomic[{t}].fetch_or(self, mask: {t}, ord: Ordering) -> {t}"),
@@ -1983,10 +1994,12 @@ impl ProgramIndex {
                     ) {
                         if let Some(a) = ann {
                             if !const_type_compatible(self, ty, a) {
+                                let exp_s = self.format_type(None, a);
+                                let got_s = self.format_type(None, ty);
                                 diags.error(
                                     c.span,
                                     "items.const",
-                                    "const initializer type does not match annotation",
+                                    format!("const initializer type mismatch: expected `{exp_s}`, found `{got_s}`"),
                                 );
                             }
                         }
@@ -2320,11 +2333,12 @@ impl ProgramIndex {
                                 self.type_meta(ret_ty).kind,
                                 TypeKind::Result(ok, _) if ok == TypeId::VOID
                             );
-                        if !valid_ret {
+                        if !valid_ret && ret_ty != TypeId::ERROR {
+                            let ret_s = self.format_type(None, ret_ty);
                             diags.error(
                                 hdr.header_span,
                                 "test.attr",
-                                "`@test` function must return `void` or `Result[void, E]`",
+                                format!("`@test` function must return `void` or `Result[void, E]`, found `{ret_s}`"),
                             );
                         }
                         self.test_fns.push((fid, tname.clone()));
@@ -2343,11 +2357,16 @@ impl ProgramIndex {
                                 "`@bench` function must be a top-level zero-parameter function",
                             );
                         }
-                        if ret_ty != TypeId::VOID && ret_ty != TypeId::I32 && ret_ty != TypeId::I64 {
+                        if ret_ty != TypeId::VOID
+                            && ret_ty != TypeId::I32
+                            && ret_ty != TypeId::I64
+                            && ret_ty != TypeId::ERROR
+                        {
+                            let ret_s = self.format_type(None, ret_ty);
                             diags.error(
                                 hdr.header_span,
                                 "bench.attr",
-                                "`@bench` function must return `void`, `i32`, or `i64`",
+                                format!("`@bench` function must return `void`, `i32`, or `i64`, found `{ret_s}`"),
                             );
                         }
                         self.bench_fns.push((fid, bname.clone()));
@@ -2407,11 +2426,12 @@ impl ProgramIndex {
                                 "`@offthread` is only allowed on top-level zero-parameter `fn main`",
                             );
                         }
-                        if ret_ty != TypeId::VOID && ret_ty != TypeId::I32 {
+                        if ret_ty != TypeId::VOID && ret_ty != TypeId::I32 && ret_ty != TypeId::ERROR {
+                            let ret_s = self.format_type(None, ret_ty);
                             diags.error(
                                 hdr.header_span,
                                 "offthread.attr",
-                                "`@offthread fn main` must return `void` or `i32`",
+                                format!("`@offthread fn main` must return `void` or `i32`, found `{ret_s}`"),
                             );
                         }
                     }
@@ -2447,19 +2467,21 @@ impl ProgramIndex {
                             );
                         }
                         for p in &params {
-                            if !self.is_c_abi_compatible(p.ty) {
+                            if p.ty != TypeId::ERROR && !self.is_c_abi_compatible(p.ty) {
+                                let p_s = self.format_type(None, p.ty);
                                 diags.error(
                                     p.span,
                                     "ffi.extern.abi",
-                                    "`@extern` parameter must be C-ABI-compatible",
+                                    format!("`@extern` parameter must be C-ABI-compatible, got `{p_s}`"),
                                 );
                             }
                         }
-                        if !self.is_c_abi_compatible(ret_ty) {
+                        if ret_ty != TypeId::ERROR && !self.is_c_abi_compatible(ret_ty) {
+                            let r_s = self.format_type(None, ret_ty);
                             diags.error(
                                 hdr.header_span,
                                 "ffi.extern.abi",
-                                "`@extern` return type must be C-ABI-compatible",
+                                format!("`@extern` return type must be C-ABI-compatible, got `{r_s}`"),
                             );
                         }
                     }
@@ -2600,10 +2622,11 @@ impl ProgramIndex {
                                 && sig.ret_ty != TypeId::I64
                                 && sig.ret_ty != TypeId::ERROR
                             {
+                                let ret_s = self.format_type(None, sig.ret_ty);
                                 diags.error(
                                     hdr.header_span,
                                     "items.fn.main",
-                                    "`fn main` must return `void`, `i32`, or `i64`",
+                                    format!("`fn main` must return `void`, `i32`, or `i64`, found `{ret_s}`"),
                                 );
                             }
                         }
@@ -2645,10 +2668,11 @@ impl ProgramIndex {
                         let cname = find_attr_str(&es.attrs, &self.interner, "cname");
                         let ty = self.resolve_type_ref(&es.ty, diags);
                         if ty != TypeId::ERROR && !self.is_c_abi_compatible(ty) {
+                            let ty_s = self.format_type(None, ty);
                             diags.error(
                                 es.ty.span,
                                 "ffi.extern.abi",
-                                "`extern: static` type must be AbiSafe",
+                                format!("`extern: static` type must be AbiSafe, got `{ty_s}`"),
                             );
                         }
                         let id = self.extern_statics.len() as u32;
@@ -2703,10 +2727,20 @@ impl ProgramIndex {
                                 && (sig.params[0].ty == underlying || underlying == TypeId::ERROR)
                                 && sig.ret_ty == TypeId::BOOL;
                             if !ok {
+                                let base_s = self.format_type(None, underlying);
+                                let got_ret = self.format_type(None, sig.ret_ty);
+                                let got_params: Vec<String> = sig
+                                    .params
+                                    .iter()
+                                    .map(|p| self.format_type(None, p.ty))
+                                    .collect();
                                 diags.error(
                                     dt.span,
                                     "ffi.extern.contracts",
-                                    "@ok predicate must have signature `fn(Base) -> bool`",
+                                    format!(
+                                        "@ok predicate must have signature `fn({base_s}) -> bool`, found `fn({}) -> {got_ret}`",
+                                        got_params.join(", ")
+                                    ),
                                 );
                             } else if let TypeKind::Distinct { ok_pred, .. } =
                                 &mut self.types[tid.0 as usize].kind
@@ -2751,10 +2785,11 @@ impl ProgramIndex {
                                 let field_vty = match &self.types[st_ty.0 as usize].kind {
                                     TypeKind::Struct(sm) => {
                                         if !sm.repr_c {
+                                            let st_s = self.format_type(None, st_ty);
                                             diags.error(
                                                 attr.span,
                                                 "ffi.com.vtbl",
-                                                "`@com_fn` target struct must be `@repr(c)`",
+                                                format!("`@com_fn` target struct `{st_s}` must be `@repr(c)`"),
                                             );
                                         }
                                         match sm.fields.iter().find(|f| f.name == p0[1]) {
@@ -2762,10 +2797,11 @@ impl ProgramIndex {
                                                 TypeKind::Vtbl(v) => Some(v),
                                                 _ => {
                                                     let fname = self.interner.resolve(p0[1]);
+                                                    let fty_s = self.format_type(None, f.ty);
                                                     diags.error(
                                                         attr.span,
                                                         "ffi.com.vtbl",
-                                                        format!("`@com_fn` field `{fname}` must have type `Vtbl[V]`"),
+                                                        format!("`@com_fn` field `{fname}` must have type `Vtbl[V]`, got `{fty_s}`"),
                                                     );
                                                     None
                                                 }
@@ -2782,10 +2818,11 @@ impl ProgramIndex {
                                         }
                                     }
                                     _ if st_ty != TypeId::ERROR => {
+                                        let st_s = self.format_type(None, st_ty);
                                         diags.error(
                                             attr.span,
                                             "ffi.com.vtbl",
-                                            "`@com_fn` first argument must name a `@repr(c)` struct",
+                                            format!("`@com_fn` first argument must name a `@repr(c)` struct, got `{st_s}`"),
                                         );
                                         None
                                     }
@@ -2796,10 +2833,12 @@ impl ProgramIndex {
                                         if let Some(fv) = field_vty
                                             && !self.vtable_is_subtype(fv, vt_ty)
                                         {
+                                            let fv_s = self.format_type(None, fv);
+                                            let vt_s = self.format_type(None, vt_ty);
                                             diags.error(
                                                 attr.span,
                                                 "ffi.com.vtbl",
-                                                "`@com_fn` vtable does not match the `Vtbl[V]` field's interface hierarchy",
+                                                format!("`@com_fn` vtable `{vt_s}` does not match the `Vtbl[{fv_s}]` field's interface hierarchy"),
                                             );
                                         }
                                         match vm.slots.iter().find(|s| !s.is_field && s.name == p1[1]) {
@@ -2816,10 +2855,11 @@ impl ProgramIndex {
                                         }
                                     }
                                     _ if vt_ty != TypeId::ERROR => {
+                                        let vt_s = self.format_type(None, vt_ty);
                                         diags.error(
                                             attr.span,
                                             "ffi.com.vtbl",
-                                            "`@com_fn` second argument must name a `vtable`",
+                                            format!("`@com_fn` second argument must name a `vtable`, got `{vt_s}`"),
                                         );
                                         None
                                     }
@@ -2831,10 +2871,16 @@ impl ProgramIndex {
                                     if impl_sig.params.is_empty()
                                         || (st_ty != TypeId::ERROR && impl_sig.params[0].ty != st_ty)
                                     {
+                                        let st_s = self.format_type(None, st_ty);
+                                        let got_s = impl_sig
+                                            .params
+                                            .first()
+                                            .map(|p| format!("`{}`", self.format_type(None, p.ty)))
+                                            .unwrap_or_else(|| "no parameters".to_string());
                                         diags.error(
                                             hdr.header_span,
                                             "ffi.com.vtbl",
-                                            "`@com_fn` function's first parameter must be the implementing struct",
+                                            format!("`@com_fn` function's first parameter must be `{st_s}`, found {got_s}"),
                                         );
                                     } else if impl_sig.params.len() != slot_sig.params.len() {
                                         diags.error(
@@ -2883,10 +2929,11 @@ impl ProgramIndex {
                                         TypeKind::Ptr { elem, is_mut: true } if elem == tid
                                     ));
                             if !ok {
+                                let st_s = self.format_type(None, tid);
                                 diags.error(
                                     s.span,
                                     "ffi.com.vtbl",
-                                    "`@com_drop` function must have signature `fn(mut x: Struct)` or `fn(p: mut Ptr[Struct])`",
+                                    format!("`@com_drop` function must have signature `fn(mut x: {st_s})` or `fn(p: mut Ptr[{st_s}])`"),
                                 );
                             } else if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
                                 sm.com_drop_fn = Some(fid);
@@ -2907,10 +2954,11 @@ impl ProgramIndex {
                                 && sig.params[0].mode == ParamMode::Mut
                                 && sig.params[0].ty == tid;
                             if !ok {
+                                let st_s = self.format_type(None, tid);
                                 diags.error(
                                     s.span,
                                     "items.hooks.drop",
-                                    "@drop function must have signature `fn(mut x: T)`",
+                                    format!("@drop function must have signature `fn(mut x: {st_s})`"),
                                 );
                             } else if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
                                 sm.drop_fn = Some(fid);
@@ -2980,10 +3028,20 @@ impl ProgramIndex {
                     {
                         (false, sig.params[1].ty, sig.ret_ty)
                     } else {
+                        let st_s = self.format_type(None, tid);
+                        let got_params: Vec<String> = sig
+                            .params
+                            .iter()
+                            .map(|p| self.format_type(None, p.ty))
+                            .collect();
+                        let got_ret = self.format_type(None, sig.ret_ty);
                         diags.error(
                             attr.span,
                             "types.struct.op",
-                            "@op function signature must be `fn(Self, Rhs) -> Ret` (or `fn(Self) -> Ret` for unary `-`/`~`)",
+                            format!(
+                                "@op function signature must be `fn({st_s}, Rhs) -> Ret` (or `fn({st_s}) -> Ret` for unary `-`/`~`), found `fn({}) -> {got_ret}`",
+                                got_params.join(", ")
+                            ),
                         );
                         continue;
                     };
@@ -3051,10 +3109,19 @@ impl ProgramIndex {
                         && exit_sig.params[0].ty == gt
                 });
                 if !recv_ok && !guard_ok {
+                    let got_params: Vec<String> = exit_sig
+                        .params
+                        .iter()
+                        .map(|p| self.format_type(None, p.ty))
+                        .collect();
+                    let got_ret = self.format_type(None, exit_sig.ret_ty);
                     diags.error(
                         span,
                         "items.hooks.scope",
-                        "`@with(fn_name)` exit function must have signature `fn(mut x: T) -> R` or `fn(mut x: T, s: S) -> R`",
+                        format!(
+                            "`@with(fn_name)` exit function must have signature `fn(mut x: T) -> R` or `fn(mut x: T, s: S) -> R`, found `fn({}) -> {got_ret}`",
+                            got_params.join(", ")
+                        ),
                     );
                 } else {
                     self.fns[fid.0 as usize].scope_exit_fn = Some(exit_fid);
@@ -3239,10 +3306,11 @@ impl ProgramIndex {
                 );
                 TypeId::I32
             } else if rt != TypeId::ERROR && !rt.is_int() {
+                let rt_s = self.format_type(None, rt);
                 diags.error(
                     tr.span,
                     "types.enum.repr",
-                    "enum underlying type must be a primitive integer type",
+                    format!("enum underlying type must be a primitive integer type, got `{rt_s}`"),
                 );
                 TypeId::I32
             } else {
@@ -3310,10 +3378,11 @@ impl ProgramIndex {
             for pt in &v.payload {
                 let pty = self.resolve_type_ref(pt, diags);
                 if self.type_contains_slice(pty) {
+                    let p_s = self.format_type(None, pty);
                     diags.error(
                         pt.span,
                         "types.slice.scope",
-                        "lexically borrowed slice `[T]` cannot be stored in an `enum` payload",
+                        format!("lexically borrowed slice `{p_s}` cannot be stored in an `enum` payload"),
                     );
                 }
                 let pm = self.type_meta(pty);
@@ -3379,10 +3448,11 @@ impl ProgramIndex {
         let repr_ty = if let Some(tr) = f.repr_ty.as_ref() {
             let rt = self.resolve_type_ref(tr, diags);
             if rt != TypeId::ERROR && !rt.is_int() {
+                let rt_s = self.format_type(None, rt);
                 diags.error(
                     tr.span,
                     "types.flags.values",
-                    "flags underlying type must be a primitive integer type",
+                    format!("flags underlying type must be a primitive integer type, got `{rt_s}`"),
                 );
                 TypeId::I32
             } else {
@@ -3852,10 +3922,11 @@ impl ProgramIndex {
             }
             let is_slice = matches!(self.type_meta(ty).kind, TypeKind::Slice { .. });
             if !is_slice && ty != TypeId::ERROR && !self.is_c_abi_compatible(ty) {
+                let ty_s = self.format_type(None, ty);
                 diags.error(
                     p.span,
                     "ffi.extern.abi",
-                    "extern parameter must be an AbiSafe type or a slice with a derived length parameter",
+                    format!("extern parameter must be an AbiSafe type or a slice with a derived length parameter, got `{ty_s}`"),
                 );
             }
             params.push(ParamSig {
@@ -3873,18 +3944,20 @@ impl ProgramIndex {
                 match self.type_meta(ty).kind {
                     TypeKind::Result(_, err_ty) => {
                         if err_ty != TypeId::ERROR && !self.is_c_abi_compatible(err_ty) {
+                            let err_s = self.format_type(None, err_ty);
                             diags.error(
                                 tr.span,
                                 "ffi.extern.abi",
-                                "lifted `Result[..., Status]` error type must be AbiSafe",
+                                format!("lifted `Result[..., Status]` error type must be AbiSafe, got `{err_s}`"),
                             );
                         }
                     }
                     _ if ty != TypeId::ERROR && !self.is_c_abi_compatible(ty) => {
+                        let ty_s = self.format_type(None, ty);
                         diags.error(
                             tr.span,
                             "ffi.extern.abi",
-                            "extern return type must be AbiSafe or `Result[..., Status]`",
+                            format!("extern return type must be AbiSafe or `Result[..., Status]`, got `{ty_s}`"),
                         );
                     }
                     _ => {}
@@ -3897,10 +3970,11 @@ impl ProgramIndex {
         for dl in &derived_len_params {
             let p_ty = params[dl.param_idx as usize].ty;
             if !p_ty.is_int() && p_ty != TypeId::ERROR {
+                let p_s = self.format_type(None, p_ty);
                 diags.error(
                     params[dl.param_idx as usize].span,
                     "ffi.extern.contracts",
-                    "derived length parameter must have an integer type",
+                    format!("derived length parameter must have an integer type, got `{p_s}`"),
                 );
             }
             if let Some(sp) = params.iter().find(|p| p.name == dl.slice_sym) {
@@ -3908,10 +3982,11 @@ impl ProgramIndex {
                     && sp.ty != TypeId::ERROR
                 {
                     let sname = self.interner.resolve(dl.slice_sym);
+                    let sp_s = self.format_type(None, sp.ty);
                     diags.error(
                         ef.span,
                         "ffi.extern.contracts",
-                        format!("derived length target `{sname}` must be a slice parameter"),
+                        format!("derived length target `{sname}` must be a slice parameter, got `{sp_s}`"),
                     );
                 } else {
                     referenced_slices.push(dl.slice_sym);
@@ -3942,10 +4017,11 @@ impl ProgramIndex {
             && !matches!(self.type_meta(ret_ty).kind, TypeKind::Result(_, _))
             && ret_ty != TypeId::ERROR
         {
+            let ret_s = self.format_type(None, ret_ty);
             diags.error(
                 ef.span,
                 "ffi.extern.contracts",
-                "`from` out-parameters require a `Result[..., Status]` return type",
+                format!("`from` out-parameters require a `Result[..., Status]` return type, got `{ret_s}`"),
             );
         }
         for &fp in &ef.from_params {
@@ -3955,10 +4031,11 @@ impl ProgramIndex {
                     && pty != TypeId::ERROR
                 {
                     let fname = self.interner.resolve(fp);
+                    let pty_s = self.format_type(None, pty);
                     diags.error(
                         params[idx].span,
                         "ffi.extern.contracts",
-                        format!("`from` out-parameter `{fname}` must have type `mut Ptr[T]`"),
+                        format!("`from` out-parameter `{fname}` must have type `mut Ptr[T]`, got `{pty_s}`"),
                     );
                 }
                 from_out_params.push(idx as u32);
@@ -4038,10 +4115,11 @@ impl ProgramIndex {
             };
         }
         if self.type_contains_slice(underlying) {
+            let u_s = self.format_type(None, underlying);
             diags.error(
                 dt.span,
                 "types.slice.scope",
-                "lexically borrowed slice `[T]` cannot be wrapped in a `type` declaration",
+                format!("lexically borrowed slice `{u_s}` cannot be wrapped in a `type` declaration"),
             );
         }
         let is_simd_attr = dt
@@ -4064,11 +4142,12 @@ impl ProgramIndex {
                 }
                 _ => false,
             };
-            if !valid {
+            if !valid && underlying != TypeId::ERROR {
+                let u_s = self.format_type(None, underlying);
                 diags.error(
                     dt.span,
                     "types.struct.simd",
-                    "@simd type alias must wrap a fixed-size numeric array `[Scalar, N]` with power-of-two `N >= 2` and total size `<= 64` bytes",
+                    format!("`@simd` type alias must wrap a fixed-size numeric array `[Scalar, N]` with power-of-two `N >= 2` and total size `<= 64` bytes, got `{u_s}`"),
                 );
             } else {
                 is_simd = true;
@@ -4438,10 +4517,11 @@ impl ProgramIndex {
                 if !matches!(self.type_meta(fty).kind, TypeKind::Atomic(TypeId::U32))
                     && fty != TypeId::ERROR
                 {
+                    let fty_s = self.format_type(None, fty);
                     diags.error(
                         f.span,
                         "ffi.com.vtbl",
-                        "`@com_refs` field must have type `Atomic[u32]`",
+                        format!("`@com_refs` field must have type `Atomic[u32]`, got `{fty_s}`"),
                     );
                 } else {
                     com_refs_field = Some(i as u32);
@@ -4464,19 +4544,23 @@ impl ProgramIndex {
                         "`@flex(len(...))` field must be the last field of the struct",
                     );
                 }
-                if !matches!(self.type_meta(fty).kind, TypeKind::Slice { .. }) {
+                if !matches!(self.type_meta(fty).kind, TypeKind::Slice { .. })
+                    && fty != TypeId::ERROR
+                {
+                    let fty_s = self.format_type(None, fty);
                     diags.error(
                         f.span,
                         "ffi.overlay",
-                        "`@flex(len(...))` field must have slice type `[T]`",
+                        format!("`@flex(len(...))` field must have slice type `[T]`, got `{fty_s}`"),
                     );
                 }
                 if let Some(pos) = fields.iter().position(|pf: &StructFieldMeta| pf.name == lsym) {
-                    if !fields[pos].ty.is_int() {
+                    if !fields[pos].ty.is_int() && fields[pos].ty != TypeId::ERROR {
+                        let lty_s = self.format_type(None, fields[pos].ty);
                         diags.error(
                             f.span,
                             "ffi.overlay",
-                            "`@flex(len(...))` length field must have an integer type",
+                            format!("`@flex(len(...))` length field must have an integer type, got `{lty_s}`"),
                         );
                     }
                     flex_len_field = Some(pos as u32);
@@ -4490,10 +4574,11 @@ impl ProgramIndex {
                 }
             } else if self.type_contains_slice(fty) {
                 // `types.slice.scope`: slices CANNOT be stored in structs (except `@flex`)!
+                let f_s = self.format_type(None, fty);
                 diags.error(
                     f.span,
                     "types.slice.scope",
-                    "lexically borrowed slice `[T]` cannot be stored in a `struct`",
+                    format!("lexically borrowed slice `{f_s}` cannot be stored in a `struct`"),
                 );
             }
             let is_packed = has_attr_arg(&f.attrs, &self.interner, "packed", None);
@@ -4501,10 +4586,11 @@ impl ProgramIndex {
                 && !matches!(self.type_meta(fty).kind, TypeKind::Struct(_))
                 && fty != TypeId::ERROR
             {
+                let fty_s = self.format_type(None, fty);
                 diags.error(
                     f.span,
                     "data.table.packed",
-                    "`@packed` can only be applied to nested `struct` fields",
+                    format!("`@packed` can only be applied to nested `struct` fields, got `{fty_s}`"),
                 );
             }
             fields.push(StructFieldMeta {
@@ -5288,14 +5374,11 @@ impl ProgramIndex {
         };
         visiting.push(name);
         let mut cols: Vec<ViewColMeta> = Vec::new();
-        let mut merge_col = |c: ViewColMeta, span: Span, diags: &mut DiagBag| {
+        let mut conflicts: Vec<(Span, Vec<SymId>, TypeId, TypeId)> = Vec::new();
+        let mut merge_col = |c: ViewColMeta, span: Span| {
             if let Some(existing) = cols.iter_mut().find(|e| e.path == c.path) {
                 if existing.ty != c.ty && existing.ty != TypeId::ERROR && c.ty != TypeId::ERROR {
-                    diags.error(
-                        span,
-                        "data.view.compose",
-                        "conflicting column types when composing `view`",
-                    );
+                    conflicts.push((span, c.path.clone(), existing.ty, c.ty));
                 }
                 existing.is_mut |= c.is_mut;
             } else {
@@ -5323,7 +5406,7 @@ impl ProgramIndex {
             }
             let base_cols = self.resolve_view_cols(base_name, view_decls, resolved, visiting, diags);
             for bc in base_cols {
-                merge_col(bc, esp, diags);
+                merge_col(bc, esp);
             }
         }
         for vf in &v.fields {
@@ -5342,7 +5425,6 @@ impl ProgramIndex {
                             struct_offset: fc.struct_offset,
                         },
                         vf.span,
-                        diags,
                     );
                 }
             } else {
@@ -5355,9 +5437,22 @@ impl ProgramIndex {
                         struct_offset: 0,
                     },
                     vf.span,
-                    diags,
                 );
             }
+        }
+        for (csp, cpath, t1, t2) in conflicts {
+            let col_name = cpath
+                .iter()
+                .map(|s| self.interner.resolve(*s))
+                .collect::<Vec<_>>()
+                .join(".");
+            let t1_s = self.format_type(None, t1);
+            let t2_s = self.format_type(None, t2);
+            diags.error(
+                csp,
+                "data.view.compose",
+                format!("conflicting column types when composing `view` for column `{col_name}`: `{t1_s}` vs `{t2_s}`"),
+            );
         }
         visiting.pop();
         resolved.insert(name, cols.clone());
@@ -5520,10 +5615,11 @@ impl ProgramIndex {
             let total_ok = first_ty
                 .is_some_and(|ft| (n as u32).saturating_mul(self.types[ft.0 as usize].size) <= 64);
             if !homogeneous || !valid_n || !total_ok {
+                let st_s = self.format_type(None, tid);
                 diags.error(
                     span,
                     "types.struct.simd",
-                    "@simd struct must consist of 3 or power-of-two (>= 2) homogeneous numeric scalar fields totaling <= 64 bytes",
+                    format!("`@simd` struct `{st_s}` must consist of 3 or power-of-two (>= 2) homogeneous numeric scalar fields totaling <= 64 bytes"),
                 );
             } else {
                 let ft = first_ty.unwrap();
@@ -5999,10 +6095,11 @@ fn resolve_type_ref_shared<I: SymInterner>(
         TypeRefKind::Array(inner, alen) => {
             let elem = resolve_type_ref_shared(sink, cur_file, inner, diags);
             if sink.contains_slice(elem) {
+                let e_s = sink.format_type(elem);
                 diags.error(
                     tr.span,
                     "types.slice.scope",
-                    "lexically borrowed slice `[T]` cannot be stored in a fixed-size array",
+                    format!("lexically borrowed slice `{e_s}` cannot be stored in a fixed-size array"),
                 );
             }
             let len = sink.resolve_array_len(*alen, tr.span, diags);
@@ -6053,10 +6150,11 @@ fn resolve_type_ref_shared<I: SymInterner>(
                     && pty != TypeId::ERROR
                     && !is_c_abi_compatible_in(sink.index(), sink.extra(), pty)
                 {
+                    let p_s = sink.format_type(pty);
                     diags.error(
                         pt.span,
                         "ffi.extern.abi",
-                        "`extern fn` parameter must be C-ABI-compatible",
+                        format!("`extern fn` parameter must be C-ABI-compatible, got `{p_s}`"),
                     );
                 }
                 resolved_params.push((*mode, pty));
@@ -6069,10 +6167,11 @@ fn resolve_type_ref_shared<I: SymInterner>(
                 && ret_ty != TypeId::ERROR
                 && !is_c_abi_compatible_in(sink.index(), sink.extra(), ret_ty)
             {
+                let r_s = sink.format_type(ret_ty);
                 diags.error(
                     tr.span,
                     "ffi.extern.abi",
-                    "`extern fn` return type must be C-ABI-compatible",
+                    format!("`extern fn` return type must be C-ABI-compatible, got `{r_s}`"),
                 );
             }
             let meta = FnPtrMeta {
@@ -6161,10 +6260,11 @@ fn resolve_type_ref_shared<I: SymInterner>(
                         _ => false,
                     };
                 if elem != TypeId::ERROR && !valid_struct {
+                    let es = sink.format_type(elem);
                     diags.error(
                         tr.span,
                         "types.simd.soa",
-                        "`Soa[T, N]` requires a POD struct `T` with 2..=4 homogeneous numeric scalar fields (each channel <= 64 bytes)",
+                        format!("`Soa[{es}, {lanes}]` requires a POD struct `T` with 2..=4 homogeneous numeric scalar fields (each channel <= 64 bytes)"),
                     );
                     return TypeId::ERROR;
                 }
@@ -6192,10 +6292,11 @@ fn resolve_type_ref_shared<I: SymInterner>(
             match (sink.resolve_sym(*name), argc) {
                 ("Vec", 1) => {
                     if sink.contains_slice(a0) {
+                        let e_s = sink.format_type(a0);
                         diags.error(
                             tr.span,
                             "types.slice.scope",
-                            "lexically borrowed slice `[T]` cannot be stored in `Vec[T]`",
+                            format!("lexically borrowed slice `{e_s}` cannot be stored in `Vec[{e_s}]`"),
                         );
                     }
                     sink.intern(Some(CompositeKey::Vec(a0)), TypeKind::Vec(a0), 24, 8, false)
@@ -6204,11 +6305,12 @@ fn resolve_type_ref_shared<I: SymInterner>(
                     if let Some(t) = sink.lookup_cached(&CompositeKey::Table(a0)) {
                         return t;
                     }
-                    if !sink.meta(a0).is_copy {
+                    if a0 != TypeId::ERROR && !sink.meta(a0).is_copy {
+                        let es = sink.format_type(a0);
                         diags.error(
                             tr.span,
                             "data.table.pod",
-                            "`Table[T]` element type `T` must be POD with no `@drop` destructor",
+                            format!("`Table[{es}]` element type `{es}` must be POD with no `@drop` destructor"),
                         );
                     }
                     let mut cols = Vec::new();
@@ -6239,10 +6341,12 @@ fn resolve_type_ref_shared<I: SymInterner>(
                 }
                 ("Map", 2) => {
                     if sink.contains_slice(a0) || sink.contains_slice(a1) {
+                        let ks = sink.format_type(a0);
+                        let vs = sink.format_type(a1);
                         diags.error(
                             tr.span,
                             "types.slice.scope",
-                            "lexically borrowed slice `[T]` cannot be stored in `Map[K, V]`",
+                            format!("lexically borrowed slice cannot be stored in `Map[{ks}, {vs}]`"),
                         );
                     } else if (a0 != TypeId::ERROR
                         && a0 != TypeId::STRING
@@ -6251,10 +6355,12 @@ fn resolve_type_ref_shared<I: SymInterner>(
                             && a1 != TypeId::STRING
                             && !sink.meta(a1).is_copy)
                     {
+                        let ks = sink.format_type(a0);
+                        let vs = sink.format_type(a1);
                         diags.error(
                             tr.span,
                             "mem.own.affine",
-                            "`Map[K, V]` requires `Copy` or `String` key and value types",
+                            format!("`Map[{ks}, {vs}]` requires `Copy` or `String` key and value types"),
                         );
                     }
                     sink.intern(
@@ -6312,7 +6418,25 @@ fn resolve_type_ref_shared<I: SymInterner>(
                     sink.intern(Some(CompositeKey::Task(a0)), TypeKind::Task(a0), 8, 8, false)
                 }
                 ("Atomic", 1) => {
+                    let opt_inner = {
+                        let em = sink.meta(a0);
+                        if em.is_copy {
+                            match em.kind {
+                                TypeKind::Option(inner) => Some(inner),
+                                _ => None,
+                            }
+                        } else {
+                            None
+                        }
+                    };
+                    let is_copy_opt_ptr = opt_inner.is_some_and(|inner| match sink {
+                        TypeSink::Global(idx) => is_option_null_niche_in(idx, &[], inner),
+                        TypeSink::Local { index, out, .. } => {
+                            is_option_null_niche_in(index, &out.extra_types, inner)
+                        }
+                    });
                     if a0 != TypeId::ERROR
+                        && !is_copy_opt_ptr
                         && !matches!(
                             a0,
                             TypeId::I32
@@ -6324,10 +6448,11 @@ fn resolve_type_ref_shared<I: SymInterner>(
                                 | TypeId::BOOL
                         )
                     {
+                        let es = sink.format_type(a0);
                         diags.error(
                             tr.span,
                             "conc.atomic.type",
-                            "`Atomic[T]` only supports `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, and `bool`",
+                            format!("`Atomic[{es}]` is unsupported; `Atomic[T]` only supports `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `bool`, and nullable pointer options (`Option[Ptr[T]]`, `Option[Id[T]]`, etc.)"),
                         );
                     }
                     let (sz, al) = {
@@ -6474,10 +6599,11 @@ fn resolve_type_ref_shared<I: SymInterner>(
                     let is_rw = g == "GpuRw";
                     if a0 != TypeId::ERROR && !is_pod_type(sink.index(), sink.extra(), a0) {
                         let gname = if is_rw { "GpuRw" } else { "Gpu" };
+                        let es = sink.format_type(a0);
                         diags.error(
                             tr.span,
                             "gpu.types.ptrs",
-                            format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
+                            format!("`{gname}[{es}]` requires a POD element type without CPU pointers or heap containers"),
                         );
                     }
                     sink.intern(
@@ -6492,10 +6618,11 @@ fn resolve_type_ref_shared<I: SymInterner>(
                     let is_rw = g == "GpuSliceRw";
                     if a0 != TypeId::ERROR && !is_pod_type(sink.index(), sink.extra(), a0) {
                         let gname = if is_rw { "GpuSliceRw" } else { "GpuSlice" };
+                        let es = sink.format_type(a0);
                         diags.error(
                             tr.span,
                             "gpu.types.ptrs",
-                            format!("`{gname}[T]` requires a POD element type without CPU pointers or heap containers"),
+                            format!("`{gname}[{es}]` requires a POD element type without CPU pointers or heap containers"),
                         );
                     }
                     sink.intern(
@@ -6508,10 +6635,11 @@ fn resolve_type_ref_shared<I: SymInterner>(
                 }
                 ("GpuBuffer", 1) => {
                     if a0 != TypeId::ERROR && !is_pod_type(sink.index(), sink.extra(), a0) {
+                        let es = sink.format_type(a0);
                         diags.error(
                             tr.span,
                             "gpu.types.ptrs",
-                            "`GpuBuffer[T]` requires a POD element type without CPU pointers or heap containers",
+                            format!("`GpuBuffer[{es}]` requires a POD element type without CPU pointers or heap containers"),
                         );
                     }
                     sink.intern(
@@ -7363,12 +7491,18 @@ pub fn assignop_to_attrop(op: AssignOp) -> Option<AttrOp> {
         AssignOp::SubAssign => AttrOp::Sub,
         AssignOp::MulAssign => AttrOp::Mul,
         AssignOp::DivAssign => AttrOp::Div,
+        AssignOp::RemAssign => AttrOp::Rem,
         AssignOp::WrappingAddAssign => AttrOp::WrappingAdd,
         AssignOp::WrappingSubAssign => AttrOp::WrappingSub,
         AssignOp::WrappingMulAssign => AttrOp::WrappingMul,
         AssignOp::SaturatingAddAssign => AttrOp::SaturatingAdd,
         AssignOp::SaturatingSubAssign => AttrOp::SaturatingSub,
         AssignOp::SaturatingMulAssign => AttrOp::SaturatingMul,
+        AssignOp::BitAndAssign => AttrOp::BitAnd,
+        AssignOp::BitOrAssign => AttrOp::BitOr,
+        AssignOp::BitXorAssign => AttrOp::BitXor,
+        AssignOp::ShlAssign => AttrOp::Shl,
+        AssignOp::ShrAssign => AttrOp::Shr,
         AssignOp::Assign => return None,
     })
 }
@@ -8269,6 +8403,7 @@ pub enum AtomicOp {
     Load,
     Store,
     Swap,
+    Take,
     FetchAdd,
     FetchSub,
     FetchOr,
@@ -8324,6 +8459,12 @@ pub enum StrOp {
     Hash,
     CmpIgnoreAsciiCase,
     EqIgnoreAsciiCase,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CStrOp {
+    Len,
+    AsStr,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -8392,8 +8533,12 @@ pub enum ResolvedCall {
         recv: ExprId,
         elem_ty: TypeId,
     },
-    /// 1-to-1 target hardware instruction (`arm64.*`, `neon.*`, `x86.*`, `sse.*`, `avx2.*`).
-    AsmIntrinsic(crate::asm_verify::AsmIntrinsic),
+    /// 1-to-1 target hardware instruction (`arm64.*`, `neon.*`, `x64.*`, `sse.*`, `avx2.*`,
+    /// or UFCS dot-method on an `AsmVec` value inside `asm <target>.<name>`).
+    AsmIntrinsic {
+        op: crate::asm_verify::AsmIntrinsic,
+        recv: Option<ExprId>,
+    },
     TableMethod {
         recv: ExprId,
         tbl_ty: TypeId,
@@ -8442,6 +8587,15 @@ pub enum ResolvedCall {
     },
     AtomicFence {
         ord: ExprId,
+    },
+    MemSwap {
+        a: ExprId,
+        b: ExprId,
+        elem_ty: TypeId,
+    },
+    CStrMethod {
+        recv: ExprId,
+        op: CStrOp,
     },
     HeapAlloc {
         val: ExprId,
@@ -11755,18 +11909,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                                     ))
                                         }
                                         ReduceOp::BitOr => {
-                                            op == AssignOp::Assign
-                                                && matches!(
-                                                    self.ast.expr(value).kind,
-                                                    ExprKind::Binary(BinOp::BitOr, ..)
-                                                )
+                                            op == AssignOp::BitOrAssign
+                                                || (op == AssignOp::Assign
+                                                    && matches!(
+                                                        self.ast.expr(value).kind,
+                                                        ExprKind::Binary(BinOp::BitOr, ..)
+                                                    ))
                                         }
                                         ReduceOp::BitAnd => {
-                                            op == AssignOp::Assign
-                                                && matches!(
-                                                    self.ast.expr(value).kind,
-                                                    ExprKind::Binary(BinOp::BitAnd, ..)
-                                                )
+                                            op == AssignOp::BitAndAssign
+                                                || (op == AssignOp::Assign
+                                                    && matches!(
+                                                        self.ast.expr(value).kind,
+                                                        ExprKind::Binary(BinOp::BitAnd, ..)
+                                                    ))
                                         }
                                         ReduceOp::Min | ReduceOp::Max => op == AssignOp::Assign,
                                         ReduceOp::Collect => false,
@@ -11984,11 +12140,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.out.field_targets[arg_e.0 as usize],
                 ResolvedField::TableRows | ResolvedField::TableRowSlice
             ) || matches!(self.tmeta(aty).kind, TypeKind::Slice { .. });
-            if !ok {
+            if !ok && aty != TypeId::ERROR {
+                let aty_s = self.fmt_ty(aty);
                 self.diags.error(
                     self.ast.expr(arg_e).span,
                     "data.simd-loop",
-                    "`zip(...)` arguments must be `Table.rows`, `view.rows`, row sub-ranges, or slices",
+                    format!("`zip(...)` arguments must be `Table.rows`, `view.rows`, row sub-ranges, or slices, got `{aty_s}`"),
                 );
             }
         }
@@ -12110,6 +12267,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         | AssignOp::WrappingMulAssign
                         | AssignOp::SaturatingAddAssign
                         | AssignOp::SaturatingSubAssign
+                        | AssignOp::BitAndAssign
+                        | AssignOp::BitOrAssign
+                        | AssignOp::BitXorAssign
+                        | AssignOp::ShlAssign
+                        | AssignOp::ShrAssign
                 );
                 if !ok_op {
                     plan.valid = false;
@@ -12478,10 +12640,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             TypeKind::Struct(sm) => sm.fields.iter().map(|f| (f.name, f.offset, f.ty)).collect(),
             TypeKind::Error => return true,
             _ => {
+                let st_s = self.fmt_ty(struct_ty);
                 self.diags.error(
                     span,
                     "refl.unroll",
-                    "`fields_of(...)` requires a struct value or struct type",
+                    format!("`fields_of(...)` requires a struct value or struct type, got `{st_s}`"),
                 );
                 return true;
             }
@@ -13062,28 +13225,103 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         .with_primary_label(format!("expected `{lhs_s}`, found `{rhs_s}`")),
                     );
                 } else if !has_op_compound
-                    && matches!(
-                        op,
-                        AssignOp::WrappingAddAssign
-                            | AssignOp::WrappingSubAssign
-                            | AssignOp::WrappingMulAssign
-                            | AssignOp::SaturatingAddAssign
-                            | AssignOp::SaturatingSubAssign
-                            | AssignOp::SaturatingMulAssign
-                    )
+                    && *op != AssignOp::Assign
+                    && lhs_ty != TypeId::ERROR
+                    && rhs_ty != TypeId::ERROR
                 {
                     let base = self.peel_distinct(lhs_ty);
-                    let is_int_target = base.is_int()
-                        || matches!(
-                            &self.tmeta(base).kind,
-                            TypeKind::Struct(sm) if sm.is_simd && sm.simd_lane.is_some_and(|l| l.is_int())
-                        );
-                    if !is_int_target {
-                        self.diags.error(
-                            span,
-                            "expr.arith.overflow",
-                            "wrapping/saturating compound assignment requires an integer or integer @simd target",
-                        );
+                    let is_int_simd = self.simd_shape(base).is_some_and(|(l, _)| l.is_int());
+                    let is_num_simd = self.simd_shape(base).is_some();
+                    match op {
+                        AssignOp::AddAssign
+                        | AssignOp::SubAssign
+                        | AssignOp::MulAssign
+                        | AssignOp::DivAssign => {
+                            if !base.is_numeric() && !is_num_simd {
+                                let lhs_s = self.fmt_ty(lhs_ty);
+                                self.diags.emit(
+                                    Diagnostic::error(
+                                        span,
+                                        format!(
+                                            "arithmetic compound assignment requires a numeric or `@simd` target, got `{lhs_s}`"
+                                        ),
+                                    )
+                                    .with_rule("types.prim.widening")
+                                    .with_primary_label(format!("found `{lhs_s}`")),
+                                );
+                            }
+                        }
+                        AssignOp::WrappingAddAssign
+                        | AssignOp::WrappingSubAssign
+                        | AssignOp::WrappingMulAssign
+                        | AssignOp::SaturatingAddAssign
+                        | AssignOp::SaturatingSubAssign
+                        | AssignOp::SaturatingMulAssign => {
+                            if !base.is_int() && !is_int_simd {
+                                let lhs_s = self.fmt_ty(lhs_ty);
+                                self.diags.emit(
+                                    Diagnostic::error(
+                                        span,
+                                        format!(
+                                            "wrapping/saturating compound assignment requires an integer or integer `@simd` target, got `{lhs_s}`"
+                                        ),
+                                    )
+                                    .with_rule("expr.arith.overflow")
+                                    .with_primary_label(format!("found `{lhs_s}`")),
+                                );
+                            }
+                        }
+                        AssignOp::RemAssign | AssignOp::ShlAssign | AssignOp::ShrAssign => {
+                            if !base.is_int() && !is_int_simd {
+                                let lhs_s = self.fmt_ty(lhs_ty);
+                                let op_name = match op {
+                                    AssignOp::RemAssign => "`%=`",
+                                    AssignOp::ShlAssign => "`<<=`",
+                                    AssignOp::ShrAssign => "`>>=`",
+                                    _ => unreachable!(),
+                                };
+                                self.diags.emit(
+                                    Diagnostic::error(
+                                        span,
+                                        format!(
+                                            "compound assignment {op_name} requires an integer or integer `@simd` target, got `{lhs_s}`"
+                                        ),
+                                    )
+                                    .with_rule("expr.arith.overflow")
+                                    .with_primary_label(format!("found `{lhs_s}`")),
+                                );
+                            }
+                        }
+                        AssignOp::BitAndAssign
+                        | AssignOp::BitOrAssign
+                        | AssignOp::BitXorAssign => {
+                            let is_bitwise_target = base.is_int()
+                                || is_int_simd
+                                || matches!(
+                                    self.tmeta(lhs_ty).kind,
+                                    TypeKind::Flags(_) | TypeKind::Mask(_)
+                                );
+                            if !is_bitwise_target {
+                                let lhs_s = self.fmt_ty(lhs_ty);
+                                let op_name = match op {
+                                    AssignOp::BitAndAssign => "`&=`",
+                                    AssignOp::BitOrAssign => "`|=`",
+                                    AssignOp::BitXorAssign => "`^=`",
+                                    _ => unreachable!(),
+                                };
+                                self.diags.emit(
+                                    Diagnostic::error(
+                                        span,
+                                        format!(
+                                            "bitwise compound assignment {op_name} requires an integer, integer `@simd`, `flags`, or `Mask[N]` target, got `{lhs_s}`"
+                                        ),
+                                    )
+                                    .with_rule("expr.bitwise.operands")
+                                    .with_primary_label(format!("found `{lhs_s}`")),
+                                );
+                            }
+                        }
+                        AssignOp::Assign => unreachable!(),
                     }
                 }
                 // Reassigning a moved local re-arms it (`mem.own.affine`).
@@ -13135,11 +13373,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             rhs_spill.extend_from_slice(elems);
                             rhs_len = elems.len();
                         }
-                    } else {
+                    } else if vt != TypeId::ERROR {
+                        let vt_s = self.fmt_ty(vt);
                         self.diags.error(
                             span,
                             "items.fn.multi-return",
-                            "multi-assign requires a tuple/multi-return expression",
+                            format!("multi-assign requires a tuple/multi-return expression, got `{vt_s}`"),
                         );
                     }
                 } else {
@@ -13499,11 +13738,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let vstart = vals.start as usize;
                 let vlen = vals.len as usize;
                 if vlen == 0 {
-                    if self.sig.ret_ty != TypeId::VOID {
-                        self.diags.error(
-                            span,
-                            "items.fn.tail-return",
-                            "missing return value in non-void function",
+                    if self.sig.ret_ty != TypeId::VOID && self.sig.ret_ty != TypeId::ERROR {
+                        let exp_s = self.fmt_ty(self.sig.ret_ty);
+                        self.diags.emit(
+                            Diagnostic::error(
+                                span,
+                                format!("missing return value in function returning `{exp_s}`"),
+                            )
+                            .with_rule("items.fn.tail-return")
+                            .with_primary_label(format!("expected `{exp_s}`"))
+                            .with_label(
+                                self.sig.header_span,
+                                format!("expected `{exp_s}` because of return type"),
+                            ),
                         );
                     }
                 } else if vlen == 1 {
@@ -13537,10 +13784,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let expected_elems = match &self.index.type_meta(self.sig.ret_ty).kind {
                         TypeKind::Tuple(es) => es.clone(),
                         _ => {
+                            let ret_s = self.fmt_ty(self.sig.ret_ty);
                             self.diags.error(
                                 span,
                                 "items.fn.multi-return",
-                                "multi-value `return` in function without tuple return type",
+                                format!("multi-value `return` in function returning `{ret_s}` (expected a tuple return type)"),
                             );
                             Vec::new()
                         }
@@ -13619,10 +13867,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let mark = self.scopes.len();
                 let ct = self.check_cond_expr(*cond);
                 if ct != TypeId::BOOL && ct != TypeId::ERROR {
-                    self.diags.error(
-                        self.ast.expr(*cond).span,
-                        "stmt.loop.unified",
-                        "loop condition must have type `bool`",
+                    let ct_s = self.fmt_ty(ct);
+                    self.diags.emit(
+                        Diagnostic::error(
+                            self.ast.expr(*cond).span,
+                            format!("loop condition must have type `bool`, got `{ct_s}`"),
+                        )
+                        .with_rule("stmt.loop.unified")
+                        .with_primary_label(format!("expected `bool`, found `{ct_s}`")),
                     );
                 }
                 let prev_loop_mark = self.loop_local_mark;
@@ -13754,11 +14006,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 );
                 let is_slice = matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. });
                 let is_range = matches!(self.ast.expr(*iter).kind, ExprKind::Binary(BinOp::Range, ..));
-                if *is_simd && !is_table_rows && !is_slice && !is_range {
+                if *is_simd && !is_table_rows && !is_slice && !is_range && iter_ty != TypeId::ERROR {
+                    let it_s = self.fmt_ty(iter_ty);
                     self.diags.error(
                         span,
                         "data.simd-loop",
-                        "`simd loop` must iterate over `Table.rows`, `view.rows`, row sub-ranges, or `0..n`",
+                        format!("`simd loop` must iterate over `Table.rows`, `view.rows`, row sub-ranges, or `0..n`, got `{it_s}`"),
                     );
                 }
                 let elem_ty = if is_str_lines {
@@ -14067,11 +14320,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 );
                 let is_slice = matches!(self.tmeta(iter_ty).kind, TypeKind::Slice { .. });
                 let is_range = matches!(self.ast.expr(*iter).kind, ExprKind::Binary(BinOp::Range, ..));
-                if *is_simd && !is_table_rows && !is_slice && !is_range {
+                if *is_simd && !is_table_rows && !is_slice && !is_range && iter_ty != TypeId::ERROR {
+                    let it_s = self.fmt_ty(iter_ty);
                     self.diags.error(
                         span,
                         "data.simd-loop",
-                        "`par simd loop` must iterate over `Table.rows`, `view.rows`, row sub-ranges, `zip(...)`, or a slice",
+                        format!("`par simd loop` must iterate over `Table.rows`, `view.rows`, row sub-ranges, `zip(...)`, or a slice, got `{it_s}`"),
                     );
                 }
                 let elem_ty = if let ResolvedCall::RowsMut { elem_ty: row_elem, .. } =
@@ -14082,10 +14336,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     match self.tmeta(iter_ty).kind {
                         TypeKind::Slice { elem, is_mut } => {
                             if *var_mut && !is_mut {
+                                let it_s = self.fmt_ty(iter_ty);
                                 self.diags.error(
                                     span,
                                     "conc.parloop.disjoint",
-                                    "`par loop mut elem in slice` requires a `mut [T]` slice",
+                                    format!("`par loop mut elem in slice` requires a `mut [T]` slice, got `{it_s}`"),
                                 );
                             }
                             elem
@@ -14120,10 +14375,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if !matches!(self.tmeta(rty).kind, TypeKind::Vec(_) | TypeKind::Table(_))
                                 && rty != TypeId::ERROR
                             {
+                                let rty_s = self.fmt_ty(rty);
                                 self.diags.error(
                                     red.span,
                                     "conc.parloop.collect",
-                                    "`collect` target must be a `Vec[T]` or `Table[T]`",
+                                    format!("`collect` target must be a `Vec[T]` or `Table[T]`, got `{rty_s}`"),
                                 );
                             }
                             collect_locals.push(rlid);
@@ -15272,10 +15528,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 match &self.tmeta(target_ty).kind {
                                     TypeKind::Vtable(vm) if vm.mode == VtableMode::Com && vm.iid_bytes.is_some() => {}
                                     _ => {
+                                        let t_s = self.fmt_ty(target_ty);
                                         self.diags.error(
                                             span,
                                             "ffi.vtable.query",
-                                            "`com_query[Target]` requires a COM `vtable` with an `id(...)`",
+                                            format!("`com_query[{t_s}]` requires a COM `vtable` with an `id(...)`"),
                                         );
                                     }
                                 }
@@ -15285,10 +15542,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if src_ty != TypeId::ERROR
                                 && !matches!(self.tmeta(src_ty).kind, TypeKind::Com(_) | TypeKind::ComRef(_))
                             {
+                                let s_s = self.fmt_ty(src_ty);
                                 self.diags.error(
                                     self.ast.call_args[astart].span,
                                     "ffi.vtable.query",
-                                    "`com_query` source must be `Com[V]` or `ComRef[V]`",
+                                    format!("`com_query` source must be `Com[V]` or `ComRef[V]`, got `{s_s}`"),
                                 );
                             }
                             self.out.call_targets[eid.0 as usize] = ResolvedCall::ComQuery {
@@ -15309,10 +15567,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 match &self.tmeta(target_ty).kind {
                                     TypeKind::Vtable(vm) if vm.mode == VtableMode::Inline && vm.ext_id.is_some() => {}
                                     _ => {
+                                        let t_s = self.fmt_ty(target_ty);
                                         self.diags.error(
                                             span,
                                             "ffi.vtable.query",
-                                            "`ext_query[Target]` requires an inline `vtable` with an `id(\"...\")`",
+                                            format!("`ext_query[{t_s}]` requires an inline `vtable` with an `id(\"...\")`"),
                                         );
                                     }
                                 }
@@ -15322,10 +15581,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if src_ty != TypeId::ERROR
                                 && !matches!(self.tmeta(src_ty).kind, TypeKind::Ptr { elem, .. } if matches!(self.tmeta(elem).kind, TypeKind::Vtable(_)))
                             {
+                                let s_s = self.fmt_ty(src_ty);
                                 self.diags.error(
                                     self.ast.call_args[astart].span,
                                     "ffi.vtable.query",
-                                    "`ext_query` source must be `Ptr[InlineVtable]`",
+                                    format!("`ext_query` source must be `Ptr[InlineVtable]`, got `{s_s}`"),
                                 );
                             }
                             self.out.call_targets[eid.0 as usize] = ResolvedCall::ExtQuery {
@@ -15356,10 +15616,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     TypeKind::Ptr { is_mut, .. } => is_mut,
                                     _ => {
                                         if ptr_ty != TypeId::ERROR {
+                                            let p_s = self.fmt_ty(ptr_ty);
                                             self.diags.error(
                                                 self.ast.call_args[astart].span,
                                                 "ffi.overlay",
-                                                "`ptr_checked` first argument must be a `Ptr[U]` or `Option[Ptr[U]]`",
+                                                format!("`ptr_checked` first argument must be `Ptr[U]` or `Option[Ptr[U]]`, got `{p_s}`"),
                                             );
                                         }
                                         false
@@ -15367,27 +15628,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 },
                                 _ => {
                                     if ptr_ty != TypeId::ERROR {
+                                        let p_s = self.fmt_ty(ptr_ty);
                                         self.diags.error(
                                             self.ast.call_args[astart].span,
                                             "ffi.overlay",
-                                            "`ptr_checked` first argument must be a `Ptr[U]` or `Option[Ptr[U]]`",
+                                            format!("`ptr_checked` first argument must be `Ptr[U]` or `Option[Ptr[U]]`, got `{p_s}`"),
                                         );
                                     }
                                     false
                                 }
                             };
                             if avail_ty != TypeId::ERROR && !avail_ty.is_int() {
+                                let a_s = self.fmt_ty(avail_ty);
                                 self.diags.error(
                                     self.ast.call_args[astart + 1].span,
                                     "ffi.overlay",
-                                    "`ptr_checked` byte count must be an integer",
+                                    format!("`ptr_checked` byte count must be an integer, got `{a_s}`"),
                                 );
                             }
                             if target_ty != TypeId::ERROR && target_ty == TypeId::VOID {
                                 self.diags.error(
                                     span,
                                     "ffi.overlay",
-                                    "`ptr_checked[T]` requires a sized target type `T`",
+                                    "`ptr_checked[void]` requires a sized target type `T`",
                                 );
                             }
                             self.out.call_targets[eid.0 as usize] = ResolvedCall::PtrChecked {
@@ -15432,10 +15695,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             );
                         if !ok {
                             let es = self.fmt_ty(elem);
+                            let gs = self.fmt_ty(at);
                             self.diags.error(
                                 a.span,
                                 "types.simd.soa",
-                                format!("`Soa[{es}, {len}].load(...)` expects a `[{es}]` slice or array"),
+                                format!("`Soa[{es}, {len}].load(...)` expects a `[{es}]` slice or array, got `{gs}`"),
                             );
                         }
                     }
@@ -15635,10 +15899,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 _ => false,
                             };
                         if !ok_data {
+                            let elem_s = self.fmt_ty(elem);
+                            let data_s = self.fmt_ty(data_ty);
                             self.diags.error(
                                 span,
                                 "gpu.types.ptrs",
-                                "`GpuBuffer[T]` second argument must be an element count (integer) or `[T]` / `[T, N]` / `Vec[T]`",
+                                format!("`GpuBuffer[{elem_s}]` second argument must be an element count (integer) or `[{elem_s}]` / `[{elem_s}, N]` / `Vec[{elem_s}]`, got `{data_s}`"),
                             );
                         }
                     }
@@ -15658,12 +15924,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.field_targets[eid.0 as usize] = ResolvedField::TableRowSlice;
                             TypeId::U32
                         } else {
-                            self.check_expr(*idx, None);
-                            self.diags.error(
-                                span,
-                                "data.table.access",
-                                "`.rows` can only be sliced with a range `start..end`",
-                            );
+                            let it = self.check_expr(*idx, None);
+                            if it != TypeId::ERROR {
+                                let it_s = self.fmt_ty(it);
+                                self.diags.error(
+                                    span,
+                                    "data.table.access",
+                                    format!("`.rows` can only be sliced with a range `start..end`, got `{it_s}`"),
+                                );
+                            }
                             TypeId::ERROR
                         }
                     }
@@ -15676,10 +15945,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     } => {
                         let it = self.check_expr(*idx, None);
                         if !it.is_int() && it != TypeId::ERROR && !matches!(self.tmeta(it).kind, TypeKind::RowId(_)) {
+                            let it_s = self.fmt_ty(it);
                             self.diags.error(
                                 span,
                                 "data.table.access",
-                                "table column index must be an integer or `RowId[T]`",
+                                format!("table column index must be an integer or `RowId[T]`, got `{it_s}`"),
                             );
                         }
                         if struct_ty == TypeId::ERROR {
@@ -15744,10 +16014,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     if let TypeKind::Table(tm) = &self.tmeta(tbl_ty).kind
                                         && tm.row_ty != row_ty
                                     {
+                                        let exp_s = self.fmt_ty(tm.row_ty);
+                                        let got_s = self.fmt_ty(row_ty);
                                         self.diags.error(
                                             span,
                                             "data.table.rowid",
-                                            "`RowId[T]` row type does not match this table",
+                                            format!("`RowId[{got_s}]` row type does not match `Table[{exp_s}]`"),
                                         );
                                     } else if let Some(origin_tbl) = self.expr_rowid_origin(*idx)
                                         && let Some((cur_tbl, _)) = self.resolve_place(tbl_base)
@@ -15761,10 +16033,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     }
                                 }
                             } else if !it.is_int() && it != TypeId::ERROR {
+                                let it_s = self.fmt_ty(it);
                                 self.diags.error(
                                     span,
                                     "data.table.access",
-                                    "table column index must be an integer or `RowId[T]`",
+                                    format!("table column index must be an integer or `RowId[T]`, got `{it_s}`"),
                                 );
                             }
                             if self.simd_loop_depth > 0
@@ -15805,10 +16078,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 if it != TypeId::ERROR
                                     && !matches!(self.tmeta(it).kind, TypeKind::Handle(r) if r == row_ty)
                                 {
+                                    let row_s = self.fmt_ty(row_ty);
+                                    let it_s = self.fmt_ty(it);
                                     self.diags.error(
                                         span,
                                         "data.table.push-vs-spawn",
-                                        "table indexing `t[h]` requires a `Handle[T]` matching the table row type",
+                                        format!("table indexing `t[h]` requires `Handle[{row_s}]`, got `{it_s}`"),
                                     );
                                 }
                                 if self.simd_loop_depth > 0 {
@@ -15833,10 +16108,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
                             };
                             if !key_ok {
+                                let exp_s = self.fmt_ty(key_ty);
+                                let got_s = self.fmt_ty(kt);
                                 self.diags.error(
                                     span,
                                     "types.map",
-                                    "`Map` index key type does not match map key type",
+                                    format!("`Map` index key type mismatch: expected `{exp_s}`, found `{got_s}`"),
                                 );
                             }
                             let ret_inner = if val_ty == TypeId::STRING {
@@ -16038,10 +16315,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         // `types.enum.cast`: check enum cast rules strictly!
                         if let TypeKind::Enum(em) = &self.tmeta(src_ty).kind {
                             if !em.has_explicit_discriminants || em.has_payload {
+                                let src_s = self.fmt_ty(src_ty);
+                                let dst_s = self.fmt_ty(dst_ty);
                                 self.diags.error(
                                     span,
                                     "types.enum.cast",
-                                    "only fieldless explicit-discriminant enums may be cast to integers",
+                                    format!("only fieldless explicit-discriminant enums may be cast to integers (cannot cast `{src_s}` to `{dst_s}`)"),
                                 );
                                 break 'cast;
                             }
@@ -16050,10 +16329,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         }
                         if matches!(self.tmeta(dst_ty).kind, TypeKind::Enum(_)) {
+                            let src_s = self.fmt_ty(src_ty);
+                            let dst_s = self.fmt_ty(dst_ty);
                             self.diags.error(
                                 span,
                                 "types.enum.cast",
-                                "raw integer-to-enum casts are forbidden; use `EnumName.from_int(val)`",
+                                format!("raw integer-to-enum casts are forbidden: cannot cast `{src_s}` to `{dst_s}`; use `{dst_s}.from_int(val)`"),
                             );
                             break 'cast;
                         }
@@ -16067,10 +16348,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 (Some((_, sl)), Some((_, dl))) if sl == dl
                             );
                             if src_ty != dst_ty && *su != dst_ty && *du != src_ty && !simd_match {
+                                let src_s = self.fmt_ty(src_ty);
+                                let dst_s = self.fmt_ty(dst_ty);
                                 self.diags.error(
                                     span,
                                     "types.distinct.typing",
-                                    "cannot cast directly between unrelated distinct types; cast via the underlying type",
+                                    format!("cannot cast directly between unrelated distinct types `{src_s}` and `{dst_s}`; cast via the underlying type"),
                                 );
                             }
                             break 'cast;
@@ -16197,21 +16480,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let ok_ty = match self.tmeta(ity).kind {
                     TypeKind::Option(t) | TypeKind::Result(t, _) => t,
                     _ => {
-                        self.diags.error(
-                            span,
-                            "expr.error.propagate",
-                            "`or` requires an `Option[T]` or `Result[T, E]` operand",
-                        );
+                        if ity != TypeId::ERROR {
+                            let ity_s = self.fmt_ty(ity);
+                            self.diags.error(
+                                span,
+                                "expr.error.propagate",
+                                format!("`or` requires an `Option[T]` or `Result[T, E]` operand, got `{ity_s}`"),
+                            );
+                        }
                         TypeId::ERROR
                     }
                 };
                 let ft = self.check_expr(*fallback, Some(ok_ty));
                 self.consume_expr(*fallback);
-                if ft != TypeId::NEVER && !self.types_compatible(ft, ok_ty) {
-                    self.diags.error(
-                        span,
-                        "expr.error.propagate",
-                        "`or` fallback type must match success payload type",
+                if ft != TypeId::NEVER
+                    && ft != TypeId::ERROR
+                    && ok_ty != TypeId::ERROR
+                    && !self.types_compatible(ft, ok_ty)
+                {
+                    let ok_s = self.fmt_ty(ok_ty);
+                    let ft_s = self.fmt_ty(ft);
+                    self.diags.emit(
+                        Diagnostic::error(
+                            span,
+                            format!("`or` fallback type mismatch: expected `{ok_s}`, found `{ft_s}`"),
+                        )
+                        .with_rule("expr.error.propagate")
+                        .with_primary_label(format!("expected `{ok_s}`, found `{ft_s}`")),
                     );
                 }
                 ok_ty
@@ -16222,11 +16517,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let ok_ty = match self.tmeta(ity).kind {
                     TypeKind::Option(t) | TypeKind::Result(t, _) => t,
                     _ => {
-                        self.diags.error(
-                            span,
-                            "expr.error.propagate",
-                            "`or` requires an `Option[T]` or `Result[T, E]` operand",
-                        );
+                        if ity != TypeId::ERROR {
+                            let ity_s = self.fmt_ty(ity);
+                            self.diags.error(
+                                span,
+                                "expr.error.propagate",
+                                format!("`or` requires an `Option[T]` or `Result[T, E]` operand, got `{ity_s}`"),
+                            );
+                        }
                         TypeId::ERROR
                     }
                 };
@@ -16252,11 +16550,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else {
                     self.check_block(*stmts, Some(ok_ty))
                 };
-                if ft != TypeId::NEVER && !self.types_compatible(ft, ok_ty) {
-                    self.diags.error(
-                        span,
-                        "expr.error.propagate",
-                        "`or:` block must either yield the success payload type or diverge (`break`, `continue`, `return`)",
+                if ft != TypeId::NEVER
+                    && ft != TypeId::ERROR
+                    && ok_ty != TypeId::ERROR
+                    && !self.types_compatible(ft, ok_ty)
+                {
+                    let ok_s = self.fmt_ty(ok_ty);
+                    let ft_s = self.fmt_ty(ft);
+                    self.diags.emit(
+                        Diagnostic::error(
+                            span,
+                            format!(
+                                "`or:` block must yield `{ok_s}` or diverge (`break`, `continue`, `return`), found `{ft_s}`"
+                            ),
+                        )
+                        .with_rule("expr.error.propagate")
+                        .with_primary_label(format!("expected `{ok_s}`, found `{ft_s}`")),
                     );
                 }
                 ok_ty
@@ -16492,10 +16801,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 BorrowPresence::None => false,
             };
             if bad_borrow {
+                let ty_s = self.fmt_ty(ty);
                 self.diags.error(
                     span,
                     "conc.spawn.owned",
-                    "lexical borrows cannot be passed to `spawn` (arguments must be `own`, `Copy`, or `Handle[T]`)",
+                    format!("lexical borrow of type `{ty_s}` cannot be passed to `spawn` (arguments must be `own`, `Copy`, or `Handle[T]`)"),
                 );
                 return;
             }
@@ -16507,10 +16817,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if lty != TypeId::ERROR
                         && (in_mut_arg || (!self.tmeta(lty).is_copy && !self.out.is_expr_move(eid)))
                     {
+                        let ty_s = self.fmt_ty(lty);
                         self.diags.error(
                             span,
                             "conc.spawn.owned",
-                            "lexical borrows cannot be passed to `spawn` (arguments must be `own`, `Copy`, or `Handle[T]`)",
+                            format!("lexical borrow of type `{ty_s}` cannot be passed to `spawn` (arguments must be `own`, `Copy`, or `Handle[T]`)"),
                         );
                     }
                 }
@@ -16758,10 +17069,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     };
                     if let Some((r_owner, r_col_ty, r_is_view)) = rhs_col {
                         if r_owner != owner_ty || r_is_view != is_view {
+                            let l_s = self.fmt_ty(owner_ty);
+                            let r_s = self.fmt_ty(r_owner);
                             self.diags.error(
                                 span,
                                 "types.table",
-                                "column comparison requires both columns to belong to the same `Table` or `view`",
+                                format!("column comparison requires both columns to belong to the same `Table` or `view`, got `{l_s}` and `{r_s}`"),
                             );
                         } else if !self.types_compatible(r_col_ty, col_ty) {
                             let a_s = self.fmt_ty(col_ty);
@@ -16825,10 +17138,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return self.intern_local_mask(lanes);
                     }
                     if rt_eff != TypeId::ERROR {
+                        let lt_s = self.fmt_ty(lt);
+                        let rt_s = self.fmt_ty(rt_eff);
                         self.diags.error(
                             span,
                             "types.struct.simd",
-                            "invalid `@simd` comparison operands",
+                            format!("invalid `@simd` comparison operands `{lt_s}` and `{rt_s}`"),
                         );
                     }
                     return self.intern_local_mask(lanes);
@@ -16847,10 +17162,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return self.intern_local_mask(lanes);
                     }
                     if lt_eff != TypeId::ERROR {
+                        let lt_s = self.fmt_ty(lt_eff);
+                        let rt_s = self.fmt_ty(rt);
                         self.diags.error(
                             span,
                             "types.struct.simd",
-                            "invalid `@simd` comparison operands",
+                            format!("invalid `@simd` comparison operands `{lt_s}` and `{rt_s}`"),
                         );
                     }
                     return self.intern_local_mask(lanes);
@@ -16865,10 +17182,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         && matches!(self.tmeta(lt).kind, TypeKind::Flags(_))
                         && matches!(self.ast.expr(rhs).kind, ExprKind::Int(0));
                     if !is_zero_test {
+                        let lt_s = self.fmt_ty(lt);
+                        let rt_s = self.fmt_ty(rt);
                         self.diags.error(
                             span,
                             "types.flags.typing",
-                            "cannot compare `flags` with a different type (use `.bits()` or an explicit cast)",
+                            format!("cannot compare `{lt_s}` with `{rt_s}` (use `.bits()` or an explicit cast)"),
                         );
                     }
                 }
@@ -16878,10 +17197,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         || matches!(self.tmeta(rt).kind, TypeKind::Distinct { .. }))
                     && lt != rt
                 {
+                    let lt_s = self.fmt_ty(lt);
+                    let rt_s = self.fmt_ty(rt);
                     self.diags.error(
                         span,
                         "types.distinct.typing",
-                        "cannot compare distinct type with a different type (use an explicit cast)",
+                        format!("cannot compare distinct type `{lt_s}` with `{rt_s}` (use an explicit cast)"),
                     );
                 }
                 if let (
@@ -16890,10 +17211,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 ) = (&self.tmeta(lt).kind, &self.tmeta(rt).kind)
                 {
                     if !matches!(op, BinOp::Eq | BinOp::Ne) || e1 != e2 || l1 != l2 {
+                        let lt_s = self.fmt_ty(lt);
+                        let rt_s = self.fmt_ty(rt);
                         self.diags.error(
                             span,
                             "types.array.ops",
-                            "arrays only support `==` and `!=` between identical `[T, N]` types",
+                            format!("arrays only support `==` and `!=` between identical `[T, N]` types, got `{lt_s}` and `{rt_s}`"),
                         );
                     }
                 }
@@ -16901,10 +17224,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     || matches!(self.tmeta(rt).kind, TypeKind::FnPtr(_))
                 {
                     if !matches!(op, BinOp::Eq | BinOp::Ne) || !self.types_exact_eq(lt, rt) {
+                        let lt_s = self.fmt_ty(lt);
+                        let rt_s = self.fmt_ty(rt);
                         self.diags.error(
                             span,
                             "types.fnptr.repr",
-                            "function pointers only support `==` and `!=` between identical function pointer types",
+                            format!("function pointers only support `==` and `!=` between identical function pointer types, got `{lt_s}` and `{rt_s}`"),
                         );
                     }
                 }
@@ -16929,11 +17254,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 if matches!(self.tmeta(lt).kind, TypeKind::Mask(_)) {
                     if !self.types_exact_eq(lt, rt) {
-                        self.diags.error(
-                            span,
-                            "types.simd.mask",
-                            "bitwise operators on `Mask[N]` require matching lane counts",
-                        );
+                        if rt != TypeId::ERROR {
+                            let lt_s = self.fmt_ty(lt);
+                            let rt_s = self.fmt_ty(rt);
+                            self.diags.error(
+                                span,
+                                "types.simd.mask",
+                                format!("bitwise operators on `Mask[N]` require matching lane counts, got `{lt_s}` and `{rt_s}`"),
+                            );
+                        }
                         return TypeId::ERROR;
                     }
                     return lt;
@@ -16953,21 +17282,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 return lt;
                             }
                         }
-                        self.diags.error(
-                            span,
-                            "types.table",
-                            "`&` / `|` on column masks require predicates from the same `Table` or `view`",
-                        );
+                        if rt != TypeId::ERROR {
+                            let lt_s = self.fmt_ty(lt);
+                            let rt_s = self.fmt_ty(rt);
+                            self.diags.error(
+                                span,
+                                "types.table",
+                                format!("`&` / `|` on column masks require predicates from the same `Table` or `view`, got `{lt_s}` and `{rt_s}`"),
+                            );
+                        }
                         return TypeId::ERROR;
                     }
                 }
                 if matches!(self.tmeta(lt).kind, TypeKind::Flags(_)) {
                     if rt != lt {
-                        self.diags.error(
-                            span,
-                            "types.flags.typing",
-                            "bitwise operators on `flags` require matching `flags` types (no implicit int coercion)",
-                        );
+                        if rt != TypeId::ERROR {
+                            let lt_s = self.fmt_ty(lt);
+                            let rt_s = self.fmt_ty(rt);
+                            self.diags.error(
+                                span,
+                                "types.flags.typing",
+                                format!("bitwise operators on `flags` require matching `flags` types (no implicit int coercion), got `{lt_s}` and `{rt_s}`"),
+                            );
+                        }
                         return TypeId::ERROR;
                     }
                     return lt;
@@ -16977,11 +17314,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 {
                     let base = self.peel_distinct(lt);
                     if lt != rt || !base.is_int() {
-                        self.diags.error(
-                            span,
-                            "types.distinct.typing",
-                            "bitwise operators on distinct types require matching integer-backed distinct types",
-                        );
+                        if lt != TypeId::ERROR && rt != TypeId::ERROR {
+                            let lt_s = self.fmt_ty(lt);
+                            let rt_s = self.fmt_ty(rt);
+                            self.diags.error(
+                                span,
+                                "types.distinct.typing",
+                                format!("bitwise operators on distinct types require matching integer-backed distinct types, got `{lt_s}` and `{rt_s}`"),
+                            );
+                        }
                         return TypeId::ERROR;
                     }
                     return lt;
@@ -16990,8 +17331,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     Some(t) if t.is_int() => t,
                     _ => {
                         if lt != TypeId::ERROR && rt != TypeId::ERROR {
-                            self.diags.error(span, "expr.bitwise.operands",
-                                "bitwise operands must have compatible integer types");
+                            let lt_s = self.fmt_ty(lt);
+                            let rt_s = self.fmt_ty(rt);
+                            self.diags.emit(
+                                Diagnostic::error(
+                                    span,
+                                    format!("bitwise operands must have compatible integer types, got `{lt_s}` and `{rt_s}`"),
+                                )
+                                .with_rule("expr.bitwise.operands")
+                                .with_primary_label(format!("incompatible bitwise operand types `{lt_s}` and `{rt_s}`")),
+                            );
                         }
                         TypeId::ERROR
                     }
@@ -17072,10 +17421,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     {
                         lt
                     } else {
+                        let lt_s = self.fmt_ty(lt);
+                        let rt_s = self.fmt_ty(rt);
                         self.diags.error(
                             span,
                             "types.struct.simd",
-                            "invalid @simd binary operands",
+                            format!("invalid `@simd` binary operands `{lt_s}` and `{rt_s}`"),
                         );
                         TypeId::ERROR
                     }
@@ -17087,10 +17438,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     {
                         rt
                     } else {
+                        let lt_s = self.fmt_ty(lt);
+                        let rt_s = self.fmt_ty(rt);
                         self.diags.error(
                             span,
                             "types.struct.simd",
-                            "invalid @simd scalar broadcast operands",
+                            format!("invalid `@simd` scalar broadcast operands `{lt_s}` and `{rt_s}`"),
                         );
                         TypeId::ERROR
                     }
@@ -17114,10 +17467,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if valid {
                         lt
                     } else {
+                        let lt_s = self.fmt_ty(lt);
+                        let rt_s = self.fmt_ty(rt);
                         self.diags.error(
                             span,
                             if int_only { "expr.arith.overflow" } else { "types.distinct.typing" },
-                            "arithmetic on distinct types requires two values of the same numeric distinct type",
+                            format!("arithmetic on distinct types requires two values of the same numeric distinct type, got `{lt_s}` and `{rt_s}`"),
                         );
                         TypeId::ERROR
                     }
@@ -17146,10 +17501,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             t
                         }
                         Some(_) => {
-                            self.diags.error(
-                                span,
-                                "expr.arith.overflow",
-                                "wrapping, saturating, modulo, and shift operators require integer operands",
+                            let lt_s = self.fmt_ty(lt);
+                            let rt_s = self.fmt_ty(rt);
+                            self.diags.emit(
+                                Diagnostic::error(
+                                    span,
+                                    format!("wrapping, saturating, modulo, and shift operators require integer operands, got `{lt_s}` and `{rt_s}`"),
+                                )
+                                .with_rule("expr.arith.overflow")
+                                .with_primary_label(format!("found `{lt_s}` and `{rt_s}`")),
                             );
                             TypeId::ERROR
                         }
@@ -17762,189 +18122,57 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         eid: ExprId,
         op: crate::asm_verify::AsmIntrinsic,
         target: crate::ast::AsmTarget,
+        recv: Option<ExprId>,
         arg_list: &[CallArg],
         span: Span,
     ) -> TypeId {
-        use crate::asm_verify::AsmIntrinsic as AI;
-        #[derive(Clone, Copy)]
-        enum AsmTy {
-            Void,
-            Bool,
-            U8,
-            U16,
-            U32,
-            I32,
-            U64,
-            I64,
-            F32,
-            Cursor,
-            U8x16,
-            U16x8,
-            U32x4,
-            F32x4,
-            U8x32,
-            U32x8,
-            F32x8,
-            U8x16x4,
-        }
-        impl AsmTy {
-            #[inline]
-            const fn to_type_id(self) -> TypeId {
-                match self {
-                    Self::Void => TypeId::VOID,
-                    Self::Bool => TypeId::BOOL,
-                    Self::U8 => TypeId::U8,
-                    Self::U16 => TypeId::U16,
-                    Self::U32 => TypeId::U32,
-                    Self::I32 => TypeId::I32,
-                    Self::U64 => TypeId::U64,
-                    Self::I64 => TypeId::I64,
-                    Self::F32 => TypeId::F32,
-                    Self::Cursor | Self::U8x16x4 => TypeId::ERROR,
-                    Self::U8x16 => TypeId::ASM_U8X16,
-                    Self::U16x8 => TypeId::ASM_U16X8,
-                    Self::U32x4 => TypeId::ASM_U32X4,
-                    Self::F32x4 => TypeId::ASM_F32X4,
-                    Self::U8x32 => TypeId::ASM_U8X32,
-                    Self::U32x8 => TypeId::ASM_U32X8,
-                    Self::F32x8 => TypeId::ASM_F32X8,
-                }
-            }
-        }
-        use AsmTy::*;
+        use crate::asm_verify::AsmTy;
 
         if !op.is_allowed_on(target) {
             self.diags.error(
                 span,
                 "asm.target",
                 format!(
-                    "intrinsic `{op:?}` is not available on target `{}`",
+                    "intrinsic `{}.{}` is not available on target `{}`",
+                    op.meta().ns,
+                    op.meta().name,
                     target.as_str()
                 ),
             );
         }
-        self.out.call_targets[eid.0 as usize] = ResolvedCall::AsmIntrinsic(op);
+        self.out.call_targets[eid.0 as usize] = ResolvedCall::AsmIntrinsic { op, recv };
 
-        let (ret, arg_tys): (AsmTy, &'static [AsmTy]) = match op {
-            AI::X86Sfence => (Void, &[]),
-            AI::Arm64LdrU8 | AI::X86LdrU8 => (U8, &[Cursor, I64]),
-            AI::Arm64LdrU32 | AI::X86LdrU32 => (U32, &[Cursor, I64]),
-            AI::Arm64LdrF32 | AI::X86LdrF32 => (F32, &[Cursor, I64]),
-            AI::Arm64LdrU64 | AI::X86LdrU64 => (U64, &[Cursor, I64]),
-            AI::Arm64StrU8 | AI::X86StrU8 => (Void, &[Cursor, I64, U8]),
-            AI::Arm64StrU32 | AI::X86StrU32 => (Void, &[Cursor, I64, U32]),
-            AI::Arm64StrF32 | AI::X86StrF32 => (Void, &[Cursor, I64, F32]),
-            AI::Arm64StrU64 | AI::X86StrU64 => (Void, &[Cursor, I64, U64]),
-            AI::Arm64FabsF32 | AI::Arm64FsqrtF32 => (F32, &[F32]),
-            AI::Arm64FmaxnmF32 | AI::Arm64FminnmF32 => (F32, &[F32, F32]),
-            AI::Arm64FmaddF32 => (F32, &[F32, F32, F32]),
-            AI::Arm64CselU32 => (U32, &[Bool, U32, U32]),
-            AI::Arm64CselI32 => (I32, &[Bool, I32, I32]),
-            AI::Arm64CselF32 => (F32, &[Bool, F32, F32]),
-            AI::NeonLd1U8 | AI::SseMovdquLoadU8 => (U8x16, &[Cursor, I64]),
-            AI::NeonLd1U32 | AI::SseMovdquLoadU32 => (U32x4, &[Cursor, I64]),
-            AI::NeonLd1F32 | AI::SseMovdquLoadF32 => (F32x4, &[Cursor, I64]),
-            AI::NeonSt1U8 | AI::SseMovdquStoreU8 => (Void, &[Cursor, I64, U8x16]),
-            AI::NeonSt1U32 | AI::SseMovdquStoreU32 | AI::SseMovntdqStoreU32 => {
-                (Void, &[Cursor, I64, U32x4])
-            }
-            AI::NeonSt1F32 | AI::SseMovdquStoreF32 => (Void, &[Cursor, I64, F32x4]),
-            AI::NeonStnpU32 => (Void, &[Cursor, I64, U32x4, U32x4]),
-            AI::NeonLd4U8 => (U8x16x4, &[Cursor, I64]),
-            AI::NeonSt4U8 => (Void, &[Cursor, I64, U8x16, U8x16, U8x16, U8x16]),
-            AI::NeonDupU8 | AI::SseSet1U8 => (U8x16, &[U8]),
-            AI::NeonDupU16 => (U16x8, &[U16]),
-            AI::NeonDupU32 | AI::SseSet1U32 => (U32x4, &[U32]),
-            AI::NeonDupF32 | AI::SseSet1F32 => (F32x4, &[F32]),
-            AI::NeonConstF32x4 => (F32x4, &[F32, F32, F32, F32]),
-            AI::NeonLaneF32 => (F32, &[F32x4, I64]),
-            AI::NeonLaneU32 => (U32, &[U32x4, I64]),
-            AI::NeonAddU32
-            | AI::NeonSubU32
-            | AI::NeonMulU32
-            | AI::NeonAndU32
-            | AI::NeonOrU32
-            | AI::NeonXorU32
-            | AI::SsePaddd
-            | AI::SsePsubd
-            | AI::SsePmulld
-            | AI::SsePand
-            | AI::SsePor
-            | AI::SsePxor => (U32x4, &[U32x4, U32x4]),
-            AI::NeonShrU32Imm | AI::NeonShlU32Imm | AI::SsePsrldImm | AI::SsePslldImm => {
-                (U32x4, &[U32x4, I64])
-            }
-            AI::NeonCmeqU8 | AI::NeonTblU8 | AI::SsePcmpeqb | AI::SsePshufb => {
-                (U8x16, &[U8x16, U8x16])
-            }
-            AI::SsePmovmskb => (U32, &[U8x16]),
-            AI::NeonUmlalLoU8 | AI::NeonUmlalHiU8 => (U16x8, &[U16x8, U8x16, U8x16]),
-            AI::NeonShrnLoU16 => (U8x16, &[U16x8, I64]),
-            AI::NeonShrnHiU16 => (U8x16, &[U8x16, U16x8, I64]),
-            AI::NeonFaddF32
-            | AI::NeonFsubF32
-            | AI::NeonFmulF32
-            | AI::NeonFdivF32
-            | AI::NeonFmaxnmF32
-            | AI::NeonFminnmF32
-            | AI::SseAddps
-            | AI::SseSubps
-            | AI::SseMulps
-            | AI::SseMinps
-            | AI::SseMaxps => (F32x4, &[F32x4, F32x4]),
-            AI::NeonFabsF32 | AI::NeonFsqrtF32 | AI::SseSqrtps => (F32x4, &[F32x4]),
-            AI::NeonFmlaF32 => (F32x4, &[F32x4, F32x4, F32x4]),
-            AI::NeonFcvtzsI32 | AI::SseCvttps2dq | AI::NeonFcvtzuU32 => (U32x4, &[F32x4]),
-            AI::NeonScvtfF32 => (F32x4, &[U32x4]),
-            AI::Avx2VmovdquLoadU8 => (U8x32, &[Cursor, I64]),
-            AI::Avx2VmovdquLoadU32 => (U32x8, &[Cursor, I64]),
-            AI::Avx2VmovdquLoadF32 => (F32x8, &[Cursor, I64]),
-            AI::Avx2VmovdquStoreU8 => (Void, &[Cursor, I64, U8x32]),
-            AI::Avx2VmovdquStoreU32 | AI::Avx2VmovntdqStoreU32 => (Void, &[Cursor, I64, U32x8]),
-            AI::Avx2VmovdquStoreF32 => (Void, &[Cursor, I64, F32x8]),
-            AI::Avx2Vpbroadcastb => (U8x32, &[U8]),
-            AI::Avx2Vpbroadcastd => (U32x8, &[U32]),
-            AI::Avx2Vbroadcastss => (F32x8, &[F32]),
-            AI::Avx2Vpaddd
-            | AI::Avx2Vpsubd
-            | AI::Avx2Vpmulld
-            | AI::Avx2Vpand
-            | AI::Avx2Vpor
-            | AI::Avx2Vpxor => (U32x8, &[U32x8, U32x8]),
-            AI::Avx2VpsrldImm | AI::Avx2VpslldImm => (U32x8, &[U32x8, I64]),
-            AI::Avx2Vpcmpeqb => (U8x32, &[U8x32, U8x32]),
-            AI::Avx2Vpmovmskb => (U32, &[U8x32]),
-            AI::Avx2Vaddps
-            | AI::Avx2Vsubps
-            | AI::Avx2Vmulps
-            | AI::Avx2Vminps
-            | AI::Avx2Vmaxps => (F32x8, &[F32x8, F32x8]),
-            AI::Avx2Vsqrtps => (F32x8, &[F32x8]),
-            AI::Avx2Vfmadd231ps => (F32x8, &[F32x8, F32x8, F32x8]),
-            AI::Avx2Vcvttps2dq => (U32x8, &[F32x8]),
+        let meta = op.meta();
+        let expected_params = if recv.is_some() {
+            &meta.params[1..]
+        } else {
+            meta.params
         };
 
-        if arg_list.len() != arg_tys.len() {
+        if arg_list.len() != expected_params.len() {
             self.diags.error(
                 span,
                 "asm.intrinsic",
                 format!(
-                    "intrinsic expects {} argument(s), found {}",
-                    arg_tys.len(),
+                    "intrinsic `{}.{}` expects {} argument(s), found {}",
+                    meta.ns,
+                    meta.name,
+                    expected_params.len(),
                     arg_list.len()
                 ),
             );
         } else {
-            for (idx, &want_kind) in arg_tys.iter().enumerate() {
-                if matches!(want_kind, Cursor) {
+            for (idx, &(_, want_kind)) in expected_params.iter().enumerate() {
+                if matches!(want_kind, AsmTy::Cursor) {
                     let ct = self.check_expr(arg_list[idx].expr, None);
                     if !matches!(self.tmeta(ct).kind, TypeKind::Cursor { .. })
                         && ct != TypeId::ERROR
                     {
+                        let ct_s = self.fmt_ty(ct);
                         self.diags.error(
                             arg_list[idx].span,
                             "asm.intrinsic",
-                            "expected a `Cursor[T]` argument",
+                            format!("expected a `Cursor[T]` argument, got `{ct_s}`"),
                         );
                     }
                 } else {
@@ -17963,8 +18191,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         }
 
-        match ret {
-            U8x16x4 => self.intern_local_type(
+        match meta.ret {
+            AsmTy::U8x16x4 => self.intern_local_type(
                 TypeKind::Tuple(vec![
                     TypeId::ASM_U8X16,
                     TypeId::ASM_U8X16,
@@ -17975,7 +18203,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 16,
                 true,
             ),
-            _ => ret.to_type_id(),
+            ret => ret.to_type_id(),
         }
     }
 
@@ -18128,11 +18356,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             _ => None,
         };
         if let Some(elem) = slice_elem {
-            if !self.is_pod_bytes_type(elem) {
+            if elem != TypeId::ERROR && !self.is_pod_bytes_type(elem) {
+                let elem_s = self.fmt_ty(elem);
                 self.diags.error(
                     span,
                     "builtins.as_bytes",
-                    "`as_bytes` requires a POD element type without pointers or heap handles",
+                    format!("`as_bytes` requires a POD element type without pointers or heap handles, got `{elem_s}`"),
                 );
                 return TypeId::ERROR;
             }
@@ -18142,11 +18371,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 op: SliceOp::AsBytes,
             };
         } else {
-            if !self.is_pod_bytes_type(target_ty) {
+            if target_ty != TypeId::ERROR && !self.is_pod_bytes_type(target_ty) {
+                let ty_s = self.fmt_ty(target_ty);
                 self.diags.error(
                     span,
                     "builtins.as_bytes",
-                    "`as_bytes` requires a POD value without pointers or heap handles",
+                    format!("`as_bytes` requires a POD value without pointers or heap handles, got `{ty_s}`"),
                 );
                 return TypeId::ERROR;
             }
@@ -18201,10 +18431,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         };
         let base_ty = self.index.peel_distinct(aty);
         if aty != TypeId::ERROR && !base_ty.is_int() {
+            let aty_s = self.fmt_ty(aty);
             let msg = if ufcs_recv.is_some() {
-                format!("`.{name}()` requires an integer receiver")
+                format!("`.{name}()` requires an integer receiver, got `{aty_s}`")
             } else {
-                format!("`{name}` requires an integer argument")
+                format!("`{name}` requires an integer argument, got `{aty_s}`")
             };
             self.diags.error(arg_span, "expr.call", msg);
         }
@@ -18229,10 +18460,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             self.types_compatible(kt, key_ty) || kt == TypeId::ERROR
         };
         if !key_ok {
+            let exp_s = self.fmt_ty(key_ty);
+            let got_s = self.fmt_ty(kt);
             self.diags.error(
                 arg.span,
                 "types.map",
-                format!("`Map.{method}` key type does not match map key type"),
+                format!("`Map.{method}` key type mismatch: expected `{exp_s}`, found `{got_s}`"),
             );
         }
         kt
@@ -18253,6 +18486,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let invalid = match kind {
                 "load" | "cas_fail" => v == 2 || v == 3, // Release or AcqRel
                 "store" => v == 1 || v == 3,             // Acquire or AcqRel
+                "take" => v == 2,                        // pure Release
                 _ => false,
             };
             if invalid {
@@ -18344,10 +18578,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let call = mk_call(vop, sop);
                 self.out.call_targets[eid.0 as usize] = call;
                 if mname == "find" && elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
+                    let elem_s = self.fmt_ty(elem_ty);
                     self.diags.error(
                         span,
                         "mem.own.affine",
-                        format!("`{owner}.find` requires a `Copy` element type"),
+                        format!("`{owner}.find` requires a `Copy` element type, got `{elem_s}`"),
                     );
                 }
                 if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
@@ -18373,10 +18608,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                 } else if !is_mut_slice {
+                    let r_s = self.fmt_ty(recv_ty);
                     self.diags.error(
                         span,
                         "conc.parloop.disjoint",
-                        "`rows_mut(width)` requires a `mut [T]` slice",
+                        format!("`rows_mut(width)` requires a `mut [T]` slice, got `{r_s}`"),
                     );
                 }
                 Some(self.check_rows_mut(eid, base, elem_ty, arg_list, span))
@@ -18441,8 +18677,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 {
                     let it = self.check_expr(arg_list[0].expr, None);
                     if !it.is_int() && it != TypeId::ERROR {
-                        self.diags
-                            .error(span, "types.index", "index must be an integer");
+                        let it_s = self.fmt_ty(it);
+                        self.diags.error(
+                            arg_list[0].span,
+                            "types.index",
+                            format!("index must be an integer, got `{it_s}`"),
+                        );
                     }
                 }
                 Some(elem_ty)
@@ -18451,10 +18691,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let call = mk_call(VecOp::SetUnchecked, SliceOp::SetUnchecked);
                 self.out.call_targets[eid.0 as usize] = call;
                 if !is_vec && !is_mut_slice {
+                    let r_s = self.fmt_ty(recv_ty);
                     self.diags.error(
                         span,
                         "types.slice",
-                        "`slice.set_unchecked` requires `mut [T]`",
+                        format!("`slice.set_unchecked` requires `mut [T]`, got `{r_s}`"),
                     );
                 }
                 if self.unsafe_depth == 0 {
@@ -18479,8 +18720,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 {
                     let it = self.check_expr(arg_list[0].expr, None);
                     if !it.is_int() && it != TypeId::ERROR {
-                        self.diags
-                            .error(span, "types.index", "index must be an integer");
+                        let it_s = self.fmt_ty(it);
+                        self.diags.error(
+                            arg_list[0].span,
+                            "types.index",
+                            format!("index must be an integer, got `{it_s}`"),
+                        );
                     }
                     if is_vec {
                         let vmark = self.borrows.len();
@@ -18583,10 +18828,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if !self.tmeta(elem_ty).is_copy
                         || self.index.find_unzeroable_type(elem_ty).is_some()
                     {
+                        let elem_s = self.fmt_ty(elem_ty);
                         self.diags.error(
                             span,
                             "mem.region.no-escape",
-                            "`Region.alloc[T](len)` requires a zero-initializable `Copy` element type `T`",
+                            format!("`Region.alloc[{elem_s}](len)` requires a zero-initializable `Copy` element type"),
                         );
                     }
                     let call = ResolvedCall::RegionMethod {
@@ -18601,10 +18847,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if self.check_builtin_arity(span, rty, "alloc", 1, arg_list.len(), call) {
                         let lt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
                         if !lt.is_int() && lt != TypeId::ERROR {
+                            let lt_s = self.fmt_ty(lt);
                             self.diags.error(
                                 arg_list[0].span,
                                 "mem.region.no-escape",
-                                "`Region.alloc[T](len)` expects an integer element count",
+                                format!("`Region.alloc[T](len)` expects an integer element count, got `{lt_s}`"),
                             );
                         }
                     }
@@ -18642,11 +18889,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         .simd_shape(t)
                         .is_some_and(|(lane, _)| lane.is_numeric())
             };
-            if !valid(src) || !valid(dst) || self.tmeta(src).size != self.tmeta(dst).size {
+            if src != TypeId::ERROR
+                && (!valid(src) || !valid(dst) || self.tmeta(src).size != self.tmeta(dst).size)
+            {
+                let src_s = self.fmt_ty(src);
+                let dst_s = self.fmt_ty(dst);
+                let src_sz = self.tmeta(src).size;
+                let dst_sz = self.tmeta(dst).size;
                 self.diags.error(
                     span,
                     "expr.reinterpret",
-                    "reinterpret requires equal-sized numeric scalars or numeric SIMD types",
+                    format!(
+                        "`reinterpret` requires equal-sized numeric scalars or numeric `@simd` types, got `{src_s}` ({src_sz} bytes) -> `{dst_s}` ({dst_sz} bytes)"
+                    ),
                 );
                 return TypeId::ERROR;
             }
@@ -18684,7 +18939,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if let Some(op) =
                                 crate::asm_verify::AsmIntrinsic::from_ns_name(bname, mname)
                             {
-                                return self.check_asm_intrinsic(eid, op, target, arg_list, span);
+                                return self.check_asm_intrinsic(eid, op, target, None, arg_list, span);
                             }
                             if matches!(bname, "neon" | "sse") {
                                 self.diags.error(
@@ -18714,11 +18969,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         if mname == "from" {
                             let at = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
-                            if !self.types_compatible(at, TypeId::STR) {
+                            if at != TypeId::ERROR && !self.types_compatible(at, TypeId::STR) {
+                                let at_s = self.fmt_ty(at);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "types.string",
-                                    "`String.from` expects a `str` argument",
+                                    format!("`String.from` expects a `str` argument, got `{at_s}`"),
                                 );
                             }
                             self.out.call_targets[eid.0 as usize] =
@@ -18730,10 +18986,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if !matches!(self.tmeta(at).kind, TypeKind::Vec(TypeId::U8))
                                 && at != TypeId::ERROR
                             {
+                                let at_s = self.fmt_ty(at);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "types.string",
-                                    "`String.from_utf8` expects an owned `Vec[u8]` argument",
+                                    format!("`String.from_utf8` expects an owned `Vec[u8]` argument, got `{at_s}`"),
                                 );
                             }
                             self.consume_expr(arg_list[0].expr);
@@ -18770,11 +19027,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 _ => None,
                             };
                             let Some(elem_ty) = inner_ty else {
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "conc.task.ops",
-                                    "`Task.join_all` expects a `Vec[Task[T]]` argument",
-                                );
+                                if arg_ty != TypeId::ERROR {
+                                    let arg_s = self.fmt_ty(arg_ty);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "conc.task.ops",
+                                        format!("`Task.join_all` expects a `Vec[Task[T]]` argument, got `{arg_s}`"),
+                                    );
+                                }
                                 return TypeId::ERROR;
                             };
                             self.consume_expr(arg_list[0].expr);
@@ -18882,10 +19142,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                             let h_tail: Vec<TypeId> = hfp.params[1..].iter().map(|p| p.1).collect();
                                             let h_ctx = hfp.params[0].1;
                                             if !matches!(self.tmeta(h_ctx).kind, TypeKind::Ptr { .. }) {
+                                                let h_ctx_s = self.fmt_ty(h_ctx);
                                                 self.diags.error(
                                                     arg_list[0].span,
                                                     "ffi.extern.trampoline",
-                                                    "`@trampoline` handler's first parameter must be a `Ptr[T]` context pointer",
+                                                    format!("`@trampoline` handler's first parameter must be a `Ptr[T]` context pointer, got `{h_ctx_s}`"),
                                                 );
                                             }
                                             for (pi, (&(_, exp_p), &got_p)) in fp_params.iter().zip(h_tail.iter()).enumerate() {
@@ -18916,19 +19177,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         }
                                     }
                                     _ => {
+                                        let h_s = self.fmt_ty(h_ty);
                                         self.diags.error(
                                             arg_list[0].span,
                                             "ffi.extern.trampoline",
-                                            "`@trampoline` `.acquire(...)` first argument must be a function",
+                                            format!("`@trampoline` `.acquire(...)` first argument must be a function, got `{h_s}`"),
                                         );
                                     }
                                 }
                             }
                             if c_ty != TypeId::ERROR && !matches!(self.tmeta(c_ty).kind, TypeKind::Ptr { .. }) {
+                                let c_s = self.fmt_ty(c_ty);
                                 self.diags.error(
                                     arg_list[1].span,
                                     "ffi.extern.trampoline",
-                                    "`@trampoline` `.acquire(...)` second argument must be a `Ptr[T]` context pointer",
+                                    format!("`@trampoline` `.acquire(...)` second argument must be a `Ptr[T]` context pointer, got `{c_s}`"),
                                 );
                             }
                             self.out.call_targets[eid.0 as usize] = ResolvedCall::TrampolineAcquire {
@@ -18973,10 +19236,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     _ => false,
                                 };
                                 if !obj_ok {
+                                    let cls_s = self.fmt_ty(tid);
+                                    let obj_s = self.fmt_ty(obj_ty);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "ffi.objc.subclass",
-                                        "`Class.ivar(obj)` argument must be `Id[Class]` or `Objc[Class]`",
+                                        format!("`{cls_s}.ivar(obj)` argument must be `Id[{cls_s}]` or `Objc[{cls_s}]`, got `{obj_s}`"),
                                     );
                                 }
                             }
@@ -19445,6 +19710,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TripleWriter(TypeId),
                 TripleReader(TypeId),
                 Ptr(TypeId, bool),
+                CStr,
                 Com(TypeId),
                 ComRef(TypeId),
                 ObjcHandle(TypeId),
@@ -19456,6 +19722,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 SimdTarget,
                 Soa(TypeId, u8),
                 Cursor(TypeId),
+                AsmVec(crate::ir::IrType),
                 Other,
             }
             let eff_recv_ty = match self.tmeta(recv_ty).kind {
@@ -19522,6 +19789,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::TripleWriter(c) => RecvKind::TripleWriter(*c),
                 TypeKind::TripleReader(c) => RecvKind::TripleReader(*c),
                 TypeKind::Ptr { elem, is_mut } => RecvKind::Ptr(*elem, *is_mut),
+                TypeKind::CStr => RecvKind::CStr,
                 TypeKind::Com(v) => RecvKind::Com(*v),
                 TypeKind::TrampolineSlot(fp_ty) => RecvKind::TrampolineSlot(*fp_ty),
                 TypeKind::ComRef(v) => RecvKind::ComRef(*v),
@@ -19532,6 +19800,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::GpuBuffer(e) => RecvKind::GpuBuffer(*e),
                 TypeKind::Soa { elem, len } => RecvKind::Soa(*elem, *len),
                 TypeKind::Cursor { elem, .. } => RecvKind::Cursor(*elem),
+                TypeKind::AsmVec(ir_ty) => RecvKind::AsmVec(*ir_ty),
                 TypeKind::Distinct { is_simd: true, .. }
                 | TypeKind::Struct(_)
                 | TypeKind::SimdVec { .. } => RecvKind::SimdTarget,
@@ -19607,7 +19876,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if self.check_builtin_arity(span, recv_ty, "insert", 2, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, None);
                                 if !it.is_int() && it != TypeId::ERROR {
-                                    self.diags.error(arg_list[0].span, "types.index", "index must be an integer");
+                                    let it_s = self.fmt_ty(it);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.index",
+                                        format!("index must be an integer, got `{it_s}`"),
+                                    );
                                 }
                                 let vmark = self.borrows.len();
                                 let at = self.check_expr(arg_list[1].expr, Some(elem_ty));
@@ -19632,7 +19906,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, None);
                                 if !it.is_int() && it != TypeId::ERROR {
-                                    self.diags.error(arg_list[0].span, "types.index", "index must be an integer");
+                                    let it_s = self.fmt_ty(it);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.index",
+                                        format!("index must be an integer, got `{it_s}`"),
+                                    );
                                 }
                             }
                             return elem_ty;
@@ -19664,7 +19943,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::Resize };
                             self.out.call_targets[eid.0 as usize] = call;
                             if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
-                                self.diags.error(span, "mem.own.affine", "`Vec.resize` requires a `Copy` element type");
+                                let elem_s = self.fmt_ty(elem_ty);
+                                self.diags.error(
+                                    span,
+                                    "mem.own.affine",
+                                    format!("`Vec.resize` requires a `Copy` element type, got `{elem_s}`"),
+                                );
                             }
                             if self.check_builtin_arity(span, recv_ty, "resize", 2, arg_list.len(), call) {
                                 self.check_expr(arg_list[0].expr, Some(TypeId::U64));
@@ -19687,7 +19971,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let call = ResolvedCall::VecMethod { recv: base, elem_ty, op: VecOp::Extend };
                             self.out.call_targets[eid.0 as usize] = call;
                             if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
-                                self.diags.error(span, "mem.own.affine", "`Vec.extend` requires a `Copy` element type");
+                                let elem_s = self.fmt_ty(elem_ty);
+                                self.diags.error(
+                                    span,
+                                    "mem.own.affine",
+                                    format!("`Vec.extend` requires a `Copy` element type, got `{elem_s}`"),
+                                );
                             }
                             if self.check_builtin_arity(span, recv_ty, "extend", 1, arg_list.len(), call) {
                                 let aty = self.check_expr(arg_list[0].expr, None);
@@ -19857,7 +20146,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 self.diags.error(span, "types.slice", format!("`slice.{mname}` requires `mut [T]`"));
                             }
                             if elem != TypeId::ERROR && !self.tmeta(elem).is_copy {
-                                self.diags.error(span, "mem.own.affine", format!("`slice.{mname}` requires a `Copy` element type"));
+                                let elem_s = self.fmt_ty(elem);
+                                self.diags.error(
+                                    span,
+                                    "mem.own.affine",
+                                    format!("`slice.{mname}` requires a `Copy` element type, got `{elem_s}`"),
+                                );
                             }
                             if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let aty = self.check_expr(arg_list[0].expr, if is_fill { Some(elem) } else { None });
@@ -19945,10 +20239,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 let vt = self.check_expr(arg_list[1].expr, Some(val_ty));
                                 self.check_container_store_borrow(base, arg_list[1].expr, val_ty, vmark, arg_list[1].span);
                                 if !self.types_compatible(vt, val_ty) && vt != TypeId::ERROR {
+                                    let exp_s = self.fmt_ty(val_ty);
+                                    let got_s = self.fmt_ty(vt);
                                     self.diags.error(
                                         arg_list[1].span,
                                         "types.map",
-                                        "`Map.insert` value type does not match map value type",
+                                        format!("`Map.insert` value type mismatch: expected `{exp_s}`, found `{got_s}`"),
                                     );
                                 }
                                 self.consume_expr(arg_list[1].expr);
@@ -20184,10 +20480,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                             let st = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
                             if st != TypeId::STR && st != TypeId::STRING && st != TypeId::ERROR {
+                                let st_s = self.fmt_ty(st);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "ffi.strings.region",
-                                    format!("`Region.{mname}` expects a `str` argument"),
+                                    format!("`Region.{mname}` expects a `str` argument, got `{st_s}`"),
                                 );
                             }
                         }
@@ -20243,12 +20540,38 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     } else {
                         let nt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
                         if !nt.is_int() && nt != TypeId::ERROR {
-                            self.diags.error(arg_list[0].span, "asm.cursor", "`cursor.advance(N)` expects an integer count");
+                            let nt_s = self.fmt_ty(nt);
+                            self.diags.error(
+                                arg_list[0].span,
+                                "asm.cursor",
+                                format!("`cursor.advance(N)` expects an integer count, got `{nt_s}`"),
+                            );
                         }
                     }
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::CursorAdvance { recv: base, elem_ty: elem };
                     return TypeId::VOID;
                 }
+                RecvKind::AsmVec(ir_ty) => {
+                    if let crate::ast::FnKind::Asm(target) = self.sig.kind
+                        && let Some(recv_asm_ty) = crate::asm_verify::AsmTy::from_ir_vec(ir_ty)
+                        && let Some(op) =
+                            crate::asm_verify::AsmIntrinsic::find_ufcs_for_vec(target, recv_asm_ty, mname)
+                    {
+                        return self.check_asm_intrinsic(eid, op, target, Some(base), arg_list, span);
+                    }
+                }
+                RecvKind::CStr => match mname {
+                    "len" | "as_str" => {
+                        let is_len = mname == "len";
+                        let op = if is_len { CStrOp::Len } else { CStrOp::AsStr };
+                        self.require_native(span, if is_len { "`CStr.len()`" } else { "`CStr.as_str()`" }, true);
+                        let call = ResolvedCall::CStrMethod { recv: base, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                        return if is_len { TypeId::U64 } else { TypeId::STR };
+                    }
+                    _ => {}
+                },
                 RecvKind::Ptr(elem, is_mut) => {
                     if let Some(ret) = self.try_check_vtable_slot_call(eid, base, recv_ty, elem, method_sym, &arg_list, true, span) {
                         return ret;
@@ -20300,7 +20623,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 self.diags.error(span, "ffi.ptr.quarantine", "`Ptr.write()` requires an `unsafe:` block");
                             }
                             if !is_mut {
-                                self.diags.error(span, "ffi.ptr.quarantine", "`Ptr.write()` requires `mut Ptr[T]`");
+                                let r_s = self.fmt_ty(recv_ty);
+                                self.diags.error(
+                                    span,
+                                    "ffi.ptr.quarantine",
+                                    format!("`Ptr.write()` requires `mut Ptr[T]`, got `{r_s}`"),
+                                );
                             }
                             let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op: PtrOp::Write };
                             self.out.call_targets[eid.0 as usize] = call;
@@ -20409,7 +20737,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 self.diags.error(span, "gpu.types.ptrs", "GPU device atomics can only be called inside `@gpu` functions");
                             }
                             if elem != TypeId::U32 && elem != TypeId::I32 && elem != TypeId::ERROR {
-                                self.diags.error(span, "gpu.types.ptrs", "GPU device atomics require `GpuRw[u32]` or `GpuRw[i32]`");
+                                let r_s = self.fmt_ty(recv_ty);
+                                self.diags.error(
+                                    span,
+                                    "gpu.types.ptrs",
+                                    format!("GPU device atomics require `GpuRw[u32]` or `GpuRw[i32]`, got `{r_s}`"),
+                                );
                             }
                             let call = ResolvedCall::GpuPtrMethod { recv: base, elem_ty: elem, op };
                             self.out.call_targets[eid.0 as usize] = call;
@@ -20483,10 +20816,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     _ => false,
                                 };
                             if !ok {
+                                let elem_s = self.fmt_ty(elem);
+                                let dty_s = self.fmt_ty(dty);
                                 self.diags.error(
-                                    span,
+                                    arg_list[1].span,
                                     "gpu.types.ptrs",
-                                    "`GpuBuffer[T].write(offset, data)` requires `[T]`, `[T, N]`, or `Vec[T]`",
+                                    format!("`GpuBuffer[{elem_s}].write(offset, data)` requires `[{elem_s}]`, `[{elem_s}, N]`, or `Vec[{elem_s}]`, got `{dty_s}`"),
                                 );
                             }
                         }
@@ -20573,18 +20908,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     );
                                 }
                                 None => {
+                                    let tty_s = self.fmt_ty(tty);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "expr.simd.ops",
-                                        "`Mask[N].select(a, b)` requires `@simd` operands",
+                                        format!("`Mask[{lanes}].select(a, b)` requires `@simd` operands, got `{tty_s}`"),
                                     );
                                 }
                             }
                             if !self.types_exact_eq(tty, ety) {
+                                let tty_s = self.fmt_ty(tty);
+                                let ety_s = self.fmt_ty(ety);
                                 self.diags.error(
                                     span,
                                     "expr.simd.ops",
-                                    "`Mask[N].select(a, b)` requires matching `@simd` operand types",
+                                    format!("`Mask[{lanes}].select(a, b)` requires matching `@simd` operand types, got `{tty_s}` and `{ety_s}`"),
                                 );
                             }
                         }
@@ -20608,10 +20946,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     if !ok {
                         let es = self.fmt_ty(elem);
+                        let gs = self.fmt_ty(at);
                         self.diags.error(
                             arg_list[0].span,
                             "types.simd.soa",
-                            format!("`Soa[{es}, {len}].store(...)` expects a `mut [{es}]` slice or array"),
+                            format!("`Soa[{es}, {len}].store(...)` expects a `mut [{es}]` slice or array, got `{gs}`"),
                         );
                     }
                     self.out.call_targets[eid.0 as usize] =
@@ -20633,10 +20972,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                                 && matches!(lanes, 16 | 32)
                                     );
                                 if !ok {
+                                    let r_s = self.fmt_ty(recv_ty);
+                                    let i_s = self.fmt_ty(ity);
                                     self.diags.error(
                                         span,
                                         "expr.simd.ops",
-                                        "`.lookup(idx)` requires matching 16- or 32-byte `u8`/`i8` `@simd` types",
+                                        format!("`.lookup(idx)` requires matching 16- or 32-byte `u8`/`i8` `@simd` types, got `{r_s}` and `{i_s}`"),
                                     );
                                 }
                                 self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
@@ -20650,7 +20991,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 let at = self.check_expr(arg_list[0].expr, Some(recv_ty));
                                 self.check_expr(arg_list[1].expr, Some(TypeId::U32));
                                 if at != TypeId::ERROR && !self.types_exact_eq(at, recv_ty) {
-                                    self.diags.error(arg_list[0].span, "expr.simd.ops", "`.slide(next, k)` requires matching `@simd` types");
+                                    let r_s = self.fmt_ty(recv_ty);
+                                    let a_s = self.fmt_ty(at);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "expr.simd.ops",
+                                        format!("`.slide(next, k)` requires matching `@simd` types, expected `{r_s}`, found `{a_s}`"),
+                                    );
                                 }
                                 let k_cv = self.out.expr_consts[arg_list[1].expr.0 as usize]
                                     .or_else(|| match self.ast.expr(arg_list[1].expr).kind {
@@ -20708,12 +21055,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 let is_dot = mname == "dot";
                                 let at = self.check_expr(arg_list[0].expr, Some(recv_ty));
                                 if !is_dot && !lane_ty.is_int() {
-                                    self.diags.error(span, "expr.simd.ops", "`.avg(other)` requires an integer `@simd` type");
+                                    let r_s = self.fmt_ty(recv_ty);
+                                    self.diags.error(
+                                        span,
+                                        "expr.simd.ops",
+                                        format!("`.avg(other)` requires an integer `@simd` type, got `{r_s}`"),
+                                    );
                                 } else if at != TypeId::ERROR && !self.types_exact_eq(at, recv_ty) {
+                                    let r_s = self.fmt_ty(recv_ty);
+                                    let a_s = self.fmt_ty(at);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "expr.simd.ops",
-                                        format!("`.{mname}(other)` requires matching `@simd` types"),
+                                        format!("`.{mname}(other)` requires matching `@simd` types, expected `{r_s}`, found `{a_s}`"),
                                     );
                                 }
                                 self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMethod {
@@ -20725,10 +21079,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                             "rcp_approx" | "rsqrt_approx" if arg_list.is_empty() => {
                                 if !lane_ty.is_float() {
+                                    let r_s = self.fmt_ty(recv_ty);
                                     self.diags.error(
                                         span,
                                         "expr.simd.ops",
-                                        format!("`.{mname}()` requires a floating-point `@simd` type"),
+                                        format!("`.{mname}()` requires a floating-point `@simd` type, got `{r_s}`"),
                                     );
                                 }
                                 let op = if mname == "rcp_approx" {
@@ -20744,10 +21099,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 let mask_ok = mty == TypeId::ERROR
                                     || matches!(self.tmeta(mty).kind, TypeKind::Mask(n) if n == lanes);
                                 if !mask_ok {
+                                    let m_s = self.fmt_ty(mty);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "types.simd.mask",
-                                        format!("`.compact(mask)` expects a `Mask[{lanes}]` argument"),
+                                        format!("`.compact(mask)` expects `Mask[{lanes}]`, got `{m_s}`"),
                                     );
                                 }
                                 self.out.call_targets[eid.0 as usize] =
@@ -20776,10 +21132,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     );
                                 if !ok {
                                     let l_s = self.fmt_ty(lane_ty);
+                                    let a_s = self.fmt_ty(at);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "types.struct.simd",
-                                        format!("`@simd` `.store(...)` expects a `mut [{l_s}]` slice or array"),
+                                        format!("`@simd` `.store(...)` expects a `mut [{l_s}]` slice or array, got `{a_s}`"),
                                     );
                                 }
                                 self.out.call_targets[eid.0 as usize] =
@@ -20856,10 +21213,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     || matches!(self.tmeta(hty).kind, TypeKind::Handle(r) if r == row_ty);
                                 if !valid_handle {
                                     let row_s = self.fmt_ty(row_ty);
+                                    let got_s = self.fmt_ty(hty);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "data.table.push-vs-spawn",
-                                        format!("`Table[{row_s}].destroy(h)` requires a `Handle[{row_s}]`"),
+                                        format!("`Table[{row_s}].destroy(h)` requires `Handle[{row_s}]`, got `{got_s}`"),
                                     );
                                 }
                             }
@@ -20875,10 +21233,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     || matches!(self.tmeta(rty).kind, TypeKind::RowId(r) if r == row_ty);
                                 if !valid {
                                     let row_s = self.fmt_ty(row_ty);
+                                    let got_s = self.fmt_ty(rty);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "data.table.access",
-                                        format!("`Table[{row_s}].swap_remove(row)` requires a `RowId[{row_s}]` or integer index"),
+                                        format!("`Table[{row_s}].swap_remove(row)` requires `RowId[{row_s}]` or an integer index, got `{got_s}`"),
                                     );
                                 }
                             }
@@ -20934,7 +21293,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     && !it.is_int()
                                     && !matches!(self.tmeta(it).kind, TypeKind::RowId(r) if r == row_ty)
                                 {
-                                    self.diags.error(arg_list[0].span, "data.table.access", "`Table.set` index must be an integer or `RowId`");
+                                    let row_s = self.fmt_ty(row_ty);
+                                    let it_s = self.fmt_ty(it);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "data.table.access",
+                                        format!("`Table[{row_s}].set` index must be an integer or `RowId[{row_s}]`, got `{it_s}`"),
+                                    );
                                 }
                                 let vmark = self.borrows.len();
                                 let aty = self.check_expr(arg_list[1].expr, Some(row_ty));
@@ -20970,10 +21335,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
                                 if !it.is_int() && it != TypeId::ERROR {
+                                    let it_s = self.fmt_ty(it);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "data.table.rowid",
-                                        format!("`table.{mname}(idx)` expects an integer index"),
+                                        format!("`table.{mname}(idx)` expects an integer index, got `{it_s}`"),
                                     );
                                 }
                             }
@@ -21008,6 +21374,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         return elem_ty;
                     }
+                    "take" => {
+                        if matches!(elem_ty, TypeId::F32 | TypeId::F64) {
+                            let es = self.fmt_ty(elem_ty);
+                            self.diags.error(
+                                span,
+                                "conc.atomic.type",
+                                format!("`Atomic[{es}]` does not support `.take` (supported on integer, `bool`, and nullable pointer atomics)"),
+                            );
+                        }
+                        let call = ResolvedCall::AtomicMethod { recv: base, elem_ty, op: AtomicOp::Take };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "take", 1, arg_list.len(), call) {
+                            self.check_atomic_ordering(arg_list[0].expr, arg_list[0].span, "take");
+                        }
+                        return elem_ty;
+                    }
                     "store" | "swap" | "fetch_add" | "fetch_sub" | "fetch_or" | "fetch_and" => {
                         let (op, ord_kind, ret_ty) = match mname {
                             "store" => (AtomicOp::Store, "store", TypeId::VOID),
@@ -21017,8 +21399,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             "fetch_or" => (AtomicOp::FetchOr, "rmw", elem_ty),
                             _ => (AtomicOp::FetchAnd, "rmw", elem_ty),
                         };
-                        if matches!(op, AtomicOp::FetchAdd | AtomicOp::FetchSub) && elem_ty == TypeId::BOOL {
-                            self.diags.error(span, "conc.atomic.type", format!("`Atomic[bool]` does not support `.{mname}`"));
+                        if matches!(op, AtomicOp::FetchAdd | AtomicOp::FetchSub)
+                            && !matches!(
+                                elem_ty,
+                                TypeId::I32
+                                    | TypeId::I64
+                                    | TypeId::U32
+                                    | TypeId::U64
+                                    | TypeId::F32
+                                    | TypeId::F64
+                                    | TypeId::ERROR
+                            )
+                        {
+                            let es = self.fmt_ty(elem_ty);
+                            self.diags.error(span, "conc.atomic.type", format!("`Atomic[{es}]` does not support `.{mname}`"));
                         }
                         if matches!(op, AtomicOp::FetchOr | AtomicOp::FetchAnd)
                             && !matches!(elem_ty, TypeId::I32 | TypeId::U32 | TypeId::I64 | TypeId::U64)
@@ -21604,10 +21998,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     let ct = self.check_expr(arg_list[0].expr, None);
                     if ct != TypeId::BOOL && ct != TypeId::ERROR {
-                        self.diags.error(
-                            self.ast.expr(arg_list[0].expr).span,
-                            "expr.control.value",
-                            "`select` condition must have type `bool`",
+                        let ct_s = self.fmt_ty(ct);
+                        self.diags.emit(
+                            Diagnostic::error(
+                                self.ast.expr(arg_list[0].expr).span,
+                                format!("`select` condition must have type `bool`, got `{ct_s}`"),
+                            )
+                            .with_rule("expr.control.value")
+                            .with_primary_label(format!("expected `bool`, found `{ct_s}`")),
                         );
                     }
                     let ta = self.check_expr(arg_list[1].expr, expected);
@@ -21692,10 +22090,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                     if elem_ty != TypeId::ERROR && !self.tmeta(elem_ty).is_copy {
+                        let elem_s = self.fmt_ty(elem_ty);
                         self.diags.error(
                             span,
                             "types.array.ops",
-                            "`splat` requires a `Copy` element type",
+                            format!("`splat` requires a `Copy` element type, got `{elem_s}`"),
                         );
                     }
                     let arr_ty = self.intern_local_array(elem_ty, resolved_len);
@@ -21775,10 +22174,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     let vty = self.check_expr(arg_list[0].expr, None);
                     if vty != TypeId::ERROR && self.simd_shape(vty).is_none() {
+                        let vty_s = self.fmt_ty(vty);
                         self.diags.error(
                             self.ast.expr(arg_list[0].expr).span,
                             "types.struct.simd",
-                            "`simd_movemask` requires a `@simd` value argument",
+                            format!("`simd_movemask` requires a `@simd` value argument, got `{vty_s}`"),
                         );
                     }
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMoveMask(vty);
@@ -21795,6 +22195,83 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if name == "atomic_fence" && arg_list.len() == 1 {
                     self.check_atomic_ordering(arg_list[0].expr, arg_list[0].span, "rmw");
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::AtomicFence { ord: arg_list[0].expr };
+                    return TypeId::VOID;
+                }
+                if name == "swap"
+                    && arg_list.len() == 2
+                    && self.index.get_fn_fast(sym).is_none()
+                {
+                    let a_expr = arg_list[0].expr;
+                    let b_expr = arg_list[1].expr;
+                    let ta = self.check_lvalue(a_expr, false, arg_list[0].span);
+                    let tb = self.check_lvalue(b_expr, false, arg_list[1].span);
+                    let distinct_const_idx = {
+                        let mut ea = a_expr;
+                        let mut eb = b_expr;
+                        loop {
+                            while let ExprKind::Paren(p) = self.ast.expr(ea).kind { ea = p; }
+                            while let ExprKind::Paren(p) = self.ast.expr(eb).kind { eb = p; }
+                            match (&self.ast.expr(ea).kind, &self.ast.expr(eb).kind) {
+                                (ExprKind::Field(ba, fa), ExprKind::Field(bb, fb)) if fa == fb => {
+                                    ea = *ba;
+                                    eb = *bb;
+                                }
+                                (ExprKind::Index(_, ia), ExprKind::Index(_, ib)) => {
+                                    break matches!(
+                                        (&self.ast.expr(*ia).kind, &self.ast.expr(*ib).kind),
+                                        (ExprKind::Int(va), ExprKind::Int(vb)) if va != vb
+                                    );
+                                }
+                                _ => break false,
+                            }
+                        }
+                    };
+                    if !distinct_const_idx
+                        && let (Some((la, fa)), Some((lb, fb))) =
+                            (self.resolve_place(a_expr), self.resolve_place(b_expr))
+                        && la == lb
+                        && !fa.is_disjoint(fb)
+                    {
+                        let lname = self
+                            .interner
+                            .resolve_sym(self.out.locals[la.0 as usize].name)
+                            .to_string();
+                        self.diags.emit(
+                            Diagnostic::error(
+                                arg_list[1].span,
+                                format!(
+                                    "cannot borrow `{lname}` as mutable because it is also borrowed by another argument"
+                                ),
+                            )
+                            .with_rule("mem.borrow.aliasing")
+                            .with_primary_label("second mutable borrow occurs here")
+                            .with_label(arg_list[0].span, "first mutable borrow occurs here"),
+                        );
+                    }
+                    for &e in &[a_expr, b_expr] {
+                        if let ExprKind::Ident(_) = self.ast.expr(e).kind
+                            && let Some(lid) = self.out.expr_locals[e.0 as usize]
+                        {
+                            if lid.0 < 64 {
+                                self.nonzero_mask &= !(1u64 << lid.0);
+                            }
+                            self.invalidate_bounds_for(lid);
+                        }
+                    }
+                    if ta != TypeId::ERROR && tb != TypeId::ERROR && !self.types_exact_eq(ta, tb) {
+                        let as_s = self.fmt_ty(ta);
+                        let bs_s = self.fmt_ty(tb);
+                        self.diags.error(
+                            span,
+                            "types.prim.widening",
+                            format!("`swap(a, b)` requires identical types, got `{as_s}` and `{bs_s}`"),
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::MemSwap {
+                        a: a_expr,
+                        b: b_expr,
+                        elem_ty: ta,
+                    };
                     return TypeId::VOID;
                 }
                 if name == "heap_alloc" && arg_list.len() == 1 {
@@ -21817,10 +22294,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeKind::Ptr { elem, is_mut: true } => elem,
                         _ => {
                             if pt != TypeId::ERROR {
+                                let pt_s = self.fmt_ty(pt);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "ffi.ptr.quarantine",
-                                    "`heap_free` requires a `mut Ptr[T]`",
+                                    format!("`heap_free` requires `mut Ptr[T]`, got `{pt_s}`"),
                                 );
                             }
                             TypeId::ERROR
@@ -21840,7 +22318,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeKind::Shared(inner) => inner,
                         _ => {
                             if st != TypeId::ERROR {
-                                self.diags.error(arg_list[0].span, "ffi.ptr.quarantine", "`shared_into_raw` expects a `Shared[T]`");
+                                let st_s = self.fmt_ty(st);
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "ffi.ptr.quarantine",
+                                    format!("`shared_into_raw` expects `Shared[T]`, got `{st_s}`"),
+                                );
                             }
                             TypeId::ERROR
                         }
@@ -21858,7 +22341,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeKind::Ptr { elem, .. } => elem,
                         _ => {
                             if pt != TypeId::ERROR {
-                                self.diags.error(arg_list[0].span, "ffi.ptr.quarantine", format!("`{name}` expects a `Ptr[T]`"));
+                                let pt_s = self.fmt_ty(pt);
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "ffi.ptr.quarantine",
+                                    format!("`{name}` expects `Ptr[T]`, got `{pt_s}`"),
+                                );
                             }
                             TypeId::ERROR
                         }
@@ -21939,10 +22427,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeKind::Box(inner) => inner,
                         _ => {
                             if bt != TypeId::ERROR {
+                                let bt_s = self.fmt_ty(bt);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "ffi.ptr.quarantine",
-                                    "`box_into_raw` expects a `Box[T]`",
+                                    format!("`box_into_raw` expects `Box[T]`, got `{bt_s}`"),
                                 );
                             }
                             TypeId::ERROR
@@ -21961,10 +22450,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeKind::Ptr { elem, is_mut: true } => elem,
                         _ => {
                             if pt != TypeId::ERROR {
+                                let pt_s = self.fmt_ty(pt);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "ffi.ptr.quarantine",
-                                    "`box_from_raw` expects a `mut Ptr[T]`",
+                                    format!("`box_from_raw` expects `mut Ptr[T]`, got `{pt_s}`"),
                                 );
                             }
                             TypeId::ERROR
@@ -21995,10 +22485,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             _ => false,
                         };
                         if !ok {
+                            let raw_s = self.fmt_ty(raw_ty);
                             self.diags.error(
                                 arg_list[0].span,
                                 "ffi.com.vtbl",
-                                "`com_init` requires a `@repr(c)` struct (or `mut Ptr[Struct]`) containing at least one `Vtbl[V]` field",
+                                format!("`com_init` requires a `@repr(c)` struct (or `mut Ptr[Struct]`) containing at least one `Vtbl[V]` field, got `{raw_s}`"),
                             );
                         }
                         if !is_mut_ptr && !self.place_is_mutable(arg_list[0].expr) {
@@ -22022,10 +22513,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeKind::Vtbl(v) => v,
                         _ => {
                             if ft != TypeId::ERROR {
+                                let ft_s = self.fmt_ty(ft);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "ffi.com.vtbl",
-                                    "`com_ptr` argument must be a `Vtbl[V]` field",
+                                    format!("`com_ptr` argument must be a `Vtbl[V]` field, got `{ft_s}`"),
                                 );
                             }
                             TypeId::ERROR
@@ -22065,10 +22557,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             _ => false,
                         };
                         if !ok {
+                            let obj_s = self.fmt_ty(obj_ty);
+                            let cls_s = self.fmt_ty(cls_ty);
                             self.diags.error(
                                 arg_list[0].span,
                                 "ffi.objc.send",
-                                "`objc_imp` receiver is not compatible with the method's Objective-C class",
+                                format!("`objc_imp` receiver `{obj_s}` is not compatible with Objective-C class `{cls_s}`"),
                             );
                         }
                     }
@@ -22112,10 +22606,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let t1 = self.check_expr(arg_list[1].expr, None);
                     let t2 = self.check_expr(arg_list[2].expr, Some(TypeId::U64));
                     if !t2.is_int() && t2 != TypeId::ERROR {
+                        let t2_s = self.fmt_ty(t2);
                         self.diags.error(
                             arg_list[2].span,
                             "ffi.volatile",
-                            "`volatile_copy` count must be an integer",
+                            format!("`volatile_copy` count must be an integer, got `{t2_s}`"),
                         );
                     }
                     let extract_elem = |t: TypeId, require_mut: bool| -> Option<(TypeId, bool)> {
@@ -22138,18 +22633,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             Some((e0, mut_ok)) => {
                                 elem_ty = e0;
                                 if !mut_ok {
+                                    let t0_s = self.fmt_ty(t0);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "ffi.volatile",
-                                        "`volatile_copy` destination must be mutable",
+                                        format!("`volatile_copy` destination must be mutable, got `{t0_s}`"),
                                     );
                                 }
                             }
                             None => {
+                                let t0_s = self.fmt_ty(t0);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "ffi.volatile",
-                                    "`volatile_copy` destination must be a slice, array, or `mut Ptr[T]`",
+                                    format!("`volatile_copy` destination must be a slice, array, or `mut Ptr[T]`, got `{t0_s}`"),
                                 );
                             }
                         }
@@ -22170,10 +22667,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 }
                             }
                             None => {
+                                let t1_s = self.fmt_ty(t1);
                                 self.diags.error(
                                     arg_list[1].span,
                                     "ffi.volatile",
-                                    "`volatile_copy` source must be a slice, array, or `Ptr[T]`",
+                                    format!("`volatile_copy` source must be a slice, array, or `Ptr[T]`, got `{t1_s}`"),
                                 );
                             }
                         }
@@ -22214,10 +22712,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     );
                                 }
                                 if fp_ret != TypeId::VOID && fp_ret != TypeId::ERROR {
+                                    let ret_s = self.fmt_ty(fp_ret);
                                     self.diags.error(
                                         arg_list[0].span,
                                         "ffi.fault",
-                                        "`try_fault` target function must return `void` (write results into `mut ctx`)",
+                                        format!("`try_fault` target function must return `void` (write results into `mut ctx`), found `{ret_s}`"),
                                     );
                                 }
                                 if let Some(fid) = self.out.expr_fn_refs[fn_e.0 as usize] {
@@ -22232,10 +22731,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 }
                             }
                             _ => {
+                                let fty_s = self.fmt_ty(fty);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "ffi.fault",
-                                    "`try_fault` first argument must be a function",
+                                    format!("`try_fault` first argument must be a function, got `{fty_s}`"),
                                 );
                             }
                         }
@@ -22269,10 +22769,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeKind::Ptr { elem, .. } => elem,
                         _ => {
                             if ptr_ty != TypeId::ERROR {
+                                let ptr_s = self.fmt_ty(ptr_ty);
                                 self.diags.error(
                                     arg_list[0].span,
                                     "ffi.ptr.quarantine",
-                                    format!("`{name}` expects a `Ptr[T]` first argument"),
+                                    format!("`{name}` expects `Ptr[T]` first argument, got `{ptr_s}`"),
                                 );
                             }
                             return TypeId::ERROR;
@@ -22301,10 +22802,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if ptr_ty != TypeId::ERROR
                         && !matches!(self.tmeta(ptr_ty).kind, TypeKind::Ptr { elem: TypeId::U8, .. })
                     {
+                        let ptr_s = self.fmt_ty(ptr_ty);
                         self.diags.error(
                             arg_list[0].span,
                             "ffi.ptr.quarantine",
-                            "`str_from_raw_parts` expects a `Ptr[u8]` first argument",
+                            format!("`str_from_raw_parts` expects `Ptr[u8]` first argument, got `{ptr_s}`"),
                         );
                     }
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::StrFromRawParts;
@@ -22511,11 +23013,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 }
                                 if self.types_compatible(at, lane_ty) {
                                     total_lanes += 1;
-                                } else {
+                                } else if at != TypeId::ERROR {
+                                    let l_s = self.fmt_ty(lane_ty);
+                                    let a_s = self.fmt_ty(at);
                                     self.diags.error(
                                         a.span,
                                         "types.struct.simd",
-                                        "invalid argument in @simd sub-vector concatenation",
+                                        format!("invalid argument `{a_s}` in `@simd` sub-vector concatenation (expected `{l_s}` or `@simd` of `{l_s}`)"),
                                     );
                                 }
                             }
@@ -22550,18 +23054,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     false
                                 };
                                 if dup {
+                                    let fname = self.interner.resolve_sym(n);
+                                    let sname = self.fmt_ty(tid);
                                     self.diags.error(
                                         a.span,
                                         "types.struct.construct",
-                                        "duplicate field name in struct initializer",
+                                        format!("duplicate field `{fname}` in initializer of `{sname}`"),
                                     );
                                 }
                                 Some(sm.fields[fi].ty)
                             } else {
+                                let fname = self.interner.resolve_sym(n);
+                                let sname = self.fmt_ty(tid);
                                 self.diags.error(
                                     a.span,
                                     "types.struct.construct",
-                                    "unknown struct field in initializer",
+                                    format!("unknown field `{fname}` in initializer of `{sname}`"),
                                 );
                                 None
                             }
@@ -22675,8 +23183,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
         }
+        let ts = self.fmt_ty(tid);
         self.diags
-            .error(span, "sema.resolve", "type is not constructible");
+            .error(span, "sema.resolve", format!("type `{ts}` is not constructible"));
         TypeId::ERROR
     }
 
@@ -22761,10 +23270,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let is_simd_ty = self.simd_shape(common_ty).is_some();
         if !common_ty.is_numeric() && !is_simd_ty {
             if common_ty != TypeId::ERROR {
+                let c_s = self.fmt_ty(common_ty);
                 self.diags.error(
                     span,
                     "items.generics.builtins",
-                    "polymorphic math intrinsic requires numeric operands",
+                    format!("polymorphic math intrinsic requires numeric operands, got `{c_s}`"),
                 );
             }
             return TypeId::ERROR;
@@ -23589,10 +24099,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         let wt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
         if !wt.is_int() && wt != TypeId::ERROR {
+            let wt_s = self.fmt_ty(wt);
             self.diags.error(
                 arg_list[0].span,
                 "conc.parloop.disjoint",
-                "`rows_mut(width)` width must be an integer",
+                format!("`rows_mut(width)` width must be an integer, got `{wt_s}`"),
             );
         }
         self.out.call_targets[eid.0 as usize] = ResolvedCall::RowsMut {
@@ -23668,17 +24179,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     } else {
                         self.check_expr(ov, None);
+                        let ret_s = self.fmt_ty(self.sig.ret_ty);
                         self.diags.error(
                             span,
                             "expr.error.propagate",
-                            "`Option` `or return err` bridging requires an enclosing function returning `Result[T, E]`",
+                            format!("`Option` `or return err` bridging requires an enclosing function returning `Result[T, E]`, found `{ret_s}`"),
                         );
                     }
                 } else if !ret_is_opt && self.sig.ret_ty != TypeId::ERROR {
+                    let ret_s = self.fmt_ty(self.sig.ret_ty);
                     self.diags.error(
                         span,
                         "expr.error.propagate",
-                        "propagating `Option[T]` with `?` requires an enclosing function returning `Option[U]` (use `or return Result.Err(err)` to bridge to `Result`)",
+                        format!("propagating `Option[T]` with `?` requires an enclosing function returning `Option[U]`, found `{ret_s}` (use `or return Result.Err(err)` to bridge to `Result`)"),
                     );
                 }
                 ok
@@ -23700,10 +24213,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     } else {
                         self.check_expr(ov, None);
+                        let ret_s = self.fmt_ty(self.sig.ret_ty);
                         self.diags.error(
                             span,
                             "expr.error.propagate",
-                            "`or return err` requires an enclosing function returning `Result[T, E]`",
+                            format!("`or return err` requires an enclosing function returning `Result[T, E]`, found `{ret_s}`"),
                         );
                     }
                 } else if let Some(ret_err) = ret_res_err {
@@ -23723,10 +24237,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                 } else if self.sig.ret_ty != TypeId::ERROR {
+                    let ret_s = self.fmt_ty(self.sig.ret_ty);
                     self.diags.error(
                         span,
                         "expr.error.propagate",
-                        "propagating `Result[T, E]` requires an enclosing function returning `Result[U, E]`",
+                        format!("propagating `Result[T, E]` requires an enclosing function returning `Result[U, E]`, found `{ret_s}`"),
                     );
                 }
                 ok
@@ -23736,10 +24251,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.check_expr(ov, None);
                 }
                 if ity != TypeId::ERROR {
+                    let ity_s = self.fmt_ty(ity);
                     self.diags.error(
                         span,
                         "expr.error.propagate",
-                        "`?` requires an `Option[T]` or `Result[T, E]` operand",
+                        format!("`?` requires an `Option[T]` or `Result[T, E]` operand, got `{ity_s}`"),
                     );
                 }
                 TypeId::ERROR
@@ -23809,10 +24325,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let mark = self.scopes.len();
         let ct = self.check_cond_expr(cond);
         if ct != TypeId::BOOL && ct != TypeId::ERROR {
-            self.diags.error(
-                self.ast.expr(cond).span,
-                "expr.control.value",
-                "`if` condition must have type `bool`",
+            let ct_s = self.fmt_ty(ct);
+            self.diags.emit(
+                Diagnostic::error(
+                    self.ast.expr(cond).span,
+                    format!("`if` condition must have type `bool`, got `{ct_s}`"),
+                )
+                .with_rule("expr.control.value")
+                .with_primary_label(format!("expected `bool`, found `{ct_s}`")),
             );
         }
         let saved_nonzero = self.nonzero_mask;
@@ -24228,10 +24748,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 if let Some((cty, cval)) = self.index.resolve_const_in_file(self.sig.header_span.file, sym) {
                     if !matches!(cval, ConstVal::Int(_) | ConstVal::Bool(_) | ConstVal::Float(_)) {
+                        let cty_s = self.fmt_ty(cty);
                         self.diags.error(
                             pat.span,
                             "pat.type",
-                            "only scalar constants (int, bool, float) can be used in patterns",
+                            format!("only scalar constants (int, bool, float) can be used in patterns, got `{cty_s}`"),
                         );
                         return;
                     }
@@ -24280,10 +24801,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             PatKind::Qualified(a, b) => {
                 if let Some((cty, cval)) = self.index.resolve_qualified_const(self.sig.header_span.file, a, b) {
                     if !matches!(cval, ConstVal::Int(_) | ConstVal::Bool(_) | ConstVal::Float(_)) {
+                        let cty_s = self.fmt_ty(cty);
                         self.diags.error(
                             pat.span,
                             "pat.type",
-                            "only scalar constants (int, bool, float) can be used in patterns",
+                            format!("only scalar constants (int, bool, float) can be used in patterns, got `{cty_s}`"),
                         );
                         return;
                     }

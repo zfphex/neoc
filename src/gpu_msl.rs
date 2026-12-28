@@ -900,6 +900,12 @@ impl<'a> BodyEmitter<'a> {
                     | AssignOp::WrappingMulAssign
                     | AssignOp::SaturatingMulAssign => " *= ",
                     AssignOp::DivAssign => " /= ",
+                    AssignOp::RemAssign => " %= ",
+                    AssignOp::BitAndAssign => " &= ",
+                    AssignOp::BitOrAssign => " |= ",
+                    AssignOp::BitXorAssign => " ^= ",
+                    AssignOp::ShlAssign => " <<= ",
+                    AssignOp::ShrAssign => " >>= ",
                 };
                 self.out.push_str(op_s);
                 self.emit_expr(*value);

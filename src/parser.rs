@@ -2529,12 +2529,18 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     | TokKind::MinusEq
                     | TokKind::StarEq
                     | TokKind::SlashEq
+                    | TokKind::PercentEq
                     | TokKind::PlusEqPercent
                     | TokKind::MinusEqPercent
                     | TokKind::StarEqPercent
                     | TokKind::PlusEqPipe
                     | TokKind::MinusEqPipe
-                    | TokKind::StarEqPipe => {
+                    | TokKind::StarEqPipe
+                    | TokKind::AmpEq
+                    | TokKind::PipeEq
+                    | TokKind::CaretEq
+                    | TokKind::ShlEq
+                    | TokKind::ShrEq => {
                         let txt = self.cur_text();
                         let id_sp = self.bump().1;
                         let sym = self.interner.intern_sym(txt);
@@ -4226,12 +4232,18 @@ fn tok_to_assign_op(k: TokKind) -> Option<AssignOp> {
         TokKind::MinusEq => AssignOp::SubAssign,
         TokKind::StarEq => AssignOp::MulAssign,
         TokKind::SlashEq => AssignOp::DivAssign,
+        TokKind::PercentEq => AssignOp::RemAssign,
         TokKind::PlusEqPercent => AssignOp::WrappingAddAssign,
         TokKind::MinusEqPercent => AssignOp::WrappingSubAssign,
         TokKind::StarEqPercent => AssignOp::WrappingMulAssign,
         TokKind::PlusEqPipe => AssignOp::SaturatingAddAssign,
         TokKind::MinusEqPipe => AssignOp::SaturatingSubAssign,
         TokKind::StarEqPipe => AssignOp::SaturatingMulAssign,
+        TokKind::AmpEq => AssignOp::BitAndAssign,
+        TokKind::PipeEq => AssignOp::BitOrAssign,
+        TokKind::CaretEq => AssignOp::BitXorAssign,
+        TokKind::ShlEq => AssignOp::ShlAssign,
+        TokKind::ShrEq => AssignOp::ShrAssign,
         _ => return None,
     })
 }

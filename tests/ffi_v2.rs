@@ -1776,3 +1776,291 @@ fn main() -> i32:
 "#;
     assert_eq!(run_jit_i32(src), 42);
 }
+
+#[test]
+fn atomic_take_and_inline_vec_string_clear() {
+    let src = r#"
+struct TakeBox:
+    flag: Atomic[bool]
+    delta: Atomic[i32]
+    mask: Atomic[u32]
+    bits: Atomic[u64]
+
+fn exercise_take_and_clear(mut b: TakeBox, mut nums: Vec[i32], mut text: String) -> i32:
+    # Already zero -> returns zero without mutating
+    assert(!b.flag.take(Ordering.AcqRel))
+    assert(b.delta.take(Ordering.Relaxed) == 0)
+    assert(b.mask.take(Ordering.Acquire) == 0)
+    assert(b.bits.take(Ordering.SeqCst) == 0)
+
+    # Set non-zero -> take returns old value and resets to zero
+    b.flag.store(true, Ordering.Release)
+    b.delta.store(-17, Ordering.Relaxed)
+    b.mask.store(0x5A, Ordering.Release)
+    b.bits.store(0x1234_5678_9ABC, Ordering.Release)
+
+    assert(b.flag.take(Ordering.AcqRel))
+    assert(!b.flag.load(Ordering.Relaxed))
+    assert(!b.flag.take(Ordering.Acquire))
+
+    d = b.delta.take(Ordering.Relaxed)
+    assert(d == -17 && b.delta.load(Ordering.Relaxed) == 0)
+
+    m = b.mask.take(Ordering.Acquire)
+    assert(m == 0x5A && b.mask.load(Ordering.Relaxed) == 0)
+
+    u = b.bits.take(Ordering.SeqCst)
+    assert(u == 0x1234_5678_9ABC && b.bits.load(Ordering.Relaxed) == 0)
+
+    nums.clear()
+    text.clear()
+    assert(nums.len() == 0 && text.len() == 0)
+    return (m as i32) - d
+
+fn main() -> i32:
+    mut b = TakeBox(
+        flag: Atomic[bool](false),
+        delta: Atomic[i32](0),
+        mask: Atomic[u32](0),
+        bits: Atomic[u64](0),
+    )
+    mut nums = Vec[i32]()
+    nums.push(1)
+    nums.push(2)
+    mut text = String.from("hello")
+    mut strs = Vec[String]()
+    strs.push(String.from("a"))
+    strs.push(String.from("b"))
+    strs.clear()
+    assert(strs.len() == 0)
+    return exercise_take_and_clear(b, nums, text)
+"#;
+    assert_eq!(run_jit_i32(src), 0x5A + 17);
+
+    // Verify zero rt_atomic_* and zero rt_vec_clear calls on AArch64 and x86_64.
+    for target in [neoc::config::TargetArch::AArch64, neoc::config::TargetArch::X86_64] {
+        let mut opts = native_opts();
+        opts.target = target;
+        opts.target_os = neoc::config::TargetOs::MacOs;
+        opts.emit_asm = true;
+        let prog = compile_source("take_clear.neo", src, opts).expect("compile take_clear");
+        let asm = prog
+            .asm_funcs
+            .iter()
+            .find(|(n, _)| n == "exercise_take_and_clear")
+            .map(|(_, a)| a.as_str())
+            .expect("exercise_take_and_clear asm");
+        assert!(!asm.contains("rt_atomic_"), "unexpected rt_atomic call ({target:?}):\n{asm}");
+        assert!(!asm.contains("rt_vec_clear"), "unexpected rt_vec_clear call ({target:?}):\n{asm}");
+    }
+
+    // Sema rejects pure Release ordering and float Atomics for `.take(...)`.
+    let bad_rel = r#"
+fn main() -> i32:
+    a = Atomic[u32](1)
+    _ = a.take(Ordering.Release)
+    return 0
+"#;
+    let err_rel = compile_source("bad_take_rel.neo", bad_rel, native_opts())
+        .err()
+        .expect("Release ordering should be rejected for take")
+        .render();
+    assert!(err_rel.contains("conc.atomic.ordering"), "got: {err_rel}");
+
+    let bad_f32 = r#"
+fn main() -> i32:
+    a = Atomic[f32](1.0)
+    _ = a.take(Ordering.Relaxed)
+    return 0
+"#;
+    let err_f32 = compile_source("bad_take_f32.neo", bad_f32, native_opts())
+        .err()
+        .expect("Atomic[f32].take should be rejected")
+        .render();
+    assert!(err_f32.contains("conc.atomic.type"), "got: {err_f32}");
+}
+
+#[test]
+fn vectorized_slice_fill_atomic_opt_ptr_swap_and_cstr() {
+    let src = r#"
+fn fill_u32_buf(mut s: mut [u32], v: u32):
+    s.fill(v)
+
+fn fill_u8_buf(mut s: mut [u8], v: u8):
+    s.fill(v)
+
+fn fill_u64_buf(mut s: mut [u64], v: u64):
+    s.fill(v)
+
+fn fill_f32_buf(mut s: mut [f32], v: f32):
+    s.fill(v)
+
+struct PtrAtomBox:
+    slot: Atomic[Option[mut Ptr[u32]]]
+
+fn exercise_ptr_atomic(mut b: PtrAtomBox, p1: mut Ptr[u32], p2: mut Ptr[u32]) -> u32:
+    assert(b.slot.load(Ordering.Acquire) is None)
+    assert(b.slot.take(Ordering.AcqRel) is None)
+    b.slot.store(Some(p1), Ordering.Release)
+    prev = b.slot.swap(Some(p2), Ordering.AcqRel)
+    assert(prev is Some(_))
+    assert(b.slot.compare_exchange(Some(p2), Some(p1), Ordering.AcqRel, Ordering.Acquire))
+    taken = b.slot.take(Ordering.SeqCst)
+    assert(b.slot.load(Ordering.Relaxed) is None)
+    if taken is Some(tp):
+        unsafe:
+            return tp[0]
+    return 0
+
+fn main() -> i32:
+    # 1. Vectorized slice.fill across edge lengths + >64KB streaming threshold
+    lens: [u64, 13] = [0, 1, 3, 4, 7, 8, 15, 16, 31, 32, 33, 137, 20000]
+    loop n in lens:
+        mut vu32 = Vec[u32]()
+        vu32.resize(n, 0)
+        unsafe:
+            mut s32 = slice_from_raw_parts_mut(vu32.as_mut_ptr(), n)
+            fill_u32_buf(s32, 0xCAFEBABE)
+        loop i in 0..n:
+            assert(vu32[i] == 0xCAFEBABE)
+
+    mut vu8 = Vec[u8]()
+    vu8.resize(275, 0)
+    unsafe:
+        mut s8 = slice_from_raw_parts_mut(vu8.as_mut_ptr(), 275)
+        fill_u8_buf(s8, 0xA5)
+    loop i in 0..275:
+        assert(vu8[i] == 0xA5)
+
+    mut vu64 = Vec[u64]()
+    vu64.resize(99, 0)
+    unsafe:
+        mut s64 = slice_from_raw_parts_mut(vu64.as_mut_ptr(), 99)
+        fill_u64_buf(s64, 0x0123_4567_89AB_CDEF)
+    loop i in 0..99:
+        assert(vu64[i] == 0x0123_4567_89AB_CDEF)
+
+    mut vf32 = Vec[f32]()
+    vf32.resize(77, 0.0)
+    unsafe:
+        mut sf = slice_from_raw_parts_mut(vf32.as_mut_ptr(), 77)
+        fill_f32_buf(sf, 3.5)
+    loop i in 0..77:
+        assert(vf32[i] == 3.5)
+
+    # 2. Atomic[Option[mut Ptr[u32]]]
+    mut x: u32 = 123
+    mut y: u32 = 456
+    mut pb = PtrAtomBox(slot: Atomic[Option[mut Ptr[u32]]](None))
+    mut res: u32 = 0
+    unsafe:
+        res = exercise_ptr_atomic(pb, x.as_mut_ptr(), y.as_mut_ptr())
+    assert(res == 123)
+
+    # 3. Builtin swap(a, b) on scalars, arrays, and owned Vec[String]
+    mut sa: i32 = 10
+    mut sb: i32 = 25
+    swap(sa, sb)
+    assert(sa == 25 && sb == 10)
+
+    mut arr: [i32, 3] = [1, 2, 3]
+    swap(arr[0], arr[2])
+    assert(arr[0] == 3 && arr[2] == 1)
+
+    mut v1 = Vec[String]()
+    v1.push(String.from("alpha"))
+    v1.push(String.from("beta"))
+    mut v2 = Vec[String]()
+    v2.push(String.from("gamma"))
+    swap(v1, v2)
+    assert(v1.len() == 1 && v1[0].as_str() == "gamma")
+    assert(v2.len() == 2 && v2[0].as_str() == "alpha" && v2[1].as_str() == "beta")
+
+    # 4. CStr.len() and CStr.as_str()
+    bytes: [u8, 6] = [104, 101, 108, 108, 111, 0]
+    unsafe:
+        cs = bytes.as_ptr() as CStr
+        assert(cs.len() == 5)
+        assert(cs.as_str() == "hello")
+
+    return (res as i32) + sa
+"#;
+    assert_eq!(run_jit_i32(src), 123 + 25);
+
+    // Verify vectorized fill codegen on AArch64 (stnp + stp) and x86-64 AVX2 (vmovdqu)
+    let mut a64_opts = native_opts();
+    a64_opts.target = neoc::config::TargetArch::AArch64;
+    a64_opts.target_os = neoc::config::TargetOs::MacOs;
+    a64_opts.emit_asm = true;
+    let a64 = compile_source("fill_a64.neo", src, a64_opts).expect("compile fill a64");
+    let a64_fill = a64
+        .asm_funcs
+        .iter()
+        .find(|(n, _)| n == "fill_u32_buf")
+        .map(|(_, a)| a.as_str())
+        .expect("fill_u32_buf a64");
+    assert!(a64_fill.contains("stnp "), "expected stnp in a64 fill_u32_buf:\n{a64_fill}");
+    assert!(a64_fill.contains("stp "), "expected stp in a64 fill_u32_buf:\n{a64_fill}");
+
+    let mut avx_opts = native_opts();
+    avx_opts.target = neoc::config::TargetArch::X86_64;
+    avx_opts.target_os = neoc::config::TargetOs::Linux;
+    avx_opts.target_simd_bytes = 32;
+    avx_opts.emit_asm = true;
+    let avx = compile_source("fill_avx2.neo", src, avx_opts).expect("compile fill avx2");
+    let avx_fill = avx
+        .asm_funcs
+        .iter()
+        .find(|(n, _)| n == "fill_u32_buf")
+        .map(|(_, a)| a.as_str())
+        .expect("fill_u32_buf avx2");
+    assert!(avx_fill.contains("vmovdqu "), "expected vmovdqu in avx2 fill_u32_buf:\n{avx_fill}");
+
+    // Negative sema tests: fetch_add on pointer atomic, Atomic[Option[Box[T]]], CStr.len outside unsafe
+    let bad_ptr_add = r#"
+fn main() -> i32:
+    a = Atomic[Option[Ptr[u8]]](None)
+    _ = a.fetch_add(None, Ordering.Relaxed)
+    return 0
+"#;
+    let err1 = compile_source("bad_ptr_add.neo", bad_ptr_add, native_opts())
+        .err()
+        .expect("fetch_add on pointer atomic must fail")
+        .render();
+    assert!(err1.contains("conc.atomic.type"), "got: {err1}");
+
+    let bad_box_atom = r#"
+fn main() -> i32:
+    _ = Atomic[Option[Box[u32]]](None)
+    return 0
+"#;
+    let err2 = compile_source("bad_box_atom.neo", bad_box_atom, native_opts())
+        .err()
+        .expect("Atomic[Option[Box[T]]] must fail")
+        .render();
+    assert!(err2.contains("conc.atomic.type"), "got: {err2}");
+
+    let bad_cstr_safe = r#"
+fn check(c: CStr) -> u64:
+    return c.len()
+fn main() -> i32:
+    return 0
+"#;
+    let err3 = compile_source("bad_cstr_safe.neo", bad_cstr_safe, native_opts())
+        .err()
+        .expect("CStr.len outside unsafe must fail")
+        .render();
+    assert!(err3.contains("ffi.ptr.quarantine"), "got: {err3}");
+
+    let bad_swap_alias = r#"
+fn main() -> i32:
+    mut x = 1
+    swap(x, x)
+    return x
+"#;
+    let err4 = compile_source("bad_swap_alias.neo", bad_swap_alias, native_opts())
+        .err()
+        .expect("swap(x, x) aliasing must fail")
+        .render();
+    assert!(err4.contains("mem.borrow.aliasing"), "got: {err4}");
+}

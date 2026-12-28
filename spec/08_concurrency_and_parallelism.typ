@@ -100,9 +100,12 @@ SpawnExpr :
 
 #rule("conc.atomic.ops")[
   `Atomic[T](init)` is an inline, non-`Copy`, zero-allocation lock-free scalar atomic for
-  `T ∈ {i32, i64, u32, u64, f32, f64, bool}` (`size_of(Atomic[T]) == size_of(T)`,
-  `align_of(Atomic[T]) == align_of(T)`), valid inside regular structs, `@repr(c)` structs,
-  `@shared` structs, and `parallel:` scopes across both `sandbox` and `native` profiles.
+  `T ∈ {i32, i64, u32, u64, f32, f64, bool}` as well as `Copy` null-niche pointer options
+  (`Option[Ptr[U]]`, `Option[mut Ptr[U]]`, `Option[Id[U]]`, `Option[ComRef[U]]`,
+  `Option[CStr]`, `Option[WStr]`, `Option[extern fn(...)]`)
+  (`size_of(Atomic[T]) == size_of(T)`, `align_of(Atomic[T]) == align_of(T)`), valid inside
+  regular structs, `@repr(c)` structs, `@shared` structs, and `parallel:` scopes across both
+  `sandbox` and `native` profiles.
   All operations work through an immutable borrow with explicit memory orderings
   (`Ordering.Relaxed`, `Ordering.Acquire`, `Ordering.Release`, `Ordering.AcqRel`,
   `Ordering.SeqCst`); compile-time constant orderings lower directly to inline hardware
@@ -110,6 +113,10 @@ SpawnExpr :
   AArch64 LSE; `mov`/`xchg`/`lock xadd`/`lock or`/`lock and`/`mfence` on x86-64):
   - `load(ord)`, `store(val, ord)`, `swap(val, ord)`, and
     `compare_exchange(expected, new, succ, fail) -> bool`.
+  - Integer, `bool`, and nullable pointer `Atomic[T]` support `take(ord)` (with
+    `ord ∈ {Relaxed, Acquire, AcqRel, SeqCst}`), which atomically drains the cell to
+    `0`/`false`/`None` and returns the previous value, skipping the RMW write on the fast
+    path when the cell is already zero/`None`.
   - Numeric `Atomic[T]` supports `fetch_add(delta, ord)` and `fetch_sub(delta, ord)`
     (via lock-free CAS loop for `f32`/`f64`); integer `Atomic[T]` additionally supports
     bitwise `fetch_or(mask, ord)` and `fetch_and(mask, ord)`.
@@ -197,8 +204,8 @@ WithClause :
     loop, and partial results are combined in a deterministic tree order on join (so
     floating-point `sum` is reproducible across runs).
   - Inside the loop body, a reduced variable MAY only be updated with its matching
-    associative operation (e.g., `+=` / `-=` for `sum`, `*=` for `prod`); non-associative
-    mutations are a compile-time error.
+    associative operation (e.g., `+=` / `-=` for `sum`, `*=` for `prod`, `|=` for
+    `bit_or`, `&=` for `bit_and`); non-associative mutations are a compile-time error.
 ]
 
 #rule("conc.parloop.collect")[

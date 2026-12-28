@@ -189,12 +189,16 @@
           "match": "\\.\\."
         },
         {
+          "name": "keyword.operator.assignment.neo",
+          "match": "(<<=|>>=|\\+=%|-=%|\\*=%|\\+=\\||-=\\||\\*=\\||\\+=|-=|\\*=|/=|%=|&=|\\|=|\\^=)"
+        },
+        {
           "name": "keyword.operator.comparison.neo",
           "match": "(==|!=|<=|>=|<|>)"
         },
         {
           "name": "keyword.operator.assignment.neo",
-          "match": "(\\+=|-=|\\*=|/=|=)"
+          "match": "="
         },
         {
           "name": "keyword.operator.arithmetic.neo",

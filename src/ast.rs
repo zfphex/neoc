@@ -667,12 +667,18 @@ pub enum AssignOp {
     SubAssign,
     MulAssign,
     DivAssign,
+    RemAssign,
     WrappingAddAssign,
     WrappingSubAssign,
     WrappingMulAssign,
     SaturatingAddAssign,
     SaturatingSubAssign,
     SaturatingMulAssign,
+    BitAndAssign,
+    BitOrAssign,
+    BitXorAssign,
+    ShlAssign,
+    ShrAssign,
 }
 
 #[derive(Clone, Debug)]

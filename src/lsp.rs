@@ -14,13 +14,14 @@
 //! - Hierarchical document symbols (`textDocument/documentSymbol`)
 //! - Semantic highlighting (`textDocument/semanticTokens/full`)
 
+use crate::asm_verify::{AsmIntrinsic, AsmTy, asm_namespace_doc, asm_target_namespaces};
 use crate::ast::*;
 use crate::config::{CompileOptions, CompileProfile, TargetArch};
 use crate::inspect::{
     FnLoweringReport, InspectScratch, check_typed_fn_contracts, format_hover_call_site,
     format_hover_expr_insns, format_hover_fn_budget, format_hover_local_reg,
-    format_hover_simd_loop, inspect_typed_fn, origin_badge, profile_label, struct_padding_bytes,
-    target_label, view_rw_masks,
+    format_hover_simd_loop, inspect_opts_for_kind, inspect_typed_fn, origin_badge, profile_label,
+    qualified_fn_name, struct_padding_bytes, target_label, view_rw_masks,
 };
 use crate::ir::IrFunc;
 use crate::link::{IsaClass, OriginTag};
@@ -1039,8 +1040,18 @@ fn format_param_mode(mode: ParamMode) -> &'static str {
 }
 
 fn format_fn_sig(index: &ProgramIndex, sig: &FnSig) -> String {
-    let kw = if sig.is_extern { "extern fn" } else { "fn" };
-    let name = if let Some(owner) = sig.owner_type {
+    let kw = if sig.is_extern {
+        "extern fn"
+    } else {
+        match sig.kind {
+            FnKind::Kernel => "kernel",
+            FnKind::Asm(_) => "asm",
+            FnKind::Normal => "fn",
+        }
+    };
+    let name = if let FnKind::Asm(target) = sig.kind {
+        format!("{}.{}", target.as_str(), index.interner.resolve(sig.name))
+    } else if let Some(owner) = sig.owner_type {
         format!(
             "{}.{}",
             format_type(index, None, owner),
@@ -1271,6 +1282,7 @@ const BUILTIN_TYPES: &[(&str, &str, &str)] = &[
     ("GpuSliceRw", "GpuSliceRw[T]", "Read-write GPU device slice (`len`, `ptr`, `as_ro`)."),
     ("GpuBuffer", "GpuBuffer[T]", "Owned GPU device buffer (`ptr`, `ptr_rw`, `slice`, `slice_rw`, `len`, `block`, `write`, `read`, `free`)."),
     ("GpuTable", "GpuTable[T]", "GPU-resident Structure-of-Arrays table."),
+    ("Cursor", "Cursor[T]", "Statically verified assembly memory cursor (`remaining: u64`, `advance(n: u64)`) created via `slice.cursor()` inside `asm <target>.<name>`."),
 ];
 
 /// Shared built-in function/intrinsic metadata: `(name, sig, desc)`.
@@ -1349,6 +1361,9 @@ fn fmt_builtin_md(sig: &str, desc: &str) -> String {
 }
 
 fn builtin_hover(name: &str) -> Option<String> {
+    if let Some((sig, desc)) = asm_namespace_doc(name) {
+        return Some(format!("```neolang\n{sig}\n```\n*(asm)* {desc}"));
+    }
     for &(n, sig, desc) in BUILTIN_TYPES {
         if n == name {
             return Some(fmt_builtin_md(sig, desc));
@@ -1363,7 +1378,9 @@ fn builtin_hover(name: &str) -> Option<String> {
 }
 
 fn is_builtin_hover_name(name: &str) -> bool {
-    is_builtin_type_name(name) || BUILTIN_FNS.iter().any(|&(n, _, _)| n == name)
+    asm_namespace_doc(name).is_some()
+        || is_builtin_type_name(name)
+        || BUILTIN_FNS.iter().any(|&(n, _, _)| n == name)
 }
 
 #[inline]
@@ -1396,6 +1413,7 @@ fn is_builtin_type_name(name: &str) -> bool {
             | "Atomic"
             | "Ptr"
             | "GpuBuffer"
+            | "Cursor"
     )
 }
 
@@ -1690,6 +1708,7 @@ fn resolved_call_desc(call: ResolvedCall) -> &'static str {
             AtomicOp::Load => "Atomically reads the current value with memory ordering `ord`.",
             AtomicOp::Store => "Atomically writes `val` with memory ordering `ord`.",
             AtomicOp::Swap => "Atomically replaces the value with `val` and returns the previous value.",
+            AtomicOp::Take => "Atomically drains the value to zero/`false` and returns the previous value, skipping the RMW write when already zero.",
             AtomicOp::FetchAdd => "Atomically adds `delta` and returns the previous value.",
             AtomicOp::FetchSub => "Atomically subtracts `delta` and returns the previous value.",
             AtomicOp::FetchOr => "Atomically bitwise-ORs `mask` and returns the previous value.",
@@ -2026,7 +2045,7 @@ fn hover_from_resolved_call(
             let et = format_type(index, Some(typed), elem_ty);
             Some(format!("```neolang\nfn Cursor[{et}].advance(mut self, n: u64)\n```\n*(asm)* Advances cursor pointer by `n` elements and decrements `.remaining`."))
         }
-        ResolvedCall::AsmIntrinsic(op) => Some(format!("```neolang\n(asm intrinsic) {op:?}\n```\n1-to-1 hardware instruction.")),
+        ResolvedCall::AsmIntrinsic { op, recv } => Some(op.meta().format_markdown(recv.is_some())),
         ResolvedCall::SharedShare { inner_ty, .. } => {
             let t = index.format_type(Some(typed), inner_ty);
             Some(format!("```neolang\nfn Shared[{t}].share(self) -> Shared[{t}]\n```\nIncrements the atomic reference count and returns a new owned `Shared[{t}]` handle."))
@@ -2121,6 +2140,14 @@ fn hover_from_resolved_call(
         ResolvedCall::AtomicFence { .. } => {
             Some("```neolang\nfn atomic_fence(ord: Ordering)\n```".into())
         }
+        ResolvedCall::MemSwap { elem_ty, .. } => {
+            let t = index.format_type(Some(typed), elem_ty);
+            Some(format!("```neolang\nfn swap(mut a: {t}, mut b: {t})\n```"))
+        }
+        ResolvedCall::CStrMethod { op, .. } => Some(match op {
+            crate::sema::CStrOp::Len => "```neolang\nunsafe fn CStr.len(self) -> u64\n```".into(),
+            crate::sema::CStrOp::AsStr => "```neolang\nunsafe fn CStr.as_str(self) -> str\n```".into(),
+        }),
         ResolvedCall::HeapAlloc { elem_ty, .. } => {
             let t = index.format_type(Some(typed), elem_ty);
             Some(format!("```neolang\nunsafe fn heap_alloc(own val: {t}) -> mut Ptr[{t}]\n```"))
@@ -2819,8 +2846,13 @@ fn resolve_cursor_target<'a>(
             && fa.typed.expr_locals.get(recv.0 as usize).copied().flatten().is_none()
         {
             let rname = fa.resolve_sym(&doc.index, *sym);
-            if word == rname && let Some(tid) = lookup_tid(doc, rname) {
-                return Some((CursorTarget::Type(tid), Span::new(FileId(0), ws, we)));
+            if word == rname {
+                if let Some(tid) = lookup_tid(doc, rname) {
+                    return Some((CursorTarget::Type(tid), Span::new(FileId(0), ws, we)));
+                }
+                if is_builtin_hover_name(rname) {
+                    return Some((CursorTarget::BuiltinWord(rname), Span::new(FileId(0), ws, we)));
+                }
             }
         }
     }
@@ -2835,7 +2867,22 @@ fn resolve_cursor_target<'a>(
                 let fname = fa.resolve_sym(&doc.index, *field_sym);
                 if let Some(&rf) = fa.typed.field_targets.get(eid.0 as usize) {
                     match rf {
-                        ResolvedField::None => {}
+                        ResolvedField::None => {
+                            if let ExprKind::Ident(rsym) = &fa.ast.exprs[recv.0 as usize].kind
+                                && fa.typed.expr_locals.get(recv.0 as usize).copied().flatten().is_none()
+                            {
+                                let rname = fa.resolve_sym(&doc.index, *rsym);
+                                if let Some(op) = AsmIntrinsic::from_ns_name(rname, fname) {
+                                    return Some((
+                                        CursorTarget::ResolvedCallExpr {
+                                            fa_idx,
+                                            call: ResolvedCall::AsmIntrinsic { op, recv: None },
+                                        },
+                                        expr.span,
+                                    ));
+                                }
+                            }
+                        }
                         ResolvedField::StructField { .. } => {
                             if let Some(&recv_ty) = fa.typed.expr_types.get(recv.0 as usize) {
                                 return Some((CursorTarget::StructField { struct_tid: recv_ty, field_name: fname, resolved: Some((fa_idx, rf)) }, span));
@@ -3384,19 +3431,38 @@ impl CompletionCollector {
     }
 
     fn push(&mut self, label: impl Into<String>, kind: u32, detail: impl Into<String>) {
-        let label = label.into();
+        self.push_inner(label.into(), kind, detail.into(), None);
+    }
+
+    fn push_doc(
+        &mut self,
+        label: impl Into<String>,
+        kind: u32,
+        detail: impl Into<String>,
+        doc: impl Into<String>,
+    ) {
+        self.push_inner(label.into(), kind, detail.into(), Some(doc.into()));
+    }
+
+    fn push_inner(&mut self, label: String, kind: u32, detail: String, doc: Option<String>) {
         if !self.prefix.is_empty() && !label.to_ascii_lowercase().starts_with(&self.prefix) {
             return;
         }
         if !self.seen.insert(label.clone()) {
             return;
         }
-        let detail = detail.into();
-        let _ = self.items.push(object! {
+        let mut obj = object! {
             label: label,
             kind: kind,
             detail: detail,
-        });
+        };
+        if let Some(md) = doc {
+            obj["documentation"] = object! {
+                kind: "markdown",
+                value: md,
+            };
+        }
+        let _ = self.items.push(obj);
     }
 }
 
@@ -3476,21 +3542,52 @@ fn resolve_dot_receiver(
                                 .then_some(sig.ret_ty)
                         }
                         DotReceiver::ValueType(ty) | DotReceiver::StaticType(ty) => Some(ty),
-                        DotReceiver::StaticBuiltin(_) => None,
-                    };
-                    if let Some(recv_ty) = recv_ty
-                        && let Some(sym) = doc.index.interner.lookup(fn_name)
-                        && let Some(mfid) = doc
-                            .index
-                            .get_method_fast(recv_ty, sym)
-                            .or_else(|| doc.index.fn_by_name.get(&sym).copied())
-                    {
-                        let msig = &doc.index.fns[mfid.0 as usize];
-                        if !msig.set_fields.is_empty() {
-                            return Some(DotReceiver::SetBuilderFn(mfid));
+                        DotReceiver::StaticBuiltin(ns) => {
+                            if let Some(op) = AsmIntrinsic::from_ns_name(ns, fn_name) {
+                                let ret = op.meta().ret;
+                                let rty = ret.to_type_id();
+                                if rty != TypeId::VOID && rty != TypeId::ERROR {
+                                    return Some(DotReceiver::ValueType(rty));
+                                }
+                            }
+                            if let Some(target) = AsmTarget::from_str(ns)
+                                && let Some(sym) = doc.index.interner.lookup(fn_name)
+                                && let Some(&afid) = doc.index.asm_by_target_name.get(&(target, sym))
+                            {
+                                let asig = &doc.index.fns[afid.0 as usize];
+                                if asig.ret_ty != TypeId::VOID && asig.ret_ty != TypeId::ERROR {
+                                    return Some(DotReceiver::ValueType(asig.ret_ty));
+                                }
+                            }
+                            None
                         }
-                        if msig.ret_ty != TypeId::VOID && msig.ret_ty != TypeId::ERROR {
-                            return Some(DotReceiver::ValueType(msig.ret_ty));
+                    };
+                    if let Some(recv_ty) = recv_ty {
+                        // UFCS AsmVec chaining: `acc.xor_u32(v).lane_u32(0)`
+                        if let Some(f) = fa
+                            && let FnKind::Asm(target) = doc.index.fns[f.fid.0 as usize].kind
+                            && let TypeKind::AsmVec(ir_ty) = f.typed.type_meta(&doc.index, recv_ty).kind
+                            && let Some(asm_ty) = AsmTy::from_ir_vec(ir_ty)
+                            && let Some(op) = AsmIntrinsic::find_ufcs_for_vec(target, asm_ty, fn_name)
+                        {
+                            let rty = op.meta().ret.to_type_id();
+                            if rty != TypeId::VOID && rty != TypeId::ERROR {
+                                return Some(DotReceiver::ValueType(rty));
+                            }
+                        }
+                        if let Some(sym) = doc.index.interner.lookup(fn_name)
+                            && let Some(mfid) = doc
+                                .index
+                                .get_method_fast(recv_ty, sym)
+                                .or_else(|| doc.index.fn_by_name.get(&sym).copied())
+                        {
+                            let msig = &doc.index.fns[mfid.0 as usize];
+                            if !msig.set_fields.is_empty() {
+                                return Some(DotReceiver::SetBuilderFn(mfid));
+                            }
+                            if msig.ret_ty != TypeId::VOID && msig.ret_ty != TypeId::ERROR {
+                                return Some(DotReceiver::ValueType(msig.ret_ty));
+                            }
                         }
                     }
                 }
@@ -3536,6 +3633,11 @@ fn resolve_dot_receiver(
                 "String" => return Some(DotReceiver::StaticBuiltin("String")),
                 "Ordering" => return Some(DotReceiver::StaticBuiltin("Ordering")),
                 "Task" => return Some(DotReceiver::StaticBuiltin("Task")),
+                "arm64" => return Some(DotReceiver::StaticBuiltin("arm64")),
+                "neon" => return Some(DotReceiver::StaticBuiltin("neon")),
+                "x64" => return Some(DotReceiver::StaticBuiltin("x64")),
+                "sse" => return Some(DotReceiver::StaticBuiltin("sse")),
+                "avx2" => return Some(DotReceiver::StaticBuiltin("avx2")),
                 _ => {}
             }
             if let Some(sym) = doc.index.interner.lookup(chain) {
@@ -3614,6 +3716,9 @@ fn resolve_dot_receiver(
                     .iter()
                     .find(|c| c.path.last() == Some(&fsym))?
                     .ty;
+            }
+            TypeKind::Cursor { .. } if field == "remaining" => {
+                ty = TypeId::U64;
             }
             _ => return None,
         }
@@ -3759,6 +3864,7 @@ const ATOMIC_METHODS: &[(&str, u32, &str)] = &[
     ("load", completion_item_kind::METHOD, "fn(ord: Ordering) -> $1"),
     ("store", completion_item_kind::METHOD, "fn(val: $1, ord: Ordering)"),
     ("swap", completion_item_kind::METHOD, "fn(val: $1, ord: Ordering) -> $1"),
+    ("take", completion_item_kind::METHOD, "fn(ord: Ordering) -> $1"),
     ("compare_exchange", completion_item_kind::METHOD, "fn(expected: $1, new: $1, success: Ordering, failure: Ordering) -> bool"),
     ("share", completion_item_kind::METHOD, "fn() -> Atomic[$1]"),
     ("raw_ptr", completion_item_kind::METHOD, "fn() -> Ptr[u8]"),
@@ -3854,6 +3960,35 @@ fn push_dot_completions(
         DotReceiver::StaticBuiltin("Task") => {
             out.push("join_all", completion_item_kind::FUNCTION, "fn(own tasks: Vec[Task[T]]) -> Vec[T]");
             out.push("is_cancelled", completion_item_kind::FUNCTION, "fn() -> bool");
+        }
+        DotReceiver::StaticBuiltin(ns @ ("arm64" | "neon" | "x64" | "sse" | "avx2")) => {
+            let asm_target = fa.and_then(|f| match index.fns[f.fid.0 as usize].kind {
+                FnKind::Asm(t) => Some(t),
+                _ => None,
+            });
+            if let Some(target) = asm_target {
+                for meta in AsmIntrinsic::for_namespace(ns) {
+                    if meta.op.is_allowed_on(target) {
+                        out.push_doc(
+                            meta.name,
+                            completion_item_kind::FUNCTION,
+                            meta.format_detail(false),
+                            meta.format_markdown(false),
+                        );
+                    }
+                }
+            }
+            if let Some(ns_target) = AsmTarget::from_str(ns) {
+                for (&(t, sym), &afid) in &index.asm_by_target_name {
+                    if t == ns_target {
+                        out.push(
+                            index.interner.resolve(sym),
+                            completion_item_kind::FUNCTION,
+                            format_fn_sig(index, &index.fns[afid.0 as usize]),
+                        );
+                    }
+                }
+            }
         }
         DotReceiver::StaticBuiltin(_) => {}
         DotReceiver::SetBuilderFn(fid) => {
@@ -3959,9 +4094,54 @@ fn push_dot_completions(
                 TypeKind::String => push_method_table(out, STRING_METHODS, "", ""),
                 TypeKind::Slice { elem, is_mut } => {
                     let t = format_type(index, typed, *elem);
+                    if fa.is_some_and(|f| matches!(index.fns[f.fid.0 as usize].kind, FnKind::Asm(_))) {
+                        let m = if *is_mut { "mut " } else { "" };
+                        out.push_doc(
+                            "cursor",
+                            completion_item_kind::METHOD,
+                            format!("fn() -> {m}Cursor[{t}]"),
+                            format!(
+                                "```neolang\nfn [{t}].cursor(self) -> {m}Cursor[{t}]\n```\n*(asm)* Creates a statically verified memory cursor promoted to `(ptr, remaining)` registers."
+                            ),
+                        );
+                    }
                     push_method_table(out, SLICE_METHODS, &t, "");
                     if *is_mut {
                         push_method_table(out, SLICE_MUT_METHODS, &t, "");
+                    }
+                }
+                TypeKind::Cursor { elem, .. } => {
+                    let t = format_type(index, typed, *elem);
+                    out.push_doc(
+                        "remaining",
+                        completion_item_kind::FIELD,
+                        "u64",
+                        format!(
+                            "```neolang\n(asm cursor) remaining: u64\n```\nRemaining `{t}` element count tracked by the compile-time cursor verifier. Guard loops with `loop cur.remaining >= N:`."
+                        ),
+                    );
+                    out.push_doc(
+                        "advance",
+                        completion_item_kind::METHOD,
+                        "fn(n: u64)",
+                        format!(
+                            "```neolang\nfn Cursor[{t}].advance(mut self, n: u64)\n```\n*(asm)* Advances cursor pointer by `n * size_of({t})` bytes and decrements `.remaining` by compile-time constant `n`."
+                        ),
+                    );
+                }
+                TypeKind::AsmVec(ir_ty) => {
+                    if let Some(f) = fa
+                        && let FnKind::Asm(target) = index.fns[f.fid.0 as usize].kind
+                        && let Some(recv_asm_ty) = AsmTy::from_ir_vec(*ir_ty)
+                    {
+                        for meta in AsmIntrinsic::ufcs_for_vec(target, recv_asm_ty) {
+                            out.push_doc(
+                                meta.name,
+                                completion_item_kind::METHOD,
+                                meta.format_detail(true),
+                                meta.format_markdown(true),
+                            );
+                        }
                     }
                 }
                 TypeKind::Primitive if tid == TypeId::STR => push_method_table(out, STR_METHODS, "", ""),
@@ -4109,7 +4289,12 @@ fn push_dot_completions(
                     }
                 }
             }
-            out.push("debug", completion_item_kind::METHOD, "fn(self)");
+            let suppress_debug = fa
+                .is_some_and(|f| matches!(index.fns[f.fid.0 as usize].kind, FnKind::Asm(_)))
+                && matches!(meta.kind, TypeKind::Cursor { .. } | TypeKind::AsmVec(_));
+            if !suppress_debug {
+                out.push("debug", completion_item_kind::METHOD, "fn(self)");
+            }
         }
     }
 }
@@ -4194,6 +4379,18 @@ fn get_completions(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
             let detail = format!("{m}{}", format_type(&doc.index, Some(&fa.typed), l.ty));
             out.push(lname, completion_item_kind::VARIABLE, detail);
         }
+        if let FnKind::Asm(target) = doc.index.fns[fa.fid.0 as usize].kind {
+            for &ns in asm_target_namespaces(target) {
+                if let Some((sig, desc)) = asm_namespace_doc(ns) {
+                    out.push_doc(
+                        ns,
+                        completion_item_kind::MODULE,
+                        sig,
+                        format!("```neolang\n{sig}\n```\n*(asm)* {desc}"),
+                    );
+                }
+            }
+        }
     }
 
     for sig in &doc.index.fns {
@@ -4244,7 +4441,7 @@ fn get_completions(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
     }
 
     const KEYWORDS: &[&str] = &[
-        "fn", "struct", "enum", "flags", "view", "const", "use", "extern", "mut",
+        "fn", "kernel", "asm", "struct", "enum", "flags", "view", "const", "use", "extern", "mut",
         "own", "if", "else", "is", "match", "loop", "in", "where", "return", "break", "continue",
         "defer", "with", "set", "simd", "par", "parallel", "spawn", "profile", "unsafe",
         "as", "from", "true", "false",
@@ -4254,6 +4451,238 @@ fn get_completions(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
     }
 
     out.items
+}
+
+// ---------------------------------------------------------------------------
+// Signature Help (`textDocument/signatureHelp`)
+// ---------------------------------------------------------------------------
+
+fn make_signature_help(
+    label: String,
+    doc: Option<String>,
+    params: &[String],
+    active_param: u32,
+) -> JsonValue {
+    let mut param_arr = array![];
+    for p in params {
+        let _ = param_arr.push(object! { label: p.as_str() });
+    }
+    let mut sig_obj = object! {
+        label: label,
+        parameters: param_arr,
+    };
+    if let Some(md) = doc {
+        sig_obj["documentation"] = object! {
+            kind: "markdown",
+            value: md,
+        };
+    }
+    let clamped = if params.is_empty() {
+        0
+    } else {
+        active_param.min((params.len() - 1) as u32)
+    };
+    object! {
+        signatures: [sig_obj],
+        activeSignature: 0,
+        activeParameter: clamped,
+    }
+}
+
+fn get_signature_help(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
+    let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, character) as usize;
+    let src = doc.active_src();
+    let cursor = offset.min(src.len());
+    let fa = doc.enclosing_fn(cursor as u32);
+    let scan_start = fa
+        .map(|f| doc.index.fns[f.fid.0 as usize].body_span.start as usize)
+        .unwrap_or_else(|| cursor.saturating_sub(512))
+        .min(cursor);
+
+    // Scan backwards from cursor to find the innermost unclosed `(` and count top-level commas.
+    let bytes = src.as_bytes();
+    let mut depth = 0i32;
+    let mut commas = 0u32;
+    let mut in_str = false;
+    let mut open_pos = None;
+    let mut i = cursor;
+    while i > scan_start {
+        i -= 1;
+        let b = bytes[i];
+        if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+            in_str = !in_str;
+            continue;
+        }
+        if in_str {
+            continue;
+        }
+        match b {
+            b')' | b']' => depth += 1,
+            b'[' => depth -= 1,
+            b'(' => {
+                if depth == 0 {
+                    open_pos = Some(i);
+                    break;
+                }
+                depth -= 1;
+            }
+            b',' if depth == 0 => commas += 1,
+            _ => {}
+        }
+    }
+    let Some(open) = open_pos else {
+        return JsonValue::Null;
+    };
+
+    let callee_text = src[scan_start..open].trim_end();
+    let ident_start = callee_text
+        .rfind(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+        .map(|p| p + 1)
+        .unwrap_or(0);
+    let callee_name = &callee_text[ident_start..];
+    if callee_name.is_empty() {
+        return JsonValue::Null;
+    }
+    let before_name = callee_text[..ident_start].trim_end();
+
+    // 1. Member / namespace call: `<recv>.<callee_name>(`
+    if let Some(recv_str) = before_name.strip_suffix('.') {
+        let dot_offset = (scan_start + before_name.len().saturating_sub(1)) as u32;
+        if let Some(recv) = resolve_dot_receiver(doc, fa, recv_str, dot_offset) {
+            match recv {
+                DotReceiver::StaticBuiltin(ns @ ("arm64" | "neon" | "x64" | "sse" | "avx2")) => {
+                    if let Some(op) = AsmIntrinsic::from_ns_name(ns, callee_name) {
+                        let meta = op.meta();
+                        let params: Vec<String> = meta
+                            .params
+                            .iter()
+                            .map(|&(pn, pt)| format!("{pn}: {}", pt.display_name()))
+                            .collect();
+                        return make_signature_help(
+                            meta.format_sig(false),
+                            Some(meta.format_markdown(false)),
+                            &params,
+                            commas,
+                        );
+                    }
+                    if let Some(target) = AsmTarget::from_str(ns)
+                        && let Some(sym) = doc.index.interner.lookup(callee_name)
+                        && let Some(&afid) = doc.index.asm_by_target_name.get(&(target, sym))
+                    {
+                        let sig = &doc.index.fns[afid.0 as usize];
+                        let params: Vec<String> = sig
+                            .params
+                            .iter()
+                            .map(|p| {
+                                format!(
+                                    "{}{}: {}",
+                                    format_param_mode(p.mode),
+                                    doc.index.interner.resolve(p.name),
+                                    format_type(&doc.index, None, p.ty)
+                                )
+                            })
+                            .collect();
+                        return make_signature_help(format_fn_sig(&doc.index, sig), None, &params, commas);
+                    }
+                }
+                DotReceiver::ValueType(tid) => {
+                    let typed = fa.map(|f| &f.typed);
+                    let meta = match typed {
+                        Some(tb) => tb.type_meta(&doc.index, tid),
+                        None => doc.index.type_meta(tid),
+                    };
+                    match &meta.kind {
+                        TypeKind::Cursor { elem, .. } if callee_name == "advance" => {
+                            let et = format_type(&doc.index, typed, *elem);
+                            return make_signature_help(
+                                format!("fn Cursor[{et}].advance(n: u64)"),
+                                Some("*(asm)* Advances cursor pointer by `n` elements and decrements `.remaining`.".to_string()),
+                                &["n: u64".to_string()],
+                                commas,
+                            );
+                        }
+                        TypeKind::Slice { elem, is_mut } if callee_name == "cursor" => {
+                            let et = format_type(&doc.index, typed, *elem);
+                            let m = if *is_mut { "mut " } else { "" };
+                            return make_signature_help(
+                                format!("fn [{et}].cursor() -> {m}Cursor[{et}]"),
+                                Some("*(asm)* Creates a statically verified memory cursor.".to_string()),
+                                &[],
+                                commas,
+                            );
+                        }
+                        TypeKind::AsmVec(ir_ty) => {
+                            if let Some(f) = fa
+                                && let FnKind::Asm(target) = doc.index.fns[f.fid.0 as usize].kind
+                                && let Some(recv_asm_ty) = AsmTy::from_ir_vec(*ir_ty)
+                                && let Some(op) = AsmIntrinsic::find_ufcs_for_vec(target, recv_asm_ty, callee_name)
+                            {
+                                let imeta = op.meta();
+                                let params: Vec<String> = imeta
+                                    .params
+                                    .iter()
+                                    .skip(1)
+                                    .map(|&(pn, pt)| format!("{pn}: {}", pt.display_name()))
+                                    .collect();
+                                return make_signature_help(
+                                    imeta.format_sig(true),
+                                    Some(imeta.format_markdown(true)),
+                                    &params,
+                                    commas,
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                    if let Some(sym) = doc.index.interner.lookup(callee_name)
+                        && let Some(mfid) = doc
+                            .index
+                            .get_method_fast(tid, sym)
+                            .or_else(|| doc.index.fn_by_name.get(&sym).copied())
+                    {
+                        let sig = &doc.index.fns[mfid.0 as usize];
+                        let params: Vec<String> = sig
+                            .params
+                            .iter()
+                            .skip(1)
+                            .map(|p| {
+                                format!(
+                                    "{}{}: {}",
+                                    format_param_mode(p.mode),
+                                    doc.index.interner.resolve(p.name),
+                                    format_type(&doc.index, None, p.ty)
+                                )
+                            })
+                            .collect();
+                        return make_signature_help(format_fn_sig(&doc.index, sig), None, &params, commas);
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
+
+    // 2. Direct function call: `fn_name(`
+    if let Some(sym) = doc.index.interner.lookup(callee_name)
+        && let Some(&fid) = doc.index.fn_by_name.get(&sym)
+    {
+        let sig = &doc.index.fns[fid.0 as usize];
+        let params: Vec<String> = sig
+            .params
+            .iter()
+            .map(|p| {
+                format!(
+                    "{}{}: {}",
+                    format_param_mode(p.mode),
+                    doc.index.interner.resolve(p.name),
+                    format_type(&doc.index, None, p.ty)
+                )
+            })
+            .collect();
+        return make_signature_help(format_fn_sig(&doc.index, sig), None, &params, commas);
+    }
+
+    JsonValue::Null
 }
 
 // ---------------------------------------------------------------------------
@@ -4534,6 +4963,18 @@ fn is_operator_tok(kind: TokKind) -> bool {
             | TokKind::MinusEq
             | TokKind::StarEq
             | TokKind::SlashEq
+            | TokKind::PercentEq
+            | TokKind::PlusEqPercent
+            | TokKind::MinusEqPercent
+            | TokKind::StarEqPercent
+            | TokKind::PlusEqPipe
+            | TokKind::MinusEqPipe
+            | TokKind::StarEqPipe
+            | TokKind::AmpEq
+            | TokKind::PipeEq
+            | TokKind::CaretEq
+            | TokKind::ShlEq
+            | TokKind::ShrEq
             | TokKind::Arrow
             | TokKind::DotDot
             | TokKind::Question
@@ -4824,12 +5265,13 @@ fn classify_ident_token(
     match prev_kind {
         TokKind::KwStruct => return Some((ST_STRUCT, 0)),
         TokKind::KwEnum => return Some((ST_TYPE, 0)),
-        TokKind::KwFn => {
+        TokKind::KwFn | TokKind::KwKernel => {
             if next_kind == TokKind::Dot {
                 return Some((ST_STRUCT, 0));
             }
             return Some((ST_FUNCTION, 0));
         }
+        TokKind::KwAsm => return Some((ST_TYPE, 0)),
         TokKind::KwConst => return Some((ST_VARIABLE, MOD_READONLY | MOD_STATIC)),
         TokKind::Dot => {
             if next_kind == TokKind::LParen {
@@ -4838,6 +5280,9 @@ fn classify_ident_token(
             return Some((ST_PROPERTY, 0));
         }
         _ => {}
+    }
+    if next_kind == TokKind::Dot && asm_namespace_doc(word).is_some() {
+        return Some((ST_TYPE, 0));
     }
 
     // Check enclosing function locals & parameters.
@@ -6612,7 +7057,15 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
             if let Some(name) = fn_name {
                 doc.fn_analyses
                     .iter()
-                    .find(|fa| doc.index.interner.resolve(doc.index.fns[fa.fid.0 as usize].name) == name)
+                    .find(|fa| qualified_fn_name(&doc.index, &doc.index.fns[fa.fid.0 as usize]) == name)
+                    .or_else(|| {
+                        doc.fn_analyses.iter().find(|fa| {
+                            doc.index
+                                .interner
+                                .resolve(doc.index.fns[fa.fid.0 as usize].name)
+                                == name
+                        })
+                    })
                     .map(|fa| fa.fid)
             } else {
                 let offset = doc
@@ -6628,6 +7081,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
         let Some(doc) = self.cache.get(uri) else {
             return JsonValue::Null;
         };
+        let opts = inspect_opts_for_kind(opts, doc.index.fns[fid.0 as usize].kind);
         let key = (uri.to_string(), fid.0);
         let Some(r) = self.fn_reports.get(&key).and_then(|o| o.as_ref()) else {
             return JsonValue::Null;
@@ -6964,6 +7418,9 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                                 completionProvider: {
                                     triggerCharacters: [".", ":", " "],
                                 },
+                                signatureHelpProvider: {
+                                    triggerCharacters: ["(", ","],
+                                },
                                 documentSymbolProvider: true,
                                 semanticTokensProvider: {
                                     legend: {
@@ -7148,6 +7605,21 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                                 .unwrap_or_else(|| array![])
                         }
                         None => array![],
+                    };
+                    self.send_response(id, result)?;
+                }
+                "textDocument/signatureHelp" => {
+                    let result = match msg["params"]["textDocument"]["uri"].as_str() {
+                        Some(uri) => {
+                            let line = msg["params"]["position"]["line"].as_u32().unwrap_or(0);
+                            let ch = msg["params"]["position"]["character"]
+                                .as_u32()
+                                .unwrap_or(0);
+                            self.ensure_analysis(uri)
+                                .map(|doc| get_signature_help(doc, line, ch))
+                                .unwrap_or(JsonValue::Null)
+                        }
+                        None => JsonValue::Null,
                     };
                     self.send_response(id, result)?;
                 }
@@ -8641,6 +9113,128 @@ fn scale_items(mut dst: mut [f32], src: [f32], k: f32):
     }
 
     #[test]
+    fn lsp_inspect_asm_kernel_disambiguation() {
+        let src_v1 = "\
+kernel single_number(nums: [u32]) -> u32:
+    mut total: u32 = 0
+    loop n in nums:
+        total ^= n
+    return total
+
+@requires(no_calls, no_checks, no_spills)
+asm arm64.single_number(nums: [u32]) -> u32:
+    mut acc = neon.dup_u32(0)
+    mut cur = nums.cursor()
+    loop cur.remaining >= 4:
+        a = neon.ld1_u32(cur, 0)
+        acc = neon.xor_u32(acc, a)
+        cur.advance(4)
+    mut res: u32 = neon.lane_u32(acc, 0) ^ neon.lane_u32(acc, 1) ^ neon.lane_u32(acc, 2) ^ neon.lane_u32(acc, 3)
+    loop cur.remaining >= 1:
+        res ^= arm64.ldr_u32(cur, 0)
+        cur.advance(1)
+    return res
+";
+        let src_v2 = src_v1.replace("loop cur.remaining >= 4:", "if cur.remaining >= 4:");
+        let uri = "file:///tmp/inspect_asm_kernel_test.neo";
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, languageId: "neolang", version: 1, text: src_v1 } },
+            },
+            object! {
+                jsonrpc: "2.0",
+                method: "neolang/setInspectTarget",
+                params: { target: "x86_64-avx2", profile: "native-debug" },
+            },
+            // Inspect by position inside `asm arm64.single_number`
+            object! {
+                jsonrpc: "2.0",
+                id: 2,
+                method: "neolang/inspectFunction",
+                params: { textDocument: { uri: uri }, position: { line: 10, character: 8 } },
+            },
+            // Inspect by qualified fnName (simulating edit refresh on the asm specialization)
+            object! {
+                jsonrpc: "2.0",
+                id: 3,
+                method: "neolang/inspectFunction",
+                params: { textDocument: { uri: uri }, fnName: "arm64.single_number" },
+            },
+            // Inspect scalar kernel by bare fnName
+            object! {
+                jsonrpc: "2.0",
+                id: 4,
+                method: "neolang/inspectFunction",
+                params: { textDocument: { uri: uri }, fnName: "single_number" },
+            },
+            // Perf lenses should emit distinct fnNames for kernel vs asm specialization
+            object! {
+                jsonrpc: "2.0",
+                id: 5,
+                method: "neolang/perfMarkers",
+                params: { textDocument: { uri: uri } },
+            },
+            // Edit `asm arm64.single_number` (`loop` -> `if`) and re-inspect by fnName
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didChange",
+                params: {
+                    textDocument: { uri: uri, version: 2 },
+                    contentChanges: [{ text: src_v2.as_str() }],
+                },
+            },
+            object! {
+                jsonrpc: "2.0",
+                id: 6,
+                method: "neolang/inspectFunction",
+                params: { textDocument: { uri: uri }, fnName: "arm64.single_number" },
+            },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        let by_id = |id: i32| -> &JsonValue {
+            responses
+                .iter()
+                .find(|r| r["id"].as_i32() == Some(id))
+                .expect("response")
+        };
+
+        let r2 = &by_id(2)["result"];
+        assert_eq!(r2["name"].as_str(), Some("arm64.single_number"));
+        assert_eq!(r2["target"].as_str(), Some("aarch64 neon"));
+        assert_eq!(r2["vecWidth"].as_u32(), Some(32));
+        assert!(r2["simdInsns"].as_u32().unwrap_or(0) > 0);
+
+        let r3 = &by_id(3)["result"];
+        assert_eq!(r3["name"].as_str(), Some("arm64.single_number"));
+        assert_eq!(r3["insns"].dump(), r2["insns"].dump());
+
+        let r4 = &by_id(4)["result"];
+        assert_eq!(r4["name"].as_str(), Some("single_number"));
+        assert_eq!(r4["target"].as_str(), Some("x86-64 avx2"));
+        assert_ne!(r4["insns"].dump(), r3["insns"].dump());
+
+        let r5 = &by_id(5)["result"];
+        let lens_names: Vec<&str> = r5["lenses"]
+            .members()
+            .filter_map(|l| l["fnName"].as_str())
+            .collect();
+        assert!(lens_names.contains(&"single_number"), "lenses: {lens_names:?}");
+        assert!(lens_names.contains(&"arm64.single_number"), "lenses: {lens_names:?}");
+
+        let r6 = &by_id(6)["result"];
+        assert_eq!(r6["name"].as_str(), Some("arm64.single_number"));
+        assert_ne!(
+            r6["insns"].dump(),
+            r3["insns"].dump(),
+            "editing `asm arm64.single_number` should update its inspected assembly"
+        );
+    }
+
+    #[test]
     fn lsp_codegen_contracts_and_jit_bench() {
         let src = "\
 @requires(no_spills, no_checks)
@@ -9161,5 +9755,190 @@ fn run() -> i64:
             msgs[0].contains("truly_unused"),
             "expected `truly_unused` warning, got: {msgs:?}"
         );
+    }
+
+    #[test]
+    fn lsp_asm_cursor_vec_and_intrinsic_completions_hover_and_signature_help() {
+        let src = "\
+kernel single_number(nums: [u32]) -> u32:
+    mut total: u32 = 0
+    _ = nums.
+    return total
+
+asm arm64.single_number(nums: [u32]) -> u32:
+    mut acc = neon.dup_u32(0)
+    mut cur = nums.cursor()
+    _ = nums.
+    _ = cur.
+    _ = cur.adv
+    _ = acc.
+    _ = neon.
+    _ = neon.xor
+    _ = avx2.
+    loop cur.remaining >= 4:
+        v = neon.ld1_u32(cur, 0)
+        acc = neon.xor_u32(acc, v)
+        acc = acc.xor_u32(v)
+        cur.advance(4)
+    _ = neon.ld1_u32(
+    _ = neon.xor_u32(acc, 
+    _ = acc.xor_u32(
+    _ = cur.advance(
+    return acc.lane_u32(0)
+
+asm avx2.single_number(nums: [u32]) -> u32:
+    _ = avx2.vp
+    _ = sse.px
+    return 0
+";
+        let uri = "file:///tmp/neoc_lsp_test/asm_complete.neo";
+        let responses = run_session(&[
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! {
+                jsonrpc: "2.0",
+                method: "textDocument/didOpen",
+                params: { textDocument: { uri: uri, text: src } },
+            },
+            // id 2: `nums.` in kernel (regular/non-asm) -> line 2, col 13
+            object! { jsonrpc: "2.0", id: 2, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 2, character: 13 } } },
+            // id 3: `nums.` in asm arm64 -> line 8, col 13
+            object! { jsonrpc: "2.0", id: 3, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 8, character: 13 } } },
+            // id 4: `cur.` -> line 9, col 12
+            object! { jsonrpc: "2.0", id: 4, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 9, character: 12 } } },
+            // id 5: `cur.adv` -> line 10, col 15
+            object! { jsonrpc: "2.0", id: 5, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 10, character: 15 } } },
+            // id 6: `acc.` -> line 11, col 12
+            object! { jsonrpc: "2.0", id: 6, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 11, character: 12 } } },
+            // id 7: `neon.` -> line 12, col 13
+            object! { jsonrpc: "2.0", id: 7, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 12, character: 13 } } },
+            // id 8: `neon.xor` -> line 13, col 16
+            object! { jsonrpc: "2.0", id: 8, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 13, character: 16 } } },
+            // id 9: `avx2.` inside asm arm64 -> line 14, col 13 (no avx2 intrinsics on arm64)
+            object! { jsonrpc: "2.0", id: 9, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 14, character: 13 } } },
+            // id 10: hover on `neon.xor_u32` (line 17, col 21)
+            object! { jsonrpc: "2.0", id: 10, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 17, character: 21 } } },
+            // id 11: hover on `neon` namespace (line 17, col 16)
+            object! { jsonrpc: "2.0", id: 11, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 17, character: 16 } } },
+            // id 12: hover on `acc` local (line 17, col 27)
+            object! { jsonrpc: "2.0", id: 12, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 17, character: 27 } } },
+            // id 13: hover on `neon.ld1_u32` (line 16, col 19)
+            object! { jsonrpc: "2.0", id: 13, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 16, character: 19 } } },
+            // id 14: hover on UFCS `acc.xor_u32` (line 18, col 20)
+            object! { jsonrpc: "2.0", id: 14, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 18, character: 20 } } },
+            // id 15: signatureHelp on `neon.ld1_u32(` (line 20, col 21)
+            object! { jsonrpc: "2.0", id: 15, method: "textDocument/signatureHelp", params: { textDocument: { uri: uri }, position: { line: 20, character: 21 } } },
+            // id 16: signatureHelp on `neon.xor_u32(acc, ` (line 21, col 26)
+            object! { jsonrpc: "2.0", id: 16, method: "textDocument/signatureHelp", params: { textDocument: { uri: uri }, position: { line: 21, character: 26 } } },
+            // id 17: signatureHelp on `acc.xor_u32(` (line 22, col 20)
+            object! { jsonrpc: "2.0", id: 17, method: "textDocument/signatureHelp", params: { textDocument: { uri: uri }, position: { line: 22, character: 20 } } },
+            // id 18: signatureHelp on `cur.advance(` (line 23, col 20)
+            object! { jsonrpc: "2.0", id: 18, method: "textDocument/signatureHelp", params: { textDocument: { uri: uri }, position: { line: 23, character: 20 } } },
+            // id 19: `avx2.vp` inside asm avx2 (line 27, col 15)
+            object! { jsonrpc: "2.0", id: 19, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 27, character: 15 } } },
+            // id 20: `sse.px` inside asm avx2 (line 28, col 14)
+            object! { jsonrpc: "2.0", id: 20, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 28, character: 14 } } },
+            object! { jsonrpc: "2.0", method: "exit" },
+        ]);
+
+        let by_id = |id: u32| -> &JsonValue {
+            responses
+                .iter()
+                .find(|r| r["id"].as_u32() == Some(id))
+                .expect("missing response")
+        };
+        let labels = |id: u32| -> Vec<String> {
+            by_id(id)["result"]
+                .members()
+                .filter_map(|m| m["label"].as_str().map(String::from))
+                .collect()
+        };
+
+        assert_eq!(
+            by_id(1)["result"]["capabilities"]["signatureHelpProvider"]["triggerCharacters"][0],
+            "("
+        );
+
+        // `nums.` offers `cursor` only in `asm` functions.
+        assert!(!labels(2).contains(&"cursor".to_string()), "non-asm got: {:?}", labels(2));
+        assert!(labels(3).contains(&"cursor".to_string()), "asm got: {:?}", labels(3));
+
+        // `cur.` offers `remaining` and `advance`, and does NOT offer `debug`.
+        let cur_items = labels(4);
+        assert!(cur_items.contains(&"remaining".to_string()), "cur got: {cur_items:?}");
+        assert!(cur_items.contains(&"advance".to_string()), "cur got: {cur_items:?}");
+        assert!(!cur_items.contains(&"debug".to_string()), "cur should not suggest debug: {cur_items:?}");
+        assert_eq!(labels(5), vec!["advance".to_string()]);
+
+        // `acc.` (u32x4) offers target-valid UFCS NEON methods and NOT `debug`.
+        let acc_items = labels(6);
+        assert!(acc_items.contains(&"xor_u32".to_string()), "acc got: {acc_items:?}");
+        assert!(acc_items.contains(&"add_u32".to_string()), "acc got: {acc_items:?}");
+        assert!(acc_items.contains(&"lane_u32".to_string()), "acc got: {acc_items:?}");
+        assert!(!acc_items.contains(&"debug".to_string()), "acc should not suggest debug: {acc_items:?}");
+
+        // `neon.` offers full NEON catalog with rich markdown docs.
+        let neon_items = labels(7);
+        assert!(neon_items.contains(&"dup_u32".to_string()), "neon got: {neon_items:?}");
+        assert!(neon_items.contains(&"ld1_u32".to_string()), "neon got: {neon_items:?}");
+        assert!(neon_items.contains(&"xor_u32".to_string()), "neon got: {neon_items:?}");
+        assert_eq!(labels(8), vec!["xor_u32".to_string()]);
+        let xor_item = &by_id(8)["result"][0];
+        assert!(
+            xor_item["detail"].as_str().unwrap_or("").contains("u32x4"),
+            "xor detail: {xor_item}"
+        );
+        assert!(
+            xor_item["documentation"]["value"]
+                .as_str()
+                .unwrap_or("")
+                .contains("EOR Vd.16B"),
+            "xor doc: {xor_item}"
+        );
+
+        // `avx2.` inside `asm arm64` does not leak AVX2 intrinsics (only user asm specialization if any).
+        assert!(
+            !labels(9).contains(&"vpxor".to_string()),
+            "avx2 inside arm64 should not suggest vpxor: {:?}",
+            labels(9)
+        );
+
+        // Hover checks
+        let h_xor = by_id(10)["result"]["contents"]["value"].as_str().unwrap_or("");
+        assert!(h_xor.contains("fn neon.xor_u32(a: u32x4, b: u32x4) -> u32x4"), "hover xor: {h_xor}");
+        assert!(h_xor.contains("EOR Vd.16B"), "hover xor insn: {h_xor}");
+
+        let h_ns = by_id(11)["result"]["contents"]["value"].as_str().unwrap_or("");
+        assert!(h_ns.contains("namespace neon") && h_ns.contains("NEON"), "hover ns: {h_ns}");
+
+        let h_acc = by_id(12)["result"]["contents"]["value"].as_str().unwrap_or("");
+        assert!(h_acc.contains("u32x4") && !h_acc.contains("V128("), "hover acc: {h_acc}");
+
+        let h_ld1 = by_id(13)["result"]["contents"]["value"].as_str().unwrap_or("");
+        assert!(h_ld1.contains("fn neon.ld1_u32(cur: Cursor[T], byte_off: i64) -> u32x4"), "hover ld1: {h_ld1}");
+        assert!(h_ld1.contains("16B read"), "hover ld1 mem: {h_ld1}");
+
+        let h_ufcs = by_id(14)["result"]["contents"]["value"].as_str().unwrap_or("");
+        assert!(h_ufcs.contains("fn u32x4.xor_u32(self, b: u32x4) -> u32x4"), "hover ufcs: {h_ufcs}");
+
+        // Signature help checks
+        let sh_ld1 = &by_id(15)["result"];
+        assert_eq!(sh_ld1["activeParameter"].as_u32(), Some(0));
+        assert!(sh_ld1["signatures"][0]["label"].as_str().unwrap_or("").contains("neon.ld1_u32"));
+
+        let sh_xor = &by_id(16)["result"];
+        assert_eq!(sh_xor["activeParameter"].as_u32(), Some(1));
+        assert!(sh_xor["signatures"][0]["label"].as_str().unwrap_or("").contains("neon.xor_u32"));
+
+        let sh_ufcs = &by_id(17)["result"];
+        assert_eq!(sh_ufcs["activeParameter"].as_u32(), Some(0));
+        assert!(sh_ufcs["signatures"][0]["label"].as_str().unwrap_or("").contains("u32x4.xor_u32"));
+
+        let sh_adv = &by_id(18)["result"];
+        assert_eq!(sh_adv["activeParameter"].as_u32(), Some(0));
+        assert!(sh_adv["signatures"][0]["label"].as_str().unwrap_or("").contains("Cursor[u32].advance"));
+
+        // AVX2 & SSE completions inside `asm avx2.*`
+        assert!(labels(19).contains(&"vpxor".to_string()), "avx2.vp got: {:?}", labels(19));
+        assert_eq!(labels(20), vec!["pxor".to_string()]);
     }
 }

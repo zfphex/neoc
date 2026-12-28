@@ -6,8 +6,250 @@
 //! in bounds, respects mutability, and that cursor loops make strict forward progress.
 
 use crate::ast::{AsmTarget, AstArena, BinOp, ExprId, ExprKind, IdRange, StmtId, StmtKind};
-use crate::sema::{ConstVal, FnSig, LocalId, ProgramIndex, ResolvedCall, ResolvedField, TypeKind, TypedBody};
+use crate::ir::{IrType, V128Lane, V256Lane};
+use crate::sema::{
+    ConstVal, FnSig, LocalId, ProgramIndex, ResolvedCall, ResolvedField, TypeId, TypeKind,
+    TypedBody,
+};
 use crate::span::{DiagBag, SymInterner};
+
+/// Operand / return type descriptor shared between `sema` type-checking and LSP docs/completions.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum AsmTy {
+    Void,
+    Bool,
+    U8,
+    U16,
+    U32,
+    I32,
+    U64,
+    I64,
+    F32,
+    Cursor,
+    U8x16,
+    U16x8,
+    U32x4,
+    F32x4,
+    U8x32,
+    U32x8,
+    F32x8,
+    U8x16x4,
+}
+
+impl AsmTy {
+    #[inline]
+    pub const fn to_type_id(self) -> TypeId {
+        match self {
+            Self::Void => TypeId::VOID,
+            Self::Bool => TypeId::BOOL,
+            Self::U8 => TypeId::U8,
+            Self::U16 => TypeId::U16,
+            Self::U32 => TypeId::U32,
+            Self::I32 => TypeId::I32,
+            Self::U64 => TypeId::U64,
+            Self::I64 => TypeId::I64,
+            Self::F32 => TypeId::F32,
+            Self::Cursor | Self::U8x16x4 => TypeId::ERROR,
+            Self::U8x16 => TypeId::ASM_U8X16,
+            Self::U16x8 => TypeId::ASM_U16X8,
+            Self::U32x4 => TypeId::ASM_U32X4,
+            Self::F32x4 => TypeId::ASM_F32X4,
+            Self::U8x32 => TypeId::ASM_U8X32,
+            Self::U32x8 => TypeId::ASM_U32X8,
+            Self::F32x8 => TypeId::ASM_F32X8,
+        }
+    }
+
+    #[inline]
+    pub const fn from_ir_vec(ir: IrType) -> Option<Self> {
+        match ir {
+            IrType::V128(V128Lane::I8x16) => Some(Self::U8x16),
+            IrType::V128(V128Lane::I16x8) => Some(Self::U16x8),
+            IrType::V128(V128Lane::I32x4) => Some(Self::U32x4),
+            IrType::V128(V128Lane::F32x4) => Some(Self::F32x4),
+            IrType::V256(V256Lane::I8x32) => Some(Self::U8x32),
+            IrType::V256(V256Lane::I32x8) => Some(Self::U32x8),
+            IrType::V256(V256Lane::F32x8) => Some(Self::F32x8),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn display_name(self) -> &'static str {
+        match self {
+            Self::Void => "void",
+            Self::Bool => "bool",
+            Self::U8 => "u8",
+            Self::U16 => "u16",
+            Self::U32 => "u32",
+            Self::I32 => "i32",
+            Self::U64 => "u64",
+            Self::I64 => "i64",
+            Self::F32 => "f32",
+            Self::Cursor => "Cursor[T]",
+            Self::U8x16 => "u8x16",
+            Self::U16x8 => "u16x8",
+            Self::U32x4 => "u32x4",
+            Self::F32x4 => "f32x4",
+            Self::U8x32 => "u8x32",
+            Self::U32x8 => "u32x8",
+            Self::F32x8 => "f32x8",
+            Self::U8x16x4 => "(u8x16, u8x16, u8x16, u8x16)",
+        }
+    }
+
+    #[inline]
+    pub const fn is_vec(self) -> bool {
+        matches!(
+            self,
+            Self::U8x16
+                | Self::U16x8
+                | Self::U32x4
+                | Self::F32x4
+                | Self::U8x32
+                | Self::U32x8
+                | Self::F32x8
+        )
+    }
+}
+
+/// Unified metadata for a 1-to-1 structured-assembly intrinsic.
+#[derive(Clone, Copy, Debug)]
+pub struct AsmIntrinsicMeta {
+    pub op: AsmIntrinsic,
+    pub ns: &'static str,
+    pub name: &'static str,
+    pub params: &'static [(&'static str, AsmTy)],
+    pub ret: AsmTy,
+    pub hw_insn: &'static str,
+    pub doc: &'static str,
+}
+
+impl AsmIntrinsicMeta {
+    pub fn isa_label(&self) -> &'static str {
+        match self.ns {
+            "arm64" => "AArch64 Scalar",
+            "neon" => "AArch64 NEON",
+            "x64" => "x86-64 Scalar",
+            "sse" => "x86-64 SSE4.2",
+            "avx2" => "x86-64 AVX2",
+            _ => "Assembly",
+        }
+    }
+
+    pub fn format_params(&self, skip_first: bool) -> String {
+        let slice = if skip_first && !self.params.is_empty() {
+            &self.params[1..]
+        } else {
+            self.params
+        };
+        let mut out = String::new();
+        for (i, &(pname, pty)) in slice.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(pname);
+            out.push_str(": ");
+            out.push_str(pty.display_name());
+        }
+        out
+    }
+
+    pub fn format_detail(&self, skip_first: bool) -> String {
+        let params = self.format_params(skip_first);
+        if self.ret == AsmTy::Void {
+            format!("fn({params})")
+        } else {
+            format!("fn({params}) -> {}", self.ret.display_name())
+        }
+    }
+
+    pub fn format_sig(&self, is_ufcs: bool) -> String {
+        if is_ufcs && let Some(&(_, recv_ty)) = self.params.first() {
+            let params = self.format_params(true);
+            let self_params = if params.is_empty() {
+                "self".to_string()
+            } else {
+                format!("self, {params}")
+            };
+            if self.ret == AsmTy::Void {
+                format!("fn {}.{name}({self_params})", recv_ty.display_name(), name = self.name)
+            } else {
+                format!(
+                    "fn {}.{name}({self_params}) -> {}",
+                    recv_ty.display_name(),
+                    self.ret.display_name(),
+                    name = self.name
+                )
+            }
+        } else {
+            let params = self.format_params(false);
+            if self.ret == AsmTy::Void {
+                format!("fn {}.{}({params})", self.ns, self.name)
+            } else {
+                format!(
+                    "fn {}.{}({params}) -> {}",
+                    self.ns,
+                    self.name,
+                    self.ret.display_name()
+                )
+            }
+        }
+    }
+
+    pub fn format_markdown(&self, is_ufcs: bool) -> String {
+        let mut md = format!(
+            "```neolang\n{}\n```\n{}\n\n`{}`",
+            self.format_sig(is_ufcs),
+            self.doc,
+            self.hw_insn,
+        );
+        if let Some((bytes, is_store)) = self.op.mem_access() {
+            if is_store {
+                md.push_str(&format!(" · {bytes}B write (`mut Cursor`)"));
+            } else {
+                md.push_str(&format!(" · {bytes}B read"));
+            }
+        }
+        md
+    }
+}
+
+/// Returns `(title, description)` for an assembly intrinsic namespace (`arm64`, `neon`, `x64`, `sse`, `avx2`).
+pub const fn asm_namespace_doc(ns: &str) -> Option<(&'static str, &'static str)> {
+    match ns.as_bytes() {
+        b"arm64" => Some((
+            "namespace arm64",
+            "AArch64 scalar hardware intrinsics and `asm arm64.<name>` kernel specializations (available inside `asm arm64.*`).",
+        )),
+        b"neon" => Some((
+            "namespace neon",
+            "AArch64 NEON 128-bit SIMD hardware intrinsics (`u8x16`, `u16x8`, `u32x4`, `f32x4`; available inside `asm arm64.*`).",
+        )),
+        b"x64" => Some((
+            "namespace x64",
+            "x86-64 scalar hardware intrinsics and `asm x64.<name>` kernel specializations (available inside `asm x64.*` and `asm avx2.*`).",
+        )),
+        b"sse" => Some((
+            "namespace sse",
+            "x86-64 SSE4.2 128-bit SIMD hardware intrinsics (`u8x16`, `u32x4`, `f32x4`; available inside `asm x64.*` and `asm avx2.*`).",
+        )),
+        b"avx2" => Some((
+            "namespace avx2",
+            "x86-64 AVX2 256-bit SIMD hardware intrinsics and `asm avx2.<name>` kernel specializations (`u8x32`, `u32x8`, `f32x8`; available inside `asm avx2.*`).",
+        )),
+        _ => None,
+    }
+}
+
+/// Returns the valid ISA intrinsic namespaces for an `asm <target>.<name>` body.
+pub const fn asm_target_namespaces(target: AsmTarget) -> &'static [&'static str] {
+    match target {
+        AsmTarget::Arm64 => &["arm64", "neon"],
+        AsmTarget::X64 => &["x64", "sse"],
+        AsmTarget::Avx2 => &["x64", "sse", "avx2"],
+    }
+}
 
 /// 1-to-1 target-scoped hardware instructions callable inside `asm <target>.<name>`.
 /// Variants MUST remain grouped by target (`Arm64`/`Neon`, `X86`/`Sse`, `Avx2`) because
@@ -149,7 +391,181 @@ pub enum AsmIntrinsic {
     Avx2Vcvttps2dq,
 }
 
+macro_rules! asm_meta {
+    ($op:ident, $ns:literal, $name:literal, $ret:ident, [$(($pn:literal, $pt:ident)),* $(,)?], $hw:literal, $doc:literal) => {
+        AsmIntrinsicMeta {
+            op: AsmIntrinsic::$op,
+            ns: $ns,
+            name: $name,
+            params: &[$(($pn, AsmTy::$pt)),*],
+            ret: AsmTy::$ret,
+            hw_insn: $hw,
+            doc: $doc,
+        }
+    };
+}
+
+/// Complete catalog of all 1-to-1 assembly intrinsics, indexed directly by `AsmIntrinsic as usize`.
+pub const ASM_INTRINSICS: &[AsmIntrinsicMeta] = &[
+    // --- AArch64 Scalar (`arm64.*`) ---
+    asm_meta!(Arm64LdrU8, "arm64", "ldr_u8", U8, [("cur", Cursor), ("byte_off", I64)], "LDRB Wt, [Xn, #imm]", "Load `u8` at `cur + byte_off`."),
+    asm_meta!(Arm64LdrU32, "arm64", "ldr_u32", U32, [("cur", Cursor), ("byte_off", I64)], "LDR Wt, [Xn, #imm]", "Load `u32` at `cur + byte_off`."),
+    asm_meta!(Arm64LdrF32, "arm64", "ldr_f32", F32, [("cur", Cursor), ("byte_off", I64)], "LDR St, [Xn, #imm]", "Load `f32` at `cur + byte_off`."),
+    asm_meta!(Arm64LdrU64, "arm64", "ldr_u64", U64, [("cur", Cursor), ("byte_off", I64)], "LDR Xt, [Xn, #imm]", "Load `u64` at `cur + byte_off`."),
+    asm_meta!(Arm64StrU8, "arm64", "str_u8", Void, [("cur", Cursor), ("byte_off", I64), ("val", U8)], "STRB Wt, [Xn, #imm]", "Store `val` at `cur + byte_off`."),
+    asm_meta!(Arm64StrU32, "arm64", "str_u32", Void, [("cur", Cursor), ("byte_off", I64), ("val", U32)], "STR Wt, [Xn, #imm]", "Store `val` at `cur + byte_off`."),
+    asm_meta!(Arm64StrF32, "arm64", "str_f32", Void, [("cur", Cursor), ("byte_off", I64), ("val", F32)], "STR St, [Xn, #imm]", "Store `val` at `cur + byte_off`."),
+    asm_meta!(Arm64StrU64, "arm64", "str_u64", Void, [("cur", Cursor), ("byte_off", I64), ("val", U64)], "STR Xt, [Xn, #imm]", "Store `val` at `cur + byte_off`."),
+    asm_meta!(Arm64FabsF32, "arm64", "fabs_f32", F32, [("x", F32)], "FABS Sd, Sn", "Absolute value `|x|`."),
+    asm_meta!(Arm64FsqrtF32, "arm64", "fsqrt_f32", F32, [("x", F32)], "FSQRT Sd, Sn", "Square root `sqrt(x)`."),
+    asm_meta!(Arm64FmaddF32, "arm64", "fmadd_f32", F32, [("a", F32), ("b", F32), ("c", F32)], "FMADD Sd, Sn, Sm, Sa", "Fused multiply-add `a * b + c`."),
+    asm_meta!(Arm64FmaxnmF32, "arm64", "fmaxnm_f32", F32, [("a", F32), ("b", F32)], "FMAXNM Sd, Sn, Sm", "IEEE-754 `maxNum(a, b)` (prefers non-NaN)."),
+    asm_meta!(Arm64FminnmF32, "arm64", "fminnm_f32", F32, [("a", F32), ("b", F32)], "FMINNM Sd, Sn, Sm", "IEEE-754 `minNum(a, b)` (prefers non-NaN)."),
+    asm_meta!(Arm64CselU32, "arm64", "csel_u32", U32, [("cond", Bool), ("a", U32), ("b", U32)], "CSEL Wd, Wn, Wm, NE", "Branchless select: `a` if `cond`, else `b`."),
+    asm_meta!(Arm64CselI32, "arm64", "csel_i32", I32, [("cond", Bool), ("a", I32), ("b", I32)], "CSEL Wd, Wn, Wm, NE", "Branchless select: `a` if `cond`, else `b`."),
+    asm_meta!(Arm64CselF32, "arm64", "csel_f32", F32, [("cond", Bool), ("a", F32), ("b", F32)], "FCSEL Sd, Sn, Sm, NE", "Branchless select: `a` if `cond`, else `b`."),
+
+    // --- AArch64 NEON (`neon.*`) ---
+    asm_meta!(NeonLd1U8, "neon", "ld1_u8", U8x16, [("cur", Cursor), ("byte_off", I64)], "LDR Qt, [Xn, #imm]", "Unaligned load of `u8x16` at `cur + byte_off`."),
+    asm_meta!(NeonLd1U32, "neon", "ld1_u32", U32x4, [("cur", Cursor), ("byte_off", I64)], "LDR Qt, [Xn, #imm]", "Unaligned load of `u32x4` at `cur + byte_off`."),
+    asm_meta!(NeonLd1F32, "neon", "ld1_f32", F32x4, [("cur", Cursor), ("byte_off", I64)], "LDR Qt, [Xn, #imm]", "Unaligned load of `f32x4` at `cur + byte_off`."),
+    asm_meta!(NeonSt1U8, "neon", "st1_u8", Void, [("cur", Cursor), ("byte_off", I64), ("val", U8x16)], "STR Qt, [Xn, #imm]", "Unaligned store of `val` at `cur + byte_off`."),
+    asm_meta!(NeonSt1U32, "neon", "st1_u32", Void, [("cur", Cursor), ("byte_off", I64), ("val", U32x4)], "STR Qt, [Xn, #imm]", "Unaligned store of `val` at `cur + byte_off`."),
+    asm_meta!(NeonSt1F32, "neon", "st1_f32", Void, [("cur", Cursor), ("byte_off", I64), ("val", F32x4)], "STR Qt, [Xn, #imm]", "Unaligned store of `val` at `cur + byte_off`."),
+    asm_meta!(NeonStnpU32, "neon", "stnp_u32", Void, [("cur", Cursor), ("byte_off", I64), ("v0", U32x4), ("v1", U32x4)], "STNP Qt1, Qt2, [Xn, #imm]", "Non-temporal streaming store pair `(v0, v1)` at `cur + byte_off`."),
+    asm_meta!(NeonLd4U8, "neon", "ld4_u8", U8x16x4, [("cur", Cursor), ("byte_off", I64)], "LD4 {Vt.16B-Vt3.16B}, [Xn]", "Load and de-interleave 4×`u8x16` channels (e.g. 16 RGBA pixels) at `cur + byte_off`."),
+    asm_meta!(NeonSt4U8, "neon", "st4_u8", Void, [("cur", Cursor), ("byte_off", I64), ("v0", U8x16), ("v1", U8x16), ("v2", U8x16), ("v3", U8x16)], "ST4 {Vt.16B-Vt3.16B}, [Xn]", "Interleave 4×`u8x16` channels and store at `cur + byte_off`."),
+    asm_meta!(NeonDupU8, "neon", "dup_u8", U8x16, [("val", U8)], "DUP Vd.16B, Wn", "Broadcast `val` to all 16 lanes."),
+    asm_meta!(NeonDupU16, "neon", "dup_u16", U16x8, [("val", U16)], "DUP Vd.8H, Wn", "Broadcast `val` to all 8 lanes."),
+    asm_meta!(NeonDupU32, "neon", "dup_u32", U32x4, [("val", U32)], "DUP Vd.4S, Wn", "Broadcast `val` to all 4 lanes."),
+    asm_meta!(NeonDupF32, "neon", "dup_f32", F32x4, [("val", F32)], "DUP Vd.4S, Vn.S[0]", "Broadcast `val` to all 4 lanes."),
+    asm_meta!(NeonConstF32x4, "neon", "const_f32x4", F32x4, [("v0", F32), ("v1", F32), ("v2", F32), ("v3", F32)], "LDR Qd, [sp]", "Build `f32x4` from lanes `[v0, v1, v2, v3]`."),
+    asm_meta!(NeonLaneF32, "neon", "lane_f32", F32, [("vec", F32x4), ("lane", I64)], "DUP Sd, Vn.S[lane]", "Extract lane `lane` (`0..=3`)."),
+    asm_meta!(NeonLaneU32, "neon", "lane_u32", U32, [("vec", U32x4), ("lane", I64)], "UMOV Wd, Vn.S[lane]", "Extract lane `lane` (`0..=3`)."),
+    asm_meta!(NeonAddU32, "neon", "add_u32", U32x4, [("a", U32x4), ("b", U32x4)], "ADD Vd.4S, Vn.4S, Vm.4S", "Lane-wise wrapping `a + b`."),
+    asm_meta!(NeonSubU32, "neon", "sub_u32", U32x4, [("a", U32x4), ("b", U32x4)], "SUB Vd.4S, Vn.4S, Vm.4S", "Lane-wise wrapping `a - b`."),
+    asm_meta!(NeonMulU32, "neon", "mul_u32", U32x4, [("a", U32x4), ("b", U32x4)], "MUL Vd.4S, Vn.4S, Vm.4S", "Lane-wise wrapping `a * b`."),
+    asm_meta!(NeonAndU32, "neon", "and_u32", U32x4, [("a", U32x4), ("b", U32x4)], "AND Vd.16B, Vn.16B, Vm.16B", "Bitwise AND `a & b`."),
+    asm_meta!(NeonOrU32, "neon", "or_u32", U32x4, [("a", U32x4), ("b", U32x4)], "ORR Vd.16B, Vn.16B, Vm.16B", "Bitwise OR `a | b`."),
+    asm_meta!(NeonXorU32, "neon", "xor_u32", U32x4, [("a", U32x4), ("b", U32x4)], "EOR Vd.16B, Vn.16B, Vm.16B", "Bitwise XOR `a ^ b`."),
+    asm_meta!(NeonShrU32Imm, "neon", "shr_u32", U32x4, [("a", U32x4), ("shift", I64)], "USHR Vd.4S, Vn.4S, #imm", "Lane-wise logical right shift by `shift` (`0..=31`)."),
+    asm_meta!(NeonShlU32Imm, "neon", "shl_u32", U32x4, [("a", U32x4), ("shift", I64)], "SHL Vd.4S, Vn.4S, #imm", "Lane-wise left shift by `shift` (`0..=31`)."),
+    asm_meta!(NeonCmeqU8, "neon", "cmeq_u8", U8x16, [("a", U8x16), ("b", U8x16)], "CMEQ Vd.16B, Vn.16B, Vm.16B", "Byte equality mask (`0xFF` if equal, else `0x00`)."),
+    asm_meta!(NeonTblU8, "neon", "tbl_u8", U8x16, [("table", U8x16), ("idx", U8x16)], "TBL Vd.16B, {Vn.16B}, Vm.16B", "Byte LUT: `table[idx[i]]` (`0` if `idx[i] >= 16`)."),
+    asm_meta!(NeonUmlalLoU8, "neon", "umlal_lo_u8", U16x8, [("acc", U16x8), ("a", U8x16), ("b", U8x16)], "UMLAL Vd.8H, Vn.8B, Vm.8B", "Widening multiply-add on lower 8 bytes: `acc + a[0..8] * b[0..8]`."),
+    asm_meta!(NeonUmlalHiU8, "neon", "umlal_hi_u8", U16x8, [("acc", U16x8), ("a", U8x16), ("b", U8x16)], "UMLAL2 Vd.8H, Vn.16B, Vm.16B", "Widening multiply-add on upper 8 bytes: `acc + a[8..16] * b[8..16]`."),
+    asm_meta!(NeonShrnLoU16, "neon", "shrn_lo_u16", U8x16, [("src", U16x8), ("shift", I64)], "SHRN Vd.8B, Vn.8H, #imm", "Shift `u16x8` right by `shift` (`1..=8`) and narrow into lower 8 bytes."),
+    asm_meta!(NeonShrnHiU16, "neon", "shrn_hi_u16", U8x16, [("lo", U8x16), ("src", U16x8), ("shift", I64)], "SHRN2 Vd.16B, Vn.8H, #imm", "Shift `u16x8` right by `shift` (`1..=8`) and narrow into upper 8 bytes of `lo`."),
+    asm_meta!(NeonFaddF32, "neon", "fadd_f32", F32x4, [("a", F32x4), ("b", F32x4)], "FADD Vd.4S, Vn.4S, Vm.4S", "Lane-wise `a + b`."),
+    asm_meta!(NeonFsubF32, "neon", "fsub_f32", F32x4, [("a", F32x4), ("b", F32x4)], "FSUB Vd.4S, Vn.4S, Vm.4S", "Lane-wise `a - b`."),
+    asm_meta!(NeonFmulF32, "neon", "fmul_f32", F32x4, [("a", F32x4), ("b", F32x4)], "FMUL Vd.4S, Vn.4S, Vm.4S", "Lane-wise `a * b`."),
+    asm_meta!(NeonFdivF32, "neon", "fdiv_f32", F32x4, [("a", F32x4), ("b", F32x4)], "FDIV Vd.4S, Vn.4S, Vm.4S", "Lane-wise `a / b`."),
+    asm_meta!(NeonFabsF32, "neon", "fabs_f32", F32x4, [("a", F32x4)], "FABS Vd.4S, Vn.4S", "Lane-wise `|a|`."),
+    asm_meta!(NeonFsqrtF32, "neon", "fsqrt_f32", F32x4, [("a", F32x4)], "FSQRT Vd.4S, Vn.4S", "Lane-wise `sqrt(a)`."),
+    asm_meta!(NeonFmaxnmF32, "neon", "fmaxnm_f32", F32x4, [("a", F32x4), ("b", F32x4)], "FMAXNM Vd.4S, Vn.4S, Vm.4S", "Lane-wise IEEE-754 `maxNum(a, b)`."),
+    asm_meta!(NeonFminnmF32, "neon", "fminnm_f32", F32x4, [("a", F32x4), ("b", F32x4)], "FMINNM Vd.4S, Vn.4S, Vm.4S", "Lane-wise IEEE-754 `minNum(a, b)`."),
+    asm_meta!(NeonFmlaF32, "neon", "fmla_f32", F32x4, [("acc", F32x4), ("a", F32x4), ("b", F32x4)], "FMLA Vd.4S, Vn.4S, Vm.4S", "Lane-wise fused multiply-add `acc + a * b`."),
+    asm_meta!(NeonFcvtzsI32, "neon", "fcvtzs_i32", U32x4, [("a", F32x4)], "FCVTZS Vd.4S, Vn.4S", "Truncate `f32x4` to signed 32-bit ints."),
+    asm_meta!(NeonFcvtzuU32, "neon", "fcvtzu_u32", U32x4, [("a", F32x4)], "FCVTZU Vd.4S, Vn.4S", "Truncate `f32x4` to unsigned 32-bit ints."),
+    asm_meta!(NeonScvtfF32, "neon", "scvtf_f32", F32x4, [("a", U32x4)], "SCVTF Vd.4S, Vn.4S", "Convert signed 32-bit ints to `f32x4`."),
+
+    // --- x86-64 Scalar (`x64.*`) ---
+    asm_meta!(X86LdrU8, "x64", "ldr_u8", U8, [("cur", Cursor), ("byte_off", I64)], "MOVZX r32, byte [r64 + disp]", "Load `u8` at `cur + byte_off`."),
+    asm_meta!(X86LdrU32, "x64", "ldr_u32", U32, [("cur", Cursor), ("byte_off", I64)], "MOV r32, dword [r64 + disp]", "Load `u32` at `cur + byte_off`."),
+    asm_meta!(X86LdrF32, "x64", "ldr_f32", F32, [("cur", Cursor), ("byte_off", I64)], "MOVSS xmm, dword [r64 + disp]", "Load `f32` at `cur + byte_off`."),
+    asm_meta!(X86LdrU64, "x64", "ldr_u64", U64, [("cur", Cursor), ("byte_off", I64)], "MOV r64, qword [r64 + disp]", "Load `u64` at `cur + byte_off`."),
+    asm_meta!(X86StrU8, "x64", "str_u8", Void, [("cur", Cursor), ("byte_off", I64), ("val", U8)], "MOV byte [r64 + disp], r8", "Store `val` at `cur + byte_off`."),
+    asm_meta!(X86StrU32, "x64", "str_u32", Void, [("cur", Cursor), ("byte_off", I64), ("val", U32)], "MOV dword [r64 + disp], r32", "Store `val` at `cur + byte_off`."),
+    asm_meta!(X86StrF32, "x64", "str_f32", Void, [("cur", Cursor), ("byte_off", I64), ("val", F32)], "MOVSS dword [r64 + disp], xmm", "Store `val` at `cur + byte_off`."),
+    asm_meta!(X86StrU64, "x64", "str_u64", Void, [("cur", Cursor), ("byte_off", I64), ("val", U64)], "MOV qword [r64 + disp], r64", "Store `val` at `cur + byte_off`."),
+    asm_meta!(X86Sfence, "x64", "sfence", Void, [], "SFENCE", "Store fence ordering prior non-temporal stores (`movntdq` / `vmovntdq`)."),
+
+    // --- x86-64 SSE4.2 (`sse.*`) ---
+    asm_meta!(SseMovdquLoadU8, "sse", "movdqu_load_u8", U8x16, [("cur", Cursor), ("byte_off", I64)], "MOVDQU xmm, [r64 + disp]", "Unaligned load of `u8x16` at `cur + byte_off`."),
+    asm_meta!(SseMovdquLoadU32, "sse", "movdqu_load_u32", U32x4, [("cur", Cursor), ("byte_off", I64)], "MOVDQU xmm, [r64 + disp]", "Unaligned load of `u32x4` at `cur + byte_off`."),
+    asm_meta!(SseMovdquLoadF32, "sse", "movdqu_load_f32", F32x4, [("cur", Cursor), ("byte_off", I64)], "MOVUPS xmm, [r64 + disp]", "Unaligned load of `f32x4` at `cur + byte_off`."),
+    asm_meta!(SseMovdquStoreU8, "sse", "movdqu_store_u8", Void, [("cur", Cursor), ("byte_off", I64), ("val", U8x16)], "MOVDQU [r64 + disp], xmm", "Unaligned store of `val` at `cur + byte_off`."),
+    asm_meta!(SseMovdquStoreU32, "sse", "movdqu_store_u32", Void, [("cur", Cursor), ("byte_off", I64), ("val", U32x4)], "MOVDQU [r64 + disp], xmm", "Unaligned store of `val` at `cur + byte_off`."),
+    asm_meta!(SseMovdquStoreF32, "sse", "movdqu_store_f32", Void, [("cur", Cursor), ("byte_off", I64), ("val", F32x4)], "MOVUPS [r64 + disp], xmm", "Unaligned store of `val` at `cur + byte_off`."),
+    asm_meta!(SseMovntdqStoreU32, "sse", "movntdq_store_u32", Void, [("cur", Cursor), ("byte_off", I64), ("val", U32x4)], "MOVNTDQ [r64 + disp], xmm", "Non-temporal streaming store (follow with `x64.sfence()`)."),
+    asm_meta!(SseSet1U8, "sse", "set1_u8", U8x16, [("val", U8)], "MOVD + PSHUFB", "Broadcast `val` to all 16 lanes."),
+    asm_meta!(SseSet1U32, "sse", "set1_u32", U32x4, [("val", U32)], "MOVD + PSHUFD", "Broadcast `val` to all 4 lanes."),
+    asm_meta!(SseSet1F32, "sse", "set1_f32", F32x4, [("val", F32)], "SHUFPS xmm, xmm, 0", "Broadcast `val` to all 4 lanes."),
+    asm_meta!(SsePaddd, "sse", "paddd", U32x4, [("a", U32x4), ("b", U32x4)], "PADDD xmm, xmm", "Lane-wise wrapping `a + b`."),
+    asm_meta!(SsePsubd, "sse", "psubd", U32x4, [("a", U32x4), ("b", U32x4)], "PSUBD xmm, xmm", "Lane-wise wrapping `a - b`."),
+    asm_meta!(SsePmulld, "sse", "pmulld", U32x4, [("a", U32x4), ("b", U32x4)], "PMULLD xmm, xmm", "Lane-wise wrapping `a * b`."),
+    asm_meta!(SsePand, "sse", "pand", U32x4, [("a", U32x4), ("b", U32x4)], "PAND xmm, xmm", "Bitwise AND `a & b`."),
+    asm_meta!(SsePor, "sse", "por", U32x4, [("a", U32x4), ("b", U32x4)], "POR xmm, xmm", "Bitwise OR `a | b`."),
+    asm_meta!(SsePxor, "sse", "pxor", U32x4, [("a", U32x4), ("b", U32x4)], "PXOR xmm, xmm", "Bitwise XOR `a ^ b`."),
+    asm_meta!(SsePsrldImm, "sse", "psrld_imm", U32x4, [("a", U32x4), ("shift", I64)], "PSRLD xmm, imm8", "Lane-wise logical right shift by `shift` (`0..=31`)."),
+    asm_meta!(SsePslldImm, "sse", "pslld_imm", U32x4, [("a", U32x4), ("shift", I64)], "PSLLD xmm, imm8", "Lane-wise left shift by `shift` (`0..=31`)."),
+    asm_meta!(SsePcmpeqb, "sse", "pcmpeqb", U8x16, [("a", U8x16), ("b", U8x16)], "PCMPEQB xmm, xmm", "Byte equality mask (`0xFF` if equal, else `0x00`)."),
+    asm_meta!(SsePmovmskb, "sse", "pmovmskb", U32, [("a", U8x16)], "PMOVMSKB r32, xmm", "Pack high bit of each byte into a 16-bit bitmask."),
+    asm_meta!(SsePshufb, "sse", "pshufb", U8x16, [("table", U8x16), ("idx", U8x16)], "PSHUFB xmm, xmm", "Byte LUT: `table[idx[i] & 0xF]` (`0` if `idx[i] & 0x80 != 0`)."),
+    asm_meta!(SseAddps, "sse", "addps", F32x4, [("a", F32x4), ("b", F32x4)], "ADDPS xmm, xmm", "Lane-wise `a + b`."),
+    asm_meta!(SseSubps, "sse", "subps", F32x4, [("a", F32x4), ("b", F32x4)], "SUBPS xmm, xmm", "Lane-wise `a - b`."),
+    asm_meta!(SseMulps, "sse", "mulps", F32x4, [("a", F32x4), ("b", F32x4)], "MULPS xmm, xmm", "Lane-wise `a * b`."),
+    asm_meta!(SseMinps, "sse", "minps", F32x4, [("a", F32x4), ("b", F32x4)], "MINPS xmm, xmm", "Lane-wise `min(a, b)`."),
+    asm_meta!(SseMaxps, "sse", "maxps", F32x4, [("a", F32x4), ("b", F32x4)], "MAXPS xmm, xmm", "Lane-wise `max(a, b)`."),
+    asm_meta!(SseSqrtps, "sse", "sqrtps", F32x4, [("a", F32x4)], "SQRTPS xmm, xmm", "Lane-wise `sqrt(a)`."),
+    asm_meta!(SseCvttps2dq, "sse", "cvttps2dq", U32x4, [("a", F32x4)], "CVTTPS2DQ xmm, xmm", "Truncate `f32x4` to signed 32-bit ints."),
+
+    // --- x86-64 AVX2 (`avx2.*`) ---
+    asm_meta!(Avx2VmovdquLoadU8, "avx2", "vmovdqu_load_u8", U8x32, [("cur", Cursor), ("byte_off", I64)], "VMOVDQU ymm, [r64 + disp]", "Unaligned load of `u8x32` at `cur + byte_off`."),
+    asm_meta!(Avx2VmovdquLoadU32, "avx2", "vmovdqu_load_u32", U32x8, [("cur", Cursor), ("byte_off", I64)], "VMOVDQU ymm, [r64 + disp]", "Unaligned load of `u32x8` at `cur + byte_off`."),
+    asm_meta!(Avx2VmovdquLoadF32, "avx2", "vmovdqu_load_f32", F32x8, [("cur", Cursor), ("byte_off", I64)], "VMOVUPS ymm, [r64 + disp]", "Unaligned load of `f32x8` at `cur + byte_off`."),
+    asm_meta!(Avx2VmovdquStoreU8, "avx2", "vmovdqu_store_u8", Void, [("cur", Cursor), ("byte_off", I64), ("val", U8x32)], "VMOVDQU [r64 + disp], ymm", "Unaligned store of `val` at `cur + byte_off`."),
+    asm_meta!(Avx2VmovdquStoreU32, "avx2", "vmovdqu_store_u32", Void, [("cur", Cursor), ("byte_off", I64), ("val", U32x8)], "VMOVDQU [r64 + disp], ymm", "Unaligned store of `val` at `cur + byte_off`."),
+    asm_meta!(Avx2VmovdquStoreF32, "avx2", "vmovdqu_store_f32", Void, [("cur", Cursor), ("byte_off", I64), ("val", F32x8)], "VMOVUPS [r64 + disp], ymm", "Unaligned store of `val` at `cur + byte_off`."),
+    asm_meta!(Avx2VmovntdqStoreU32, "avx2", "vmovntdq_store_u32", Void, [("cur", Cursor), ("byte_off", I64), ("val", U32x8)], "VMOVNTDQ [r64 + disp], ymm", "Non-temporal streaming store (follow with `x64.sfence()`)."),
+    asm_meta!(Avx2Vpbroadcastb, "avx2", "vpbroadcastb", U8x32, [("val", U8)], "VPBROADCASTB ymm, xmm", "Broadcast `val` to all 32 lanes."),
+    asm_meta!(Avx2Vpbroadcastd, "avx2", "vpbroadcastd", U32x8, [("val", U32)], "VPBROADCASTD ymm, xmm", "Broadcast `val` to all 8 lanes."),
+    asm_meta!(Avx2Vbroadcastss, "avx2", "vbroadcastss", F32x8, [("val", F32)], "VBROADCASTSS ymm, xmm", "Broadcast `val` to all 8 lanes."),
+    asm_meta!(Avx2Vpaddd, "avx2", "vpaddd", U32x8, [("a", U32x8), ("b", U32x8)], "VPADDD ymm, ymm, ymm", "Lane-wise wrapping `a + b`."),
+    asm_meta!(Avx2Vpsubd, "avx2", "vpsubd", U32x8, [("a", U32x8), ("b", U32x8)], "VPSUBD ymm, ymm, ymm", "Lane-wise wrapping `a - b`."),
+    asm_meta!(Avx2Vpmulld, "avx2", "vpmulld", U32x8, [("a", U32x8), ("b", U32x8)], "VPMULLD ymm, ymm, ymm", "Lane-wise wrapping `a * b`."),
+    asm_meta!(Avx2Vpand, "avx2", "vpand", U32x8, [("a", U32x8), ("b", U32x8)], "VPAND ymm, ymm, ymm", "Bitwise AND `a & b`."),
+    asm_meta!(Avx2Vpor, "avx2", "vpor", U32x8, [("a", U32x8), ("b", U32x8)], "VPOR ymm, ymm, ymm", "Bitwise OR `a | b`."),
+    asm_meta!(Avx2Vpxor, "avx2", "vpxor", U32x8, [("a", U32x8), ("b", U32x8)], "VPXOR ymm, ymm, ymm", "Bitwise XOR `a ^ b`."),
+    asm_meta!(Avx2VpsrldImm, "avx2", "vpsrld_imm", U32x8, [("a", U32x8), ("shift", I64)], "VPSRLD ymm, ymm, imm8", "Lane-wise logical right shift by `shift` (`0..=31`)."),
+    asm_meta!(Avx2VpslldImm, "avx2", "vpslld_imm", U32x8, [("a", U32x8), ("shift", I64)], "VPSLLD ymm, ymm, imm8", "Lane-wise left shift by `shift` (`0..=31`)."),
+    asm_meta!(Avx2Vpcmpeqb, "avx2", "vpcmpeqb", U8x32, [("a", U8x32), ("b", U8x32)], "VPCMPEQB ymm, ymm, ymm", "Byte equality mask (`0xFF` if equal, else `0x00`)."),
+    asm_meta!(Avx2Vpmovmskb, "avx2", "vpmovmskb", U32, [("a", U8x32)], "VPMOVMSKB r32, ymm", "Pack high bit of each byte into a 32-bit bitmask."),
+    asm_meta!(Avx2Vaddps, "avx2", "vaddps", F32x8, [("a", F32x8), ("b", F32x8)], "VADDPS ymm, ymm, ymm", "Lane-wise `a + b`."),
+    asm_meta!(Avx2Vsubps, "avx2", "vsubps", F32x8, [("a", F32x8), ("b", F32x8)], "VSUBPS ymm, ymm, ymm", "Lane-wise `a - b`."),
+    asm_meta!(Avx2Vmulps, "avx2", "vmulps", F32x8, [("a", F32x8), ("b", F32x8)], "VMULPS ymm, ymm, ymm", "Lane-wise `a * b`."),
+    asm_meta!(Avx2Vminps, "avx2", "vminps", F32x8, [("a", F32x8), ("b", F32x8)], "VMINPS ymm, ymm, ymm", "Lane-wise `min(a, b)`."),
+    asm_meta!(Avx2Vmaxps, "avx2", "vmaxps", F32x8, [("a", F32x8), ("b", F32x8)], "VMAXPS ymm, ymm, ymm", "Lane-wise `max(a, b)`."),
+    asm_meta!(Avx2Vsqrtps, "avx2", "vsqrtps", F32x8, [("a", F32x8)], "VSQRTPS ymm, ymm", "Lane-wise `sqrt(a)`."),
+    asm_meta!(Avx2Vfmadd231ps, "avx2", "vfmadd231ps", F32x8, [("acc", F32x8), ("a", F32x8), ("b", F32x8)], "VFMADD231PS ymm, ymm, ymm", "Lane-wise fused multiply-add `acc + a * b`."),
+    asm_meta!(Avx2Vcvttps2dq, "avx2", "vcvttps2dq", U32x8, [("a", F32x8)], "VCVTTPS2DQ ymm, ymm", "Truncate `f32x8` to signed 32-bit ints."),
+];
+
 impl AsmIntrinsic {
+    #[inline]
+    pub const fn meta(self) -> &'static AsmIntrinsicMeta {
+        &ASM_INTRINSICS[self as usize]
+    }
+
+    pub fn for_namespace(ns: &'static str) -> impl Iterator<Item = &'static AsmIntrinsicMeta> {
+        ASM_INTRINSICS.iter().filter(move |m| m.ns == ns)
+    }
+
+    pub fn ufcs_for_vec(
+        target: AsmTarget,
+        recv_ty: AsmTy,
+    ) -> impl Iterator<Item = &'static AsmIntrinsicMeta> {
+        ASM_INTRINSICS.iter().filter(move |m| {
+            m.op.is_allowed_on(target)
+                && m.params.first().is_some_and(|&(_, pt)| pt == recv_ty)
+        })
+    }
+
+    pub fn find_ufcs_for_vec(target: AsmTarget, recv_ty: AsmTy, name: &str) -> Option<Self> {
+        Self::ufcs_for_vec(target, recv_ty)
+            .find(|m| m.name == name)
+            .map(|m| m.op)
+    }
     pub fn from_ns_name(ns: &str, name: &str) -> Option<Self> {
         match (ns, name) {
             // arm64.*
@@ -727,7 +1143,10 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                             }
                         }
                     }
-                    ResolvedCall::AsmIntrinsic(op) => {
+                    ResolvedCall::AsmIntrinsic { op, recv } => {
+                        if let Some(r) = recv {
+                            self.verify_expr(r, env);
+                        }
                         if let Some((access_bytes, is_store)) = op.mem_access() {
                             if arg_list.len() < 2 {
                                 return;
@@ -878,6 +1297,65 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
             | ExprKind::Byte(_)
             | ExprKind::Str(_)
             | ExprKind::Ident(_) => {}
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn asm_intrinsic_catalog_is_consistent() {
+        assert_eq!(
+            ASM_INTRINSICS.len(),
+            (AsmIntrinsic::Avx2Vcvttps2dq as usize) + 1
+        );
+        for (idx, meta) in ASM_INTRINSICS.iter().enumerate() {
+            assert_eq!(
+                meta.op as usize, idx,
+                "ASM_INTRINSICS[{idx}] variant {:?} out of discriminant order",
+                meta.op
+            );
+            assert_eq!(
+                AsmIntrinsic::from_ns_name(meta.ns, meta.name),
+                Some(meta.op),
+                "from_ns_name({:?}, {:?}) mismatch",
+                meta.ns,
+                meta.name
+            );
+            assert!(!meta.hw_insn.is_empty());
+            assert!(!meta.doc.is_empty());
+        }
+    }
+
+    #[test]
+    fn asm_intrinsic_ufcs_lookup_is_unambiguous() {
+        for target in [AsmTarget::Arm64, AsmTarget::X64, AsmTarget::Avx2] {
+            for vec_ty in [
+                AsmTy::U8x16,
+                AsmTy::U16x8,
+                AsmTy::U32x4,
+                AsmTy::F32x4,
+                AsmTy::U8x32,
+                AsmTy::U32x8,
+                AsmTy::F32x8,
+            ] {
+                let mut seen = std::collections::HashSet::new();
+                for m in AsmIntrinsic::ufcs_for_vec(target, vec_ty) {
+                    assert!(
+                        seen.insert(m.name),
+                        "duplicate UFCS intrinsic `{}` for target {:?} and {:?}",
+                        m.name,
+                        target,
+                        vec_ty
+                    );
+                    assert_eq!(
+                        AsmIntrinsic::find_ufcs_for_vec(target, vec_ty, m.name),
+                        Some(m.op)
+                    );
+                }
+            }
         }
     }
 }

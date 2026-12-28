@@ -3151,12 +3151,18 @@ fn assign_op_str(op: AssignOp) -> &'static str {
         AssignOp::SubAssign => "-=",
         AssignOp::MulAssign => "*=",
         AssignOp::DivAssign => "/=",
+        AssignOp::RemAssign => "%=",
         AssignOp::WrappingAddAssign => "+=%",
         AssignOp::WrappingSubAssign => "-=%",
         AssignOp::WrappingMulAssign => "*=%",
         AssignOp::SaturatingAddAssign => "+=|",
         AssignOp::SaturatingSubAssign => "-=|",
         AssignOp::SaturatingMulAssign => "*=|",
+        AssignOp::BitAndAssign => "&=",
+        AssignOp::BitOrAssign => "|=",
+        AssignOp::BitXorAssign => "^=",
+        AssignOp::ShlAssign => "<<=",
+        AssignOp::ShrAssign => ">>=",
     }
 }
 

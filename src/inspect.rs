@@ -1176,6 +1176,52 @@ fn emit_fn_code(
     res.is_ok()
 }
 
+/// Qualifies `asm <target>.<name>` and `Owner.method` function names so
+/// `kernel foo` and `asm arm64.foo` (or same-named methods on different types)
+/// never collide in LSP assembly inspection or CodeLens lookups.
+pub fn qualified_fn_name(index: &ProgramIndex, sig: &FnSig) -> String {
+    let base = index.interner.resolve(sig.name);
+    if let crate::ast::FnKind::Asm(target) = sig.kind {
+        format!("{}.{}", target.as_str(), base)
+    } else if let Some(owner) = sig.owner_type {
+        if let Some(meta) = index.types.get(owner.0 as usize) {
+            let owner_name = index.interner.resolve(meta.name);
+            if !owner_name.is_empty() {
+                return format!("{owner_name}.{base}");
+            }
+        }
+        base.to_string()
+    } else {
+        base.to_string()
+    }
+}
+
+/// For `asm <target>.<name>` functions, compiles/inspects using the function's
+/// declared ISA target instead of the editor's active generic inspect target.
+pub fn inspect_opts_for_kind(
+    mut opts: CompileOptions,
+    kind: crate::ast::FnKind,
+) -> CompileOptions {
+    match kind {
+        crate::ast::FnKind::Normal | crate::ast::FnKind::Kernel => opts,
+        crate::ast::FnKind::Asm(crate::ast::AsmTarget::Arm64) => {
+            opts.target = TargetArch::AArch64;
+            opts.target_simd_bytes = 16;
+            opts
+        }
+        crate::ast::FnKind::Asm(crate::ast::AsmTarget::X64) => {
+            opts.target = TargetArch::X86_64;
+            opts.target_simd_bytes = 16;
+            opts
+        }
+        crate::ast::FnKind::Asm(crate::ast::AsmTarget::Avx2) => {
+            opts.target = TargetArch::X86_64;
+            opts.target_simd_bytes = 32;
+            opts
+        }
+    }
+}
+
 pub fn inspect_typed_fn<I: SymInterner>(
     combined_src: &str,
     index: &ProgramIndex,
@@ -1193,6 +1239,7 @@ pub fn inspect_typed_fn<I: SymInterner>(
         return None;
     }
 
+    let opts = inspect_opts_for_kind(opts, sig.kind);
     let target = lower_and_alloc_typed_fn(
         combined_src,
         index,
@@ -1211,7 +1258,7 @@ pub fn inspect_typed_fn<I: SymInterner>(
         return None;
     }
 
-    let fname = index.interner.resolve(sig.name).to_string();
+    let fname = qualified_fn_name(index, sig);
     let mut rep = build_fn_report(
         fname,
         fid.0,
@@ -1252,6 +1299,7 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
         return;
     }
 
+    let opts = inspect_opts_for_kind(opts, sig.kind);
     let target = lower_and_alloc_typed_fn(
         combined_src,
         index,

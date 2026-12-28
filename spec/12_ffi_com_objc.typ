@@ -62,6 +62,8 @@ UnsafeStmt :
     compile-time error both inside and outside `unsafe:`; nullable pointers MUST use
     `Option[Ptr[T]]` with `None`.
   - Non-null pointer fields and `Box[T]` fields cannot be zero-initialized via `..default`.
+  - Inside `unsafe:`, `CStr` provides `c.len() -> u64` (NUL-terminated byte length) and
+    `c.as_str() -> str` (borrowed UTF-8 byte slice covering `c[0..c.len()]`).
   - Non-zero integer-to-pointer casts (such as Win32 pseudo-handles `(-4 as i64) as Ptr[void]`
     or `(32512 as u64) as Ptr[u16]`) remain permitted inside `unsafe:`.
 ]

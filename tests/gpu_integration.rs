@@ -902,3 +902,60 @@ fn main() -> i32:
     let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
     assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 0);
 }
+
+#[test]
+fn test_gpu_bitwise_and_rem_compound_assigns() {
+    let src = r#"
+use gpu
+
+@repr(c)
+struct BitRoot:
+    out: GpuRw[u32]
+
+@gpu(compute, 1, 1, 1)
+fn bitwise_compound_kernel(r: Gpu[BitRoot]):
+    mut x: u32 = 0xF0
+    x |= 0x0F
+    x &= 0x5A
+    x ^= 0xFF
+    x <<= 2
+    x >>= 1
+    x %= 100
+    r.out[0] = x
+
+fn main() -> i32:
+    mut g = gpu_create()
+    if g.handle is None:
+        return 0
+    cs = g.shader(bitwise_compound_kernel)
+    buf = GpuBuffer[u32](g, 1)
+    root = BitRoot(buf.ptr_rw())
+    with g.submit_scope():
+        g.dispatch(cs, as_bytes(root), 1, 1, 1)
+    wait_last(g)
+    res = buf.read()
+    buf.free(g)
+    gpu_destroy(g)
+    return res[0] as i32
+"#;
+    let tmp = std::env::temp_dir().join("neoc_gpu_bitwise_compound.neo");
+    std::fs::write(&tmp, src).unwrap();
+    let opts = CompileOptions {
+        profile: CompileProfile::Native,
+        ..CompileOptions::default()
+    };
+    let prog = compile_file(&tmp, opts).unwrap_or_else(|e| panic!("compile failed:\n{}", e.render()));
+    let _ = std::fs::remove_file(&tmp);
+    assert_eq!(prog.index.gpu_shaders.len(), 1);
+    #[cfg(target_vendor = "apple")]
+    {
+        let (_, neoc::sema::CompiledShader::Msl(msl)) = &prog.index.gpu_shaders[0] else {
+            panic!("expected MSL shader on Apple target");
+        };
+        for op in [" |= ", " &= ", " ^= ", " <<= ", " >>= ", " %= "] {
+            assert!(msl.contains(op), "expected `{op}` in generated MSL:\n{msl}");
+        }
+    }
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
+    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 30);
+}

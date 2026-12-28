@@ -377,8 +377,9 @@ DistinctTypeDecl :
   - *Same-type operations:* Values of the same distinct type support `==` and `!=`, and
     when backed by a numeric type support `<`, `<=`, `>`, `>=`, arithmetic (`+`, `-`, `*`,
     `/`, `%`, unary `-`), compound assignment (`+=`, `-=`, `*=`, `/=`), and (for integer
-    backing types) wrapping/saturating arithmetic (`+%`, `-%`, `*%`, `+|`, `-|`, `*|` and
-    their compound forms) and bitwise operators (`&`, `|`, `^`, `~`, `<<`, `>>`), yielding
+    backing types) remainder/wrapping/saturating arithmetic (`%=`, `+%`, `-%`, `*%`, `+|`,
+    `-|`, `*|` and their compound forms) and bitwise operators (`&`, `|`, `^`, `~`, `<<`,
+    `>>` and their compound forms `&=`, `|=`, `^=`, `<<=`, `>>=`), yielding
     the same distinct type.
   - *Composition:* Distinct types support type-qualified methods (`fn Name.method(...)`)
     and UFCS, and MAY be used in `struct` fields, `@repr(c)` structs, `Table[T]` columns,

@@ -139,3 +139,9 @@ without Rust-style lifetime parameters. The model combines four orthogonal mecha
   tracks, callbacks, detached tasks) MUST use typed generational `Handle[T]` values or
   explicit indices rather than references.
 ]
+
+#rule("mem.swap")[
+  Built-in `swap(a, b)` exchanges two mutable places of identical type `T` (including
+  affine/owned types such as `Vec[T]`, `String`, and `Box[T]`) in $O(1)$ without running
+  destructors or heap allocations.
+]
