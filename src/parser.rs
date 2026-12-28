@@ -1482,6 +1482,7 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
         self.skip_newlines();
         self.expect(TokKind::Indent, "ffi.extern.abi")?;
         let mut fns = Vec::new();
+        let mut statics = Vec::new();
         while !matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
             self.skip_newlines();
             if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
@@ -1495,7 +1496,26 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
             if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
                 break;
             }
-            if let Some(ef) = self.parse_extern_fn_decl(fattrs) {
+            if self.peek() == TokKind::Ident && self.cur_text() == "static" {
+                let sstart = self.cur_span();
+                self.bump();
+                if let Some((name, _)) = self.expect_ident("ffi.extern.abi")
+                    && self.expect(TokKind::Colon, "ffi.extern.abi").is_some()
+                    && let Some(ty) = self.parse_type_ref()
+                {
+                    let sp = sstart.merge(ty.span);
+                    statics.push(crate::ast::ExternStaticDecl {
+                        attrs: fattrs,
+                        name,
+                        ty,
+                        span: sp,
+                    });
+                } else {
+                    while !matches!(self.peek(), TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
+                        self.bump();
+                    }
+                }
+            } else if let Some(ef) = self.parse_extern_fn_decl(fattrs) {
                 fns.push(ef);
             } else {
                 while !matches!(
@@ -1512,6 +1532,7 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
         Some(ExternBlockHeader {
             attrs,
             fns,
+            statics,
             span: start.merge(end),
         })
     }

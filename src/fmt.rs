@@ -1228,6 +1228,21 @@ impl<'a> FileFormatter<'a> {
             self.write_extern_fn_line(ef, indent);
             prev_end = ef.span.end;
         }
+        for es in &eb.statics {
+            let first_sp = es.attrs.first().map(|a| a.span.start).unwrap_or(es.span.start);
+            self.emit_comments_before(first_sp, indent, prev_end);
+            self.emit_attrs(&es.attrs, indent);
+            self.push_indent(indent);
+            self.out.push_str("static ");
+            self.out.push_str(self.interner.resolve(es.name));
+            self.out.push_str(": ");
+            let mut ty_buf = String::new();
+            self.write_type_ref(&es.ty, &mut ty_buf);
+            self.out.push_str(&ty_buf);
+            self.emit_trailing_comment_on_line(self.trivia.line_of(es.span.end));
+            self.out.push('\n');
+            prev_end = es.span.end;
+        }
         Ok(())
     }
 

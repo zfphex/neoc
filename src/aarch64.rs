@@ -1113,6 +1113,15 @@ impl<'a> Arm64Enc<'a> {
         asm!(self, "ldr {}, [{}, @{}#{}@PAGEOFF]", rd.x(), rd.x(), tag, data_id);
     }
 
+    pub fn ldr_extern_data_reloc(&mut self, rd: Gpr, data_id: u32) {
+        let off = self.buf.len() as u32;
+        self.emit(0x9000_0000 | rd.enc());
+        self.emit(0xF940_0000 | (rd.enc() << 5) | rd.enc());
+        self.buf.add_reloc(off, data_id, RelocKind::Arm64ExternDataGot);
+        asm!(self, "adrp {}, @ext_data#{}@PAGE", rd.x(), data_id);
+        asm!(self, "ldr {}, [{}, @ext_data#{}@PAGEOFF]", rd.x(), rd.x(), data_id);
+    }
+
     pub fn adr_fn_reloc(&mut self, rd: Gpr, fn_id: u32) {
         let off = self.buf.len() as u32;
         // `adrp rd, @fn#id@PAGE` + `add rd, rd, @fn#id@PAGEOFF` (±4 GiB range).
@@ -3452,6 +3461,11 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).ldr_objc_ref_reloc(rd, did.0, true);
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
+        Op::ExternDataAddr(did) => {
+            let rd = dst_gp_reg(dst_loc, S0);
+            Arm64Enc::new(buf).ldr_extern_data_reloc(rd, did.0);
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::FnAddr(fid) => {
             let rd = dst_gp_reg(dst_loc, S0);
             Arm64Enc::new(buf).adr_fn_reloc(rd, fid);
@@ -3846,6 +3860,129 @@ fn emit_arm64_inst(
             let mut e = Arm64Enc::new(buf);
             e.emit(0xD503_3A9Fu32); // dmb ishst
             asm!(e, "dmb ishst");
+        }
+        Op::AtomicFence(ord) => {
+            if ord != 0 {
+                let mut e = Arm64Enc::new(buf);
+                if ord == 1 {
+                    e.emit(0xD503_39BFu32); // dmb ishld
+                    asm!(e, "dmb ishld");
+                } else {
+                    e.emit(0xD503_3BBFu32); // dmb ish
+                    asm!(e, "dmb ish");
+                }
+            }
+        }
+        Op::AtomicLoad { ptr, ord } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let rd = dst_gp_reg(dst_loc, S0);
+            let sz: u8 = match inst.ty {
+                IrType::I8 => 0,
+                IrType::I16 => 1,
+                IrType::I32 => 2,
+                _ => 3,
+            };
+            let mut e = Arm64Enc::new(buf);
+            if ord == 0 {
+                e.ldr_uoff(sz, rd, rp, 0);
+            } else {
+                let insn = ((sz as u32) << 30) | 0x08DF_FC00u32 | (rp.enc() << 5) | rd.enc();
+                e.emit(insn);
+                let mn = match sz {
+                    0 => "ldarb",
+                    1 => "ldarh",
+                    _ => "ldar",
+                };
+                asm!(e, "{mn} {}, [{}]", rd.name(sz == 3), rp.name(true));
+            }
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::AtomicStore { ptr, val, width, ord } => {
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let rv = load_gp_reg(loc_of(val), S1, true, frame, buf);
+            let sz: u8 = match width {
+                1 => 0,
+                2 => 1,
+                4 => 2,
+                _ => 3,
+            };
+            let mut e = Arm64Enc::new(buf);
+            if ord == 0 {
+                e.str_uoff(sz, rv, rp, 0);
+            } else {
+                let insn = ((sz as u32) << 30) | 0x089F_FC00u32 | (rp.enc() << 5) | rv.enc();
+                e.emit(insn);
+                let mn = match sz {
+                    0 => "stlrb",
+                    1 => "stlrh",
+                    _ => "stlr",
+                };
+                asm!(e, "{mn} {}, [{}]", rv.name(sz == 3), rp.name(true));
+            }
+        }
+        Op::AtomicRmw { kind, ptr, val, ord } => {
+            use crate::ir::AtomicRmwKind;
+            let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
+            let rv = load_gp_reg(loc_of(val), S1, true, frame, buf);
+            let sz: u8 = match inst.ty {
+                IrType::I8 => 0,
+                IrType::I16 => 1,
+                IrType::I32 => 2,
+                _ => 3,
+            };
+            let is_64 = sz == 3;
+            let discard = inst.dst == ValueId::NONE;
+            let rd = if discard { Gpr::XZR } else { dst_gp_reg(dst_loc, S0) };
+            let a_bit: u32 = if matches!(ord, 1 | 3 | 4) { 1 << 23 } else { 0 };
+            let r_bit: u32 = if matches!(ord, 2 | 3 | 4) { 1 << 22 } else { 0 };
+            // ARMv8.1 LSE `st*` mnemonics are aliases specifically for `Rt = XZR` with `A = 0`.
+            // When `A = 1` (Acquire/AcqRel/SeqCst), `ld*a`/`ld*al Rs, xzr, [Rn]` preserves acquire semantics.
+            let is_st_alias = discard && a_bit == 0 && !matches!(kind, AtomicRmwKind::Swap);
+            let mut e = Arm64Enc::new(buf);
+            let (rs, opc, base_mn) = match kind {
+                AtomicRmwKind::Add => (rv, 0x0000u32, if is_st_alias { "stadd" } else { "ldadd" }),
+                AtomicRmwKind::Sub => {
+                    e.neg(is_64, S1, rv);
+                    (S1, 0x0000u32, if is_st_alias { "stadd" } else { "ldadd" })
+                }
+                AtomicRmwKind::Or => (rv, 0x3000u32, if is_st_alias { "stset" } else { "ldset" }),
+                AtomicRmwKind::And => {
+                    // `mvn S1, rv` (`orn S1, xzr, rv`) -> `ldclr`/`stclr` clears bits where `~rv == 1`.
+                    let mvn = Arm64Enc::sf(is_64) | 0x2A20_03E0u32 | (rv.enc() << 16) | S1.enc();
+                    e.emit(mvn);
+                    asm!(e, "mvn {}, {}", S1.name(is_64), rv.name(is_64));
+                    (S1, 0x1000u32, if is_st_alias { "stclr" } else { "ldclr" })
+                }
+                AtomicRmwKind::Swap => (rv, 0x8000u32, "swp"),
+            };
+            let insn = ((sz as u32) << 30)
+                | 0x3820_0000u32
+                | a_bit
+                | r_bit
+                | (rs.enc() << 16)
+                | opc
+                | (rp.enc() << 5)
+                | rd.enc();
+            e.emit(insn);
+            let ord_sfx = match (a_bit != 0, r_bit != 0) {
+                (true, true) => "al",
+                (true, false) => "a",
+                (false, true) => "l",
+                (false, false) => "",
+            };
+            let sz_sfx = match sz {
+                0 => "b",
+                1 => "h",
+                _ => "",
+            };
+            if is_st_alias {
+                asm!(e, "{base_mn}{ord_sfx}{sz_sfx} {}, [{}]", rs.name(is_64), rp.name(true));
+            } else {
+                asm!(e, "{base_mn}{ord_sfx}{sz_sfx} {}, {}, [{}]", rs.name(is_64), rd.name(is_64), rp.name(true));
+            }
+            if !discard {
+                store_if_spilled_gp(dst_loc, rd, frame, buf);
+            }
         }
         Op::LoadRelaxed64 { ptr, offset } => {
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);

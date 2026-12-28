@@ -1436,25 +1436,26 @@ pub extern "C" fn rt_trampoline_release(slot_handle: *mut u8) {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_com_vtbl_get_or_init(
-    key: u64,
+    _key: u64,
     slot_count: u64,
     slots_ptr: *const u64,
 ) -> *mut u8 {
-    static VTBL_CACHE: OnceLock<Mutex<std::collections::HashMap<u64, usize>>> = OnceLock::new();
-    let cache = VTBL_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
-    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(&addr) = map.get(&key) {
-        return addr as *mut u8;
-    }
+    static VTBL_CACHE: OnceLock<Mutex<std::collections::HashMap<Vec<u64>, usize>>> = OnceLock::new();
     let n = slot_count as usize;
     let slice = if n > 0 && !slots_ptr.is_null() {
         unsafe { std::slice::from_raw_parts(slots_ptr, n) }
     } else {
         &[]
     };
-    let leaked: &'static [u64] = Box::leak(slice.to_vec().into_boxed_slice());
+    let cache = VTBL_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&addr) = map.get(slice) {
+        return addr as *mut u8;
+    }
+    let vec = slice.to_vec();
+    let leaked: &'static [u64] = Box::leak(vec.clone().into_boxed_slice());
     let addr = leaked.as_ptr() as usize;
-    map.insert(key, addr);
+    map.insert(vec, addr);
     addr as *mut u8
 }
 
@@ -2105,6 +2106,8 @@ mod objc_ffi {
         pub fn objc_msgSend_fpret();
         #[cfg(target_arch = "x86_64")]
         pub fn objc_msgSend_stret();
+        #[cfg(target_arch = "x86_64")]
+        pub fn objc_msgSendSuper_stret();
     }
 }
 
@@ -2153,6 +2156,18 @@ pub fn objc_msg_send_stret_addr() -> usize {
     #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
     {
         objc_msg_send_addr()
+    }
+}
+
+#[inline]
+pub fn objc_msg_send_super_stret_addr() -> usize {
+    #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
+    {
+        objc_ffi::objc_msgSendSuper_stret as *const () as usize
+    }
+    #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
+    {
+        objc_msg_send_super_addr()
     }
 }
 
@@ -2261,6 +2276,17 @@ pub extern "C" fn rt_objc_register_subclass(
                 }
             }
             objc_ffi::objc_registerClassPair(cls);
+            if ivar_size > 0 {
+                let ivar_cname = format!("_neo_ivar_{cname}\0");
+                let iv = objc_ffi::class_getInstanceVariable(cls, ivar_cname.as_ptr() as *const i8);
+                if !iv.is_null() {
+                    let off = objc_ffi::ivar_getOffset(iv);
+                    let h = fnv1a_cstr(name);
+                    let slot = &OBJC_IVAR_DIRECT[(h as usize) & 255];
+                    slot.offset.store(off, Ordering::Release);
+                    slot.name_hash.store(h, Ordering::Release);
+                }
+            }
             map.insert(cname, cls as usize);
             cls
         }
@@ -2268,6 +2294,66 @@ pub extern "C" fn rt_objc_register_subclass(
     #[cfg(not(target_vendor = "apple"))]
     {
         let _ = (name, super_name, ivar_size, ivar_align, methods_ptr, method_count);
+        std::ptr::null_mut()
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+struct ObjcIvarDirectSlot {
+    name_hash: AtomicU64,
+    offset: std::sync::atomic::AtomicIsize,
+}
+
+#[cfg(target_vendor = "apple")]
+impl ObjcIvarDirectSlot {
+    const fn new() -> Self {
+        Self {
+            name_hash: AtomicU64::new(0),
+            offset: std::sync::atomic::AtomicIsize::new(0),
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+static OBJC_IVAR_DIRECT: [ObjcIvarDirectSlot; 256] =
+    [const { ObjcIvarDirectSlot::new() }; 256];
+
+#[cfg(target_vendor = "apple")]
+#[inline]
+unsafe fn fnv1a_cstr(mut p: *const i8) -> u64 {
+    let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+    if !p.is_null() {
+        unsafe {
+            while *p != 0 {
+                h ^= (*p as u8) as u64;
+                h = h.wrapping_mul(0x0100_0000_01b3);
+                p = p.add(1);
+            }
+        }
+    }
+    h
+}
+
+/// O(1) fast ivar pointer lookup using compile-time FNV-1a class name hash (B6).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_objc_ivar_ptr_fast(obj: *mut u8, name_hash: u64, cls_name: *const i8) -> *mut u8 {
+    #[cfg(target_vendor = "apple")]
+    {
+        if obj.is_null() {
+            return std::ptr::null_mut();
+        }
+        let slot = &OBJC_IVAR_DIRECT[(name_hash as usize) & 255];
+        if slot.name_hash.load(Ordering::Acquire) == name_hash {
+            let off = slot.offset.load(Ordering::Relaxed);
+            if off > 0 {
+                return unsafe { obj.offset(off) };
+            }
+        }
+        rt_objc_ivar_ptr(obj, cls_name)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = (obj, name_hash, cls_name);
         std::ptr::null_mut()
     }
 }
@@ -3057,6 +3143,237 @@ def_atomic_arith!(
     rt_atomic_fetch_sub_f64
 );
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_or_32(ptr: *mut u8, val: u32, ord: u8) -> u32 {
+    unsafe { (*(ptr as *const AtomicU32)).fetch_or(val, decode_ordering(ord)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_and_32(ptr: *mut u8, val: u32, ord: u8) -> u32 {
+    unsafe { (*(ptr as *const AtomicU32)).fetch_and(val, decode_ordering(ord)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_or_64(ptr: *mut u8, val: u64, ord: u8) -> u64 {
+    unsafe { (*(ptr as *const AtomicU64)).fetch_or(val, decode_ordering(ord)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fetch_and_64(ptr: *mut u8, val: u64, ord: u8) -> u64 {
+    unsafe { (*(ptr as *const AtomicU64)).fetch_and(val, decode_ordering(ord)) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_fence(ord: u8) {
+    std::sync::atomic::fence(decode_ordering(ord));
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_heap_alloc(size: u64, align: u64) -> *mut u8 {
+    let sz = (size as usize).max(1);
+    let al = (align as usize).max(1);
+    unsafe { alloc_checked(sz, al) }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_heap_free(ptr: *mut u8, size: u64, align: u64) {
+    if ptr.is_null() {
+        return;
+    }
+    let sz = (size as usize).max(1);
+    let al = (align as usize).max(1);
+    let layout = Layout::from_size_align(sz, al).expect("invalid heap_free layout");
+    unsafe { dealloc(ptr, layout) };
+}
+
+// --- OS-Agnostic Native Host Event-Loop & Watch Coordination Hooks (M5) ---
+
+static HOST_CTX: AtomicUsize = AtomicUsize::new(0);
+static HOST_OFFTHREAD_ACTIVE: AtomicBool = AtomicBool::new(false);
+static HOST_APP_LAUNCHED: AtomicBool = AtomicBool::new(false);
+static HOST_DISPATCH_SYNC: AtomicUsize = AtomicUsize::new(0);
+static HOST_DISPATCH_ASYNC: AtomicUsize = AtomicUsize::new(0);
+static HOST_WATCH_RELOAD: AtomicBool = AtomicBool::new(false);
+static HOST_WATCH_LOCK: AtomicBool = AtomicBool::new(false);
+static HOST_WATCH_WAKER_PTR: AtomicUsize = AtomicUsize::new(0);
+static HOST_WATCH_WAKER_FN: AtomicUsize = AtomicUsize::new(0);
+static HOST_WATCH_WAKER_DROP: AtomicUsize = AtomicUsize::new(0);
+static HOST_WATCH_ACTIVE_GPU: AtomicBool = AtomicBool::new(false);
+static HOST_WATCH_PARKED_PTR: AtomicUsize = AtomicUsize::new(0);
+static HOST_WATCH_PARKED_DROP: AtomicUsize = AtomicUsize::new(0);
+static HOST_WATCH_PARKED_GPU: AtomicBool = AtomicBool::new(false);
+
+#[inline]
+fn host_watch_lock() {
+    while HOST_WATCH_LOCK
+        .compare_exchange_weak(false, true, Ordering::Acquire, Ordering::Relaxed)
+        .is_err()
+    {
+        std::hint::spin_loop();
+    }
+}
+
+#[inline]
+fn host_watch_unlock() {
+    HOST_WATCH_LOCK.store(false, Ordering::Release);
+}
+
+static HOST_TITLE_FN: AtomicUsize = AtomicUsize::new(0);
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_host_register_title_fn(cb: *mut u8) {
+    HOST_TITLE_FN.store(cb as usize, Ordering::Release);
+}
+
+pub fn host_set_window_title(win_handle: *mut u8, title: &str) {
+    let p = HOST_TITLE_FN.load(Ordering::Acquire);
+    if p != 0 && !win_handle.is_null() {
+        let cb: extern "C" fn(*mut u8, *const u8, i64) = unsafe { std::mem::transmute(p) };
+        cb(win_handle, title.as_ptr(), title.len() as i64);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_host_set_ctx(ctx: *mut u8) {
+    HOST_CTX.store(ctx as usize, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_host_get_ctx() -> *mut u8 {
+    HOST_CTX.load(Ordering::Acquire) as *mut u8
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_host_register_dispatch(
+    sync_fn: *mut u8,
+    async_fn: *mut u8,
+    active: i32,
+) {
+    HOST_DISPATCH_SYNC.store(sync_fn as usize, Ordering::Release);
+    HOST_DISPATCH_ASYNC.store(async_fn as usize, Ordering::Release);
+    HOST_OFFTHREAD_ACTIVE.store(active != 0, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_host_is_offthread_active() -> i32 {
+    i32::from(HOST_OFFTHREAD_ACTIVE.load(Ordering::Acquire))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_host_dispatch_main_sync(f: extern "C" fn(*mut u8), data: *mut u8) {
+    let p = HOST_DISPATCH_SYNC.load(Ordering::Acquire);
+    if p != 0 {
+        let df: extern "C" fn(extern "C" fn(*mut u8), *mut u8) = unsafe { std::mem::transmute(p) };
+        df(f, data);
+    } else {
+        f(data);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_host_dispatch_main_async(f: extern "C" fn(*mut u8), data: *mut u8) {
+    let p = HOST_DISPATCH_ASYNC.load(Ordering::Acquire);
+    if p != 0 {
+        let df: extern "C" fn(extern "C" fn(*mut u8), *mut u8) = unsafe { std::mem::transmute(p) };
+        df(f, data);
+    } else {
+        rt_host_dispatch_main_sync(f, data);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_host_claim_app_launched() -> i32 {
+    i32::from(!HOST_APP_LAUNCHED.swap(true, Ordering::AcqRel))
+}
+
+pub fn host_watch_request_reload() {
+    HOST_WATCH_RELOAD.store(true, Ordering::Release);
+    host_watch_lock();
+    let wp = HOST_WATCH_WAKER_PTR.load(Ordering::Relaxed);
+    let wf = HOST_WATCH_WAKER_FN.load(Ordering::Relaxed);
+    if wp != 0 && wf != 0 {
+        let f: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(wf) };
+        f(wp as *mut u8);
+    }
+    host_watch_unlock();
+}
+
+pub fn host_watch_clear_reload() {
+    HOST_WATCH_RELOAD.store(false, Ordering::Release);
+}
+
+pub fn host_watch_reload_requested() -> bool {
+    HOST_WATCH_RELOAD.load(Ordering::Acquire)
+}
+
+pub fn host_watch_clear_parked() {
+    host_watch_lock();
+    let ptr = HOST_WATCH_PARKED_PTR.swap(0, Ordering::AcqRel);
+    let df = HOST_WATCH_PARKED_DROP.swap(0, Ordering::AcqRel);
+    host_watch_unlock();
+    if ptr != 0 && df != 0 {
+        let f: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(df) };
+        f(ptr as *mut u8);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_watch_is_reloading() -> i32 {
+    i32::from(HOST_WATCH_RELOAD.load(Ordering::Acquire))
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_watch_set_active_waker(
+    waker_ptr: *mut u8,
+    wake_fn: *mut u8,
+    drop_fn: *mut u8,
+    is_gpu: i32,
+) {
+    host_watch_lock();
+    let old_ptr = HOST_WATCH_WAKER_PTR.swap(waker_ptr as usize, Ordering::AcqRel);
+    let old_drop = HOST_WATCH_WAKER_DROP.swap(drop_fn as usize, Ordering::AcqRel);
+    HOST_WATCH_WAKER_FN.store(wake_fn as usize, Ordering::Release);
+    HOST_WATCH_ACTIVE_GPU.store(is_gpu != 0, Ordering::Relaxed);
+    host_watch_unlock();
+    if old_ptr != 0 && old_drop != 0 {
+        let f: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(old_drop) };
+        f(old_ptr as *mut u8);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_watch_take_parked(want_gpu: i32) -> *mut u8 {
+    host_watch_lock();
+    let ptr = HOST_WATCH_PARKED_PTR.swap(0, Ordering::AcqRel);
+    let df = HOST_WATCH_PARKED_DROP.swap(0, Ordering::AcqRel);
+    let was_gpu = HOST_WATCH_PARKED_GPU.load(Ordering::Relaxed);
+    host_watch_unlock();
+    if ptr == 0 {
+        return std::ptr::null_mut();
+    }
+    if was_gpu == (want_gpu != 0) {
+        return ptr as *mut u8;
+    }
+    if df != 0 {
+        let f: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(df) };
+        f(ptr as *mut u8);
+    }
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_watch_park_window(handle: *mut u8, drop_fn: *mut u8, is_gpu: i32) {
+    host_watch_lock();
+    let prev = HOST_WATCH_PARKED_PTR.swap(handle as usize, Ordering::AcqRel);
+    let prev_df = HOST_WATCH_PARKED_DROP.swap(drop_fn as usize, Ordering::AcqRel);
+    HOST_WATCH_PARKED_GPU.store(is_gpu != 0, Ordering::Relaxed);
+    host_watch_unlock();
+    if prev != 0 && prev_df != 0 {
+        let f: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(prev_df) };
+        f(prev as *mut u8);
+    }
+}
+
 /// Allocates a `Shared[T]` block: `[refcount: AtomicUsize, pad..., payload: T]`.
 /// Returns a pointer directly to `payload` (at `base + header_size`, where `header_size = align.max(8)`).
 #[unsafe(no_mangle)]
@@ -3162,6 +3479,71 @@ pub extern "C" fn rt_atomic_wait_32(ptr: *mut u8, expected: u32) {
             }
             if cell.load(Ordering::Acquire) != expected {
                 return;
+            }
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_atomic_wait_timeout_32(ptr: *mut u8, expected: u32, timeout_ms: i32) -> u8 {
+    if ptr.is_null() {
+        return 0;
+    }
+    if timeout_ms < 0 {
+        rt_atomic_wait_32(ptr, expected);
+        return 1;
+    }
+    unsafe {
+        let cell = &*(ptr as *const AtomicU32);
+        if cell.load(Ordering::Acquire) != expected {
+            return 1;
+        }
+        if timeout_ms == 0 {
+            return 0;
+        }
+        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms as u64);
+        let slot = atomic_park_slot(ptr);
+        let key = ptr as usize;
+        let cur = std::thread::current();
+        loop {
+            let now = std::time::Instant::now();
+            if now >= deadline {
+                return u8::from(cell.load(Ordering::Acquire) != expected);
+            }
+            let rem = deadline.saturating_duration_since(now);
+            let notified = AtomicBool::new(false);
+            let flag_ptr: *const AtomicBool = &notified;
+            {
+                let mut q = slot.queue.lock().unwrap();
+                slot.waiters.fetch_add(1, Ordering::Relaxed);
+                std::sync::atomic::fence(Ordering::SeqCst);
+                if cell.load(Ordering::Acquire) != expected {
+                    slot.waiters.fetch_sub(1, Ordering::Relaxed);
+                    return 1;
+                }
+                q.push(ParkWaiter {
+                    key,
+                    thread: cur.clone(),
+                    notified: flag_ptr,
+                });
+            }
+            std::thread::park_timeout(rem);
+            if !notified.load(Ordering::Acquire) {
+                let mut q = slot.queue.lock().unwrap();
+                if !notified.load(Ordering::Acquire) {
+                    let mut i = 0;
+                    while i < q.len() {
+                        if q[i].notified == flag_ptr {
+                            q.swap_remove(i);
+                            slot.waiters.fetch_sub(1, Ordering::Relaxed);
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+            }
+            if cell.load(Ordering::Acquire) != expected {
+                return 1;
             }
         }
     }

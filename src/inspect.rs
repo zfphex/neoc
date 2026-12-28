@@ -1118,7 +1118,7 @@ fn lower_and_alloc_typed_fn<I: SymInterner>(
     }
     run_ir_opts(&mut sc.ir, &opts.opt, &mut sc.opt);
 
-    let target = TargetDesc::for_arch(opts.target);
+    let target = TargetDesc::for_arch_os(opts.target, opts.target_os);
     allocate_regs_with_loops(
         &sc.ir,
         &target,

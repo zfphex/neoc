@@ -513,6 +513,10 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                         | Op::VolatileLoad { .. }
                         | Op::VolatileStore { .. }
                         | Op::AtomicOrRelaxed64 { .. }
+                        | Op::AtomicLoad { .. }
+                        | Op::AtomicStore { .. }
+                        | Op::AtomicRmw { .. }
+                        | Op::AtomicFence(_)
                         | Op::Arm64St4U8 { .. } => {
                             alive_loads = 0;
                         }
@@ -1833,6 +1837,10 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         | Op::VolatileLoad { .. }
                         | Op::VolatileStore { .. }
                         | Op::AtomicOrRelaxed64 { .. }
+                        | Op::AtomicLoad { .. }
+                        | Op::AtomicStore { .. }
+                        | Op::AtomicRmw { .. }
+                        | Op::AtomicFence(_)
                         | Op::Memcpy { .. }
                         | Op::MemZero { .. }
                         | Op::VStore { .. }
@@ -3430,6 +3438,10 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::VolatileLoad { .. }
                     | Op::VolatileStore { .. }
                     | Op::AtomicOrRelaxed64 { .. }
+                    | Op::AtomicLoad { .. }
+                    | Op::AtomicStore { .. }
+                    | Op::AtomicRmw { .. }
+                    | Op::AtomicFence(_)
                     | Op::VStore { .. }
                     | Op::VStreamStore { .. }
                     | Op::StoreFence
@@ -3450,6 +3462,14 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::SRem(..)
                     | Op::URem(..)
             );
+            if matches!(inst.op, Op::AtomicRmw { .. })
+                && scratch.use_counts[inst.dst.0 as usize] == 0
+            {
+                // Discard unused RMW return value so backends emit zero-return forms
+                // (AArch64 `stset`/`stclr`/`stadd`, x86-64 1-insn `lock or`/`lock and`).
+                func.insts[ii].dst = ValueId::NONE;
+                continue;
+            }
             if !has_side_effects && scratch.use_counts[inst.dst.0 as usize] == 0 {
                 let op = inst.op;
                 func.for_each_op_use(op, |u| {

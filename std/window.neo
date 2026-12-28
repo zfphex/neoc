@@ -1,4 +1,48 @@
-# Standard Window Host Bindings (`--profile=native`, backed by `neowin`)
+# Native Standard Window Module (`std/window.neo`, `--profile=native`).
+#
+# 100% native Neolang implementation replacing the Rust `neowin` crate:
+# - macOS: Cocoa / AppKit / CoreVideo / IOSurface / QuartzCore (`std/window_macos.neo`)
+# - Windows: Win32 / GDI / DWM / OLE COM IDropTarget (`std/window_win32.neo`)
+# - Linux / Headless: Fallback backend (`std/window_fallback.neo`)
+
+use window_core
+use window_macos
+use window_win32
+use window_fallback
+
+@repr(c)
+struct WinStrSlice:
+    ptr: Ptr[u8]
+    len: u64
+
+static_assert(size_of(WinStrSlice) == 16)
+
+# `state: FrameInput` MUST remain at offset 0 so `Window.state_i32` / `width` / `mouse_x`
+# load frame fields directly from `win.handle` with zero indirection.
+@repr(c)
+@drop(_win_inner_drop)
+struct WindowInner:
+    state: FrameInput
+    platform: mut Ptr[void]
+    shared: Shared[WinSharedState]
+    gpu: bool
+    key_down: [u64, 4]
+    key_pressed: [u64, 4]
+    key_released: [u64, 4]
+    key_just_pressed: [u64, 4]
+    pressed_list: Vec[i32]
+    typed_chars: Vec[u32]
+    scroll_events: Vec[ScrollEvent]
+    hovered_strings: Vec[String]
+    hovered_files: Vec[WinStrSlice]
+    dropped_strings: Vec[String]
+    dropped_files: Vec[WinStrSlice]
+    last_event_seq: u32
+
+fn _win_inner_drop(mut inner: WindowInner):
+    if inner.platform != (0 as mut Ptr[void]):
+        _win_platform_destroy(inner.platform)
+        inner.platform = 0 as mut Ptr[void]
 
 @repr(c)
 @drop(destroy)
@@ -10,190 +54,286 @@ struct Window:
 struct WindowWaker:
     handle: Ptr[u8]
 
-@repr(c)
-struct DamageRect:
-    x: i32 = 0
-    y: i32 = 0
-    w: i32 = 0
-    h: i32 = 0
+# ------------------------------------------------------------------------------
+# Native `@offthread fn main` Entry Point & Raw Watch/Waker Callbacks
+# ------------------------------------------------------------------------------
 
-enum ScrollPhase: i32:
-    None = 0
-    Began = 1
-    Changed = 2
-    Ended = 3
-    MomentumBegan = 4
-    MomentumChanged = 5
-    MomentumEnded = 6
+@extern
+fn _win_set_title_raw(handle: Ptr[u8], ptr: Ptr[u8], len: i64):
+    if handle == (0 as Ptr[u8]) || ptr == (0 as Ptr[u8]) || len < 0:
+        return
+    unsafe:
+        inner = handle as Ptr[WindowInner]
+        n = len as u64
+        mut s = String.with_capacity(n)
+        mut i: u64 = 0
+        loop i < n:
+            s.push(ptr[i])
+            i += 1
+        _win_platform_set_title(inner.platform, s.as_str())
 
-@repr(c)
-struct ScrollEvent:
-    delta_x: f32 = 0.0
-    delta_y: f32 = 0.0
-    phase: ScrollPhase = ScrollPhase.None
-    precise: i32 = 0
-    timestamp: f64 = 0.0
+fn window_run_main(entry: extern fn() -> i32) -> i32:
+    unsafe:
+        if rt_host_is_offthread_active() != 0:
+            return entry()
+        rt_host_register_title_fn(_win_set_title_raw as Ptr[void])
+        rc = _win_platform_run_main(entry)
+        rt_host_register_title_fn(0 as Ptr[void])
+        return rc
 
-@repr(c)
-struct FrameInput:
-    open: i32 = 0
-    width: i32 = 0
-    height: i32 = 0
-    scaled_w: i32 = 0
-    scaled_h: i32 = 0
-    scale: i32 = 1
-    mouse_x: i32 = -1
-    mouse_y: i32 = -1
-    mouse_down: i32 = 0
-    mouse_pressed: i32 = 0
-    scroll_dx: i32 = 0
-    scroll_dy: i32 = 0
-    drop_flags: i32 = 0
-    drop_x: i32 = -1
-    drop_y: i32 = -1
+@extern
+fn _win_waker_wake_raw(raw: Ptr[u8]):
+    if raw != (0 as Ptr[u8]):
+        unsafe:
+            win_shared_bump_event_ptr(raw as Ptr[WinSharedState])
 
-enum KeyCode: i32:
-    Backspace = 0x08
-    Tab = 0x09
-    Enter = 0x0D
-    Shift = 0x10
-    Control = 0x11
-    Alt = 0x12
-    PauseBreak = 0x13
-    CapsLock = 0x14
-    Escape = 0x1B
-    Space = 0x20
-    PageUp = 0x21
-    PageDown = 0x22
-    End = 0x23
-    Home = 0x24
-    Left = 0x25
-    Up = 0x26
-    Right = 0x27
-    Down = 0x28
-    Insert = 0x2D
-    Delete = 0x2E
-    Num0 = 0x30
-    Num1 = 0x31
-    Num2 = 0x32
-    Num3 = 0x33
-    Num4 = 0x34
-    Num5 = 0x35
-    Num6 = 0x36
-    Num7 = 0x37
-    Num8 = 0x38
-    Num9 = 0x39
-    A = 0x41
-    B = 0x42
-    C = 0x43
-    D = 0x44
-    E = 0x45
-    F = 0x46
-    G = 0x47
-    H = 0x48
-    I = 0x49
-    J = 0x4A
-    K = 0x4B
-    L = 0x4C
-    M = 0x4D
-    N = 0x4E
-    O = 0x4F
-    P = 0x50
-    Q = 0x51
-    R = 0x52
-    S = 0x53
-    T = 0x54
-    U = 0x55
-    V = 0x56
-    W = 0x57
-    X = 0x58
-    Y = 0x59
-    Z = 0x5A
-    Logo = 0x5B
-    F1 = 0x70
-    F2 = 0x71
-    F3 = 0x72
-    F4 = 0x73
-    F5 = 0x74
-    F6 = 0x75
-    F7 = 0x76
-    F8 = 0x77
-    F9 = 0x78
-    F10 = 0x79
-    F11 = 0x7A
-    F12 = 0x7B
-    F13 = 0x7C
-    F14 = 0x7D
-    F15 = 0x7E
-    F16 = 0x7F
-    F17 = 0x80
-    F18 = 0x81
-    F19 = 0x82
-    F20 = 0x83
-    F21 = 0x84
-    F22 = 0x85
-    F23 = 0x86
-    F24 = 0x87
+@extern
+fn _win_waker_drop_raw(raw: Ptr[u8]):
+    if raw != (0 as Ptr[u8]):
+        unsafe:
+            _ = shared_from_raw(raw as Ptr[WinSharedState])
 
-enum MouseButton: i32:
-    Left = 0
-    Right = 1
-    Middle = 2
-    Back = 3
-    Forward = 4
+@extern
+fn _win_parked_drop_raw(raw: Ptr[u8]):
+    if raw != (0 as Ptr[u8]):
+        unsafe:
+            heap_free(raw as mut Ptr[WindowInner])
 
-extern:
-    fn neowin_create(title_ptr: Ptr[u8], title_len: i64, width: i32, height: i32, gpu: i32) -> Ptr[u8]
-    fn neowin_destroy(handle: Ptr[u8])
-    fn neowin_close(handle: Ptr[u8])
-    fn neowin_set_title(handle: Ptr[u8], title_ptr: Ptr[u8], title_len: i64)
-    fn neowin_native_handle(handle: Ptr[u8]) -> Ptr[u8]
-    fn neowin_poll(handle: Ptr[u8], out: Ptr[FrameInput])
-    fn neowin_key_state(handle: Ptr[u8], key: i32, kind: i32) -> i32
-    fn neowin_pressed_keys(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[KeyCode]
-    fn neowin_typed_chars(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[u32]
-    fn neowin_scroll_events(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[ScrollEvent]
-    fn neowin_hovered_files(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[str]
-    fn neowin_dropped_files(handle: Ptr[u8], out_len: Ptr[i64]) -> Ptr[str]
-    fn neowin_framebuffer(handle: Ptr[u8]) -> Ptr[u32]
-    fn neowin_present(handle: Ptr[u8], rects_ptr: Ptr[DamageRect], count: i64)
-    fn neowin_mark_presented(handle: Ptr[u8], width: i32, height: i32)
-    fn neowin_wait(handle: Ptr[u8], mode: i32, timeout_ms: i32)
-    fn neowin_is_reloading() -> i32
-    fn neowin_waker_create(handle: Ptr[u8]) -> Ptr[u8]
-    fn neowin_waker_clone(waker: Ptr[u8]) -> Ptr[u8]
-    fn neowin_waker_wake(waker: Ptr[u8])
-    fn neowin_waker_wake_fn() -> Ptr[u8]
-    fn neowin_waker_destroy(waker: Ptr[u8])
-    fn neowin_clock_us() -> i64
-    fn neowin_clipboard_get(out_len: Ptr[i64]) -> Ptr[u8]
-    fn neowin_clipboard_set(ptr: Ptr[u8], len: i64) -> i32
+# ------------------------------------------------------------------------------
+# Internal Window Lifecycle & Event Polling
+# ------------------------------------------------------------------------------
+
+fn _win_inner_create(title: str, width: i32, height: i32, gpu: bool) -> mut Ptr[WindowInner]:
+    w0 = max(width, 1)
+    h0 = max(height, 1)
+    plat, shared = _win_platform_create(title, w0, h0, gpu)
+    sw, sh = win_unpack_xy(shared.scaled_wh.load(Ordering.Relaxed))
+    sc = max(shared.scale.load(Ordering.Relaxed), 1)
+    w = max(sw / sc, 1)
+    h = max(sh / sc, 1)
+    unsafe:
+        return heap_alloc(WindowInner(
+            state: FrameInput(
+                open: 1,
+                width: w,
+                height: h,
+                scaled_w: sw,
+                scaled_h: sh,
+                scale: sc,
+                mouse_x: -1,
+                mouse_y: -1,
+                mouse_down: 0,
+                mouse_pressed: 0,
+                scroll_dx: 0,
+                scroll_dy: 0,
+                drop_flags: 0,
+                drop_x: -1,
+                drop_y: -1,
+            ),
+            platform: plat,
+            shared: shared,
+            gpu: gpu,
+            key_down: [0 as u64, 0 as u64, 0 as u64, 0 as u64],
+            key_pressed: [0 as u64, 0 as u64, 0 as u64, 0 as u64],
+            key_released: [0 as u64, 0 as u64, 0 as u64, 0 as u64],
+            key_just_pressed: [0 as u64, 0 as u64, 0 as u64, 0 as u64],
+            pressed_list: Vec[i32](),
+            typed_chars: Vec[u32](),
+            scroll_events: Vec[ScrollEvent](),
+            hovered_strings: Vec[String](),
+            hovered_files: Vec[WinStrSlice](),
+            dropped_strings: Vec[String](),
+            dropped_files: Vec[WinStrSlice](),
+            last_event_seq: 0,
+        ))
+
+fn _win_inner_poll(mut inner: mut Ptr[WindowInner]) -> FrameInput:
+    unsafe:
+        s = inner.shared.as_ptr()
+        inner.last_event_seq = s.event_seq.load(Ordering.Acquire)
+
+        open_val: i32 = select(s.open.load(Ordering.Relaxed), 1 as i32, 0 as i32)
+        sw, sh = win_unpack_xy(s.scaled_wh.load(Ordering.Relaxed))
+        sc = max(s.scale.load(Ordering.Relaxed), 1)
+        w = max(sw / sc, 1)
+        h = max(sh / sc, 1)
+        mx, my = win_unpack_xy(s.mouse_xy.load(Ordering.Relaxed))
+        mdown = s.mouse_down.load(Ordering.Relaxed) as i32
+        mpressed = s.mouse_pressed.swap(0, Ordering.Relaxed) as i32
+        sdx = s.scroll_dx.swap(0, Ordering.Relaxed)
+        sdy = s.scroll_dy.swap(0, Ordering.Relaxed)
+
+        inner.scroll_events.clear()
+        win_scroll_ring_drain_ptr(s, inner.scroll_events)
+        inner.typed_chars.clear()
+        win_char_ring_drain_ptr(s, inner.typed_chars)
+
+        mut drop_hover = false
+        if s.drop.hover_dirty.swap(false, Ordering.AcqRel):
+            win_drop_lock_ptr(s)
+            active = s.drop.hover_active.load(Ordering.Relaxed)
+            mut hp = Vec[String]()
+            mut bufs = s.drop.bufs
+            if bufs != (0 as mut Ptr[WinDropBuffers]):
+                mut i: u64 = 0
+                loop i < bufs.hover_paths.len():
+                    hp.push(String.from(bufs.hover_paths[i].as_str()))
+                    i += 1
+                bufs.hover_paths.clear()
+            win_drop_unlock_ptr(s)
+            inner.hovered_strings = hp
+            inner.hovered_files.clear()
+            if active:
+                inner.hovered_files.reserve(inner.hovered_strings.len())
+                mut j: u64 = 0
+                loop j < inner.hovered_strings.len():
+                    hs = inner.hovered_strings[j].as_str()
+                    inner.hovered_files.push(WinStrSlice(
+                        ptr: hs.as_ptr(),
+                        len: hs.len(),
+                    ))
+                    j += 1
+            else:
+                inner.hovered_strings.clear()
+            drop_hover = active
+        else:
+            active = s.drop.hover_active.load(Ordering.Acquire)
+            if !active && inner.hovered_files.len() > 0:
+                inner.hovered_files.clear()
+                inner.hovered_strings.clear()
+            drop_hover = active
+
+        inner.dropped_files.clear()
+        inner.dropped_strings.clear()
+        mut dx_drop: i32 = -1
+        mut dy_drop: i32 = -1
+        mut drop_mods: u32 = 0
+        if s.drop.drop_pending.swap(false, Ordering.AcqRel):
+            win_drop_lock_ptr(s)
+            mut dp = Vec[String]()
+            mut bufs = s.drop.bufs
+            if bufs != (0 as mut Ptr[WinDropBuffers]):
+                mut i: u64 = 0
+                loop i < bufs.drop_paths.len():
+                    dp.push(String.from(bufs.drop_paths[i].as_str()))
+                    i += 1
+                bufs.drop_paths.clear()
+            xy = s.drop.drop_xy.load(Ordering.Relaxed)
+            drop_mods = s.drop.drop_mods.load(Ordering.Relaxed)
+            win_drop_unlock_ptr(s)
+            inner.dropped_strings = dp
+            inner.dropped_files.reserve(inner.dropped_strings.len())
+            mut j: u64 = 0
+            loop j < inner.dropped_strings.len():
+                ds = inner.dropped_strings[j].as_str()
+                inner.dropped_files.push(WinStrSlice(
+                    ptr: ds.as_ptr(),
+                    len: ds.len(),
+                ))
+                j += 1
+            dx_drop, dy_drop = win_unpack_xy(xy)
+        else if drop_hover:
+            dx_drop, dy_drop = win_unpack_xy(s.drop.hover_xy.load(Ordering.Relaxed))
+            drop_mods = s.drop.hover_mods.load(Ordering.Relaxed)
+
+        df_hover: i32 = select(drop_hover, 1 as i32, 0 as i32)
+        df_drop: i32 = select(inner.dropped_files.len() > 0, 2 as i32, 0 as i32)
+        drop_flags: i32 = df_hover | df_drop | (((drop_mods & 0x7) as i32) << 2)
+
+        _win_platform_poll_extra(s)
+
+        inner.pressed_list.clear()
+        mut wi: u64 = 0
+        loop wi < 4:
+            prev_down = inner.key_down[wi]
+            inner.key_down[wi] = s.key_down[wi].load(Ordering.Relaxed)
+            p = s.key_pressed[wi].swap(0, Ordering.Relaxed)
+            r = s.key_released[wi].swap(0, Ordering.Relaxed)
+            inner.key_pressed[wi] = p
+            inner.key_released[wi] = r
+            inner.key_just_pressed[wi] = p & ((~prev_down) | r)
+            mut bits = p
+            loop bits != 0:
+                tz = bits.ctz() as i32
+                inner.pressed_list.push(((wi as i32) * 64) + tz)
+                bits = bits & (bits - 1)
+            wi += 1
+
+        mut st = FrameInput(
+            open: open_val,
+            width: w,
+            height: h,
+            scaled_w: sw,
+            scaled_h: sh,
+            scale: sc,
+            mouse_x: mx,
+            mouse_y: my,
+            mouse_down: mdown,
+            mouse_pressed: mpressed,
+            scroll_dx: sdx,
+            scroll_dy: sdy,
+            drop_flags: drop_flags,
+            drop_x: dx_drop,
+            drop_y: dy_drop,
+        )
+        if rt_watch_is_reloading() != 0:
+            st.open = 0
+        inner.state = st
+
+        if s.presented_wh.load(Ordering.Acquire) == win_pack_xy(sw, sh) && s.needs_full_present.swap(false, Ordering.AcqRel):
+            empty = slice_from_raw_parts(0 as Ptr[DamageRect], 0)
+            _win_platform_present(inner.platform, empty)
+
+        return st
+
+fn _win_create_impl(title: str, width: i32, height: i32, gpu: bool) -> Window:
+    unsafe:
+        assert(rt_host_is_offthread_active() != 0)
+        want_gpu: i32 = select(gpu, 1 as i32, 0 as i32)
+        parked = rt_watch_take_parked(want_gpu)
+        mut handle: mut Ptr[WindowInner] = 0 as mut Ptr[WindowInner]
+        if parked != (0 as Ptr[void]):
+            handle = parked as mut Ptr[WindowInner]
+            _win_platform_set_title(handle.platform, title)
+            handle.state.open = 1
+            _ = _win_inner_poll(handle)
+        else:
+            handle = _win_inner_create(title, width, height, gpu)
+        waker_raw = shared_into_raw(handle.shared.share()) as Ptr[void]
+        rt_watch_set_active_waker(
+            waker_raw,
+            _win_waker_wake_raw as Ptr[void],
+            _win_waker_drop_raw as Ptr[void],
+            want_gpu,
+        )
+        return Window(handle: handle as Ptr[u8])
+
+# ------------------------------------------------------------------------------
+# Public Window API (100% Backward-Compatible with Original `std/window.neo`)
+# ------------------------------------------------------------------------------
 
 @requires(offthread)
 fn window_create(title: str, width: i32, height: i32) -> Window:
-    mut h: Ptr[u8] = 0 as Ptr[u8]
-    unsafe:
-        h = neowin_create(title.as_ptr(), title.len() as i64, width, height, 0)
-    return Window(handle: h)
+    return _win_create_impl(title, width, height, false)
 
 @requires(offthread)
 fn window_create_gpu(title: str, width: i32, height: i32) -> Window:
-    mut h: Ptr[u8] = 0 as Ptr[u8]
-    unsafe:
-        h = neowin_create(title.as_ptr(), title.len() as i64, width, height, 1)
-    return Window(handle: h)
+    return _win_create_impl(title, width, height, true)
 
 fn native_handle(win: Window) -> Ptr[u8]:
+    if win.handle == (0 as Ptr[u8]):
+        return 0 as Ptr[u8]
     unsafe:
-        return neowin_native_handle(win.handle)
+        inner = win.handle as Ptr[WindowInner]
+        return _win_platform_native_handle(inner.platform)
 
 @inline
 fn state_i32(win: Window, idx: u64, fallback: i32) -> i32:
     if win.handle == (0 as Ptr[u8]):
         return fallback
     unsafe:
-        s = slice_from_raw_parts(win.handle as Ptr[i32], 15)
-        return s[idx]
+        p = win.handle as Ptr[i32]
+        return p[idx]
 
 @inline
 fn is_open(win: Window) -> bool:
@@ -201,49 +341,75 @@ fn is_open(win: Window) -> bool:
 
 fn window_is_reloading() -> bool:
     unsafe:
-        return neowin_is_reloading() != 0
+        return rt_watch_is_reloading() != 0
 
 fn poll_events(win: Window):
-    unsafe:
-        neowin_poll(win.handle, 0 as Ptr[FrameInput])
-
-fn poll_frame(win: Window) -> FrameInput:
-    mut buf: [FrameInput, 1] = [FrameInput()]
-    unsafe:
-        neowin_poll(win.handle, buf[..].as_ptr())
-    return buf[0]
-
-fn present(win: Window):
-    unsafe:
-        neowin_present(win.handle, 0 as Ptr[DamageRect], 0)
-
-fn present_rect(win: Window, x: i32, y: i32, w: i32, h: i32):
-    if w > 0 && h > 0:
-        rects: [DamageRect, 1] = [DamageRect(x: x, y: y, w: w, h: h)]
-        unsafe:
-            neowin_present(win.handle, rects[..].as_ptr(), 1)
-
-fn present_rects(win: Window, rects: [DamageRect]):
-    if rects.len() == 0:
+    if win.handle == (0 as Ptr[u8]):
         return
     unsafe:
-        neowin_present(win.handle, rects.as_ptr(), rects.len() as i64)
+        _ = _win_inner_poll(win.handle as mut Ptr[WindowInner])
+
+fn poll_frame(win: Window) -> FrameInput:
+    if win.handle == (0 as Ptr[u8]):
+        return FrameInput(..default)
+    unsafe:
+        return _win_inner_poll(win.handle as mut Ptr[WindowInner])
+
+fn present(win: Window):
+    if win.handle == (0 as Ptr[u8]):
+        return
+    unsafe:
+        inner = win.handle as mut Ptr[WindowInner]
+        empty = slice_from_raw_parts(0 as Ptr[DamageRect], 0)
+        _win_platform_present(inner.platform, empty)
+        win.mark_presented(inner.state.scaled_w, inner.state.scaled_h)
+
+fn present_rect(win: Window, x: i32, y: i32, w: i32, h: i32):
+    if win.handle == (0 as Ptr[u8]) || w <= 0 || h <= 0:
+        return
+    rects: [DamageRect, 1] = [DamageRect(x: x, y: y, w: w, h: h)]
+    unsafe:
+        inner = win.handle as mut Ptr[WindowInner]
+        _win_platform_present(inner.platform, rects[..])
+        win.mark_presented(inner.state.scaled_w, inner.state.scaled_h)
+
+fn present_rects(win: Window, rects: [DamageRect]):
+    if win.handle == (0 as Ptr[u8]) || rects.len() == 0:
+        return
+    unsafe:
+        inner = win.handle as mut Ptr[WindowInner]
+        _win_platform_present(inner.platform, rects)
+        win.mark_presented(inner.state.scaled_w, inner.state.scaled_h)
 
 fn mark_presented(win: Window, width: i32, height: i32):
+    if win.handle == (0 as Ptr[u8]):
+        return
     unsafe:
-        neowin_mark_presented(win.handle, width, height)
+        inner = win.handle as mut Ptr[WindowInner]
+        inner.shared.presented_wh.store(win_pack_xy(width, height), Ordering.SeqCst)
+        if inner.shared.resize_waiting.load(Ordering.SeqCst):
+            _win_platform_signal_present(inner.platform)
 
 fn wait_for_vsync(win: Window):
+    if win.handle == (0 as Ptr[u8]):
+        return
     unsafe:
-        neowin_wait(win.handle, 1, 0)
+        if rt_watch_is_reloading() != 0:
+            return
+        inner = win.handle as Ptr[WindowInner]
+        _win_platform_wait_vsync(inner.platform)
 
 fn wait_for_event(win: Window):
-    unsafe:
-        neowin_wait(win.handle, 0, -1)
+    win.wait_for_event_timeout(-1)
 
 fn wait_for_event_timeout(win: Window, timeout_ms: i32):
+    if win.handle == (0 as Ptr[u8]):
+        return
     unsafe:
-        neowin_wait(win.handle, 0, timeout_ms)
+        if rt_watch_is_reloading() != 0:
+            return
+        inner = win.handle as Ptr[WindowInner]
+        _win_platform_wait_event(inner.shared.as_ptr(), inner.last_event_seq, timeout_ms)
 
 fn wait(win: Window):
     set:
@@ -277,26 +443,37 @@ fn scaled_height(win: Window) -> i32:
     return win.state_i32(4, 0)
 
 fn framebuffer(win: Window) -> Ptr[u32]:
+    if win.handle == (0 as Ptr[u8]):
+        return 0 as Ptr[u32]
     unsafe:
-        return neowin_framebuffer(win.handle)
+        inner = win.handle as mut Ptr[WindowInner]
+        _win_platform_sync_framebuffer(inner.platform, inner.state.scaled_w, inner.state.scaled_h)
+        return _win_platform_framebuffer_ptr(inner.platform) as Ptr[u32]
 
 fn framebuffer_slice(mut win: Window) -> mut [u32] from win:
     sw = win.scaled_width()
     sh = win.scaled_height()
     count: u64 = select(sw > 0 && sh > 0, ((sw as i64) * (sh as i64)) as u64, 0)
+    if win.handle == (0 as Ptr[u8]):
+        unsafe:
+            return slice_from_raw_parts_mut(0 as mut Ptr[u32], 0)
     unsafe:
-        return slice_from_raw_parts_mut(neowin_framebuffer(win.handle), count)
+        inner = win.handle as mut Ptr[WindowInner]
+        _win_platform_sync_framebuffer(inner.platform, sw, sh)
+        return slice_from_raw_parts_mut(_win_platform_framebuffer_ptr(inner.platform), count)
 
 fn clear(win: Window, color: u32):
     sw = win.scaled_width()
     sh = win.scaled_height()
-    if sw <= 0 || sh <= 0:
+    if win.handle == (0 as Ptr[u8]) || sw <= 0 || sh <= 0:
         return
     total_px = sw * sh
     count: u64 = total_px as u64
     unsafe:
-        ptr = neowin_framebuffer(win.handle)
-        if (ptr as i64) == 0:
+        inner = win.handle as mut Ptr[WindowInner]
+        _win_platform_sync_framebuffer(inner.platform, sw, sh)
+        ptr = _win_platform_framebuffer_ptr(inner.platform)
+        if ptr == (0 as mut Ptr[u32]):
             return
         mut fb = slice_from_raw_parts_mut(ptr, count)
         simd loop i in (0 as i32)..total_px:
@@ -305,18 +482,20 @@ fn clear(win: Window, color: u32):
 fn set_pixel(win: Window, x: i32, y: i32, color: u32):
     sw = win.scaled_width()
     sh = win.scaled_height()
-    if x < 0 || y < 0 || x >= sw || y >= sh:
+    if win.handle == (0 as Ptr[u8]) || x < 0 || y < 0 || x >= sw || y >= sh:
         return
     count: u64 = ((sw as i64) * (sh as i64)) as u64
     unsafe:
-        ptr = neowin_framebuffer(win.handle)
-        if (ptr as i64) != 0:
+        inner = win.handle as mut Ptr[WindowInner]
+        _win_platform_sync_framebuffer(inner.platform, sw, sh)
+        ptr = _win_platform_framebuffer_ptr(inner.platform)
+        if ptr != (0 as mut Ptr[u32]):
             mut fb = slice_from_raw_parts_mut(ptr, count)
             idx: u64 = ((y as i64) * (sw as i64) + (x as i64)) as u64
             fb[idx] = color
 
 fn fill_rect(win: Window, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
-    if rw <= 0 || rh <= 0:
+    if win.handle == (0 as Ptr[u8]) || rw <= 0 || rh <= 0:
         return
     w = win.scaled_width()
     h = win.scaled_height()
@@ -331,8 +510,10 @@ fn fill_rect(win: Window, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
     span_w = x1 - x0
     count: u64 = ((w as i64) * (h as i64)) as u64
     unsafe:
-        ptr = neowin_framebuffer(win.handle)
-        if (ptr as i64) == 0:
+        inner = win.handle as mut Ptr[WindowInner]
+        _win_platform_sync_framebuffer(inner.platform, w, h)
+        ptr = _win_platform_framebuffer_ptr(inner.platform)
+        if ptr == (0 as mut Ptr[u32]):
             return
         mut fb = slice_from_raw_parts_mut(ptr, count)
         mut y = y0
@@ -342,84 +523,77 @@ fn fill_rect(win: Window, rx: i32, ry: i32, rw: i32, rh: i32, color: u32):
                 fb[base + x] = color
             y += 1
 
+@inline
+fn _win_key_bit(win: Window, vk: i32, kind: i32) -> bool:
+    if win.handle == (0 as Ptr[u8]) || vk < 0 || vk >= 256:
+        return false
+    word = (vk >> 6) as u64
+    bit: u64 = (1 as u64) << ((vk & 63) as u64)
+    unsafe:
+        inner = win.handle as Ptr[WindowInner]
+        if kind == 0:
+            return (inner.key_down[word] & bit) != 0
+        else if kind == 1:
+            return (inner.key_pressed[word] & bit) != 0
+        else if kind == 2:
+            return (inner.key_released[word] & bit) != 0
+        return (inner.key_just_pressed[word] & bit) != 0
+
+@inline
 fn is_key_down(win: Window, key: KeyCode) -> bool:
-    if win.handle == (0 as Ptr[u8]):
-        return false
-    unsafe:
-        return neowin_key_state(win.handle, key as i32, 0) != 0
+    return _win_key_bit(win, key as i32, 0)
 
+@inline
 fn is_key_pressed(win: Window, key: KeyCode) -> bool:
-    if win.handle == (0 as Ptr[u8]):
-        return false
-    unsafe:
-        return neowin_key_state(win.handle, key as i32, 3) != 0
+    return _win_key_bit(win, key as i32, 3)
 
+@inline
 fn is_key_repeated(win: Window, key: KeyCode) -> bool:
-    if win.handle == (0 as Ptr[u8]):
-        return false
-    unsafe:
-        return neowin_key_state(win.handle, key as i32, 1) != 0
+    return _win_key_bit(win, key as i32, 1)
 
+@inline
 fn is_key_released(win: Window, key: KeyCode) -> bool:
-    if win.handle == (0 as Ptr[u8]):
-        return false
-    unsafe:
-        return neowin_key_state(win.handle, key as i32, 2) != 0
+    return _win_key_bit(win, key as i32, 2)
 
 fn pressed_keys(win: Window) -> [KeyCode] from win:
     if win.handle == (0 as Ptr[u8]):
         unsafe:
             return slice_from_raw_parts(0 as Ptr[KeyCode], 0)
-    mut len_buf: [i64, 1] = [0]
     unsafe:
-        ptr = neowin_pressed_keys(win.handle, len_buf[..].as_ptr())
-        len = len_buf[0]
-        count: u64 = select(len > 0, len as u64, 0)
-        return slice_from_raw_parts(ptr, count)
+        inner = win.handle as Ptr[WindowInner]
+        return slice_from_raw_parts(inner.pressed_list.as_ptr() as Ptr[KeyCode], inner.pressed_list.len())
 
 fn typed_chars(win: Window) -> [u32] from win:
     if win.handle == (0 as Ptr[u8]):
         unsafe:
             return slice_from_raw_parts(0 as Ptr[u32], 0)
-    mut len_buf: [i64, 1] = [0]
     unsafe:
-        ptr = neowin_typed_chars(win.handle, len_buf[..].as_ptr())
-        len = len_buf[0]
-        count: u64 = select(len > 0, len as u64, 0)
-        return slice_from_raw_parts(ptr, count)
+        inner = win.handle as Ptr[WindowInner]
+        return slice_from_raw_parts(inner.typed_chars.as_ptr(), inner.typed_chars.len())
 
 fn scroll_events(win: Window) -> [ScrollEvent] from win:
     if win.handle == (0 as Ptr[u8]):
         unsafe:
             return slice_from_raw_parts(0 as Ptr[ScrollEvent], 0)
-    mut len_buf: [i64, 1] = [0]
     unsafe:
-        ptr = neowin_scroll_events(win.handle, len_buf[..].as_ptr())
-        len = len_buf[0]
-        count: u64 = select(len > 0, len as u64, 0)
-        return slice_from_raw_parts(ptr, count)
+        inner = win.handle as Ptr[WindowInner]
+        return slice_from_raw_parts(inner.scroll_events.as_ptr(), inner.scroll_events.len())
 
 fn hovered_files(win: Window) -> [str] from win:
     if win.handle == (0 as Ptr[u8]):
         unsafe:
             return slice_from_raw_parts(0 as Ptr[str], 0)
-    mut len_buf: [i64, 1] = [0]
     unsafe:
-        ptr = neowin_hovered_files(win.handle, len_buf[..].as_ptr())
-        len = len_buf[0]
-        count: u64 = select(len > 0, len as u64, 0)
-        return slice_from_raw_parts(ptr, count)
+        inner = win.handle as Ptr[WindowInner]
+        return slice_from_raw_parts(inner.hovered_files.as_ptr() as Ptr[str], inner.hovered_files.len())
 
 fn dropped_files(win: Window) -> [str] from win:
     if win.handle == (0 as Ptr[u8]):
         unsafe:
             return slice_from_raw_parts(0 as Ptr[str], 0)
-    mut len_buf: [i64, 1] = [0]
     unsafe:
-        ptr = neowin_dropped_files(win.handle, len_buf[..].as_ptr())
-        len = len_buf[0]
-        count: u64 = select(len > 0, len as u64, 0)
-        return slice_from_raw_parts(ptr, count)
+        inner = win.handle as Ptr[WindowInner]
+        return slice_from_raw_parts(inner.dropped_files.as_ptr() as Ptr[str], inner.dropped_files.len())
 
 fn is_escape_pressed(win: Window) -> bool:
     return win.is_key_pressed(KeyCode.Escape)
@@ -482,60 +656,66 @@ fn drop_y(win: Window) -> i32:
     return win.state_i32(14, -1)
 
 fn set_title(win: Window, title: str):
+    if win.handle == (0 as Ptr[u8]):
+        return
     unsafe:
-        neowin_set_title(win.handle, title.as_ptr(), title.len() as i64)
+        inner = win.handle as Ptr[WindowInner]
+        _win_platform_set_title(inner.platform, title)
 
 fn close(win: Window):
+    if win.handle == (0 as Ptr[u8]):
+        return
     unsafe:
-        neowin_close(win.handle)
+        mut inner = win.handle as mut Ptr[WindowInner]
+        inner.state.open = 0
+        _win_platform_close(inner.platform, inner.shared.as_ptr())
 
 fn destroy(mut win: Window):
-    if win.handle != (0 as Ptr[u8]):
-        unsafe:
-            neowin_destroy(win.handle)
-        win.handle = 0 as Ptr[u8]
+    if win.handle == (0 as Ptr[u8]):
+        return
+    h = win.handle
+    win.handle = 0 as Ptr[u8]
+    unsafe:
+        rt_watch_set_active_waker(0 as Ptr[void], 0 as Ptr[void], 0 as Ptr[void], 0)
+        inner = h as mut Ptr[WindowInner]
+        if rt_watch_is_reloading() != 0 && inner.shared.open.load(Ordering.Acquire):
+            is_gpu: i32 = select(inner.gpu, 1 as i32, 0 as i32)
+            rt_watch_park_window(h as Ptr[void], _win_parked_drop_raw as Ptr[void], is_gpu)
+            return
+        heap_free(inner)
 
 fn waker(win: Window) -> WindowWaker:
+    if win.handle == (0 as Ptr[u8]):
+        return WindowWaker(handle: 0 as Ptr[u8])
     unsafe:
-        return WindowWaker(handle: neowin_waker_create(win.handle))
+        inner = win.handle as Ptr[WindowInner]
+        return WindowWaker(handle: shared_into_raw(inner.shared.share()) as Ptr[u8])
 
 fn share(w: WindowWaker) -> WindowWaker:
+    if w.handle == (0 as Ptr[u8]):
+        return WindowWaker(handle: 0 as Ptr[u8])
     unsafe:
-        return WindowWaker(handle: neowin_waker_clone(w.handle))
+        cloned = shared_clone_raw(w.handle as Ptr[WinSharedState])
+        return WindowWaker(handle: shared_into_raw(cloned) as Ptr[u8])
 
 fn wake(w: WindowWaker):
-    unsafe:
-        neowin_waker_wake(w.handle)
+    if w.handle != (0 as Ptr[u8]):
+        unsafe:
+            win_shared_bump_event_ptr(w.handle as Ptr[WinSharedState])
 
 fn wake_fn(w: WindowWaker) -> Ptr[u8]:
+    _ = w.handle
     unsafe:
-        return neowin_waker_wake_fn()
+        return (_win_waker_wake_raw as Ptr[void]) as Ptr[u8]
 
 fn waker_destroy(mut w: WindowWaker):
     if w.handle != (0 as Ptr[u8]):
         unsafe:
-            neowin_waker_destroy(w.handle)
+            _ = shared_from_raw(w.handle as Ptr[WinSharedState])
         w.handle = 0 as Ptr[u8]
 
 fn clipboard_get() -> String:
-    mut len_buf: [i64, 1] = [0]
-    mut ptr: Ptr[u8] = 0 as Ptr[u8]
-    unsafe:
-        ptr = neowin_clipboard_get(len_buf[..].as_ptr())
-    len = len_buf[0]
-    if ptr == (0 as Ptr[u8]) || len <= 0:
-        return String.from("")
-    mut out = String.with_capacity(len as u64)
-    unsafe:
-        bytes = slice_from_raw_parts(ptr, len as u64)
-        mut i: u64 = 0
-        loop i < (len as u64):
-            out.push(bytes[i])
-            i += 1
-    return out
+    return _win_platform_clipboard_get()
 
 fn clipboard_set(text: str) -> bool:
-    mut ok: i32 = 0
-    unsafe:
-        ok = neowin_clipboard_set(text.as_ptr(), text.len() as i64)
-    return ok != 0
+    return _win_platform_clipboard_set(text)

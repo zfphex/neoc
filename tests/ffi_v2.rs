@@ -1100,3 +1100,524 @@ objc MyObj : NSObject:
         .expect("second format pass");
     assert_eq!(formatted, formatted2);
 }
+
+#[test]
+fn b1_b2_b3_b4_b5_b6_b7_ffi_abi_niche_dealloc_and_cross_win64() {
+    // B2: Null-pointer niche for Option[Ptr/extern fn/ComRef/Id] == 8 bytes
+    let niche_src = r#"
+type Hwnd = Ptr[void]
+type OptPtrU8 = Option[Ptr[u8]]
+type OptHwnd = Option[Hwnd]
+type OptExternCb = Option[extern fn(i32) -> i32]
+
+@repr(c)
+struct NullableFields:
+    p: Option[Ptr[u8]] = Option.None
+    h: Option[Hwnd] = Option.None
+    cb: Option[extern fn(i32) -> i32] = Option.None
+
+static_assert(size_of(OptPtrU8) == 8)
+static_assert(size_of(OptHwnd) == 8)
+static_assert(size_of(OptExternCb) == 8)
+static_assert(size_of(NullableFields) == 24)
+
+fn maybe_ptr(ok: bool, p: Ptr[i32]) -> Option[Ptr[i32]]:
+    if ok:
+        return Option.Some(p)
+    return Option.None
+
+fn read_or_zero(ok: bool, p: Ptr[i32]) -> Option[Ptr[i32]]:
+    q = maybe_ptr(ok, p)?
+    return Option.Some(q)
+
+fn main() -> i32:
+    x: i32 = 37
+    mut out: i32 = 0
+    unsafe:
+        p = x.as_ptr()
+        if read_or_zero(true, p) is Some(q):
+            out += q.read()
+        if read_or_zero(false, p) is Some(_):
+            return -1
+        f = NullableFields(..default)
+        if f.p is Some(_):
+            return -2
+        if f.h is Some(_):
+            return -3
+    return out
+"#;
+    assert_eq!(run_jit_i32(niche_src), 37);
+
+    // B1: COM @com_fn receiving 8-byte by-value `@repr(c)` struct `Point { x: i32, y: i32 }`
+    let com_pt_src = r#"
+const IID_UNK: [u8, 16] = uuid("00000000-0000-0000-C000-000000000046")
+const IID_PT:  [u8, 16] = uuid("22222222-3333-4444-5555-666666666666")
+
+@repr(c)
+struct Pt:
+    x: i32 = 0
+    y: i32 = 0
+
+@vtable(com, id(IID_UNK))
+vtable IUnk:
+    fn query_interface(p: ComRef[IUnk], iid: Ptr[[u8, 16]], out: mut Ptr[Ptr[void]]) -> i32
+    fn add_ref(p: ComRef[IUnk]) -> u32
+    fn release(p: ComRef[IUnk]) -> u32
+
+@vtable(com, id(IID_PT))
+vtable IPtTarget : IUnk:
+    fn on_point(p: ComRef[IPtTarget], key: u32, pt: Pt) -> i32
+
+@repr(c)
+struct PtObj:
+    vtbl: Vtbl[IPtTarget]
+    bias: i32
+
+@com_fn(PtObj.vtbl, IPtTarget.on_point)
+fn pt_on_point(h: PtObj, key: u32, pt: Pt) -> i32:
+    return h.bias + (key as i32) + pt.x * 10 + pt.y
+
+fn main() -> i32:
+    mut res: i32 = 0
+    unsafe:
+        mut obj = PtObj(vtbl: uninit(), bias: 5)
+        com_init(obj)
+        r = com_ptr(obj.vtbl)
+        res = r.on_point(2, Pt(x: 3, y: 7))
+    return res
+"#;
+    assert_eq!(run_jit_i32(com_pt_src), 5 + 2 + 30 + 7);
+
+    // B5: Cross-compiling x86_64 Windows emits Win64 ABI (`ecx`/`edx`, NOT SysV `edi`/`esi`)
+    let mut wopts = native_opts();
+    wopts.target = neoc::config::TargetArch::X86_64;
+    wopts.target_os = neoc::config::TargetOs::Windows;
+    wopts.aot = true;
+    wopts.emit_asm = true;
+    let wprog = compile_source(
+        "win64_abi.neo",
+        "@os(windows)\nfn add_win(a: i32, b: i32) -> i32:\n    return a + b\n@os(windows)\nfn main() -> i32:\n    return add_win(1, 2)\n",
+        wopts,
+    )
+    .expect("compile win64");
+    let add_asm = wprog
+        .asm_funcs
+        .iter()
+        .find(|f| f.0 == "add_win")
+        .map(|f| f.1.as_str())
+        .unwrap_or("");
+    assert!(
+        add_asm.contains("ecx") || add_asm.contains("edx") || add_asm.contains("rcx"),
+        "expected Win64 ABI regs (rcx/rdx), got:\n{add_asm}"
+    );
+    assert!(
+        !add_asm.contains("edi") && !add_asm.contains("esi"),
+        "must not use SysV ABI regs (edi/esi) on Win64:\n{add_asm}"
+    );
+
+    // B1 + B2 + B3 + B4 + B6 + B7 on real macOS AppKit/Foundation:
+    // - HFA `NSRect` (32B, 4xf64) by-value arg (`initWithFrame:`) & return (`bounds`)
+    // - Null-niche `Option[Id[NSObject]]` return (`window` -> None) & `Id` -> `Ptr[u8]` cast
+    // - `@ivar` with `@drop` field cleaned up automatically in synthesized `dealloc`
+    #[cfg(target_os = "macos")]
+    {
+        let mac_src = r#"
+@os(macos), repr(c)
+struct NSPoint:
+    x: f64 = 0.0
+    y: f64 = 0.0
+
+@os(macos), repr(c)
+struct NSSize:
+    w: f64 = 0.0
+    h: f64 = 0.0
+
+@os(macos), repr(c)
+struct NSRect:
+    origin: NSPoint = NSPoint(..default)
+    size: NSSize    = NSSize(..default)
+
+@os(macos), link("Foundation.framework")
+objc NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NSObject]
+    @sel("init")
+    fn init(own v: Objc[NSObject]) -> Objc[NSObject]
+
+@os(macos), link("AppKit.framework")
+objc NSView : NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NSView]
+    @sel("initWithFrame:")
+    fn init_with_frame(own v: Objc[NSView], r: NSRect) -> Objc[NSView]
+    @sel("bounds")
+    fn bounds(v: Id[NSView]) -> NSRect
+    @sel("window")
+    fn window(v: Id[NSView]) -> Option[Id[NSObject]]
+
+@os(macos), drop(drop_flag_guard)
+struct DropFlagGuard:
+    flag: mut Ptr[i32]
+
+@os(macos)
+fn drop_flag_guard(mut g: DropFlagGuard):
+    if g.flag != (0 as mut Ptr[i32]):
+        unsafe:
+            g.flag.write(77)
+        g.flag = 0 as mut Ptr[i32]
+
+@os(macos)
+struct TrackedIvar:
+    guard: DropFlagGuard
+
+@os(macos), ivar(TrackedIvar)
+objc NeoDropTestObj : NSObject:
+    @sel("alloc")
+    fn alloc() -> Objc[NeoDropTestObj]
+    @sel("init")
+    fn init(own v: Objc[NeoDropTestObj]) -> Objc[NeoDropTestObj]
+    @sel("setFlagPtr:")
+    fn set_flag_ptr(v: Id[NSObject], mut st: TrackedIvar, p: mut Ptr[i32]):
+        st.guard = DropFlagGuard(flag: p)
+
+@os(macos)
+type OptIdNSObj = Option[Id[NSObject]]
+
+static_assert(size_of(OptIdNSObj) == 8)
+
+@os(macos)
+fn main() -> i32:
+    mut dropped: [i32, 1] = [0]
+    mut sum: i32 = 0
+    unsafe:
+        r = NSRect(origin: NSPoint(x: 10.0, y: 20.0), size: NSSize(w: 320.0, h: 240.0))
+        v = NSView.init_with_frame(NSView.alloc(), r)
+        b = v.bounds()
+        assert(b.size.w == 320.0 && b.size.h == 240.0)
+        assert(v.window() is None)
+        raw_p = v as Ptr[u8]
+        assert(raw_p != (0 as Ptr[u8]))
+        sum += (b.size.w as i32) + (b.size.h as i32)
+        if true:
+            obj = NeoDropTestObj.init(NeoDropTestObj.alloc())
+            obj.set_flag_ptr(dropped.as_mut_slice().as_mut_ptr())
+        assert(dropped[0] == 77)
+        sum += dropped[0]
+    return sum
+"#;
+        assert_eq!(run_jit_i32(mac_src), 320 + 240 + 77);
+    }
+}
+
+#[test]
+fn m2_m3_m4_extern_static_atomic_bitwise_wait_timeout_shared_raw_and_heap_com() {
+    // M3 + M4: Atomic fetch_or/fetch_and, wait_timeout, atomic_fence, Shared raw bridge, heap_alloc/heap_free, heap com_init
+    let src = r#"
+const IID_UNK: [u8, 16] = uuid("00000000-0000-0000-C000-000000000046")
+const IID_HEAP: [u8, 16] = uuid("33333333-4444-5555-6666-777777777777")
+
+@vtable(com, id(IID_UNK))
+vtable IUnk:
+    fn query_interface(p: ComRef[IUnk], iid: Ptr[[u8, 16]], out: mut Ptr[Ptr[void]]) -> i32
+    fn add_ref(p: ComRef[IUnk]) -> u32
+    fn release(p: ComRef[IUnk]) -> u32
+
+@vtable(com, id(IID_HEAP))
+vtable IHeapObj : IUnk:
+    fn add_val(p: ComRef[IHeapObj], x: i32) -> i32
+
+@repr(c), com_drop(heap_obj_drop)
+struct HeapComObj:
+    vtbl: Vtbl[IHeapObj]
+    @com_refs
+    refs: Atomic[u32]
+    base: i32
+    flag: mut Ptr[i32]
+
+@com_fn(HeapComObj.vtbl, IHeapObj.add_val)
+fn heap_obj_add(h: HeapComObj, x: i32) -> i32:
+    return h.base + x
+
+fn heap_obj_drop(p: mut Ptr[HeapComObj]):
+    unsafe:
+        p.flag.write(88)
+        heap_free(p)
+
+struct SharedData:
+    bits: Atomic[u64]
+    seq: Atomic[u32]
+
+fn main() -> i32:
+    mut dropped: [i32, 1] = [0]
+    s = Shared[SharedData](SharedData(bits: Atomic[u64](0), seq: Atomic[u32](1)))
+    s.bits.fetch_or(0x55, Ordering.Relaxed)
+    s.bits.fetch_and(0x0F, Ordering.Relaxed)
+    assert(s.bits.load(Ordering.Acquire) == 0x05)
+    atomic_fence(Ordering.SeqCst)
+    # wait_timeout with matching expected value and 1ms timeout returns false (timed out)
+    assert(!s.seq.wait_timeout(1, 1))
+    # wait_timeout with mismatched expected value returns true immediately
+    assert(s.seq.wait_timeout(0, 100))
+
+    mut out: i32 = s.bits.load(Ordering.Relaxed) as i32
+    unsafe:
+        p = shared_into_raw(s)
+        s2 = shared_clone_raw(p)
+        s1 = shared_from_raw(p)
+        s2.bits.fetch_or(0x10, Ordering.Relaxed)
+        out += s1.bits.load(Ordering.Acquire) as i32
+
+        hp = heap_alloc(HeapComObj(
+            vtbl: uninit(),
+            refs: Atomic[u32](1),
+            base: 10,
+            flag: dropped.as_mut_slice().as_mut_ptr(),
+        ))
+        com_init(hp)
+        cref = com_ptr(hp.vtbl)
+        out += cref.add_val(7)
+        rem = cref.release()
+        assert(rem == 0)
+    assert(dropped[0] == 88)
+    return out + dropped[0]
+"#;
+    assert_eq!(run_jit_i32(src), 5 + 21 + 17 + 88);
+
+    // M2: `extern: static` on macOS (both JIT execution and AOT Mach-O GOT bind!)
+    #[cfg(target_os = "macos")]
+    {
+        let ext_static_src = r#"
+@os(macos)
+extern:
+    static _dispatch_main_q: u8
+
+@os(macos), link("IOSurface.framework")
+extern:
+    static kIOSurfaceWidth: Ptr[void]
+    static kIOSurfaceHeight: Ptr[void]
+
+@os(macos)
+fn main() -> i32:
+    mut ok: i32 = 0
+    unsafe:
+        q = _dispatch_main_q.as_ptr()
+        w = kIOSurfaceWidth
+        h = kIOSurfaceHeight
+        if q != (0 as Ptr[u8]):
+            ok += 1
+        if w != (0 as Ptr[void]):
+            ok += 10
+        if h != (0 as Ptr[void]) && h != w:
+            ok += 100
+    return ok
+"#;
+        assert_eq!(run_jit_i32(ext_static_src), 111);
+
+        let mut opts = native_opts();
+        opts.target_os = neoc::config::TargetOs::MacOs;
+        opts.aot = true;
+        let prog = compile_source("ext_static_aot.neo", ext_static_src, opts).expect("compile AOT");
+        assert!(prog.linked.extern_data_patches.iter().any(|(_, s)| s == "_dispatch_main_q"));
+        assert!(prog.linked.extern_data_patches.iter().any(|(_, s)| s == "kIOSurfaceWidth"));
+        let macho = neoc::link::emit_macho_64(&prog.linked);
+        assert!(macho.windows(17).any(|w| w == b"__dispatch_main_q"));
+        assert!(macho.windows(16).any(|w| w == b"_kIOSurfaceWidth"));
+    }
+}
+
+#[test]
+fn inline_atomics_lse_and_x86_codegen() {
+    let src = r#"
+struct AtomicBox:
+    flag: Atomic[bool]
+    cnt: Atomic[u32]
+    bits: Atomic[u64]
+
+fn exercise_atomics(mut b: AtomicBox) -> i32:
+    b.flag.store(true, Ordering.Release)
+    f0 = b.flag.load(Ordering.Acquire)
+    f1 = b.flag.swap(false, Ordering.AcqRel)
+    f2 = b.flag.load(Ordering.Relaxed)
+
+    b.cnt.store(10, Ordering.SeqCst)
+    c0 = b.cnt.fetch_add(5, Ordering.AcqRel)
+    _ = b.cnt.fetch_add(3, Ordering.Release)
+    _ = b.cnt.fetch_add(2, Ordering.SeqCst)
+    c1 = b.cnt.fetch_sub(4, Ordering.Relaxed)
+    _ = b.cnt.fetch_sub(1, Ordering.Relaxed)
+    c2 = b.cnt.swap(99, Ordering.Acquire)
+    c3 = b.cnt.load(Ordering.SeqCst)
+
+    b.bits.store(0x0F, Ordering.Relaxed)
+    _ = b.bits.fetch_or(0xF0, Ordering.Relaxed)
+    b0 = b.bits.fetch_or(0x100, Ordering.AcqRel)
+    _ = b.bits.fetch_and(0xFF, Ordering.Relaxed)
+    b1 = b.bits.fetch_and(0x0F, Ordering.Acquire)
+    b2 = b.bits.load(Ordering.Acquire)
+
+    atomic_fence(Ordering.Acquire)
+    atomic_fence(Ordering.Release)
+    atomic_fence(Ordering.SeqCst)
+
+    assert(f0 && f1 && !f2)
+    assert(c0 == 10 && c1 == 20 && c2 == 15 && c3 == 99)
+    assert(b0 == 0xFF && b1 == 0xFF && b2 == 0x0F)
+    return (c3 as i32) + (b2 as i32)
+
+fn main() -> i32:
+    mut b = AtomicBox(
+        flag: Atomic[bool](false),
+        cnt: Atomic[u32](0),
+        bits: Atomic[u64](0),
+    )
+    return exercise_atomics(b)
+"#;
+    assert_eq!(run_jit_i32(src), 99 + 15);
+
+    // Verify AArch64 LSE inline instructions (zero rt_atomic_* calls).
+    let mut a64_opts = native_opts();
+    a64_opts.target = neoc::config::TargetArch::AArch64;
+    a64_opts.target_os = neoc::config::TargetOs::MacOs;
+    a64_opts.emit_asm = true;
+    let a64 = compile_source("atomics_a64.neo", src, a64_opts).expect("compile aarch64");
+    let a64_asm = a64
+        .asm_funcs
+        .iter()
+        .find(|(n, _)| n == "exercise_atomics")
+        .map(|(_, a)| a.as_str())
+        .expect("exercise_atomics a64");
+    assert!(!a64_asm.contains("rt_atomic_"), "unexpected rt_atomic call in aarch64:\n{a64_asm}");
+    assert!(a64_asm.contains("stlrb "), "missing stlrb:\n{a64_asm}");
+    assert!(a64_asm.contains("ldarb "), "missing ldarb:\n{a64_asm}");
+    assert!(a64_asm.contains("swpalb "), "missing swpalb:\n{a64_asm}");
+    assert!(a64_asm.contains("staddl "), "missing staddl:\n{a64_asm}");
+    assert!(a64_asm.contains("ldaddal "), "missing ldaddal:\n{a64_asm}");
+    assert!(a64_asm.contains("stset "), "missing stset:\n{a64_asm}");
+    assert!(a64_asm.contains("ldsetal "), "missing ldsetal:\n{a64_asm}");
+    assert!(a64_asm.contains("stclr "), "missing stclr:\n{a64_asm}");
+    assert!(a64_asm.contains("ldclra "), "missing ldclra:\n{a64_asm}");
+    assert!(a64_asm.contains("dmb ishld"), "missing dmb ishld:\n{a64_asm}");
+    assert!(a64_asm.contains("dmb ish\n") || a64_asm.ends_with("dmb ish"), "missing dmb ish:\n{a64_asm}");
+
+    // Verify x86-64 inline lock instructions (zero rt_atomic_* calls).
+    let mut x64_opts = native_opts();
+    x64_opts.target = neoc::config::TargetArch::X86_64;
+    x64_opts.target_os = neoc::config::TargetOs::Windows;
+    x64_opts.emit_asm = true;
+    let x64 = compile_source("atomics_x64.neo", src, x64_opts).expect("compile x86_64");
+    let x64_asm = x64
+        .asm_funcs
+        .iter()
+        .find(|(n, _)| n == "exercise_atomics")
+        .map(|(_, a)| a.as_str())
+        .expect("exercise_atomics x64");
+    assert!(!x64_asm.contains("rt_atomic_"), "unexpected rt_atomic call in x86_64:\n{x64_asm}");
+    assert!(x64_asm.contains("lock xadd "), "missing lock xadd:\n{x64_asm}");
+    assert!(x64_asm.contains("lock or "), "missing lock or:\n{x64_asm}");
+    assert!(x64_asm.contains("lock and "), "missing lock and:\n{x64_asm}");
+    assert!(x64_asm.contains("lock cmpxchg "), "missing lock cmpxchg:\n{x64_asm}");
+    assert!(x64_asm.contains("xchg "), "missing xchg:\n{x64_asm}");
+    assert!(x64_asm.contains("mfence"), "missing mfence:\n{x64_asm}");
+}
+
+#[test]
+fn dense_match_lut_semantics_and_codegen() {
+    let src = r#"
+fn map_ret(k: i32) -> i32:
+    match k:
+        -3: return 300
+        -1 | 0: return 10
+        1: return 11
+        2: return 22
+        2: return 999
+        4: return 44
+        5: return 55
+        _: return -1
+
+fn map_expr(k: u16) -> i32:
+    v: i32 = match k:
+        0: 100
+        1: 101
+        2: 102
+        4 | 5: 104
+        6: 106
+        8: 108
+        _: -7
+    return v
+
+fn main() -> i32:
+    assert(map_ret(-4) == -1)
+    assert(map_ret(-3) == 300)
+    assert(map_ret(-2) == -1)
+    assert(map_ret(-1) == 10)
+    assert(map_ret(0) == 10)
+    assert(map_ret(1) == 11)
+    assert(map_ret(2) == 22)
+    assert(map_ret(3) == -1)
+    assert(map_ret(4) == 44)
+    assert(map_ret(5) == 55)
+    assert(map_ret(6) == -1)
+    assert(map_ret(1000) == -1)
+
+    assert(map_expr(0) == 100)
+    assert(map_expr(2) == 102)
+    assert(map_expr(3) == -7)
+    assert(map_expr(4) == 104)
+    assert(map_expr(5) == 104)
+    assert(map_expr(8) == 108)
+    assert(map_expr(9) == -7)
+    assert(map_expr(65535) == -7)
+    return map_ret(-3) + map_expr(8)
+"#;
+    assert_eq!(run_jit_i32(src), 300 + 108);
+
+    // Verify both functions lower to compact LUTs rather than branch chains.
+    let mut opts = native_opts();
+    opts.target = neoc::config::TargetArch::AArch64;
+    opts.target_os = neoc::config::TargetOs::MacOs;
+    opts.emit_asm = true;
+    let prog = compile_source("lut_check.neo", src, opts).expect("compile lut");
+    for name in ["map_ret", "map_expr"] {
+        let asm = prog
+            .asm_funcs
+            .iter()
+            .find(|(n, _)| n == name)
+            .map(|(_, a)| a.as_str())
+            .expect(name);
+        let insns = asm.lines().filter(|l| l.starts_with("    ")).count();
+        assert!(insns <= 16, "expected compact LUT for {name}, got {insns} insns:\n{asm}");
+        assert!(asm.contains("@rodata#"), "expected rodata LUT in {name}:\n{asm}");
+    }
+}
+
+#[test]
+fn slice_from_raw_parts_scalarizes_constant_index() {
+    let src = r#"
+fn read_third(p: Ptr[i32]) -> i32:
+    unsafe:
+        s = slice_from_raw_parts(p, 4)
+        return s[2]
+
+fn main() -> i32:
+    mut arr: [i32, 4] = [10, 20, 37, 40]
+    unsafe:
+        return read_third(arr.as_mut_slice().as_mut_ptr())
+"#;
+    assert_eq!(run_jit_i32(src), 37);
+
+    let mut opts = native_opts();
+    opts.target = neoc::config::TargetArch::AArch64;
+    opts.target_os = neoc::config::TargetOs::MacOs;
+    opts.emit_asm = true;
+    let prog = compile_source("slice_scalar.neo", src, opts).expect("compile slice_scalar");
+    let asm = prog
+        .asm_funcs
+        .iter()
+        .find(|(n, _)| n == "read_third")
+        .map(|(_, a)| a.as_str())
+        .expect("read_third");
+    // Should scalarize without spilling a 16-byte slice fat pointer to the stack.
+    assert!(!asm.contains("sub sp,"), "unexpected stack frame in read_third:\n{asm}");
+    let insns = asm.lines().filter(|l| l.starts_with("    ")).count();
+    assert!(insns <= 8, "expected tiny read_third, got {insns} insns:\n{asm}");
+}

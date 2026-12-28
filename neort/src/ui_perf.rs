@@ -1147,14 +1147,7 @@ fn format_sample_json_into(buf: &mut String, s: &WindowStats) {
 }
 
 fn set_window_title(win_handle: *mut u8, title: &str) {
-    #[cfg(feature = "window")]
-    {
-        crate::window::neowin_set_title(win_handle, title.as_ptr(), title.len() as i64);
-    }
-    #[cfg(not(feature = "window"))]
-    {
-        let _ = (win_handle, title);
-    }
+    crate::core::host_set_window_title(win_handle, title);
 }
 
 #[inline(always)]

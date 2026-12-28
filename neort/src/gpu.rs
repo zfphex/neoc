@@ -293,9 +293,9 @@ mod imp {
             let mut req = SurfaceRequest { handle, native_view, width, height, depth_fmt, result: std::ptr::null_mut() };
             let data = std::ptr::from_mut(&mut req).cast();
             // Metal attaches a CAMetalLayer to the NSView, which belongs to AppKit's main thread.
-            #[cfg(all(target_os = "macos", feature = "window"))]
-            if neowin::is_offthread_active() {
-                neowin::dispatch_main_sync(create_surface, data);
+            #[cfg(target_os = "macos")]
+            if crate::core::rt_host_is_offthread_active() != 0 {
+                crate::core::rt_host_dispatch_main_sync(create_surface, data);
                 return req.result;
             }
             create_surface(data);

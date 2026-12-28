@@ -215,6 +215,17 @@ impl ArgRange {
     }
 }
 
+/// Atomic read-modify-write operation kind for `Op::AtomicRmw`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[repr(u8)]
+pub enum AtomicRmwKind {
+    Swap = 0,
+    Add = 1,
+    Sub = 2,
+    Or = 3,
+    And = 4,
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
     Nop,
@@ -306,6 +317,8 @@ pub enum Op {
     /// Loads a zero-overhead Objective-C foreign `Class` pointer from `__DATA,__objc_classrefs`
     /// (AOT Mach-O) or a link-time-resolved slot (JIT). `DataId` holds the NUL-terminated class name.
     ObjcClassRef(DataId),
+    /// Loads the address of an external C global data symbol from GOT (AOT) or a link-time slot (JIT).
+    ExternDataAddr(DataId),
     /// Loads the code address of compiled function `fn_id` (PIC PC-relative in JIT & AOT).
     FnAddr(u32),
     Load {
@@ -350,6 +363,28 @@ pub enum Op {
     },
     /// Store fence for non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64).
     StoreFence,
+    /// Inline atomic memory fence (`dmb ishld`/`dmb ish` on AArch64, `mfence` for SeqCst on x86-64).
+    AtomicFence(u8),
+    /// Inline atomic load (`ldrb`/`ldr`/`ldarb`/`ldar` on AArch64, `mov` on x86-64). Width from `inst.ty`.
+    AtomicLoad {
+        ptr: ValueId,
+        ord: u8,
+    },
+    /// Inline atomic store (`strb`/`str`/`stlrb`/`stlr` on AArch64, `mov` [+ `mfence`] on x86-64).
+    AtomicStore {
+        ptr: ValueId,
+        val: ValueId,
+        width: u8,
+        ord: u8,
+    },
+    /// Inline atomic RMW (`ldadd`/`ldset`/`ldclr`/`swp` on AArch64 LSE; `xchg`/`lock xadd`/`lock or`/`lock and`/CAS on x86-64).
+    /// Width from `inst.ty` (`I8`/`I32`/`I64`). When `inst.dst == ValueId::NONE`, return value is discarded.
+    AtomicRmw {
+        kind: AtomicRmwKind,
+        ptr: ValueId,
+        val: ValueId,
+        ord: u8,
+    },
     /// Inline relaxed 64-bit atomic load from `[ptr + offset]` (`mov` / `ldr`).
     LoadRelaxed64 {
         ptr: ValueId,
@@ -789,9 +824,11 @@ impl IrFunc {
             | Op::DataAddr(_)
             | Op::ObjcSelRef(_)
             | Op::ObjcClassRef(_)
+            | Op::ExternDataAddr(_)
             | Op::FnAddr(_)
             | Op::CallRet(_)
             | Op::StoreFence
+            | Op::AtomicFence(_)
             | Op::Trap => {}
             Op::Copy(a)
             | Op::Neg(a)
@@ -815,6 +852,7 @@ impl IrFunc {
             | Op::BitCast(a)
             | Op::Load { ptr: a, .. }
             | Op::LoadRelaxed64 { ptr: a, .. }
+            | Op::AtomicLoad { ptr: a, .. }
             | Op::VolatileLoad { ptr: a, .. }
             | Op::MemZero { dst: a, .. }
             | Op::VLoad { ptr: a, .. }
@@ -881,6 +919,8 @@ impl IrFunc {
             | Op::StoreRelease64 { ptr: a, val: b, .. }
             | Op::VolatileStore { ptr: a, val: b, .. }
             | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
+            | Op::AtomicStore { ptr: a, val: b, .. }
+            | Op::AtomicRmw { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
             | Op::VStore { ptr: a, val: b, .. }
             | Op::VStreamStore { ptr: a, val: b, .. }
@@ -1003,9 +1043,11 @@ impl Op {
             | Op::DataAddr(_)
             | Op::ObjcSelRef(_)
             | Op::ObjcClassRef(_)
+            | Op::ExternDataAddr(_)
             | Op::FnAddr(_)
             | Op::CallRet(_)
             | Op::StoreFence
+            | Op::AtomicFence(_)
             | Op::Trap => {}
             Op::Copy(a)
             | Op::Neg(a)
@@ -1029,6 +1071,7 @@ impl Op {
             | Op::BitCast(a)
             | Op::Load { ptr: a, .. }
             | Op::LoadRelaxed64 { ptr: a, .. }
+            | Op::AtomicLoad { ptr: a, .. }
             | Op::VolatileLoad { ptr: a, .. }
             | Op::MemZero { dst: a, .. }
             | Op::VLoad { ptr: a, .. }
@@ -1082,6 +1125,8 @@ impl Op {
             | Op::StoreRelease64 { ptr: a, val: b, .. }
             | Op::VolatileStore { ptr: a, val: b, .. }
             | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
+            | Op::AtomicStore { ptr: a, val: b, .. }
+            | Op::AtomicRmw { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
             | Op::VStore { ptr: a, val: b, .. }
             | Op::VStreamStore { ptr: a, val: b, .. }
@@ -1743,7 +1788,10 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: slot_addr must produce Ptr"));
             }
         }
-        Op::Load { ptr, .. } | Op::LoadRelaxed64 { ptr, .. } | Op::VolatileLoad { ptr, .. } => {
+        Op::Load { ptr, .. }
+        | Op::LoadRelaxed64 { ptr, .. }
+        | Op::AtomicLoad { ptr, .. }
+        | Op::VolatileLoad { ptr, .. } => {
             if inst.ty == IrType::Void {
                 return Err(format!("bb{bi}: Op::Load cannot have IrType::Void"));
             }
@@ -1755,7 +1803,9 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
         | Op::StoreRelaxed64 { ptr, .. }
         | Op::StoreRelease64 { ptr, .. }
         | Op::VolatileStore { ptr, .. }
-        | Op::AtomicOrRelaxed64 { ptr, .. } => {
+        | Op::AtomicOrRelaxed64 { ptr, .. }
+        | Op::AtomicStore { ptr, .. }
+        | Op::AtomicRmw { ptr, .. } => {
             if func.val_ty(ptr) != IrType::Ptr {
                 return Err(format!("bb{bi}: store ptr must have type Ptr"));
             }
@@ -1770,7 +1820,7 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: memzero dst must have type Ptr"));
             }
         }
-        Op::DataAddr(_) | Op::ObjcSelRef(_) | Op::ObjcClassRef(_) | Op::FnAddr(_) => {
+        Op::DataAddr(_) | Op::ObjcSelRef(_) | Op::ObjcClassRef(_) | Op::ExternDataAddr(_) | Op::FnAddr(_) => {
             if inst.ty != IrType::Ptr {
                 return Err(format!("bb{bi}: data_addr/objc_ref/fn_addr must produce Ptr"));
             }
@@ -2264,7 +2314,7 @@ fn interp_call(
                         }
                     }
                     Op::SlotAddr(slot) => slot_addrs[slot.0 as usize],
-                    Op::DataAddr(did) | Op::ObjcSelRef(did) | Op::ObjcClassRef(did) => {
+                    Op::DataAddr(did) | Op::ObjcSelRef(did) | Op::ObjcClassRef(did) | Op::ExternDataAddr(did) => {
                         data_addrs[did.0 as usize]
                     }
                     Op::FnAddr(fid) => fid as i64,
@@ -2277,6 +2327,47 @@ fn interp_call(
                             let mut buf = [0u8; 8];
                             buf[..sz].copy_from_slice(&mem[addr..addr + sz]);
                             i64::from_le_bytes(buf)
+                        } else {
+                            0
+                        }
+                    }
+                    Op::AtomicLoad { ptr, .. } => {
+                        let addr = vals[ptr.0 as usize] as usize;
+                        let sz = inst.ty.byte_size() as usize;
+                        if addr + sz <= mem.len() {
+                            let mut buf = [0u8; 8];
+                            buf[..sz].copy_from_slice(&mem[addr..addr + sz]);
+                            i64::from_le_bytes(buf)
+                        } else {
+                            0
+                        }
+                    }
+                    Op::AtomicStore { ptr, val, width, .. } => {
+                        let addr = vals[ptr.0 as usize] as usize;
+                        let sz = width as usize;
+                        let bytes = vals[val.0 as usize].to_le_bytes();
+                        if addr + sz <= mem.len() {
+                            mem[addr..addr + sz].copy_from_slice(&bytes[..sz]);
+                        }
+                        0
+                    }
+                    Op::AtomicRmw { kind, ptr, val, .. } => {
+                        let addr = vals[ptr.0 as usize] as usize;
+                        let sz = inst.ty.byte_size() as usize;
+                        if addr + sz <= mem.len() {
+                            let mut buf = [0u8; 8];
+                            buf[..sz].copy_from_slice(&mem[addr..addr + sz]);
+                            let old = u64::from_le_bytes(buf);
+                            let rhs = vals[val.0 as usize] as u64;
+                            let next = match kind {
+                                AtomicRmwKind::Swap => rhs,
+                                AtomicRmwKind::Add => old.wrapping_add(rhs),
+                                AtomicRmwKind::Sub => old.wrapping_sub(rhs),
+                                AtomicRmwKind::Or => old | rhs,
+                                AtomicRmwKind::And => old & rhs,
+                            };
+                            mem[addr..addr + sz].copy_from_slice(&next.to_le_bytes()[..sz]);
+                            old as i64
                         } else {
                             0
                         }
@@ -2342,7 +2433,7 @@ fn interp_call(
                         }
                         0
                     }
-                    Op::StoreFence => 0,
+                    Op::StoreFence | Op::AtomicFence(_) => 0,
                     Op::Arm64UmlalLoU8 { acc, a, b } | Op::Arm64UmlalHiU8 { acc, a, b } => {
                         let is_hi = matches!(inst.op, Op::Arm64UmlalHiU8 { .. });
                         let acc_v = vecs[acc.0 as usize];

@@ -31,4 +31,3 @@ pub mod x86_64;
 pub use neort as runtime;
 pub use neort::font as runtime_font;
 pub use neort::gpu as runtime_gpu;
-pub use neort::window as runtime_window;

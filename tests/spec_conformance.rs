@@ -1398,38 +1398,52 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
     .expect("window_demo must fail in sandbox profile");
     assert!(sandbox_err.has_rule("ffi.profiles"));
 
-    // Native profile compiles cleanly for both JIT and AOT across both architectures.
-    for arch in [TargetArch::AArch64, TargetArch::X86_64] {
+    // Native profile compiles cleanly for both JIT and AOT across both architectures & OSes.
+    for (arch, target_os) in [
+        (TargetArch::AArch64, neoc::config::TargetOs::MacOs),
+        (TargetArch::X86_64, neoc::config::TargetOs::Windows),
+        (TargetArch::X86_64, neoc::config::TargetOs::Linux),
+    ] {
         for aot in [false, true] {
             let opts = CompileOptions {
                 target: arch,
+                target_os,
                 profile: CompileProfile::Native,
                 aot,
                 ..CompileOptions::default()
             };
             let p1 = compile_file(&win_demo, opts)
-                .unwrap_or_else(|d| panic!("window_demo ({arch:?}, aot={aot}): {:?}", d.items()));
+                .unwrap_or_else(|d| panic!("window_demo ({arch:?}/{target_os:?}, aot={aot}): {:?}", d.items()));
             let p2 = compile_file(&win_inter, opts)
-                .unwrap_or_else(|d| panic!("window_interactive ({arch:?}, aot={aot}): {:?}", d.items()));
+                .unwrap_or_else(|d| panic!("window_interactive ({arch:?}/{target_os:?}, aot={aot}): {:?}", d.items()));
             if aot {
+                // Zero dependency on the legacy Rust `neowin` crate.
                 assert!(
-                    p1.linked
-                        .imports
-                        .iter()
-                        .any(|i| i.name == "neowin_create")
+                    !p1.linked.imports.iter().any(|i| i.name.starts_with("neowin_")),
+                    "native std/window must not import legacy neowin_* symbols"
                 );
                 assert!(
                     p1.linked
                         .imports
                         .iter()
-                        .any(|i| i.name == "rt_app_run_main")
+                        .any(|i| i.name == "rt_host_register_dispatch"),
+                    "native std/window must register host dispatch hooks"
                 );
                 assert!(
-                    p2.linked
-                        .imports
-                        .iter()
-                        .any(|i| i.name == "neowin_present")
+                    p2.linked.fn_symbols.iter().any(|(n, _)| n == "window_run_main"),
+                    "native std/window must emit window_run_main"
                 );
+                match target_os {
+                    neoc::config::TargetOs::MacOs => {
+                        assert!(p1.linked.link_libs.iter().any(|(l, _)| l == "AppKit.framework"));
+                        assert!(p1.linked.link_libs.iter().any(|(l, _)| l == "IOSurface.framework"));
+                    }
+                    neoc::config::TargetOs::Windows => {
+                        assert!(p1.linked.link_libs.iter().any(|(l, _)| l == "user32.dll"));
+                        assert!(p1.linked.link_libs.iter().any(|(l, _)| l == "ole32.dll"));
+                    }
+                    neoc::config::TargetOs::Linux => {}
+                }
             }
         }
     }
@@ -1438,19 +1452,18 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
     {
         use neoc::runtime::resolve_extern_symbol;
 
-        // All 11 `neowin` C-ABI symbols resolve cleanly for JIT FFI.
+        // OS-agnostic host/watch runtime hooks resolve cleanly for JIT FFI.
         for sym in [
-            "neowin_create",
-            "neowin_destroy",
-            "neowin_close",
-            "neowin_native_handle",
-            "neowin_poll",
-            "neowin_key_state",
-            "neowin_pressed_keys",
-            "neowin_framebuffer",
-            "neowin_present",
-            "neowin_wait",
-            "neowin_clock_us",
+            "rt_host_set_ctx",
+            "rt_host_get_ctx",
+            "rt_host_register_title_fn",
+            "rt_host_register_dispatch",
+            "rt_host_is_offthread_active",
+            "rt_host_claim_app_launched",
+            "rt_watch_is_reloading",
+            "rt_watch_set_active_waker",
+            "rt_watch_take_parked",
+            "rt_watch_park_window",
         ] {
             assert!(
                 resolve_extern_symbol(sym).is_some(),
@@ -1458,32 +1471,35 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
             );
         }
 
-        // Live JIT execution of `extern:` calls to `neowin_*` with null handle (headless-safe).
-        let null_handle_src = r#"
-extern:
-    fn neowin_native_handle(handle: Ptr[u8]) -> Ptr[u8]
-    fn neowin_key_state(handle: Ptr[u8], key: i32, kind: i32) -> i32
-    fn neowin_clock_us() -> i64
+        // Live JIT execution of native `std/window.neo` with null handle (headless-safe).
+        let tmp_dir = std::env::temp_dir().join(format!("neoc_win_null_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&tmp_dir);
+        let null_neo = tmp_dir.join("null_win.neo");
+        std::fs::write(
+            &null_neo,
+            r#"use window
 
 fn main() -> i32:
-    mut h: Ptr[u8] = 0 as Ptr[u8]
-    mut k: i32 = 0
-    mut t: i64 = 0
-    unsafe:
-        h = neowin_native_handle(0 as Ptr[u8])
-        k = neowin_key_state(0 as Ptr[u8], 0x1B, 0)
-        t = neowin_clock_us()
-    return (h as i32) + k + select(t >= 0, 11, 0)
-"#;
-        let res = run_jit_i32(
-            null_handle_src,
+    w = Window(handle: 0 as Ptr[u8])
+    h = w.native_handle()
+    k = w.is_key_down(KeyCode.Escape)
+    o = w.is_open()
+    return (h as i32) + select(k, 1, 0) + select(o, 2, 0) + 11
+"#,
+        )
+        .expect("write null_win.neo");
+        let prog = compile_file(
+            &null_neo,
             CompileOptions {
                 profile: CompileProfile::Native,
                 ..CompileOptions::default()
             },
         )
-        .expect("JIT null-handle window extern test");
-        assert_eq!(res, 11);
+        .unwrap_or_else(|e| panic!("compile null_win.neo failed:\n{}", e.render()));
+        let _ = std::fs::remove_dir_all(&tmp_dir);
+        let entry = prog.linked.entry_offset.expect("missing main");
+        let jit = JitMemory::from_code(&prog.linked.code).expect("JIT load");
+        assert_eq!(jit.call_i32(entry), 11);
 
         // `@offthread fn main() -> i32` runs on the app thread and propagates exit code.
         let offthread_i32 = r#"

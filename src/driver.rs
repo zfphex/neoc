@@ -183,11 +183,15 @@ fn precompile_inline_irs(
             }
             if !allow_rodata
                 && (w_rodata.len() != ro_before
-                    || scratch
-                        .ir
-                        .insts
-                        .iter()
-                        .any(|i| matches!(i.op, crate::ir::Op::DataAddr(_))))
+                    || scratch.ir.insts.iter().any(|i| {
+                        matches!(
+                            i.op,
+                            crate::ir::Op::DataAddr(_)
+                                | crate::ir::Op::ObjcSelRef(_)
+                                | crate::ir::Op::ObjcClassRef(_)
+                                | crate::ir::Op::ExternDataAddr(_)
+                        )
+                    }))
             {
                 w_rodata.truncate(ro_before);
                 continue;
@@ -271,8 +275,14 @@ fn precompile_inline_irs(
         if ro_base != 0 && !w_rodata.is_empty() {
             for (fi, mut ir) in w_out {
                 for inst in &mut ir.insts {
-                    if let crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d)) = inst.op {
-                        *d += ro_base;
+                    match inst.op {
+                        crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d))
+                        | crate::ir::Op::ObjcSelRef(crate::ir::DataId(ref mut d))
+                        | crate::ir::Op::ObjcClassRef(crate::ir::DataId(ref mut d))
+                        | crate::ir::Op::ExternDataAddr(crate::ir::DataId(ref mut d)) => {
+                            *d += ro_base;
+                        }
+                        _ => {}
                     }
                 }
                 out[fi] = Some(ir);
@@ -862,6 +872,10 @@ fn compile_parallel_chunks(
         return Err(diags);
     }
 
+    if !opts.aot {
+        preload_jit_link_libs(&index, opts.target_os.mask());
+    }
+
     // --- Pass 1.5: Parallel Per-Function Compilation in L1-Hot WorkerScratch ---
     // Uses a lock-free `AtomicUsize` work-stealing batch counter so fast P-cores
     // automatically absorb more work than slower E-cores on heterogeneous CPUs!
@@ -894,7 +908,7 @@ fn compile_parallel_chunks(
         next_ref: &std::sync::atomic::AtomicUsize,
         used_ref: &[std::sync::atomic::AtomicBool],
     ) -> (WorkerCodeChunk, DiagBag, [Duration; 6], Vec<usize>) {
-        let target = TargetDesc::for_arch(opts.target);
+        let target = TargetDesc::for_arch_os(opts.target, opts.target_os);
         let mut scratch = WorkerScratch::new();
         let mut local_interner = LocalInterner::new(&index_ref.interner);
         let est_fns = num_fns.div_ceil(workers);
@@ -1735,7 +1749,17 @@ fn compile_ir_to_code(
 
 fn remap_worker_relocs(buf: &mut CodeBuf, inline_ro_len: u32, ro_base: u32, thunk_base: u32) {
     for r in buf.relocs_mut() {
-        if matches!(r.kind, RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32) {
+        if matches!(
+            r.kind,
+            RelocKind::Arm64DataAdr
+                | RelocKind::X86DataRipRel32
+                | RelocKind::Arm64ObjcSelRef
+                | RelocKind::X86ObjcSelRef
+                | RelocKind::Arm64ObjcClassRef
+                | RelocKind::X86ObjcClassRef
+                | RelocKind::Arm64ExternDataGot
+                | RelocKind::X86ExternDataGot
+        ) {
             if r.target_fn >= inline_ro_len {
                 r.target_fn = ro_base + (r.target_fn - inline_ro_len);
             }
@@ -1764,6 +1788,7 @@ fn compile_multi_files(
     keep_ir: bool,
 ) -> Result<(CompiledProgram, Vec<IrFunc>), CompileError> {
     let file_srcs: Vec<&str> = sources.files().iter().map(|f| f.text.as_str()).collect();
+    index.set_target_os(opts.target_os);
     index.file_names = sources.files().iter().map(|f| f.name.clone()).collect();
     index.file_line_starts = sources
         .files()
@@ -1789,6 +1814,9 @@ fn compile_multi_files(
     let pass1_sema = t_sema.elapsed();
     if diags.has_errors() {
         return Err(CompileError::new(sources, diags));
+    }
+    if !opts.aot {
+        preload_jit_link_libs(&index, opts.target_os.mask());
     }
 
     let t_cg = Instant::now();
@@ -1851,7 +1879,7 @@ fn compile_multi_files(
         usize,
         [Duration; 6],
     ) {
-        let target = TargetDesc::for_arch(opts.target);
+        let target = TargetDesc::for_arch_os(opts.target, opts.target_os);
         let mut scratch = WorkerScratch::new();
         if opts.emit_asm {
             scratch.code.enable_asm();
@@ -2000,14 +2028,26 @@ fn compile_multi_files(
             );
             if inline_ro_len != 0 && !w_rodata.is_empty() {
                 for inst in &mut scratch.ir.insts {
-                    if let crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d)) = inst.op {
-                        *d += inline_ro_len;
+                    match inst.op {
+                        crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d))
+                        | crate::ir::Op::ObjcSelRef(crate::ir::DataId(ref mut d))
+                        | crate::ir::Op::ObjcClassRef(crate::ir::DataId(ref mut d))
+                        | crate::ir::Op::ExternDataAddr(crate::ir::DataId(ref mut d)) => {
+                            *d += inline_ro_len;
+                        }
+                        _ => {}
                     }
                 }
                 for t in &mut w_thunks {
                     for inst in &mut t.insts {
-                        if let crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d)) = inst.op {
-                            *d += inline_ro_len;
+                        match inst.op {
+                            crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d))
+                            | crate::ir::Op::ObjcSelRef(crate::ir::DataId(ref mut d))
+                            | crate::ir::Op::ObjcClassRef(crate::ir::DataId(ref mut d))
+                            | crate::ir::Op::ExternDataAddr(crate::ir::DataId(ref mut d)) => {
+                                *d += inline_ro_len;
+                            }
+                            _ => {}
                         }
                     }
                 }
@@ -2921,6 +2961,50 @@ pub fn generate_abi_verify_cpp(index: &ProgramIndex) -> (String, usize) {
     (out, count)
 }
 
+fn preload_jit_link_libs(index: &ProgramIndex, active_os: u8) {
+    let mut seen: Vec<String> = Vec::new();
+    let mut try_load = |raw: &str| {
+        if seen.iter().any(|s| s == raw) {
+            return;
+        }
+        seen.push(raw.to_string());
+        #[cfg(target_os = "macos")]
+        let resolved = crate::link::resolve_macho_link_path(raw);
+        #[cfg(target_os = "windows")]
+        let resolved = if raw.ends_with(".dll") || raw.ends_with(".DLL") {
+            raw.to_string()
+        } else {
+            format!("{raw}.dll")
+        };
+        #[cfg(not(any(target_os = "macos", target_os = "windows")))]
+        let resolved = raw.to_string();
+        let _ = crate::runtime::load_dynamic_library(&resolved);
+    };
+    for sig in &index.fns {
+        if (sig.os_mask & active_os) != 0 {
+            for ls in &sig.link_libs {
+                try_load(&ls.target);
+            }
+        }
+    }
+    for es in &index.extern_statics {
+        if (es.os_mask & active_os) != 0 {
+            for ls in &es.link_libs {
+                try_load(&ls.target);
+            }
+        }
+    }
+    for tm in &index.types {
+        if let crate::sema::TypeKind::ObjcClass(om) = &tm.kind
+            && (om.os_mask & active_os) != 0
+        {
+            for ls in &om.link_libs {
+                try_load(&ls.target);
+            }
+        }
+    }
+}
+
 fn push_link_lib(link_libs: &mut Vec<(String, bool)>, target: &str, weak: bool) {
     if let Some(existing) = link_libs.iter_mut().find(|(t, _)| t == target) {
         existing.1 &= weak; // strong wins over weak
@@ -2951,6 +3035,21 @@ fn populate_link_metadata(
                 if !linked.objc_selectors.contains(sel) {
                     linked.objc_selectors.push(sel.clone());
                 }
+            }
+        }
+    }
+    for es in &index.extern_statics {
+        if (es.os_mask & active_os) != 0 {
+            for ls in &es.link_libs {
+                push_link_lib(&mut linked.link_libs, &ls.target, ls.weak);
+            }
+            if let Some(first_lib) = es.link_libs.first() {
+                let sym_name = es
+                    .cname
+                    .as_deref()
+                    .unwrap_or_else(|| index.interner.resolve(es.name))
+                    .to_string();
+                sym_to_lib.insert(sym_name, first_lib.target.clone());
             }
         }
     }

@@ -39,7 +39,6 @@ pub mod gpu;
 pub mod hash;
 pub mod ui_perf;
 pub mod walk;
-pub mod window;
 
 pub use crate::core::*;
 
@@ -51,19 +50,19 @@ extern "C" fn rt_gpu_feature_disabled() -> ! {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_app_run_main(entry: extern "C" fn() -> i32) -> i32 {
-    #[cfg(feature = "window")]
-    {
-        if neowin::is_offthread_active() {
-            return entry();
-        }
-        neowin::run_main(entry)
+    if core::rt_host_is_offthread_active() != 0 {
+        return entry();
     }
-    #[cfg(not(feature = "window"))]
-    {
-        let _ = entry;
-        eprintln!("neort error: `@offthread` requires `neort` built with the `window` feature");
-        std::process::abort();
-    }
+    let entry_addr = entry as usize;
+    let handle = std::thread::Builder::new()
+        .name("neolang-main".to_string())
+        .stack_size(8 * 1024 * 1024)
+        .spawn(move || {
+            let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(entry_addr) };
+            f()
+        })
+        .expect("neort: failed to spawn app thread");
+    handle.join().unwrap_or(1)
 }
 
 unsafe extern "C" {
@@ -198,8 +197,10 @@ define_runtime_fns! {
     ObjcMsgSendSuper    => objc_msgSendSuper : crate::core::objc_msg_send_super_addr(),
     ObjcMsgSendFpret    => objc_msgSend_fpret: crate::core::objc_msg_send_fpret_addr(),
     ObjcMsgSendStret    => objc_msgSend_stret: crate::core::objc_msg_send_stret_addr(),
+    ObjcMsgSendSuperStret => objc_msgSendSuper_stret : crate::core::objc_msg_send_super_stret_addr(),
     ObjcRegisterSubclass => rt_objc_register_subclass,
     ObjcIvarPtr         => rt_objc_ivar_ptr,
+    ObjcIvarPtrFast     => rt_objc_ivar_ptr_fast,
 
     // Table[T] (SoA, 64B-aligned, SIMD-padded, lazy slot map)
     TableNew            => rt_table_new,
@@ -230,17 +231,37 @@ define_runtime_fns! {
     AtomicFetchAdd64    => rt_atomic_fetch_add_64,
     AtomicFetchSub32    => rt_atomic_fetch_sub_32,
     AtomicFetchSub64    => rt_atomic_fetch_sub_64,
+    AtomicFetchOr32     => rt_atomic_fetch_or_32,
+    AtomicFetchOr64     => rt_atomic_fetch_or_64,
+    AtomicFetchAnd32    => rt_atomic_fetch_and_32,
+    AtomicFetchAnd64    => rt_atomic_fetch_and_64,
     AtomicFetchAddF32   => rt_atomic_fetch_add_f32,
     AtomicFetchSubF32   => rt_atomic_fetch_sub_f32,
     AtomicFetchAddF64   => rt_atomic_fetch_add_f64,
     AtomicFetchSubF64   => rt_atomic_fetch_sub_f64,
+    AtomicFence         => rt_atomic_fence,
     AtomicCas8          => rt_atomic_cas_8,
     AtomicCas32         => rt_atomic_cas_32,
     AtomicCas64         => rt_atomic_cas_64,
     AtomicWait32        => rt_atomic_wait_32,
+    AtomicWaitTimeout32 => rt_atomic_wait_timeout_32,
     AtomicNotifyOne32   => rt_atomic_notify_one_32,
     AtomicNotifyAll32   => rt_atomic_notify_all_32,
     AtomicWake32Fn      => rt_atomic_wake_32_fn,
+    HeapAlloc           => rt_heap_alloc,
+    HeapFree            => rt_heap_free,
+    HostSetCtx          => rt_host_set_ctx,
+    HostGetCtx          => rt_host_get_ctx,
+    HostRegisterTitleFn => rt_host_register_title_fn,
+    HostRegisterDispatch => rt_host_register_dispatch,
+    HostIsOffthreadActive => rt_host_is_offthread_active,
+    HostDispatchMainSync => rt_host_dispatch_main_sync,
+    HostDispatchMainAsync => rt_host_dispatch_main_async,
+    HostClaimAppLaunched => rt_host_claim_app_launched,
+    WatchIsReloading    => rt_watch_is_reloading,
+    WatchSetActiveWaker => rt_watch_set_active_waker,
+    WatchTakeParked     => rt_watch_take_parked,
+    WatchParkWindow     => rt_watch_park_window,
 
     // Shared[T] (Atomically Reference-Counted Read-Only Handle)
     SharedNew           => rt_shared_new,
@@ -353,7 +374,7 @@ define_runtime_fns! {
     GpuShaderSpirv      => neolang_gpu_shader_spirv      : gpu_addr!(neolang_gpu_shader_spirv),
 }
 
-const MAX_LOADED_LIBS: usize = 32;
+const MAX_LOADED_LIBS: usize = 64;
 static LOADED_LIBS: [std::sync::atomic::AtomicUsize; MAX_LOADED_LIBS] =
     [const { std::sync::atomic::AtomicUsize::new(0) }; MAX_LOADED_LIBS];
 static LOADED_LIB_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
@@ -362,10 +383,6 @@ static LOADED_LIB_COUNT: std::sync::atomic::AtomicUsize = std::sync::atomic::Ato
 /// exported by it resolve automatically in JIT mode and `neort_stub` executables.
 pub fn load_dynamic_library(path: &str) -> Result<(), String> {
     use std::sync::atomic::Ordering;
-    let slot = LOADED_LIB_COUNT.load(Ordering::Acquire);
-    if slot >= MAX_LOADED_LIBS {
-        return Err(format!("too many loaded libraries (max {MAX_LOADED_LIBS})"));
-    }
     #[cfg(windows)]
     let h = {
         #[link(name = "kernel32")]
@@ -389,7 +406,11 @@ pub fn load_dynamic_library(path: &str) -> Result<(), String> {
             fn dlerror() -> *const i8;
         }
         let cpath = CString::new(path).map_err(|_| format!("invalid path `{path}`"))?;
-        let h = unsafe { dlopen(cpath.as_ptr(), 0x2) }; // RTLD_NOW
+        #[cfg(target_vendor = "apple")]
+        let flags = 0x2 | 0x8; // RTLD_NOW | RTLD_GLOBAL
+        #[cfg(not(target_vendor = "apple"))]
+        let flags = 0x2 | 0x100; // RTLD_NOW | RTLD_GLOBAL
+        let h = unsafe { dlopen(cpath.as_ptr(), flags) };
         if h.is_null() {
             let err = unsafe { dlerror() };
             let msg = if err.is_null() {
@@ -401,10 +422,16 @@ pub fn load_dynamic_library(path: &str) -> Result<(), String> {
         }
         h
     };
+    // Deduplicate already-loaded library handles across repeated JIT compilations / reloads.
+    let cur_n = LOADED_LIB_COUNT.load(Ordering::Acquire).min(MAX_LOADED_LIBS);
+    for slot in &LOADED_LIBS[..cur_n] {
+        if slot.load(Ordering::Acquire) == h as usize {
+            return Ok(());
+        }
+    }
     let idx = LOADED_LIB_COUNT.fetch_add(1, Ordering::AcqRel);
     if idx < MAX_LOADED_LIBS {
         LOADED_LIBS[idx].store(h as usize, Ordering::Release);
-        #[cfg(feature = "window")]
         {
             type SetHostDispatchFn = extern "C" fn(
                 extern "C" fn(extern "C" fn(*mut u8), *mut u8),
@@ -430,7 +457,7 @@ pub fn load_dynamic_library(path: &str) -> Result<(), String> {
             };
             if !init_ptr.is_null() {
                 let f: SetHostDispatchFn = unsafe { std::mem::transmute(init_ptr) };
-                f(window::neowin_dispatch_main_sync, window::neowin_dispatch_main_async);
+                f(core::rt_host_dispatch_main_sync, core::rt_host_dispatch_main_async);
             }
         }
         Ok(())
@@ -440,11 +467,8 @@ pub fn load_dynamic_library(path: &str) -> Result<(), String> {
 }
 
 /// Resolves an `extern:` C-ABI symbol address for JIT execution.
-/// Checks built-in `neort` bindings (`window`, `font`, `gpu`, `core`), `--load` DLLs, and OS libraries.
+/// Checks built-in `neort` bindings (`audio`, `file`, `font`, `gpu`, `hash`, `ui_perf`, `core`), `--load` DLLs, and OS libraries.
 pub fn resolve_extern_symbol(name: &str) -> Option<usize> {
-    if let Some(addr) = window::resolve_window_symbol(name) {
-        return Some(addr);
-    }
     if let Some(addr) = audio::resolve_audio_symbol(name) {
         return Some(addr);
     }

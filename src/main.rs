@@ -854,7 +854,10 @@ fn main() {
                 BuildFmt::Pe => {
                     let subsystem = subsystem_override.unwrap_or_else(|| {
                         if prog.linked.imports.iter().any(|i| {
-                            i.name.starts_with("neolang_window_") || i.name.starts_with("neowin_")
+                            i.name.starts_with("neolang_window_")
+                                || i.name == "rt_host_register_dispatch"
+                        }) || prog.linked.link_libs.iter().any(|(l, _)| {
+                            l.eq_ignore_ascii_case("user32.dll") || l == "AppKit.framework"
                         }) {
                             PE_SUBSYSTEM_WINDOWS
                         } else {
@@ -1236,7 +1239,7 @@ extern "C" fn watch_app_entry() -> i32 {
             }
         };
 
-        neort::window::watch_clear_reload();
+        neort::host_watch_clear_reload();
         eprintln!(
             "\x1b[1;32m{:>10}\x1b[0m \x1b[1m{}\x1b[0m",
             "Running", host.disp_path
@@ -1247,7 +1250,7 @@ extern "C" fn watch_app_entry() -> i32 {
         };
         drop(build);
 
-        if !neort::window::watch_reload_requested() {
+        if !neort::host_watch_reload_requested() {
             if code != 0 {
                 eprintln!(
                     "\x1b[1;33m{:>10}\x1b[0m exited with code {code} (waiting for changes...)",
@@ -1259,7 +1262,7 @@ extern "C" fn watch_app_entry() -> i32 {
         }
     }
 
-    neort::window::watch_clear_parked();
+    neort::host_watch_clear_parked();
     0
 }
 
@@ -1384,7 +1387,7 @@ fn run_watch(path: String, prog_args: Vec<String>, opts: CompileOptions) {
                 if tx.send(build).is_err() {
                     break;
                 }
-                neort::window::watch_request_reload();
+                neort::host_watch_request_reload();
             }
         }
     });
@@ -1396,11 +1399,7 @@ fn run_watch(path: String, prog_args: Vec<String>, opts: CompileOptions) {
     });
     WATCH_HOST_PTR.store(Box::into_raw(host), std::sync::atomic::Ordering::Release);
 
-    if use_window_host {
-        let rc = neort::rt_app_run_main(watch_app_entry);
-        process::exit(rc);
-    } else {
-        let rc = watch_app_entry();
-        process::exit(rc);
-    }
+    let _ = use_window_host;
+    let rc = watch_app_entry();
+    process::exit(rc);
 }

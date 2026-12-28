@@ -1689,8 +1689,11 @@ fn resolved_call_desc(call: ResolvedCall) -> &'static str {
             AtomicOp::Swap => "Atomically replaces the value with `val` and returns the previous value.",
             AtomicOp::FetchAdd => "Atomically adds `delta` and returns the previous value.",
             AtomicOp::FetchSub => "Atomically subtracts `delta` and returns the previous value.",
+            AtomicOp::FetchOr => "Atomically bitwise-ORs `mask` and returns the previous value.",
+            AtomicOp::FetchAnd => "Atomically bitwise-ANDs `mask` and returns the previous value.",
             AtomicOp::CompareExchange => "Atomically replaces `expected` with `new` if equal; returns `true` on success.",
             AtomicOp::Wait => "Blocks the calling thread while the atomic value equals `expected` (futex wait).",
+            AtomicOp::WaitTimeout => "Blocks the calling thread while the atomic value equals `expected` up to `timeout_ms` milliseconds; returns `true` if value changed.",
             AtomicOp::NotifyOne => "Wakes one thread blocked in `wait()` on this atomic.",
             AtomicOp::NotifyAll => "Wakes all threads blocked in `wait()` on this atomic.",
             AtomicOp::RawPtr => "Returns the raw handle pointer of this atomic cell for native FFI wake callbacks.",
@@ -2074,6 +2077,33 @@ fn hover_from_resolved_call(
         ResolvedCall::TryFault { .. } => {
             Some("```neolang\nfn try_fault(f, mut ctx) -> Result[void, ForeignFault]\n```".into())
         }
+        ResolvedCall::SharedAsPtr { inner_ty, .. } => {
+            let t = index.format_type(Some(typed), inner_ty);
+            Some(format!("```neolang\nunsafe fn Shared[{t}].as_ptr(self) -> Ptr[{t}]\n```"))
+        }
+        ResolvedCall::SharedIntoRaw { inner_ty, .. } => {
+            let t = index.format_type(Some(typed), inner_ty);
+            Some(format!("```neolang\nunsafe fn shared_into_raw(own s: Shared[{t}]) -> Ptr[{t}]\n```"))
+        }
+        ResolvedCall::SharedFromRaw { inner_ty, .. } => {
+            let t = index.format_type(Some(typed), inner_ty);
+            Some(format!("```neolang\nunsafe fn shared_from_raw(p: Ptr[{t}]) -> Shared[{t}]\n```"))
+        }
+        ResolvedCall::SharedCloneRaw { inner_ty, .. } => {
+            let t = index.format_type(Some(typed), inner_ty);
+            Some(format!("```neolang\nunsafe fn shared_clone_raw(p: Ptr[{t}]) -> Shared[{t}]\n```"))
+        }
+        ResolvedCall::AtomicFence { .. } => {
+            Some("```neolang\nfn atomic_fence(ord: Ordering)\n```".into())
+        }
+        ResolvedCall::HeapAlloc { elem_ty, .. } => {
+            let t = index.format_type(Some(typed), elem_ty);
+            Some(format!("```neolang\nunsafe fn heap_alloc(own val: {t}) -> mut Ptr[{t}]\n```"))
+        }
+        ResolvedCall::HeapFree { elem_ty, .. } => {
+            let t = index.format_type(Some(typed), elem_ty);
+            Some(format!("```neolang\nunsafe fn heap_free(p: mut Ptr[{t}])\n```"))
+        }
     }
 }
 
@@ -2114,6 +2144,17 @@ fn hover_from_resolved_field(
             "```neolang\nOption.None: {}\n```",
             format_type(index, Some(typed), ty)
         )),
+        ResolvedField::ExternStatic { id, ty } => {
+            let name = index
+                .extern_statics
+                .get(id as usize)
+                .map(|es| index.interner.resolve(es.name))
+                .unwrap_or(field_name);
+            Some(format!(
+                "```neolang\nextern static {name}: {}\n```",
+                format_type(index, Some(typed), ty)
+            ))
+        }
         ResolvedField::TableRows | ResolvedField::TableRowSlice | ResolvedField::ZipIter => {
             Some("```neolang\n(property) rows: Range[i64]\n```".into())
         }

@@ -32,6 +32,10 @@ pub enum RelocKind {
     Arm64ObjcClassRef,
     /// x86-64 RIP-relative `mov reg, [rip + disp32]` loading an Objective-C foreign `Class` pointer.
     X86ObjcClassRef,
+    /// AArch64 PC-relative `adrp+ldr` loading an external C data symbol address from GOT (AOT) or JIT slot.
+    Arm64ExternDataGot,
+    /// x86-64 RIP-relative `mov reg, [rip + disp32]` loading an external C data symbol address from GOT (AOT) or JIT slot.
+    X86ExternDataGot,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -489,6 +493,7 @@ impl CodeBuf {
 // Linear Linker: Concatenate Function CodeBufs & Patch Relocations
 // ---------------------------------------------------------------------------
 
+use rustc_hash::FxHashMap;
 use crate::config::TargetArch;
 
 /// Target dynamic library class for an AOT imported symbol.
@@ -540,12 +545,15 @@ pub struct LinkedProgram {
     pub objc_selref_patches: Vec<(usize, String)>,
     /// AOT code patch sites `(site_offset, class_name)` loading from `__DATA,__objc_classrefs`.
     pub objc_classref_patches: Vec<(usize, String)>,
+    /// AOT code patch sites `(site_offset, c_symbol_name)` loading external C data symbol addresses from GOT/IAT.
+    pub extern_data_patches: Vec<(usize, String)>,
 }
 
-/// Pre-resolved JIT Objective-C selector & foreign class pointer slots shared across all JIT linkers.
+/// Pre-resolved JIT Objective-C selector, foreign class, and external C data pointer slots.
 struct JitObjcSlots {
     sel: rustc_hash::FxHashMap<String, usize>,
     cls: rustc_hash::FxHashMap<String, usize>,
+    ext_data: rustc_hash::FxHashMap<String, usize>,
     writes: Vec<(usize, u64)>,
 }
 
@@ -554,23 +562,33 @@ impl JitObjcSlots {
         Self {
             sel: rustc_hash::FxHashMap::default(),
             cls: rustc_hash::FxHashMap::default(),
+            ext_data: rustc_hash::FxHashMap::default(),
             writes: Vec::new(),
         }
     }
 
     fn record_reloc(&mut self, kind: RelocKind, target_id: u32, rodata: &[Vec<u8>], cursor: &mut usize) {
-        let is_cls = match kind {
-            RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => false,
-            RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => true,
+        let mode: u8 = match kind {
+            RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => 0,
+            RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => 1,
+            RelocKind::Arm64ExternDataGot | RelocKind::X86ExternDataGot => 2,
             _ => return,
         };
         if let Some(blob) = rodata.get(target_id as usize) {
             let s = cstr_bytes_to_string(blob);
-            let map = if is_cls { &mut self.cls } else { &mut self.sel };
+            let map = match mode {
+                0 => &mut self.sel,
+                1 => &mut self.cls,
+                _ => &mut self.ext_data,
+            };
             if !map.contains_key(&s) {
                 *cursor = (*cursor + 7) & !7;
                 let off = *cursor;
-                let val = resolve_jit_objc_ref(&s, is_cls) as u64;
+                let val = match mode {
+                    0 => resolve_jit_objc_ref(&s, false) as u64,
+                    1 => resolve_jit_objc_ref(&s, true) as u64,
+                    _ => crate::runtime::resolve_extern_symbol(&s).unwrap_or(0) as u64,
+                };
                 *cursor += 8;
                 self.writes.push((off, val));
                 map.insert(s, off);
@@ -589,6 +607,10 @@ impl JitObjcSlots {
 
     fn lookup(&self, name: &str, is_cls: bool) -> usize {
         if is_cls { self.cls[name] } else { self.sel[name] }
+    }
+
+    fn lookup_ext_data(&self, name: &str) -> usize {
+        self.ext_data[name]
     }
 }
 
@@ -672,6 +694,7 @@ pub fn link_functions_full(
     let mut jit_objc = JitObjcSlots::new();
     let mut objc_selref_patches: Vec<(usize, String)> = Vec::new();
     let mut objc_classref_patches: Vec<(usize, String)> = Vec::new();
+    let mut extern_data_patches: Vec<(usize, String)> = Vec::new();
     if !aot {
         let mut cursor = code.len();
         for buf in fn_bufs {
@@ -788,6 +811,24 @@ pub fn link_functions_full(
                     }
                     jit_objc.lookup(&name, true)
                 }
+                RelocKind::Arm64ExternDataGot | RelocKind::X86ExternDataGot => {
+                    let blob = rodata
+                        .get(rel.target_fn as usize)
+                        .ok_or_else(|| format!("relocation to invalid extern data #{}", rel.target_fn))?;
+                    let name = cstr_bytes_to_string(blob);
+                    if aot {
+                        if !imports.iter().any(|i| i.name == name) {
+                            imports.push(ImportEntry {
+                                name: name.clone(),
+                                lib: classify_import_lib(&name),
+                                stub_offset: usize::MAX,
+                            });
+                        }
+                        extern_data_patches.push((site, name));
+                        continue;
+                    }
+                    jit_objc.lookup_ext_data(&name)
+                }
             };
             patch_reloc(&mut code, site, site, target, rel.kind)?;
         }
@@ -808,6 +849,7 @@ pub fn link_functions_full(
         objc_classes: Vec::new(),
         objc_selref_patches,
         objc_classref_patches,
+        extern_data_patches,
     })
 }
 
@@ -851,7 +893,8 @@ fn patch_reloc(
         | RelocKind::X86DataRipRel32
         | RelocKind::X86FnRipRel32
         | RelocKind::X86ObjcSelRef
-        | RelocKind::X86ObjcClassRef => {
+        | RelocKind::X86ObjcClassRef
+        | RelocKind::X86ExternDataGot => {
             let delta = (target_addr as i64) - (site_addr as i64 + 4);
             let disp = i32::try_from(delta)
                 .map_err(|_| format!("x86_64 rel32 overflow: {delta}"))?;
@@ -875,7 +918,9 @@ fn patch_reloc(
         RelocKind::Arm64DataAdr | RelocKind::Arm64FnAdr => {
             patch_arm64_adrp_pair(&mut buf[buf_off..buf_off + 8], site_addr, target_addr, 0)
         }
-        RelocKind::Arm64ObjcSelRef | RelocKind::Arm64ObjcClassRef => {
+        RelocKind::Arm64ObjcSelRef
+        | RelocKind::Arm64ObjcClassRef
+        | RelocKind::Arm64ExternDataGot => {
             patch_arm64_adrp_pair(&mut buf[buf_off..buf_off + 8], site_addr, target_addr, 3)
         }
     }
@@ -922,6 +967,9 @@ fn patch_got_jump_stubs(
 ) {
     for (idx, imp) in imports.iter().enumerate() {
         let stub_off = imp.stub_offset;
+        if stub_off == usize::MAX {
+            continue;
+        }
         let stub_vaddr = text_vaddr + stub_off as u64;
         let got_vaddr = got_vaddr_base + (idx as u64) * 8;
         match arch {
@@ -1296,6 +1344,10 @@ pub mod jit {
                         RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => {
                             let s = super::cstr_bytes_to_string(&c.rodata[target_id as usize]);
                             jit_objc.lookup(&s, true)
+                        }
+                        RelocKind::Arm64ExternDataGot | RelocKind::X86ExternDataGot => {
+                            let s = super::cstr_bytes_to_string(&c.rodata[target_id as usize]);
+                            jit_objc.lookup_ext_data(&s)
                         }
                         RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => continue,
                     };
@@ -2406,6 +2458,10 @@ pub fn link_worker_chunks(
                     let s = cstr_bytes_to_string(&c.rodata[target_id as usize]);
                     jit_objc.lookup(&s, true)
                 }
+                RelocKind::Arm64ExternDataGot | RelocKind::X86ExternDataGot => {
+                    let s = cstr_bytes_to_string(&c.rodata[target_id as usize]);
+                    jit_objc.lookup_ext_data(&s)
+                }
                 RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => continue,
             };
             patch_reloc(&mut code, site, site, target, kind)?;
@@ -2428,6 +2484,7 @@ pub fn link_worker_chunks(
         objc_classes: Vec::new(),
         objc_selref_patches: Vec::new(),
         objc_classref_patches: Vec::new(),
+        extern_data_patches: Vec::new(),
     })
 }
 
@@ -2791,7 +2848,7 @@ fn push_macho_dylib_cmd(out: &mut Vec<u8>, path: &str, weak: bool, compat: u32, 
     }
 }
 
-fn resolve_macho_link_path(target: &str) -> String {
+pub(crate) fn resolve_macho_link_path(target: &str) -> String {
     if target.starts_with('/') || target.starts_with("@rpath/") || target.starts_with("@loader_path/") || target.starts_with("@executable_path/") {
         return target.to_string();
     }
@@ -3418,8 +3475,11 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
             &prog.imports,
         );
     }
-    // Patch AOT `__DATA,__objc_selrefs` and `__DATA,__objc_classrefs` direct PC-relative loads in `__text`.
-    if !prog.objc_selref_patches.is_empty() || !prog.objc_classref_patches.is_empty() {
+    // Patch AOT `__DATA,__objc_selrefs`, `__DATA,__objc_classrefs`, and `extern: static` GOT loads in `__text`.
+    if !prog.objc_selref_patches.is_empty()
+        || !prog.objc_classref_patches.is_empty()
+        || !prog.extern_data_patches.is_empty()
+    {
         let text_slice = &mut out[text_start..text_end];
         let patch_objc_load = |slice: &mut [u8], site: usize, target_vmaddr: u64| {
             let site_vmaddr = TEXT_VMADDR + TEXT_OFF + site as u64;
@@ -3447,6 +3507,12 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         for (site, cls) in &prog.objc_classref_patches {
             if let Some(idx) = objc_clss.iter().position(|(c, _)| c == cls) {
                 let va = objc_data_vmaddr + classrefs_off + (idx as u64) * 8;
+                patch_objc_load(text_slice, *site, va);
+            }
+        }
+        for (site, sym) in &prog.extern_data_patches {
+            if let Some(idx) = prog.imports.iter().position(|i| i.name == *sym) {
+                let va = data_vmaddr + (idx as u64) * 8;
                 patch_objc_load(text_slice, *site, va);
             }
         }
@@ -3523,11 +3589,61 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
 /// compiled Neo program against `libneort.a` with `-Wl,-dead_strip`.
 pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
     let text_size = prog.code.len() as u64;
+    let has_objc = !prog.objc_selref_patches.is_empty() || !prog.objc_classref_patches.is_empty();
+
+    // Collect deduplicated Objective-C selectors & classes if needed.
+    let mut objc_sels: Vec<&str> = Vec::new();
+    let mut objc_sel_idx: FxHashMap<&str, usize> = FxHashMap::default();
+    for (_, sel) in &prog.objc_selref_patches {
+        if !objc_sel_idx.contains_key(sel.as_str()) {
+            let idx = objc_sels.len();
+            objc_sel_idx.insert(sel.as_str(), idx);
+            objc_sels.push(sel.as_str());
+        }
+    }
+    let mut objc_clss: Vec<&str> = Vec::new();
+    let mut objc_cls_idx: FxHashMap<&str, usize> = FxHashMap::default();
+    for (_, cls) in &prog.objc_classref_patches {
+        if !objc_cls_idx.contains_key(cls.as_str()) {
+            let idx = objc_clss.len();
+            objc_cls_idx.insert(cls.as_str(), idx);
+            objc_clss.push(cls.as_str());
+        }
+    }
+
+    // Build `__TEXT,__objc_methname` string pool.
+    let mut methname_bytes: Vec<u8> = Vec::new();
+    let mut sel_str_offs: Vec<u64> = Vec::with_capacity(objc_sels.len());
+    if has_objc {
+        for sel in &objc_sels {
+            sel_str_offs.push(methname_bytes.len() as u64);
+            methname_bytes.extend_from_slice(sel.as_bytes());
+            methname_bytes.push(0);
+        }
+        if methname_bytes.is_empty() {
+            methname_bytes.push(0);
+        }
+    }
+
+    // Section virtual addresses (relative to segment base 0 in `MH_OBJECT`).
+    let methname_addr = align_up_u64(text_size, 1);
+    let methname_size = methname_bytes.len() as u64;
+    let selrefs_addr = align_up_u64(methname_addr + methname_size, 8);
+    let selrefs_size = (objc_sels.len() as u64) * 8;
+    let classrefs_addr = align_up_u64(selrefs_addr + selrefs_size, 8);
+    let classrefs_size = (objc_clss.len() as u64) * 8;
+    let imageinfo_addr = align_up_u64(classrefs_addr + classrefs_size, 4);
+    let imageinfo_size: u64 = if has_objc { 8 } else { 0 };
+    let seg_size = if has_objc {
+        imageinfo_addr + imageinfo_size
+    } else {
+        text_size
+    };
 
     // Build `LC_SYMTAB` symbol table:
-    // 1. Local defined symbols (non-`main` functions for stack traces / debugger)
+    // 1. Local defined symbols (non-`main` functions + ObjC local labels)
     // 2. External defined `_main` at `entry_offset`
-    // 3. Undefined external symbols `_<imp.name>` for every import
+    // 3. Deduplicated undefined external symbols (`_<imp.name>`, `_<extern_data>`, `_OBJC_CLASS_$_<cls>`)
     let mut nlist_bytes = Vec::new();
     let mut strtab_bytes: Vec<u8> = vec![0]; // offset 0 = empty string
     let mut sym_count = 0u32;
@@ -3547,6 +3663,48 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
         );
     }
 
+    let mut selstr_syms: Vec<u32> = Vec::with_capacity(objc_sels.len());
+    let mut selref_syms: Vec<u32> = Vec::with_capacity(objc_sels.len());
+    let mut clsref_syms: Vec<u32> = Vec::with_capacity(objc_clss.len());
+    if has_objc {
+        for (i, &off) in sel_str_offs.iter().enumerate() {
+            let lbl = format!("l_neo_selstr_{i}");
+            selstr_syms.push(push_macho_sym(
+                &mut nlist_bytes,
+                &mut strtab_bytes,
+                &mut sym_count,
+                &lbl,
+                0x0E,
+                2,
+                methname_addr + off,
+            ));
+        }
+        for i in 0..objc_sels.len() {
+            let lbl = format!("l_neo_selref_{i}");
+            selref_syms.push(push_macho_sym(
+                &mut nlist_bytes,
+                &mut strtab_bytes,
+                &mut sym_count,
+                &lbl,
+                0x0E,
+                3,
+                selrefs_addr + (i as u64) * 8,
+            ));
+        }
+        for i in 0..objc_clss.len() {
+            let lbl = format!("l_neo_clsref_{i}");
+            clsref_syms.push(push_macho_sym(
+                &mut nlist_bytes,
+                &mut strtab_bytes,
+                &mut sym_count,
+                &lbl,
+                0x0E,
+                4,
+                classrefs_addr + (i as u64) * 8,
+            ));
+        }
+    }
+
     if let Some(entry_off) = prog.entry_offset {
         push_macho_sym(
             &mut nlist_bytes,
@@ -3559,17 +3717,32 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
         );
     }
 
-    let mut reloc_bytes = Vec::with_capacity(prog.imports.len() * 8);
+    let mut undef_syms: FxHashMap<String, u32> = FxHashMap::default();
+    let mut get_undef_sym = |name: &str,
+                             nlist: &mut Vec<u8>,
+                             strtab: &mut Vec<u8>,
+                             sc: &mut u32|
+     -> u32 {
+        if let Some(&idx) = undef_syms.get(name) {
+            return idx;
+        }
+        let idx = push_macho_sym(nlist, strtab, sc, name, 0x01 /* N_UNDF | N_EXT */, 0, 0);
+        undef_syms.insert(name.to_string(), idx);
+        idx
+    };
+
+    let mut text_relocs: Vec<u8> = Vec::with_capacity(
+        (prog.imports.len()
+            + prog.extern_data_patches.len() * 2
+            + prog.objc_selref_patches.len() * 2
+            + prog.objc_classref_patches.len() * 2)
+            * 8,
+    );
     for imp in &prog.imports {
-        let sym_idx = push_macho_sym(
-            &mut nlist_bytes,
-            &mut strtab_bytes,
-            &mut sym_count,
-            &imp.name,
-            0x01, // N_UNDF | N_EXT
-            0,
-            0,
-        );
+        if imp.stub_offset == usize::MAX {
+            continue;
+        }
+        let sym_idx = get_undef_sym(&imp.name, &mut nlist_bytes, &mut strtab_bytes, &mut sym_count);
         // ARM64_RELOC_BRANCH26 / X86_64_RELOC_BRANCH (r_type = 2), r_extern = 1, r_length = 2 (4B), r_pcrel = 1
         let r_info: u32 =
             (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (2 << 28);
@@ -3577,35 +3750,136 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
             TargetArch::AArch64 => imp.stub_offset as i32,
             TargetArch::X86_64 => (imp.stub_offset + 1) as i32,
         };
-        reloc_bytes.extend_from_slice(&r_addr.to_le_bytes());
-        reloc_bytes.extend_from_slice(&r_info.to_le_bytes());
+        text_relocs.extend_from_slice(&r_addr.to_le_bytes());
+        text_relocs.extend_from_slice(&r_info.to_le_bytes());
     }
-    let nreloc = (reloc_bytes.len() / 8) as u32;
+
+    // `extern: static` GOT-load relocations in `__text`.
+    for (site, sym) in &prog.extern_data_patches {
+        let sym_idx = get_undef_sym(sym, &mut nlist_bytes, &mut strtab_bytes, &mut sym_count);
+        match prog.arch {
+            TargetArch::AArch64 => {
+                // ARM64_RELOC_GOT_LOAD_PAGE21 (5, pcrel=1) + PAGEOFF12 (6, pcrel=0)
+                let r1: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (5 << 28);
+                let r2: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (0 << 24) | (2 << 25) | (1 << 27) | (6 << 28);
+                text_relocs.extend_from_slice(&(*site as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&r1.to_le_bytes());
+                text_relocs.extend_from_slice(&((*site + 4) as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&r2.to_le_bytes());
+            }
+            TargetArch::X86_64 => {
+                // X86_64_RELOC_GOT_LOAD (3, pcrel=1)
+                let r: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28);
+                text_relocs.extend_from_slice(&((*site + 3) as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&r.to_le_bytes());
+            }
+        }
+    }
+
+    // Objective-C `__objc_selrefs` and `__objc_classrefs` relocations in `__text`.
+    for (site, sel) in &prog.objc_selref_patches {
+        let sym_idx = selref_syms[objc_sel_idx[sel.as_str()]];
+        match prog.arch {
+            TargetArch::AArch64 => {
+                // ARM64_RELOC_PAGE21 (3, pcrel=1) + ARM64_RELOC_PAGEOFF12 (4, pcrel=0)
+                let r1: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28);
+                let r2: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (0 << 24) | (2 << 25) | (1 << 27) | (4 << 28);
+                text_relocs.extend_from_slice(&(*site as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&r1.to_le_bytes());
+                text_relocs.extend_from_slice(&((*site + 4) as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&r2.to_le_bytes());
+            }
+            TargetArch::X86_64 => {
+                // X86_64_RELOC_SIGNED (1, pcrel=1)
+                let r: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (1 << 28);
+                text_relocs.extend_from_slice(&((*site + 3) as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&r.to_le_bytes());
+            }
+        }
+    }
+    for (site, cls) in &prog.objc_classref_patches {
+        let sym_idx = clsref_syms[objc_cls_idx[cls.as_str()]];
+        match prog.arch {
+            TargetArch::AArch64 => {
+                let r1: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28);
+                let r2: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (0 << 24) | (2 << 25) | (1 << 27) | (4 << 28);
+                text_relocs.extend_from_slice(&(*site as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&r1.to_le_bytes());
+                text_relocs.extend_from_slice(&((*site + 4) as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&r2.to_le_bytes());
+            }
+            TargetArch::X86_64 => {
+                let r: u32 =
+                    (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (1 << 28);
+                text_relocs.extend_from_slice(&((*site + 3) as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&r.to_le_bytes());
+            }
+        }
+    }
+
+    // Relocations for `__objc_selrefs` (pointers to `__objc_methname` strings)
+    // and `__objc_classrefs` (pointers to `_OBJC_CLASS_$_<Class>`).
+    let mut selref_relocs: Vec<u8> = Vec::with_capacity(objc_sels.len() * 8);
+    let mut clsref_relocs: Vec<u8> = Vec::with_capacity(objc_clss.len() * 8);
+    if has_objc {
+        for (i, &str_sym) in selstr_syms.iter().enumerate() {
+            // ARM64_RELOC_UNSIGNED / X86_64_RELOC_UNSIGNED (r_type=0, pcrel=0, length=3 (8B), extern=1)
+            let r_info: u32 = (str_sym & 0x00FF_FFFF) | (0 << 24) | (3 << 25) | (1 << 27) | (0 << 28);
+            selref_relocs.extend_from_slice(&((i * 8) as i32).to_le_bytes());
+            selref_relocs.extend_from_slice(&r_info.to_le_bytes());
+        }
+        for (i, cls) in objc_clss.iter().enumerate() {
+            let ext_name = format!("OBJC_CLASS_$_{cls}");
+            let cls_sym = get_undef_sym(&ext_name, &mut nlist_bytes, &mut strtab_bytes, &mut sym_count);
+            let r_info: u32 = (cls_sym & 0x00FF_FFFF) | (0 << 24) | (3 << 25) | (1 << 27) | (0 << 28);
+            clsref_relocs.extend_from_slice(&((i * 8) as i32).to_le_bytes());
+            clsref_relocs.extend_from_slice(&r_info.to_le_bytes());
+        }
+    }
+
+    let nreloc_text = (text_relocs.len() / 8) as u32;
+    let nreloc_selref = (selref_relocs.len() / 8) as u32;
+    let nreloc_clsref = (clsref_relocs.len() / 8) as u32;
 
     while strtab_bytes.len() & 7 != 0 {
         strtab_bytes.push(0);
     }
 
     const HEADER_SIZE: u32 = 32;
-    const CMDS_SIZE: u32 = 152 + 24 + 24;
-    let text_fileoff = align_up_usize((HEADER_SIZE + CMDS_SIZE) as usize, 16) as u32;
-    let reloc_fileoff = align_up_usize(text_fileoff as usize + prog.code.len(), 8) as u32;
-    let sym_fileoff = align_up_usize(reloc_fileoff as usize + reloc_bytes.len(), 8) as u32;
+    let nsects: u32 = if has_objc { 5 } else { 1 };
+    let seg_cmd_size: u32 = 72 + nsects * 80;
+    let cmds_size: u32 = seg_cmd_size + 24 + 24;
+    let text_fileoff = align_up_usize((HEADER_SIZE + cmds_size) as usize, 16) as u32;
+    let text_reloc_fileoff = align_up_usize(text_fileoff as usize + seg_size as usize, 8) as u32;
+    let selref_reloc_fileoff = text_reloc_fileoff + text_relocs.len() as u32;
+    let clsref_reloc_fileoff = selref_reloc_fileoff + selref_relocs.len() as u32;
+    let sym_fileoff = align_up_usize(
+        clsref_reloc_fileoff as usize + clsref_relocs.len(),
+        8,
+    ) as u32;
     let str_fileoff = sym_fileoff + nlist_bytes.len() as u32;
 
     let mut out = Vec::with_capacity(str_fileoff as usize + strtab_bytes.len());
 
-    push_macho_header(&mut out, prog.arch, 1 /* MH_OBJECT */, 3, CMDS_SIZE, 0);
+    push_macho_header(&mut out, prog.arch, 1 /* MH_OBJECT */, 3, cmds_size, 0);
     push_macho_segment(
         &mut out,
         "",
         0,
-        text_size,
+        seg_size,
         text_fileoff as u64,
-        text_size,
+        seg_size,
         7,
         7,
-        1,
+        nsects,
     );
     // Align AArch64 `__text` to 4 KiB (2^12) so pre-patched internal `adrp + add`
     // pairs retain exact page-relative offsets after the system linker places `__text`.
@@ -3621,10 +3895,60 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
         text_size,
         text_fileoff,
         text_align_pow2,
-        if nreloc == 0 { 0 } else { reloc_fileoff },
-        nreloc,
+        if nreloc_text == 0 { 0 } else { text_reloc_fileoff },
+        nreloc_text,
         0x8000_0400, // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
     );
+    if has_objc {
+        push_macho_section(
+            &mut out,
+            "__objc_methname",
+            "__TEXT",
+            methname_addr,
+            methname_size,
+            text_fileoff + methname_addr as u32,
+            0,
+            0,
+            0,
+            0x2, // S_CSTRING_LITERALS
+        );
+        push_macho_section(
+            &mut out,
+            "__objc_selrefs",
+            "__DATA",
+            selrefs_addr,
+            selrefs_size,
+            text_fileoff + selrefs_addr as u32,
+            3,
+            if nreloc_selref == 0 { 0 } else { selref_reloc_fileoff },
+            nreloc_selref,
+            0x1000_0005, // S_LITERAL_POINTERS | S_ATTR_NO_DEAD_STRIP
+        );
+        push_macho_section(
+            &mut out,
+            "__objc_classrefs",
+            "__DATA",
+            classrefs_addr,
+            classrefs_size,
+            text_fileoff + classrefs_addr as u32,
+            3,
+            if nreloc_clsref == 0 { 0 } else { clsref_reloc_fileoff },
+            nreloc_clsref,
+            0x1000_0000, // S_REGULAR | S_ATTR_NO_DEAD_STRIP
+        );
+        push_macho_section(
+            &mut out,
+            "__objc_imageinfo",
+            "__DATA",
+            imageinfo_addr,
+            imageinfo_size,
+            text_fileoff + imageinfo_addr as u32,
+            2,
+            0,
+            0,
+            0x0, // S_REGULAR
+        );
+    }
     push_macho_build_version(&mut out, 0x000E_0000, 0x000E_0000);
     push_macho_symtab(
         &mut out,
@@ -3640,6 +3964,9 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
     out.extend_from_slice(&prog.code);
     let text_slice = &mut out[text_start..text_start + prog.code.len()];
     for imp in &prog.imports {
+        if imp.stub_offset == usize::MAX {
+            continue;
+        }
         let stub_off = imp.stub_offset;
         match prog.arch {
             TargetArch::AArch64 => {
@@ -3656,8 +3983,16 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
             }
         }
     }
-    out.resize(reloc_fileoff as usize, 0);
-    out.extend_from_slice(&reloc_bytes);
+    if has_objc {
+        out.resize(text_fileoff as usize + methname_addr as usize, 0);
+        out.extend_from_slice(&methname_bytes);
+        out.resize(text_fileoff as usize + imageinfo_addr as usize, 0);
+        out.extend_from_slice(&[0, 0, 0, 0, 0x40, 0, 0, 0]);
+    }
+    out.resize(text_reloc_fileoff as usize, 0);
+    out.extend_from_slice(&text_relocs);
+    out.extend_from_slice(&selref_relocs);
+    out.extend_from_slice(&clsref_relocs);
     out.resize(sym_fileoff as usize, 0);
     out.extend_from_slice(&nlist_bytes);
     out.extend_from_slice(&strtab_bytes);
@@ -3710,6 +4045,7 @@ pub fn link_macho_static(
         .imports
         .iter()
         .any(|i| i.name.starts_with("neolang_gpu_"));
+    let needs_objc = !prog.objc_selref_patches.is_empty() || !prog.objc_classref_patches.is_empty();
 
     let cc_bin = std::env::var("CC").unwrap_or_else(|_| "cc".to_string());
     let run_cc = |extra_sysroot: Option<&str>| -> Result<std::process::Output, String> {
@@ -3724,25 +4060,57 @@ pub fn link_macho_static(
             cmd.arg(lib);
         }
 
+        // Forward all `@link(...)` frameworks and dylibs declared by the program.
+        let mut seen_fw: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+        let mut seen_lib: rustc_hash::FxHashSet<String> = rustc_hash::FxHashSet::default();
+        if needs_objc || needs_window || needs_gpu {
+            seen_lib.insert("objc".to_string());
+            cmd.arg("-lobjc");
+        }
+        for (target, weak) in &prog.link_libs {
+            if let Some(fw) = target.strip_suffix(".framework") {
+                if seen_fw.insert(fw.to_string()) {
+                    cmd.args([if *weak { "-weak_framework" } else { "-framework" }, fw]);
+                }
+            } else if target == "libobjc.A.dylib" || target == "libobjc.dylib" {
+                if seen_lib.insert("objc".to_string()) {
+                    cmd.arg("-lobjc");
+                }
+            } else if target.starts_with('/') {
+                if seen_lib.insert(target.clone()) {
+                    cmd.arg(target);
+                }
+            } else if let Some(stem) = target.strip_prefix("lib").and_then(|s| s.strip_suffix(".dylib")) {
+                if seen_lib.insert(stem.to_string()) {
+                    cmd.arg(format!("-l{stem}"));
+                }
+            } else if !target.is_empty() && seen_lib.insert(target.clone()) {
+                cmd.arg(format!("-l{target}"));
+            }
+        }
+
         if needs_window || needs_gpu {
-            cmd.arg("-lobjc")
-                .args(["-framework", "Foundation"])
-                .args(["-framework", "QuartzCore"]);
+            for fw in ["Foundation", "QuartzCore"] {
+                if seen_fw.insert(fw.to_string()) {
+                    cmd.args(["-framework", fw]);
+                }
+            }
         }
         if needs_window {
-            cmd.args(["-framework", "AppKit"])
-                .args(["-framework", "CoreGraphics"])
-                .args(["-framework", "CoreVideo"])
-                .args(["-framework", "IOSurface"])
-                .args(["-framework", "CoreFoundation"]);
+            for fw in ["AppKit", "CoreGraphics", "CoreVideo", "IOSurface", "CoreFoundation"] {
+                if seen_fw.insert(fw.to_string()) {
+                    cmd.args(["-framework", fw]);
+                }
+            }
         }
         if needs_audio {
-            cmd.args(["-framework", "CoreAudio"])
-                .args(["-framework", "AudioUnit"])
-                .args(["-framework", "AudioToolbox"])
-                .args(["-framework", "CoreFoundation"]);
+            for fw in ["CoreAudio", "AudioUnit", "AudioToolbox", "CoreFoundation"] {
+                if seen_fw.insert(fw.to_string()) {
+                    cmd.args(["-framework", fw]);
+                }
+            }
         }
-        if needs_gpu {
+        if needs_gpu && seen_fw.insert("Metal".to_string()) {
             cmd.args(["-framework", "Metal"]);
         }
 
@@ -3976,6 +4344,27 @@ pub fn emit_elf_64(prog: &LinkedProgram) -> Vec<u8> {
             dyn_vaddr + got_off,
             &prog.imports,
         );
+        for (site, sym) in &prog.extern_data_patches {
+            if let Some(idx) = prog.imports.iter().position(|i| i.name == *sym) {
+                let got_va = dyn_vaddr + got_off + (idx as u64) * 8;
+                let site_va = text_vaddr + (*site as u64);
+                let text_slice = &mut out[text_start..text_end];
+                match prog.arch {
+                    TargetArch::AArch64 => {
+                        let _ = patch_arm64_adrp_pair(
+                            &mut text_slice[*site..*site + 8],
+                            site_va as usize,
+                            got_va as usize,
+                            3,
+                        );
+                    }
+                    TargetArch::X86_64 => {
+                        let disp = (got_va as i64 - (site_va as i64 + 4)) as i32;
+                        text_slice[*site..*site + 4].copy_from_slice(&disp.to_le_bytes());
+                    }
+                }
+            }
+        }
     }
 
     if is_dynamic {
@@ -4218,6 +4607,9 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
     text_slice[start_off + 17..start_off + 19].copy_from_slice(&[0x0F, 0x0B]);
 
     for (idx, imp) in prog.imports.iter().enumerate() {
+        if imp.stub_offset == usize::MAX {
+            continue;
+        }
         let (di, si) = imp_slot_loc[idx];
         let slot_rva = rdata_rva + (iat_offsets[di] + si * 8) as u32;
         let stub_rip = TEXT_RVA + (imp.stub_offset as u32) + 6;
@@ -4225,6 +4617,15 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
         text_slice[imp.stub_offset] = 0xFF;
         text_slice[imp.stub_offset + 1] = 0x25;
         text_slice[imp.stub_offset + 2..imp.stub_offset + 6].copy_from_slice(&disp.to_le_bytes());
+    }
+    for (site, sym) in &prog.extern_data_patches {
+        if let Some(idx) = prog.imports.iter().position(|i| i.name == *sym) {
+            let (di, si) = imp_slot_loc[idx];
+            let slot_rva = rdata_rva + (iat_offsets[di] + si * 8) as u32;
+            let site_rip = TEXT_RVA + (*site as u32) + 4;
+            let disp = (slot_rva as i64 - site_rip as i64) as i32;
+            text_slice[*site..*site + 4].copy_from_slice(&disp.to_le_bytes());
+        }
     }
 
     // Write `.rdata` payload.

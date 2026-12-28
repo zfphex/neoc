@@ -319,9 +319,18 @@ pub struct ExternFnDecl {
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternStaticDecl {
+    pub attrs: Vec<Attr>,
+    pub name: SymId,
+    pub ty: TypeRef,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternBlockHeader {
     pub attrs: Vec<Attr>,
     pub fns: Vec<ExternFnDecl>,
+    pub statics: Vec<ExternStaticDecl>,
     pub span: Span,
 }
 
@@ -600,6 +609,11 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
             remap_attrs(&mut eb.attrs);
             for ef in &mut eb.fns {
                 remap_extern_fn(ef);
+            }
+            for es in &mut eb.statics {
+                remap_attrs(&mut es.attrs);
+                r(&mut es.name);
+                remap_tr(&mut es.ty, remap);
             }
         }
         TopItem::StaticAssert(_) => {}

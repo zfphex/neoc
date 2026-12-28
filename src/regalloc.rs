@@ -42,6 +42,7 @@ pub enum Loc {
 #[derive(Clone, Debug)]
 pub struct TargetDesc {
     pub arch: TargetArch,
+    pub target_os: crate::config::TargetOs,
     pub gp_caller: &'static [u8],
     pub gp_callee: &'static [u8],
     pub gp_caller_mask: u64,
@@ -74,6 +75,10 @@ const fn regs_mask(regs: &[u8]) -> u64 {
 
 impl TargetDesc {
     pub fn for_arch(arch: TargetArch) -> Self {
+        Self::for_arch_os(arch, crate::config::TargetOs::host())
+    }
+
+    pub fn for_arch_os(arch: TargetArch, target_os: crate::config::TargetOs) -> Self {
         match arch {
             TargetArch::AArch64 => {
                 const GP_CALLER: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -84,6 +89,7 @@ impl TargetDesc {
                 const FP_CALLEE: &[u8] = &[8, 9, 10, 11, 12, 13, 14, 15];
                 Self {
                     arch,
+                    target_os,
                     gp_caller: GP_CALLER,
                     gp_callee: GP_CALLEE,
                     gp_caller_mask: regs_mask(GP_CALLER),
@@ -105,63 +111,58 @@ impl TargetDesc {
                 }
             }
             TargetArch::X86_64 => {
-                #[cfg(windows)]
-                const GP_CALLER: &[u8] = &[0, 1, 2, 8, 9];
-                #[cfg(windows)]
-                const GP_CALLEE: &[u8] = &[3, 5, 6, 7, 12, 13, 14, 15];
-                #[cfg(windows)]
-                const FP_CALLER: &[u8] = &[0, 1, 2, 3];
-                #[cfg(windows)]
-                const FP_CALLEE: &[u8] = &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-                #[cfg(windows)]
-                const GP_ARGS: &[u8] = &[1, 2, 8, 9];
-                #[cfg(windows)]
-                const FP_ARGS: &[u8] = &[0, 1, 2, 3];
-                #[cfg(windows)]
-                const FP_SCRATCH0: u8 = 4;
-                #[cfg(windows)]
-                const FP_SCRATCH1: u8 = 5;
+                const WIN_GP_CALLER: &[u8] = &[0, 1, 2, 8, 9];
+                const WIN_GP_CALLEE: &[u8] = &[3, 5, 6, 7, 12, 13, 14, 15];
+                const WIN_FP_CALLER: &[u8] = &[0, 1, 2, 3];
+                const WIN_FP_CALLEE: &[u8] = &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
+                const WIN_GP_ARGS: &[u8] = &[1, 2, 8, 9];
+                const WIN_FP_ARGS: &[u8] = &[0, 1, 2, 3];
 
-                #[cfg(not(windows))]
-                const GP_CALLER: &[u8] = &[0, 7, 6, 2, 1, 8, 9];
-                #[cfg(not(windows))]
-                const GP_CALLEE: &[u8] = &[3, 5, 12, 13, 14, 15];
-                #[cfg(not(windows))]
-                const FP_CALLER: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
-                #[cfg(not(windows))]
-                const FP_CALLEE: &[u8] = &[];
-                #[cfg(not(windows))]
-                const GP_ARGS: &[u8] = &[7, 6, 2, 1, 8, 9];
-                #[cfg(not(windows))]
-                const FP_ARGS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
-                #[cfg(not(windows))]
-                const FP_SCRATCH0: u8 = 14;
-                #[cfg(not(windows))]
-                const FP_SCRATCH1: u8 = 15;
+                const SYSV_GP_CALLER: &[u8] = &[0, 7, 6, 2, 1, 8, 9];
+                const SYSV_GP_CALLEE: &[u8] = &[3, 5, 12, 13, 14, 15];
+                const SYSV_FP_CALLER: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
+                const SYSV_FP_CALLEE: &[u8] = &[];
+                const SYSV_GP_ARGS: &[u8] = &[7, 6, 2, 1, 8, 9];
+                const SYSV_FP_ARGS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
+
+                let is_win = target_os == crate::config::TargetOs::Windows;
+                let gp_caller = if is_win { WIN_GP_CALLER } else { SYSV_GP_CALLER };
+                let gp_callee = if is_win { WIN_GP_CALLEE } else { SYSV_GP_CALLEE };
+                let fp_caller = if is_win { WIN_FP_CALLER } else { SYSV_FP_CALLER };
+                let fp_callee = if is_win { WIN_FP_CALLEE } else { SYSV_FP_CALLEE };
+                let gp_args = if is_win { WIN_GP_ARGS } else { SYSV_GP_ARGS };
+                let fp_args = if is_win { WIN_FP_ARGS } else { SYSV_FP_ARGS };
+                let (fp_scratch0, fp_scratch1) = if is_win { (4, 5) } else { (14, 15) };
 
                 Self {
                     arch,
-                    gp_caller: GP_CALLER,
-                    gp_callee: GP_CALLEE,
-                    gp_caller_mask: regs_mask(GP_CALLER),
-                    gp_callee_mask: regs_mask(GP_CALLEE),
-                    gp_args: GP_ARGS,
+                    target_os,
+                    gp_caller,
+                    gp_callee,
+                    gp_caller_mask: regs_mask(gp_caller),
+                    gp_callee_mask: regs_mask(gp_callee),
+                    gp_args,
                     gp_rets: &[0, 2, 8, 9],
                     gp_ret: 0,
                     gp_scratch0: 10,
                     gp_scratch1: 11,
-                    fp_caller: FP_CALLER,
-                    fp_callee: FP_CALLEE,
-                    fp_caller_mask: regs_mask(FP_CALLER),
-                    fp_callee_mask: regs_mask(FP_CALLEE),
-                    fp_args: FP_ARGS,
+                    fp_caller,
+                    fp_callee,
+                    fp_caller_mask: regs_mask(fp_caller),
+                    fp_callee_mask: regs_mask(fp_callee),
+                    fp_args,
                     fp_rets: &[0, 1, 2, 3],
                     fp_ret: 0,
-                    fp_scratch0: FP_SCRATCH0,
-                    fp_scratch1: FP_SCRATCH1,
+                    fp_scratch0,
+                    fp_scratch1,
                 }
             }
         }
+    }
+
+    #[inline]
+    pub fn is_win64(&self) -> bool {
+        self.arch == TargetArch::X86_64 && self.target_os == crate::config::TargetOs::Windows
     }
 
     #[inline]
@@ -479,7 +480,7 @@ fn compute_liveness(
     // - records def/use endpoints, call positions, register hints, and loop-weighted spill priority
     // - for any use inside a loop of a value defined outside that loop, extends the value's
     //   end to the end of the outermost loop containing the use but not the definition (Kohn et al.).
-    let is_win64 = target.arch == TargetArch::X86_64 && cfg!(windows);
+    let is_win64 = target.is_win64();
     let mut pos = 0u32;
     let layout = &lf.layout;
     let layout_loop = &lf.layout_loop;
@@ -1312,7 +1313,7 @@ fn run_linear_scan(
         let mut gp_i = 0usize;
         let mut fp_i = 0usize;
         let mut pos = 0usize;
-        let is_win64 = target.arch == TargetArch::X86_64 && cfg!(windows);
+        let is_win64 = target.is_win64();
         for &pv in &func.block_params[func.blocks[0].params_range()] {
             match TargetDesc::reg_class(func.val_ty(pv)) {
                 Some(RegClass::Gp) => {
@@ -2477,7 +2478,7 @@ fn detect_shrink_wrap(
     let mut gp_i = 0usize;
     let mut fp_i = 0usize;
     let mut pos = 0usize;
-    let win64 = cfg!(windows) && target.arch == TargetArch::X86_64;
+    let win64 = target.is_win64();
     for &pv in entry_params {
         if win64 {
             match TargetDesc::reg_class(func.val_ty(pv)) {
