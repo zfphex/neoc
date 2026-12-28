@@ -16356,9 +16356,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     VecOp::Push => {
                         let ev = self.lower_expr(call_args[0].expr);
                         let ev = self.coerce_value(ev, elem_ty);
-                        let is_scalar = matches!(self.tmeta(elem_ty).kind, TypeKind::Primitive)
+                        let is_scalar = self.typed.is_scalar_ir(self.index, elem_ty)
                             && ev != ValueId::NONE
-                            && !matches!(self.ir.val_ty(ev), IrType::Void | IrType::V128(_));
+                            && !matches!(
+                                self.ir.val_ty(ev),
+                                IrType::Void | IrType::V128(_) | IrType::V256(_)
+                            );
                         if is_scalar {
                             // Inline fast path: if len < cap { ptr[len] = ev; len += 1; }
                             // Cold path calls `rt_vec_push` to grow capacity.

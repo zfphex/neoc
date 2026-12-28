@@ -171,6 +171,7 @@ fn vec_and_slice_insert_remove_find() {
     mut names = Vec[str]()
     names.push("alpha")
     names.push("beta")
+    assert(names[0] == "alpha" && names[1] == "beta")
     names.insert(1, "gamma")
     assert(names.contains("gamma"))
     g_ok = match names.index_of("gamma"):

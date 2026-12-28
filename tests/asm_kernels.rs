@@ -362,7 +362,10 @@ asm avx2.single_number(nums: [u32]) -> u32:
     loop cur.remaining >= 8:
         acc = acc.vpxor(avx2.vmovdqu_load_u32(cur, 0))
         cur.advance(8)
-    mut res: u32 = 0
+    lo = acc.vextracti128_u32(0)
+    hi = acc.vextracti128_u32(1)
+    x = lo.pxor(hi)
+    mut res: u32 = x.pextrd(0) ^ x.pextrd(1) ^ x.pextrd(2) ^ x.pextrd(3)
     loop cur.remaining >= 1:
         res ^= x64.ldr_u32(cur, 0)
         cur.advance(1)
@@ -1615,6 +1618,13 @@ fn main() -> i32:
     let interp_rc = interp_program_with_rodata(&ir_funcs, &prog.rodata, entry_fn, &[])
         .unwrap_or_else(|e| panic!("sse_showcase interp_ir failed: {e}")) as i32;
 
+    #[cfg(target_arch = "x86_64")]
+    {
+        let jit_rc = run_jit_i32(src, CompileOptions::default())
+            .unwrap_or_else(|e| panic!("sse_showcase native x86_64 JIT failed:\n{e}"));
+        assert_eq!(jit_rc, interp_rc);
+    }
+
     #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
     {
         use neoc::link::emit_macho_64;
@@ -1636,6 +1646,8 @@ fn main() -> i32:
             assert_eq!(status.code(), Some(interp_rc));
         }
     }
+
+    let _ = interp_rc;
 
     // Verifier checks for x64 / sse / avx2
     let bad_target = r#"

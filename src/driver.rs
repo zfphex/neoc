@@ -3104,17 +3104,57 @@ pub fn run_abi_verify(index: &ProgramIndex, include_dirs: &[String]) -> Result<u
     }
     #[cfg(windows)]
     {
-        let tmp = std::env::temp_dir().join(format!("neoc_abi_verify_{}.cpp", std::process::id()));
-        std::fs::write(&tmp, &cpp_src).map_err(|e| format!("failed to write temp C++ file: {e}"))?;
-        let mut cmd = std::process::Command::new("cl.exe");
-        cmd.args(["/nologo", "/std:c++20", "/Zs", "/TP"]);
-        for dir in include_dirs {
-            cmd.arg(format!("/I{dir}"));
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static ABI_SEQ: AtomicU64 = AtomicU64::new(0);
+        let seq = ABI_SEQ.fetch_add(1, Ordering::Relaxed);
+        let tmp = std::env::temp_dir()
+            .join(format!("neoc_abi_verify_{}_{seq}.cpp", std::process::id()));
+        std::fs::write(&tmp, &cpp_src)
+            .map_err(|e| format!("failed to write temp C++ file: {e}"))?;
+        let candidates: &[(&str, bool)] = &[
+            ("cl.exe", true),
+            ("clang-cl.exe", true),
+            ("clang++.exe", false),
+            ("g++.exe", false),
+        ];
+        let mut out_res = None;
+        for &(exe, is_msvc) in candidates {
+            let mut cmd = std::process::Command::new(exe);
+            if is_msvc {
+                cmd.args(["/nologo", "/std:c++20", "/Zs", "/TP"]);
+                for dir in include_dirs {
+                    cmd.arg(format!("/I{dir}"));
+                }
+            } else {
+                cmd.args(["-x", "c++", "-std=c++20", "-fsyntax-only"]);
+                for dir in include_dirs {
+                    cmd.arg(format!("-I{dir}"));
+                }
+            }
+            cmd.arg(&tmp);
+            match cmd.output() {
+                Ok(output) => {
+                    out_res = Some(Ok(output));
+                    break;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => continue,
+                Err(e) => {
+                    out_res = Some(Err(format!("failed to invoke `{exe}` for `@abi_verify`: {e}")));
+                    break;
+                }
+            }
         }
-        cmd.arg(&tmp);
-        let output = cmd.output();
         let _ = std::fs::remove_file(&tmp);
-        let output = output.map_err(|e| format!("failed to invoke `cl.exe` for `@abi_verify`: {e}"))?;
+        let output = match out_res {
+            Some(Ok(o)) => o,
+            Some(Err(e)) => return Err(e),
+            None => {
+                return Err(
+                    "failed to invoke host C++ compiler for `@abi_verify`: tried `cl.exe`, `clang-cl.exe`, `clang++.exe`, `g++.exe`"
+                        .to_string(),
+                );
+            }
+        };
         if !output.status.success() {
             let stdout = String::from_utf8_lossy(&output.stdout);
             let stderr = String::from_utf8_lossy(&output.stderr);

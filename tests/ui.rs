@@ -313,7 +313,7 @@ fn main() -> i32:
 fn with_expr_returns_state_and_bounds() {
     let src = r#"use ui
 
-@with
+@with(ui_pop)
 fn custom_card(mut u: Ui, title: str):
     start = u.depth
     u.flow_down().x(20).y(30).w(200).h(120).pad(10)

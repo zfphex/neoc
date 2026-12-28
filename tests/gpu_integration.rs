@@ -5,6 +5,11 @@ use neoc::driver::compile_file;
 #[cfg(feature = "gpu")]
 use neoc::link::jit::JitMemory;
 use std::path::Path;
+#[cfg(feature = "gpu")]
+use std::sync::Mutex;
+
+#[cfg(feature = "gpu")]
+static GPU_LOCK: Mutex<()> = Mutex::new(());
 
 fn native_opts() -> CompileOptions {
     CompileOptions {
@@ -15,12 +20,7 @@ fn native_opts() -> CompileOptions {
 
 #[cfg(feature = "gpu")]
 fn run_gpu_neo_jit(name: &str, src: &str) -> Result<i32, String> {
-    use std::sync::Mutex;
-    static GPU_LOCK: Mutex<()> = Mutex::new(());
-    let _guard = match GPU_LOCK.lock() {
-        Ok(g) => g,
-        Err(e) => e.into_inner(),
-    };
+    let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
 
     let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
         .join("target/tmp")
@@ -899,8 +899,12 @@ fn main() -> i32:
     let prog = compile_file(&tmp, opts).unwrap_or_else(|e| panic!("compile failed:\n{}", e.render()));
     let _ = std::fs::remove_file(&tmp);
     assert_eq!(prog.index.gpu_shaders.len(), 2);
-    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
-    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 0);
+    #[cfg(feature = "gpu")]
+    {
+        let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let jit = JitMemory::from_code(&prog.linked.code).unwrap();
+        assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 0);
+    }
 }
 
 #[test]
@@ -956,6 +960,10 @@ fn main() -> i32:
             assert!(msl.contains(op), "expected `{op}` in generated MSL:\n{msl}");
         }
     }
-    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).unwrap();
-    assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 30);
+    #[cfg(feature = "gpu")]
+    {
+        let _guard = GPU_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let jit = JitMemory::from_code(&prog.linked.code).unwrap();
+        assert_eq!(jit.call_i32(prog.linked.entry_offset.unwrap()), 30);
+    }
 }
