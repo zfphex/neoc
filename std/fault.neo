@@ -1,0 +1,12 @@
+# Standard Hardware Fault Isolation (`std.fault`, `spec/12_ffi_com_objc.typ`)
+#
+# Provides `ForeignFault` and `try_fault(f, mut ctx) -> Result[Ret, ForeignFault]`
+# for recovering from access violations, divide-by-zero, or illegal instructions
+# inside closed-source foreign plugins/libraries without crashing the host process.
+#
+# `ForeignFault.kind` is normalized to portable constants across macOS, Linux, and Windows.
+
+const FAULT_ACCESS: u32  = 1   # SIGSEGV / Win32 ACCESS_VIOLATION
+const FAULT_BUS: u32     = 2   # SIGBUS / Win32 IN_PAGE_ERROR / DATATYPE_MISALIGNMENT
+const FAULT_ARITH: u32   = 3   # SIGFPE / Win32 INT_DIVIDE_BY_ZERO
+const FAULT_ILLEGAL: u32 = 4   # SIGILL / Win32 ILLEGAL_INSTRUCTION

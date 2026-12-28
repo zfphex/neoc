@@ -150,7 +150,7 @@ pub fn scan_top_level(
                 }
                 pos = body_end;
             }
-            b"struct" | b"enum" | b"flags" | b"view" | b"extern" => {
+            b"struct" | b"enum" | b"flags" | b"view" | b"vtable" | b"objc" | b"extern" => {
                 let hdr_end = find_header_colon_eol(bytes, pos, end);
                 let block_end = skip_indented_body(bytes, hdr_end).min(end);
                 lex_slice(
@@ -184,12 +184,19 @@ pub fn scan_top_level(
                             items.push(TopItem::View(v));
                         }
                     }
-                    b"extern" => {
-                        for a in &attrs {
-                            p.diags.error(a.span, "items.attr", "attributes are not supported on `extern:` blocks");
+                    b"vtable" => {
+                        if let Some(vt) = p.parse_vtable_decl(attrs) {
+                            items.push(TopItem::Vtable(vt));
                         }
-                        if let Some((fns, sp)) = p.parse_extern_decl() {
-                            items.push(TopItem::ExternBlock(fns, sp));
+                    }
+                    b"objc" => {
+                        if let Some(ob) = p.parse_objc_decl(attrs) {
+                            items.push(TopItem::Objc(ob));
+                        }
+                    }
+                    b"extern" => {
+                        if let Some(eb) = p.parse_extern_decl(attrs) {
+                            items.push(TopItem::ExternBlock(eb));
                         }
                     }
                     _ => unreachable!(),
@@ -197,8 +204,7 @@ pub fn scan_top_level(
                 pos = block_end;
             }
             b"const" => {
-                let nl = find_newline(bytes, pos);
-                let line_end = nl.min(end);
+                let line_end = find_header_colon_eol(bytes, pos, end);
                 lex_slice(
                     full_src,
                     item_start as u32,
@@ -212,11 +218,10 @@ pub fn scan_top_level(
                 if let Some(c) = p.parse_const_decl(attrs) {
                     items.push(TopItem::Const(c));
                 }
-                pos = if nl < end { nl + 1 } else { end };
+                pos = line_end;
             }
             b"type" => {
-                let nl = find_newline(bytes, pos);
-                let line_end = nl.min(end);
+                let line_end = find_header_colon_eol(bytes, pos, end);
                 lex_slice(
                     full_src,
                     item_start as u32,
@@ -230,7 +235,7 @@ pub fn scan_top_level(
                 if let Some(dt) = p.parse_distinct_type_decl(attrs) {
                     items.push(TopItem::DistinctType(dt));
                 }
-                pos = if nl < end { nl + 1 } else { end };
+                pos = line_end;
             }
             b"use" => {
                 for a in &attrs {
@@ -532,10 +537,41 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
     }
 
     #[inline]
+    fn prev_span(&self) -> Span {
+        if self.pos > 0 && self.pos - 1 < self.toks.len() {
+            self.toks.span(self.pos - 1, self.file)
+        } else {
+            self.cur_span()
+        }
+    }
+
+    #[inline]
     fn cur_text(&self) -> &'a str {
         let s = self.toks.start(self.pos) as usize;
         let e = self.toks.end(self.pos) as usize;
         &self.src[s..e]
+    }
+
+    #[inline]
+    fn text_at(&self, off: usize) -> &'a str {
+        let idx = self.pos + off;
+        if idx < self.toks.len() {
+            let s = self.toks.start(idx) as usize;
+            let e = self.toks.end(idx) as usize;
+            &self.src[s..e]
+        } else {
+            ""
+        }
+    }
+
+    fn expect_contextual_kw(&mut self, kw: &'static str, rule: &'static str) -> Option<Span> {
+        if self.peek() == TokKind::Ident && self.cur_text() == kw {
+            Some(self.bump().1)
+        } else {
+            let (sp, found_kind, found_text) = (self.cur_span(), self.peek(), self.cur_text());
+            emit_expected_desc(self.diags, sp, rule, kw, found_kind, found_text);
+            None
+        }
     }
 
     #[inline]
@@ -615,6 +651,73 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
         }
     }
 
+    fn parse_attr_arg(&mut self) -> Option<AttrArg> {
+        match self.peek() {
+            TokKind::Ident => {
+                let txt = self.cur_text();
+                self.bump();
+                let first_sym = self.interner.intern_sym(txt);
+                if self.peek() == TokKind::Dot {
+                    let mut segs = vec![first_sym];
+                    while self.eat(TokKind::Dot) {
+                        if let Some((seg, _)) = self.expect_ident("items.attr") {
+                            segs.push(seg);
+                        } else {
+                            break;
+                        }
+                    }
+                    Some(AttrArg::Path(segs))
+                } else if self.eat(TokKind::LParen) {
+                    let arg = if self.peek() == TokKind::IntLit {
+                        let itxt = self.cur_text();
+                        self.bump();
+                        let val = parse_int_literal(itxt).unwrap_or(0) as i64;
+                        AttrArg::KeyInt(first_sym, val)
+                    } else if let Some(inner) = self.parse_attr_arg() {
+                        AttrArg::Call(first_sym, Box::new(inner))
+                    } else {
+                        self.expect(TokKind::RParen, "items.attr");
+                        return None;
+                    };
+                    self.expect(TokKind::RParen, "items.attr");
+                    Some(arg)
+                } else {
+                    Some(AttrArg::Ident(first_sym))
+                }
+            }
+            TokKind::IntLit => {
+                let txt = self.cur_text();
+                self.bump();
+                let val = parse_int_literal(txt).unwrap_or(0) as i64;
+                Some(AttrArg::Int(val))
+            }
+            TokKind::StrLit => {
+                let txt = self.cur_text();
+                self.bump();
+                Some(AttrArg::Str(unescape_string_literal(txt)))
+            }
+            k if tok_to_attr_op(k).is_some() => {
+                self.bump();
+                Some(AttrArg::Op(tok_to_attr_op(k).unwrap()))
+            }
+            k if k.is_keyword() => {
+                let txt = self.cur_text();
+                self.bump();
+                Some(AttrArg::Ident(self.interner.intern_sym(txt)))
+            }
+            _ => {
+                let sp = self.cur_span();
+                self.diags.error(
+                    sp,
+                    "items.attr",
+                    "expected identifier, path, string, or operator attribute arg",
+                );
+                self.bump();
+                None
+            }
+        }
+    }
+
     fn parse_attr_item(&mut self, start: Span) -> Option<Attr> {
         let (name, mut end_sp) = match self.peek() {
             TokKind::Ident => self.expect_ident("items.attr")?,
@@ -628,64 +731,8 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
         let mut args = Vec::new();
         if self.eat(TokKind::LParen) {
             while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
-                match self.peek() {
-                    TokKind::Ident => {
-                        let txt = self.cur_text();
-                        self.bump();
-                        let first_sym = self.interner.intern_sym(txt);
-                        if self.peek() == TokKind::Dot {
-                            let mut segs = vec![first_sym];
-                            while self.eat(TokKind::Dot) {
-                                if let Some((seg, _)) = self.expect_ident("items.attr") {
-                                    segs.push(seg);
-                                } else {
-                                    break;
-                                }
-                            }
-                            args.push(AttrArg::Path(segs));
-                        } else if self.eat(TokKind::LParen) {
-                            if self.peek() == TokKind::IntLit {
-                                let itxt = self.cur_text();
-                                self.bump();
-                                let val = parse_int_literal(itxt).unwrap_or(0) as i64;
-                                args.push(AttrArg::KeyInt(first_sym, val));
-                            } else {
-                                let sp = self.cur_span();
-                                self.diags.error(
-                                    sp,
-                                    "items.attr",
-                                    "expected integer value inside attribute argument `name(N)`",
-                                );
-                            }
-                            self.expect(TokKind::RParen, "items.attr");
-                        } else {
-                            args.push(AttrArg::Ident(first_sym));
-                        }
-                    }
-                    TokKind::IntLit => {
-                        let txt = self.cur_text();
-                        self.bump();
-                        let val = parse_int_literal(txt).unwrap_or(0) as i64;
-                        args.push(AttrArg::Int(val));
-                    }
-                    TokKind::StrLit => {
-                        let txt = self.cur_text();
-                        self.bump();
-                        args.push(AttrArg::Str(unescape_string_literal(txt)));
-                    }
-                    k if tok_to_attr_op(k).is_some() => {
-                        self.bump();
-                        args.push(AttrArg::Op(tok_to_attr_op(k).unwrap()));
-                    }
-                    _ => {
-                        let sp = self.cur_span();
-                        self.diags.error(
-                            sp,
-                            "items.attr",
-                            "expected identifier, path, string, or operator attribute arg",
-                        );
-                        self.bump();
-                    }
+                if let Some(arg) = self.parse_attr_arg() {
+                    args.push(arg);
                 }
                 if !self.eat(TokKind::Comma) {
                     break;
@@ -712,8 +759,10 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
             self.expect(TokKind::LParen, "types.fnptr.repr")?;
             let mut params = Vec::new();
             while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
-                let mode = if self.peek() == TokKind::KwMut && self.peek_at(1) != TokKind::LBracket
-                {
+                let is_mut_type = self.peek() == TokKind::KwMut
+                    && (self.peek_at(1) == TokKind::LBracket
+                        || (self.peek_at(1) == TokKind::Ident && self.text_at(1) == "Ptr"));
+                let mode = if self.peek() == TokKind::KwMut && !is_mut_type {
                     self.bump();
                     ParamMode::Mut
                 } else if self.eat(TokKind::KwOwn) {
@@ -745,6 +794,16 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
             });
         }
         if self.eat(TokKind::KwMut) {
+            if self.peek() == TokKind::Ident && self.cur_text() == "Ptr" {
+                self.bump();
+                self.expect(TokKind::LBracket, "ffi.ptr.quarantine")?;
+                let inner = self.parse_type_ref()?;
+                let end = self.expect(TokKind::RBracket, "ffi.ptr.quarantine")?;
+                return Some(TypeRef {
+                    kind: TypeRefKind::MutPtr(Box::new(inner)),
+                    span: start.merge(end),
+                });
+            }
             self.expect(TokKind::LBracket, "types.slice")?;
             let inner = self.parse_type_ref()?;
             let end = self.expect(TokKind::RBracket, "types.slice")?;
@@ -942,28 +1001,7 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
         let mut origin_params = Vec::new();
         if self.eat(TokKind::Arrow) {
             ret_ty = Some(self.parse_type_ref()?);
-            if self.eat(TokKind::KwFrom) {
-                if self.eat(TokKind::LParen) {
-                    while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
-                        let (orig, _) = self.expect_ident("items.fn.from")?;
-                        origin_params.push(orig);
-                        if !self.eat(TokKind::Comma) {
-                            break;
-                        }
-                    }
-                    if origin_params.is_empty() {
-                        self.diags.error(
-                            self.cur_span(),
-                            "items.fn.from",
-                            "expected at least one parameter name inside `from (...)`",
-                        );
-                    }
-                    self.expect(TokKind::RParen, "items.fn.from")?;
-                } else {
-                    let (orig, _) = self.expect_ident("items.fn.from")?;
-                    origin_params.push(orig);
-                }
-            }
+            origin_params = self.parse_from_clause()?;
         }
         let colon = self.expect(TokKind::Colon, "items.fn")?;
         Some(FnHeader {
@@ -1098,7 +1136,7 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
     }
 
     fn parse_flags_decl(&mut self, attrs: Vec<Attr>) -> Option<FlagsHeader> {
-        let start = self.expect(TokKind::KwFlags, "types.flags.values")?;
+        let start = self.expect_contextual_kw("flags", "types.flags.values")?;
         let (name, _) = self.expect_ident("types.flags.values")?;
         let mut repr_ty = None;
         self.expect(TokKind::Colon, "types.flags.values")?;
@@ -1149,7 +1187,7 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
     }
 
     fn parse_view_decl(&mut self, attrs: Vec<Attr>) -> Option<ViewHeader> {
-        let start = self.expect(TokKind::KwView, "data.view.structural")?;
+        let start = self.expect_contextual_kw("view", "data.view.structural")?;
         let (name, _) = self.expect_ident("data.view.structural")?;
         self.expect(TokKind::Colon, "data.view.structural")?;
         self.skip_newlines();
@@ -1328,7 +1366,117 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
         })
     }
 
-    fn parse_extern_decl(&mut self) -> Option<(Vec<ExternFnDecl>, Span)> {
+    fn parse_from_clause(&mut self) -> Option<Vec<SymId>> {
+        let mut from_params = Vec::new();
+        if self.eat(TokKind::KwFrom) {
+            if self.eat(TokKind::LParen) {
+                while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                    let (orig, _) = self.expect_ident("items.fn.from")?;
+                    from_params.push(orig);
+                    if !self.eat(TokKind::Comma) {
+                        break;
+                    }
+                }
+                if from_params.is_empty() {
+                    self.diags.error(
+                        self.cur_span(),
+                        "items.fn.from",
+                        "expected at least one parameter name inside `from (...)`",
+                    );
+                }
+                self.expect(TokKind::RParen, "items.fn.from")?;
+            } else {
+                let (orig, _) = self.expect_ident("items.fn.from")?;
+                from_params.push(orig);
+            }
+        }
+        Some(from_params)
+    }
+
+    fn parse_derived_len_ref(&mut self) -> Option<(SymId, DerivedLenProp)> {
+        let (ident, _) = self.expect_ident("ffi.extern.contracts")?;
+        self.expect(TokKind::Dot, "ffi.extern.contracts")?;
+        let (prop_sym, prop_sp) = self.expect_ident("ffi.extern.contracts")?;
+        let prop = match self.interner.resolve_sym(prop_sym) {
+            "len" => DerivedLenProp::Len,
+            "byte_len" => DerivedLenProp::ByteLen,
+            other => {
+                self.diags.error(
+                    prop_sp,
+                    "ffi.extern.contracts",
+                    format!("expected `len` or `byte_len` in derived length, found `{other}`"),
+                );
+                return None;
+            }
+        };
+        Some((ident, prop))
+    }
+
+    fn parse_extern_param_list(&mut self) -> Option<Vec<ExternParamDecl>> {
+        self.expect(TokKind::LParen, "ffi.extern.abi")?;
+        let mut params = Vec::new();
+        while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+            let pstart = self.cur_span();
+            let mode = if self.eat(TokKind::KwMut) {
+                ParamMode::Mut
+            } else if self.eat(TokKind::KwOwn) {
+                ParamMode::Own
+            } else {
+                ParamMode::Borrow
+            };
+            let (name, _) = self.expect_ident("ffi.extern.abi")?;
+            self.expect(TokKind::Colon, "ffi.extern.abi")?;
+            let ty = self.parse_type_ref()?;
+            let mut pend = ty.span;
+            let derived_len = if self.eat(TokKind::Eq) {
+                let dl = self.parse_derived_len_ref()?;
+                pend = self.prev_span();
+                Some(dl)
+            } else {
+                None
+            };
+            params.push(ExternParamDecl {
+                mode,
+                name,
+                ty,
+                derived_len,
+                span: pstart.merge(pend),
+            });
+            if !self.eat(TokKind::Comma) {
+                break;
+            }
+        }
+        self.expect(TokKind::RParen, "ffi.extern.abi")?;
+        Some(params)
+    }
+
+    fn parse_extern_fn_decl(&mut self, attrs: Vec<Attr>) -> Option<ExternFnDecl> {
+        let fstart = self.expect(TokKind::KwFn, "ffi.extern.abi")?;
+        let (name, _) = self.expect_ident("ffi.extern.abi")?;
+        let params = self.parse_extern_param_list()?;
+        let mut ret_ty = None;
+        let mut from_params = Vec::new();
+        let mut fend = self.prev_span();
+        if self.eat(TokKind::Arrow) {
+            let r = self.parse_type_ref()?;
+            fend = r.span;
+            ret_ty = Some(r);
+            from_params = self.parse_from_clause()?;
+            if !from_params.is_empty() {
+                fend = self.prev_span();
+            }
+        }
+        Some(ExternFnDecl {
+            attrs,
+            name,
+            params,
+            ret_ty,
+            from_params,
+            span: fstart.merge(fend),
+        })
+    }
+
+    fn parse_extern_decl(&mut self, attrs: Vec<Attr>) -> Option<ExternBlockHeader> {
         let start = self.expect(TokKind::KwExtern, "ffi.extern.abi")?;
         self.expect(TokKind::Colon, "ffi.extern.abi")?;
         self.skip_newlines();
@@ -1339,27 +1487,197 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
             if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
                 break;
             }
-            let fstart = self.expect(TokKind::KwFn, "ffi.extern.abi")?;
-            let (name, _) = self.expect_ident("ffi.extern.abi")?;
-            let params = self.parse_param_list()?;
-            let mut ret_ty = None;
-            let mut fend = self.cur_span();
-            if self.eat(TokKind::Arrow) {
-                let r = self.parse_type_ref()?;
-                fend = r.span;
-                ret_ty = Some(r);
+            let mut fattrs = Vec::new();
+            while self.peek() == TokKind::At {
+                self.parse_attr_line(&mut fattrs);
+                self.skip_newlines();
             }
-            fns.push(ExternFnDecl {
-                name,
-                params,
-                ret_ty,
-                span: fstart.merge(fend),
-            });
+            if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+                break;
+            }
+            if let Some(ef) = self.parse_extern_fn_decl(fattrs) {
+                fns.push(ef);
+            } else {
+                while !matches!(
+                    self.peek(),
+                    TokKind::Newline | TokKind::Dedent | TokKind::Eof
+                ) {
+                    self.bump();
+                }
+            }
             self.skip_newlines();
         }
         let end = self.cur_span();
         self.eat(TokKind::Dedent);
-        Some((fns, start.merge(end)))
+        Some(ExternBlockHeader {
+            attrs,
+            fns,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_vtable_decl(&mut self, attrs: Vec<Attr>) -> Option<VtableHeader> {
+        let start = self.expect_contextual_kw("vtable", "ffi.vtable.layout")?;
+        let (name, _) = self.expect_ident("ffi.vtable.layout")?;
+        self.expect(TokKind::Colon, "ffi.vtable.layout")?;
+        let base = if self.peek() == TokKind::Ident {
+            let (b, _) = self.expect_ident("ffi.vtable.layout")?;
+            self.expect(TokKind::Colon, "ffi.vtable.layout")?;
+            Some(b)
+        } else {
+            None
+        };
+        self.skip_newlines();
+        self.expect(TokKind::Indent, "ffi.vtable.layout")?;
+        let mut members = Vec::new();
+        while !matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+            self.skip_newlines();
+            if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+                break;
+            }
+            let mut mattrs = Vec::new();
+            while self.peek() == TokKind::At {
+                self.parse_attr_line(&mut mattrs);
+                self.skip_newlines();
+            }
+            if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+                break;
+            }
+            if self.peek() == TokKind::KwFn {
+                if let Some(ef) = self.parse_extern_fn_decl(mattrs) {
+                    members.push(VtableMember::Method(ef));
+                } else {
+                    while !matches!(
+                        self.peek(),
+                        TokKind::Newline | TokKind::Dedent | TokKind::Eof
+                    ) {
+                        self.bump();
+                    }
+                }
+            } else {
+                let (fname, fstart) = self.expect_ident("ffi.vtable.layout")?;
+                self.expect(TokKind::Colon, "ffi.vtable.layout")?;
+                let ty = self.parse_type_ref()?;
+                let fspan = fstart.merge(ty.span);
+                members.push(VtableMember::Field {
+                    attrs: mattrs,
+                    name: fname,
+                    ty,
+                    span: fspan,
+                });
+            }
+            self.skip_newlines();
+        }
+        let end = self.cur_span();
+        self.eat(TokKind::Dedent);
+        Some(VtableHeader {
+            attrs,
+            name,
+            base,
+            members,
+            span: start.merge(end),
+        })
+    }
+
+    fn parse_objc_decl(&mut self, attrs: Vec<Attr>) -> Option<ObjcHeader> {
+        let start = self.expect_contextual_kw("objc", "ffi.objc.send")?;
+        let (name, _) = self.expect_ident("ffi.objc.send")?;
+        self.expect(TokKind::Colon, "ffi.objc.send")?;
+        let super_cls = if self.peek() == TokKind::Ident {
+            let (s, _) = self.expect_ident("ffi.objc.send")?;
+            self.expect(TokKind::Colon, "ffi.objc.send")?;
+            Some(s)
+        } else {
+            None
+        };
+        self.skip_newlines();
+        self.expect(TokKind::Indent, "ffi.objc.send")?;
+        let mut members = Vec::new();
+        while !matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+            self.skip_newlines();
+            if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+                break;
+            }
+            let mut mattrs = Vec::new();
+            while self.peek() == TokKind::At {
+                self.parse_attr_line(&mut mattrs);
+                self.skip_newlines();
+            }
+            if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+                break;
+            }
+            let ef = self.parse_extern_fn_decl(mattrs)?;
+            if self.peek() == TokKind::Colon {
+                let colon = self.bump().1;
+                let body_start = colon.end;
+                self.skip_newlines();
+                let mut body_end = body_start;
+                if self.eat(TokKind::Indent) {
+                    let mut depth = 1u32;
+                    while depth > 0 && self.peek() != TokKind::Eof {
+                        match self.peek() {
+                            TokKind::Indent => {
+                                depth += 1;
+                                body_end = self.bump().1.end;
+                            }
+                            TokKind::Dedent => {
+                                depth -= 1;
+                                let sp = self.bump().1;
+                                if depth > 0 {
+                                    body_end = sp.end;
+                                }
+                            }
+                            _ => {
+                                body_end = self.bump().1.end;
+                            }
+                        }
+                    }
+                }
+                let params: Vec<ParamDecl> = ef
+                    .params
+                    .into_iter()
+                    .map(|ep| {
+                        if ep.derived_len.is_some() {
+                            self.diags.error(
+                                ep.span,
+                                "ffi.objc.subclass",
+                                "derived lengths are not allowed on `objc` method implementations",
+                            );
+                        }
+                        ParamDecl {
+                            mode: ep.mode,
+                            name: ep.name,
+                            ty: ep.ty,
+                            span: ep.span,
+                        }
+                    })
+                    .collect();
+                members.push(ObjcMember::Method(FnHeader {
+                    kind: FnKind::Normal,
+                    attrs: ef.attrs,
+                    owner_type: Some(name),
+                    name: ef.name,
+                    params,
+                    ret_ty: ef.ret_ty,
+                    origin_params: ef.from_params,
+                    header_span: ef.span.merge(colon),
+                    body_span: Span::new(self.file, body_start, body_end),
+                    leading_set: crate::ast::LeadingSetHint::None,
+                }));
+            } else {
+                members.push(ObjcMember::ExternMethod(ef));
+            }
+            self.skip_newlines();
+        }
+        let end = self.cur_span();
+        self.eat(TokKind::Dedent);
+        Some(ObjcHeader {
+            attrs,
+            name,
+            super_cls,
+            members,
+            span: start.merge(end),
+        })
     }
 }
 
@@ -3220,11 +3538,16 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                             | "Map"
                             | "Table"
                             | "Atomic"
+                            | "Shared"
+                            | "Volatile"
                             | "RingBuffer"
                             | "TripleBuffer"
                             | "GpuBuffer"
                             | "Soa"
                             | "Block"
+                            | "com_query"
+                            | "ext_query"
+                            | "ptr_checked"
                     )
                 {
                     let is_soa = matches!(txt, "Soa" | "Block");
@@ -3248,6 +3571,13 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                         } else {
                             None
                         };
+                        let mode = if self.eat(TokKind::KwMut) {
+                            ParamMode::Mut
+                        } else if self.eat(TokKind::KwOwn) {
+                            ParamMode::Own
+                        } else {
+                            ParamMode::Borrow
+                        };
                         let Some(expr) = self.parse_expr(0) else {
                             self.scratch.arg_buf.truncate(mark);
                             return None;
@@ -3255,7 +3585,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                         let sp = astart.merge(self.arena.expr(expr).span);
                         self.scratch.arg_buf.push(CallArg {
                             name,
-                            mode: ParamMode::Borrow,
+                            mode,
                             expr,
                             span: sp,
                         });

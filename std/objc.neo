@@ -1,0 +1,26 @@
+# Standard Objective-C Helpers (`std.objc`, `--profile=native`, macOS)
+#
+# Provides `with objc_autoreleasepool():` built directly on `@with(...)`.
+
+@os(macos), link("libobjc.A.dylib")
+extern:
+    @cname("objc_autoreleasePoolPush")
+    fn _objc_autorelease_pool_push() -> Ptr[void]
+    @cname("objc_autoreleasePoolPop")
+    fn _objc_autorelease_pool_pop(pool: Ptr[void])
+
+@os(macos)
+struct ObjcAutoreleasePoolGuard:
+    pool: Ptr[void]
+
+@os(macos)
+fn _objc_autorelease_pool_exit(mut g: ObjcAutoreleasePoolGuard):
+    if g.pool != (0 as Ptr[void]):
+        unsafe:
+            _objc_autorelease_pool_pop(g.pool)
+        g.pool = 0 as Ptr[void]
+
+@os(macos), with(_objc_autorelease_pool_exit)
+fn objc_autoreleasepool() -> ObjcAutoreleasePoolGuard:
+    unsafe:
+        return ObjcAutoreleasePoolGuard(pool: _objc_autorelease_pool_push())

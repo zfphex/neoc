@@ -17,10 +17,11 @@
 
 use crate::ast::{
     ArrayLen, AssignOp, AstArena, Attr, AttrArg, AttrOp, BinOp, CallArg, CastKind, ConstHeader,
-    DistinctTypeHeader, EnumHeader, ExprId, ExprKind, ExternFnDecl, FlagsHeader, FnHeader,
-    ForLoopData, IdRange, MatchArm, ParLoopData, ParamDecl, ParamMode, PatId, PatKind, ReduceOp,
-    SetParam, StaticAssertHeader, StmtId, StmtKind, StructHeader, StructSpread, TopItem, TypeRef,
-    TypeRefKind, UnOp, UseForm, UseHeader, ViewHeader,
+    DerivedLenProp, DistinctTypeHeader, EnumHeader, ExprId, ExprKind, ExternBlockHeader,
+    ExternFnDecl, FlagsHeader, FnHeader, ForLoopData, IdRange, MatchArm, ObjcHeader, ObjcMember,
+    ParLoopData, ParamDecl, ParamMode, PatId, PatKind, ReduceOp, SetParam, StaticAssertHeader,
+    StmtId, StmtKind, StructHeader, StructSpread, TopItem, TypeRef, TypeRefKind, UnOp, UseForm,
+    UseHeader, ViewHeader, VtableHeader, VtableMember,
 };
 use crate::lexer::Tokens;
 use crate::parser::{
@@ -877,8 +878,10 @@ impl<'a> FileFormatter<'a> {
             TopItem::Enum(e) => self.format_enum(e),
             TopItem::Flags(f) => self.format_flags(f),
             TopItem::View(v) => self.format_view(v),
+            TopItem::Vtable(vt) => self.format_vtable(vt),
+            TopItem::Objc(ob) => self.format_objc(ob),
             TopItem::Callable(f) => self.format_fn(f),
-            TopItem::ExternBlock(fns, sp) => self.format_extern_block(fns, *sp),
+            TopItem::ExternBlock(eb) => self.format_extern_block(eb),
             TopItem::StaticAssert(sa) => self.format_static_assert(sa),
         }
     }
@@ -903,27 +906,7 @@ impl<'a> FileFormatter<'a> {
                     if i > 0 {
                         self.out.push_str(", ");
                     }
-                    match arg {
-                        AttrArg::Ident(id) => self.out.push_str(self.interner.resolve(*id)),
-                        AttrArg::Path(segs) => {
-                            for (j, s) in segs.iter().enumerate() {
-                                if j > 0 {
-                                    self.out.push('.');
-                                }
-                                self.out.push_str(self.interner.resolve(*s));
-                            }
-                        }
-                        AttrArg::Str(s) => {
-                            let _ = write!(self.out, "\"{}\"", escape_str(s));
-                        }
-                        AttrArg::Op(op) => self.out.push_str(attr_op_str(*op)),
-                        AttrArg::Int(n) => {
-                            let _ = write!(self.out, "{n}");
-                        }
-                        AttrArg::KeyInt(k, n) => {
-                            let _ = write!(self.out, "{}({n})", self.interner.resolve(*k));
-                        }
-                    }
+                    self.write_attr_arg(arg);
                 }
                 self.out.push(')');
             }
@@ -1163,28 +1146,157 @@ impl<'a> FileFormatter<'a> {
         self.doc.choice(flat_doc, multi)
     }
 
-    fn format_extern_block(&mut self, fns: &[ExternFnDecl], sp: Span) -> Result<(), FmtError> {
+    fn write_attr_arg(&mut self, arg: &AttrArg) {
+        write_attr_arg_into(self.interner, arg, &mut self.out);
+    }
+
+    fn write_extern_fn_line(&mut self, ef: &ExternFnDecl, indent: u32) {
+        self.emit_attrs(&ef.attrs, indent);
+        let mut head = String::from("fn ");
+        head.push_str(self.interner.resolve(ef.name));
+        let mut param_strs: Vec<String> = Vec::with_capacity(ef.params.len());
+        for p in &ef.params {
+            let mut ps = String::new();
+            match p.mode {
+                ParamMode::Borrow => {}
+                ParamMode::Mut => ps.push_str("mut "),
+                ParamMode::Own => ps.push_str("own "),
+            }
+            ps.push_str(self.interner.resolve(p.name));
+            ps.push_str(": ");
+            write_type_ref_with(self.interner, &p.ty, &mut ps);
+            if let Some((sym, prop)) = p.derived_len {
+                ps.push_str(" = ");
+                ps.push_str(self.interner.resolve(sym));
+                ps.push('.');
+                ps.push_str(match prop {
+                    DerivedLenProp::Len => "len",
+                    DerivedLenProp::ByteLen => "byte_len",
+                });
+            }
+            param_strs.push(ps);
+        }
+        let mut tail = String::new();
+        if let Some(rt) = &ef.ret_ty {
+            tail.push_str(" -> ");
+            write_type_ref_with(self.interner, rt, &mut tail);
+            write_from_clause(self.interner, &ef.from_params, &mut tail);
+        }
+        let flat_len = indent as usize
+            + head.len()
+            + 2
+            + param_strs.iter().map(|s| s.len()).sum::<usize>()
+            + param_strs.len().saturating_sub(1) * 2
+            + tail.len();
+        self.push_indent(indent);
+        self.out.push_str(&head);
+        if param_strs.is_empty() || flat_len <= self.cfg.max_width as usize {
+            self.out.push('(');
+            for (i, ps) in param_strs.iter().enumerate() {
+                if i > 0 {
+                    self.out.push_str(", ");
+                }
+                self.out.push_str(ps);
+            }
+            self.out.push(')');
+        } else {
+            self.out.push_str("(\n");
+            let p_indent = indent + self.cfg.indent_width;
+            for ps in &param_strs {
+                self.push_indent(p_indent);
+                self.out.push_str(ps);
+                self.out.push_str(",\n");
+            }
+            self.push_indent(indent);
+            self.out.push(')');
+        }
+        self.out.push_str(&tail);
+        self.emit_trailing_comment_on_line(self.trivia.line_of(ef.span.end.saturating_sub(1)));
+        self.out.push('\n');
+    }
+
+    fn format_extern_block(&mut self, eb: &ExternBlockHeader) -> Result<(), FmtError> {
+        self.emit_attrs(&eb.attrs, 0);
         self.out.push_str("extern:");
-        self.emit_trailing_comment_on_line(self.trivia.line_of(sp.start));
+        self.emit_trailing_comment_on_line(self.trivia.line_of(eb.span.start));
         self.out.push('\n');
         let indent = self.cfg.indent_width;
-        let mut prev_end = sp.start;
-        for ef in fns {
-            self.emit_comments_before(ef.span.start, indent, prev_end);
-            self.push_indent(indent);
-            let head = format!("fn {}", self.interner.resolve(ef.name));
-            let mut tail = String::new();
-            if let Some(rt) = &ef.ret_ty {
-                tail.push_str(" -> ");
-                self.write_type_ref(rt, &mut tail);
-            }
-            let decl_doc = self.lower_fn_sig_doc(&head, &ef.params, &tail);
-            self.render_doc(decl_doc, indent);
-            self.emit_trailing_comment_on_line(
-                self.trivia.line_of(ef.span.end.saturating_sub(1)),
-            );
-            self.out.push('\n');
+        let mut prev_end = eb.span.start;
+        for ef in &eb.fns {
+            let first_sp = ef.attrs.first().map(|a| a.span.start).unwrap_or(ef.span.start);
+            self.emit_comments_before(first_sp, indent, prev_end);
+            self.write_extern_fn_line(ef, indent);
             prev_end = ef.span.end;
+        }
+        Ok(())
+    }
+
+    fn format_vtable(&mut self, vt: &VtableHeader) -> Result<(), FmtError> {
+        self.emit_attrs(&vt.attrs, 0);
+        self.out.push_str("vtable ");
+        self.out.push_str(self.interner.resolve(vt.name));
+        if let Some(b) = vt.base {
+            self.out.push_str(" : ");
+            self.out.push_str(self.interner.resolve(b));
+        }
+        self.out.push(':');
+        self.emit_trailing_comment_on_line(self.trivia.line_of(vt.span.start));
+        self.out.push('\n');
+        let indent = self.cfg.indent_width;
+        let mut prev_end = vt.span.start;
+        for m in &vt.members {
+            match m {
+                VtableMember::Field { attrs, name, ty, span } => {
+                    let first_sp = attrs.first().map(|a| a.span.start).unwrap_or(span.start);
+                    self.emit_comments_before(first_sp, indent, prev_end);
+                    self.emit_attrs(attrs, indent);
+                    self.push_indent(indent);
+                    self.out.push_str(self.interner.resolve(*name));
+                    self.out.push_str(": ");
+                    write_type_ref_with(self.interner, ty, &mut self.out);
+                    self.emit_trailing_comment_on_line(self.trivia.line_of(span.end.saturating_sub(1)));
+                    self.out.push('\n');
+                    prev_end = span.end;
+                }
+                VtableMember::Method(ef) => {
+                    let first_sp = ef.attrs.first().map(|a| a.span.start).unwrap_or(ef.span.start);
+                    self.emit_comments_before(first_sp, indent, prev_end);
+                    self.write_extern_fn_line(ef, indent);
+                    prev_end = ef.span.end;
+                }
+            }
+        }
+        Ok(())
+    }
+
+    fn format_objc(&mut self, ob: &ObjcHeader) -> Result<(), FmtError> {
+        self.emit_attrs(&ob.attrs, 0);
+        self.out.push_str("objc ");
+        self.out.push_str(self.interner.resolve(ob.name));
+        if let Some(sup) = ob.super_cls {
+            self.out.push_str(" : ");
+            self.out.push_str(self.interner.resolve(sup));
+        }
+        self.out.push(':');
+        self.emit_trailing_comment_on_line(self.trivia.line_of(ob.span.start));
+        self.out.push('\n');
+        let indent = self.cfg.indent_width;
+        let mut prev_end = ob.span.start;
+        for m in &ob.members {
+            match m {
+                ObjcMember::ExternMethod(ef) => {
+                    let first_sp = ef.attrs.first().map(|a| a.span.start).unwrap_or(ef.span.start);
+                    self.emit_comments_before(first_sp, indent, prev_end);
+                    self.write_extern_fn_line(ef, indent);
+                    prev_end = ef.span.end;
+                }
+                ObjcMember::Method(f) => {
+                    let first_sp = f.attrs.first().map(|a| a.span.start).unwrap_or(f.header_span.start);
+                    self.emit_comments_before(first_sp, indent, prev_end);
+                    self.format_fn_with_indent(f, indent)?;
+                    prev_end = f.body_span.end;
+                }
+            }
         }
         Ok(())
     }
@@ -1198,7 +1310,15 @@ impl<'a> FileFormatter<'a> {
     }
 
     fn format_fn(&mut self, f: &FnHeader) -> Result<(), FmtError> {
-        self.emit_attrs(&f.attrs, 0);
+        self.format_fn_with_indent(f, 0)
+    }
+
+    fn format_fn_with_indent(
+        &mut self,
+        f: &FnHeader,
+        base_indent: u32,
+    ) -> Result<(), FmtError> {
+        self.emit_attrs(&f.attrs, base_indent);
 
         let kw_prefix = match f.kind {
             crate::ast::FnKind::Normal => "fn ",
@@ -1206,36 +1326,27 @@ impl<'a> FileFormatter<'a> {
             crate::ast::FnKind::Asm(_) => "asm ",
         };
         let mut head = String::from(kw_prefix);
-        if let Some(owner) = f.owner_type {
-            head.push_str(self.interner.resolve(owner));
-            head.push('.');
+        if base_indent == 0 {
+            if let Some(owner) = f.owner_type {
+                head.push_str(self.interner.resolve(owner));
+                head.push('.');
+            }
         }
         head.push_str(self.interner.resolve(f.name));
 
         let mut tail = String::new();
         if let Some(rt) = &f.ret_ty {
             tail.push_str(" -> ");
-            self.write_type_ref(rt, &mut tail);
+            write_type_ref_with(self.interner, rt, &mut tail);
         }
-        if !f.origin_params.is_empty() {
-            tail.push_str(" from ");
-            if f.origin_params.len() == 1 {
-                tail.push_str(self.interner.resolve(f.origin_params[0]));
-            } else {
-                tail.push('(');
-                for (i, op) in f.origin_params.iter().enumerate() {
-                    if i > 0 {
-                        tail.push_str(", ");
-                    }
-                    tail.push_str(self.interner.resolve(*op));
-                }
-                tail.push(')');
-            }
-        }
+        write_from_clause(self.interner, &f.origin_params, &mut tail);
         tail.push(':');
 
+        if base_indent > 0 {
+            self.push_indent(base_indent);
+        }
         let header_doc = self.lower_fn_sig_doc(&head, &f.params, &tail);
-        self.render_doc(header_doc, 0);
+        self.render_doc(header_doc, base_indent);
         self.emit_trailing_comment_on_line(self.trivia.line_of(f.header_span.end.saturating_sub(1)));
         self.out.push('\n');
 
@@ -1262,7 +1373,7 @@ impl<'a> FileFormatter<'a> {
             });
         }
 
-        let indent = self.cfg.indent_width;
+        let indent = base_indent + self.cfg.indent_width;
         let mut prev_end = f.header_span.end;
         if body.set_params.len > 0 {
             prev_end = self.format_set_params(&arena, body.set_params, indent, prev_end);
@@ -2495,7 +2606,9 @@ impl<'a> FileFormatter<'a> {
                 let raw = self.raw_span_or(expr.span, || format!("'{}'", *b as char));
                 self.doc.text(&raw)
             }
-            ExprKind::Str(sp) => self.doc.text(&self.src[sp.start as usize..sp.end as usize]),
+            ExprKind::Str(sp) => {
+                self.doc.text(&self.src[sp.start as usize..sp.end as usize])
+            }
             ExprKind::Ident(sym) => self.doc.text(self.interner.resolve(*sym)),
             ExprKind::Paren(inner) => {
                 let o = self.doc.text("(");
@@ -2818,82 +2931,7 @@ impl<'a> FileFormatter<'a> {
     }
 
     fn write_type_ref(&self, tr: &TypeRef, out: &mut String) {
-        match &tr.kind {
-            TypeRefKind::Named(s) => out.push_str(self.interner.resolve(*s)),
-            TypeRefKind::Qualified(a, b) => {
-                out.push_str(self.interner.resolve(*a));
-                out.push('.');
-                out.push_str(self.interner.resolve(*b));
-            }
-            TypeRefKind::ConstInt(n) => {
-                let _ = write!(out, "{n}");
-            }
-            TypeRefKind::Generic(name, args) => {
-                out.push_str(self.interner.resolve(*name));
-                out.push('[');
-                for (i, a) in args.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    self.write_type_ref(a, out);
-                }
-                out.push(']');
-            }
-            TypeRefKind::Slice(inner) => {
-                out.push('[');
-                self.write_type_ref(inner, out);
-                out.push(']');
-            }
-            TypeRefKind::MutSlice(inner) => {
-                out.push_str("mut [");
-                self.write_type_ref(inner, out);
-                out.push(']');
-            }
-            TypeRefKind::Array(inner, len) => {
-                out.push('[');
-                self.write_type_ref(inner, out);
-                out.push_str(", ");
-                match len {
-                    ArrayLen::Lit(n) => {
-                        let _ = write!(out, "{n}");
-                    }
-                    ArrayLen::Const(c) => out.push_str(self.interner.resolve(*c)),
-                }
-                out.push(']');
-            }
-            TypeRefKind::Tuple(elems) => {
-                out.push('(');
-                for (i, e) in elems.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    self.write_type_ref(e, out);
-                }
-                out.push(')');
-            }
-            TypeRefKind::FnPtr(fp) => {
-                if fp.is_extern {
-                    out.push_str("extern ");
-                }
-                out.push_str("fn(");
-                for (i, (mode, pt)) in fp.params.iter().enumerate() {
-                    if i > 0 {
-                        out.push_str(", ");
-                    }
-                    match mode {
-                        ParamMode::Borrow => {}
-                        ParamMode::Mut => out.push_str("mut "),
-                        ParamMode::Own => out.push_str("own "),
-                    }
-                    self.write_type_ref(pt, out);
-                }
-                out.push(')');
-                if let Some(r) = &fp.ret {
-                    out.push_str(" -> ");
-                    self.write_type_ref(r, out);
-                }
-            }
-        }
+        write_type_ref_with(self.interner, tr, out);
     }
 
     fn write_pat(&self, arena: &AstArena, pid: PatId, out: &mut String) {
@@ -3023,8 +3061,10 @@ fn top_item_span(item: &TopItem) -> Span {
         TopItem::Enum(e) => e.span,
         TopItem::Flags(f) => f.span,
         TopItem::View(v) => v.span,
+        TopItem::Vtable(vt) => vt.span,
+        TopItem::Objc(ob) => ob.span,
         TopItem::Callable(f) => Span::new(f.header_span.file, f.header_span.start, f.body_span.end),
-        TopItem::ExternBlock(_, sp) => *sp,
+        TopItem::ExternBlock(eb) => eb.span,
         TopItem::StaticAssert(sa) => sa.span,
     }
 }
@@ -3163,6 +3203,139 @@ fn escape_str(s: &str) -> String {
 // ---------------------------------------------------------------------------
 // Unit Tests
 // ---------------------------------------------------------------------------
+
+fn write_from_clause(interner: &Interner, params: &[crate::span::SymId], out: &mut String) {
+    if params.is_empty() {
+        return;
+    }
+    out.push_str(" from ");
+    if params.len() == 1 {
+        out.push_str(interner.resolve(params[0]));
+    } else {
+        out.push('(');
+        for (i, p) in params.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(interner.resolve(*p));
+        }
+        out.push(')');
+    }
+}
+
+fn write_attr_arg_into(interner: &Interner, arg: &AttrArg, out: &mut String) {
+    match arg {
+        AttrArg::Ident(id) => out.push_str(interner.resolve(*id)),
+        AttrArg::Path(segs) => {
+            for (j, s) in segs.iter().enumerate() {
+                if j > 0 {
+                    out.push('.');
+                }
+                out.push_str(interner.resolve(*s));
+            }
+        }
+        AttrArg::Str(s) => {
+            let _ = write!(out, "\"{}\"", escape_str(s));
+        }
+        AttrArg::Op(op) => out.push_str(attr_op_str(*op)),
+        AttrArg::Int(n) => {
+            let _ = write!(out, "{n}");
+        }
+        AttrArg::KeyInt(k, n) => {
+            let _ = write!(out, "{}({n})", interner.resolve(*k));
+        }
+        AttrArg::Call(k, inner) => {
+            out.push_str(interner.resolve(*k));
+            out.push('(');
+            write_attr_arg_into(interner, inner, out);
+            out.push(')');
+        }
+    }
+}
+
+fn write_type_ref_with(interner: &Interner, tr: &TypeRef, out: &mut String) {
+    match &tr.kind {
+        TypeRefKind::Named(s) => out.push_str(interner.resolve(*s)),
+        TypeRefKind::Qualified(a, b) => {
+            out.push_str(interner.resolve(*a));
+            out.push('.');
+            out.push_str(interner.resolve(*b));
+        }
+        TypeRefKind::ConstInt(n) => {
+            let _ = write!(out, "{n}");
+        }
+        TypeRefKind::Generic(name, args) => {
+            out.push_str(interner.resolve(*name));
+            out.push('[');
+            for (i, a) in args.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_type_ref_with(interner, a, out);
+            }
+            out.push(']');
+        }
+        TypeRefKind::Slice(inner) => {
+            out.push('[');
+            write_type_ref_with(interner, inner, out);
+            out.push(']');
+        }
+        TypeRefKind::MutSlice(inner) => {
+            out.push_str("mut [");
+            write_type_ref_with(interner, inner, out);
+            out.push(']');
+        }
+        TypeRefKind::MutPtr(inner) => {
+            out.push_str("mut Ptr[");
+            write_type_ref_with(interner, inner, out);
+            out.push(']');
+        }
+        TypeRefKind::Array(inner, len) => {
+            out.push('[');
+            write_type_ref_with(interner, inner, out);
+            out.push_str(", ");
+            match len {
+                ArrayLen::Lit(n) => {
+                    let _ = write!(out, "{n}");
+                }
+                ArrayLen::Const(c) => out.push_str(interner.resolve(*c)),
+            }
+            out.push(']');
+        }
+        TypeRefKind::Tuple(elems) => {
+            out.push('(');
+            for (i, e) in elems.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                write_type_ref_with(interner, e, out);
+            }
+            out.push(')');
+        }
+        TypeRefKind::FnPtr(fp) => {
+            if fp.is_extern {
+                out.push_str("extern ");
+            }
+            out.push_str("fn(");
+            for (i, (mode, pt)) in fp.params.iter().enumerate() {
+                if i > 0 {
+                    out.push_str(", ");
+                }
+                match mode {
+                    ParamMode::Borrow => {}
+                    ParamMode::Mut => out.push_str("mut "),
+                    ParamMode::Own => out.push_str("own "),
+                }
+                write_type_ref_with(interner, pt, out);
+            }
+            out.push(')');
+            if let Some(r) = &fp.ret {
+                out.push_str(" -> ");
+                write_type_ref_with(interner, r, out);
+            }
+        }
+    }
+}
 
 #[cfg(test)]
 mod tests {

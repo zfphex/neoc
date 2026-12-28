@@ -300,6 +300,12 @@ pub enum Op {
     // Memory & Static Data
     SlotAddr(SlotId),
     DataAddr(DataId),
+    /// Loads a zero-overhead Objective-C `SEL` pointer from `__DATA,__objc_selrefs`
+    /// (AOT Mach-O) or a link-time-resolved slot (JIT). `DataId` holds the NUL-terminated selector name.
+    ObjcSelRef(DataId),
+    /// Loads a zero-overhead Objective-C foreign `Class` pointer from `__DATA,__objc_classrefs`
+    /// (AOT Mach-O) or a link-time-resolved slot (JIT). `DataId` holds the NUL-terminated class name.
+    ObjcClassRef(DataId),
     /// Loads the code address of compiled function `fn_id` (PIC PC-relative in JIT & AOT).
     FnAddr(u32),
     Load {
@@ -348,6 +354,17 @@ pub enum Op {
     LoadRelaxed64 {
         ptr: ValueId,
         offset: i32,
+    },
+    /// Volatile load from `[ptr + offset]` (never eliminated, CSE'd, or reordered).
+    VolatileLoad {
+        ptr: ValueId,
+        offset: i32,
+    },
+    /// Volatile store to `[ptr + offset]` (never eliminated or reordered).
+    VolatileStore {
+        ptr: ValueId,
+        offset: i32,
+        val: ValueId,
     },
     /// Inline relaxed 64-bit atomic store to `[ptr + offset]` (`mov` / `str`).
     StoreRelaxed64 {
@@ -501,6 +518,7 @@ pub enum Op {
     CallIndirect {
         callee: ValueId,
         args: ArgRange,
+        call_conv: CallConv,
     },
     CallRuntime {
         func: crate::runtime::RuntimeFn,
@@ -769,6 +787,8 @@ impl IrFunc {
             | Op::ConstFloat(_)
             | Op::SlotAddr(_)
             | Op::DataAddr(_)
+            | Op::ObjcSelRef(_)
+            | Op::ObjcClassRef(_)
             | Op::FnAddr(_)
             | Op::CallRet(_)
             | Op::StoreFence
@@ -795,6 +815,7 @@ impl IrFunc {
             | Op::BitCast(a)
             | Op::Load { ptr: a, .. }
             | Op::LoadRelaxed64 { ptr: a, .. }
+            | Op::VolatileLoad { ptr: a, .. }
             | Op::MemZero { dst: a, .. }
             | Op::VLoad { ptr: a, .. }
             | Op::VLoadExtend { ptr: a, .. }
@@ -858,6 +879,7 @@ impl IrFunc {
             | Op::Store { ptr: a, val: b, .. }
             | Op::StoreRelaxed64 { ptr: a, val: b, .. }
             | Op::StoreRelease64 { ptr: a, val: b, .. }
+            | Op::VolatileStore { ptr: a, val: b, .. }
             | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
             | Op::VStore { ptr: a, val: b, .. }
@@ -901,7 +923,7 @@ impl IrFunc {
                     f(a);
                 }
             }
-            Op::CallIndirect { callee, args } => {
+            Op::CallIndirect { callee, args, .. } => {
                 f(callee);
                 for &a in &self.args[args.as_usize()] {
                     f(a);
@@ -979,6 +1001,8 @@ impl Op {
             | Op::ConstFloat(_)
             | Op::SlotAddr(_)
             | Op::DataAddr(_)
+            | Op::ObjcSelRef(_)
+            | Op::ObjcClassRef(_)
             | Op::FnAddr(_)
             | Op::CallRet(_)
             | Op::StoreFence
@@ -1005,6 +1029,7 @@ impl Op {
             | Op::BitCast(a)
             | Op::Load { ptr: a, .. }
             | Op::LoadRelaxed64 { ptr: a, .. }
+            | Op::VolatileLoad { ptr: a, .. }
             | Op::MemZero { dst: a, .. }
             | Op::VLoad { ptr: a, .. }
             | Op::VLoadExtend { ptr: a, .. }
@@ -1055,6 +1080,7 @@ impl Op {
             | Op::Store { ptr: a, val: b, .. }
             | Op::StoreRelaxed64 { ptr: a, val: b, .. }
             | Op::StoreRelease64 { ptr: a, val: b, .. }
+            | Op::VolatileStore { ptr: a, val: b, .. }
             | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
             | Op::VStore { ptr: a, val: b, .. }
@@ -1102,7 +1128,7 @@ impl Op {
                     f(v);
                 }
             }
-            Op::CallIndirect { callee, args: ar } => {
+            Op::CallIndirect { callee, args: ar, .. } => {
                 f(callee);
                 for v in &mut args[ar.as_usize()] {
                     f(v);
@@ -1717,7 +1743,10 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: slot_addr must produce Ptr"));
             }
         }
-        Op::Load { ptr, .. } | Op::LoadRelaxed64 { ptr, .. } => {
+        Op::Load { ptr, .. } | Op::LoadRelaxed64 { ptr, .. } | Op::VolatileLoad { ptr, .. } => {
+            if inst.ty == IrType::Void {
+                return Err(format!("bb{bi}: Op::Load cannot have IrType::Void"));
+            }
             if func.val_ty(ptr) != IrType::Ptr {
                 return Err(format!("bb{bi}: load ptr must have type Ptr"));
             }
@@ -1725,6 +1754,7 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
         Op::Store { ptr, .. }
         | Op::StoreRelaxed64 { ptr, .. }
         | Op::StoreRelease64 { ptr, .. }
+        | Op::VolatileStore { ptr, .. }
         | Op::AtomicOrRelaxed64 { ptr, .. } => {
             if func.val_ty(ptr) != IrType::Ptr {
                 return Err(format!("bb{bi}: store ptr must have type Ptr"));
@@ -1740,9 +1770,9 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String
                 return Err(format!("bb{bi}: memzero dst must have type Ptr"));
             }
         }
-        Op::DataAddr(_) | Op::FnAddr(_) => {
+        Op::DataAddr(_) | Op::ObjcSelRef(_) | Op::ObjcClassRef(_) | Op::FnAddr(_) => {
             if inst.ty != IrType::Ptr {
-                return Err(format!("bb{bi}: data_addr/fn_addr must produce Ptr"));
+                return Err(format!("bb{bi}: data_addr/objc_ref/fn_addr must produce Ptr"));
             }
         }
         _ => {}
@@ -1775,6 +1805,12 @@ fn verify_edge(
         .get(tb.params_range())
         .ok_or_else(|| format!("bb{from_bb} -> bb{}: param range out of bounds", target.0))?;
     for (i, (&arg, &param)) in arg_slice.iter().zip(param_slice).enumerate() {
+        if arg == ValueId::NONE || (arg.0 as usize) >= func.value_types.len() {
+            return Err(format!(
+                "bb{from_bb} -> bb{} arg {i}: invalid ValueId({:?})",
+                target.0, arg
+            ));
+        }
         if func.val_ty(arg) != func.val_ty(param) {
             return Err(format!(
                 "bb{from_bb} -> bb{} arg {i}: type {:?} != param type {:?}",
@@ -2228,9 +2264,13 @@ fn interp_call(
                         }
                     }
                     Op::SlotAddr(slot) => slot_addrs[slot.0 as usize],
-                    Op::DataAddr(did) => data_addrs[did.0 as usize],
+                    Op::DataAddr(did) | Op::ObjcSelRef(did) | Op::ObjcClassRef(did) => {
+                        data_addrs[did.0 as usize]
+                    }
                     Op::FnAddr(fid) => fid as i64,
-                    Op::Load { ptr, offset } | Op::LoadRelaxed64 { ptr, offset } => {
+                    Op::Load { ptr, offset }
+                    | Op::LoadRelaxed64 { ptr, offset }
+                    | Op::VolatileLoad { ptr, offset } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let sz = inst.ty.byte_size() as usize;
                         if addr + sz <= mem.len() {
@@ -2243,7 +2283,8 @@ fn interp_call(
                     }
                     Op::Store { ptr, offset, val }
                     | Op::StoreRelaxed64 { ptr, offset, val }
-                    | Op::StoreRelease64 { ptr, offset, val } => {
+                    | Op::StoreRelease64 { ptr, offset, val }
+                    | Op::VolatileStore { ptr, offset, val } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
                         let sz = func.val_ty(val).byte_size() as usize;
                         let bytes = vals[val.0 as usize].to_le_bytes();
@@ -3610,7 +3651,7 @@ fn interp_call(
                         )?;
                         last_rets.first().copied().unwrap_or(0)
                     }
-                    Op::CallIndirect { callee, args } => {
+                    Op::CallIndirect { callee, args, .. } => {
                         let target_fn = vals[callee.0 as usize] as usize;
                         let cargs: Vec<i64> = func.args[args.as_usize()]
                             .iter()

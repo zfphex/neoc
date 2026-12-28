@@ -1043,7 +1043,16 @@ fn main() -> i32:
     let macho = emit_macho_64(&prog.linked);
     assert_eq!(&macho[0..4], &0xFEED_FACFu32.to_le_bytes()); // MH_MAGIC_64
 
-    let pe = emit_pe_64(&prog.linked);
+    let pe_prog = compile_source(
+        "aot.neo",
+        prof_src,
+        CompileOptions {
+            target: TargetArch::X86_64,
+            ..CompileOptions::default()
+        },
+    )
+    .unwrap();
+    let pe = emit_pe_64(&pe_prog.linked);
     assert_eq!(&pe[0..2], b"MZ");
 
     // 4. `native` profile permits `extern:`, `unsafe:`, and `Ptr[T]` (while validating C-ABI!)
@@ -1631,7 +1640,7 @@ fn main() -> i32:
 
     // 2. Real cross-thread `spawn` + `RingBuffer[T]` + `Atomic[u32].wait/notify_one` + `try_take` + `cancel` + unjoined drop
     let spawn_ring_src = r#"
-fn worker(own tx: RingTx[i32], own sig: Atomic[u32], base: i32) -> i32:
+fn worker(own tx: RingTx[i32], own sig: Shared[Atomic[u32]], base: i32) -> i32:
     with tx.write_slice(2) as mut dst:
         dst[0] = base + 1
         dst[1] = base + 2
@@ -1644,7 +1653,7 @@ fn quick(x: i32) -> i32:
 
 fn main() -> i32:
     (tx, rx) = RingBuffer[i32](cap: 8)
-    sig = Atomic[u32](0)
+    sig = Shared[Atomic[u32]](Atomic[u32](0))
     sig_bg = sig.share()
     t_bg = spawn worker(tx, sig_bg, 100)
     sig.wait(0)
@@ -3048,11 +3057,11 @@ fn main() -> i32:
 
     // `Task.join_all` on `Vec[Task[void]]` returns `void` cleanly.
     let void_join_src = r#"
-fn add_val(own acc: Atomic[i32], v: i32):
+fn add_val(own acc: Shared[Atomic[i32]], v: i32):
     acc.fetch_add(v, Ordering.AcqRel)
 
 fn main() -> i32:
-    acc = Atomic[i32](0)
+    acc = Shared[Atomic[i32]](Atomic[i32](0))
     mut tasks = Vec[Task[void]]()
     a1 = acc.share()
     a2 = acc.share()
@@ -3072,7 +3081,7 @@ fn main() -> i32:
 #[test]
 fn test_task_is_cancelled() {
     let src = r#"
-fn wait_for_cancel(own ready: Atomic[u32], own done: Atomic[u32]):
+fn wait_for_cancel(own ready: Shared[Atomic[u32]], own done: Shared[Atomic[u32]]):
     assert(!Task.is_cancelled())
     ready.store(1, Ordering.Release)
     ready.notify_one()
@@ -3083,8 +3092,8 @@ fn wait_for_cancel(own ready: Atomic[u32], own done: Atomic[u32]):
 
 fn main() -> i32:
     assert(!Task.is_cancelled())
-    ready = Atomic[u32](0)
-    done = Atomic[u32](0)
+    ready = Shared[Atomic[u32]](Atomic[u32](0))
+    done = Shared[Atomic[u32]](Atomic[u32](0))
     r_bg = ready.share()
     d_bg = done.share()
     t = spawn wait_for_cancel(r_bg, d_bg)
@@ -5908,7 +5917,7 @@ fn main() -> i32:
 
     // 2. RingBuffer[f32] SPSC wrap-around + partial commit + SIMD loop inside `with` slice
     let ring_src = r#"
-fn ring_producer(own tx: RingTx[f32], own done: Atomic[u32]):
+fn ring_producer(own tx: RingTx[f32], own done: Shared[Atomic[u32]]):
     mut sent: u64 = 0
     loop sent < 100:
         with tx.write_slice(16) as mut dst:
@@ -5926,7 +5935,7 @@ fn ring_producer(own tx: RingTx[f32], own done: Atomic[u32]):
 
 fn main() -> i32:
     (tx, rx) = RingBuffer[f32](cap: 16)
-    done = Atomic[u32](0)
+    done = Shared[Atomic[u32]](Atomic[u32](0))
     done_bg = done.share()
     t = spawn ring_producer(tx, done_bg)
 
@@ -5949,7 +5958,7 @@ fn main() -> i32:
 struct Item:
     val: i32
 
-fn vec_producer(own w: TripleWriter[Vec[i32]], own sig: Atomic[u32]):
+fn vec_producer(own w: TripleWriter[Vec[i32]], own sig: Shared[Atomic[u32]]):
     with w.back() as mut buf:
         buf.clear()
         buf.push(10)
@@ -5959,7 +5968,7 @@ fn vec_producer(own w: TripleWriter[Vec[i32]], own sig: Atomic[u32]):
     sig.store(1, Ordering.Release)
     sig.notify_one()
 
-fn table_producer(own w: TripleWriter[Table[Item]], own sig: Atomic[u32]):
+fn table_producer(own w: TripleWriter[Table[Item]], own sig: Shared[Atomic[u32]]):
     with w.back() as mut tbl:
         tbl.clear()
         tbl.push(Item(val: 100))
@@ -5970,7 +5979,7 @@ fn table_producer(own w: TripleWriter[Table[Item]], own sig: Atomic[u32]):
 
 fn main() -> i32:
     (vw, vr) = TripleBuffer[Vec[i32]]()
-    vsig = Atomic[u32](0)
+    vsig = Shared[Atomic[u32]](Atomic[u32](0))
     vsig_bg = vsig.share()
     tv = spawn vec_producer(vw, vsig_bg)
     vsig.wait(0)
@@ -5982,7 +5991,7 @@ fn main() -> i32:
     tv.join()
 
     (tw, tr) = TripleBuffer[Table[Item]]()
-    tsig = Atomic[u32](0)
+    tsig = Shared[Atomic[u32]](Atomic[u32](0))
     tsig_bg = tsig.share()
     tt = spawn table_producer(tw, tsig_bg)
     tsig.wait(0)

@@ -70,6 +70,8 @@ fn main() {
     let mut file_path: Option<String> = None;
     let mut prog_args: Vec<String> = Vec::new();
     let mut out_path: Option<String> = None;
+    let mut verify_abi = false;
+    let mut abi_includes: Vec<String> = Vec::new();
     let mut format_override: Option<String> = None;
     let mut subsystem_override: Option<u16> = None;
     let mut runtime_lib_override: Option<String> = None;
@@ -152,6 +154,20 @@ fn main() {
                 }
             }
             cli_target = true;
+        } else if let Some(os_str) = a.strip_prefix("--os=") {
+            opts.target_os = match os_str {
+                "macos" | "darwin" => neoc::config::TargetOs::MacOs,
+                "windows" | "win" => neoc::config::TargetOs::Windows,
+                "linux" => neoc::config::TargetOs::Linux,
+                other => {
+                    eprintln!("error: unknown --os value `{other}` (expected `macos`, `windows`, or `linux`)");
+                    process::exit(1);
+                }
+            };
+        } else if a == "--verify-abi" {
+            verify_abi = true;
+        } else if let Some(inc) = a.strip_prefix("--abi-include=") {
+            abi_includes.push(inc.to_string());
         } else if let Some(fmt) = a.strip_prefix("--format=") {
             format_override = Some(fmt.to_string());
         } else if let Some(sub) = a.strip_prefix("--subsystem=") {
@@ -610,6 +626,15 @@ fn main() {
             process::exit(code);
         }
         "test" => {
+            if verify_abi {
+                match neoc::driver::run_abi_verify(&prog.index, &abi_includes) {
+                    Ok(n) => println!("abi_verify: verified {n} annotated item(s) cleanly"),
+                    Err(e) => {
+                        eprintln!("{e}");
+                        process::exit(1);
+                    }
+                }
+            }
             let report = run_compiled_tests(&prog).unwrap_or_else(|e| {
                 eprintln!("test runner error: {e}");
                 process::exit(1);
@@ -709,20 +734,23 @@ fn main() {
         "build" => {
             enum BuildFmt {
                 MachO,
+                Elf,
                 Obj,
                 Pe,
             }
             let fmt = match format_override.as_deref() {
                 Some("macho") => BuildFmt::MachO,
+                Some("elf") => BuildFmt::Elf,
                 Some("obj") => BuildFmt::Obj,
                 Some("pe") => BuildFmt::Pe,
                 Some(other) => {
-                    eprintln!("error: unknown format `{other}` (expected `macho`, `obj`, or `pe`)");
+                    eprintln!("error: unknown format `{other}` (expected `macho`, `elf`, `obj`, or `pe`)");
                     process::exit(1);
                 }
-                None => match opts.target {
-                    TargetArch::AArch64 => BuildFmt::MachO,
-                    TargetArch::X86_64 => BuildFmt::Pe,
+                None => match opts.target_os {
+                    neoc::config::TargetOs::MacOs => BuildFmt::MachO,
+                    neoc::config::TargetOs::Linux => BuildFmt::Elf,
+                    neoc::config::TargetOs::Windows => BuildFmt::Pe,
                 },
             };
             let mut out_file = out_path.unwrap_or_else(|| {
@@ -731,7 +759,7 @@ fn main() {
                     .and_then(|s| s.to_str())
                     .unwrap_or("out");
                 match fmt {
-                    BuildFmt::MachO => stem.to_string(),
+                    BuildFmt::MachO | BuildFmt::Elf => stem.to_string(),
                     BuildFmt::Obj => format!("{stem}.o"),
                     BuildFmt::Pe => format!("{stem}.exe"),
                 }
@@ -749,6 +777,19 @@ fn main() {
             }
             let t_emit = Instant::now();
             let (total_bytes, mode_tag): (u64, &str) = match fmt {
+                BuildFmt::Elf => {
+                    let bin = neoc::link::emit_elf_64(&prog.linked);
+                    fs::write(&out_file, &bin).unwrap_or_else(|e| {
+                        eprintln!("error writing `{out_file}`: {e}");
+                        process::exit(1);
+                    });
+                    #[cfg(unix)]
+                    {
+                        use std::os::unix::fs::PermissionsExt;
+                        let _ = fs::set_permissions(&out_file, fs::Permissions::from_mode(0o755));
+                    }
+                    (bin.len() as u64, "elf")
+                }
                 BuildFmt::Obj => {
                     let obj = emit_macho_object(&prog.linked);
                     fs::write(&out_file, &obj).unwrap_or_else(|e| {

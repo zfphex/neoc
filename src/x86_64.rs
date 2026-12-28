@@ -1118,6 +1118,25 @@ impl<'a> X64Enc<'a> {
         asm!(self, "lea {}, [rip + @rodata#{}]", dst.r64(), data_id);
     }
 
+    pub fn mov_rip_objc_ref(&mut self, dst: Gpr, data_id: u32, is_class: bool) {
+        self.emit_rex(true, dst.hi(), false, false);
+        self.buf.emit_u8(0x8B); // mov r64, [rip + disp32]
+        self.emit_modrm(0b00, dst.low3(), 5);
+        let off = self.buf.len() as u32;
+        self.buf.emit_u32(0);
+        self.buf.add_reloc(
+            off,
+            data_id,
+            if is_class {
+                RelocKind::X86ObjcClassRef
+            } else {
+                RelocKind::X86ObjcSelRef
+            },
+        );
+        let tag = if is_class { "objc_classref" } else { "objc_selref" };
+        asm!(self, "mov {}, [rip + @{}#{}]", dst.r64(), tag, data_id);
+    }
+
     pub fn lea_rip_fn(&mut self, dst: Gpr, fn_id: u32) {
         self.emit_rex(true, dst.hi(), false, false);
         self.buf.emit_u8(0x8D);
@@ -2924,12 +2943,22 @@ fn emit_x64_inst(
             X64Enc::new(buf).lea_rip_data(rd, did.0);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
+        Op::ObjcSelRef(did) => {
+            let rd = x64_dst_gp(dst_loc, XS0);
+            X64Enc::new(buf).mov_rip_objc_ref(rd, did.0, false);
+            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::ObjcClassRef(did) => {
+            let rd = x64_dst_gp(dst_loc, XS0);
+            X64Enc::new(buf).mov_rip_objc_ref(rd, did.0, true);
+            x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::FnAddr(fid) => {
             let rd = x64_dst_gp(dst_loc, XS0);
             X64Enc::new(buf).lea_rip_fn(rd, fid);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::Load { ptr, offset } => {
+        Op::Load { ptr, offset } | Op::VolatileLoad { ptr, offset } => {
             let mem = if let Some((gb, gi, sc)) = sib {
                 Mem::sib(gb, gi, sc, offset)
             } else {
@@ -2950,7 +2979,7 @@ fn emit_x64_inst(
                 x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
             }
         }
-        Op::Store { ptr, offset, val } => {
+        Op::Store { ptr, offset, val } | Op::VolatileStore { ptr, offset, val } => {
             let mem = if let Some((gb, gi, sc)) = sib {
                 Mem::sib(gb, gi, sc, offset)
             } else {
@@ -3088,7 +3117,7 @@ fn emit_x64_inst(
                     }
                     X64Enc::new(buf).call_reloc(target_fn);
                 }
-                Op::CallIndirect { callee, args } => {
+                Op::CallIndirect { callee, args, call_conv } => {
                     emit_x64_call_args(
                         func,
                         target,
@@ -3097,7 +3126,7 @@ fn emit_x64_inst(
                         cfg,
                         args,
                         Some((locs[callee.0 as usize], Gpr::RAX)),
-                        CallConv::Default,
+                        call_conv,
                         tmp_copies,
                         resolved,
                         buf,

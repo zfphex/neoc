@@ -33,8 +33,6 @@ pub enum TokKind {
     KwType,
     KwStruct,
     KwEnum,
-    KwFlags,
-    KwView,
     KwExtern,
 
     // Keywords: Control Flow
@@ -152,8 +150,6 @@ impl TokKind {
             TokKind::KwType => "keyword `type`",
             TokKind::KwStruct => "keyword `struct`",
             TokKind::KwEnum => "keyword `enum`",
-            TokKind::KwFlags => "keyword `flags`",
-            TokKind::KwView => "keyword `view`",
             TokKind::KwExtern => "keyword `extern`",
             TokKind::KwIf => "keyword `if`",
             TokKind::KwElse => "keyword `else`",
@@ -232,6 +228,48 @@ impl TokKind {
             TokKind::Question => "`?`",
             TokKind::At => "`@`",
         }
+    }
+
+    #[inline]
+    pub const fn is_keyword(self) -> bool {
+        matches!(
+            self,
+            TokKind::KwUse
+                | TokKind::KwFn
+                | TokKind::KwKernel
+                | TokKind::KwAsm
+                | TokKind::KwConst
+                | TokKind::KwStruct
+                | TokKind::KwEnum
+                | TokKind::KwType
+                | TokKind::KwExtern
+                | TokKind::KwIf
+                | TokKind::KwElse
+                | TokKind::KwOr
+                | TokKind::KwIs
+                | TokKind::KwMatch
+                | TokKind::KwLoop
+                | TokKind::KwIn
+                | TokKind::KwBreak
+                | TokKind::KwContinue
+                | TokKind::KwReturn
+                | TokKind::KwDefer
+                | TokKind::KwWith
+                | TokKind::KwUnsafe
+                | TokKind::KwMut
+                | TokKind::KwOwn
+                | TokKind::KwFrom
+                | TokKind::KwAs
+                | TokKind::KwSet
+                | TokKind::KwWhere
+                | TokKind::KwSimd
+                | TokKind::KwSpawn
+                | TokKind::KwParallel
+                | TokKind::KwPar
+                | TokKind::KwProfile
+                | TokKind::KwTrue
+                | TokKind::KwFalse
+        )
     }
 }
 
@@ -654,55 +692,17 @@ pub fn lex_slice(
                 }
             }
             b'"' => {
-                let start = i;
-                i += 1;
-                let mut closed = false;
-                while i < end {
-                    match bytes[i] {
-                        b'\\' => {
-                            let esc_start = i;
-                            if i + 1 >= end || bytes[i + 1] == b'\n' {
-                                i += 1;
-                                break;
-                            }
-                            match parse_string_escape(&bytes[..end], i) {
-                                StringEscape::Char { len, .. } => i += len,
-                                StringEscape::Percent => i += 2,
-                                StringEscape::Error { len, msg } => {
-                                    diags.error(
-                                        Span::new(file, esc_start as u32, (esc_start + len) as u32),
-                                        "lex.lit.str",
-                                        msg,
-                                    );
-                                    i += len;
-                                }
-                                StringEscape::Unknown { len, byte } => {
-                                    diags.error(
-                                        Span::new(file, esc_start as u32, (esc_start + len) as u32),
-                                        "lex.lit.str",
-                                        format!("unknown escape sequence `\\{}`", byte as char),
-                                    );
-                                    i += len;
-                                }
-                            }
-                        }
-                        b'"' => {
-                            i += 1;
-                            closed = true;
-                            break;
-                        }
-                        b'\n' => break,
-                        _ => i += 1,
-                    }
-                }
-                if !closed {
-                    diags.error(
-                        Span::new(file, start as u32, i.min(end) as u32),
-                        "lex.lit.str",
-                        "unterminated string literal",
-                    );
-                }
-                out.push(TokKind::StrLit, start as u32, i.min(end) as u32);
+                i = lex_quoted_string(
+                    bytes,
+                    i,
+                    i + 1,
+                    end,
+                    file,
+                    TokKind::StrLit,
+                    "unterminated string literal",
+                    out,
+                    diags,
+                );
             }
             b'\'' => {
                 let start = i;
@@ -1004,7 +1004,6 @@ fn classify_ident(w: &[u8]) -> TokKind {
             b"true" => TokKind::KwTrue,
             b"type" => TokKind::KwType,
             b"enum" => TokKind::KwEnum,
-            b"view" => TokKind::KwView,
             b"with" => TokKind::KwWith,
             b"from" => TokKind::KwFrom,
             _ => TokKind::Ident,
@@ -1014,7 +1013,6 @@ fn classify_ident(w: &[u8]) -> TokKind {
             b"false" => TokKind::KwFalse,
             b"break" => TokKind::KwBreak,
             b"const" => TokKind::KwConst,
-            b"flags" => TokKind::KwFlags,
             b"defer" => TokKind::KwDefer,
             b"where" => TokKind::KwWhere,
             b"spawn" => TokKind::KwSpawn,
@@ -1480,6 +1478,69 @@ fn prev_line_is_attr(bytes: &[u8], pos: usize) -> bool {
         return line[0] == b'@';
     }
     false
+}
+
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn lex_quoted_string(
+    bytes: &[u8],
+    start: usize,
+    mut i: usize,
+    end: usize,
+    file: FileId,
+    kind: TokKind,
+    unterminated_msg: &str,
+    out: &mut Tokens,
+    diags: &mut DiagBag,
+) -> usize {
+    let mut closed = false;
+    while i < end {
+        match bytes[i] {
+            b'\\' => {
+                let esc_start = i;
+                if i + 1 >= end || bytes[i + 1] == b'\n' {
+                    i += 1;
+                    break;
+                }
+                match parse_string_escape(&bytes[..end], i) {
+                    StringEscape::Char { len, .. } => i += len,
+                    StringEscape::Percent => i += 2,
+                    StringEscape::Error { len, msg } => {
+                        diags.error(
+                            Span::new(file, esc_start as u32, (esc_start + len) as u32),
+                            "lex.lit.str",
+                            msg,
+                        );
+                        i += len;
+                    }
+                    StringEscape::Unknown { len, byte } => {
+                        diags.error(
+                            Span::new(file, esc_start as u32, (esc_start + len) as u32),
+                            "lex.lit.str",
+                            format!("unknown escape sequence `\\{}`", byte as char),
+                        );
+                        i += len;
+                    }
+                }
+            }
+            b'"' => {
+                i += 1;
+                closed = true;
+                break;
+            }
+            b'\n' => break,
+            _ => i += 1,
+        }
+    }
+    if !closed {
+        diags.error(
+            Span::new(file, start as u32, i.min(end) as u32),
+            "lex.lit.str",
+            unterminated_msg,
+        );
+    }
+    out.push(kind, start as u32, i.min(end) as u32);
+    i
 }
 
 #[cfg(test)]

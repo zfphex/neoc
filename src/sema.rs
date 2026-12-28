@@ -50,6 +50,10 @@ impl TypeId {
     pub const ASM_U8X32: Self = Self(23);
     pub const ASM_U32X8: Self = Self(24);
     pub const ASM_F32X8: Self = Self(25);
+    pub const CSTR: Self = Self(26);
+    pub const WSTR: Self = Self(27);
+    pub const FOREIGN_FAULT: Self = Self(28);
+    pub const TRAMPOLINE_SLOT: Self = Self(29);
 
     #[inline]
     pub const fn is_signed_int(self) -> bool {
@@ -125,7 +129,11 @@ pub enum TypeKind {
     View(ViewMeta),
     Slice { elem: TypeId, is_mut: bool },
     Array { elem: TypeId, len: u32 },
-    Distinct { underlying: TypeId, is_simd: bool },
+    Distinct {
+        underlying: TypeId,
+        is_simd: bool,
+        ok_pred: Option<FnId>,
+    },
     /// Built-in SIMD lane predicate mask `Mask[N]` (`types.simd.mask`).
     Mask(u8),
     /// Lazy compile-time column predicate over a `Table[T]` or `View` (`table.col == val`).
@@ -147,13 +155,26 @@ pub enum TypeKind {
     RowId(TypeId),
     Task(TypeId),
     Atomic(TypeId),
+    Shared(TypeId),
     RingTx(TypeId),
     RingRx(TypeId),
     TripleWriter(TypeId),
     TripleReader(TypeId),
     Ordering,
     Utf8Error,
-    Ptr(TypeId),
+    CStr,
+    WStr,
+    ForeignFault,
+    TrampolineSlot(TypeId),
+    Ptr { elem: TypeId, is_mut: bool },
+    Volatile(TypeId),
+    Vtable(VtableMeta),
+    Com(TypeId),
+    ComRef(TypeId),
+    Vtbl(TypeId),
+    ObjcClass(ObjcMeta),
+    Id(TypeId),
+    Objc(TypeId),
     GpuPtr { elem: TypeId, is_rw: bool },
     GpuSlice { elem: TypeId, is_rw: bool },
     GpuBuffer(TypeId),
@@ -168,6 +189,84 @@ pub struct FnPtrMeta {
     pub params: Vec<(ParamMode, TypeId)>,
     pub ret: TypeId,
     pub is_extern: bool,
+    pub forbids: u64,
+    pub needs: u64,
+    pub trampoline_cap: Option<u32>,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct LinkSpec {
+    pub target: String,
+    pub weak: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum VtableMode {
+    Com,
+    Inline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum IidOrder {
+    Be,
+    Ms,
+}
+
+#[derive(Clone, Debug)]
+pub struct VtableSlot {
+    pub name: SymId,
+    pub is_field: bool,
+    pub field_ty: TypeId,
+    pub offset: u32,
+    pub fn_id: Option<FnId>,
+    pub is_nullable: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct VtableMeta {
+    pub mode: VtableMode,
+    pub base: Option<TypeId>,
+    pub iid_bytes: Option<[u8; 16]>,
+    pub iid_order: IidOrder,
+    pub ext_id: Option<String>,
+    pub no_interface: i32,
+    pub slots: Vec<VtableSlot>,
+    pub os_mask: u8,
+    pub abi_verify: Option<(String, Option<String>)>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjcMethodMeta {
+    pub name: SymId,
+    pub sel: String,
+    pub fn_id: FnId,
+    pub is_class_method: bool,
+    pub is_impl: bool,
+}
+
+#[derive(Clone, Debug)]
+pub struct ObjcMeta {
+    pub super_cls: Option<TypeId>,
+    pub ivar_ty: Option<TypeId>,
+    pub link_libs: Vec<LinkSpec>,
+    pub methods: Vec<ObjcMethodMeta>,
+    pub os_mask: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct DerivedLenParam {
+    pub param_idx: u32,
+    pub slice_sym: SymId,
+    pub prop: crate::ast::DerivedLenProp,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ComFnBinding {
+    pub struct_ty: TypeId,
+    pub field_sym: SymId,
+    pub vtable_ty: TypeId,
+    pub slot_sym: SymId,
+    pub fn_id: FnId,
 }
 
 #[derive(Clone, Debug)]
@@ -179,6 +278,9 @@ pub struct StructFieldMeta {
     pub is_packed: bool,
     pub default_val: Option<ConstVal>,
     pub default_span: Option<Span>,
+    pub cname: Option<String>,
+    pub flex_len_field: Option<u32>,
+    pub is_com_refs: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -200,6 +302,10 @@ pub struct StructMeta {
     pub simd_lane: Option<TypeId>,
     pub simd_lanes: u8,
     pub drop_fn: Option<FnId>,
+    pub com_drop_fn: Option<FnId>,
+    pub com_refs_field: Option<u32>,
+    pub os_mask: u8,
+    pub abi_verify: Option<(String, Option<String>)>,
     pub ops: Vec<StructOpBinding>,
 }
 
@@ -216,6 +322,7 @@ pub struct EnumMeta {
     pub repr_ty: TypeId,
     pub option_ty: TypeId,
     pub has_explicit_discriminants: bool,
+    pub is_open: bool,
     pub has_payload: bool,
     pub payload_offset: u32,
     pub variants: Vec<EnumVariantMeta>,
@@ -360,8 +467,67 @@ pub struct FnSig {
     pub gpu_stage: Option<GpuStage>,
     pub allow_set_collision: bool,
     pub allow_unused: bool,
+    pub os_mask: u8,
+    pub os_call_mask: u8,
+    pub forbids: u64,
+    pub needs: u64,
+    pub grants: u64,
+    pub cname: Option<String>,
+    pub link_libs: Vec<LinkSpec>,
+    pub from_out_params: Vec<u32>,
+    pub derived_len_params: Vec<DerivedLenParam>,
+    pub objc_sel: Option<String>,
+    pub objc_owner: Option<TypeId>,
+    pub objc_has_ivar: bool,
+    pub abi_verify: Option<(String, Option<String>)>,
     pub header_span: Span,
     pub body_span: Span,
+}
+
+impl FnSig {
+    fn new(id: FnId, name: SymId, header_span: Span, body_span: Span) -> Self {
+        Self {
+            id,
+            kind: crate::ast::FnKind::Normal,
+            owner_type: None,
+            name,
+            params: Vec::new(),
+            set_fields: Vec::new(),
+            ret_ty: TypeId::VOID,
+            origin_params: Vec::new(),
+            is_extern: false,
+            is_c_abi: false,
+            is_inline_always: false,
+            is_wrapping: false,
+            is_offthread: false,
+            requires_offthread: false,
+            requires_with: false,
+            scope_exit_fn: None,
+            profile_tag: None,
+            test_name: None,
+            bench_name: None,
+            bench_iters: None,
+            contracts: CodegenContracts::default(),
+            gpu_stage: None,
+            allow_set_collision: false,
+            allow_unused: false,
+            os_mask: crate::config::OS_ALL,
+            os_call_mask: crate::config::OS_ALL,
+            forbids: 0,
+            needs: 0,
+            grants: 0,
+            cname: None,
+            link_libs: Vec::new(),
+            from_out_params: Vec::new(),
+            derived_len_params: Vec::new(),
+            objc_sel: None,
+            objc_owner: None,
+            objc_has_ivar: false,
+            abi_verify: None,
+            header_span,
+            body_span,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, Default)]
@@ -414,8 +580,17 @@ pub struct ProgramIndex {
     pub has_gpu_fns: bool,
     pub gpu_shaders: Vec<(FnId, CompiledShader)>,
     pub profile: CompileProfile,
+    pub target_os: crate::config::TargetOs,
     /// Target hardware SIMD vector width in bytes (`16`, `32`, or `64`).
     pub target_simd_bytes: u32,
+    /// Registered `@com_fn(Struct.field, Vtable.slot)` bindings.
+    pub com_fn_bindings: Vec<ComFnBinding>,
+    /// Per-type `@os(...)` bitmask (parallel to `types`) for disjoint-OS overloads.
+    pub type_os_masks: Vec<u8>,
+    /// Per-const `@os(...)` bitmask for disjoint-OS const overloads.
+    pub const_os_masks: FxHashMap<(PackageId, SymId), u8>,
+    /// `ObjcMember::Method` function IDs needing Pass 1.5 body checking & lowering.
+    pub objc_impl_fns: Vec<FnId>,
     /// Composite type deduplication cache (Option[T], Result[T,E], Slice[T], etc.).
     composite_cache: FxHashMap<CompositeKey, TypeId>,
 }
@@ -433,12 +608,19 @@ enum CompositeKey {
     RowId(TypeId),
     Task(TypeId),
     Atomic(TypeId),
+    Shared(TypeId),
+    Volatile(TypeId),
+    Com(TypeId),
+    ComRef(TypeId),
+    Vtbl(TypeId),
+    Id(TypeId),
+    Objc(TypeId),
     RingTx(TypeId),
     RingRx(TypeId),
     TripleWriter(TypeId),
     TripleReader(TypeId),
     FnPtr(FnPtrMeta),
-    Ptr(TypeId),
+    Ptr(TypeId, bool),
     GpuPtr(TypeId, bool),
     GpuSlice(TypeId, bool),
     GpuBuffer(TypeId),
@@ -514,8 +696,28 @@ impl ProgramIndex {
             });
         }
 
+        // Native FFI built-in types (`TypeId(26..=29)`).
+        let ffi_builtins: [(&str, u32, u32, bool, TypeKind); 4] = [
+            ("CStr", 8, 8, true, TypeKind::CStr),
+            ("WStr", 8, 8, true, TypeKind::WStr),
+            ("ForeignFault", 16, 8, true, TypeKind::ForeignFault),
+            ("TrampolineSlot", 8, 8, false, TypeKind::TrampolineSlot(TypeId::VOID)),
+        ];
+        for (name, size, align, is_copy, kind) in ffi_builtins {
+            let tid = TypeId(types.len() as u32);
+            let sym = interner.intern(name);
+            types.push(TypeMeta {
+                name: sym,
+                size,
+                align,
+                is_copy,
+                kind,
+            });
+            type_by_name.insert(sym, tid);
+        }
+
         // Pre-intern builtin call and namespace names so `check_call` skips string checks on user calls.
-        let builtin_call_names: [&str; 71] = [
+        let builtin_call_names: [&str; 81] = [
             "assert", "static_assert",
             "size_of", "align_of", "type_id", "simd_lanes", "simd_registers",
             "field_count", "field_offset", "column_count", "variant_count", "variant_value",
@@ -527,20 +729,23 @@ impl ProgramIndex {
             "select", "splat", "uninit", "simd_stream_fence", "simd_movemask",
             "ctz", "clz", "popcnt",
             "slice_from_raw_parts", "slice_from_raw_parts_mut",
+            "uuid", "com_query", "ext_query", "com_init", "com_ptr",
+            "objc_imp", "objc_super",
+            "volatile_copy", "ptr_checked", "try_fault",
             "sincos",
             "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
             "sqrt", "pow", "floor", "ceil", "round", "trunc", "exp", "log", "log10",
             "clock_cycles", "clock_nanos", "clock_seconds", "clock_unix_seconds", "clock_utc_offset", "clock_frequency", "timer_overhead",
         ];
-        let builtin_ns_names: [&str; 10] = [
+        let builtin_ns_names: [&str; 11] = [
             "arm64", "neon", "x64", "sse", "avx2",
-            "String", "Task", "Option", "Result", "gpu",
+            "String", "Task", "Option", "Result", "gpu", "Region",
         ];
-        let mut call_syms = [SymId::INVALID; 71];
+        let mut call_syms = [SymId::INVALID; 81];
         for (i, &s) in builtin_call_names.iter().enumerate() {
             call_syms[i] = interner.intern(s);
         }
-        let mut ns_syms = [SymId::INVALID; 10];
+        let mut ns_syms = [SymId::INVALID; 11];
         for (i, &s) in builtin_ns_names.iter().enumerate() {
             ns_syms[i] = interner.intern(s);
         }
@@ -552,11 +757,21 @@ impl ProgramIndex {
             builtin_tags[s.0 as usize] |= TAG_BUILTIN_NS;
         }
 
+        let target_os = crate::config::TargetOs::host();
         let mut consts = FxHashMap::default();
         let sym_simd_bytes = interner.intern("TARGET_SIMD_BYTES");
         consts.insert(sym_simd_bytes, (TypeId::U32, ConstVal::Int(target_simd_bytes as i64)));
+        let sym_os_macos = interner.intern("OS_MACOS");
+        let sym_os_windows = interner.intern("OS_WINDOWS");
+        let sym_os_linux = interner.intern("OS_LINUX");
+        let sym_target_os = interner.intern("TARGET_OS");
+        consts.insert(sym_os_macos, (TypeId::U8, ConstVal::Int(crate::config::OS_MACOS as i64)));
+        consts.insert(sym_os_windows, (TypeId::U8, ConstVal::Int(crate::config::OS_WINDOWS as i64)));
+        consts.insert(sym_os_linux, (TypeId::U8, ConstVal::Int(crate::config::OS_LINUX as i64)));
+        consts.insert(sym_target_os, (TypeId::U8, ConstVal::Int(target_os.mask() as i64)));
 
         let type_pkgs = vec![PackageId::GLOBAL; types.len()];
+        let type_os_masks = vec![crate::config::OS_ALL; types.len()];
 
         Self {
             interner,
@@ -593,9 +808,27 @@ impl ProgramIndex {
             has_gpu_fns: false,
             gpu_shaders: Vec::new(),
             profile,
+            target_os,
             target_simd_bytes,
+            com_fn_bindings: Vec::new(),
+            type_os_masks,
+            const_os_masks: FxHashMap::default(),
+            objc_impl_fns: Vec::new(),
             composite_cache: FxHashMap::default(),
         }
+    }
+
+    pub fn set_target_os(&mut self, os: crate::config::TargetOs) {
+        self.target_os = os;
+        let sym = self.interner.intern("TARGET_OS");
+        self.consts.insert(sym, (TypeId::U8, ConstVal::Int(os.mask() as i64)));
+    }
+
+    #[inline]
+    pub fn extern_symbol_name<'a>(&'a self, sig: &'a FnSig) -> &'a str {
+        sig.cname
+            .as_deref()
+            .unwrap_or_else(|| self.interner.resolve(sig.name))
     }
 
     #[inline]
@@ -637,6 +870,7 @@ impl ProgramIndex {
             TypeKind::Distinct {
                 underlying,
                 is_simd: true,
+                ..
             } => match self.type_meta(*underlying).kind {
                 TypeKind::Array { elem, len } if elem.is_numeric() && len >= 2 && len <= 64 => {
                     Some((elem, len as u8))
@@ -736,7 +970,7 @@ impl ProgramIndex {
         self.type_by_name
             .get(&sym)
             .copied()
-            .filter(|t| t.0 <= TypeId::UTF8_ERROR.0)
+            .filter(|t| t.0 <= TypeId::TRAMPOLINE_SLOT.0)
     }
 
     pub fn resolve_qualified_type(
@@ -913,11 +1147,29 @@ impl ProgramIndex {
             TypeKind::AsmVec(it) => format!("{it:?}"),
             TypeKind::Task(e) => format!("Task[{}]", self.format_type(typed, *e)),
             TypeKind::Atomic(e) => format!("Atomic[{}]", self.format_type(typed, *e)),
+            TypeKind::Shared(e) => format!("Shared[{}]", self.format_type(typed, *e)),
             TypeKind::RingTx(e) => format!("RingTx[{}]", self.format_type(typed, *e)),
             TypeKind::RingRx(e) => format!("RingRx[{}]", self.format_type(typed, *e)),
             TypeKind::TripleWriter(c) => format!("TripleWriter[{}]", self.format_type(typed, *c)),
             TypeKind::TripleReader(c) => format!("TripleReader[{}]", self.format_type(typed, *c)),
-            TypeKind::Ptr(e) => format!("Ptr[{}]", self.format_type(typed, *e)),
+            TypeKind::Ptr { elem, is_mut } => {
+                if *is_mut {
+                    format!("mut Ptr[{}]", self.format_type(typed, *elem))
+                } else {
+                    format!("Ptr[{}]", self.format_type(typed, *elem))
+                }
+            }
+            TypeKind::CStr => "CStr".to_string(),
+            TypeKind::WStr => "WStr".to_string(),
+            TypeKind::ForeignFault => "ForeignFault".to_string(),
+            TypeKind::TrampolineSlot(_) => "TrampolineSlot".to_string(),
+            TypeKind::Volatile(e) => format!("Volatile[{}]", self.format_type(typed, *e)),
+            TypeKind::Com(v) => format!("Com[{}]", self.format_type(typed, *v)),
+            TypeKind::ComRef(v) => format!("ComRef[{}]", self.format_type(typed, *v)),
+            TypeKind::Vtbl(v) => format!("Vtbl[{}]", self.format_type(typed, *v)),
+            TypeKind::Id(c) => format!("Id[{}]", self.format_type(typed, *c)),
+            TypeKind::Objc(c) => format!("Objc[{}]", self.format_type(typed, *c)),
+            TypeKind::Vtable(_) | TypeKind::ObjcClass(_) => self.interner.resolve(meta.name).to_string(),
             TypeKind::GpuPtr { elem, is_rw } => {
                 if *is_rw {
                     format!("GpuRw[{}]", self.format_type(typed, *elem))
@@ -1070,6 +1322,9 @@ impl ProgramIndex {
                     let t = fmt(et);
                     format!("fn Region.alloc[{t}](self, len: u64) -> mut [{t}]")
                 }
+                RegionOp::Cstr => "fn Region.cstr(self, s: str) -> CStr".to_string(),
+                RegionOp::Wstr => "fn Region.wstr(self, s: str) -> WStr".to_string(),
+                RegionOp::StackInit(n) => format!("fn Region.stack[{n}]() -> Region"),
             }),
             ResolvedCall::ArrayLen(n) => Some(format!("fn [T, {n}].len(self) -> u64")),
             ResolvedCall::ArrayAsSlice { elem_ty, len, .. } => {
@@ -1102,6 +1357,8 @@ impl ProgramIndex {
                 Some(match op {
                     PtrOp::Add => format!("unsafe fn Ptr[{t}].add(self, count: u64) -> Ptr[{t}]"),
                     PtrOp::ByteAdd => format!("unsafe fn Ptr[{t}].byte_add(self, bytes: u64) -> Ptr[{t}]"),
+                    PtrOp::Read => format!("unsafe fn Ptr[{t}].read(self) -> {t}"),
+                    PtrOp::Write => format!("unsafe fn mut Ptr[{t}].write(self, val: {t})"),
                 })
             }
             ResolvedCall::GpuPtrMethod { elem_ty, op, .. } => {
@@ -1187,7 +1444,6 @@ impl ProgramIndex {
                     AtomicOp::CompareExchange => format!(
                         "fn Atomic[{t}].compare_exchange(self, expected: {t}, new: {t}, success: Ordering, failure: Ordering) -> bool"
                     ),
-                    AtomicOp::Share => format!("fn Atomic[{t}].share(self) -> Atomic[{t}]"),
                     AtomicOp::Wait => "fn Atomic[u32].wait(self, expected: u32)".to_string(),
                     AtomicOp::NotifyOne => "fn Atomic[u32].notify_one(self)".to_string(),
                     AtomicOp::NotifyAll => "fn Atomic[u32].notify_all(self)".to_string(),
@@ -1265,12 +1521,16 @@ impl ProgramIndex {
     /// Unwraps nested `TypeKind::Distinct` to its underlying representation `TypeId`.
     pub fn peel_distinct(&self, mut ty: TypeId) -> TypeId {
         let mut guard = 0;
-        while let TypeKind::Distinct { underlying, .. } = self.type_meta(ty).kind {
-            if underlying == TypeId::ERROR || underlying == ty || guard > 32 {
+        while (ty.0 as usize) < self.types.len() {
+            if let TypeKind::Distinct { underlying, .. } = self.types[ty.0 as usize].kind {
+                if underlying == TypeId::ERROR || underlying == ty || guard > 32 {
+                    break;
+                }
+                ty = underlying;
+                guard += 1;
+            } else {
                 break;
             }
-            ty = underlying;
-            guard += 1;
         }
         ty
     }
@@ -1280,8 +1540,11 @@ impl ProgramIndex {
             TypeKind::Table(_)
             | TypeKind::Map(_, _)
             | TypeKind::Region
-            | TypeKind::Atomic(_)
+            | TypeKind::Shared(_)
             | TypeKind::Task(_)
+            | TypeKind::Com(_)
+            | TypeKind::Objc(_)
+            | TypeKind::TrampolineSlot(_)
             | TypeKind::RingTx(_)
             | TypeKind::RingRx(_)
             | TypeKind::TripleWriter(_)
@@ -1349,13 +1612,21 @@ impl ProgramIndex {
             | TypeKind::Handle(_)
             | TypeKind::RowId(_)
             | TypeKind::AsmVec(_)
-            | TypeKind::Ptr(_)
+            | TypeKind::Ptr { .. }
+            | TypeKind::CStr
+            | TypeKind::WStr
+            | TypeKind::TrampolineSlot(_)
+            | TypeKind::Com(_)
+            | TypeKind::ComRef(_)
+            | TypeKind::Vtbl(_)
+            | TypeKind::Id(_)
+            | TypeKind::Objc(_)
             | TypeKind::FnPtr(_)
             | TypeKind::GpuPtr { .. }
             | TypeKind::Table(_)
             | TypeKind::Map(..)
             | TypeKind::Task(_)
-            | TypeKind::Atomic(_)
+            | TypeKind::Shared(_)
             | TypeKind::RingTx(_)
             | TypeKind::RingRx(_)
             | TypeKind::TripleWriter(_)
@@ -1405,9 +1676,13 @@ impl ProgramIndex {
         self.fn_by_name.reserve(est_fns);
 
         // Sub-pass 1a: Register named type shells (forward references per `intro.compile.forward-ref`).
-        for item in items {
+        let host_os = self.target_os.mask();
+        let mut vtable_tids: Vec<(usize, TypeId)> = Vec::new();
+        let mut objc_tids: Vec<(usize, TypeId)> = Vec::new();
+        for (item_idx, item) in items.iter().enumerate() {
             match item {
                 TopItem::DistinctType(dt) => {
+                    let os_mask = parse_os_mask(&dt.attrs, &self.interner, diags);
                     let tid = TypeId(self.types.len() as u32);
                     let pkg = self.file_pkg(dt.span.file);
                     self.types.push(TypeMeta {
@@ -1418,22 +1693,22 @@ impl ProgramIndex {
                         kind: TypeKind::Distinct {
                             underlying: TypeId::ERROR,
                             is_simd: false,
+                            ok_pred: None,
                         },
                     });
                     self.type_pkgs.push(pkg);
-                    if self.multi_package {
-                        self.pkg_types.insert((pkg, dt.name), tid);
-                    } else {
-                        self.type_by_name.insert(dt.name, tid);
-                    }
+                    self.type_os_masks.push(os_mask);
+                    self.insert_type_name(pkg, dt.name, tid, os_mask, host_os);
                 }
                 TopItem::Struct(s) => {
+                    let os_mask = parse_os_mask(&s.attrs, &self.interner, diags);
                     let tid = TypeId(self.types.len() as u32);
                     let pkg = self.file_pkg(s.span.file);
                     let repr_c = has_attr_arg(&s.attrs, &self.interner, "repr", Some("c"));
                     let is_simd = has_attr_arg(&s.attrs, &self.interner, "simd", None);
                     let is_swizzle = has_attr_arg(&s.attrs, &self.interner, "swizzle", None);
                     let has_drop = find_attr_ident(&s.attrs, &self.interner, "drop").is_some();
+                    let abi_verify = parse_abi_verify_attr(&s.attrs, &self.interner);
                     self.types.push(TypeMeta {
                         name: s.name,
                         size: 0,
@@ -1447,17 +1722,20 @@ impl ProgramIndex {
                             simd_lane: None,
                             simd_lanes: 0,
                             drop_fn: None,
+                            com_drop_fn: None,
+                            com_refs_field: None,
+                            os_mask,
+                            abi_verify,
                             ops: Vec::new(),
                         }),
                     });
                     self.type_pkgs.push(pkg);
-                    if self.multi_package {
-                        self.pkg_types.insert((pkg, s.name), tid);
-                    } else {
-                        self.type_by_name.insert(s.name, tid);
-                    }
+                    self.type_os_masks.push(os_mask);
+                    self.insert_type_name(pkg, s.name, tid, os_mask, host_os);
                 }
                 TopItem::Enum(e) => {
+                    let os_mask = parse_os_mask(&e.attrs, &self.interner, diags);
+                    let is_open = has_attr_arg(&e.attrs, &self.interner, "open", None);
                     let tid = TypeId(self.types.len() as u32);
                     let pkg = self.file_pkg(e.span.file);
                     self.types.push(TypeMeta {
@@ -1469,19 +1747,18 @@ impl ProgramIndex {
                             repr_ty: TypeId::I32,
                             option_ty: TypeId::ERROR,
                             has_explicit_discriminants: false,
+                            is_open,
                             has_payload: false,
                             payload_offset: 4,
                             variants: Vec::new(),
                         }),
                     });
                     self.type_pkgs.push(pkg);
-                    if self.multi_package {
-                        self.pkg_types.insert((pkg, e.name), tid);
-                    } else {
-                        self.type_by_name.insert(e.name, tid);
-                    }
+                    self.type_os_masks.push(os_mask);
+                    self.insert_type_name(pkg, e.name, tid, os_mask, host_os);
                 }
                 TopItem::Flags(f) => {
+                    let os_mask = parse_os_mask(&f.attrs, &self.interner, diags);
                     let tid = TypeId(self.types.len() as u32);
                     let pkg = self.file_pkg(f.span.file);
                     self.types.push(TypeMeta {
@@ -1495,13 +1772,11 @@ impl ProgramIndex {
                         }),
                     });
                     self.type_pkgs.push(pkg);
-                    if self.multi_package {
-                        self.pkg_types.insert((pkg, f.name), tid);
-                    } else {
-                        self.type_by_name.insert(f.name, tid);
-                    }
+                    self.type_os_masks.push(os_mask);
+                    self.insert_type_name(pkg, f.name, tid, os_mask, host_os);
                 }
                 TopItem::View(v) => {
+                    let os_mask = parse_os_mask(&v.attrs, &self.interner, diags);
                     let tid = TypeId(self.types.len() as u32);
                     let pkg = self.file_pkg(v.span.file);
                     self.types.push(TypeMeta {
@@ -1514,11 +1789,72 @@ impl ProgramIndex {
                         }),
                     });
                     self.type_pkgs.push(pkg);
-                    if self.multi_package {
-                        self.pkg_types.insert((pkg, v.name), tid);
-                    } else {
-                        self.type_by_name.insert(v.name, tid);
+                    self.type_os_masks.push(os_mask);
+                    self.insert_type_name(pkg, v.name, tid, os_mask, host_os);
+                }
+                TopItem::Vtable(vt) => {
+                    if self.profile == CompileProfile::Sandbox && !self.is_std_file(vt.span.file) {
+                        diags.error(
+                            vt.span,
+                            "ffi.profiles",
+                            "`vtable` declarations are forbidden in the `sandbox` profile",
+                        );
                     }
+                    let os_mask = parse_os_mask(&vt.attrs, &self.interner, diags);
+                    let abi_verify = parse_abi_verify_attr(&vt.attrs, &self.interner);
+                    let tid = TypeId(self.types.len() as u32);
+                    let pkg = self.file_pkg(vt.span.file);
+                    self.types.push(TypeMeta {
+                        name: vt.name,
+                        size: 0,
+                        align: 8,
+                        is_copy: true,
+                        kind: TypeKind::Vtable(VtableMeta {
+                            mode: VtableMode::Com,
+                            base: None,
+                            iid_bytes: None,
+                            iid_order: IidOrder::Be,
+                            ext_id: None,
+                            no_interface: -1,
+                            slots: Vec::new(),
+                            os_mask,
+                            abi_verify,
+                        }),
+                    });
+                    self.type_pkgs.push(pkg);
+                    self.type_os_masks.push(os_mask);
+                    self.insert_type_name(pkg, vt.name, tid, os_mask, host_os);
+                    vtable_tids.push((item_idx, tid));
+                }
+                TopItem::Objc(ob) => {
+                    if self.profile == CompileProfile::Sandbox && !self.is_std_file(ob.span.file) {
+                        diags.error(
+                            ob.span,
+                            "ffi.profiles",
+                            "`objc` declarations are forbidden in the `sandbox` profile",
+                        );
+                    }
+                    let os_mask = parse_os_mask(&ob.attrs, &self.interner, diags);
+                    let link_libs = parse_link_attrs(&ob.attrs, &self.interner);
+                    let tid = TypeId(self.types.len() as u32);
+                    let pkg = self.file_pkg(ob.span.file);
+                    self.types.push(TypeMeta {
+                        name: ob.name,
+                        size: 8,
+                        align: 8,
+                        is_copy: true,
+                        kind: TypeKind::ObjcClass(ObjcMeta {
+                            super_cls: None,
+                            ivar_ty: None,
+                            link_libs,
+                            methods: Vec::new(),
+                            os_mask,
+                        }),
+                    });
+                    self.type_pkgs.push(pkg);
+                    self.type_os_masks.push(os_mask);
+                    self.insert_type_name(pkg, ob.name, tid, os_mask, host_os);
+                    objc_tids.push((item_idx, tid));
                 }
                 _ => {}
             }
@@ -1530,6 +1866,7 @@ impl ProgramIndex {
         let mut scratch_parser = ParserScratch::new();
         for item in items {
             if let TopItem::Const(c) = item {
+                let os_mask = parse_os_mask(&c.attrs, &self.interner, diags);
                 let ann = c.ty.as_ref().map(|tr| self.resolve_type_ref(tr, diags));
                 scratch_ast.clear();
                 if let Some(eid) = parse_expr_span_with_scratch(
@@ -1541,9 +1878,14 @@ impl ProgramIndex {
                     &mut self.interner,
                     diags,
                 ) {
-                    if let Some((ty, val)) =
-                        eval_const_expr(self, &scratch_ast, eid, ann, &FxHashMap::default())
-                    {
+                    if let Some((ty, val)) = eval_const_expr_with_src(
+                        self,
+                        Some(src_for(c.span.file)),
+                        &scratch_ast,
+                        eid,
+                        ann,
+                        &FxHashMap::default(),
+                    ) {
                         if let Some(a) = ann {
                             if !const_type_compatible(self, ty, a) {
                                 diags.error(
@@ -1554,10 +1896,31 @@ impl ProgramIndex {
                             }
                         }
                         let pkg = self.file_pkg(c.span.file);
-                        if self.multi_package {
-                            self.pkg_consts.insert((pkg, c.name), (ann.unwrap_or(ty), val));
-                        } else {
-                            self.consts.insert(c.name, (ann.unwrap_or(ty), val));
+                        let should_insert = match self.const_os_masks.get(&(pkg, c.name)).copied() {
+                            None => true,
+                            Some(prev_os) => {
+                                if (prev_os & os_mask) != 0
+                                    && prev_os != crate::config::OS_ALL
+                                    && os_mask != crate::config::OS_ALL
+                                {
+                                    let cname = self.interner.resolve(c.name);
+                                    diags.error(
+                                        c.span,
+                                        "ffi.os",
+                                        format!("overlapping `@os(...)` definitions for constant `{cname}`"),
+                                    );
+                                }
+                                // Disjoint @os overloads: prefer active host OS.
+                                (os_mask & host_os) != 0 || (prev_os & host_os) == 0
+                            }
+                        };
+                        if should_insert {
+                            self.const_os_masks.insert((pkg, c.name), os_mask);
+                            if self.multi_package {
+                                self.pkg_consts.insert((pkg, c.name), (ann.unwrap_or(ty), val));
+                            } else {
+                                self.consts.insert(c.name, (ann.unwrap_or(ty), val));
+                            }
                         }
                     } else {
                         diags.error(
@@ -1596,6 +1959,19 @@ impl ProgramIndex {
                 _ => {}
             }
         }
+        for &(item_idx, tid) in &objc_tids {
+            if let TopItem::Objc(ob) = &items[item_idx] {
+                let super_cls = ob
+                    .super_cls
+                    .map(|s| self.resolve_type_in_file(ob.span.file, s).unwrap_or(TypeId::ERROR));
+                let ivar_ty = find_attr_ident(&ob.attrs, &self.interner, "ivar")
+                    .map(|s| self.resolve_type_in_file(ob.span.file, s).unwrap_or(TypeId::ERROR));
+                if let TypeKind::ObjcClass(om) = &mut self.types[tid.0 as usize].kind {
+                    om.super_cls = super_cls;
+                    om.ivar_ty = ivar_ty;
+                }
+            }
+        }
         for item in items {
             if let TopItem::DistinctType(dt) = item {
                 self.finish_distinct_type(dt, diags);
@@ -1604,6 +1980,12 @@ impl ProgramIndex {
         for item in items {
             if let TopItem::Struct(s) = item {
                 self.finish_struct(s, diags);
+            }
+        }
+        // Resolve `vtable` layouts & inheritance (COM and inline) in Pass 1 (`ffi.vtable.layout`).
+        for &(item_idx, tid) in &vtable_tids {
+            if let TopItem::Vtable(vt) = &items[item_idx] {
+                self.finish_vtable_header(tid, vt, diags);
             }
         }
         // Re-layout all composite types (structs, payload enums, distinct types, arrays,
@@ -1936,11 +2318,17 @@ impl ProgramIndex {
                         }
                     }
                     let is_c_abi = has_attr_arg(&hdr.attrs, &self.interner, "extern", None);
+                    let os_mask = parse_os_mask(&hdr.attrs, &self.interner, diags);
+                    let (forbids, needs, grants) = parse_cap_masks(&hdr.attrs, &self.interner, diags);
+                    let cname = find_attr_str(&hdr.attrs, &self.interner, "cname");
+                    let abi_verify = parse_abi_verify_attr(&hdr.attrs, &self.interner);
                     for attr in &hdr.attrs {
                         let aname = self.interner.resolve(attr.name);
                         match aname {
                             "inline" | "cold" | "requires" | "profile" | "test" | "bench"
-                            | "gpu" | "allow" | "offthread" | "extern" | "with" | "wrapping" => {}
+                            | "gpu" | "allow" | "offthread" | "extern" | "with" | "wrapping"
+                            | "os" | "grants" | "com_fn" | "cname" | "abi_verify" | "sel"
+                            | "link" => {}
                             _ => {
                                 diags.error(
                                     attr.span,
@@ -2025,34 +2413,35 @@ impl ProgramIndex {
                         ),
                     };
 
-                    self.fns.push(FnSig {
-                        id: fid,
-                        kind: hdr.kind,
-                        owner_type,
-                        name: hdr.name,
-                        params,
-                        set_fields,
-                        ret_ty,
-                        origin_params,
-                        is_extern: false,
-                        is_c_abi,
-                        is_inline_always,
-                        is_wrapping,
-                        is_offthread,
-                        requires_offthread,
-                        requires_with,
-                        scope_exit_fn: None,
-                        profile_tag,
-                        test_name,
-                        bench_name,
-                        bench_iters,
-                        contracts,
-                        gpu_stage,
-                        allow_set_collision,
-                        allow_unused,
-                        header_span: hdr.header_span,
-                        body_span: hdr.body_span,
-                    });
+                    let mut sig = FnSig::new(fid, hdr.name, hdr.header_span, hdr.body_span);
+                    sig.kind = hdr.kind;
+                    sig.owner_type = owner_type;
+                    sig.params = params;
+                    sig.set_fields = set_fields;
+                    sig.ret_ty = ret_ty;
+                    sig.origin_params = origin_params;
+                    sig.is_c_abi = is_c_abi;
+                    sig.is_inline_always = is_inline_always;
+                    sig.is_wrapping = is_wrapping;
+                    sig.is_offthread = is_offthread;
+                    sig.requires_offthread = requires_offthread;
+                    sig.requires_with = requires_with;
+                    sig.profile_tag = profile_tag;
+                    sig.test_name = test_name;
+                    sig.bench_name = bench_name;
+                    sig.bench_iters = bench_iters;
+                    sig.contracts = contracts;
+                    sig.gpu_stage = gpu_stage;
+                    sig.allow_set_collision = allow_set_collision;
+                    sig.allow_unused = allow_unused;
+                    sig.os_mask = os_mask;
+                    sig.os_call_mask = os_mask;
+                    sig.forbids = forbids;
+                    sig.needs = needs;
+                    sig.grants = grants;
+                    sig.cname = cname;
+                    sig.abi_verify = abi_verify;
+                    self.fns.push(sig);
 
                     if let crate::ast::FnKind::Asm(target) = hdr.kind {
                         if self.asm_by_target_name.insert((target, hdr.name), fid).is_some() {
@@ -2092,11 +2481,10 @@ impl ProgramIndex {
                         }
                     } else {
                         let pkg = self.file_pkg(hdr.header_span.file);
+                        self.insert_fn_name(pkg, hdr.name, fid, os_mask, host_os, hdr.header_span, diags);
                         let is_entry = if self.multi_package {
-                            self.pkg_fns.insert((pkg, hdr.name), fid);
                             main_sym == Some(hdr.name) && pkg == PackageId(0)
                         } else {
-                            self.fn_by_name.insert(hdr.name, fid);
                             main_sym == Some(hdr.name)
                         };
                         if is_entry {
@@ -2123,7 +2511,8 @@ impl ProgramIndex {
                         }
                     }
                 }
-                TopItem::ExternBlock(fns, sp) => {
+                TopItem::ExternBlock(eb) => {
+                    let sp = &eb.span;
                     if self.profile == CompileProfile::Sandbox && !self.is_std_file(sp.file) {
                         diags.error(
                             *sp,
@@ -2132,127 +2521,292 @@ impl ProgramIndex {
                         );
                         continue;
                     }
-                    for ef in fns {
-                        let fid = FnId(self.fns.len() as u32);
-                        let params: Vec<ParamSig> = ef
-                            .params
-                            .iter()
-                            .map(|p| {
-                                let ty = self.resolve_type_ref(&p.ty, diags);
-                                if !self.is_c_abi_compatible(ty) {
-                                    diags.error(
-                                        p.span,
-                                        "ffi.extern.abi",
-                                        "extern parameter must be primitive, @repr(c) struct, or Ptr[T]",
-                                    );
-                                }
-                                ParamSig {
-                                    mode: p.mode,
-                                    name: p.name,
-                                    ty,
-                                    span: p.span,
-                                }
-                            })
-                            .collect();
-                        let ret_ty = ef
-                            .ret_ty
-                            .as_ref()
-                            .map(|tr| {
-                                let ty = self.resolve_type_ref(tr, diags);
-                                if !self.is_c_abi_compatible(ty) {
-                                    diags.error(
-                                        tr.span,
-                                        "ffi.extern.abi",
-                                        "extern return type must be primitive, @repr(c) struct, or Ptr[T]",
-                                    );
-                                }
-                                ty
-                            })
-                            .unwrap_or(TypeId::VOID);
-                        self.fns.push(FnSig {
-                            id: fid,
-                            kind: crate::ast::FnKind::Normal,
-                            owner_type: None,
-                            name: ef.name,
-                            params,
-                            set_fields: Vec::new(),
-                            ret_ty,
-                            origin_params: Vec::new(),
-                            is_extern: true,
-                            is_c_abi: true,
-                            is_inline_always: false,
-                            is_wrapping: false,
-                            is_offthread: false,
-                            requires_offthread: false,
-                            requires_with: false,
-                            scope_exit_fn: None,
-                            profile_tag: None,
-                            test_name: None,
-                            bench_name: None,
-                            bench_iters: None,
-                            contracts: CodegenContracts::default(),
-                            gpu_stage: None,
-                            allow_set_collision: false,
-                            allow_unused: true,
-                            header_span: ef.span,
-                            body_span: Span::DUMMY,
-                        });
-                        if self.multi_package {
-                            let pkg = self.file_pkg(ef.span.file);
-                            self.pkg_fns.insert((pkg, ef.name), fid);
-                        } else {
-                            self.fn_by_name.insert(ef.name, fid);
-                        }
+                    let block_os = parse_os_mask(&eb.attrs, &self.interner, diags);
+                    let block_links = parse_link_attrs(&eb.attrs, &self.interner);
+                    let block_verify = parse_abi_verify_attr(&eb.attrs, &self.interner);
+                    for ef in &eb.fns {
+                        let fid = self.register_extern_fn_sig(
+                            ef,
+                            None,
+                            block_os,
+                            &block_links,
+                            block_verify.clone(),
+                            None,
+                            diags,
+                        );
+                        let pkg = self.file_pkg(ef.span.file);
+                        self.insert_fn_name(pkg, ef.name, fid, block_os, host_os, ef.span, diags);
                     }
                 }
                 _ => {}
             }
         }
 
-        // Sub-pass 1e: Wire `@drop(fn_name)` hooks on structs.
+        // Sub-pass 1d-vtable: Register `vtable` method signatures & inherited slots.
+        for &(item_idx, tid) in &vtable_tids {
+            if let TopItem::Vtable(vt) = &items[item_idx] {
+                self.finish_vtable_slots(tid, vt, diags);
+            }
+        }
+
+        // Sub-pass 1d-objc: Register `objc` method signatures (foreign & subclass bodies).
+        for &(item_idx, tid) in &objc_tids {
+            if let TopItem::Objc(ob) = &items[item_idx] {
+                self.finish_objc_methods(tid, ob, diags);
+            }
+        }
+
+        // Sub-pass 1e: Wire `@drop(fn_name)`, `@com_drop(fn_name)`, `@ok(pred)`, and `@com_fn(...)` hooks.
         for item in items {
-            if let TopItem::Struct(s) = item {
-                let tid = self
-                    .resolve_type_in_file(s.span.file, s.name)
-                    .unwrap_or(TypeId::ERROR);
-                if let Some(drop_sym) = find_attr_ident(&s.attrs, &self.interner, "drop") {
-                    if let Some(fid) = self.resolve_fn_in_file(s.span.file, drop_sym) {
-                        let sig = &self.fns[fid.0 as usize];
-                        let ok = sig.params.len() == 1
-                            && sig.params[0].mode == ParamMode::Mut
-                            && sig.params[0].ty == tid;
-                        if !ok {
+            match item {
+                TopItem::DistinctType(dt) => {
+                    if let Some(pred_sym) = find_attr_ident(&dt.attrs, &self.interner, "ok") {
+                        let tid = self
+                            .resolve_type_in_file(dt.span.file, dt.name)
+                            .unwrap_or(TypeId::ERROR);
+                        if let Some(fid) = self.resolve_fn_in_file(dt.span.file, pred_sym) {
+                            let underlying = match self.types[tid.0 as usize].kind {
+                                TypeKind::Distinct { underlying, .. } => underlying,
+                                _ => TypeId::ERROR,
+                            };
+                            let sig = &self.fns[fid.0 as usize];
+                            let ok = sig.params.len() == 1
+                                && (sig.params[0].ty == underlying || underlying == TypeId::ERROR)
+                                && sig.ret_ty == TypeId::BOOL;
+                            if !ok {
+                                diags.error(
+                                    dt.span,
+                                    "ffi.extern.contracts",
+                                    "@ok predicate must have signature `fn(Base) -> bool`",
+                                );
+                            } else if let TypeKind::Distinct { ok_pred, .. } =
+                                &mut self.types[tid.0 as usize].kind
+                            {
+                                *ok_pred = Some(fid);
+                                self.fns[fid.0 as usize].allow_unused = true;
+                            }
+                        } else {
+                            diags.error(
+                                dt.span,
+                                "ffi.extern.contracts",
+                                "@ok predicate function not found",
+                            );
+                        }
+                    }
+                }
+                TopItem::Callable(hdr) => {
+                    for attr in &hdr.attrs {
+                        if self.interner.resolve(attr.name) != "com_fn" {
+                            continue;
+                        }
+                        if attr.args.len() != 2 {
+                            diags.error(
+                                attr.span,
+                                "ffi.com.vtbl",
+                                "@com_fn requires 2 arguments: `@com_fn(Struct.vtbl_field, Vtable.slot)`",
+                            );
+                            continue;
+                        }
+                        if let (AttrArg::Path(p0), AttrArg::Path(p1)) = (&attr.args[0], &attr.args[1])
+                            && p0.len() == 2
+                            && p1.len() == 2
+                        {
+                            let st_ty = self
+                                .resolve_type_in_file(hdr.header_span.file, p0[0])
+                                .unwrap_or(TypeId::ERROR);
+                            let vt_ty = self
+                                .resolve_type_in_file(hdr.header_span.file, p1[0])
+                                .unwrap_or(TypeId::ERROR);
+                            if let Some(fid) = self.resolve_fn_in_file(hdr.header_span.file, hdr.name) {
+                                // Validate Struct.field is `Vtbl[V]` and Vtable.slot exists & matches signature.
+                                let field_vty = match &self.types[st_ty.0 as usize].kind {
+                                    TypeKind::Struct(sm) => {
+                                        if !sm.repr_c {
+                                            diags.error(
+                                                attr.span,
+                                                "ffi.com.vtbl",
+                                                "`@com_fn` target struct must be `@repr(c)`",
+                                            );
+                                        }
+                                        match sm.fields.iter().find(|f| f.name == p0[1]) {
+                                            Some(f) => match self.types[f.ty.0 as usize].kind {
+                                                TypeKind::Vtbl(v) => Some(v),
+                                                _ => {
+                                                    let fname = self.interner.resolve(p0[1]);
+                                                    diags.error(
+                                                        attr.span,
+                                                        "ffi.com.vtbl",
+                                                        format!("`@com_fn` field `{fname}` must have type `Vtbl[V]`"),
+                                                    );
+                                                    None
+                                                }
+                                            },
+                                            None => {
+                                                let fname = self.interner.resolve(p0[1]);
+                                                diags.error(
+                                                    attr.span,
+                                                    "ffi.com.vtbl",
+                                                    format!("`@com_fn` field `{fname}` does not exist on struct"),
+                                                );
+                                                None
+                                            }
+                                        }
+                                    }
+                                    _ if st_ty != TypeId::ERROR => {
+                                        diags.error(
+                                            attr.span,
+                                            "ffi.com.vtbl",
+                                            "`@com_fn` first argument must name a `@repr(c)` struct",
+                                        );
+                                        None
+                                    }
+                                    _ => None,
+                                };
+                                let slot_fid_opt = match &self.types[vt_ty.0 as usize].kind {
+                                    TypeKind::Vtable(vm) => {
+                                        if let Some(fv) = field_vty
+                                            && !self.vtable_is_subtype(fv, vt_ty)
+                                        {
+                                            diags.error(
+                                                attr.span,
+                                                "ffi.com.vtbl",
+                                                "`@com_fn` vtable does not match the `Vtbl[V]` field's interface hierarchy",
+                                            );
+                                        }
+                                        match vm.slots.iter().find(|s| !s.is_field && s.name == p1[1]) {
+                                            Some(s) => s.fn_id,
+                                            None => {
+                                                let sname = self.interner.resolve(p1[1]);
+                                                diags.error(
+                                                    attr.span,
+                                                    "ffi.com.vtbl",
+                                                    format!("`@com_fn` slot `{sname}` not found in vtable"),
+                                                );
+                                                None
+                                            }
+                                        }
+                                    }
+                                    _ if vt_ty != TypeId::ERROR => {
+                                        diags.error(
+                                            attr.span,
+                                            "ffi.com.vtbl",
+                                            "`@com_fn` second argument must name a `vtable`",
+                                        );
+                                        None
+                                    }
+                                    _ => None,
+                                };
+                                if let Some(sfid) = slot_fid_opt {
+                                    let impl_sig = &self.fns[fid.0 as usize];
+                                    let slot_sig = &self.fns[sfid.0 as usize];
+                                    if impl_sig.params.is_empty()
+                                        || (st_ty != TypeId::ERROR && impl_sig.params[0].ty != st_ty)
+                                    {
+                                        diags.error(
+                                            hdr.header_span,
+                                            "ffi.com.vtbl",
+                                            "`@com_fn` function's first parameter must be the implementing struct",
+                                        );
+                                    } else if impl_sig.params.len() != slot_sig.params.len() {
+                                        diags.error(
+                                            hdr.header_span,
+                                            "ffi.com.vtbl",
+                                            format!(
+                                                "`@com_fn` parameter count mismatch: expected {}, got {}",
+                                                slot_sig.params.len(),
+                                                impl_sig.params.len(),
+                                            ),
+                                        );
+                                    }
+                                }
+                                self.fns[fid.0 as usize].allow_unused = true;
+                                self.fns[fid.0 as usize].is_c_abi = true;
+                                self.com_fn_bindings.push(ComFnBinding {
+                                    struct_ty: st_ty,
+                                    field_sym: p0[1],
+                                    vtable_ty: vt_ty,
+                                    slot_sym: p1[1],
+                                    fn_id: fid,
+                                });
+                            }
+                        } else {
+                            diags.error(
+                                attr.span,
+                                "ffi.com.vtbl",
+                                "@com_fn arguments must be `Struct.field` and `Vtable.slot` paths",
+                            );
+                        }
+                    }
+                }
+                TopItem::Struct(s) => {
+                    let tid = self
+                        .resolve_type_in_file(s.span.file, s.name)
+                        .unwrap_or(TypeId::ERROR);
+                    if let Some(cd_sym) = find_attr_ident(&s.attrs, &self.interner, "com_drop") {
+                        if let Some(fid) = self.resolve_fn_in_file(s.span.file, cd_sym) {
+                            let sig = &self.fns[fid.0 as usize];
+                            let ok = sig.params.len() == 1
+                                && ((sig.params[0].mode == ParamMode::Mut && sig.params[0].ty == tid)
+                                    || matches!(
+                                        self.types[sig.params[0].ty.0 as usize].kind,
+                                        TypeKind::Ptr { elem, is_mut: true } if elem == tid
+                                    ));
+                            if !ok {
+                                diags.error(
+                                    s.span,
+                                    "ffi.com.vtbl",
+                                    "`@com_drop` function must have signature `fn(mut x: Struct)` or `fn(p: mut Ptr[Struct])`",
+                                );
+                            } else if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
+                                sm.com_drop_fn = Some(fid);
+                                self.fns[fid.0 as usize].allow_unused = true;
+                            }
+                        } else {
+                            diags.error(
+                                s.span,
+                                "ffi.com.vtbl",
+                                "@com_drop target function not found",
+                            );
+                        }
+                    }
+                    if let Some(drop_sym) = find_attr_ident(&s.attrs, &self.interner, "drop") {
+                        if let Some(fid) = self.resolve_fn_in_file(s.span.file, drop_sym) {
+                            let sig = &self.fns[fid.0 as usize];
+                            let ok = sig.params.len() == 1
+                                && sig.params[0].mode == ParamMode::Mut
+                                && sig.params[0].ty == tid;
+                            if !ok {
+                                diags.error(
+                                    s.span,
+                                    "items.hooks.drop",
+                                    "@drop function must have signature `fn(mut x: T)`",
+                                );
+                            } else if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
+                                sm.drop_fn = Some(fid);
+                                self.types[tid.0 as usize].is_copy = false;
+                                self.fns[fid.0 as usize].allow_unused = true;
+                            }
+                        } else {
                             diags.error(
                                 s.span,
                                 "items.hooks.drop",
-                                "@drop function must have signature `fn(mut x: T)`",
+                                "@drop target function not found",
                             );
-                        } else if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
-                            sm.drop_fn = Some(fid);
-                            self.types[tid.0 as usize].is_copy = false;
-                            self.fns[fid.0 as usize].allow_unused = true;
                         }
-                    } else {
-                        diags.error(
-                            s.span,
-                            "items.hooks.drop",
-                            "@drop target function not found",
-                        );
                     }
-                }
-                // Resolve `@op(symbol, fn_name)` explicit operator bindings (`types.struct.op`).
-                for attr in &s.attrs {
-                    if self.interner.resolve(attr.name) != "op" {
-                        continue;
-                    }
-                    if attr.args.len() != 2 {
-                        diags.error(
-                            attr.span,
-                            "types.struct.op",
-                            "@op requires exactly 2 arguments: `@op(symbol, fn_name)`",
-                        );
-                        continue;
-                    }
+                    // Resolve `@op(symbol, fn_name)` explicit operator bindings (`types.struct.op`).
+                    for attr in &s.attrs {
+                        if self.interner.resolve(attr.name) != "op" {
+                            continue;
+                        }
+                        if attr.args.len() != 2 {
+                            diags.error(
+                                attr.span,
+                                "types.struct.op",
+                                "@op requires exactly 2 arguments: `@op(symbol, fn_name)`",
+                            );
+                            continue;
+                        }
                     let AttrArg::Op(aop) = attr.args[0] else {
                         diags.error(
                             attr.span,
@@ -2326,22 +2880,31 @@ impl ProgramIndex {
                         }
                     }
                 }
+                }
+                _ => {}
             }
         }
 
         // Resolve per-function `@with(exit_fn)` hooks.
         for (fid, exit_sym, span) in pending_with_exits {
-            let (owner_type, first_param_ty) = {
+            let (owner_type, first_param_ty, ret_ty) = {
                 let sig = &self.fns[fid.0 as usize];
-                (sig.owner_type, sig.params.first().map(|p| p.ty))
+                (sig.owner_type, sig.params.first().map(|p| p.ty), sig.ret_ty)
             };
-            let Some(recv_ty) = first_param_ty else {
-                diags.error(
-                    span,
-                    "items.hooks.scope",
-                    "`@with(fn_name)` function must take at least one parameter (the receiver passed to the exit hook)",
-                );
-                continue;
+            let guard_ty = match first_param_ty {
+                Some(t) => t,
+                None => match self.type_meta(ret_ty).kind {
+                    TypeKind::Result(ok, _) | TypeKind::Option(ok) if ok != TypeId::VOID => ok,
+                    _ if ret_ty != TypeId::VOID && ret_ty != TypeId::ERROR => ret_ty,
+                    _ => {
+                        diags.error(
+                            span,
+                            "items.hooks.scope",
+                            "`@with(fn_name)` function must take a receiver parameter or return a guard type",
+                        );
+                        continue;
+                    }
+                },
             };
             let resolved_exit = owner_type
                 .and_then(|ot| self.method_by_key.get(&(ot, exit_sym)).copied())
@@ -2350,7 +2913,7 @@ impl ProgramIndex {
                 let exit_sig = &self.fns[exit_fid.0 as usize];
                 let ok = (exit_sig.params.len() == 1 || exit_sig.params.len() == 2)
                     && exit_sig.params[0].mode == ParamMode::Mut
-                    && exit_sig.params[0].ty == recv_ty;
+                    && exit_sig.params[0].ty == guard_ty;
                 if !ok {
                     diags.error(
                         span,
@@ -2742,11 +3305,543 @@ impl ProgramIndex {
         }
     }
 
+    fn insert_type_name(
+        &mut self,
+        pkg: PackageId,
+        name: SymId,
+        tid: TypeId,
+        os_mask: u8,
+        host_os: u8,
+    ) {
+        let existing = if self.multi_package {
+            self.pkg_types.get(&(pkg, name)).copied()
+        } else {
+            self.type_by_name.get(&name).copied()
+        };
+        let should_insert = match existing {
+            None => true,
+            Some(prev_tid) => {
+                let prev_os = self
+                    .type_os_masks
+                    .get(prev_tid.0 as usize)
+                    .copied()
+                    .unwrap_or(crate::config::OS_ALL);
+                (os_mask & host_os) != 0 || (prev_os & host_os) == 0
+            }
+        };
+        if should_insert {
+            if self.multi_package {
+                self.pkg_types.insert((pkg, name), tid);
+            } else {
+                self.type_by_name.insert(name, tid);
+            }
+        }
+    }
+
+    fn insert_fn_name(
+        &mut self,
+        pkg: PackageId,
+        name: SymId,
+        fid: FnId,
+        os_mask: u8,
+        host_os: u8,
+        span: Span,
+        diags: &mut DiagBag,
+    ) {
+        let existing = if self.multi_package {
+            self.pkg_fns.get(&(pkg, name)).copied()
+        } else {
+            self.fn_by_name.get(&name).copied()
+        };
+        let winner = match existing {
+            None => fid,
+            Some(prev_fid) => {
+                let prev_os = self.fns[prev_fid.0 as usize].os_mask;
+                let prev_union = self.fns[prev_fid.0 as usize].os_call_mask;
+                if (prev_union & os_mask) == 0 {
+                    let combined = prev_union | os_mask;
+                    let w = if (os_mask & host_os) != 0 || (prev_os & host_os) == 0 {
+                        fid
+                    } else {
+                        prev_fid
+                    };
+                    self.fns[w.0 as usize].os_call_mask = combined;
+                    w
+                } else {
+                    if prev_os != crate::config::OS_ALL && os_mask != crate::config::OS_ALL {
+                        let fname = self.interner.resolve(name);
+                        diags.error(
+                            span,
+                            "ffi.os",
+                            format!("overlapping `@os(...)` definitions for function `{fname}`"),
+                        );
+                    }
+                    fid
+                }
+            }
+        };
+        if self.multi_package {
+            self.pkg_fns.insert((pkg, name), winner);
+        } else {
+            self.fn_by_name.insert(name, winner);
+        }
+    }
+
+    fn finish_vtable_header(&mut self, tid: TypeId, vt: &VtableHeader, diags: &mut DiagBag) {
+        let base = vt
+            .base
+            .map(|b| self.resolve_type_in_file(vt.span.file, b).unwrap_or(TypeId::ERROR));
+        let mut mode = VtableMode::Com;
+        let mut iid_order = match self.target_os {
+            crate::config::TargetOs::Windows => IidOrder::Ms,
+            crate::config::TargetOs::MacOs | crate::config::TargetOs::Linux => IidOrder::Be,
+        };
+        let mut no_interface = -1i32;
+        let mut iid_const_sym: Option<SymId> = None;
+        let mut ext_id: Option<String> = None;
+        let mut explicit_order = false;
+        let mut explicit_no_iface = false;
+
+        for attr in &vt.attrs {
+            if self.interner.resolve(attr.name) != "vtable" {
+                continue;
+            }
+            for arg in &attr.args {
+                match arg {
+                    AttrArg::Ident(id) => match self.interner.resolve(*id) {
+                        "com" => mode = VtableMode::Com,
+                        "inline" => mode = VtableMode::Inline,
+                        _ => {}
+                    },
+                    AttrArg::Call(k, inner) => match self.interner.resolve(*k) {
+                        "id" => match inner.as_ref() {
+                            AttrArg::Ident(sym) => iid_const_sym = Some(*sym),
+                            AttrArg::Str(s) => ext_id = Some(s.clone()),
+                            _ => {}
+                        },
+                        "iid_order" => {
+                            if let AttrArg::Ident(o) = inner.as_ref() {
+                                explicit_order = true;
+                                iid_order = match self.interner.resolve(*o) {
+                                    "ms" => IidOrder::Ms,
+                                    _ => IidOrder::Be,
+                                };
+                            }
+                        }
+                        "no_interface" => {
+                            explicit_no_iface = true;
+                            match inner.as_ref() {
+                                AttrArg::Int(v) => no_interface = *v as i32,
+                                AttrArg::Ident(csym) => {
+                                    if let Some((_, ConstVal::Int(v))) =
+                                        self.resolve_const_in_file(vt.span.file, *csym)
+                                    {
+                                        no_interface = v as i32;
+                                    }
+                                }
+                                _ => {}
+                            }
+                        }
+                        _ => {}
+                    },
+                    AttrArg::KeyInt(k, v) if self.interner.resolve(*k) == "no_interface" => {
+                        explicit_no_iface = true;
+                        no_interface = *v as i32;
+                    }
+                    _ => {}
+                }
+            }
+        }
+
+        // Inherit `iid_order` and `no_interface` from base vtable chain when not explicitly set.
+        if let Some(mut cur_base) = base {
+            for _ in 0..32 {
+                if let TypeKind::Vtable(bm) = &self.type_meta(cur_base).kind {
+                    if !explicit_order {
+                        iid_order = bm.iid_order;
+                    }
+                    if !explicit_no_iface {
+                        no_interface = bm.no_interface;
+                    }
+                    if let Some(next_b) = bm.base {
+                        cur_base = next_b;
+                        continue;
+                    }
+                }
+                break;
+            }
+        }
+
+        // Resolve compile-time `[u8, 16]` IID constant and apply `iid_order`.
+        let iid_bytes = iid_const_sym.and_then(|csym| {
+            let (_, cv) = self.resolve_const_in_file(vt.span.file, csym)?;
+            if let ConstVal::Aggregate(agg_idx) = cv {
+                let elems = self.const_aggregates.get(agg_idx as usize)?;
+                if elems.len() == 16 {
+                    let mut bytes = [0u8; 16];
+                    for (i, e) in elems.iter().enumerate() {
+                        if let ConstVal::Int(b) = *e {
+                            bytes[i] = b as u8;
+                        }
+                    }
+                    if iid_order == IidOrder::Ms {
+                        bytes = swizzle_ms_guid(bytes);
+                    }
+                    return Some(bytes);
+                }
+            }
+            diags.error(
+                vt.span,
+                "ffi.vtable.layout",
+                "`@vtable(..., id(...))` must reference a `[u8, 16]` constant",
+            );
+            None
+        });
+
+        if let TypeKind::Vtable(vm) = &mut self.types[tid.0 as usize].kind {
+            vm.mode = mode;
+            vm.base = base;
+            vm.iid_bytes = iid_bytes;
+            vm.iid_order = iid_order;
+            vm.ext_id = ext_id;
+            vm.no_interface = no_interface;
+        }
+    }
+
+    fn finish_vtable_slots(&mut self, tid: TypeId, vt: &VtableHeader, diags: &mut DiagBag) {
+        let (base, os_mask, abi_verify) = match &self.types[tid.0 as usize].kind {
+            TypeKind::Vtable(vm) => (vm.base, vm.os_mask, vm.abi_verify.clone()),
+            _ => return,
+        };
+        let mut slots: Vec<VtableSlot> = Vec::new();
+        let mut offset = 0u32;
+        if let Some(btid) = base
+            && let TypeKind::Vtable(bm) = &self.types[btid.0 as usize].kind
+        {
+            slots = bm.slots.clone();
+            offset = self.types[btid.0 as usize].size;
+        }
+        for member in &vt.members {
+            match member {
+                VtableMember::Field { name, ty, .. } => {
+                    let fty = self.resolve_type_ref(ty, diags);
+                    let (sz, al) = {
+                        let m = self.type_meta(fty);
+                        (m.size, m.align.max(1))
+                    };
+                    offset = align_up(offset, al);
+                    slots.push(VtableSlot {
+                        name: *name,
+                        is_field: true,
+                        field_ty: fty,
+                        offset,
+                        fn_id: None,
+                        is_nullable: false,
+                    });
+                    offset += sz;
+                }
+                VtableMember::Method(ef) => {
+                    let is_nullable = has_attr_arg(&ef.attrs, &self.interner, "nullable", None);
+                    let fid = self.register_extern_fn_sig(
+                        ef,
+                        Some(tid),
+                        os_mask,
+                        &[],
+                        abi_verify.clone(),
+                        None,
+                        diags,
+                    );
+                    self.method_by_key.insert((tid, ef.name), fid);
+                    offset = align_up(offset, 8);
+                    slots.push(VtableSlot {
+                        name: ef.name,
+                        is_field: false,
+                        field_ty: TypeId::VOID,
+                        offset,
+                        fn_id: Some(fid),
+                        is_nullable,
+                    });
+                    offset += 8;
+                }
+            }
+        }
+        let total_size = align_up(offset, 8);
+        self.types[tid.0 as usize].size = total_size;
+        self.types[tid.0 as usize].align = 8;
+        if let TypeKind::Vtable(vm) = &mut self.types[tid.0 as usize].kind {
+            vm.slots = slots;
+        }
+    }
+
+    fn finish_objc_methods(&mut self, tid: TypeId, ob: &ObjcHeader, diags: &mut DiagBag) {
+        let (os_mask, link_libs, has_ivar) = match &self.types[tid.0 as usize].kind {
+            TypeKind::ObjcClass(om) => (om.os_mask, om.link_libs.clone(), om.ivar_ty.is_some()),
+            _ => return,
+        };
+        let mut methods = Vec::new();
+        for member in &ob.members {
+            match member {
+                ObjcMember::ExternMethod(ef) => {
+                    let sel = find_attr_str(&ef.attrs, &self.interner, "sel")
+                        .unwrap_or_else(|| self.interner.resolve(ef.name).to_string());
+                    let fid = self.register_extern_fn_sig(
+                        ef,
+                        Some(tid),
+                        os_mask,
+                        &link_libs,
+                        None,
+                        Some((tid, sel.clone())),
+                        diags,
+                    );
+                    let is_class_method = !self.fns[fid.0 as usize]
+                        .params
+                        .first()
+                        .is_some_and(|p| match self.type_meta(p.ty).kind {
+                            TypeKind::Id(c) | TypeKind::Objc(c) => self.objc_is_subtype(tid, c) || self.objc_is_subtype(c, tid),
+                            _ => false,
+                        });
+                    self.method_by_key.insert((tid, ef.name), fid);
+                    methods.push(ObjcMethodMeta {
+                        name: ef.name,
+                        sel,
+                        fn_id: fid,
+                        is_class_method,
+                        is_impl: false,
+                    });
+                }
+                ObjcMember::Method(hdr) => {
+                    let sel = find_attr_str(&hdr.attrs, &self.interner, "sel")
+                        .unwrap_or_else(|| self.interner.resolve(hdr.name).to_string());
+                    let (forbids, needs, grants) = parse_cap_masks(&hdr.attrs, &self.interner, diags);
+                    let fid = FnId(self.fns.len() as u32);
+                    let params: Vec<ParamSig> = hdr
+                        .params
+                        .iter()
+                        .map(|p| ParamSig {
+                            mode: p.mode,
+                            name: p.name,
+                            ty: self.resolve_type_ref(&p.ty, diags),
+                            span: p.span,
+                        })
+                        .collect();
+                    let ret_ty = hdr
+                        .ret_ty
+                        .as_ref()
+                        .map(|tr| self.resolve_type_ref(tr, diags))
+                        .unwrap_or(TypeId::VOID);
+                    let objc_has_ivar = has_ivar && params.len() >= 2;
+                    let mut sig = FnSig::new(fid, hdr.name, hdr.header_span, hdr.body_span);
+                    sig.owner_type = Some(tid);
+                    sig.params = params;
+                    sig.ret_ty = ret_ty;
+                    sig.is_c_abi = true;
+                    sig.allow_unused = true;
+                    sig.os_mask = os_mask;
+                    sig.os_call_mask = os_mask;
+                    sig.forbids = forbids;
+                    sig.needs = needs;
+                    sig.grants = grants;
+                    sig.link_libs = link_libs.clone();
+                    sig.objc_sel = Some(sel.clone());
+                    sig.objc_owner = Some(tid);
+                    sig.objc_has_ivar = objc_has_ivar;
+                    self.fns.push(sig);
+                    self.method_by_key.insert((tid, hdr.name), fid);
+                    self.objc_impl_fns.push(fid);
+                    methods.push(ObjcMethodMeta {
+                        name: hdr.name,
+                        sel,
+                        fn_id: fid,
+                        is_class_method: false,
+                        is_impl: true,
+                    });
+                }
+            }
+        }
+        if let TypeKind::ObjcClass(om) = &mut self.types[tid.0 as usize].kind {
+            om.methods = methods;
+        }
+    }
+
+    fn register_extern_fn_sig(
+        &mut self,
+        ef: &ExternFnDecl,
+        owner_type: Option<TypeId>,
+        os_mask: u8,
+        link_libs: &[LinkSpec],
+        abi_verify: Option<(String, Option<String>)>,
+        objc_info: Option<(TypeId, String)>,
+        diags: &mut DiagBag,
+    ) -> FnId {
+        let fid = FnId(self.fns.len() as u32);
+        let (forbids, needs, grants) = parse_cap_masks(&ef.attrs, &self.interner, diags);
+        let cname = find_attr_str(&ef.attrs, &self.interner, "cname");
+        let fn_verify = parse_abi_verify_attr(&ef.attrs, &self.interner).or(abi_verify);
+        let mut derived_len_params = Vec::new();
+        let mut params = Vec::with_capacity(ef.params.len());
+        for (pi, p) in ef.params.iter().enumerate() {
+            let ty = self.resolve_type_ref(&p.ty, diags);
+            if let Some((slice_sym, prop)) = p.derived_len {
+                derived_len_params.push(DerivedLenParam {
+                    param_idx: pi as u32,
+                    slice_sym,
+                    prop,
+                });
+            }
+            let is_slice = matches!(self.type_meta(ty).kind, TypeKind::Slice { .. });
+            if !is_slice && ty != TypeId::ERROR && !self.is_c_abi_compatible(ty) {
+                diags.error(
+                    p.span,
+                    "ffi.extern.abi",
+                    "extern parameter must be an AbiSafe type or a slice with a derived length parameter",
+                );
+            }
+            params.push(ParamSig {
+                mode: p.mode,
+                name: p.name,
+                ty,
+                span: p.span,
+            });
+        }
+        let ret_ty = ef
+            .ret_ty
+            .as_ref()
+            .map(|tr| {
+                let ty = self.resolve_type_ref(tr, diags);
+                match self.type_meta(ty).kind {
+                    TypeKind::Result(_, err_ty) => {
+                        if err_ty != TypeId::ERROR && !self.is_c_abi_compatible(err_ty) {
+                            diags.error(
+                                tr.span,
+                                "ffi.extern.abi",
+                                "lifted `Result[..., Status]` error type must be AbiSafe",
+                            );
+                        }
+                    }
+                    _ if ty != TypeId::ERROR && !self.is_c_abi_compatible(ty) => {
+                        diags.error(
+                            tr.span,
+                            "ffi.extern.abi",
+                            "extern return type must be AbiSafe or `Result[..., Status]`",
+                        );
+                    }
+                    _ => {}
+                }
+                ty
+            })
+            .unwrap_or(TypeId::VOID);
+        // Validate `derived_len` references existing slice parameters and every slice has a derived length.
+        let mut referenced_slices: Vec<SymId> = Vec::new();
+        for dl in &derived_len_params {
+            let p_ty = params[dl.param_idx as usize].ty;
+            if !p_ty.is_int() && p_ty != TypeId::ERROR {
+                diags.error(
+                    params[dl.param_idx as usize].span,
+                    "ffi.extern.contracts",
+                    "derived length parameter must have an integer type",
+                );
+            }
+            if let Some(sp) = params.iter().find(|p| p.name == dl.slice_sym) {
+                if !matches!(self.type_meta(sp.ty).kind, TypeKind::Slice { .. })
+                    && sp.ty != TypeId::ERROR
+                {
+                    let sname = self.interner.resolve(dl.slice_sym);
+                    diags.error(
+                        ef.span,
+                        "ffi.extern.contracts",
+                        format!("derived length target `{sname}` must be a slice parameter"),
+                    );
+                } else {
+                    referenced_slices.push(dl.slice_sym);
+                }
+            } else {
+                let sname = self.interner.resolve(dl.slice_sym);
+                diags.error(
+                    ef.span,
+                    "ffi.extern.contracts",
+                    format!("derived length references unknown parameter `{sname}`"),
+                );
+            }
+        }
+        for p in &params {
+            if matches!(self.type_meta(p.ty).kind, TypeKind::Slice { .. })
+                && !referenced_slices.contains(&p.name)
+            {
+                let pname = self.interner.resolve(p.name);
+                diags.error(
+                    p.span,
+                    "ffi.extern.contracts",
+                    format!("extern slice parameter `{pname}` requires a companion derived length parameter (`= {pname}.len`)"),
+                );
+            }
+        }
+        let mut from_out_params = Vec::with_capacity(ef.from_params.len());
+        if !ef.from_params.is_empty()
+            && !matches!(self.type_meta(ret_ty).kind, TypeKind::Result(_, _))
+            && ret_ty != TypeId::ERROR
+        {
+            diags.error(
+                ef.span,
+                "ffi.extern.contracts",
+                "`from` out-parameters require a `Result[..., Status]` return type",
+            );
+        }
+        for &fp in &ef.from_params {
+            if let Some(idx) = params.iter().position(|p| p.name == fp) {
+                let pty = params[idx].ty;
+                if !matches!(self.type_meta(pty).kind, TypeKind::Ptr { is_mut: true, .. })
+                    && pty != TypeId::ERROR
+                {
+                    let fname = self.interner.resolve(fp);
+                    diags.error(
+                        params[idx].span,
+                        "ffi.extern.contracts",
+                        format!("`from` out-parameter `{fname}` must have type `mut Ptr[T]`"),
+                    );
+                }
+                from_out_params.push(idx as u32);
+            } else {
+                let fname = self.interner.resolve(fp);
+                diags.error(
+                    ef.span,
+                    "ffi.extern.contracts",
+                    format!("`from` out-parameter `{fname}` does not match any parameter"),
+                );
+            }
+        }
+        let (objc_owner, objc_sel) = match objc_info {
+            Some((ot, sel)) => (Some(ot), Some(sel)),
+            None => (None, None),
+        };
+        let mut sig = FnSig::new(fid, ef.name, ef.span, Span::DUMMY);
+        sig.owner_type = owner_type;
+        sig.params = params;
+        sig.ret_ty = ret_ty;
+        sig.is_extern = true;
+        sig.is_c_abi = true;
+        sig.requires_offthread = (needs & crate::config::CAP_OFFTHREAD) != 0;
+        sig.allow_unused = true;
+        sig.os_mask = os_mask;
+        sig.os_call_mask = os_mask;
+        sig.forbids = forbids;
+        sig.needs = needs;
+        sig.grants = grants;
+        sig.cname = cname;
+        sig.link_libs = link_libs.to_vec();
+        sig.from_out_params = from_out_params;
+        sig.derived_len_params = derived_len_params;
+        sig.objc_sel = objc_sel;
+        sig.objc_owner = objc_owner;
+        sig.abi_verify = fn_verify;
+        self.fns.push(sig);
+        fid
+    }
+
     fn finish_distinct_type(&mut self, dt: &DistinctTypeHeader, diags: &mut DiagBag) {
         let tid = self
             .resolve_type_in_file(dt.span.file, dt.name)
             .unwrap_or(TypeId::ERROR);
-        let underlying = self.resolve_type_ref(&dt.underlying, diags);
+        let mut underlying = self.resolve_type_ref(&dt.underlying, diags);
         if underlying == tid {
             diags.error(
                 dt.span,
@@ -2754,6 +3849,27 @@ impl ProgramIndex {
                 "distinct type cannot recursively wrap itself",
             );
             return;
+        }
+        // Apply `@requires(...)` and `@trampoline(N)` to `fn(...)` / `extern fn(...)` distinct types (`ffi.cap.mask`, `ffi.extern.trampoline`).
+        let (req_forbids, req_needs, _) = parse_cap_masks(&dt.attrs, &self.interner, diags);
+        let trampoline_cap = parse_trampoline_attr(&dt.attrs, &self.interner);
+        if (req_forbids != 0 || req_needs != 0 || trampoline_cap.is_some())
+            && let TypeKind::FnPtr(fp) = &self.types[underlying.0 as usize].kind
+        {
+            let mut fp2 = fp.clone();
+            fp2.forbids |= req_forbids;
+            fp2.needs |= req_needs;
+            if trampoline_cap.is_some() {
+                fp2.trampoline_cap = trampoline_cap;
+            }
+            let key = CompositeKey::FnPtr(fp2.clone());
+            underlying = if let Some(&cached) = self.composite_cache.get(&key) {
+                cached
+            } else {
+                let new_tid = self.intern_composite(TypeKind::FnPtr(fp2), 8, 8, true);
+                self.composite_cache.insert(key, new_tid);
+                new_tid
+            };
         }
         if self.type_contains_slice(underlying) {
             diags.error(
@@ -2800,6 +3916,7 @@ impl ProgramIndex {
         meta.kind = TypeKind::Distinct {
             underlying,
             is_simd,
+            ok_pred: None,
         };
     }
 
@@ -2905,6 +4022,7 @@ impl ProgramIndex {
                     TypeKind::Distinct {
                         underlying,
                         is_simd,
+                        ..
                     } if *underlying != TypeId::ERROR => {
                         let is_simd = *is_simd;
                         let um = &self.types[underlying.0 as usize];
@@ -3132,11 +4250,72 @@ impl ProgramIndex {
         let tid = self
             .resolve_type_in_file(s.span.file, s.name)
             .unwrap_or(TypeId::ERROR);
+        let repr_c = match &self.types[tid.0 as usize].kind {
+            TypeKind::Struct(sm) => sm.repr_c,
+            _ => false,
+        };
         let mut fields = Vec::with_capacity(s.fields.len());
+        let mut com_refs_field = None;
         for (i, f) in s.fields.iter().enumerate() {
             let fty = self.resolve_type_ref(&f.ty, diags);
-            // `types.slice.scope`: slices CANNOT be stored in structs!
-            if self.type_contains_slice(fty) {
+            let cname = find_attr_str(&f.attrs, &self.interner, "cname");
+            let is_com_refs = has_attr_arg(&f.attrs, &self.interner, "com_refs", None);
+            if is_com_refs {
+                if !matches!(self.type_meta(fty).kind, TypeKind::Atomic(TypeId::U32))
+                    && fty != TypeId::ERROR
+                {
+                    diags.error(
+                        f.span,
+                        "ffi.com.vtbl",
+                        "`@com_refs` field must have type `Atomic[u32]`",
+                    );
+                } else {
+                    com_refs_field = Some(i as u32);
+                }
+            }
+            let flex_len_sym = find_attr_flex_len(&f.attrs, &self.interner);
+            let mut flex_len_field = None;
+            if let Some(lsym) = flex_len_sym {
+                if !repr_c {
+                    diags.error(
+                        f.span,
+                        "ffi.overlay",
+                        "`@flex(len(...))` is only allowed on `@repr(c)` structs",
+                    );
+                }
+                if i + 1 != s.fields.len() {
+                    diags.error(
+                        f.span,
+                        "ffi.overlay",
+                        "`@flex(len(...))` field must be the last field of the struct",
+                    );
+                }
+                if !matches!(self.type_meta(fty).kind, TypeKind::Slice { .. }) {
+                    diags.error(
+                        f.span,
+                        "ffi.overlay",
+                        "`@flex(len(...))` field must have slice type `[T]`",
+                    );
+                }
+                if let Some(pos) = fields.iter().position(|pf: &StructFieldMeta| pf.name == lsym) {
+                    if !fields[pos].ty.is_int() {
+                        diags.error(
+                            f.span,
+                            "ffi.overlay",
+                            "`@flex(len(...))` length field must have an integer type",
+                        );
+                    }
+                    flex_len_field = Some(pos as u32);
+                } else {
+                    let lname = self.interner.resolve(lsym);
+                    diags.error(
+                        f.span,
+                        "ffi.overlay",
+                        format!("`@flex(len({lname}))` references unknown preceding field `{lname}`"),
+                    );
+                }
+            } else if self.type_contains_slice(fty) {
+                // `types.slice.scope`: slices CANNOT be stored in structs (except `@flex`)!
                 diags.error(
                     f.span,
                     "types.slice.scope",
@@ -3162,7 +4341,13 @@ impl ProgramIndex {
                 is_packed,
                 default_val: None,
                 default_span: f.default_span,
+                cname,
+                flex_len_field,
+                is_com_refs,
             });
+        }
+        if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
+            sm.com_refs_field = com_refs_field;
         }
         self.compute_struct_layout(tid, fields, s.span, diags);
     }
@@ -3813,23 +4998,7 @@ impl ProgramIndex {
     }
 
     pub fn is_c_abi_compatible(&self, ty: TypeId) -> bool {
-        if ty == TypeId::VOID || ty == TypeId::BOOL || ty.is_numeric() {
-            return true;
-        }
-        match &self.type_meta(ty).kind {
-            TypeKind::Ptr(_) => true,
-            TypeKind::FnPtr(fp) => fp.is_extern,
-            TypeKind::Struct(sm) => {
-                sm.repr_c && sm.fields.iter().all(|f| self.is_c_abi_compatible(f.ty))
-            }
-            TypeKind::Enum(em) => em.has_explicit_discriminants && !em.has_payload,
-            TypeKind::Flags(_) => true,
-            TypeKind::Array { elem, .. } => self.is_c_abi_compatible(*elem),
-            TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
-                self.is_c_abi_compatible(*underlying)
-            }
-            _ => false,
-        }
+        is_c_abi_compatible_in(self, &[], ty)
     }
 
     pub fn intern_option(&mut self, elem: TypeId) -> TypeId {
@@ -4074,7 +5243,40 @@ impl ProgramIndex {
             kind,
         });
         self.type_pkgs.push(PackageId::GLOBAL);
+        self.type_os_masks.push(crate::config::OS_ALL);
         tid
+    }
+
+    fn is_subtype_chain(&self, sub: TypeId, sup: TypeId, parent: impl Fn(&TypeKind) -> Option<TypeId>) -> bool {
+        if sub == sup || sub == TypeId::ERROR || sup == TypeId::ERROR {
+            return true;
+        }
+        let mut cur = sub;
+        for _ in 0..32 {
+            if cur == sup {
+                return true;
+            }
+            if let Some(p) = parent(&self.type_meta(cur).kind) {
+                cur = p;
+                continue;
+            }
+            break;
+        }
+        false
+    }
+
+    pub fn vtable_is_subtype(&self, sub: TypeId, sup: TypeId) -> bool {
+        self.is_subtype_chain(sub, sup, |k| match k {
+            TypeKind::Vtable(vm) => vm.base,
+            _ => None,
+        })
+    }
+
+    pub fn objc_is_subtype(&self, sub: TypeId, sup: TypeId) -> bool {
+        self.is_subtype_chain(sub, sup, |k| match k {
+            TypeKind::ObjcClass(om) => om.super_cls,
+            _ => None,
+        })
     }
 
     fn compute_struct_layout(
@@ -4109,6 +5311,16 @@ impl ProgramIndex {
         let mut max_align = 1u32;
         let mut is_copy = !already_non_copy;
         for f in &mut fields {
+            if f.flex_len_field.is_some() {
+                if let TypeKind::Slice { elem, .. } = self.types[f.ty.0 as usize].kind {
+                    let ea = self.types[elem.0 as usize].align.max(1);
+                    max_align = max_align.max(ea);
+                    offset = align_up(offset, ea);
+                    f.offset = offset;
+                    is_copy = false;
+                }
+                continue;
+            }
             let fm = &self.types[f.ty.0 as usize];
             max_align = max_align.max(fm.align);
             offset = align_up(offset, fm.align);
@@ -4221,13 +5433,45 @@ fn is_pod_type(index: &ProgramIndex, extra: &[TypeMeta], tid: TypeId) -> bool {
 }
 
 fn is_c_abi_compatible_in(index: &ProgramIndex, extra: &[TypeMeta], ty: TypeId) -> bool {
-    if (ty.0 as usize) < index.types.len() {
-        return index.is_c_abi_compatible(ty);
+    if ty == TypeId::VOID || ty == TypeId::BOOL || ty.is_numeric() {
+        return true;
     }
     match &type_meta_slice(index, extra, ty).kind {
-        TypeKind::Ptr(_) => true,
+        TypeKind::Ptr { .. }
+        | TypeKind::CStr
+        | TypeKind::WStr
+        | TypeKind::Com(_)
+        | TypeKind::ComRef(_)
+        | TypeKind::Vtbl(_)
+        | TypeKind::Id(_)
+        | TypeKind::Objc(_)
+        | TypeKind::Atomic(_)
+        | TypeKind::Volatile(_)
+        | TypeKind::Flags(_) => true,
+        TypeKind::Option(inner) => match &type_meta_slice(index, extra, *inner).kind {
+            TypeKind::Ptr { .. }
+            | TypeKind::CStr
+            | TypeKind::WStr
+            | TypeKind::Com(_)
+            | TypeKind::ComRef(_)
+            | TypeKind::Id(_)
+            | TypeKind::Objc(_) => true,
+            TypeKind::FnPtr(fp) => fp.is_extern,
+            _ => false,
+        },
         TypeKind::FnPtr(fp) => fp.is_extern,
+        TypeKind::Struct(sm) => {
+            sm.repr_c
+                && sm
+                    .fields
+                    .iter()
+                    .all(|f| f.flex_len_field.is_some() || is_c_abi_compatible_in(index, extra, f.ty))
+        }
+        TypeKind::Enum(em) => (em.has_explicit_discriminants || em.is_open) && !em.has_payload,
         TypeKind::Array { elem, .. } => is_c_abi_compatible_in(index, extra, *elem),
+        TypeKind::Distinct { underlying, .. } if *underlying != TypeId::ERROR => {
+            is_c_abi_compatible_in(index, extra, *underlying)
+        }
         _ => false,
     }
 }
@@ -4287,11 +5531,20 @@ fn type_kind_eq(a: &TypeKind, b: &TypeKind) -> bool {
         (TypeKind::RowId(a), TypeKind::RowId(b)) => a == b,
         (TypeKind::Task(a), TypeKind::Task(b)) => a == b,
         (TypeKind::Atomic(a), TypeKind::Atomic(b)) => a == b,
+        (TypeKind::Shared(a), TypeKind::Shared(b)) => a == b,
         (TypeKind::RingTx(a), TypeKind::RingTx(b)) => a == b,
         (TypeKind::RingRx(a), TypeKind::RingRx(b)) => a == b,
         (TypeKind::TripleWriter(a), TypeKind::TripleWriter(b)) => a == b,
         (TypeKind::TripleReader(a), TypeKind::TripleReader(b)) => a == b,
-        (TypeKind::Ptr(a), TypeKind::Ptr(b)) => a == b,
+        (TypeKind::Ptr { elem: a, is_mut: ma }, TypeKind::Ptr { elem: b, is_mut: mb }) => {
+            a == b && ma == mb
+        }
+        (TypeKind::Volatile(a), TypeKind::Volatile(b)) => a == b,
+        (TypeKind::Com(a), TypeKind::Com(b)) => a == b,
+        (TypeKind::ComRef(a), TypeKind::ComRef(b)) => a == b,
+        (TypeKind::Vtbl(a), TypeKind::Vtbl(b)) => a == b,
+        (TypeKind::Id(a), TypeKind::Id(b)) => a == b,
+        (TypeKind::Objc(a), TypeKind::Objc(b)) => a == b,
         (
             TypeKind::GpuPtr { elem: e1, is_rw: r1 },
             TypeKind::GpuPtr { elem: e2, is_rw: r2 },
@@ -4451,6 +5704,21 @@ impl<'a, I: SymInterner> TypeSink<'a, I> {
     }
 }
 
+fn forbid_in_sandbox<I: SymInterner>(
+    sink: &TypeSink<'_, I>,
+    span: Span,
+    what: &str,
+    diags: &mut DiagBag,
+) {
+    if sink.index().profile == CompileProfile::Sandbox && !sink.index().is_std_file(span.file) {
+        diags.error(
+            span,
+            "ffi.profiles",
+            format!("{what} is forbidden in the `sandbox` profile"),
+        );
+    }
+}
+
 fn resolve_type_ref_shared<I: SymInterner>(
     sink: &mut TypeSink<'_, I>,
     cur_file: FileId,
@@ -4480,6 +5748,17 @@ fn resolve_type_ref_shared<I: SymInterner>(
                 );
                 TypeId::ERROR
             }
+        }
+        TypeRefKind::MutPtr(inner) => {
+            forbid_in_sandbox(sink, tr.span, "`mut Ptr[T]`", diags);
+            let elem = resolve_type_ref_shared(sink, cur_file, inner, diags);
+            sink.intern(
+                Some(CompositeKey::Ptr(elem, true)),
+                TypeKind::Ptr { elem, is_mut: true },
+                8,
+                8,
+                true,
+            )
         }
         TypeRefKind::Slice(inner) => {
             let elem = resolve_type_ref_shared(sink, cur_file, inner, diags);
@@ -4587,6 +5866,9 @@ fn resolve_type_ref_shared<I: SymInterner>(
                 params: resolved_params,
                 ret: ret_ty,
                 is_extern: *is_extern,
+                forbids: 0,
+                needs: 0,
+                trampoline_cap: None,
             };
             let key = CompositeKey::FnPtr(meta);
             if let Some(t) = sink.lookup_cached(&key) {
@@ -4825,9 +6107,22 @@ fn resolve_type_ref_shared<I: SymInterner>(
                             "`Atomic[T]` only supports `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, and `bool`",
                         );
                     }
+                    let (sz, al) = {
+                        let em = sink.meta(a0);
+                        (em.size.max(1), em.align.max(1))
+                    };
                     sink.intern(
                         Some(CompositeKey::Atomic(a0)),
                         TypeKind::Atomic(a0),
+                        sz,
+                        al,
+                        false,
+                    )
+                }
+                ("Shared", 1) => {
+                    sink.intern(
+                        Some(CompositeKey::Shared(a0)),
+                        TypeKind::Shared(a0),
                         8,
                         8,
                         false,
@@ -4906,16 +6201,42 @@ fn resolve_type_ref_shared<I: SymInterner>(
                     sink.intern(None, TypeKind::Tuple(vec![w, r]), 16, 8, false)
                 }
                 ("Ptr", 1) => {
-                    if sink.index().profile == CompileProfile::Sandbox
-                        && !sink.index().is_std_file(tr.span.file)
-                    {
-                        diags.error(
-                            tr.span,
-                            "ffi.profiles",
-                            "`Ptr[T]` is forbidden in the `sandbox` profile",
-                        );
-                    }
-                    sink.intern(Some(CompositeKey::Ptr(a0)), TypeKind::Ptr(a0), 8, 8, true)
+                    forbid_in_sandbox(sink, tr.span, "`Ptr[T]`", diags);
+                    sink.intern(
+                        Some(CompositeKey::Ptr(a0, false)),
+                        TypeKind::Ptr {
+                            elem: a0,
+                            is_mut: false,
+                        },
+                        8,
+                        8,
+                        true,
+                    )
+                }
+                ("Volatile", 1) => {
+                    forbid_in_sandbox(sink, tr.span, "`Volatile[T]`", diags);
+                    let (sz, al) = {
+                        let em = sink.meta(a0);
+                        (em.size.max(1), em.align.max(1))
+                    };
+                    sink.intern(
+                        Some(CompositeKey::Volatile(a0)),
+                        TypeKind::Volatile(a0),
+                        sz,
+                        al,
+                        false,
+                    )
+                }
+                (h @ ("Com" | "ComRef" | "Vtbl" | "Id" | "Objc"), 1) => {
+                    let (label, key, kind, is_copy) = match h {
+                        "Com" => ("`Com[V]`", CompositeKey::Com(a0), TypeKind::Com(a0), false),
+                        "ComRef" => ("`ComRef[V]`", CompositeKey::ComRef(a0), TypeKind::ComRef(a0), true),
+                        "Vtbl" => ("`Vtbl[V]`", CompositeKey::Vtbl(a0), TypeKind::Vtbl(a0), true),
+                        "Id" => ("`Id[Tag]`", CompositeKey::Id(a0), TypeKind::Id(a0), true),
+                        _ => ("`Objc[Tag]`", CompositeKey::Objc(a0), TypeKind::Objc(a0), false),
+                    };
+                    forbid_in_sandbox(sink, tr.span, label, diags);
+                    sink.intern(Some(key), kind, 8, 8, is_copy)
                 }
                 (g @ ("Gpu" | "GpuRw"), 1) => {
                     let is_rw = g == "GpuRw";
@@ -5022,7 +6343,7 @@ fn default_zero_const(
     }
     match &index.type_meta(ty).kind {
         TypeKind::Distinct { underlying, .. } => default_zero_const(index, *underlying, aggs),
-        TypeKind::Flags(_) => Some(ConstVal::Int(0)),
+        TypeKind::Flags(_) | TypeKind::Ptr { .. } | TypeKind::Option(_) => Some(ConstVal::Int(0)),
         TypeKind::Enum(em) if !em.has_payload => Some(ConstVal::Int(0)),
         TypeKind::Struct(sm) if index.type_meta(ty).is_copy => {
             let mut vals = Vec::with_capacity(sm.fields.len());
@@ -5054,6 +6375,50 @@ fn eval_const_expr(
     expected: Option<TypeId>,
     local_consts: &FxHashMap<SymId, ConstVal>,
 ) -> Option<(TypeId, ConstVal)> {
+    eval_const_expr_with_src(index, None, ast, eid, expected, local_consts)
+}
+
+fn eval_const_expr_with_src(
+    index: &mut ProgramIndex,
+    src: Option<&str>,
+    ast: &AstArena,
+    eid: ExprId,
+    expected: Option<TypeId>,
+    local_consts: &FxHashMap<SymId, ConstVal>,
+) -> Option<(TypeId, ConstVal)> {
+    // Fast O(1) compile-time `uuid("...")` intrinsic (`ffi.vtable.layout`).
+    if let Some(full_src) = src
+        && let ExprKind::Call { callee, args, spread: None } = ast.expr(eid).kind
+        && let ExprKind::Ident(sym) = ast.expr(callee).kind
+        && index.interner.resolve(sym) == "uuid"
+    {
+        let call_args = &ast.call_args[args.as_usize()];
+        if call_args.len() == 1
+            && let ExprKind::Str(sp) = ast.expr(call_args[0].expr).kind
+        {
+            let raw = &full_src[sp.start as usize..sp.end as usize];
+            let s = crate::lexer::unescape_string_literal(raw);
+            if let Some(bytes) = parse_uuid_str(&s) {
+                let agg_idx = index.const_aggregates.len() as u32;
+                index
+                    .const_aggregates
+                    .push(bytes.iter().map(|&b| ConstVal::Int(b as i64)).collect());
+                let arr_ty = expected.unwrap_or_else(|| {
+                    index.intern_composite(
+                        TypeKind::Array {
+                            elem: TypeId::U8,
+                            len: 16,
+                        },
+                        16,
+                        1,
+                        true,
+                    )
+                });
+                return Some((arr_ty, ConstVal::Aggregate(agg_idx)));
+            }
+        }
+        return None;
+    }
     let mut aggs = std::mem::take(&mut index.const_aggregates);
     let res = eval_const_expr_inner(
         index,
@@ -5258,6 +6623,25 @@ fn eval_const_expr_inner<I: SymInterner>(
     mut aggs: Option<&mut Vec<Vec<ConstVal>>>,
 ) -> Option<(TypeId, ConstVal)> {
     match &ast.expr(eid).kind {
+        ExprKind::Cast(inner, _, _) => {
+            if let Some(exp) = expected
+                && matches!(index.type_meta(exp).kind, TypeKind::Ptr { .. })
+            {
+                let (_, cv) = eval_const_expr_inner(
+                    index,
+                    interner,
+                    ast,
+                    *inner,
+                    Some(TypeId::U64),
+                    local_consts,
+                    aggs,
+                )?;
+                if let ConstVal::Int(n) = cv {
+                    return Some((exp, ConstVal::Int(n)));
+                }
+            }
+            None
+        }
         ExprKind::Paren(inner) => {
             eval_const_expr_inner(index, interner, ast, *inner, expected, local_consts, aggs)
         }
@@ -5755,6 +7139,246 @@ pub fn assignop_to_attrop(op: AssignOp) -> Option<AttrOp> {
     })
 }
 
+fn format_cap_mask(mask: u64) -> String {
+    let mut parts: Vec<&'static str> = Vec::new();
+    if (mask & crate::config::CAP_NO_ALLOC) != 0 {
+        parts.push("no_alloc");
+    }
+    if (mask & crate::config::CAP_NO_LOCK) != 0 {
+        parts.push("no_lock");
+    }
+    if (mask & crate::config::CAP_NO_IO) != 0 {
+        parts.push("no_io");
+    }
+    if (mask & crate::config::CAP_MAIN_THREAD) != 0 {
+        parts.push("main_thread");
+    }
+    if (mask & crate::config::CAP_COM_STA) != 0 {
+        parts.push("com_sta");
+    }
+    if (mask & crate::config::CAP_COM_MTA) != 0 {
+        parts.push("com_mta");
+    }
+    if (mask & crate::config::CAP_OFFTHREAD) != 0 {
+        parts.push("offthread");
+    }
+    if parts.is_empty() {
+        "unknown".to_string()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn parse_os_mask(attrs: &[Attr], interner: &Interner, diags: &mut DiagBag) -> u8 {
+    let mut mask = 0u8;
+    for a in attrs {
+        if interner.resolve(a.name) != "os" {
+            continue;
+        }
+        for arg in &a.args {
+            if let AttrArg::Ident(sym) = arg {
+                match interner.resolve(*sym) {
+                    "macos" => mask |= crate::config::OS_MACOS,
+                    "windows" => mask |= crate::config::OS_WINDOWS,
+                    "linux" => mask |= crate::config::OS_LINUX,
+                    other => {
+                        diags.error(
+                            a.span,
+                            "ffi.os",
+                            format!("unknown OS target `{other}` (expected `macos`, `windows`, or `linux`)"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if mask == 0 {
+        crate::config::OS_ALL
+    } else {
+        mask
+    }
+}
+
+fn parse_cap_masks(attrs: &[Attr], interner: &Interner, diags: &mut DiagBag) -> (u64, u64, u64) {
+    let mut forbids = 0u64;
+    let mut needs = 0u64;
+    let mut grants = 0u64;
+    for a in attrs {
+        match interner.resolve(a.name) {
+            "requires" => {
+                for arg in &a.args {
+                    if let AttrArg::Ident(sym) = arg {
+                        match interner.resolve(*sym) {
+                            "no_alloc" => forbids |= crate::config::CAP_NO_ALLOC,
+                            "no_lock" => forbids |= crate::config::CAP_NO_LOCK,
+                            "no_io" => forbids |= crate::config::CAP_NO_IO,
+                            "main_thread" => needs |= crate::config::CAP_MAIN_THREAD,
+                            "com_sta" => needs |= crate::config::CAP_COM_STA,
+                            "com_mta" => needs |= crate::config::CAP_COM_MTA,
+                            "offthread" => needs |= crate::config::CAP_OFFTHREAD,
+                            // Codegen contracts validated by `extract_codegen_contracts`.
+                            "no_calls" | "no_spills" | "no_checks" | "no_tail" => {}
+                            other => {
+                                diags.error(
+                                    a.span,
+                                    "ffi.cap.mask",
+                                    format!("unknown capability `{other}` in `@requires(...)`"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            "grants" => {
+                for arg in &a.args {
+                    if let AttrArg::Ident(sym) = arg {
+                        match interner.resolve(*sym) {
+                            "main_thread" => grants |= crate::config::CAP_MAIN_THREAD,
+                            "com_sta" => grants |= crate::config::CAP_COM_STA,
+                            "com_mta" => grants |= crate::config::CAP_COM_MTA,
+                            "offthread" => grants |= crate::config::CAP_OFFTHREAD,
+                            other => {
+                                diags.error(
+                                    a.span,
+                                    "ffi.cap.mint",
+                                    format!("unknown capability `{other}` in `@grants(...)`"),
+                                );
+                            }
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+    (forbids, needs, grants)
+}
+
+fn parse_link_attrs(attrs: &[Attr], interner: &Interner) -> Vec<LinkSpec> {
+    let mut out = Vec::new();
+    for a in attrs {
+        if interner.resolve(a.name) != "link" {
+            continue;
+        }
+        let mut target = None;
+        let mut weak = false;
+        for arg in &a.args {
+            match arg {
+                AttrArg::Str(s) => target = Some(s.clone()),
+                AttrArg::Ident(id) if interner.resolve(*id) == "weak" => weak = true,
+                _ => {}
+            }
+        }
+        if let Some(t) = target {
+            out.push(LinkSpec { target: t, weak });
+        }
+    }
+    out
+}
+
+fn parse_abi_verify_attr(attrs: &[Attr], interner: &Interner) -> Option<(String, Option<String>)> {
+    for a in attrs {
+        if interner.resolve(a.name) != "abi_verify" {
+            continue;
+        }
+        let header = match a.args.first() {
+            Some(AttrArg::Str(s)) => s.clone(),
+            _ => continue,
+        };
+        let cname = match a.args.get(1) {
+            Some(AttrArg::Str(s)) => Some(s.clone()),
+            _ => None,
+        };
+        return Some((header, cname));
+    }
+    None
+}
+
+fn parse_trampoline_attr(attrs: &[Attr], interner: &Interner) -> Option<u32> {
+    for a in attrs {
+        if interner.resolve(a.name) != "trampoline" {
+            continue;
+        }
+        if let Some(AttrArg::Int(n)) = a.args.first() {
+            return Some((*n).clamp(1, 64) as u32);
+        }
+        return Some(4);
+    }
+    None
+}
+
+fn find_attr_str(attrs: &[Attr], interner: &Interner, name: &str) -> Option<String> {
+    for a in attrs {
+        if interner.resolve(a.name) == name {
+            for arg in &a.args {
+                if let AttrArg::Str(s) = arg {
+                    return Some(s.clone());
+                }
+            }
+        }
+    }
+    None
+}
+
+fn find_attr_flex_len(attrs: &[Attr], interner: &Interner) -> Option<SymId> {
+    for a in attrs {
+        if interner.resolve(a.name) != "flex" {
+            continue;
+        }
+        for arg in &a.args {
+            if let AttrArg::Call(k, inner) = arg
+                && interner.resolve(*k) == "len"
+                && let AttrArg::Ident(field_sym) = inner.as_ref()
+            {
+                return Some(*field_sym);
+            }
+        }
+    }
+    None
+}
+
+/// Parses a UUID string (32 hex digits with optional `-` separators) into 16 big-endian bytes.
+pub fn parse_uuid_str(s: &str) -> Option<[u8; 16]> {
+    let mut hex = [0u8; 32];
+    let mut n = 0usize;
+    for b in s.bytes() {
+        if b == b'-' {
+            continue;
+        }
+        let v = match b {
+            b'0'..=b'9' => b - b'0',
+            b'a'..=b'f' => b - b'a' + 10,
+            b'A'..=b'F' => b - b'A' + 10,
+            _ => return None,
+        };
+        if n >= 32 {
+            return None;
+        }
+        hex[n] = v;
+        n += 1;
+    }
+    if n != 32 {
+        return None;
+    }
+    let mut out = [0u8; 16];
+    for i in 0..16 {
+        out[i] = (hex[i * 2] << 4) | hex[i * 2 + 1];
+    }
+    Some(out)
+}
+
+/// Converts a canonical big-endian RFC 4122 UUID to Microsoft mixed-endian GUID layout
+/// (`u32 LE, u16 LE, u16 LE, [u8, 8] BE`).
+#[inline]
+pub const fn swizzle_ms_guid(b: [u8; 16]) -> [u8; 16] {
+    [
+        b[3], b[2], b[1], b[0],
+        b[5], b[4],
+        b[7], b[6],
+        b[8], b[9], b[10], b[11], b[12], b[13], b[14], b[15],
+    ]
+}
+
 fn has_attr_arg(attrs: &[Attr], interner: &Interner, name: &str, arg: Option<&str>) -> bool {
     attrs.iter().any(|a| {
         if interner.resolve(a.name) != name {
@@ -5765,9 +7389,11 @@ fn has_attr_arg(attrs: &[Attr], interner: &Interner, name: &str, arg: Option<&st
             Some(expected) => a.args.iter().any(|aa| match aa {
                 AttrArg::Ident(id) => interner.resolve(*id) == expected,
                 AttrArg::Str(s) => s == expected,
-                AttrArg::Path(_) | AttrArg::Op(_) | AttrArg::Int(_) | AttrArg::KeyInt(_, _) => {
-                    false
-                }
+                AttrArg::Path(_)
+                | AttrArg::Op(_)
+                | AttrArg::Int(_)
+                | AttrArg::KeyInt(_, _)
+                | AttrArg::Call(_, _) => false,
             }),
         }
     })
@@ -6110,14 +7736,8 @@ fn extract_codegen_contracts(
                             "no_spills" => c.assert_no_spills = true,
                             "no_checks" => c.assert_no_checks = true,
                             "no_tail" => c.assert_no_tail = true,
-                            "offthread" => {}
-                            other => {
-                                diags.error(
-                                    a.span,
-                                    "codegen.contract",
-                                    format!("unknown `@requires` contract `{other}`"),
-                                );
-                            }
+                            // Capability identifiers and unknown `@requires` names are validated by `parse_cap_masks`.
+                            _ => {}
                         },
                         AttrArg::KeyInt(sym, n) => match interner.resolve(*sym) {
                             "max_bytes" => {
@@ -6338,6 +7958,9 @@ pub enum RegionOp {
     Checkpoint,
     Format,
     Alloc(TypeId),
+    Cstr,
+    Wstr,
+    StackInit(u32),
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6415,7 +8038,6 @@ pub enum AtomicOp {
     FetchAdd,
     FetchSub,
     CompareExchange,
-    Share,
     Wait,
     NotifyOne,
     NotifyAll,
@@ -6544,6 +8166,87 @@ pub enum ResolvedCall {
         recv: ExprId,
         elem_ty: TypeId,
         op: AtomicOp,
+    },
+    SharedShare {
+        recv: ExprId,
+        inner_ty: TypeId,
+    },
+    AsPtr {
+        recv: ExprId,
+        elem_ty: TypeId,
+        is_mut: bool,
+    },
+    ComAsRef {
+        recv: ExprId,
+        vtable_ty: TypeId,
+    },
+    ComQuery {
+        src: ExprId,
+        target_vtable: TypeId,
+    },
+    ExtQuery {
+        src: ExprId,
+        target_vtable: TypeId,
+    },
+    ComInit {
+        target: ExprId,
+        struct_ty: TypeId,
+    },
+    ComPtr {
+        field_expr: ExprId,
+        vtable_ty: TypeId,
+    },
+    VtableCall {
+        recv: ExprId,
+        vtable_ty: TypeId,
+        slot_idx: u32,
+        fn_id: FnId,
+        is_nullable: bool,
+        is_inline: bool,
+    },
+    ObjcCall {
+        recv: Option<ExprId>,
+        cls_ty: TypeId,
+        fn_id: FnId,
+    },
+    ObjcImp {
+        recv: ExprId,
+        cls_ty: TypeId,
+        fn_id: FnId,
+    },
+    ObjcSuper {
+        super_cls: TypeId,
+        fn_id: FnId,
+    },
+    ObjcIvar {
+        cls_ty: TypeId,
+        recv: ExprId,
+        ivar_ty: TypeId,
+    },
+    VolatileOp {
+        recv: ExprId,
+        elem_ty: TypeId,
+        is_store: bool,
+    },
+    VolatileCopy {
+        elem_ty: TypeId,
+    },
+    PtrChecked {
+        ptr: ExprId,
+        avail_bytes: ExprId,
+        target_ty: TypeId,
+    },
+    TryFault {
+        fn_expr: ExprId,
+        ctx_expr: ExprId,
+    },
+    TrampolineAcquire {
+        distinct_ty: TypeId,
+        fn_ptr_ty: TypeId,
+        cap: u32,
+    },
+    TrampolineFnPtr {
+        recv: ExprId,
     },
     RingBufferInit {
         elem_ty: TypeId,
@@ -6827,6 +8530,8 @@ pub enum ColReduceOp {
 pub enum PtrOp {
     Add,
     ByteAdd,
+    Read,
+    Write,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -6892,6 +8597,17 @@ pub enum GpuTexOp {
 pub enum ResolvedField {
     None,
     StructField {
+        offset: u32,
+        field_ty: TypeId,
+    },
+    FlexSlice {
+        data_offset: u32,
+        len_offset: u32,
+        len_ty: TypeId,
+        elem_ty: TypeId,
+        is_mut: bool,
+    },
+    VtableField {
         offset: u32,
         field_ty: TypeId,
     },
@@ -7324,12 +9040,20 @@ pub fn is_scalar_ir_extra_kind(kind: &TypeKind) -> bool {
             | TypeKind::Table(_)
             | TypeKind::Map(..)
             | TypeKind::Task(_)
-            | TypeKind::Atomic(_)
+            | TypeKind::Shared(_)
             | TypeKind::RingTx(_)
             | TypeKind::RingRx(_)
             | TypeKind::TripleWriter(_)
             | TypeKind::TripleReader(_)
-            | TypeKind::Ptr(_)
+            | TypeKind::Ptr { .. }
+            | TypeKind::CStr
+            | TypeKind::WStr
+            | TypeKind::TrampolineSlot(_)
+            | TypeKind::Com(_)
+            | TypeKind::ComRef(_)
+            | TypeKind::Vtbl(_)
+            | TypeKind::Id(_)
+            | TypeKind::Objc(_)
             | TypeKind::FnPtr(_)
             | TypeKind::GpuPtr { .. }
             | TypeKind::Region
@@ -7533,6 +9257,9 @@ pub fn check_body_with_scratch<I: SymInterner>(
         with_header_expr: None,
         active_simd: None,
         unsafe_depth: 0,
+        scope_forbids: sig.forbids,
+        scope_grants: sig.needs | sig.grants,
+        scope_os_mask: sig.os_mask,
         allow_inline_fn_ref: false,
         nonzero_mask: 0,
         in_bounds_of: &mut scratch.in_bounds_of,
@@ -7631,6 +9358,9 @@ struct BodyChecker<'a, I: SymInterner> {
     with_header_expr: Option<ExprId>,
     active_simd: Option<ActiveSimdLoop>,
     unsafe_depth: u32,
+    scope_forbids: u64,
+    scope_grants: u64,
+    scope_os_mask: u8,
     allow_inline_fn_ref: bool,
     /// Bitmask of locals (LocalId < 64) statically known to be non-zero in the current path.
     nonzero_mask: u64,
@@ -7693,6 +9423,151 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
         }
+    }
+
+    #[inline]
+    fn require_native(&mut self, span: Span, what: &str, need_unsafe: bool) {
+        if self.index.profile != CompileProfile::Native
+            && !self.index.is_std_file(self.sig.header_span.file)
+        {
+            self.diags.error(
+                span,
+                "ffi.profiles",
+                format!("{what} is forbidden in the `sandbox` profile"),
+            );
+        } else if need_unsafe && self.unsafe_depth == 0 {
+            self.diags.error(
+                span,
+                "ffi.ptr.quarantine",
+                format!("{what} requires an `unsafe:` block"),
+            );
+        }
+    }
+
+    #[inline]
+    fn check_call_caps(&mut self, span: Span, callee_sym: Option<SymId>, forbids: u64, needs: u64) {
+        let missing_caps = (needs & !crate::config::CAP_OFFTHREAD) & !self.scope_grants;
+        let violated_forbids = self.scope_forbids & !forbids;
+        if (missing_caps | violated_forbids) == 0 {
+            return;
+        }
+        self.check_call_caps_slow(span, callee_sym, missing_caps, violated_forbids);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn check_call_caps_slow(
+        &mut self,
+        span: Span,
+        callee_sym: Option<SymId>,
+        missing_caps: u64,
+        violated_forbids: u64,
+    ) {
+        let callee_desc = match callee_sym {
+            Some(sym) => format!("`{}`", self.index.interner.resolve(sym)),
+            None => "this function pointer".to_string(),
+        };
+        if missing_caps != 0 {
+            let caps = format_cap_mask(missing_caps);
+            self.diags.error(
+                span,
+                "ffi.cap.mask",
+                format!("calling {callee_desc} requires capability `{caps}` not granted in this scope"),
+            );
+        }
+        if violated_forbids != 0 {
+            let caps = format_cap_mask(violated_forbids);
+            self.diags.error(
+                span,
+                "ffi.cap.mask",
+                format!("cannot call {callee_desc} inside `@requires({caps})` scope (callee does not declare `@requires({caps})`)"),
+            );
+        }
+    }
+
+    fn is_volatile_storage(&self, expr: ExprId) -> bool {
+        let ty = self.out.expr_types[expr.0 as usize];
+        if matches!(self.tmeta(ty).kind, TypeKind::Volatile(_)) {
+            return true;
+        }
+        if let TypeKind::Array { elem, .. } = self.tmeta(ty).kind
+            && matches!(self.tmeta(elem).kind, TypeKind::Volatile(_))
+        {
+            return true;
+        }
+        false
+    }
+
+    /// Walks up to 32 Objective-C superclasses to resolve `method_sym`, returning `(owner_cls, fn_id)`.
+    fn lookup_objc_method(&self, cls_ty: TypeId, method_sym: SymId) -> Option<(TypeId, FnId)> {
+        let mut cur = cls_ty;
+        for _ in 0..32 {
+            if let Some(fid) = self.index.get_method_fast(cur, method_sym) {
+                return Some((cur, fid));
+            }
+            if let TypeKind::ObjcClass(om) = &self.tmeta(cur).kind
+                && let Some(sup) = om.super_cls
+            {
+                cur = sup;
+                continue;
+            }
+            break;
+        }
+        None
+    }
+
+    /// Unified vtable method slot resolution for `Ptr[Vtable]`, `Com[V]`, and `ComRef[V]`.
+    fn try_check_vtable_slot_call(
+        &mut self,
+        eid: ExprId,
+        base: ExprId,
+        recv_ty: TypeId,
+        vtable_ty: TypeId,
+        method_sym: SymId,
+        arg_list: &[CallArg],
+        is_ptr_recv: bool,
+        span: Span,
+    ) -> Option<TypeId> {
+        let (slot_idx, fid, is_nullable, is_inline) = match &self.tmeta(vtable_ty).kind {
+            TypeKind::Vtable(vm) => {
+                let (idx, slot) = vm
+                    .slots
+                    .iter()
+                    .enumerate()
+                    .find(|(_, s)| !s.is_field && s.name == method_sym)?;
+                let fid = slot.fn_id?;
+                (
+                    idx as u32,
+                    fid,
+                    slot.is_nullable,
+                    is_ptr_recv && vm.mode == VtableMode::Inline,
+                )
+            }
+            _ => return None,
+        };
+        let ufcs_r = if is_ptr_recv {
+            let pass_recv = self.index.fns[fid.0 as usize]
+                .params
+                .first()
+                .is_some_and(|p| self.types_compatible(recv_ty, p.ty));
+            if pass_recv { Some(base) } else { None }
+        } else {
+            Some(base)
+        };
+        let ret = self.check_direct_fn_call(eid, fid, ufcs_r, arg_list, span);
+        self.out.call_targets[eid.0 as usize] = ResolvedCall::VtableCall {
+            recv: base,
+            vtable_ty,
+            slot_idx,
+            fn_id: fid,
+            is_nullable,
+            is_inline,
+        };
+        Some(if is_nullable && ret != TypeId::VOID {
+            self.intern_local_option(ret)
+        } else {
+            ret
+        })
     }
 
     fn types_exact_eq(&self, a: TypeId, b: TypeId) -> bool {
@@ -7829,17 +9704,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (TypeKind::Result(o1, e1), TypeKind::Result(o2, e2)) => {
                 self.types_exact_eq(*o1, *o2) && self.types_exact_eq(*e1, *e2)
             }
-            (TypeKind::FnPtr(_), TypeKind::FnPtr(_)) => self.types_exact_eq(src, dst),
+            (TypeKind::FnPtr(fa), TypeKind::FnPtr(fb)) => {
+                self.types_exact_eq(src, dst)
+                    && (fb.forbids & !fa.forbids) == 0
+                    && (fa.needs & !fb.needs) == 0
+            }
             (TypeKind::Handle(a), TypeKind::Handle(b)) => a == b,
             (TypeKind::RowId(a), TypeKind::RowId(b)) => a == b,
             (TypeKind::Table(t1), TypeKind::Table(t2)) => t1.row_ty == t2.row_ty,
             (TypeKind::Task(a), TypeKind::Task(b)) => self.types_exact_eq(*a, *b),
             (TypeKind::Atomic(a), TypeKind::Atomic(b)) => self.types_exact_eq(*a, *b),
+            (TypeKind::Shared(a), TypeKind::Shared(b)) => self.types_exact_eq(*a, *b),
             (TypeKind::RingTx(a), TypeKind::RingTx(b)) => self.types_exact_eq(*a, *b),
             (TypeKind::RingRx(a), TypeKind::RingRx(b)) => self.types_exact_eq(*a, *b),
             (TypeKind::TripleWriter(a), TypeKind::TripleWriter(b)) => self.types_exact_eq(*a, *b),
             (TypeKind::TripleReader(a), TypeKind::TripleReader(b)) => self.types_exact_eq(*a, *b),
-            (TypeKind::Ptr(a), TypeKind::Ptr(b)) => self.types_exact_eq(*a, *b) || *b == TypeId::VOID,
+            (TypeKind::Ptr { elem: a, is_mut: ma }, TypeKind::Ptr { elem: b, is_mut: mb }) => {
+                (self.types_exact_eq(*a, *b) || *b == TypeId::VOID) && (*ma || !*mb)
+            }
+            (TypeKind::Com(a), TypeKind::ComRef(b)) | (TypeKind::ComRef(a), TypeKind::ComRef(b)) => {
+                self.index.vtable_is_subtype(*a, *b)
+            }
+            (TypeKind::Com(a), TypeKind::Com(b)) => self.index.vtable_is_subtype(*a, *b),
+            (TypeKind::Id(a), TypeKind::Id(b))
+            | (TypeKind::Objc(a), TypeKind::Id(b))
+            | (TypeKind::Objc(a), TypeKind::Objc(b)) => self.index.objc_is_subtype(*a, *b),
+            (TypeKind::Volatile(a), TypeKind::Volatile(b)) => self.types_exact_eq(*a, *b),
+            (TypeKind::Vtbl(a), TypeKind::Vtbl(b)) => self.types_exact_eq(*a, *b),
             (TypeKind::Tuple(a), TypeKind::Tuple(b)) => {
                 a.len() == b.len()
                     && a.iter()
@@ -8273,11 +10164,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 .lookup_local(sym)
                 .is_some_and(|l| self.out.locals[l.0 as usize].is_mut),
             ExprKind::Paren(inner) => self.place_is_mutable(inner),
-            ExprKind::Field(base, _) => self.place_is_mutable(base),
+            ExprKind::Field(base, _) => {
+                let bty = self.out.expr_types[base.0 as usize];
+                match self.tmeta(bty).kind {
+                    TypeKind::Shared(_) => false,
+                    TypeKind::Ptr { is_mut, .. } => is_mut,
+                    _ => self.place_is_mutable(base),
+                }
+            }
             ExprKind::Index(base, _) => {
                 let bty = self.out.expr_types[base.0 as usize];
                 match self.tmeta(bty).kind {
                     TypeKind::Slice { is_mut, .. } => is_mut,
+                    TypeKind::Ptr { is_mut, .. } => is_mut,
                     TypeKind::GpuPtr { is_rw, .. } | TypeKind::GpuSlice { is_rw, .. } => is_rw,
                     _ => self.place_is_mutable(base),
                 }
@@ -8455,22 +10354,67 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.intern_local_type(TypeKind::Option(inner), size, align, is_copy)
     }
 
-    fn intern_local_ptr(&mut self, elem: TypeId) -> TypeId {
-        if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Ptr(elem)) {
+    fn intern_local_result(&mut self, ok: TypeId, err: TypeId) -> TypeId {
+        if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Result(ok, err)) {
             return t;
         }
-        self.intern_local_type(TypeKind::Ptr(elem), 8, 8, true)
+        let (oa, os, oc) = {
+            let m = self.tmeta(ok);
+            (m.align, m.size, m.is_copy)
+        };
+        let (ea, es, ec) = {
+            let m = self.tmeta(err);
+            (m.align, m.size, m.is_copy)
+        };
+        let align = oa.max(ea).max(1);
+        let size = align_up(align_up(1, align) + os.max(es), align);
+        self.intern_local_type(TypeKind::Result(ok, err), size, align, oc && ec)
+    }
+
+    fn intern_local_cached(
+        &mut self,
+        key: CompositeKey,
+        kind: TypeKind,
+        size: u32,
+        align: u32,
+        is_copy: bool,
+    ) -> TypeId {
+        if let Some(&t) = self.index.composite_cache.get(&key) {
+            return t;
+        }
+        self.intern_local_type(kind, size, align, is_copy)
+    }
+
+    fn intern_local_ptr(&mut self, elem: TypeId) -> TypeId {
+        self.intern_local_ptr_mut(elem, false)
+    }
+
+    fn intern_local_com(&mut self, vty: TypeId) -> TypeId {
+        self.intern_local_cached(CompositeKey::Com(vty), TypeKind::Com(vty), 8, 8, false)
+    }
+
+    fn intern_local_com_ref(&mut self, vty: TypeId) -> TypeId {
+        self.intern_local_cached(CompositeKey::ComRef(vty), TypeKind::ComRef(vty), 8, 8, true)
+    }
+
+    fn intern_local_ptr_mut(&mut self, elem: TypeId, is_mut: bool) -> TypeId {
+        self.intern_local_cached(
+            CompositeKey::Ptr(elem, is_mut),
+            TypeKind::Ptr { elem, is_mut },
+            8,
+            8,
+            true,
+        )
     }
 
     fn intern_local_slice(&mut self, elem: TypeId, is_mut: bool) -> TypeId {
-        if let Some(&t) = self
-            .index
-            .composite_cache
-            .get(&CompositeKey::Slice(elem, is_mut))
-        {
-            return t;
-        }
-        self.intern_local_type(TypeKind::Slice { elem, is_mut }, 16, 8, !is_mut)
+        self.intern_local_cached(
+            CompositeKey::Slice(elem, is_mut),
+            TypeKind::Slice { elem, is_mut },
+            16,
+            8,
+            !is_mut,
+        )
     }
 
     fn intern_local_gpu_ptr(&mut self, elem: TypeId, is_rw: bool) -> TypeId {
@@ -8564,6 +10508,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             params,
             ret,
             is_extern,
+            forbids: sig.forbids,
+            needs: sig.needs,
+            trampoline_cap: None,
         })
     }
 
@@ -8628,6 +10575,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             params: vec![(ParamMode::Borrow, elem_ty)],
             ret: TypeId::BOOL,
             is_extern: false,
+            forbids: 0,
+            needs: 0,
+            trampoline_cap: None,
         });
         let prev_allow = self.allow_inline_fn_ref;
         self.allow_inline_fn_ref = true;
@@ -9238,6 +11188,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             TypeKind::Distinct {
                 underlying,
                 is_simd: true,
+                ..
             } => match self.tmeta(*underlying).kind {
                 TypeKind::Array { elem, len } if elem.is_numeric() && len >= 2 && len <= 64 => {
                     Some((elem, len as u8))
@@ -10373,6 +12324,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             Ok(eid) => out.with_expr_locals.push((eid, alid)),
             Err(sid) => out.stmt_locals[sid.0 as usize] = Some(alid),
         };
+        let saved_grants = self.scope_grants;
         if let Some((lid, field)) = self.resolve_place(expr) {
             // Form 1: Lexical borrow block (`stmt.with.modes`)
             self.check_not_moved(lid, span);
@@ -10436,7 +12388,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     } | ResolvedCall::TripleMethod {
                         op: TripleOp::Back | TripleOp::Front,
                         ..
-                    }
+                    } | ResolvedCall::ComQuery { .. }
+                        | ResolvedCall::ObjcIvar { .. }
                 );
             let mut scope_root = expr;
             while let ResolvedCall::SetOverride { base_expr, .. }
@@ -10446,10 +12399,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 scope_root = base_expr;
             }
             match self.out.call_targets[scope_root.0 as usize] {
-                ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. }
-                    if self.index.fns[fid.0 as usize].requires_with =>
-                {
-                    is_valid_scoped = true;
+                ResolvedCall::DirectFn(fid) | ResolvedCall::UfcsFn { fid, .. } => {
+                    let s = &self.index.fns[fid.0 as usize];
+                    if s.requires_with {
+                        is_valid_scoped = true;
+                    }
+                    self.scope_grants |= s.grants;
                 }
                 _ => {}
             }
@@ -10510,7 +12465,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } | ResolvedCall::TripleMethod {
                     op: TripleOp::Back,
                     ..
-                }
+                } | ResolvedCall::ObjcIvar { .. }
             );
             if is_mut && !allows_mut_alias {
                 self.diags.error(
@@ -10547,6 +12502,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             expected
         };
         let block_ty = self.check_block(body, block_expected);
+        self.scope_grants = saved_grants;
         if let Some((rlid, prev_depth)) = saved_region_cp {
             self.out.locals[rlid.0 as usize].borrow_depth = prev_depth;
         }
@@ -12229,6 +14185,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Slice { is_mut: true, .. } => {
                     is_mut_slice_write = true;
                 }
+                TypeKind::Ptr { is_mut: false, .. } => {
+                    self.diags.error(
+                        span,
+                        "ffi.ptr.quarantine",
+                        "cannot write through read-only `Ptr[T]` (requires `mut Ptr[T]`)",
+                    );
+                }
+                TypeKind::Ptr { is_mut: true, .. } => {
+                    is_mut_slice_write = true;
+                }
                 TypeKind::GpuPtr { is_rw: false, .. }
                 | TypeKind::GpuSlice { is_rw: false, .. } => {
                     self.diags.error(
@@ -12240,6 +14206,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::GpuPtr { is_rw: true, .. }
                 | TypeKind::GpuSlice { is_rw: true, .. } => {
                     is_gpu_rw_write = true;
+                }
+                _ => {}
+            }
+        }
+        if let ExprKind::Field(base, _) = self.ast.expr(target).kind {
+            let bty = self.out.expr_types[base.0 as usize];
+            match self.tmeta(bty).kind {
+                TypeKind::Ptr { is_mut: false, .. } => {
+                    self.diags.error(
+                        span,
+                        "ffi.ptr.quarantine",
+                        "cannot write field through read-only `Ptr[T]` (requires `mut Ptr[T]`)",
+                    );
+                }
+                TypeKind::Ptr { is_mut: true, .. } => {
+                    is_mut_slice_write = true;
                 }
                 _ => {}
             }
@@ -12739,7 +14721,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             },
             ExprKind::Bool(_) => TypeId::BOOL,
             ExprKind::Byte(_) => TypeId::U8,
-            ExprKind::Str(_) => TypeId::STR,
+            ExprKind::Str(_) => match expected {
+                Some(TypeId::CSTR) => TypeId::CSTR,
+                Some(TypeId::WSTR) => TypeId::WSTR,
+                _ => TypeId::STR,
+            },
             ExprKind::Ident(sym) => {
                 let cur_file = self.sig.header_span.file;
                 if self.fields_of_stack.iter().rev().any(|f| f.var_sym == *sym) {
@@ -12919,6 +14905,169 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             ExprKind::Paren(inner) => self.check_expr(*inner, expected),
             ExprKind::GenericInit { type_ref, method: _, args } => {
+                // Intercept generic FFI intrinsics (`com_query[V]`, `ext_query[V]`, `ptr_checked[T]`).
+                #[derive(Clone, Copy)]
+                enum FfiGenericIntrinsic {
+                    ComQuery,
+                    ExtQuery,
+                    PtrChecked,
+                }
+                let special_ffi = match &self.ast.type_ref(*type_ref).kind {
+                    TypeRefKind::Generic(gsym, gargs) if gargs.len() == 1 => {
+                        let kind = match self.interner.resolve_sym(*gsym) {
+                            "com_query" => Some((FfiGenericIntrinsic::ComQuery, "`com_query`")),
+                            "ext_query" => Some((FfiGenericIntrinsic::ExtQuery, "`ext_query`")),
+                            "ptr_checked" => Some((FfiGenericIntrinsic::PtrChecked, "`ptr_checked`")),
+                            _ => None,
+                        };
+                        kind.map(|(k, label)| {
+                            let mut sink = TypeSink::Local {
+                                index: self.index,
+                                interner: self.interner,
+                                out: self.out,
+                            };
+                            let target_ty = resolve_type_ref_shared(
+                                &mut sink,
+                                self.sig.header_span.file,
+                                &gargs[0],
+                                self.diags,
+                            );
+                            (k, label, target_ty)
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some((kind, label, target_ty)) = special_ffi {
+                    let astart = args.start as usize;
+                    let alen = args.len as usize;
+                    self.require_native(span, label, true);
+                    match kind {
+                        FfiGenericIntrinsic::ComQuery => {
+                            if alen != 1 {
+                                self.diags.error(span, "ffi.vtable.query", "`com_query[Target](src)` expects 1 argument");
+                                return TypeId::ERROR;
+                            }
+                            if target_ty != TypeId::ERROR {
+                                match &self.tmeta(target_ty).kind {
+                                    TypeKind::Vtable(vm) if vm.mode == VtableMode::Com && vm.iid_bytes.is_some() => {}
+                                    _ => {
+                                        self.diags.error(
+                                            span,
+                                            "ffi.vtable.query",
+                                            "`com_query[Target]` requires a COM `vtable` with an `id(...)`",
+                                        );
+                                    }
+                                }
+                            }
+                            let src_e = self.ast.call_args[astart].expr;
+                            let src_ty = self.check_expr(src_e, None);
+                            if src_ty != TypeId::ERROR
+                                && !matches!(self.tmeta(src_ty).kind, TypeKind::Com(_) | TypeKind::ComRef(_))
+                            {
+                                self.diags.error(
+                                    self.ast.call_args[astart].span,
+                                    "ffi.vtable.query",
+                                    "`com_query` source must be `Com[V]` or `ComRef[V]`",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::ComQuery {
+                                src: src_e,
+                                target_vtable: target_ty,
+                            };
+                            let com_ty = self.intern_local_com(target_ty);
+                            let rty = self.intern_local_result(com_ty, TypeId::I32);
+                            self.out.expr_types[eid.0 as usize] = rty;
+                            return rty;
+                        }
+                        FfiGenericIntrinsic::ExtQuery => {
+                            if alen != 1 {
+                                self.diags.error(span, "ffi.vtable.query", "`ext_query[Target](src)` expects 1 argument");
+                                return TypeId::ERROR;
+                            }
+                            if target_ty != TypeId::ERROR {
+                                match &self.tmeta(target_ty).kind {
+                                    TypeKind::Vtable(vm) if vm.mode == VtableMode::Inline && vm.ext_id.is_some() => {}
+                                    _ => {
+                                        self.diags.error(
+                                            span,
+                                            "ffi.vtable.query",
+                                            "`ext_query[Target]` requires an inline `vtable` with an `id(\"...\")`",
+                                        );
+                                    }
+                                }
+                            }
+                            let src_e = self.ast.call_args[astart].expr;
+                            let src_ty = self.check_expr(src_e, None);
+                            if src_ty != TypeId::ERROR
+                                && !matches!(self.tmeta(src_ty).kind, TypeKind::Ptr { elem, .. } if matches!(self.tmeta(elem).kind, TypeKind::Vtable(_)))
+                            {
+                                self.diags.error(
+                                    self.ast.call_args[astart].span,
+                                    "ffi.vtable.query",
+                                    "`ext_query` source must be `Ptr[InlineVtable]`",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::ExtQuery {
+                                src: src_e,
+                                target_vtable: target_ty,
+                            };
+                            let ptr_ty = self.intern_local_ptr(target_ty);
+                            let oty = self.intern_local_option(ptr_ty);
+                            self.out.expr_types[eid.0 as usize] = oty;
+                            return oty;
+                        }
+                        FfiGenericIntrinsic::PtrChecked => {
+                            if alen != 2 {
+                                self.diags.error(
+                                    span,
+                                    "ffi.overlay",
+                                    "`ptr_checked[T](ptr, avail_bytes)` expects 2 arguments",
+                                );
+                                return TypeId::ERROR;
+                            }
+                            let ptr_e = self.ast.call_args[astart].expr;
+                            let avail_e = self.ast.call_args[astart + 1].expr;
+                            let ptr_ty = self.check_expr(ptr_e, None);
+                            let avail_ty = self.check_expr(avail_e, Some(TypeId::U64));
+                            let is_mut_ptr = match self.tmeta(ptr_ty).kind {
+                                TypeKind::Ptr { is_mut, .. } => is_mut,
+                                _ => {
+                                    if ptr_ty != TypeId::ERROR {
+                                        self.diags.error(
+                                            self.ast.call_args[astart].span,
+                                            "ffi.overlay",
+                                            "`ptr_checked` first argument must be a `Ptr[U]`",
+                                        );
+                                    }
+                                    false
+                                }
+                            };
+                            if avail_ty != TypeId::ERROR && !avail_ty.is_int() {
+                                self.diags.error(
+                                    self.ast.call_args[astart + 1].span,
+                                    "ffi.overlay",
+                                    "`ptr_checked` byte count must be an integer",
+                                );
+                            }
+                            if target_ty != TypeId::ERROR && target_ty == TypeId::VOID {
+                                self.diags.error(
+                                    span,
+                                    "ffi.overlay",
+                                    "`ptr_checked[T]` requires a sized target type `T`",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::PtrChecked {
+                                ptr: ptr_e,
+                                avail_bytes: avail_e,
+                                target_ty,
+                            };
+                            let out_ptr = self.intern_local_ptr_mut(target_ty, is_mut_ptr);
+                            let oty = self.intern_local_option(out_ptr);
+                            self.out.expr_types[eid.0 as usize] = oty;
+                            return oty;
+                        }
+                    }
+                }
                 let tid = self.resolve_local_type_ref(*type_ref);
                 if let TypeKind::Soa { elem, len } = self.tmeta(tid).kind {
                     if self.sig.gpu_stage.is_some() {
@@ -12963,6 +15112,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     };
                     return tid;
                 }
+                if (self.scope_forbids & crate::config::CAP_NO_ALLOC) != 0
+                    && matches!(
+                        self.tmeta(tid).kind,
+                        TypeKind::Vec(_)
+                            | TypeKind::Map(..)
+                            | TypeKind::Table(_)
+                            | TypeKind::Shared(_)
+                    )
+                {
+                    self.diags.error(
+                        span,
+                        "ffi.cap.mask",
+                        "heap allocation is forbidden inside `@requires(no_alloc)` scope",
+                    );
+                }
                 if self.simd_loop_depth > 0 {
                     self.diags.error(
                         span,
@@ -12979,10 +15143,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let astart = args.start as usize;
                 let alen = args.len as usize;
-                let atomic_elem = if let TypeKind::Atomic(elem) = self.tmeta(tid).kind {
-                    Some(elem)
-                } else {
-                    None
+                let atomic_elem = match self.tmeta(tid).kind {
+                    TypeKind::Atomic(elem) | TypeKind::Shared(elem) => Some(elem),
+                    _ => None,
                 };
                 let mut arg_tys = Vec::with_capacity(alen);
                 for i in 0..alen {
@@ -13038,6 +15201,32 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         };
                         self.out.expr_types[eid.0 as usize] = tid;
                         return tid;
+                    }
+                }
+                if let TypeKind::Shared(inner) = self.tmeta(tid).kind {
+                    if alen != 1 {
+                        self.diags.error(
+                            span,
+                            "conc.shared.ops",
+                            "`Shared[T](val)` expects exactly 1 value argument",
+                        );
+                    } else {
+                        let init_ty = arg_tys[0];
+                        if init_ty != TypeId::ERROR
+                            && inner != TypeId::ERROR
+                            && !self.types_compatible(init_ty, inner)
+                        {
+                            let es = self.fmt_ty(inner);
+                            let gs = self.fmt_ty(init_ty);
+                            self.diags.error(
+                                self.ast.call_args[astart].span,
+                                "conc.shared.ops",
+                                format!("`Shared[{es}]` expects `{es}`, got `{gs}`"),
+                            );
+                        }
+                        if !self.tmeta(inner).is_copy {
+                            self.consume_expr(self.ast.call_args[astart].expr);
+                        }
                     }
                 }
                 if let TypeKind::Atomic(elem) = self.tmeta(tid).kind {
@@ -13304,6 +15493,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             );
                             TypeId::ERROR
                         } else if let Some((lo_e, hi_e)) = self.ast.as_slice_range(*idx) {
+                            if self.is_volatile_storage(*base) {
+                                self.diags.error(
+                                    span,
+                                    "ffi.volatile",
+                                    "cannot form a plain slice borrow `[T]` into `Volatile[T]` storage",
+                                );
+                            }
                             if let Some(l) = lo_e {
                                 self.check_expr(l, Some(TypeId::U64));
                             }
@@ -13354,6 +15550,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 );
                             }
                             match self.tmeta(bty).kind {
+                                TypeKind::Ptr { elem, .. } => {
+                                    if self.unsafe_depth == 0 {
+                                        self.diags.error(
+                                            span,
+                                            "ffi.ptr.quarantine",
+                                            "indexing a raw `Ptr[T]` requires an `unsafe:` block",
+                                        );
+                                    }
+                                    if elem == TypeId::VOID {
+                                        self.diags.error(
+                                            span,
+                                            "ffi.ptr.quarantine",
+                                            "cannot index `Ptr[void]`",
+                                        );
+                                    }
+                                    elem
+                                }
                                 TypeKind::Slice { elem, .. }
                                 | TypeKind::Array { elem, .. }
                                 | TypeKind::Vec(elem)
@@ -13361,6 +15574,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 TypeKind::Distinct {
                                     underlying,
                                     is_simd: true,
+                                    ..
                                 } => match self.tmeta(underlying).kind {
                                     TypeKind::Array { elem, .. } => elem,
                                     _ => TypeId::ERROR,
@@ -13508,8 +15722,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let numeric_cast = src_ty.is_numeric() && dst_ty.is_numeric();
                         let bool_to_int = src_ty == TypeId::BOOL && dst_ty.is_int();
                         let flags_to_int = matches!(src_kind, TypeKind::Flags(_)) && dst_ty.is_int();
-                        let src_is_ptr = matches!(src_kind, TypeKind::Ptr(_));
-                        let dst_is_ptr = matches!(dst_kind, TypeKind::Ptr(_));
+                        let src_is_ptr = matches!(
+                            src_kind,
+                            TypeKind::Ptr { .. } | TypeKind::CStr | TypeKind::WStr
+                        );
+                        let dst_is_ptr = matches!(
+                            dst_kind,
+                            TypeKind::Ptr { .. } | TypeKind::CStr | TypeKind::WStr
+                        );
                         let src_is_fn = matches!(src_kind, TypeKind::FnPtr(_));
                         let dst_is_fn = matches!(dst_kind, TypeKind::FnPtr(_));
                         let is_native = self.index.profile == CompileProfile::Native
@@ -13518,10 +15738,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let fnptr_cast = in_native_unsafe
                             && (matches!(
                                 (src_kind, dst_kind),
-                                (TypeKind::FnPtr(_), TypeKind::Ptr(p)) if *p == TypeId::VOID
+                                (TypeKind::FnPtr(_), TypeKind::Ptr { elem: p, .. }) if *p == TypeId::VOID
                             ) || matches!(
                                 (src_kind, dst_kind),
-                                (TypeKind::Ptr(p), TypeKind::FnPtr(fm)) if *p == TypeId::VOID && fm.is_extern
+                                (TypeKind::Ptr { elem: p, .. }, TypeKind::FnPtr(fm)) if *p == TypeId::VOID && fm.is_extern
                             ));
                         let null_ptr_lit = dst_is_ptr
                             && matches!(self.ast.expr(*inner).kind, ExprKind::Int(0))
@@ -14785,13 +17005,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             );
             return TypeId::ERROR;
         }
-        let eff_bty = if self.sig.gpu_stage.is_some() {
-            match self.tmeta(bty).kind {
-                TypeKind::GpuPtr { elem, .. } => elem,
-                _ => bty,
-            }
-        } else {
-            bty
+        let ptr_deref = match self.tmeta(bty).kind {
+            TypeKind::Ptr { elem, is_mut } => Some((elem, is_mut)),
+            _ => None,
+        };
+        if ptr_deref.is_some() && self.unsafe_depth == 0 {
+            self.diags.error(
+                span,
+                "ffi.ptr.quarantine",
+                "dereferencing a raw `Ptr[T]` field requires an `unsafe:` block",
+            );
+        }
+        let eff_bty = match self.tmeta(bty).kind {
+            TypeKind::GpuPtr { elem, .. } if self.sig.gpu_stage.is_some() => elem,
+            TypeKind::Shared(inner) => inner,
+            TypeKind::Ptr { elem, .. } => elem,
+            _ => bty,
         };
         let found_res: Option<(ResolvedField, TypeId)> = match &self.tmeta(eff_bty).kind {
             TypeKind::Soa { elem, len } => {
@@ -14823,15 +17052,50 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     )
                 })
             }
+            TypeKind::Vtable(vm) => {
+                vm.slots
+                    .iter()
+                    .find(|s| s.is_field && s.name == field_sym)
+                    .map(|s| {
+                        (
+                            ResolvedField::VtableField {
+                                offset: s.offset,
+                                field_ty: s.field_ty,
+                            },
+                            s.field_ty,
+                        )
+                    })
+            }
             TypeKind::Struct(sm) => {
                 if let Some(f) = sm.fields.iter().find(|f| f.name == field_sym) {
-                    Some((
-                        ResolvedField::StructField {
-                            offset: f.offset,
-                            field_ty: f.ty,
-                        },
-                        f.ty,
-                    ))
+                    if let Some(len_idx) = f.flex_len_field
+                        && let TypeKind::Slice { elem, is_mut: decl_mut } = self.tmeta(f.ty).kind
+                    {
+                        let len_f = &sm.fields[len_idx as usize];
+                        let is_mut = decl_mut && ptr_deref.map(|(_, m)| m).unwrap_or(false);
+                        let data_off = f.offset;
+                        let len_off = len_f.offset;
+                        let len_ty = len_f.ty;
+                        let slice_ty = self.intern_local_slice(elem, is_mut);
+                        Some((
+                            ResolvedField::FlexSlice {
+                                data_offset: data_off,
+                                len_offset: len_off,
+                                len_ty,
+                                elem_ty: elem,
+                                is_mut,
+                            },
+                            slice_ty,
+                        ))
+                    } else {
+                        Some((
+                            ResolvedField::StructField {
+                                offset: f.offset,
+                                field_ty: f.ty,
+                            },
+                            f.ty,
+                        ))
+                    }
                 } else if sm.is_swizzle
                     && sm.simd_lanes >= 2
                     && field_name.len() == sm.simd_lanes as usize
@@ -15760,7 +18024,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                 }
-                Some(self.intern_local_ptr(elem_ty))
+                Some(self.intern_local_ptr_mut(elem_ty, want_mut))
             }
             "get_unchecked" => {
                 let call = mk_call(VecOp::GetUnchecked, SliceOp::GetUnchecked);
@@ -15874,6 +18138,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             && let ExprKind::Field(recv, msym) = self.ast.expr(base).kind
         {
             let mname = self.interner.resolve_sym(msym);
+            if mname == "stack"
+                && let ExprKind::Ident(rsym) = self.ast.expr(recv).kind
+                && self.interner.resolve_sym(rsym) == "Region"
+            {
+                let cap = match self.ast.expr(n_expr).kind {
+                    ExprKind::Int(n) => n as u32,
+                    _ => {
+                        self.diags.error(
+                            span,
+                            "ffi.strings.region",
+                            "`Region.stack[N]()` requires a compile-time integer byte size `N`",
+                        );
+                        64
+                    }
+                };
+                let call = ResolvedCall::RegionMethod {
+                    recv,
+                    op: RegionOp::StackInit(cap),
+                };
+                self.out.call_targets[eid.0 as usize] = call;
+                self.check_builtin_arity(span, TypeId::REGION, "stack", 0, arg_list.len(), call);
+                return TypeId::REGION;
+            }
             if mname == "alloc" {
                 let rty = self.check_expr(recv, None);
                 if rty == TypeId::REGION {
@@ -16155,6 +18442,173 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 // Static type-qualified `Type.method(...)` or `Enum.Variant(...)` or `Enum.from_int(...)`
                 if self.lookup_local(bsym).is_none() {
                     if let Some(tid) = self.index.get_type_fast(bsym) {
+                        if mname == "acquire"
+                            && let TypeKind::Distinct { underlying, .. } =
+                                self.index.type_meta(tid).kind
+                            && let TypeKind::FnPtr(fp) = &self.index.type_meta(underlying).kind
+                            && let Some(cap) = fp.trampoline_cap
+                        {
+                            let fp_params = fp.params.clone();
+                            let fp_ret = fp.ret;
+                            self.require_native(span, "`@trampoline` `.acquire(...)`", true);
+                            if arg_list.len() != 2 {
+                                self.diags.error(
+                                    span,
+                                    "ffi.extern.trampoline",
+                                    "`@trampoline` `.acquire(handler_fn, ctx_ptr)` expects 2 arguments",
+                                );
+                                return TypeId::ERROR;
+                            }
+                            let h_ty = self.check_expr(arg_list[0].expr, None);
+                            let c_ty = self.check_expr(arg_list[1].expr, None);
+                            if h_ty != TypeId::ERROR {
+                                let peeled = self.index.peel_distinct(h_ty);
+                                match &self.tmeta(peeled).kind {
+                                    TypeKind::FnPtr(hfp) => {
+                                        if hfp.params.len() != fp_params.len() + 1 {
+                                            self.diags.error(
+                                                arg_list[0].span,
+                                                "ffi.extern.trampoline",
+                                                format!(
+                                                    "`@trampoline` handler expects {} parameters (ctx + {} callback args), got {}",
+                                                    fp_params.len() + 1,
+                                                    fp_params.len(),
+                                                    hfp.params.len(),
+                                                ),
+                                            );
+                                        } else {
+                                            let h_ret = hfp.ret;
+                                            let h_tail: Vec<TypeId> = hfp.params[1..].iter().map(|p| p.1).collect();
+                                            let h_ctx = hfp.params[0].1;
+                                            if !matches!(self.tmeta(h_ctx).kind, TypeKind::Ptr { .. }) {
+                                                self.diags.error(
+                                                    arg_list[0].span,
+                                                    "ffi.extern.trampoline",
+                                                    "`@trampoline` handler's first parameter must be a `Ptr[T]` context pointer",
+                                                );
+                                            }
+                                            for (pi, (&(_, exp_p), &got_p)) in fp_params.iter().zip(h_tail.iter()).enumerate() {
+                                                if !self.types_exact_eq(exp_p, got_p) {
+                                                    self.diags.error(
+                                                        arg_list[0].span,
+                                                        "ffi.extern.trampoline",
+                                                        format!(
+                                                            "`@trampoline` handler parameter {} type mismatch: expected `{}`, got `{}`",
+                                                            pi + 2,
+                                                            self.index.format_type(Some(&self.out), exp_p),
+                                                            self.index.format_type(Some(&self.out), got_p),
+                                                        ),
+                                                    );
+                                                }
+                                            }
+                                            if !self.types_exact_eq(fp_ret, h_ret) {
+                                                self.diags.error(
+                                                    arg_list[0].span,
+                                                    "ffi.extern.trampoline",
+                                                    format!(
+                                                        "`@trampoline` handler return type mismatch: expected `{}`, got `{}`",
+                                                        self.index.format_type(Some(&self.out), fp_ret),
+                                                        self.index.format_type(Some(&self.out), h_ret),
+                                                    ),
+                                                );
+                                            }
+                                        }
+                                    }
+                                    _ => {
+                                        self.diags.error(
+                                            arg_list[0].span,
+                                            "ffi.extern.trampoline",
+                                            "`@trampoline` `.acquire(...)` first argument must be a function",
+                                        );
+                                    }
+                                }
+                            }
+                            if c_ty != TypeId::ERROR && !matches!(self.tmeta(c_ty).kind, TypeKind::Ptr { .. }) {
+                                self.diags.error(
+                                    arg_list[1].span,
+                                    "ffi.extern.trampoline",
+                                    "`@trampoline` `.acquire(...)` second argument must be a `Ptr[T]` context pointer",
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::TrampolineAcquire {
+                                distinct_ty: tid,
+                                fn_ptr_ty: underlying,
+                                cap,
+                            };
+                            let slot_ty = self.intern_local_type(
+                                TypeKind::TrampolineSlot(underlying),
+                                8,
+                                8,
+                                false,
+                            );
+                            return self.intern_local_option(slot_ty);
+                        }
+                        if let TypeKind::ObjcClass(om) = &self.index.type_meta(tid).kind
+                            && mname == "ivar"
+                        {
+                            let Some(ivar_ty) = om.ivar_ty else {
+                                self.diags.error(
+                                    span,
+                                    "ffi.objc.subclass",
+                                    "`objc` class has no `@ivar(...)` state struct",
+                                );
+                                return TypeId::ERROR;
+                            };
+                            self.require_native(span, "`Class.ivar(obj)`", false);
+                            if arg_list.len() != 1 {
+                                self.diags.error(
+                                    span,
+                                    "ffi.objc.subclass",
+                                    "`Class.ivar(obj)` expects 1 argument",
+                                );
+                                return TypeId::ERROR;
+                            }
+                            let obj_ty = self.check_expr(arg_list[0].expr, None);
+                            if obj_ty != TypeId::ERROR {
+                                let obj_ok = match self.tmeta(obj_ty).kind {
+                                    TypeKind::Id(c) | TypeKind::Objc(c) => {
+                                        self.index.objc_is_subtype(c, tid)
+                                    }
+                                    _ => false,
+                                };
+                                if !obj_ok {
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "ffi.objc.subclass",
+                                        "`Class.ivar(obj)` argument must be `Id[Class]` or `Objc[Class]`",
+                                    );
+                                }
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::ObjcIvar {
+                                cls_ty: tid,
+                                recv: arg_list[0].expr,
+                                ivar_ty,
+                            };
+                            return ivar_ty;
+                        }
+                        if matches!(self.index.type_meta(tid).kind, TypeKind::ObjcClass(_)) {
+                            if let Some((_, fid)) = self.lookup_objc_method(tid, method_sym) {
+                                let sig = &self.index.fns[fid.0 as usize];
+                                let is_instance = sig.params.first().is_some_and(|p| {
+                                    matches!(
+                                        self.index.type_meta(p.ty).kind,
+                                        TypeKind::Id(_) | TypeKind::Objc(_)
+                                    )
+                                });
+                                let ret = self.check_direct_fn_call(eid, fid, None, &arg_list, span);
+                                let recv_opt = if is_instance && !arg_list.is_empty() {
+                                    Some(arg_list[0].expr)
+                                } else {
+                                    None
+                                };
+                                self.out.call_targets[eid.0 as usize] = ResolvedCall::ObjcCall {
+                                    recv: recv_opt,
+                                    cls_ty: tid,
+                                    fn_id: fid,
+                                };
+                                return ret;
+                            }
+                        }
                         if let Some(fid) = self.index.get_method_fast(tid, method_sym) {
                             return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
                         }
@@ -16578,7 +19032,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 RingRx(TypeId),
                 TripleWriter(TypeId),
                 TripleReader(TypeId),
-                Ptr(TypeId),
+                Ptr(TypeId, bool),
+                Com(TypeId),
+                ComRef(TypeId),
+                ObjcHandle(TypeId),
+                Volatile(TypeId),
+                TrampolineSlot(TypeId),
                 GpuPtr(TypeId, bool),
                 GpuSlice(TypeId, bool),
                 GpuBuffer(TypeId),
@@ -16587,7 +19046,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 Cursor(TypeId),
                 Other,
             }
-            let recv_kind = match &self.tmeta(recv_ty).kind {
+            let eff_recv_ty = match self.tmeta(recv_ty).kind {
+                TypeKind::Shared(inner) => {
+                    if mname == "share" {
+                        let call = ResolvedCall::SharedShare { recv: base, inner_ty: inner };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "share", 0, arg_list.len(), call);
+                        return recv_ty;
+                    }
+                    inner
+                }
+                _ => recv_ty,
+            };
+            let recv_kind = match &self.tmeta(eff_recv_ty).kind {
                 TypeKind::Vec(e) => RecvKind::Vec(*e),
                 TypeKind::Map(k, v) => RecvKind::Map(*k, *v),
                 TypeKind::Table(tm) => RecvKind::Table(tm.row_ty),
@@ -16607,7 +19078,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::RingRx(e) => RecvKind::RingRx(*e),
                 TypeKind::TripleWriter(c) => RecvKind::TripleWriter(*c),
                 TypeKind::TripleReader(c) => RecvKind::TripleReader(*c),
-                TypeKind::Ptr(e) => RecvKind::Ptr(*e),
+                TypeKind::Ptr { elem, is_mut } => RecvKind::Ptr(*elem, *is_mut),
+                TypeKind::Com(v) => RecvKind::Com(*v),
+                TypeKind::TrampolineSlot(fp_ty) => RecvKind::TrampolineSlot(*fp_ty),
+                TypeKind::ComRef(v) => RecvKind::ComRef(*v),
+                TypeKind::Id(c) | TypeKind::Objc(c) => RecvKind::ObjcHandle(*c),
+                TypeKind::Volatile(e) => RecvKind::Volatile(*e),
                 TypeKind::GpuPtr { elem, is_rw } => RecvKind::GpuPtr(*elem, *is_rw),
                 TypeKind::GpuSlice { elem, is_rw } => RecvKind::GpuSlice(*elem, *is_rw),
                 TypeKind::GpuBuffer(e) => RecvKind::GpuBuffer(*e),
@@ -16801,6 +19277,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     params: vec![(ParamMode::Borrow, elem_ty), (ParamMode::Borrow, elem_ty)],
                                     ret: TypeId::BOOL,
                                     is_extern: false,
+                                    forbids: 0,
+                                    needs: 0,
+                                    trampoline_cap: None,
                                 });
                                 let ct = self.check_expr(arg_list[0].expr, Some(expected_cmp));
                                 if ct != TypeId::ERROR && !self.types_exact_eq(ct, expected_cmp) {
@@ -17249,6 +19728,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.check_builtin_arity(span, recv_ty, "checkpoint", 0, arg_list.len(), call);
                         return TypeId::U64;
                     }
+                    if mname == "cstr" || mname == "wstr" {
+                        let is_w = mname == "wstr";
+                        self.require_native(span, if is_w { "`Region.wstr`" } else { "`Region.cstr`" }, false);
+                        let op = if is_w { RegionOp::Wstr } else { RegionOp::Cstr };
+                        let call = ResolvedCall::RegionMethod { recv: base, op };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if let Some((lid, field)) = self.resolve_place(base) {
+                            self.check_borrow_conflict(lid, field, false, span);
+                            self.push_borrow(lid, field, false, span);
+                        }
+                        if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                            let st = self.check_expr(arg_list[0].expr, Some(TypeId::STR));
+                            if st != TypeId::STR && st != TypeId::STRING && st != TypeId::ERROR {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "ffi.strings.region",
+                                    format!("`Region.{mname}` expects a `str` argument"),
+                                );
+                            }
+                        }
+                        return if is_w { TypeId::WSTR } else { TypeId::CSTR };
+                    }
                     if mname == "format" {
                         let call = ResolvedCall::RegionMethod { recv: base, op: RegionOp::Format };
                         self.out.call_targets[eid.0 as usize] = call;
@@ -17272,6 +19773,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return TypeId::U64;
                     }
                     "as_mut_slice" => {
+                        if self.is_volatile_storage(base) {
+                            self.diags.error(
+                                span,
+                                "ffi.volatile",
+                                "cannot borrow `Volatile[T]` as `mut [T]`",
+                            );
+                        }
                         let call = ResolvedCall::ArrayAsSlice { recv: base, elem_ty: elem, len };
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
@@ -17298,35 +19806,118 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::CursorAdvance { recv: base, elem_ty: elem };
                     return TypeId::VOID;
                 }
-                RecvKind::Ptr(elem) => match mname {
-                    "add" | "byte_add" => {
-                        let op = if mname == "add" { PtrOp::Add } else { PtrOp::ByteAdd };
-                        if self.index.profile != CompileProfile::Native {
-                            self.diags.error(
-                                span,
-                                "ffi.profiles",
-                                format!("`Ptr.{mname}` is forbidden in the `sandbox` profile"),
-                            );
-                        } else if self.unsafe_depth == 0 {
-                            self.diags.error(
-                                span,
-                                "ffi.ptr.quarantine",
-                                format!("`Ptr.{mname}` requires an `unsafe:` block"),
-                            );
+                RecvKind::Ptr(elem, is_mut) => {
+                    if let Some(ret) = self.try_check_vtable_slot_call(eid, base, recv_ty, elem, method_sym, &arg_list, true, span) {
+                        return ret;
+                    }
+                    match mname {
+                        "add" | "byte_add" => {
+                            let op = if mname == "add" { PtrOp::Add } else { PtrOp::ByteAdd };
+                            if self.index.profile != CompileProfile::Native {
+                                self.diags.error(
+                                    span,
+                                    "ffi.profiles",
+                                    format!("`Ptr.{mname}` is forbidden in the `sandbox` profile"),
+                                );
+                            } else if self.unsafe_depth == 0 {
+                                self.diags.error(
+                                    span,
+                                    "ffi.ptr.quarantine",
+                                    format!("`Ptr.{mname}` requires an `unsafe:` block"),
+                                );
+                            }
+                            if op == PtrOp::Add && elem == TypeId::VOID {
+                                self.diags.error(
+                                    span,
+                                    "ffi.ptr.quarantine",
+                                    "`Ptr[void].add` is invalid because `void` has no element size; use `byte_add`",
+                                );
+                            }
+                            let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            }
+                            return recv_ty;
                         }
-                        if op == PtrOp::Add && elem == TypeId::VOID {
-                            self.diags.error(
-                                span,
-                                "ffi.ptr.quarantine",
-                                "`Ptr[void].add` is invalid because `void` has no element size; use `byte_add`",
-                            );
+                        "read" => {
+                            if self.unsafe_depth == 0 {
+                                self.diags.error(span, "ffi.ptr.quarantine", "`Ptr.read()` requires an `unsafe:` block");
+                            }
+                            if elem == TypeId::VOID {
+                                self.diags.error(span, "ffi.ptr.quarantine", "cannot `read()` from `Ptr[void]`");
+                            }
+                            let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op: PtrOp::Read };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "read", 0, arg_list.len(), call);
+                            return elem;
                         }
-                        let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op };
+                        "write" => {
+                            if self.unsafe_depth == 0 {
+                                self.diags.error(span, "ffi.ptr.quarantine", "`Ptr.write()` requires an `unsafe:` block");
+                            }
+                            if !is_mut {
+                                self.diags.error(span, "ffi.ptr.quarantine", "`Ptr.write()` requires `mut Ptr[T]`");
+                            }
+                            let call = ResolvedCall::PtrMethod { recv: base, elem_ty: elem, op: PtrOp::Write };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "write", 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(elem));
+                            }
+                            return TypeId::VOID;
+                        }
+                        _ => {}
+                    }
+                }
+                RecvKind::Com(vty) | RecvKind::ComRef(vty) => {
+                    if mname == "as_ref" && matches!(recv_kind, RecvKind::Com(_)) {
+                        let call = ResolvedCall::ComAsRef { recv: base, vtable_ty: vty };
                         self.out.call_targets[eid.0 as usize] = call;
-                        if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
-                            self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        self.check_builtin_arity(span, recv_ty, "as_ref", 0, arg_list.len(), call);
+                        return self.intern_local_com_ref(vty);
+                    }
+                    if let Some(ret) = self.try_check_vtable_slot_call(eid, base, recv_ty, vty, method_sym, &arg_list, false, span) {
+                        return ret;
+                    }
+                }
+                RecvKind::TrampolineSlot(fp_ty) => match mname {
+                    "fn_ptr" => {
+                        let call = ResolvedCall::TrampolineFnPtr { recv: base };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "fn_ptr", 0, arg_list.len(), call);
+                        return if fp_ty != TypeId::VOID {
+                            fp_ty
+                        } else {
+                            self.intern_local_ptr(TypeId::VOID)
+                        };
+                    }
+                    _ => {}
+                },
+                RecvKind::ObjcHandle(cls_ty) => {
+                    if let Some((owner_cls, fid)) = self.lookup_objc_method(cls_ty, method_sym) {
+                        let ret = self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::ObjcCall {
+                            recv: Some(base),
+                            cls_ty: owner_cls,
+                            fn_id: fid,
+                        };
+                        return ret;
+                    }
+                }
+                RecvKind::Volatile(elem) => match mname {
+                    "load" => {
+                        let call = ResolvedCall::VolatileOp { recv: base, elem_ty: elem, is_store: false };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "load", 0, arg_list.len(), call);
+                        return elem;
+                    }
+                    "store" => {
+                        let call = ResolvedCall::VolatileOp { recv: base, elem_ty: elem, is_store: true };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, recv_ty, "store", 1, arg_list.len(), call) {
+                            self.check_expr(arg_list[0].expr, Some(elem));
                         }
-                        return recv_ty;
+                        return TypeId::VOID;
                     }
                     _ => {}
                 },
@@ -18042,9 +20633,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         return TypeId::VOID;
                     }
-                    "share" | "notify_one" | "notify_all" | "raw_ptr" | "wake_fn" => {
+                    "notify_one" | "notify_all" | "raw_ptr" | "wake_fn" => {
                         let (op, need_u32) = match mname {
-                            "share" => (AtomicOp::Share, false),
                             "notify_one" => (AtomicOp::NotifyOne, true),
                             "notify_all" => (AtomicOp::NotifyAll, true),
                             "raw_ptr" => (AtomicOp::RawPtr, false),
@@ -18080,7 +20670,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
                         return match op {
-                            AtomicOp::Share => recv_ty,
                             AtomicOp::RawPtr | AtomicOp::WakeFn => self.intern_local_ptr(TypeId::U8),
                             _ => TypeId::VOID,
                         };
@@ -18273,11 +20862,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     .find(|f| f.name == method_sym)
                     .map(|f| (f.offset, f.ty))
                 {
-                    if matches!(self.tmeta(field_ty).kind, TypeKind::FnPtr(_)) {
+                    let peeled_ft = self.index.peel_distinct(field_ty);
+                    if matches!(self.tmeta(peeled_ft).kind, TypeKind::FnPtr(_)) {
                         self.out.field_targets[callee.0 as usize] =
                             ResolvedField::StructField { offset, field_ty };
                         self.out.expr_types[callee.0 as usize] = field_ty;
-                        return self.check_indirect_fn_call(eid, callee, field_ty, &arg_list, span);
+                        return self.check_indirect_fn_call(eid, callee, peeled_ft, &arg_list, span);
                     }
                 }
             }
@@ -18310,6 +20900,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.diags.emit(diag);
                 return TypeId::ERROR;
             }
+            if (mname == "as_ptr" || mname == "as_mut_ptr") && arg_list.is_empty() {
+                let is_mut = mname == "as_mut_ptr";
+                self.require_native(span, if is_mut { "`.as_mut_ptr()`" } else { "`.as_ptr()`" }, true);
+                if is_mut && !self.place_is_mutable(base) {
+                    self.diags.error(span, "ffi.ptr.quarantine", "`.as_mut_ptr()` requires a `mut` binding");
+                }
+                let call = ResolvedCall::AsPtr {
+                    recv: base,
+                    elem_ty: recv_ty,
+                    is_mut,
+                };
+                self.out.call_targets[eid.0 as usize] = call;
+                return self.intern_local_ptr_mut(recv_ty, is_mut);
+            }
             self.diags.error(
                 span,
                 "items.fn.ufcs",
@@ -18322,9 +20926,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         if let ExprKind::Ident(sym) = self.ast.expr(callee).kind {
             if let Some(lid) = self.lookup_local(sym) {
                 let lty = self.out.locals[lid.0 as usize].ty;
-                if matches!(self.tmeta(lty).kind, TypeKind::FnPtr(_)) {
-                    let cty = self.check_expr(callee, None);
-                    return self.check_indirect_fn_call(eid, callee, cty, &arg_list, span);
+                let peeled = self.index.peel_distinct(lty);
+                if matches!(self.tmeta(peeled).kind, TypeKind::FnPtr(_)) {
+                    let _ = self.check_expr(callee, None);
+                    return self.check_indirect_fn_call(eid, callee, peeled, &arg_list, span);
                 }
             }
 
@@ -18699,6 +21304,272 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } {
                     return self.check_bit_intrinsic(eid, name, bit_op, None, arg_list, span);
                 }
+                if name == "com_init" && arg_list.len() == 1 {
+                    self.require_native(span, "`com_init`", true);
+                    let st = self.check_expr(arg_list[0].expr, None);
+                    if st != TypeId::ERROR {
+                        let ok = match &self.tmeta(st).kind {
+                            TypeKind::Struct(sm) => {
+                                sm.repr_c
+                                    && sm
+                                        .fields
+                                        .iter()
+                                        .any(|f| matches!(self.tmeta(f.ty).kind, TypeKind::Vtbl(_)))
+                            }
+                            _ => false,
+                        };
+                        if !ok {
+                            self.diags.error(
+                                arg_list[0].span,
+                                "ffi.com.vtbl",
+                                "`com_init` requires a `@repr(c)` struct containing at least one `Vtbl[V]` field",
+                            );
+                        }
+                        if !self.place_is_mutable(arg_list[0].expr) {
+                            self.diags.error(
+                                arg_list[0].span,
+                                "ffi.com.vtbl",
+                                "`com_init` requires a mutable struct binding",
+                            );
+                        }
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ComInit {
+                        target: arg_list[0].expr,
+                        struct_ty: st,
+                    };
+                    return TypeId::VOID;
+                }
+                if name == "com_ptr" && arg_list.len() == 1 {
+                    self.require_native(span, "`com_ptr`", true);
+                    let ft = self.check_expr(arg_list[0].expr, None);
+                    let vty = match self.tmeta(ft).kind {
+                        TypeKind::Vtbl(v) => v,
+                        _ => {
+                            if ft != TypeId::ERROR {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "ffi.com.vtbl",
+                                    "`com_ptr` argument must be a `Vtbl[V]` field",
+                                );
+                            }
+                            TypeId::ERROR
+                        }
+                    };
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ComPtr {
+                        field_expr: arg_list[0].expr,
+                        vtable_ty: vty,
+                    };
+                    return self.intern_local_com_ref(vty);
+                }
+                if name == "objc_imp" && arg_list.len() == 2 {
+                    self.require_native(span, "`objc_imp`", true);
+                    let obj_e = arg_list[0].expr;
+                    let meth_e = arg_list[1].expr;
+                    let obj_ty = self.check_expr(obj_e, None);
+                    let mty = self.check_expr(meth_e, None);
+                    let Some(fid) = self.out.expr_fn_refs[meth_e.0 as usize] else {
+                        self.diags.error(
+                            arg_list[1].span,
+                            "ffi.objc.send",
+                            "`objc_imp(obj, Class.method)` second argument must name an `objc` method",
+                        );
+                        return TypeId::ERROR;
+                    };
+                    let Some(cls_ty) = self.index.fns.get(fid.0 as usize).and_then(|s| s.objc_owner) else {
+                        self.diags.error(
+                            arg_list[1].span,
+                            "ffi.objc.send",
+                            "`objc_imp(obj, Class.method)` target is not an `objc` method",
+                        );
+                        return TypeId::ERROR;
+                    };
+                    if obj_ty != TypeId::ERROR {
+                        let ok = match self.tmeta(obj_ty).kind {
+                            TypeKind::Id(c) | TypeKind::Objc(c) => self.index.objc_is_subtype(c, cls_ty),
+                            _ => false,
+                        };
+                        if !ok {
+                            self.diags.error(
+                                arg_list[0].span,
+                                "ffi.objc.send",
+                                "`objc_imp` receiver is not compatible with the method's Objective-C class",
+                            );
+                        }
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ObjcImp {
+                        recv: obj_e,
+                        cls_ty,
+                        fn_id: fid,
+                    };
+                    return mty;
+                }
+                if name == "objc_super" && arg_list.len() >= 2 {
+                    self.require_native(span, "`objc_super`", true);
+                    let meth_e = arg_list[0].expr;
+                    self.check_expr(meth_e, None);
+                    let Some(fid) = self.out.expr_fn_refs[meth_e.0 as usize] else {
+                        self.diags.error(
+                            arg_list[0].span,
+                            "ffi.objc.subclass",
+                            "`objc_super(Super.method, self, ...)` first argument must name a superclass `objc` method",
+                        );
+                        return TypeId::ERROR;
+                    };
+                    let Some(super_cls) = self.index.fns.get(fid.0 as usize).and_then(|s| s.objc_owner) else {
+                        self.diags.error(
+                            arg_list[0].span,
+                            "ffi.objc.subclass",
+                            "`objc_super` target is not an `objc` method",
+                        );
+                        return TypeId::ERROR;
+                    };
+                    let ret = self.check_direct_fn_call(eid, fid, None, &arg_list[1..], span);
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ObjcSuper {
+                        super_cls,
+                        fn_id: fid,
+                    };
+                    return ret;
+                }
+                if name == "volatile_copy" && arg_list.len() == 3 {
+                    self.require_native(span, "`volatile_copy`", true);
+                    let t0 = self.check_expr(arg_list[0].expr, None);
+                    let t1 = self.check_expr(arg_list[1].expr, None);
+                    let t2 = self.check_expr(arg_list[2].expr, Some(TypeId::U64));
+                    if !t2.is_int() && t2 != TypeId::ERROR {
+                        self.diags.error(
+                            arg_list[2].span,
+                            "ffi.volatile",
+                            "`volatile_copy` count must be an integer",
+                        );
+                    }
+                    let extract_elem = |t: TypeId, require_mut: bool| -> Option<(TypeId, bool)> {
+                        let (elem, is_mut) = match self.tmeta(t).kind {
+                            TypeKind::Slice { elem, is_mut } | TypeKind::Ptr { elem, is_mut } => (elem, is_mut),
+                            TypeKind::Array { elem, .. } => (elem, true),
+                            _ => return None,
+                        };
+                        let inner = match self.tmeta(elem).kind {
+                            TypeKind::Volatile(v) => v,
+                            _ => elem,
+                        };
+                        Some((inner, !require_mut || is_mut))
+                    };
+                    let r0 = (t0 != TypeId::ERROR).then(|| extract_elem(t0, true));
+                    let r1 = (t1 != TypeId::ERROR).then(|| extract_elem(t1, false));
+                    let mut elem_ty = TypeId::ERROR;
+                    if let Some(res0) = r0 {
+                        match res0 {
+                            Some((e0, mut_ok)) => {
+                                elem_ty = e0;
+                                if !mut_ok {
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "ffi.volatile",
+                                        "`volatile_copy` destination must be mutable",
+                                    );
+                                }
+                            }
+                            None => {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "ffi.volatile",
+                                    "`volatile_copy` destination must be a slice, array, or `mut Ptr[T]`",
+                                );
+                            }
+                        }
+                    }
+                    if let Some(res1) = r1 {
+                        match res1 {
+                            Some((e1, _)) => {
+                                if elem_ty != TypeId::ERROR && e1 != TypeId::ERROR && !self.types_exact_eq(elem_ty, e1) {
+                                    self.diags.error(
+                                        arg_list[1].span,
+                                        "ffi.volatile",
+                                        format!(
+                                            "`volatile_copy` element type mismatch: destination has `{}` but source has `{}`",
+                                            self.index.format_type(Some(&self.out), elem_ty),
+                                            self.index.format_type(Some(&self.out), e1),
+                                        ),
+                                    );
+                                }
+                            }
+                            None => {
+                                self.diags.error(
+                                    arg_list[1].span,
+                                    "ffi.volatile",
+                                    "`volatile_copy` source must be a slice, array, or `Ptr[T]`",
+                                );
+                            }
+                        }
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::VolatileCopy { elem_ty };
+                    return TypeId::VOID;
+                }
+                if name == "try_fault" && arg_list.len() == 2 {
+                    self.require_native(span, "`try_fault`", false);
+                    let fn_e = arg_list[0].expr;
+                    let ctx_e = arg_list[1].expr;
+                    let prev_allow = self.allow_inline_fn_ref;
+                    self.allow_inline_fn_ref = true;
+                    let fty = self.check_expr(fn_e, None);
+                    self.allow_inline_fn_ref = prev_allow;
+                    let cty = self.check_expr(ctx_e, None);
+                    if fty != TypeId::ERROR {
+                        let peeled = self.index.peel_distinct(fty);
+                        match &self.tmeta(peeled).kind {
+                            TypeKind::FnPtr(fp) => {
+                                let fp_ret = fp.ret;
+                                let fp_params = fp.params.clone();
+                                if fp_params.len() != 1 {
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "ffi.fault",
+                                        format!("`try_fault` function must take exactly 1 context parameter, got {}", fp_params.len()),
+                                    );
+                                } else if cty != TypeId::ERROR && !self.types_compatible(cty, fp_params[0].1) {
+                                    self.diags.error(
+                                        arg_list[1].span,
+                                        "ffi.fault",
+                                        format!(
+                                            "`try_fault` context type `{}` does not match expected parameter `{}`",
+                                            self.index.format_type(Some(&self.out), cty),
+                                            self.index.format_type(Some(&self.out), fp_params[0].1),
+                                        ),
+                                    );
+                                }
+                                if fp_ret != TypeId::VOID && fp_ret != TypeId::ERROR {
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "ffi.fault",
+                                        "`try_fault` target function must return `void` (write results into `mut ctx`)",
+                                    );
+                                }
+                                if let Some(fid) = self.out.expr_fn_refs[fn_e.0 as usize] {
+                                    let sig = &self.index.fns[fid.0 as usize];
+                                    if (sig.forbids & crate::config::CAP_NO_LOCK) == 0 {
+                                        self.diags.error(
+                                            arg_list[0].span,
+                                            "ffi.fault",
+                                            "`try_fault` target function must carry `@requires(no_lock)`",
+                                        );
+                                    }
+                                }
+                            }
+                            _ => {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "ffi.fault",
+                                    "`try_fault` first argument must be a function",
+                                );
+                            }
+                        }
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::TryFault {
+                        fn_expr: fn_e,
+                        ctx_expr: ctx_e,
+                    };
+                    return self.intern_local_result(TypeId::VOID, TypeId::FOREIGN_FAULT);
+                }
                 if (name == "slice_from_raw_parts" || name == "slice_from_raw_parts_mut")
                     && arg_list.len() == 2
                 {
@@ -18719,7 +21590,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let ptr_ty = self.check_expr(arg_list[0].expr, None);
                     self.check_expr(arg_list[1].expr, Some(TypeId::U64));
                     let elem_ty = match self.tmeta(ptr_ty).kind {
-                        TypeKind::Ptr(e) => e,
+                        TypeKind::Ptr { elem, .. } => elem,
                         _ => {
                             if ptr_ty != TypeId::ERROR {
                                 self.diags.error(
@@ -18778,8 +21649,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         } else {
             let cty = self.check_expr(callee, None);
-            if matches!(self.tmeta(cty).kind, TypeKind::FnPtr(_)) {
-                return self.check_indirect_fn_call(eid, callee, cty, &arg_list, span);
+            let peeled = self.index.peel_distinct(cty);
+            if matches!(self.tmeta(peeled).kind, TypeKind::FnPtr(_)) {
+                return self.check_indirect_fn_call(eid, callee, peeled, &arg_list, span);
             }
         }
 
@@ -18832,7 +21704,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     ) -> TypeId {
         {
             {
-                if let TypeKind::Distinct { underlying, is_simd } = self.index.type_meta(tid).kind {
+                if let TypeKind::Distinct { underlying, is_simd, .. } = self.index.type_meta(tid).kind {
                     if arg_list.len() != 1 || arg_list[0].name.is_some() {
                         self.diags.error(
                             span,
@@ -19208,7 +22080,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     ) -> TypeId {
         let mut param_buf = [(ParamMode::Borrow, TypeId::ERROR); 16];
         let mut param_spill: Vec<(ParamMode, TypeId)> = Vec::new();
-        let (is_extern, ret_ty, param_len) = match &self.tmeta(fn_ty).kind {
+        let (is_extern, ret_ty, param_len, fp_forbids, fp_needs) = match &self.tmeta(fn_ty).kind {
             TypeKind::FnPtr(fp) => {
                 let n = fp.params.len();
                 if n <= param_buf.len() {
@@ -19216,10 +22088,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else {
                     param_spill.extend_from_slice(&fp.params);
                 }
-                (fp.is_extern, fp.ret, n)
+                (fp.is_extern, fp.ret, n, fp.forbids, fp.needs)
             }
             _ => return TypeId::ERROR,
         };
+        self.check_call_caps(span, None, fp_forbids, fp_needs);
         let params: &[(ParamMode, TypeId)] = if !param_spill.is_empty() {
             &param_spill
         } else {
@@ -19738,6 +22611,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 "calling an `extern:` function requires an `unsafe:` block",
             );
         }
+        // OS targeting check (`ffi.os`): caller OS set must be a subset of callee's available OS set.
+        if (self.scope_os_mask & !target_sig.os_call_mask) != 0 {
+            let fn_name = self.index.interner.resolve(target_sig.name);
+            self.diags.error(
+                span,
+                "ffi.os",
+                format!("cannot call `@os(...)`-restricted function `{fn_name}` from an incompatible OS scope"),
+            );
+        }
+        // Execution-domain capability check (`ffi.cap.mask`): needs & forbids.
+        self.check_call_caps(span, Some(target_sig.name), target_sig.forbids, target_sig.needs);
         if target_sig.requires_with
             && !self.sig.requires_with
             && !self.is_on_with_header_spine(eid)
@@ -19780,10 +22664,39 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         };
         self.out.used_fns.push(fid);
 
+        // Compute caller-visible parameter count/mapping without heap allocation on the common path.
+        let has_hidden = !target_sig.from_out_params.is_empty()
+            || !target_sig.derived_len_params.is_empty()
+            || target_sig.objc_has_ivar;
+        let mut visible_stack = [0usize; 32];
+        let mut visible_overflow: Vec<usize> = Vec::new();
+        let visible_len = if !has_hidden {
+            target_sig.params.len()
+        } else {
+            let mut n = 0usize;
+            for pi in 0..target_sig.params.len() {
+                let u = pi as u32;
+                let hidden = target_sig.from_out_params.contains(&u)
+                    || target_sig.derived_len_params.iter().any(|d| d.param_idx == u)
+                    || (target_sig.objc_has_ivar && pi == 1);
+                if !hidden {
+                    if n < visible_stack.len() {
+                        visible_stack[n] = pi;
+                    } else {
+                        if visible_overflow.is_empty() {
+                            visible_overflow.extend_from_slice(&visible_stack);
+                        }
+                        visible_overflow.push(pi);
+                    }
+                    n += 1;
+                }
+            }
+            n
+        };
         let total_args = args.len() + usize::from(ufcs_recv.is_some());
-        if total_args != target_sig.params.len() {
+        if total_args != visible_len {
             let fn_name = self.index.interner.resolve(target_sig.name);
-            let exp = target_sig.params.len();
+            let exp = visible_len;
             let noun = if exp == 1 { "argument" } else { "arguments" };
             self.diags.emit(
                 Diagnostic::error(
@@ -19814,7 +22727,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let a = args[i - n_recv];
                 (a.expr, a.span)
             };
-            let param = target_sig.params.get(i);
+            let param_idx = if !has_hidden {
+                (i < target_sig.params.len()).then_some(i)
+            } else if i >= visible_len {
+                None
+            } else if !visible_overflow.is_empty() {
+                visible_overflow.get(i).copied()
+            } else {
+                Some(visible_stack[i])
+            };
+            let param = param_idx.and_then(|pi| target_sig.params.get(pi));
             let pt = param.map(|p| p.ty);
             let at = if ufcs_recv == Some(aexpr) {
                 self.out.expr_types[aexpr.0 as usize]
@@ -19822,7 +22744,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.check_expr(aexpr, pt)
             };
             if let Some(p) = param {
-                let is_origin = has_origins && target_sig.origin_params.contains(&(i as u32));
+                let is_origin =
+                    has_origins && param_idx.is_some_and(|pi| target_sig.origin_params.contains(&(pi as u32)));
                 let b_before = self.borrows.len();
                 self.check_call_arg(
                     aexpr,
@@ -20514,10 +23437,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     .any(|s| self.interner.resolve_sym(*s) == name)
             };
             let missing_err: Option<String> = match &self.tmeta(sty).kind {
-                TypeKind::Enum(em) => em.variants.iter().find(|v| !has_cov(v.name)).map(|v| {
-                    let vname = self.index.interner.resolve(v.name);
-                    format!("non-exhaustive `match`: missing variant `{vname}`")
-                }),
+                TypeKind::Enum(em) => {
+                    if em.is_open {
+                        Some("`match` on `@open` enum requires a wildcard `_` arm".to_string())
+                    } else {
+                        em.variants.iter().find(|v| !has_cov(v.name)).map(|v| {
+                            let vname = self.index.interner.resolve(v.name);
+                            format!("non-exhaustive `match`: missing variant `{vname}`")
+                        })
+                    }
+                }
                 TypeKind::Option(_) => {
                     if !(has_cov_name("Some") && has_cov_name("None")) {
                         Some("non-exhaustive `match` on `Option[T]`".to_string())

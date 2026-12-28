@@ -8,7 +8,7 @@ fn produce_ring(own tx: RingTx[i32]):
         dst[0] = 7
         dst[1] = 9
 
-fn produce_frame(own writer: TripleWriter[Vec[i32]], own ready: Atomic[u32]):
+fn produce_frame(own writer: TripleWriter[Vec[i32]], own ready: Shared[Atomic[u32]]):
     with mut writer.back() as buf:
         buf.clear()
         buf.push(10)
@@ -34,7 +34,7 @@ fn main() -> i32:
     assert(total == 16)
 
     (writer, reader) = TripleBuffer[Vec[i32]]()
-    ready = Atomic[u32](0)
+    ready = Shared[Atomic[u32]](Atomic[u32](0))
     ready_bg = ready.share()
     tf = spawn produce_frame(writer, ready_bg)
     ready.wait(0)

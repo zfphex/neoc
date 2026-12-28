@@ -24,6 +24,14 @@ pub enum RelocKind {
     Arm64RuntimeBranch26,
     /// x86-64 32-bit PC-relative `call` to a runtime entry point (`target_fn` = `RuntimeFn as u32`).
     X86RuntimeRel32,
+    /// AArch64 PC-relative `adrp+ldr` loading an Objective-C `SEL` pointer (`target_fn` = `DataId` of selector CStr).
+    Arm64ObjcSelRef,
+    /// x86-64 RIP-relative `mov reg, [rip + disp32]` loading an Objective-C `SEL` pointer.
+    X86ObjcSelRef,
+    /// AArch64 PC-relative `adrp+ldr` loading an Objective-C foreign `Class` pointer (`target_fn` = `DataId` of class CStr).
+    Arm64ObjcClassRef,
+    /// x86-64 RIP-relative `mov reg, [rip + disp32]` loading an Objective-C foreign `Class` pointer.
+    X86ObjcClassRef,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -484,12 +492,14 @@ impl CodeBuf {
 use crate::config::TargetArch;
 
 /// Target dynamic library class for an AOT imported symbol.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
 pub enum ImportLib {
-    /// OS system library (`/usr/lib/libSystem.B.dylib` on macOS, `KERNEL32.dll` on Windows).
+    /// OS system library (`/usr/lib/libSystem.B.dylib` on macOS, `KERNEL32.dll` on Windows, `libc.so.6` on Linux).
     System,
-    /// Neolang runtime & `minwin` host library (`libneoc.dylib` on macOS, `neoc.dll` on Windows).
+    /// Neolang runtime & `minwin` host library (`libneoc.dylib` on macOS, `neoc.dll` on Windows, `libneoc.so` on Linux).
     Runtime,
+    /// Explicit `@link("target")` library/framework/DLL.
+    Named(String),
 }
 
 /// One external symbol imported via GOT/IAT stub in an AOT linked image.
@@ -520,6 +530,66 @@ pub struct LinkedProgram {
     pub fn_symbols: Vec<(String, usize)>,
     pub line_entries: Vec<LineEntry>,
     pub source_files: Vec<String>,
+    /// Foreign libraries/frameworks requested via `@link("target"[, weak])` (`ffi.link`).
+    pub link_libs: Vec<(String, bool)>,
+    /// Objective-C selector strings (`@sel("...")`) for Mach-O `__TEXT,__objc_methname` & `__DATA,__objc_selrefs`.
+    pub objc_selectors: Vec<String>,
+    /// Objective-C foreign classes `(name, optional @link target)` for Mach-O `__DATA,__objc_classrefs`.
+    pub objc_classes: Vec<(String, Option<String>)>,
+    /// AOT code patch sites `(site_offset, selector_name)` loading from `__DATA,__objc_selrefs`.
+    pub objc_selref_patches: Vec<(usize, String)>,
+    /// AOT code patch sites `(site_offset, class_name)` loading from `__DATA,__objc_classrefs`.
+    pub objc_classref_patches: Vec<(usize, String)>,
+}
+
+/// Pre-resolved JIT Objective-C selector & foreign class pointer slots shared across all JIT linkers.
+struct JitObjcSlots {
+    sel: rustc_hash::FxHashMap<String, usize>,
+    cls: rustc_hash::FxHashMap<String, usize>,
+    writes: Vec<(usize, u64)>,
+}
+
+impl JitObjcSlots {
+    fn new() -> Self {
+        Self {
+            sel: rustc_hash::FxHashMap::default(),
+            cls: rustc_hash::FxHashMap::default(),
+            writes: Vec::new(),
+        }
+    }
+
+    fn record_reloc(&mut self, kind: RelocKind, target_id: u32, rodata: &[Vec<u8>], cursor: &mut usize) {
+        let is_cls = match kind {
+            RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => false,
+            RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => true,
+            _ => return,
+        };
+        if let Some(blob) = rodata.get(target_id as usize) {
+            let s = cstr_bytes_to_string(blob);
+            let map = if is_cls { &mut self.cls } else { &mut self.sel };
+            if !map.contains_key(&s) {
+                *cursor = (*cursor + 7) & !7;
+                let off = *cursor;
+                let val = resolve_jit_objc_ref(&s, is_cls) as u64;
+                *cursor += 8;
+                self.writes.push((off, val));
+                map.insert(s, off);
+            }
+        }
+    }
+
+    fn append_to_vec(&self, code: &mut Vec<u8>) {
+        for &(off, val) in &self.writes {
+            if code.len() < off {
+                code.resize(off, 0);
+            }
+            code.extend_from_slice(&val.to_le_bytes());
+        }
+    }
+
+    fn lookup(&self, name: &str, is_cls: bool) -> usize {
+        if is_cls { self.cls[name] } else { self.sel[name] }
+    }
 }
 
 /// Concatenates per-function compiled machine code buffers + static read-only data
@@ -597,6 +667,21 @@ pub fn link_functions_full(
         code.extend_from_slice(blob);
     }
 
+    // For JIT (`!aot`), pre-resolve Objective-C selector & foreign class pointer slots once at link time
+    // so execution loads them in a single PC-relative instruction with zero runtime calls.
+    let mut jit_objc = JitObjcSlots::new();
+    let mut objc_selref_patches: Vec<(usize, String)> = Vec::new();
+    let mut objc_classref_patches: Vec<(usize, String)> = Vec::new();
+    if !aot {
+        let mut cursor = code.len();
+        for buf in fn_bufs {
+            for &rel in buf.relocs() {
+                jit_objc.record_reloc(rel.kind, rel.target_fn, rodata, &mut cursor);
+            }
+        }
+        jit_objc.append_to_vec(&mut code);
+    }
+
     // For AOT linking, append GOT/IAT jump stubs for every referenced runtime or extern symbol.
     let mut imports: Vec<ImportEntry> = Vec::new();
     let mut rt_stubs = [usize::MAX; crate::runtime::RuntimeFn::ALL.len()];
@@ -617,9 +702,14 @@ pub fn link_functions_full(
                                 existing
                             } else {
                                 let stub_off = emit_aot_stub(arch, &mut code);
+                                let lib = if sym.starts_with("objc_") {
+                                    ImportLib::Named("libobjc.A.dylib".to_string())
+                                } else {
+                                    ImportLib::Runtime
+                                };
                                 imports.push(ImportEntry {
                                     name: sym.to_string(),
-                                    lib: ImportLib::Runtime,
+                                    lib,
                                     stub_offset: stub_off,
                                 });
                                 ext_stubs.insert(sym, stub_off);
@@ -676,6 +766,28 @@ pub fn link_functions_full(
                 RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => *data_offsets
                     .get(rel.target_fn as usize)
                     .ok_or_else(|| format!("relocation to invalid data #{}", rel.target_fn))?,
+                RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => {
+                    let blob = rodata
+                        .get(rel.target_fn as usize)
+                        .ok_or_else(|| format!("relocation to invalid objc sel #{}", rel.target_fn))?;
+                    let name = cstr_bytes_to_string(blob);
+                    if aot {
+                        objc_selref_patches.push((site, name));
+                        continue;
+                    }
+                    jit_objc.lookup(&name, false)
+                }
+                RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => {
+                    let blob = rodata
+                        .get(rel.target_fn as usize)
+                        .ok_or_else(|| format!("relocation to invalid objc class #{}", rel.target_fn))?;
+                    let name = cstr_bytes_to_string(blob);
+                    if aot {
+                        objc_classref_patches.push((site, name));
+                        continue;
+                    }
+                    jit_objc.lookup(&name, true)
+                }
             };
             patch_reloc(&mut code, site, site, target, rel.kind)?;
         }
@@ -691,7 +803,28 @@ pub fn link_functions_full(
         fn_symbols: Vec::new(),
         line_entries: Vec::new(),
         source_files: Vec::new(),
+        link_libs: Vec::new(),
+        objc_selectors: Vec::new(),
+        objc_classes: Vec::new(),
+        objc_selref_patches,
+        objc_classref_patches,
     })
+}
+
+fn cstr_bytes_to_string(blob: &[u8]) -> String {
+    let end = blob.iter().position(|&b| b == 0).unwrap_or(blob.len());
+    String::from_utf8_lossy(&blob[..end]).into_owned()
+}
+
+fn resolve_jit_objc_ref(name: &str, is_class: bool) -> usize {
+    let mut buf = Vec::with_capacity(name.len() + 1);
+    buf.extend_from_slice(name.as_bytes());
+    buf.push(0);
+    if is_class {
+        neort::rt_objc_class(buf.as_ptr() as *const i8) as usize
+    } else {
+        neort::rt_objc_sel(buf.as_ptr() as *const i8) as usize
+    }
 }
 
 fn classify_import_lib(sym: &str) -> ImportLib {
@@ -716,7 +849,9 @@ fn patch_reloc(
         RelocKind::X86Rel32
         | RelocKind::X86RuntimeRel32
         | RelocKind::X86DataRipRel32
-        | RelocKind::X86FnRipRel32 => {
+        | RelocKind::X86FnRipRel32
+        | RelocKind::X86ObjcSelRef
+        | RelocKind::X86ObjcClassRef => {
             let delta = (target_addr as i64) - (site_addr as i64 + 4);
             let disp = i32::try_from(delta)
                 .map_err(|_| format!("x86_64 rel32 overflow: {delta}"))?;
@@ -738,14 +873,25 @@ fn patch_reloc(
             Ok(())
         }
         RelocKind::Arm64DataAdr | RelocKind::Arm64FnAdr => {
-            patch_arm64_adrp_add(&mut buf[buf_off..buf_off + 8], site_addr, target_addr)
+            patch_arm64_adrp_pair(&mut buf[buf_off..buf_off + 8], site_addr, target_addr, 0)
+        }
+        RelocKind::Arm64ObjcSelRef | RelocKind::Arm64ObjcClassRef => {
+            patch_arm64_adrp_pair(&mut buf[buf_off..buf_off + 8], site_addr, target_addr, 3)
         }
     }
 }
 
-/// Patch an 8-byte AArch64 `adrp rd, #0; add rd, rd, #0` pair at `site`
-/// (relative to a 4 KiB-aligned code base) to materialize `target` (±4 GiB).
-fn patch_arm64_adrp_add(pair: &mut [u8], site: usize, target: usize) -> Result<(), String> {
+/// Patch an 8-byte AArch64 `adrp rd, #0; (add|ldr) rd, [rd, #0]` pair at `site` (±4 GiB).
+/// `imm_shift` is `0` for byte-granular `add` and `3` for 8-byte-aligned `ldr`.
+fn patch_arm64_adrp_pair(
+    pair: &mut [u8],
+    site: usize,
+    target: usize,
+    imm_shift: u32,
+) -> Result<(), String> {
+    if imm_shift > 0 && (target & ((1usize << imm_shift) - 1)) != 0 {
+        return Err(format!("aarch64 adrp+ldr target not aligned: {target:#x}"));
+    }
     let page_delta = ((target >> 12) as i64) - ((site >> 12) as i64);
     if !(-(1 << 20)..(1 << 20)).contains(&page_delta) {
         return Err(format!(
@@ -759,11 +905,47 @@ fn patch_arm64_adrp_add(pair: &mut [u8], site: usize, target: usize) -> Result<(
     adrp = (adrp & !(0x3 << 29) & !(0x7_FFFF << 5)) | (immlo << 29) | (immhi << 5);
     pair[0..4].copy_from_slice(&adrp.to_le_bytes());
 
-    let page_off = (target & 0xFFF) as u32;
-    let mut add = u32::from_le_bytes(pair[4..8].try_into().unwrap());
-    add = (add & !(0xFFF << 10)) | (page_off << 10);
-    pair[4..8].copy_from_slice(&add.to_le_bytes());
+    let imm12 = ((target & 0xFFF) >> imm_shift) as u32;
+    let mut op2 = u32::from_le_bytes(pair[4..8].try_into().unwrap());
+    op2 = (op2 & !(0xFFF << 10)) | (imm12 << 10);
+    pair[4..8].copy_from_slice(&op2.to_le_bytes());
     Ok(())
+}
+
+/// Patches AOT GOT jump stubs in `.text` (Mach-O and ELF) to jump through `got_vaddr_base + idx * 8`.
+fn patch_got_jump_stubs(
+    arch: TargetArch,
+    text_slice: &mut [u8],
+    text_vaddr: u64,
+    got_vaddr_base: u64,
+    imports: &[ImportEntry],
+) {
+    for (idx, imp) in imports.iter().enumerate() {
+        let stub_off = imp.stub_offset;
+        let stub_vaddr = text_vaddr + stub_off as u64;
+        let got_vaddr = got_vaddr_base + (idx as u64) * 8;
+        match arch {
+            TargetArch::AArch64 => {
+                let page_delta = ((got_vaddr >> 12) as i64) - ((stub_vaddr >> 12) as i64);
+                let u = page_delta as u32;
+                let immlo = u & 0x3;
+                let immhi = (u >> 2) & 0x7_FFFF;
+                let adrp = 0x9000_0010u32 | (immlo << 29) | (immhi << 5);
+                let imm12 = ((got_vaddr & 0xFFF) >> 3) as u32;
+                let ldr = 0xF940_0210u32 | (imm12 << 10);
+                let br = 0xD61F_0200u32;
+                text_slice[stub_off..stub_off + 4].copy_from_slice(&adrp.to_le_bytes());
+                text_slice[stub_off + 4..stub_off + 8].copy_from_slice(&ldr.to_le_bytes());
+                text_slice[stub_off + 8..stub_off + 12].copy_from_slice(&br.to_le_bytes());
+            }
+            TargetArch::X86_64 => {
+                let disp = (got_vaddr as i64 - (stub_vaddr as i64 + 6)) as i32;
+                text_slice[stub_off] = 0xFF;
+                text_slice[stub_off + 1] = 0x25;
+                text_slice[stub_off + 2..stub_off + 6].copy_from_slice(&disp.to_le_bytes());
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1050,6 +1232,14 @@ pub mod jit {
                     cursor += blob.len();
                 }
             }
+            // Pre-allocate link-time-resolved Objective-C selector & class pointer slots.
+            let mut jit_objc = super::JitObjcSlots::new();
+            for c in chunks {
+                for &(_, target_id, kind) in &c.relocs {
+                    jit_objc.record_reloc(kind, target_id, &c.rodata, &mut cursor);
+                }
+            }
+            let objc_slot_writes = jit_objc.writes.as_slice();
             let total_len = cursor;
             let page = 16384usize;
             let cap = total_len.max(1).div_ceil(page) * page;
@@ -1098,6 +1288,14 @@ pub mod jit {
                         }
                         RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => {
                             data_offsets[(data_base_idx + target_id) as usize]
+                        }
+                        RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => {
+                            let s = super::cstr_bytes_to_string(&c.rodata[target_id as usize]);
+                            jit_objc.lookup(&s, false)
+                        }
+                        RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => {
+                            let s = super::cstr_bytes_to_string(&c.rodata[target_id as usize]);
+                            jit_objc.lookup(&s, true)
                         }
                         RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => continue,
                     };
@@ -1168,7 +1366,7 @@ pub mod jit {
                             break;
                         }
                     }
-                    if !data_offsets.is_empty() {
+                    if !data_offsets.is_empty() || !objc_slot_writes.is_empty() {
                         #[cfg(target_os = "macos")]
                         pthread_jit_write_protect_np(0);
                         let mut di = 0usize;
@@ -1178,6 +1376,10 @@ pub mod jit {
                                 data_out[off..off + blob.len()].copy_from_slice(blob);
                                 di += 1;
                             }
+                        }
+                        for &(slot_off, val) in objc_slot_writes {
+                            let off = slot_off - code_end;
+                            data_out[off..off + 8].copy_from_slice(&val.to_le_bytes());
                         }
                         #[cfg(target_os = "macos")]
                         pthread_jit_write_protect_np(1);
@@ -1214,6 +1416,10 @@ pub mod jit {
                             data_out[off..off + blob.len()].copy_from_slice(blob);
                             di += 1;
                         }
+                    }
+                    for &(slot_off, val) in objc_slot_writes {
+                        let off = slot_off - code_end;
+                        data_out[off..off + 8].copy_from_slice(&val.to_le_bytes());
                     }
                 }
                 if err.is_none() {
@@ -2164,6 +2370,15 @@ pub fn link_worker_chunks(
         }
     }
 
+    let mut jit_objc = JitObjcSlots::new();
+    let mut cursor = code.len();
+    for c in chunks {
+        for &(_, target_id, kind) in &c.relocs {
+            jit_objc.record_reloc(kind, target_id, &c.rodata, &mut cursor);
+        }
+    }
+    jit_objc.append_to_vec(&mut code);
+
     let mut data_base_idx = 0u32;
     for (ci, c) in chunks.iter().enumerate() {
         let base = chunk_bases[ci];
@@ -2183,6 +2398,14 @@ pub fn link_worker_chunks(
                 RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => {
                     data_offsets[(data_base_idx + target_id) as usize]
                 }
+                RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => {
+                    let s = cstr_bytes_to_string(&c.rodata[target_id as usize]);
+                    jit_objc.lookup(&s, false)
+                }
+                RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => {
+                    let s = cstr_bytes_to_string(&c.rodata[target_id as usize]);
+                    jit_objc.lookup(&s, true)
+                }
                 RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => continue,
             };
             patch_reloc(&mut code, site, site, target, kind)?;
@@ -2200,6 +2423,11 @@ pub fn link_worker_chunks(
         fn_symbols: Vec::new(),
         line_entries: Vec::new(),
         source_files: Vec::new(),
+        link_libs: Vec::new(),
+        objc_selectors: Vec::new(),
+        objc_classes: Vec::new(),
+        objc_selref_patches: Vec::new(),
+        objc_classref_patches: Vec::new(),
     })
 }
 
@@ -2544,8 +2772,13 @@ fn push_macho_symtab(out: &mut Vec<u8>, symoff: u32, nsyms: u32, stroff: u32, st
 }
 
 fn push_macho_dylib(out: &mut Vec<u8>, path: &str, compat: u32, cur: u32) {
+    push_macho_dylib_cmd(out, path, false, compat, cur);
+}
+
+fn push_macho_dylib_cmd(out: &mut Vec<u8>, path: &str, weak: bool, compat: u32, cur: u32) {
     let cmdsize = align_up_usize(24 + path.len() + 1, 8) as u32;
-    out.extend_from_slice(&0x0Cu32.to_le_bytes()); // LC_LOAD_DYLIB
+    let cmd: u32 = if weak { 0x8000_0018 } else { 0x0C }; // LC_LOAD_WEAK_DYLIB / LC_LOAD_DYLIB
+    out.extend_from_slice(&cmd.to_le_bytes());
     out.extend_from_slice(&cmdsize.to_le_bytes());
     out.extend_from_slice(&24u32.to_le_bytes()); // name.offset
     out.extend_from_slice(&2u32.to_le_bytes()); // timestamp
@@ -2556,6 +2789,22 @@ fn push_macho_dylib(out: &mut Vec<u8>, path: &str, compat: u32, cur: u32) {
     while out.len() & 7 != 0 {
         out.push(0);
     }
+}
+
+fn resolve_macho_link_path(target: &str) -> String {
+    if target.starts_with('/') || target.starts_with("@rpath/") || target.starts_with("@loader_path/") || target.starts_with("@executable_path/") {
+        return target.to_string();
+    }
+    if let Some(stem) = target.strip_suffix(".framework") {
+        return format!("/System/Library/Frameworks/{stem}.framework/{stem}");
+    }
+    if target == "objc" {
+        return "/usr/lib/libobjc.A.dylib".to_string();
+    }
+    if target.ends_with(".dylib") {
+        return format!("/usr/lib/{target}");
+    }
+    format!("/usr/lib/lib{target}.dylib")
 }
 
 /// Emits a self-contained, directly runnable 64-bit Mach-O executable (`MH_EXECUTE`)
@@ -2575,14 +2824,131 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     let needs_runtime_dylib = prog.imports.iter().any(|i| i.lib == ImportLib::Runtime);
     let rt_path = rt_dylib_path.unwrap_or("@executable_path/libneoc.dylib");
 
+    // Collect deduplicated selector and foreign class tables (merging metadata + AOT patch sites).
+    let mut objc_sels: Vec<String> = prog.objc_selectors.clone();
+    for (_, sel) in &prog.objc_selref_patches {
+        if !objc_sels.contains(sel) {
+            objc_sels.push(sel.clone());
+        }
+    }
+    let mut objc_clss: Vec<(String, Option<String>)> = prog.objc_classes.clone();
+    for (_, cls) in &prog.objc_classref_patches {
+        if !objc_clss.iter().any(|(c, _)| c == cls) {
+            objc_clss.push((cls.clone(), None));
+        }
+    }
+
+    // Build ordered `LC_LOAD_DYLIB` table so chained fixup ordinals match load commands 1:1.
+    // Ordinal 1 = libSystem.B.dylib, ordinal 2 (if needed) = runtime dylib, followed by `@link` libs.
+    let mut extra_dylibs: Vec<(String, String, bool)> = Vec::new(); // (raw_target, resolved_path, weak)
+    for (target, weak) in &prog.link_libs {
+        let resolved = resolve_macho_link_path(target);
+        if !extra_dylibs.iter().any(|(_, r, _)| r == &resolved) {
+            extra_dylibs.push((target.clone(), resolved, *weak));
+        }
+    }
+    for imp in &prog.imports {
+        if let ImportLib::Named(ref target) = imp.lib {
+            let resolved = resolve_macho_link_path(target);
+            if !extra_dylibs.iter().any(|(_, r, _)| r == &resolved) {
+                extra_dylibs.push((target.clone(), resolved, false));
+            }
+        }
+    }
+    if (!objc_sels.is_empty() || !objc_clss.is_empty())
+        && !extra_dylibs.iter().any(|(_, r, _)| r == "/usr/lib/libobjc.A.dylib")
+    {
+        extra_dylibs.push((
+            "libobjc.A.dylib".to_string(),
+            "/usr/lib/libobjc.A.dylib".to_string(),
+            false,
+        ));
+    }
+    let extra_ord_base: u32 = if needs_runtime_dylib { 3 } else { 2 };
+    let resolve_named_ord = |target: &str| -> u32 {
+        let resolved = resolve_macho_link_path(target);
+        extra_dylibs
+            .iter()
+            .position(|(raw, r, _)| raw == target || r == &resolved)
+            .map(|i| extra_ord_base + i as u32)
+            .unwrap_or(1)
+    };
+    let libobjc_ord: u32 = resolve_named_ord("libobjc.A.dylib");
+
+    let has_objc = !objc_sels.is_empty() || !objc_clss.is_empty();
+    let mut objc_methname_bytes: Vec<u8> = Vec::new();
+    let mut objc_methname_offs: Vec<u64> = Vec::with_capacity(objc_sels.len());
+    if has_objc {
+        for sel in &objc_sels {
+            objc_methname_offs.push(objc_methname_bytes.len() as u64);
+            objc_methname_bytes.extend_from_slice(sel.as_bytes());
+            objc_methname_bytes.push(0);
+        }
+        if objc_methname_bytes.is_empty() {
+            objc_methname_bytes.push(0);
+        }
+    }
+
     let text_size = prog.code.len() as u64;
-    let text_seg_size = align_up_u64(TEXT_OFF + text_size, PAGE_SIZE);
+    let methname_fileoff = align_up_u64(TEXT_OFF + text_size, 8);
+    let text_end_off = if has_objc {
+        methname_fileoff + objc_methname_bytes.len() as u64
+    } else {
+        TEXT_OFF + text_size
+    };
+    let text_seg_size = align_up_u64(text_end_off, PAGE_SIZE);
 
     let data_vmaddr = TEXT_VMADDR + text_seg_size;
     let data_fileoff = text_seg_size;
     let got_size = (prog.imports.len() as u64) * 8;
     let data_seg_size = if has_imports {
         align_up_u64(got_size.max(8), PAGE_SIZE)
+    } else {
+        0
+    };
+
+    // Build `__DATA` ObjC sections (`__objc_selrefs`, `__objc_classrefs`, `__objc_imageinfo`)
+    // with real `dyld_chained_ptr_64_offset` rebases (`__objc_selrefs`) and binds (`__objc_classrefs`).
+    let objc_data_vmaddr = data_vmaddr + data_seg_size;
+    let objc_data_fileoff = data_fileoff + data_seg_size;
+    let mut objc_data_bytes: Vec<u8> = Vec::new();
+    let selrefs_off = 0u64;
+    let selrefs_size = (objc_sels.len() as u64) * 8;
+    let classrefs_off = selrefs_size;
+    let classrefs_size = (objc_clss.len() as u64) * 8;
+    let imageinfo_off = classrefs_off + classrefs_size;
+    let imageinfo_size = 8u64;
+    let objc_ptr_count = objc_sels.len() + objc_clss.len();
+    let objc_fixup_pages = if objc_ptr_count > 0 {
+        (((objc_ptr_count as u64) * 8 + PAGE_SIZE - 1) / PAGE_SIZE) as usize
+    } else {
+        0
+    };
+    let has_chained_fixups = has_imports || objc_ptr_count > 0;
+    let entries_per_page = (PAGE_SIZE / 8) as usize;
+    let objc_class_imp_base = prog.imports.len();
+    if has_objc {
+        for i in 0..objc_ptr_count {
+            let has_next_in_page =
+                (i + 1 < objc_ptr_count) && ((i + 1) % entries_per_page != 0);
+            let next: u64 = if has_next_in_page { 2 } else { 0 }; // 4-byte stride -> 8 bytes = 2
+            let word: u64 = if i < objc_sels.len() {
+                // `dyld_chained_ptr_64_rebase` (offset from image base `TEXT_VMADDR`, bind = 0)
+                let target = methname_fileoff + objc_methname_offs[i];
+                (target & 0xF_FFFF_FFFF) | ((next & 0xFFF) << 51)
+            } else {
+                // `dyld_chained_ptr_64_bind` to `_OBJC_CLASS_$_<Name>` (bind = 1)
+                let imp_idx = objc_class_imp_base + (i - objc_sels.len());
+                (imp_idx as u64 & 0xFF_FFFF) | ((next & 0xFFF) << 51) | (1u64 << 63)
+            };
+            objc_data_bytes.extend_from_slice(&word.to_le_bytes());
+        }
+        // `__objc_imageinfo`: version = 0, flags = 0x40 (ObjC ABI v2)
+        objc_data_bytes.extend_from_slice(&0u32.to_le_bytes());
+        objc_data_bytes.extend_from_slice(&0x40u32.to_le_bytes());
+    }
+    let objc_data_seg_size = if has_objc {
+        align_up_u64(objc_data_bytes.len().max(8) as u64, PAGE_SIZE)
     } else {
         0
     };
@@ -2595,57 +2961,96 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         0
     };
     if has_imports {
-        let entries_per_page = (PAGE_SIZE / 8) as usize;
         got_bytes.reserve(prog.imports.len() * 8);
         for i in 0..prog.imports.len() {
             let has_next_in_page =
                 (i + 1 < prog.imports.len()) && ((i + 1) % entries_per_page != 0);
-            let next: u64 = if has_next_in_page { 2 } else { 0 }; // 4-byte stride -> 8 bytes = 2
+            let next: u64 = if has_next_in_page { 2 } else { 0 };
             let word: u64 = (i as u64 & 0xFF_FFFF) | ((next & 0xFFF) << 51) | (1u64 << 63);
             got_bytes.extend_from_slice(&word.to_le_bytes());
         }
     }
 
-    // Build `LC_DYLD_CHAINED_FIXUPS` payload (when imports exist).
+    // Build `LC_DYLD_CHAINED_FIXUPS` payload for both `__DATA_CONST.__got` and `__DATA.__objc_*`.
     let mut chained_fixups = Vec::new();
-    if has_imports {
+    if has_chained_fixups {
         let mut sym_strings: Vec<u8> = vec![0]; // offset 0 = empty string
-        let mut import_entries: Vec<u32> = Vec::with_capacity(prog.imports.len());
+        let mut import_entries: Vec<u32> = Vec::with_capacity(prog.imports.len() + objc_clss.len());
         for imp in &prog.imports {
             let name_off = sym_strings.len() as u32;
             sym_strings.push(b'_'); // Mach-O C symbol prefix
             sym_strings.extend_from_slice(imp.name.as_bytes());
             sym_strings.push(0);
-            let lib_ord: u32 = match imp.lib {
+            let lib_ord: u32 = match &imp.lib {
                 ImportLib::System => 1,
                 ImportLib::Runtime => 2,
+                ImportLib::Named(target) => resolve_named_ord(target),
+            };
+            import_entries.push((lib_ord & 0xFF) | ((name_off & 0x7F_FFFF) << 9));
+        }
+        for (cls_name, cls_lib) in &objc_clss {
+            let name_off = sym_strings.len() as u32;
+            sym_strings.extend_from_slice(b"_OBJC_CLASS_$_");
+            sym_strings.extend_from_slice(cls_name.as_bytes());
+            sym_strings.push(0);
+            let lib_ord = match cls_lib.as_deref() {
+                Some(t) => resolve_named_ord(t),
+                None => libobjc_ord,
             };
             import_entries.push((lib_ord & 0xFF) | ((name_off & 0x7F_FFFF) << 9));
         }
 
-        // `dyld_chained_starts_in_image` (4 segments: __PAGEZERO, __TEXT, __DATA_CONST, __LINKEDIT)
-        let mut starts_in_seg = Vec::new();
-        let seg_starts_size = align_up_usize(22 + got_pages * 2, 4) as u32;
-        starts_in_seg.extend_from_slice(&seg_starts_size.to_le_bytes());
-        starts_in_seg.extend_from_slice(&(PAGE_SIZE as u16).to_le_bytes());
-        starts_in_seg.extend_from_slice(&6u16.to_le_bytes()); // DYLD_CHAINED_PTR_64_OFFSET
-        starts_in_seg.extend_from_slice(&(data_vmaddr - TEXT_VMADDR).to_le_bytes());
-        starts_in_seg.extend_from_slice(&0u32.to_le_bytes()); // max_valid_pointer
-        starts_in_seg.extend_from_slice(&(got_pages as u16).to_le_bytes());
-        for _ in 0..got_pages {
-            starts_in_seg.extend_from_slice(&0u16.to_le_bytes()); // first fixup at offset 0 of page
-        }
-        while starts_in_seg.len() < seg_starts_size as usize {
-            starts_in_seg.push(0);
-        }
+        let build_seg_starts = |seg_vm_off: u64, pages: usize| -> Vec<u8> {
+            let mut s = Vec::new();
+            let seg_starts_size = align_up_usize(22 + pages * 2, 4) as u32;
+            s.extend_from_slice(&seg_starts_size.to_le_bytes());
+            s.extend_from_slice(&(PAGE_SIZE as u16).to_le_bytes());
+            s.extend_from_slice(&6u16.to_le_bytes()); // DYLD_CHAINED_PTR_64_OFFSET
+            s.extend_from_slice(&seg_vm_off.to_le_bytes());
+            s.extend_from_slice(&0u32.to_le_bytes()); // max_valid_pointer
+            s.extend_from_slice(&(pages as u16).to_le_bytes());
+            for _ in 0..pages {
+                s.extend_from_slice(&0u16.to_le_bytes());
+            }
+            while s.len() < seg_starts_size as usize {
+                s.push(0);
+            }
+            s
+        };
 
+        let got_starts = if has_imports {
+            build_seg_starts(data_vmaddr - TEXT_VMADDR, got_pages)
+        } else {
+            Vec::new()
+        };
+        let objc_starts = if objc_fixup_pages > 0 {
+            build_seg_starts(objc_data_vmaddr - TEXT_VMADDR, objc_fixup_pages)
+        } else {
+            Vec::new()
+        };
+
+        // Segments in order: __PAGEZERO, __TEXT, [__DATA_CONST], [__DATA], __LINKEDIT.
+        let seg_count: u32 = 3 + u32::from(has_imports) + u32::from(has_objc);
+        let header_size = 4 + seg_count * 4;
+        let got_starts_off = if has_imports { header_size } else { 0 };
+        let objc_starts_off = if objc_fixup_pages > 0 {
+            header_size + got_starts.len() as u32
+        } else {
+            0
+        };
         let mut starts_in_img = Vec::new();
-        starts_in_img.extend_from_slice(&4u32.to_le_bytes()); // seg_count = 4
-        starts_in_img.extend_from_slice(&0u32.to_le_bytes()); // seg 0 (__PAGEZERO)
-        starts_in_img.extend_from_slice(&0u32.to_le_bytes()); // seg 1 (__TEXT)
-        starts_in_img.extend_from_slice(&20u32.to_le_bytes()); // seg 2 (__DATA_CONST)
-        starts_in_img.extend_from_slice(&0u32.to_le_bytes()); // seg 3 (__LINKEDIT)
-        starts_in_img.extend_from_slice(&starts_in_seg);
+        starts_in_img.extend_from_slice(&seg_count.to_le_bytes());
+        starts_in_img.extend_from_slice(&0u32.to_le_bytes()); // __PAGEZERO
+        starts_in_img.extend_from_slice(&0u32.to_le_bytes()); // __TEXT
+        if has_imports {
+            starts_in_img.extend_from_slice(&got_starts_off.to_le_bytes()); // __DATA_CONST
+        }
+        if has_objc {
+            starts_in_img.extend_from_slice(&objc_starts_off.to_le_bytes()); // __DATA
+        }
+        starts_in_img.extend_from_slice(&0u32.to_le_bytes()); // __LINKEDIT
+        starts_in_img.extend_from_slice(&got_starts);
+        starts_in_img.extend_from_slice(&objc_starts);
         while starts_in_img.len() & 3 != 0 {
             starts_in_img.push(0);
         }
@@ -2709,8 +3114,8 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     }
 
     // Compute exact `__LINKEDIT` offsets.
-    let linkedit_vmaddr = data_vmaddr + data_seg_size;
-    let linkedit_fileoff = data_fileoff + data_seg_size;
+    let linkedit_vmaddr = objc_data_vmaddr + objc_data_seg_size;
+    let linkedit_fileoff = objc_data_fileoff + objc_data_seg_size;
     let mut le_cur = linkedit_fileoff;
 
     let fixups_off = le_cur;
@@ -2746,7 +3151,7 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     push_macho_segment(&mut cmds, "__PAGEZERO", 0, TEXT_VMADDR, 0, 0, 0, 0, 0);
     ncmds += 1;
 
-    // 2. __TEXT + __text
+    // 2. __TEXT + __text (+ __objc_methname when ObjC is present)
     push_macho_segment(
         &mut cmds,
         "__TEXT",
@@ -2756,7 +3161,7 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         text_seg_size,
         5,
         5,
-        1,
+        if has_objc { 2 } else { 1 },
     );
     push_macho_section(
         &mut cmds,
@@ -2770,6 +3175,20 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         0,
         0x8000_0400, // S_ATTR_PURE_INSTRUCTIONS | S_ATTR_SOME_INSTRUCTIONS
     );
+    if has_objc {
+        push_macho_section(
+            &mut cmds,
+            "__objc_methname",
+            "__TEXT",
+            TEXT_VMADDR + methname_fileoff,
+            objc_methname_bytes.len() as u64,
+            methname_fileoff as u32,
+            0,
+            0,
+            0,
+            0x2, // S_CSTRING_LITERALS
+        );
+    }
     ncmds += 1;
 
     // 3. __DATA_CONST + __got (if imports exist)
@@ -2803,6 +3222,69 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         ncmds += 1;
     }
 
+    // 3b. __DATA + ObjC metadata sections (`__objc_selrefs`, `__objc_classrefs`, `__objc_imageinfo`)
+    if has_objc {
+        let mut n_objc_sects = 1u32; // always __objc_imageinfo
+        if selrefs_size > 0 {
+            n_objc_sects += 1;
+        }
+        if classrefs_size > 0 {
+            n_objc_sects += 1;
+        }
+        push_macho_segment(
+            &mut cmds,
+            "__DATA",
+            objc_data_vmaddr,
+            objc_data_seg_size,
+            objc_data_fileoff,
+            objc_data_seg_size,
+            3,
+            3,
+            n_objc_sects,
+        );
+        if selrefs_size > 0 {
+            push_macho_section(
+                &mut cmds,
+                "__objc_selrefs",
+                "__DATA",
+                objc_data_vmaddr + selrefs_off,
+                selrefs_size,
+                (objc_data_fileoff + selrefs_off) as u32,
+                3,
+                0,
+                0,
+                0x1000_0005, // S_LITERAL_POINTERS | S_ATTR_NO_DEAD_STRIP
+            );
+        }
+        if classrefs_size > 0 {
+            push_macho_section(
+                &mut cmds,
+                "__objc_classrefs",
+                "__DATA",
+                objc_data_vmaddr + classrefs_off,
+                classrefs_size,
+                (objc_data_fileoff + classrefs_off) as u32,
+                3,
+                0,
+                0,
+                0x1000_0000, // S_ATTR_NO_DEAD_STRIP
+            );
+        }
+        push_macho_section(
+            &mut cmds,
+            "__objc_imageinfo",
+            "__DATA",
+            objc_data_vmaddr + imageinfo_off,
+            imageinfo_size,
+            (objc_data_fileoff + imageinfo_off) as u32,
+            2,
+            0,
+            0,
+            0x0,
+        );
+        ncmds += 1;
+    }
+
     // 4. __LINKEDIT
     push_macho_segment(
         &mut cmds,
@@ -2818,7 +3300,7 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     ncmds += 1;
 
     // 5. LC_DYLD_CHAINED_FIXUPS (0x8000_0034)
-    if has_imports {
+    if has_chained_fixups {
         cmds.extend_from_slice(&0x8000_0034u32.to_le_bytes());
         cmds.extend_from_slice(&16u32.to_le_bytes());
         cmds.extend_from_slice(&(fixups_off as u32).to_le_bytes());
@@ -2888,11 +3370,15 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     cmds.extend_from_slice(&0u64.to_le_bytes()); // stacksize
     ncmds += 1;
 
-    // 14. LC_LOAD_DYLIB (0x0C)
+    // 14. LC_LOAD_DYLIB (0x0C) / LC_LOAD_WEAK_DYLIB (0x80000018)
     push_macho_dylib(&mut cmds, "/usr/lib/libSystem.B.dylib", 0x0001_0000, 0x0527_0000);
     ncmds += 1;
     if needs_runtime_dylib {
         push_macho_dylib(&mut cmds, rt_path, 0x0001_0000, 0x0001_0000);
+        ncmds += 1;
+    }
+    for (_, resolved, weak) in &extra_dylibs {
+        push_macho_dylib_cmd(&mut cmds, resolved, *weak, 0x0001_0000, 0x0001_0000);
         ncmds += 1;
     }
 
@@ -2924,37 +3410,54 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
     let text_end = out.len();
 
     if has_imports {
+        patch_got_jump_stubs(
+            prog.arch,
+            &mut out[text_start..text_end],
+            TEXT_VMADDR + TEXT_OFF,
+            data_vmaddr,
+            &prog.imports,
+        );
+    }
+    // Patch AOT `__DATA,__objc_selrefs` and `__DATA,__objc_classrefs` direct PC-relative loads in `__text`.
+    if !prog.objc_selref_patches.is_empty() || !prog.objc_classref_patches.is_empty() {
         let text_slice = &mut out[text_start..text_end];
-        for (idx, imp) in prog.imports.iter().enumerate() {
-            let stub_off = imp.stub_offset;
-            let stub_vmaddr = TEXT_VMADDR + TEXT_OFF + stub_off as u64;
-            let got_vmaddr = data_vmaddr + (idx as u64) * 8;
+        let patch_objc_load = |slice: &mut [u8], site: usize, target_vmaddr: u64| {
+            let site_vmaddr = TEXT_VMADDR + TEXT_OFF + site as u64;
             match prog.arch {
                 TargetArch::AArch64 => {
-                    let page_delta = ((got_vmaddr >> 12) as i64) - ((stub_vmaddr >> 12) as i64);
-                    let u = page_delta as u32;
-                    let immlo = u & 0x3;
-                    let immhi = (u >> 2) & 0x7_FFFF;
-                    let adrp = 0x9000_0010u32 | (immlo << 29) | (immhi << 5);
-                    let imm12 = ((got_vmaddr & 0xFFF) >> 3) as u32;
-                    let ldr = 0xF940_0210u32 | (imm12 << 10);
-                    let br = 0xD61F_0200u32;
-                    text_slice[stub_off..stub_off + 4].copy_from_slice(&adrp.to_le_bytes());
-                    text_slice[stub_off + 4..stub_off + 8].copy_from_slice(&ldr.to_le_bytes());
-                    text_slice[stub_off + 8..stub_off + 12].copy_from_slice(&br.to_le_bytes());
+                    let _ = patch_arm64_adrp_pair(
+                        &mut slice[site..site + 8],
+                        site_vmaddr as usize,
+                        target_vmaddr as usize,
+                        3,
+                    );
                 }
                 TargetArch::X86_64 => {
-                    let disp = (got_vmaddr as i64 - (stub_vmaddr as i64 + 6)) as i32;
-                    text_slice[stub_off] = 0xFF;
-                    text_slice[stub_off + 1] = 0x25;
-                    text_slice[stub_off + 2..stub_off + 6].copy_from_slice(&disp.to_le_bytes());
+                    let disp = (target_vmaddr as i64 - (site_vmaddr as i64 + 4)) as i32;
+                    slice[site..site + 4].copy_from_slice(&disp.to_le_bytes());
                 }
+            }
+        };
+        for (site, sel) in &prog.objc_selref_patches {
+            if let Some(idx) = objc_sels.iter().position(|s| s == sel) {
+                let va = objc_data_vmaddr + selrefs_off + (idx as u64) * 8;
+                patch_objc_load(text_slice, *site, va);
+            }
+        }
+        for (site, cls) in &prog.objc_classref_patches {
+            if let Some(idx) = objc_clss.iter().position(|(c, _)| c == cls) {
+                let va = objc_data_vmaddr + classrefs_off + (idx as u64) * 8;
+                patch_objc_load(text_slice, *site, va);
             }
         }
     }
     let uuid_digest = sha256(&out[text_start..text_end]);
     out[uuid_file_off..uuid_file_off + 16].copy_from_slice(&uuid_digest[..16]);
 
+    if has_objc {
+        out.resize(methname_fileoff as usize, 0);
+        out.extend_from_slice(&objc_methname_bytes);
+    }
     out.resize(text_seg_size as usize, 0);
 
     // __DATA_CONST.__got
@@ -2963,8 +3466,14 @@ pub fn emit_macho_64_with_runtime(prog: &LinkedProgram, rt_dylib_path: Option<&s
         out.resize((data_fileoff + data_seg_size) as usize, 0);
     }
 
+    // __DATA ObjC sections
+    if has_objc {
+        out.extend_from_slice(&objc_data_bytes);
+        out.resize((objc_data_fileoff + objc_data_seg_size) as usize, 0);
+    }
+
     // __LINKEDIT pre-signature contents
-    if has_imports {
+    if has_chained_fixups {
         out.extend_from_slice(&chained_fixups);
     }
     out.extend_from_slice(&exports_trie);
@@ -3263,6 +3772,228 @@ pub fn link_macho_static(
     Ok(())
 }
 
+/// Emits a dynamically linked 64-bit Linux ELF executable (`ET_EXEC`) with `PT_INTERP`,
+/// `PT_LOAD` (`.interp` + `.text`), `PT_LOAD` (`.dynsym` + `.dynstr` + `.hash` + `.rela.dyn`
+/// + `.dynamic` + `.got`), and `PT_DYNAMIC` with `DT_NEEDED` for `@link(...)` libraries
+/// and GOT/RELA bindings for every AOT import (`ffi.link`).
+pub fn emit_elf_64(prog: &LinkedProgram) -> Vec<u8> {
+    const BASE_VADDR: u64 = 0x40_0000;
+    const PAGE_SIZE: u64 = 0x1000;
+    let (e_machine, interp_bytes, rela_glob_dat): (u16, &[u8], u32) = match prog.arch {
+        TargetArch::X86_64 => (62, b"/lib64/ld-linux-x86-64.so.2\0", 6),     // EM_X86_64, R_X86_64_GLOB_DAT
+        TargetArch::AArch64 => (183, b"/lib/ld-linux-aarch64.so.1\0", 1025), // EM_AARCH64, R_AARCH64_GLOB_DAT
+    };
+
+    let needs_runtime = prog.imports.iter().any(|i| i.lib == ImportLib::Runtime);
+    let mut needed_libs: Vec<String> = Vec::new();
+    let mut push_needed = |lib: &str| {
+        if !needed_libs.iter().any(|l| l == lib) {
+            needed_libs.push(lib.to_string());
+        }
+    };
+    if !prog.imports.is_empty() || !prog.link_libs.is_empty() {
+        push_needed("libc.so.6");
+    }
+    if needs_runtime {
+        push_needed("libneoc.so");
+    }
+    for (target, _weak) in &prog.link_libs {
+        push_needed(target);
+    }
+    for imp in &prog.imports {
+        if let ImportLib::Named(ref target) = imp.lib {
+            push_needed(target);
+        }
+    }
+
+    let is_dynamic = !needed_libs.is_empty() || !prog.imports.is_empty();
+    let phnum: u16 = if is_dynamic { 4 } else { 1 }; // PT_INTERP, PT_LOAD(RX), PT_LOAD(RW), PT_DYNAMIC
+    let interp_fileoff = 64 + (phnum as u64) * 56;
+    let interp_vaddr = BASE_VADDR + interp_fileoff;
+    let interp_len = interp_bytes.len() as u64;
+
+    let text_fileoff = PAGE_SIZE;
+    let text_vaddr = BASE_VADDR + text_fileoff;
+    let text_size = prog.code.len() as u64;
+    let entry_vaddr = text_vaddr + prog.entry_offset.unwrap_or(0) as u64;
+
+    // Build dynamic tables: `.dynstr`, `.dynsym`, SysV `.hash`, `.rela.dyn`, `.got`, `.dynamic`.
+    let mut dynstr: Vec<u8> = vec![0];
+    let mut needed_offs: Vec<u64> = Vec::with_capacity(needed_libs.len());
+    for lib in &needed_libs {
+        needed_offs.push(dynstr.len() as u64);
+        dynstr.extend_from_slice(lib.as_bytes());
+        dynstr.push(0);
+    }
+    let mut dynsym: Vec<u8> = Vec::with_capacity((prog.imports.len() + 1) * 24);
+    dynsym.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+    for imp in &prog.imports {
+        let st_name = dynstr.len() as u32;
+        dynstr.extend_from_slice(imp.name.as_bytes());
+        dynstr.push(0);
+        dynsym.extend_from_slice(&st_name.to_le_bytes());
+        dynsym.push((1 << 4) | 2); // STB_GLOBAL | STT_FUNC
+        dynsym.push(0);            // STV_DEFAULT
+        dynsym.extend_from_slice(&0u16.to_le_bytes()); // SHN_UNDEF
+        dynsym.extend_from_slice(&0u64.to_le_bytes()); // st_value
+        dynsym.extend_from_slice(&0u64.to_le_bytes()); // st_size
+    }
+    // Minimal valid SysV DT_HASH (nbucket = 1, nchain = nsyms).
+    let nsyms = (prog.imports.len() + 1) as u32;
+    let mut hash_bytes: Vec<u8> = Vec::with_capacity((2 + 1 + nsyms as usize) * 4);
+    hash_bytes.extend_from_slice(&1u32.to_le_bytes()); // nbucket
+    hash_bytes.extend_from_slice(&nsyms.to_le_bytes()); // nchain
+    hash_bytes.extend_from_slice(&(if nsyms > 1 { 1u32 } else { 0u32 }).to_le_bytes()); // bucket[0]
+    for i in 0..nsyms {
+        let next = if i >= 1 && i + 1 < nsyms { i + 1 } else { 0 };
+        hash_bytes.extend_from_slice(&next.to_le_bytes());
+    }
+
+    let dyn_fileoff = align_up_u64(text_fileoff + text_size.max(1), PAGE_SIZE);
+    let dyn_vaddr = BASE_VADDR + dyn_fileoff;
+
+    let mut cur_off = 0u64;
+    let dynsym_off = cur_off;
+    cur_off = align_up_u64(cur_off + dynsym.len() as u64, 8);
+    let dynstr_off = cur_off;
+    cur_off = align_up_u64(cur_off + dynstr.len() as u64, 8);
+    let hash_off = cur_off;
+    cur_off = align_up_u64(cur_off + hash_bytes.len() as u64, 8);
+    let rela_off = cur_off;
+    let rela_size = (prog.imports.len() as u64) * 24;
+    cur_off = align_up_u64(cur_off + rela_size, 8);
+    let got_off = cur_off;
+    let got_size = (prog.imports.len() as u64) * 8;
+    cur_off = align_up_u64(cur_off + got_size, 8);
+    let dynamic_off = cur_off;
+
+    let mut rela_bytes: Vec<u8> = Vec::with_capacity(rela_size as usize);
+    for idx in 0..prog.imports.len() {
+        let r_offset = dyn_vaddr + got_off + (idx as u64) * 8;
+        let sym_idx = (idx + 1) as u64;
+        let r_info = (sym_idx << 32) | (rela_glob_dat as u64);
+        rela_bytes.extend_from_slice(&r_offset.to_le_bytes());
+        rela_bytes.extend_from_slice(&r_info.to_le_bytes());
+        rela_bytes.extend_from_slice(&0i64.to_le_bytes()); // r_addend
+    }
+
+    let mut dynamic_bytes: Vec<u8> = Vec::new();
+    if is_dynamic {
+        for off in &needed_offs {
+            dynamic_bytes.extend_from_slice(&1u64.to_le_bytes()); // DT_NEEDED
+            dynamic_bytes.extend_from_slice(&off.to_le_bytes());
+        }
+        dynamic_bytes.extend_from_slice(&4u64.to_le_bytes()); // DT_HASH
+        dynamic_bytes.extend_from_slice(&(dyn_vaddr + hash_off).to_le_bytes());
+        dynamic_bytes.extend_from_slice(&5u64.to_le_bytes()); // DT_STRTAB
+        dynamic_bytes.extend_from_slice(&(dyn_vaddr + dynstr_off).to_le_bytes());
+        dynamic_bytes.extend_from_slice(&6u64.to_le_bytes()); // DT_SYMTAB
+        dynamic_bytes.extend_from_slice(&(dyn_vaddr + dynsym_off).to_le_bytes());
+        dynamic_bytes.extend_from_slice(&10u64.to_le_bytes()); // DT_STRSZ
+        dynamic_bytes.extend_from_slice(&(dynstr.len() as u64).to_le_bytes());
+        dynamic_bytes.extend_from_slice(&11u64.to_le_bytes()); // DT_SYMENT
+        dynamic_bytes.extend_from_slice(&24u64.to_le_bytes());
+        if rela_size > 0 {
+            dynamic_bytes.extend_from_slice(&7u64.to_le_bytes()); // DT_RELA
+            dynamic_bytes.extend_from_slice(&(dyn_vaddr + rela_off).to_le_bytes());
+            dynamic_bytes.extend_from_slice(&8u64.to_le_bytes()); // DT_RELASZ
+            dynamic_bytes.extend_from_slice(&rela_size.to_le_bytes());
+            dynamic_bytes.extend_from_slice(&9u64.to_le_bytes()); // DT_RELAENT
+            dynamic_bytes.extend_from_slice(&24u64.to_le_bytes());
+        }
+        dynamic_bytes.extend_from_slice(&0u64.to_le_bytes()); // DT_NULL
+        dynamic_bytes.extend_from_slice(&0u64.to_le_bytes());
+    }
+    let dyn_seg_size = dynamic_off + dynamic_bytes.len() as u64;
+
+    let mut out = Vec::with_capacity((dyn_fileoff + dyn_seg_size) as usize);
+    // ELF64 Header (64 bytes)
+    out.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
+    out.extend_from_slice(&[0u8; 8]);
+    out.extend_from_slice(&2u16.to_le_bytes()); // ET_EXEC
+    out.extend_from_slice(&e_machine.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes()); // EV_CURRENT
+    out.extend_from_slice(&entry_vaddr.to_le_bytes());
+    out.extend_from_slice(&64u64.to_le_bytes()); // e_phoff
+    out.extend_from_slice(&0u64.to_le_bytes()); // e_shoff
+    out.extend_from_slice(&0u32.to_le_bytes()); // e_flags
+    out.extend_from_slice(&64u16.to_le_bytes()); // e_ehsize
+    out.extend_from_slice(&56u16.to_le_bytes()); // e_phentsize
+    out.extend_from_slice(&phnum.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // e_shentsize
+    out.extend_from_slice(&0u16.to_le_bytes()); // e_shnum
+    out.extend_from_slice(&0u16.to_le_bytes()); // e_shstrndx
+
+    let push_phdr = |buf: &mut Vec<u8>, p_type: u32, p_flags: u32, off: u64, vaddr: u64, filesz: u64, memsz: u64, align: u64| {
+        buf.extend_from_slice(&p_type.to_le_bytes());
+        buf.extend_from_slice(&p_flags.to_le_bytes());
+        buf.extend_from_slice(&off.to_le_bytes());
+        buf.extend_from_slice(&vaddr.to_le_bytes());
+        buf.extend_from_slice(&vaddr.to_le_bytes()); // p_paddr
+        buf.extend_from_slice(&filesz.to_le_bytes());
+        buf.extend_from_slice(&memsz.to_le_bytes());
+        buf.extend_from_slice(&align.to_le_bytes());
+    };
+
+    if is_dynamic {
+        // PT_INTERP
+        push_phdr(&mut out, 3, 4, interp_fileoff, interp_vaddr, interp_len, interp_len, 1);
+    }
+    // PT_LOAD (headers + .interp + .text, RX)
+    let rx_filesz = text_fileoff + text_size;
+    push_phdr(&mut out, 1, 5, 0, BASE_VADDR, rx_filesz, rx_filesz, PAGE_SIZE);
+    if is_dynamic {
+        // PT_LOAD (.dynsym + .dynstr + .hash + .rela.dyn + .got + .dynamic, RW)
+        push_phdr(&mut out, 1, 6, dyn_fileoff, dyn_vaddr, dyn_seg_size, dyn_seg_size, PAGE_SIZE);
+        // PT_DYNAMIC
+        push_phdr(
+            &mut out,
+            2,
+            6,
+            dyn_fileoff + dynamic_off,
+            dyn_vaddr + dynamic_off,
+            dynamic_bytes.len() as u64,
+            dynamic_bytes.len() as u64,
+            8,
+        );
+    }
+
+    if is_dynamic {
+        out.resize(interp_fileoff as usize, 0);
+        out.extend_from_slice(interp_bytes);
+    }
+    out.resize(text_fileoff as usize, 0);
+    let text_start = out.len();
+    out.extend_from_slice(&prog.code);
+    let text_end = out.len();
+
+    // Patch GOT jump stubs in `.text` to point to `.got[idx]`.
+    if !prog.imports.is_empty() {
+        patch_got_jump_stubs(
+            prog.arch,
+            &mut out[text_start..text_end],
+            text_vaddr,
+            dyn_vaddr + got_off,
+            &prog.imports,
+        );
+    }
+
+    if is_dynamic {
+        out.resize((dyn_fileoff + dynsym_off) as usize, 0);
+        out.extend_from_slice(&dynsym);
+        out.resize((dyn_fileoff + dynstr_off) as usize, 0);
+        out.extend_from_slice(&dynstr);
+        out.resize((dyn_fileoff + hash_off) as usize, 0);
+        out.extend_from_slice(&hash_bytes);
+        out.resize((dyn_fileoff + rela_off) as usize, 0);
+        out.extend_from_slice(&rela_bytes);
+        out.resize((dyn_fileoff + got_off) as usize, 0);
+        out.resize((dyn_fileoff + dynamic_off) as usize, 0);
+        out.extend_from_slice(&dynamic_bytes);
+    }
+    out
+}
+
 /// Emits a self-contained 64-bit Windows PE32+ executable image (`.exe`) with
 /// `.text` (including `_start` -> `main` -> `ExitProcess` + IAT jump stubs) and
 /// `.rdata` (Import Directory Table + ILT + IAT for `KERNEL32.dll` and `neoc.dll`).
@@ -3284,33 +4015,43 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
     let text_raw_size = align_up_usize(text_len, FILE_ALIGN as usize) as u32;
     let rdata_rva = TEXT_RVA + align_up_usize(text_len.max(1), SECT_ALIGN as usize) as u32;
 
-    // Partition imports into DLL buckets without cloning symbol Strings.
-    let mut k32_syms: Vec<&str> = vec!["ExitProcess"];
-    let mut rt_syms: Vec<&str> = Vec::new();
+    // Partition imports into real DLL buckets (`KERNEL32.dll`, `neoc.dll`, and `@link` DLLs).
+    // Only DLLs with at least one imported symbol receive an Import Directory Table entry.
+    let mut dlls: Vec<(String, Vec<&str>)> = vec![("KERNEL32.dll".to_string(), vec!["ExitProcess"])];
+    let mut rt_dll_idx: Option<usize> = None;
     let mut imp_slot_loc: Vec<(usize, usize)> = Vec::with_capacity(prog.imports.len());
     for imp in &prog.imports {
         let name = imp.name.as_str();
-        match imp.lib {
-            ImportLib::System => {
-                if let Some(pos) = k32_syms.iter().position(|&s| s == name) {
-                    imp_slot_loc.push((0, pos));
+        let di = match &imp.lib {
+            ImportLib::System => 0,
+            ImportLib::Runtime => *rt_dll_idx.get_or_insert_with(|| {
+                let idx = dlls.len();
+                dlls.push(("neoc.dll".to_string(), Vec::new()));
+                idx
+            }),
+            ImportLib::Named(target) => {
+                let dll_name = if target.ends_with(".dll") || target.ends_with(".DLL") {
+                    target.clone()
                 } else {
-                    let pos = k32_syms.len();
-                    k32_syms.push(name);
-                    imp_slot_loc.push((0, pos));
+                    format!("{target}.dll")
+                };
+                if let Some(pos) = dlls.iter().position(|(n, _)| n.eq_ignore_ascii_case(&dll_name)) {
+                    pos
+                } else {
+                    let idx = dlls.len();
+                    dlls.push((dll_name, Vec::new()));
+                    idx
                 }
             }
-            ImportLib::Runtime => {
-                let pos = rt_syms.len();
-                rt_syms.push(name);
-                imp_slot_loc.push((1, pos));
-            }
+        };
+        let syms = &mut dlls[di].1;
+        if let Some(pos) = syms.iter().position(|&s| s == name) {
+            imp_slot_loc.push((di, pos));
+        } else {
+            let pos = syms.len();
+            syms.push(name);
+            imp_slot_loc.push((di, pos));
         }
-    }
-
-    let mut dlls: Vec<(&str, Vec<&str>)> = vec![("KERNEL32.dll", k32_syms)];
-    if !rt_syms.is_empty() {
-        dlls.push(("neoc.dll", rt_syms));
     }
 
     // Build `.rdata`: [IATs] [Import Directory Table] [ILTs] [DLL names + Hint/Name entries]

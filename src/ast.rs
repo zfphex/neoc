@@ -89,6 +89,7 @@ pub enum AttrArg {
     Op(AttrOp),
     Int(i64),
     KeyInt(SymId, i64),
+    Call(SymId, Box<AttrArg>),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -118,6 +119,7 @@ pub enum TypeRefKind {
     Generic(SymId, Box<[TypeRef]>),
     Slice(Box<TypeRef>),
     MutSlice(Box<TypeRef>),
+    MutPtr(Box<TypeRef>),
     Array(Box<TypeRef>, ArrayLen),
     Tuple(Box<[TypeRef]>),
     FnPtr(Box<FnPtrTypeRef>),
@@ -291,11 +293,70 @@ pub struct UseHeader {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DerivedLenProp {
+    Len,
+    ByteLen,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternParamDecl {
+    pub mode: ParamMode,
+    pub name: SymId,
+    pub ty: TypeRef,
+    pub derived_len: Option<(SymId, DerivedLenProp)>,
+    pub span: Span,
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ExternFnDecl {
+    pub attrs: Vec<Attr>,
     pub name: SymId,
-    pub params: Vec<ParamDecl>,
+    pub params: Vec<ExternParamDecl>,
     pub ret_ty: Option<TypeRef>,
+    pub from_params: Vec<SymId>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ExternBlockHeader {
+    pub attrs: Vec<Attr>,
+    pub fns: Vec<ExternFnDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum VtableMember {
+    Field {
+        attrs: Vec<Attr>,
+        name: SymId,
+        ty: TypeRef,
+        span: Span,
+    },
+    Method(ExternFnDecl),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct VtableHeader {
+    pub attrs: Vec<Attr>,
+    pub name: SymId,
+    pub base: Option<SymId>,
+    pub members: Vec<VtableMember>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum ObjcMember {
+    ExternMethod(ExternFnDecl),
+    Method(FnHeader),
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjcHeader {
+    pub attrs: Vec<Attr>,
+    pub name: SymId,
+    pub super_cls: Option<SymId>,
+    pub members: Vec<ObjcMember>,
     pub span: Span,
 }
 
@@ -322,65 +383,66 @@ pub enum TopItem {
     Enum(EnumHeader),
     Flags(FlagsHeader),
     View(ViewHeader),
+    Vtable(VtableHeader),
+    Objc(ObjcHeader),
     Callable(FnHeader),
-    ExternBlock(Vec<ExternFnDecl>, Span),
+    ExternBlock(ExternBlockHeader),
     StaticAssert(StaticAssertHeader),
 }
 
 /// Remaps all Pass 1 `SymId`s in a `TopItem` after merging parallel chunk interners.
 pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
-    let r = |s: &mut SymId| {
+    #[inline]
+    fn remap_sym(s: &mut SymId, remap: &[SymId]) {
         if *s != SymId::INVALID {
             *s = remap[s.0 as usize];
         }
-    };
+    }
+    let r = |s: &mut SymId| remap_sym(s, remap);
+    fn remap_attr_arg(arg: &mut AttrArg, remap: &[SymId]) {
+        match arg {
+            AttrArg::Ident(id) | AttrArg::KeyInt(id, _) => remap_sym(id, remap),
+            AttrArg::Path(segs) => {
+                for s in segs {
+                    remap_sym(s, remap);
+                }
+            }
+            AttrArg::Call(id, inner) => {
+                remap_sym(id, remap);
+                remap_attr_arg(inner, remap);
+            }
+            AttrArg::Str(_) | AttrArg::Op(_) | AttrArg::Int(_) => {}
+        }
+    }
     let remap_attrs = |attrs: &mut [Attr]| {
         for a in attrs {
             r(&mut a.name);
             for arg in &mut a.args {
-                match arg {
-                    AttrArg::Ident(id) | AttrArg::KeyInt(id, _) => r(id),
-                    AttrArg::Path(segs) => {
-                        for s in segs {
-                            r(s);
-                        }
-                    }
-                    AttrArg::Str(_) | AttrArg::Op(_) | AttrArg::Int(_) => {}
-                }
+                remap_attr_arg(arg, remap);
             }
         }
     };
     fn remap_tr(tr: &mut TypeRef, remap: &[SymId]) {
         match &mut tr.kind {
-            TypeRefKind::Named(s) => {
-                if *s != SymId::INVALID {
-                    *s = remap[s.0 as usize];
-                }
-            }
+            TypeRefKind::Named(s) => remap_sym(s, remap),
             TypeRefKind::Qualified(p, s) => {
-                if *p != SymId::INVALID {
-                    *p = remap[p.0 as usize];
-                }
-                if *s != SymId::INVALID {
-                    *s = remap[s.0 as usize];
-                }
+                remap_sym(p, remap);
+                remap_sym(s, remap);
             }
             TypeRefKind::ConstInt(_) => {}
             TypeRefKind::Generic(s, args) => {
-                if *s != SymId::INVALID {
-                    *s = remap[s.0 as usize];
-                }
+                remap_sym(s, remap);
                 for a in args.iter_mut() {
                     remap_tr(a, remap);
                 }
             }
-            TypeRefKind::Slice(inner) | TypeRefKind::MutSlice(inner) => remap_tr(inner, remap),
+            TypeRefKind::Slice(inner) | TypeRefKind::MutSlice(inner) | TypeRefKind::MutPtr(inner) => {
+                remap_tr(inner, remap)
+            }
             TypeRefKind::Array(inner, len) => {
                 remap_tr(inner, remap);
-                if let ArrayLen::Const(s) = len
-                    && *s != SymId::INVALID
-                {
-                    *s = remap[s.0 as usize];
+                if let ArrayLen::Const(s) = len {
+                    remap_sym(s, remap);
                 }
             }
             TypeRefKind::Tuple(elems) => {
@@ -399,6 +461,44 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
         }
     }
 
+    let remap_extern_fn = |ef: &mut ExternFnDecl| {
+        remap_attrs(&mut ef.attrs);
+        r(&mut ef.name);
+        for p in &mut ef.params {
+            r(&mut p.name);
+            remap_tr(&mut p.ty, remap);
+            if let Some((s, _)) = &mut p.derived_len {
+                r(s);
+            }
+        }
+        if let Some(rt) = &mut ef.ret_ty {
+            remap_tr(rt, remap);
+        }
+        for fp in &mut ef.from_params {
+            r(fp);
+        }
+    };
+    let remap_fn_header = |h: &mut FnHeader| {
+        remap_attrs(&mut h.attrs);
+        if let Some(ot) = &mut h.owner_type {
+            r(ot);
+        }
+        r(&mut h.name);
+        for p in &mut h.params {
+            r(&mut p.name);
+            remap_tr(&mut p.ty, remap);
+        }
+        if let Some(rt) = &mut h.ret_ty {
+            remap_tr(rt, remap);
+        }
+        for op in &mut h.origin_params {
+            r(op);
+        }
+        if let LeadingSetHint::SingleSimple { name, ty, .. } = &mut h.leading_set {
+            r(name);
+            r(ty);
+        }
+    };
     match item {
         TopItem::Use(u) => {
             for s in &mut u.path {
@@ -465,37 +565,41 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
                 remap_tr(&mut f.ty, remap);
             }
         }
-        TopItem::Callable(h) => {
-            remap_attrs(&mut h.attrs);
-            if let Some(ot) = &mut h.owner_type {
-                r(ot);
+        TopItem::Vtable(vt) => {
+            remap_attrs(&mut vt.attrs);
+            r(&mut vt.name);
+            if let Some(b) = &mut vt.base {
+                r(b);
             }
-            r(&mut h.name);
-            for p in &mut h.params {
-                r(&mut p.name);
-                remap_tr(&mut p.ty, remap);
-            }
-            if let Some(rt) = &mut h.ret_ty {
-                remap_tr(rt, remap);
-            }
-            for op in &mut h.origin_params {
-                r(op);
-            }
-            if let LeadingSetHint::SingleSimple { name, ty, .. } = &mut h.leading_set {
-                r(name);
-                r(ty);
+            for m in &mut vt.members {
+                match m {
+                    VtableMember::Field { attrs, name, ty, .. } => {
+                        remap_attrs(attrs);
+                        r(name);
+                        remap_tr(ty, remap);
+                    }
+                    VtableMember::Method(ef) => remap_extern_fn(ef),
+                }
             }
         }
-        TopItem::ExternBlock(fns, _) => {
-            for ef in fns {
-                r(&mut ef.name);
-                for p in &mut ef.params {
-                    r(&mut p.name);
-                    remap_tr(&mut p.ty, remap);
+        TopItem::Objc(ob) => {
+            remap_attrs(&mut ob.attrs);
+            r(&mut ob.name);
+            if let Some(sup) = &mut ob.super_cls {
+                r(sup);
+            }
+            for m in &mut ob.members {
+                match m {
+                    ObjcMember::ExternMethod(ef) => remap_extern_fn(ef),
+                    ObjcMember::Method(h) => remap_fn_header(h),
                 }
-                if let Some(rt) = &mut ef.ret_ty {
-                    remap_tr(rt, remap);
-                }
+            }
+        }
+        TopItem::Callable(h) => remap_fn_header(h),
+        TopItem::ExternBlock(eb) => {
+            remap_attrs(&mut eb.attrs);
+            for ef in &mut eb.fns {
+                remap_extern_fn(ef);
             }
         }
         TopItem::StaticAssert(_) => {}

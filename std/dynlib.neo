@@ -1,0 +1,56 @@
+# Standard Dynamic Library Loading (`std.dynlib`, `--profile=native`)
+#
+# Provides `DynLib`, `dynlib_open(path: str) -> Option[DynLib]`, and
+# `lib.sym(name: str) -> Option[Ptr[void]]` using native OS APIs directly.
+
+@os(macos, linux)
+extern:
+    @cname("dlopen")
+    fn _dynlib_dlopen(filename: CStr, flags: i32) -> Option[Ptr[void]]
+    @cname("dlsym")
+    fn _dynlib_sym(handle: Ptr[void], symbol: CStr) -> Option[Ptr[void]]
+    @cname("dlclose")
+    fn _dynlib_close(handle: Ptr[void]) -> i32
+
+@os(windows), link("kernel32.dll")
+extern:
+    @cname("LoadLibraryW")
+    fn _dynlib_load_library_w(path: WStr) -> Option[Ptr[void]]
+    @cname("GetProcAddress")
+    fn _dynlib_sym(module: Ptr[void], name: CStr) -> Option[Ptr[void]]
+    @cname("FreeLibrary")
+    fn _dynlib_close(module: Ptr[void]) -> i32
+
+@repr(c)
+@drop(dynlib_close)
+struct DynLib:
+    handle: Ptr[void]
+
+@os(macos, linux)
+fn dynlib_open(path: str) -> Option[DynLib]:
+    mut scratch = Region.stack[512]()
+    unsafe:
+        if _dynlib_dlopen(scratch.cstr(path), 2) is Some(h):
+            return Option.Some(DynLib(handle: h))
+    return Option.None
+
+@os(windows)
+fn dynlib_open(path: str) -> Option[DynLib]:
+    mut scratch = Region.stack[512]()
+    unsafe:
+        if _dynlib_load_library_w(scratch.wstr(path)) is Some(h):
+            return Option.Some(DynLib(handle: h))
+    return Option.None
+
+fn sym(lib: DynLib, name: str) -> Option[Ptr[void]]:
+    if lib.handle == (0 as Ptr[void]):
+        return Option.None
+    mut scratch = Region.stack[256]()
+    unsafe:
+        return _dynlib_sym(lib.handle, scratch.cstr(name))
+
+fn dynlib_close(mut lib: DynLib):
+    if lib.handle != (0 as Ptr[void]):
+        unsafe:
+            _ = _dynlib_close(lib.handle)
+        lib.handle = 0 as Ptr[void]

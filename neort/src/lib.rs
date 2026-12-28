@@ -174,6 +174,32 @@ define_runtime_fns! {
     RegionCheckpoint    => rt_region_checkpoint,
     RegionRestore       => rt_region_restore,
     RegionDrop          => rt_region_drop,
+    RegionStackInit     => rt_region_stack_init,
+    RegionCstr          => rt_region_cstr,
+    RegionWstr          => rt_region_wstr,
+
+    // Chapter 12 Native Interop Runtime Helpers (`spec/12`)
+    VolatileCopy        => rt_volatile_copy,
+    ComVtblGetOrInit    => rt_com_vtbl_get_or_init,
+    ComQueryInterface   => rt_com_query_interface,
+    ComAddRef           => rt_com_add_ref,
+    ComRelease          => rt_com_release,
+    TrampolineAcquire   => rt_trampoline_acquire,
+    TrampolineGetFn     => rt_trampoline_get_fn,
+    TrampolineGetCtx    => rt_trampoline_get_ctx,
+    TrampolineFnPtr     => rt_trampoline_fn_ptr,
+    TrampolineRelease   => rt_trampoline_release,
+    TryFault            => rt_try_fault,
+    ObjcRelease         => rt_objc_release,
+    ObjcSel             => rt_objc_sel,
+    ObjcClass           => rt_objc_class,
+    ObjcImp             => rt_objc_imp,
+    ObjcMsgSend         => objc_msgSend      : crate::core::objc_msg_send_addr(),
+    ObjcMsgSendSuper    => objc_msgSendSuper : crate::core::objc_msg_send_super_addr(),
+    ObjcMsgSendFpret    => objc_msgSend_fpret: crate::core::objc_msg_send_fpret_addr(),
+    ObjcMsgSendStret    => objc_msgSend_stret: crate::core::objc_msg_send_stret_addr(),
+    ObjcRegisterSubclass => rt_objc_register_subclass,
+    ObjcIvarPtr         => rt_objc_ivar_ptr,
 
     // Table[T] (SoA, 64B-aligned, SIMD-padded, lazy slot map)
     TableNew            => rt_table_new,
@@ -191,16 +217,13 @@ define_runtime_fns! {
 
     // Concurrency Primitives (`spec/08`)
     // Atomic[T]
-    AtomicNew32         => rt_atomic_new_32,
-    AtomicNew64         => rt_atomic_new_64,
-    AtomicShare32       => rt_atomic_share_32,
-    AtomicShare64       => rt_atomic_share_64,
-    AtomicDrop32        => rt_atomic_drop_32,
-    AtomicDrop64        => rt_atomic_drop_64,
+    AtomicLoad8         => rt_atomic_load_8,
     AtomicLoad32        => rt_atomic_load_32,
     AtomicLoad64        => rt_atomic_load_64,
+    AtomicStore8        => rt_atomic_store_8,
     AtomicStore32       => rt_atomic_store_32,
     AtomicStore64       => rt_atomic_store_64,
+    AtomicSwap8         => rt_atomic_swap_8,
     AtomicSwap32        => rt_atomic_swap_32,
     AtomicSwap64        => rt_atomic_swap_64,
     AtomicFetchAdd32    => rt_atomic_fetch_add_32,
@@ -211,12 +234,19 @@ define_runtime_fns! {
     AtomicFetchSubF32   => rt_atomic_fetch_sub_f32,
     AtomicFetchAddF64   => rt_atomic_fetch_add_f64,
     AtomicFetchSubF64   => rt_atomic_fetch_sub_f64,
+    AtomicCas8          => rt_atomic_cas_8,
     AtomicCas32         => rt_atomic_cas_32,
     AtomicCas64         => rt_atomic_cas_64,
     AtomicWait32        => rt_atomic_wait_32,
     AtomicNotifyOne32   => rt_atomic_notify_one_32,
     AtomicNotifyAll32   => rt_atomic_notify_all_32,
     AtomicWake32Fn      => rt_atomic_wake_32_fn,
+
+    // Shared[T] (Atomically Reference-Counted Read-Only Handle)
+    SharedNew           => rt_shared_new,
+    SharedClone         => rt_shared_clone,
+    SharedDec           => rt_shared_dec,
+    SharedFree          => rt_shared_free,
 
     // RingBuffer[T] (Bounded SPSC)
     RingNew             => rt_ring_new,

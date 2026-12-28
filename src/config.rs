@@ -13,6 +13,62 @@ pub enum CompileProfile {
     Native,
 }
 
+/// Target operating system bitmask (`ffi.os`).
+pub const OS_MACOS: u8 = 1 << 0;
+pub const OS_WINDOWS: u8 = 1 << 1;
+pub const OS_LINUX: u8 = 1 << 2;
+pub const OS_ALL: u8 = OS_MACOS | OS_WINDOWS | OS_LINUX;
+
+/// Execution-domain capability `forbids` bitmask (`ffi.cap.mask`, bits 0..=7).
+pub const CAP_NO_ALLOC: u64 = 1 << 0;
+pub const CAP_NO_LOCK: u64 = 1 << 1;
+pub const CAP_NO_IO: u64 = 1 << 2;
+
+/// Execution-domain capability `needs`/`grants` bitmask (`ffi.cap.mask`, bits 8..=15).
+/// Disjoint from `forbids` bits so masks never collide when formatted or combined.
+pub const CAP_MAIN_THREAD: u64 = 1 << 8;
+pub const CAP_COM_STA: u64 = 1 << 9;
+pub const CAP_COM_MTA: u64 = 1 << 10;
+pub const CAP_OFFTHREAD: u64 = 1 << 11;
+
+/// Target operating system (`ffi.os`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum TargetOs {
+    MacOs,
+    Windows,
+    Linux,
+}
+
+impl TargetOs {
+    pub const fn host() -> Self {
+        #[cfg(target_os = "macos")]
+        {
+            TargetOs::MacOs
+        }
+        #[cfg(target_os = "windows")]
+        {
+            TargetOs::Windows
+        }
+        #[cfg(target_os = "linux")]
+        {
+            TargetOs::Linux
+        }
+        #[cfg(not(any(target_os = "macos", target_os = "windows", target_os = "linux")))]
+        {
+            TargetOs::Linux
+        }
+    }
+
+    #[inline]
+    pub const fn mask(self) -> u8 {
+        match self {
+            TargetOs::MacOs => OS_MACOS,
+            TargetOs::Windows => OS_WINDOWS,
+            TargetOs::Linux => OS_LINUX,
+        }
+    }
+}
+
 /// Supported 64-bit native targets (`types.prim.targets`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetArch {
@@ -233,6 +289,7 @@ impl fmt::Display for OptConfig {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct CompileOptions {
     pub target: TargetArch,
+    pub target_os: TargetOs,
     pub profile: CompileProfile,
     pub opt: OptConfig,
     pub enable_profiling: bool,
@@ -276,6 +333,7 @@ impl Default for CompileOptions {
         let target = TargetArch::host();
         Self {
             target,
+            target_os: TargetOs::host(),
             profile: CompileProfile::Native,
             opt: OptConfig::default(),
             enable_profiling: false,

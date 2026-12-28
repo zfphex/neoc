@@ -61,6 +61,7 @@ pub mod completion_item_kind {
 }
 
 pub mod symbol_kind {
+    pub const CLASS: u32 = 5;
     pub const METHOD: u32 = 6;
     pub const FIELD: u32 = 8;
     pub const ENUM: u32 = 10;
@@ -811,6 +812,16 @@ fn analyze_document(
                     }
                 }
             }
+            TopItem::Vtable(vt) => {
+                if let Some(&tid) = index.type_by_name.get(&vt.name) {
+                    type_spans.insert(tid, vt.span);
+                }
+            }
+            TopItem::Objc(ob) => {
+                if let Some(&tid) = index.type_by_name.get(&ob.name) {
+                    type_spans.insert(tid, ob.span);
+                }
+            }
             TopItem::Const(c) => {
                 const_spans.insert(c.name, c.span);
             }
@@ -1494,7 +1505,10 @@ fn find_type_ref_at(tr: &TypeRef, offset: u32) -> Option<&TypeRef> {
             }
             Some(tr)
         }
-        TypeRefKind::Slice(inner) | TypeRefKind::MutSlice(inner) | TypeRefKind::Array(inner, _) => {
+        TypeRefKind::Slice(inner)
+        | TypeRefKind::MutSlice(inner)
+        | TypeRefKind::MutPtr(inner)
+        | TypeRefKind::Array(inner, _) => {
             find_type_ref_at(inner, offset).or(Some(tr))
         }
         TypeRefKind::Tuple(elems) => {
@@ -1596,6 +1610,9 @@ fn resolved_call_desc(call: ResolvedCall) -> &'static str {
             RegionOp::Checkpoint => "Saves the current bump offset so the region can be rolled back later.",
             RegionOp::Format => "Formats `template` with `args` into the region arena and returns a `str` slice.",
             RegionOp::Alloc(_) => "Allocates a zero-initialized `mut [T]` slice backed by the region arena.",
+            RegionOp::Cstr => "Copies a string with a null terminator into the region arena and returns `CStr`.",
+            RegionOp::Wstr => "Encodes a string as null-terminated UTF-16LE into the region arena and returns `WStr`.",
+            RegionOp::StackInit(_) => "Creates a stack-backed `Region` arena with inline stack buffer.",
         },
         ResolvedCall::SliceMethod { op, .. } => match op {
             SliceOp::Len => "Returns the number of elements in the slice.",
@@ -1618,6 +1635,8 @@ fn resolved_call_desc(call: ResolvedCall) -> &'static str {
         ResolvedCall::PtrMethod { op, .. } => match op {
             PtrOp::Add => "Advances the raw pointer by `count` elements (`count * sizeof(T)` bytes). Requires `unsafe:` in the `native` profile.",
             PtrOp::ByteAdd => "Advances the raw pointer by `bytes` bytes regardless of element type. Requires `unsafe:` in the `native` profile.",
+            PtrOp::Read => "Loads a value of type `T` from the raw pointer. Requires `unsafe:`.",
+            PtrOp::Write => "Stores a value of type `T` through a `mut Ptr[T]`. Requires `unsafe:`.",
         },
         ResolvedCall::GpuPtrMethod { op, .. } => match op {
             GpuPtrOp::Addr => "Returns the 64-bit GPU device address of this pointer.",
@@ -1671,7 +1690,6 @@ fn resolved_call_desc(call: ResolvedCall) -> &'static str {
             AtomicOp::FetchAdd => "Atomically adds `delta` and returns the previous value.",
             AtomicOp::FetchSub => "Atomically subtracts `delta` and returns the previous value.",
             AtomicOp::CompareExchange => "Atomically replaces `expected` with `new` if equal; returns `true` on success.",
-            AtomicOp::Share => "Returns a shared handle to the same atomic cell for cross-thread access.",
             AtomicOp::Wait => "Blocks the calling thread while the atomic value equals `expected` (futex wait).",
             AtomicOp::NotifyOne => "Wakes one thread blocked in `wait()` on this atomic.",
             AtomicOp::NotifyAll => "Wakes all threads blocked in `wait()` on this atomic.",
@@ -1997,6 +2015,65 @@ fn hover_from_resolved_call(
             Some(format!("```neolang\nfn Cursor[{et}].advance(mut self, n: u64)\n```\n*(asm)* Advances cursor pointer by `n` elements and decrements `.remaining`."))
         }
         ResolvedCall::AsmIntrinsic(op) => Some(format!("```neolang\n(asm intrinsic) {op:?}\n```\n1-to-1 hardware instruction.")),
+        ResolvedCall::SharedShare { inner_ty, .. } => {
+            let t = index.format_type(Some(typed), inner_ty);
+            Some(format!("```neolang\nfn Shared[{t}].share(self) -> Shared[{t}]\n```\nIncrements the atomic reference count and returns a new owned `Shared[{t}]` handle."))
+        }
+        ResolvedCall::AsPtr { elem_ty, is_mut, .. } => {
+            let t = index.format_type(Some(typed), elem_ty);
+            let m = if is_mut { "mut " } else { "" };
+            Some(format!("```neolang\nunsafe fn {t}.as_{}ptr(self) -> {m}Ptr[{t}]\n```", if is_mut { "mut_" } else { "" }))
+        }
+        ResolvedCall::ComAsRef { vtable_ty, .. } => {
+            let v = index.format_type(Some(typed), vtable_ty);
+            Some(format!("```neolang\nfn Com[{v}].as_ref(self) -> ComRef[{v}]\n```"))
+        }
+        ResolvedCall::ComQuery { target_vtable, .. } => {
+            let v = index.format_type(Some(typed), target_vtable);
+            Some(format!("```neolang\nunsafe fn com_query[{v}](src) -> Result[Com[{v}], i32]\n```"))
+        }
+        ResolvedCall::ExtQuery { target_vtable, .. } => {
+            let v = index.format_type(Some(typed), target_vtable);
+            Some(format!("```neolang\nunsafe fn ext_query[{v}](src) -> Option[Ptr[{v}]]\n```"))
+        }
+        ResolvedCall::ComInit { .. } => Some("```neolang\nfn com_init(mut s)\n```\nInitializes all `Vtbl[V]` fields on a COM struct.".into()),
+        ResolvedCall::ComPtr { vtable_ty, .. } => {
+            let v = index.format_type(Some(typed), vtable_ty);
+            Some(format!("```neolang\nfn com_ptr(field) -> ComRef[{v}]\n```"))
+        }
+        ResolvedCall::VtableCall { fn_id, .. }
+        | ResolvedCall::ObjcCall { fn_id, .. }
+        | ResolvedCall::ObjcImp { fn_id, .. }
+        | ResolvedCall::ObjcSuper { fn_id, .. } => {
+            let name = index.interner.resolve(index.fns[fn_id.0 as usize].name);
+            Some(format!("```neolang\nfn {name}(...)\n```"))
+        }
+        ResolvedCall::TrampolineAcquire { .. } => Some("```neolang\nfn Trampoline.acquire(handler_fn, ctx_ptr) -> Option[TrampolineSlot]\n```".into()),
+        ResolvedCall::TrampolineFnPtr { .. } => Some("```neolang\nfn TrampolineSlot.fn_ptr(self) -> extern fn(...)\n```".into()),
+        ResolvedCall::ObjcIvar { ivar_ty, .. } => {
+            let t = index.format_type(Some(typed), ivar_ty);
+            Some(format!("```neolang\nwith Class.ivar(obj) as st: {t}\n```"))
+        }
+        ResolvedCall::VolatileOp { elem_ty, is_store, .. } => {
+            let t = index.format_type(Some(typed), elem_ty);
+            if is_store {
+                Some(format!("```neolang\nfn Volatile[{t}].store(self, val: {t})\n```"))
+            } else {
+                Some(format!("```neolang\nfn Volatile[{t}].load(self) -> {t}\n```"))
+            }
+        }
+        ResolvedCall::VolatileCopy { .. } => {
+            Some("```neolang\nfn volatile_copy(dst, src, count: u64)\n```".into())
+        }
+        ResolvedCall::PtrChecked { target_ty, .. } => {
+            let t = index.format_type(Some(typed), target_ty);
+            Some(format!(
+                "```neolang\nunsafe fn ptr_checked[{t}](ptr, avail_bytes: u64) -> Option[Ptr[{t}]]\n```"
+            ))
+        }
+        ResolvedCall::TryFault { .. } => {
+            Some("```neolang\nfn try_fault(f, mut ctx) -> Result[void, ForeignFault]\n```".into())
+        }
     }
 }
 
@@ -2011,9 +2088,15 @@ fn hover_from_resolved_field(
     match rf {
         ResolvedField::StrLines(_) | ResolvedField::StrChars(_) => None,
         ResolvedField::None => None,
-        ResolvedField::StructField { offset, field_ty } => Some(format!(
+        ResolvedField::StructField { offset, field_ty, .. }
+        | ResolvedField::VtableField { offset, field_ty } => Some(format!(
             "```neolang\n(field) {field_name}: {}\n```\n*Offset: {offset} bytes*",
             format_type(index, Some(typed), field_ty)
+        )),
+        ResolvedField::FlexSlice { data_offset, elem_ty, is_mut, .. } => Some(format!(
+            "```neolang\n(@flex field) {field_name}: {}[{}]\n```\n*Data offset: {data_offset} bytes*",
+            if is_mut { "mut " } else { "" },
+            format_type(index, Some(typed), elem_ty)
         )),
         ResolvedField::Swizzle { struct_ty, .. } => Some(format!(
             "```neolang\n(swizzle) .{field_name}: {}\n```",
@@ -2335,8 +2418,8 @@ fn resolve_cursor_target<'a>(
                         return Some(t);
                     }
                 }
-                TopItem::ExternBlock(fns, sp) if sp.file == FileId(0) && span_contains(*sp, offset) => {
-                    for ef in fns {
+                TopItem::ExternBlock(eb) if eb.span.file == FileId(0) && span_contains(eb.span, offset) => {
+                    for ef in &eb.fns {
                         if !span_contains(ef.span, offset) {
                             continue;
                         }
@@ -2347,16 +2430,64 @@ fn resolve_cursor_target<'a>(
                         {
                             return Some((CursorTarget::Function { fid: FnId(fi as u32), call_span: None, is_header_def: false }, nsp));
                         }
-                        for p in &ef.params {
-                            if let Some(t) = resolve_type_ref_cursor(doc, None, &p.ty, offset, word, wsp) {
-                                return Some(t);
-                            }
-                        }
-                        if let Some(rt) = &ef.ret_ty
-                            && let Some(t) = resolve_type_ref_cursor(doc, None, rt, offset, word, wsp)
-                        {
+                        if let Some(t) = resolve_extern_fn_cursor(doc, ef, offset, word, wsp) {
                             return Some(t);
                         }
+                    }
+                }
+                TopItem::Vtable(vt) if vt.span.file == FileId(0) && span_contains(vt.span, offset) => {
+                    for m in &vt.members {
+                        match m {
+                            crate::ast::VtableMember::Field { ty, span: fsp, .. } if span_contains(*fsp, offset) => {
+                                if let Some(t) = resolve_type_ref_cursor(doc, None, ty, offset, word, wsp) {
+                                    return Some(t);
+                                }
+                            }
+                            crate::ast::VtableMember::Method(ef) if span_contains(ef.span, offset) => {
+                                if let Some(t) = resolve_extern_fn_cursor(doc, ef, offset, word, wsp) {
+                                    return Some(t);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let vname = doc.index.interner.resolve(vt.name);
+                    if let Some(hsp) = decl_header_ident_span(src, vt.span, vname)
+                        && span_contains(hsp, offset)
+                        && let Some(&tid) = doc.index.type_by_name.get(&vt.name)
+                    {
+                        return Some((CursorTarget::Type(tid), hsp));
+                    }
+                }
+                TopItem::Objc(ob) if ob.span.file == FileId(0) && span_contains(ob.span, offset) => {
+                    for m in &ob.members {
+                        match m {
+                            crate::ast::ObjcMember::ExternMethod(ef) if span_contains(ef.span, offset) => {
+                                if let Some(t) = resolve_extern_fn_cursor(doc, ef, offset, word, wsp) {
+                                    return Some(t);
+                                }
+                            }
+                            crate::ast::ObjcMember::Method(fh) if span_contains(fh.header_span, offset) => {
+                                for p in &fh.params {
+                                    if let Some(t) = resolve_type_ref_cursor(doc, None, &p.ty, offset, word, wsp) {
+                                        return Some(t);
+                                    }
+                                }
+                                if let Some(rt) = &fh.ret_ty
+                                    && let Some(t) = resolve_type_ref_cursor(doc, None, rt, offset, word, wsp)
+                                {
+                                    return Some(t);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                    let oname = doc.index.interner.resolve(ob.name);
+                    if let Some(hsp) = decl_header_ident_span(src, ob.span, oname)
+                        && span_contains(hsp, offset)
+                        && let Some(&tid) = doc.index.type_by_name.get(&ob.name)
+                    {
+                        return Some((CursorTarget::Type(tid), hsp));
                     }
                 }
                 TopItem::Struct(s) if s.span.file == FileId(0) && span_contains(s.span, offset) => {
@@ -3820,7 +3951,7 @@ fn push_dot_completions(
                     out.push("front", completion_item_kind::METHOD, format!("fn() -> {c}"));
                     out.push("swap", completion_item_kind::METHOD, "fn() -> bool");
                 }
-                TypeKind::Ptr(elem) => {
+                TypeKind::Ptr { elem, .. } => {
                     let t = format_type(index, typed, *elem);
                     if *elem != TypeId::VOID {
                         out.push(
@@ -4066,6 +4197,54 @@ fn get_document_symbols(doc: &DocAnalysis) -> JsonValue {
     let mut symbols = array![];
     for item in &doc.items {
         match item {
+            TopItem::Vtable(vt) if vt.span.file == FileId(0) => {
+                let range = f.span_to_lsp_range(src, vt.span);
+                let mut children = array![];
+                for m in &vt.members {
+                    let (mname, mkind, msp) = match m {
+                        crate::ast::VtableMember::Field { name, span, .. } => (*name, symbol_kind::FIELD, *span),
+                        crate::ast::VtableMember::Method(ef) => (ef.name, symbol_kind::METHOD, ef.span),
+                    };
+                    let mr = f.span_to_lsp_range(src, msp);
+                    let _ = children.push(object! {
+                        name: index.interner.resolve(mname),
+                        kind: mkind,
+                        range: mr.clone(),
+                        selectionRange: mr,
+                    });
+                }
+                let _ = symbols.push(object! {
+                    name: index.interner.resolve(vt.name),
+                    kind: symbol_kind::INTERFACE,
+                    range: range.clone(),
+                    selectionRange: range,
+                    children: children,
+                });
+            }
+            TopItem::Objc(ob) if ob.span.file == FileId(0) => {
+                let range = f.span_to_lsp_range(src, ob.span);
+                let mut children = array![];
+                for m in &ob.members {
+                    let (mname, msp) = match m {
+                        crate::ast::ObjcMember::ExternMethod(ef) => (ef.name, ef.span),
+                        crate::ast::ObjcMember::Method(fh) => (fh.name, fh.header_span),
+                    };
+                    let mr = f.span_to_lsp_range(src, msp);
+                    let _ = children.push(object! {
+                        name: index.interner.resolve(mname),
+                        kind: symbol_kind::METHOD,
+                        range: mr.clone(),
+                        selectionRange: mr,
+                    });
+                }
+                let _ = symbols.push(object! {
+                    name: index.interner.resolve(ob.name),
+                    kind: symbol_kind::CLASS,
+                    range: range.clone(),
+                    selectionRange: range,
+                    children: children,
+                });
+            }
             TopItem::Struct(s) if s.span.file == FileId(0) => {
                 let range = f.span_to_lsp_range(src, s.span);
                 let mut children = array![];
@@ -4197,8 +4376,8 @@ fn get_document_symbols(doc: &DocAnalysis) -> JsonValue {
                     selectionRange: f.span_to_lsp_range(src, func.header_span),
                 });
             }
-            TopItem::ExternBlock(fns, sp) if sp.file == FileId(0) => {
-                for ef in fns {
+            TopItem::ExternBlock(eb) if eb.span.file == FileId(0) => {
+                for ef in &eb.fns {
                     let range = f.span_to_lsp_range(src, ef.span);
                     let _ = symbols.push(object! {
                         name: index.interner.resolve(ef.name),
@@ -4220,46 +4399,40 @@ fn get_document_symbols(doc: &DocAnalysis) -> JsonValue {
 // ---------------------------------------------------------------------------
 
 fn is_keyword_tok(kind: TokKind) -> bool {
-    matches!(
-        kind,
-        TokKind::KwUse
-            | TokKind::KwFn
-            | TokKind::KwKernel
-            | TokKind::KwAsm
-            | TokKind::KwConst
-            | TokKind::KwStruct
-            | TokKind::KwEnum
-            | TokKind::KwFlags
-            | TokKind::KwView
-            | TokKind::KwType
-            | TokKind::KwExtern
-            | TokKind::KwIf
-            | TokKind::KwElse
-            | TokKind::KwOr
-            | TokKind::KwIs
-            | TokKind::KwMatch
-            | TokKind::KwLoop
-            | TokKind::KwIn
-            | TokKind::KwBreak
-            | TokKind::KwContinue
-            | TokKind::KwReturn
-            | TokKind::KwDefer
-            | TokKind::KwWith
-            | TokKind::KwUnsafe
-            | TokKind::KwMut
-            | TokKind::KwOwn
-            | TokKind::KwFrom
-            | TokKind::KwAs
-            | TokKind::KwSet
-            | TokKind::KwWhere
-            | TokKind::KwSimd
-            | TokKind::KwSpawn
-            | TokKind::KwParallel
-            | TokKind::KwPar
-            | TokKind::KwProfile
-            | TokKind::KwTrue
-            | TokKind::KwFalse
-    )
+    kind.is_keyword()
+}
+
+fn resolve_extern_fn_cursor<'a>(
+    doc: &'a DocAnalysis,
+    ef: &crate::ast::ExternFnDecl,
+    offset: u32,
+    word: &'a str,
+    wsp: Span,
+) -> Option<(CursorTarget<'a>, Span)> {
+    for p in &ef.params {
+        if let Some(t) = resolve_type_ref_cursor(doc, None, &p.ty, offset, word, wsp) {
+            return Some(t);
+        }
+    }
+    ef.ret_ty
+        .as_ref()
+        .and_then(|rt| resolve_type_ref_cursor(doc, None, rt, offset, word, wsp))
+}
+
+fn collect_extern_fn_type_spans(
+    doc: &DocAnalysis,
+    ef: &crate::ast::ExternFnDecl,
+    dt: DocTarget<'_>,
+    toks: &mut Tokens,
+    diags: &mut DiagBag,
+    out: &mut Vec<Span>,
+) {
+    for p in &ef.params {
+        collect_spans_in_type_ref(doc, None, &p.ty, dt, toks, diags, out);
+    }
+    if let Some(rt) = &ef.ret_ty {
+        collect_spans_in_type_ref(doc, None, rt, dt, toks, diags, out);
+    }
 }
 
 fn is_operator_tok(kind: TokKind) -> bool {
@@ -4568,10 +4741,18 @@ fn classify_ident_token(
     prev_kind: TokKind,
     next_kind: TokKind,
 ) -> Option<(u32, u32)> {
+    // Contextual declaration keywords (`flags`, `view`, `vtable`, `objc`) at line start.
+    if cur_fa.is_none()
+        && matches!(word, "flags" | "view" | "vtable" | "objc")
+        && matches!(prev_kind, TokKind::Newline | TokKind::Dedent | TokKind::Eof)
+        && next_kind == TokKind::Ident
+    {
+        return Some((ST_KEYWORD, 0));
+    }
     // Declaration headers
     match prev_kind {
-        TokKind::KwStruct | TokKind::KwView => return Some((ST_STRUCT, 0)),
-        TokKind::KwEnum | TokKind::KwFlags => return Some((ST_TYPE, 0)),
+        TokKind::KwStruct => return Some((ST_STRUCT, 0)),
+        TokKind::KwEnum => return Some((ST_TYPE, 0)),
         TokKind::KwFn => {
             if next_kind == TokKind::Dot {
                 return Some((ST_STRUCT, 0));
@@ -5364,7 +5545,10 @@ fn collect_spans_in_type_ref(
                 collect_spans_in_type_ref(doc, fa, a, dt, toks, diags, out);
             }
         }
-        TypeRefKind::Slice(inner) | TypeRefKind::MutSlice(inner) | TypeRefKind::Array(inner, _) => {
+        TypeRefKind::Slice(inner)
+        | TypeRefKind::MutSlice(inner)
+        | TypeRefKind::MutPtr(inner)
+        | TypeRefKind::Array(inner, _) => {
             collect_spans_in_type_ref(doc, fa, inner, dt, toks, diags, out);
         }
         TypeRefKind::Tuple(elems) => {
@@ -5457,8 +5641,8 @@ fn collect_rename_spans_in_file(
                 }
                 _ => {}
             },
-            TopItem::ExternBlock(fns, sp) if sp.file == file_id => {
-                for ef in fns {
+            TopItem::ExternBlock(eb) if eb.span.file == file_id => {
+                for ef in &eb.fns {
                     match dt {
                         DocTarget::Function { fid, has_owner: false, name }
                             if include_decl && doc.index.fns[fid.0 as usize].header_span == ef.span =>
@@ -5468,14 +5652,52 @@ fn collect_rename_spans_in_file(
                             }
                         }
                         DocTarget::Type { .. } | DocTarget::Const { .. } => {
-                            for p in &ef.params {
-                                collect_spans_in_type_ref(doc, None, &p.ty, dt, &mut toks, &mut diags, &mut out);
-                            }
-                            if let Some(rt) = &ef.ret_ty {
-                                collect_spans_in_type_ref(doc, None, rt, dt, &mut toks, &mut diags, &mut out);
-                            }
+                            collect_extern_fn_type_spans(doc, ef, dt, &mut toks, &mut diags, &mut out);
                         }
                         _ => {}
+                    }
+                }
+            }
+            TopItem::Vtable(vt) if vt.span.file == file_id => {
+                if let DocTarget::Type { tid, name } = dt {
+                    if include_decl && type_decl_matches(vt.name, tid) {
+                        if let Some(sp) = decl_header_ident_span(src, vt.span, name) {
+                            out.push(sp);
+                        }
+                    }
+                    for m in &vt.members {
+                        match m {
+                            crate::ast::VtableMember::Field { ty, .. } => {
+                                collect_spans_in_type_ref(doc, None, ty, dt, &mut toks, &mut diags, &mut out);
+                            }
+                            crate::ast::VtableMember::Method(ef) => {
+                                collect_extern_fn_type_spans(doc, ef, dt, &mut toks, &mut diags, &mut out);
+                            }
+                        }
+                    }
+                }
+            }
+            TopItem::Objc(ob) if ob.span.file == file_id => {
+                if let DocTarget::Type { tid, name } = dt {
+                    if include_decl && type_decl_matches(ob.name, tid) {
+                        if let Some(sp) = decl_header_ident_span(src, ob.span, name) {
+                            out.push(sp);
+                        }
+                    }
+                    for m in &ob.members {
+                        match m {
+                            crate::ast::ObjcMember::ExternMethod(ef) => {
+                                collect_extern_fn_type_spans(doc, ef, dt, &mut toks, &mut diags, &mut out);
+                            }
+                            crate::ast::ObjcMember::Method(fh) => {
+                                for p in &fh.params {
+                                    collect_spans_in_type_ref(doc, None, &p.ty, dt, &mut toks, &mut diags, &mut out);
+                                }
+                                if let Some(rt) = &fh.ret_ty {
+                                    collect_spans_in_type_ref(doc, None, rt, dt, &mut toks, &mut diags, &mut out);
+                                }
+                            }
+                        }
                     }
                 }
             }

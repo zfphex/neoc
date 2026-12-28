@@ -1,6 +1,8 @@
 # Mockup: DAWn Native Modules in Neolang (Chapter 12 FFI / COM / ObjC Spec Stress-Test)
 # NOTE: Design mockup for evaluating Chapter 12 syntax and ergonomics; not compiled by Core v1.
 
+use dynlib
+
 # ==============================================================================
 # 1. Status Types, OS Linking, CStr/WStr, and Region.stack
 # ==============================================================================
@@ -156,7 +158,6 @@ extern:
     @cname("AudioDeviceCreateIOProcID")
     fn audio_device_create_io_proc(
         dev: u32,
-        @callback(async)
         proc: CoreAudioIoProc,
         client_data: Ptr[void],
         proc_id: mut Ptr[Ptr[void]],
@@ -256,15 +257,7 @@ struct ProcessData:
     @cname("inputEvents")
     input_events: Option[ComRef[IEventList]] = Option.None
 
-@os(windows)
-@vtable(com, id(IID_FUNKNOWN), iid_order(ms), no_interface(K_NO_INTERFACE))
-vtable FUnknown:
-    fn query_interface(p: ComRef[FUnknown], iid: Ptr[[u8, 16]], obj: mut Ptr[Ptr[void]]) -> Result[Ptr[void], TResult] from obj
-    fn add_ref(p: ComRef[FUnknown]) -> u32
-    fn release(p: ComRef[FUnknown]) -> u32
-
-@os(macos, linux)
-@vtable(com, id(IID_FUNKNOWN), iid_order(be), no_interface(K_NO_INTERFACE))
+@vtable(com, id(IID_FUNKNOWN), no_interface(K_NO_INTERFACE))
 vtable FUnknown:
     fn query_interface(p: ComRef[FUnknown], iid: Ptr[[u8, 16]], obj: mut Ptr[Ptr[void]]) -> Result[Ptr[void], TResult] from obj
     fn add_ref(p: ComRef[FUnknown]) -> u32
@@ -410,22 +403,24 @@ struct Vst3Instance:
 struct Vst3ProcCtx:
     proc: ComRef[IAudioProcessor]
     data: mut Ptr[ProcessData]
+    status: i32 = 0
 
 @requires(no_alloc, no_lock, no_io)
-fn vst3_process_trampoline(mut ctx: Vst3ProcCtx) -> i32:
+fn vst3_process_trampoline(mut ctx: Vst3ProcCtx):
     unsafe:
         match ctx.proc.process(ctx.data):
-            Ok(_): return 0
-            Err(e): return e as i32
+            Ok(_): ctx.status = 0
+            Err(e): ctx.status = e as i32
 
 @requires(no_alloc, no_lock, no_io)
 fn vst3_process_block(inst: Vst3Instance, mut data: ProcessData) -> Result[i32, ForeignFault]:
     unsafe:
         mut ctx = Vst3ProcCtx(proc: inst.proc.as_ref(), data: data.as_mut_ptr())
-        return try_fault(vst3_process_trampoline, ctx)
+        try_fault(vst3_process_trampoline, ctx)?
+        return Ok(ctx.status)
 
 # ==============================================================================
-# 5. CLAP: Inline VTables, @nullable Slots, ext_query, and overlay_as Events
+# 5. CLAP: Inline VTables, @nullable Slots, ext_query, and ptr_checked Events
 # ==============================================================================
 
 const CLAP_EVENT_NOTE_ON: u16 = 0
@@ -473,9 +468,10 @@ fn clap_query_gui_size(plugin: Ptr[ClapPlugin]) -> Option[(u32, u32)]:
 
 fn handle_clap_event(hdr: Ptr[ClapEventHeader]):
     unsafe:
-        if overlay_as[ClapEventNote](hdr, CLAP_EVENT_NOTE_ON) is Some(note):
-            _ = note.key
-            _ = note.velocity
+        if hdr.kind == CLAP_EVENT_NOTE_ON:
+            if ptr_checked[ClapEventNote](hdr, hdr.size) is Some(note):
+                _ = note.key
+                _ = note.velocity
 
 # ==============================================================================
 # 6. Objective-C (macOS): Zero-Overhead AppKit + Metal + Lazy @ivar Subclass
@@ -554,29 +550,29 @@ fn metal_draw_batch(enc: Id[MTLRenderCommandEncoder], count: u64):
             draw_imp(enc, 3, i * 6, 6)
 
 # ==============================================================================
-# 7. Cross-Process Shared Memory (@shared + Volatile[T]) & Real-Time Fn Pointers
+# 7. Cross-Process Shared Memory (Volatile[T]) & Real-Time Fn Pointers
 # ==============================================================================
 
-@shared
+@repr(c)
 struct SandboxShm:
     magic: u32
     version: u32
     child_pid: Atomic[u32]
     state: Atomic[u32]
     frames: Atomic[u32]
-    playing: u8
-    _pad0: [u8, 3]          # required: @shared forbids implicit padding holes
-    in_l:  [f32, 2048]      # implicitly Volatile[f32]
-    in_r:  [f32, 2048]
-    out_l: [f32, 2048]
-    out_r: [f32, 2048]
+    playing: Volatile[u8]
+    _pad0: [u8, 3]
+    in_l:  [Volatile[f32], 2048]
+    in_r:  [Volatile[f32], 2048]
+    out_l: [Volatile[f32], 2048]
+    out_r: [Volatile[f32], 2048]
 
 @requires(no_alloc, no_lock, no_io)
 fn sandbox_pull_audio(shm: Ptr[SandboxShm], mut dst_l: mut [f32], mut dst_r: mut [f32]):
     unsafe:
         n = shm.frames.load(Ordering.Acquire).min(dst_l.len() as u32).min(2048) as u64
-        volatile_copy_in(dst_l, shm.out_l, n)
-        volatile_copy_in(dst_r, shm.out_r, n)
+        volatile_copy(dst_l, shm.out_l, n)
+        volatile_copy(dst_r, shm.out_r, n)
 
 # Real-time qualified indirect DSP callback
 @requires(no_alloc, no_lock, no_io)

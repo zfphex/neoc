@@ -1009,21 +1009,51 @@ pub extern "C" fn rt_map_drop(map: *mut u8) {
 // 3. Region (O(1) bump arena with checkpoint/restore)
 // ---------------------------------------------------------------------------
 
+#[repr(C)]
 struct NeoRegion {
     buf: *mut u8,
     cap: usize,
     offset: usize,
+    spill: *mut NeoRegion,
+    current: *mut NeoRegion,
+    chunk_idx: u32,
+    is_stack: bool,
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_region_new(cap_bytes: u64) -> *mut u8 {
     let cap = (cap_bytes as usize).max(4096);
     let buf = unsafe { alloc_checked(cap, 64) };
-    Box::into_raw(Box::new(NeoRegion {
+    let raw = Box::into_raw(Box::new(NeoRegion {
         buf,
         cap,
         offset: 0,
-    })) as *mut u8
+        spill: std::ptr::null_mut(),
+        current: std::ptr::null_mut(),
+        chunk_idx: 0,
+        is_stack: false,
+    }));
+    unsafe { (*raw).current = raw };
+    raw as *mut u8
+}
+
+/// Initializes a stack-backed `Region` inside `slot_ptr` (total size >= 64 + `cap_bytes`).
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_region_stack_init(slot_ptr: *mut u8, cap_bytes: u64) -> *mut u8 {
+    unsafe {
+        let hdr_sz = 64usize;
+        let r = slot_ptr as *mut NeoRegion;
+        r.write(NeoRegion {
+            buf: slot_ptr.add(hdr_sz),
+            cap: cap_bytes as usize,
+            offset: 0,
+            spill: std::ptr::null_mut(),
+            current: r,
+            chunk_idx: 0,
+            is_stack: true,
+        });
+        slot_ptr
+    }
 }
 
 unsafe fn region_alloc_raw(reg: *mut u8, size: u64, align: u64) -> *mut u8 {
@@ -1031,23 +1061,84 @@ unsafe fn region_alloc_raw(reg: *mut u8, size: u64, align: u64) -> *mut u8 {
         rt_trap_bounds();
     }
     unsafe {
-        let r = &mut *(reg as *mut NeoRegion);
+        let root = &mut *(reg as *mut NeoRegion);
         let a = (align as usize).max(1);
-        let Some(aligned_sum) = r.offset.checked_add(a - 1) else {
-            eprintln!("neoc runtime abort: Region offset overflow");
-            std::process::abort();
-        };
-        let aligned = aligned_sum & !(a - 1);
-        let Some(end) = aligned.checked_add(size as usize) else {
-            eprintln!("neoc runtime abort: Region allocation size overflow");
-            std::process::abort();
-        };
-        if end > r.cap {
-            eprintln!("neoc runtime abort: Region capacity exceeded ({end} > {})", r.cap);
-            std::process::abort();
+        let sz = size as usize;
+        let mut cur = &mut *root.current;
+        loop {
+            // Align the actual pointer address `(cur.buf + cur.offset)`, not just `cur.offset`,
+            // so `Region.stack` satisfies arbitrary alignment > stack-slot alignment.
+            let base_addr = cur.buf as usize;
+            let cur_addr = base_addr.saturating_add(cur.offset);
+            let aligned_addr = cur_addr
+                .checked_add(a - 1)
+                .map(|v| v & !(a - 1))
+                .unwrap_or(usize::MAX);
+            let aligned_off = aligned_addr.saturating_sub(base_addr);
+            if let Some(end) = aligned_off.checked_add(sz)
+                && end <= cur.cap
+            {
+                cur.offset = end;
+                return cur.buf.add(aligned_off);
+            }
+            if !cur.spill.is_null() {
+                let next = &mut *cur.spill;
+                if next.offset == 0 && sz <= next.cap {
+                    root.current = cur.spill;
+                    cur = next;
+                    continue;
+                }
+            }
+            let spill_cap = cur
+                .cap
+                .saturating_mul(2)
+                .max(sz.saturating_add(a))
+                .max(4096);
+            let next = rt_region_new(spill_cap as u64) as *mut NeoRegion;
+            (*next).chunk_idx = cur.chunk_idx.saturating_add(1);
+            (*next).spill = cur.spill;
+            cur.spill = next;
+            root.current = next;
+            cur = &mut *next;
         }
-        r.offset = end;
-        r.buf.add(aligned)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_region_cstr(reg: *mut u8, ptr: *const u8, len: u64) -> *const u8 {
+    unsafe {
+        let n = len as usize;
+        let dst = region_alloc_raw(reg, (n + 1) as u64, 1);
+        if n > 0 && !ptr.is_null() {
+            std::ptr::copy_nonoverlapping(ptr, dst, n);
+        }
+        *dst.add(n) = 0;
+        dst
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_region_wstr(reg: *mut u8, ptr: *const u8, len: u64) -> *const u16 {
+    unsafe {
+        let s = if len == 0 || ptr.is_null() {
+            ""
+        } else {
+            let bytes = std::slice::from_raw_parts(ptr, len as usize);
+            std::str::from_utf8(bytes).unwrap_or("")
+        };
+        let max_units = s.len();
+        let dst = region_alloc_raw(reg, ((max_units + 1) * 2) as u64, 2) as *mut u16;
+        let mut n = 0usize;
+        for u in s.encode_utf16() {
+            *dst.add(n) = u.to_le();
+            n += 1;
+        }
+        *dst.add(n) = 0;
+        if n < max_units {
+            let cur = &mut *(*(reg as *mut NeoRegion)).current;
+            cur.offset -= (max_units - n) * 2;
+        }
+        dst
     }
 }
 
@@ -1064,24 +1155,1234 @@ pub extern "C" fn rt_region_alloc(reg: *mut u8, size: u64, align: u64) -> *mut u
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_region_checkpoint(reg: *mut u8) -> u64 {
-    unsafe { (*(reg as *const NeoRegion)).offset as u64 }
+    unsafe {
+        let cur = &*(*(reg as *const NeoRegion)).current;
+        ((cur.chunk_idx as u64) << 40) | ((cur.offset as u64) & ((1u64 << 40) - 1))
+    }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_region_restore(reg: *mut u8, checkpoint: u64) {
     unsafe {
-        (*(reg as *mut NeoRegion)).offset = checkpoint as usize;
+        let root = &mut *(reg as *mut NeoRegion);
+        let target_idx = (checkpoint >> 40) as u32;
+        let target_off = (checkpoint & ((1u64 << 40) - 1)) as usize;
+        let mut p = root as *mut NeoRegion;
+        let mut found = false;
+        while !p.is_null() {
+            let idx = (*p).chunk_idx;
+            if idx == target_idx {
+                (*p).offset = target_off.min((*p).cap);
+                root.current = p;
+                found = true;
+            } else if idx > target_idx {
+                (*p).offset = 0;
+            }
+            p = (*p).spill;
+        }
+        if !found {
+            root.offset = target_off.min(root.cap);
+            root.current = root as *mut NeoRegion;
+        }
     }
 }
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_region_drop(reg: *mut u8) {
-    if !reg.is_null() {
-        unsafe {
-            let r = Box::from_raw(reg as *mut NeoRegion);
+    if reg.is_null() {
+        return;
+    }
+    unsafe {
+        // Free spill chain iteratively to avoid stack overflow on long chains.
+        let root = reg as *mut NeoRegion;
+        let mut sp = (*root).spill;
+        (*root).spill = std::ptr::null_mut();
+        while !sp.is_null() {
+            let next = (*sp).spill;
+            let r = Box::from_raw(sp);
+            let layout = Layout::from_size_align(r.cap, 64).unwrap();
+            dealloc(r.buf, layout);
+            sp = next;
+        }
+        if !(*root).is_stack {
+            let r = Box::from_raw(root);
             let layout = Layout::from_size_align(r.cap, 64).unwrap();
             dealloc(r.buf, layout);
         }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// 3b. Chapter 12 Native Interop Runtime Helpers (`spec/12`)
+// ---------------------------------------------------------------------------
+
+#[inline]
+unsafe fn volatile_copy_chunks<T: Copy>(dst: *mut u8, src: *const u8, n: usize, i: &mut usize) {
+    let w = core::mem::size_of::<T>();
+    while *i + w <= n {
+        unsafe {
+            let v = std::ptr::read_volatile(src.add(*i) as *const T);
+            std::ptr::write_volatile(dst.add(*i) as *mut T, v);
+        }
+        *i += w;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_volatile_copy(dst: *mut u8, src: *const u8, byte_len: u64, elem_align: u64) {
+    let n = byte_len as usize;
+    let mut i = 0usize;
+    let align_bits = (dst as usize) | (src as usize);
+    let max_width = elem_align.clamp(1, 8) as usize;
+    unsafe {
+        if max_width >= 8 && (align_bits & 7) == 0 {
+            volatile_copy_chunks::<u64>(dst, src, n, &mut i);
+        } else if max_width >= 4 && (align_bits & 3) == 0 {
+            volatile_copy_chunks::<u32>(dst, src, n, &mut i);
+        } else if max_width >= 2 && (align_bits & 1) == 0 {
+            volatile_copy_chunks::<u16>(dst, src, n, &mut i);
+        }
+        volatile_copy_chunks::<u8>(dst, src, n, &mut i);
+    }
+}
+
+// Lock-free, allocation-free static trampoline pool (`ffi.extern.trampoline`).
+// Callback hot-path (`rt_trampoline_get_fn` / `rt_trampoline_get_ctx`) performs an O(1)
+// hash-indexed atomic load — zero locks, zero HashMaps, zero heap allocations, RT-safe.
+const MAX_TRAMPOLINE_POOLS: usize = 64;
+const MAX_TRAMPOLINE_SLOTS: usize = 512;
+
+#[repr(C)]
+struct TrampolineSlotEntry {
+    in_use: AtomicBool,
+    stub_fn: AtomicUsize,
+    target_fn: AtomicUsize,
+    ctx_ptr: AtomicUsize,
+}
+
+impl TrampolineSlotEntry {
+    const fn new() -> Self {
+        Self {
+            in_use: AtomicBool::new(false),
+            stub_fn: AtomicUsize::new(0),
+            target_fn: AtomicUsize::new(0),
+            ctx_ptr: AtomicUsize::new(0),
+        }
+    }
+}
+
+struct TrampolinePoolHeader {
+    /// `0` = empty, `1` = initializing, `key | (1 << 63)` = published.
+    key: AtomicU64,
+    base: AtomicUsize,
+    cap: AtomicUsize,
+}
+
+impl TrampolinePoolHeader {
+    const fn new() -> Self {
+        Self {
+            key: AtomicU64::new(0),
+            base: AtomicUsize::new(0),
+            cap: AtomicUsize::new(0),
+        }
+    }
+}
+
+static TRAMPOLINE_POOLS: [TrampolinePoolHeader; MAX_TRAMPOLINE_POOLS] =
+    [const { TrampolinePoolHeader::new() }; MAX_TRAMPOLINE_POOLS];
+static TRAMPOLINE_NEXT_SLOT: AtomicUsize = AtomicUsize::new(0);
+static TRAMPOLINE_SLOTS: [TrampolineSlotEntry; MAX_TRAMPOLINE_SLOTS] =
+    [const { TrampolineSlotEntry::new() }; MAX_TRAMPOLINE_SLOTS];
+
+#[inline]
+fn trampoline_pool_start(pool_key: u64) -> usize {
+    (pool_key.wrapping_mul(0x9E37_79B9_7F4A_7C15) >> 58) as usize
+}
+
+#[inline]
+fn load_settled_pool_key(hdr: &TrampolinePoolHeader) -> u64 {
+    let mut k = hdr.key.load(Ordering::Acquire);
+    while k == 1 {
+        core::hint::spin_loop();
+        k = hdr.key.load(Ordering::Acquire);
+    }
+    k
+}
+
+#[inline]
+fn find_or_init_trampoline_pool(pool_key: u64, cap: usize) -> Option<&'static [TrampolineSlotEntry]> {
+    let tagged = pool_key | (1u64 << 63);
+    let n = cap.max(1);
+    let start = trampoline_pool_start(pool_key);
+    for probe in 0..MAX_TRAMPOLINE_POOLS {
+        let hdr = &TRAMPOLINE_POOLS[(start + probe) & (MAX_TRAMPOLINE_POOLS - 1)];
+        let k = load_settled_pool_key(hdr);
+        if k == tagged {
+            let base = hdr.base.load(Ordering::Acquire);
+            let c = hdr.cap.load(Ordering::Acquire);
+            return TRAMPOLINE_SLOTS.get(base..base + c);
+        }
+        if k == 0
+            && hdr
+                .key
+                .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+        {
+            let base = TRAMPOLINE_NEXT_SLOT.fetch_add(n, Ordering::AcqRel);
+            if base + n > MAX_TRAMPOLINE_SLOTS {
+                hdr.key.store(0, Ordering::Release);
+                return None;
+            }
+            hdr.base.store(base, Ordering::Release);
+            hdr.cap.store(n, Ordering::Release);
+            hdr.key.store(tagged, Ordering::Release);
+            return TRAMPOLINE_SLOTS.get(base..base + n);
+        }
+    }
+    None
+}
+
+#[inline]
+fn lookup_trampoline_slot_lockfree(pool_key: u64, slot_idx: usize) -> Option<&'static TrampolineSlotEntry> {
+    let tagged = pool_key | (1u64 << 63);
+    let start = trampoline_pool_start(pool_key);
+    for probe in 0..MAX_TRAMPOLINE_POOLS {
+        let hdr = &TRAMPOLINE_POOLS[(start + probe) & (MAX_TRAMPOLINE_POOLS - 1)];
+        let k = hdr.key.load(Ordering::Acquire);
+        if k == tagged {
+            let base = hdr.base.load(Ordering::Acquire);
+            let cap = hdr.cap.load(Ordering::Acquire);
+            return (slot_idx < cap).then(|| &TRAMPOLINE_SLOTS[base + slot_idx]);
+        }
+        if k == 0 {
+            return None;
+        }
+    }
+    None
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_trampoline_acquire(
+    pool_key: u64,
+    cap: u64,
+    stubs_ptr: *const u64,
+    target_fn: *mut u8,
+    ctx_ptr: *mut u8,
+) -> *mut u8 {
+    let n = (cap as usize).max(1);
+    let Some(pool) = find_or_init_trampoline_pool(pool_key, n) else {
+        return std::ptr::null_mut();
+    };
+    let stubs = if !stubs_ptr.is_null() {
+        unsafe { std::slice::from_raw_parts(stubs_ptr, n.min(pool.len())) }
+    } else {
+        &[]
+    };
+    for (i, entry) in pool.iter().enumerate() {
+        if entry
+            .in_use
+            .compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            if let Some(&sf) = stubs.get(i) {
+                entry.stub_fn.store(sf as usize, Ordering::Release);
+            }
+            entry.target_fn.store(target_fn as usize, Ordering::Release);
+            entry.ctx_ptr.store(ctx_ptr as usize, Ordering::Release);
+            return entry as *const TrampolineSlotEntry as *mut u8;
+        }
+    }
+    std::ptr::null_mut()
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_trampoline_get_fn(pool_key: u64, slot_idx: u64) -> *mut u8 {
+    lookup_trampoline_slot_lockfree(pool_key, slot_idx as usize)
+        .map(|e| e.target_fn.load(Ordering::Acquire) as *mut u8)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_trampoline_get_ctx(pool_key: u64, slot_idx: u64) -> *mut u8 {
+    lookup_trampoline_slot_lockfree(pool_key, slot_idx as usize)
+        .map(|e| e.ctx_ptr.load(Ordering::Acquire) as *mut u8)
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_trampoline_fn_ptr(slot_handle: *mut u8) -> *mut u8 {
+    if slot_handle.is_null() {
+        return std::ptr::null_mut();
+    }
+    unsafe {
+        (*(slot_handle as *const TrampolineSlotEntry))
+            .stub_fn
+            .load(Ordering::Acquire) as *mut u8
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_trampoline_release(slot_handle: *mut u8) {
+    if slot_handle.is_null() {
+        return;
+    }
+    unsafe {
+        let entry = &*(slot_handle as *const TrampolineSlotEntry);
+        entry.target_fn.store(0, Ordering::Release);
+        entry.ctx_ptr.store(0, Ordering::Release);
+        entry.in_use.store(false, Ordering::Release);
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_com_vtbl_get_or_init(
+    key: u64,
+    slot_count: u64,
+    slots_ptr: *const u64,
+) -> *mut u8 {
+    static VTBL_CACHE: OnceLock<Mutex<std::collections::HashMap<u64, usize>>> = OnceLock::new();
+    let cache = VTBL_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+    let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&addr) = map.get(&key) {
+        return addr as *mut u8;
+    }
+    let n = slot_count as usize;
+    let slice = if n > 0 && !slots_ptr.is_null() {
+        unsafe { std::slice::from_raw_parts(slots_ptr, n) }
+    } else {
+        &[]
+    };
+    let leaked: &'static [u64] = Box::leak(slice.to_vec().into_boxed_slice());
+    let addr = leaked.as_ptr() as usize;
+    map.insert(key, addr);
+    addr as *mut u8
+}
+
+#[repr(C)]
+struct NeoComTypeDesc {
+    refs_offset: i32,
+    no_interface: i32,
+    iid_count: u32,
+    _pad: u32,
+}
+
+#[repr(C)]
+struct NeoComIidEntry {
+    iid: [u8; 16],
+    target_offset: u32,
+    _pad: u32,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_com_query_interface(
+    this: *mut u8,
+    field_off: u64,
+    desc_ptr: *const u8,
+    req_iid: *const u8,
+    out: *mut *mut u8,
+) -> i32 {
+    if this.is_null() || desc_ptr.is_null() || req_iid.is_null() || out.is_null() {
+        return -1;
+    }
+    unsafe {
+        let desc = &*(desc_ptr as *const NeoComTypeDesc);
+        let base_obj = this.sub(field_off as usize);
+        let req = std::slice::from_raw_parts(req_iid, 16);
+        let entries = std::slice::from_raw_parts(
+            desc_ptr.add(core::mem::size_of::<NeoComTypeDesc>()) as *const NeoComIidEntry,
+            desc.iid_count as usize,
+        );
+        for e in entries {
+            if e.iid == req {
+                *out = base_obj.add(e.target_offset as usize);
+                if desc.refs_offset >= 0 {
+                    let rptr = base_obj.add(desc.refs_offset as usize) as *const AtomicU32;
+                    (*rptr).fetch_add(1, Ordering::Relaxed);
+                }
+                return 0;
+            }
+        }
+        *out = std::ptr::null_mut();
+        desc.no_interface
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_com_add_ref(this: *mut u8, field_off: u64, desc_ptr: *const u8) -> u32 {
+    if this.is_null() || desc_ptr.is_null() {
+        return 1;
+    }
+    unsafe {
+        let desc = &*(desc_ptr as *const NeoComTypeDesc);
+        if desc.refs_offset < 0 {
+            return 1;
+        }
+        let base_obj = this.sub(field_off as usize);
+        let rptr = base_obj.add(desc.refs_offset as usize) as *const AtomicU32;
+        (*rptr).fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_com_release(this: *mut u8, field_off: u64, desc_ptr: *const u8) -> u32 {
+    if this.is_null() || desc_ptr.is_null() {
+        return 1;
+    }
+    unsafe {
+        let desc = &*(desc_ptr as *const NeoComTypeDesc);
+        if desc.refs_offset < 0 {
+            return 1;
+        }
+        let base_obj = this.sub(field_off as usize);
+        let rptr = base_obj.add(desc.refs_offset as usize) as *const AtomicU32;
+        (*rptr).fetch_sub(1, Ordering::AcqRel).wrapping_sub(1)
+    }
+}
+
+#[repr(C)]
+pub struct NeoForeignFault {
+    pub kind: u32,
+    pub _pad: u32,
+    pub addr: u64,
+}
+
+// Portable canonical fault kind constants matching `std/fault.neo`.
+const FAULT_KIND_ACCESS: u32 = 1;
+const FAULT_KIND_BUS: u32 = 2;
+const FAULT_KIND_ARITH: u32 = 3;
+const FAULT_KIND_ILLEGAL: u32 = 4;
+
+// Hardware fault recovery via `core::arch::global_asm!` (no `setjmp`/`sigsetjmp`
+// `returns_twice` UB, no C compiler needed, async-signal-safe lock-free thread table).
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+mod fault_asm {
+    use super::{FAULT_KIND_ACCESS, FAULT_KIND_ARITH, FAULT_KIND_BUS, FAULT_KIND_ILLEGAL, NeoForeignFault};
+    use std::sync::atomic::{AtomicU32, AtomicU64, AtomicUsize, Ordering};
+
+    // 256 bytes covers callee-saved GPRs + FP/SIMD regs + SP + return addr on all 64-bit targets.
+    #[repr(C, align(16))]
+    pub struct FaultJmpBuf([u64; 32]);
+
+    // --- AArch64 (macOS / Linux / Windows) ---
+    #[cfg(target_arch = "aarch64")]
+    macro_rules! def_fault_asm_aarch64 {
+        ($pfx:literal) => {
+            core::arch::global_asm!(
+                concat!(".globl ", $pfx, "neort_fault_trampoline"),
+                ".p2align 2",
+                concat!($pfx, "neort_fault_trampoline:"),
+                "stp x19, x20, [x2, #0]",
+                "stp x21, x22, [x2, #16]",
+                "stp x23, x24, [x2, #32]",
+                "stp x25, x26, [x2, #48]",
+                "stp x27, x28, [x2, #64]",
+                "stp x29, x30, [x2, #80]",
+                "mov x9, sp",
+                "str x9, [x2, #96]",
+                "stp d8, d9, [x2, #104]",
+                "stp d10, d11, [x2, #120]",
+                "stp d12, d13, [x2, #136]",
+                "stp d14, d15, [x2, #152]",
+                "stp x29, x30, [sp, #-16]!",
+                "mov x29, sp",
+                "mov x9, x0",
+                "mov x0, x1",
+                "blr x9",
+                "ldp x29, x30, [sp], #16",
+                "mov w0, #1",
+                "ret",
+                concat!(".globl ", $pfx, "neort_fault_restore"),
+                ".p2align 2",
+                concat!($pfx, "neort_fault_restore:"),
+                "ldp x19, x20, [x0, #0]",
+                "ldp x21, x22, [x0, #16]",
+                "ldp x23, x24, [x0, #32]",
+                "ldp x25, x26, [x0, #48]",
+                "ldp x27, x28, [x0, #64]",
+                "ldp x29, x30, [x0, #80]",
+                "ldr x9, [x0, #96]",
+                "mov sp, x9",
+                "ldp d8, d9, [x0, #104]",
+                "ldp d10, d11, [x0, #120]",
+                "ldp d12, d13, [x0, #136]",
+                "ldp d14, d15, [x0, #152]",
+                "mov w0, #0",
+                "ret",
+            );
+        };
+    }
+
+    #[cfg(all(target_arch = "aarch64", target_os = "macos"))]
+    def_fault_asm_aarch64!("_");
+    #[cfg(all(target_arch = "aarch64", not(target_os = "macos")))]
+    def_fault_asm_aarch64!("");
+
+    // --- x86_64 SysV (macOS / Linux / Unix) ---
+    #[cfg(all(target_arch = "x86_64", unix))]
+    macro_rules! def_fault_asm_x64_sysv {
+        ($pfx:literal) => {
+            core::arch::global_asm!(
+                concat!(".globl ", $pfx, "neort_fault_trampoline"),
+                ".p2align 4",
+                concat!($pfx, "neort_fault_trampoline:"),
+                "mov [rdx + 0], rbx",
+                "mov [rdx + 8], rbp",
+                "mov [rdx + 16], r12",
+                "mov [rdx + 24], r13",
+                "mov [rdx + 32], r14",
+                "mov [rdx + 40], r15",
+                "lea rax, [rsp + 8]",
+                "mov [rdx + 48], rax",
+                "mov rax, [rsp]",
+                "mov [rdx + 56], rax",
+                "sub rsp, 8",
+                "mov rax, rdi",
+                "mov rdi, rsi",
+                "call rax",
+                "add rsp, 8",
+                "mov eax, 1",
+                "ret",
+                concat!(".globl ", $pfx, "neort_fault_restore"),
+                ".p2align 4",
+                concat!($pfx, "neort_fault_restore:"),
+                "mov rbx, [rdi + 0]",
+                "mov rbp, [rdi + 8]",
+                "mov r12, [rdi + 16]",
+                "mov r13, [rdi + 24]",
+                "mov r14, [rdi + 32]",
+                "mov r15, [rdi + 40]",
+                "mov rsp, [rdi + 48]",
+                "mov rdx, [rdi + 56]",
+                "xor eax, eax",
+                "jmp rdx",
+            );
+        };
+    }
+
+    #[cfg(all(target_arch = "x86_64", target_os = "macos"))]
+    def_fault_asm_x64_sysv!("_");
+    #[cfg(all(target_arch = "x86_64", unix, not(target_os = "macos")))]
+    def_fault_asm_x64_sysv!("");
+
+    // --- x86_64 Win64 ---
+    #[cfg(all(target_arch = "x86_64", windows))]
+    core::arch::global_asm!(
+        ".globl neort_fault_trampoline",
+        ".p2align 4",
+        "neort_fault_trampoline:",
+        "mov [r8 + 0], rbx",
+        "mov [r8 + 8], rbp",
+        "mov [r8 + 16], rdi",
+        "mov [r8 + 24], rsi",
+        "mov [r8 + 32], r12",
+        "mov [r8 + 40], r13",
+        "mov [r8 + 48], r14",
+        "mov [r8 + 56], r15",
+        "lea rax, [rsp + 8]",
+        "mov [r8 + 64], rax",
+        "mov rax, [rsp]",
+        "mov [r8 + 72], rax",
+        "movdqu [r8 + 80], xmm6",
+        "movdqu [r8 + 96], xmm7",
+        "movdqu [r8 + 112], xmm8",
+        "movdqu [r8 + 128], xmm9",
+        "movdqu [r8 + 144], xmm10",
+        "movdqu [r8 + 160], xmm11",
+        "movdqu [r8 + 176], xmm12",
+        "movdqu [r8 + 192], xmm13",
+        "movdqu [r8 + 208], xmm14",
+        "movdqu [r8 + 224], xmm15",
+        "sub rsp, 40",
+        "mov rax, rcx",
+        "mov rcx, rdx",
+        "call rax",
+        "add rsp, 40",
+        "mov eax, 1",
+        "ret",
+        ".globl neort_fault_restore",
+        ".p2align 4",
+        "neort_fault_restore:",
+        "mov rbx, [rcx + 0]",
+        "mov rbp, [rcx + 8]",
+        "mov rdi, [rcx + 16]",
+        "mov rsi, [rcx + 24]",
+        "mov r12, [rcx + 32]",
+        "mov r13, [rcx + 40]",
+        "mov r14, [rcx + 48]",
+        "mov r15, [rcx + 56]",
+        "movdqu xmm6, [rcx + 80]",
+        "movdqu xmm7, [rcx + 96]",
+        "movdqu xmm8, [rcx + 112]",
+        "movdqu xmm9, [rcx + 128]",
+        "movdqu xmm10, [rcx + 144]",
+        "movdqu xmm11, [rcx + 160]",
+        "movdqu xmm12, [rcx + 176]",
+        "movdqu xmm13, [rcx + 192]",
+        "movdqu xmm14, [rcx + 208]",
+        "movdqu xmm15, [rcx + 224]",
+        "mov rsp, [rcx + 64]",
+        "mov rdx, [rcx + 72]",
+        "xor eax, eax",
+        "jmp rdx",
+    );
+
+    unsafe extern "C" {
+        fn neort_fault_trampoline(
+            f: extern "C" fn(*mut u8),
+            ctx: *mut u8,
+            jmp_buf: *mut FaultJmpBuf,
+        ) -> u8;
+        fn neort_fault_restore();
+    }
+
+    // Async-signal-safe per-thread slot table (zero Rust `thread_local!`, zero locks).
+    const MAX_FAULT_THREADS: usize = 64;
+
+    struct FaultThreadSlot {
+        tid: AtomicUsize,
+        jmp_buf: AtomicUsize,
+        fault_kind: AtomicU32,
+        fault_addr: AtomicU64,
+    }
+
+    impl FaultThreadSlot {
+        const fn new() -> Self {
+            Self {
+                tid: AtomicUsize::new(0),
+                jmp_buf: AtomicUsize::new(0),
+                fault_kind: AtomicU32::new(0),
+                fault_addr: AtomicU64::new(0),
+            }
+        }
+    }
+
+    static FAULT_SLOTS: [FaultThreadSlot; MAX_FAULT_THREADS] =
+        [const { FaultThreadSlot::new() }; MAX_FAULT_THREADS];
+
+    #[inline]
+    fn current_tid() -> usize {
+        #[cfg(unix)]
+        {
+            unsafe extern "C" {
+                fn pthread_self() -> usize;
+            }
+            let id = unsafe { pthread_self() };
+            if id == 0 { 1 } else { id }
+        }
+        #[cfg(windows)]
+        {
+            unsafe extern "system" {
+                fn GetCurrentThreadId() -> u32;
+            }
+            let id = unsafe { GetCurrentThreadId() as usize };
+            if id == 0 { 1 } else { id }
+        }
+    }
+
+    #[inline]
+    fn find_thread_slot(tid: usize) -> Option<&'static FaultThreadSlot> {
+        for slot in &FAULT_SLOTS {
+            if slot.tid.load(Ordering::Acquire) == tid {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    #[inline]
+    fn acquire_thread_slot(tid: usize) -> Option<&'static FaultThreadSlot> {
+        if let Some(s) = find_thread_slot(tid) {
+            return Some(s);
+        }
+        for slot in &FAULT_SLOTS {
+            if slot
+                .tid
+                .compare_exchange(0, tid, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok()
+            {
+                return Some(slot);
+            }
+        }
+        None
+    }
+
+    #[cfg(unix)]
+    mod platform {
+        use super::*;
+        use std::sync::Once;
+
+        #[cfg(target_os = "macos")]
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        struct SigAction {
+            sa_sigaction: usize,
+            sa_mask: u32,
+            sa_flags: i32,
+        }
+
+        #[cfg(not(target_os = "macos"))]
+        #[derive(Clone, Copy)]
+        #[repr(C)]
+        struct SigAction {
+            sa_sigaction: usize,
+            sa_mask: [u64; 16],
+            sa_flags: i32,
+            _pad: i32,
+            sa_restorer: usize,
+        }
+
+        unsafe extern "C" {
+            fn sigaction(sig: i32, act: *const SigAction, oldact: *mut SigAction) -> i32;
+            fn raise(sig: i32) -> i32;
+        }
+
+        #[cfg(target_os = "macos")]
+        const FAULT_SIGS: [i32; 4] = [11, 10, 8, 4]; // SIGSEGV, SIGBUS, SIGFPE, SIGILL
+        #[cfg(not(target_os = "macos"))]
+        const FAULT_SIGS: [i32; 4] = [11, 7, 8, 4]; // SIGSEGV, SIGBUS, SIGFPE, SIGILL
+
+        static mut OLD_ACTIONS: [core::mem::MaybeUninit<SigAction>; 4] =
+            [core::mem::MaybeUninit::uninit(); 4];
+
+        #[inline]
+        fn sig_to_fault_kind(sig: i32) -> u32 {
+            if sig == FAULT_SIGS[0] {
+                FAULT_KIND_ACCESS
+            } else if sig == FAULT_SIGS[1] {
+                FAULT_KIND_BUS
+            } else if sig == FAULT_SIGS[2] {
+                FAULT_KIND_ARITH
+            } else {
+                FAULT_KIND_ILLEGAL
+            }
+        }
+
+        unsafe extern "C" fn fault_signal_handler(sig: i32, info: *const u8, uctx: *mut u8) {
+            let tid = current_tid();
+            if let Some(slot) = find_thread_slot(tid) {
+                let jmp = slot.jmp_buf.swap(0, Ordering::AcqRel);
+                if jmp != 0 && !uctx.is_null() {
+                    let fault_addr = if !info.is_null() {
+                        #[cfg(target_os = "macos")]
+                        const SI_ADDR_OFF: usize = 24;
+                        #[cfg(not(target_os = "macos"))]
+                        const SI_ADDR_OFF: usize = 16;
+                        unsafe { *(info.add(SI_ADDR_OFF) as *const u64) }
+                    } else {
+                        0
+                    };
+                    slot.fault_kind.store(sig_to_fault_kind(sig), Ordering::Release);
+                    slot.fault_addr.store(fault_addr, Ordering::Release);
+
+                    // Rewrite saved ucontext_t registers to resume at `neort_fault_restore(jmp)`.
+                    // Returning from the signal handler lets the kernel cleanly unmask the signal.
+                    let restore_pc = neort_fault_restore as *const () as usize as u64;
+                    #[cfg(all(target_os = "macos", target_arch = "aarch64"))]
+                    unsafe {
+                        let mctx = *(uctx.add(48) as *const *mut u8);
+                        if !mctx.is_null() {
+                            *(mctx.add(16) as *mut u64) = jmp as u64; // __ss.__x[0]
+                            *(mctx.add(272) as *mut u64) = restore_pc; // __ss.__pc
+                            return;
+                        }
+                    }
+                    #[cfg(all(target_os = "macos", target_arch = "x86_64"))]
+                    unsafe {
+                        let mctx = *(uctx.add(48) as *const *mut u8);
+                        if !mctx.is_null() {
+                            *(mctx.add(48) as *mut u64) = jmp as u64; // __ss.__rdi
+                            *(mctx.add(144) as *mut u64) = restore_pc; // __ss.__rip
+                            return;
+                        }
+                    }
+                    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+                    unsafe {
+                        *(uctx.add(184) as *mut u64) = jmp as u64; // uc_mcontext.regs[0]
+                        *(uctx.add(440) as *mut u64) = restore_pc; // uc_mcontext.pc
+                        return;
+                    }
+                    #[cfg(all(not(target_os = "macos"), target_arch = "x86_64"))]
+                    unsafe {
+                        *(uctx.add(104) as *mut u64) = jmp as u64; // uc_mcontext.gregs[REG_RDI]
+                        *(uctx.add(168) as *mut u64) = restore_pc; // uc_mcontext.gregs[REG_RIP]
+                        return;
+                    }
+                }
+            }
+            // Outside `try_fault`: restore previous signal handler and re-raise (don't clobber host).
+            for (i, &s) in FAULT_SIGS.iter().enumerate() {
+                if s == sig {
+                    unsafe {
+                        let old = OLD_ACTIONS[i].assume_init();
+                        sigaction(sig, &old, std::ptr::null_mut());
+                        raise(sig);
+                    }
+                    return;
+                }
+            }
+            unsafe { raise(sig) };
+        }
+
+        static INSTALL_ONCE: Once = Once::new();
+
+        pub fn ensure_handler() {
+            INSTALL_ONCE.call_once(|| {
+                #[cfg(target_os = "macos")]
+                let sa = SigAction {
+                    sa_sigaction: fault_signal_handler as *const () as usize,
+                    sa_mask: 0,
+                    sa_flags: 0x0040 | 0x0010, // SA_SIGINFO | SA_NODEFER
+                };
+                #[cfg(not(target_os = "macos"))]
+                let sa = SigAction {
+                    sa_sigaction: fault_signal_handler as *const () as usize,
+                    sa_mask: [0; 16],
+                    sa_flags: 0x0004 | 0x4000_0000, // SA_SIGINFO | SA_NODEFER
+                    _pad: 0,
+                    sa_restorer: 0,
+                };
+                for (i, &s) in FAULT_SIGS.iter().enumerate() {
+                    unsafe {
+                        sigaction(s, &sa, OLD_ACTIONS[i].as_mut_ptr());
+                    }
+                }
+            });
+        }
+    }
+
+    #[cfg(windows)]
+    mod platform {
+        use super::*;
+        use std::sync::Once;
+
+        #[repr(C)]
+        struct ExceptionRecord {
+            exception_code: u32,
+            exception_flags: u32,
+            exception_record: *mut ExceptionRecord,
+            exception_address: *mut core::ffi::c_void,
+            number_parameters: u32,
+            exception_information: [usize; 15],
+        }
+
+        #[repr(C)]
+        struct ExceptionPointers {
+            exception_record: *mut ExceptionRecord,
+            context_record: *mut u8,
+        }
+
+        unsafe extern "system" {
+            fn AddVectoredExceptionHandler(
+                first: u32,
+                handler: unsafe extern "system" fn(*mut ExceptionPointers) -> i32,
+            ) -> *mut core::ffi::c_void;
+        }
+
+        unsafe extern "system" fn vectored_handler(ep: *mut ExceptionPointers) -> i32 {
+            const EXCEPTION_CONTINUE_SEARCH: i32 = 0;
+            const EXCEPTION_CONTINUE_EXECUTION: i32 = -1;
+            if ep.is_null() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let tid = current_tid();
+            let Some(slot) = find_thread_slot(tid) else {
+                return EXCEPTION_CONTINUE_SEARCH;
+            };
+            let rec = unsafe { (*ep).exception_record };
+            let ctx = unsafe { (*ep).context_record };
+            if rec.is_null() || ctx.is_null() {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let code = unsafe { (*rec).exception_code };
+            let kind = match code {
+                0xC0000005 => FAULT_KIND_ACCESS,
+                0xC0000006 | 0x80000002 => FAULT_KIND_BUS,
+                0xC0000094 => FAULT_KIND_ARITH,
+                0xC000001D => FAULT_KIND_ILLEGAL,
+                _ => return EXCEPTION_CONTINUE_SEARCH,
+            };
+            let jmp = slot.jmp_buf.swap(0, Ordering::AcqRel);
+            if jmp == 0 {
+                return EXCEPTION_CONTINUE_SEARCH;
+            }
+            let addr = unsafe {
+                if code == 0xC0000005 && (*rec).number_parameters >= 2 {
+                    (*rec).exception_information[1] as u64
+                } else {
+                    (*rec).exception_address as u64
+                }
+            };
+            slot.fault_kind.store(kind, Ordering::Release);
+            slot.fault_addr.store(addr, Ordering::Release);
+
+            // Rewrite Windows CONTEXT to resume at `neort_fault_restore(jmp)` — avoids
+            // calling `longjmp` out of VEH (which crashes under Win64 unwinding).
+            let restore_pc = neort_fault_restore as *const () as usize as u64;
+            #[cfg(target_arch = "x86_64")]
+            unsafe {
+                *(ctx.add(0x80) as *mut u64) = jmp as u64; // CONTEXT.Rcx
+                *(ctx.add(0xF8) as *mut u64) = restore_pc; // CONTEXT.Rip
+            }
+            #[cfg(target_arch = "aarch64")]
+            unsafe {
+                *(ctx.add(0x08) as *mut u64) = jmp as u64; // CONTEXT.X[0]
+                *(ctx.add(0x108) as *mut u64) = restore_pc; // CONTEXT.Pc
+            }
+            EXCEPTION_CONTINUE_EXECUTION
+        }
+
+        static INSTALL_ONCE: Once = Once::new();
+
+        pub fn ensure_handler() {
+            INSTALL_ONCE.call_once(|| unsafe {
+                AddVectoredExceptionHandler(1, vectored_handler);
+            });
+        }
+    }
+
+    pub unsafe fn try_fault_impl(
+        f: extern "C" fn(*mut u8),
+        ctx: *mut u8,
+        out_fault: *mut NeoForeignFault,
+    ) -> u8 {
+        platform::ensure_handler();
+        let tid = current_tid();
+        let Some(slot) = acquire_thread_slot(tid) else {
+            f(ctx);
+            return 1;
+        };
+        let mut buf = core::mem::MaybeUninit::<FaultJmpBuf>::uninit();
+        let prev = slot.jmp_buf.swap(buf.as_mut_ptr() as usize, Ordering::AcqRel);
+        let ok = unsafe { neort_fault_trampoline(f, ctx, buf.as_mut_ptr()) };
+        slot.jmp_buf.store(prev, Ordering::Release);
+        if ok == 0 && !out_fault.is_null() {
+            unsafe {
+                (*out_fault).kind = slot.fault_kind.load(Ordering::Acquire);
+                (*out_fault)._pad = 0;
+                (*out_fault).addr = slot.fault_addr.load(Ordering::Acquire);
+            }
+        }
+        ok
+    }
+}
+
+/// Hardware fault recovery trampoline (`ffi.fault`): returns `1` on normal return, `0` on fault.
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_try_fault(
+    f: extern "C" fn(*mut u8),
+    ctx: *mut u8,
+    out_fault: *mut u8,
+) -> u8 {
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    unsafe {
+        fault_asm::try_fault_impl(f, ctx, out_fault as *mut NeoForeignFault)
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    {
+        let _ = out_fault;
+        f(ctx);
+        1
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+mod objc_ffi {
+    unsafe extern "C" {
+        pub fn objc_release(obj: *mut u8);
+        pub fn sel_registerName(name: *const i8) -> *mut u8;
+        pub fn objc_getClass(name: *const i8) -> *mut u8;
+        pub fn object_getClass(obj: *mut u8) -> *mut u8;
+        pub fn objc_allocateClassPair(super_cls: *mut u8, name: *const i8, extra_bytes: usize) -> *mut u8;
+        pub fn class_addIvar(cls: *mut u8, name: *const i8, size: usize, alignment: u8, types: *const i8) -> u8;
+        pub fn class_addMethod(cls: *mut u8, sel: *mut u8, imp: *mut u8, types: *const i8) -> u8;
+        pub fn objc_registerClassPair(cls: *mut u8);
+        pub fn class_getInstanceVariable(cls: *mut u8, name: *const i8) -> *mut u8;
+        pub fn ivar_getOffset(ivar: *mut u8) -> isize;
+        pub fn class_getMethodImplementation(cls: *mut u8, sel: *mut u8) -> *mut u8;
+        pub fn objc_msgSend();
+        pub fn objc_msgSendSuper();
+        #[cfg(target_arch = "x86_64")]
+        pub fn objc_msgSend_fpret();
+        #[cfg(target_arch = "x86_64")]
+        pub fn objc_msgSend_stret();
+    }
+}
+
+#[inline]
+pub fn objc_msg_send_addr() -> usize {
+    #[cfg(target_vendor = "apple")]
+    {
+        objc_ffi::objc_msgSend as *const () as usize
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        0
+    }
+}
+
+#[inline]
+pub fn objc_msg_send_super_addr() -> usize {
+    #[cfg(target_vendor = "apple")]
+    {
+        objc_ffi::objc_msgSendSuper as *const () as usize
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        0
+    }
+}
+
+#[inline]
+pub fn objc_msg_send_fpret_addr() -> usize {
+    #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
+    {
+        objc_ffi::objc_msgSend_fpret as *const () as usize
+    }
+    #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
+    {
+        objc_msg_send_addr()
+    }
+}
+
+#[inline]
+pub fn objc_msg_send_stret_addr() -> usize {
+    #[cfg(all(target_vendor = "apple", target_arch = "x86_64"))]
+    {
+        objc_ffi::objc_msgSend_stret as *const () as usize
+    }
+    #[cfg(not(all(target_vendor = "apple", target_arch = "x86_64")))]
+    {
+        objc_msg_send_addr()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_objc_release(obj: *mut u8) {
+    #[cfg(target_vendor = "apple")]
+    if !obj.is_null() {
+        unsafe { objc_ffi::objc_release(obj) };
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    let _ = obj;
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_objc_sel(name: *const i8) -> *mut u8 {
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        objc_ffi::sel_registerName(name)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = name;
+        std::ptr::null_mut()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_objc_class(name: *const i8) -> *mut u8 {
+    #[cfg(target_vendor = "apple")]
+    unsafe {
+        objc_ffi::objc_getClass(name)
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = name;
+        std::ptr::null_mut()
+    }
+}
+
+#[repr(C)]
+pub struct NeoObjcMethodDesc {
+    pub sel_name: *const i8,
+    pub imp_fn: *mut u8,
+    pub types: *const i8,
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_objc_register_subclass(
+    name: *const i8,
+    super_name: *const i8,
+    ivar_size: u64,
+    ivar_align: u64,
+    methods_ptr: *const NeoObjcMethodDesc,
+    method_count: u64,
+) -> *mut u8 {
+    #[cfg(target_vendor = "apple")]
+    {
+        if name.is_null() {
+            return std::ptr::null_mut();
+        }
+        static SUBCLASS_CACHE: OnceLock<Mutex<std::collections::HashMap<String, usize>>> = OnceLock::new();
+        let cache = SUBCLASS_CACHE.get_or_init(|| Mutex::new(std::collections::HashMap::new()));
+        let cname = unsafe { std::ffi::CStr::from_ptr(name) }.to_string_lossy().into_owned();
+        let mut map = cache.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(&cls) = map.get(&cname) {
+            return cls as *mut u8;
+        }
+        unsafe {
+            let existing = objc_ffi::objc_getClass(name);
+            if !existing.is_null() {
+                map.insert(cname, existing as usize);
+                return existing;
+            }
+            let mut sup = if !super_name.is_null() {
+                objc_ffi::objc_getClass(super_name)
+            } else {
+                std::ptr::null_mut()
+            };
+            if sup.is_null() {
+                sup = objc_ffi::objc_getClass(c"NSObject".as_ptr());
+            }
+            let cls = objc_ffi::objc_allocateClassPair(sup, name, 0);
+            if cls.is_null() {
+                return std::ptr::null_mut();
+            }
+            if ivar_size > 0 {
+                // Qualify ivar name by class name so nested Neolang subclasses never shadow each other.
+                let ivar_cname = format!("_neo_ivar_{cname}\0");
+                let align_log2 = (ivar_align.max(1).next_power_of_two().trailing_zeros()) as u8;
+                objc_ffi::class_addIvar(
+                    cls,
+                    ivar_cname.as_ptr() as *const i8,
+                    ivar_size as usize,
+                    align_log2,
+                    c"?".as_ptr(),
+                );
+            }
+            if !methods_ptr.is_null() && method_count > 0 {
+                let descs = std::slice::from_raw_parts(methods_ptr, method_count as usize);
+                for d in descs {
+                    if !d.sel_name.is_null() && !d.imp_fn.is_null() {
+                        let sel = objc_ffi::sel_registerName(d.sel_name);
+                        let types = if d.types.is_null() { c"v@:".as_ptr() } else { d.types };
+                        objc_ffi::class_addMethod(cls, sel, d.imp_fn, types);
+                    }
+                }
+            }
+            objc_ffi::objc_registerClassPair(cls);
+            map.insert(cname, cls as usize);
+            cls
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = (name, super_name, ivar_size, ivar_align, methods_ptr, method_count);
+        std::ptr::null_mut()
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+struct ObjcIvarOffsetSlot {
+    cls_ptr: AtomicUsize,
+    name_hash: AtomicU64,
+    offset: std::sync::atomic::AtomicIsize,
+}
+
+#[cfg(target_vendor = "apple")]
+impl ObjcIvarOffsetSlot {
+    const fn new() -> Self {
+        Self {
+            cls_ptr: AtomicUsize::new(0),
+            name_hash: AtomicU64::new(0),
+            offset: std::sync::atomic::AtomicIsize::new(0),
+        }
+    }
+}
+
+#[cfg(target_vendor = "apple")]
+static OBJC_IVAR_CACHE: [ObjcIvarOffsetSlot; 64] =
+    [const { ObjcIvarOffsetSlot::new() }; 64];
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_objc_ivar_ptr(obj: *mut u8, cls_name: *const i8) -> *mut u8 {
+    #[cfg(target_vendor = "apple")]
+    {
+        if obj.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            let cls = objc_ffi::object_getClass(obj);
+            if cls.is_null() {
+                return std::ptr::null_mut();
+            }
+            let mut h: u64 = 0xcbf2_9ce4_8422_2325;
+            if !cls_name.is_null() {
+                let mut p = cls_name as *const u8;
+                while *p != 0 {
+                    h ^= *p as u64;
+                    h = h.wrapping_mul(0x0100_0000_01b3);
+                    p = p.add(1);
+                }
+            }
+            let cls_u = cls as usize;
+            // Lock-free fast-path cache lookup for cached ivar offset.
+            for slot in &OBJC_IVAR_CACHE {
+                let c = slot.cls_ptr.load(Ordering::Acquire);
+                if c == cls_u && slot.name_hash.load(Ordering::Acquire) == h {
+                    let off = slot.offset.load(Ordering::Acquire);
+                    return if off > 0 { obj.offset(off) } else { std::ptr::null_mut() };
+                }
+                if c == 0 {
+                    break;
+                }
+            }
+            let ivar = if !cls_name.is_null() {
+                let cname = std::ffi::CStr::from_ptr(cls_name).to_string_lossy();
+                let qname = format!("_neo_ivar_{cname}\0");
+                let iv = objc_ffi::class_getInstanceVariable(cls, qname.as_ptr() as *const i8);
+                if !iv.is_null() {
+                    iv
+                } else {
+                    objc_ffi::class_getInstanceVariable(cls, c"_neo_ivar".as_ptr())
+                }
+            } else {
+                objc_ffi::class_getInstanceVariable(cls, c"_neo_ivar".as_ptr())
+            };
+            if ivar.is_null() {
+                return std::ptr::null_mut();
+            }
+            let off = objc_ffi::ivar_getOffset(ivar);
+            for slot in &OBJC_IVAR_CACHE {
+                if slot.cls_ptr.load(Ordering::Acquire) == 0
+                    && slot
+                        .cls_ptr
+                        .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                        .is_ok()
+                {
+                    slot.name_hash.store(h, Ordering::Release);
+                    slot.offset.store(off, Ordering::Release);
+                    slot.cls_ptr.store(cls_u, Ordering::Release);
+                    break;
+                }
+            }
+            obj.offset(off)
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = (obj, cls_name);
+        std::ptr::null_mut()
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_objc_imp(obj: *mut u8, sel_name: *const i8) -> *mut u8 {
+    #[cfg(target_vendor = "apple")]
+    {
+        if obj.is_null() {
+            return std::ptr::null_mut();
+        }
+        unsafe {
+            let cls = objc_ffi::object_getClass(obj);
+            let sel = objc_ffi::sel_registerName(sel_name);
+            objc_ffi::class_getMethodImplementation(cls, sel)
+        }
+    }
+    #[cfg(not(target_vendor = "apple"))]
+    {
+        let _ = (obj, sel_name);
+        std::ptr::null_mut()
     }
 }
 
@@ -1601,11 +2902,6 @@ fn decode_store_ordering(ord: u8) -> Ordering {
     }
 }
 
-struct NeoAtomic32 {
-    val: AtomicU32,
-    refcount: AtomicU32,
-}
-
 const ATOMIC_PARK_BUCKETS: usize = 64;
 
 struct ParkWaiter {
@@ -1633,264 +2929,189 @@ static ATOMIC_PARK_TABLE: [AtomicParkSlot; ATOMIC_PARK_BUCKETS] = [const {
 
 #[inline]
 fn atomic_park_slot(ptr: *const u8) -> &'static AtomicParkSlot {
-    let h = (ptr as usize >> 3).wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as usize);
+    let h = (ptr as usize >> 2).wrapping_mul(0x9E37_79B9_7F4A_7C15u64 as usize);
     &ATOMIC_PARK_TABLE[(h >> (usize::BITS - 6)) & (ATOMIC_PARK_BUCKETS - 1)]
 }
 
-struct NeoAtomic64 {
-    val: AtomicU64,
-    refcount: AtomicU32,
+macro_rules! def_atomic_basic {
+    ($ty:ty, $atom:ty, $load:ident, $store:ident, $swap:ident, $cas:ident) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $load(ptr: *mut u8, ord: u8) -> $ty {
+            unsafe { (*(ptr as *const $atom)).load(decode_load_ordering(ord)) }
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $store(ptr: *mut u8, val: $ty, ord: u8) {
+            unsafe { (*(ptr as *const $atom)).store(val, decode_store_ordering(ord)) }
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $swap(ptr: *mut u8, val: $ty, ord: u8) -> $ty {
+            unsafe { (*(ptr as *const $atom)).swap(val, decode_ordering(ord)) }
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $cas(
+            ptr: *mut u8,
+            expected: $ty,
+            new_val: $ty,
+            succ: u8,
+            fail: u8,
+        ) -> u8 {
+            unsafe {
+                (*(ptr as *const $atom))
+                    .compare_exchange(
+                        expected,
+                        new_val,
+                        decode_ordering(succ),
+                        decode_load_ordering(fail),
+                    )
+                    .is_ok() as u8
+            }
+        }
+    };
 }
 
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_new_32(init: u32) -> *mut u8 {
-    let cell = Box::new(NeoAtomic32 {
-        val: AtomicU32::new(init),
-        refcount: AtomicU32::new(1),
-    });
-    Box::into_raw(cell) as *mut u8
+macro_rules! def_atomic_arith {
+    ($ty:ty, $atom:ty, $fadd:ident, $fsub:ident, $fty:ty, $ffadd:ident, $ffsub:ident) => {
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $fadd(ptr: *mut u8, delta: $ty, ord: u8) -> $ty {
+            unsafe { (*(ptr as *const $atom)).fetch_add(delta, decode_ordering(ord)) }
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $fsub(ptr: *mut u8, delta: $ty, ord: u8) -> $ty {
+            unsafe { (*(ptr as *const $atom)).fetch_sub(delta, decode_ordering(ord)) }
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $ffadd(ptr: *mut u8, delta_bits: $ty, ord: u8) -> $ty {
+            let delta = <$fty>::from_bits(delta_bits);
+            let (o, fail) = (decode_ordering(ord), decode_load_ordering(ord));
+            unsafe {
+                let cell = &*(ptr as *const $atom);
+                let mut cur = cell.load(Ordering::Relaxed);
+                loop {
+                    let next = (<$fty>::from_bits(cur) + delta).to_bits();
+                    match cell.compare_exchange_weak(cur, next, o, fail) {
+                        Ok(prev) => return prev,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
+        #[unsafe(no_mangle)]
+        pub extern "C" fn $ffsub(ptr: *mut u8, delta_bits: $ty, ord: u8) -> $ty {
+            let delta = <$fty>::from_bits(delta_bits);
+            let (o, fail) = (decode_ordering(ord), decode_load_ordering(ord));
+            unsafe {
+                let cell = &*(ptr as *const $atom);
+                let mut cur = cell.load(Ordering::Relaxed);
+                loop {
+                    let next = (<$fty>::from_bits(cur) - delta).to_bits();
+                    match cell.compare_exchange_weak(cur, next, o, fail) {
+                        Ok(prev) => return prev,
+                        Err(actual) => cur = actual,
+                    }
+                }
+            }
+        }
+    };
 }
 
+def_atomic_basic!(
+    u8,
+    AtomicU8,
+    rt_atomic_load_8,
+    rt_atomic_store_8,
+    rt_atomic_swap_8,
+    rt_atomic_cas_8
+);
+def_atomic_basic!(
+    u32,
+    AtomicU32,
+    rt_atomic_load_32,
+    rt_atomic_store_32,
+    rt_atomic_swap_32,
+    rt_atomic_cas_32
+);
+def_atomic_basic!(
+    u64,
+    AtomicU64,
+    rt_atomic_load_64,
+    rt_atomic_store_64,
+    rt_atomic_swap_64,
+    rt_atomic_cas_64
+);
+def_atomic_arith!(
+    u32,
+    AtomicU32,
+    rt_atomic_fetch_add_32,
+    rt_atomic_fetch_sub_32,
+    f32,
+    rt_atomic_fetch_add_f32,
+    rt_atomic_fetch_sub_f32
+);
+def_atomic_arith!(
+    u64,
+    AtomicU64,
+    rt_atomic_fetch_add_64,
+    rt_atomic_fetch_sub_64,
+    f64,
+    rt_atomic_fetch_add_f64,
+    rt_atomic_fetch_sub_f64
+);
+
+/// Allocates a `Shared[T]` block: `[refcount: AtomicUsize, pad..., payload: T]`.
+/// Returns a pointer directly to `payload` (at `base + header_size`, where `header_size = align.max(8)`).
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_new_64(init: u64) -> *mut u8 {
-    let cell = Box::new(NeoAtomic64 {
-        val: AtomicU64::new(init),
-        refcount: AtomicU32::new(1),
-    });
-    Box::into_raw(cell) as *mut u8
+pub extern "C" fn rt_shared_new(size: u64, align: u64) -> *mut u8 {
+    let a = (align as usize).max(8);
+    let total = a + (size as usize).max(1);
+    let base = unsafe { alloc_checked(total, a) };
+    unsafe {
+        (*(base as *mut AtomicUsize)).store(1, Ordering::Relaxed);
+        base.add(a)
+    }
 }
 
+/// Increments the atomic reference count of a `Shared[T]` handle and returns the same payload pointer.
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_share_32(ptr: *mut u8) -> *mut u8 {
+pub extern "C" fn rt_shared_clone(ptr: *mut u8, header_size: u64) -> *mut u8 {
     if !ptr.is_null() {
         unsafe {
-            (*(ptr as *const NeoAtomic32))
-                .refcount
-                .fetch_add(1, Ordering::Relaxed);
+            let base = ptr.sub(header_size as usize);
+            (*(base as *const AtomicUsize)).fetch_add(1, Ordering::Relaxed);
         }
     }
     ptr
 }
 
+/// Decrements the atomic reference count of a `Shared[T]` handle.
+/// Returns `1` if the count reached `0` (caller must drop `T` and call `rt_shared_free`), else `0`.
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_share_64(ptr: *mut u8) -> *mut u8 {
-    if !ptr.is_null() {
-        unsafe {
-            (*(ptr as *const NeoAtomic64))
-                .refcount
-                .fetch_add(1, Ordering::Relaxed);
-        }
+pub extern "C" fn rt_shared_dec(ptr: *mut u8, header_size: u64) -> u8 {
+    if ptr.is_null() {
+        return 0;
     }
-    ptr
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_drop_32(ptr: *mut u8) {
-    if !ptr.is_null() {
-        unsafe {
-            let cell = &*(ptr as *const NeoAtomic32);
-            if cell.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
-                drop(Box::from_raw(ptr as *mut NeoAtomic32));
-            }
+    unsafe {
+        let base = ptr.sub(header_size as usize);
+        if (*(base as *const AtomicUsize)).fetch_sub(1, Ordering::Release) == 1 {
+            std::sync::atomic::fence(Ordering::Acquire);
+            1
+        } else {
+            0
         }
     }
 }
 
+/// Frees the backing allocation of a `Shared[T]` handle after `T` has been dropped.
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_drop_64(ptr: *mut u8) {
-    if !ptr.is_null() {
-        unsafe {
-            let cell = &*(ptr as *const NeoAtomic64);
-            if cell.refcount.fetch_sub(1, Ordering::AcqRel) == 1 {
-                drop(Box::from_raw(ptr as *mut NeoAtomic64));
-            }
-        }
+pub extern "C" fn rt_shared_free(ptr: *mut u8, size: u64, align: u64) {
+    if ptr.is_null() {
+        return;
     }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_load_32(ptr: *mut u8, ord: u8) -> u32 {
-    unsafe { (*(ptr as *const NeoAtomic32)).val.load(decode_load_ordering(ord)) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_load_64(ptr: *mut u8, ord: u8) -> u64 {
-    unsafe { (*(ptr as *const NeoAtomic64)).val.load(decode_load_ordering(ord)) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_store_32(ptr: *mut u8, val: u32, ord: u8) {
+    let a = (align as usize).max(8);
+    let total = a + (size as usize).max(1);
+    let layout = Layout::from_size_align(total, a).expect("invalid Shared[T] layout");
     unsafe {
-        (*(ptr as *const NeoAtomic32))
-            .val
-            .store(val, decode_store_ordering(ord));
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_store_64(ptr: *mut u8, val: u64, ord: u8) {
-    unsafe {
-        (*(ptr as *const NeoAtomic64))
-            .val
-            .store(val, decode_store_ordering(ord));
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_swap_32(ptr: *mut u8, val: u32, ord: u8) -> u32 {
-    unsafe { (*(ptr as *const NeoAtomic32)).val.swap(val, decode_ordering(ord)) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_swap_64(ptr: *mut u8, val: u64, ord: u8) -> u64 {
-    unsafe { (*(ptr as *const NeoAtomic64)).val.swap(val, decode_ordering(ord)) }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_fetch_add_32(ptr: *mut u8, delta: u32, ord: u8) -> u32 {
-    unsafe {
-        (*(ptr as *const NeoAtomic32))
-            .val
-            .fetch_add(delta, decode_ordering(ord))
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_fetch_add_64(ptr: *mut u8, delta: u64, ord: u8) -> u64 {
-    unsafe {
-        (*(ptr as *const NeoAtomic64))
-            .val
-            .fetch_add(delta, decode_ordering(ord))
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_fetch_sub_32(ptr: *mut u8, delta: u32, ord: u8) -> u32 {
-    unsafe {
-        (*(ptr as *const NeoAtomic32))
-            .val
-            .fetch_sub(delta, decode_ordering(ord))
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_fetch_sub_64(ptr: *mut u8, delta: u64, ord: u8) -> u64 {
-    unsafe {
-        (*(ptr as *const NeoAtomic64))
-            .val
-            .fetch_sub(delta, decode_ordering(ord))
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_fetch_add_f32(ptr: *mut u8, delta_bits: u32, ord: u8) -> u32 {
-    let delta = f32::from_bits(delta_bits);
-    let o = decode_ordering(ord);
-    let fail = decode_load_ordering(ord);
-    unsafe {
-        let cell = &(*(ptr as *const NeoAtomic32)).val;
-        let mut cur = cell.load(Ordering::Relaxed);
-        loop {
-            let next = (f32::from_bits(cur) + delta).to_bits();
-            match cell.compare_exchange_weak(cur, next, o, fail) {
-                Ok(prev) => return prev,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_fetch_sub_f32(ptr: *mut u8, delta_bits: u32, ord: u8) -> u32 {
-    let delta = f32::from_bits(delta_bits);
-    let o = decode_ordering(ord);
-    let fail = decode_load_ordering(ord);
-    unsafe {
-        let cell = &(*(ptr as *const NeoAtomic32)).val;
-        let mut cur = cell.load(Ordering::Relaxed);
-        loop {
-            let next = (f32::from_bits(cur) - delta).to_bits();
-            match cell.compare_exchange_weak(cur, next, o, fail) {
-                Ok(prev) => return prev,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_fetch_add_f64(ptr: *mut u8, delta_bits: u64, ord: u8) -> u64 {
-    let delta = f64::from_bits(delta_bits);
-    let o = decode_ordering(ord);
-    let fail = decode_load_ordering(ord);
-    unsafe {
-        let cell = &(*(ptr as *const NeoAtomic64)).val;
-        let mut cur = cell.load(Ordering::Relaxed);
-        loop {
-            let next = (f64::from_bits(cur) + delta).to_bits();
-            match cell.compare_exchange_weak(cur, next, o, fail) {
-                Ok(prev) => return prev,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_fetch_sub_f64(ptr: *mut u8, delta_bits: u64, ord: u8) -> u64 {
-    let delta = f64::from_bits(delta_bits);
-    let o = decode_ordering(ord);
-    let fail = decode_load_ordering(ord);
-    unsafe {
-        let cell = &(*(ptr as *const NeoAtomic64)).val;
-        let mut cur = cell.load(Ordering::Relaxed);
-        loop {
-            let next = (f64::from_bits(cur) - delta).to_bits();
-            match cell.compare_exchange_weak(cur, next, o, fail) {
-                Ok(prev) => return prev,
-                Err(actual) => cur = actual,
-            }
-        }
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_cas_32(
-    ptr: *mut u8,
-    expected: u32,
-    new_val: u32,
-    succ: u8,
-    fail: u8,
-) -> u8 {
-    unsafe {
-        let cell = &(*(ptr as *const NeoAtomic32)).val;
-        cell.compare_exchange(
-            expected,
-            new_val,
-            decode_ordering(succ),
-            decode_load_ordering(fail),
-        )
-        .is_ok() as u8
-    }
-}
-
-#[unsafe(no_mangle)]
-pub extern "C" fn rt_atomic_cas_64(
-    ptr: *mut u8,
-    expected: u64,
-    new_val: u64,
-    succ: u8,
-    fail: u8,
-) -> u8 {
-    unsafe {
-        let cell = &(*(ptr as *const NeoAtomic64)).val;
-        cell.compare_exchange(
-            expected,
-            new_val,
-            decode_ordering(succ),
-            decode_load_ordering(fail),
-        )
-        .is_ok() as u8
+        let base = ptr.sub(a);
+        dealloc(base, layout);
     }
 }
 
@@ -1900,8 +3121,8 @@ pub extern "C" fn rt_atomic_wait_32(ptr: *mut u8, expected: u32) {
         return;
     }
     unsafe {
-        let cell = &*(ptr as *const NeoAtomic32);
-        if cell.val.load(Ordering::Acquire) != expected {
+        let cell = &*(ptr as *const AtomicU32);
+        if cell.load(Ordering::Acquire) != expected {
             return;
         }
         let slot = atomic_park_slot(ptr);
@@ -1914,7 +3135,7 @@ pub extern "C" fn rt_atomic_wait_32(ptr: *mut u8, expected: u32) {
                 let mut q = slot.queue.lock().unwrap();
                 slot.waiters.fetch_add(1, Ordering::Relaxed);
                 std::sync::atomic::fence(Ordering::SeqCst);
-                if cell.val.load(Ordering::Acquire) != expected {
+                if cell.load(Ordering::Acquire) != expected {
                     slot.waiters.fetch_sub(1, Ordering::Relaxed);
                     return;
                 }
@@ -1939,7 +3160,7 @@ pub extern "C" fn rt_atomic_wait_32(ptr: *mut u8, expected: u32) {
                     }
                 }
             }
-            if cell.val.load(Ordering::Acquire) != expected {
+            if cell.load(Ordering::Acquire) != expected {
                 return;
             }
         }
@@ -2026,9 +3247,7 @@ pub extern "C" fn rt_atomic_wake_32(ptr: *mut u8) {
         return;
     }
     unsafe {
-        (*(ptr as *const NeoAtomic32))
-            .val
-            .fetch_add(1, Ordering::SeqCst);
+        (*(ptr as *const AtomicU32)).fetch_add(1, Ordering::SeqCst);
     }
     rt_atomic_notify_one_32(ptr);
 }

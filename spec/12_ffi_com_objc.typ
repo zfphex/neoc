@@ -56,12 +56,10 @@ ExternFn :
     Attribute* "fn" Identifier "(" ExternParamList? ")" ( "->" Type FromClause? )? NEWLINE
 
 ExternParam :
-    Attribute* Identifier ":" "mut"? Type ( "=" DerivedLenExpr )?
+    Identifier ":" "mut"? Type ( "=" DerivedLenExpr )?
 
 DerivedLenExpr :
-      Identifier "." ( "len" | "byte_len" )
-    | "min" "(" Identifier "." ( "len" | "byte_len" )
-            ( "," Identifier "." ( "len" | "byte_len" ) )+ ")"
+    Identifier "." ( "len" | "byte_len" )
 ```
 ]
 
@@ -72,18 +70,18 @@ DerivedLenExpr :
   functions use the target platform's standard 64-bit C ABI. Parameters and return types
   in `extern:` declarations MUST be `AbiSafe` (primitives, `@repr(c)` structs of `AbiSafe`
   fields, `[T, N]` arrays of `AbiSafe` types, `@open` enums, `flags`, distinct `type`
-  wrappers over `AbiSafe` types, `extern fn(...)` function pointers, `Ptr[T]`,
-  `mut Ptr[T]`, `Ptr[void]`, `mut Ptr[void]`, `Com[V]`, `ComRef[V]`, `Id[Tag]`, `CStr`,
-  or `WStr`), or lowered by a parameter contract (`ffi.extern.contracts`).
+  wrappers over `AbiSafe` types, `extern fn(...)` and `Option[extern fn(...)]` function
+  pointers, `Ptr[T]`, `mut Ptr[T]`, `Ptr[void]`, `mut Ptr[void]`, `Com[V]`, `ComRef[V]`,
+  `Id[Tag]`, `CStr`, or `WStr`), or lowered by a parameter contract (`ffi.extern.contracts`).
 ]
 
 #rule("ffi.gate.sanitize")[
   Values returning from foreign code pass through a compiler-emitted validity gate at the
   call site:
   - Foreign `bool` returns (marshaled as `u8` or `i32`) are normalized with `val != 0`.
-  - Foreign pointer and handle returns typed `Option[Ptr[T]]`, `Option[Com[V]]`,
-    `Option[ComRef[V]]`, `Option[Id[Tag]]`, `Option[CStr]`, or `Option[WStr]` map `0` to
-    `Option.None`.
+  - Foreign pointer, function-pointer, and handle returns typed `Option[Ptr[T]]`,
+    `Option[extern fn(...)]`, `Option[Com[V]]`, `Option[ComRef[V]]`, `Option[Id[Tag]]`,
+    `Option[CStr]`, or `Option[WStr]` map `0` to `Option.None`.
   - Enums annotated `@open` accept arbitrary underlying integer values and require a
     wildcard `_` arm in `match`.
 ]
@@ -120,6 +118,8 @@ DerivedLenExpr :
     is a compile-time error (`ffi.cap.mask`).
   - Code generation and `@link(...)` imports are emitted only for items matching the active
     target OS.
+  - Built-in compile-time `u8` constants `TARGET_OS`, `OS_MACOS`, `OS_WINDOWS`, and
+    `OS_LINUX` expose the active target OS for conditional logic and constant evaluation.
 ]
 
 ```neo
@@ -145,7 +145,6 @@ extern:
     @cname("AudioDeviceCreateIOProcID")
     fn audio_device_create_io_proc(
         dev: u32,
-        @callback(async)
         proc: extern fn(u32, Ptr[void], Ptr[void], Ptr[void], Ptr[void], Ptr[void], Ptr[void]) -> i32,
         proc_id: mut Ptr[Ptr[void]],
     ) -> Result[Ptr[void], OSStatus] from proc_id
@@ -191,11 +190,11 @@ extern:
       Neolang `@com_fn` implementations, return raw `Status` directly without lifting.
   - *Derived slice lengths (`len: IntType = buf.len` / `buf.byte_len`):* A `[T]` or
     `mut [T]` parameter in `extern:` or `vtable` passes `buf.ptr` in its ABI slot and is
-    valid only when referenced by a companion integer parameter (`= buf.len`,
-    `= buf.byte_len`, or `= min(a.len, b.len, ...)`). Derived parameters are omitted at
-    call sites, cannot be overridden manually, and perform a checked narrowing conversion
-    when the target integer type is narrower than `u64`. Derived parameters may appear
-    before, after, or non-adjacent to their slice parameter.
+    valid only when referenced by a companion integer parameter (`= buf.len` or
+    `= buf.byte_len`). Derived parameters are omitted at call sites, cannot be overridden
+    manually, and perform a checked narrowing conversion when the target integer type is
+    narrower than `u64`. Derived parameters may appear before, after, or non-adjacent to
+    their slice parameter.
 ]
 
 === Foreign Strings and Scratch Regions (`CStr`, `WStr`, `Region.stack`) #status("v2")
@@ -203,8 +202,9 @@ extern:
 #rule("ffi.strings.region")[
   `CStr` and `WStr` are 8-byte non-null, `Copy`, `AbiSafe` borrowed pointer types
   representing null-terminated byte (`Ptr[u8]`) and UTF-16 (`Ptr[u16]`) strings:
-  - *Literals:* Compile-time string literals coerce to `CStr` in `.rodata`. Compile-time
-    wide string literals (`w"..."`) coerce to `WStr` in `.rodata`.
+  - *Literals:* Plain compile-time string literals (`"..."`) coerce contextually to `CStr`
+    (UTF-8 with trailing `0u8`) or `WStr` (UTF-16LE with trailing `0u16`) in `.rodata`
+    when the expected type is `CStr` or `WStr`.
   - *Dynamic conversion via `Region`:*
     - `arena.cstr(s: str) -> CStr from arena` copies `s` with a trailing `0u8` into
       `arena`.
@@ -228,13 +228,9 @@ fn open_dll(path: str) -> Option[Ptr[void]]:
 === Callbacks and Static Trampolines #status("v2")
 
 #rule("ffi.extern.callback")[
-  Foreign APIs taking a paired `(callback_fn, user_data)` argument MAY annotate the
-  parameter with `@callback(sync)` or `@callback(async)`:
-  - *`@callback(sync)`* accepts an inline closure capturing local variables on the stack
-    and passes a static `extern "C"` thunk with the stack environment pointer. Captured
-    references are valid only for the duration of the call.
-  - *`@callback(async)`* accepts only a `Handle[T]`, `Ptr[T]`, or an owned `@drop`
-    registration guard that unregisters the callback before freeing its state.
+  Foreign callback parameters use explicit `extern fn(...)` (or `Option[extern fn(...)]`)
+  function pointers referring to `@extern` Neolang functions, paired with caller-managed
+  `user_data` (`Ptr[T]` or `Handle[T]`) when the foreign API accepts a context pointer.
 ]
 
 #rule("ffi.extern.trampoline")[
@@ -267,10 +263,12 @@ VtableMember :
     are 8-byte non-null pointers to a vtable pointer (`obj -> vtbl -> fn[slot]`):
     - `id(...)` accepts any compile-time `[u8, 16]` constant, including plain byte arrays
       or the $O(1)$ compile-time intrinsic `uuid("...")` (canonical RFC 4122 big-endian).
-    - A root COM `vtable` specifies `iid_order(be)` (default) or `iid_order(ms)`
-      (mixed-endian Microsoft GUID layout: `u32 LE, u16 LE, u16 LE, [u8, 8] BE`) and
-      `no_interface(<const i32>)`; both are inherited by every derived `vtable` so derived
-      interfaces always declare canonical `uuid("...")` IDs once.
+    - A root COM `vtable` defaults to the active target platform's native IID byte order
+      (`iid_order(ms)` on Windows, `iid_order(be)` on macOS and Linux) and MAY explicitly
+      override it with `iid_order(be)` or `iid_order(ms)` (mixed-endian Microsoft GUID
+      layout: `u32 LE, u16 LE, u16 LE, [u8, 8] BE`) alongside `no_interface(<const i32>)`;
+      both are inherited by every derived `vtable` so derived interfaces always declare
+      canonical `uuid("...")` IDs once.
     - `Com[V]` is an owned affine (non-`Copy`) handle with `@drop(com_release)` calling
       `release` on scope exit when not moved. Cloning calls `add_ref`.
     - `ComRef[V]` is a borrowed `Copy`, `AbiSafe` handle with no `add_ref` or `release`
@@ -352,10 +350,13 @@ vtable ClapPluginGui:
     and take `mut h: Struct` (or `h: Struct`) as their first parameter.
   - For any `Vtbl[V]` field at non-zero byte offset `delta = field_offset(Struct, vtbl_field)`,
     Pass 1.5 emits a 2-instruction tail-call thunk (`sub arg0, delta; jmp target`).
-  - `QueryInterface` is synthesized at the end of Pass 1 over a static table of
-    `(id, byte_offset)` pairs for all `Vtbl[V]` fields on `Struct`, mapping the root COM
-    `vtable`'s `id` to offset `0` and returning its `no_interface` constant on miss.
-  - `AddRef` and `Release` are synthesized automatically:
+  - `QueryInterface`, `AddRef`, and `Release` are dispatched via a static read-only
+    per-type descriptor table (`(id, byte_offset)` entries for all `Vtbl[V]` fields on
+    `Struct`, refcount field offset, optional `@com_drop` pointer, and `no_interface`
+    constant) backed by shared `neort` helpers:
+    - `QueryInterface` matches the requested IID against the descriptor table (mapping the
+      root COM `vtable`'s `id` to offset `0`), adjusts `this`, calls `AddRef`, and returns
+      `no_interface` on miss.
     - If `Struct` declares an `@com_refs` `Atomic[u32]` field, `AddRef` and `Release`
       perform atomic increment/decrement and invoke the struct's optional
       `@com_drop(fn_name)` cleanup function when the count reaches `0`.
@@ -415,17 +416,19 @@ ObjcMember :
     in `__DATA,__objc_classrefs` resolved by `dyld` at load time, with no `objc_getClass`
     call. Any `fn` whose first parameter is not `Id[Name]` or `Objc[Name]` (such as
     `NSView.alloc()`) sends its message to that class reference.
-  - *Dispatch:* On `AArch64`, sends emit `objc_msgSend`. On `x86_64`, the compiler selects
-    `objc_msgSend`, `objc_msgSend_stret`, or `objc_msgSend_fpret` from the return type's
-    ABI classification. Instance methods are callable as `Name.method(obj, ...)` or via
-    UFCS as `obj.method(...)`.
+  - *Dispatch:* Sends invoke `libobjc.A.dylib` directly via GOT/dylib imports (no per-send
+    runtime lookup wrapper). On `AArch64`, sends emit `objc_msgSend`. On `x86_64`, the
+    compiler selects `objc_msgSend`, `objc_msgSend_stret`, or `objc_msgSend_fpret` from
+    the return type's ABI classification. Instance methods are callable as
+    `Name.method(obj, ...)` or via UFCS as `obj.method(...)`.
   - *Hot-loop `IMP` caching:* `objc_imp(obj, Name.method)` resolves `methodForSelector:`
     once and returns a typed `extern fn(...)` function pointer for direct calls inside
     inner loops (such as Metal command encoding).
   - *Subtyping and ownership:* `objc Child : Parent:` declares nominal subtyping so
     `Id[Child]` passes where `Id[Parent]` is expected. `Objc[Tag]` is an owned handle
     with `@drop(objc_release)`; `Id[Tag]` is a borrowed handle with zero retain/release
-    calls. Autorelease pools use `with objc_autoreleasepool():`.
+    calls. Autorelease pools are provided by `std.objc` (`use objc` +
+    `with objc_autoreleasepool():`).
 ]
 
 #rule("ffi.objc.subclass")[
@@ -499,12 +502,11 @@ objc DawnClipView : NSView:
   Domain capabilities are granted lexically by `@with` functions annotated `@grants(cap)`:
   - `with com_sta():` calls `CoInitializeEx(..., COINIT_APARTMENTTHREADED)` on entry, adds
     `com_sta` to `scope_grants`, and calls `CoUninitialize()` on exit.
-  - `dispatch_main(...)` grants `main_thread` inside its `@callback(sync)` body.
   - A function annotated `@requires(cap)` or `@os(target)` grants that capability inside
     its own body and propagates the requirement to its callers.
 ]
 
-== Volatile Memory, `@shared` Structs, and Binary Overlays #status("v2")
+== Volatile Memory, `@shared` Structs, and Checked Pointer Overlays #status("v2")
 
 #rule("ffi.volatile")[
   `Volatile[T]` (for any fixed-size POD type `T`) represents externally mutable storage
@@ -512,9 +514,10 @@ objc DawnClipView : NSView:
   - Plain immutable or mutable slice borrows (`[T]`, `mut [T]`) cannot be formed directly
     into `Volatile[T]` storage.
   - Scalar accesses use `v.load() -> T` and `v.store(val: T)` (single volatile load/store).
-  - Bulk transfers use `volatile_copy_in(mut dst: mut [T], src: [Volatile[T], N], count: u64)`
-    and `volatile_copy_out(mut dst: [Volatile[T], N], src: [T], count: u64)`, lowering to
-    SIMD volatile/monotonic bulk loads and stores.
+  - Bulk transfers use `volatile_copy(dst, src, count: u64)`, where `dst` is a mutable
+    slice, array, or `mut Ptr` and `src` is a slice, array, or `Ptr` of matching element
+    type `T` or `Volatile[T]`, lowering to volatile/monotonic chunked bulk loads and
+    stores.
 ]
 
 #rule("ffi.shared.struct")[
@@ -532,14 +535,15 @@ objc DawnClipView : NSView:
 ]
 
 #rule("ffi.overlay")[
-  Two $O(1)$ zero-copy view primitives support variable-length foreign records:
+  Two $O(1)$ zero-copy primitives support variable-length foreign records:
   - *Flexible array members (`@flex(len(field_name))`):* A trailing slice field on a
     `@repr(c)` struct yields a lexically scoped `view` slice (`from hdr`) at
     `ptr + field_offset` of length `hdr.field_name`.
-  - *Size-checked header overlays (`overlay_as[Variant](hdr, expected_tag)`):* Checks
-    `hdr.tag == expected_tag && hdr.size >= size_of(Variant)` and returns
-    `Option[Variant]` (for `Copy` types) or binds a scoped borrow via
-    `with overlay_ref[Variant](hdr, expected_tag) as v:`.
+  - *Checked pointer casts (`ptr_checked[T](ptr, avail_bytes) -> Option[Ptr[T]]` /
+    `Option[mut Ptr[T]]`):* Inside `unsafe:`, verifies `ptr != 0`,
+    `avail_bytes >= size_of(T)`, and `(ptr & (align_of(T) - 1)) == 0` in branchless
+    arithmetic, preserving `mut` qualification and returning `Option.None` if any check
+    fails.
 ]
 
 == Fault Isolation (`std.fault`) and Sidecar ABI Verification #status("v2")
@@ -549,9 +553,10 @@ objc DawnClipView : NSView:
   divide-by-zero, illegal instructions) is provided by the `native`-profile standard
   library module `std.fault` (`try_fault`), backed by a small `neort` trampoline rather
   than compiler codegen:
-  - `try_fault(f, mut ctx) -> Result[Ret, ForeignFault]` invokes `f(mut ctx)` inside a
-    dedicated recovery frame, where `Ret` is `Copy` and `f` carries `@requires(no_lock)`
-    (and creates no `@drop` locals across the protected call).
+  - `try_fault(f, mut ctx) -> Result[void, ForeignFault]` invokes the `void`-returning
+    function `f(mut ctx)` inside a dedicated recovery frame (writing any output directly
+    into `mut ctx`), where `f` carries `@requires(no_lock)` (and creates no `@drop` locals
+    across the protected call).
   - On Windows, `neort` uses table-driven Win64 SEH (`__try`/`__except`, zero happy-path
     setup overhead). On macOS and Linux, `neort` uses `_setjmp` / `sigsetjmp(..., 0)` with
     a thread-local jump slot and a one-time `SA_SIGINFO | SA_ONSTACK` signal handler
@@ -581,11 +586,11 @@ objc DawnClipView : NSView:
   fill: (x, y) => if y == 0 { accent-light } else { none },
   [*Feature*], [*Compiler Mechanism in `neoc`*], [*Complexity*],
   [`@os` & `@link`], [OS bitmask + PE / Mach-O / ELF import emission], [$O(1)$ per item],
-  [`vtable` & `Vtbl[V]`], [Flat slot table in `TypeMeta`; constant `offsetof` + 2-insn thunk], [$O(1)$ per call/fn],
-  [`objc` & `@ivar`], [Mach-O `__objc_selrefs` / `__objc_classrefs` + lazy subclass init + ivar thunk], [$O(1)$ per call/fn],
+  [`vtable` & `Vtbl[V]`], [Flat slot table in `TypeMeta`; static COM descriptor + 2-insn thunk], [$O(1)$ per call/fn],
+  [`objc` & `@ivar`], [Mach-O `__objc_selrefs` / `__objc_classrefs` + direct `objc_msgSend` GOT + lazy subclass init], [$O(1)$ per call/fn],
   [`Com[V]` / `ComRef[V]` / `Objc[T]`], [Affine move + `@drop` + `Copy` borrowed handles], [$O(1)$ per stmt],
   [`@requires` capabilities], [64-bit `forbids` / `needs` bitmask on `fn` and `fn(...)` types], [$O(1)$ per call],
-  [`Volatile[T]`, `@shared` & `@overlay`], [Linear field scan + volatile bulk ops], [$O("fields")$],
+  [`Volatile[T]`, `@shared` & `ptr_checked`], [Linear field scan + volatile bulk copy + branchless ptr check], [$O("fields")$],
   [`from` out-params / derived len / `CStr` / `WStr`], [Direct call-site arg lowering + `Region` scratch + validity gate], [$O("args")$],
   [`@abi_verify`], [Opt-in sidecar `static_assert` emitter], [$O(N)$ opt-in],
 )

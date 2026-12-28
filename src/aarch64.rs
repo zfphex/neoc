@@ -1094,6 +1094,25 @@ impl<'a> Arm64Enc<'a> {
         asm!(self, "add {}, {}, @rodata#{}@PAGEOFF", rd.x(), rd.x(), data_id);
     }
 
+    pub fn ldr_objc_ref_reloc(&mut self, rd: Gpr, data_id: u32, is_class: bool) {
+        let off = self.buf.len() as u32;
+        // `adrp rd, @objc#id@PAGE` + `ldr rd, [rd, @objc#id@PAGEOFF]` (single 8B load from selrefs/classrefs).
+        self.emit(0x9000_0000 | rd.enc());
+        self.emit(0xF940_0000 | (rd.enc() << 5) | rd.enc());
+        self.buf.add_reloc(
+            off,
+            data_id,
+            if is_class {
+                RelocKind::Arm64ObjcClassRef
+            } else {
+                RelocKind::Arm64ObjcSelRef
+            },
+        );
+        let tag = if is_class { "objc_classref" } else { "objc_selref" };
+        asm!(self, "adrp {}, @{}#{}@PAGE", rd.x(), tag, data_id);
+        asm!(self, "ldr {}, [{}, @{}#{}@PAGEOFF]", rd.x(), rd.x(), tag, data_id);
+    }
+
     pub fn adr_fn_reloc(&mut self, rd: Gpr, fn_id: u32) {
         let off = self.buf.len() as u32;
         // `adrp rd, @fn#id@PAGE` + `add rd, rd, @fn#id@PAGEOFF` (±4 GiB range).
@@ -3423,6 +3442,16 @@ fn emit_arm64_inst(
             Arm64Enc::new(buf).adr_data_reloc(rd, did.0);
             store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
+        Op::ObjcSelRef(did) => {
+            let rd = dst_gp_reg(dst_loc, S0);
+            Arm64Enc::new(buf).ldr_objc_ref_reloc(rd, did.0, false);
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
+        Op::ObjcClassRef(did) => {
+            let rd = dst_gp_reg(dst_loc, S0);
+            Arm64Enc::new(buf).ldr_objc_ref_reloc(rd, did.0, true);
+            store_if_spilled_gp(dst_loc, rd, frame, buf);
+        }
         Op::FnAddr(fid) => {
             let rd = dst_gp_reg(dst_loc, S0);
             Arm64Enc::new(buf).adr_fn_reloc(rd, fid);
@@ -3577,7 +3606,7 @@ fn emit_arm64_inst(
                 emit_arm64_move(dst_loc, ret_loc, inst.ty, frame, cfg, buf);
             }
         }
-        Op::Load { ptr, offset } => {
+        Op::Load { ptr, offset } | Op::VolatileLoad { ptr, offset } => {
             if offset == 0
                 && !idx_addrs.is_empty()
                 && let Some((rb, ri, sz_log2)) = idx_addrs[ptr.0 as usize]
@@ -3632,7 +3661,7 @@ fn emit_arm64_inst(
                 store_if_spilled_gp(dst_loc, rd, frame, buf);
             }
         }
-        Op::Store { ptr, offset, val } => {
+        Op::Store { ptr, offset, val } | Op::VolatileStore { ptr, offset, val } => {
             if offset == 0
                 && !idx_addrs.is_empty()
                 && let Some((rb, ri, sz_log2)) = idx_addrs[ptr.0 as usize]
@@ -3714,7 +3743,7 @@ fn emit_arm64_inst(
                     );
                     Arm64Enc::new(buf).bl_reloc(target_fn);
                 }
-                Op::CallIndirect { callee, args } => {
+                Op::CallIndirect { callee, args, call_conv } => {
                     emit_arm64_call_args(
                         func,
                         target,
@@ -3723,7 +3752,7 @@ fn emit_arm64_inst(
                         cfg,
                         args,
                         Some((loc_of(callee), Gpr::X9)),
-                        CallConv::Default,
+                        call_conv,
                         tmp_copies,
                         resolved,
                         buf,

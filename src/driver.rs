@@ -722,10 +722,11 @@ pub fn compile_source_parallel(
     let t_link = Instant::now();
     let num_fns = index.fns.len();
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
-    let linked = link_worker_chunks(opts.target, &chunks, num_fns, entry_idx).map_err(|e| {
+    let mut linked = link_worker_chunks(opts.target, &chunks, num_fns, entry_idx).map_err(|e| {
         diags.error(Span::DUMMY, "link", e);
         CompileError::from_source(name, src, diags.clone())
     })?;
+    populate_link_metadata(&index, opts.target_os.mask(), &mut linked);
     let link = t_link.elapsed();
 
     let mut sources = SourceMap::new();
@@ -849,6 +850,7 @@ fn compile_parallel_chunks(
     // --- Pass 1 Sema: Immutable ProgramIndex (TypeMeta + FnSigs) ---
     let t_sema = Instant::now();
     let mut index = ProgramIndex::new(master_interner, opts.profile, opts.target_simd_bytes);
+    index.set_target_os(opts.target_os);
     index.file_names.push(name.to_string());
     index.register_items(src, &all_items, &mut diags);
     drop(all_items); // Release Pass 1 header AST immediately to keep Peak RSS low!
@@ -935,6 +937,9 @@ fn compile_parallel_chunks(
                     continue;
                 }
                 if sig.is_extern {
+                    if (sig.os_mask & opts.target_os.mask()) == 0 {
+                        continue;
+                    }
                     while chunk.code.len() & 15 != 0 {
                         match opts.target {
                             TargetArch::X86_64 => chunk.code.push(0x90),
@@ -945,7 +950,7 @@ fn compile_parallel_chunks(
                     }
                     chunk.fn_offsets.push((fi, chunk.code.len()));
                     if !opts.aot {
-                        let sym_name = index_ref.interner.resolve(sig.name);
+                        let sym_name = index_ref.extern_symbol_name(sig);
                         if !emit_jit_extern_trampoline(opts.target, sym_name, &mut scratch.code)
                             && opts.require_externs
                         {
@@ -1005,7 +1010,9 @@ fn compile_parallel_chunks(
                 }
 
                 let t2 = if sample { Some(Instant::now()) } else { None };
-                if !asm_target_matches_opts(sig.kind, opts) {
+                if !asm_target_matches_opts(sig.kind, opts)
+                    || (sig.os_mask & opts.target_os.mask()) == 0
+                {
                     continue;
                 }
                 worker_thunks.clear();
@@ -1643,6 +1650,7 @@ pub fn compile_package(
     }
 
     let mut index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
+    index.set_target_os(opts.target_os);
     index.configure_packages(file_pkgs, &file_imports);
     let (prog, _) = compile_multi_files(sources, index, &all_items, opts, pass1_scan, diags, false)?;
     Ok(prog)
@@ -1893,8 +1901,8 @@ fn compile_multi_files(
             }
             if sig.is_extern {
                 let mut ext_buf = CodeBuf::new();
-                if !opts.aot {
-                    let sym_name = index_ref.interner.resolve(sig.name);
+                if !opts.aot && (sig.os_mask & opts.target_os.mask()) != 0 {
+                    let sym_name = index_ref.extern_symbol_name(sig);
                     if !emit_jit_extern_trampoline(opts.target, sym_name, &mut ext_buf)
                         && opts.require_externs
                     {
@@ -1954,7 +1962,9 @@ fn compile_multi_files(
             if sema_err {
                 continue;
             }
-            if !asm_target_matches_opts(sig.kind, opts) {
+            if !asm_target_matches_opts(sig.kind, opts)
+                || (sig.os_mask & opts.target_os.mask()) == 0
+            {
                 continue;
             }
 
@@ -2262,8 +2272,8 @@ fn compile_multi_files(
         .fns
         .iter()
         .map(|f| {
-            if f.is_extern {
-                Some(index.interner.resolve(f.name))
+            if f.is_extern && (f.os_mask & opts.target_os.mask()) != 0 {
+                Some(index.extern_symbol_name(f))
             } else {
                 None
             }
@@ -2283,6 +2293,7 @@ fn compile_multi_files(
             return Err(CompileError::new(sources, diags));
         }
     };
+    populate_link_metadata(&index, opts.target_os.mask(), &mut linked);
     for sf in sources.files() {
         linked.source_files.push(sf.name.clone());
     }
@@ -2720,6 +2731,327 @@ pub fn compile_file(
     let index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
     let (prog, _) = compile_multi_files(sources, index, &all_items, opts, pass1_scan, diags, false)?;
     Ok(prog)
+}
+
+fn c_type_for_abi(index: &ProgramIndex, tid: crate::sema::TypeId) -> Option<String> {
+    let tid = index.peel_distinct(tid);
+    Some(match tid {
+        crate::sema::TypeId::VOID => "void".to_string(),
+        crate::sema::TypeId::BOOL => "bool".to_string(),
+        crate::sema::TypeId::I8 => "int8_t".to_string(),
+        crate::sema::TypeId::U8 => "uint8_t".to_string(),
+        crate::sema::TypeId::I16 => "int16_t".to_string(),
+        crate::sema::TypeId::U16 => "uint16_t".to_string(),
+        crate::sema::TypeId::I32 => "int32_t".to_string(),
+        crate::sema::TypeId::U32 => "uint32_t".to_string(),
+        crate::sema::TypeId::I64 => "int64_t".to_string(),
+        crate::sema::TypeId::U64 => "uint64_t".to_string(),
+        crate::sema::TypeId::F32 => "float".to_string(),
+        crate::sema::TypeId::F64 => "double".to_string(),
+        crate::sema::TypeId::CSTR => "const char*".to_string(),
+        crate::sema::TypeId::WSTR => "const uint16_t*".to_string(),
+        _ => match &index.type_meta(tid).kind {
+            crate::sema::TypeKind::Ptr { elem, is_mut }
+            | crate::sema::TypeKind::Slice { elem, is_mut } => {
+                let inner = c_type_for_abi(index, *elem).unwrap_or_else(|| "void".to_string());
+                if *is_mut {
+                    format!("{inner}*")
+                } else {
+                    format!("const {inner}*")
+                }
+            }
+            crate::sema::TypeKind::Option(inner) => c_type_for_abi(index, *inner)?,
+            crate::sema::TypeKind::Result(_, err_ty) => c_type_for_abi(index, *err_ty)?,
+            crate::sema::TypeKind::Struct(sm) => sm
+                .abi_verify
+                .as_ref()
+                .and_then(|(_, cn)| cn.clone())
+                .unwrap_or_else(|| index.interner.resolve(index.type_meta(tid).name).to_string()),
+            crate::sema::TypeKind::Enum(em) => c_type_for_abi(index, em.repr_ty)?,
+            crate::sema::TypeKind::Flags(fm) => c_type_for_abi(index, fm.repr_ty)?,
+            crate::sema::TypeKind::Com(_) | crate::sema::TypeKind::ComRef(_) | crate::sema::TypeKind::Id(_) | crate::sema::TypeKind::Objc(_) => {
+                "void*".to_string()
+            }
+            _ => return None,
+        },
+    })
+}
+
+/// Generates a single batched C++20 `static_assert` verification unit for all active-OS
+/// `@abi_verify(...)` structs, `extern:` functions, and `vtable`s (`ffi.verify`).
+pub fn generate_abi_verify_cpp(index: &ProgramIndex) -> (String, usize) {
+    use std::fmt::Write as _;
+    let active_os = index.target_os.mask();
+    let mut headers: Vec<String> = Vec::new();
+    let mut checks = String::new();
+    let mut count = 0usize;
+
+    let mut add_header = |h: &str| {
+        if !headers.iter().any(|x| x == h) {
+            headers.push(h.to_string());
+        }
+    };
+
+    for tm in &index.types {
+        match &tm.kind {
+            crate::sema::TypeKind::Struct(sm) if (sm.os_mask & active_os) != 0 => {
+                if let Some((hdr, cname_opt)) = &sm.abi_verify {
+                    add_header(hdr);
+                    let c_ty = cname_opt
+                        .as_deref()
+                        .unwrap_or_else(|| index.interner.resolve(tm.name));
+                    let _ = writeln!(
+                        checks,
+                        "static_assert(sizeof({c_ty}) == {}, \"sizeof mismatch for {c_ty}\");",
+                        tm.size
+                    );
+                    let _ = writeln!(
+                        checks,
+                        "static_assert(alignof({c_ty}) == {}, \"alignof mismatch for {c_ty}\");",
+                        tm.align
+                    );
+                    for f in &sm.fields {
+                        if f.flex_len_field.is_some() {
+                            continue;
+                        }
+                        let fname = f
+                            .cname
+                            .as_deref()
+                            .unwrap_or_else(|| index.interner.resolve(f.name));
+                        let fsize = index.type_meta(f.ty).size;
+                        let _ = writeln!(
+                            checks,
+                            "static_assert(offsetof({c_ty}, {fname}) == {}, \"offsetof mismatch for {c_ty}::{fname}\");",
+                            f.offset
+                        );
+                        let _ = writeln!(
+                            checks,
+                            "static_assert(sizeof((({c_ty}*)0)->{fname}) == {}, \"field size mismatch for {c_ty}::{fname}\");",
+                            fsize
+                        );
+                    }
+                    count += 1;
+                }
+            }
+            crate::sema::TypeKind::Vtable(vm) if (vm.os_mask & active_os) != 0 => {
+                if let Some((hdr, cname_opt)) = &vm.abi_verify {
+                    add_header(hdr);
+                    let c_ty = cname_opt
+                        .as_deref()
+                        .unwrap_or_else(|| index.interner.resolve(tm.name));
+                    let _ = writeln!(
+                        checks,
+                        "static_assert(sizeof({c_ty}*) == 8, \"vtable pointer size for {c_ty}\");"
+                    );
+                    if vm.mode == crate::sema::VtableMode::Inline {
+                        let _ = writeln!(
+                            checks,
+                            "static_assert(sizeof({c_ty}) == {}, \"sizeof mismatch for inline vtable {c_ty}\");",
+                            tm.size
+                        );
+                        for slot in &vm.slots {
+                            let sname = slot
+                                .fn_id
+                                .and_then(|fid| index.fns[fid.0 as usize].cname.as_deref())
+                                .unwrap_or_else(|| index.interner.resolve(slot.name));
+                            let _ = writeln!(
+                                checks,
+                                "static_assert(offsetof({c_ty}, {sname}) == {}, \"slot offset mismatch for {c_ty}::{sname}\");",
+                                slot.offset
+                            );
+                        }
+                    } else {
+                        for slot in &vm.slots {
+                            if slot.is_field {
+                                continue;
+                            }
+                            let sname = slot
+                                .fn_id
+                                .and_then(|fid| index.fns[fid.0 as usize].cname.as_deref())
+                                .unwrap_or_else(|| index.interner.resolve(slot.name));
+                            let _ = writeln!(
+                                checks,
+                                "static_assert(&{c_ty}::{sname} != nullptr, \"COM method {c_ty}::{sname} missing\");"
+                            );
+                        }
+                    }
+                    count += 1;
+                }
+            }
+            _ => {}
+        }
+    }
+
+    for sig in &index.fns {
+        if sig.is_extern && sig.owner_type.is_none() && (sig.os_mask & active_os) != 0 {
+            if let Some((hdr, _)) = &sig.abi_verify {
+                add_header(hdr);
+                let sym = index.extern_symbol_name(sig);
+                let ret_c = c_type_for_abi(index, sig.ret_ty);
+                let params_c: Option<Vec<String>> = sig
+                    .params
+                    .iter()
+                    .map(|p| c_type_for_abi(index, p.ty))
+                    .collect();
+                if let (Some(rc), Some(pc)) = (ret_c, params_c) {
+                    let plist = pc.join(", ");
+                    let _ = writeln!(
+                        checks,
+                        "static_assert(std::is_invocable_r_v<{rc}, decltype(&{sym}){}{plist}>, \"extern signature mismatch for {sym}\");",
+                        if plist.is_empty() { "" } else { ", " }
+                    );
+                } else {
+                    let _ = writeln!(
+                        checks,
+                        "static_assert(&{sym} != nullptr, \"extern symbol {sym} missing in {hdr}\");"
+                    );
+                }
+                count += 1;
+            }
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str("#include <cstddef>\n#include <cstdint>\n#include <type_traits>\n");
+    for h in &headers {
+        let _ = writeln!(out, "#include <{h}>");
+    }
+    out.push('\n');
+    out.push_str(&checks);
+    (out, count)
+}
+
+fn push_link_lib(link_libs: &mut Vec<(String, bool)>, target: &str, weak: bool) {
+    if let Some(existing) = link_libs.iter_mut().find(|(t, _)| t == target) {
+        existing.1 &= weak; // strong wins over weak
+    } else {
+        link_libs.push((target.to_string(), weak));
+    }
+}
+
+fn populate_link_metadata(
+    index: &ProgramIndex,
+    active_os: u8,
+    linked: &mut crate::link::LinkedProgram,
+) {
+    // Map extern symbol name -> first `@link("target")` on that active-OS extern fn.
+    let mut sym_to_lib: std::collections::HashMap<String, String> = std::collections::HashMap::new();
+    for sig in &index.fns {
+        if (sig.os_mask & active_os) != 0 {
+            for ls in &sig.link_libs {
+                push_link_lib(&mut linked.link_libs, &ls.target, ls.weak);
+            }
+            if sig.is_extern
+                && let Some(first_lib) = sig.link_libs.first()
+            {
+                let sym_name = index.extern_symbol_name(sig).to_string();
+                sym_to_lib.insert(sym_name, first_lib.target.clone());
+            }
+            if let Some(sel) = &sig.objc_sel {
+                if !linked.objc_selectors.contains(sel) {
+                    linked.objc_selectors.push(sel.clone());
+                }
+            }
+        }
+    }
+    // Bind AOT `ImportEntry` items to their declared `@link(...)` library/framework/DLL.
+    for imp in &mut linked.imports {
+        if imp.lib == crate::link::ImportLib::System
+            && let Some(target_lib) = sym_to_lib.get(&imp.name)
+        {
+            imp.lib = crate::link::ImportLib::Named(target_lib.clone());
+        }
+    }
+    for (ti, tm) in index.types.iter().enumerate() {
+        if let crate::sema::TypeKind::ObjcClass(om) = &tm.kind
+            && (om.os_mask & active_os) != 0
+        {
+            for ls in &om.link_libs {
+                push_link_lib(&mut linked.link_libs, &ls.target, ls.weak);
+            }
+            // Only foreign ObjC classes (not Neolang-defined subclasses with bodies or `@ivar`)
+            // have external `_OBJC_CLASS_$_<Name>` symbols in `__DATA,__objc_classrefs`.
+            let tid = crate::sema::TypeId(ti as u32);
+            let is_subclass = om.ivar_ty.is_some()
+                || index
+                    .objc_impl_fns
+                    .iter()
+                    .any(|&fid| index.fns[fid.0 as usize].objc_owner == Some(tid));
+            if !is_subclass {
+                let cname = index.interner.resolve(tm.name).to_string();
+                if !linked.objc_classes.iter().any(|(c, _)| c == &cname) {
+                    linked
+                        .objc_classes
+                        .push((cname, om.link_libs.first().map(|l| l.target.clone())));
+                }
+            }
+        }
+    }
+    if (!linked.objc_selectors.is_empty()
+        || !linked.objc_classes.is_empty()
+        || !linked.objc_selref_patches.is_empty()
+        || !linked.objc_classref_patches.is_empty())
+        && (active_os & crate::config::OS_MACOS) != 0
+    {
+        push_link_lib(&mut linked.link_libs, "libobjc.A.dylib", false);
+    }
+}
+
+/// Runs sidecar C++ ABI verification (`neoc test --verify-abi`) in a single host compiler invocation.
+pub fn run_abi_verify(index: &ProgramIndex, include_dirs: &[String]) -> Result<usize, String> {
+    let (cpp_src, count) = generate_abi_verify_cpp(index);
+    if count == 0 {
+        return Ok(0);
+    }
+    #[cfg(windows)]
+    {
+        let tmp = std::env::temp_dir().join(format!("neoc_abi_verify_{}.cpp", std::process::id()));
+        std::fs::write(&tmp, &cpp_src).map_err(|e| format!("failed to write temp C++ file: {e}"))?;
+        let mut cmd = std::process::Command::new("cl.exe");
+        cmd.args(["/nologo", "/std:c++20", "/Zs", "/TP"]);
+        for dir in include_dirs {
+            cmd.arg(format!("/I{dir}"));
+        }
+        cmd.arg(&tmp);
+        let output = cmd.output();
+        let _ = std::fs::remove_file(&tmp);
+        let output = output.map_err(|e| format!("failed to invoke `cl.exe` for `@abi_verify`: {e}"))?;
+        if !output.status.success() {
+            let stdout = String::from_utf8_lossy(&output.stdout);
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("ABI verification failed:\n{stdout}{stderr}"));
+        }
+        return Ok(count);
+    }
+    #[cfg(not(windows))]
+    {
+        let mut cmd = std::process::Command::new("c++");
+        cmd.args(["-x", "c++", "-std=c++20", "-fsyntax-only"]);
+        for dir in include_dirs {
+            cmd.arg(format!("-I{dir}"));
+        }
+        cmd.arg("-")
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped());
+        let mut child = cmd
+            .spawn()
+            .map_err(|e| format!("failed to invoke host `c++` compiler: {e}"))?;
+        if let Some(mut stdin) = child.stdin.take() {
+            use std::io::Write;
+            stdin
+                .write_all(cpp_src.as_bytes())
+                .map_err(|e| format!("failed to pipe C++ source to `c++`: {e}"))?;
+        }
+        let output = child
+            .wait_with_output()
+            .map_err(|e| format!("failed to wait for host `c++` compiler: {e}"))?;
+        if !output.status.success() {
+            let stderr = String::from_utf8_lossy(&output.stderr);
+            return Err(format!("ABI verification failed:\n{stderr}"));
+        }
+        Ok(count)
+    }
 }
 
 #[cfg(test)]

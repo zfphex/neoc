@@ -510,6 +510,8 @@ fn pass_loop_bce(func: &mut IrFunc, scratch: &mut OptScratch) -> bool {
                         | Op::MemZero { .. }
                         | Op::StoreRelaxed64 { .. }
                         | Op::StoreRelease64 { .. }
+                        | Op::VolatileLoad { .. }
+                        | Op::VolatileStore { .. }
                         | Op::AtomicOrRelaxed64 { .. }
                         | Op::Arm64St4U8 { .. } => {
                             alive_loads = 0;
@@ -1812,12 +1814,12 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                 func.insts[ii].op = op;
             }
             // Fused devirtualization: rewrite `CallIndirect` with known `FnAddr` (including void calls).
-            if let Op::CallIndirect { callee, args } = op {
+            if let Op::CallIndirect { callee, args, call_conv } = op {
                 if scratch.const_kind[callee.0 as usize] == CK_FN_ADDR {
                     op = Op::Call {
                         target_fn: scratch.const_vals[callee.0 as usize] as u32,
                         args,
-                        call_conv: CallConv::Default,
+                        call_conv,
                     };
                     func.insts[ii].op = op;
                 }
@@ -1828,6 +1830,8 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                     Op::Store { .. }
                         | Op::StoreRelaxed64 { .. }
                         | Op::StoreRelease64 { .. }
+                        | Op::VolatileLoad { .. }
+                        | Op::VolatileStore { .. }
                         | Op::AtomicOrRelaxed64 { .. }
                         | Op::Memcpy { .. }
                         | Op::MemZero { .. }
@@ -3423,6 +3427,8 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::LoadRelaxed64 { .. }
                     | Op::StoreRelaxed64 { .. }
                     | Op::StoreRelease64 { .. }
+                    | Op::VolatileLoad { .. }
+                    | Op::VolatileStore { .. }
                     | Op::AtomicOrRelaxed64 { .. }
                     | Op::VStore { .. }
                     | Op::VStreamStore { .. }
@@ -3559,9 +3565,10 @@ fn clone_callee_op(
             args: copy_args(args, dst_args),
             call_conv,
         },
-        Op::CallIndirect { callee, args } => Op::CallIndirect {
+        Op::CallIndirect { callee, args, call_conv } => Op::CallIndirect {
             callee: val_map[callee.0 as usize],
             args: copy_args(args, dst_args),
+            call_conv,
         },
         Op::CallRuntime { func, args } => Op::CallRuntime {
             func,
@@ -3617,13 +3624,13 @@ fn pass_devirtualize_with(func: &mut IrFunc, fn_addr: &mut Vec<u32>) -> bool {
     let mut changed = false;
     for b in &func.blocks {
         for ii in b.insts_range() {
-            if let Op::CallIndirect { callee, args } = func.insts[ii].op {
+            if let Op::CallIndirect { callee, args, call_conv } = func.insts[ii].op {
                 let ci = callee.0 as usize;
                 if ci < fn_addr.len() && fn_addr[ci] != u32::MAX {
                     func.insts[ii].op = Op::Call {
                         target_fn: fn_addr[ci],
                         args,
-                        call_conv: CallConv::Default,
+                        call_conv,
                     };
                     changed = true;
                 }
