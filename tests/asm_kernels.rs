@@ -397,3 +397,47 @@ fn main() -> i32:
         "expected AVX2 vpxor in compiled asm"
     );
 }
+
+#[test]
+fn asm_cursor_immut_advance_rejected_and_readonly_works() {
+    let immut_adv = r#"
+kernel dot_product(a: [f32], b: [f32]) -> f32:
+    return 0.0
+
+asm arm64.dot_product(a: [f32], b: [f32]) -> f32:
+    ca = a.cursor()
+    cb = b.cursor()
+    loop ca.remaining >= 4 && cb.remaining >= 4:
+        ca.advance(4)
+        cb.advance(4)
+    return 0.0
+"#;
+    let err = compile_err("immut_cursor_advance.neo", immut_adv);
+    assert!(
+        err.contains("cannot advance immutable cursor"),
+        "expected immutable cursor advance error, got:\n{err}"
+    );
+
+    let readonly_cur = r#"
+kernel first_or_zero(a: [u32]) -> u32:
+    if a.len() >= 1:
+        return a[0]
+    return 0
+
+@requires(no_calls, no_checks, no_spills)
+asm arm64.first_or_zero(a: [u32]) -> u32:
+    ca = a.cursor()
+    if ca.remaining >= 1:
+        return arm64.ldr_u32(ca, 0)
+    return 0
+
+fn main() -> i32:
+    x: [u32, 2] = [77, 88]
+    if first_or_zero(x) != 77:
+        return 1
+    return 0
+"#;
+    let rc = run_jit_i32(readonly_cur, CompileOptions::default())
+        .unwrap_or_else(|e| panic!("readonly cursor JIT failed:\n{e}"));
+    assert_eq!(rc, 0);
+}

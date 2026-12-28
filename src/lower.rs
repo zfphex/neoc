@@ -3629,6 +3629,25 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
                 // Case B: Local variable assignment / declaration
                 let lid = self.typed.stmt_locals[sid.0 as usize].expect("assign local");
+                if *op == AssignOp::Assign
+                    && let ResolvedCall::CursorInit { recv, .. } =
+                        self.typed.call_targets[value.0 as usize]
+                {
+                    let sptr = self.lower_expr(recv);
+                    let dptr = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::Ptr,
+                        Op::Load { ptr: sptr, offset: 0 },
+                    );
+                    let len = self.ir.push_inst(
+                        self.cur_bb,
+                        IrType::I64,
+                        Op::Load { ptr: sptr, offset: 8 },
+                    );
+                    self.local_vals[lid.0 as usize] = dptr;
+                    self.cursor_rems[lid.0 as usize] = len;
+                    return None;
+                }
                 let dst_ty = self.typed.locals[lid.0 as usize].ty;
                 let is_new = self.local_vals[lid.0 as usize] == ValueId::NONE;
                 let is_agg_assign = *op == AssignOp::Assign

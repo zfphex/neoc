@@ -20535,6 +20535,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     _ => {}
                 },
                 RecvKind::Cursor(elem) if mname == "advance" => {
+                    if let Some(lid) = self.out.expr_locals[base.0 as usize]
+                        && !self.out.locals[lid.0 as usize].is_mut
+                    {
+                        let cname = self.interner.resolve_sym(self.out.locals[lid.0 as usize].name);
+                        self.diags.error(
+                            span,
+                            "asm.cursor",
+                            format!("cannot advance immutable cursor `{cname}`; declare it with `mut {cname} = ...`"),
+                        );
+                    }
                     if arg_list.len() != 1 {
                         self.diags.error(span, "asm.cursor", "`cursor.advance(N)` expects 1 argument");
                     } else {

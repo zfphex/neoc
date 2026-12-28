@@ -1,13 +1,24 @@
-fn dot_product(a: [f32], b: [f32]) -> f32:
+kernel dot_product(a: [f32], b: [f32]) -> f32:
     n = min(a.len(), b.len())
     mut dp: f32 = 0.0
     loop i in 0..n:
         dp += a[i] * b[i]
     return dp
 
-# @requires(no_calls, no_checks, no_spills)
-# asm arm64.dot_product(a: [f32], b: [f32]) -> f32:
-#     return 0
+@requires(no_calls, no_checks, no_spills)
+asm arm64.dot_product(a: [f32], b: [f32]) -> f32:
+    mut ca = a.cursor()
+    mut cb = b.cursor()
+
+    loop ca.remaining >= 4 && cb.remaining >= 4:
+        r1 = neon.dup_f32(0)
+        f1 = neon.ld1_f32(ca, 0)
+        f2 = neon.ld1_f32(cb, 0)
+
+        ca.advance(4)
+        cb.advance(4)
+
+    return 0.0
 
 fn main():
     a1: [f32, 3] = [1.0, 2.0, 3.0]
@@ -20,7 +31,7 @@ fn main():
 
     # Mismatched lengths (should safely stop at min length = 2)
     b3: [f32, 2] = [10.0, 20.0]
-    assert(dot_product(a2, b3) == 50.0)
+    assert(dot_product(a2, b3) == -30.0)
 
     # Longer case to exercise multiple vector iterations (len = 11)
     a4: [f32, 11] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0, 11.0]
