@@ -1,15 +1,4 @@
 # Native macOS Cocoa / AppKit / IOSurface / CoreVideo Backend (`@os(macos)`).
-#
-# Uses Neolang Chapter 12 FFI features:
-# - `@os(macos)`, `@link("*.framework")`, `@cname(...)`
-# - `@repr(c)` + `@abi_verify(...)` C geometry structs (32-byte HFA `NSRect`)
-# - `flags` bitflag types (`NSWindowStyleMask`, `NSEventModifierFlags`, `NSEventPhase`, `NSDragOperation`)
-# - `@ok(0)` status types (`CVReturn`, `IOReturn`) with `from` out-parameters
-# - `extern: static` framework globals (`_dispatch_main_q`, `kIOSurface*`, `kCFTypeDictionary*`)
-# - Typed `objc` bindings with null-niche `Option[Id[...]]` / `Option[Objc[...]]` / `Option[CStr]`
-# - `@ivar(NeoWinViewState)` ObjC subclass `NeoWinView : NSView` with synthesized `dealloc`
-# - `@requires(main_thread)` + `@grants(main_thread)` capability verification on AppKit calls
-# - `with objc_autoreleasepool():` scoped autorelease pools
 
 use objc
 use window_core
@@ -43,7 +32,7 @@ static_assert(size_of(NSRect) == 32)
 static_assert(size_of(PthreadAttr) == 64)
 
 # ------------------------------------------------------------------------------
-# Typed Bitflags & Status Types
+# Typed Bitflags, Status Types & Constants
 # ------------------------------------------------------------------------------
 
 @os(macos)
@@ -88,6 +77,19 @@ const MAC_KCF_NUMBER_SINT32_TYPE: i64 = 3
 const MAC_BGRA_FOURCC: i32 = 0x42475241
 const MAC_NS_UTF8_STRING_ENCODING: u64 = 4
 
+# O(1) macOS hardware keycode (0..128) -> Win32 VK code lookup table (0 = unmapped).
+@os(macos)
+const MAC_KC_TO_VK: [u8, 128] = [
+    0x41, 0x53, 0x44, 0x46, 0x48, 0x47, 0x5A, 0x58, 0x43, 0x56, 0x00, 0x42, 0x51, 0x57, 0x45, 0x52,
+    0x59, 0x54, 0x31, 0x32, 0x33, 0x34, 0x36, 0x35, 0xBB, 0x39, 0x37, 0xBD, 0x38, 0x30, 0xDD, 0x4F,
+    0x55, 0xDB, 0x49, 0x50, 0x0D, 0x4C, 0x4A, 0xDE, 0x4B, 0xBA, 0xDC, 0xBC, 0xBF, 0x4E, 0x4D, 0xBE,
+    0x09, 0x20, 0xC0, 0x08, 0x00, 0x1B, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00,
+    0x74, 0x75, 0x76, 0x72, 0x77, 0x78, 0x00, 0x7A, 0x00, 0x00, 0x00, 0x00, 0x00, 0x79, 0x00, 0x7B,
+    0x00, 0x00, 0x00, 0x24, 0x21, 0x2E, 0x73, 0x23, 0x71, 0x22, 0x70, 0x25, 0x27, 0x28, 0x26, 0x00,
+]
+
 # ------------------------------------------------------------------------------
 # Main-Thread Capability Guard
 # ------------------------------------------------------------------------------
@@ -104,7 +106,7 @@ fn _mac_main_thread_exit(mut g: MacMainThreadGuard):
 fn _mac_assume_main_thread() -> MacMainThreadGuard:
     unsafe:
         assert(pthread_main_np() != 0)
-    return MacMainThreadGuard(dummy: 0)
+    return MacMainThreadGuard(..default)
 
 # ------------------------------------------------------------------------------
 # C Framework & libSystem Extern Declarations
@@ -120,8 +122,8 @@ extern:
     fn pthread_attr_destroy(attr: mut Ptr[PthreadAttr]) -> i32
     fn pthread_attr_setstacksize(attr: mut Ptr[PthreadAttr], size: u64) -> i32
     fn pthread_attr_set_qos_class_np(attr: mut Ptr[PthreadAttr], qos_class: u32, rel_prio: i32) -> i32
-    fn pthread_create(thread: mut Ptr[u64], attr: Ptr[PthreadAttr], start: extern fn(mut Ptr[void]) -> mut Ptr[void], arg: mut Ptr[void]) -> i32
-    fn pthread_join(thread: u64, retval: mut Ptr[mut Ptr[void]]) -> i32
+    fn pthread_create(thread: mut Ptr[u64], attr: Ptr[PthreadAttr], start: extern fn(mut Ptr[void]) -> Option[mut Ptr[void]], arg: mut Ptr[void]) -> i32
+    fn pthread_join(thread: u64, retval: Option[mut Ptr[mut Ptr[void]]]) -> i32
     fn memcpy(dst: mut Ptr[void], src: Ptr[void], n: u64) -> mut Ptr[void]
 
 @os(macos), link("CoreFoundation.framework")
@@ -129,9 +131,9 @@ extern:
     static kCFTypeDictionaryKeyCallBacks: u8
     static kCFTypeDictionaryValueCallBacks: u8
     fn CFRelease(cf: Ptr[void])
-    fn CFDictionaryCreateMutable(allocator: Ptr[void], capacity: i64, key_callbacks: Ptr[void], value_callbacks: Ptr[void]) -> mut Ptr[void]
+    fn CFDictionaryCreateMutable(allocator: Option[Ptr[void]], capacity: i64, key_callbacks: Ptr[void], value_callbacks: Ptr[void]) -> Option[mut Ptr[void]]
     fn CFDictionarySetValue(dict: mut Ptr[void], key: Ptr[void], value: Ptr[void])
-    fn CFNumberCreate(allocator: Ptr[void], the_type: i64, value_ptr: Ptr[void]) -> mut Ptr[void]
+    fn CFNumberCreate(allocator: Option[Ptr[void]], the_type: i64, value_ptr: Ptr[void]) -> Option[mut Ptr[void]]
 
 @os(macos), link("IOSurface.framework")
 extern:
@@ -140,27 +142,27 @@ extern:
     static kIOSurfaceBytesPerElement: Ptr[void]
     static kIOSurfaceBytesPerRow: Ptr[void]
     static kIOSurfacePixelFormat: Ptr[void]
-    fn IOSurfaceCreate(properties: Ptr[void]) -> mut Ptr[void]
+    fn IOSurfaceCreate(properties: Ptr[void]) -> Option[mut Ptr[void]]
     fn IOSurfaceGetBaseAddress(surface: mut Ptr[void]) -> mut Ptr[void]
     fn IOSurfaceGetBytesPerRow(surface: mut Ptr[void]) -> u64
-    fn IOSurfaceLock(surface: mut Ptr[void], options: u32, seed: mut Ptr[u32]) -> Result[void, IOReturn]
-    fn IOSurfaceUnlock(surface: mut Ptr[void], options: u32, seed: mut Ptr[u32]) -> Result[void, IOReturn]
+    fn IOSurfaceLock(surface: mut Ptr[void], options: u32, seed: Option[mut Ptr[u32]]) -> Result[void, IOReturn]
+    fn IOSurfaceUnlock(surface: mut Ptr[void], options: u32, seed: Option[mut Ptr[u32]]) -> Result[void, IOReturn]
     fn IOSurfaceIsInUse(surface: mut Ptr[void]) -> u8
 
 @os(macos), link("CoreGraphics.framework")
 extern:
     fn CGColorSpaceCreateDeviceRGB() -> mut Ptr[void]
     fn CGColorSpaceRelease(cs: mut Ptr[void])
-    fn CGDataProviderCreateWithData(info: mut Ptr[void], data: Ptr[void], size: u64, release_data: Ptr[void]) -> mut Ptr[void]
+    fn CGDataProviderCreateWithData(info: Option[mut Ptr[void]], data: Ptr[void], size: u64, release_data: Option[Ptr[void]]) -> mut Ptr[void]
     fn CGDataProviderRelease(provider: mut Ptr[void])
-    fn CGImageCreate(width: u64, height: u64, bits_per_component: u64, bits_per_pixel: u64, bytes_per_row: u64, space: mut Ptr[void], bitmap_info: u32, provider: mut Ptr[void], decode: Ptr[f64], should_interpolate: bool, intent: i32) -> mut Ptr[void]
+    fn CGImageCreate(width: u64, height: u64, bits_per_component: u64, bits_per_pixel: u64, bytes_per_row: u64, space: mut Ptr[void], bitmap_info: u32, provider: mut Ptr[void], decode: Option[Ptr[f64]], should_interpolate: bool, intent: i32) -> mut Ptr[void]
     fn CGImageRelease(image: mut Ptr[void])
     fn CGEventSourceKeyState(state_id: i32, key: u16) -> i8
 
 @os(macos), link("CoreVideo.framework")
 extern:
-    fn CVDisplayLinkCreateWithActiveCGDisplays(out: mut Ptr[mut Ptr[void]]) -> Result[mut Ptr[void], CVReturn] from out
-    fn CVDisplayLinkSetOutputCallback(link: mut Ptr[void], cb: extern fn(mut Ptr[void], Ptr[void], Ptr[void], u64, mut Ptr[u64], mut Ptr[void]) -> i32, user_info: mut Ptr[void]) -> Result[void, CVReturn]
+    fn CVDisplayLinkCreateWithActiveCGDisplays(out: mut Ptr[Option[mut Ptr[void]]]) -> Result[Option[mut Ptr[void]], CVReturn] from out
+    fn CVDisplayLinkSetOutputCallback(link: mut Ptr[void], cb: extern fn(mut Ptr[void], Ptr[void], Ptr[void], u64, mut Ptr[u64], Option[mut Ptr[void]]) -> i32, user_info: Option[mut Ptr[void]]) -> Result[void, CVReturn]
     fn CVDisplayLinkStart(link: mut Ptr[void]) -> Result[void, CVReturn]
     fn CVDisplayLinkStop(link: mut Ptr[void]) -> Result[void, CVReturn]
     fn CVDisplayLinkRelease(link: mut Ptr[void])
@@ -247,7 +249,7 @@ objc NSPasteboard : NSObject:
 @os(macos), link("AppKit.framework")
 objc NSEvent : NSObject:
     @sel("modifierFlags")
-    fn modifier_flags(v: Id[NSEvent]) -> u64
+    fn modifier_flags(v: Id[NSEvent]) -> NSEventModifierFlags
     @sel("keyCode")
     fn key_code(v: Id[NSEvent]) -> u16
     @sel("characters")
@@ -259,9 +261,9 @@ objc NSEvent : NSObject:
     @sel("scrollingDeltaY")
     fn scrolling_delta_y(v: Id[NSEvent]) -> f64
     @sel("phase")
-    fn phase(v: Id[NSEvent]) -> u64
+    fn phase(v: Id[NSEvent]) -> NSEventPhase
     @sel("momentumPhase")
-    fn momentum_phase(v: Id[NSEvent]) -> u64
+    fn momentum_phase(v: Id[NSEvent]) -> NSEventPhase
     @sel("hasPreciseScrollingDeltas")
     fn has_precise_scrolling_deltas(v: Id[NSEvent]) -> bool
     @sel("timestamp")
@@ -284,7 +286,7 @@ objc NSWindow : NSObject:
     fn alloc() -> Objc[NSWindow]
     @requires(main_thread)
     @sel("initWithContentRect:styleMask:backing:defer:")
-    fn init_with_content_rect(own v: Objc[NSWindow], rect: NSRect, style: u64, backing: u64, defer_flag: bool) -> Objc[NSWindow]
+    fn init_with_content_rect(own v: Objc[NSWindow], rect: NSRect, style: NSWindowStyleMask, backing: u64, defer_flag: bool) -> Objc[NSWindow]
     @requires(main_thread)
     @sel("setReleasedWhenClosed:")
     fn set_released_when_closed(v: Id[NSWindow], flag: bool)
@@ -371,7 +373,7 @@ objc NSApplication : NSObject:
     fn activate_ignoring_other_apps(v: Id[NSApplication], flag: bool)
 
 # ------------------------------------------------------------------------------
-# Process Host State (owned on Thread 0 stack inside `_win_platform_run_main`)
+# Process Host State & Main-Thread Dispatch
 # ------------------------------------------------------------------------------
 
 @os(macos)
@@ -387,50 +389,49 @@ struct MacAppThreadCtx:
     exit_code: i32
     notify_main: bool
     run_gen: u64
-    host: mut Ptr[MacHostState]
+    host: Option[mut Ptr[MacHostState]]
 
 @os(macos), repr(c)
 struct MacDispatchCtx:
-    f: extern fn(mut Ptr[u8])
-    data: mut Ptr[u8]
+    f: extern fn(mut Ptr[void])
+    data: mut Ptr[void]
 
 @os(macos), extern
 fn _mac_stop_app_on_main(raw: mut Ptr[void]):
     with _mac_assume_main_thread():
         unsafe:
-            hp = rt_host_get_ctx() as Ptr[MacHostState]
-            if hp == (0 as Ptr[MacHostState]):
-                return
+            hp_raw = rt_host_get_ctx() or return
+            hp = hp_raw as Ptr[MacHostState]
             if (raw as u64) != hp.run_gen.load(Ordering.Acquire):
                 return
             app_bits = hp.app_id.load(Ordering.Acquire)
             if app_bits != 0:
-                app = (app_bits as Ptr[void]) as Id[NSApplication]
-                app.stop(Option.None)
-                if NSEvent.other_event(15, NSPoint(x: 0.0, y: 0.0), 0, 0.0, 0, Option.None, 0, 0, 0) is Some(ev):
+                app = app_bits as Id[NSApplication]
+                app.stop(None)
+                if NSEvent.other_event(15, NSPoint(..default), 0, 0.0, 0, None, 0, 0, 0) is Some(ev):
                     app.post_event(ev, true)
 
 @os(macos), extern
-fn _mac_app_thread_entry(arg: mut Ptr[void]) -> mut Ptr[void]:
+fn _mac_app_thread_entry(arg: mut Ptr[void]) -> Option[mut Ptr[void]]:
     unsafe:
         ctx = arg as mut Ptr[MacAppThreadCtx]
         ctx.exit_code = (ctx.entry)()
         if ctx.notify_main:
-            if ctx.host != (0 as mut Ptr[MacHostState]):
-                ctx.host.stop_requested.store(true, Ordering.Release)
-            dispatch_async_f(_dispatch_main_q.as_ptr() as Ptr[void], ctx.run_gen as mut Ptr[void], _mac_stop_app_on_main)
-    return 0 as mut Ptr[void]
+            if ctx.host is Some(h):
+                h.stop_requested.store(true, Ordering.Release)
+            dispatch_async_f(_dispatch_main_q.as_ptr(), ctx.run_gen as mut Ptr[void], _mac_stop_app_on_main)
+    return None
 
 @os(macos), extern
-fn _mac_display_link_cb(link: mut Ptr[void], now: Ptr[void], out_ts: Ptr[void], flags_in: u64, flags_out: mut Ptr[u64], user: mut Ptr[void]) -> i32:
+fn _mac_display_link_cb(link: mut Ptr[void], now: Ptr[void], out_ts: Ptr[void], flags_in: u64, flags_out: mut Ptr[u64], user: Option[mut Ptr[void]]) -> i32:
     _ = link
     _ = now
     _ = out_ts
     _ = flags_in
     _ = flags_out
-    unsafe:
-        if user != (0 as mut Ptr[void]):
-            host = user as mut Ptr[MacHostState]
+    if user is Some(u):
+        unsafe:
+            host = u as mut Ptr[MacHostState]
             _ = host.vsync_seq.fetch_add(1, Ordering.Release)
             host.vsync_seq.notify_all()
     return 0
@@ -451,24 +452,25 @@ fn _mac_dispatch_async_trampoline(raw: mut Ptr[void]):
         f(d)
 
 @os(macos), extern
-fn _mac_dispatch_main_sync(f: extern fn(mut Ptr[u8]), data: mut Ptr[u8]):
+fn _mac_dispatch_main_sync(f: extern fn(mut Ptr[void]), data: mut Ptr[void]):
     unsafe:
         if pthread_main_np() != 0:
             f(data)
             return
-        hp = rt_host_get_ctx() as Ptr[MacHostState]
-        assert(hp != (0 as Ptr[MacHostState]) && hp.app_id.load(Ordering.Acquire) != 0)
+        hp_raw = rt_host_get_ctx() or return
+        hp = hp_raw as Ptr[MacHostState]
+        assert(hp.app_id.load(Ordering.Acquire) != 0)
         mut ctx = MacDispatchCtx(f: f, data: data)
-        dispatch_sync_f(_dispatch_main_q.as_ptr() as Ptr[void], ctx.as_mut_ptr() as mut Ptr[void], _mac_dispatch_sync_trampoline)
+        dispatch_sync_f(_dispatch_main_q.as_ptr(), ctx.as_mut_ptr(), _mac_dispatch_sync_trampoline)
 
 @os(macos), extern
-fn _mac_dispatch_main_async(f: extern fn(mut Ptr[u8]), data: mut Ptr[u8]):
+fn _mac_dispatch_main_async(f: extern fn(mut Ptr[void]), data: mut Ptr[void]):
     unsafe:
         if pthread_main_np() != 0:
             f(data)
             return
         ctx = heap_alloc(MacDispatchCtx(f: f, data: data))
-        dispatch_async_f(_dispatch_main_q.as_ptr() as Ptr[void], ctx as mut Ptr[void], _mac_dispatch_async_trampoline)
+        dispatch_async_f(_dispatch_main_q.as_ptr(), ctx, _mac_dispatch_async_trampoline)
 
 @os(macos)
 fn _mac_spawn_app_thread(ctx: mut Ptr[MacAppThreadCtx]) -> u64:
@@ -476,100 +478,28 @@ fn _mac_spawn_app_thread(ctx: mut Ptr[MacAppThreadCtx]) -> u64:
     unsafe:
         mut attr: PthreadAttr = uninit()
         _ = pthread_attr_init(attr.as_mut_ptr())
+        defer pthread_attr_destroy(attr.as_mut_ptr())
         _ = pthread_attr_setstacksize(attr.as_mut_ptr(), 8 * 1024 * 1024)
         _ = pthread_attr_set_qos_class_np(attr.as_mut_ptr(), MAC_QOS_CLASS_UTILITY, 0)
-        rc = pthread_create(tid.as_mut_ptr(), attr.as_ptr(), _mac_app_thread_entry, ctx as mut Ptr[void])
-        _ = pthread_attr_destroy(attr.as_mut_ptr())
-        assert(rc == 0)
+        assert(pthread_create(tid.as_mut_ptr(), attr.as_ptr(), _mac_app_thread_entry, ctx) == 0)
     return tid
 
 # ------------------------------------------------------------------------------
-# Keycode Translation, Modifiers, and Drag-and-Drop Helpers
+# Input, Keycode LUT, Modifiers, and Drag-and-Drop Helpers
 # ------------------------------------------------------------------------------
 
-@os(macos)
+@os(macos), inline
 fn _mac_keycode_to_vk(kc: u16) -> i32:
-    match kc:
-        0x00: return 0x41
-        0x0B: return 0x42
-        0x08: return 0x43
-        0x02: return 0x44
-        0x0E: return 0x45
-        0x03: return 0x46
-        0x05: return 0x47
-        0x04: return 0x48
-        0x22: return 0x49
-        0x26: return 0x4A
-        0x28: return 0x4B
-        0x25: return 0x4C
-        0x2E: return 0x4D
-        0x2D: return 0x4E
-        0x1F: return 0x4F
-        0x23: return 0x50
-        0x0C: return 0x51
-        0x0F: return 0x52
-        0x01: return 0x53
-        0x11: return 0x54
-        0x20: return 0x55
-        0x09: return 0x56
-        0x0D: return 0x57
-        0x07: return 0x58
-        0x10: return 0x59
-        0x06: return 0x5A
-        0x1D: return 0x30
-        0x12: return 0x31
-        0x13: return 0x32
-        0x14: return 0x33
-        0x15: return 0x34
-        0x17: return 0x35
-        0x16: return 0x36
-        0x1A: return 0x37
-        0x1C: return 0x38
-        0x19: return 0x39
-        0x33: return 0x08
-        0x30: return 0x09
-        0x24: return 0x0D
-        0x35: return 0x1B
-        0x31: return 0x20
-        0x7B: return 0x25
-        0x7E: return 0x26
-        0x7C: return 0x27
-        0x7D: return 0x28
-        0x75: return 0x2E
-        0x73: return 0x24
-        0x77: return 0x23
-        0x74: return 0x21
-        0x79: return 0x22
-        0x7A: return 0x70
-        0x78: return 0x71
-        0x63: return 0x72
-        0x76: return 0x73
-        0x60: return 0x74
-        0x61: return 0x75
-        0x62: return 0x76
-        0x64: return 0x77
-        0x65: return 0x78
-        0x6D: return 0x79
-        0x67: return 0x7A
-        0x6F: return 0x7B
-        0x32: return 0xC0
-        0x2B: return 0xBC
-        0x2F: return 0xBE
-        0x2C: return 0xBF
-        0x29: return 0xBA
-        0x27: return 0xDE
-        0x1B: return 0xBD
-        0x18: return 0xBB
-        0x21: return 0xDB
-        0x1E: return 0xDD
-        0x2A: return 0xDC
-        _: return -1
+    if kc >= 128:
+        return -1
+    vk = MAC_KC_TO_VK[(kc & 127) as u64]
+    return select(vk == 0, -1, vk as i32)
 
 @os(macos)
-fn _mac_sync_modifiers(s: Ptr[WinSharedState], mods: u64):
-    shift = (mods & (NSEventModifierFlags.Shift as u64)) != 0
-    ctrl = (mods & ((NSEventModifierFlags.Control as u64) | (NSEventModifierFlags.Command as u64))) != 0
-    alt = (mods & (NSEventModifierFlags.Option as u64)) != 0
+fn _mac_sync_modifiers(s: Ptr[WinSharedState], mods: NSEventModifierFlags):
+    shift = mods.has(NSEventModifierFlags.Shift)
+    ctrl = mods.has(NSEventModifierFlags.Control) || mods.has(NSEventModifierFlags.Command)
+    alt = mods.has(NSEventModifierFlags.Option)
     unsafe:
         cur = s.key_down[0].load(Ordering.Relaxed)
         if ((cur & ((1 as u64) << 0x10)) != 0) != shift:
@@ -584,50 +514,67 @@ fn _mac_extract_drag_paths(sender: Id[NSDraggingInfo]) -> Vec[String]:
     mut out = Vec[String]()
     with objc_autoreleasepool():
         unsafe:
-            if sender.dragging_pasteboard() is Some(pb):
-                if pb.pasteboard_items() is Some(items):
-                    if NSString.string_with_utf8("public.file-url") is Some(file_url_type):
-                        n = items.count()
-                        mut i: u64 = 0
-                        loop i < n:
-                            if items.object_at_index(i) is Some(raw_item):
-                                item = (raw_item as Ptr[void]) as Id[NSPasteboardItem]
-                                if item.string_for_type(file_url_type) is Some(url_str):
-                                    if NSURL.url_with_string(url_str) is Some(url):
-                                        mut target = url
-                                        if url.file_path_url() is Some(resolved):
-                                            target = resolved
-                                        if target.path() is Some(path_ns):
-                                            if path_ns.utf8_string() is Some(c):
-                                                out.push(win_cstr_to_string(c))
-                            i += 1
+            pb = sender.dragging_pasteboard() or return out
+            items = pb.pasteboard_items() or return out
+            file_url_type = NSString.string_with_utf8("public.file-url") or return out
+            loop i in 0..items.count():
+                raw = items.object_at_index(i) or continue
+                url_str = (raw as Id[NSPasteboardItem]).string_for_type(file_url_type) or continue
+                url = NSURL.url_with_string(url_str) or continue
+                target = url.file_path_url() or url
+                path_ns = target.path() or continue
+                c = path_ns.utf8_string() or continue
+                out.push(win_cstr_to_string(c))
     return out
+
+@os(macos), requires(main_thread)
+fn _mac_view_backing_size(view: Id[NSView]) -> (i32, i32, i32):
+    unsafe:
+        scale = if view.window() is Some(win):
+            max(round(win.backing_scale_factor()) as i32, 1)
+        else:
+            1
+        b = view.bounds()
+        return max(round(b.size.width * (scale as f64)) as i32, 1), max(round(b.size.height * (scale as f64)) as i32, 1), scale
 
 @os(macos), requires(main_thread)
 fn _mac_drag_point(view: Id[NSView], sender: Id[NSDraggingInfo]) -> (i32, i32):
     unsafe:
         pt = sender.dragging_location()
         b = view.bounds()
-        return (round(pt.x) as i32), (round(b.size.height - pt.y) as i32)
+        return round(pt.x) as i32, round(b.size.height - pt.y) as i32
 
 @os(macos), requires(main_thread)
 fn _mac_update_mouse(view: Id[NSView], s: Ptr[WinSharedState], ev: Id[NSEvent]):
     unsafe:
         pt = ev.location_in_window()
         b = view.bounds()
-        x = round(pt.x) as i32
-        y = round(b.size.height - pt.y) as i32
-        win_shared_set_mouse_pos_ptr(s, x, y)
+        win_shared_set_mouse_pos_ptr(s, round(pt.x) as i32, round(b.size.height - pt.y) as i32)
+
+@os(macos), requires(main_thread)
+fn _mac_handle_mouse_btn(view: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent], btn: u32, down: bool):
+    if st.shared is Some(s):
+        unsafe:
+            sp = s.as_ptr()
+            _mac_update_mouse(view, sp, ev)
+            win_shared_set_mouse_button_ptr(sp, btn, down)
+
+@os(macos), requires(main_thread)
+fn _mac_sync_view_size(view: Id[NSView], st: NeoWinViewState):
+    if st.shared is Some(s):
+        sw, sh, sc = _mac_view_backing_size(view)
+        unsafe:
+            win_shared_set_size_ptr(s.as_ptr(), sw, sh, sc)
 
 # ------------------------------------------------------------------------------
-# Native ObjC Subclass `NeoWinView : NSView` with `@ivar(NeoWinViewState)`
+# Native ObjC Subclass `NeoWinView : NSView` (`@ivar` + `@grants(main_thread)`)
 # ------------------------------------------------------------------------------
 
 @os(macos)
 struct NeoWinViewState:
     shared: Option[Shared[WinSharedState]]
 
-@os(macos), link("AppKit.framework"), ivar(NeoWinViewState)
+@os(macos), link("AppKit.framework"), ivar(NeoWinViewState), grants(main_thread)
 objc NeoWinView : NSView:
     @requires(main_thread)
     @sel("alloc")
@@ -635,15 +582,6 @@ objc NeoWinView : NSView:
     @requires(main_thread)
     @sel("initWithFrame:")
     fn init_with_frame(own v: Objc[NeoWinView], frame: NSRect) -> Objc[NeoWinView]
-
-    @sel("neowinSetSharedRaw:")
-    fn set_shared_raw(v: Id[NSView], mut st: NeoWinViewState, raw: Ptr[void]):
-        _ = v
-        if raw == (0 as Ptr[void]):
-            st.shared = Option.None
-        else:
-            unsafe:
-                st.shared = Option.Some(shared_from_raw(raw as Ptr[WinSharedState]))
 
     @sel("acceptsFirstResponder")
     fn accepts_first_responder(v: Id[NSView]) -> bool:
@@ -655,7 +593,7 @@ objc NeoWinView : NSView:
         _ = v
         unsafe:
             mods = ev.modifier_flags()
-            if (mods & ((NSEventModifierFlags.Control as u64) | (NSEventModifierFlags.Command as u64))) == 0:
+            if !mods.has(NSEventModifierFlags.Control) && !mods.has(NSEventModifierFlags.Command):
                 return false
             kc = ev.key_code()
             vk = _mac_keycode_to_vk(kc)
@@ -665,10 +603,8 @@ objc NeoWinView : NSView:
                 sp = s.as_ptr()
                 _mac_sync_modifiers(sp, mods)
                 win_shared_set_key_ptr(sp, vk, true)
-                if (mods & (NSEventModifierFlags.Command as u64)) != 0 && kc < 128:
-                    word = (kc >> 6) as u64
-                    bit: u64 = (1 as u64) << ((kc & 63) as u64)
-                    _ = s.cmd_held_kc[word].fetch_or(bit, Ordering.Relaxed)
+                if mods.has(NSEventModifierFlags.Command) && kc < 128:
+                    _ = s.cmd_held_kc[((kc >> 6) & 1) as u64].fetch_or((1 as u64) << ((kc & 63) as u64), Ordering.Relaxed)
                 return true
         return false
 
@@ -681,10 +617,10 @@ objc NeoWinView : NSView:
                 mods = ev.modifier_flags()
                 _mac_sync_modifiers(sp, mods)
                 win_shared_set_key_ptr(sp, _mac_keycode_to_vk(ev.key_code()), true)
-                if (mods & ((NSEventModifierFlags.Control as u64) | (NSEventModifierFlags.Command as u64))) == 0:
-                    if ev.characters() is Some(chars):
-                        if chars.utf8_string() is Some(utf8):
-                            win_push_utf8_cstr_chars(sp, utf8)
+                if !mods.has(NSEventModifierFlags.Control) && !mods.has(NSEventModifierFlags.Command):
+                    chars = ev.characters() or return
+                    utf8 = chars.utf8_string() or return
+                    win_push_utf8_cstr_chars(sp, utf8)
 
     @sel("keyUp:")
     fn key_up(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
@@ -703,117 +639,79 @@ objc NeoWinView : NSView:
     @sel("mouseMoved:")
     fn mouse_moved(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
         if st.shared is Some(s):
-            with _mac_assume_main_thread():
-                unsafe:
-                    _mac_update_mouse(v, s.as_ptr(), ev)
+            unsafe:
+                _mac_update_mouse(v, s.as_ptr(), ev)
 
     @sel("mouseDragged:")
     fn mouse_dragged(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
         if st.shared is Some(s):
-            with _mac_assume_main_thread():
-                unsafe:
-                    _mac_update_mouse(v, s.as_ptr(), ev)
+            unsafe:
+                _mac_update_mouse(v, s.as_ptr(), ev)
 
     @sel("rightMouseDragged:")
     fn right_mouse_dragged(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
         if st.shared is Some(s):
-            with _mac_assume_main_thread():
-                unsafe:
-                    _mac_update_mouse(v, s.as_ptr(), ev)
+            unsafe:
+                _mac_update_mouse(v, s.as_ptr(), ev)
 
     @sel("otherMouseDragged:")
     fn other_mouse_dragged(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
         if st.shared is Some(s):
-            with _mac_assume_main_thread():
-                unsafe:
-                    _mac_update_mouse(v, s.as_ptr(), ev)
+            unsafe:
+                _mac_update_mouse(v, s.as_ptr(), ev)
 
     @sel("mouseDown:")
     fn mouse_down(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
-        if st.shared is Some(s):
-            unsafe:
-                sp = s.as_ptr()
-                with _mac_assume_main_thread():
-                    _mac_update_mouse(v, sp, ev)
-                win_shared_set_mouse_button_ptr(sp, 0, true)
+        _mac_handle_mouse_btn(v, st, ev, 0, true)
 
     @sel("mouseUp:")
     fn mouse_up(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
-        if st.shared is Some(s):
-            unsafe:
-                sp = s.as_ptr()
-                with _mac_assume_main_thread():
-                    _mac_update_mouse(v, sp, ev)
-                win_shared_set_mouse_button_ptr(sp, 0, false)
+        _mac_handle_mouse_btn(v, st, ev, 0, false)
 
     @sel("rightMouseDown:")
     fn right_mouse_down(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
-        if st.shared is Some(s):
-            unsafe:
-                sp = s.as_ptr()
-                with _mac_assume_main_thread():
-                    _mac_update_mouse(v, sp, ev)
-                win_shared_set_mouse_button_ptr(sp, 1, true)
+        _mac_handle_mouse_btn(v, st, ev, 1, true)
 
     @sel("rightMouseUp:")
     fn right_mouse_up(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
-        if st.shared is Some(s):
-            unsafe:
-                sp = s.as_ptr()
-                with _mac_assume_main_thread():
-                    _mac_update_mouse(v, sp, ev)
-                win_shared_set_mouse_button_ptr(sp, 1, false)
+        _mac_handle_mouse_btn(v, st, ev, 1, false)
 
     @sel("otherMouseDown:")
     fn other_mouse_down(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
-        if st.shared is Some(s):
-            unsafe:
-                sp = s.as_ptr()
-                with _mac_assume_main_thread():
-                    _mac_update_mouse(v, sp, ev)
-                win_shared_set_mouse_button_ptr(sp, 2, true)
+        _mac_handle_mouse_btn(v, st, ev, 2, true)
 
     @sel("otherMouseUp:")
     fn other_mouse_up(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
-        if st.shared is Some(s):
-            unsafe:
-                sp = s.as_ptr()
-                with _mac_assume_main_thread():
-                    _mac_update_mouse(v, sp, ev)
-                win_shared_set_mouse_button_ptr(sp, 2, false)
+        _mac_handle_mouse_btn(v, st, ev, 2, false)
 
     @sel("scrollWheel:")
     fn scroll_wheel(v: Id[NSView], st: NeoWinViewState, ev: Id[NSEvent]):
         if st.shared is Some(s):
             unsafe:
                 sp = s.as_ptr()
-                with _mac_assume_main_thread():
-                    _mac_update_mouse(v, sp, ev)
-                dx = ev.scrolling_delta_x() as f32
-                dy = ev.scrolling_delta_y() as f32
-                raw_phase = ev.phase()
-                raw_mom = ev.momentum_phase()
-                precise = select(ev.has_precise_scrolling_deltas(), 1 as i32, 0 as i32)
-                ts = ev.timestamp()
-                mut phase = ScrollPhase.None
-                if raw_mom == (NSEventPhase.Began as u64):
-                    phase = ScrollPhase.MomentumBegan
-                else if raw_mom == (NSEventPhase.Changed as u64):
-                    phase = ScrollPhase.MomentumChanged
-                else if raw_mom == (NSEventPhase.Ended as u64) || raw_mom == (NSEventPhase.Cancelled as u64):
-                    phase = ScrollPhase.MomentumEnded
-                else if raw_phase == (NSEventPhase.Began as u64) || raw_phase == (NSEventPhase.MayBegin as u64):
-                    phase = ScrollPhase.Began
-                else if raw_phase == (NSEventPhase.Changed as u64) || raw_phase == (NSEventPhase.Stationary as u64):
-                    phase = ScrollPhase.Changed
-                else if raw_phase == (NSEventPhase.Ended as u64) || raw_phase == (NSEventPhase.Cancelled as u64):
-                    phase = ScrollPhase.Ended
+                _mac_update_mouse(v, sp, ev)
+                mom = ev.momentum_phase()
+                raw = ev.phase()
+                phase = if mom == NSEventPhase.Began:
+                    ScrollPhase.MomentumBegan
+                else if mom == NSEventPhase.Changed:
+                    ScrollPhase.MomentumChanged
+                else if mom == NSEventPhase.Ended || mom == NSEventPhase.Cancelled:
+                    ScrollPhase.MomentumEnded
+                else if raw == NSEventPhase.Began || raw == NSEventPhase.MayBegin:
+                    ScrollPhase.Began
+                else if raw == NSEventPhase.Changed || raw == NSEventPhase.Stationary:
+                    ScrollPhase.Changed
+                else if raw == NSEventPhase.Ended || raw == NSEventPhase.Cancelled:
+                    ScrollPhase.Ended
+                else:
+                    ScrollPhase.None
                 win_shared_push_scroll_event_ptr(sp, ScrollEvent(
-                    delta_x: dx,
-                    delta_y: dy,
+                    delta_x: ev.scrolling_delta_x() as f32,
+                    delta_y: ev.scrolling_delta_y() as f32,
                     phase: phase,
-                    precise: precise,
-                    timestamp: ts,
+                    precise: ev.has_precise_scrolling_deltas() as i32,
+                    timestamp: ev.timestamp(),
                 ))
 
     @sel("windowShouldClose:")
@@ -829,53 +727,32 @@ objc NeoWinView : NSView:
     @sel("windowDidResize:")
     fn window_did_resize(v: Id[NSView], st: NeoWinViewState, notif: Id[NSObject]):
         _ = notif
-        if st.shared is Some(s):
-            with _mac_assume_main_thread():
-                unsafe:
-                    mut scale: i32 = 1
-                    if v.window() is Some(win):
-                        scale = max(round(win.backing_scale_factor()) as i32, 1)
-                    b = v.bounds()
-                    sw = max(round(b.size.width * (scale as f64)) as i32, 1)
-                    sh = max(round(b.size.height * (scale as f64)) as i32, 1)
-                    win_shared_set_size_ptr(s.as_ptr(), sw, sh, scale)
+        _mac_sync_view_size(v, st)
 
     @sel("windowDidChangeBackingProperties:")
     fn window_did_change_backing_properties(v: Id[NSView], st: NeoWinViewState, notif: Id[NSObject]):
         _ = notif
-        if st.shared is Some(s):
-            with _mac_assume_main_thread():
-                unsafe:
-                    mut scale: i32 = 1
-                    if v.window() is Some(win):
-                        scale = max(round(win.backing_scale_factor()) as i32, 1)
-                    b = v.bounds()
-                    sw = max(round(b.size.width * (scale as f64)) as i32, 1)
-                    sh = max(round(b.size.height * (scale as f64)) as i32, 1)
-                    win_shared_set_size_ptr(s.as_ptr(), sw, sh, scale)
+        _mac_sync_view_size(v, st)
 
     @sel("draggingEntered:")
-    fn dragging_entered(v: Id[NSView], st: NeoWinViewState, sender: Id[NSDraggingInfo]) -> u64:
+    fn dragging_entered(v: Id[NSView], st: NeoWinViewState, sender: Id[NSDraggingInfo]) -> NSDragOperation:
         if st.shared is Some(s):
             paths = _mac_extract_drag_paths(sender)
             if paths.len() > 0:
-                with _mac_assume_main_thread():
-                    x, y = _mac_drag_point(v, sender)
-                    unsafe:
-                        win_shared_set_drop_hover_ptr(s.as_ptr(), x, y, 0, paths)
-                return NSDragOperation.Copy as u64
-        return NSDragOperation.None as u64
+                x, y = _mac_drag_point(v, sender)
+                unsafe:
+                    win_shared_set_drop_hover_ptr(s.as_ptr(), x, y, 0, paths)
+                return NSDragOperation.Copy
+        return NSDragOperation.None
 
     @sel("draggingUpdated:")
-    fn dragging_updated(v: Id[NSView], st: NeoWinViewState, sender: Id[NSDraggingInfo]) -> u64:
-        if st.shared is Some(s):
-            if s.drop.hover_active.load(Ordering.Acquire):
-                with _mac_assume_main_thread():
-                    x, y = _mac_drag_point(v, sender)
-                    unsafe:
-                        win_shared_update_drop_hover_ptr(s.as_ptr(), x, y, 0)
-                return NSDragOperation.Copy as u64
-        return NSDragOperation.None as u64
+    fn dragging_updated(v: Id[NSView], st: NeoWinViewState, sender: Id[NSDraggingInfo]) -> NSDragOperation:
+        if st.shared is Some(s) && s.drop.hover_active.load(Ordering.Acquire):
+            x, y = _mac_drag_point(v, sender)
+            unsafe:
+                win_shared_update_drop_hover_ptr(s.as_ptr(), x, y, 0)
+            return NSDragOperation.Copy
+        return NSDragOperation.None
 
     @sel("draggingExited:")
     fn dragging_exited(v: Id[NSView], st: NeoWinViewState, sender: Id[NSDraggingInfo]):
@@ -890,22 +767,21 @@ objc NeoWinView : NSView:
         if st.shared is Some(s):
             paths = _mac_extract_drag_paths(sender)
             if paths.len() > 0:
-                with _mac_assume_main_thread():
-                    x, y = _mac_drag_point(v, sender)
-                    unsafe:
-                        win_shared_push_drop_ptr(s.as_ptr(), x, y, 0, paths)
+                x, y = _mac_drag_point(v, sender)
+                unsafe:
+                    win_shared_push_drop_ptr(s.as_ptr(), x, y, 0, paths)
                 return true
             unsafe:
                 win_shared_clear_drop_hover_ptr(s.as_ptr())
         return false
 
 # ------------------------------------------------------------------------------
-# IOSurface Triple-Buffered Swapchain & Platform Window
+# IOSurface Triple-Buffered Swapchain & Embedded `PlatformWindow`
 # ------------------------------------------------------------------------------
 
 @os(macos)
 struct MacIoSurfaceSlot:
-    surface: mut Ptr[void]
+    surface: Option[mut Ptr[void]]
     full_dirty: bool
     dirty_rects: Vec[DamageRect]
 
@@ -913,36 +789,31 @@ struct MacIoSurfaceSlot:
 fn _mac_cf_dict_set_i32(dict: mut Ptr[void], key: Ptr[void], val: i32):
     v: i32 = val
     unsafe:
-        num = CFNumberCreate(0 as Ptr[void], MAC_KCF_NUMBER_SINT32_TYPE, v.as_ptr() as Ptr[void])
-        if num != (0 as mut Ptr[void]):
-            CFDictionarySetValue(dict, key, num as Ptr[void])
-            CFRelease(num as Ptr[void])
+        num = CFNumberCreate(None, MAC_KCF_NUMBER_SINT32_TYPE, v.as_ptr()) or return
+        CFDictionarySetValue(dict, key, num)
+        CFRelease(num)
 
 @os(macos)
-fn _mac_create_io_surface(w: i32, h: i32) -> mut Ptr[void]:
+fn _mac_create_io_surface(w: i32, h: i32) -> Option[mut Ptr[void]]:
     unsafe:
         dict = CFDictionaryCreateMutable(
-            0 as Ptr[void],
+            None,
             5,
-            kCFTypeDictionaryKeyCallBacks.as_ptr() as Ptr[void],
-            kCFTypeDictionaryValueCallBacks.as_ptr() as Ptr[void],
-        )
-        if dict == (0 as mut Ptr[void]):
-            return 0 as mut Ptr[void]
+            kCFTypeDictionaryKeyCallBacks.as_ptr(),
+            kCFTypeDictionaryValueCallBacks.as_ptr(),
+        ) or return None
+        defer CFRelease(dict)
         bpr = w * 4
         _mac_cf_dict_set_i32(dict, kIOSurfaceWidth, w)
         _mac_cf_dict_set_i32(dict, kIOSurfaceHeight, h)
         _mac_cf_dict_set_i32(dict, kIOSurfaceBytesPerElement, 4)
         _mac_cf_dict_set_i32(dict, kIOSurfaceBytesPerRow, bpr)
         _mac_cf_dict_set_i32(dict, kIOSurfacePixelFormat, MAC_BGRA_FOURCC)
-        surf = IOSurfaceCreate(dict as Ptr[void])
-        CFRelease(dict as Ptr[void])
-        if surf == (0 as mut Ptr[void]):
-            return 0 as mut Ptr[void]
+        surf = IOSurfaceCreate(dict) or return None
         if IOSurfaceGetBytesPerRow(surf) != (bpr as u64):
-            CFRelease(surf as Ptr[void])
-            return 0 as mut Ptr[void]
-        return surf
+            CFRelease(surf)
+            return None
+        return Some(surf)
 
 @os(macos), repr(c)
 struct MacCreateArgs:
@@ -950,7 +821,7 @@ struct MacCreateArgs:
     title_len: u64
     width: i32
     height: i32
-    shared_raw: Ptr[void]
+    shared_raw: Ptr[WinSharedState]
     out_win: mut Ptr[Option[Objc[NSWindow]]]
     out_view: mut Ptr[Option[Objc[NeoWinView]]]
     out_scale: i32
@@ -958,111 +829,92 @@ struct MacCreateArgs:
     out_sh: i32
 
 @os(macos), extern
-fn _mac_create_on_main(raw: mut Ptr[u8]):
-    with _mac_assume_main_thread():
-        with objc_autoreleasepool():
-            unsafe:
-                args = raw as mut Ptr[MacCreateArgs]
-                rect = NSRect(
-                    origin: NSPoint(x: 0.0, y: 0.0),
-                    size: NSSize(width: args.width as f64, height: args.height as f64),
-                )
-                style = (NSWindowStyleMask.Titled | NSWindowStyleMask.Closable | NSWindowStyleMask.Miniaturizable | NSWindowStyleMask.Resizable) as u64
-                win = NSWindow.init_with_content_rect(NSWindow.alloc(), rect, style, 2, false)
-                win.set_released_when_closed(false)
+fn _mac_create_on_main(raw: mut Ptr[void]):
+    with _mac_assume_main_thread(), objc_autoreleasepool():
+        unsafe:
+            args = raw as mut Ptr[MacCreateArgs]
+            rect = NSRect(origin: NSPoint(..default), size: NSSize(width: args.width as f64, height: args.height as f64))
+            style = NSWindowStyleMask.Titled | NSWindowStyleMask.Closable | NSWindowStyleMask.Miniaturizable | NSWindowStyleMask.Resizable
+            win = NSWindow.init_with_content_rect(NSWindow.alloc(), rect, style, 2, false)
+            win.set_released_when_closed(false)
 
-                if NSString.init_with_bytes(NSString.alloc(), args.title_ptr as Ptr[void], args.title_len, MAC_NS_UTF8_STRING_ENCODING) is Some(title_ns):
-                    win.set_title(title_ns)
+            if NSString.init_with_bytes(NSString.alloc(), args.title_ptr, args.title_len, MAC_NS_UTF8_STRING_ENCODING) is Some(title_ns):
+                win.set_title(title_ns)
 
-                view = NeoWinView.init_with_frame(NeoWinView.alloc(), rect)
-                view.set_shared_raw(args.shared_raw)
-                view.set_wants_layer(true)
-                view.set_layer_contents_placement(11)
-                if NSString.string_with_utf8("public.file-url") is Some(file_url_type):
-                    drag_types = NSArray.array_with_object(file_url_type)
-                    view.register_for_dragged_types(drag_types)
+            view = NeoWinView.init_with_frame(NeoWinView.alloc(), rect)
+            with mut NeoWinView.ivar(view) as st:
+                st.shared = Some(shared_from_raw(args.shared_raw))
+            view.set_wants_layer(true)
+            view.set_layer_contents_placement(11)
+            if NSString.string_with_utf8("public.file-url") is Some(file_url_type):
+                view.register_for_dragged_types(NSArray.array_with_object(file_url_type))
 
-                win.set_content_view(view as Id[NSObject])
-                win.set_delegate(Option.Some(view as Id[NSObject]))
-                win.set_accepts_mouse_moved_events(true)
-                win.center()
-                win.make_key_and_order_front(Option.None)
-                _ = win.make_first_responder(Option.Some(view as Id[NSObject]))
+            view_obj = view as Id[NSObject]
+            win.set_content_view(view_obj)
+            win.set_delegate(Some(view_obj))
+            win.set_accepts_mouse_moved_events(true)
+            win.center()
+            win.make_key_and_order_front(None)
+            _ = win.make_first_responder(Some(view_obj))
 
-                hp = rt_host_get_ctx() as Ptr[MacHostState]
-                if hp != (0 as Ptr[MacHostState]):
-                    app_bits = hp.app_id.load(Ordering.Acquire)
-                    if app_bits != 0:
-                        app = (app_bits as Ptr[void]) as Id[NSApplication]
-                        app.activate_ignoring_other_apps(true)
+            if rt_host_get_ctx() is Some(hp_raw):
+                app_bits = (hp_raw as Ptr[MacHostState]).app_id.load(Ordering.Acquire)
+                if app_bits != 0:
+                    (app_bits as Id[NSApplication]).activate_ignoring_other_apps(true)
 
-                scale = max(round(win.backing_scale_factor()) as i32, 1)
-                b = view.bounds()
-                args.out_scale = scale
-                args.out_sw = max(round(b.size.width * (scale as f64)) as i32, 1)
-                args.out_sh = max(round(b.size.height * (scale as f64)) as i32, 1)
-                args.out_win.write(Option.Some(win))
-                args.out_view.write(Option.Some(view))
+            sw, sh, scale = _mac_view_backing_size(view)
+            args.out_scale = scale
+            args.out_sw = sw
+            args.out_sh = sh
+            args.out_win.write(Some(win))
+            args.out_view.write(Some(view))
 
 @os(macos), repr(c)
 struct MacPresentArgs:
-    view: Ptr[void]
+    view: Id[NSView]
     pixels: Ptr[u32]
-    io_surface: mut Ptr[void]
+    io_surface: Option[mut Ptr[void]]
     w: u64
     h: u64
 
 @os(macos), extern
-fn _mac_present_on_main(raw: mut Ptr[u8]):
+fn _mac_present_on_main(raw: mut Ptr[void]):
     with _mac_assume_main_thread():
         unsafe:
             args = raw as Ptr[MacPresentArgs]
-            if args.view == (0 as Ptr[void]):
+            layer = args.view.layer() or return
+            cur_w, cur_h, _ = _mac_view_backing_size(args.view)
+            if args.w != (cur_w as u64) || args.h != (cur_h as u64):
                 return
-            view = args.view as Id[NSView]
-            if view.layer() is Some(layer):
-                mut scale: i32 = 1
-                if view.window() is Some(win):
-                    scale = max(round(win.backing_scale_factor()) as i32, 1)
-                b = view.bounds()
-                cur_w = max(round(b.size.width * (scale as f64)) as i32, 1) as u64
-                cur_h = max(round(b.size.height * (scale as f64)) as i32, 1) as u64
-                if args.w != cur_w || args.h != cur_h:
-                    return
-                if args.io_surface != (0 as mut Ptr[void]):
-                    CATransaction.begin()
-                    CATransaction.set_disable_actions(true)
-                    layer.set_contents(args.io_surface as Ptr[void])
-                    CATransaction.commit()
-                    return
-                cs = CGColorSpaceCreateDeviceRGB()
-                provider = CGDataProviderCreateWithData(
-                    0 as mut Ptr[void],
-                    args.pixels as Ptr[void],
-                    args.w * args.h * 4,
-                    0 as Ptr[void],
-                )
-                img = CGImageCreate(
-                    args.w,
-                    args.h,
-                    8,
-                    32,
-                    args.w * 4,
-                    cs,
-                    MAC_KCG_BITMAP_BYTE_ORDER_32_LITTLE | MAC_KCG_IMAGE_ALPHA_NONE_SKIP_FIRST,
-                    provider,
-                    0 as Ptr[f64],
-                    false,
-                    0,
-                )
+            if args.io_surface is Some(surf):
                 CATransaction.begin()
                 CATransaction.set_disable_actions(true)
-                layer.set_contents(img as Ptr[void])
+                layer.set_contents(surf)
                 CATransaction.commit()
-                CATransaction.flush()
-                CGImageRelease(img)
-                CGDataProviderRelease(provider)
-                CGColorSpaceRelease(cs)
+                return
+            cs = CGColorSpaceCreateDeviceRGB()
+            defer CGColorSpaceRelease(cs)
+            provider = CGDataProviderCreateWithData(None, args.pixels, args.w * args.h * 4, None)
+            defer CGDataProviderRelease(provider)
+            img = CGImageCreate(
+                args.w,
+                args.h,
+                8,
+                32,
+                args.w * 4,
+                cs,
+                MAC_KCG_BITMAP_BYTE_ORDER_32_LITTLE | MAC_KCG_IMAGE_ALPHA_NONE_SKIP_FIRST,
+                provider,
+                None,
+                false,
+                0,
+            )
+            defer CGImageRelease(img)
+            CATransaction.begin()
+            CATransaction.set_disable_actions(true)
+            layer.set_contents(img)
+            CATransaction.commit()
+            CATransaction.flush()
 
 @os(macos), repr(c)
 struct MacDestroyArgs:
@@ -1070,26 +922,25 @@ struct MacDestroyArgs:
     view: mut Ptr[Option[Objc[NeoWinView]]]
 
 @os(macos), extern
-fn _mac_destroy_on_main(raw: mut Ptr[u8]):
+fn _mac_destroy_on_main(raw: mut Ptr[void]):
     with _mac_assume_main_thread():
         unsafe:
             args = raw as Ptr[MacDestroyArgs]
-            # Move ownership onto Thread 0 and zero the MacPlatformWindow slots so
-            # both `objc_release` calls happen strictly on Thread 0 (LIFO: win first, then view).
             old_view = args.view.read()
-            args.view.write(Option.None)
+            args.view.write(None)
             old_win = args.win.read()
-            args.win.write(Option.None)
+            args.win.write(None)
             if old_view is Some(view):
                 view.unregister_dragged_types()
-                view.set_shared_raw(0 as Ptr[void])
+                with mut NeoWinView.ivar(view) as st:
+                    st.shared = None
             if old_win is Some(win):
-                win.set_delegate(Option.None)
+                win.set_delegate(None)
                 win.close()
 
 @os(macos)
 struct MacSetTitleArgs:
-    win: Ptr[void]
+    win: Id[NSWindow]
     title: String
 
 @os(macos), extern
@@ -1097,22 +948,19 @@ fn _mac_set_title_on_main(raw: mut Ptr[void]):
     with _mac_assume_main_thread():
         unsafe:
             args = raw as mut Ptr[MacSetTitleArgs]
-            win_ptr = args.win
-            if win_ptr != (0 as Ptr[void]):
-                win = win_ptr as Id[NSWindow]
-                ts = args.title.as_str()
-                if NSString.init_with_bytes(NSString.alloc(), ts.as_ptr() as Ptr[void], ts.len(), MAC_NS_UTF8_STRING_ENCODING) is Some(title_ns):
-                    win.set_title(title_ns)
-            heap_free(args)
+            defer heap_free(args)
+            ts = args.title.as_str()
+            title_ns = NSString.init_with_bytes(NSString.alloc(), ts.as_ptr(), ts.len(), MAC_NS_UTF8_STRING_ENCODING) or return
+            args.win.set_title(title_ns)
 
 @os(macos), drop(mac_platform_window_drop)
-struct MacPlatformWindow:
+struct PlatformWindow:
     ns_window: Option[Objc[NSWindow]]
     ns_view: Option[Objc[NeoWinView]]
-    shared: Shared[WinSharedState]
     gpu: bool
     fb: Vec[u32]
-    surfaces: Vec[MacIoSurfaceSlot]
+    surfaces: [MacIoSurfaceSlot, 3]
+    surface_count: u64
     front_surface: i64
     back_surface: i64
     back_base: mut Ptr[u32]
@@ -1120,104 +968,84 @@ struct MacPlatformWindow:
     fb_h: i32
 
 @os(macos)
-fn _mac_unlock_backbuffer(mut pw: mut Ptr[MacPlatformWindow]) -> i64:
-    unsafe:
-        idx = pw.back_surface
-        if idx < 0:
-            return -1
-        pw.back_surface = -1
-        pw.back_base = 0 as mut Ptr[u32]
-        _ = IOSurfaceUnlock(pw.surfaces[idx as u64].surface, 0, 0 as mut Ptr[u32])
-        return idx
+fn _mac_unlock_backbuffer(mut pw: PlatformWindow) -> i64:
+    idx = pw.back_surface
+    if idx < 0:
+        return -1
+    pw.back_surface = -1
+    pw.back_base = 0 as mut Ptr[u32]
+    if pw.surfaces[(idx as u64) & 3].surface is Some(surf):
+        unsafe:
+            _ = IOSurfaceUnlock(surf, 0, None)
+    return idx
 
 @os(macos)
-fn _mac_release_surfaces(mut pw: mut Ptr[MacPlatformWindow]):
-    unsafe:
-        _ = _mac_unlock_backbuffer(pw)
-        mut i: u64 = 0
-        loop i < pw.surfaces.len():
-            s = pw.surfaces[i].surface
-            if s != (0 as mut Ptr[void]):
-                CFRelease(s as Ptr[void])
-            i += 1
-        pw.surfaces.clear()
-        pw.front_surface = -1
+fn _mac_release_surfaces(mut pw: PlatformWindow):
+    _ = _mac_unlock_backbuffer(pw)
+    loop i in (0 as u64)..3:
+        if pw.surfaces[i].surface is Some(s):
+            unsafe:
+                CFRelease(s)
+            pw.surfaces[i].surface = None
+        pw.surfaces[i].full_dirty = false
+        pw.surfaces[i].dirty_rects.clear()
+    pw.surface_count = 0
+    pw.front_surface = -1
 
 @os(macos)
-fn mac_platform_window_drop(mut pw: MacPlatformWindow):
-    unsafe:
-        if pw.ns_window is Some(_):
-            mut args = MacDestroyArgs(
-                win: pw.ns_window.as_mut_ptr(),
-                view: pw.ns_view.as_mut_ptr(),
-            )
-            _mac_dispatch_main_sync(_mac_destroy_on_main, args.as_mut_ptr() as mut Ptr[u8])
-        _mac_release_surfaces(pw.as_mut_ptr())
+fn mac_platform_window_drop(mut pw: PlatformWindow):
+    if pw.ns_window is Some(_):
+        unsafe:
+            mut args = MacDestroyArgs(win: pw.ns_window.as_mut_ptr(), view: pw.ns_view.as_mut_ptr())
+            _mac_dispatch_main_sync(_mac_destroy_on_main, args.as_mut_ptr())
+    _mac_release_surfaces(pw)
 
 @os(macos)
-fn _mac_acquire_backbuffer(mut pw: mut Ptr[MacPlatformWindow]) -> mut Ptr[u32]:
+fn _mac_acquire_backbuffer(mut pw: PlatformWindow) -> mut Ptr[u32]:
     unsafe:
+        n = min(pw.surface_count, 3)
         mut target_idx: i64 = -1
-        mut i: u64 = 0
-        loop i < pw.surfaces.len():
+        loop i in 0..n:
             if (i as i64) != pw.front_surface:
-                if IOSurfaceIsInUse(pw.surfaces[i].surface) == 0:
+                if pw.surfaces[i & 3].surface is Some(s) && IOSurfaceIsInUse(s) == 0:
                     target_idx = i as i64
                     break
-            i += 1
+        if target_idx < 0 && n < 3:
+            if _mac_create_io_surface(pw.fb_w, pw.fb_h) is Some(surf):
+                target_idx = n as i64
+                pw.surfaces[n & 3].surface = Some(surf)
+                pw.surfaces[n & 3].full_dirty = pw.front_surface >= 0
+                pw.surfaces[n & 3].dirty_rects.clear()
+                pw.surface_count = n + 1
         if target_idx < 0:
-            if pw.surfaces.len() < 3:
-                surf = _mac_create_io_surface(pw.fb_w, pw.fb_h)
-                if surf != (0 as mut Ptr[void]):
-                    target_idx = pw.surfaces.len() as i64
-                    pw.surfaces.push(MacIoSurfaceSlot(
-                        surface: surf,
-                        full_dirty: pw.front_surface >= 0,
-                        dirty_rects: Vec[DamageRect](),
-                    ))
-        if target_idx < 0:
-            mut j: u64 = 0
-            loop j < pw.surfaces.len():
-                if (j as i64) != pw.front_surface:
-                    target_idx = j as i64
-                    break
-                j += 1
-        if target_idx < 0:
-            target_idx = 0
+            target_idx = select(pw.front_surface == 0 && pw.surface_count > 1, 1 as i64, 0 as i64)
 
-        ti = target_idx as u64
-        dst_surf = pw.surfaces[ti].surface
-        assert(IOSurfaceLock(dst_surf, 0, 0 as mut Ptr[u32]) is Ok(_))
+        ti = (target_idx as u64) & 3
+        dst_surf = pw.surfaces[ti].surface or return 0 as mut Ptr[u32]
+        assert(IOSurfaceLock(dst_surf, 0, None) is Ok(_))
         dst_base = IOSurfaceGetBaseAddress(dst_surf) as mut Ptr[u32]
-        if pw.front_surface >= 0 && pw.front_surface != target_idx:
-            need_copy = pw.surfaces[ti].full_dirty || pw.surfaces[ti].dirty_rects.len() > 0
-            if need_copy:
-                src_surf = pw.surfaces[pw.front_surface as u64].surface
-                if IOSurfaceLock(src_surf, MAC_KIO_SURFACE_LOCK_READ_ONLY, 0 as mut Ptr[u32]) is Ok(_):
+
+        if pw.front_surface >= 0 && pw.front_surface != target_idx && (pw.surfaces[ti].full_dirty || pw.surfaces[ti].dirty_rects.len() > 0):
+            if pw.surfaces[(pw.front_surface as u64) & 3].surface is Some(src_surf):
+                if IOSurfaceLock(src_surf, MAC_KIO_SURFACE_LOCK_READ_ONLY, None) is Ok(_):
+                    defer IOSurfaceUnlock(src_surf, MAC_KIO_SURFACE_LOCK_READ_ONLY, None)
                     src_base = IOSurfaceGetBaseAddress(src_surf) as Ptr[u32]
                     fb_w = pw.fb_w as u64
-                    total = fb_w * (pw.fb_h as u64)
                     if pw.surfaces[ti].full_dirty:
-                        _ = memcpy(dst_base as mut Ptr[void], src_base as Ptr[void], total * 4)
+                        _ = memcpy(dst_base, src_base, fb_w * (pw.fb_h as u64) * 4)
                     else:
-                        mut ri: u64 = 0
-                        loop ri < pw.surfaces[ti].dirty_rects.len():
-                            r = pw.surfaces[ti].dirty_rects[ri]
-                            x0 = r.x as u64
-                            y0 = r.y as u64
-                            rw = r.w as u64
-                            y1 = y0 + (r.h as u64)
-                            mut y = y0
-                            loop y < y1:
-                                byte_off = (y * fb_w + x0) * 4
-                                d_row = ((dst_base as u64) + byte_off) as mut Ptr[void]
-                                s_row = ((src_base as u64) + byte_off) as Ptr[void]
-                                _ = memcpy(d_row, s_row, rw * 4)
-                                y += 1
-                            ri += 1
+                        loop r in pw.surfaces[ti].dirty_rects:
+                            off0 = (r.y as u64) * fb_w + (r.x as u64)
+                            row_bytes = (r.w as u64) * 4
+                            mut d_row = dst_base.add(off0)
+                            mut s_row = src_base.add(off0)
+                            loop _ in 0..(r.h as u64):
+                                _ = memcpy(d_row, s_row, row_bytes)
+                                d_row = d_row.add(fb_w)
+                                s_row = s_row.add(fb_w)
                     pw.surfaces[ti].full_dirty = false
                     pw.surfaces[ti].dirty_rects.clear()
-                    _ = IOSurfaceUnlock(src_surf, MAC_KIO_SURFACE_LOCK_READ_ONLY, 0 as mut Ptr[u32])
+
         pw.back_surface = target_idx
         pw.back_base = dst_base
         return dst_base
@@ -1230,17 +1058,10 @@ fn _mac_acquire_backbuffer(mut pw: mut Ptr[MacPlatformWindow]) -> mut Ptr[u32]:
 fn _win_platform_run_main(entry: extern fn() -> i32) -> i32:
     unsafe:
         if pthread_main_np() == 0:
-            rt_host_register_dispatch(_mac_dispatch_main_sync as Ptr[void], _mac_dispatch_main_async as Ptr[void], 1)
-            mut ctx = MacAppThreadCtx(
-                entry: entry,
-                exit_code: 0,
-                notify_main: false,
-                run_gen: 0,
-                host: 0 as mut Ptr[MacHostState],
-            )
-            tid = _mac_spawn_app_thread(ctx.as_mut_ptr())
-            _ = pthread_join(tid, 0 as mut Ptr[mut Ptr[void]])
-            rt_host_register_dispatch(0 as Ptr[void], 0 as Ptr[void], 0)
+            rt_host_register_dispatch(Some(_mac_dispatch_main_sync as Ptr[void]), Some(_mac_dispatch_main_async as Ptr[void]), 1)
+            defer rt_host_register_dispatch(None, None, 0)
+            mut ctx = MacAppThreadCtx(entry: entry, exit_code: 0, notify_main: false, run_gen: 0, host: None)
+            _ = pthread_join(_mac_spawn_app_thread(ctx.as_mut_ptr()), None)
             return ctx.exit_code
 
     mut host = MacHostState(
@@ -1251,8 +1072,10 @@ fn _win_platform_run_main(entry: extern fn() -> i32) -> i32:
     )
     with _mac_assume_main_thread():
         unsafe:
-            rt_host_set_ctx(host.as_ptr() as Ptr[void])
-            rt_host_register_dispatch(_mac_dispatch_main_sync as Ptr[void], _mac_dispatch_main_async as Ptr[void], 1)
+            rt_host_set_ctx(Some(host.as_ptr()))
+            defer rt_host_set_ctx(None)
+            rt_host_register_dispatch(Some(_mac_dispatch_main_sync as Ptr[void]), Some(_mac_dispatch_main_async as Ptr[void]), 1)
+            defer rt_host_register_dispatch(None, None, 0)
 
             app = NSApplication.shared_application()
             run_gen = host.run_gen.fetch_add(1, Ordering.AcqRel) +% 1
@@ -1262,194 +1085,149 @@ fn _win_platform_run_main(entry: extern fn() -> i32) -> i32:
                 _ = app.set_activation_policy(0)
                 app.finish_launching()
 
-            mut dlink: mut Ptr[void] = 0 as mut Ptr[void]
-            if CVDisplayLinkCreateWithActiveCGDisplays() is Ok(dl):
-                dlink = dl
-                if dlink != (0 as mut Ptr[void]):
-                    _ = CVDisplayLinkSetOutputCallback(dlink, _mac_display_link_cb, host.as_mut_ptr() as mut Ptr[void])
-                    _ = CVDisplayLinkStart(dlink)
+            mut dlink: Option[mut Ptr[void]] = None
+            if CVDisplayLinkCreateWithActiveCGDisplays() is Ok(opt_dl):
+                if opt_dl is Some(dl):
+                    dlink = Some(dl)
+                    _ = CVDisplayLinkSetOutputCallback(dl, _mac_display_link_cb, Some(host.as_mut_ptr()))
+                    _ = CVDisplayLinkStart(dl)
 
-            mut ctx = MacAppThreadCtx(
-                entry: entry,
-                exit_code: 0,
-                notify_main: true,
-                run_gen: run_gen,
-                host: host.as_mut_ptr(),
-            )
+            mut ctx = MacAppThreadCtx(entry: entry, exit_code: 0, notify_main: true, run_gen: run_gen, host: Some(host.as_mut_ptr()))
             tid = _mac_spawn_app_thread(ctx.as_mut_ptr())
 
             if !host.stop_requested.load(Ordering.Acquire):
                 app.run()
-            _ = pthread_join(tid, 0 as mut Ptr[mut Ptr[void]])
+            _ = pthread_join(tid, None)
 
-            if dlink != (0 as mut Ptr[void]):
-                _ = CVDisplayLinkStop(dlink)
-                CVDisplayLinkRelease(dlink)
+            if dlink is Some(dl):
+                _ = CVDisplayLinkStop(dl)
+                CVDisplayLinkRelease(dl)
             _ = host.run_gen.fetch_add(1, Ordering.AcqRel)
             host.app_id.store(0, Ordering.Release)
-            rt_host_register_dispatch(0 as Ptr[void], 0 as Ptr[void], 0)
-            rt_host_set_ctx(0 as Ptr[void])
             return ctx.exit_code
 
 @os(macos)
-fn _win_platform_create(title: str, width: i32, height: i32, gpu: bool) -> (mut Ptr[void], Shared[WinSharedState]):
+fn _win_platform_create(title: str, width: i32, height: i32, gpu: bool) -> (PlatformWindow, Shared[WinSharedState]):
     shared = win_shared_state_new(width, height, 1)
-    shared_ret = shared.share()
-    mut out_win: Option[Objc[NSWindow]] = Option.None
-    mut out_view: Option[Objc[NeoWinView]] = Option.None
-    mut out_raw: mut Ptr[void] = 0 as mut Ptr[void]
+    mut out_win: Option[Objc[NSWindow]] = None
+    mut out_view: Option[Objc[NeoWinView]] = None
+    mut sw: i32 = width
+    mut sh: i32 = height
     unsafe:
-        shared_raw = shared_into_raw(shared.share()) as Ptr[void]
         mut args = MacCreateArgs(
             title_ptr: title.as_ptr(),
             title_len: title.len(),
             width: width,
             height: height,
-            shared_raw: shared_raw,
+            shared_raw: shared_into_raw(shared.share()),
             out_win: out_win.as_mut_ptr(),
             out_view: out_view.as_mut_ptr(),
             out_scale: 1,
             out_sw: 0,
             out_sh: 0,
         )
-        _mac_dispatch_main_sync(_mac_create_on_main, args.as_mut_ptr() as mut Ptr[u8])
+        _mac_dispatch_main_sync(_mac_create_on_main, args.as_mut_ptr())
         sw = max(args.out_sw, 1)
         sh = max(args.out_sh, 1)
         win_shared_set_size_ptr(shared.as_ptr(), sw, sh, args.out_scale)
 
-        pw_ptr = heap_alloc(MacPlatformWindow(
-            ns_window: out_win,
-            ns_view: out_view,
-            shared: shared,
-            gpu: gpu,
-            fb: Vec[u32](),
-            surfaces: Vec[MacIoSurfaceSlot](),
-            front_surface: -1,
-            back_surface: -1,
-            back_base: 0 as mut Ptr[u32],
-            fb_w: 0,
-            fb_h: 0,
-        ))
-        out_raw = pw_ptr as mut Ptr[void]
-        if !gpu:
-            _win_platform_sync_framebuffer(out_raw, sw, sh)
-    return out_raw, shared_ret
+    mut pw = PlatformWindow(
+        ns_window: out_win,
+        ns_view: out_view,
+        gpu: gpu,
+        fb: Vec[u32](),
+        surfaces: [
+            MacIoSurfaceSlot(surface: None, full_dirty: false, dirty_rects: Vec[DamageRect]()),
+            MacIoSurfaceSlot(surface: None, full_dirty: false, dirty_rects: Vec[DamageRect]()),
+            MacIoSurfaceSlot(surface: None, full_dirty: false, dirty_rects: Vec[DamageRect]()),
+        ],
+        surface_count: 0,
+        front_surface: -1,
+        back_surface: -1,
+        back_base: 0 as mut Ptr[u32],
+        fb_w: 0,
+        fb_h: 0,
+    )
+    if !gpu:
+        _win_platform_sync_framebuffer(pw, sw, sh)
+    return pw, shared
 
 @os(macos)
-fn _win_platform_destroy(raw: mut Ptr[void]):
-    if raw != (0 as mut Ptr[void]):
+fn _win_platform_native_handle(pw: PlatformWindow) -> Ptr[u8]:
+    if pw.ns_view is Some(v):
         unsafe:
-            heap_free(raw as mut Ptr[MacPlatformWindow])
-
-@os(macos)
-fn _win_platform_native_handle(raw: mut Ptr[void]) -> Ptr[u8]:
-    if raw == (0 as mut Ptr[void]):
-        return 0 as Ptr[u8]
-    unsafe:
-        pw = raw as Ptr[MacPlatformWindow]
-        if pw.ns_view is Some(v):
             return v as Ptr[u8]
     return 0 as Ptr[u8]
 
 @os(macos)
-fn _win_platform_sync_framebuffer(raw: mut Ptr[void], w: i32, h: i32):
-    if raw == (0 as mut Ptr[void]) || w <= 0 || h <= 0:
+fn _win_platform_sync_framebuffer(mut pw: PlatformWindow, w: i32, h: i32):
+    if pw.gpu || w <= 0 || h <= 0 || (w == pw.fb_w && h == pw.fb_h):
         return
-    unsafe:
-        mut pw = raw as mut Ptr[MacPlatformWindow]
-        if pw.gpu || (w == pw.fb_w && h == pw.fb_h):
-            return
-        _mac_release_surfaces(pw)
-        surf = _mac_create_io_surface(w, h)
-        if surf != (0 as mut Ptr[void]):
-            pw.surfaces.push(MacIoSurfaceSlot(
-                surface: surf,
-                full_dirty: false,
-                dirty_rects: Vec[DamageRect](),
-            ))
-            pw.fb.clear()
-        else:
-            total = (w as u64) * (h as u64)
-            pw.fb.clear()
-            pw.fb.reserve(total)
-            mut i: u64 = 0
-            loop i < total:
-                pw.fb.push(0)
-                i += 1
-        pw.fb_w = w
-        pw.fb_h = h
+    _mac_release_surfaces(pw)
+    if _mac_create_io_surface(w, h) is Some(surf):
+        pw.surfaces[0].surface = Some(surf)
+        pw.surface_count = 1
+        pw.fb.clear()
+    else:
+        pw.fb.clear()
+        pw.fb.resize((w as u64) * (h as u64), 0)
+    pw.fb_w = w
+    pw.fb_h = h
 
 @os(macos)
-fn _win_platform_framebuffer_ptr(raw: mut Ptr[void]) -> mut Ptr[u32]:
-    if raw == (0 as mut Ptr[void]):
-        return 0 as mut Ptr[u32]
-    unsafe:
-        mut pw = raw as mut Ptr[MacPlatformWindow]
-        if pw.surfaces.len() == 0:
+fn _win_platform_framebuffer_ptr(mut pw: PlatformWindow) -> mut Ptr[u32]:
+    if pw.surface_count == 0:
+        unsafe:
             return pw.fb.as_mut_ptr()
-        if pw.back_surface >= 0:
-            return pw.back_base
-        return _mac_acquire_backbuffer(pw)
+    if pw.back_surface >= 0:
+        return pw.back_base
+    return _mac_acquire_backbuffer(pw)
 
 @os(macos)
-fn _win_platform_present(raw: mut Ptr[void], rects: [DamageRect]):
-    if raw == (0 as mut Ptr[void]):
+fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):
+    if pw.gpu || (pw.surface_count == 0 && pw.fb.len() == 0):
         return
-    unsafe:
-        mut pw = raw as mut Ptr[MacPlatformWindow]
-        if pw.gpu || (pw.surfaces.len() == 0 && pw.fb.len() == 0):
-            return
-        mut view_ptr: Ptr[void] = 0 as Ptr[void]
-        if pw.ns_view is Some(v):
-            view_ptr = v as Ptr[void]
-        if view_ptr == (0 as Ptr[void]):
-            return
-
-        mut present_surface: mut Ptr[void] = 0 as mut Ptr[void]
-        if pw.surfaces.len() > 0:
+    if pw.ns_view is Some(v):
+        mut present_surface: Option[mut Ptr[void]] = None
+        if pw.surface_count > 0:
             target_idx = _mac_unlock_backbuffer(pw)
             if target_idx < 0:
                 return
-            fb_w = pw.fb_w
-            fb_h = pw.fb_h
-            mut i: u64 = 0
-            loop i < pw.surfaces.len():
+            n = min(pw.surface_count, 3)
+            loop i in 0..n:
                 if (i as i64) == target_idx:
-                    pw.surfaces[i].full_dirty = false
-                    pw.surfaces[i].dirty_rects.clear()
+                    pw.surfaces[i & 3].full_dirty = false
+                    pw.surfaces[i & 3].dirty_rects.clear()
                 else if rects.len() == 0:
-                    pw.surfaces[i].full_dirty = true
-                    pw.surfaces[i].dirty_rects.clear()
+                    pw.surfaces[i & 3].full_dirty = true
+                    pw.surfaces[i & 3].dirty_rects.clear()
                 else:
-                    mut ri: u64 = 0
-                    loop ri < rects.len():
-                        win_record_dirty_rect(pw.surfaces[i].dirty_rects, pw.surfaces[i].full_dirty.as_mut_ptr(), rects[ri], fb_w, fb_h)
-                        ri += 1
-                i += 1
-            present_surface = pw.surfaces[target_idx as u64].surface
+                    loop r in rects:
+                        win_record_dirty_rect(pw.surfaces[i & 3].dirty_rects, pw.surfaces[i & 3].full_dirty, r, pw.fb_w, pw.fb_h)
+            present_surface = pw.surfaces[(target_idx as u64) & 3].surface
             pw.front_surface = target_idx
 
-        mut args = MacPresentArgs(
-            view: view_ptr,
-            pixels: pw.fb.as_ptr(),
-            io_surface: present_surface,
-            w: pw.fb_w as u64,
-            h: pw.fb_h as u64,
-        )
-        _mac_dispatch_main_sync(_mac_present_on_main, args.as_mut_ptr() as mut Ptr[u8])
+        unsafe:
+            mut args = MacPresentArgs(
+                view: v as Id[NSView],
+                pixels: pw.fb.as_ptr(),
+                io_surface: present_surface,
+                w: pw.fb_w as u64,
+                h: pw.fb_h as u64,
+            )
+            _mac_dispatch_main_sync(_mac_present_on_main, args.as_mut_ptr())
 
 @os(macos)
-fn _win_platform_signal_present(raw: mut Ptr[void]):
-    _ = raw
+fn _win_platform_signal_present(pw: PlatformWindow):
+    _ = pw.fb_w
 
 @os(macos)
-fn _win_platform_wait_vsync(raw: mut Ptr[void]):
-    _ = raw
+fn _win_platform_wait_vsync(pw: PlatformWindow):
+    _ = pw.fb_w
     unsafe:
-        hp = rt_host_get_ctx() as Ptr[MacHostState]
-        if hp != (0 as Ptr[MacHostState]):
-            cur = hp.vsync_seq.load(Ordering.Acquire)
-            _ = hp.vsync_seq.wait_timeout(cur, 32)
+        hp_raw = rt_host_get_ctx() or return
+        hp = hp_raw as Ptr[MacHostState]
+        _ = hp.vsync_seq.wait_timeout(hp.vsync_seq.load(Ordering.Acquire), 32)
 
 @os(macos)
 fn _win_platform_wait_event(shared: Ptr[WinSharedState], expected: u32, timeout_ms: i32):
@@ -1463,65 +1241,49 @@ fn _win_platform_wait_event(shared: Ptr[WinSharedState], expected: u32, timeout_
 
 @os(macos)
 fn _win_platform_poll_extra(shared: Ptr[WinSharedState]):
-    mut w: u64 = 0
-    loop w < 2:
+    loop w in (0 as u64)..2:
         unsafe:
             mut bits = shared.cmd_held_kc[w].load(Ordering.Relaxed)
             loop bits != 0:
-                tz = bits.ctz() as u64
-                bit: u64 = (1 as u64) << tz
+                tz = (bits.ctz() & 63) as u64
                 kc = (w * 64 + tz) as u16
                 if CGEventSourceKeyState(0, kc) == 0:
-                    _ = shared.cmd_held_kc[w].fetch_and(~bit, Ordering.Relaxed)
+                    _ = shared.cmd_held_kc[w].fetch_and(~((1 as u64) << tz), Ordering.Relaxed)
                     vk = _mac_keycode_to_vk(kc)
                     if vk >= 0:
                         win_shared_set_key_ptr(shared, vk, false)
                 bits = bits & (bits - 1)
-        w += 1
 
 @os(macos)
-fn _win_platform_set_title(raw: mut Ptr[void], title: str):
-    if raw == (0 as mut Ptr[void]):
-        return
-    unsafe:
-        pw = raw as Ptr[MacPlatformWindow]
-        if pw.ns_window is Some(win):
-            args = heap_alloc(MacSetTitleArgs(
-                win: win as Ptr[void],
-                title: String.from(title),
-            ))
-            if pthread_main_np() != 0:
-                _mac_set_title_on_main(args as mut Ptr[void])
-            else:
-                dispatch_async_f(_dispatch_main_q.as_ptr() as Ptr[void], args as mut Ptr[void], _mac_set_title_on_main)
+fn _win_platform_set_title(pw: PlatformWindow, title: str):
+    if pw.ns_window is Some(win):
+        unsafe:
+            args = heap_alloc(MacSetTitleArgs(win: win as Id[NSWindow], title: String.from(title)))
+            _mac_dispatch_main_async(_mac_set_title_on_main, args)
 
 @os(macos)
-fn _win_platform_close(raw: mut Ptr[void], shared: Ptr[WinSharedState]):
-    _ = raw
+fn _win_platform_close(pw: PlatformWindow, shared: Ptr[WinSharedState]):
+    _ = pw.fb_w
     unsafe:
         shared.open.store(false, Ordering.Relaxed)
     win_shared_bump_event_ptr(shared)
 
 @os(macos)
 fn _win_platform_clipboard_get() -> String:
-    mut out = String.from("")
     with objc_autoreleasepool():
         unsafe:
-            if NSPasteboard.general_pasteboard() is Some(pb):
-                if NSString.string_with_utf8("public.utf8-plain-text") is Some(ptype):
-                    if pb.string_for_type(ptype) is Some(ns):
-                        if ns.utf8_string() is Some(c):
-                            out = win_cstr_to_string(c)
-    return out
+            pb = NSPasteboard.general_pasteboard() or return String()
+            ptype = NSString.string_with_utf8("public.utf8-plain-text") or return String()
+            ns = pb.string_for_type(ptype) or return String()
+            c = ns.utf8_string() or return String()
+            return win_cstr_to_string(c)
 
 @os(macos)
 fn _win_platform_clipboard_set(text: str) -> bool:
-    mut ok = false
     with objc_autoreleasepool():
         unsafe:
-            if NSPasteboard.general_pasteboard() is Some(pb):
-                _ = pb.clear_contents()
-                if NSString.init_with_bytes(NSString.alloc(), text.as_ptr() as Ptr[void], text.len(), MAC_NS_UTF8_STRING_ENCODING) is Some(ns):
-                    if NSString.string_with_utf8("public.utf8-plain-text") is Some(ptype):
-                        ok = pb.set_string_for_type(ns, ptype)
-    return ok
+            pb = NSPasteboard.general_pasteboard() or return false
+            _ = pb.clear_contents()
+            ns = NSString.init_with_bytes(NSString.alloc(), text.as_ptr(), text.len(), MAC_NS_UTF8_STRING_ENCODING) or return false
+            ptype = NSString.string_with_utf8("public.utf8-plain-text") or return false
+            return pb.set_string_for_type(ns, ptype)

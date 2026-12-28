@@ -3,63 +3,50 @@
 use window_core
 
 @os(linux)
-struct FallbackPlatformWindow:
-    shared: Shared[WinSharedState]
+struct PlatformWindow:
+    dummy: u8 = 0
 
 @os(linux)
 fn _win_platform_run_main(entry: extern fn() -> i32) -> i32:
     unsafe:
-        rt_host_register_dispatch(0 as Ptr[void], 0 as Ptr[void], 1)
-        rc = entry()
-        rt_host_register_dispatch(0 as Ptr[void], 0 as Ptr[void], 0)
-        return rc
+        rt_host_register_dispatch(None, None, 1)
+        defer rt_host_register_dispatch(None, None, 0)
+        return entry()
 
 @os(linux)
-fn _win_platform_create(title: str, width: i32, height: i32, gpu: bool) -> (mut Ptr[void], Shared[WinSharedState]):
+fn _win_platform_create(title: str, width: i32, height: i32, gpu: bool) -> (PlatformWindow, Shared[WinSharedState]):
     _ = title
     _ = gpu
-    shared = win_shared_state_new(width, height, 1)
-    shared_ret = shared.share()
-    mut out: mut Ptr[void] = 0 as mut Ptr[void]
-    unsafe:
-        pw = heap_alloc(FallbackPlatformWindow(shared: shared))
-        out = pw as mut Ptr[void]
-    return out, shared_ret
+    return PlatformWindow(..default), win_shared_state_new(width, height, 1)
 
 @os(linux)
-fn _win_platform_destroy(raw: mut Ptr[void]):
-    if raw != (0 as mut Ptr[void]):
-        unsafe:
-            heap_free(raw as mut Ptr[FallbackPlatformWindow])
-
-@os(linux)
-fn _win_platform_native_handle(raw: mut Ptr[void]) -> Ptr[u8]:
-    _ = raw
+fn _win_platform_native_handle(pw: PlatformWindow) -> Ptr[u8]:
+    _ = pw
     return 0 as Ptr[u8]
 
 @os(linux)
-fn _win_platform_sync_framebuffer(raw: mut Ptr[void], w: i32, h: i32):
-    _ = raw
+fn _win_platform_sync_framebuffer(mut pw: PlatformWindow, w: i32, h: i32):
+    _ = pw
     _ = w
     _ = h
 
 @os(linux)
-fn _win_platform_framebuffer_ptr(raw: mut Ptr[void]) -> mut Ptr[u32]:
-    _ = raw
+fn _win_platform_framebuffer_ptr(pw: PlatformWindow) -> mut Ptr[u32]:
+    _ = pw
     return 0 as mut Ptr[u32]
 
 @os(linux)
-fn _win_platform_present(raw: mut Ptr[void], rects: [DamageRect]):
-    _ = raw
+fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):
+    _ = pw
     _ = rects
 
 @os(linux)
-fn _win_platform_signal_present(raw: mut Ptr[void]):
-    _ = raw
+fn _win_platform_signal_present(pw: PlatformWindow):
+    _ = pw
 
 @os(linux)
-fn _win_platform_wait_vsync(raw: mut Ptr[void]):
-    _ = raw
+fn _win_platform_wait_vsync(pw: PlatformWindow):
+    _ = pw
 
 @os(linux)
 fn _win_platform_wait_event(shared: Ptr[WinSharedState], expected: u32, timeout_ms: i32):
@@ -72,20 +59,20 @@ fn _win_platform_poll_extra(shared: Ptr[WinSharedState]):
     _ = shared
 
 @os(linux)
-fn _win_platform_set_title(raw: mut Ptr[void], title: str):
-    _ = raw
+fn _win_platform_set_title(pw: PlatformWindow, title: str):
+    _ = pw
     _ = title
 
 @os(linux)
-fn _win_platform_close(raw: mut Ptr[void], shared: Ptr[WinSharedState]):
-    _ = raw
+fn _win_platform_close(pw: PlatformWindow, shared: Ptr[WinSharedState]):
+    _ = pw.dummy
     unsafe:
         shared.open.store(false, Ordering.Relaxed)
     win_shared_bump_event_ptr(shared)
 
 @os(linux)
 fn _win_platform_clipboard_get() -> String:
-    return String.from("")
+    return String()
 
 @os(linux)
 fn _win_platform_clipboard_set(text: str) -> bool:

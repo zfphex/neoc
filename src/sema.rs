@@ -603,6 +603,12 @@ pub struct ProgramIndex {
     pub extern_statics_by_name: FxHashMap<(PackageId, SymId), u32>,
     /// Per-type `@os(...)` bitmask (parallel to `types`) for disjoint-OS overloads.
     pub type_os_masks: Vec<u8>,
+    /// Disjoint-OS type variants `(os_mask, TypeId)` when multiple `@os(...)` types share a name.
+    pub os_type_variants: FxHashMap<(PackageId, SymId), Vec<(u8, TypeId)>>,
+    /// Disjoint-OS function variants `(os_mask, FnId)` when multiple `@os(...)` fns share a name.
+    pub os_fn_variants: FxHashMap<(PackageId, SymId), Vec<(u8, FnId)>>,
+    /// Active `@os(...)` mask during Pass 1 type-ref resolution (`OS_ALL` outside `@os` items).
+    cur_resolve_os_mask: u8,
     /// Per-const `@os(...)` bitmask for disjoint-OS const overloads.
     pub const_os_masks: FxHashMap<(PackageId, SymId), u8>,
     /// `ObjcMember::Method` function IDs needing Pass 1.5 body checking & lowering.
@@ -733,7 +739,7 @@ impl ProgramIndex {
         }
 
         // Pre-intern builtin call and namespace names so `check_call` skips string checks on user calls.
-        let builtin_call_names: [&str; 87] = [
+        let builtin_call_names: [&str; 89] = [
             "assert", "static_assert",
             "size_of", "align_of", "type_id", "simd_lanes", "simd_registers",
             "field_count", "field_offset", "column_count", "variant_count", "variant_value",
@@ -744,11 +750,11 @@ impl ProgramIndex {
             "Some", "Ok", "Err",
             "select", "splat", "uninit", "simd_stream_fence", "simd_movemask",
             "ctz", "clz", "popcnt",
-            "slice_from_raw_parts", "slice_from_raw_parts_mut",
+            "slice_from_raw_parts", "slice_from_raw_parts_mut", "str_from_raw_parts",
             "uuid", "com_query", "ext_query", "com_init", "com_ptr",
             "objc_imp", "objc_super",
             "volatile_copy", "ptr_checked", "try_fault",
-            "atomic_fence", "heap_alloc", "heap_free",
+            "atomic_fence", "cpu_relax", "heap_alloc", "heap_free",
             "shared_into_raw", "shared_from_raw", "shared_clone_raw",
             "sincos",
             "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
@@ -759,7 +765,7 @@ impl ProgramIndex {
             "arm64", "neon", "x64", "sse", "avx2",
             "String", "Task", "Option", "Result", "gpu", "Region",
         ];
-        let mut call_syms = [SymId::INVALID; 87];
+        let mut call_syms = [SymId::INVALID; 89];
         for (i, &s) in builtin_call_names.iter().enumerate() {
             call_syms[i] = interner.intern(s);
         }
@@ -832,6 +838,9 @@ impl ProgramIndex {
             extern_statics: Vec::new(),
             extern_statics_by_name: FxHashMap::default(),
             type_os_masks,
+            os_type_variants: FxHashMap::default(),
+            os_fn_variants: FxHashMap::default(),
+            cur_resolve_os_mask: crate::config::OS_ALL,
             const_os_masks: FxHashMap::default(),
             objc_impl_fns: Vec::new(),
             composite_cache: FxHashMap::default(),
@@ -1006,6 +1015,25 @@ impl ProgramIndex {
             .filter(|t| t.0 <= TypeId::TRAMPOLINE_SLOT.0)
     }
 
+    pub fn resolve_type_in_file_for_os(&self, f: FileId, sym: SymId, os_mask: u8) -> Option<TypeId> {
+        if os_mask != crate::config::OS_ALL && !self.os_type_variants.is_empty() {
+            let key_pkg = if self.multi_package {
+                self.file_pkg(f)
+            } else {
+                PackageId::GLOBAL
+            };
+            if let Some(vars) = self.os_type_variants.get(&(key_pkg, sym)) {
+                if let Some(&(_, tid)) = vars.iter().find(|&&(m, _)| m == os_mask) {
+                    return Some(tid);
+                }
+                if let Some(&(_, tid)) = vars.iter().find(|&&(m, _)| (os_mask & m) == os_mask) {
+                    return Some(tid);
+                }
+            }
+        }
+        self.resolve_type_in_file(f, sym)
+    }
+
     pub fn resolve_qualified_type(
         &self,
         f: FileId,
@@ -1022,6 +1050,25 @@ impl ProgramIndex {
         }
         let pkg = self.file_pkg(f);
         self.pkg_fns.get(&(pkg, sym)).copied()
+    }
+
+    pub fn resolve_fn_in_file_for_os(&self, f: FileId, sym: SymId, os_mask: u8) -> Option<FnId> {
+        if os_mask != crate::config::OS_ALL && !self.os_fn_variants.is_empty() {
+            let key_pkg = if self.multi_package {
+                self.file_pkg(f)
+            } else {
+                PackageId::GLOBAL
+            };
+            if let Some(vars) = self.os_fn_variants.get(&(key_pkg, sym)) {
+                if let Some(&(_, fid)) = vars.iter().find(|&&(m, _)| m == os_mask) {
+                    return Some(fid);
+                }
+                if let Some(&(_, fid)) = vars.iter().find(|&&(m, _)| (os_mask & m) == os_mask) {
+                    return Some(fid);
+                }
+            }
+        }
+        self.resolve_fn_in_file(f, sym)
     }
 
     pub fn resolve_qualified_fn(
@@ -2118,12 +2165,14 @@ impl ProgramIndex {
         for item in items {
             match item {
                 TopItem::Callable(hdr) => {
+                    let prev_os = self.cur_resolve_os_mask;
+                    self.cur_resolve_os_mask = parse_os_mask(&hdr.attrs, &self.interner, diags);
                     let fid = FnId(self.fns.len() as u32);
                     let owner_type = if matches!(hdr.kind, crate::ast::FnKind::Asm(_)) {
                         None
                     } else {
                         match hdr.owner_type {
-                            Some(sym) => match self.resolve_type_in_file(hdr.header_span.file, sym) {
+                            Some(sym) => match self.resolve_type_in_file_for_os(hdr.header_span.file, sym, self.cur_resolve_os_mask) {
                                 Some(tid) => Some(tid),
                                 None => {
                                     let tname = self.interner.resolve(sym).to_string();
@@ -2181,6 +2230,7 @@ impl ProgramIndex {
                         Some(tr) => self.resolve_type_ref(tr, diags),
                         None => TypeId::VOID,
                     };
+                    self.cur_resolve_os_mask = prev_os;
                     let mut origin_params = Vec::with_capacity(hdr.origin_params.len());
                     for &orig in &hdr.origin_params {
                         match params.iter().position(|p| p.name == orig) {
@@ -2808,8 +2858,9 @@ impl ProgramIndex {
                     }
                 }
                 TopItem::Struct(s) => {
+                    let s_os = parse_os_mask(&s.attrs, &self.interner, diags);
                     let tid = self
-                        .resolve_type_in_file(s.span.file, s.name)
+                        .resolve_type_in_file_for_os(s.span.file, s.name, s_os)
                         .unwrap_or(TypeId::ERROR);
                     if let Some(cd_sym) = find_attr_ident(&s.attrs, &self.interner, "com_drop") {
                         if let Some(fid) = self.resolve_fn_in_file(s.span.file, cd_sym) {
@@ -3395,6 +3446,14 @@ impl ProgramIndex {
                     .get(prev_tid.0 as usize)
                     .copied()
                     .unwrap_or(crate::config::OS_ALL);
+                if os_mask != prev_os {
+                    let key_pkg = if self.multi_package { pkg } else { PackageId::GLOBAL };
+                    let entry = self.os_type_variants.entry((key_pkg, name)).or_default();
+                    if !entry.iter().any(|&(_, t)| t == prev_tid) {
+                        entry.push((prev_os, prev_tid));
+                    }
+                    entry.push((os_mask, tid));
+                }
                 (os_mask & host_os) != 0 || (prev_os & host_os) == 0
             }
         };
@@ -3428,6 +3487,12 @@ impl ProgramIndex {
                 let prev_os = self.fns[prev_fid.0 as usize].os_mask;
                 let prev_union = self.fns[prev_fid.0 as usize].os_call_mask;
                 if (prev_union & os_mask) == 0 {
+                    let key_pkg = if self.multi_package { pkg } else { PackageId::GLOBAL };
+                    let entry = self.os_fn_variants.entry((key_pkg, name)).or_default();
+                    if !entry.iter().any(|&(_, f)| f == prev_fid) {
+                        entry.push((prev_os, prev_fid));
+                    }
+                    entry.push((os_mask, fid));
                     let combined = prev_union | os_mask;
                     let w = if (os_mask & host_os) != 0 || (prev_os & host_os) == 0 {
                         fid
@@ -3647,6 +3712,9 @@ impl ProgramIndex {
             TypeKind::ObjcClass(om) => (om.os_mask, om.link_libs.clone(), om.ivar_ty.is_some()),
             _ => return,
         };
+        let (cls_forbids, cls_needs, cls_grants) = parse_cap_masks(&ob.attrs, &self.interner, diags);
+        let prev_os = self.cur_resolve_os_mask;
+        self.cur_resolve_os_mask = os_mask;
         let mut methods = Vec::new();
         for member in &ob.members {
             match member {
@@ -3715,9 +3783,9 @@ impl ProgramIndex {
                     sig.allow_unused = true;
                     sig.os_mask = os_mask;
                     sig.os_call_mask = os_mask;
-                    sig.forbids = forbids;
-                    sig.needs = needs;
-                    sig.grants = grants;
+                    sig.forbids = forbids | cls_forbids;
+                    sig.needs = needs | cls_needs;
+                    sig.grants = grants | cls_grants;
                     sig.link_libs = link_libs.clone();
                     sig.objc_sel = Some(sel.clone());
                     sig.objc_owner = Some(tid);
@@ -3735,6 +3803,7 @@ impl ProgramIndex {
                 }
             }
         }
+        self.cur_resolve_os_mask = prev_os;
         if let TypeKind::ObjcClass(om) = &mut self.types[tid.0 as usize].kind {
             om.methods = methods;
         }
@@ -3915,10 +3984,14 @@ impl ProgramIndex {
     }
 
     fn finish_distinct_type(&mut self, dt: &DistinctTypeHeader, diags: &mut DiagBag) {
+        let os_mask = parse_os_mask(&dt.attrs, &self.interner, diags);
+        let prev_os = self.cur_resolve_os_mask;
+        self.cur_resolve_os_mask = os_mask;
         let tid = self
-            .resolve_type_in_file(dt.span.file, dt.name)
+            .resolve_type_in_file_for_os(dt.span.file, dt.name, os_mask)
             .unwrap_or(TypeId::ERROR);
         let mut underlying = self.resolve_type_ref(&dt.underlying, diags);
+        self.cur_resolve_os_mask = prev_os;
         if underlying == tid {
             diags.error(
                 dt.span,
@@ -4329,8 +4402,11 @@ impl ProgramIndex {
     }
 
     fn finish_struct(&mut self, s: &StructHeader, diags: &mut DiagBag) {
+        let os_mask = parse_os_mask(&s.attrs, &self.interner, diags);
+        let prev_os = self.cur_resolve_os_mask;
+        self.cur_resolve_os_mask = os_mask;
         let tid = self
-            .resolve_type_in_file(s.span.file, s.name)
+            .resolve_type_in_file_for_os(s.span.file, s.name, os_mask)
             .unwrap_or(TypeId::ERROR);
         let repr_c = match &self.types[tid.0 as usize].kind {
             TypeKind::Struct(sm) => sm.repr_c,
@@ -4431,6 +4507,7 @@ impl ProgramIndex {
         if let TypeKind::Struct(sm) = &mut self.types[tid.0 as usize].kind {
             sm.com_refs_field = com_refs_field;
         }
+        self.cur_resolve_os_mask = prev_os;
         self.compute_struct_layout(tid, fields, s.span, diags);
     }
 
@@ -5701,10 +5778,19 @@ enum TypeSink<'a, I: SymInterner> {
         index: &'a ProgramIndex,
         interner: &'a I,
         out: &'a mut TypedBody,
+        os_mask: u8,
     },
 }
 
 impl<'a, I: SymInterner> TypeSink<'a, I> {
+    #[inline]
+    fn os_mask(&self) -> u8 {
+        match self {
+            TypeSink::Global(idx) => idx.cur_resolve_os_mask,
+            TypeSink::Local { os_mask, .. } => *os_mask,
+        }
+    }
+
     #[inline]
     fn index(&self) -> &ProgramIndex {
         match self {
@@ -5833,7 +5919,7 @@ fn resolve_type_ref_shared<I: SymInterner>(
 ) -> TypeId {
     match &tr.kind {
         TypeRefKind::Named(sym) => {
-            if let Some(tid) = sink.index().resolve_type_in_file(cur_file, *sym) {
+            if let Some(tid) = sink.index().resolve_type_in_file_for_os(cur_file, *sym, sink.os_mask()) {
                 tid
             } else {
                 let name = sink.resolve_sym(*sym);
@@ -8529,6 +8615,10 @@ pub enum ResolvedCall {
     SliceFromRawParts {
         is_mut: bool,
     },
+    /// `str_from_raw_parts(ptr, len) -> str` (`ffi.ptr.quarantine`)
+    StrFromRawParts,
+    /// `cpu_relax()` spin-loop yield/pause hint
+    CpuRelax,
     /// Enum variant constructor `E.V(...)`
     EnumInit {
         enum_ty: TypeId,
@@ -9854,7 +9944,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (TypeKind::Map(k1, v1), TypeKind::Map(k2, v2)) => {
                 self.types_exact_eq(*k1, *k2) && self.types_exact_eq(*v1, *v2)
             }
-            (TypeKind::Option(a), TypeKind::Option(b)) => self.types_exact_eq(*a, *b),
+            (TypeKind::Option(a), TypeKind::Option(b)) => {
+                self.types_exact_eq(*a, *b)
+                    || (is_option_null_niche_in(self.index, &self.out.extra_types, *a)
+                        && is_option_null_niche_in(self.index, &self.out.extra_types, *b)
+                        && self.types_compatible(*a, *b))
+            }
             (TypeKind::Result(o1, e1), TypeKind::Result(o2, e2)) => {
                 self.types_exact_eq(*o1, *o2) && self.types_exact_eq(*e1, *e2)
             }
@@ -11420,6 +11515,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             index: self.index,
             interner: self.interner,
             out: self.out,
+            os_mask: self.scope_os_mask,
         };
         resolve_type_ref_shared(&mut sink, self.sig.header_span.file, tr, self.diags)
     }
@@ -14641,7 +14737,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Call { args, spread, .. } => {
                 let arg_list = &self.ast.call_args[args.as_usize()];
                 match self.out.call_targets[eid.0 as usize] {
-                    ResolvedCall::SliceFromRawParts { .. } => (Some(0), 0),
+                    ResolvedCall::SliceFromRawParts { .. } | ResolvedCall::StrFromRawParts => (Some(0), 0),
                     ResolvedCall::StructInit(_) | ResolvedCall::EnumInit { .. } => {
                         let mut acc = (Some(0u64), 0u32);
                         for a in arg_list {
@@ -14952,11 +15048,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let ty = es.ty;
                     self.out.field_targets[eid.0 as usize] = ResolvedField::ExternStatic { id: es_id, ty };
                     ty
-                } else if let Some(tid) = self.index.resolve_type_in_file(cur_file, *sym) {
+                } else if let Some(tid) = self.index.resolve_type_in_file_for_os(cur_file, *sym, self.scope_os_mask) {
                     tid
                 } else if self.index.resolve_import(cur_file, *sym).is_some() {
                     TypeId::VOID
-                } else if let Some(fid) = self.index.resolve_fn_in_file(cur_file, *sym) {
+                } else if let Some(fid) = self.index.resolve_fn_in_file_for_os(cur_file, *sym, self.scope_os_mask) {
                     self.out.expr_fn_refs[eid.0 as usize] = Some(fid);
                     self.out.used_fns.push(fid);
                     self.fn_ptr_type_for_fn(fid, span)
@@ -15100,6 +15196,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 index: self.index,
                                 interner: self.interner,
                                 out: self.out,
+                                os_mask: self.scope_os_mask,
                             };
                             let target_ty = resolve_type_ref_shared(
                                 &mut sink,
@@ -17094,7 +17191,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 return self.fn_ptr_type_for_fn(fid, span);
             }
             // Check `EnumName.Variant`, `FlagsName.Bit`, or `Type.method` function pointer
-            if let Some(tid) = self.index.resolve_type_in_file(cur_file, bsym) {
+            if let Some(tid) = self.index.resolve_type_in_file_for_os(cur_file, bsym, self.scope_os_mask) {
                 if let Some(&fid) = self.index.method_by_key.get(&(tid, field_sym)) {
                     self.out.expr_fn_refs[eid.0 as usize] = Some(fid);
                     self.out.used_fns.push(fid);
@@ -18636,7 +18733,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 // Static type-qualified `Type.method(...)` or `Enum.Variant(...)` or `Enum.from_int(...)`
                 if self.lookup_local(bsym).is_none() {
-                    if let Some(tid) = self.index.get_type_fast(bsym) {
+                    if let Some(tid) = self.index.resolve_type_in_file_for_os(self.sig.header_span.file, bsym, self.scope_os_mask) {
                         if mname == "acquire"
                             && let TypeKind::Distinct { underlying, .. } =
                                 self.index.type_meta(tid).kind
@@ -18907,7 +19004,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if mname == "shader" && arg_list.len() == 1 {
                 let cur_file = self.sig.header_span.file;
                 let shader_fid = match self.ast.expr(arg_list[0].expr).kind {
-                    ExprKind::Ident(fn_sym) => self.index.resolve_fn_in_file(cur_file, fn_sym),
+                    ExprKind::Ident(fn_sym) => self.index.resolve_fn_in_file_for_os(cur_file, fn_sym, self.scope_os_mask),
                     ExprKind::Field(pkg_e, fn_sym) => {
                         if let ExprKind::Ident(pkg_sym) = self.ast.expr(pkg_e).kind {
                             self.index.resolve_qualified_fn(cur_file, pkg_sym, fn_sym)
@@ -21035,7 +21132,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if let Some(fid) = self.index.get_method_fast(recv_ty, method_sym) {
                 return self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
             }
-            if let Some(fid) = self.index.resolve_fn_in_file(cur_file, method_sym) {
+            if let Some(fid) = self.index.resolve_fn_in_file_for_os(cur_file, method_sym, self.scope_os_mask) {
                 return self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
             }
             if let Some(def_pkg) = self.index.type_pkg(recv_ty) {
@@ -21946,6 +22043,38 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ResolvedCall::SliceFromRawParts { is_mut };
                     return self.intern_local_slice(elem_ty, is_mut);
                 }
+                if name == "str_from_raw_parts" && arg_list.len() == 2 {
+                    if self.index.profile != CompileProfile::Native {
+                        self.diags.error(
+                            span,
+                            "ffi.profiles",
+                            "`str_from_raw_parts` is forbidden in the `sandbox` profile",
+                        );
+                    } else if self.unsafe_depth == 0 {
+                        self.diags.error(
+                            span,
+                            "ffi.ptr.quarantine",
+                            "`str_from_raw_parts` requires an `unsafe:` block",
+                        );
+                    }
+                    let ptr_ty = self.check_expr(arg_list[0].expr, None);
+                    self.check_expr(arg_list[1].expr, Some(TypeId::U64));
+                    if ptr_ty != TypeId::ERROR
+                        && !matches!(self.tmeta(ptr_ty).kind, TypeKind::Ptr { elem: TypeId::U8, .. })
+                    {
+                        self.diags.error(
+                            arg_list[0].span,
+                            "ffi.ptr.quarantine",
+                            "`str_from_raw_parts` expects a `Ptr[u8]` first argument",
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::StrFromRawParts;
+                    return TypeId::STR;
+                }
+                if name == "cpu_relax" && arg_list.is_empty() {
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::CpuRelax;
+                    return TypeId::VOID;
+                }
                 if name == "sincos" && arg_list.len() == 1 {
                     let a0 = self.check_expr(arg_list[0].expr, None);
                     return self.check_sincos_call(eid, a0, None);
@@ -21975,7 +22104,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             // Struct or Distinct newtype constructor `T(args...)`
             let cur_file = self.sig.header_span.file;
-            if let Some(tid) = self.index.resolve_type_in_file(cur_file, sym) {
+            if let Some(tid) = self.index.resolve_type_in_file_for_os(cur_file, sym, self.scope_os_mask) {
                 if matches!(
                     self.index.type_meta(tid).kind,
                     TypeKind::Distinct { .. } | TypeKind::Struct(_)
@@ -21984,7 +22113,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             // Direct free function call
-            if let Some(fid) = self.index.resolve_fn_in_file(cur_file, sym) {
+            if let Some(fid) = self.index.resolve_fn_in_file_for_os(cur_file, sym, self.scope_os_mask) {
                 return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
             }
         } else {

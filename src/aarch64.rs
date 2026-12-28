@@ -3861,6 +3861,11 @@ fn emit_arm64_inst(
             e.emit(0xD503_3A9Fu32); // dmb ishst
             asm!(e, "dmb ishst");
         }
+        Op::CpuRelax => {
+            let mut e = Arm64Enc::new(buf);
+            e.emit(0xD503_203Fu32); // yield
+            asm!(e, "yield");
+        }
         Op::AtomicFence(ord) => {
             if ord != 0 {
                 let mut e = Arm64Enc::new(buf);

@@ -8091,6 +8091,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let meta = self.index.type_meta(eff_ty);
                 let sz = meta.size;
                 let al = meta.align;
+                if dest_ptr.is_none() && al == 1 && sz > 0 && sz <= 1024 {
+                    let mut packed = [0u8; 1024];
+                    let bytes = &mut packed[..sz as usize];
+                    if self.try_pack_const_bytes(cv, eff_ty, bytes) {
+                        let data_id = self.intern_rodata(bytes);
+                        return self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(data_id));
+                    }
+                }
                 let ptr = match dest_ptr {
                     Some(p) => p,
                     None => {
@@ -18918,12 +18928,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     ),
                 }
             }
-            ResolvedCall::SliceFromRawParts { .. } => {
+            ResolvedCall::SliceFromRawParts { .. } | ResolvedCall::StrFromRawParts => {
                 let ptr_v = self.lower_expr(call_args[0].expr);
                 let len_v = self.lower_expr(call_args[1].expr);
                 let len_64 = self.coerce_value(len_v, TypeId::U64);
                 if let Some((dp, dt)) = dest
-                    && matches!(self.tmeta(dt).kind, TypeKind::Slice { .. })
+                    && (dt == TypeId::STR || matches!(self.tmeta(dt).kind, TypeKind::Slice { .. }))
                 {
                     self.ir.push_inst(
                         self.cur_bb,
@@ -18947,6 +18957,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 } else {
                     self.emit_slice_header(ptr_v, len_64)
                 }
+            }
+            ResolvedCall::CpuRelax => {
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::CpuRelax);
+                ValueId::NONE
             }
             ResolvedCall::SetOverride { .. }
             | ResolvedCall::SetSpreadOverride { .. }

@@ -1,6 +1,8 @@
 # Native Windowing Core: Lock-Free Shared State, SPSC Rings, Drop Queue,
 # Public Input/Event Types, and OS-Agnostic Host/Watch Hooks (`--profile=native`).
 
+use str
+
 @repr(c)
 struct DamageRect:
     x: i32 = 0
@@ -139,66 +141,57 @@ static_assert(size_of(FrameInput) == 60)
 
 # Minimal OS-agnostic host/watch coordination hooks in `neort`.
 extern:
-    fn rt_host_set_ctx(ctx: Ptr[void])
-    fn rt_host_get_ctx() -> Ptr[void]
-    fn rt_host_register_title_fn(cb: Ptr[void])
-    fn rt_host_register_dispatch(sync_fn: Ptr[void], async_fn: Ptr[void], active: i32)
+    fn rt_host_set_ctx(ctx: Option[Ptr[void]])
+    fn rt_host_get_ctx() -> Option[Ptr[void]]
+    fn rt_host_register_title_fn(cb: Option[Ptr[void]])
+    fn rt_host_register_dispatch(sync_fn: Option[Ptr[void]], async_fn: Option[Ptr[void]], active: i32)
     fn rt_host_is_offthread_active() -> i32
     fn rt_host_claim_app_launched() -> i32
     fn rt_watch_is_reloading() -> i32
-    fn rt_watch_set_active_waker(waker_ptr: Ptr[void], wake_fn: Ptr[void], drop_fn: Ptr[void], is_gpu: i32)
-    fn rt_watch_take_parked(want_gpu: i32) -> Ptr[void]
+    fn rt_watch_set_active_waker(waker_ptr: Option[Ptr[void]], wake_fn: Option[Ptr[void]], drop_fn: Option[Ptr[void]], is_gpu: i32)
+    fn rt_watch_take_parked(want_gpu: i32) -> Option[Ptr[void]]
     fn rt_watch_park_window(handle: Ptr[void], drop_fn: Ptr[void], is_gpu: i32)
 
 @inline
 fn win_pack_xy(x: i32, y: i32) -> u64:
-    lo = (x as u32) as u64
-    hi = ((y as u32) as u64) << 32
-    return lo | hi
+    return ((x as u32) as u64) | (((y as u32) as u64) << 32)
 
 @inline
 fn win_unpack_xy(v: u64) -> (i32, i32):
-    x = (v as u32) as i32
-    y = ((v >> 32) as u32) as i32
-    return x, y
+    return (v as u32) as i32, ((v >> 32) as u32) as i32
 
 # ------------------------------------------------------------------------------
-# Lock-Free SPSC ScrollRing (128 slots, reserves slot 128 for gesture end)
+# Lock-Free SPSC Rings (Cache-Line-Separated Producer/Consumer Indices)
 # ------------------------------------------------------------------------------
 
 const WIN_SCROLL_RING_CAP: u64 = 128
 const WIN_SCROLL_RING_MASK: u64 = 127
 
+@repr(c)
 struct WinScrollRing:
     buf: [Volatile[ScrollEvent], 128]
     head: Atomic[u64]
+    _pad_head: [u8, 56]
     tail: Atomic[u64]
 
 fn win_scroll_ring_new() -> WinScrollRing:
     unsafe:
-        mut r = WinScrollRing(
+        return WinScrollRing(
             buf: uninit(),
             head: Atomic[u64](0),
+            _pad_head: uninit(),
             tail: Atomic[u64](0),
         )
-        mut i: u64 = 0
-        loop i < WIN_SCROLL_RING_CAP:
-            r.buf[i].store(ScrollEvent(..default))
-            i += 1
-        return r
 
 @inline
 fn win_scroll_ring_push_ptr(s: Ptr[WinSharedState], ev: ScrollEvent):
     unsafe:
         tail = s.scroll_events.tail.load(Ordering.Relaxed)
         head = s.scroll_events.head.load(Ordering.Acquire)
-        len = tail -% head
         is_ended = ev.phase == ScrollPhase.Ended || ev.phase == ScrollPhase.MomentumEnded
-        limit: u64 = select(is_ended, WIN_SCROLL_RING_CAP, WIN_SCROLL_RING_CAP - 1)
-        if len >= limit:
+        if (tail -% head) >= select(is_ended, WIN_SCROLL_RING_CAP, WIN_SCROLL_RING_CAP - 1):
             return
-        idx = tail & WIN_SCROLL_RING_MASK
-        s.scroll_events.buf[idx].store(ev)
+        s.scroll_events.buf[tail & WIN_SCROLL_RING_MASK].store(ev)
         s.scroll_events.tail.store(tail +% 1, Ordering.Release)
 
 @inline
@@ -206,36 +199,31 @@ fn win_scroll_ring_drain_ptr(s: Ptr[WinSharedState], mut out: Vec[ScrollEvent]):
     unsafe:
         mut head = s.scroll_events.head.load(Ordering.Relaxed)
         tail = s.scroll_events.tail.load(Ordering.Acquire)
+        if head == tail:
+            return
         loop head != tail:
-            ev = s.scroll_events.buf[head & WIN_SCROLL_RING_MASK].load()
-            out.push(ev)
+            out.push(s.scroll_events.buf[head & WIN_SCROLL_RING_MASK].load())
             head = head +% 1
         s.scroll_events.head.store(head, Ordering.Release)
-
-# ------------------------------------------------------------------------------
-# Lock-Free SPSC CharRing (64 Unicode codepoints)
-# ------------------------------------------------------------------------------
 
 const WIN_CHAR_RING_CAP: u64 = 64
 const WIN_CHAR_RING_MASK: u64 = 63
 
+@repr(c)
 struct WinCharRing:
     buf: [Volatile[u32], 64]
     head: Atomic[u64]
+    _pad_head: [u8, 56]
     tail: Atomic[u64]
 
 fn win_char_ring_new() -> WinCharRing:
     unsafe:
-        mut r = WinCharRing(
+        return WinCharRing(
             buf: uninit(),
             head: Atomic[u64](0),
+            _pad_head: uninit(),
             tail: Atomic[u64](0),
         )
-        mut i: u64 = 0
-        loop i < WIN_CHAR_RING_CAP:
-            r.buf[i].store(0)
-            i += 1
-        return r
 
 @inline
 fn win_char_ring_push_ptr(s: Ptr[WinSharedState], cp: u32):
@@ -252,6 +240,8 @@ fn win_char_ring_drain_ptr(s: Ptr[WinSharedState], mut out: Vec[u32]):
     unsafe:
         mut head = s.typed_chars.head.load(Ordering.Relaxed)
         tail = s.typed_chars.tail.load(Ordering.Acquire)
+        if head == tail:
+            return
         loop head != tail:
             out.push(s.typed_chars.buf[head & WIN_CHAR_RING_MASK].load())
             head = head +% 1
@@ -274,33 +264,32 @@ struct WinDropQueue:
     drop_pending: Atomic[bool]
     drop_xy: Atomic[u64]
     drop_mods: Atomic[u32]
-    bufs: mut Ptr[WinDropBuffers]
+    bufs: Option[mut Ptr[WinDropBuffers]]
 
 fn win_drop_queue_new() -> WinDropQueue:
-    mut bufs_ptr: mut Ptr[WinDropBuffers] = 0 as mut Ptr[WinDropBuffers]
     unsafe:
         bufs_ptr = heap_alloc(WinDropBuffers(
             hover_paths: Vec[String](),
             drop_paths: Vec[String](),
         ))
-    return WinDropQueue(
-        lock_flag: Atomic[bool](false),
-        hover_active: Atomic[bool](false),
-        hover_xy: Atomic[u64](win_pack_xy(-1, -1)),
-        hover_mods: Atomic[u32](0),
-        hover_dirty: Atomic[bool](false),
-        drop_pending: Atomic[bool](false),
-        drop_xy: Atomic[u64](win_pack_xy(-1, -1)),
-        drop_mods: Atomic[u32](0),
-        bufs: bufs_ptr,
-    )
+        return WinDropQueue(
+            lock_flag: Atomic[bool](false),
+            hover_active: Atomic[bool](false),
+            hover_xy: Atomic[u64](win_pack_xy(-1, -1)),
+            hover_mods: Atomic[u32](0),
+            hover_dirty: Atomic[bool](false),
+            drop_pending: Atomic[bool](false),
+            drop_xy: Atomic[u64](win_pack_xy(-1, -1)),
+            drop_mods: Atomic[u32](0),
+            bufs: Some(bufs_ptr),
+        )
 
 @inline
 fn win_drop_lock_ptr(s: Ptr[WinSharedState]):
     unsafe:
         loop s.drop.lock_flag.swap(true, Ordering.Acquire):
             loop s.drop.lock_flag.load(Ordering.Relaxed):
-                _ = 0
+                cpu_relax()
 
 @inline
 fn win_drop_unlock_ptr(s: Ptr[WinSharedState]):
@@ -336,19 +325,17 @@ struct WinSharedState:
     event_seq: Atomic[u32]
 
 fn win_shared_state_drop(mut s: WinSharedState):
-    if s.drop.bufs != (0 as mut Ptr[WinDropBuffers]):
+    if s.drop.bufs is Some(p):
         unsafe:
-            heap_free(s.drop.bufs)
-        s.drop.bufs = 0 as mut Ptr[WinDropBuffers]
+            heap_free(p)
+        s.drop.bufs = None
 
 fn win_shared_state_new(width: i32, height: i32, scale: i32) -> Shared[WinSharedState]:
     s = max(scale, 1)
-    sw = max(width * s, 1)
-    sh = max(height * s, 1)
     return Shared[WinSharedState](WinSharedState(
         open: Atomic[bool](true),
         needs_full_present: Atomic[bool](false),
-        scaled_wh: Atomic[u64](win_pack_xy(sw, sh)),
+        scaled_wh: Atomic[u64](win_pack_xy(max(width * s, 1), max(height * s, 1))),
         presented_wh: Atomic[u64](0),
         present_event: Atomic[u64](0),
         resize_waiting: Atomic[bool](false),
@@ -377,10 +364,11 @@ fn win_shared_bump_event_ptr(s: Ptr[WinSharedState]):
 
 @inline
 fn win_shared_set_key_ptr(s: Ptr[WinSharedState], vk: i32, down: bool):
-    if vk < 0 || vk >= 256:
+    u = vk as u32
+    if u >= 256:
         return
-    word = (vk >> 6) as u64
-    bit: u64 = (1 as u64) << ((vk & 63) as u64)
+    word = ((u >> 6) & 3) as u64
+    bit: u64 = (1 as u64) << ((u & 63) as u64)
     unsafe:
         if down:
             _ = s.key_down[word].fetch_or(bit, Ordering.Relaxed)
@@ -405,11 +393,10 @@ fn win_shared_set_mouse_pos_ptr(s: Ptr[WinSharedState], x: i32, y: i32):
 fn win_shared_set_mouse_button_ptr(s: Ptr[WinSharedState], button: u32, down: bool):
     if button >= 32:
         return
-    bit: u32 = (1 as u32) << button
+    bit: u32 = (1 as u32) << (button & 31)
     unsafe:
         if down:
-            prev = s.mouse_down.fetch_or(bit, Ordering.Relaxed)
-            if (prev & bit) == 0:
+            if (s.mouse_down.fetch_or(bit, Ordering.Relaxed) & bit) == 0:
                 _ = s.mouse_pressed.fetch_or(bit, Ordering.Relaxed)
         else:
             _ = s.mouse_down.fetch_and(~bit, Ordering.Relaxed)
@@ -429,12 +416,9 @@ fn win_shared_push_scroll_event_ptr(s: Ptr[WinSharedState], ev: ScrollEvent):
 
 @inline
 fn win_shared_set_size_ptr(s: Ptr[WinSharedState], scaled_w: i32, scaled_h: i32, scale: i32):
-    sc = max(scale, 1)
-    sw = max(scaled_w, 1)
-    sh = max(scaled_h, 1)
     unsafe:
-        s.scale.store(sc, Ordering.Relaxed)
-        s.scaled_wh.store(win_pack_xy(sw, sh), Ordering.Relaxed)
+        s.scale.store(max(scale, 1), Ordering.Relaxed)
+        s.scaled_wh.store(win_pack_xy(max(scaled_w, 1), max(scaled_h, 1)), Ordering.Relaxed)
     win_shared_bump_event_ptr(s)
 
 fn win_shared_set_drop_hover_ptr(s: Ptr[WinSharedState], x: i32, y: i32, mods: u32, own paths: Vec[String]):
@@ -442,12 +426,12 @@ fn win_shared_set_drop_hover_ptr(s: Ptr[WinSharedState], x: i32, y: i32, mods: u
         s.drop.hover_xy.store(win_pack_xy(x, y), Ordering.Relaxed)
         s.drop.hover_mods.store(mods, Ordering.Relaxed)
         win_drop_lock_ptr(s)
-        mut bufs = s.drop.bufs
-        if bufs != (0 as mut Ptr[WinDropBuffers]):
-            bufs.hover_paths = paths
+        defer win_drop_unlock_ptr(s)
+        if s.drop.bufs is Some(bufs):
+            mut bp = bufs
+            bp.hover_paths = paths
         s.drop.hover_active.store(true, Ordering.Release)
         s.drop.hover_dirty.store(true, Ordering.Release)
-        win_drop_unlock_ptr(s)
     win_shared_set_mouse_pos_ptr(s, x, y)
 
 @inline
@@ -460,94 +444,62 @@ fn win_shared_update_drop_hover_ptr(s: Ptr[WinSharedState], x: i32, y: i32, mods
 fn win_shared_clear_drop_hover_ptr(s: Ptr[WinSharedState]):
     unsafe:
         win_drop_lock_ptr(s)
+        defer win_drop_unlock_ptr(s)
         s.drop.hover_active.store(false, Ordering.Release)
         s.drop.hover_mods.store(0, Ordering.Relaxed)
-        mut bufs = s.drop.bufs
-        if bufs != (0 as mut Ptr[WinDropBuffers]):
-            bufs.hover_paths.clear()
+        if s.drop.bufs is Some(bufs):
+            mut bp = bufs
+            bp.hover_paths.clear()
         s.drop.hover_dirty.store(true, Ordering.Release)
-        win_drop_unlock_ptr(s)
     win_shared_bump_event_ptr(s)
 
 fn win_shared_push_drop_ptr(s: Ptr[WinSharedState], x: i32, y: i32, mods: u32, own paths: Vec[String]):
     unsafe:
         win_drop_lock_ptr(s)
+        defer win_drop_unlock_ptr(s)
         s.drop.hover_active.store(false, Ordering.Release)
         s.drop.hover_mods.store(0, Ordering.Relaxed)
-        mut bufs = s.drop.bufs
-        if bufs != (0 as mut Ptr[WinDropBuffers]):
-            bufs.hover_paths.clear()
-            bufs.drop_paths = paths
+        if s.drop.bufs is Some(bufs):
+            mut bp = bufs
+            bp.hover_paths.clear()
+            bp.drop_paths = paths
         s.drop.hover_dirty.store(true, Ordering.Release)
         s.drop.drop_xy.store(win_pack_xy(x, y), Ordering.Relaxed)
         s.drop.drop_mods.store(mods, Ordering.Relaxed)
         s.drop.drop_pending.store(true, Ordering.Release)
-        win_drop_unlock_ptr(s)
     win_shared_set_mouse_pos_ptr(s, x, y)
 
 # ------------------------------------------------------------------------------
-# Pure-Neolang CStr (UTF-8) and UTF-16 Inbound String Decoders (M6)
+# Pure-Neolang CStr (UTF-8) and UTF-16 Inbound String Decoders
 # ------------------------------------------------------------------------------
 
+@inline
+fn win_cstr_len(p: Ptr[u8]) -> u64:
+    mut n: u64 = 0
+    unsafe:
+        loop p[n] != 0:
+            n +=% 1
+    return n
+
+@inline
+fn win_wstr_len(p: Ptr[u16]) -> u64:
+    mut n: u64 = 0
+    unsafe:
+        loop p[n] != 0:
+            n +=% 1
+    return n
+
 fn win_cstr_to_string(c: CStr) -> String:
-    mut len: u64 = 0
     unsafe:
         p = c as Ptr[u8]
-        loop p[len] != 0:
-            len += 1
-        mut out = String.with_capacity(len)
-        mut i: u64 = 0
-        loop i < len:
-            out.push(p[i])
-            i += 1
-        return out
+        return String.from(str_from_raw_parts(p, win_cstr_len(p)))
 
 fn win_push_utf8_cstr_chars(s: Ptr[WinSharedState], c: CStr):
     unsafe:
         p = c as Ptr[u8]
-        mut i: u64 = 0
-        loop p[i] != 0:
-            b0 = p[i] as u32
-            mut cp: u32 = 0
-            if b0 < 0x80:
-                cp = b0
-                i += 1
-            else if (b0 & 0xE0) == 0xC0 && p[i + 1] != 0:
-                b1 = p[i + 1] as u32
-                cp = ((b0 & 0x1F) << 6) | (b1 & 0x3F)
-                i += 2
-            else if (b0 & 0xF0) == 0xE0 && p[i + 1] != 0 && p[i + 2] != 0:
-                b1 = p[i + 1] as u32
-                b2 = p[i + 2] as u32
-                cp = ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F)
-                i += 3
-            else if (b0 & 0xF8) == 0xF0 && p[i + 1] != 0 && p[i + 2] != 0 && p[i + 3] != 0:
-                b1 = p[i + 1] as u32
-                b2 = p[i + 2] as u32
-                b3 = p[i + 3] as u32
-                cp = ((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6) | (b3 & 0x3F)
-                i += 4
-            else:
-                i += 1
-                continue
+        loop cp in str_from_raw_parts(p, win_cstr_len(p)).chars():
             if cp >= 0x20 && cp != 0x7F && !(cp >= 0xF700 && cp <= 0xF8FF):
                 win_shared_push_char_ptr(s, cp)
-
-fn win_push_utf8_cp(mut out: String, cp: u32):
-    if cp < 0x80:
-        out.push(cp as u8)
-    else if cp < 0x800:
-        out.push((0xC0 | (cp >> 6)) as u8)
-        out.push((0x80 | (cp & 0x3F)) as u8)
-    else if cp < 0x10000:
-        out.push((0xE0 | (cp >> 12)) as u8)
-        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
-        out.push((0x80 | (cp & 0x3F)) as u8)
-    else:
-        out.push((0xF0 | (cp >> 18)) as u8)
-        out.push((0x80 | ((cp >> 12) & 0x3F)) as u8)
-        out.push((0x80 | ((cp >> 6) & 0x3F)) as u8)
-        out.push((0x80 | (cp & 0x3F)) as u8)
 
 fn win_utf16_to_string(p: Ptr[u16], len: u64) -> String:
     mut out = String.with_capacity(len)
@@ -555,30 +507,28 @@ fn win_utf16_to_string(p: Ptr[u16], len: u64) -> String:
     unsafe:
         loop i < len:
             u = p[i] as u32
-            i += 1
+            i +=% 1
             if u >= 0xD800 && u <= 0xDBFF:
                 if i < len:
                     lo = p[i] as u32
                     if lo >= 0xDC00 && lo <= 0xDFFF:
-                        i += 1
-                        cp = 0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00))
-                        win_push_utf8_cp(out, cp)
+                        i +=% 1
+                        out.push_char(0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00)))
                         continue
-                win_push_utf8_cp(out, 0xFFFD)
+                out.push_char(0xFFFD)
             else if u >= 0xDC00 && u <= 0xDFFF:
-                win_push_utf8_cp(out, 0xFFFD)
+                out.push_char(0xFFFD)
             else:
-                win_push_utf8_cp(out, u)
+                out.push_char(u)
     return out
 
 # ------------------------------------------------------------------------------
 # Damage Rect Merging Helper (shared by IOSurface swapchain)
 # ------------------------------------------------------------------------------
 
-fn win_record_dirty_rect(mut list: Vec[DamageRect], full: mut Ptr[bool], r: DamageRect, fb_w: i32, fb_h: i32):
-    unsafe:
-        if full.read():
-            return
+fn win_record_dirty_rect(mut list: Vec[DamageRect], mut full: bool, r: DamageRect, fb_w: i32, fb_h: i32):
+    if full:
+        return
     x0 = max(r.x, 0)
     y0 = max(r.y, 0)
     x1 = clamp(r.x + r.w, 0, fb_w)
@@ -587,12 +537,10 @@ fn win_record_dirty_rect(mut list: Vec[DamageRect], full: mut Ptr[bool], r: Dama
         return
     clamped = DamageRect(x: x0, y: y0, w: x1 - x0, h: y1 - y0)
     if clamped.w == fb_w && clamped.h == fb_h:
-        unsafe:
-            full.write(true)
+        full = true
         list.clear()
         return
-    mut i: u64 = 0
-    loop i < list.len():
+    loop i in 0..list.len():
         ex = list[i]
         ex1 = ex.x + ex.w
         ey1 = ex.y + ex.h
@@ -601,10 +549,8 @@ fn win_record_dirty_rect(mut list: Vec[DamageRect], full: mut Ptr[bool], r: Dama
         if ex.x >= x0 && ex.y >= y0 && ex1 <= x1 && ey1 <= y1:
             list[i] = clamped
             return
-        i += 1
     if list.len() >= 32:
-        unsafe:
-            full.write(true)
+        full = true
         list.clear()
     else:
         list.push(clamped)

@@ -363,6 +363,8 @@ pub enum Op {
     },
     /// Store fence for non-temporal streaming stores (`sfence` on x86-64, no-op on AArch64).
     StoreFence,
+    /// Spin-loop CPU relax hint (`yield` on AArch64, `pause` on x86-64).
+    CpuRelax,
     /// Inline atomic memory fence (`dmb ishld`/`dmb ish` on AArch64, `mfence` for SeqCst on x86-64).
     AtomicFence(u8),
     /// Inline atomic load (`ldrb`/`ldr`/`ldarb`/`ldar` on AArch64, `mov` on x86-64). Width from `inst.ty`.
@@ -828,6 +830,7 @@ impl IrFunc {
             | Op::FnAddr(_)
             | Op::CallRet(_)
             | Op::StoreFence
+            | Op::CpuRelax
             | Op::AtomicFence(_)
             | Op::Trap => {}
             Op::Copy(a)
@@ -1047,6 +1050,7 @@ impl Op {
             | Op::FnAddr(_)
             | Op::CallRet(_)
             | Op::StoreFence
+            | Op::CpuRelax
             | Op::AtomicFence(_)
             | Op::Trap => {}
             Op::Copy(a)
@@ -2433,7 +2437,7 @@ fn interp_call(
                         }
                         0
                     }
-                    Op::StoreFence | Op::AtomicFence(_) => 0,
+                    Op::StoreFence | Op::CpuRelax | Op::AtomicFence(_) => 0,
                     Op::Arm64UmlalLoU8 { acc, a, b } | Op::Arm64UmlalHiU8 { acc, a, b } => {
                         let is_hi = matches!(inst.op, Op::Arm64UmlalHiU8 { .. });
                         let acc_v = vecs[acc.0 as usize];

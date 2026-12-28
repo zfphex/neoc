@@ -2402,6 +2402,8 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         let r = if func.val_ty(a).is_64() { x.trailing_zeros() } else { (x as u32).trailing_zeros() };
                         Some(Op::ConstInt(r as i64))
                     } else {
+                        scratch.const_kind[d] = CK_URANGE_MAX;
+                        scratch.const_vals[d] = if func.val_ty(a).is_64() { 64 } else { 32 };
                         None
                     }
                 }
@@ -2411,6 +2413,8 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         let r = if func.val_ty(a).is_64() { x.leading_zeros() } else { (x as u32).leading_zeros() };
                         Some(Op::ConstInt(r as i64))
                     } else {
+                        scratch.const_kind[d] = CK_URANGE_MAX;
+                        scratch.const_vals[d] = if func.val_ty(a).is_64() { 64 } else { 32 };
                         None
                     }
                 }
@@ -2420,21 +2424,31 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                         let r = if func.val_ty(a).is_64() { x.count_ones() } else { (x as u32).count_ones() };
                         Some(Op::ConstInt(r as i64))
                     } else {
+                        scratch.const_kind[d] = CK_URANGE_MAX;
+                        scratch.const_vals[d] = if func.val_ty(a).is_64() { 64 } else { 32 };
                         None
                     }
                 }
                 Op::SExt(a) => {
+                    let src_ty = func.val_ty(a);
                     if scratch.const_kind[a.0 as usize] == CK_INT {
                         let x = scratch.const_vals[a.0 as usize] as i64;
-                        let r = match func.val_ty(a) {
+                        let r = match src_ty {
                             IrType::I8 => (x as i8) as i64,
                             IrType::I16 => (x as i16) as i64,
                             IrType::I32 => (x as i32) as i64,
                             _ => x,
                         };
                         Some(Op::ConstInt(r))
+                    } else if let Some((smin, smax)) =
+                        val_signed_range(a, src_ty, &scratch.const_kind, &scratch.const_vals)
+                        && smin >= 0
+                    {
+                        scratch.const_kind[d] = CK_URANGE_MAX;
+                        scratch.const_vals[d] = smax as u64;
+                        None
                     } else {
-                        scratch.const_kind[d] = match func.val_ty(a) {
+                        scratch.const_kind[d] = match src_ty {
                             IrType::I8 => CK_SEXT_I8,
                             IrType::I16 => CK_SEXT_I16,
                             IrType::I32 => CK_SEXT_I32,
@@ -2444,17 +2458,24 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                     }
                 }
                 Op::ZExt(a) => {
+                    let src_ty = func.val_ty(a);
                     if scratch.const_kind[a.0 as usize] == CK_INT {
                         let x = scratch.const_vals[a.0 as usize];
-                        let r = match func.val_ty(a) {
+                        let r = match src_ty {
                             IrType::I8 => (x as u8) as i64,
                             IrType::I16 => (x as u16) as i64,
                             IrType::I32 => (x as u32) as i64,
                             _ => x as i64,
                         };
                         Some(Op::ConstInt(r))
+                    } else if let Some((_, umax)) =
+                        val_unsigned_range(a, src_ty, &scratch.const_kind, &scratch.const_vals)
+                    {
+                        scratch.const_kind[d] = CK_URANGE_MAX;
+                        scratch.const_vals[d] = umax as u64;
+                        None
                     } else {
-                        scratch.const_kind[d] = match func.val_ty(a) {
+                        scratch.const_kind[d] = match src_ty {
                             IrType::I8 => CK_ZEXT_I8,
                             IrType::I16 => CK_ZEXT_I16,
                             IrType::I32 => CK_ZEXT_I32,
@@ -2502,6 +2523,23 @@ fn pass_const_fold_impl<const DO_CSE: bool>(func: &mut IrFunc, scratch: &mut Opt
                             ICmpCond::Uge => ux >= uy,
                         };
                         Some(Op::ConstInt(r as i64))
+                    } else if scratch.const_kind[b.0 as usize] == CK_INT
+                        && let Some((_, amax)) =
+                            val_unsigned_range(a, func.val_ty(a), &scratch.const_kind, &scratch.const_vals)
+                    {
+                        let bv = match func.val_ty(a) {
+                            IrType::I8 => (scratch.const_vals[b.0 as usize] as u8) as u128,
+                            IrType::I16 => (scratch.const_vals[b.0 as usize] as u16) as u128,
+                            IrType::I32 => (scratch.const_vals[b.0 as usize] as u32) as u128,
+                            _ => scratch.const_vals[b.0 as usize] as u128,
+                        };
+                        match cond {
+                            ICmpCond::Uge if amax < bv => Some(Op::ConstInt(0)),
+                            ICmpCond::Ult if amax < bv => Some(Op::ConstInt(1)),
+                            ICmpCond::Ugt if amax <= bv => Some(Op::ConstInt(0)),
+                            ICmpCond::Ule if amax <= bv => Some(Op::ConstInt(1)),
+                            _ => None,
+                        }
                     } else {
                         None
                     }
@@ -3445,6 +3483,7 @@ fn pass_dce(func: &mut IrFunc, scratch: &mut OptScratch, prune_unreachable: bool
                     | Op::VStore { .. }
                     | Op::VStreamStore { .. }
                     | Op::StoreFence
+                    | Op::CpuRelax
                     | Op::VTruncStore { .. }
                     | Op::Arm64Ld4U8 { .. }
                     | Op::Arm64St4U8 { .. }

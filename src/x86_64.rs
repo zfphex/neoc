@@ -3322,6 +3322,12 @@ fn emit_x64_inst(
             e.buf.emit_u8(0xF8);
             asm!(e, "sfence");
         }
+        Op::CpuRelax => {
+            let e = X64Enc::new(buf);
+            e.buf.emit_u8(0xF3);
+            e.buf.emit_u8(0x90);
+            asm!(e, "pause");
+        }
         Op::AtomicFence(ord) => {
             if ord >= 4 {
                 let e = X64Enc::new(buf);

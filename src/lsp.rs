@@ -1797,6 +1797,12 @@ fn hover_from_resolved_call(
         ResolvedCall::SliceFromRawParts { is_mut } => {
             builtin_hover(if is_mut { "slice_from_raw_parts_mut" } else { "slice_from_raw_parts" })
         }
+        ResolvedCall::StrFromRawParts => {
+            Some(fmt_builtin_md("fn str_from_raw_parts(ptr: Ptr[u8], len: u64) -> str", "Forms a borrowed `str` from a raw UTF-8 pointer and byte length (`unsafe`)."))
+        }
+        ResolvedCall::CpuRelax => {
+            Some(fmt_builtin_md("fn cpu_relax()", "Emits a spin-loop CPU relax hint (`yield` on AArch64, `pause` on x86-64)."))
+        }
         ResolvedCall::EnumInit { enum_ty, variant_idx } => {
             let meta = index.type_meta(enum_ty);
             if let TypeKind::Enum(em) = &meta.kind {
