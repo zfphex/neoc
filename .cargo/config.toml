@@ -1,4 +1,13 @@
 # Increase Windows MSVC main thread stack size to 16MB for recursive debug compiler frames
 # and link the MSVC CRT statically so standalone executables do not require vcruntime140.dll.
 [target.x86_64-pc-windows-msvc]
-rustflags = ["-C", "link-arg=/STACK:16777216", "-C", "target-feature=+crt-static"]
+rustflags = [
+    "-C", "link-arg=/STACK:16777216",
+    "-C", "target-feature=+crt-static",
+    "-C", "link-arg=/DELAYLOAD:ole32.dll",
+    "-C", "link-arg=/DELAYLOAD:AVRT.dll",
+    "-C", "link-arg=/DELAYLOAD:MFReadWrite.dll",
+    "-C", "link-arg=/DELAYLOAD:MFPlat.DLL",
+    "-C", "link-arg=delayimp.lib",
+    "-C", "link-arg=/IGNORE:4199",
+]

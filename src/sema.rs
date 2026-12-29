@@ -9347,10 +9347,10 @@ pub struct TypedBody {
     pub expr_nonzero: Vec<bool>,
     /// Compact per-expr statically proven in-bounds index flags (lazily populated; empty when unused).
     pub expr_in_bounds: Vec<bool>,
-    pub expr_consts: Vec<Option<ConstVal>>,
-    pub pat_consts: Vec<Option<ConstVal>>,
+    pub expr_consts: rustc_hash::FxHashMap<u32, ConstVal>,
+    pub pat_consts: rustc_hash::FxHashMap<u32, ConstVal>,
     /// Top-level function reference in expression position (`types.fnptr.repr`).
-    pub expr_fn_refs: Vec<Option<FnId>>,
+    pub expr_fn_refs: rustc_hash::FxHashMap<u32, FnId>,
     pub call_targets: Vec<ResolvedCall>,
     pub field_targets: Vec<ResolvedField>,
     pub stmt_locals: Vec<Option<LocalId>>,
@@ -9745,9 +9745,6 @@ pub fn check_body_with_scratch<I: SymInterner>(
     scratch.clear();
     out.expr_types.resize(ast.exprs.len(), TypeId::ERROR);
     out.expr_locals.resize(ast.exprs.len(), None);
-    out.expr_consts.resize(ast.exprs.len(), None);
-    out.pat_consts.resize(ast.pats.len(), None);
-    out.expr_fn_refs.resize(ast.exprs.len(), None);
     out.call_targets.resize(ast.exprs.len(), ResolvedCall::None);
     out.field_targets
         .resize(ast.exprs.len(), ResolvedField::None);
@@ -12895,7 +12892,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ty: self.out.expr_types[i],
                     local: self.out.expr_locals[i],
                     is_move: self.out.expr_moves.get(i).copied().unwrap_or(false),
-                    const_val: self.out.expr_consts[i],
+                    const_val: self.out.expr_consts.get(&eid.0).copied(),
                     call: self.out.call_targets[i],
                     field: self.out.field_targets[i],
                 };
@@ -15213,7 +15210,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
     /// Computes `(origin_param_mask, deepest_borrowed_scope_depth)` in a single AST pass.
     fn infer_slice_provenance(&self, eid: ExprId) -> (Option<u64>, u32) {
-        if self.out.expr_consts[eid.0 as usize].is_some() {
+        if !self.out.expr_consts.is_empty() && self.out.expr_consts.contains_key(&eid.0) {
             return (Some(0), 0);
         }
         match self.ast.expr(eid).kind {
@@ -15493,18 +15490,26 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
-    fn check_expr(&mut self, eid: ExprId, expected: Option<TypeId>) -> TypeId {
+    #[cold]
+    #[inline(never)]
+    fn reset_fields_of_expr(&mut self, eid: ExprId) {
         if let Some(top) = self.fields_of_stack.last_mut() {
             top.touched_exprs.push(eid);
             let idx = eid.0 as usize;
             self.out.expr_locals[idx] = None;
-            self.out.expr_consts[idx] = None;
-            self.out.expr_fn_refs[idx] = None;
+            self.out.expr_consts.remove(&eid.0);
+            self.out.expr_fn_refs.remove(&eid.0);
             self.out.call_targets[idx] = ResolvedCall::None;
             self.out.field_targets[idx] = ResolvedField::None;
             if let Some(m) = self.out.expr_moves.get_mut(idx) {
                 *m = false;
             }
+        }
+    }
+
+    fn check_expr(&mut self, eid: ExprId, expected: Option<TypeId>) -> TypeId {
+        if !self.fields_of_stack.is_empty() {
+            self.reset_fields_of_expr(eid);
         }
         let expr = self.ast.expr(eid);
         let span = expr.span;
@@ -15590,7 +15595,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ResolvedField::EnumUnitVariant { enum_ty: ty, tag: 0 };
                     ty
                 } else if let Some((cty, cval)) = self.index.resolve_const_in_file(cur_file, *sym) {
-                    self.out.expr_consts[eid.0 as usize] = Some(cval);
+                    self.out.expr_consts.insert(eid.0, cval);
                     cty
                 } else if let Some(es_id) = self.index.resolve_extern_static_in_file(cur_file, *sym) {
                     self.require_native(span, "extern static", true);
@@ -15613,7 +15618,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else if self.index.resolve_import(cur_file, *sym).is_some() {
                     TypeId::VOID
                 } else if let Some(fid) = self.index.resolve_fn_in_file_for_os(cur_file, *sym, self.scope_os_mask) {
-                    self.out.expr_fn_refs[eid.0 as usize] = Some(fid);
+                    self.out.expr_fn_refs.insert(eid.0, fid);
                     self.out.used_fns.push(fid);
                     self.fn_ptr_type_for_fn(fid, span)
                 } else {
@@ -17882,21 +17887,21 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if let Some((cty, cval)) =
                 self.index.resolve_qualified_const(cur_file, bsym, field_sym)
             {
-                self.out.expr_consts[eid.0 as usize] = Some(cval);
+                self.out.expr_consts.insert(eid.0, cval);
                 return cty;
             }
             if let Some(tid) = self.index.resolve_qualified_type(cur_file, bsym, field_sym) {
                 return tid;
             }
             if let Some(fid) = self.index.resolve_qualified_fn(cur_file, bsym, field_sym) {
-                self.out.expr_fn_refs[eid.0 as usize] = Some(fid);
+                self.out.expr_fn_refs.insert(eid.0, fid);
                 self.out.used_fns.push(fid);
                 return self.fn_ptr_type_for_fn(fid, span);
             }
             // Check `EnumName.Variant`, `FlagsName.Bit`, or `Type.method` function pointer
             if let Some(tid) = self.index.resolve_type_in_file_for_os(cur_file, bsym, self.scope_os_mask) {
                 if let Some(&fid) = self.index.method_by_key.get(&(tid, field_sym)) {
-                    self.out.expr_fn_refs[eid.0 as usize] = Some(fid);
+                    self.out.expr_fn_refs.insert(eid.0, fid);
                     self.out.used_fns.push(fid);
                     return self.fn_ptr_type_for_fn(fid, span);
                 }
@@ -21355,7 +21360,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         format!("`.slide(next, k)` requires matching `@simd` types, expected `{r_s}`, found `{a_s}`"),
                                     );
                                 }
-                                let k_cv = self.out.expr_consts[arg_list[1].expr.0 as usize]
+                                let k_cv = self.out.expr_consts.get(&arg_list[1].expr.0).copied()
                                     .or_else(|| match self.ast.expr(arg_list[1].expr).kind {
                                         ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
                                         _ => None,
@@ -21386,7 +21391,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     );
                                 } else {
                                     for a in arg_list {
-                                        let cv = self.out.expr_consts[a.expr.0 as usize]
+                                        let cv = self.out.expr_consts.get(&a.expr.0).copied()
                                             .or_else(|| match self.ast.expr(a.expr).kind {
                                                 ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
                                                 _ => None,
@@ -22891,7 +22896,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let meth_e = arg_list[1].expr;
                     let obj_ty = self.check_expr(obj_e, None);
                     let mty = self.check_expr(meth_e, None);
-                    let Some(fid) = self.out.expr_fn_refs[meth_e.0 as usize] else {
+                    let Some(&fid) = self.out.expr_fn_refs.get(&meth_e.0) else {
                         self.diags.error(
                             arg_list[1].span,
                             "ffi.objc.send",
@@ -22933,7 +22938,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.require_native(span, "`objc_super`", true);
                     let meth_e = arg_list[0].expr;
                     self.check_expr(meth_e, None);
-                    let Some(fid) = self.out.expr_fn_refs[meth_e.0 as usize] else {
+                    let Some(&fid) = self.out.expr_fn_refs.get(&meth_e.0) else {
                         self.diags.error(
                             arg_list[0].span,
                             "ffi.objc.subclass",
@@ -23075,7 +23080,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         format!("`try_fault` target function must return `void` (write results into `mut ctx`), found `{ret_s}`"),
                                     );
                                 }
-                                if let Some(fid) = self.out.expr_fn_refs[fn_e.0 as usize] {
+                                if let Some(&fid) = self.out.expr_fn_refs.get(&fn_e.0) {
                                     let sig = &self.index.fns[fid.0 as usize];
                                     if (sig.forbids & crate::config::CAP_NO_LOCK) == 0 {
                                         self.diags.error(
@@ -25192,7 +25197,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             format!("constant pattern has type `{got}`, expected `{exp}`"),
                         );
                     }
-                    self.out.pat_consts[pid.0 as usize] = Some(cval);
+                    self.out.pat_consts.insert(pid.0, cval);
                     return;
                 }
                 if !self.tmeta(scrutinee_ty).is_copy {
@@ -25245,7 +25250,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             format!("constant pattern has type `{got}`, expected `{exp}`"),
                         );
                     }
-                    self.out.pat_consts[pid.0 as usize] = Some(cval);
+                    self.out.pat_consts.insert(pid.0, cval);
                 }
             }
             PatKind::Tuple(sub_range) => {
@@ -25362,7 +25367,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         match &self.ast.pat(pid).kind {
             PatKind::Wildcard => true,
             PatKind::Ident(s) => {
-                self.interner.resolve_sym(*s) != "None" && self.out.pat_consts[pid.0 as usize].is_none()
+                self.interner.resolve_sym(*s) != "None" && !self.out.pat_consts.contains_key(&pid.0)
             }
             PatKind::Tuple(sub_range) => self.ast.pat_ids[sub_range.as_usize()]
                 .iter()
@@ -25396,7 +25401,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             PatKind::Ident(sym) => {
                 if self.interner.resolve_sym(*sym) == "None" {
                     push_sym(*sym);
-                } else if let Some(cv) = self.out.pat_consts[pid.0 as usize] {
+                } else if let Some(&cv) = self.out.pat_consts.get(&pid.0) {
                     if let ConstVal::Bool(b) = cv {
                         bools[b as usize] = true;
                     }
@@ -25406,7 +25411,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             PatKind::Bool(b) => bools[*b as usize] = true,
             PatKind::Qualified(_, v) => {
-                if let Some(cv) = self.out.pat_consts[pid.0 as usize] {
+                if let Some(&cv) = self.out.pat_consts.get(&pid.0) {
                     if let ConstVal::Bool(b) = cv {
                         bools[b as usize] = true;
                     }

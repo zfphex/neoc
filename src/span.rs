@@ -279,7 +279,7 @@ impl Interner {
             let (start, len, eh) = self.entries[(cell - 1) as usize];
             if eh == hash
                 && (len as usize) == sb.len()
-                && &buf_b[start as usize..(start + len) as usize] == sb
+                && eq_bytes_inline(&buf_b[start as usize..(start + len) as usize], sb)
             {
                 return Some(SymId(cell - 1));
             }
@@ -337,6 +337,36 @@ impl Interner {
             remap.push(self.intern_with_hash(s, hash));
         }
         remap
+    }
+}
+
+#[inline(always)]
+fn eq_bytes_inline(a: &[u8], b: &[u8]) -> bool {
+    let n = a.len();
+    if n != b.len() {
+        return false;
+    }
+    if n >= 8 {
+        if a[..8] != b[..8] || a[n - 8..] != b[n - 8..] {
+            return false;
+        }
+        let mut i = 8;
+        while i + 8 < n {
+            if a[i..i + 8] != b[i..i + 8] {
+                return false;
+            }
+            i += 8;
+        }
+        return true;
+    }
+    if n >= 4 {
+        return a[..4] == b[..4] && a[n - 4..] == b[n - 4..];
+    }
+    match n {
+        0 => true,
+        1 => a[0] == b[0],
+        2 => a[0] == b[0] && a[1] == b[1],
+        _ => a[0] == b[0] && a[1] == b[1] && a[2] == b[2],
     }
 }
 
@@ -427,7 +457,7 @@ impl<'a> LocalInterner<'a> {
             let (cs, cl, ctag) = cache[slot];
             if ctag != 0 && (cl as usize) == slen {
                 let cbytes = &self.base_cache_buf.as_bytes()[cs as usize..(cs as usize) + slen];
-                if cbytes == sb {
+                if eq_bytes_inline(cbytes, sb) {
                     return if ctag == u32::MAX {
                         None
                     } else {
@@ -497,8 +527,11 @@ impl<'a> LocalInterner<'a> {
                 if cell == 0 {
                     break;
                 }
-                let (start, len, id, _) = self.entries[(cell - 1) as usize];
-                if len == slen && &buf_b[start as usize..(start + len) as usize] == sb {
+                let (start, len, id, eh) = self.entries[(cell - 1) as usize];
+                if eh == h32
+                    && len == slen
+                    && eq_bytes_inline(&buf_b[start as usize..(start + len) as usize], sb)
+                {
                     return id;
                 }
                 slot = (slot + 1) & 63;
@@ -524,7 +557,9 @@ impl<'a> LocalInterner<'a> {
                     break;
                 }
                 let (start, len, id, eh) = self.entries[(cell - 1) as usize];
-                if eh == h32 && len == slen && &buf_b[start as usize..(start + len) as usize] == sb
+                if eh == h32
+                    && len == slen
+                    && eq_bytes_inline(&buf_b[start as usize..(start + len) as usize], sb)
                 {
                     return id;
                 }

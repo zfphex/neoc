@@ -345,15 +345,21 @@ impl Tokens {
                 kind,
             });
         } else {
-            let idx = self.items.len() as u32;
-            self.long_ends.push((idx, end));
-            self.items.push(Tok {
-                start,
-                len_lo: 0xFFFF,
-                len_hi: 0xFF,
-                kind,
-            });
+            self.push_long(kind, start, end);
         }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn push_long(&mut self, kind: TokKind, start: u32, end: u32) {
+        let idx = self.items.len() as u32;
+        self.long_ends.push((idx, end));
+        self.items.push(Tok {
+            start,
+            len_lo: 0xFFFF,
+            len_hi: 0xFF,
+            kind,
+        });
     }
 
     #[inline]
@@ -443,8 +449,9 @@ pub fn lex_slice(
     diags: &mut DiagBag,
 ) {
     out.clear();
-    let bytes = full_src.as_bytes();
-    let end = (byte_end as usize).min(bytes.len());
+    let full_bytes = full_src.as_bytes();
+    let end = (byte_end as usize).min(full_bytes.len());
+    let bytes = &full_bytes[..end];
     let mut i = byte_start as usize;
     let est_toks = (end.saturating_sub(i)) / 4 + 8;
     if out.items.capacity() < est_toks {
@@ -581,7 +588,7 @@ pub fn lex_slice(
             }
             b'a'..=b'z' | b'A'..=b'Z' | b'_' => {
                 // Rust-style raw string literal: `r"..."`, `r#"..."#`, `r##"..."##`, ...
-                if b == b'r' {
+                if b == b'r' && i + 1 < end && matches!(bytes[i + 1], b'"' | b'#') {
                     let mut p = i + 1;
                     while p < end && bytes[p] == b'#' {
                         p += 1;
@@ -1005,14 +1012,18 @@ pub fn lex_slice(
 
 #[inline]
 fn classify_ident(w: &[u8]) -> TokKind {
+    let b0 = w[0];
+    if w.len() == 1 {
+        return if b0 == b'_' {
+            TokKind::Underscore
+        } else {
+            TokKind::Ident
+        };
+    }
+    if !(b'a'..=b'w').contains(&b0) {
+        return TokKind::Ident;
+    }
     match w.len() {
-        1 => {
-            if w[0] == b'_' {
-                TokKind::Underscore
-            } else {
-                TokKind::Ident
-            }
-        }
         2 => match w {
             b"fn" => TokKind::KwFn,
             b"if" => TokKind::KwIf,

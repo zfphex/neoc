@@ -2351,7 +2351,7 @@ pub fn verify_asm_body<I: SymInterner>(
 
 impl<'a, I: SymInterner> AsmVerifier<'a, I> {
     fn const_int(&self, eid: ExprId) -> Option<i64> {
-        if let Some(ConstVal::Int(n)) = self.typed.expr_consts.get(eid.0 as usize).copied().flatten() {
+        if let Some(ConstVal::Int(n)) = self.typed.expr_consts.get(&eid.0).copied() {
             return Some(n);
         }
         match self.ast.expr(eid).kind {

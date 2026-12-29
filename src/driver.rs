@@ -454,29 +454,34 @@ fn run_inline_and_codegen(
             for w in 1..workers {
                 let mut scratch = scratches.pop().unwrap();
                 let chunk = chunks_in.pop().unwrap();
-                handles.push(s.spawn(move || {
-                    let mut local_interner = LocalInterner::new(&index.interner);
-                    let res = run_codegen_worker(
-                        w,
-                        workers,
-                        num_fns,
-                        inline_ro_len,
-                        opts,
-                        keep_ir,
-                        collect_stats,
-                        index,
-                        file_srcs,
-                        inline_irs_ref,
-                        inline_nf_ref,
-                        fn_order_ref,
-                        next_ref,
-                        used_fns,
-                        &mut scratch,
-                        &mut local_interner,
-                        chunk,
-                    );
-                    (res, scratch)
-                }));
+                handles.push(
+                    std::thread::Builder::new()
+                        .stack_size(4 * 1024 * 1024)
+                        .spawn_scoped(s, move || {
+                            let mut local_interner = LocalInterner::new(&index.interner);
+                            let res = run_codegen_worker(
+                                w,
+                                workers,
+                                num_fns,
+                                inline_ro_len,
+                                opts,
+                                keep_ir,
+                                collect_stats,
+                                index,
+                                file_srcs,
+                                inline_irs_ref,
+                                inline_nf_ref,
+                                fn_order_ref,
+                                next_ref,
+                                used_fns,
+                                &mut scratch,
+                                &mut local_interner,
+                                chunk,
+                            );
+                            (res, scratch)
+                        })
+                        .unwrap(),
+                );
             }
             let first = run_codegen_worker(
                 0,
@@ -775,7 +780,25 @@ pub struct WorkerScratch {
 
 impl WorkerScratch {
     pub fn new() -> Self {
-        Self::default()
+        let mut s = Self::default();
+        s.tokens.items.reserve(2048);
+        s.ast.exprs.reserve(512);
+        s.ast.stmts.reserve(256);
+        s.ast.expr_ids.reserve(512);
+        s.ast.stmt_ids.reserve(256);
+        s.typed.expr_types.reserve(512);
+        s.typed.expr_locals.reserve(512);
+        s.typed.call_targets.reserve(512);
+        s.typed.field_targets.reserve(512);
+        s.typed.stmt_locals.reserve(256);
+        s.ir.blocks.reserve(64);
+        s.ir.insts.reserve(512);
+        s.ir.value_types.reserve(512);
+        s.ir.val_def.reserve(512);
+        s.ir.args.reserve(512);
+        s.alloc.locs.reserve(512);
+        s.alloc.intervals.reserve(512);
+        s
     }
 
     pub fn clear(&mut self) {
@@ -2032,6 +2055,27 @@ fn run_codegen_worker(
                     .copied()
                     .unwrap_or("");
                 scratch.clear();
+                let body_bytes = sig.body_span.end.saturating_sub(sig.body_span.start) as usize;
+                if body_bytes > 8192 {
+                    let est_exprs = body_bytes / 12;
+                    let est_stmts = body_bytes / 32;
+                    let est_insts = body_bytes / 5;
+                    scratch.ast.exprs.reserve(est_exprs);
+                    scratch.ast.stmts.reserve(est_stmts);
+                    scratch.ast.expr_ids.reserve(est_exprs);
+                    scratch.ast.stmt_ids.reserve(est_stmts);
+                    scratch.typed.expr_types.reserve(est_exprs);
+                    scratch.typed.expr_locals.reserve(est_exprs);
+                    scratch.typed.call_targets.reserve(est_exprs);
+                    scratch.typed.field_targets.reserve(est_exprs);
+                    scratch.typed.stmt_locals.reserve(est_stmts);
+                    scratch.ir.insts.reserve(est_insts);
+                    scratch.ir.value_types.reserve(est_insts);
+                    scratch.ir.val_def.reserve(est_insts);
+                    scratch.ir.args.reserve(est_insts);
+                    scratch.alloc.locs.reserve(est_insts);
+                    scratch.alloc.intervals.reserve(est_insts);
+                }
                 if opts.emit_asm {
                     scratch.code.enable_asm();
                 }
@@ -2670,7 +2714,7 @@ pub fn compile_file(
 
     fn collect_imports(
         fpath: &Path,
-        text: &str,
+        sf: &crate::span::SourceFile,
         base_dir: &Path,
         std_dirs: &mut Option<Vec<PathBuf>>,
         dir_cache: &mut FxHashMap<PathBuf, Option<FxHashMap<OsString, bool>>>,
@@ -2682,20 +2726,23 @@ pub fn compile_file(
             .parent()
             .filter(|p| !p.as_os_str().is_empty())
             .unwrap_or(base_dir);
+        let text = sf.text.as_str();
         let bytes = text.as_bytes();
-        let mut pos = if bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
-            3usize
-        } else {
-            0usize
-        };
-        while pos < bytes.len() {
-            let nl = crate::lexer::find_newline(bytes, pos);
-            if !bytes[pos..nl].starts_with(b"use ") {
-                pos = nl + 1;
+        let ls = sf.line_starts();
+        for (li, &start_u32) in ls.iter().enumerate() {
+            let mut pos = start_u32 as usize;
+            if li == 0 && bytes.starts_with(&[0xEF, 0xBB, 0xBF]) {
+                pos = 3;
+            }
+            if pos + 4 > bytes.len() || &bytes[pos..pos + 4] != b"use " {
                 continue;
             }
+            let nl = if li + 1 < ls.len() {
+                (ls[li + 1] as usize).saturating_sub(1)
+            } else {
+                bytes.len()
+            };
             let rest = text[pos + 4..nl].trim();
-            pos = nl + 1;
             let path_part = rest
                 .strip_suffix(".*")
                 .unwrap_or_else(|| rest.split(" as ").next().unwrap_or(rest))
@@ -2839,10 +2886,15 @@ pub fn compile_file(
         }
     }
 
+    let entry_sf = crate::span::SourceFile::new(
+        FileId(0),
+        entry_path.display().to_string(),
+        entry_text,
+    );
     let mut wave: Vec<PathBuf> = Vec::new();
     collect_imports(
         entry_path,
-        &entry_text,
+        &entry_sf,
         &base_dir,
         &mut std_dirs,
         &mut dir_cache,
@@ -2852,22 +2904,18 @@ pub fn compile_file(
     );
     if wave.is_empty() {
         let io_load = t_io.elapsed();
-        let mut prog = compile_source(&entry_path.display().to_string(), &entry_text, opts)?;
+        let mut prog = compile_source(&entry_sf.name, &entry_sf.text, opts)?;
         prog.timings.io_load = io_load;
         return Ok(prog);
     }
 
     let mut modules: Vec<crate::span::SourceFile> = Vec::new();
-    modules.push(crate::span::SourceFile::new(
-        FileId(0),
-        entry_path.display().to_string(),
-        entry_text,
-    ));
+    modules.push(entry_sf);
 
     let max_io_threads = std::thread::available_parallelism()
         .map(|n| n.get())
         .unwrap_or(4)
-        .min(8);
+        .min(6);
 
     while !wave.is_empty() {
         let loaded: Vec<(PathBuf, std::io::Result<crate::span::SourceFile>)> =
@@ -2890,20 +2938,23 @@ pub fn compile_file(
                     let first_chunk = chunks.next().unwrap_or(&[]);
                     let handles: Vec<_> = chunks
                         .map(|ch| {
-                            s.spawn(move || {
-                                let mut out = Vec::with_capacity(ch.len());
-                                for p in ch {
-                                    let res = std::fs::read_to_string(p).map(|text| {
-                                        crate::span::SourceFile::new(
-                                            FileId(0),
-                                            p.display().to_string(),
-                                            text,
-                                        )
-                                    });
-                                    out.push((p.clone(), res));
-                                }
-                                out
-                            })
+                            std::thread::Builder::new()
+                                .stack_size(2 * 1024 * 1024)
+                                .spawn_scoped(s, move || {
+                                    let mut out = Vec::with_capacity(ch.len());
+                                    for p in ch {
+                                        let res = std::fs::read_to_string(p).map(|text| {
+                                            crate::span::SourceFile::new(
+                                                FileId(0),
+                                                p.display().to_string(),
+                                                text,
+                                            )
+                                        });
+                                        out.push((p.clone(), res));
+                                    }
+                                    out
+                                })
+                                .unwrap()
                         })
                         .collect();
                     for p in first_chunk {
@@ -2925,7 +2976,7 @@ pub fn compile_file(
                 Ok(sf) => {
                     collect_imports(
                         &p,
-                        &sf.text,
+                        &sf,
                         &base_dir,
                         &mut std_dirs,
                         &mut dir_cache,
@@ -2981,20 +3032,52 @@ pub fn compile_file(
         timings.pass1_scan = t_p1.elapsed();
         (interner, all_items)
     } else {
-        fn scan_file_range(
+        let files = sources.files();
+        let avail = std::thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(4);
+        let workers = (total_bytes / (256 * 1024)).clamp(2, avail.min(num_files));
+        // Build byte-balanced largest-first work list, splitting oversized files (>256 KB)
+        // at top-level boundaries so one huge file never stalls Pass 1.
+        let mut tasks: Vec<(u32, usize, usize)> = Vec::with_capacity(num_files + 8);
+        for (i, sf) in files.iter().enumerate() {
+            let len = sf.text.len();
+            if len > 256 * 1024 {
+                let n_parts = (len / (160 * 1024)).clamp(2, workers);
+                for (cs, ce) in split_top_level_chunks(sf.text.as_bytes(), n_parts) {
+                    if cs < ce {
+                        tasks.push((i as u32, cs, ce));
+                    }
+                }
+            } else {
+                tasks.push((i as u32, 0, len));
+            }
+        }
+        tasks.sort_unstable_by(|a, b| (b.2 - b.1).cmp(&(a.2 - a.1)));
+        let tasks_ref = tasks.as_slice();
+        let next_task = AtomicUsize::new(0);
+        let next_task_ref = &next_task;
+
+        fn scan_task_worker(
             files: &[crate::span::SourceFile],
-            start: usize,
-            end: usize,
+            tasks: &[(u32, usize, usize)],
+            next: &AtomicUsize,
         ) -> (Vec<TopItem>, Interner, DiagBag) {
             let mut local_int = Interner::with_capacity(512);
             let mut local_diags = DiagBag::new();
             let mut items = Vec::new();
-            for (i, sf) in files[start..end].iter().enumerate() {
+            loop {
+                let idx = next.fetch_add(1, Ordering::Relaxed);
+                if idx >= tasks.len() {
+                    break;
+                }
+                let (fi, cs, ce) = tasks[idx];
+                let sf = &files[fi as usize];
                 let f_items = scan_top_level(
                     sf.text.as_str(),
-                    0,
-                    sf.text.len(),
-                    FileId((start + i) as u32),
+                    cs,
+                    ce,
+                    FileId(fi),
                     &mut local_int,
                     &mut local_diags,
                 );
@@ -3003,21 +3086,17 @@ pub fn compile_file(
             (items, local_int, local_diags)
         }
 
-        let files = sources.files();
-        let workers = std::thread::available_parallelism()
-            .map(|n| n.get())
-            .unwrap_or(4)
-            .min(num_files);
-        let chunk_size = num_files.div_ceil(workers);
         let (items0, mut master_int, diags0, rest) = std::thread::scope(|s| {
             let mut handles = Vec::with_capacity(workers - 1);
-            let mut start = chunk_size;
-            while start < num_files {
-                let end = (start + chunk_size).min(num_files);
-                handles.push(s.spawn(move || scan_file_range(files, start, end)));
-                start = end;
+            for _ in 1..workers {
+                handles.push(
+                    std::thread::Builder::new()
+                        .stack_size(2 * 1024 * 1024)
+                        .spawn_scoped(s, move || scan_task_worker(files, tasks_ref, next_task_ref))
+                        .unwrap(),
+                );
             }
-            let (items0, int0, d0) = scan_file_range(files, 0, chunk_size.min(num_files));
+            let (items0, int0, d0) = scan_task_worker(files, tasks_ref, next_task_ref);
             let mut rest = Vec::with_capacity(handles.len());
             for h in handles {
                 rest.push(h.join().unwrap());

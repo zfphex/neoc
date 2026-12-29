@@ -1488,6 +1488,7 @@ pub fn emit_x64_with_mode(
     buf: &mut CodeBuf,
 ) -> Result<(), String> {
     buf.clear();
+    buf.reserve_bytes(func.insts.len() * 8 + 64);
     #[cfg(target_arch = "x86_64")]
     let has_fma = std::is_x86_feature_detected!("fma");
     #[cfg(not(target_arch = "x86_64"))]
@@ -1503,28 +1504,32 @@ pub fn emit_x64_with_mode(
     scratch.trap_files.clear();
 
     let nvals = func.value_types.len();
-    scratch.folded_uses.clear();
-    scratch.folded_uses.resize(nvals, 0);
-
-    let use_counts: &[u32] = if let Some(uc) = opt_use_counts.filter(|u| u.len() >= nvals) {
-        // Zero-rescan handoff: reuse Stage 2's exact use_counts and count immediate-foldable uses via val_def!
-        for b in &func.blocks {
-            for &inst in &func.insts[b.insts_range()] {
-                record_folded_const_use(func, inst, &mut scratch.folded_uses);
-            }
-        }
-        uc
+    let do_fold = cfg.addr_folding || cfg.peephole;
+    let use_counts: &[u32] = if !do_fold {
+        &[]
     } else {
-        scratch.use_counts.clear();
-        scratch.use_counts.resize(nvals, 0);
-        for b in &func.blocks {
-            for &inst in &func.insts[b.insts_range()] {
-                func.for_each_inst_use(inst, |u| scratch.use_counts[u.0 as usize] += 1);
-                record_folded_const_use(func, inst, &mut scratch.folded_uses);
+        scratch.folded_uses.clear();
+        scratch.folded_uses.resize(nvals, 0);
+        if let Some(uc) = opt_use_counts.filter(|u| u.len() >= nvals) {
+            // Zero-rescan handoff: reuse Stage 2's exact use_counts and count immediate-foldable uses via val_def!
+            for b in &func.blocks {
+                for &inst in &func.insts[b.insts_range()] {
+                    record_folded_const_use(func, inst, &mut scratch.folded_uses);
+                }
             }
-            func.for_each_term_use(b.term, |u| scratch.use_counts[u.0 as usize] += 1);
+            uc
+        } else {
+            scratch.use_counts.clear();
+            scratch.use_counts.resize(nvals, 0);
+            for b in &func.blocks {
+                for &inst in &func.insts[b.insts_range()] {
+                    func.for_each_inst_use(inst, |u| scratch.use_counts[u.0 as usize] += 1);
+                    record_folded_const_use(func, inst, &mut scratch.folded_uses);
+                }
+                func.for_each_term_use(b.term, |u| scratch.use_counts[u.0 as usize] += 1);
+            }
+            scratch.use_counts.as_slice()
         }
-        scratch.use_counts.as_slice()
     };
 
     // Compute exact 16-byte aligned RSP adjustment:
@@ -1695,7 +1700,8 @@ pub fn emit_x64_with_mode(
                 }
             }
             let inst = func.insts[cur_ii];
-            if matches!(inst.op, Op::ConstInt(_))
+            if do_fold
+                && matches!(inst.op, Op::ConstInt(_))
                 && inst.dst != ValueId::NONE
                 && use_counts[inst.dst.0 as usize] > 0
                 && scratch.folded_uses[inst.dst.0 as usize] == use_counts[inst.dst.0 as usize]
@@ -1870,7 +1876,8 @@ pub fn emit_x64_with_mode(
                 let mut scan = ii;
                 while scan < range.end {
                     let s = func.insts[scan];
-                    let folded_const = matches!(s.op, Op::ConstInt(_))
+                    let folded_const = do_fold
+                        && matches!(s.op, Op::ConstInt(_))
                         && s.dst != ValueId::NONE
                         && use_counts[s.dst.0 as usize] > 0
                         && scratch.folded_uses[s.dst.0 as usize]
@@ -1950,7 +1957,9 @@ pub fn emit_x64_with_mode(
                     packed_line_col,
                 });
                 let r_idx = if let Some(c) = idx_const {
-                    if matches!(idx_loc, Loc::Reg(_)) && scratch.folded_uses[idx.0 as usize] != use_counts[idx.0 as usize] {
+                    if matches!(idx_loc, Loc::Reg(_))
+                        && (!do_fold || scratch.folded_uses[idx.0 as usize] != use_counts[idx.0 as usize])
+                    {
                         x64_load_gp(idx_loc, XS0, true, frame, buf)
                     } else {
                         X64Enc::new(buf).mov_imm64(XS0, c as u64);

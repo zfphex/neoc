@@ -57,9 +57,9 @@ struct LowerTyped<'a> {
     expr_moves: &'a mut [bool],
     expr_nonzero: &'a [bool],
     expr_in_bounds: &'a [bool],
-    expr_consts: &'a mut [Option<ConstVal>],
-    pat_consts: &'a [Option<ConstVal>],
-    expr_fn_refs: &'a [Option<FnId>],
+    expr_consts: &'a mut rustc_hash::FxHashMap<u32, ConstVal>,
+    pat_consts: &'a rustc_hash::FxHashMap<u32, ConstVal>,
+    expr_fn_refs: &'a rustc_hash::FxHashMap<u32, FnId>,
     call_targets: &'a mut [ResolvedCall],
     field_targets: &'a mut [ResolvedField],
     stmt_locals: &'a mut [Option<LocalId>],
@@ -203,11 +203,67 @@ fn fnv1a_str(s: &str) -> u64 {
     h
 }
 
+#[derive(Clone, Copy, Debug)]
+struct CAbiLanes {
+    data: [(i32, IrType); 4],
+    len: u8,
+}
+
+impl CAbiLanes {
+    const EMPTY: Self = Self {
+        data: [(0, IrType::Void); 4],
+        len: 0,
+    };
+
+    #[inline]
+    fn push(&mut self, item: (i32, IrType)) {
+        self.data[self.len as usize] = item;
+        self.len += 1;
+    }
+
+    #[inline]
+    fn one(item: (i32, IrType)) -> Self {
+        let mut s = Self::EMPTY;
+        s.data[0] = item;
+        s.len = 1;
+        s
+    }
+}
+
+impl std::ops::Deref for CAbiLanes {
+    type Target = [(i32, IrType)];
+
+    #[inline]
+    fn deref(&self) -> &Self::Target {
+        &self.data[..self.len as usize]
+    }
+}
+
+impl<'a> IntoIterator for &'a CAbiLanes {
+    type Item = &'a (i32, IrType);
+    type IntoIter = std::slice::Iter<'a, (i32, IrType)>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.data[..self.len as usize].iter()
+    }
+}
+
+impl IntoIterator for CAbiLanes {
+    type Item = (i32, IrType);
+    type IntoIter = std::iter::Take<std::array::IntoIter<(i32, IrType), 4>>;
+
+    #[inline]
+    fn into_iter(self) -> Self::IntoIter {
+        self.data.into_iter().take(self.len as usize)
+    }
+}
+
 /// Target C-ABI classification for passing/returning a non-scalar `@repr(c)` aggregate by value.
-#[derive(Clone, Debug)]
+#[derive(Clone, Copy, Debug)]
 enum CAbiAgg {
     /// Decompose into `(byte_offset, IrType)` register lanes.
-    Regs(Vec<(i32, IrType)>),
+    Regs(CAbiLanes),
     /// Passed by pointer / returned via hidden `sret`.
     Indirect,
 }
@@ -281,7 +337,20 @@ fn classify_c_abi_agg(
     let tm = c_abi_type_meta(index, extra, ty);
     let size = tm.size;
     if size == 0 {
-        return CAbiAgg::Regs(Vec::new());
+        return CAbiAgg::Regs(CAbiLanes::EMPTY);
+    }
+    if arch == crate::config::TargetArch::X86_64 && os == crate::config::TargetOs::Windows {
+        // Win64 ABI: power-of-two structs <= 8 bytes pass/return in a single GPR.
+        return match size {
+            1 => CAbiAgg::Regs(CAbiLanes::one((0, IrType::I8))),
+            2 => CAbiAgg::Regs(CAbiLanes::one((0, IrType::I16))),
+            4 => CAbiAgg::Regs(CAbiLanes::one((0, IrType::I32))),
+            8 => CAbiAgg::Regs(CAbiLanes::one((0, IrType::I64))),
+            _ => CAbiAgg::Indirect,
+        };
+    }
+    if arch == crate::config::TargetArch::X86_64 && size > 16 {
+        return CAbiAgg::Indirect;
     }
     let mut leaves: Vec<(u32, TypeId)> = Vec::new();
     collect_c_abi_leaf_fields(index, extra, ty, 0, &mut leaves, 0);
@@ -291,20 +360,22 @@ fn classify_c_abi_agg(
             // AAPCS64 HFA: 1..=4 homogeneous `f32` or `f64` lanes -> passed/returned in `s0..s3` / `d0..d3`.
             if !leaves.is_empty() && leaves.len() <= 4 {
                 if leaves.iter().all(|&(_, t)| t == TypeId::F64) && size == (leaves.len() as u32) * 8 {
-                    let lanes = (0..leaves.len())
-                        .map(|i| ((i * 8) as i32, IrType::F64))
-                        .collect();
+                    let mut lanes = CAbiLanes::EMPTY;
+                    for i in 0..leaves.len() {
+                        lanes.push(((i * 8) as i32, IrType::F64));
+                    }
                     return CAbiAgg::Regs(lanes);
                 }
                 if leaves.iter().all(|&(_, t)| t == TypeId::F32) && size == (leaves.len() as u32) * 4 {
-                    let lanes = (0..leaves.len())
-                        .map(|i| ((i * 4) as i32, IrType::F32))
-                        .collect();
+                    let mut lanes = CAbiLanes::EMPTY;
+                    for i in 0..leaves.len() {
+                        lanes.push(((i * 4) as i32, IrType::F32));
+                    }
                     return CAbiAgg::Regs(lanes);
                 }
             }
             if size <= 16 {
-                let mut lanes = Vec::new();
+                let mut lanes = CAbiLanes::EMPTY;
                 let mut off = 0u32;
                 while off < size {
                     let ir = c_abi_gp_chunk_ir(size - off);
@@ -316,50 +387,36 @@ fn classify_c_abi_agg(
             CAbiAgg::Indirect
         }
         crate::config::TargetArch::X86_64 => {
-            if os == crate::config::TargetOs::Windows {
-                // Win64 ABI: power-of-two structs <= 8 bytes pass/return in a single GPR.
-                match size {
-                    1 => CAbiAgg::Regs(vec![(0, IrType::I8)]),
-                    2 => CAbiAgg::Regs(vec![(0, IrType::I16)]),
-                    4 => CAbiAgg::Regs(vec![(0, IrType::I32)]),
-                    8 => CAbiAgg::Regs(vec![(0, IrType::I64)]),
-                    _ => CAbiAgg::Indirect,
-                }
-            } else {
-                // SysV x86-64 ABI: <= 16 bytes classified per 8-byte chunk (SSE vs INTEGER).
-                if size <= 16 {
-                    let mut lanes = Vec::new();
-                    let mut off = 0u32;
-                    while off < size {
-                        let end = (off + 8).min(size);
-                        let mut any_leaf = false;
-                        let mut all_fp = true;
-                        for &(foff, fty) in &leaves {
-                            let fsz = c_abi_type_meta(index, extra, fty).size.max(1);
-                            if foff < end && foff + fsz > off {
-                                any_leaf = true;
-                                if fty != TypeId::F32 && fty != TypeId::F64 {
-                                    all_fp = false;
-                                    break;
-                                }
-                            }
+            // SysV x86-64 ABI: <= 16 bytes classified per 8-byte chunk (SSE vs INTEGER).
+            let mut lanes = CAbiLanes::EMPTY;
+            let mut off = 0u32;
+            while off < size {
+                let end = (off + 8).min(size);
+                let mut any_leaf = false;
+                let mut all_fp = true;
+                for &(foff, fty) in &leaves {
+                    let fsz = c_abi_type_meta(index, extra, fty).size.max(1);
+                    if foff < end && foff + fsz > off {
+                        any_leaf = true;
+                        if fty != TypeId::F32 && fty != TypeId::F64 {
+                            all_fp = false;
+                            break;
                         }
-                        let ir = if any_leaf && all_fp {
-                            if end - off <= 4 && leaves.iter().all(|&(_, t)| t == TypeId::F32) {
-                                IrType::F32
-                            } else {
-                                IrType::F64
-                            }
-                        } else {
-                            c_abi_gp_chunk_ir(end - off)
-                        };
-                        lanes.push((off as i32, ir));
-                        off += 8;
                     }
-                    return CAbiAgg::Regs(lanes);
                 }
-                CAbiAgg::Indirect
+                let ir = if any_leaf && all_fp {
+                    if end - off <= 4 && leaves.iter().all(|&(_, t)| t == TypeId::F32) {
+                        IrType::F32
+                    } else {
+                        IrType::F64
+                    }
+                } else {
+                    c_abi_gp_chunk_ir(end - off)
+                };
+                lanes.push((off as i32, ir));
+                off += 8;
             }
+            CAbiAgg::Regs(lanes)
         }
     }
 }
@@ -579,7 +636,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         out.param_types.push(IrType::Ptr);
         scratch.tys_buf.push(IrType::Ptr);
     }
-    let mut c_abi_agg_params: Vec<Option<Vec<(i32, IrType)>>> = Vec::new();
+    let mut c_abi_agg_params: Vec<Option<CAbiLanes>> = Vec::new();
     for (pi, p) in sig.params.iter().enumerate() {
         let is_by_ptr_self = (sig.is_com_fn && pi == 0) || sig.objc_owner.is_some() || p.mode == ParamMode::Mut;
         if sig.is_c_abi && !is_by_ptr_self && !index.is_scalar_ir(p.ty) {
@@ -742,6 +799,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         check_overflow: check_overflow
             && !sig.is_wrapping
             && !matches!(sig.kind, crate::ast::FnKind::Asm(_)),
+        is_asm_fn: matches!(sig.kind, crate::ast::FnKind::Asm(_)),
         extra_fn_base,
         extra_funcs,
         enable_outlining,
@@ -973,6 +1031,7 @@ struct Lowerer<'a, I: SymInterner> {
     vals_buf: &'a mut Vec<ValueId>,
     enable_profiling: bool,
     check_overflow: bool,
+    is_asm_fn: bool,
     extra_fn_base: u32,
     extra_funcs: &'a mut Vec<IrFunc>,
     enable_outlining: bool,
@@ -4989,7 +5048,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn const_int_expr(&self, eid: ExprId) -> Option<i64> {
-        match self.typed.expr_consts[eid.0 as usize] {
+        match self.typed.expr_consts.get(&eid.0).copied() {
             Some(ConstVal::Int(c)) => Some(c),
             _ => match self.ast.expr(eid).kind {
                 ExprKind::Int(v) => Some(v as i64),
@@ -5684,7 +5743,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             .simd_lane_for(ety, step)
             .unwrap_or(Self::simd_int_lane(step));
         let vty = self.simd_vty(ety, step);
-        let cv = match self.typed.expr_consts[eid.0 as usize] {
+        let cv = match self.typed.expr_consts.get(&eid.0).copied() {
             Some(c) => Some(c),
             None => match self.ast.expr(eid).kind {
                 ExprKind::Int(n) => Some(ConstVal::Int(n as i64)),
@@ -7057,7 +7116,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 if let ExprKind::Binary(BinOp::Range, lo_e, hi_e) = self.ast.expr(iter).kind {
                     let lo_const = {
                         if let Some(crate::sema::ConstVal::Int(v)) =
-                            self.typed.expr_consts[lo_e.0 as usize]
+                            self.typed.expr_consts.get(&lo_e.0).copied()
                         {
                             Some(v)
                         } else {
@@ -7078,7 +7137,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     };
                     let hi_const = {
                         if let Some(crate::sema::ConstVal::Int(v)) =
-                            self.typed.expr_consts[hi_e.0 as usize]
+                            self.typed.expr_consts.get(&hi_e.0).copied()
                         {
                             Some(v)
                         } else {
@@ -7340,7 +7399,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 ty: self.typed.expr_types[i],
                 local: self.typed.expr_locals[i],
                 is_move: prev_move,
-                const_val: self.typed.expr_consts[i],
+                const_val: self.typed.expr_consts.get(&ov.eid.0).copied(),
                 call: self.typed.call_targets[i],
                 field: self.typed.field_targets[i],
             });
@@ -7349,7 +7408,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             if let Some(m) = self.typed.expr_moves.get_mut(i) {
                 *m = ov.is_move;
             }
-            self.typed.expr_consts[i] = ov.const_val;
+            if let Some(cv) = ov.const_val {
+                self.typed.expr_consts.insert(ov.eid.0, cv);
+            } else {
+                self.typed.expr_consts.remove(&ov.eid.0);
+            }
             self.typed.call_targets[i] = ov.call;
             self.typed.field_targets[i] = ov.field;
         }
@@ -7377,7 +7440,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             if let Some(m) = self.typed.expr_moves.get_mut(i) {
                 *m = ov.is_move;
             }
-            self.typed.expr_consts[i] = ov.const_val;
+            if let Some(cv) = ov.const_val {
+                self.typed.expr_consts.insert(ov.eid.0, cv);
+            } else {
+                self.typed.expr_consts.remove(&ov.eid.0);
+            }
             self.typed.call_targets[i] = ov.call;
             self.typed.field_targets[i] = ov.field;
         }
@@ -8633,20 +8700,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let ty = self.typed.expr_types[eid.0 as usize];
         let ir_ty = self.scalar_ty(ty);
 
-        // Top-level function reference in expression position (`types.fnptr.repr`).
-        if let Some(fid) = self.typed.expr_fn_refs[eid.0 as usize] {
-            return self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(fid.0));
-        }
-
-        // Compile-time evaluated `const` identifier!
-        if let Some(cv) = self.typed.expr_consts[eid.0 as usize] {
-            let dp = match dest {
-                Some((dp, dt)) if dt == ty => Some(dp),
-                _ => None,
-            };
-            return self.emit_const_val_into(cv, ty, dp);
-        }
-
         match &expr.kind {
             ExprKind::Int(v) => {
                 if ty.is_float() {
@@ -8739,6 +8792,32 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 sptr
             }
             ExprKind::Ident(_) => {
+                if let Some(lid) = self.typed.expr_locals[eid.0 as usize] {
+                    if self.typed.is_expr_move(eid) {
+                        self.local_live[lid.0 as usize] = false;
+                        self.clear_drop_flag(lid);
+                    }
+                    if let Some(slot) = self.addr_taken_slots[lid.0 as usize] {
+                        let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                        let ir_t = self.scalar_ty(self.typed.locals[lid.0 as usize].ty);
+                        return self.ir.push_inst(self.cur_bb, ir_t, Op::Load { ptr: sp, offset: 0 });
+                    }
+                    return self.local_vals[lid.0 as usize];
+                }
+                if !self.typed.expr_fn_refs.is_empty()
+                    && let Some(&fid) = self.typed.expr_fn_refs.get(&eid.0)
+                {
+                    return self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(fid.0));
+                }
+                if !self.typed.expr_consts.is_empty()
+                    && let Some(&cv) = self.typed.expr_consts.get(&eid.0)
+                {
+                    let dp = match dest {
+                        Some((dp, dt)) if dt == ty => Some(dp),
+                        _ => None,
+                    };
+                    return self.emit_const_val_into(cv, ty, dp);
+                }
                 if let ResolvedField::ExternStatic { id, ty } =
                     self.typed.field_targets[eid.0 as usize]
                 {
@@ -8784,17 +8863,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     );
                     return ptr;
                 }
-                let lid = self.typed.expr_locals[eid.0 as usize].expect("ident local");
-                if self.typed.is_expr_move(eid) {
-                    self.local_live[lid.0 as usize] = false;
-                    self.clear_drop_flag(lid);
-                }
-                if let Some(slot) = self.addr_taken_slots[lid.0 as usize] {
-                    let sp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                    let ir_t = self.scalar_ty(self.typed.locals[lid.0 as usize].ty);
-                    return self.ir.push_inst(self.cur_bb, ir_t, Op::Load { ptr: sp, offset: 0 });
-                }
-                self.local_vals[lid.0 as usize]
+                unreachable!("ident without local, const, fn_ref, extern_static, or enum unit")
             }
             ExprKind::Unary(op, inner) => {
                 let v = self.lower_expr(*inner);
@@ -8854,7 +8923,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ExprKind::Binary(op, lhs, rhs) => {
                 self.lower_binary(eid, *op, *lhs, *rhs, ty, ir_ty, dest)
             }
-            ExprKind::Field(base, _) => self.lower_field(eid, *base),
+            ExprKind::Field(base, _) => self.lower_field(eid, *base, dest),
             ExprKind::Paren(inner) => {
                 self.pending_dest = dest;
                 self.lower_expr(*inner)
@@ -9326,11 +9395,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         dst_ptr
     }
 
-    fn lower_field(&mut self, eid: ExprId, base: ExprId) -> ValueId {
-        if let Some(cv) = self.typed.expr_consts[eid.0 as usize] {
-            let ty = self.typed.expr_types[eid.0 as usize];
-            return self.emit_const_val(cv, ty);
-        }
+    fn lower_field(&mut self, eid: ExprId, base: ExprId, dest: Option<(ValueId, TypeId)>) -> ValueId {
         match self.typed.field_targets[eid.0 as usize] {
             ResolvedField::FlexSlice {
                 data_offset,
@@ -9595,8 +9660,25 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             | ResolvedField::StrLines(_)
             | ResolvedField::StrChars(_)
             | ResolvedField::MaskIndices { .. }
-            | ResolvedField::ExternStatic { .. }
-            | ResolvedField::None => ValueId::NONE,
+            | ResolvedField::ExternStatic { .. } => ValueId::NONE,
+            ResolvedField::None => {
+                if !self.typed.expr_fn_refs.is_empty()
+                    && let Some(&fid) = self.typed.expr_fn_refs.get(&eid.0)
+                {
+                    return self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(fid.0));
+                }
+                if !self.typed.expr_consts.is_empty()
+                    && let Some(&cv) = self.typed.expr_consts.get(&eid.0)
+                {
+                    let ty = self.typed.expr_types[eid.0 as usize];
+                    let dp = match dest {
+                        Some((dp, dt)) if dt == ty => Some(dp),
+                        _ => None,
+                    };
+                    return self.emit_const_val_into(cv, ty, dp);
+                }
+                ValueId::NONE
+            }
         }
     }
 
@@ -9998,7 +10080,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             let mut all_zero = true;
             for i in 0..n {
                 let eeid = self.ast.expr_ids[elems_range.start as usize + i];
-                let cv = match self.typed.expr_consts[eeid.0 as usize] {
+                let cv = match self.typed.expr_consts.get(&eeid.0).copied() {
                     Some(c) => Some(c),
                     None => match &self.ast.expr(eeid).kind {
                         ExprKind::Int(v) => Some(ConstVal::Int(*v as i64)),
@@ -10124,7 +10206,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
             }
         };
-        if let Some(cv) = self.typed.expr_consts[value.0 as usize] {
+        if !self.typed.expr_consts.is_empty()
+            && let Some(&cv) = self.typed.expr_consts.get(&value.0)
+        {
             if self.const_val_is_zero(cv) {
                 self.ir.push_inst(
                     self.cur_bb,
@@ -12160,7 +12244,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 thunk.fn_id = thunk_fid;
                 thunk.call_conv = CallConv::ExternC;
                 let mut p_irs = vec![IrType::Ptr, IrType::Ptr]; // (self, _cmd)
-                let mut param_agg_lanes: Vec<Option<(TypeId, Vec<(i32, IrType)>)>> = Vec::new();
+                let mut param_agg_lanes: Vec<Option<(TypeId, CAbiLanes)>> = Vec::new();
                 for p in isig.params.iter().skip(skip_params) {
                     if !self.typed.is_scalar_ir(self.index, p.ty) {
                         if let CAbiAgg::Regs(lanes) = classify_c_abi_agg(
@@ -17293,7 +17377,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let ctx_v = self.lower_expr(ctx_expr);
                 let ctx_ty = self.typed.expr_types[ctx_expr.0 as usize];
                 let ctx_p = self.spill_scalar_to_temp(ctx_v, ctx_ty);
-                let f_fid = self.typed.expr_fn_refs[fn_expr.0 as usize];
+                let f_fid = self.typed.expr_fn_refs.get(&fn_expr.0).copied();
                 let ctx_scalar = self
                     .typed
                     .is_scalar_ir(self.index, ctx_ty)
@@ -21192,7 +21276,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         match pat.kind {
             PatKind::Ident(sym) => {
                 if self.interner.resolve_sym(sym) == "None"
-                    || self.typed.pat_consts[pid.0 as usize].is_some()
+                    || (!self.typed.pat_consts.is_empty() && self.typed.pat_consts.contains_key(&pid.0))
                 {
                     return;
                 }
@@ -21771,7 +21855,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn pat_needs_cond(&self, pid: PatId) -> bool {
-        if self.typed.pat_consts[pid.0 as usize].is_some() {
+        if !self.typed.pat_consts.is_empty() && self.typed.pat_consts.contains_key(&pid.0) {
             return true;
         }
         match self.ast.pat(pid).kind {
@@ -21841,7 +21925,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn emit_pat_cond(&mut self, pid: PatId, sval: ValueId, sty: TypeId) -> ValueId {
-        if let Some(cv) = self.typed.pat_consts[pid.0 as usize] {
+        if !self.typed.pat_consts.is_empty()
+            && let Some(&cv) = self.typed.pat_consts.get(&pid.0)
+        {
             return match cv {
                 ConstVal::Int(v) => {
                     let s_ir = lower_scalar_type(self.index, sty);
@@ -22076,7 +22162,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let pat = self.ast.pat(pid).clone();
         match pat.kind {
             PatKind::Ident(sym) => {
-                if self.typed.pat_consts[pid.0 as usize].is_some() {
+                if !self.typed.pat_consts.is_empty() && self.typed.pat_consts.contains_key(&pid.0) {
                     return;
                 }
                 if let Some((idx, loc)) = self
@@ -23887,7 +23973,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         };
         let save_mark = self.saved_locals_stack.len();
         self.saved_locals_stack.extend_from_slice(self.local_vals);
-        self.saved_locals_stack.extend_from_slice(self.cursor_rems);
+        if self.is_asm_fn {
+            self.saved_locals_stack.extend_from_slice(self.cursor_rems);
+        }
         let n_locals = self.local_vals.len();
         let yield_ir = self.scalar_ty(result_ty);
         let produces_val = yield_ir != IrType::Void;
@@ -23983,9 +24071,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
             self.local_vals
                 .copy_from_slice(&self.saved_locals_stack[save_mark..save_mark + n_locals]);
-            self.cursor_rems.copy_from_slice(
-                &self.saved_locals_stack[save_mark + n_locals..save_mark + 2 * n_locals],
-            );
+            if self.is_asm_fn {
+                self.cursor_rems.copy_from_slice(
+                    &self.saved_locals_stack[save_mark + n_locals..save_mark + 2 * n_locals],
+                );
+            }
             self.restore_local_live(saved_live);
             self.cur_bb = else_bb;
             self.terminated = false;
@@ -24536,7 +24626,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn collect_expr_assigned_locals_mask(&mut self, eid: ExprId, mask: &mut u64) -> bool {
         let mut has_bc = false;
-        if let ResolvedCall::CursorAdvance { recv, .. } = self.typed.call_targets[eid.0 as usize]
+        if self.is_asm_fn
+            && let ResolvedCall::CursorAdvance { recv, .. } = self.typed.call_targets[eid.0 as usize]
             && let Some(lid) = self.typed.expr_locals[recv.0 as usize]
         {
             if lid.0 < 64 {
@@ -24713,6 +24804,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 vals_buf: &mut sub_scratch.vals_buf,
                 enable_profiling: self.enable_profiling,
                 check_overflow: self.check_overflow,
+                is_asm_fn: self.is_asm_fn,
                 extra_fn_base: self.extra_fn_base,
                 extra_funcs: self.extra_funcs,
                 enable_outlining: self.enable_outlining,

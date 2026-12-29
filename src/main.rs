@@ -479,12 +479,7 @@ fn main() {
         let mut total_lines = 0usize;
         for sf in prog.sources.files() {
             if !sf.text.is_empty() {
-                total_lines += 1;
-                for &b in sf.text.as_bytes() {
-                    if b == b'\n' {
-                        total_lines += 1;
-                    }
-                }
+                total_lines += sf.line_starts().len();
             }
         }
         let n_files = prog.sources.files().len();
@@ -934,9 +929,16 @@ fn main() {
                                     continue;
                                 }
                                 let name = prog.index.interner.resolve(sig.name);
-                                let (file, line) = match prog.sources.line_col(sig.header_span) {
-                                    Some((sf, lc)) => (sf, lc.line),
-                                    None => ("", 0),
+                                let (file, line) = if let Some(sf) = prog.sources.files().get(sig.header_span.file.0 as usize) {
+                                    let clamped = sig.header_span.start.min(sf.text.len() as u32);
+                                    let ls = sf.line_starts();
+                                    let idx = match ls.binary_search(&clamped) {
+                                        Ok(i) => i,
+                                        Err(i) => i.saturating_sub(1),
+                                    };
+                                    (sf.name.as_str(), (idx + 1) as u32)
+                                } else {
+                                    ("", 0)
                                 };
                                 stub_syms.push(StubSym {
                                     fn_off: off as u32,
@@ -1113,6 +1115,7 @@ fn main() {
             process::exit(1);
         }
     }
+    std::mem::forget(prog);
 }
 
 fn run_fmt_cli(args: &[String]) {

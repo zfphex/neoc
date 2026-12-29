@@ -246,6 +246,25 @@ impl RegAllocation {
     }
 }
 
+#[derive(Clone, Copy, Debug)]
+struct ValLive {
+    start: u32,
+    end: u32,
+    weight: u32,
+    def_lpos: u32,
+    ext_block: u32,
+}
+
+impl ValLive {
+    const INIT: Self = Self {
+        start: u32::MAX,
+        end: 0,
+        weight: 0,
+        def_lpos: u32::MAX,
+        ext_block: u32::MAX,
+    };
+}
+
 /// Reusable scratch buffers for liveness & register allocation.
 #[derive(Debug, Default)]
 pub struct RegAllocScratch {
@@ -253,11 +272,8 @@ pub struct RegAllocScratch {
     block_end: Vec<u32>,
     cold_blocks: Vec<u32>,
     call_positions: Vec<u32>,
-    val_start: Vec<u32>,
-    val_end: Vec<u32>,
-    val_weight: Vec<u32>,
-    val_def_lpos: Vec<u32>,
-    val_ext_block: Vec<u32>,
+    val_live: Vec<ValLive>,
+    def_order: Vec<u32>,
     loop_forest: LoopForest,
     loop_forest_valid: bool,
     val_hint: Vec<PReg>,
@@ -298,11 +314,8 @@ impl RegAllocScratch {
         self.block_end.clear();
         self.cold_blocks.clear();
         self.call_positions.clear();
-        self.val_start.clear();
-        self.val_end.clear();
-        self.val_weight.clear();
-        self.val_def_lpos.clear();
-        self.val_ext_block.clear();
+        self.val_live.clear();
+        self.def_order.clear();
         self.loop_forest.clear();
         self.loop_forest_valid = false;
         self.val_hint.clear();
@@ -367,7 +380,8 @@ pub fn allocate_regs_with_loops(
     // Cold-gated branch-aware re-allocation: zero overhead on non-spilling functions
     // (0% impact on `massive_bench`), avoids false `crosses_call` and sibling-branch
     // register hoarding across mutually exclusive `if / else if` arms.
-    if matches!(cfg.regalloc, RegAllocKind::LinearScan)
+    if cfg.reg_hints
+        && matches!(cfg.regalloc, RegAllocKind::LinearScan)
         && out.num_spills > 0
         && func.blocks.len() >= 4
     {
@@ -418,12 +432,9 @@ fn compute_liveness(
     scratch.block_start.clear();
     scratch.block_end.clear();
     scratch.call_positions.clear();
-    scratch.val_start.clear();
-    scratch.val_start.resize(nvals, u32::MAX);
-    scratch.val_end.clear();
-    scratch.val_end.resize(nvals, 0);
-    scratch.val_weight.clear();
-    scratch.val_weight.resize(nvals, 0);
+    scratch.val_live.clear();
+    scratch.val_live.resize(nvals, ValLive::INIT);
+    scratch.def_order.clear();
     if cfg.reg_hints {
         scratch.val_hint.clear();
         scratch.val_hint.resize(nvals, PReg::NONE);
@@ -475,12 +486,6 @@ fn compute_liveness(
         out.block_order.extend_from_slice(&scratch.cold_blocks);
     }
     let has_loops = lf.loops.len() > 1;
-    if has_loops {
-        scratch.val_def_lpos.clear();
-        scratch.val_def_lpos.resize(nvals, u32::MAX);
-        scratch.val_ext_block.clear();
-        scratch.val_ext_block.resize(nvals, u32::MAX);
-    }
 
     // Single O(B + I) pass in loop-grouped RPO layout order:
     // - assigns monotonic program points so every loop occupies a contiguous interval
@@ -504,10 +509,14 @@ fn compute_liveness(
         let mut e_fp = 0usize;
         for (pi, &pv) in func.block_params[b.params_range()].iter().enumerate() {
             let pvi = pv.0 as usize;
-            scratch.val_start[pvi] = scratch.val_start[pvi].min(pos);
-            scratch.val_end[pvi] = scratch.val_end[pvi].max(pos);
+            let vl = &mut scratch.val_live[pvi];
+            if vl.start == u32::MAX {
+                vl.start = pos;
+                scratch.def_order.push(pv.0);
+            }
+            vl.end = vl.end.max(pos);
             if has_loops {
-                scratch.val_def_lpos[pvi] = li as u32;
+                vl.def_lpos = li as u32;
             }
             if bi == 0 && cfg.reg_hints {
                 let ty = func.val_ty(pv);
@@ -540,13 +549,13 @@ fn compute_liveness(
             }
             let cur_pos = pos;
             func.for_each_inst_use(inst, |u| {
-                let ui = u.0 as usize;
-                if cur_pos > scratch.val_end[ui] {
-                    scratch.val_end[ui] = cur_pos;
+                let vl = &mut scratch.val_live[u.0 as usize];
+                if cur_pos > vl.end {
+                    vl.end = cur_pos;
                 }
-                scratch.val_weight[ui] = scratch.val_weight[ui].saturating_add(blk_w);
+                vl.weight = vl.weight.saturating_add(blk_w);
                 if u_loop != 0 {
-                    let d = scratch.val_def_lpos[ui];
+                    let d = vl.def_lpos;
                     let mut lp = u_loop;
                     let mut outer = 0u32;
                     while lp != 0 {
@@ -559,9 +568,9 @@ fn compute_liveness(
                     }
                     if outer != 0 {
                         let end_li = loops[outer as usize].end - 1;
-                        let cur_ext = scratch.val_ext_block[ui];
+                        let cur_ext = vl.ext_block;
                         if cur_ext == u32::MAX || end_li > cur_ext {
-                            scratch.val_ext_block[ui] = end_li;
+                            vl.ext_block = end_li;
                         }
                     }
                 }
@@ -648,10 +657,14 @@ fn compute_liveness(
             if inst.dst != ValueId::NONE {
                 let dpos = cur_pos + 1;
                 let di = inst.dst.0 as usize;
-                scratch.val_start[di] = scratch.val_start[di].min(dpos);
-                scratch.val_end[di] = scratch.val_end[di].max(dpos);
+                let vl = &mut scratch.val_live[di];
+                if vl.start == u32::MAX {
+                    vl.start = dpos;
+                    scratch.def_order.push(inst.dst.0);
+                }
+                vl.end = vl.end.max(dpos);
                 if has_loops {
-                    scratch.val_def_lpos[di] = li as u32;
+                    vl.def_lpos = li as u32;
                 }
                 match inst.op {
                     Op::SlotAddr(s) => {
@@ -664,7 +677,7 @@ fn compute_liveness(
                     }
                     Op::VInsertLane { vec, val, .. } => {
                         let vi = val.0 as usize;
-                        scratch.val_end[vi] = scratch.val_end[vi].max(dpos + 1);
+                        scratch.val_live[vi].end = scratch.val_live[vi].end.max(dpos + 1);
                         if cfg.reg_hints {
                             scratch.val_peer[di] = vec;
                         }
@@ -683,7 +696,7 @@ fn compute_liveness(
                             let tied = func.args[s];
                             for &other in &func.args[s + 1..s + argc] {
                                 let oi = other.0 as usize;
-                                scratch.val_end[oi] = scratch.val_end[oi].max(dpos + 1);
+                                scratch.val_live[oi].end = scratch.val_live[oi].end.max(dpos + 1);
                             }
                             if cfg.reg_hints {
                                 scratch.val_peer[di] = tied;
@@ -727,12 +740,12 @@ fn compute_liveness(
 
         let end_pos = pos;
         func.for_each_term_use(b.term, |u| {
-            let ui = u.0 as usize;
-            if end_pos > scratch.val_end[ui] {
-                scratch.val_end[ui] = end_pos;
+            let vl = &mut scratch.val_live[u.0 as usize];
+            if end_pos > vl.end {
+                vl.end = end_pos;
             }
             if u_loop != 0 {
-                let d = scratch.val_def_lpos[ui];
+                let d = vl.def_lpos;
                 let mut lp = u_loop;
                 let mut outer = 0u32;
                 while lp != 0 {
@@ -745,9 +758,9 @@ fn compute_liveness(
                 }
                 if outer != 0 {
                     let end_li = loops[outer as usize].end - 1;
-                    let cur_ext = scratch.val_ext_block[ui];
+                    let cur_ext = vl.ext_block;
                     if cur_ext == u32::MAX || end_li > cur_ext {
-                        scratch.val_ext_block[ui] = end_li;
+                        vl.ext_block = end_li;
                     }
                 }
             }
@@ -806,7 +819,9 @@ fn compute_liveness(
     let mut call_hint = 0usize;
     scratch.has_gp = false;
     scratch.has_fp = false;
-    for vi in 0..nvals {
+    out.intervals.reserve(scratch.def_order.len());
+    for &vi_u32 in &scratch.def_order {
+        let vi = vi_u32 as usize;
         let ty = func.value_types[vi];
         if matches!(ty, IrType::V128(_)) {
             out.has_v128 = true;
@@ -814,13 +829,11 @@ fn compute_liveness(
         if matches!(ty, IrType::V256(_)) {
             out.has_v256 = true;
         }
-        let start = scratch.val_start[vi];
-        if start == u32::MAX {
-            continue;
-        }
-        let mut end = scratch.val_end[vi];
+        let vl = scratch.val_live[vi];
+        let start = vl.start;
+        let mut end = vl.end;
         if has_loops {
-            let eb = scratch.val_ext_block[vi];
+            let eb = vl.ext_block;
             if eb != u32::MAX {
                 end = end.max(scratch.block_end[eb as usize]);
             }
@@ -839,29 +852,17 @@ fn compute_liveness(
             let cp = scratch.call_positions[0];
             start < cp && end > cp
         } else {
-            // O(1) monotonic cursor hint (values are mostly ordered by `start`), falling back to binary search.
-            let idx = if call_hint < ncalls && scratch.call_positions[call_hint] > start {
-                if call_hint == 0 || scratch.call_positions[call_hint - 1] <= start {
-                    call_hint
-                } else {
-                    scratch.call_positions.partition_point(|&cp| cp <= start)
-                }
-            } else if call_hint == ncalls && scratch.call_positions[ncalls - 1] > start {
-                scratch.call_positions.partition_point(|&cp| cp <= start)
-            } else {
-                while call_hint < ncalls && scratch.call_positions[call_hint] <= start {
-                    call_hint += 1;
-                }
-                call_hint
-            };
-            call_hint = idx;
-            idx < ncalls && scratch.call_positions[idx] < end
+            // `def_order` is strictly monotonic in `start`, so a single forward cursor is O(V + C).
+            while call_hint < ncalls && scratch.call_positions[call_hint] <= start {
+                call_hint += 1;
+            }
+            call_hint < ncalls && scratch.call_positions[call_hint] < end
         };
         let is_v256 = matches!(ty, IrType::V256(_));
         let no_callee_save =
             is_v256 || (target.arch == TargetArch::AArch64 && matches!(ty, IrType::V128(_)));
         out.intervals.push(LiveInterval {
-            val: ValueId(vi as u32),
+            val: ValueId(vi_u32),
             cls,
             start,
             end,
@@ -941,7 +942,6 @@ struct ParkedReg {
     r: u8,
     start: u32,
     end: u32,
-    density: u64,
     val: ValueId,
 }
 
@@ -1144,7 +1144,7 @@ fn try_branch_aware_linear_scan(
     }
     if has_loops {
         for vi in 0..nvals {
-            let eb = scratch.val_ext_block[vi];
+            let eb = scratch.val_live[vi].ext_block;
             if eb != u32::MAX && (eb as usize) < num_reach {
                 scratch.val_needed_arms[vi] |=
                     scratch.block_arm_mask[eb as usize] | scratch.block_live_through_arms[eb as usize];
@@ -1192,7 +1192,7 @@ fn try_branch_aware_linear_scan(
         .intervals
         .iter()
         .filter(|iv| matches!(out.locs[iv.val.0 as usize], Loc::Spill(_)))
-        .map(|iv| (scratch.val_weight[iv.val.0 as usize] as u64).max(1))
+        .map(|iv| (scratch.val_live[iv.val.0 as usize].weight as u64).max(1))
         .sum();
     scratch.ba_old_locs.clear();
     scratch.ba_old_locs.extend_from_slice(&out.locs);
@@ -1290,7 +1290,7 @@ fn try_branch_aware_linear_scan(
         .intervals
         .iter()
         .filter(|iv| matches!(out.locs[iv.val.0 as usize], Loc::Spill(_)))
-        .map(|iv| (scratch.val_weight[iv.val.0 as usize] as u64).max(1))
+        .map(|iv| (scratch.val_live[iv.val.0 as usize].weight as u64).max(1))
         .sum();
     if new_spill_cost < old_spill_cost
         || (new_spill_cost == old_spill_cost && out.num_spills < old_spills)
@@ -1319,7 +1319,6 @@ struct LinearScanClassState {
     min_active_end: u32,
     reg_start: [u32; 32],
     reg_end: [u32; 32],
-    reg_density: [u64; 32],
     reg_val: [ValueId; 32],
 }
 
@@ -1334,7 +1333,6 @@ impl LinearScanClassState {
             min_active_end: u32::MAX,
             reg_start: [0u32; 32],
             reg_end: [0u32; 32],
-            reg_density: [0u64; 32],
             reg_val: [ValueId::NONE; 32],
         }
     }
@@ -1351,12 +1349,8 @@ fn run_linear_scan(
     if !scratch.has_gp && !scratch.has_fp {
         return (0, 0);
     }
-    // Linear scan only requires intervals sorted by `start` (O(N) fast path for SSA;
-    // falls back to driftsort `sort_unstable_by_key` when out-of-order blocks pull starts earlier).
-    let already_sorted = out.intervals.windows(2).all(|w| w[0].start <= w[1].start);
-    if !already_sorted {
-        out.intervals.sort_unstable_by_key(|iv| iv.start);
-    }
+    // `compute_liveness` emits intervals in RPO `def_order`, so `start` is already sorted.
+    debug_assert!(out.intervals.windows(2).all(|w| w[0].start <= w[1].start));
 
     // Avoid clobbering incoming ABI arg regs with `bb0` fast-exit temporaries so shrink-wrapping triggers!
     let (bb0_end, sw_gp_mask, sw_fp_mask) = if cfg.shrink_wrap
@@ -1438,7 +1432,6 @@ fn run_linear_scan(
                     st.used_mask |= 1u64 << r;
                     st.reg_start[r] = p.start;
                     st.reg_end[r] = p.end;
-                    st.reg_density[r] = p.density;
                     st.reg_val[r] = p.val;
                 }
                 scratch.ba_parked.truncate(base);
@@ -1520,7 +1513,6 @@ fn run_linear_scan(
                                 r: r as u8,
                                 start: st.reg_start[r],
                                 end: st.reg_end[r],
-                                density: st.reg_density[r],
                                 val: v,
                             });
                             st.used_mask &= !(1u64 << r);
@@ -1646,11 +1638,8 @@ fn run_linear_scan(
                 st.ever_used |= bit;
             }
             out.locs[iv.val.0 as usize] = Loc::Reg(reg);
-            let iv_len = (iv.end.saturating_sub(iv.start)).max(1) as u64;
-            let iv_d = (scratch.val_weight[iv.val.0 as usize] as u64 * 1024) / iv_len;
             st.reg_start[r] = iv.start;
             st.reg_end[r] = iv.end;
-            st.reg_density[r] = iv_d;
             st.reg_val[r] = iv.val;
             if iv.end < st.min_active_end {
                 st.min_active_end = iv.end;
@@ -1664,7 +1653,7 @@ fn run_linear_scan(
                 st.used_mask
             };
             let iv_len = (iv.end.saturating_sub(iv.start)).max(1) as u64;
-            let iv_d = (scratch.val_weight[iv.val.0 as usize] as u64 * 1024) / iv_len;
+            let iv_d = (scratch.val_live[iv.val.0 as usize].weight as u64 * 1024) / iv_len;
             if cfg.reg_hints && out.remats.len() < u16::MAX as usize {
                 let iv_rop = remat_op_for(func, iv.val);
                 let mut remat_r = usize::MAX;
@@ -1676,7 +1665,9 @@ fn run_linear_scan(
                     let r = rm.trailing_zeros() as usize;
                     rm &= rm - 1;
                     if let Some(rop) = remat_op_for(func, st.reg_val[r]) {
-                        let rd = st.reg_density[r];
+                        let rlen = (st.reg_end[r].saturating_sub(st.reg_start[r])).max(1) as u64;
+                        let rd = (scratch.val_live[st.reg_val[r].0 as usize].weight as u64 * 1024)
+                            / rlen;
                         if remat_op.is_none()
                             || rd < remat_d
                             || (rd == remat_d && st.reg_end[r] > remat_end)
@@ -1695,7 +1686,6 @@ fn run_linear_scan(
                         let ev = st.reg_val[remat_r];
                         st.reg_start[remat_r] = iv.start;
                         st.reg_end[remat_r] = iv.end;
-                        st.reg_density[remat_r] = iv_d;
                         st.reg_val[remat_r] = iv.val;
                         out.locs[iv.val.0 as usize] = Loc::Reg(PReg(remat_r as u8));
                         out.locs[ev.0 as usize] = Loc::Remat(ridx);
@@ -1717,7 +1707,8 @@ fn run_linear_scan(
             while m != 0 {
                 let r = m.trailing_zeros() as usize;
                 m &= m - 1;
-                let rd = st.reg_density[r];
+                let rlen = (st.reg_end[r].saturating_sub(st.reg_start[r])).max(1) as u64;
+                let rd = (scratch.val_live[st.reg_val[r].0 as usize].weight as u64 * 1024) / rlen;
                 if rd < best_d || (rd == best_d && st.reg_end[r] > best_end) {
                     best_d = rd;
                     best_end = st.reg_end[r];
@@ -1730,7 +1721,6 @@ fn run_linear_scan(
                 let ee = st.reg_end[best_r];
                 st.reg_start[best_r] = iv.start;
                 st.reg_end[best_r] = iv.end;
-                st.reg_density[best_r] = iv_d;
                 st.reg_val[best_r] = iv.val;
                 out.locs[iv.val.0 as usize] = Loc::Reg(PReg(best_r as u8));
                 if iv.end < st.min_active_end {
@@ -2775,6 +2765,13 @@ pub fn resolve_parallel_copies(
 ) {
     out.clear();
     if copies.is_empty() {
+        return;
+    }
+    if copies.len() == 1 {
+        let (d, s, ty) = copies[0];
+        if d != s && d != Loc::None && s != Loc::None {
+            out.push(CopyMove { dst: d, src: s, ty });
+        }
         return;
     }
     let mut stack_buf = [(Loc::None, Loc::None, IrType::Void); 16];

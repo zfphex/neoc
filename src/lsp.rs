@@ -3101,7 +3101,7 @@ fn get_hover(
                 fa.typed.locals.get(lid.0 as usize).map(|local| {
                     let mut s = format_local_hover(doc, fa, local);
                     if let Some(eid) = expr_id {
-                        if let Some(Some(cv)) = fa.typed.expr_consts.get(eid.0 as usize) {
+                        if let Some(cv) = fa.typed.expr_consts.get(&eid.0) {
                             s.push_str(&format!("\n*Const value: `{}`*", format_const_val(*cv)));
                         }
                     }
@@ -6636,7 +6636,7 @@ fn collect_rename_spans_in_file(
                     if let DocTarget::Const { name, .. } = dt {
                         if fa.resolve_sym(&doc.index, *sym) == name
                             && fa.typed.expr_locals.get(ei).copied().flatten().is_none()
-                            && fa.typed.expr_consts.get(ei).copied().flatten().is_some()
+                            && fa.typed.expr_consts.contains_key(&(ei as u32))
                         {
                             let s = (expr.span.start as usize).min(src.len());
                             let e = (expr.span.end as usize).min(src.len());

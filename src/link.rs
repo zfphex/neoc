@@ -215,6 +215,13 @@ impl CodeBuf {
         }
     }
 
+    #[inline]
+    pub fn reserve_bytes(&mut self, cap: usize) {
+        if self.bytes.capacity() < cap {
+            self.bytes.reserve(cap - self.bytes.len());
+        }
+    }
+
     /// Takes emitted bytes, relocs, and optional asm text while keeping
     /// `labels`, `fixups`, and `inspect` capacities warm on `self`.
     pub fn take_emitted(&mut self) -> CodeBuf {
