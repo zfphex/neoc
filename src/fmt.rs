@@ -3271,6 +3271,46 @@ fn write_attr_arg_into(interner: &Interner, arg: &AttrArg, out: &mut String) {
             write_attr_arg_into(interner, inner, out);
             out.push(')');
         }
+        AttrArg::Contract(c) => {
+            use crate::ast::RawContract;
+            match *c {
+                RawContract::CmpConst { param, is_len, op, val } => {
+                    if param == crate::span::SymId::INVALID {
+                        let _ = write!(out, "{} {val}", op.as_str());
+                    } else if is_len {
+                        let _ = write!(out, "{}.len() {} {val}", interner.resolve(param), op.as_str());
+                    } else {
+                        let _ = write!(out, "{} {} {val}", interner.resolve(param), op.as_str());
+                    }
+                }
+                RawContract::CmpBool { op, val } => {
+                    let _ = write!(out, "{} {val}", op.as_str());
+                }
+                RawContract::ModPow2 { param, pow2 } => {
+                    let _ = write!(out, "{} % {pow2} == 0", interner.resolve(param));
+                }
+                RawContract::Aligned { param, align } => {
+                    let _ = write!(out, "aligned({}, {align})", interner.resolve(param));
+                }
+                RawContract::CmpLen { param, off, op, seq } => {
+                    if off == 0 {
+                        let _ = write!(out, "{} {} {}.len()", interner.resolve(param), op.as_str(), interner.resolve(seq));
+                    } else {
+                        let _ = write!(out, "{} + {off} {} {}.len()", interner.resolve(param), op.as_str(), interner.resolve(seq));
+                    }
+                }
+                RawContract::SumLeLen { a, b, off, seq } => {
+                    if off == 0 {
+                        let _ = write!(out, "{} + {} <= {}.len()", interner.resolve(a), interner.resolve(b), interner.resolve(seq));
+                    } else {
+                        let _ = write!(out, "{} + {} + {off} <= {}.len()", interner.resolve(a), interner.resolve(b), interner.resolve(seq));
+                    }
+                }
+                RawContract::LenRel { lhs, op, rhs } => {
+                    let _ = write!(out, "{}.len() {} {}.len()", interner.resolve(lhs), op.as_str(), interner.resolve(rhs));
+                }
+            }
+        }
     }
 }
 

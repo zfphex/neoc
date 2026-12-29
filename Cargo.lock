@@ -61,10 +61,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "neowin"
-version = "0.1.0"
-
-[[package]]
 name = "noapi"
 version = "0.1.0"
 source = "git+https://github.com/zfphex/noapi#4d507a97b92b0fdf388521911d8b24e21ad70515"

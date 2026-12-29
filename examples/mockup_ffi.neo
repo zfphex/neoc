@@ -7,35 +7,19 @@ use dynlib
 # 1. Status Types, OS Linking, CStr/WStr, and Region.stack
 # ==============================================================================
 
-@inline
-fn zero_ok(rc: i32) -> bool:
-    return rc == 0
-
-@inline
-fn hresult_ok(hr: i32) -> bool:
-    return hr >= 0
-
-@inline
-fn nonzero_ok(b: i32) -> bool:
-    return b != 0
-
-@inline
-fn bool_ok(b: bool) -> bool:
-    return b
-
-@ok(zero_ok)
+@ok(== 0)
 type OSStatus = i32
 
-@ok(hresult_ok)
+@ok(>= 0)
 type HResult = i32
 
-@ok(zero_ok)
+@ok(== 0)
 type TResult = i32
 
-@ok(nonzero_ok)
+@ok(!= 0)
 type WinBool = i32
 
-@ok(bool_ok)
+@ok(== true)
 type ClapOk = bool
 
 const COINIT_MULTITHREADED: u32     = 0x0

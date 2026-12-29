@@ -1076,26 +1076,27 @@ fn font_ascender(r: FontRenderer, px_size: f32) -> f32:
     scale = px_size / (r.metrics.units_per_em as f32)
     return (r.metrics.ascender as f32) * scale
 
-# Decode a multi-byte UTF-8 sequence starting at `text[i]` (caller guarantees `i < tlen` and `text[i] >= 0x80`).
+# Decode a multi-byte UTF-8 sequence starting at `text[i]` (caller guarantees `i < text.len()` and `text[i] >= 0x80`).
 # Kept out-of-line so the ASCII `< 128` fast path in text loops has zero extra branches or register pressure.
-fn utf8_decode_multibyte(text: str, i: i32, tlen: i32) -> (u32, i32):
+@requires(i < text.len())
+fn utf8_decode_multibyte(text: str, i: i32) -> (u32, i32):
     b0 = text[i] as u32
     if b0 >= 0xC2 && b0 <= 0xDF:
-        if i + 1 < tlen:
-            b1 = text[i + 1] as u32
+        if text.chunk[2](i) is Some(b):
+            b1 = b[1] as u32
             if (b1 & 0xC0) == 0x80:
                 return ((b0 & 0x1F) << 6) | (b1 & 0x3F), i + 2
     else if (b0 & 0xF0) == 0xE0:
-        if i + 2 < tlen:
-            b1 = text[i + 1] as u32
-            b2 = text[i + 2] as u32
+        if text.chunk[3](i) is Some(b):
+            b1 = b[1] as u32
+            b2 = b[2] as u32
             if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80:
                 return ((b0 & 0x0F) << 12) | ((b1 & 0x3F) << 6) | (b2 & 0x3F), i + 3
     else if (b0 & 0xF8) == 0xF0:
-        if i + 3 < tlen:
-            b1 = text[i + 1] as u32
-            b2 = text[i + 2] as u32
-            b3 = text[i + 3] as u32
+        if text.chunk[4](i) is Some(b):
+            b1 = b[1] as u32
+            b2 = b[2] as u32
+            b3 = b[3] as u32
             if (b1 & 0xC0) == 0x80 && (b2 & 0xC0) == 0x80 && (b3 & 0xC0) == 0x80:
                 return (((b0 & 0x07) << 18) | ((b1 & 0x3F) << 12) | ((b2 & 0x3F) << 6)
                     | (b3 & 0x3F)), i + 4
@@ -1120,7 +1121,7 @@ fn font_measure_width(r: FontRenderer, text: str, px_size: f32) -> f32:
                 gid = r.ascii_gid.get_unchecked(ch)
             i = i +% 1
         else:
-            cp, next_i = utf8_decode_multibyte(text, i, tlen)
+            cp, next_i = utf8_decode_multibyte(text, i)
             ch = cp as i32
             i = next_i
             gid = font_glyph_id(r.font, cp)
@@ -1168,7 +1169,7 @@ fn font_push_text(
                 gid = r.ascii_gid.get_unchecked(ch)
             i = i +% 1
         else:
-            cp, next_i = utf8_decode_multibyte(text, i, tlen)
+            cp, next_i = utf8_decode_multibyte(text, i)
             ch = cp as i32
             i = next_i
             gid = font_glyph_id(r.font, cp)

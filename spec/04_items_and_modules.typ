@@ -74,14 +74,35 @@ AttrArg :
     (including tuple-returning functions) is a compilation error.
   - `@cold` — hints that a `fn` or statement branch is unlikely to execute, guiding
     code layout and register allocation.
-  - `@requires(...)` — enforces compile-time contracts on a `fn` / `kernel` / `asm`
-    (`no_calls`, `no_checks`, `no_spills`, `no_tail`, `max_bytes(N)`, `max_live_gp(N)`,
-    `max_live_vec(N)`, `offthread`) or a `loop` / `simd loop` (`no_calls`,
-    `no_checks`, `no_spills`). `no_calls` forbids direct, indirect, runtime, and tail calls;
-    `no_checks` forbids surviving bounds and overflow checks; `no_spills` forbids register
-    spills; `max_live_gp(N)` and `max_live_vec(N)` bound allocated GP and vector registers;
-    `offthread` requires being called from an `@offthread` context. These are compile-time
-    assertions, not directives to elide safety checks.
+  - `@requires(...)` — enforces compile-time codegen/capability contracts and restricted
+    value preconditions on a `fn` / `kernel` / `asm` (or codegen contracts `no_calls`,
+    `no_checks`, `no_spills` on a `loop` / `simd loop`).
+    - *Codegen & capability contracts:* `no_calls` forbids direct, indirect, runtime, and
+      tail calls; `no_checks` forbids surviving bounds and overflow checks; `no_spills`
+      forbids register spills; `no_tail` forbids a scalar tail loop on `simd loop`;
+      `max_bytes(N)`, `max_live_gp(N)`, and `max_live_vec(N)` bound emitted code size and
+      allocated GP/vector registers; `offthread` requires being called from an `@offthread`
+      context. These are compile-time assertions, not directives to elide safety checks.
+    - *Restricted value preconditions:* `@requires(...)` MAY also list comma-separated
+      decidable predicates over parameters using six closed forms (evaluated in $O(1)$ during
+      Pass 1 without an SMT solver):
+      1. `param op C` (`op` in `<`, `<=`, `>`, `>=`, `==`, `!=` against an integer literal `C`);
+      2. `param % K == 0` (power-of-two `K >= 2`; when `K` is a multiple of a `simd loop`'s
+         vector width, `simd loop i in 0..param` omits its scalar tail);
+      3. `aligned(param, K)` (power-of-two byte alignment `K >= 2` for slice, array, `Vec`,
+         `str`, or `Ptr` parameters);
+      4. `param op seq.len()` or `param + C op seq.len()` (index/offset bound against a
+         sequence parameter);
+      5. `a + b <= seq.len()` or `a + b + C <= seq.len()` (window bound);
+      6. `a.len() op b.len()` (length relation between two sequence parameters).
+      Value preconditions are checked at every call site (emitting a runtime trap unless
+      statically proven by the caller's SSA facts; an unproved call inside a `@requires(no_checks)`
+      caller is a compile-time error) and assumed true on callee entry. Functions with value
+      preconditions CANNOT be converted to raw `fn(...)` pointers (`types.fnptr.restrictions`).
+  - `@ensures(...)` — declares restricted value postconditions on a `fn` / `kernel` / `asm`
+    using the same six predicate forms over parameters (e.g., `@ensures(v.len() >= needed)`
+    on a `mut Vec[T]` parameter). Postconditions are checked before callee returns (elided
+    when statically proven) and assumed true in the caller immediately after the call.
   - `@offthread` — marks a top-level zero-parameter `fn main` (returning `void` or `i32`)
     to run off the OS main thread (useful for UI/window event-loop integration).
   - `@gpu` / `@gpu(vertex)` / `@gpu(fragment)` / `@gpu(compute)` / `@gpu(compute, x, y, z)`

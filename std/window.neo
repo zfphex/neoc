@@ -1,6 +1,6 @@
 # Native Standard Window Module (`std/window.neo`, `--profile=native`).
 #
-# 100% native Neolang implementation replacing the Rust `neowin` crate:
+# 100% native Neolang windowing implementation:
 # - macOS: Cocoa / AppKit / CoreVideo / IOSurface / QuartzCore (`std/window_macos.neo`)
 # - Windows: Win32 / GDI / DWM / OLE COM IDropTarget (`std/window_win32.neo`)
 # - Linux / Headless: Fallback backend (`std/window_fallback.neo`)

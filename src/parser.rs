@@ -651,6 +651,135 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
         }
     }
 
+    fn eat_contract_cmp(&mut self) -> Option<ContractCmp> {
+        let op = match self.peek() {
+            TokKind::Lt => ContractCmp::Lt,
+            TokKind::LtEq => ContractCmp::Le,
+            TokKind::Gt => ContractCmp::Gt,
+            TokKind::GtEq => ContractCmp::Ge,
+            TokKind::EqEq => ContractCmp::Eq,
+            TokKind::BangEq => ContractCmp::Ne,
+            _ => return None,
+        };
+        self.bump();
+        Some(op)
+    }
+
+    fn parse_signed_attr_int(&mut self) -> Option<i64> {
+        let neg = if self.peek() == TokKind::Minus && self.peek_at(1) == TokKind::IntLit {
+            self.bump();
+            true
+        } else {
+            false
+        };
+        if self.peek() != TokKind::IntLit {
+            return None;
+        }
+        let itxt = self.cur_text();
+        self.bump();
+        let u = parse_int_literal(itxt).unwrap_or(0) as i64;
+        Some(if neg { u.wrapping_neg() } else { u })
+    }
+
+    fn parse_contract_add_tail(&mut self) -> Option<(Option<SymId>, i32)> {
+        if let Some(c) = self.parse_signed_attr_int() {
+            if !(0..=i32::MAX as i64).contains(&c) {
+                self.diags.error(
+                    self.cur_span(),
+                    "codegen.contract",
+                    "value contract offset must be a non-negative 32-bit integer",
+                );
+                return None;
+            }
+            return Some((None, c as i32));
+        }
+        let (b, _) = self.expect_ident("items.attr")?;
+        let mut off = 0i32;
+        if self.eat(TokKind::Plus) {
+            if let Some(c) = self.parse_signed_attr_int() {
+                if !(0..=i32::MAX as i64).contains(&c) {
+                    self.diags.error(
+                        self.cur_span(),
+                        "codegen.contract",
+                        "value contract offset must be a non-negative 32-bit integer",
+                    );
+                    return None;
+                }
+                off = c as i32;
+            } else {
+                self.diags.error(
+                    self.cur_span(),
+                    "codegen.contract",
+                    "expected integer offset after `+` in value contract",
+                );
+                return None;
+            }
+        }
+        Some((Some(b), off))
+    }
+
+    /// Parses RHS of a contract comparison when LHS was `seq.len()` or `param (+ ...)`.
+    fn parse_contract_len_rhs(
+        &mut self,
+        first_sym: SymId,
+        second_sym: Option<SymId>,
+        off: i32,
+        op: ContractCmp,
+    ) -> Option<AttrArg> {
+        if let Some(val) = self.parse_signed_attr_int() {
+            if second_sym.is_none() && off == 0 {
+                return Some(AttrArg::Contract(RawContract::CmpConst {
+                    param: first_sym,
+                    is_len: false,
+                    op,
+                    val,
+                }));
+            }
+            self.diags.error(
+                self.cur_span(),
+                "codegen.contract",
+                "offset/sum contracts must compare against `<seq>.len()`, not a constant",
+            );
+            return None;
+        }
+        let (rhs_sym, _) = self.expect_ident("items.attr")?;
+        if self.eat(TokKind::Dot) {
+            let (m, _) = self.expect_ident("items.attr")?;
+            if self.interner.resolve_sym(m) != "len" {
+                self.diags.error(self.cur_span(), "codegen.contract", "only `.len()` is supported in value contracts");
+                return None;
+            }
+            if self.eat(TokKind::LParen) {
+                self.expect(TokKind::RParen, "items.attr");
+            }
+            if let Some(b) = second_sym {
+                if !matches!(op, ContractCmp::Le | ContractCmp::Lt) {
+                    self.diags.error(self.cur_span(), "codegen.contract", "sum contract must use `<=` or `<` against `.len()`");
+                    return None;
+                }
+                let adj_off = if op == ContractCmp::Lt { off.saturating_add(1) } else { off };
+                return Some(AttrArg::Contract(RawContract::SumLeLen {
+                    a: first_sym,
+                    b,
+                    off: adj_off,
+                    seq: rhs_sym,
+                }));
+            }
+            return Some(AttrArg::Contract(RawContract::CmpLen {
+                param: first_sym,
+                off,
+                op,
+                seq: rhs_sym,
+            }));
+        }
+        self.diags.error(
+            self.cur_span(),
+            "codegen.contract",
+            "expected integer constant or `<seq>.len()` on right side of contract",
+        );
+        None
+    }
+
     fn parse_attr_arg(&mut self) -> Option<AttrArg> {
         match self.peek() {
             TokKind::Ident => {
@@ -666,8 +795,115 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
                             break;
                         }
                     }
+                    let is_len = segs.len() == 2 && self.interner.resolve_sym(segs[1]) == "len";
+                    if is_len {
+                        let had_parens = self.eat(TokKind::LParen);
+                        if had_parens {
+                            self.expect(TokKind::RParen, "items.attr");
+                        }
+                        if let Some(op) = self.eat_contract_cmp() {
+                            // `seq.len() <op> rhs`
+                            if let Some(val) = self.parse_signed_attr_int() {
+                                return Some(AttrArg::Contract(RawContract::CmpConst {
+                                    param: first_sym,
+                                    is_len: true,
+                                    op,
+                                    val,
+                                }));
+                            }
+                            let (rhs_sym, _) = self.expect_ident("items.attr")?;
+                            if self.eat(TokKind::Dot) {
+                                let (m, _) = self.expect_ident("items.attr")?;
+                                if self.interner.resolve_sym(m) != "len" {
+                                    self.diags.error(self.cur_span(), "codegen.contract", "only `.len()` is supported in value contracts");
+                                    return None;
+                                }
+                                if self.eat(TokKind::LParen) {
+                                    self.expect(TokKind::RParen, "items.attr");
+                                }
+                                return Some(AttrArg::Contract(RawContract::LenRel {
+                                    lhs: first_sym,
+                                    op,
+                                    rhs: rhs_sym,
+                                }));
+                            }
+                            let (second_sym, off) = if self.eat(TokKind::Plus) {
+                                self.parse_contract_add_tail()?
+                            } else {
+                                (None, 0)
+                            };
+                            let flipped = op.swap();
+                            if let Some(b) = second_sym {
+                                if !matches!(flipped, ContractCmp::Le | ContractCmp::Lt) {
+                                    self.diags.error(self.cur_span(), "codegen.contract", "sum contract must bound against `.len()`");
+                                    return None;
+                                }
+                                let adj_off = if flipped == ContractCmp::Lt { off.saturating_add(1) } else { off };
+                                return Some(AttrArg::Contract(RawContract::SumLeLen {
+                                    a: rhs_sym,
+                                    b,
+                                    off: adj_off,
+                                    seq: first_sym,
+                                }));
+                            }
+                            return Some(AttrArg::Contract(RawContract::CmpLen {
+                                param: rhs_sym,
+                                off,
+                                op: flipped,
+                                seq: first_sym,
+                            }));
+                        }
+                    }
                     Some(AttrArg::Path(segs))
+                } else if self.eat(TokKind::Percent) {
+                    let pow2 = match self.parse_signed_attr_int() {
+                        Some(v) if v >= 0 => v as u64,
+                        _ => {
+                            self.diags.error(
+                                self.cur_span(),
+                                "codegen.contract",
+                                "modulo contract divisor must be a power of two >= 2",
+                            );
+                            return None;
+                        }
+                    };
+                    if !self.eat(TokKind::EqEq) || self.parse_signed_attr_int() != Some(0) {
+                        self.diags.error(
+                            self.cur_span(),
+                            "codegen.contract",
+                            "modulo contract must have form `<param> % <pow2> == 0`",
+                        );
+                        return None;
+                    }
+                    Some(AttrArg::Contract(RawContract::ModPow2 { param: first_sym, pow2 }))
+                } else if self.eat(TokKind::Plus) {
+                    let (second_sym, off) = self.parse_contract_add_tail()?;
+                    let Some(op) = self.eat_contract_cmp() else {
+                        self.diags.error(self.cur_span(), "codegen.contract", "expected comparison operator in value contract");
+                        return None;
+                    };
+                    self.parse_contract_len_rhs(first_sym, second_sym, off, op)
+                } else if let Some(op) = self.eat_contract_cmp() {
+                    self.parse_contract_len_rhs(first_sym, None, 0, op)
                 } else if self.eat(TokKind::LParen) {
+                    if self.interner.resolve_sym(first_sym) == "aligned" {
+                        let (p, _) = self.expect_ident("items.attr")?;
+                        self.expect(TokKind::Comma, "items.attr")?;
+                        let align = match self.parse_signed_attr_int() {
+                            Some(v) if v >= 0 => v as u64,
+                            _ => {
+                                self.diags.error(
+                                    self.cur_span(),
+                                    "codegen.contract",
+                                    "`aligned(...)` alignment must be a power of two >= 2",
+                                );
+                                self.expect(TokKind::RParen, "items.attr");
+                                return None;
+                            }
+                        };
+                        self.expect(TokKind::RParen, "items.attr");
+                        return Some(AttrArg::Contract(RawContract::Aligned { param: p, align }));
+                    }
                     let arg = if self.peek() == TokKind::IntLit {
                         let itxt = self.cur_text();
                         self.bump();
@@ -685,16 +921,64 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
                     Some(AttrArg::Ident(first_sym))
                 }
             }
-            TokKind::IntLit => {
-                let txt = self.cur_text();
-                self.bump();
-                let val = parse_int_literal(txt).unwrap_or(0) as i64;
+            TokKind::IntLit | TokKind::Minus if self.peek() == TokKind::IntLit || self.peek_at(1) == TokKind::IntLit => {
+                let val = self.parse_signed_attr_int().unwrap_or(0);
+                if let Some(op) = self.eat_contract_cmp() {
+                    let (param, _) = self.expect_ident("items.attr")?;
+                    let mut is_len = false;
+                    if self.eat(TokKind::Dot) {
+                        let (m, _) = self.expect_ident("items.attr")?;
+                        if self.interner.resolve_sym(m) != "len" {
+                            self.diags.error(self.cur_span(), "codegen.contract", "only `.len()` is supported in value contracts");
+                            return None;
+                        }
+                        if self.eat(TokKind::LParen) {
+                            self.expect(TokKind::RParen, "items.attr");
+                        }
+                        is_len = true;
+                    }
+                    return Some(AttrArg::Contract(RawContract::CmpConst {
+                        param,
+                        is_len,
+                        op: op.swap(),
+                        val,
+                    }));
+                }
                 Some(AttrArg::Int(val))
             }
             TokKind::StrLit => {
                 let txt = self.cur_text();
                 self.bump();
                 Some(AttrArg::Str(unescape_string_literal(txt)))
+            }
+            TokKind::Lt
+            | TokKind::LtEq
+            | TokKind::Gt
+            | TokKind::GtEq
+            | TokKind::EqEq
+            | TokKind::BangEq => {
+                let op = self.eat_contract_cmp().unwrap();
+                if let Some(val) = self.parse_signed_attr_int() {
+                    Some(AttrArg::Contract(RawContract::CmpConst {
+                        param: SymId::INVALID,
+                        is_len: false,
+                        op,
+                        val,
+                    }))
+                } else if self.eat(TokKind::KwTrue) {
+                    Some(AttrArg::Contract(RawContract::CmpBool { op, val: true }))
+                } else if self.eat(TokKind::KwFalse) {
+                    Some(AttrArg::Contract(RawContract::CmpBool { op, val: false }))
+                } else {
+                    Some(AttrArg::Op(match op {
+                        ContractCmp::Lt => AttrOp::Lt,
+                        ContractCmp::Le => AttrOp::Le,
+                        ContractCmp::Gt => AttrOp::Gt,
+                        ContractCmp::Ge => AttrOp::Ge,
+                        ContractCmp::Eq => AttrOp::Eq,
+                        ContractCmp::Ne => AttrOp::Ne,
+                    }))
+                }
             }
             k if tok_to_attr_op(k).is_some() => {
                 self.bump();

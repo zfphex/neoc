@@ -1608,7 +1608,7 @@ fn raster_text_fb(
                 gid = ag[ch_u]
             ci = ci +% 1
         else:
-            cp, next_ci = utf8_decode_multibyte(txt, ci as i32, tlen_i)
+            cp, next_ci = utf8_decode_multibyte(txt, ci as i32)
             ch = cp as i32
             ci = next_ci as u64
             gid = font_glyph_id(r.font, cp)

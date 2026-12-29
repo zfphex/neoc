@@ -56,7 +56,6 @@ struct LowerTyped<'a> {
     expr_locals: &'a mut [Option<LocalId>],
     expr_moves: &'a mut [bool],
     expr_nonzero: &'a [bool],
-    expr_in_bounds: &'a [bool],
     expr_consts: &'a mut rustc_hash::FxHashMap<u32, ConstVal>,
     pat_consts: &'a rustc_hash::FxHashMap<u32, ConstVal>,
     expr_fn_refs: &'a rustc_hash::FxHashMap<u32, FnId>,
@@ -81,7 +80,6 @@ impl<'a> LowerTyped<'a> {
             expr_locals: &mut tb.expr_locals,
             expr_moves: &mut tb.expr_moves,
             expr_nonzero: &tb.expr_nonzero,
-            expr_in_bounds: &tb.expr_in_bounds,
             expr_consts: &mut tb.expr_consts,
             pat_consts: &tb.pat_consts,
             expr_fn_refs: &tb.expr_fn_refs,
@@ -106,7 +104,6 @@ impl<'a> LowerTyped<'a> {
             expr_locals: self.expr_locals,
             expr_moves: self.expr_moves,
             expr_nonzero: self.expr_nonzero,
-            expr_in_bounds: self.expr_in_bounds,
             expr_consts: self.expr_consts,
             pat_consts: self.pat_consts,
             expr_fn_refs: self.expr_fn_refs,
@@ -148,14 +145,6 @@ impl<'a> LowerTyped<'a> {
     #[inline]
     fn is_expr_nonzero(&self, eid: ExprId) -> bool {
         self.expr_nonzero
-            .get(eid.0 as usize)
-            .copied()
-            .unwrap_or(false)
-    }
-
-    #[inline]
-    fn is_expr_in_bounds(&self, eid: ExprId) -> bool {
-        self.expr_in_bounds
             .get(eid.0 as usize)
             .copied()
             .unwrap_or(false)
@@ -831,8 +820,20 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         }
     }
 
+    // Seed block-0 `Op::Assume` facts from function `@requires(...)` value contracts.
+    if sig.preconds_len > 0 {
+        for &c in index.fn_preconds(sig) {
+            lowerer.emit_value_contract_assume(c, None, &sig.params);
+        }
+    }
+
     let tail = lowerer.lower_block(body.stmts, true);
     if !lowerer.terminated {
+        if sig.postconds_len > 0 {
+            for &c in index.fn_postconds(sig) {
+                lowerer.emit_value_contract_check(c, None, &sig.params);
+            }
+        }
         if lowerer.sret_ptr.is_some() {
             if let Some(tv) = tail {
                 let sz = index.type_meta(sig.ret_ty).size;
@@ -3677,22 +3678,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             };
                             let base_ptr = self.lower_expr(base);
                             let idx_64 = self.coerce_index_u64(idx_expr);
-                            let proven = self.typed.is_expr_in_bounds(*target);
                             let elem_ptr = if let Some(len) = arr_len {
-                                if proven || self.is_statically_in_bounds(idx_expr, len) {
+                                if self.is_statically_in_bounds(idx_expr, len) {
                                     self.emit_unchecked_elem_ptr(base_ptr, idx_64, elem_ty)
                                 } else {
                                     self.emit_array_bounds_checked_elem_ptr(
                                         base_ptr, len, idx_64, elem_ty,
                                     )
                                 }
-                            } else if proven {
-                                let data = self.ir.push_inst(
-                                    self.cur_bb,
-                                    IrType::Ptr,
-                                    Op::Load { ptr: base_ptr, offset: 0 },
-                                );
-                                self.emit_unchecked_elem_ptr(data, idx_64, elem_ty)
                             } else {
                                 self.emit_bounds_checked_elem_ptr(base_ptr, idx_64, elem_ty)
                             };
@@ -4414,6 +4407,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                 }
                 if !self.terminated {
+                    if sig.postconds_len > 0 {
+                        for &c in self.index.fn_postconds(sig) {
+                            self.emit_value_contract_check(c, None, &sig.params);
+                        }
+                    }
                     self.emit_cleanups_to(0);
                     // Void `main` is lowered with an implicit i32 exit code. A
                     // `return <void-expr>` (e.g. `return print(...)`) must still
@@ -5500,7 +5498,6 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
         let mut slice_ptrs: Vec<(ExprId, ExprId, ValueId, TypeId)> =
             Vec::with_capacity(plan.slices.len());
-        let mut oob_any: Option<ValueId> = None;
         for acc in &plan.slices {
             // Deduplicate identical `(base_place, idx_expr)` accesses (e.g. read-modify-write `fb[off + x]`).
             if let Some(&(_, _, prev_dptr, _)) = slice_ptrs.iter().find(|&&(prev_base, prev_idx, _, _)| {
@@ -5557,52 +5554,31 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
             if let Some(end_u64) = bounds_end_u64 {
                 if let Some(off_i64) = off_val {
-                    // Wrap-safe single hoisted check: `off <= slen && end <= slen - off`.
-                    let oob1 = self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::I8,
-                        Op::ICmp(ICmpCond::Ugt, off_i64, slen),
-                    );
+                    let prev_orig = self.ir.cur_origin;
+                    if self.ir.record_meta {
+                        self.ir.cur_origin = crate::link::OriginTag::BoundsCheck;
+                    }
+                    self.emit_trap_bounds(off_i64, slen, true);
                     let rem = self
                         .ir
                         .push_inst(self.cur_bb, IrType::I64, Op::Sub(slen, off_i64));
-                    let oob2 = self.ir.push_inst(
-                        self.cur_bb,
-                        IrType::I8,
-                        Op::ICmp(ICmpCond::Ugt, end_u64, rem),
-                    );
-                    let oob = self
-                        .ir
-                        .push_inst(self.cur_bb, IrType::I8, Op::Or(oob1, oob2));
-                    oob_any = Some(match oob_any {
-                        None => oob,
-                        Some(prev) => self
-                            .ir
-                            .push_inst(self.cur_bb, IrType::I8, Op::Or(prev, oob)),
-                    });
+                    self.emit_trap_bounds(end_u64, rem, true);
+                    self.ir.cur_origin = prev_orig;
                 } else {
                     let proven_in_bounds = acc.array_len.is_some_and(|arr_len| {
                         bounds_end_const.is_some_and(|e| e >= 0 && (e as u64) <= arr_len)
                     });
                     if !proven_in_bounds {
-                        let oob = self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::I8,
-                            Op::ICmp(ICmpCond::Ugt, end_u64, slen),
-                        );
-                        oob_any = Some(match oob_any {
-                            None => oob,
-                            Some(prev) => self
-                                .ir
-                                .push_inst(self.cur_bb, IrType::I8, Op::Or(prev, oob)),
-                        });
+                        let prev_orig = self.ir.cur_origin;
+                        if self.ir.record_meta {
+                            self.ir.cur_origin = crate::link::OriginTag::BoundsCheck;
+                        }
+                        self.emit_trap_bounds(end_u64, slen, true);
+                        self.ir.cur_origin = prev_orig;
                     }
                 }
             }
             slice_ptrs.push((acc.base_expr, acc.idx_expr, dptr, acc.elem_ty));
-        }
-        if let Some(oob) = oob_any {
-            self.emit_trap_if(oob);
         }
 
         (col_ptrs, slice_ptrs)
@@ -6312,6 +6288,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             let ptr =
                                 self.ir
                                     .push_inst(self.cur_bb, IrType::Ptr, Op::Add(base_ptr, off));
+                            if !is_table_col {
+                                self.ir.ir_flags |= crate::ir::IR_FLAG_HAS_ALIGN_QUERY;
+                            }
                             self.ir.push_inst(
                                 self.cur_bb,
                                 IrType::Void,
@@ -6441,7 +6420,36 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let _ = simd_width;
         let can_avx2 = false;
         let effective_step = if can_avx2 { 8 } else { step };
-        let exact_multiple = matches!(const_bounds, Some(len) if len % effective_step == 0);
+        let contract_multiple = const_start == Some(0)
+            && (self.ir.fn_id as usize) < self.index.fns.len()
+            && {
+                let sig = &self.index.fns[self.ir.fn_id as usize];
+                let mut ok = false;
+                for &c in self.index.fn_preconds(sig) {
+                    if let crate::sema::ValueContract::ModPow2 { param, mask } = c {
+                        let mult = (mask + 1) as usize;
+                        if mult >= effective_step && mult % effective_step == 0 {
+                            let entry_idx =
+                                param as usize + usize::from(self.sret_ptr.is_some());
+                            if entry_idx < self.ir.blocks[0].params_len as usize {
+                                let pv = self.ir.block_param(BlockId(0), entry_idx);
+                                if vec_end == pv
+                                    || matches!(
+                                        self.ir.val_def.get(vec_end.0 as usize).copied(),
+                                        Some(d) if d != u32::MAX && matches!(self.ir.insts[d as usize].op, Op::SExt(s) | Op::ZExt(s) if s == pv)
+                                    )
+                                {
+                                    ok = true;
+                                    break;
+                                }
+                            }
+                        }
+                    }
+                }
+                ok
+            };
+        let exact_multiple =
+            contract_multiple || matches!(const_bounds, Some(len) if len % effective_step == 0);
         // Carry consecutive integer indices through the vector loop. Convert to
         // float at the use, not on the backedge (large f32 coordinates lose bits).
         let carry_index =
@@ -9702,11 +9710,359 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
+    fn contract_param_val(
+        &mut self,
+        param_idx: u8,
+        ty: TypeId,
+        call_arg_base: Option<usize>,
+    ) -> ValueId {
+        let idx = param_idx as usize;
+        if let Some(base) = call_arg_base {
+            self.vals_buf[base + idx]
+        } else {
+            let raw = self.local_vals[idx];
+            if self.addr_taken_slots.get(idx).copied().flatten().is_some() {
+                self.ir
+                    .push_inst(self.cur_bb, self.scalar_ty(ty), Op::Load { ptr: raw, offset: 0 })
+            } else {
+                raw
+            }
+        }
+    }
+
+    fn emit_contract_int_u64(&mut self, v: ValueId, ty: TypeId) -> ValueId {
+        let ir_ty = self.ir.val_ty(v);
+        if ir_ty == IrType::I64 {
+            v
+        } else if ty.is_unsigned_int() {
+            self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(v))
+        } else {
+            self.ir.push_inst(self.cur_bb, IrType::I64, Op::SExt(v))
+        }
+    }
+
+    fn emit_contract_load_len(&mut self, hdr: ValueId, ty: TypeId) -> ValueId {
+        match self.tmeta(ty).kind {
+            TypeKind::Array { len, .. } => {
+                self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(len as i64))
+            }
+            TypeKind::Table(_) => {
+                let c32 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::LoadMeta { ptr: hdr, offset: 0 });
+                self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(c32))
+            }
+            _ => self.ir.push_inst(self.cur_bb, IrType::I64, Op::LoadMeta { ptr: hdr, offset: 8 }),
+        }
+    }
+
+    fn emit_contract_load_ptr(&mut self, hdr: ValueId, ty: TypeId) -> ValueId {
+        match self.tmeta(ty).kind {
+            TypeKind::Array { .. } | TypeKind::Ptr { .. } => hdr,
+            _ => self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::LoadMeta { ptr: hdr, offset: 0 }),
+        }
+    }
+
+    fn emit_value_contract_assume(
+        &mut self,
+        c: crate::sema::ValueContract,
+        call_arg_base: Option<usize>,
+        params: &[crate::sema::ParamSig],
+    ) {
+        use crate::ast::ContractCmp;
+        use crate::sema::ValueContract;
+        match c {
+            ValueContract::CmpConst { param, op, val } => {
+                let pty = params[param as usize].ty;
+                let pv = self.contract_param_val(param, pty, call_arg_base);
+                let (v, signed) = if pty.is_int() {
+                    (pv, !pty.is_unsigned_int())
+                } else {
+                    (self.emit_contract_load_len(pv, pty), false)
+                };
+                let ir_ty = self.ir.val_ty(v);
+                let cv = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(val));
+                let (a, b, kind) = match (op, signed) {
+                    (ContractCmp::Lt, false) => (v, cv, crate::ir::ASSUME_ULT),
+                    (ContractCmp::Le, false) => (v, cv, crate::ir::ASSUME_ULE),
+                    (ContractCmp::Gt, false) => (cv, v, crate::ir::ASSUME_ULT),
+                    (ContractCmp::Ge, false) => (cv, v, crate::ir::ASSUME_ULE),
+                    (ContractCmp::Lt, true) => (v, cv, crate::ir::ASSUME_SLT),
+                    (ContractCmp::Le, true) => (v, cv, crate::ir::ASSUME_SLE),
+                    (ContractCmp::Gt, true) => (cv, v, crate::ir::ASSUME_SLT),
+                    (ContractCmp::Ge, true) => (cv, v, crate::ir::ASSUME_SLE),
+                    (ContractCmp::Eq, _) => (v, cv, crate::ir::ASSUME_EQ),
+                    (ContractCmp::Ne, _) => (v, cv, crate::ir::ASSUME_NE),
+                };
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a, b, kind });
+            }
+            ValueContract::ModPow2 { param, mask } => {
+                let pty = params[param as usize].ty;
+                let v = self.contract_param_val(param, pty, call_arg_base);
+                let ir_ty = self.ir.val_ty(v);
+                let mv = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(mask as i64));
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a: v, b: mv, kind: crate::ir::ASSUME_ZMASK });
+            }
+            ValueContract::Aligned { param, mask } => {
+                self.ir.ir_flags |= crate::ir::IR_FLAG_HAS_ALIGN_QUERY;
+                let pty = params[param as usize].ty;
+                let pv = self.contract_param_val(param, pty, call_arg_base);
+                let p = self.emit_contract_load_ptr(pv, pty);
+                let mv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(mask as i64));
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a: p, b: mv, kind: crate::ir::ASSUME_ZMASK });
+            }
+            ValueContract::CmpLen { param, off, op, seq } => {
+                let pty = params[param as usize].ty;
+                let sty = params[seq as usize].ty;
+                let pv = self.contract_param_val(param, pty, call_arg_base);
+                let sv = self.contract_param_val(seq, sty, call_arg_base);
+                let iv = self.emit_contract_int_u64(pv, pty);
+                let len = self.emit_contract_load_len(sv, sty);
+                if off > 0 && matches!(op, ContractCmp::Lt | ContractCmp::Le) {
+                    let ov = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(off as i64));
+                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a: ov, b: len, kind: crate::ir::ASSUME_ULE });
+                    let rem = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, ov));
+                    let kind = if op == ContractCmp::Lt { crate::ir::ASSUME_ULT } else { crate::ir::ASSUME_ULE };
+                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a: iv, b: rem, kind });
+                } else {
+                    if !pty.is_unsigned_int()
+                        && matches!(op, ContractCmp::Gt | ContractCmp::Ge)
+                    {
+                        let zero = self.ir.push_inst(self.cur_bb, self.ir.val_ty(pv), Op::ConstInt(0));
+                        self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a: zero, b: pv, kind: crate::ir::ASSUME_SLE });
+                    }
+                    let (a, b, kind) = match op {
+                        ContractCmp::Lt => (iv, len, crate::ir::ASSUME_ULT),
+                        ContractCmp::Le => (iv, len, crate::ir::ASSUME_ULE),
+                        ContractCmp::Gt => (len, iv, crate::ir::ASSUME_ULT),
+                        ContractCmp::Ge => (len, iv, crate::ir::ASSUME_ULE),
+                        ContractCmp::Eq => (iv, len, crate::ir::ASSUME_EQ),
+                        ContractCmp::Ne => (iv, len, crate::ir::ASSUME_NE),
+                    };
+                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a, b, kind });
+                }
+            }
+            ValueContract::SumLeLen { a, b, off, seq } => {
+                let aty = params[a as usize].ty;
+                let bty = params[b as usize].ty;
+                let sty = params[seq as usize].ty;
+                let raw_a = self.contract_param_val(a, aty, call_arg_base);
+                let raw_b = self.contract_param_val(b, bty, call_arg_base);
+                let raw_s = self.contract_param_val(seq, sty, call_arg_base);
+                let av = self.emit_contract_int_u64(raw_a, aty);
+                let bv = self.emit_contract_int_u64(raw_b, bty);
+                let len = self.emit_contract_load_len(raw_s, sty);
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a: av, b: len, kind: crate::ir::ASSUME_ULE });
+                let rem1 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, av));
+                if off > 0 {
+                    let ov = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(off as i64));
+                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a: ov, b: rem1, kind: crate::ir::ASSUME_ULE });
+                    let rem2 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(rem1, ov));
+                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a: bv, b: rem2, kind: crate::ir::ASSUME_ULE });
+                } else {
+                    self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a: bv, b: rem1, kind: crate::ir::ASSUME_ULE });
+                }
+            }
+            ValueContract::LenRel { lhs, op, rhs } => {
+                let lty = params[lhs as usize].ty;
+                let rty = params[rhs as usize].ty;
+                let lv = self.contract_param_val(lhs, lty, call_arg_base);
+                let rv = self.contract_param_val(rhs, rty, call_arg_base);
+                let l1 = self.emit_contract_load_len(lv, lty);
+                let l2 = self.emit_contract_load_len(rv, rty);
+                let (a, b, kind) = match op {
+                    ContractCmp::Lt => (l1, l2, crate::ir::ASSUME_ULT),
+                    ContractCmp::Le => (l1, l2, crate::ir::ASSUME_ULE),
+                    ContractCmp::Gt => (l2, l1, crate::ir::ASSUME_ULT),
+                    ContractCmp::Ge => (l2, l1, crate::ir::ASSUME_ULE),
+                    ContractCmp::Eq => (l1, l2, crate::ir::ASSUME_EQ),
+                    ContractCmp::Ne => (l1, l2, crate::ir::ASSUME_NE),
+                };
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Assume { a, b, kind });
+            }
+        }
+    }
+
+    fn emit_value_contract_check(
+        &mut self,
+        c: crate::sema::ValueContract,
+        call_arg_base: Option<usize>,
+        params: &[crate::sema::ParamSig],
+    ) {
+        use crate::ast::ContractCmp;
+        use crate::sema::ValueContract;
+        let prev_orig = self.ir.cur_origin;
+        if self.ir.record_meta {
+            self.ir.cur_origin = crate::link::OriginTag::BoundsCheck;
+        }
+        match c {
+            ValueContract::CmpConst { param, op, val } => {
+                let pty = params[param as usize].ty;
+                let pv = self.contract_param_val(param, pty, call_arg_base);
+                let (v_raw, signed) = if pty.is_int() {
+                    (pv, !pty.is_unsigned_int())
+                } else {
+                    (self.emit_contract_load_len(pv, pty), false)
+                };
+                if !signed {
+                    let v = self.emit_contract_int_u64(v_raw, if pty.is_int() { pty } else { TypeId::U64 });
+                    let cv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(val));
+                    match op {
+                        ContractCmp::Lt => self.emit_trap_bounds(v, cv, false),
+                        ContractCmp::Le => self.emit_trap_bounds(v, cv, true),
+                        ContractCmp::Gt => self.emit_trap_bounds(cv, v, false),
+                        ContractCmp::Ge => self.emit_trap_bounds(cv, v, true),
+                        ContractCmp::Eq => {
+                            let diff = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Xor(v, cv));
+                            let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                            self.emit_trap_bounds(diff, one, false);
+                        }
+                        ContractCmp::Ne => {
+                            if val == 0 {
+                                let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                                self.emit_trap_bounds(one, v, true);
+                            } else {
+                                let eq = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, v, cv));
+                                let eq64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(eq));
+                                let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                                self.emit_trap_bounds(eq64, one, false);
+                            }
+                        }
+                    }
+                } else {
+                    let ir_ty = self.ir.val_ty(v_raw);
+                    let cv = self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(val));
+                    let fail_cc = match op {
+                        ContractCmp::Lt => ICmpCond::Sge,
+                        ContractCmp::Le => ICmpCond::Sgt,
+                        ContractCmp::Gt => ICmpCond::Sle,
+                        ContractCmp::Ge => ICmpCond::Slt,
+                        ContractCmp::Eq => ICmpCond::Ne,
+                        ContractCmp::Ne => ICmpCond::Eq,
+                    };
+                    let bad = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(fail_cc, v_raw, cv));
+                    let bad64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(bad));
+                    let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                    self.emit_trap_bounds(bad64, one, false);
+                }
+            }
+            ValueContract::ModPow2 { param, mask } => {
+                let pty = params[param as usize].ty;
+                let pv = self.contract_param_val(param, pty, call_arg_base);
+                let v = self.emit_contract_int_u64(pv, pty);
+                let mv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(mask as i64));
+                let rem = self.ir.push_inst(self.cur_bb, IrType::I64, Op::And(v, mv));
+                let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                self.emit_trap_bounds(rem, one, false);
+            }
+            ValueContract::Aligned { param, mask } => {
+                self.ir.ir_flags |= crate::ir::IR_FLAG_HAS_ALIGN_QUERY;
+                let pty = params[param as usize].ty;
+                let pv = self.contract_param_val(param, pty, call_arg_base);
+                let p = self.emit_contract_load_ptr(pv, pty);
+                let pi = self.ir.push_inst(self.cur_bb, IrType::I64, Op::BitCast(p));
+                let mv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(mask as i64));
+                let rem = self.ir.push_inst(self.cur_bb, IrType::I64, Op::And(pi, mv));
+                let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                self.emit_trap_bounds(rem, one, false);
+            }
+            ValueContract::CmpLen { param, off, op, seq } => {
+                let pty = params[param as usize].ty;
+                let sty = params[seq as usize].ty;
+                let pv = self.contract_param_val(param, pty, call_arg_base);
+                let sv = self.contract_param_val(seq, sty, call_arg_base);
+                let iv = self.emit_contract_int_u64(pv, pty);
+                let len = self.emit_contract_load_len(sv, sty);
+                if off > 0 && matches!(op, ContractCmp::Lt | ContractCmp::Le) {
+                    let ov = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(off as i64));
+                    self.emit_trap_bounds(ov, len, true);
+                    let rem = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, ov));
+                    self.emit_trap_bounds(iv, rem, op == ContractCmp::Le);
+                } else {
+                    if !pty.is_unsigned_int()
+                        && matches!(op, ContractCmp::Gt | ContractCmp::Ge)
+                    {
+                        let zero = self.ir.push_inst(self.cur_bb, self.ir.val_ty(pv), Op::ConstInt(0));
+                        let neg = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Slt, pv, zero));
+                        let neg64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(neg));
+                        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                        self.emit_trap_bounds(neg64, one, false);
+                    }
+                    match op {
+                        ContractCmp::Lt => self.emit_trap_bounds(iv, len, false),
+                        ContractCmp::Le => self.emit_trap_bounds(iv, len, true),
+                        ContractCmp::Gt => self.emit_trap_bounds(len, iv, false),
+                        ContractCmp::Ge => self.emit_trap_bounds(len, iv, true),
+                        ContractCmp::Eq => {
+                            let diff = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Xor(iv, len));
+                            let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                            self.emit_trap_bounds(diff, one, false);
+                        }
+                        ContractCmp::Ne => {
+                            let eq = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, iv, len));
+                            let eq64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(eq));
+                            let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                            self.emit_trap_bounds(eq64, one, false);
+                        }
+                    }
+                }
+            }
+            ValueContract::SumLeLen { a, b, off, seq } => {
+                let aty = params[a as usize].ty;
+                let bty = params[b as usize].ty;
+                let sty = params[seq as usize].ty;
+                let raw_a = self.contract_param_val(a, aty, call_arg_base);
+                let raw_b = self.contract_param_val(b, bty, call_arg_base);
+                let raw_s = self.contract_param_val(seq, sty, call_arg_base);
+                let av = self.emit_contract_int_u64(raw_a, aty);
+                let bv = self.emit_contract_int_u64(raw_b, bty);
+                let len = self.emit_contract_load_len(raw_s, sty);
+                self.emit_trap_bounds(av, len, true);
+                let rem1 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, av));
+                if off > 0 {
+                    let ov = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(off as i64));
+                    self.emit_trap_bounds(ov, rem1, true);
+                    let rem2 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(rem1, ov));
+                    self.emit_trap_bounds(bv, rem2, true);
+                } else {
+                    self.emit_trap_bounds(bv, rem1, true);
+                }
+            }
+            ValueContract::LenRel { lhs, op, rhs } => {
+                let lty = params[lhs as usize].ty;
+                let rty = params[rhs as usize].ty;
+                let lv = self.contract_param_val(lhs, lty, call_arg_base);
+                let rv = self.contract_param_val(rhs, rty, call_arg_base);
+                let l1 = self.emit_contract_load_len(lv, lty);
+                let l2 = self.emit_contract_load_len(rv, rty);
+                match op {
+                    ContractCmp::Lt => self.emit_trap_bounds(l1, l2, false),
+                    ContractCmp::Le => self.emit_trap_bounds(l1, l2, true),
+                    ContractCmp::Gt => self.emit_trap_bounds(l2, l1, false),
+                    ContractCmp::Ge => self.emit_trap_bounds(l2, l1, true),
+                    ContractCmp::Eq => {
+                        let diff = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Xor(l1, l2));
+                        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                        self.emit_trap_bounds(diff, one, false);
+                    }
+                    ContractCmp::Ne => {
+                        let eq = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, l1, l2));
+                        let eq64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(eq));
+                        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
+                        self.emit_trap_bounds(eq64, one, false);
+                    }
+                }
+            }
+        }
+        self.ir.cur_origin = prev_orig;
+    }
+
     fn emit_count_bounds_check(&mut self, header_ptr: ValueId, idx_u64: ValueId) {
+        if self.in_validated_simd_tail {
+            return;
+        }
         let cnt32 = self.ir.push_inst(
             self.cur_bb,
             IrType::I32,
-            Op::Load {
+            Op::LoadMeta {
                 ptr: header_ptr,
                 offset: 0,
             },
@@ -9790,7 +10146,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let data_ptr = self.ir.push_inst(
             self.cur_bb,
             IrType::Ptr,
-            Op::Load {
+            Op::LoadMeta {
                 ptr: slice_or_vec_ptr,
                 offset: 0,
             },
@@ -9803,7 +10159,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             let len = self.ir.push_inst(
                 self.cur_bb,
                 IrType::I64,
-                Op::Load {
+                Op::LoadMeta {
                     ptr: slice_or_vec_ptr,
                     offset: 8,
                 },
@@ -11491,7 +11847,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.ir.push_inst(
             self.cur_bb,
             IrType::Ptr,
-            Op::Load {
+            Op::LoadMeta {
                 ptr: owner_ptr,
                 offset: base_off + (col_idx as i32) * 8,
             },
@@ -11693,7 +12049,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn lower_index(
         &mut self,
-        eid: ExprId,
+        _eid: ExprId,
         base: ExprId,
         idx: ExprId,
         result_ty: TypeId,
@@ -11875,7 +12231,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let dp = self.ir.push_inst(
                     self.cur_bb,
                     IrType::Ptr,
-                    Op::Load {
+                    Op::LoadMeta {
                         ptr: bptr,
                         offset: 0,
                     },
@@ -11883,7 +12239,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let ln = self.ir.push_inst(
                     self.cur_bb,
                     IrType::I64,
-                    Op::Load {
+                    Op::LoadMeta {
                         ptr: bptr,
                         offset: 8,
                     },
@@ -11921,17 +12277,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         };
         let bptr = self.lower_expr(base);
         let iv64 = self.coerce_index_u64(idx);
-        let proven = self.typed.is_expr_in_bounds(eid);
         if arr_len.is_none() && self.typed.is_scalar_ir(self.index, elem_ty) {
-            let data = if proven {
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Ptr,
-                    Op::Load { ptr: bptr, offset: 0 },
-                )
-            } else {
-                self.checked_data_ptr(bptr, iv64)
-            };
+            let data = self.checked_data_ptr(bptr, iv64);
             return self.indexed_load(data, iv64, elem_ty);
         }
         if let Some(alen) = arr_len
@@ -11951,23 +12298,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
         if let Some(alen) = arr_len
             && self.typed.is_scalar_ir(self.index, elem_ty)
-            && (proven || self.is_statically_in_bounds(idx, alen))
+            && self.is_statically_in_bounds(idx, alen)
         {
             return self.indexed_load(bptr, iv64, elem_ty);
         }
         let eptr = if let Some(alen) = arr_len {
-            if proven || self.is_statically_in_bounds(idx, alen) {
+            if self.is_statically_in_bounds(idx, alen) {
                 self.emit_unchecked_elem_ptr(bptr, iv64, elem_ty)
             } else {
                 self.emit_array_bounds_checked_elem_ptr(bptr, alen, iv64, elem_ty)
             }
-        } else if proven {
-            let data = self.ir.push_inst(
-                self.cur_bb,
-                IrType::Ptr,
-                Op::Load { ptr: bptr, offset: 0 },
-            );
-            self.emit_unchecked_elem_ptr(data, iv64, elem_ty)
         } else {
             self.emit_bounds_checked_elem_ptr(bptr, iv64, elem_ty)
         };
@@ -12960,28 +13300,29 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         result_ty: TypeId,
         dest: Option<(ValueId, TypeId)>,
     ) -> ValueId {
-        let pred_fid = match self.tmeta(err_ty).kind {
-            TypeKind::Distinct { ok_pred, .. } => ok_pred,
-            _ => None,
+        let (ok_op, ok_val, is_signed) = match self.tmeta(err_ty).kind {
+            TypeKind::Distinct {
+                underlying, ok_cmp, ..
+            } => {
+                let (op, val) = ok_cmp.unwrap_or((crate::ast::ContractCmp::Eq, 0));
+                (op, val, underlying.is_signed_int())
+            }
+            _ => (crate::ast::ContractCmp::Eq, 0, err_ty.is_signed_int()),
         };
-        let is_ok = if let Some(pfid) = pred_fid {
-            let ca = self.ir.push_args(&[raw_status]);
-            self.ir.push_inst(
-                self.cur_bb,
-                IrType::I8,
-                Op::Call {
-                    target_fn: pfid.0,
-                    args: ca,
-                    call_conv: CallConv::Default,
-                },
-            )
-        } else {
-            let z = self
-                .ir
-                .push_inst(self.cur_bb, self.scalar_ty(err_ty), Op::ConstInt(0));
-            self.ir
-                .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, raw_status, z))
+        let c = self
+            .ir
+            .push_inst(self.cur_bb, self.scalar_ty(err_ty), Op::ConstInt(ok_val));
+        let cc = match ok_op {
+            crate::ast::ContractCmp::Eq => ICmpCond::Eq,
+            crate::ast::ContractCmp::Ne => ICmpCond::Ne,
+            crate::ast::ContractCmp::Lt => if is_signed { ICmpCond::Slt } else { ICmpCond::Ult },
+            crate::ast::ContractCmp::Le => if is_signed { ICmpCond::Sle } else { ICmpCond::Ule },
+            crate::ast::ContractCmp::Gt => if is_signed { ICmpCond::Sgt } else { ICmpCond::Ugt },
+            crate::ast::ContractCmp::Ge => if is_signed { ICmpCond::Sge } else { ICmpCond::Uge },
         };
+        let is_ok = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I8, Op::ICmp(cc, raw_status, c));
         let res_m = self.tmeta(result_ty);
         let out_res = self.dest_or_slot(dest, result_ty, res_m.size.max(1), res_m.align.max(1));
         let pay_off = align_up(1, res_m.align.max(1));
@@ -14734,6 +15075,105 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     },
                 }
             }
+            ResolvedCall::SliceChunk {
+                recv,
+                elem_ty,
+                k,
+                checked_opt,
+            } => {
+                let rty = self.typed.expr_types[recv.0 as usize];
+                let rptr = self.lower_expr(recv);
+                let idx64 = self.coerce_index_u64(call_args[0].expr);
+                let (data_ptr, len) = match self.tmeta(rty).kind {
+                    TypeKind::Array { len: alen, .. } => {
+                        let lv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(alen as i64));
+                        (rptr, lv)
+                    }
+                    _ => {
+                        let dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::LoadMeta { ptr: rptr, offset: 0 });
+                        let lv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::LoadMeta { ptr: rptr, offset: 8 });
+                        (dp, lv)
+                    }
+                };
+                let raw_esz = self.tmeta(elem_ty).size;
+                let total_bytes = raw_esz * k;
+                let k_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(k as i64));
+                if !checked_opt {
+                    let prev_orig = self.ir.cur_origin;
+                    if self.ir.record_meta {
+                        self.ir.cur_origin = crate::link::OriginTag::BoundsCheck;
+                    }
+                    self.emit_trap_bounds(k_v, len, true);
+                    let rem = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, k_v));
+                    self.emit_trap_bounds(idx64, rem, true);
+                    self.ir.cur_origin = prev_orig;
+                    let m = self.tmeta(ty);
+                    let dst_p = self.dest_or_slot(dest, ty, m.size.max(1), m.align);
+                    if raw_esz > 0 {
+                        let src_p = self.emit_unchecked_elem_ptr(data_ptr, idx64, elem_ty);
+                        if self.typed.is_scalar_ir(self.index, elem_ty) && k <= 8 {
+                            let sty = self.scalar_ty(elem_ty);
+                            for j in 0..k {
+                                let off = (j * raw_esz) as i32;
+                                let v = self.ir.push_inst(self.cur_bb, sty, Op::Load { ptr: src_p, offset: off });
+                                self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: dst_p, offset: off, val: v });
+                            }
+                        } else {
+                            self.ir.push_inst(self.cur_bb, IrType::Void, Op::Memcpy { dst: dst_p, src: src_p, size: total_bytes });
+                        }
+                    }
+                    dst_p
+                } else {
+                    let om = self.tmeta(ty);
+                    let opt_p = self.dest_or_slot(dest, ty, om.size.max(1), om.align);
+                    let pay_off = align_up(1, self.tmeta(elem_ty).align.max(1)) as i32;
+                    let ok_len = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Uge, len, k_v));
+                    let rem = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, k_v));
+                    let ok_idx = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ule, idx64, rem));
+                    let ok = self.ir.push_inst(self.cur_bb, IrType::I8, Op::And(ok_len, ok_idx));
+                    let some_bb = self.ir.create_block(&[]);
+                    let none_bb = self.ir.create_block(&[]);
+                    let join_bb = self.ir.create_block(&[]);
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::BrIf {
+                            cond: ok,
+                            then_bb: some_bb,
+                            then_args: ArgRange::EMPTY,
+                            else_bb: none_bb,
+                            else_args: ArgRange::EMPTY,
+                        },
+                    );
+                    self.cur_bb = some_bb;
+                    self.ir.begin_block(some_bb);
+                    let one = self.ir.push_inst(some_bb, IrType::I8, Op::ConstInt(1));
+                    self.ir.push_inst(some_bb, IrType::Void, Op::Store { ptr: opt_p, offset: 0, val: one });
+                    if raw_esz > 0 {
+                        let src_p = self.emit_unchecked_elem_ptr(data_ptr, idx64, elem_ty);
+                        if self.typed.is_scalar_ir(self.index, elem_ty) && k <= 8 {
+                            let sty = self.scalar_ty(elem_ty);
+                            for j in 0..k {
+                                let off = (j * raw_esz) as i32;
+                                let v = self.ir.push_inst(some_bb, sty, Op::Load { ptr: src_p, offset: off });
+                                self.ir.push_inst(some_bb, IrType::Void, Op::Store { ptr: opt_p, offset: pay_off + off, val: v });
+                            }
+                        } else {
+                            let poff_v = self.ir.push_inst(some_bb, IrType::I64, Op::ConstInt(pay_off as i64));
+                            let dst_p = self.ir.push_inst(some_bb, IrType::Ptr, Op::Add(opt_p, poff_v));
+                            self.ir.push_inst(some_bb, IrType::Void, Op::Memcpy { dst: dst_p, src: src_p, size: total_bytes });
+                        }
+                    }
+                    self.ir.set_term(some_bb, Term::Br { target: join_bb, args: ArgRange::EMPTY });
+                    self.cur_bb = none_bb;
+                    self.ir.begin_block(none_bb);
+                    let zero = self.ir.push_inst(none_bb, IrType::I8, Op::ConstInt(0));
+                    self.ir.push_inst(none_bb, IrType::Void, Op::Store { ptr: opt_p, offset: 0, val: zero });
+                    self.ir.set_term(none_bb, Term::Br { target: join_bb, args: ArgRange::EMPTY });
+                    self.cur_bb = join_bb;
+                    self.ir.begin_block(join_bb);
+                    opt_p
+                }
+            }
             ResolvedCall::Reinterpret => {
                 let input = call_args[0].expr;
                 let src = self.typed.expr_types[input.0 as usize];
@@ -15802,7 +16242,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 match op {
                     StringOp::Len => {
                         self.ir
-                            .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: sp, offset: 8 })
+                            .push_inst(self.cur_bb, IrType::I64, Op::LoadMeta { ptr: sp, offset: 8 })
                     }
                     StringOp::Cap => self.ir.push_inst(
                         self.cur_bb,
@@ -16687,7 +17127,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                     VecOp::Len => {
                         self.ir
-                            .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: vp, offset: 8 })
+                            .push_inst(self.cur_bb, IrType::I64, Op::LoadMeta { ptr: vp, offset: 8 })
                     }
                     VecOp::Clear => {
                         if !self.tmeta(elem_ty).is_copy {
@@ -17956,7 +18396,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 match op {
                     SliceOp::Len => {
                         self.ir
-                            .push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: sp, offset: 8 })
+                            .push_inst(self.cur_bb, IrType::I64, Op::LoadMeta { ptr: sp, offset: 8 })
                     }
                     SliceOp::AsPtr | SliceOp::AsMutPtr => {
                         self.ir
@@ -18827,13 +19267,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                     TableOp::Count => {
                         self.ir
-                            .push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: tp, offset: 0 })
+                            .push_inst(self.cur_bb, IrType::I32, Op::LoadMeta { ptr: tp, offset: 0 })
                     }
                     TableOp::Row => {
                         let iv64 = self.coerce_index_u64(call_args[0].expr);
                         let cnt32 = self
                             .ir
-                            .push_inst(self.cur_bb, IrType::I32, Op::Load { ptr: tp, offset: 0 });
+                            .push_inst(self.cur_bb, IrType::I32, Op::LoadMeta { ptr: tp, offset: 0 });
                         let cnt64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(cnt32));
                         let ok = self.ir.push_inst(
                             self.cur_bb,
@@ -20248,8 +20688,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 } else {
                     self.scalar_ty(target_sig.ret_ty)
                 };
+                let arg_base = vm + usize::from(uses_sret);
+                if target_sig.preconds_len > 0 {
+                    for &c in self.index.fn_preconds(target_sig) {
+                        self.emit_value_contract_check(c, Some(arg_base), &target_sig.params);
+                    }
+                }
                 let range = self.ir.push_args(&self.vals_buf[vm..]);
-                self.vals_buf.truncate(vm);
                 let res = self.ir.push_inst(
                     self.cur_bb,
                     call_ret_ty,
@@ -20259,6 +20704,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         call_conv: CallConv::Default,
                     },
                 );
+                if target_sig.postconds_len > 0 {
+                    for &c in self.index.fn_postconds(target_sig) {
+                        self.emit_value_contract_assume(c, Some(arg_base), &target_sig.params);
+                    }
+                }
+                self.vals_buf.truncate(vm);
                 sret_val.unwrap_or(res)
             }
             ResolvedCall::IndirectFn { callee, fn_ty } => {
@@ -20626,6 +21077,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let ptr = self.asm_cursor_ptr(arg_expr(0));
                 let offset = self.const_int_expr(arg_expr(1)).unwrap_or(0) as i32;
                 let val = self.lower_expr(arg_expr(2));
+                self.ir.ir_flags |= crate::ir::IR_FLAG_HAS_ALIGN_QUERY;
                 self.ir.push_inst(self.cur_bb, IrType::Void, Op::VStreamStore { ptr, offset, val, aligned: false });
                 ValueId::NONE
             }
@@ -20996,7 +21448,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
             }
         }
-        let fn_ret_ty = self.index.fns[self.ir.fn_id as usize].ret_ty;
+        let fn_sig = &self.index.fns[self.ir.fn_id as usize];
+        if fn_sig.postconds_len > 0 {
+            for &c in self.index.fn_postconds(fn_sig) {
+                self.emit_value_contract_check(c, None, &fn_sig.params);
+            }
+        }
+        let fn_ret_ty = fn_sig.ret_ty;
         let ret_is_niche = override_err.is_none() && is_option && self.is_option_niche(fn_ret_ty);
         if ret_is_niche {
             self.emit_cleanups_to(0);
@@ -21458,6 +21916,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 return None;
             }
             let sig = self.index.fns.get(self.ir.fn_id as usize)?;
+            if sig.postconds_len > 0 {
+                return None;
+            }
             self.index.peel_distinct(sig.ret_ty)
         } else {
             self.index.peel_distinct(result_ty)
@@ -23957,6 +24418,52 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
     }
 
+    fn match_chunk_is_some(&self, mut eid: ExprId) -> Option<(ExprId, ExprId, TypeId, u32, PatId, TypeId)> {
+        while let ExprKind::Paren(inner) = self.ast.expr(eid).kind {
+            eid = inner;
+        }
+        let ExprKind::Is { scrutinee, pat } = self.ast.expr(eid).kind else {
+            return None;
+        };
+        let ResolvedCall::SliceChunk {
+            recv,
+            elem_ty,
+            k,
+            checked_opt: true,
+        } = self.typed.call_targets[scrutinee.0 as usize]
+        else {
+            return None;
+        };
+        let ExprKind::Call { args, .. } = self.ast.expr(scrutinee).kind else {
+            return None;
+        };
+        if args.len != 1 {
+            return None;
+        }
+        let idx_expr = self.ast.call_args[args.start as usize].expr;
+        let PatKind::Call(cidx) = self.ast.pat(pat).kind else {
+            return None;
+        };
+        let (first, second, sub_range) = self.ast.pat_calls[cidx as usize];
+        if self.interner.resolve_sym(second.unwrap_or(first)) != "Some" || sub_range.len != 1 {
+            return None;
+        }
+        let inner_pat = self.ast.pat_ids[sub_range.start as usize];
+        if !matches!(
+            self.ast.pat(inner_pat).kind,
+            PatKind::Ident(_) | PatKind::Wildcard
+        ) {
+            return None;
+        }
+        if !self.is_simple_cond_leaf(recv) || !self.is_simple_cond_leaf(idx_expr) {
+            return None;
+        }
+        let TypeKind::Option(arr_ty) = self.tmeta(self.typed.expr_types[scrutinee.0 as usize]).kind else {
+            return None;
+        };
+        Some((recv, idx_expr, elem_ty, k, inner_pat, arr_ty))
+    }
+
     fn lower_if(
         &mut self,
         cond: ExprId,
@@ -23965,8 +24472,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         result_ty: TypeId,
     ) -> ValueId {
         let cond_cleanup_depth = self.cleanups.len();
-        let direct_first = self.is_direct_branch_cond(cond);
-        let cv = if direct_first {
+        let mut cur_chunk_some = self.match_chunk_is_some(cond);
+        let direct_first = cur_chunk_some.is_none() && self.is_direct_branch_cond(cond);
+        let cv = if direct_first || cur_chunk_some.is_some() {
             ValueId::NONE
         } else {
             self.lower_expr(cond)
@@ -24017,7 +24525,39 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         loop {
             let then_bb = self.ir.create_block(&[]);
             let else_bb = self.ir.create_block(&[]);
-            if let Some(ce) = cur_cond_expr {
+            let mut chunk_bind = None;
+            if let Some((recv, idx_expr, elem_ty, k, inner_pat, arr_ty)) = cur_chunk_some {
+                let rty = self.typed.expr_types[recv.0 as usize];
+                let rptr = self.lower_expr(recv);
+                let idx64 = self.coerce_index_u64(idx_expr);
+                let (data_ptr, len) = match self.tmeta(rty).kind {
+                    TypeKind::Array { len: alen, .. } => {
+                        let lv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(alen as i64));
+                        (rptr, lv)
+                    }
+                    _ => {
+                        let dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::LoadMeta { ptr: rptr, offset: 0 });
+                        let lv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::LoadMeta { ptr: rptr, offset: 8 });
+                        (dp, lv)
+                    }
+                };
+                let k_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(k as i64));
+                let ok_len = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Uge, len, k_v));
+                let rem = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, k_v));
+                let ok_idx = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ule, idx64, rem));
+                let ok = self.ir.push_inst(self.cur_bb, IrType::I8, Op::And(ok_len, ok_idx));
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: ok,
+                        then_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+                chunk_bind = Some((data_ptr, idx64, elem_ty, k, inner_pat, arr_ty));
+            } else if let Some(ce) = cur_cond_expr {
                 self.lower_cond_branch(ce, then_bb, else_bb);
             } else {
                 self.ir.set_term(
@@ -24035,6 +24575,34 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.cur_bb = then_bb;
             self.terminated = false;
             self.ir.begin_block(then_bb);
+            if let Some((data_ptr, idx64, elem_ty, k, inner_pat, arr_ty)) = chunk_bind {
+                let raw_esz = self.tmeta(elem_ty).size;
+                let am = self.tmeta(arr_ty);
+                let slot = self.ir.new_slot(am.size.max(1), am.align);
+                let dst_p = self.ir.push_inst(then_bb, IrType::Ptr, Op::SlotAddr(slot));
+                if raw_esz > 0 {
+                    let src_p = self.emit_unchecked_elem_ptr(data_ptr, idx64, elem_ty);
+                    if self.typed.is_scalar_ir(self.index, elem_ty) && k <= 8 {
+                        let sty = self.scalar_ty(elem_ty);
+                        for j in 0..k {
+                            let off = (j * raw_esz) as i32;
+                            let v = self.ir.push_inst(then_bb, sty, Op::Load { ptr: src_p, offset: off });
+                            self.ir.push_inst(then_bb, IrType::Void, Op::Store { ptr: dst_p, offset: off, val: v });
+                        }
+                    } else {
+                        self.ir.push_inst(
+                            then_bb,
+                            IrType::Void,
+                            Op::Memcpy {
+                                dst: dst_p,
+                                src: src_p,
+                                size: raw_esz * k,
+                            },
+                        );
+                    }
+                }
+                self.emit_pat_bindings(inner_pat, dst_p, arr_ty);
+            }
             let then_val = self.lower_block(cur_then, false);
             if !self.terminated {
                 any_fell_through = true;
@@ -24109,7 +24677,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             };
 
             if let Some((econd, ethen, eelse)) = next_elif {
-                if self.is_direct_branch_cond(econd) {
+                cur_chunk_some = self.match_chunk_is_some(econd);
+                if cur_chunk_some.is_some() {
+                    cur_cond_expr = None;
+                } else if self.is_direct_branch_cond(econd) {
                     cur_cond_expr = Some(econd);
                 } else {
                     cur_cond_expr = None;

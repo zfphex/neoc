@@ -3188,7 +3188,7 @@ fn emit_x64_inst(
             X64Enc::new(buf).lea_rip_fn(rd, fid);
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
-        Op::Load { ptr, offset } | Op::VolatileLoad { ptr, offset } => {
+        Op::Load { ptr, offset } | Op::LoadMeta { ptr, offset } | Op::VolatileLoad { ptr, offset } => {
             let mem = if let Some((gb, gi, sc)) = sib {
                 Mem::sib(gb, gi, sc, offset)
             } else {
@@ -5389,7 +5389,7 @@ fn emit_x64_inst(
                 _ => emit_x64_move(dst_loc, locs[a.0 as usize], inst.ty, target, frame, cfg, buf),
             }
         }
-        Op::TrapBounds { .. } => {}
+        Op::TrapBounds { .. } | Op::Assume { .. } => {}
         Op::Trap => {
             X64Enc::new(buf).ud2();
         }

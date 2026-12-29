@@ -3805,7 +3805,7 @@ fn emit_arm64_inst(
                 emit_arm64_move(dst_loc, ret_loc, inst.ty, frame, cfg, buf);
             }
         }
-        Op::Load { ptr, offset } | Op::VolatileLoad { ptr, offset } => {
+        Op::Load { ptr, offset } | Op::LoadMeta { ptr, offset } | Op::VolatileLoad { ptr, offset } => {
             if offset == 0
                 && !idx_addrs.is_empty()
                 && let Some((rb, ri, sz_log2)) = idx_addrs[ptr.0 as usize]
@@ -4001,7 +4001,7 @@ fn emit_arm64_inst(
                 emit_arm64_move(dst_loc, ret_loc, inst.ty, frame, cfg, buf);
             }
         }
-        Op::TrapBounds { .. } => {}
+        Op::TrapBounds { .. } | Op::Assume { .. } => {}
         Op::Trap => {
             Arm64Enc::new(buf).brk(0);
         }

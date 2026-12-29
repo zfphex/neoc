@@ -81,6 +81,53 @@ pub enum AttrOp {
     Ge,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ContractCmp {
+    Lt,
+    Le,
+    Gt,
+    Ge,
+    Eq,
+    Ne,
+}
+
+impl ContractCmp {
+    #[inline]
+    pub const fn swap(self) -> Self {
+        match self {
+            Self::Lt => Self::Gt,
+            Self::Le => Self::Ge,
+            Self::Gt => Self::Lt,
+            Self::Ge => Self::Le,
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+        }
+    }
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Lt => "<",
+            Self::Le => "<=",
+            Self::Gt => ">",
+            Self::Ge => ">=",
+            Self::Eq => "==",
+            Self::Ne => "!=",
+        }
+    }
+}
+
+/// Restricted value contract predicate in `@requires(...)` / `@ensures(...)`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum RawContract {
+    CmpConst { param: SymId, is_len: bool, op: ContractCmp, val: i64 },
+    CmpBool { op: ContractCmp, val: bool },
+    ModPow2 { param: SymId, pow2: u64 },
+    Aligned { param: SymId, align: u64 },
+    CmpLen { param: SymId, off: i32, op: ContractCmp, seq: SymId },
+    SumLeLen { a: SymId, b: SymId, off: i32, seq: SymId },
+    LenRel { lhs: SymId, op: ContractCmp, rhs: SymId },
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum AttrArg {
     Ident(SymId),
@@ -90,6 +137,7 @@ pub enum AttrArg {
     Int(i64),
     KeyInt(SymId, i64),
     Call(SymId, Box<AttrArg>),
+    Contract(RawContract),
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -420,6 +468,25 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
                 remap_sym(id, remap);
                 remap_attr_arg(inner, remap);
             }
+            AttrArg::Contract(c) => match c {
+                RawContract::CmpConst { param, .. }
+                | RawContract::ModPow2 { param, .. }
+                | RawContract::Aligned { param, .. } => remap_sym(param, remap),
+                RawContract::CmpLen { param, seq, .. } => {
+                    remap_sym(param, remap);
+                    remap_sym(seq, remap);
+                }
+                RawContract::SumLeLen { a, b, seq, .. } => {
+                    remap_sym(a, remap);
+                    remap_sym(b, remap);
+                    remap_sym(seq, remap);
+                }
+                RawContract::LenRel { lhs, rhs, .. } => {
+                    remap_sym(lhs, remap);
+                    remap_sym(rhs, remap);
+                }
+                RawContract::CmpBool { .. } => {}
+            },
             AttrArg::Str(_) | AttrArg::Op(_) | AttrArg::Int(_) => {}
         }
     }

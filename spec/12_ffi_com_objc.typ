@@ -166,21 +166,13 @@ DerivedLenExpr :
 ]
 
 ```neo
-@inline
-fn zero_ok(rc: i32) -> bool:
-    return rc == 0
-
-@inline
-fn hresult_ok(hr: i32) -> bool:
-    return hr >= 0
-
-@ok(zero_ok)
+@ok(== 0)
 type OSStatus = i32
 
-@ok(hresult_ok)
+@ok(>= 0)
 type HResult = i32
 
-@ok(zero_ok)
+@ok(== 0)
 type TResult = i32
 
 @os(macos), link("CoreAudio.framework")
@@ -218,15 +210,18 @@ extern:
   - *Symbol name (`@cname("Symbol")`):* Prefix attribute binding a Neolang `fn` or struct
     field to an exact foreign symbol or field name. When omitted, the Neolang identifier
     is used verbatim.
-  - *Status lifting (`@ok(fn_name)`) & `from` out-parameters:* Annotating a distinct
-    `AbiSafe` status type (`@ok(pred) type Status = Base`, where `pred` is a normal
-    `fn(Base) -> bool`) allows foreign declarations to return `Result[..., Status]`:
-    - `-> Result[void, Status]`: evaluates `pred(raw_ret)` at the call site and returns
+  - *Status lifting (`@ok(op C)`) & `from` out-parameters:* Annotating a distinct
+    integer or `bool` status type (`@ok(== 0) type OSStatus = i32`,
+    `@ok(>= 0) type HResult = i32`, `@ok(!= -1) type PosixFd = i32`,
+    `@ok(== true) type ClapOk = bool`, supporting `==`, `!=`, `<`, `<=`, `>`, `>=` against an
+    integer constant or `==`/`!=` against `true`/`false`, defaulting to `== 0` when omitted)
+    allows foreign declarations to return `Result[..., Status]`:
+    - `-> Result[void, Status]`: compares `raw_ret op C` inline at the call site and returns
       `Result.Ok(())` or `Result.Err(raw_ret)`.
     - `-> Result[T, Status] from p` (or `-> Result[(T1, T2, ...), Status] from (p1, p2, ...)`):
       each named `p: mut Ptr[T]` parameter is omitted at the call site; the compiler
       allocates uninitialized stack storage for `T`, passes its address in `p`'s ABI slot,
-      evaluates `pred(raw_ret)`, and exposes the initialized `T` only on the `Ok` branch.
+      checks `raw_ret op C`, and exposes the initialized `T` only on the `Ok` branch.
     - Any `mut Ptr[T]` parameter not listed in `from` remains a normal caller-passed
       parameter (`x.as_mut_ptr()`).
     - Foreign declarations returning plain `Status` (not `Result[..., Status]`), as well as

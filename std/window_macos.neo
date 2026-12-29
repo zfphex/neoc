@@ -137,10 +137,10 @@ flags NSDragOperation: u64:
     None = 0
     Copy = 1
 
-@os(macos), ok(0)
+@os(macos), ok(== 0)
 type CVReturn = i32
 
-@os(macos), ok(0)
+@os(macos), ok(== 0)
 type IOReturn = i32
 
 const MAC_QOS_CLASS_UTILITY: u32 = 0x11

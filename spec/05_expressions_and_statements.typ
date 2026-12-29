@@ -231,12 +231,17 @@ From highest to lowest precedence:
     reassigned), the compiler records `x` as statically non-zero in $O(1)$. Dividing or
     taking modulo by a statically non-zero unsigned integer emits no zero-divisor trap, and
     `loop _ in 0..x:` omits its empty-range entry branch.
-  - *Local `< len` bounds narrowing:* For an unsigned index `i` and sequence `s` (slice,
-    array, `Vec`, or `str`), after a dominating guard `if i >= s.len: return / continue / break`,
-    inside `if i < s.len:` or `loop i < s.len:`, or inside `loop lo < hi:` where `hi <= s.len`
-    is initialized from `s.len` and preserved across iterations (including midpoint updates
-    `mid = lo + (hi - lo) / 2` and `select` arms), the compiler proves `i < s.len` in $O(1)$
-    and statically elides the runtime bounds check on `s[i]` until `i` or `s` is mutated.
+  - *SSA range, known-bits & provenance narrowing:* In the single-pass dominator-tree
+    optimizer, each SSA value lazily tracks unsigned/signed intervals, a known-zero bitmask,
+    and up to two length/offset provenance bounds. Facts are seeded from branch guards
+    (`if i < s.len():`, `if i >= s.len(): return`, `loop i < s.len():`), dominating runtime
+    checks, `@requires(...)` / `@ensures(...)` value contracts, loop monotonic upper bounds
+    (including binary-search midpoint updates `lo + (hi - lo) / 2` and `min`/`select`
+    chains), bitmasks (`x & (N - 1)`), logical shifts, `ctz`/`clz`/`popcnt`, and integer
+    casts (`SExt`, `ZExt`, `Trunc`). Structural metadata loads (slice `len`/`ptr`, `Vec.len`,
+    `Table.count`) are treated as invariant across element stores. Any runtime bounds check,
+    overflow trap, or call-site contract check statically implied by these facts is elided
+    in $O(1)$ per instruction; `@requires(no_checks)` verifies that none survive.
 ]
 
 #rule("expr.lowering.idioms")[
@@ -250,11 +255,12 @@ From highest to lowest precedence:
   - *Scaled-index addressing:* Loads and stores at `base + (idx << k)` (where `1 << k`
     matches the element byte size) fuse into `ldr`/`str [base, idx, lsl #k]` on AArch64 and
     SIB addressing `[base + idx*scale]` on x86-64.
-  - *Unsigned range propagation & check elision:* Unsigned upper bounds proven by bitmasks
-    (`x & (N - 1)`), logical right shifts, `ctz`/`clz`/`popcnt`, zero-extensions, and
-    non-negative sign-extensions fold provably-false unsigned range traps statically
-    (eliding shift-width traps on `1 << (x & 63)` and bounds checks on masked array
-    indices).
+  - *Range & known-bits check elision:* Unsigned/signed ranges, known-zero bitmasks
+    (`x & (N - 1)`, logical right shifts, `ctz`/`clz`/`popcnt`, `aligned(ptr, K)`),
+    widening/narrowing casts, and length provenance fold provably-safe bounds, shift-width,
+    and overflow traps statically (e.g., eliding shift-width traps on `1 << (x & 63)`,
+    bounds checks on masked array indices, and `s.chunk_assert[K](i)` checks covered by
+    `@requires(i + K <= s.len())`).
   - *Direct `.rodata` byte tables & dense `match` LUTs:* Immutable 1-byte-aligned `const`
     arrays (`[u8, N]`/`[i8, N]`) address `.rodata` directly without stack copies, and dense
     integer `match` expressions returning compile-time integer constants lower to `.rodata`

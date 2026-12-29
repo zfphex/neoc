@@ -137,7 +137,7 @@ pub enum TypeKind {
     Distinct {
         underlying: TypeId,
         is_simd: bool,
-        ok_pred: Option<FnId>,
+        ok_cmp: Option<(crate::ast::ContractCmp, i64)>,
     },
     /// Built-in SIMD lane predicate mask `Mask[N]` (`types.simd.mask`).
     Mask(u8),
@@ -447,6 +447,17 @@ impl CodegenContracts {
     }
 }
 
+/// Resolved value contract predicate stored on `FnSig` (`@requires` / `@ensures`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub enum ValueContract {
+    CmpConst { param: u8, op: crate::ast::ContractCmp, val: i64 },
+    ModPow2 { param: u8, mask: u64 },
+    Aligned { param: u8, mask: u64 },
+    CmpLen { param: u8, off: i32, op: crate::ast::ContractCmp, seq: u8 },
+    SumLeLen { a: u8, b: u8, off: i32, seq: u8 },
+    LenRel { lhs: u8, op: crate::ast::ContractCmp, rhs: u8 },
+}
+
 #[derive(Clone, Debug)]
 pub struct FnSig {
     pub id: FnId,
@@ -471,6 +482,9 @@ pub struct FnSig {
     pub bench_name: Option<String>,
     pub bench_iters: Option<u64>,
     pub contracts: CodegenContracts,
+    pub preconds_start: u32,
+    pub preconds_len: u16,
+    pub postconds_len: u16,
     pub gpu_stage: Option<GpuStage>,
     pub allow_set_collision: bool,
     pub allow_unused: bool,
@@ -516,6 +530,9 @@ impl FnSig {
             bench_name: None,
             bench_iters: None,
             contracts: CodegenContracts::default(),
+            preconds_start: 0,
+            preconds_len: 0,
+            postconds_len: 0,
             gpu_stage: None,
             allow_set_collision: false,
             allow_unused: false,
@@ -564,6 +581,7 @@ pub struct ProgramIndex {
     pub consts: FxHashMap<SymId, (TypeId, ConstVal)>,
     pub const_aggregates: Vec<Vec<ConstVal>>,
     pub fns: Vec<FnSig>,
+    pub value_contracts: Vec<ValueContract>,
     pub fn_by_name: FxHashMap<SymId, FnId>,
     pub method_by_key: FxHashMap<(TypeId, SymId), FnId>,
     /// Target-namespaced structured-asm functions (`asm arm64.foo`, `asm avx2.foo`, `asm x86_64.foo`).
@@ -662,6 +680,356 @@ const TAG_BUILTIN_CALL: u8 = 1 << 0;
 const TAG_BUILTIN_NS: u8 = 1 << 1;
 
 impl ProgramIndex {
+    #[inline]
+    pub fn fn_preconds(&self, sig: &FnSig) -> &[ValueContract] {
+        let s = sig.preconds_start as usize;
+        &self.value_contracts[s..s + sig.preconds_len as usize]
+    }
+
+    #[inline]
+    pub fn fn_postconds(&self, sig: &FnSig) -> &[ValueContract] {
+        let s = sig.preconds_start as usize + sig.preconds_len as usize;
+        &self.value_contracts[s..s + sig.postconds_len as usize]
+    }
+
+    fn is_contract_seq_ty(&self, ty: TypeId) -> bool {
+        ty == TypeId::STR
+            || matches!(
+                self.type_meta(ty).kind,
+                TypeKind::Slice { .. }
+                    | TypeKind::Vec(_)
+                    | TypeKind::Array { .. }
+                    | TypeKind::String
+                    | TypeKind::Table(_)
+            )
+    }
+
+    fn resolve_contract_param(
+        &self,
+        params: &[ParamSig],
+        sym: SymId,
+        span: Span,
+        aname: &str,
+        diags: &mut DiagBag,
+    ) -> Option<(u8, TypeId)> {
+        for (i, p) in params.iter().enumerate() {
+            if p.name == sym && i <= u8::MAX as usize {
+                return Some((i as u8, p.ty));
+            }
+        }
+        let pname = self.interner.resolve(sym);
+        diags.error(
+            span,
+            "codegen.contract",
+            format!("unknown parameter `{pname}` in `@{aname}(...)` contract"),
+        );
+        None
+    }
+
+    fn resolve_value_contracts(
+        &mut self,
+        attrs: &[Attr],
+        params: &[ParamSig],
+        is_extern_or_c: bool,
+        diags: &mut DiagBag,
+    ) -> (u32, u16, u16) {
+        let start = self.value_contracts.len() as u32;
+        let mut pre_len: u16 = 0;
+        let mut post_len: u16 = 0;
+        for pass_post in [false, true] {
+            for a in attrs {
+                let aname = self.interner.resolve(a.name);
+                let is_post = match aname {
+                    "requires" => false,
+                    "ensures" => true,
+                    _ => continue,
+                };
+                if is_post != pass_post {
+                    continue;
+                }
+                for arg in &a.args {
+                    let AttrArg::Contract(raw) = *arg else {
+                        if is_post {
+                            diags.error(
+                                a.span,
+                                "codegen.contract",
+                                "expected a value contract predicate inside `@ensures(...)`",
+                            );
+                        }
+                        continue;
+                    };
+                    if !is_post && is_extern_or_c {
+                        diags.error(
+                            a.span,
+                            "codegen.contract",
+                            "`@requires(...)` value preconditions are not allowed on `@extern` / C-ABI functions",
+                        );
+                        continue;
+                    }
+                    let vc = match raw {
+                        crate::ast::RawContract::CmpConst { param, is_len, op, val } => {
+                            if param == SymId::INVALID {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    format!("`@{aname}(...)` comparison requires a parameter name"),
+                                );
+                                continue;
+                            }
+                            let Some((pi, ty)) =
+                                self.resolve_contract_param(params, param, a.span, aname, diags)
+                            else {
+                                continue;
+                            };
+                            if is_len {
+                                if !self.is_contract_seq_ty(ty) {
+                                    diags.error(
+                                        a.span,
+                                        "codegen.contract",
+                                        "`.len()` comparison requires a sequence parameter",
+                                    );
+                                    continue;
+                                }
+                                if val < 0 {
+                                    diags.error(
+                                        a.span,
+                                        "codegen.contract",
+                                        "sequence `.len()` comparison requires a non-negative constant",
+                                    );
+                                    continue;
+                                }
+                            } else {
+                                if !ty.is_int() {
+                                    diags.error(
+                                        a.span,
+                                        "codegen.contract",
+                                        "contract comparison requires integer parameter (use `.len()` for sequences)",
+                                    );
+                                    continue;
+                                }
+                                let in_range = match ty {
+                                    TypeId::U8 => (0..=u8::MAX as i64).contains(&val),
+                                    TypeId::U16 => (0..=u16::MAX as i64).contains(&val),
+                                    TypeId::U32 => (0..=u32::MAX as i64).contains(&val),
+                                    TypeId::U64 => val >= 0,
+                                    TypeId::I8 => (i8::MIN as i64..=i8::MAX as i64).contains(&val),
+                                    TypeId::I16 => (i16::MIN as i64..=i16::MAX as i64).contains(&val),
+                                    TypeId::I32 => (i32::MIN as i64..=i32::MAX as i64).contains(&val),
+                                    _ => true,
+                                };
+                                if !in_range {
+                                    diags.error(
+                                        a.span,
+                                        "codegen.contract",
+                                        format!("constant `{val}` is out of range for parameter type in `@{aname}(...)`"),
+                                    );
+                                    continue;
+                                }
+                            }
+                            ValueContract::CmpConst { param: pi, op, val }
+                        }
+                        crate::ast::RawContract::CmpBool { .. } => {
+                            diags.error(
+                                a.span,
+                                "codegen.contract",
+                                format!("`@{aname}(...)` comparison requires a parameter name"),
+                            );
+                            continue;
+                        }
+                        crate::ast::RawContract::ModPow2 { param, pow2 } => {
+                            let Some((pi, ty)) =
+                                self.resolve_contract_param(params, param, a.span, aname, diags)
+                            else {
+                                continue;
+                            };
+                            if !ty.is_int() {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    "modulo contract requires integer parameter",
+                                );
+                                continue;
+                            }
+                            if pow2 < 2 || !pow2.is_power_of_two() {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    "modulo contract divisor must be a power of two >= 2",
+                                );
+                                continue;
+                            }
+                            ValueContract::ModPow2 {
+                                param: pi,
+                                mask: pow2 - 1,
+                            }
+                        }
+                        crate::ast::RawContract::Aligned { param, align } => {
+                            let Some((pi, ty)) =
+                                self.resolve_contract_param(params, param, a.span, aname, diags)
+                            else {
+                                continue;
+                            };
+                            let align_ok = ty == TypeId::STR
+                                || matches!(
+                                    self.type_meta(ty).kind,
+                                    TypeKind::Slice { .. }
+                                        | TypeKind::Vec(_)
+                                        | TypeKind::Array { .. }
+                                        | TypeKind::String
+                                        | TypeKind::Ptr { .. }
+                                );
+                            if !align_ok {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    "`aligned(...)` requires a slice, array, Vec, str, String, or Ptr parameter",
+                                );
+                                continue;
+                            }
+                            if align < 2 || !align.is_power_of_two() {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    "`aligned(...)` alignment must be a power of two >= 2",
+                                );
+                                continue;
+                            }
+                            ValueContract::Aligned {
+                                param: pi,
+                                mask: align - 1,
+                            }
+                        }
+                        crate::ast::RawContract::CmpLen { param, off, op, seq } => {
+                            let (Some((pi, pty)), Some((si, sty))) = (
+                                self.resolve_contract_param(params, param, a.span, aname, diags),
+                                self.resolve_contract_param(params, seq, a.span, aname, diags),
+                            ) else {
+                                continue;
+                            };
+                            if !pty.is_int() || !self.is_contract_seq_ty(sty) {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    "length contract requires an integer index and a sequence parameter",
+                                );
+                                continue;
+                            }
+                            if off < 0 || (off > 0 && !matches!(op, crate::ast::ContractCmp::Lt | crate::ast::ContractCmp::Le)) {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    "offset length contract requires a positive offset with `<` or `<=`",
+                                );
+                                continue;
+                            }
+                            ValueContract::CmpLen {
+                                param: pi,
+                                off,
+                                op,
+                                seq: si,
+                            }
+                        }
+                        crate::ast::RawContract::SumLeLen { a: pa, b: pb, off, seq } => {
+                            let (Some((ai, aty)), Some((bi, bty)), Some((si, sty))) = (
+                                self.resolve_contract_param(params, pa, a.span, aname, diags),
+                                self.resolve_contract_param(params, pb, a.span, aname, diags),
+                                self.resolve_contract_param(params, seq, a.span, aname, diags),
+                            ) else {
+                                continue;
+                            };
+                            if !aty.is_int() || !bty.is_int() || !self.is_contract_seq_ty(sty) {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    "sum length contract requires two integer parameters and a sequence parameter",
+                                );
+                                continue;
+                            }
+                            if off < 0 {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    "sum length contract offset must be non-negative",
+                                );
+                                continue;
+                            }
+                            ValueContract::SumLeLen {
+                                a: ai,
+                                b: bi,
+                                off,
+                                seq: si,
+                            }
+                        }
+                        crate::ast::RawContract::LenRel { lhs, op, rhs } => {
+                            let (Some((li, lty)), Some((ri, rty))) = (
+                                self.resolve_contract_param(params, lhs, a.span, aname, diags),
+                                self.resolve_contract_param(params, rhs, a.span, aname, diags),
+                            ) else {
+                                continue;
+                            };
+                            if !self.is_contract_seq_ty(lty) || !self.is_contract_seq_ty(rty) {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    "`.len()` relation requires two sequence parameters",
+                                );
+                                continue;
+                            }
+                            ValueContract::LenRel { lhs: li, op, rhs: ri }
+                        }
+                    };
+                    if is_post {
+                        let ref_params: [Option<u8>; 3] = match vc {
+                            ValueContract::CmpConst { param, .. }
+                            | ValueContract::ModPow2 { param, .. }
+                            | ValueContract::Aligned { param, .. } => [Some(param), None, None],
+                            ValueContract::CmpLen { param, seq, .. } => [Some(param), Some(seq), None],
+                            ValueContract::SumLeLen { a, b, seq, .. } => [Some(a), Some(b), Some(seq)],
+                            ValueContract::LenRel { lhs, rhs, .. } => [Some(lhs), Some(rhs), None],
+                        };
+                        let mut post_ok = true;
+                        for rp in ref_params.into_iter().flatten() {
+                            let p = &params[rp as usize];
+                            if p.mode == ParamMode::Own {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    "`@ensures(...)` cannot reference an `own` parameter (moved from caller)",
+                                );
+                                post_ok = false;
+                                break;
+                            }
+                            if p.mode == ParamMode::Mut
+                                && !matches!(
+                                    self.type_meta(p.ty).kind,
+                                    TypeKind::Vec(_) | TypeKind::String | TypeKind::Table(_)
+                                )
+                            {
+                                diags.error(
+                                    a.span,
+                                    "codegen.contract",
+                                    "`@ensures(...)` on `mut` parameters only supports pointer-passed containers (`Vec`, `String`, `Table`)",
+                                );
+                                post_ok = false;
+                                break;
+                            }
+                        }
+                        if !post_ok {
+                            continue;
+                        }
+                    }
+                    self.value_contracts.push(vc);
+                    if pass_post {
+                        post_len += 1;
+                    } else {
+                        pre_len += 1;
+                    }
+                }
+            }
+        }
+        (start, pre_len, post_len)
+    }
+
     pub fn new(mut interner: Interner, profile: CompileProfile, target_simd_bytes: u32) -> Self {
         let mut types = Vec::with_capacity(64);
         let mut type_by_name = FxHashMap::default();
@@ -831,6 +1199,7 @@ impl ProgramIndex {
             consts,
             const_aggregates: Vec::new(),
             fns: Vec::new(),
+            value_contracts: Vec::new(),
             fn_by_name: FxHashMap::default(),
             method_by_key: FxHashMap::default(),
             asm_by_target_name: FxHashMap::default(),
@@ -1823,7 +2192,7 @@ impl ProgramIndex {
                         kind: TypeKind::Distinct {
                             underlying: TypeId::ERROR,
                             is_simd: false,
-                            ok_pred: None,
+                            ok_cmp: None,
                         },
                     });
                     self.type_pkgs.push(pkg);
@@ -2467,10 +2836,10 @@ impl ProgramIndex {
                     for attr in &hdr.attrs {
                         let aname = self.interner.resolve(attr.name);
                         match aname {
-                            "inline" | "cold" | "requires" | "profile" | "test" | "bench"
-                            | "gpu" | "allow" | "offthread" | "extern" | "with" | "wrapping"
-                            | "os" | "grants" | "com_fn" | "cname" | "abi_verify" | "sel"
-                            | "link" => {}
+                            "inline" | "cold" | "requires" | "ensures" | "profile" | "test"
+                            | "bench" | "gpu" | "allow" | "offthread" | "extern" | "with"
+                            | "wrapping" | "os" | "grants" | "com_fn" | "cname" | "abi_verify"
+                            | "sel" | "link" => {}
                             _ => {
                                 diags.error(
                                     attr.span,
@@ -2575,6 +2944,15 @@ impl ProgramIndex {
                     sig.bench_name = bench_name;
                     sig.bench_iters = bench_iters;
                     sig.contracts = contracts;
+                    let (pc_start, pre_len, post_len) = self.resolve_value_contracts(
+                        &hdr.attrs,
+                        &sig.params,
+                        sig.is_c_abi || sig.is_extern,
+                        diags,
+                    );
+                    sig.preconds_start = pc_start;
+                    sig.preconds_len = pre_len;
+                    sig.postconds_len = post_len;
                     sig.gpu_stage = gpu_stage;
                     sig.allow_set_collision = allow_set_collision;
                     sig.allow_unused = allow_unused;
@@ -2733,54 +3111,9 @@ impl ProgramIndex {
             }
         }
 
-        // Sub-pass 1e: Wire `@drop(fn_name)`, `@com_drop(fn_name)`, `@ok(pred)`, and `@com_fn(...)` hooks.
+        // Sub-pass 1e: Wire `@drop(fn_name)`, `@com_drop(fn_name)`, and `@com_fn(...)` hooks.
         for item in items {
             match item {
-                TopItem::DistinctType(dt) => {
-                    if let Some(pred_sym) = find_attr_ident(&dt.attrs, &self.interner, "ok") {
-                        let tid = self
-                            .resolve_type_in_file(dt.span.file, dt.name)
-                            .unwrap_or(TypeId::ERROR);
-                        if let Some(fid) = self.resolve_fn_in_file(dt.span.file, pred_sym) {
-                            let underlying = match self.types[tid.0 as usize].kind {
-                                TypeKind::Distinct { underlying, .. } => underlying,
-                                _ => TypeId::ERROR,
-                            };
-                            let sig = &self.fns[fid.0 as usize];
-                            let ok = sig.params.len() == 1
-                                && (sig.params[0].ty == underlying || underlying == TypeId::ERROR)
-                                && sig.ret_ty == TypeId::BOOL;
-                            if !ok {
-                                let base_s = self.format_type(None, underlying);
-                                let got_ret = self.format_type(None, sig.ret_ty);
-                                let got_params: Vec<String> = sig
-                                    .params
-                                    .iter()
-                                    .map(|p| self.format_type(None, p.ty))
-                                    .collect();
-                                diags.error(
-                                    dt.span,
-                                    "ffi.extern.contracts",
-                                    format!(
-                                        "@ok predicate must have signature `fn({base_s}) -> bool`, found `fn({}) -> {got_ret}`",
-                                        got_params.join(", ")
-                                    ),
-                                );
-                            } else if let TypeKind::Distinct { ok_pred, .. } =
-                                &mut self.types[tid.0 as usize].kind
-                            {
-                                *ok_pred = Some(fid);
-                                self.fns[fid.0 as usize].allow_unused = true;
-                            }
-                        } else {
-                            diags.error(
-                                dt.span,
-                                "ffi.extern.contracts",
-                                "@ok predicate function not found",
-                            );
-                        }
-                    }
-                }
                 TopItem::Callable(hdr) => {
                     for attr in &hdr.attrs {
                         if self.interner.resolve(attr.name) != "com_fn" {
@@ -4189,6 +4522,51 @@ impl ProgramIndex {
                 al = sz.min(16).max(1);
             }
         }
+        let mut ok_cmp = None;
+        for a in &dt.attrs {
+            if self.interner.resolve(a.name) == "ok" {
+                match a.args.as_slice() {
+                    [AttrArg::Contract(crate::ast::RawContract::CmpConst {
+                        param,
+                        op,
+                        val,
+                        ..
+                    })] if *param == SymId::INVALID => {
+                        if !underlying.is_int() && underlying != TypeId::ERROR {
+                            let u_s = self.format_type(None, underlying);
+                            diags.error(
+                                a.span,
+                                "ffi.extern.contracts",
+                                format!("`@ok(...)` requires an integer distinct type, got `{u_s}`"),
+                            );
+                        } else {
+                            ok_cmp = Some((*op, *val));
+                        }
+                    }
+                    [AttrArg::Contract(crate::ast::RawContract::CmpBool { op, val })]
+                        if matches!(op, crate::ast::ContractCmp::Eq | crate::ast::ContractCmp::Ne) =>
+                    {
+                        if underlying != TypeId::BOOL && underlying != TypeId::ERROR {
+                            let u_s = self.format_type(None, underlying);
+                            diags.error(
+                                a.span,
+                                "ffi.extern.contracts",
+                                format!("`@ok(== true/false)` requires a `bool` distinct type, got `{u_s}`"),
+                            );
+                        } else {
+                            ok_cmp = Some((*op, i64::from(*val)));
+                        }
+                    }
+                    _ => {
+                        diags.error(
+                            a.span,
+                            "ffi.extern.contracts",
+                            "`@ok(...)` expects a comparison like `@ok(== 0)`, `@ok(>= 0)`, or `@ok(== true)`",
+                        );
+                    }
+                }
+            }
+        }
         let meta = &mut self.types[tid.0 as usize];
         meta.size = sz;
         meta.align = al;
@@ -4196,7 +4574,7 @@ impl ProgramIndex {
         meta.kind = TypeKind::Distinct {
             underlying,
             is_simd,
-            ok_pred: None,
+            ok_cmp,
         };
     }
 
@@ -7796,7 +8174,8 @@ fn has_attr_arg(attrs: &[Attr], interner: &Interner, name: &str, arg: Option<&st
                 | AttrArg::Op(_)
                 | AttrArg::Int(_)
                 | AttrArg::KeyInt(_, _)
-                | AttrArg::Call(_, _) => false,
+                | AttrArg::Call(_, _)
+                | AttrArg::Contract(_) => false,
             }),
         }
     })
@@ -8184,6 +8563,7 @@ fn extract_codegen_contracts(
                                 );
                             }
                         },
+                        AttrArg::Contract(_) => {}
                         _ => {
                             diags.error(
                                 a.span,
@@ -8848,6 +9228,13 @@ pub enum ResolvedCall {
     },
     /// Bit-preserving conversion between equal-sized numeric values.
     Reinterpret,
+    /// `s.chunk[K](i) -> Option[[T, K]]` or `s.chunk_assert[K](i) -> [T, K]`
+    SliceChunk {
+        recv: ExprId,
+        elem_ty: TypeId,
+        k: u32,
+        checked_opt: bool,
+    },
     /// `slice_from_raw_parts(ptr, len)` / `slice_from_raw_parts_mut(ptr, len)` (`ffi.ptr.quarantine`)
     SliceFromRawParts {
         is_mut: bool,
@@ -9345,8 +9732,6 @@ pub struct TypedBody {
     pub expr_moves: Vec<bool>,
     /// Compact per-expr statically non-zero flags (lazily populated; empty when unused).
     pub expr_nonzero: Vec<bool>,
-    /// Compact per-expr statically proven in-bounds index flags (lazily populated; empty when unused).
-    pub expr_in_bounds: Vec<bool>,
     pub expr_consts: rustc_hash::FxHashMap<u32, ConstVal>,
     pub pat_consts: rustc_hash::FxHashMap<u32, ConstVal>,
     /// Top-level function reference in expression position (`types.fnptr.repr`).
@@ -9383,7 +9768,6 @@ impl TypedBody {
         self.expr_locals.clear();
         self.expr_moves.clear();
         self.expr_nonzero.clear();
-        self.expr_in_bounds.clear();
         self.expr_consts.clear();
         self.pat_consts.clear();
         self.expr_fn_refs.clear();
@@ -9430,23 +9814,6 @@ impl TypedBody {
     #[inline]
     pub fn is_expr_nonzero(&self, eid: ExprId) -> bool {
         self.expr_nonzero
-            .get(eid.0 as usize)
-            .copied()
-            .unwrap_or(false)
-    }
-
-    #[inline]
-    pub fn mark_in_bounds(&mut self, eid: ExprId) {
-        let idx = eid.0 as usize;
-        if self.expr_in_bounds.len() <= idx {
-            self.expr_in_bounds.resize(self.expr_types.len().max(idx + 1), false);
-        }
-        self.expr_in_bounds[idx] = true;
-    }
-
-    #[inline]
-    pub fn is_expr_in_bounds(&self, eid: ExprId) -> bool {
-        self.expr_in_bounds
             .get(eid.0 as usize)
             .copied()
             .unwrap_or(false)
@@ -9672,10 +10039,6 @@ pub struct SemaScratch {
     saved_moves: Vec<MoveState>,
     move_log: Vec<(u32, MoveState)>,
     accesses: Vec<(LocalId, FieldPath, u64, u64)>,
-    in_bounds_of: Vec<(u32, u32)>,
-    le_len_of: Vec<(u32, u32)>,
-    saved_bounds_stack: Vec<(u32, u32)>,
-    tmp_bounds: Vec<(u32, u32)>,
     loop_move_marks: Vec<(usize, u32)>,
     rowid_origins: FxHashMap<LocalId, LocalId>,
 }
@@ -9695,10 +10058,6 @@ impl SemaScratch {
         self.saved_moves.clear();
         self.move_log.clear();
         self.accesses.clear();
-        self.in_bounds_of.clear();
-        self.le_len_of.clear();
-        self.saved_bounds_stack.clear();
-        self.tmp_bounds.clear();
         self.loop_move_marks.clear();
         self.rowid_origins.clear();
     }
@@ -9860,10 +10219,6 @@ pub fn check_body_with_scratch<I: SymInterner>(
         scope_os_mask: sig.os_mask,
         allow_inline_fn_ref: false,
         nonzero_mask: 0,
-        in_bounds_of: &mut scratch.in_bounds_of,
-        le_len_of: &mut scratch.le_len_of,
-        saved_bounds_stack: &mut scratch.saved_bounds_stack,
-        tmp_bounds: &mut scratch.tmp_bounds,
         fields_of_stack: Vec::new(),
         loop_move_marks: &mut scratch.loop_move_marks,
         rowid_origins: &mut scratch.rowid_origins,
@@ -9962,14 +10317,6 @@ struct BodyChecker<'a, I: SymInterner> {
     allow_inline_fn_ref: bool,
     /// Bitmask of locals (LocalId < 64) statically known to be non-zero in the current path.
     nonzero_mask: u64,
-    /// O(1) local `< len` narrowing: `(idx_local, seq_local)` where unsigned `idx < seq.len`.
-    in_bounds_of: &'a mut Vec<(u32, u32)>,
-    /// O(1) local `<= len` narrowing: `(bound_local, seq_local)` where unsigned `bound <= seq.len`.
-    le_len_of: &'a mut Vec<(u32, u32)>,
-    /// Reusable save/restore stack for `(in_bounds_of, le_len_of)` across branches/loops.
-    saved_bounds_stack: &'a mut Vec<(u32, u32)>,
-    /// Reusable scratch buffer for temporary condition bounds lists.
-    tmp_bounds: &'a mut Vec<(u32, u32)>,
     fields_of_stack: Vec<ActiveFieldsOfCheck>,
     /// Undo-log marks `(move_log_mark, outer_limit)` for loop back-edge move checks.
     loop_move_marks: &'a mut Vec<(usize, u32)>,
@@ -10741,9 +11088,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         is_mut: bool,
         span: Span,
     ) {
-        if is_mut {
-            self.invalidate_bounds_for(lid);
-        }
         if self.borrows.is_empty() {
             return;
         }
@@ -11134,6 +11478,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             );
             return TypeId::ERROR;
         }
+        if sig.preconds_len > 0 {
+            self.diags.error(
+                span,
+                "types.fnptr.restrictions",
+                "cannot take a function pointer to a function with `@requires(...)` value preconditions",
+            );
+            return TypeId::ERROR;
+        }
         if sig.requires_offthread {
             self.diags.error(
                 span,
@@ -11292,540 +11644,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             lid.0 < 64 && (self.nonzero_mask & (1u64 << lid.0)) != 0
         } else {
             false
-        }
-    }
-
-    #[inline]
-    fn is_seq_type(&self, ty: TypeId) -> bool {
-        ty == TypeId::STR
-            || matches!(
-                self.tmeta(ty).kind,
-                TypeKind::Slice { .. } | TypeKind::Vec(_) | TypeKind::Array { .. }
-            )
-    }
-
-    #[inline]
-    fn invalidate_bounds_for(&mut self, lid: LocalId) {
-        if !self.in_bounds_of.is_empty() {
-            self.in_bounds_of.retain(|&(k, s)| k != lid.0 && s != lid.0);
-        }
-        if !self.le_len_of.is_empty() {
-            self.le_len_of.retain(|&(k, s)| k != lid.0 && s != lid.0);
-        }
-    }
-
-    #[inline]
-    fn add_in_bounds(&mut self, idx: u32, seq: u32) {
-        if !self.in_bounds_of.contains(&(idx, seq)) {
-            self.in_bounds_of.push((idx, seq));
-        }
-    }
-
-    #[inline]
-    fn add_le_len(&mut self, bound: u32, seq: u32) {
-        if !self.le_len_of.contains(&(bound, seq)) {
-            self.le_len_of.push((bound, seq));
-        }
-    }
-
-    #[inline]
-    fn is_in_bounds_of(&self, idx: LocalId, seq: LocalId) -> bool {
-        self.in_bounds_of.contains(&(idx.0, seq.0))
-    }
-
-    #[inline]
-    fn is_le_len_of(&self, bound: LocalId, seq: LocalId) -> bool {
-        self.le_len_of.contains(&(bound.0, seq.0)) || self.in_bounds_of.contains(&(bound.0, seq.0))
-    }
-
-    /// Recognizes `s.len()` where `s` is a local sequence (`Slice` / `Vec` / `Array` / `str`).
-    fn expr_seq_len_local(&self, eid: ExprId) -> Option<LocalId> {
-        let mut cur = eid;
-        while let ExprKind::Paren(inner) = self.ast.expr(cur).kind {
-            cur = inner;
-        }
-        if let ExprKind::Call { callee, args, .. } = self.ast.expr(cur).kind
-            && args.len == 0
-            && let ExprKind::Field(base, fname) = self.ast.expr(callee).kind
-            && self.interner.resolve_sym(fname) == "len"
-            && let Some(seq_lid) = self.out.expr_locals[base.0 as usize]
-            && self.is_seq_type(self.out.locals[seq_lid.0 as usize].ty)
-        {
-            Some(seq_lid)
-        } else {
-            None
-        }
-    }
-
-    /// Recognizes `select(cond, a, b)` and returns `(a, b)`.
-    fn expr_select_arms(&self, eid: ExprId) -> Option<(ExprId, ExprId)> {
-        if let ExprKind::Call { callee, args, .. } = self.ast.expr(eid).kind
-            && args.len == 3
-            && let ExprKind::Ident(sym) = self.ast.expr(callee).kind
-            && self.interner.resolve_sym(sym) == "select"
-        {
-            let a = self.ast.call_args[args.start as usize + 1].expr;
-            let b = self.ast.call_args[args.start as usize + 2].expr;
-            return Some((a, b));
-        }
-        None
-    }
-
-    /// Recognizes midpoint `lo +% ((hi -% lo) >> 1)` or `lo + ((hi - lo) >> 1)`.
-    /// Returns `(lo1, hi, lo2)` with surrounding parentheses stripped.
-    fn ast_midpoint_exprs(&self, eid: ExprId) -> Option<(ExprId, ExprId, ExprId)> {
-        let peel = |mut e: ExprId| {
-            while let ExprKind::Paren(inner) = self.ast.expr(e).kind {
-                e = inner;
-            }
-            e
-        };
-        let e = peel(eid);
-        let ExprKind::Binary(BinOp::Add | BinOp::WrappingAdd, l, r) = self.ast.expr(e).kind else {
-            return None;
-        };
-        let ExprKind::Binary(BinOp::Shr, diff, sh) = self.ast.expr(peel(r)).kind else {
-            return None;
-        };
-        if !matches!(self.ast.expr(peel(sh)).kind, ExprKind::Int(1)) {
-            return None;
-        }
-        let ExprKind::Binary(BinOp::Sub | BinOp::WrappingSub, hi_e, lo2_e) = self.ast.expr(peel(diff)).kind else {
-            return None;
-        };
-        Some((peel(l), peel(hi_e), peel(lo2_e)))
-    }
-
-    /// Recognizes midpoint `lo +% ((hi -% lo) >> 1)` or `lo + ((hi - lo) >> 1)`.
-    /// Returns `(lo_lid, hi_lid)` when both are unsigned integer locals.
-    fn expr_midpoint_locals(&self, eid: ExprId) -> Option<(LocalId, LocalId)> {
-        let (lo1_e, hi_e, lo2_e) = self.ast_midpoint_exprs(eid)?;
-        let lo_lid = self.out.expr_locals[lo1_e.0 as usize]?;
-        let hi_lid = self.out.expr_locals[hi_e.0 as usize]?;
-        let lo2_lid = self.out.expr_locals[lo2_e.0 as usize]?;
-        if lo_lid == lo2_lid
-            && self.out.locals[lo_lid.0 as usize].ty.is_unsigned_int()
-            && self.out.locals[hi_lid.0 as usize].ty.is_unsigned_int()
-        {
-            Some((lo_lid, hi_lid))
-        } else {
-            None
-        }
-    }
-
-    /// Applies `(in_bounds_of, le_len_of)` facts implied by assigning `init` to unsigned local `lid`.
-    /// Uses fixed stack buffers (zero heap allocation).
-    fn apply_bounds_from_expr(&mut self, lid: LocalId, init: ExprId, invalidate_first: bool) {
-        if !self.out.locals[lid.0 as usize].ty.is_unsigned_int() {
-            if invalidate_first {
-                self.invalidate_bounds_for(lid);
-            }
-            return;
-        }
-        let mut ib = [0u32; 8];
-        let mut ib_n = 0usize;
-        let mut le = [0u32; 8];
-        let mut le_n = 0usize;
-        let push_uniq = |buf: &mut [u32; 8], len: &mut usize, v: u32| {
-            if *len < buf.len() && !buf[..*len].contains(&v) {
-                buf[*len] = v;
-                *len += 1;
-            }
-        };
-        if let Some(seq_lid) = self.expr_seq_len_local(init) {
-            push_uniq(&mut le, &mut le_n, seq_lid.0);
-        } else if let Some((lo_lid, hi_lid)) = self.expr_midpoint_locals(init) {
-            for &(k, s) in self.in_bounds_of.iter() {
-                if k == lo_lid.0 && self.is_le_len_of(hi_lid, LocalId(s)) {
-                    push_uniq(&mut ib, &mut ib_n, s);
-                    push_uniq(&mut le, &mut le_n, s);
-                }
-            }
-        } else if let Some((a, b)) = self.expr_select_arms(init) {
-            if let (Some(la), Some(lb)) = (
-                self.out.expr_locals[a.0 as usize],
-                self.out.expr_locals[b.0 as usize],
-            ) {
-                for &(k, s) in self.in_bounds_of.iter() {
-                    if k == la.0 && self.is_in_bounds_of(lb, LocalId(s)) {
-                        push_uniq(&mut ib, &mut ib_n, s);
-                    }
-                }
-                for &(k, s) in self.le_len_of.iter().chain(self.in_bounds_of.iter()) {
-                    if k == la.0 && self.is_le_len_of(lb, LocalId(s)) {
-                        push_uniq(&mut le, &mut le_n, s);
-                    }
-                }
-            }
-        } else if let Some(src_lid) = self.out.expr_locals[init.0 as usize] {
-            for &(k, s) in self.in_bounds_of.iter() {
-                if k == src_lid.0 {
-                    push_uniq(&mut ib, &mut ib_n, s);
-                }
-            }
-            for &(k, s) in self.le_len_of.iter() {
-                if k == src_lid.0 {
-                    push_uniq(&mut le, &mut le_n, s);
-                }
-            }
-        }
-        if invalidate_first {
-            self.invalidate_bounds_for(lid);
-        }
-        for &s in &ib[..ib_n] {
-            self.add_in_bounds(lid.0, s);
-        }
-        for &s in &le[..le_n] {
-            self.add_le_len(lid.0, s);
-        }
-    }
-
-    fn record_bounds_init(&mut self, lid: LocalId, init: ExprId) {
-        self.apply_bounds_from_expr(lid, init, false);
-    }
-
-    /// Collects `(idx_local, seq_local)` pairs proven `idx < seq.len` by `cond`.
-    /// When `negated == false`, walks `&&` for `i < s.len` / `s.len > i` / `lo < hi` (with `hi <= s.len`).
-    /// When `negated == true`, walks `||` for `i >= s.len` / `s.len <= i` / `lo >= hi` (with `hi <= s.len`).
-    fn collect_lt_bounds(&self, eid: ExprId, negated: bool, out: &mut Vec<(u32, u32)>) {
-        match self.ast.expr(eid).kind {
-            ExprKind::Paren(inner) => self.collect_lt_bounds(inner, negated, out),
-            ExprKind::Binary(BinOp::And, l, r) if !negated => {
-                self.collect_lt_bounds(l, false, out);
-                self.collect_lt_bounds(r, false, out);
-            }
-            ExprKind::Binary(BinOp::Or, l, r) if negated => {
-                self.collect_lt_bounds(l, true, out);
-                self.collect_lt_bounds(r, true, out);
-            }
-            ExprKind::Binary(op, l, r) => {
-                let (idx_e, bound_e) = if (!negated && op == BinOp::Lt) || (negated && op == BinOp::Ge) {
-                    (l, r)
-                } else if (!negated && op == BinOp::Gt) || (negated && op == BinOp::Le) {
-                    (r, l)
-                } else {
-                    return;
-                };
-                let Some(idx_lid) = self.out.expr_locals[idx_e.0 as usize] else {
-                    return;
-                };
-                if !self.out.locals[idx_lid.0 as usize].ty.is_unsigned_int() {
-                    return;
-                }
-                if let Some(seq_lid) = self.expr_seq_len_local(bound_e) {
-                    if !out.contains(&(idx_lid.0, seq_lid.0)) {
-                        out.push((idx_lid.0, seq_lid.0));
-                    }
-                } else if let Some(hi_lid) = self.out.expr_locals[bound_e.0 as usize] {
-                    for &(k, s) in self.le_len_of.iter().chain(self.in_bounds_of.iter()) {
-                        if k == hi_lid.0 && !out.contains(&(idx_lid.0, s)) {
-                            out.push((idx_lid.0, s));
-                        }
-                    }
-                }
-            }
-            _ => {}
-        }
-    }
-
-    #[inline]
-    fn save_bounds(&mut self) -> (usize, usize, usize) {
-        let mark = self.saved_bounds_stack.len();
-        let in_len = self.in_bounds_of.len();
-        let le_len = self.le_len_of.len();
-        if in_len > 0 {
-            self.saved_bounds_stack.extend_from_slice(self.in_bounds_of);
-        }
-        if le_len > 0 {
-            self.saved_bounds_stack.extend_from_slice(self.le_len_of);
-        }
-        (mark, in_len, le_len)
-    }
-
-    #[inline]
-    fn restore_bounds(&mut self, saved: (usize, usize, usize)) {
-        let (mark, in_len, le_len) = saved;
-        self.in_bounds_of.clear();
-        if in_len > 0 {
-            self.in_bounds_of
-                .extend_from_slice(&self.saved_bounds_stack[mark..mark + in_len]);
-        }
-        self.le_len_of.clear();
-        if le_len > 0 {
-            self.le_len_of
-                .extend_from_slice(&self.saved_bounds_stack[mark + in_len..mark + in_len + le_len]);
-        }
-    }
-
-    #[inline]
-    fn pop_bounds(&mut self, saved: (usize, usize, usize)) {
-        self.restore_bounds(saved);
-        self.saved_bounds_stack.truncate(saved.0);
-    }
-
-    fn collect_lt_bounds_into_tmp(&mut self, eid: ExprId, negated: bool) -> usize {
-        let mark = self.tmp_bounds.len();
-        let mut tmp = std::mem::take(self.tmp_bounds);
-        self.collect_lt_bounds(eid, negated, &mut tmp);
-        *self.tmp_bounds = tmp;
-        mark
-    }
-
-    /// O(|body|) pre-check verifying that `loop lo < hi:` preserves `hi <= seq.len`
-    /// across iterations (neither shrinking `seq` nor increasing `hi`).
-    fn loop_preserves_le_len(&self, body: IdRange, lo_sym: SymId, hi_sym: SymId, seq_sym: SymId) -> bool {
-        let mut mid_syms = [SymId(0); 8];
-        let mut mid_len = 0usize;
-        let stmts = &self.ast.stmt_ids[body.as_usize()];
-        for &sid in stmts {
-            match &self.ast.stmt(sid).kind {
-                StmtKind::VarDecl { is_mut: false, name, init, .. } => {
-                    if self.ast_is_midpoint(*init, lo_sym, hi_sym) && mid_len < mid_syms.len() {
-                        mid_syms[mid_len] = *name;
-                        mid_len += 1;
-                    }
-                }
-                StmtKind::Assign { op, target, value, .. } => {
-                    if let ExprKind::Ident(tsym) = self.ast.expr(*target).kind {
-                        if tsym == seq_sym {
-                            return false;
-                        }
-                        if tsym == hi_sym {
-                            if *op != AssignOp::Assign {
-                                return false;
-                            }
-                            let arm_ok = |e: ExprId| {
-                                matches!(self.ast.expr(e).kind, ExprKind::Ident(s) if s == hi_sym || mid_syms[..mid_len].contains(&s))
-                            };
-                            let ok = arm_ok(*value)
-                                || self
-                                    .expr_select_arms(*value)
-                                    .is_some_and(|(a, b)| arm_ok(a) && arm_ok(b));
-                            if !ok {
-                                return false;
-                            }
-                        } else if *op == AssignOp::Assign
-                            && self.ast_is_midpoint(*value, lo_sym, hi_sym)
-                            && mid_len < mid_syms.len()
-                        {
-                            mid_syms[mid_len] = tsym;
-                            mid_len += 1;
-                        }
-                    }
-                }
-                StmtKind::Expr(e) => {
-                    if self.ast_expr_mutates_sym(*e, seq_sym) {
-                        return false;
-                    }
-                    if let ExprKind::If { then_stmts, else_stmts, .. } = self.ast.expr(*e).kind {
-                        if self.ast_stmts_modify_sym(then_stmts, hi_sym, seq_sym)
-                            || self.ast_stmts_modify_sym(else_stmts, hi_sym, seq_sym)
-                        {
-                            return false;
-                        }
-                    }
-                }
-                StmtKind::LoopCond { body: sub, .. }
-                | StmtKind::LoopInfinite { body: sub } => {
-                    if self.ast_stmts_modify_sym(*sub, hi_sym, seq_sym) {
-                        return false;
-                    }
-                }
-                StmtKind::LoopFor(fl_idx) => {
-                    let sub = self.ast.for_loops[*fl_idx as usize].body;
-                    if self.ast_stmts_modify_sym(sub, hi_sym, seq_sym) {
-                        return false;
-                    }
-                }
-                _ => {}
-            }
-        }
-        true
-    }
-
-    fn ast_is_midpoint(&self, eid: ExprId, lo_sym: SymId, hi_sym: SymId) -> bool {
-        let Some((lo1, hi, lo2)) = self.ast_midpoint_exprs(eid) else {
-            return false;
-        };
-        matches!(self.ast.expr(lo1).kind, ExprKind::Ident(s) if s == lo_sym)
-            && matches!(self.ast.expr(hi).kind, ExprKind::Ident(s) if s == hi_sym)
-            && matches!(self.ast.expr(lo2).kind, ExprKind::Ident(s) if s == lo_sym)
-    }
-
-    fn ast_expr_mutates_sym(&self, eid: ExprId, sym: SymId) -> bool {
-        if let ExprKind::Call { callee, .. } = self.ast.expr(eid).kind {
-            if let ExprKind::Field(base, m) = self.ast.expr(callee).kind {
-                if matches!(self.ast.expr(base).kind, ExprKind::Ident(s) if s == sym) {
-                    let mn = self.interner.resolve_sym(m);
-                    return matches!(mn, "push" | "pop" | "insert" | "remove" | "swap_remove" | "retain" | "remove_first" | "clear" | "reserve" | "resize" | "extend" | "sort_by" | "sort" | "sort_by_key");
-                }
-            }
-        }
-        false
-    }
-
-    fn ast_expr_may_modify_syms(&self, eid: ExprId, hi_sym: SymId, seq_sym: SymId) -> bool {
-        if let ExprKind::Ident(s) = self.ast.expr(eid).kind {
-            return s == hi_sym || s == seq_sym;
-        }
-        any_expr_child(self.ast, eid, |child| match child {
-            AstChild::Expr(e) => self.ast_expr_may_modify_syms(e, hi_sym, seq_sym),
-            AstChild::Stmts(s) => self.ast_stmts_modify_sym(s, hi_sym, seq_sym),
-        })
-    }
-
-    fn ast_stmts_modify_sym(&self, stmts: IdRange, hi_sym: SymId, seq_sym: SymId) -> bool {
-        for &sid in &self.ast.stmt_ids[stmts.as_usize()] {
-            match &self.ast.stmt(sid).kind {
-                StmtKind::Assign { target, value, .. } => {
-                    if matches!(self.ast.expr(*target).kind, ExprKind::Ident(s) if s == hi_sym || s == seq_sym)
-                        || self.ast_expr_may_modify_syms(*value, hi_sym, seq_sym)
-                    {
-                        return true;
-                    }
-                }
-                StmtKind::MultiAssign { targets, values } => {
-                    for t in &self.ast.multi_targets[targets.as_usize()] {
-                        if !t.is_wildcard && (t.name == hi_sym || t.name == seq_sym) {
-                            return true;
-                        }
-                    }
-                    for &ve in &self.ast.expr_ids[values.as_usize()] {
-                        if self.ast_expr_may_modify_syms(ve, hi_sym, seq_sym) {
-                            return true;
-                        }
-                    }
-                }
-                StmtKind::StructDestruct { targets, value, .. } => {
-                    for t in &self.ast.struct_targets[targets.as_usize()] {
-                        if !t.is_wildcard && (t.binding == hi_sym || t.binding == seq_sym) {
-                            return true;
-                        }
-                    }
-                    if self.ast_expr_may_modify_syms(*value, hi_sym, seq_sym) {
-                        return true;
-                    }
-                }
-                StmtKind::VarDecl { init, .. } | StmtKind::Expr(init) | StmtKind::Defer(init) => {
-                    if self.ast_expr_may_modify_syms(*init, hi_sym, seq_sym) {
-                        return true;
-                    }
-                }
-                StmtKind::With { expr, body, .. } => {
-                    if self.ast_expr_may_modify_syms(*expr, hi_sym, seq_sym)
-                        || self.ast_stmts_modify_sym(*body, hi_sym, seq_sym)
-                    {
-                        return true;
-                    }
-                }
-                StmtKind::LoopCond { body: sub, .. }
-                | StmtKind::LoopInfinite { body: sub }
-                | StmtKind::Unsafe { body: sub }
-                | StmtKind::Parallel { body: sub }
-                | StmtKind::Profile { body: sub, .. } => {
-                    if self.ast_stmts_modify_sym(*sub, hi_sym, seq_sym) {
-                        return true;
-                    }
-                }
-                StmtKind::LoopFor(fl_idx) => {
-                    let sub = self.ast.for_loops[*fl_idx as usize].body;
-                    if self.ast_stmts_modify_sym(sub, hi_sym, seq_sym) {
-                        return true;
-                    }
-                }
-                StmtKind::ParLoop(pl_idx) => {
-                    let sub = self.ast.par_loops[*pl_idx as usize].body;
-                    if self.ast_stmts_modify_sym(sub, hi_sym, seq_sym) {
-                        return true;
-                    }
-                }
-                _ => {}
-            }
-        }
-        false
-    }
-
-    fn invalidate_bounds_in_expr(&mut self, eid: ExprId) {
-        if self.in_bounds_of.is_empty() && self.le_len_of.is_empty() {
-            return;
-        }
-        if let ExprKind::Call { callee, args, .. } = self.ast.expr(eid).kind {
-            if let ExprKind::Field(base, _) = self.ast.expr(callee).kind {
-                if let Some((lid, _)) = self.resolve_place(base) {
-                    self.invalidate_bounds_for(lid);
-                }
-            }
-            for i in args.start..args.start + args.len {
-                let ae = self.ast.call_args[i as usize].expr;
-                if let Some((lid, _)) = self.resolve_place(ae) {
-                    self.invalidate_bounds_for(lid);
-                }
-            }
-        }
-        for_each_expr_child(self.ast, eid, |child| match child {
-            AstChild::Expr(e) => self.invalidate_bounds_in_expr(e),
-            AstChild::Stmts(s) => self.invalidate_bounds_in_stmts(s),
-        });
-    }
-
-    fn invalidate_bounds_in_stmts(&mut self, stmts: IdRange) {
-        if self.in_bounds_of.is_empty() && self.le_len_of.is_empty() {
-            return;
-        }
-        for i in stmts.start..stmts.start + stmts.len {
-            let sid = self.ast.stmt_ids[i as usize];
-            match self.ast.stmt(sid).kind {
-                StmtKind::Assign { target, value, .. } => {
-                    if let Some((lid, _)) = self.resolve_place(target) {
-                        self.invalidate_bounds_for(lid);
-                    }
-                    self.invalidate_bounds_in_expr(value);
-                }
-                StmtKind::MultiAssign { targets, values } => {
-                    let tstart = targets.start as usize;
-                    let tlen = targets.len as usize;
-                    for j in 0..tlen {
-                        if let Some(lid) = self.out.multi_target_locals[tstart + j] {
-                            self.invalidate_bounds_for(lid);
-                        }
-                    }
-                    let vstart = values.start as usize;
-                    let vlen = values.len as usize;
-                    for j in 0..vlen {
-                        let ve = self.ast.expr_ids[vstart + j];
-                        self.invalidate_bounds_in_expr(ve);
-                    }
-                }
-                StmtKind::StructDestruct { value, .. } => {
-                    self.invalidate_bounds_in_expr(value);
-                }
-                StmtKind::VarDecl { init, .. } | StmtKind::Expr(init) | StmtKind::Defer(init) => {
-                    self.invalidate_bounds_in_expr(init);
-                }
-                StmtKind::With { expr, body, .. } => {
-                    if let Some((lid, _)) = self.resolve_place(expr) {
-                        self.invalidate_bounds_for(lid);
-                    }
-                    self.invalidate_bounds_in_expr(expr);
-                    self.invalidate_bounds_in_stmts(body);
-                }
-                StmtKind::LoopCond { body: sub, .. }
-                | StmtKind::LoopInfinite { body: sub }
-                | StmtKind::Unsafe { body: sub }
-                | StmtKind::Parallel { body: sub }
-                | StmtKind::Profile { body: sub, .. } => {
-                    self.invalidate_bounds_in_stmts(sub);
-                }
-                StmtKind::LoopFor(fl_idx) => {
-                    let sub = self.ast.for_loops[fl_idx as usize].body;
-                    self.invalidate_bounds_in_stmts(sub);
-                }
-                StmtKind::ParLoop(pl_idx) => {
-                    let sub = self.ast.par_loops[pl_idx as usize].body;
-                    self.invalidate_bounds_in_stmts(sub);
-                }
-                _ => {}
-            }
         }
     }
 
@@ -13297,7 +13115,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.move_states.push(MoveState::Live);
                 self.out.stmt_locals[sid.0 as usize] = Some(lid);
                 self.scopes.push((*name, lid));
-                self.record_bounds_init(lid, *init);
                 TypeId::VOID
             }
             StmtKind::Assign {
@@ -13364,7 +13181,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.expr_locals[target.0 as usize] = Some(lid);
                             self.out.stmt_locals[sid.0 as usize] = Some(lid);
                             self.scopes.push((sym, lid));
-                            self.record_bounds_init(lid, *value);
                             return TypeId::VOID;
                         }
                     }
@@ -13424,11 +13240,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 {
                     if lid.0 < 64 {
                         self.nonzero_mask &= !(1u64 << lid.0);
-                    }
-                    if *op == AssignOp::Assign {
-                        self.apply_bounds_from_expr(lid, *value, true);
-                    } else {
-                        self.invalidate_bounds_for(lid);
                     }
                 }
                 let has_op_compound = if *op != AssignOp::Assign {
@@ -14120,55 +13931,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let prev_loop_mark = self.loop_local_mark;
                 self.loop_local_mark = self.out.locals.len() as u32;
-                let saved_bounds = self.save_bounds();
-                // Loop-entry `< len` narrowing:
-                // 1) `loop i < s.len:` is re-checked every iteration -> `(i, s)` valid at loop top.
-                // 2) `loop lo < hi:` when `hi <= s.len` and body preserves `hi <= s.len` -> `(lo, s)` valid at loop top.
-                let cb_mark = self.collect_lt_bounds_into_tmp(*cond, false);
-                let cb_end = self.tmp_bounds.len();
-                if cb_end > cb_mark {
-                    // Filter `lo < hi` cases through `loop_preserves_le_len` for multi-iteration soundness.
-                    let is_direct_len_cmp = matches!(
-                        self.ast.expr(*cond).kind,
-                        ExprKind::Binary(BinOp::Lt, _, r) if self.expr_seq_len_local(r).is_some()
-                    ) || matches!(
-                        self.ast.expr(*cond).kind,
-                        ExprKind::Binary(BinOp::Gt, l, _) if self.expr_seq_len_local(l).is_some()
-                    );
-                    if is_direct_len_cmp {
-                        for idx in cb_mark..cb_end {
-                            let (i, s) = self.tmp_bounds[idx];
-                            self.add_in_bounds(i, s);
-                        }
-                    } else if let ExprKind::Binary(op, l, r) = self.ast.expr(*cond).kind
-                        && matches!(op, BinOp::Lt | BinOp::Gt)
-                    {
-                        let (lo_e, hi_e) = if op == BinOp::Lt { (l, r) } else { (r, l) };
-                        if let (Some(lo_lid), Some(hi_lid)) = (
-                            self.out.expr_locals[lo_e.0 as usize],
-                            self.out.expr_locals[hi_e.0 as usize],
-                        ) {
-                            let lo_sym = self.out.locals[lo_lid.0 as usize].name;
-                            let hi_sym = self.out.locals[hi_lid.0 as usize].name;
-                            for idx in cb_mark..cb_end {
-                                let (i, s) = self.tmp_bounds[idx];
-                                let seq_sym = self.out.locals[s as usize].name;
-                                if i == lo_lid.0 && self.loop_preserves_le_len(*body, lo_sym, hi_sym, seq_sym) {
-                                    self.add_in_bounds(i, s);
-                                }
-                            }
-                        }
-                    }
-                    self.tmp_bounds.truncate(cb_mark);
-                }
                 self.push_loop_move_check(self.loop_local_mark);
                 self.loop_depth += 1;
                 self.check_block(*body, None);
                 self.loop_depth -= 1;
                 self.pop_loop_move_check(span);
-                self.pop_bounds(saved_bounds);
-                // Invalidate any pre-loop bounds facts for locals mutated inside the loop body.
-                self.invalidate_bounds_in_stmts(*body);
                 self.loop_local_mark = prev_loop_mark;
                 self.scopes.truncate(mark);
                 self.scope_depth -= 1;
@@ -16431,13 +16198,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         } else {
                             self.check_expr(*idx, Some(TypeId::U64));
-                            if let (Some(seq_lid), Some(idx_lid)) = (
-                                self.out.expr_locals[base.0 as usize],
-                                self.out.expr_locals[idx.0 as usize],
-                            ) && self.is_in_bounds_of(idx_lid, seq_lid)
-                            {
-                                self.out.mark_in_bounds(eid);
-                            }
                             if self.simd_loop_depth > 0
                                 && matches!(self.ast.expr(*idx).kind, ExprKind::Index(..))
                             {
@@ -19207,6 +18967,74 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                     }
                     return self.intern_local_slice(elem_ty, true);
+                }
+            }
+            if mname == "chunk" || mname == "chunk_assert" {
+                let rty = self.check_expr(recv, None);
+                let elem_ty = if rty == TypeId::STR || matches!(self.tmeta(rty).kind, TypeKind::String) {
+                    Some(TypeId::U8)
+                } else {
+                    match self.tmeta(rty).kind {
+                        TypeKind::Slice { elem, .. }
+                        | TypeKind::Vec(elem)
+                        | TypeKind::Array { elem, .. } => Some(elem),
+                        _ => None,
+                    }
+                };
+                if let Some(elem) = elem_ty {
+                    let k_opt = match self.ast.expr(n_expr).kind {
+                        ExprKind::Int(v) if (1..=4096).contains(&v) => Some(v as u32),
+                        ExprKind::Ident(csym) => self
+                            .index
+                            .resolve_const_in_file(self.sig.header_span.file, csym)
+                            .and_then(|(_, cv)| match cv {
+                                ConstVal::Int(v) if (1..=4096).contains(&v) => Some(v as u32),
+                                _ => None,
+                            }),
+                        _ => None,
+                    };
+                    let Some(k) = k_opt else {
+                        self.diags.error(
+                            span,
+                            "types.slice.ops",
+                            format!("`{mname}[K](i)` requires a compile-time constant `K` in `1..=4096`"),
+                        );
+                        return TypeId::ERROR;
+                    };
+                    if !self.tmeta(elem).is_copy {
+                        let es = self.fmt_ty(elem);
+                        self.diags.error(
+                            span,
+                            "types.slice.ops",
+                            format!("`{mname}[{k}](i)` requires a `Copy` element type, got `{es}`"),
+                        );
+                        return TypeId::ERROR;
+                    }
+                    let checked_opt = mname == "chunk";
+                    let call = ResolvedCall::SliceChunk {
+                        recv,
+                        elem_ty: elem,
+                        k,
+                        checked_opt,
+                    };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    if self.check_builtin_arity(span, rty, mname, 1, arg_list.len(), call) {
+                        let it = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                        if !it.is_int() && it != TypeId::ERROR {
+                            let its = self.fmt_ty(it);
+                            self.diags.error(
+                                arg_list[0].span,
+                                "types.slice.ops",
+                                format!("`{mname}[{k}](i)` index must be an integer, got `{its}`"),
+                            );
+                        }
+                    }
+                    let arr_ty = self.intern_local_array(elem, k);
+                    return if checked_opt {
+                        self.intern_local_option(arr_ty)
+                    } else {
+                        arr_ty
+                    };
                 }
             }
         }
@@ -22616,7 +22444,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if lid.0 < 64 {
                                 self.nonzero_mask &= !(1u64 << lid.0);
                             }
-                            self.invalidate_bounds_for(lid);
                         }
                     }
                     if ta != TypeId::ERROR && tb != TypeId::ERROR && !self.types_exact_eq(ta, tb) {
@@ -24689,17 +24516,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
         let saved_nonzero = self.nonzero_mask;
         let then_nonzero_add = self.collect_cmp_zero_mask(cond, false);
-        let saved_bounds = self.save_bounds();
-        let tb_mark = self.collect_lt_bounds_into_tmp(cond, false);
-        let tb_end = self.tmp_bounds.len();
         let if_log_mark = self.move_log.len();
         let slen = self.move_states.len();
         self.nonzero_mask = saved_nonzero | then_nonzero_add;
-        for idx in tb_mark..tb_end {
-            let (i, s) = self.tmp_bounds[idx];
-            self.add_in_bounds(i, s);
-        }
-        self.tmp_bounds.truncate(tb_mark);
         let tt = self.check_block(then_stmts, expected);
         self.nonzero_mask = saved_nonzero;
         self.scopes.truncate(mark);
@@ -24717,24 +24536,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             saved_then = Some(smark);
         }
         let et = if else_stmts.len > 0 {
-            self.restore_bounds(saved_bounds);
             self.check_block(else_stmts, expected.or(Some(tt)))
         } else {
             TypeId::VOID
         };
         if else_stmts.len == 0 && self.block_diverges(then_stmts) {
             self.nonzero_mask = saved_nonzero | self.collect_cmp_zero_mask(cond, true);
-            self.pop_bounds(saved_bounds);
-            let ab_mark = self.collect_lt_bounds_into_tmp(cond, true);
-            let ab_end = self.tmp_bounds.len();
-            for idx in ab_mark..ab_end {
-                let (i, s) = self.tmp_bounds[idx];
-                self.add_in_bounds(i, s);
-            }
-            self.tmp_bounds.truncate(ab_mark);
         } else {
             self.nonzero_mask = saved_nonzero;
-            self.pop_bounds(saved_bounds);
         }
 
         let res_ty = if else_stmts.len == 0 {

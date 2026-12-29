@@ -2360,6 +2360,7 @@ fn layout_stack_slots(
                     }
                 }
                 Op::Load { .. }
+                | Op::LoadMeta { .. }
                 | Op::VLoad { .. }
                 | Op::Memcpy { .. }
                 | Op::MemZero { .. }

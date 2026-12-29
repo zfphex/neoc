@@ -1417,11 +1417,6 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
             let p2 = compile_file(&win_inter, opts)
                 .unwrap_or_else(|d| panic!("window_interactive ({arch:?}/{target_os:?}, aot={aot}): {:?}", d.items()));
             if aot {
-                // Zero dependency on the legacy Rust `neowin` crate.
-                assert!(
-                    !p1.linked.imports.iter().any(|i| i.name.starts_with("neowin_")),
-                    "native std/window must not import legacy neowin_* symbols"
-                );
                 assert!(
                     p1.linked
                         .imports
@@ -9130,6 +9125,389 @@ fn test_diagnostics_forward_relevant_types() {
         }
     }
 }
+
+#[test]
+fn test_restricted_value_contracts() {
+    let src_ok = r#"
+@requires(no_checks, i < data.len())
+fn read_at(data: [u32], i: u64) -> u32:
+    return data[i]
+
+@requires(no_checks)
+fn caller_proven(data: [u32], i: u64) -> u32:
+    if i < data.len():
+        return read_at(data, i)
+    return 0
+
+@requires(no_checks, no_tail, width % 8 == 0, width <= dst.len())
+fn fill_mult8(mut dst: mut [u32], width: u64, val: u32):
+    simd loop i in (0 as u64)..width:
+        dst[i] = val
+
+@requires(no_checks, count <= 16)
+fn sum_bounded(arr: [u32, 16], count: u64) -> u32:
+    mut acc: u32 = 0
+    mut i: u64 = 0
+    loop i < count:
+        acc = acc +% arr[i]
+        i = i +% 1
+    return acc
+
+@requires(no_checks, dst.len() == src.len())
+fn copy_equal(mut dst: mut [u32], src: [u32]):
+    mut i: u64 = 0
+    loop i < dst.len():
+        dst[i] = src[i]
+        i = i +% 1
+
+@requires(no_checks, off + n <= data.len())
+fn add_window(mut data: mut [u32], off: u64, n: u64):
+    simd loop i in (0 as u64)..n:
+        data[off + i] = data[off + i] +% 1
+
+@requires(no_checks, aligned(data, 32))
+fn aligned_leaf(data: [u32]) -> u64:
+    return data.len()
+
+@requires(no_checks, aligned(data, 32))
+fn aligned_pass_through(data: [u32]) -> u64:
+    return aligned_leaf(data)
+
+@ensures(v.len() >= needed)
+fn ensure_u32(mut v: Vec[u32], needed: u64):
+    loop v.len() < needed:
+        v.push(7)
+
+fn use_ensured() -> u32:
+    mut v = Vec[u32]()
+    n: u64 = 6
+    ensure_u32(v, n)
+    mut acc: u32 = 0
+    mut i: u64 = 0
+    @requires(no_checks)
+    loop i < n:
+        acc = acc +% v[i]
+        i = i +% 1
+    return acc
+
+@requires(no_checks, i + 4 <= data.len())
+fn sum4_chunk_assert(data: [u32], i: u64) -> u32:
+    c = data.chunk_assert[4](i)
+    return c[0] +% c[1] +% c[2] +% c[3]
+
+@requires(no_checks)
+fn sum4_chunk_opt(data: [u32], i: u64) -> u32:
+    if data.chunk[4](i) is Some(c):
+        return c[0] +% c[1] +% c[2] +% c[3]
+    return 0
+
+fn main() -> i32:
+    mut buf: [u32, 16] = splat(0)
+    fill_mult8(buf.as_mut_slice(), 8, 5)
+    mut dst: [u32, 16] = splat(0)
+    copy_equal(dst.as_mut_slice(), buf[..])
+    add_window(dst.as_mut_slice(), 4, 4)
+    a = caller_proven(dst[..], 5)
+    b = sum_bounded(dst, 8)
+    c = use_ensured()
+    d = sum4_chunk_assert(dst[..], 4)
+    e = sum4_chunk_opt(dst[..], 4)
+    f = sum4_chunk_opt(dst[..], 14)
+    # a = 6, b = 44, c = 42, d = 24, e = 24, f = 0 -> 140
+    return (a +% b +% c +% d +% e +% f) as i32
+"#;
+    assert_eq!(
+        run_jit_i32(src_ok, CompileOptions::default()).expect("run restricted value contracts"),
+        140
+    );
+
+    // Unproved caller under `@requires(no_checks)` must fail because call-site check survives.
+    let bad_unproved = r#"
+@requires(i < data.len())
+fn read_at(data: [u32], i: u64) -> u32:
+    return data[i]
+
+@requires(no_checks)
+fn bad_caller(data: [u32], i: u64) -> u32:
+    return read_at(data, i)
+
+fn main() -> i32:
+    return 0
+"#;
+    assert!(
+        compile_source("<unproved>", bad_unproved, CompileOptions::default()).is_err(),
+        "unproved caller with `@requires(no_checks)` must reject surviving call-site contract check"
+    );
+
+    // Taking a function pointer to a function with value preconditions must be rejected.
+    let bad_fnptr = r#"
+@requires(i < data.len())
+fn read_at(data: [u32], i: u64) -> u32:
+    return data[i]
+
+fn main() -> i32:
+    f = read_at
+    _ = f
+    return 0
+"#;
+    let err = compile_source("<fnptr>", bad_fnptr, CompileOptions::default())
+        .err()
+        .expect("fn ptr to contract fn must fail");
+    assert!(err.has_rule("types.fnptr.restrictions"), "{err}");
+
+    // Non-power-of-two modulo / align must be rejected.
+    let bad_pow2 = r#"
+@requires(n % 6 == 0)
+fn f(n: u64) -> u64:
+    return n
+fn main() -> i32:
+    return 0
+"#;
+    let err = compile_source("<pow2>", bad_pow2, CompileOptions::default())
+        .err()
+        .expect("non-power-of-two modulo must fail");
+    assert!(err.has_rule("codegen.contract"), "{err}");
+}
+
+#[test]
+fn test_value_contracts_and_chunk_regressions() {
+    // 1. Mutable local slice in a loop must not CSE pre-loop `s.len()` across loop header.
+    // 2. Signed CmpConst (`x < 10`) must accept negative inputs; `0 < data.len()` must parse & prove `data[0]`.
+    // 3. `@requires(n == 16)` must constant-propagate `n` to `16`.
+    // 4. `@requires(aligned(dst, 32))` must promote `Op::VStreamStore` to `aligned: true`.
+    // 5. `if data.chunk[4](i) is Some(c):` must fuse to a single branch with zero stack stores,
+    //    while preserving copy semantics if the source slice is mutated inside the branch.
+    // 6. >32 parameters with a contract on parameter index 34 must not panic.
+    let src = r#"
+@requires(no_checks, x < 10)
+fn signed_lt10(x: i32) -> i32:
+    return x + 20
+
+@requires(no_checks, x >= 0)
+fn signed_ge0(x: i32) -> i32:
+    return x
+
+@requires(no_checks)
+fn call_signed_ge0(x: i32) -> i32:
+    if x >= 0:
+        return signed_ge0(x)
+    return 0
+
+@requires(no_checks, 0 < data.len())
+fn head_u32(data: [u32]) -> u32:
+    return data[0]
+
+@requires(no_checks, n == 16)
+fn const_prop_eq(n: u64) -> u64:
+    return n *% 3
+
+@requires(no_checks, no_tail, aligned(dst, 32), n % 4 == 0, n <= dst.len())
+fn stream_fill_aligned(mut dst: mut [u32], n: u64, val: u32):
+    @stream
+    simd loop i in (0 as u64)..n:
+        dst[i] = val
+
+@requires(no_checks)
+fn sum4_chunk_opt(data: [u32], i: u64) -> u32:
+    if data.chunk[4](i) is Some(c):
+        return c[0] +% c[1] +% c[2] +% c[3]
+    return 0
+
+fn chunk_copy_semantics(mut data: mut [u32]) -> u32:
+    if data.chunk[2](0) is Some(c):
+        data[0] = 99
+        return c[0] +% c[1]
+    return 0
+
+fn sum_mut_slice_loop(arr: [u32]) -> u32:
+    mut s = arr
+    n0 = s.len()
+    mut acc: u32 = 0
+    loop s.len() > 0:
+        acc = acc +% s[0]
+        s = s[1..]
+    return acc +% (n0 as u32)
+
+@requires(no_checks, p34 < data.len())
+fn many_params(
+    p0: u64, p1: u64, p2: u64, p3: u64, p4: u64, p5: u64, p6: u64, p7: u64,
+    p8: u64, p9: u64, p10: u64, p11: u64, p12: u64, p13: u64, p14: u64, p15: u64,
+    p16: u64, p17: u64, p18: u64, p19: u64, p20: u64, p21: u64, p22: u64, p23: u64,
+    p24: u64, p25: u64, p26: u64, p27: u64, p28: u64, p29: u64, p30: u64, p31: u64,
+    p32: u64, p33: u64, p34: u64, data: [u32],
+) -> u32:
+    _ = p0 +% p1 +% p2 +% p3 +% p4 +% p5 +% p6 +% p7
+    _ = p8 +% p9 +% p10 +% p11 +% p12 +% p13 +% p14 +% p15
+    _ = p16 +% p17 +% p18 +% p19 +% p20 +% p21 +% p22 +% p23
+    _ = p24 +% p25 +% p26 +% p27 +% p28 +% p29 +% p30 +% p31
+    _ = p32 +% p33
+    return data[p34]
+
+fn main() -> i32:
+    @align(64)
+    mut buf: [u32, 8] = splat(0)
+    stream_fill_aligned(buf.as_mut_slice(), 8, 3)
+    # sum_mut_slice_loop: 8*3 + 8 = 32
+    a = sum_mut_slice_loop(buf[..])
+    # signed_lt10(-5) = 15, call_signed_ge0(4) = 4
+    b = signed_lt10(-5) + call_signed_ge0(4)
+    # head_u32 = 3, const_prop_eq(16) = 48
+    c = head_u32(buf[..]) +% (const_prop_eq(16) as u32)
+    # sum4_chunk_opt = 12
+    d = sum4_chunk_opt(buf[..], 2)
+    # chunk_copy_semantics = 3 + 3 = 6 (buf[0] becomes 99 after copy)
+    e = chunk_copy_semantics(buf.as_mut_slice())
+    # many_params reads buf[1] = 3
+    f = many_params(
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 0, 0, 0, 0, 0, 0,
+        0, 0, 1, buf[..],
+    )
+    # 32 + 19 + 51 + 12 + 6 + 3 = 123
+    return (a +% (b as u32) +% c +% d +% e +% f) as i32
+"#;
+    let (p, ir) =
+        compile_source_with_ir("contract_regressions.neo", src, CompileOptions::default())
+            .expect("compile contract regressions");
+
+    // Verify `const_prop_eq` folded `n * 3` to a constant (no Mul left).
+    let cpe = ir
+        .iter()
+        .find(|f| p.index.interner.resolve(p.index.fns[f.fn_id as usize].name) == "const_prop_eq")
+        .expect("const_prop_eq IR");
+    assert!(
+        !cpe.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::Mul(..))),
+        "expected `@requires(n == 16)` to constant-fold `n * 3`"
+    );
+
+    // Verify `stream_fill_aligned` promoted `VStreamStore` to `aligned: true`.
+    let sfa = ir
+        .iter()
+        .find(|f| {
+            p.index.interner.resolve(p.index.fns[f.fn_id as usize].name) == "stream_fill_aligned"
+        })
+        .expect("stream_fill_aligned IR");
+    assert!(
+        sfa.insts
+            .iter()
+            .any(|i| matches!(i.op, neoc::ir::Op::VStreamStore { aligned: true, .. })),
+        "expected `@requires(aligned(dst, 32))` to promote VStreamStore to aligned=true"
+    );
+
+    // Verify `sum4_chunk_opt` fused `if data.chunk[4](i) is Some(c):` into 1 branch & 0 stack stores.
+    let sco = ir
+        .iter()
+        .find(|f| p.index.interner.resolve(p.index.fns[f.fn_id as usize].name) == "sum4_chunk_opt")
+        .expect("sum4_chunk_opt IR");
+    let br_ifs = sco
+        .blocks
+        .iter()
+        .filter(|b| matches!(b.term, neoc::ir::Term::BrIf { .. }))
+        .count();
+    assert_eq!(br_ifs, 1, "expected fused `chunk[K] is Some` to emit 1 branch, got {br_ifs}");
+    assert!(
+        !sco.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::Store { .. })),
+        "expected SROA + DCE to eliminate chunk stack stores in `sum4_chunk_opt`"
+    );
+
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("run contract regressions"),
+        123
+    );
+
+    // Signed `@requires(x >= 0)` and `@requires(x > 0)` must trap on negative inputs.
+    for (pred, arg) in [("x >= 0", "-1"), ("x > 0", "-1"), ("x > 0", "0")] {
+        let trap_src = format!(
+            "@requires({pred})\nfn f(x: i32) -> i32:\n    return x\nfn main() -> i32:\n    return f({arg})\n"
+        );
+        let (tp, tir) =
+            compile_source_with_ir("signed_trap.neo", &trap_src, CompileOptions::default())
+                .expect("compile signed trap test");
+        let res =
+            interp_program_with_rodata(&tir, &tp.rodata, tp.index.entry_fn.unwrap().0 as usize, &[]);
+        assert!(
+            res.is_err(),
+            "expected `@requires({pred})` to trap on `{arg}`, got {res:?}"
+        );
+    }
+
+    // Offset contract against a constant must produce a `codegen.contract` diagnostic.
+    let bad_off = "@requires(i + 4 <= 16)\nfn f(i: u64) -> u64:\n    return i\nfn main() -> i32:\n    return 0\n";
+    let err = compile_source("<bad_off>", bad_off, CompileOptions::default())
+        .err()
+        .expect("offset contract against constant must fail");
+    assert!(err.has_rule("codegen.contract"), "{err}");
+
+    // Review regression checks:
+    // - unsigned `u8` loop `i < 200` must terminate (must not clamp `u_hi` to `i8::MAX`)
+    // - `@requires(-1 < x)` parses & works
+    // - `@align(64)` stack array satisfies `@requires(aligned(dst, 32))` under `@requires(no_checks)`
+    let review_ok = r#"
+@requires(no_checks, -1 < x, x < 100)
+fn gt_neg1(x: i32) -> i32:
+    return x + 1
+
+@requires(no_checks, aligned(dst, 32))
+fn takes_aligned(dst: [u32, 8]) -> u32:
+    return dst[0]
+
+@requires(no_checks)
+fn call_aligned_stack() -> u32:
+    @align(64)
+    buf: [u32, 8] = splat(7)
+    return takes_aligned(buf)
+
+fn u8_loop_200() -> i32:
+    mut i: u8 = 0
+    mut acc: i32 = 0
+    loop i < 200:
+        acc = acc +% 1
+        i = i +% 1
+    return acc
+
+fn main() -> i32:
+    # 200 + 1 + 7 = 208
+    return u8_loop_200() + gt_neg1(0) + (call_aligned_stack() as i32)
+"#;
+    assert_eq!(
+        run_jit_i32(review_ok, CompileOptions::default()).expect("run review regression checks"),
+        208
+    );
+
+    // `set_provenance` must NOT merge `(slack=4, strict=false)` with `(slack=0, strict=true)` into `i + 4 < len`.
+    let bad_slack_strict = r#"
+@requires(no_checks, i + 4 <= data.len())
+fn oob_after_lt(data: [u32], i: u64) -> u32:
+    if i < data.len():
+        return data[i + 4]
+    return 0
+fn main() -> i32:
+    return 0
+"#;
+    assert!(
+        compile_source("<bad_slack>", bad_slack_strict, CompileOptions::default()).is_err(),
+        "`i + 4 <= data.len()` + `if i < data.len()` must NOT elide bounds check on `data[i + 4]`"
+    );
+
+    // Rejected invalid contracts: out-of-range constant, slice compared to int without `.len()`,
+    // `@ensures` on by-value `mut i32`, non-contract arg in `@ensures`, `aligned` on Table.
+    for (tag, bad_src) in [
+        ("u8_oor", "@requires(x < 300)\nfn f(x: u8) -> u8:\n    return x\nfn main() -> i32:\n    return 0\n"),
+        ("slice_no_len", "@requires(s > 0)\nfn f(s: [u32]) -> u64:\n    return s.len()\nfn main() -> i32:\n    return 0\n"),
+        ("ensures_mut_scalar", "@ensures(x > 0)\nfn f(mut x: i32):\n    x = 1\nfn main() -> i32:\n    return 0\n"),
+        ("ensures_non_contract", "@ensures(no_checks)\nfn f():\n    return\nfn main() -> i32:\n    return 0\n"),
+        ("cmp_len_eq_off", "@requires(i + 4 == s.len())\nfn f(s: [u32], i: u64) -> u64:\n    return i\nfn main() -> i32:\n    return 0\n"),
+        ("aligned_table", "struct Row:\n    x: u32\n@requires(aligned(t, 32))\nfn f(t: Table[Row]) -> u32:\n    return t.count()\nfn main() -> i32:\n    return 0\n"),
+    ] {
+        let err = compile_source(tag, bad_src, CompileOptions::default())
+            .err()
+            .unwrap_or_else(|| panic!("expected `{tag}` to fail with codegen.contract"));
+        assert!(err.has_rule("codegen.contract"), "{tag}: {err}");
+    }
+}
+
 
 
 

@@ -1815,6 +1815,14 @@ fn hover_from_resolved_call(
             };
             Some(fmt_builtin_md(&format!("fn {name}(x: {}) -> u32", format_type(index, Some(typed), arg_ty)), desc))
         }
+        ResolvedCall::SliceChunk { elem_ty, k, checked_opt, .. } => {
+            let t = format_type(index, Some(typed), elem_ty);
+            if checked_opt {
+                Some(fmt_builtin_md(&format!("fn [{t}].chunk[{k}](self, idx: u64) -> Option[[{t}, {k}]]"), "Reads a fixed-size `K`-element window with a single bounds check."))
+            } else {
+                Some(fmt_builtin_md(&format!("fn [{t}].chunk_assert[{k}](self, idx: u64) -> [{t}, {k}]"), "Reads a fixed-size `K`-element window, trapping if out of bounds."))
+            }
+        }
         ResolvedCall::Reinterpret => builtin_hover("reinterpret"),
         ResolvedCall::SliceFromRawParts { is_mut } => {
             builtin_hover(if is_mut { "slice_from_raw_parts_mut" } else { "slice_from_raw_parts" })
@@ -3237,9 +3245,7 @@ fn get_hover(
                                 s.push_str(&asm_md);
                             }
                         }
-                        if fa.typed.is_expr_in_bounds(expr_id) {
-                            s.push_str("\n\n*Bounds check elided* (`< len` local narrowing)");
-                        } else if crate::inspect::is_rowid_table_index(&doc.index, &fa.typed, expr) {
+                        if crate::inspect::is_rowid_table_index(&doc.index, &fa.typed, expr) {
                             s.push_str("\n\n*Bounds check elided* (`RowId[T]` proof)");
                         } else if let ExprKind::Binary(BinOp::Div | BinOp::Rem, _, rhs) = expr.kind
                             && fa.typed.is_expr_nonzero(rhs)

@@ -678,8 +678,7 @@ fn resolve_jit_objc_ref(name: &str, is_class: bool) -> usize {
 }
 
 fn classify_import_lib(sym: &str) -> ImportLib {
-    if sym.starts_with("neolang_window_")
-        || sym.starts_with("rt_")
+    if sym.starts_with("rt_")
         || crate::runtime::RuntimeFn::from_symbol_name(sym).is_some()
     {
         ImportLib::Runtime
@@ -4201,10 +4200,6 @@ pub fn link_macho_static(
             .map_err(|e| format!("failed to write temporary object `{}`: {e}", tmp_obj.display()))?;
     }
 
-    let needs_window = prog
-        .imports
-        .iter()
-        .any(|i| i.name.starts_with("neolang_window_") || i.name.starts_with("neowin_"));
     let needs_audio = prog
         .imports
         .iter()
@@ -4255,15 +4250,8 @@ pub fn link_macho_static(
             }
         }
 
-        if needs_window || needs_gpu {
+        if needs_gpu {
             for fw in ["Foundation", "QuartzCore"] {
-                if seen_fw.insert(fw.to_string()) {
-                    cmd.args(["-framework", fw]);
-                }
-            }
-        }
-        if needs_window {
-            for fw in ["AppKit", "CoreGraphics", "CoreVideo", "IOSurface", "CoreFoundation"] {
                 if seen_fw.insert(fw.to_string()) {
                     cmd.args(["-framework", fw]);
                 }

@@ -86,11 +86,6 @@ pub fn collect_elision_summary(
             sum.nonzero_elisions += 1;
         }
     }
-    for &b in &typed.expr_in_bounds {
-        if b {
-            sum.lt_len_elisions += 1;
-        }
-    }
     for expr in &ast.exprs {
         if is_rowid_table_index(index, typed, expr) {
             sum.rowid_elisions += 1;

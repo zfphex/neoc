@@ -1,6 +1,6 @@
 [workspace]
-members = [".", "neort", "neowin", "neoaudio"]
-default-members = [".", "neort", "neowin", "neoaudio"]
+members = [".", "neort", "neoaudio"]
+default-members = [".", "neort", "neoaudio"]
 
 [package]
 name = "neoc"

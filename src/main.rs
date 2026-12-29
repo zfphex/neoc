@@ -873,12 +873,15 @@ fn main() {
                 }
                 BuildFmt::Pe => {
                     let subsystem = subsystem_override.unwrap_or_else(|| {
-                        if prog.linked.imports.iter().any(|i| {
-                            i.name.starts_with("neolang_window_")
-                                || i.name == "rt_host_register_dispatch"
-                        }) || prog.linked.link_libs.iter().any(|(l, _)| {
-                            l.eq_ignore_ascii_case("user32.dll") || l == "AppKit.framework"
-                        }) {
+                        if prog
+                            .linked
+                            .imports
+                            .iter()
+                            .any(|i| i.name == "rt_host_register_dispatch")
+                            || prog.linked.link_libs.iter().any(|(l, _)| {
+                                l.eq_ignore_ascii_case("user32.dll") || l == "AppKit.framework"
+                            })
+                        {
                             PE_SUBSYSTEM_WINDOWS
                         } else {
                             PE_SUBSYSTEM_CONSOLE

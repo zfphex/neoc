@@ -271,9 +271,19 @@ pub enum AtomicRmwKind {
 /// Bit 31 of `Op::TrapBounds::loc_id`: `0` = trap if `idx >= len` (`Ult`), `1` = trap if `idx > len` (`Ule`).
 pub const TRAP_BOUNDS_ULE: u32 = 1 << 31;
 
+/// Kind tags for compile-time `Op::Assume { a, b, kind }` fact seeds.
+pub const ASSUME_ULE: u8 = 0;
+pub const ASSUME_ULT: u8 = 1;
+pub const ASSUME_SLE: u8 = 2;
+pub const ASSUME_SLT: u8 = 3;
+pub const ASSUME_EQ: u8 = 4;
+pub const ASSUME_NE: u8 = 5;
+pub const ASSUME_ZMASK: u8 = 6;
+
 pub const IR_FLAG_HAS_DATA: u8 = 1 << 0;
 pub const IR_FLAG_HAS_SLOTS: u8 = 1 << 1;
 pub const IR_FLAG_HAS_CALL_INDIRECT: u8 = 1 << 2;
+pub const IR_FLAG_HAS_ALIGN_QUERY: u8 = 1 << 3;
 pub const IR_FLAG_HAS_CALLS: u8 = 1 << 3;
 pub const IR_FLAG_HAS_FN_ADDR: u8 = 1 << 4;
 
@@ -373,6 +383,13 @@ pub enum Op {
     /// Loads the code address of compiled function `fn_id` (PIC PC-relative in JIT & AOT).
     FnAddr(u32),
     Load {
+        ptr: ValueId,
+        offset: i32,
+    },
+    /// Structural container metadata load (`slice.ptr`, `slice.len`, `vec.ptr`, `vec.len`,
+    /// `table.count`, `table.col_ptr`). Disjoint from element data buffers; clobbered only
+    /// by calls, bulk memory ops, or writes to the same header base/slot.
+    LoadMeta {
         ptr: ValueId,
         offset: i32,
     },
@@ -618,6 +635,12 @@ pub enum Op {
         len: ValueId,
         loc_id: u32,
     },
+    /// Compile-time fact seed consumed by `opt.rs` into `ValFact` and deleted (`Op::Nop`).
+    Assume {
+        a: ValueId,
+        b: ValueId,
+        kind: u8,
+    },
     Trap,
 }
 
@@ -661,6 +684,7 @@ impl Inst {
             | Op::CallRuntime { .. }
             | Op::CallRet(_)
             | Op::TrapBounds { .. }
+            | Op::Assume { .. }
             | Op::Trap
             | Op::SAddTrap(..)
             | Op::UAddTrap(..)
@@ -742,6 +766,7 @@ impl Inst {
             | Op::IntToFloat { src: a, .. }
             | Op::FloatToInt { src: a, .. }
             | Op::Load { ptr: a, .. }
+            | Op::LoadMeta { ptr: a, .. }
             | Op::VLoad { ptr: a, .. }
             | Op::VLoadExtend { ptr: a, .. }
             | Op::LoadRelaxed64 { ptr: a, .. }
@@ -822,7 +847,8 @@ impl Inst {
             | Op::VMin(a, b, _)
             | Op::VMax(a, b, _)
             | Op::VInsertLane { vec: a, val: b, .. }
-            | Op::TrapBounds { idx: a, len: b, .. } => {
+            | Op::TrapBounds { idx: a, len: b, .. }
+            | Op::Assume { a, b, .. } => {
                 *a = repl[a.0 as usize];
                 *b = repl[b.0 as usize];
             }
@@ -1167,6 +1193,7 @@ impl IrFunc {
             | Op::IntToFloat { src: a, .. }
             | Op::FloatToInt { src: a, .. }
             | Op::Load { ptr: a, .. }
+            | Op::LoadMeta { ptr: a, .. }
             | Op::VLoad { ptr: a, .. }
             | Op::VLoadExtend { ptr: a, .. }
             | Op::LoadRelaxed64 { ptr: a, .. }
@@ -1245,7 +1272,8 @@ impl IrFunc {
             | Op::VMin(a, b, _)
             | Op::VMax(a, b, _)
             | Op::VInsertLane { vec: a, val: b, .. }
-            | Op::TrapBounds { idx: a, len: b, .. } => {
+            | Op::TrapBounds { idx: a, len: b, .. }
+            | Op::Assume { a, b, .. } => {
                 f(a);
                 f(b);
             }
@@ -2004,6 +2032,7 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: Inst) -> Result<(), String>
             }
         }
         Op::Load { ptr, .. }
+        | Op::LoadMeta { ptr, .. }
         | Op::LoadRelaxed64 { ptr, .. }
         | Op::AtomicLoad { ptr, .. }
         | Op::VolatileLoad { ptr, .. } => {
@@ -2534,6 +2563,7 @@ fn interp_call(
                     }
                     Op::FnAddr(fid) => fid as i64,
                     Op::Load { ptr, offset }
+                    | Op::LoadMeta { ptr, offset }
                     | Op::LoadRelaxed64 { ptr, offset }
                     | Op::VolatileLoad { ptr, offset } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
@@ -4161,6 +4191,7 @@ fn interp_call(
                         }
                         0
                     }
+                    Op::Assume { .. } => 0,
                     Op::Trap => return Err("trap executed".into()),
                 };
                 if inst.dst != ValueId::NONE {

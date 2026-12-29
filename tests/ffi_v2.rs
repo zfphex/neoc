@@ -2064,3 +2064,139 @@ fn main() -> i32:
         .render();
     assert!(err4.contains("mem.borrow.aliasing"), "got: {err4}");
 }
+
+#[test]
+fn ok_inline_comparison_status_lifting() {
+    let src = r#"
+@ok(== 0)
+type ZeroStatus = i32
+
+@ok(>= 0)
+type HRes = i32
+
+@ok(!= -1)
+type PosixRc = i32
+
+@ok(!= 0)
+type WinOk = u32
+
+@ok(== true)
+type ClapOk = bool
+
+@vtable(inline)
+vtable StatusOps:
+    fn check_zero(p: Ptr[StatusOps], code: i32) -> Result[void, ZeroStatus]
+    fn get_hr(p: Ptr[StatusOps], code: i32, out: mut Ptr[i32]) -> Result[i32, HRes] from out
+    fn check_posix(p: Ptr[StatusOps], code: i32) -> Result[void, PosixRc]
+    fn check_win(p: Ptr[StatusOps], code: u32) -> Result[void, WinOk]
+    fn check_clap(p: Ptr[StatusOps], ok: bool) -> Result[void, ClapOk]
+
+@repr(c)
+struct StatusOpsImpl:
+    check_zero: fn(Ptr[StatusOps], i32) -> i32
+    get_hr: fn(Ptr[StatusOps], i32, mut Ptr[i32]) -> i32
+    check_posix: fn(Ptr[StatusOps], i32) -> i32
+    check_win: fn(Ptr[StatusOps], u32) -> u32
+    check_clap: fn(Ptr[StatusOps], bool) -> bool
+
+fn impl_zero(p: Ptr[StatusOps], code: i32) -> i32:
+    return code
+
+fn impl_hr(p: Ptr[StatusOps], code: i32, out: mut Ptr[i32]) -> i32:
+    unsafe:
+        out.write(code + 100)
+    return code
+
+fn impl_posix(p: Ptr[StatusOps], code: i32) -> i32:
+    return code
+
+fn impl_win(p: Ptr[StatusOps], code: u32) -> u32:
+    return code
+
+fn impl_clap(p: Ptr[StatusOps], ok: bool) -> bool:
+    return ok
+
+fn main() -> i32:
+    mut ops = StatusOpsImpl(
+        check_zero: impl_zero,
+        get_hr: impl_hr,
+        check_posix: impl_posix,
+        check_win: impl_win,
+        check_clap: impl_clap,
+    )
+    mut score: i32 = 0
+    unsafe:
+        p = ops.as_ptr() as Ptr[StatusOps]
+        if p.check_zero(0) is Ok(_):
+            score += 1
+        if p.check_zero(1) is Err(e):
+            assert((e as i32) == 1)
+            score += 2
+        if p.get_hr(0) is Ok(v):
+            assert(v == 100)
+            score += 4
+        if p.get_hr(5) is Ok(v):
+            assert(v == 105)
+            score += 8
+        if p.get_hr(-2147467259) is Err(e):
+            assert((e as i32) == -2147467259)
+            score += 16
+        if p.check_posix(0) is Ok(_):
+            score += 32
+        if p.check_posix(-1) is Err(e):
+            assert((e as i32) == -1)
+            score += 64
+        if p.check_win(1) is Ok(_):
+            score += 128
+        if p.check_win(0) is Err(e):
+            assert((e as u32) == 0)
+            score += 256
+        if p.check_clap(true) is Ok(_):
+            score += 512
+        if p.check_clap(false) is Err(e):
+            assert(!(e as bool))
+            score += 1024
+    return score
+"#;
+    assert_eq!(
+        run_jit_i32(src),
+        1 + 2 + 4 + 8 + 16 + 32 + 64 + 128 + 256 + 512 + 1024
+    );
+
+    // Formatting round-trip preserves `@ok(== 0)`, `@ok(>= 0)`, `@ok(!= -1)`, `@ok(== true)`.
+    let formatted =
+        neoc::fmt::format_source(src, neoc::fmt::FmtConfig::default()).expect("format ok");
+    assert!(formatted.contains("@ok(== 0)"), "{formatted}");
+    assert!(formatted.contains("@ok(>= 0)"), "{formatted}");
+    assert!(formatted.contains("@ok(!= -1)"), "{formatted}");
+    assert!(formatted.contains("@ok(!= 0)"), "{formatted}");
+    assert!(formatted.contains("@ok(== true)"), "{formatted}");
+
+    // Old `@ok(fn_name)` and non-integer `@ok(...)` are rejected.
+    expect_compile_err(
+        r#"
+fn zero_ok(rc: i32) -> bool:
+    return rc == 0
+
+@ok(zero_ok)
+type Bad = i32
+
+fn main() -> i32:
+    return 0
+"#,
+        native_opts(),
+        "ffi.extern.contracts",
+    );
+
+    expect_compile_err(
+        r#"
+@ok(== 0)
+type BadFloat = f32
+
+fn main() -> i32:
+    return 0
+"#,
+        native_opts(),
+        "ffi.extern.contracts",
+    );
+}

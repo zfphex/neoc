@@ -2099,10 +2099,11 @@ fn ui_pop_one(mut ui: Ui) -> (State, ScrollState):
     st = rect_state_at(ui, outer_b, inner_b, hit_clip, f_depth)
 
     if r_idx >= 0:
-        ui.rects.x0[r_idx] = paint_x0 as f32
-        ui.rects.y0[r_idx] = paint_y0 as f32
-        ui.rects.x1[r_idx] = paint_x1 as f32
-        ui.rects.y1[r_idx] = paint_y1 as f32
+        r = ui.rects.row_assert(r_idx as u64)
+        ui.rects.x0[r] = paint_x0 as f32
+        ui.rects.y0[r] = paint_y0 as f32
+        ui.rects.x1[r] = paint_x1 as f32
+        ui.rects.y1[r] = paint_y1 as f32
 
         f_sel = ui.frames[d].is_selected
         mut col = ui.frames[d].bg
@@ -2110,7 +2111,7 @@ fn ui_pop_one(mut ui: Ui) -> (State, ScrollState):
             col = ui.frames[d].selected
         else if st.hovered && color_alpha(ui.frames[d].hover) > 0:
             col = ui.frames[d].hover
-        ui.rects.color[r_idx] = col
+        ui.rects.color[r] = col
 
         mut bcol = ui.frames[d].border
         if f_sel && color_alpha(ui.frames[d].selected_border) > 0:
@@ -2118,9 +2119,9 @@ fn ui_pop_one(mut ui: Ui) -> (State, ScrollState):
         else if st.hovered && color_alpha(ui.frames[d].hover_border) > 0:
             bcol = ui.frames[d].hover_border
         if color_alpha(bcol) > 0:
-            ui.rects.border_color[r_idx] = bcol
-            if ui.rects.border_thickness[r_idx] <= 0.0:
-                ui.rects.border_thickness[r_idx] = 1.0
+            ui.rects.border_color[r] = bcol
+            if ui.rects.border_thickness[r] <= 0.0:
+                ui.rects.border_thickness[r] = 1.0
 
     parent_depth = select(ui.depth > 0, ui.frames[ui.depth - 1].depth, 0 as u8)
     # Only non-empty bounds occlude; use ui.overlay() for root-space popups/dropdowns so flow containers cannot collapse them to 0 size.

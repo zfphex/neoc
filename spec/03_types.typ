@@ -420,6 +420,15 @@ SliceType :
     and `if`/`else` branches), and as `mut [T]` via `.as_mut_slice()` (requiring a `mut`
     binding; on table columns this acquires a read or write borrow on that column's access
     bit).
+  - *Fixed-size chunk views:* For slices (`[T]`, `mut [T]`), `str`, `String`, `Vec[T]`, and
+    fixed-size arrays (`[T, N]`) with `Copy` element type `T` (`u8` for `str`/`String`) and
+    compile-time constant `K` in `1..=4096`:
+    - `s.chunk[K](i) -> Option[[T, K]]` checks `i + K <= s.len()` once and returns
+      `Some([T, K])` when in range or `None` otherwise; constant-index reads `c[0]`..`c[K - 1]`
+      on the resulting array require zero bounds checks.
+    - `s.chunk_assert[K](i) -> [T, K]` performs a single `i + K <= s.len()` bounds check
+      (elided when statically proven, such as via `@requires(i + K <= s.len())` or a
+      dominating guard) and traps if out of bounds.
   - *Block & strided block views:* For numeric scalar slices `[T]` / `mut [T]`, fixed-size
     arrays `[T, L]`, `Vec[T]`, and `Table`/`view` columns with valid compile-time block width
     `N` (integer literal or `const` identifier):
@@ -613,7 +622,8 @@ FnParamType :
 #rule("types.fnptr.restrictions")[
   To preserve 1.5-pass compilation, memory safety, and zero-overhead SIMD/GPU lowering:
   - Taking a function pointer to a function with `set` parameters, an `@inline` function,
-    or a function returning a `from`-tracked borrow is a compile-time error.
+    a function returning a `from`-tracked borrow, or a function with value preconditions
+    (`@requires(...)` value contracts) is a compile-time error.
   - Function pointer types CANNOT declare `from` return origins.
   - Calling a function pointer inside a `simd loop` or `@gpu` function is a compile-time error.
   - Function pointers are NOT permitted in `as_bytes` (preventing address disclosure in

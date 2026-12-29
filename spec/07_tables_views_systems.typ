@@ -241,7 +241,9 @@ SimdLoopStmt :
   - For full `Table[T].rows` and `view.rows` columns, buffers are cache-line-aligned and
     SIMD-padded past `count`, so `simd loop` emits a pure vector loop with no scalar tail.
     For row sub-ranges and slices, `simd loop` emits a 128-bit vector loop followed by a
-    scalar tail loop for remaining elements.
+    scalar tail loop for remaining elements, unless the trip count carries a power-of-two
+    multiple precondition (`@requires(n % K == 0)`) divisible by the vector lane width, in
+    which case the scalar tail is omitted (satisfying `@requires(no_tail)`).
   - If the compiler cannot vectorize a `simd loop`, it MUST emit a compile-time error
     rather than silently falling back to scalar code. For custom vector widths (e.g., 256-bit
     AVX2), streaming stores, byte/RGBA de-interleaving, or multi-pass fusion, use a

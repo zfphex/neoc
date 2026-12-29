@@ -1,10 +1,10 @@
 //! Minimal two-stage, O(N), semantics-preserving IR optimizer.
 //!
 //! Stage 1: Single in-place dominator-tree preorder DFS fusing devirtualization,
-//! constant folding, algebraic simplification, range tracking, call-aware 4 KB
-//! tag-checked dominator GVN, 16-slot bitmask memory table (GEP offset folding,
-//! Load CSE, Store-to-Load forwarding, non-escaping slot SROA), Pentagon comparison
-//! guards + SCCP-lite + loop BCE, pressure/call-aware LICM, and use counting.
+//! constant folding, algebraic simplification, inline range tags + sparse `ValFact`
+//! provenance tracking, call-aware 4 KB tag-checked dominator GVN, 16-slot bitmask
+//! memory table (GEP offset folding, Load CSE, Store-to-Load forwarding,
+//! non-escaping slot SROA), SCCP-lite + BCE, pressure/call-aware LICM, and use counting.
 //!
 //! Stage 2: Reverse RPO backward sweep (dead block params, cascading DCE, dead
 //! non-escaping slot stores, zero-return `AtomicRmw`, jump threading) + single
@@ -37,8 +37,115 @@ const VK_SEXT_I8: u8 = 10;
 const VK_SEXT_I16: u8 = 11;
 const VK_SEXT_I32: u8 = 12;
 const VK_URANGE: u8 = 13;
-const VK_SRANGE_POS: u8 = 14;
-const VK_SRANGE_SYM: u8 = 15;
+const VK_LOW_ZERO: u8 = 14;
+const VK_FACT: u8 = 15;
+
+const PROV_STRICT: u8 = 1 << 0;
+const PROV_LT_ANY_U: u8 = 1 << 1;
+const PROV_LT_ANY_S: u8 = 1 << 2;
+
+/// Sparse per-SSA-value range, known-zero bitmask (`tnum`), and 2-slot provenance.
+/// Stored in `OptScratch::fact_pool` and indexed via `val_kind[v] == VK_FACT` + `val_data[v]`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+struct ValFact {
+    u_lo: u64,
+    u_hi: u64,
+    s_lo: i64,
+    s_hi: i64,
+    known_zeros: u64,
+    bound_len: ValueId,
+    bound_len2: ValueId,
+    slack: u16,
+    slack2: u16,
+    flags: u8,
+    flags2: u8,
+}
+
+impl ValFact {
+    const TOP: Self = Self {
+        u_lo: 0,
+        u_hi: u64::MAX,
+        s_lo: i64::MIN,
+        s_hi: i64::MAX,
+        known_zeros: 0,
+        bound_len: ValueId::NONE,
+        bound_len2: ValueId::NONE,
+        slack: 0,
+        slack2: 0,
+        flags: 0,
+        flags2: 0,
+    };
+
+    #[inline(always)]
+    const fn for_type(ty: IrType) -> Self {
+        match ty {
+            IrType::I8 => Self {
+                u_lo: 0,
+                u_hi: 0xFF,
+                s_lo: i8::MIN as i64,
+                s_hi: i8::MAX as i64,
+                known_zeros: !0xFFu64,
+                bound_len: ValueId::NONE,
+                bound_len2: ValueId::NONE,
+                slack: 0,
+                slack2: 0,
+                flags: 0,
+                flags2: 0,
+            },
+            IrType::I16 => Self {
+                u_lo: 0,
+                u_hi: 0xFFFF,
+                s_lo: i16::MIN as i64,
+                s_hi: i16::MAX as i64,
+                known_zeros: !0xFFFFu64,
+                bound_len: ValueId::NONE,
+                bound_len2: ValueId::NONE,
+                slack: 0,
+                slack2: 0,
+                flags: 0,
+                flags2: 0,
+            },
+            IrType::I32 => Self {
+                u_lo: 0,
+                u_hi: 0xFFFF_FFFF,
+                s_lo: i32::MIN as i64,
+                s_hi: i32::MAX as i64,
+                known_zeros: !0xFFFF_FFFFu64,
+                bound_len: ValueId::NONE,
+                bound_len2: ValueId::NONE,
+                slack: 0,
+                slack2: 0,
+                flags: 0,
+                flags2: 0,
+            },
+            _ => Self::TOP,
+        }
+    }
+
+    #[inline(always)]
+    const fn from_const(c: u64, ty: IrType) -> Self {
+        let u = c & ty_mask(ty);
+        let s = match ty {
+            IrType::I8 => (c as i8) as i64,
+            IrType::I16 => (c as i16) as i64,
+            IrType::I32 => (c as i32) as i64,
+            _ => c as i64,
+        };
+        Self {
+            u_lo: u,
+            u_hi: u,
+            s_lo: s,
+            s_hi: s,
+            known_zeros: !u,
+            bound_len: ValueId::NONE,
+            bound_len2: ValueId::NONE,
+            slack: 0,
+            slack2: 0,
+            flags: 0,
+            flags2: 0,
+        }
+    }
+}
 
 /// 8-byte tag-checked GVN slot (512 * 8 = 4 KB; 8 slots per 64B cache line).
 #[derive(Clone, Copy, Debug)]
@@ -75,31 +182,11 @@ impl MemEntry {
     };
 }
 
-#[derive(Clone, Copy, Debug)]
-struct CmpGuard {
-    lhs: ValueId,
-    rhs: ValueId,
-    cond: ICmpCond,
-}
-
-#[derive(Clone, Copy, Debug)]
-struct LoopIvInfo {
-    iv: ValueId,
-    end_v: ValueId,
-    body_entry: u32,
-    end_const: i64,
-    ubs: [ValueId; 8],
-    ub_len: u8,
-    end_loads: [(ValueId, i32, IrType); 4],
-    end_loads_len: u8,
-    safe_add_bases: [ValueId; 4],
-    safe_add_len: u8,
-}
-
 #[derive(Debug)]
 pub struct OptScratch {
     val_kind: Vec<u8>,
     val_data: Vec<u64>,
+    fact_pool: Vec<ValFact>,
     repl: Vec<ValueId>,
     use_counts: Vec<u32>,
     pub use_counts_valid: bool,
@@ -108,7 +195,7 @@ pub struct OptScratch {
     gvn_gen: u16,
     gvn_undo: Vec<(u16, GvnSlot)>,
     mem_undo: Vec<(u8, MemEntry)>,
-    guards: Vec<CmpGuard>,
+    fact_undo: Vec<(ValueId, u8, u64)>,
     cond_guards: Vec<(ValueId, u8)>,
     repl_undo: Vec<(ValueId, ValueId)>,
 
@@ -118,7 +205,7 @@ pub struct OptScratch {
     pub is_acyclic: bool,
 
     dom_dfs: Vec<(u32, u8)>,
-    scope_marks: Vec<(u32, u32, u32, u32, u32, u16, u16, u16)>,
+    scope_marks: Vec<(u32, u32, u32, u32, u32, u32, u16, u16, u16, u16)>,
     block_state: Vec<u8>,
 
     hoist_insts: Vec<Inst>,
@@ -131,7 +218,9 @@ pub struct OptScratch {
     loop_has_call: Vec<u8>,
     loop_mem_effects: Vec<u64>,
     loop_hoist_count: Vec<u8>,
-    loop_iv: Vec<Option<LoopIvInfo>>,
+    loop_nonneg_iv: Vec<ValueId>,
+    loop_iv_align: Vec<[(ValueId, u64); 2]>,
+    loop_mono_bound: Vec<(ValueId, ValueId)>,
     val_def_lpos: Vec<u32>,
     hdr_edge_head: Vec<u32>,
     hdr_edges: Vec<(u32, ArgRange, u32)>,
@@ -154,6 +243,7 @@ impl Default for OptScratch {
         Self {
             val_kind: Vec::new(),
             val_data: Vec::new(),
+            fact_pool: Vec::new(),
             repl: Vec::new(),
             use_counts: Vec::new(),
             use_counts_valid: false,
@@ -161,7 +251,7 @@ impl Default for OptScratch {
             gvn_gen: 1,
             gvn_undo: Vec::new(),
             mem_undo: Vec::new(),
-            guards: Vec::new(),
+            fact_undo: Vec::new(),
             cond_guards: Vec::new(),
             repl_undo: Vec::new(),
             dom: DomEulerScratch::default(),
@@ -180,7 +270,9 @@ impl Default for OptScratch {
             loop_has_call: Vec::new(),
             loop_mem_effects: Vec::new(),
             loop_hoist_count: Vec::new(),
-            loop_iv: Vec::new(),
+            loop_nonneg_iv: Vec::new(),
+            loop_iv_align: Vec::new(),
+            loop_mono_bound: Vec::new(),
             val_def_lpos: Vec::new(),
             hdr_edge_head: Vec::new(),
             hdr_edges: Vec::new(),
@@ -207,6 +299,7 @@ impl OptScratch {
     pub fn clear(&mut self) {
         self.val_kind.clear();
         self.val_data.clear();
+        self.fact_pool.clear();
         self.repl.clear();
         self.use_counts.clear();
         self.use_counts_valid = false;
@@ -308,65 +401,1128 @@ fn signed_ty_bounds(ty: IrType) -> Option<(i128, i128)> {
 }
 
 #[inline(always)]
-fn val_unsigned_range(v: ValueId, ty: IrType, vk: &[u8], vd: &[u64]) -> Option<(u128, u128)> {
-    let m = match ty {
-        IrType::I8 => 0xFFu64,
-        IrType::I16 => 0xFFFFu64,
-        IrType::I32 => 0xFFFF_FFFFu64,
-        IrType::I64 => u64::MAX,
-        _ => return None,
-    };
-    let vi = v.0 as usize;
-    match vk[vi] {
-        VK_INT => {
-            let u = (vd[vi] & m) as u128;
-            Some((u, u))
-        }
-        VK_ZEXT_I8 => Some((0, u8::MAX as u128)),
-        VK_ZEXT_I16 => Some((0, u16::MAX as u128)),
-        VK_ZEXT_I32 => Some((0, u32::MAX as u128)),
-        VK_AND_MASK | VK_URANGE | VK_SRANGE_POS => Some((0, (vd[vi] & m) as u128)),
-        _ => None,
+const fn signed_ty_max_u(ty: IrType) -> u64 {
+    match ty {
+        IrType::I8 => i8::MAX as u64,
+        IrType::I16 => i16::MAX as u64,
+        IrType::I32 => i32::MAX as u64,
+        _ => i64::MAX as u64,
     }
 }
 
 #[inline(always)]
-fn val_signed_range(v: ValueId, ty: IrType, vk: &[u8], vd: &[u64]) -> Option<(i128, i128)> {
-    let smax_u = match ty {
-        IrType::I8 => i8::MAX as u64,
-        IrType::I16 => i16::MAX as u64,
-        IrType::I32 => i32::MAX as u64,
-        IrType::I64 => i64::MAX as u64,
+fn fact_sync_nonneg(f: &mut ValFact, ty: IrType) {
+    let smax = signed_ty_max_u(ty);
+    if f.s_lo >= 0 {
+        f.u_lo = f.u_lo.max(f.s_lo as u64);
+        if f.s_hi >= 0 {
+            f.u_hi = f.u_hi.min(f.s_hi as u64);
+        }
+    }
+    if f.u_hi <= smax {
+        f.s_lo = f.s_lo.max(f.u_lo as i64);
+        f.s_hi = f.s_hi.min(f.u_hi as i64);
+    }
+}
+
+#[inline(always)]
+fn vk_has_range(k: u8) -> bool {
+    k >= VK_AND_MASK || k == VK_INT
+}
+
+#[inline]
+fn val_known_zeros(v: ValueId, func: &IrFunc, scratch: &OptScratch) -> u64 {
+    let i = v.0 as usize;
+    let m = ty_mask(func.val_ty(v));
+    match scratch.val_kind[i] {
+        VK_FACT => scratch.fact_pool[scratch.val_data[i] as usize].known_zeros,
+        VK_LOW_ZERO => scratch.val_data[i] | !m,
+        VK_SLOT_ADDR => {
+            let s = scratch.val_data[i] as usize;
+            if s < func.slots.len() {
+                func.slots[s].align.saturating_sub(1) as u64
+            } else {
+                0
+            }
+        }
+        VK_AND_MASK => !(scratch.val_data[i] & m),
+        VK_INT => !(scratch.val_data[i] & m),
+        VK_ZEXT_I8 => !0xFFu64,
+        VK_ZEXT_I16 => !0xFFFFu64,
+        VK_ZEXT_I32 => !0xFFFF_FFFFu64,
+        _ => !m,
+    }
+}
+
+#[inline(never)]
+fn transfer_align_binop(
+    op: Op,
+    d: usize,
+    ty: IrType,
+    a: ValueId,
+    b: ValueId,
+    func: &IrFunc,
+    scratch: &mut OptScratch,
+) {
+    let m = ty_mask(ty);
+    match op {
+        Op::Add(..) => {
+            let za = val_known_zeros(a, func, scratch);
+            let zb = val_known_zeros(b, func, scratch);
+            let tz = (!za).trailing_zeros().min((!zb).trailing_zeros());
+            if tz > 0 {
+                scratch.val_kind[d] = VK_LOW_ZERO;
+                scratch.val_data[d] = (if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 }) | !m;
+            }
+        }
+        Op::Mul(..) => {
+            let tz = (!val_known_zeros(a, func, scratch))
+                .trailing_zeros()
+                .saturating_add((!val_known_zeros(b, func, scratch)).trailing_zeros());
+            if tz > 0 {
+                scratch.val_kind[d] = VK_LOW_ZERO;
+                scratch.val_data[d] = (if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 }) | !m;
+            }
+        }
+        Op::Shl(..) => {
+            if scratch.val_kind[b.0 as usize] == VK_INT {
+                let bv = scratch.val_data[b.0 as usize];
+                if bv > 0 && bv < ty_bits(ty) {
+                    let sh = bv as u32;
+                    let low_z = (1u64 << sh) - 1;
+                    let za = val_known_zeros(a, func, scratch);
+                    scratch.val_kind[d] = VK_LOW_ZERO;
+                    scratch.val_data[d] = ((za << sh) | low_z) | !m;
+                }
+            }
+        }
+        _ => {}
+    }
+}
+
+#[inline(never)]
+fn fold_icmp_fact(
+    cond: ICmpCond,
+    a: ValueId,
+    b: ValueId,
+    func: &IrFunc,
+    scratch: &OptScratch,
+) -> Option<bool> {
+    match cond {
+        ICmpCond::Ult if proves_ult(a, b, false, func, scratch) => return Some(true),
+        ICmpCond::Uge if proves_ult(a, b, false, func, scratch) => return Some(false),
+        ICmpCond::Ule if proves_ult(a, b, true, func, scratch) => return Some(true),
+        ICmpCond::Ugt if proves_ult(a, b, true, func, scratch) => return Some(false),
+        _ => {}
+    }
+    let fa = get_fact(a, func.val_ty(a), scratch);
+    let fb = get_fact(b, func.val_ty(b), scratch);
+    match cond {
+        ICmpCond::Ult => (fa.u_lo >= fb.u_hi).then_some(false),
+        ICmpCond::Uge => (fa.u_lo >= fb.u_hi).then_some(true),
+        ICmpCond::Ule => (fa.u_lo > fb.u_hi).then_some(false),
+        ICmpCond::Ugt => (fa.u_lo > fb.u_hi).then_some(true),
+        ICmpCond::Slt => {
+            if fa.s_hi < fb.s_lo { Some(true) } else if fa.s_lo >= fb.s_hi { Some(false) } else { None }
+        }
+        ICmpCond::Sge => {
+            if fa.s_lo >= fb.s_hi { Some(true) } else if fa.s_hi < fb.s_lo { Some(false) } else { None }
+        }
+        ICmpCond::Sle => {
+            if fa.s_hi <= fb.s_lo { Some(true) } else if fa.s_lo > fb.s_hi { Some(false) } else { None }
+        }
+        ICmpCond::Sgt => {
+            if fa.s_lo > fb.s_hi { Some(true) } else if fa.s_hi <= fb.s_lo { Some(false) } else { None }
+        }
+        ICmpCond::Eq => (fa.u_hi < fb.u_lo || fa.u_lo > fb.u_hi).then_some(false),
+        ICmpCond::Ne => (fa.u_hi < fb.u_lo || fa.u_lo > fb.u_hi).then_some(true),
+    }
+}
+
+#[inline(never)]
+fn transfer_select_fact(
+    d: usize,
+    ty: IrType,
+    sa: ValueId,
+    sb: ValueId,
+    mm_kind: u8,
+    scratch: &mut OptScratch,
+) {
+    let fa = get_fact(sa, ty, scratch);
+    let fb = get_fact(sb, ty, scratch);
+    let mut fd = ValFact::for_type(ty);
+    fd.u_lo = fa.u_lo.min(fb.u_lo);
+    fd.u_hi = fa.u_hi.max(fb.u_hi);
+    fd.s_lo = fa.s_lo.min(fb.s_lo);
+    fd.s_hi = fa.s_hi.max(fb.s_hi);
+    fd.known_zeros = fa.known_zeros & fb.known_zeros;
+    if mm_kind == 1 {
+        fd.u_hi = fa.u_hi.min(fb.u_hi);
+        set_provenance(&mut fd, sa, 0, false);
+        set_provenance(&mut fd, sb, 0, false);
+    } else {
+        if mm_kind == 2 {
+            fd.s_hi = fa.s_hi.min(fb.s_hi);
+        } else if mm_kind == 3 {
+            fd.s_lo = fa.s_lo.max(fb.s_lo);
+        }
+        if fa.bound_len != ValueId::NONE && fa.bound_len == fb.bound_len {
+            fd.bound_len = fa.bound_len;
+            fd.slack = fa.slack.min(fb.slack);
+            fd.flags = fa.flags & fb.flags;
+        } else if fa.bound_len != ValueId::NONE && fb.u_hi == 0 {
+            set_provenance(&mut fd, fa.bound_len, fa.slack as u32, false);
+        } else if fb.bound_len != ValueId::NONE && fa.u_hi == 0 {
+            set_provenance(&mut fd, fb.bound_len, fb.slack as u32, false);
+        }
+    }
+    fact_sync_nonneg(&mut fd, ty);
+    set_def_fact(d, ty, &fd, scratch);
+}
+
+#[inline(always)]
+fn val_u_hi_inline(v: ValueId, ty: IrType, scratch: &OptScratch) -> u64 {
+    let i = v.0 as usize;
+    let m = ty_mask(ty);
+    match scratch.val_kind[i] {
+        VK_NONE => m,
+        VK_FACT => scratch.fact_pool[scratch.val_data[i] as usize].u_hi,
+        VK_INT | VK_AND_MASK | VK_URANGE => scratch.val_data[i] & m,
+        VK_ZEXT_I8 => 0xFF,
+        VK_ZEXT_I16 => 0xFFFF,
+        VK_ZEXT_I32 => 0xFFFF_FFFF,
+        _ => m,
+    }
+}
+
+#[cold]
+#[inline(never)]
+fn get_fact_tag(k: u8, data: u64, ty: IrType) -> ValFact {
+    let m = ty_mask(ty);
+    match k {
+        VK_AND_MASK => {
+            let mask = data & m;
+            let mut f = ValFact::for_type(ty);
+            f.u_hi = mask;
+            f.known_zeros = !mask;
+            fact_sync_nonneg(&mut f, ty);
+            f
+        }
+        VK_URANGE => {
+            let hi = data & m;
+            let mut f = ValFact::for_type(ty);
+            f.u_hi = hi;
+            fact_sync_nonneg(&mut f, ty);
+            f
+        }
+        VK_LOW_ZERO => {
+            let mut f = ValFact::for_type(ty);
+            f.known_zeros = data | !m;
+            f
+        }
+        VK_ZEXT_I8 => {
+            let mut f = ValFact::for_type(ty);
+            f.u_hi = 0xFF;
+            f.known_zeros = !0xFFu64;
+            fact_sync_nonneg(&mut f, ty);
+            f
+        }
+        VK_ZEXT_I16 => {
+            let mut f = ValFact::for_type(ty);
+            f.u_hi = 0xFFFF;
+            f.known_zeros = !0xFFFFu64;
+            fact_sync_nonneg(&mut f, ty);
+            f
+        }
+        VK_ZEXT_I32 => {
+            let mut f = ValFact::for_type(ty);
+            f.u_hi = 0xFFFF_FFFF;
+            f.known_zeros = !0xFFFF_FFFFu64;
+            fact_sync_nonneg(&mut f, ty);
+            f
+        }
+        VK_SEXT_I8 => {
+            let mut f = ValFact::for_type(ty);
+            f.s_lo = i8::MIN as i64;
+            f.s_hi = i8::MAX as i64;
+            f
+        }
+        VK_SEXT_I16 => {
+            let mut f = ValFact::for_type(ty);
+            f.s_lo = i16::MIN as i64;
+            f.s_hi = i16::MAX as i64;
+            f
+        }
+        VK_SEXT_I32 => {
+            let mut f = ValFact::for_type(ty);
+            f.s_lo = i32::MIN as i64;
+            f.s_hi = i32::MAX as i64;
+            f
+        }
+        _ => ValFact::for_type(ty),
+    }
+}
+
+#[inline(always)]
+fn get_fact(v: ValueId, ty: IrType, scratch: &OptScratch) -> ValFact {
+    let i = v.0 as usize;
+    let k = scratch.val_kind[i];
+    if k == VK_NONE {
+        ValFact::for_type(ty)
+    } else if k == VK_FACT {
+        scratch.fact_pool[scratch.val_data[i] as usize]
+    } else if k == VK_INT {
+        ValFact::from_const(scratch.val_data[i], ty)
+    } else if k >= VK_AND_MASK {
+        get_fact_tag(k, scratch.val_data[i], ty)
+    } else {
+        ValFact::for_type(ty)
+    }
+}
+
+#[inline(always)]
+fn fact_is_nontrivial(f: &ValFact, ty: IrType) -> bool {
+    *f != ValFact::for_type(ty)
+}
+
+#[inline(never)]
+fn set_def_fact(d: usize, ty: IrType, f: &ValFact, scratch: &mut OptScratch) {
+    if fact_is_nontrivial(f, ty) {
+        let idx = scratch.fact_pool.len() as u64;
+        scratch.fact_pool.push(*f);
+        scratch.val_kind[d] = VK_FACT;
+        scratch.val_data[d] = idx;
+    }
+}
+
+#[inline(never)]
+fn refine_fact(
+    v: ValueId,
+    old: &ValFact,
+    new_f: &ValFact,
+    track_scope: bool,
+    scratch: &mut OptScratch,
+) {
+    let i = v.0 as usize;
+    let old_k = scratch.val_kind[i];
+    if old_k != VK_NONE && old_k < VK_AND_MASK {
+        return;
+    }
+    if *old != *new_f {
+        if track_scope {
+            scratch.fact_undo.push((v, old_k, scratch.val_data[i]));
+        }
+        let idx = scratch.fact_pool.len() as u64;
+        scratch.fact_pool.push(*new_f);
+        scratch.val_kind[i] = VK_FACT;
+        scratch.val_data[i] = idx;
+    }
+}
+
+#[inline(never)]
+fn transfer_binop_fact(
+    inst: &mut Inst,
+    ii: usize,
+    has_meta: bool,
+    func: &mut IrFunc,
+    scratch: &mut OptScratch,
+) {
+    let (a, b) = match inst.op {
+        Op::Add(x, y)
+        | Op::Sub(x, y)
+        | Op::Mul(x, y)
+        | Op::And(x, y)
+        | Op::Or(x, y)
+        | Op::Shl(x, y)
+        | Op::LShr(x, y)
+        | Op::URem(x, y)
+        | Op::SAddTrap(x, y)
+        | Op::UAddTrap(x, y)
+        | Op::SSubTrap(x, y)
+        | Op::USubTrap(x, y)
+        | Op::SMulTrap(x, y)
+        | Op::UMulTrap(x, y) => (x, y),
+        _ => return,
+    };
+    let d = inst.dst.0 as usize;
+    let ty = inst.ty;
+    let (ak, bk) = (scratch.val_kind[a.0 as usize], scratch.val_kind[b.0 as usize]);
+    let (av, bv) = (scratch.val_data[a.0 as usize], scratch.val_data[b.0 as usize]);
+    let fa = get_fact(a, func.val_ty(a), scratch);
+    let fb = get_fact(b, func.val_ty(b), scratch);
+    let m = ty_mask(ty);
+    let untrapped = match inst.op {
+        Op::SAddTrap(..) => {
+            let ok = (bk == VK_INT && bv == 1 && (fa.flags & PROV_LT_ANY_S) != 0)
+                || (ak == VK_INT && av == 1 && (fb.flags & PROV_LT_ANY_S) != 0)
+                || signed_ty_bounds(ty).is_some_and(|(lo, hi)| {
+                    (fa.s_lo as i128) + (fb.s_lo as i128) >= lo
+                        && (fa.s_hi as i128) + (fb.s_hi as i128) <= hi
+                });
+            ok.then_some(Op::Add(a, b))
+        }
+        Op::UAddTrap(..) => {
+            let ok = (bk == VK_INT && bv == 1 && (fa.flags & PROV_LT_ANY_U) != 0)
+                || (ak == VK_INT && av == 1 && (fb.flags & PROV_LT_ANY_U) != 0)
+                || (ak == VK_FACT && bound_proves_uadd_safe(a, b, func, scratch))
+                || (bk == VK_FACT && bound_proves_uadd_safe(b, a, func, scratch))
+                || (fa.u_hi as u128) + (fb.u_hi as u128) <= m as u128;
+            ok.then_some(Op::Add(a, b))
+        }
+        Op::SSubTrap(..) => signed_ty_bounds(ty)
+            .is_some_and(|(lo, hi)| {
+                (fa.s_lo as i128) - (fb.s_hi as i128) >= lo
+                    && (fa.s_hi as i128) - (fb.s_lo as i128) <= hi
+            })
+            .then_some(Op::Sub(a, b)),
+        Op::USubTrap(..) => {
+            (fa.u_lo >= fb.u_hi || proves_ult(b, a, true, func, scratch))
+                .then_some(Op::Sub(a, b))
+        }
+        Op::SMulTrap(..) => signed_ty_bounds(ty)
+            .is_some_and(|(lo, hi)| {
+                let (a0, a1) = (fa.s_lo as i128, fa.s_hi as i128);
+                let (b0, b1) = (fb.s_lo as i128, fb.s_hi as i128);
+                let (p0, p1, p2, p3) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
+                p0.min(p1).min(p2).min(p3) >= lo && p0.max(p1).max(p2).max(p3) <= hi
+            })
+            .then_some(Op::Mul(a, b)),
+        Op::UMulTrap(..) => (fa.u_hi as u128)
+            .checked_mul(fb.u_hi as u128)
+            .is_some_and(|pmax| pmax <= m as u128)
+            .then_some(Op::Mul(a, b)),
+        _ => None,
+    };
+    let was_usub_trap = matches!(inst.op, Op::USubTrap(..));
+    if let Some(new_op) = untrapped {
+        inst.op = new_op;
+        if has_meta && func.inst_meta[ii].1 == OriginTag::OverflowTrap {
+            func.inst_meta[ii].1 = OriginTag::UserWork;
+        }
+    }
+    let mut fd = ValFact::for_type(ty);
+    match inst.op {
+        Op::Add(..) | Op::UAddTrap(..) | Op::SAddTrap(..) => {
+            if (fa.u_hi as u128) + (fb.u_hi as u128) <= m as u128 {
+                fd.u_lo = fa.u_lo + fb.u_lo;
+                fd.u_hi = fa.u_hi + fb.u_hi;
+            }
+            if let Some((lo, hi)) = signed_ty_bounds(ty)
+                && (fa.s_lo as i128) + (fb.s_lo as i128) >= lo
+                && (fa.s_hi as i128) + (fb.s_hi as i128) <= hi
+            {
+                fd.s_lo = fa.s_lo + fb.s_lo;
+                fd.s_hi = fa.s_hi + fb.s_hi;
+            }
+            let tz = (!fa.known_zeros).trailing_zeros().min((!fb.known_zeros).trailing_zeros());
+            if tz > 0 {
+                fd.known_zeros |= if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 };
+            }
+            if bk == VK_INT {
+                if fa.bound_len != ValueId::NONE && bv <= fa.slack as u64 {
+                    set_provenance(
+                        &mut fd,
+                        fa.bound_len,
+                        (fa.slack as u32) - bv as u32,
+                        (fa.flags & PROV_STRICT) != 0,
+                    );
+                }
+                if fa.bound_len2 != ValueId::NONE && bv <= fa.slack2 as u64 {
+                    set_provenance(
+                        &mut fd,
+                        fa.bound_len2,
+                        (fa.slack2 as u32) - bv as u32,
+                        (fa.flags2 & PROV_STRICT) != 0,
+                    );
+                }
+            }
+            if ak != VK_INT
+                && bk != VK_INT
+                && (ak == VK_FACT || bk == VK_FACT)
+                && let Some((lo_v, hi_v)) = match_midpoint(inst.op, func, scratch)
+                && proves_ult(lo_v, hi_v, false, func, scratch)
+            {
+                let fl = get_fact(lo_v, func.val_ty(lo_v), scratch);
+                let fh = get_fact(hi_v, func.val_ty(hi_v), scratch);
+                fd.u_lo = fd.u_lo.max(fl.u_lo);
+                fd.u_hi = fd.u_hi.min(fh.u_hi.saturating_sub(1));
+                set_provenance(&mut fd, hi_v, 0, true);
+            }
+        }
+        Op::Sub(..) | Op::USubTrap(..) | Op::SSubTrap(..) => {
+            if fa.u_lo >= fb.u_hi {
+                fd.u_lo = fa.u_lo - fb.u_hi;
+                fd.u_hi = fa.u_hi - fb.u_lo;
+            }
+            if let Some((lo, hi)) = signed_ty_bounds(ty)
+                && (fa.s_lo as i128) - (fb.s_hi as i128) >= lo
+                && (fa.s_hi as i128) - (fb.s_lo as i128) <= hi
+            {
+                fd.s_lo = fa.s_lo - fb.s_hi;
+                fd.s_hi = fa.s_hi - fb.s_lo;
+            }
+            if bk == VK_INT
+                && bv <= u32::MAX as u64
+                && (was_usub_trap || fa.u_lo >= bv)
+            {
+                set_provenance(&mut fd, a, bv as u32, false);
+            }
+        }
+        Op::Mul(..) | Op::UMulTrap(..) | Op::SMulTrap(..) => {
+            if let Some(pmax) = (fa.u_hi as u128).checked_mul(fb.u_hi as u128)
+                && pmax <= m as u128
+            {
+                fd.u_lo = fa.u_lo.saturating_mul(fb.u_lo);
+                fd.u_hi = pmax as u64;
+            }
+            let tz = (!fa.known_zeros)
+                .trailing_zeros()
+                .saturating_add((!fb.known_zeros).trailing_zeros());
+            if tz > 0 {
+                fd.known_zeros |= if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 };
+            }
+        }
+        Op::And(..) => {
+            let kz = fa.known_zeros | fb.known_zeros;
+            fd.u_hi = fa.u_hi.min(fb.u_hi).min(!kz & m);
+            fd.known_zeros = kz;
+        }
+        Op::Or(..) => {
+            let kz = fa.known_zeros & fb.known_zeros;
+            fd.known_zeros = kz;
+            fd.u_hi = (!kz) & m;
+        }
+        Op::LShr(..) if bk == VK_INT && bv < ty_bits(ty) => {
+            let sh = bv as u32;
+            fd.u_lo = fa.u_lo >> sh;
+            fd.u_hi = (fa.u_hi & m) >> sh;
+            fd.known_zeros = (fa.known_zeros >> sh) | !(m >> sh);
+        }
+        Op::Shl(..) if bk == VK_INT && bv < ty_bits(ty) => {
+            let sh = bv as u32;
+            let low_z = if sh == 0 { 0 } else { (1u64 << sh) - 1 };
+            fd.known_zeros = ((fa.known_zeros << sh) | low_z) | !m;
+            if ((fa.u_hi as u128) << sh) <= m as u128 {
+                fd.u_lo = fa.u_lo << sh;
+                fd.u_hi = fa.u_hi << sh;
+            }
+        }
+        Op::URem(..) if bk == VK_INT && bv > 0 => {
+            fd.u_hi = fa.u_hi.min(bv - 1);
+        }
+        _ => {}
+    }
+    fact_sync_nonneg(&mut fd, ty);
+    set_def_fact(d, ty, &fd, scratch);
+}
+
+#[inline(always)]
+fn set_provenance(f: &mut ValFact, len: ValueId, slack: u32, strict: bool) {
+    let slack16 = slack.min(u16::MAX as u32) as u16;
+    let new_flag = if strict { PROV_STRICT } else { 0 };
+    let new_str = (slack16 as u32) + u32::from(strict);
+    if f.bound_len == ValueId::NONE {
+        f.bound_len = len;
+        f.slack = slack16;
+        f.flags = (f.flags & !PROV_STRICT) | new_flag;
+    } else if f.bound_len == len {
+        let old_str = (f.slack as u32) + u32::from((f.flags & PROV_STRICT) != 0);
+        if new_str > old_str {
+            f.slack = slack16;
+            f.flags = (f.flags & !PROV_STRICT) | new_flag;
+        }
+    } else if f.bound_len2 == ValueId::NONE {
+        f.bound_len2 = len;
+        f.slack2 = slack16;
+        f.flags2 = new_flag;
+    } else if f.bound_len2 == len {
+        let old_str = (f.slack2 as u32) + u32::from((f.flags2 & PROV_STRICT) != 0);
+        if new_str > old_str {
+            f.slack2 = slack16;
+            f.flags2 = new_flag;
+        }
+    } else {
+        // Keep slot 0 (outer/contract bound) intact; replace slot 1 with newer local bound.
+        f.bound_len2 = len;
+        f.slack2 = slack16;
+        f.flags2 = new_flag;
+    }
+    if strict {
+        f.flags |= PROV_LT_ANY_U;
+    }
+}
+
+/// Recognizes `lo + ((hi - lo) >> 1)` (or `+%` / `-%` variants) and returns `(lo, hi)`.
+#[inline]
+fn match_midpoint(op: Op, func: &IrFunc, scratch: &OptScratch) -> Option<(ValueId, ValueId)> {
+    let (a, b) = match op {
+        Op::Add(x, y) | Op::UAddTrap(x, y) => (x, y),
         _ => return None,
     };
-    let vi = v.0 as usize;
-    match vk[vi] {
-        VK_INT => {
-            let c = vd[vi];
-            let s = match ty {
-                IrType::I8 => (c as i8) as i128,
-                IrType::I16 => (c as i16) as i128,
-                IrType::I32 => (c as i32) as i128,
-                _ => (c as i64) as i128,
+    for (lo, half) in [(a, b), (b, a)] {
+        let Some(hinst) = get_def_inst(half, &func.val_def, &func.insts, &scratch.hoist_insts)
+        else {
+            continue;
+        };
+        let Op::LShr(diff, sh) = hinst.op else {
+            continue;
+        };
+        let is_one = if scratch.val_kind[sh.0 as usize] == VK_INT {
+            scratch.val_data[sh.0 as usize] == 1
+        } else {
+            matches!(
+                get_def_inst(sh, &func.val_def, &func.insts, &scratch.hoist_insts),
+                Some(si) if matches!(si.op, Op::ConstInt(1))
+            )
+        };
+        if !is_one {
+            continue;
+        }
+        let Some(dinst) = get_def_inst(diff, &func.val_def, &func.insts, &scratch.hoist_insts)
+        else {
+            continue;
+        };
+        if let Op::Sub(hi, lo2) | Op::USubTrap(hi, lo2) = dinst.op
+            && lo2 == lo
+        {
+            return Some((lo, hi));
+        }
+    }
+    None
+}
+
+#[inline(never)]
+fn proves_ult_slow(
+    a: ValueId,
+    b: ValueId,
+    allow_eq: bool,
+    func: &IrFunc,
+    scratch: &OptScratch,
+) -> bool {
+    let bk = scratch.val_kind[b.0 as usize];
+    let b_lo = if bk == VK_INT {
+        scratch.val_data[b.0 as usize] & ty_mask(func.value_types[b.0 as usize])
+    } else if bk == VK_FACT {
+        scratch.fact_pool[scratch.val_data[b.0 as usize] as usize].u_lo
+    } else {
+        0
+    };
+    let mut stack = [(a, false); 8];
+    let mut slen = 1usize;
+    let mut steps = 0usize;
+    while slen > 0 && steps < 12 {
+        slen -= 1;
+        steps += 1;
+        let (cur, strict) = stack[slen];
+        if cur == b {
+            if allow_eq || strict {
+                return true;
+            }
+            continue;
+        }
+        let ck = scratch.val_kind[cur.0 as usize];
+        if ck == VK_FACT {
+            let fc = &scratch.fact_pool[scratch.val_data[cur.0 as usize] as usize];
+            if allow_eq || strict {
+                if fc.u_hi <= b_lo {
+                    return true;
+                }
+            } else if fc.u_hi < b_lo {
+                return true;
+            }
+            if fc.bound_len != ValueId::NONE && slen < stack.len() {
+                let next_strict = strict || (fc.flags & PROV_STRICT) != 0 || fc.slack > 0;
+                stack[slen] = (fc.bound_len, next_strict);
+                slen += 1;
+            }
+            if fc.bound_len2 != ValueId::NONE && slen < stack.len() {
+                let next_strict = strict || (fc.flags2 & PROV_STRICT) != 0 || fc.slack2 > 0;
+                stack[slen] = (fc.bound_len2, next_strict);
+                slen += 1;
+            }
+        } else {
+            let c_hi = val_u_hi_inline(cur, func.value_types[cur.0 as usize], scratch);
+            if allow_eq || strict {
+                if c_hi <= b_lo {
+                    return true;
+                }
+            } else if c_hi < b_lo {
+                return true;
+            }
+        }
+        // Peel `Op::Trunc(src)` on demand (`Trunc(src) <= src`) without pooling every `Trunc`.
+        if slen < stack.len()
+            && let Some(di) = get_def_inst(cur, &func.val_def, &func.insts, &scratch.hoist_insts)
+            && let Op::Trunc(src) = di.op
+        {
+            stack[slen] = (src, strict);
+            slen += 1;
+        }
+    }
+    false
+}
+
+#[inline(always)]
+fn proves_ult(
+    a: ValueId,
+    b: ValueId,
+    allow_eq: bool,
+    func: &IrFunc,
+    scratch: &OptScratch,
+) -> bool {
+    if a == b {
+        return allow_eq;
+    }
+    let ak = scratch.val_kind[a.0 as usize];
+    let bk = scratch.val_kind[b.0 as usize];
+    if (ak | bk) == 0 {
+        return false;
+    }
+    if ak == VK_FACT {
+        return proves_ult_slow(a, b, allow_eq, func, scratch);
+    }
+    let a_hi = val_u_hi_inline(a, func.value_types[a.0 as usize], scratch);
+    let b_lo = if bk == VK_INT {
+        scratch.val_data[b.0 as usize] & ty_mask(func.value_types[b.0 as usize])
+    } else if bk == VK_FACT {
+        scratch.fact_pool[scratch.val_data[b.0 as usize] as usize].u_lo
+    } else {
+        0
+    };
+    if if allow_eq { a_hi <= b_lo } else { a_hi < b_lo } {
+        return true;
+    }
+    if !func.value_types[a.0 as usize].is_64()
+        && let Some(di) = get_def_inst(a, &func.val_def, &func.insts, &scratch.hoist_insts)
+        && let Op::Trunc(src) = di.op
+    {
+        return proves_ult_slow(src, b, allow_eq, func, scratch);
+    }
+    false
+}
+
+#[inline(never)]
+fn proves_ule_plus_one(
+    idx: ValueId,
+    len: ValueId,
+    func: &IrFunc,
+    scratch: &OptScratch,
+) -> bool {
+    if let Some(di) = get_def_inst(idx, &func.val_def, &func.insts, &scratch.hoist_insts) {
+        let (inner, ext_kind) = match di.op {
+            Op::SExt(s) => (
+                get_def_inst(s, &func.val_def, &func.insts, &scratch.hoist_insts),
+                1u8,
+            ),
+            Op::ZExt(s) => (
+                get_def_inst(s, &func.val_def, &func.insts, &scratch.hoist_insts),
+                2u8,
+            ),
+            _ => (Some(di), 0u8),
+        };
+        if let Some(add_i) = inner
+            && let Op::Add(aa, ab) | Op::SAddTrap(aa, ab) | Op::UAddTrap(aa, ab) = add_i.op
+        {
+            let base = if scratch.val_kind[ab.0 as usize] == VK_INT
+                && scratch.val_data[ab.0 as usize] == 1
+            {
+                aa
+            } else if scratch.val_kind[aa.0 as usize] == VK_INT
+                && scratch.val_data[aa.0 as usize] == 1
+            {
+                ab
+            } else {
+                ValueId::NONE
             };
-            Some((s, s))
+            if base != ValueId::NONE {
+                let no_wrap = match ext_kind {
+                    0 => true,
+                    1 => {
+                        matches!(add_i.op, Op::SAddTrap(..))
+                            && get_fact(base, func.val_ty(base), scratch).s_lo >= 0
+                    }
+                    _ => matches!(add_i.op, Op::UAddTrap(..)),
+                };
+                if no_wrap && proves_ult(base, len, false, func, scratch) {
+                    return true;
+                }
+            }
         }
-        VK_ZEXT_I8 => Some((0, u8::MAX as i128)),
-        VK_ZEXT_I16 => Some((0, u16::MAX as i128)),
-        VK_ZEXT_I32 => Some((0, u32::MAX as i128)),
-        VK_SEXT_I8 => Some((i8::MIN as i128, i8::MAX as i128)),
-        VK_SEXT_I16 => Some((i16::MIN as i128, i16::MAX as i128)),
-        VK_SEXT_I32 => Some((i32::MIN as i128, i32::MAX as i128)),
-        VK_AND_MASK | VK_URANGE => {
-            let umax = vd[vi] & ty_mask(ty);
-            (umax <= smax_u).then_some((0, umax as i128))
+    }
+    if let Some(ldi) = get_def_inst(len, &func.val_def, &func.insts, &scratch.hoist_insts) {
+        let (inner, len_ext) = match ldi.op {
+            Op::SExt(s) => (
+                get_def_inst(s, &func.val_def, &func.insts, &scratch.hoist_insts),
+                1u8,
+            ),
+            Op::ZExt(s) => (
+                get_def_inst(s, &func.val_def, &func.insts, &scratch.hoist_insts),
+                2u8,
+            ),
+            _ => (Some(ldi), 0u8),
+        };
+        if let Some(ai) = inner
+            && let Op::Add(aa, ab) | Op::SAddTrap(aa, ab) | Op::UAddTrap(aa, ab) = ai.op
+        {
+            let base = if scratch.val_kind[ab.0 as usize] == VK_INT
+                && scratch.val_data[ab.0 as usize] == 1
+            {
+                aa
+            } else if scratch.val_kind[aa.0 as usize] == VK_INT
+                && scratch.val_data[aa.0 as usize] == 1
+            {
+                ab
+            } else {
+                ValueId::NONE
+            };
+            if base != ValueId::NONE && scratch.val_kind[base.0 as usize] == VK_FACT {
+                let fb = &scratch.fact_pool[scratch.val_data[base.0 as usize] as usize];
+                let idx_matches = match len_ext {
+                    0 => idx == base && (fb.flags & PROV_LT_ANY_U) != 0,
+                    1 => {
+                        fb.s_lo >= 0
+                            && (fb.flags & PROV_LT_ANY_S) != 0
+                            && matches!(
+                                get_def_inst(idx, &func.val_def, &func.insts, &scratch.hoist_insts),
+                                Some(di) if matches!(di.op, Op::SExt(s) if s == base)
+                            )
+                    }
+                    _ => {
+                        (fb.flags & PROV_LT_ANY_U) != 0
+                            && matches!(
+                                get_def_inst(idx, &func.val_def, &func.insts, &scratch.hoist_insts),
+                                Some(di) if matches!(di.op, Op::ZExt(s) if s == base)
+                            )
+                    }
+                };
+                if idx_matches {
+                    return true;
+                }
+            }
         }
-        VK_SRANGE_POS => Some((0, (vd[vi] as i64) as i128)),
-        VK_SRANGE_SYM => {
-            let c = (vd[vi] as i64) as i128;
-            (c >= 0).then_some((-c, c))
+    }
+    false
+}
+
+#[inline(never)]
+fn bound_proves_uadd_safe(
+    iv_v: ValueId,
+    base_v: ValueId,
+    func: &IrFunc,
+    scratch: &OptScratch,
+) -> bool {
+    if scratch.val_kind[iv_v.0 as usize] != VK_FACT {
+        return false;
+    }
+    let fi = &scratch.fact_pool[scratch.val_data[iv_v.0 as usize] as usize];
+    let mut stack = [ValueId::NONE; 8];
+    let mut slen = 0usize;
+    if fi.bound_len != ValueId::NONE {
+        stack[slen] = fi.bound_len;
+        slen += 1;
+    }
+    if fi.bound_len2 != ValueId::NONE {
+        stack[slen] = fi.bound_len2;
+        slen += 1;
+    }
+    let mut steps = 0usize;
+    while slen > 0 && steps < 12 {
+        slen -= 1;
+        steps += 1;
+        let cur = stack[slen];
+        if let Some(di) = get_def_inst(cur, &func.val_def, &func.insts, &scratch.hoist_insts) {
+            match di.op {
+                Op::USubTrap(_, sb) if sb == base_v => return true,
+                Op::Sub(tot, sb)
+                    if sb == base_v && proves_ult(sb, tot, true, func, scratch) =>
+                {
+                    return true;
+                }
+                _ => {}
+            }
         }
-        _ => None,
+        if scratch.val_kind[cur.0 as usize] == VK_FACT {
+            let fc = &scratch.fact_pool[scratch.val_data[cur.0 as usize] as usize];
+            if fc.bound_len != ValueId::NONE && slen < stack.len() {
+                stack[slen] = fc.bound_len;
+                slen += 1;
+            }
+            if fc.bound_len2 != ValueId::NONE && slen < stack.len() {
+                stack[slen] = fc.bound_len2;
+                slen += 1;
+            }
+        }
+    }
+    false
+}
+
+#[inline(never)]
+fn narrow_value_ult(
+    v: ValueId,
+    len: ValueId,
+    slack: u32,
+    strict: bool,
+    from_bounds: bool,
+    track_scope: bool,
+    func: &IrFunc,
+    scratch: &mut OptScratch,
+) {
+    let vk = scratch.val_kind[v.0 as usize];
+    if vk != VK_NONE && vk < VK_AND_MASK {
+        return;
+    }
+    let ty_v = func.val_ty(v);
+    let ty_len = func.val_ty(len);
+    let lk = scratch.val_kind[len.0 as usize];
+    let (fl_u_hi, fl_bound, fl_slack, fl_flags) = if lk == VK_NONE {
+        (ty_mask(ty_len), ValueId::NONE, 0u16, 0u8)
+    } else if lk == VK_FACT {
+        let f = &scratch.fact_pool[scratch.val_data[len.0 as usize] as usize];
+        (f.u_hi, f.bound_len, f.slack, f.flags)
+    } else {
+        (val_u_hi_inline(len, ty_len, scratch), ValueId::NONE, 0u16, 0u8)
+    };
+    let max_u = if strict {
+        fl_u_hi.saturating_sub(1 + slack as u64)
+    } else {
+        fl_u_hi.saturating_sub(slack as u64)
+    };
+    let old = get_fact(v, ty_v, scratch);
+    let mut f = old;
+    f.u_hi = f.u_hi.min(max_u);
+    set_provenance(&mut f, len, slack, strict);
+    if fl_bound != ValueId::NONE && fl_slack > 0 {
+        let chained_strict = strict || (fl_flags & PROV_STRICT) != 0;
+        set_provenance(&mut f, fl_bound, slack.saturating_add(fl_slack as u32), chained_strict);
+    }
+    fact_sync_nonneg(&mut f, ty_v);
+    refine_fact(v, &old, &f, track_scope, scratch);
+
+    if let Some(di) = get_def_inst(v, &func.val_def, &func.insts, &scratch.hoist_insts) {
+        match di.op {
+            Op::SExt(src) if func.val_ty(src).is_int() => {
+                // In bounds checks (`from_bounds`), `len` is always `<= isize::MAX`, so
+                // `SExt(src) <u len` implies `src >= 0`. Outside bounds checks, require
+                // `max_u <= signed_ty_max_u(ty_v)`.
+                if from_bounds || max_u <= signed_ty_max_u(ty_v) {
+                    let ty_s = func.val_ty(src);
+                    let old_s = get_fact(src, ty_s, scratch);
+                    let mut fs = old_s;
+                    let prev_lt_u = fs.flags & PROV_LT_ANY_U;
+                    fs.s_lo = fs.s_lo.max(0);
+                    fs.u_hi = fs.u_hi.min(max_u.min(ty_mask(ty_s)));
+                    set_provenance(&mut fs, len, slack, strict);
+                    // Only allow `PROV_LT_ANY_U` on narrower `ty_s` if `len` cannot exceed `ty_mask(ty_s)`.
+                    if fl_u_hi > ty_mask(ty_s) && max_u >= ty_mask(ty_s) {
+                        fs.flags = (fs.flags & !PROV_LT_ANY_U) | prev_lt_u;
+                    }
+                    fact_sync_nonneg(&mut fs, ty_s);
+                    refine_fact(src, &old_s, &fs, track_scope, scratch);
+                }
+            }
+            Op::ZExt(src) if func.val_ty(src).is_int() => {
+                let ty_s = func.val_ty(src);
+                let old_s = get_fact(src, ty_s, scratch);
+                let mut fs = old_s;
+                let prev_lt_u = fs.flags & PROV_LT_ANY_U;
+                fs.u_hi = fs.u_hi.min(max_u.min(ty_mask(ty_s)));
+                set_provenance(&mut fs, len, slack, strict);
+                if fl_u_hi > ty_mask(ty_s) && max_u >= ty_mask(ty_s) {
+                    fs.flags = (fs.flags & !PROV_LT_ANY_U) | prev_lt_u;
+                }
+                fact_sync_nonneg(&mut fs, ty_s);
+                refine_fact(src, &old_s, &fs, track_scope, scratch);
+            }
+            Op::UAddTrap(aa, ab) | Op::SAddTrap(aa, ab) => {
+                let is_signed_add = matches!(di.op, Op::SAddTrap(..));
+                for (base, k_val) in [(aa, ab), (ab, aa)] {
+                    if scratch.val_kind[k_val.0 as usize] == VK_INT {
+                        let kv = scratch.val_data[k_val.0 as usize] & ty_mask(func.val_ty(k_val));
+                        if kv <= u32::MAX as u64 {
+                            let ty_b = func.val_ty(base);
+                            let old_b = get_fact(base, ty_b, scratch);
+                            let mut fb = old_b;
+                            if is_signed_add && (fb.s_lo < 0 || kv > signed_ty_max_u(ty_v)) {
+                                break;
+                            }
+                            let k = kv as u32;
+                            let total_slack = slack.saturating_add(k);
+                            let bmax = if strict {
+                                fl_u_hi.saturating_sub(1 + total_slack as u64)
+                            } else {
+                                fl_u_hi.saturating_sub(total_slack as u64)
+                            };
+                            fb.u_hi = fb.u_hi.min(bmax);
+                            set_provenance(&mut fb, len, total_slack, strict);
+                            fact_sync_nonneg(&mut fb, ty_b);
+                            refine_fact(base, &old_b, &fb, track_scope, scratch);
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+}
+
+#[inline(never)]
+fn narrow_cmp_edge(
+    cc: ICmpCond,
+    lhs: ValueId,
+    rhs: ValueId,
+    from_bounds: bool,
+    track_scope: bool,
+    func: &IrFunc,
+    scratch: &mut OptScratch,
+) {
+    let (cc, a, b) = match cc {
+        ICmpCond::Ugt => (ICmpCond::Ult, rhs, lhs),
+        ICmpCond::Uge => (ICmpCond::Ule, rhs, lhs),
+        ICmpCond::Sgt => (ICmpCond::Slt, rhs, lhs),
+        ICmpCond::Sge => (ICmpCond::Sle, rhs, lhs),
+        _ => (cc, lhs, rhs),
+    };
+    let (ty_a, ty_b) = (func.val_ty(a), func.val_ty(b));
+    if !ty_a.is_int() || !ty_b.is_int() {
+        return;
+    }
+    match cc {
+        ICmpCond::Ult | ICmpCond::Ule => {
+            let strict = cc == ICmpCond::Ult;
+            narrow_value_ult(a, b, 0, strict, from_bounds, track_scope, func, scratch);
+            let bk = scratch.val_kind[b.0 as usize];
+            if bk == VK_NONE || bk >= VK_AND_MASK {
+                let ak = scratch.val_kind[a.0 as usize];
+                let a_lo = if ak == VK_INT {
+                    scratch.val_data[a.0 as usize] & ty_mask(ty_a)
+                } else if ak == VK_FACT {
+                    scratch.fact_pool[scratch.val_data[a.0 as usize] as usize].u_lo
+                } else {
+                    0
+                };
+                let b_min_lo = if strict { a_lo.saturating_add(1) } else { a_lo };
+                if b_min_lo > 0
+                    && (bk != VK_FACT
+                        || b_min_lo > scratch.fact_pool[scratch.val_data[b.0 as usize] as usize].u_lo)
+                {
+                    let old_b = get_fact(b, ty_b, scratch);
+                    if b_min_lo > old_b.u_lo {
+                        let mut fb = old_b;
+                        fb.u_lo = b_min_lo;
+                        fact_sync_nonneg(&mut fb, ty_b);
+                        refine_fact(b, &old_b, &fb, track_scope, scratch);
+                    }
+                }
+            }
+        }
+        ICmpCond::Slt => {
+            let ak = scratch.val_kind[a.0 as usize];
+            let bk = scratch.val_kind[b.0 as usize];
+            let old_a = get_fact(a, ty_a, scratch);
+            let fb_old = get_fact(b, ty_b, scratch);
+            let mut a_s_lo = old_a.s_lo;
+            if ak == VK_NONE || ak >= VK_AND_MASK {
+                let mut fa = old_a;
+                fa.s_hi = fa.s_hi.min(fb_old.s_hi.saturating_sub(1));
+                fa.flags |= PROV_LT_ANY_S;
+                if fa.s_lo >= 0 {
+                    let max_u = if fb_old.s_hi >= 0 {
+                        (fb_old.s_hi as u64).saturating_sub(1)
+                    } else {
+                        0
+                    };
+                    fa.u_hi = fa.u_hi.min(max_u);
+                    set_provenance(&mut fa, b, 0, true);
+                }
+                fact_sync_nonneg(&mut fa, ty_a);
+                a_s_lo = fa.s_lo;
+                refine_fact(a, &old_a, &fa, track_scope, scratch);
+            }
+            if bk == VK_NONE || bk >= VK_AND_MASK {
+                let new_b_lo = a_s_lo.saturating_add(1);
+                if new_b_lo > fb_old.s_lo {
+                    let mut fb = fb_old;
+                    fb.s_lo = new_b_lo;
+                    fact_sync_nonneg(&mut fb, ty_b);
+                    refine_fact(b, &fb_old, &fb, track_scope, scratch);
+                }
+            }
+        }
+        ICmpCond::Sle => {
+            let ak = scratch.val_kind[a.0 as usize];
+            let bk = scratch.val_kind[b.0 as usize];
+            let old_a = get_fact(a, ty_a, scratch);
+            let fb_old = get_fact(b, ty_b, scratch);
+            let mut a_s_lo = old_a.s_lo;
+            if ak == VK_NONE || ak >= VK_AND_MASK {
+                let mut fa = old_a;
+                fa.s_hi = fa.s_hi.min(fb_old.s_hi);
+                if fa.s_lo >= 0 && fb_old.s_hi >= 0 {
+                    fa.u_hi = fa.u_hi.min(fb_old.s_hi as u64);
+                    set_provenance(&mut fa, b, 0, false);
+                }
+                fact_sync_nonneg(&mut fa, ty_a);
+                a_s_lo = fa.s_lo;
+                refine_fact(a, &old_a, &fa, track_scope, scratch);
+            }
+            if (bk == VK_NONE || bk >= VK_AND_MASK) && a_s_lo > fb_old.s_lo {
+                let mut fb = fb_old;
+                fb.s_lo = a_s_lo;
+                fact_sync_nonneg(&mut fb, ty_b);
+                refine_fact(b, &fb_old, &fb, track_scope, scratch);
+            }
+        }
+        ICmpCond::Eq => {
+            let (ak, bk) = (scratch.val_kind[a.0 as usize], scratch.val_kind[b.0 as usize]);
+            if ak == VK_NONE && bk == VK_NONE {
+                return;
+            }
+            let old_a = get_fact(a, ty_a, scratch);
+            let old_b = get_fact(b, ty_b, scratch);
+            let mut fa = old_a;
+            let mut fb = old_b;
+            let u_lo = fa.u_lo.max(fb.u_lo);
+            let u_hi = fa.u_hi.min(fb.u_hi);
+            let s_lo = fa.s_lo.max(fb.s_lo);
+            let s_hi = fa.s_hi.min(fb.s_hi);
+            let kz = fa.known_zeros | fb.known_zeros;
+            fa.u_lo = u_lo; fa.u_hi = u_hi; fa.s_lo = s_lo; fa.s_hi = s_hi; fa.known_zeros = kz;
+            fb.u_lo = u_lo; fb.u_hi = u_hi; fb.s_lo = s_lo; fb.s_hi = s_hi; fb.known_zeros = kz;
+            if fa.bound_len == ValueId::NONE && fb.bound_len != ValueId::NONE {
+                fa.bound_len = fb.bound_len; fa.slack = fb.slack; fa.flags |= fb.flags;
+            } else if fb.bound_len == ValueId::NONE && fa.bound_len != ValueId::NONE {
+                fb.bound_len = fa.bound_len; fb.slack = fa.slack; fb.flags |= fa.flags;
+            }
+            fact_sync_nonneg(&mut fa, ty_a);
+            fact_sync_nonneg(&mut fb, ty_b);
+            refine_fact(a, &old_a, &fa, track_scope, scratch);
+            refine_fact(b, &old_b, &fb, track_scope, scratch);
+        }
+        ICmpCond::Ne => {
+            if scratch.val_kind[b.0 as usize] == VK_INT
+                && (scratch.val_data[b.0 as usize] & ty_mask(ty_b)) == 0
+            {
+                let old_a = get_fact(a, ty_a, scratch);
+                let mut na = old_a;
+                na.u_lo = na.u_lo.max(1);
+                if na.s_lo == 0 {
+                    na.s_lo = 1;
+                }
+                refine_fact(a, &old_a, &na, track_scope, scratch);
+            } else if scratch.val_kind[a.0 as usize] == VK_INT
+                && (scratch.val_data[a.0 as usize] & ty_mask(ty_a)) == 0
+            {
+                let old_b = get_fact(b, ty_b, scratch);
+                let mut nb = old_b;
+                nb.u_lo = nb.u_lo.max(1);
+                if nb.s_lo == 0 {
+                    nb.s_lo = 1;
+                }
+                refine_fact(b, &old_b, &nb, track_scope, scratch);
+            }
+        }
+        _ => {}
     }
 }
 
@@ -539,68 +1695,6 @@ fn rewrite_term_uses_id(term: &mut Term, repl: &[ValueId], args_pool: &mut [Valu
     }
 }
 
-#[inline(always)]
-fn guard_implies_u(g: CmpGuard, a: ValueId, b: ValueId, allow_eq: bool) -> bool {
-    if g.lhs == a && g.rhs == b {
-        if allow_eq {
-            matches!(g.cond, ICmpCond::Ult | ICmpCond::Ule | ICmpCond::Eq)
-        } else {
-            g.cond == ICmpCond::Ult
-        }
-    } else if g.lhs == b && g.rhs == a {
-        if allow_eq {
-            matches!(g.cond, ICmpCond::Ugt | ICmpCond::Uge | ICmpCond::Eq)
-        } else {
-            g.cond == ICmpCond::Ugt
-        }
-    } else {
-        false
-    }
-}
-
-#[inline(always)]
-fn guard_proves_ult(guards: &[CmpGuard], a: ValueId, b: ValueId, allow_eq: bool) -> bool {
-    for &g in guards {
-        if guard_implies_u(g, a, b, allow_eq) {
-            return true;
-        }
-    }
-    if guards.len() >= 2 {
-        for &g1 in guards {
-            let (mid, strict1) = if g1.lhs == a && matches!(g1.cond, ICmpCond::Ult | ICmpCond::Ule)
-            {
-                (g1.rhs, g1.cond == ICmpCond::Ult)
-            } else if g1.rhs == a && matches!(g1.cond, ICmpCond::Ugt | ICmpCond::Uge) {
-                (g1.lhs, g1.cond == ICmpCond::Ugt)
-            } else {
-                continue;
-            };
-            let need_strict2 = !allow_eq && !strict1;
-            for &g2 in guards {
-                if guard_implies_u(g2, mid, b, !need_strict2) {
-                    return true;
-                }
-            }
-        }
-    }
-    false
-}
-
-#[inline(always)]
-fn guard_proves_lt_any(guards: &[CmpGuard], a: ValueId, signed: bool) -> bool {
-    for &g in guards {
-        if signed {
-            if (g.lhs == a && g.cond == ICmpCond::Slt) || (g.rhs == a && g.cond == ICmpCond::Sgt) {
-                return true;
-            }
-        } else if (g.lhs == a && g.cond == ICmpCond::Ult) || (g.rhs == a && g.cond == ICmpCond::Ugt)
-        {
-            return true;
-        }
-    }
-    false
-}
-
 /// Canonical 128-bit key for pure GVN-eligible ops (excludes cheap-to-remat constants/addrs).
 #[inline(always)]
 fn gvn_key(inst: Inst) -> Option<(u64, u64)> {
@@ -716,6 +1810,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
     let do_tail = cfg.tail_call;
     let do_peep = cfg.peephole;
     let has_meta = !func.inst_meta.is_empty();
+    let track_align = (func.ir_flags & IR_FLAG_HAS_ALIGN_QUERY) != 0;
 
     let nblocks = func.blocks.len();
     let nvals = func.value_types.len();
@@ -741,7 +1836,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
         }
     }
 
-    // 2. Initialize compact per-value knowledge (9 B/val).
+    // 2. Initialize compact per-value knowledge (9 B/val, sparse `ValFact` pool).
     let need_val_info = do_fold || do_cse || do_sroa || has_loops;
     if need_val_info {
         scratch.val_kind.clear();
@@ -749,10 +1844,20 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
         if scratch.val_data.len() < nvals {
             scratch.val_data.resize(nvals, 0);
         }
+        scratch.fact_pool.clear();
         scratch.repl.clear();
         scratch.repl.reserve(nvals);
         for i in 0..nvals {
             scratch.repl.push(ValueId(i as u32));
+        }
+    }
+    let mut entry_param_mask: u64 = 0;
+    let mut entry_params_all_low = true;
+    for &pv in &func.block_params[func.blocks[0].params_range()] {
+        if pv.0 < 64 {
+            entry_param_mask |= 1u64 << pv.0;
+        } else {
+            entry_params_all_low = false;
         }
     }
     if func.val_def.len() < nvals {
@@ -784,7 +1889,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         vd[di] = s.0 as u64;
                         any_sa = true;
                     }
-                    Op::Nop | Op::ConstInt(_) | Op::ConstFloat(_) | Op::Load { .. } => {}
+                    Op::Nop | Op::ConstInt(_) | Op::ConstFloat(_) | Op::Load { .. } | Op::LoadMeta { .. } => {}
                     Op::Store { ptr, val, .. } if any_sa => {
                         if vk[val.0 as usize] == VK_SLOT_ADDR {
                             scratch.slot_state[vd[val.0 as usize] as usize] = 0;
@@ -844,8 +1949,12 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
         scratch.loop_mem_effects.resize(nloops, 0);
         scratch.loop_hoist_count.clear();
         scratch.loop_hoist_count.resize(nloops, 0);
-        scratch.loop_iv.clear();
-        scratch.loop_iv.resize(nloops, None);
+        scratch.loop_nonneg_iv.clear();
+        scratch.loop_nonneg_iv.resize(nloops, ValueId::NONE);
+        scratch.loop_iv_align.clear();
+        scratch.loop_iv_align.resize(nloops, [(ValueId::NONE, 0); 2]);
+        scratch.loop_mono_bound.clear();
+        scratch.loop_mono_bound.resize(nloops, (ValueId::NONE, ValueId::NONE));
 
         scratch.hdr_edge_head.clear();
         scratch.hdr_edge_head.resize(nblocks, u32::MAX);
@@ -910,7 +2019,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                         break;
                                     }
                                     match func.insts[d as usize].op {
-                                        Op::Load { offset: 0, .. } => {
+                                        Op::Load { offset: 0, .. } | Op::LoadMeta { .. } => {
                                             from_data_load = true;
                                             break;
                                         }
@@ -1000,6 +2109,91 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
             if func.blocks[hdr].params_len == 0 {
                 continue;
             }
+            let hdr_params = &func.block_params[func.blocks[hdr].params_range()];
+            // Detect power-of-two stepped induction variable (e.g. SIMD loop `vi += 4`)
+            // for alignment propagation (`VStreamStore { aligned }`), independent of exit cmp.
+            if track_align {
+                let mut align_slot = 0usize;
+                for (pidx, &p) in hdr_params.iter().enumerate() {
+                    if !func.val_ty(p).is_int() {
+                        continue;
+                    }
+                    let (mut has_entry, mut has_back, mut ok) = (false, false, true);
+                    let mut entry_zero_bits = u64::MAX;
+                    let mut step_zero_bits = u64::MAX;
+                    let mut ei = scratch.hdr_edge_head[hdr];
+                    while ei != u32::MAX {
+                        let (pi, args, next) = scratch.hdr_edges[ei as usize];
+                        ei = next;
+                        if (args.len as usize) <= pidx {
+                            ok = false;
+                            break;
+                        }
+                        let arg = func.args[args.start as usize + pidx];
+                        let adef = func.val_def[arg.0 as usize];
+                        if adef == u32::MAX || (adef as usize) >= func.insts.len() {
+                            ok = false;
+                            break;
+                        }
+                        let aop = func.insts[adef as usize].op;
+                        if !lp.contains_lpos(scratch.loop_forest.block_lpos[pi as usize]) {
+                            has_entry = true;
+                            if let Op::ConstInt(c) = aop
+                                && c >= 0
+                            {
+                                let tz = (c as u64).trailing_zeros();
+                                entry_zero_bits &=
+                                    if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 };
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        } else {
+                            has_back = true;
+                            let step_v = match aop {
+                                Op::Add(a, b) | Op::SAddTrap(a, b) | Op::UAddTrap(a, b)
+                                    if a == p =>
+                                {
+                                    Some(b)
+                                }
+                                Op::Add(a, b) | Op::SAddTrap(a, b) | Op::UAddTrap(a, b)
+                                    if b == p =>
+                                {
+                                    Some(a)
+                                }
+                                _ => None,
+                            };
+                            let mut step_c = 0i64;
+                            if let Some(sv) = step_v {
+                                let sd = func.val_def[sv.0 as usize];
+                                if sd != u32::MAX
+                                    && (sd as usize) < func.insts.len()
+                                    && let Op::ConstInt(sc) = func.insts[sd as usize].op
+                                {
+                                    step_c = sc;
+                                }
+                            }
+                            if step_c >= 2 && (step_c as u64).is_power_of_two() {
+                                step_zero_bits &= (step_c as u64) - 1;
+                            } else {
+                                ok = false;
+                                break;
+                            }
+                        }
+                    }
+                    if ok && has_entry && has_back {
+                        let amask = entry_zero_bits & step_zero_bits;
+                        if amask != 0 {
+                            scratch.loop_iv_align[lp_idx][align_slot] = (p, amask);
+                            align_slot += 1;
+                            if align_slot == 2 {
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
+
             let Term::BrIf { cond, then_bb, else_bb, .. } = func.blocks[hdr].term else {
                 continue;
             };
@@ -1022,170 +2216,124 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
             if !matches!(cmp_cond, ICmpCond::Slt | ICmpCond::Ult) {
                 continue;
             }
-            let hdr_params = &func.block_params[func.blocks[hdr].params_range()];
-            let Some(iv_pidx) = hdr_params.iter().position(|&p| p == iv) else {
-                continue;
-            };
-
-            let (mut has_entry, mut has_back, mut valid_iv) = (false, false, true);
-            let mut ei = scratch.hdr_edge_head[hdr];
-            while ei != u32::MAX {
-                let (pi, args, next) = scratch.hdr_edges[ei as usize];
-                ei = next;
-                if (args.len as usize) <= iv_pidx {
-                    valid_iv = false;
-                    break;
-                }
-                let arg_iv = func.args[args.start as usize + iv_pidx];
-                let adef = func.val_def[arg_iv.0 as usize];
-                if adef == u32::MAX || (adef as usize) >= func.insts.len() {
-                    valid_iv = false;
-                    break;
-                }
-                let aop = func.insts[adef as usize].op;
-                if !lp.contains_lpos(scratch.loop_forest.block_lpos[pi as usize]) {
-                    has_entry = true;
-                    if !matches!(aop, Op::ConstInt(c) if c >= 0) {
+            // Only signed-`<` loops with start in `0..=signed_ty_max` keep `iv >= 0` without
+            // clamping unsigned loop bounds (e.g. `u8 < 200`) to `signed_ty_max`.
+            if cmp_cond == ICmpCond::Slt
+                && let Some(iv_pidx) = hdr_params.iter().position(|&p| p == iv)
+            {
+                let iv_smax = signed_ty_max_u(func.val_ty(iv));
+                let (mut has_entry, mut has_back, mut valid_iv) = (false, false, true);
+                let mut ei = scratch.hdr_edge_head[hdr];
+                while ei != u32::MAX {
+                    let (pi, args, next) = scratch.hdr_edges[ei as usize];
+                    ei = next;
+                    if (args.len as usize) <= iv_pidx {
                         valid_iv = false;
                         break;
                     }
-                } else {
-                    has_back = true;
-                    let is_one = |v: ValueId| -> bool {
-                        let d = func.val_def[v.0 as usize];
-                        d != u32::MAX
-                            && (d as usize) < func.insts.len()
-                            && matches!(func.insts[d as usize].op, Op::ConstInt(1))
-                    };
-                    let ok = match aop {
-                        Op::Add(a, b) | Op::SAddTrap(a, b) | Op::UAddTrap(a, b) => {
-                            (a == iv && is_one(b)) || (b == iv && is_one(a))
-                        }
-                        _ => false,
-                    };
-                    if !ok {
+                    let arg_iv = func.args[args.start as usize + iv_pidx];
+                    let adef = func.val_def[arg_iv.0 as usize];
+                    if adef == u32::MAX || (adef as usize) >= func.insts.len() {
                         valid_iv = false;
                         break;
                     }
-                }
-            }
-            if !valid_iv || !has_entry || !has_back {
-                continue;
-            }
-
-            let mut info = LoopIvInfo {
-                iv,
-                end_v,
-                body_entry: then_bb.0,
-                end_const: i64::MAX,
-                ubs: [ValueId::NONE; 8],
-                ub_len: 1,
-                end_loads: [(ValueId::NONE, 0, IrType::Void); 4],
-                end_loads_len: 0,
-                safe_add_bases: [ValueId::NONE; 4],
-                safe_add_len: 0,
-            };
-            info.ubs[0] = end_v;
-            let mut ui = 0usize;
-            while ui < info.ub_len as usize && (info.ub_len as usize) < 8 {
-                let cur = info.ubs[ui];
-                ui += 1;
-                let d = func.val_def[cur.0 as usize];
-                if d == u32::MAX || (d as usize) >= func.insts.len() {
-                    continue;
-                }
-                match func.insts[d as usize].op {
-                    Op::Trunc(src) => {
-                        if !info.ubs[..info.ub_len as usize].contains(&src)
-                            && (info.ub_len as usize) < 8
-                        {
-                            info.ubs[info.ub_len as usize] = src;
-                            info.ub_len += 1;
+                    let aop = func.insts[adef as usize].op;
+                    if !lp.contains_lpos(scratch.loop_forest.block_lpos[pi as usize]) {
+                        has_entry = true;
+                        if !matches!(aop, Op::ConstInt(c) if c >= 0 && (c as u64) <= iv_smax) {
+                            valid_iv = false;
+                            break;
                         }
-                    }
-                    Op::Select { cond: sc_v, a: tv, b: ev } => {
-                        let sc_def = func.val_def[sc_v.0 as usize];
-                        if sc_def != u32::MAX
-                            && (sc_def as usize) < func.insts.len()
-                            && let Op::ICmp(sc, x, y) = func.insts[sc_def as usize].op
-                        {
-                            let is_min = match sc {
-                                ICmpCond::Ult | ICmpCond::Ule => tv == x && ev == y,
-                                ICmpCond::Ugt | ICmpCond::Uge => tv == y && ev == x,
-                                ICmpCond::Slt | ICmpCond::Sle => {
-                                    cmp_cond == ICmpCond::Slt && tv == x && ev == y
-                                }
-                                ICmpCond::Sgt | ICmpCond::Sge => {
-                                    cmp_cond == ICmpCond::Slt && tv == y && ev == x
-                                }
-                                _ => false,
-                            };
-                            if is_min {
-                                for cand in [x, y] {
-                                    if !info.ubs[..info.ub_len as usize].contains(&cand)
-                                        && (info.ub_len as usize) < 8
-                                    {
-                                        info.ubs[info.ub_len as usize] = cand;
-                                        info.ub_len += 1;
-                                    }
-                                }
+                    } else {
+                        has_back = true;
+                        let step_v = match aop {
+                            Op::Add(a, b) | Op::SAddTrap(a, b) | Op::UAddTrap(a, b) if a == iv => {
+                                Some(b)
                             }
-                        }
-                    }
-                    _ => {}
-                }
-            }
-            let loop_mem = scratch.loop_mem_effects[lp_idx];
-            for u_i in 0..info.ub_len as usize {
-                let d = func.val_def[info.ubs[u_i].0 as usize];
-                if d == u32::MAX || (d as usize) >= func.insts.len() {
-                    continue;
-                }
-                let uinst = func.insts[d as usize];
-                match uinst.op {
-                    Op::ConstInt(c) if c >= 0 && c < info.end_const => {
-                        info.end_const = c;
-                    }
-                    Op::Load { ptr: base, offset: off } => {
-                        let inv_load = if loop_mem == 0 {
-                            true
-                        } else if has_slots
-                            && scratch.val_kind[base.0 as usize] == VK_SLOT_ADDR
-                            && (scratch.val_data[base.0 as usize] as usize) < nslots
-                            && (scratch.slot_state[scratch.val_data[base.0 as usize] as usize]
-                                & SLOT_NON_ESCAPING)
-                                != 0
-                            && (loop_mem & (1u64 << ((scratch.val_data[base.0 as usize] as usize) % 62)))
-                                == 0
-                        {
-                            true
-                        } else {
-                            off == 8
-                                && (loop_mem & (1u64 << 62)) == 0
-                                && func.blocks[0]
-                                    .params_range()
-                                    .any(|pi| func.block_params[pi] == base)
+                            Op::Add(a, b) | Op::SAddTrap(a, b) | Op::UAddTrap(a, b) if b == iv => {
+                                Some(a)
+                            }
+                            _ => None,
                         };
-                        if inv_load && (info.end_loads_len as usize) < 4 {
-                            let key = (base, off, uinst.ty);
-                            if !info.end_loads[..info.end_loads_len as usize].contains(&key) {
-                                info.end_loads[info.end_loads_len as usize] = key;
-                                info.end_loads_len += 1;
+                        let mut step_is_one = false;
+                        if let Some(sv) = step_v {
+                            let sd = func.val_def[sv.0 as usize];
+                            if sd != u32::MAX
+                                && (sd as usize) < func.insts.len()
+                                && matches!(func.insts[sd as usize].op, Op::ConstInt(1))
+                            {
+                                step_is_one = true;
                             }
                         }
-                    }
-                    Op::USubTrap(_, sb)
-                        if cmp_cond == ICmpCond::Ult && (info.safe_add_len as usize) < 4 =>
-                    {
-                        if !info.safe_add_bases[..info.safe_add_len as usize].contains(&sb) {
-                            info.safe_add_bases[info.safe_add_len as usize] = sb;
-                            info.safe_add_len += 1;
+                        if !step_is_one {
+                            valid_iv = false;
+                            break;
                         }
                     }
-                    _ => {}
+                }
+                if valid_iv && has_entry && has_back {
+                    scratch.loop_nonneg_iv[lp_idx] = iv;
                 }
             }
-            scratch.loop_iv[lp_idx] = Some(info);
+
+            // Monotonically non-increasing upper bound param (e.g., binary search `hi`).
+            if cmp_cond == ICmpCond::Ult
+                && let Some(hi_pidx) = hdr_params.iter().position(|&p| p == end_v)
+            {
+                let mut init_hi = ValueId::NONE;
+                let mut ok = true;
+                let mut has_back = false;
+                let mut ei = scratch.hdr_edge_head[hdr];
+                while ei != u32::MAX {
+                    let (pi, args, next) = scratch.hdr_edges[ei as usize];
+                    ei = next;
+                    if (args.len as usize) <= hi_pidx {
+                        ok = false;
+                        break;
+                    }
+                    let arg_hi = func.args[args.start as usize + hi_pidx];
+                    if !lp.contains_lpos(scratch.loop_forest.block_lpos[pi as usize]) {
+                        if init_hi == ValueId::NONE {
+                            init_hi = arg_hi;
+                        } else if init_hi != arg_hi {
+                            ok = false;
+                            break;
+                        }
+                    } else {
+                        has_back = true;
+                        let mut cands = [arg_hi, ValueId::NONE];
+                        let mut ncands = 1usize;
+                        let ad = func.val_def[arg_hi.0 as usize];
+                        if ad != u32::MAX
+                            && (ad as usize) < func.insts.len()
+                            && let Op::Select { a, b, .. } = func.insts[ad as usize].op
+                        {
+                            cands = [a, b];
+                            ncands = 2;
+                        }
+                        for &cand in &cands[..ncands] {
+                            if cand == end_v {
+                                continue;
+                            }
+                            let cd = func.val_def[cand.0 as usize];
+                            let is_mid = cd != u32::MAX
+                                && (cd as usize) < func.insts.len()
+                                && match_midpoint(func.insts[cd as usize].op, func, scratch)
+                                    == Some((iv, end_v));
+                            if !is_mid {
+                                ok = false;
+                                break;
+                            }
+                        }
+                        if !ok {
+                            break;
+                        }
+                    }
+                }
+                if ok && has_back && init_hi != ValueId::NONE {
+                    scratch.loop_mono_bound[lp_idx] = (end_v, init_hi);
+                }
+            }
         }
     }
 
@@ -1215,7 +2363,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
 
     scratch.gvn_undo.clear();
     scratch.mem_undo.clear();
-    scratch.guards.clear();
+    scratch.fact_undo.clear();
     scratch.cond_guards.clear();
     scratch.repl_undo.clear();
     scratch.scope_marks.clear();
@@ -1227,6 +2375,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
     let mut mem_entries = [MemEntry::EMPTY; 16];
     let mut mem_live: u16 = 0;
     let mut mem_slot_mask: u16 = 0;
+    let mut mem_meta_mask: u16 = 0;
 
     let mut any_replaced = false;
     let mut cfg_simplified = false;
@@ -1242,7 +2391,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
     while let Some((bi_u32, state)) = scratch.dom_dfs.pop() {
         let bi = bi_u32 as usize;
         if state == 1 {
-            let (gu, mu, gl, cl, ru, saved_live, saved_smask, saved_epoch) =
+            let (gu, mu, fu, fp, cl, ru, saved_live, saved_smask, saved_mmask, saved_epoch) =
                 scratch.scope_marks.pop().unwrap();
             while scratch.gvn_undo.len() > gu as usize {
                 let (slot, prev) = scratch.gvn_undo.pop().unwrap();
@@ -1254,7 +2403,13 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
             }
             mem_live = saved_live;
             mem_slot_mask = saved_smask;
-            scratch.guards.truncate(gl as usize);
+            mem_meta_mask = saved_mmask;
+            while scratch.fact_undo.len() > fu as usize {
+                let (v, prev_k, prev_d) = scratch.fact_undo.pop().unwrap();
+                scratch.val_kind[v.0 as usize] = prev_k;
+                scratch.val_data[v.0 as usize] = prev_d;
+            }
+            scratch.fact_pool.truncate(fp as usize);
             scratch.cond_guards.truncate(cl as usize);
             while scratch.repl_undo.len() > ru as usize {
                 let (v, prev) = scratch.repl_undo.pop().unwrap();
@@ -1274,18 +2429,28 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
         let is_dom_leaf = nblocks == 1 || scratch.dom.dom_first_child[bi] == u32::MAX;
         let saved_gu = scratch.gvn_undo.len() as u32;
         let saved_mu = scratch.mem_undo.len() as u32;
-        let saved_gl = scratch.guards.len() as u32;
+        let saved_fu = scratch.fact_undo.len() as u32;
+        let saved_fp = scratch.fact_pool.len() as u32;
         let saved_cl = scratch.cond_guards.len() as u32;
         let saved_ru = scratch.repl_undo.len() as u32;
         let saved_live = mem_live;
         let saved_smask = mem_slot_mask;
+        let saved_mmask = mem_meta_mask;
         let saved_epoch = gvn_epoch;
         if track_scope && !is_dom_leaf {
             scratch.scope_marks.push((
-                saved_gu, saved_mu, saved_gl, saved_cl, saved_ru, saved_live, saved_smask, saved_epoch,
+                saved_gu, saved_mu, saved_fu, saved_fp, saved_cl, saved_ru, saved_live,
+                saved_smask, saved_mmask, saved_epoch,
             ));
             scratch.dom_dfs.push((bi_u32, 1));
         }
+
+        let cur_lpos = if has_loops { scratch.loop_forest.block_lpos[bi] } else { 0 };
+        let cur_loop = if has_loops && (cur_lpos as usize) < scratch.loop_forest.num_reachable {
+            scratch.loop_forest.layout_loop[cur_lpos as usize] as usize
+        } else {
+            0
+        };
 
         if bi > 0 {
             if scratch.dom.pred_counts[bi] == 1 {
@@ -1306,14 +2471,20 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                             if !is_then {
                                 cc = cc.invert();
                             }
-                            if scratch.guards.len() < 12 {
-                                scratch.guards.push(CmpGuard { lhs, rhs, cond: cc });
+                            let lhs = scratch.repl[lhs.0 as usize];
+                            let rhs = scratch.repl[rhs.0 as usize];
+                            let (lk, rk) = (
+                                scratch.val_kind[lhs.0 as usize],
+                                scratch.val_kind[rhs.0 as usize],
+                            );
+                            let skip_narrow = (cc == ICmpCond::Eq
+                                && lk == VK_NONE
+                                && rk == VK_NONE)
+                                || (cc == ICmpCond::Ne && lk != VK_INT && rk != VK_INT);
+                            if !skip_narrow {
+                                narrow_cmp_edge(cc, lhs, rhs, false, track_scope, func, scratch);
                             }
                             if cc == ICmpCond::Eq && func.val_ty(lhs) == func.val_ty(rhs) {
-                                let (lk, rk) = (
-                                    scratch.val_kind[lhs.0 as usize],
-                                    scratch.val_kind[rhs.0 as usize],
-                                );
                                 if rk == VK_INT && lk != VK_INT {
                                     let prev = scratch.repl[lhs.0 as usize];
                                     scratch.repl_undo.push((lhs, prev));
@@ -1330,8 +2501,16 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     }
                 }
             } else if mem_live != 0 {
-                mem_live &= if do_sroa { mem_slot_mask } else { 0 };
-                let mut m = mem_live;
+                let keep_meta = if cur_loop != 0
+                    && scratch.loop_forest.loops[cur_loop].header == bi_u32
+                    && (scratch.loop_mem_effects[cur_loop] & (1u64 << 62)) == 0
+                {
+                    mem_meta_mask
+                } else {
+                    0
+                };
+                let mut keep_slots = if do_sroa { mem_slot_mask } else { 0 };
+                let mut m = mem_live & keep_slots;
                 while m != 0 {
                     let mi = m.trailing_zeros() as usize;
                     m &= m - 1;
@@ -1339,58 +2518,60 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     if (scratch.slot_state[s] & SLOT_SINGLE_WRITE) == 0
                         || scratch.slot_write_bb[s] == bi_u32
                     {
-                        mem_live &= !(1u16 << mi);
+                        keep_slots &= !(1u16 << mi);
                     }
                 }
+                mem_live &= keep_slots | keep_meta;
             }
         }
 
-        let cur_lpos = if has_loops { scratch.loop_forest.block_lpos[bi] } else { 0 };
-        let cur_loop = if has_loops && (cur_lpos as usize) < scratch.loop_forest.num_reachable {
-            scratch.loop_forest.layout_loop[cur_lpos as usize] as usize
-        } else {
-            0
-        };
         if has_loops {
             for &pv in &func.block_params[func.blocks[bi].params_range()] {
                 scratch.val_def_lpos[pv.0 as usize] = cur_lpos;
             }
-        }
-        let active_loop_iv = if has_loops && cur_loop != 0 {
-            let mut found_iv = None;
-            let mut lp = cur_loop;
-            while lp != 0 {
-                if let Some(iv_info) = scratch.loop_iv[lp] {
-                    if bi_u32 == iv_info.body_entry {
-                        let resolved_end = scratch.repl[iv_info.end_v.0 as usize];
-                        if scratch.guards.len() < 12 {
-                            scratch.guards.push(CmpGuard {
-                                lhs: iv_info.iv,
-                                rhs: resolved_end,
-                                cond: ICmpCond::Ult,
-                            });
-                        }
-                        for u_i in 1..iv_info.ub_len as usize {
-                            let rub = scratch.repl[iv_info.ubs[u_i].0 as usize];
-                            if rub != resolved_end && scratch.guards.len() < 12 {
-                                scratch.guards.push(CmpGuard {
-                                    lhs: iv_info.iv,
-                                    rhs: rub,
-                                    cond: ICmpCond::Ult,
-                                });
+            if do_fold && cur_loop != 0 && scratch.loop_forest.loops[cur_loop].header == bi_u32 {
+                let iv = scratch.loop_nonneg_iv[cur_loop];
+                if iv != ValueId::NONE {
+                    let ty_iv = func.val_ty(iv);
+                    let old_iv = get_fact(iv, ty_iv, scratch);
+                    let mut fi = old_iv;
+                    fi.s_lo = fi.s_lo.max(0);
+                    fact_sync_nonneg(&mut fi, ty_iv);
+                    refine_fact(iv, &old_iv, &fi, track_scope, scratch);
+                }
+                let align_ivs = scratch.loop_iv_align[cur_loop];
+                for (align_iv, align_mask) in align_ivs {
+                    if align_iv != ValueId::NONE && align_mask != 0 {
+                        let ai = align_iv.0 as usize;
+                        if scratch.val_kind[ai] == VK_NONE {
+                            if track_scope {
+                                scratch.fact_undo.push((align_iv, VK_NONE, scratch.val_data[ai]));
                             }
+                            scratch.val_kind[ai] = VK_LOW_ZERO;
+                            scratch.val_data[ai] = align_mask;
+                        } else {
+                            let ty_a = func.val_ty(align_iv);
+                            let old_a = get_fact(align_iv, ty_a, scratch);
+                            let mut fa = old_a;
+                            fa.known_zeros |= align_mask;
+                            refine_fact(align_iv, &old_a, &fa, track_scope, scratch);
                         }
-                    }
-                    if found_iv.is_none() {
-                        found_iv = Some((lp, iv_info));
                     }
                 }
-                lp = scratch.loop_forest.loops[lp].parent as usize;
+                let (hi_p, init_hi) = scratch.loop_mono_bound[cur_loop];
+                if hi_p != ValueId::NONE {
+                    let init_hi = scratch.repl[init_hi.0 as usize];
+                    let ty_h = func.val_ty(hi_p);
+                    let old_h = get_fact(hi_p, ty_h, scratch);
+                    let mut fh = old_h;
+                    let fi = get_fact(init_hi, func.val_ty(init_hi), scratch);
+                    fh.u_hi = fh.u_hi.min(fi.u_hi);
+                    set_provenance(&mut fh, init_hi, 0, false);
+                    fact_sync_nonneg(&mut fh, ty_h);
+                    refine_fact(hi_p, &old_h, &fh, track_scope, scratch);
+                }
             }
-            found_iv
-        } else {
-            None
-        };
+        }
 
         local_consts_len = 0;
         let in_range = func.blocks[bi].insts_range();
@@ -1420,12 +2601,14 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
             if do_cse {
                 match &mut inst.op {
                     Op::Load { ptr, offset }
+                    | Op::LoadMeta { ptr, offset }
                     | Op::VLoad { ptr, offset }
                     | Op::VLoadExtend { ptr, offset, .. }
                     | Op::LoadRelaxed64 { ptr, offset }
                     | Op::VolatileLoad { ptr, offset }
                     | Op::Store { ptr, offset, .. }
                     | Op::VStore { ptr, offset, .. }
+                    | Op::VStreamStore { ptr, offset, .. }
                     | Op::VolatileStore { ptr, offset, .. }
                     | Op::StoreRelaxed64 { ptr, offset, .. }
                     | Op::StoreRelease64 { ptr, offset, .. }
@@ -1459,130 +2642,97 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                 }
             }
 
-            // Inline TrapBounds elision.
+            // Promote `Op::VStreamStore` to statically aligned when `known_zeros` proves alignment.
+            if do_fold
+                && track_align
+                && let Op::VStreamStore {
+                    ptr,
+                    offset,
+                    val,
+                    aligned,
+                } = &mut inst.op
+                && !*aligned
+            {
+                let req: u64 = if matches!(func.val_ty(*val), IrType::V256(_)) { 31 } else { 15 };
+                if (*offset as u64 & req) == 0 && (val_known_zeros(*ptr, func, scratch) & req) == req
+                {
+                    *aligned = true;
+                }
+            }
+
+            // Consume compile-time `Op::Assume` fact seeds into `ValFact` and delete.
+            if let Op::Assume { a, b, kind } = inst.op {
+                if do_fold {
+                    if kind == ASSUME_ZMASK {
+                        if scratch.val_kind[b.0 as usize] == VK_INT {
+                            let mask = scratch.val_data[b.0 as usize];
+                            let ty_a = func.val_ty(a);
+                            let old_a = get_fact(a, ty_a, scratch);
+                            let mut fa = old_a;
+                            fa.known_zeros |= mask;
+                            refine_fact(a, &old_a, &fa, track_scope, scratch);
+                        }
+                    } else {
+                        let cc = match kind {
+                            ASSUME_ULE => Some(ICmpCond::Ule),
+                            ASSUME_ULT => Some(ICmpCond::Ult),
+                            ASSUME_SLE => Some(ICmpCond::Sle),
+                            ASSUME_SLT => Some(ICmpCond::Slt),
+                            ASSUME_EQ => Some(ICmpCond::Eq),
+                            ASSUME_NE => Some(ICmpCond::Ne),
+                            _ => None,
+                        };
+                        if let Some(cc) = cc {
+                            narrow_cmp_edge(cc, a, b, true, track_scope, func, scratch);
+                            if kind == ASSUME_EQ && func.val_ty(a) == func.val_ty(b) && a != b {
+                                let (ak, bk) = (
+                                    scratch.val_kind[a.0 as usize],
+                                    scratch.val_kind[b.0 as usize],
+                                );
+                                if bk == VK_INT && ak != VK_INT {
+                                    let prev = scratch.repl[a.0 as usize];
+                                    if track_scope {
+                                        scratch.repl_undo.push((a, prev));
+                                    }
+                                    scratch.repl[a.0 as usize] = b;
+                                    any_replaced = true;
+                                } else if bk != VK_INT {
+                                    let prev = scratch.repl[b.0 as usize];
+                                    if track_scope {
+                                        scratch.repl_undo.push((b, prev));
+                                    }
+                                    scratch.repl[b.0 as usize] = a;
+                                    any_replaced = true;
+                                }
+                            }
+                        }
+                    }
+                }
+                func.insts[ii].op = Op::Nop;
+                any_nop = true;
+                continue;
+            }
+
+            // Inline TrapBounds elision via inline tags + `ValFact`.
             if do_fold && let Op::TrapBounds { idx, len, loc_id } = inst.op {
                 let is_ule = (loc_id & TRAP_BOUNDS_ULE) != 0;
-                let mut proven_ok = false;
-                if scratch.val_kind[idx.0 as usize] == VK_INT
-                    && scratch.val_kind[len.0 as usize] == VK_INT
-                {
-                    let (iv, lv) = (
-                        scratch.val_data[idx.0 as usize],
-                        scratch.val_data[len.0 as usize],
-                    );
-                    proven_ok = if is_ule { iv <= lv } else { iv < lv };
-                } else if is_ule && idx == len {
-                    proven_ok = true;
-                } else if scratch.val_kind[len.0 as usize] == VK_INT
-                    && let Some((_, imax)) = val_unsigned_range(
-                        idx,
-                        func.val_ty(idx),
-                        &scratch.val_kind,
-                        &scratch.val_data,
-                    )
-                {
-                    let lv = scratch.val_data[len.0 as usize] as u128;
-                    proven_ok = if is_ule { imax <= lv } else { imax < lv };
-                } else if !scratch.guards.is_empty()
-                    && guard_proves_ult(&scratch.guards, idx, len, is_ule)
-                {
-                    proven_ok = true;
-                } else if is_ule
-                    && let Some(di) =
-                        get_def_inst(idx, &func.val_def, &func.insts, &scratch.hoist_insts)
-                {
-                    let inner = match di.op {
-                        Op::SExt(s) | Op::ZExt(s) => {
-                            get_def_inst(s, &func.val_def, &func.insts, &scratch.hoist_insts)
-                        }
-                        _ => Some(di),
-                    };
-                    if let Some(add_i) = inner
-                        && let Op::Add(aa, ab) | Op::SAddTrap(aa, ab) | Op::UAddTrap(aa, ab) =
-                            add_i.op
-                    {
-                        let base = if scratch.val_kind[ab.0 as usize] == VK_INT
-                            && scratch.val_data[ab.0 as usize] == 1
-                        {
-                            aa
-                        } else if scratch.val_kind[aa.0 as usize] == VK_INT
-                            && scratch.val_data[aa.0 as usize] == 1
-                        {
-                            ab
-                        } else {
-                            ValueId::NONE
-                        };
-                        if base != ValueId::NONE {
-                            proven_ok = guard_proves_ult(&scratch.guards, base, len, false)
-                                || active_loop_iv.is_some_and(|(_, iv_info)| {
-                                    base == iv_info.iv
-                                        && iv_info.end_const != i64::MAX
-                                        && scratch.val_kind[len.0 as usize] == VK_INT
-                                        && (iv_info.end_const as u64)
-                                            <= scratch.val_data[len.0 as usize]
-                                });
-                        }
-                    }
-                }
-                if !proven_ok && let Some((_, iv_info)) = active_loop_iv {
-                    let idx_is_iv = idx == iv_info.iv
-                        || matches!(
-                            get_def_inst(idx, &func.val_def, &func.insts, &scratch.hoist_insts),
-                            Some(di) if matches!(di.op, Op::SExt(s) | Op::ZExt(s) if s == iv_info.iv)
-                        );
-                    if idx_is_iv {
-                        if iv_info.end_const != i64::MAX
-                            && scratch.val_kind[len.0 as usize] == VK_INT
-                            && (iv_info.end_const as u64) <= scratch.val_data[len.0 as usize]
-                        {
-                            proven_ok = true;
-                        } else if is_ule
-                            && let Some(ldi) =
-                                get_def_inst(len, &func.val_def, &func.insts, &scratch.hoist_insts)
-                        {
-                            let inner = match ldi.op {
-                                Op::SExt(s) | Op::ZExt(s) => {
-                                    get_def_inst(s, &func.val_def, &func.insts, &scratch.hoist_insts)
-                                }
-                                _ => Some(ldi),
-                            };
-                            if let Some(ai) = inner
-                                && let Op::Add(aa, ab)
-                                    | Op::SAddTrap(aa, ab)
-                                    | Op::UAddTrap(aa, ab) = ai.op
-                                && ((aa == iv_info.iv
-                                    && scratch.val_kind[ab.0 as usize] == VK_INT
-                                    && scratch.val_data[ab.0 as usize] == 1)
-                                    || (ab == iv_info.iv
-                                        && scratch.val_kind[aa.0 as usize] == VK_INT
-                                        && scratch.val_data[aa.0 as usize] == 1))
-                            {
-                                proven_ok = true;
-                            }
-                        } else if iv_info.end_loads_len > 0
-                            && let Some(linst) =
-                                get_def_inst(len, &func.val_def, &func.insts, &scratch.hoist_insts)
-                            && let Op::Load { ptr, offset } = linst.op
-                        {
-                            let key = (ptr, offset, linst.ty);
-                            if iv_info.end_loads[..iv_info.end_loads_len as usize].contains(&key) {
-                                proven_ok = true;
-                            }
-                        }
-                    }
-                }
+                let proven_ok = proves_ult(idx, len, is_ule, func, scratch)
+                    || (is_ule && proves_ule_plus_one(idx, len, func, scratch));
                 if proven_ok {
                     func.insts[ii].op = Op::Nop;
                     any_nop = true;
                     continue;
                 }
-                if scratch.guards.len() < 12 {
-                    scratch.guards.push(CmpGuard {
-                        lhs: idx,
-                        rhs: len,
-                        cond: if is_ule { ICmpCond::Ule } else { ICmpCond::Ult },
-                    });
-                }
+                // Refine dominated `ValFact` from surviving check (including `SExt`/`ZExt` source).
+                narrow_cmp_edge(
+                    if is_ule { ICmpCond::Ule } else { ICmpCond::Ult },
+                    idx,
+                    len,
+                    true,
+                    track_scope,
+                    func,
+                    scratch,
+                );
                 func.insts[ii] = inst;
                 add_inst_uses(func, inst, &mut scratch.use_counts);
                 continue;
@@ -1617,6 +2767,8 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         } else if base == e.base {
                             (off as i64) < (e.offset as i64 + e.size as i64)
                                 && (e.offset as i64) < (off as i64 + sz as i64)
+                        } else if (mem_meta_mask & (1u16 << mi)) != 0 {
+                            false
                         } else {
                             e.slot == u32::MAX && slot == u32::MAX
                         };
@@ -1643,6 +2795,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         } else {
                             mem_slot_mask &= !(1u16 << mi);
                         }
+                        mem_meta_mask &= !(1u16 << mi);
                     }
                 }
                 func.insts[ii] = inst;
@@ -1659,8 +2812,15 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     if do_cse {
                         gvn_epoch = scratch.next_gvn_gen();
                     }
+                    mem_live &= mem_slot_mask;
+                } else if matches!(
+                    inst.op,
+                    Op::VStore { .. } | Op::VStreamStore { .. } | Op::VTruncStore { .. }
+                ) {
+                    mem_live &= mem_slot_mask | mem_meta_mask;
+                } else {
+                    mem_live &= mem_slot_mask;
                 }
-                mem_live &= mem_slot_mask;
             }
 
             let dst = inst.dst;
@@ -1673,10 +2833,12 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
             let d = dst.0 as usize;
             let ty = inst.ty;
 
-            // Load CSE & Store-to-Load forwarding.
-            if let Op::Load { ptr: base, offset: off } = inst.op
+            // Load / LoadMeta CSE & Store-to-Load forwarding.
+            if let Op::Load { ptr: base, offset: off } | Op::LoadMeta { ptr: base, offset: off } =
+                inst.op
                 && (do_cse || do_sroa)
             {
+                let is_meta_load = matches!(inst.op, Op::LoadMeta { .. });
                 let slot = if any_non_escaping_slot
                     && scratch.val_kind[base.0 as usize] == VK_SLOT_ADDR
                 {
@@ -1706,6 +2868,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     }
                 }
                 if hit != ValueId::NONE {
+                    let hit = scratch.repl[hit.0 as usize];
                     scratch.repl[d] = hit;
                     scratch.val_kind[d] = scratch.val_kind[hit.0 as usize];
                     scratch.val_data[d] = scratch.val_data[hit.0 as usize];
@@ -1735,8 +2898,53 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         mem_live |= 1u16 << mi;
                         if slot != u32::MAX {
                             mem_slot_mask |= 1u16 << mi;
+                            mem_meta_mask &= !(1u16 << mi);
                         } else {
                             mem_slot_mask &= !(1u16 << mi);
+                            // Structural `LoadMeta` from an entry param, escaped header slot,
+                            // or nested struct field header. Non-escaping local slots stay in
+                            // `mem_slot_mask` only so loop-mutated local slices cannot survive
+                            // loop headers.
+                            let base_is_ep = if base.0 < 64 {
+                                (entry_param_mask & (1u64 << base.0)) != 0
+                            } else if !entry_params_all_low {
+                                func.blocks[0]
+                                    .params_range()
+                                    .any(|pi| func.block_params[pi] == base)
+                            } else {
+                                false
+                            };
+                            let mut safe_meta = is_meta_load
+                                && (base_is_ep
+                                    || scratch.val_kind[base.0 as usize] == VK_SLOT_ADDR);
+                            if is_meta_load
+                                && !safe_meta
+                                && let Some(bi_inst) = get_def_inst(
+                                    base,
+                                    &func.val_def,
+                                    &func.insts,
+                                    &scratch.hoist_insts,
+                                )
+                                && let Op::Load { ptr: p2, .. } | Op::LoadMeta { ptr: p2, .. } =
+                                    bi_inst.op
+                            {
+                                let p2_is_ep = if p2.0 < 64 {
+                                    (entry_param_mask & (1u64 << p2.0)) != 0
+                                } else if !entry_params_all_low {
+                                    func.blocks[0]
+                                        .params_range()
+                                        .any(|pi| func.block_params[pi] == p2)
+                                } else {
+                                    false
+                                };
+                                safe_meta = p2_is_ep
+                                    || scratch.val_kind[p2.0 as usize] == VK_SLOT_ADDR;
+                            }
+                            if safe_meta {
+                                mem_meta_mask |= 1u16 << mi;
+                            } else {
+                                mem_meta_mask &= !(1u16 << mi);
+                            }
                         }
                     }
                 }
@@ -1769,8 +2977,20 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         scratch.val_data[d] = f as u64;
                     }
                     Op::Copy(a) if do_fold => replaced_with = a,
-                    Op::BitCast(a) if do_fold && func.val_ty(a) == ty => {
-                        replaced_with = a;
+                    Op::BitCast(a) if do_fold => {
+                        let ak = scratch.val_kind[a.0 as usize];
+                        if func.val_ty(a) == ty {
+                            replaced_with = a;
+                        } else if track_align
+                            && ty.is_int()
+                            && (vk_has_range(ak) || ak == VK_SLOT_ADDR)
+                        {
+                            let kz = val_known_zeros(a, func, scratch) | !ty_mask(ty);
+                            if kz != !ty_mask(ty) {
+                                scratch.val_kind[d] = VK_LOW_ZERO;
+                                scratch.val_data[d] = kz;
+                            }
+                        }
                     }
                     _ if !do_fold => {}
                     Op::VSplat(a) => {
@@ -1814,266 +3034,265 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     | Op::USubTrap(mut a, mut b)
                     | Op::SMulTrap(mut a, mut b)
                     | Op::UMulTrap(mut a, mut b) => {
-                        let is_comm = matches!(
-                            inst.op,
-                            Op::Add(..)
-                                | Op::Mul(..)
-                                | Op::And(..)
-                                | Op::Or(..)
-                                | Op::Xor(..)
-                                | Op::SAddTrap(..)
-                                | Op::UAddTrap(..)
-                                | Op::SMulTrap(..)
-                                | Op::UMulTrap(..)
-                        );
-                        if is_comm
-                            && scratch.val_kind[a.0 as usize] == VK_INT
-                            && scratch.val_kind[b.0 as usize] != VK_INT
-                            && func.val_ty(a) == func.val_ty(b)
-                        {
-                            std::mem::swap(&mut a, &mut b);
-                            inst.op = match inst.op {
-                                Op::Add(..) => Op::Add(a, b),
-                                Op::Mul(..) => Op::Mul(a, b),
-                                Op::And(..) => Op::And(a, b),
-                                Op::Or(..) => Op::Or(a, b),
-                                Op::Xor(..) => Op::Xor(a, b),
-                                Op::SAddTrap(..) => Op::SAddTrap(a, b),
-                                Op::UAddTrap(..) => Op::UAddTrap(a, b),
-                                Op::SMulTrap(..) => Op::SMulTrap(a, b),
-                                _ => Op::UMulTrap(a, b),
-                            };
-                        }
-                        let (ak, bk) = (
+                        let (mut ak, mut bk) = (
                             scratch.val_kind[a.0 as usize],
                             scratch.val_kind[b.0 as usize],
                         );
-                        let (av, bv) = (
-                            scratch.val_data[a.0 as usize],
-                            scratch.val_data[b.0 as usize],
-                        );
-                        if ak == VK_INT && bk == VK_INT {
-                            if let Some(r) = fold_const_int_bin(inst.op, ty, av, bv) {
-                                inst.op = Op::ConstInt(r as i64);
+                        if (ak | bk) == 0 {
+                            if a == b {
+                                match inst.op {
+                                    Op::Sub(..)
+                                    | Op::SSubTrap(..)
+                                    | Op::USubTrap(..)
+                                    | Op::Xor(..) => {
+                                        inst.op = Op::ConstInt(0);
+                                    }
+                                    Op::And(..) | Op::Or(..) => replaced_with = a,
+                                    _ => {}
+                                }
                             }
-                        } else if bk == VK_INT {
-                            let m = ty_mask(ty);
-                            match inst.op {
-                                Op::Add(..) | Op::SAddTrap(..) | Op::UAddTrap(..) if bv == 0 => {
-                                    replaced_with = a;
+                        } else {
+                            if ak == VK_INT
+                                && bk != VK_INT
+                                && matches!(
+                                    inst.op,
+                                    Op::Add(..)
+                                        | Op::Mul(..)
+                                        | Op::And(..)
+                                        | Op::Or(..)
+                                        | Op::Xor(..)
+                                        | Op::SAddTrap(..)
+                                        | Op::UAddTrap(..)
+                                        | Op::SMulTrap(..)
+                                        | Op::UMulTrap(..)
+                                )
+                                && func.val_ty(a) == func.val_ty(b)
+                            {
+                                std::mem::swap(&mut a, &mut b);
+                                std::mem::swap(&mut ak, &mut bk);
+                                inst.op = match inst.op {
+                                    Op::Add(..) => Op::Add(a, b),
+                                    Op::Mul(..) => Op::Mul(a, b),
+                                    Op::And(..) => Op::And(a, b),
+                                    Op::Or(..) => Op::Or(a, b),
+                                    Op::Xor(..) => Op::Xor(a, b),
+                                    Op::SAddTrap(..) => Op::SAddTrap(a, b),
+                                    Op::UAddTrap(..) => Op::UAddTrap(a, b),
+                                    Op::SMulTrap(..) => Op::SMulTrap(a, b),
+                                    _ => Op::UMulTrap(a, b),
+                                };
+                            }
+                            let (av, bv) = (
+                                scratch.val_data[a.0 as usize],
+                                scratch.val_data[b.0 as usize],
+                            );
+                            if ak == VK_INT && bk == VK_INT {
+                                if let Some(r) = fold_const_int_bin(inst.op, ty, av, bv) {
+                                    inst.op = Op::ConstInt(r as i64);
                                 }
-                                Op::Sub(..)
-                                | Op::SSubTrap(..)
-                                | Op::USubTrap(..)
-                                | Op::Or(..)
-                                | Op::Xor(..)
-                                | Op::Shl(..)
-                                | Op::LShr(..)
-                                | Op::AShr(..)
-                                    if (bv & m) == 0 =>
-                                {
-                                    replaced_with = a;
-                                }
-                                Op::Mul(..)
-                                | Op::SMulTrap(..)
-                                | Op::UMulTrap(..)
-                                | Op::SDiv(..)
-                                | Op::UDiv(..)
-                                    if bv == 1 =>
-                                {
-                                    replaced_with = a;
-                                }
-                                Op::Mul(..) | Op::SMulTrap(..) | Op::UMulTrap(..) if bv == 0 => {
-                                    inst.op = Op::ConstInt(0);
-                                }
-                                Op::And(..) if (bv & m) == 0 => inst.op = Op::ConstInt(0),
-                                Op::SRem(..) | Op::URem(..) if bv == 1 => {
-                                    inst.op = Op::ConstInt(0);
-                                }
-                                Op::Add(..) => {
-                                    if let Some(ai) = get_def_inst(
-                                        a,
-                                        &func.val_def,
-                                        &func.insts,
-                                        &scratch.hoist_insts,
-                                    ) {
-                                        match ai.op {
-                                            Op::Add(x, y)
-                                                if func.val_ty(x) == ty
-                                                    && scratch.val_kind[y.0 as usize] == VK_INT
-                                                    && (scratch.val_data[y.0 as usize] as i64)
-                                                        .wrapping_add(bv as i64)
-                                                        == 0 =>
-                                            {
-                                                replaced_with = x;
+                            } else if bk == VK_INT {
+                                let m = ty_mask(ty);
+                                match inst.op {
+                                    Op::Add(..) | Op::SAddTrap(..) | Op::UAddTrap(..) if bv == 0 => {
+                                        replaced_with = a;
+                                    }
+                                    Op::Sub(..)
+                                    | Op::SSubTrap(..)
+                                    | Op::USubTrap(..)
+                                    | Op::Or(..)
+                                    | Op::Xor(..)
+                                    | Op::Shl(..)
+                                    | Op::LShr(..)
+                                    | Op::AShr(..)
+                                        if (bv & m) == 0 =>
+                                    {
+                                        replaced_with = a;
+                                    }
+                                    Op::Mul(..)
+                                    | Op::SMulTrap(..)
+                                    | Op::UMulTrap(..)
+                                    | Op::SDiv(..)
+                                    | Op::UDiv(..)
+                                        if bv == 1 =>
+                                    {
+                                        replaced_with = a;
+                                    }
+                                    Op::Mul(..) | Op::SMulTrap(..) | Op::UMulTrap(..) if bv == 0 => {
+                                        inst.op = Op::ConstInt(0);
+                                    }
+                                    Op::And(..) if (bv & m) == 0 => inst.op = Op::ConstInt(0),
+                                    Op::SRem(..) | Op::URem(..) if bv == 1 => {
+                                        inst.op = Op::ConstInt(0);
+                                    }
+                                    Op::Add(..) => {
+                                        if let Some(ai) = get_def_inst(
+                                            a,
+                                            &func.val_def,
+                                            &func.insts,
+                                            &scratch.hoist_insts,
+                                        ) {
+                                            match ai.op {
+                                                Op::Add(x, y)
+                                                    if func.val_ty(x) == ty
+                                                        && scratch.val_kind[y.0 as usize] == VK_INT
+                                                        && (scratch.val_data[y.0 as usize] as i64)
+                                                            .wrapping_add(bv as i64)
+                                                            == 0 =>
+                                                {
+                                                    replaced_with = x;
+                                                }
+                                                Op::Sub(x, y)
+                                                    if func.val_ty(x) == ty
+                                                        && scratch.val_kind[y.0 as usize] == VK_INT
+                                                        && (scratch.val_data[y.0 as usize] as i64)
+                                                            == bv as i64 =>
+                                                {
+                                                    replaced_with = x;
+                                                }
+                                                _ => {}
                                             }
-                                            Op::Sub(x, y)
-                                                if func.val_ty(x) == ty
-                                                    && scratch.val_kind[y.0 as usize] == VK_INT
-                                                    && (scratch.val_data[y.0 as usize] as i64)
-                                                        == bv as i64 =>
-                                            {
-                                                replaced_with = x;
+                                        }
+                                    }
+                                    _ => {}
+                                }
+                            } else if ak == VK_INT {
+                                match inst.op {
+                                    Op::Add(..) | Op::SAddTrap(..) | Op::UAddTrap(..)
+                                        if av == 0 && ty != IrType::Ptr =>
+                                    {
+                                        replaced_with = b;
+                                    }
+                                    Op::Mul(..) | Op::SMulTrap(..) | Op::UMulTrap(..) if av == 0 => {
+                                        inst.op = Op::ConstInt(0);
+                                    }
+                                    Op::Mul(..) | Op::SMulTrap(..) | Op::UMulTrap(..) if av == 1 => {
+                                        replaced_with = b;
+                                    }
+                                    _ => {}
+                                }
+                            } else if a == b {
+                                match inst.op {
+                                    Op::Sub(..)
+                                    | Op::SSubTrap(..)
+                                    | Op::USubTrap(..)
+                                    | Op::Xor(..) => {
+                                        inst.op = Op::ConstInt(0);
+                                    }
+                                    Op::And(..) | Op::Or(..) => replaced_with = a,
+                                    _ => {}
+                                }
+                            }
+
+                            // Inline range tags & sparse `ValFact` transfer for surviving binops.
+                            if replaced_with == ValueId::NONE && !matches!(inst.op, Op::ConstInt(_)) {
+                                if ty == IrType::Ptr {
+                                    if track_align && matches!(inst.op, Op::Add(..)) {
+                                        transfer_align_binop(inst.op, d, ty, a, b, func, scratch);
+                                    }
+                                } else if ty.is_int() {
+                                    let m = ty_mask(ty);
+                                    if ak == VK_FACT || bk == VK_FACT {
+                                        if !matches!(
+                                            inst.op,
+                                            Op::Xor(..)
+                                                | Op::SDiv(..)
+                                                | Op::UDiv(..)
+                                                | Op::SRem(..)
+                                                | Op::AShr(..)
+                                        ) {
+                                            transfer_binop_fact(
+                                                &mut inst, ii, has_meta, func, scratch,
+                                            );
+                                        }
+                                    } else if ak >= VK_AND_MASK || bk >= VK_AND_MASK {
+                                        if matches!(
+                                            inst.op,
+                                            Op::SAddTrap(..)
+                                                | Op::UAddTrap(..)
+                                                | Op::SSubTrap(..)
+                                                | Op::USubTrap(..)
+                                                | Op::SMulTrap(..)
+                                                | Op::UMulTrap(..)
+                                        ) && ((ak != VK_NONE && bk != VK_NONE)
+                                            || matches!(inst.op, Op::UMulTrap(..)))
+                                        {
+                                            transfer_binop_fact(
+                                                &mut inst, ii, has_meta, func, scratch,
+                                            );
+                                        } else if bk == VK_INT {
+                                            match inst.op {
+                                                Op::And(..) => {
+                                                    let kz = val_known_zeros(a, func, scratch)
+                                                        | !(bv & m);
+                                                    scratch.val_kind[d] = VK_AND_MASK;
+                                                    scratch.val_data[d] = (!kz) & m;
+                                                }
+                                                Op::LShr(..) if bv < ty_bits(ty) => {
+                                                    scratch.val_kind[d] = VK_URANGE;
+                                                    scratch.val_data[d] =
+                                                        val_u_hi_inline(a, ty, scratch)
+                                                            >> (bv as u32);
+                                                }
+                                                Op::URem(..) if bv > 0 => {
+                                                    scratch.val_kind[d] = VK_URANGE;
+                                                    scratch.val_data[d] =
+                                                        val_u_hi_inline(a, ty, scratch)
+                                                            .min(bv - 1);
+                                                }
+                                                Op::Shl(..) | Op::Mul(..) | Op::Add(..)
+                                                    if track_align =>
+                                                {
+                                                    transfer_align_binop(
+                                                        inst.op, d, ty, a, b, func, scratch,
+                                                    );
+                                                }
+                                                _ => {}
+                                            }
+                                        } else if track_align
+                                            && matches!(inst.op, Op::Mul(..) | Op::Add(..))
+                                        {
+                                            transfer_align_binop(
+                                                inst.op, d, ty, a, b, func, scratch,
+                                            );
+                                        }
+                                    } else if bk == VK_INT {
+                                        // Zero-allocation fast path for unconstrained LHS + constant RHS.
+                                        match inst.op {
+                                            Op::And(..) => {
+                                                scratch.val_kind[d] = VK_AND_MASK;
+                                                scratch.val_data[d] = bv & m;
+                                            }
+                                            Op::LShr(..) if bv < ty_bits(ty) => {
+                                                scratch.val_kind[d] = VK_URANGE;
+                                                scratch.val_data[d] = m >> (bv as u32);
+                                            }
+                                            Op::URem(..) if bv > 0 => {
+                                                scratch.val_kind[d] = VK_URANGE;
+                                                scratch.val_data[d] = (bv - 1).min(m);
+                                            }
+                                            Op::Shl(..) | Op::Mul(..) if track_align => {
+                                                transfer_align_binop(
+                                                    inst.op, d, ty, a, b, func, scratch,
+                                                );
+                                            }
+                                            Op::USubTrap(..) if bv <= u32::MAX as u64 => {
+                                                let mut fd = ValFact::for_type(ty);
+                                                set_provenance(&mut fd, a, bv as u32, false);
+                                                set_def_fact(d, ty, &fd, scratch);
                                             }
                                             _ => {}
                                         }
-                                    }
-                                }
-                                Op::And(..) => {
-                                    scratch.val_kind[d] = VK_AND_MASK;
-                                    scratch.val_data[d] = bv;
-                                }
-                                Op::LShr(..) if bv < ty_bits(ty) => {
-                                    scratch.val_kind[d] = VK_URANGE;
-                                    scratch.val_data[d] = m >> (bv as u32);
-                                }
-                                Op::URem(..) if bv > 0 => {
-                                    scratch.val_kind[d] = VK_URANGE;
-                                    scratch.val_data[d] = bv - 1;
-                                }
-                                _ => {}
-                            }
-                        } else if ak == VK_INT {
-                            match inst.op {
-                                Op::Add(..) | Op::SAddTrap(..) | Op::UAddTrap(..)
-                                    if av == 0 && ty != IrType::Ptr =>
-                                {
-                                    replaced_with = b;
-                                }
-                                Op::Mul(..) | Op::SMulTrap(..) | Op::UMulTrap(..) if av == 0 => {
-                                    inst.op = Op::ConstInt(0);
-                                }
-                                Op::Mul(..) | Op::SMulTrap(..) | Op::UMulTrap(..) if av == 1 => {
-                                    replaced_with = b;
-                                }
-                                _ => {}
-                            }
-                        } else if a == b {
-                            match inst.op {
-                                Op::Sub(..) | Op::SSubTrap(..) | Op::USubTrap(..) | Op::Xor(..) => {
-                                    inst.op = Op::ConstInt(0);
-                                }
-                                Op::And(..) | Op::Or(..) => replaced_with = a,
-                                _ => {}
-                            }
-                        }
-
-                        // Range / guard untrapping for surviving trapping arithmetic.
-                        if replaced_with == ValueId::NONE {
-                            let untrapped = match inst.op {
-                                Op::SAddTrap(..) => {
-                                    if ((bk == VK_INT
-                                        && bv == 1
-                                        && guard_proves_lt_any(&scratch.guards, a, true))
-                                        || (ak == VK_INT
-                                            && av == 1
-                                            && guard_proves_lt_any(&scratch.guards, b, true)))
-                                        || signed_ty_bounds(ty)
-                                            .zip(val_signed_range(a, ty, &scratch.val_kind, &scratch.val_data))
-                                            .zip(val_signed_range(b, ty, &scratch.val_kind, &scratch.val_data))
-                                            .is_some_and(|(((lo, hi), (a0, a1)), (b0, b1))| {
-                                                a0 + b0 >= lo && a1 + b1 <= hi
-                                            })
+                                    } else if ak == VK_INT
+                                        && matches!(inst.op, Op::USubTrap(..))
+                                        && (av & m) == m
                                     {
-                                        Some(Op::Add(a, b))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                Op::UAddTrap(..) => {
-                                    let guard_ok = (bk == VK_INT
-                                        && bv == 1
-                                        && guard_proves_lt_any(&scratch.guards, a, false))
-                                        || (ak == VK_INT
-                                            && av == 1
-                                            && guard_proves_lt_any(&scratch.guards, b, false))
-                                        || active_loop_iv.is_some_and(|(_, iv_info)| {
-                                            let bs = &iv_info.safe_add_bases[..iv_info.safe_add_len as usize];
-                                            (a == iv_info.iv
-                                                && bs.iter().any(|&x| scratch.repl[x.0 as usize] == b))
-                                                || (b == iv_info.iv
-                                                    && bs.iter().any(|&x| scratch.repl[x.0 as usize] == a))
-                                        });
-                                    if guard_ok {
-                                        Some(Op::Add(a, b))
-                                    } else if let Some((_, amax)) =
-                                        val_unsigned_range(a, ty, &scratch.val_kind, &scratch.val_data)
-                                        && let Some((_, bmax)) =
-                                            val_unsigned_range(b, ty, &scratch.val_kind, &scratch.val_data)
-                                        && amax + bmax <= ty_mask(ty) as u128
-                                    {
-                                        scratch.val_kind[d] = VK_URANGE;
-                                        scratch.val_data[d] = (amax + bmax) as u64;
-                                        Some(Op::Add(a, b))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                Op::SSubTrap(..) => {
-                                    if signed_ty_bounds(ty)
-                                        .zip(val_signed_range(a, ty, &scratch.val_kind, &scratch.val_data))
-                                        .zip(val_signed_range(b, ty, &scratch.val_kind, &scratch.val_data))
-                                        .is_some_and(|(((lo, hi), (a0, a1)), (b0, b1))| {
-                                            a0 - b1 >= lo && a1 - b0 <= hi
-                                        })
-                                    {
-                                        Some(Op::Sub(a, b))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                Op::USubTrap(..) => {
-                                    if (!scratch.guards.is_empty()
-                                        && guard_proves_ult(&scratch.guards, b, a, true))
-                                        || val_unsigned_range(a, ty, &scratch.val_kind, &scratch.val_data)
-                                            .zip(val_unsigned_range(b, ty, &scratch.val_kind, &scratch.val_data))
-                                            .is_some_and(|((a0, _), (_, b1))| a0 >= b1)
-                                    {
-                                        Some(Op::Sub(a, b))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                Op::SMulTrap(..) => {
-                                    if let Some((lo, hi)) = signed_ty_bounds(ty)
-                                        && let Some((a0, a1)) =
-                                            val_signed_range(a, ty, &scratch.val_kind, &scratch.val_data)
-                                        && let Some((b0, b1)) =
-                                            val_signed_range(b, ty, &scratch.val_kind, &scratch.val_data)
-                                    {
-                                        let (p0, p1, p2, p3) = (a0 * b0, a0 * b1, a1 * b0, a1 * b1);
-                                        if p0.min(p1).min(p2).min(p3) >= lo
-                                            && p0.max(p1).max(p2).max(p3) <= hi
+                                        inst.op = Op::Sub(a, b);
+                                        if has_meta
+                                            && func.inst_meta[ii].1 == OriginTag::OverflowTrap
                                         {
-                                            Some(Op::Mul(a, b))
-                                        } else {
-                                            None
+                                            func.inst_meta[ii].1 = OriginTag::UserWork;
                                         }
-                                    } else {
-                                        None
                                     }
-                                }
-                                Op::UMulTrap(..) => {
-                                    if let Some((_, amax)) =
-                                        val_unsigned_range(a, ty, &scratch.val_kind, &scratch.val_data)
-                                        && let Some((_, bmax)) =
-                                            val_unsigned_range(b, ty, &scratch.val_kind, &scratch.val_data)
-                                        && let Some(pmax) = amax.checked_mul(bmax)
-                                        && pmax <= ty_mask(ty) as u128
-                                    {
-                                        scratch.val_kind[d] = VK_URANGE;
-                                        scratch.val_data[d] = pmax as u64;
-                                        Some(Op::Mul(a, b))
-                                    } else {
-                                        None
-                                    }
-                                }
-                                _ => None,
-                            };
-                            if let Some(new_op) = untrapped {
-                                inst.op = new_op;
-                                if has_meta && func.inst_meta[ii].1 == OriginTag::OverflowTrap {
-                                    func.inst_meta[ii].1 = OriginTag::UserWork;
                                 }
                             }
                         }
@@ -2106,7 +3325,8 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     }
                     Op::SExt(a) => {
                         let st = func.val_ty(a);
-                        if scratch.val_kind[a.0 as usize] == VK_INT {
+                        let ak = scratch.val_kind[a.0 as usize];
+                        if ak == VK_INT {
                             let x = scratch.val_data[a.0 as usize] as i64;
                             let r = match st {
                                 IrType::I8 => (x as i8) as i64,
@@ -2115,12 +3335,37 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                 _ => x,
                             };
                             inst.op = Op::ConstInt(r);
-                        } else if let Some((s0, s1)) =
-                            val_signed_range(a, st, &scratch.val_kind, &scratch.val_data)
-                            && s0 >= 0
-                        {
-                            scratch.val_kind[d] = VK_URANGE;
-                            scratch.val_data[d] = s1 as u64;
+                        } else if ak == VK_FACT {
+                            let fa = scratch.fact_pool[scratch.val_data[a.0 as usize] as usize];
+                            let mut fd = ValFact::for_type(ty);
+                            fd.s_lo = fa.s_lo;
+                            fd.s_hi = fa.s_hi;
+                            if fa.s_lo >= 0 {
+                                fd.u_lo = fa.s_lo as u64;
+                                fd.u_hi = fa.s_hi as u64;
+                                fd.known_zeros = fa.known_zeros | !ty_mask(st);
+                                fd.bound_len = fa.bound_len;
+                                fd.bound_len2 = fa.bound_len2;
+                                fd.slack = fa.slack;
+                                fd.slack2 = fa.slack2;
+                                fd.flags = fa.flags;
+                                fd.flags2 = fa.flags2;
+                            }
+                            fact_sync_nonneg(&mut fd, ty);
+                            set_def_fact(d, ty, &fd, scratch);
+                        } else if ak >= VK_AND_MASK {
+                            let uhi = val_u_hi_inline(a, st, scratch);
+                            if uhi <= signed_ty_max_u(st) {
+                                scratch.val_kind[d] = VK_URANGE;
+                                scratch.val_data[d] = uhi;
+                            } else {
+                                scratch.val_kind[d] = match st {
+                                    IrType::I8 => VK_SEXT_I8,
+                                    IrType::I16 => VK_SEXT_I16,
+                                    IrType::I32 => VK_SEXT_I32,
+                                    _ => VK_NONE,
+                                };
+                            }
                         } else {
                             scratch.val_kind[d] = match st {
                                 IrType::I8 => VK_SEXT_I8,
@@ -2132,14 +3377,27 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     }
                     Op::ZExt(a) => {
                         let st = func.val_ty(a);
-                        if scratch.val_kind[a.0 as usize] == VK_INT {
+                        let ak = scratch.val_kind[a.0 as usize];
+                        if ak == VK_INT {
                             let v = scratch.val_data[a.0 as usize] & ty_mask(st);
                             inst.op = Op::ConstInt(v as i64);
-                        } else if let Some((_, u1)) =
-                            val_unsigned_range(a, st, &scratch.val_kind, &scratch.val_data)
-                        {
-                            scratch.val_kind[d] = VK_URANGE;
-                            scratch.val_data[d] = u1 as u64;
+                        } else if ak == VK_FACT {
+                            let fa = scratch.fact_pool[scratch.val_data[a.0 as usize] as usize];
+                            let mut fd = ValFact::for_type(ty);
+                            fd.u_lo = fa.u_lo & ty_mask(st);
+                            fd.u_hi = fa.u_hi.min(ty_mask(st));
+                            fd.known_zeros = fa.known_zeros | !ty_mask(st);
+                            fd.bound_len = fa.bound_len;
+                            fd.bound_len2 = fa.bound_len2;
+                            fd.slack = fa.slack;
+                            fd.slack2 = fa.slack2;
+                            fd.flags = fa.flags;
+                            fd.flags2 = fa.flags2;
+                            fact_sync_nonneg(&mut fd, ty);
+                            set_def_fact(d, ty, &fd, scratch);
+                        } else if matches!(ak, VK_AND_MASK | VK_URANGE) {
+                            scratch.val_kind[d] = ak;
+                            scratch.val_data[d] = scratch.val_data[a.0 as usize] & ty_mask(st);
                         } else {
                             scratch.val_kind[d] = match st {
                                 IrType::I8 => VK_ZEXT_I8,
@@ -2150,20 +3408,45 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         }
                     }
                     Op::Trunc(a) => {
-                        if scratch.val_kind[a.0 as usize] == VK_INT {
+                        let ak = scratch.val_kind[a.0 as usize];
+                        if ak == VK_INT {
                             let v = scratch.val_data[a.0 as usize] & ty_mask(ty);
                             inst.op = Op::ConstInt(v as i64);
+                        } else if ak == VK_FACT {
+                            let m = ty_mask(ty);
+                            let fa = scratch.fact_pool[scratch.val_data[a.0 as usize] as usize];
+                            let mut fd = ValFact::for_type(ty);
+                            fd.known_zeros = fa.known_zeros | !m;
+                            if fa.u_hi <= m {
+                                fd.u_lo = fa.u_lo;
+                                fd.u_hi = fa.u_hi;
+                                fd.bound_len = fa.bound_len;
+                                fd.bound_len2 = fa.bound_len2;
+                                fd.slack = fa.slack;
+                                fd.slack2 = fa.slack2;
+                                fd.flags = fa.flags & !(PROV_LT_ANY_U | PROV_LT_ANY_S);
+                                fd.flags2 = fa.flags2;
+                                if fd.u_hi < m {
+                                    fd.flags |= PROV_LT_ANY_U;
+                                }
+                            }
+                            fact_sync_nonneg(&mut fd, ty);
+                            set_def_fact(d, ty, &fd, scratch);
                         }
                     }
                     Op::ICmp(cond, a, b) => {
-                        let mut res = if a == b {
+                        let (ak, bk) = (
+                            scratch.val_kind[a.0 as usize],
+                            scratch.val_kind[b.0 as usize],
+                        );
+                        let res = if a == b {
                             Some(matches!(
                                 cond,
                                 ICmpCond::Eq | ICmpCond::Sle | ICmpCond::Sge | ICmpCond::Ule | ICmpCond::Uge
                             ))
-                        } else if scratch.val_kind[a.0 as usize] == VK_INT
-                            && scratch.val_kind[b.0 as usize] == VK_INT
-                        {
+                        } else if (ak | bk) == 0 {
+                            None
+                        } else if ak == VK_INT && bk == VK_INT {
                             let (av, bv) = (
                                 scratch.val_data[a.0 as usize],
                                 scratch.val_data[b.0 as usize],
@@ -2186,43 +3469,33 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                 ICmpCond::Ugt => ux > uy,
                                 ICmpCond::Uge => ux >= uy,
                             })
-                        } else if scratch.val_kind[b.0 as usize] == VK_INT
-                            && let Some((_, amax)) = val_unsigned_range(
-                                a,
-                                func.val_ty(a),
-                                &scratch.val_kind,
-                                &scratch.val_data,
-                            )
-                        {
-                            let bv = (scratch.val_data[b.0 as usize] & ty_mask(func.val_ty(a))) as u128;
-                            match cond {
-                                ICmpCond::Uge if amax < bv => Some(false),
-                                ICmpCond::Ult if amax < bv => Some(true),
-                                ICmpCond::Ugt if amax <= bv => Some(false),
-                                ICmpCond::Ule if amax <= bv => Some(true),
-                                _ => None,
+                        } else if ak == VK_FACT || bk == VK_FACT {
+                            fold_icmp_fact(cond, a, b, func, scratch)
+                        } else if bk == VK_INT {
+                            let bv = scratch.val_data[b.0 as usize] & ty_mask(func.val_ty(a));
+                            if ak >= VK_AND_MASK {
+                                let amax = val_u_hi_inline(a, func.val_ty(a), scratch);
+                                match cond {
+                                    ICmpCond::Ult if amax < bv => Some(true),
+                                    ICmpCond::Ult if bv == 0 => Some(false),
+                                    ICmpCond::Uge if amax < bv => Some(false),
+                                    ICmpCond::Uge if bv == 0 => Some(true),
+                                    ICmpCond::Ule if amax <= bv => Some(true),
+                                    ICmpCond::Ugt if amax <= bv => Some(false),
+                                    _ => None,
+                                }
+                            } else if bv == 0 {
+                                match cond {
+                                    ICmpCond::Ult => Some(false),
+                                    ICmpCond::Uge => Some(true),
+                                    _ => None,
+                                }
+                            } else {
+                                None
                             }
                         } else {
                             None
                         };
-                        if res.is_none() && !scratch.guards.is_empty() {
-                            res = match cond {
-                                ICmpCond::Ult if guard_proves_ult(&scratch.guards, a, b, false) => Some(true),
-                                ICmpCond::Uge if guard_proves_ult(&scratch.guards, a, b, false) => Some(false),
-                                ICmpCond::Ule if guard_proves_ult(&scratch.guards, a, b, true) => Some(true),
-                                ICmpCond::Ugt if guard_proves_ult(&scratch.guards, a, b, true) => Some(false),
-                                _ => scratch.guards.iter().find_map(|&g| {
-                                    if g.lhs == a && g.rhs == b {
-                                        if g.cond == cond { Some(true) } else if g.cond == cond.invert() { Some(false) } else { None }
-                                    } else if g.lhs == b && g.rhs == a {
-                                        let sc = g.cond.swap();
-                                        if sc == cond { Some(true) } else if sc == cond.invert() { Some(false) } else { None }
-                                    } else {
-                                        None
-                                    }
-                                }),
-                            };
-                        }
                         if let Some(r) = res {
                             inst.op = Op::ConstInt(r as i64);
                         }
@@ -2339,46 +3612,32 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                             replaced_with = sa;
                         } else if scratch.val_kind[cond.0 as usize] == VK_INT {
                             replaced_with = if scratch.val_data[cond.0 as usize] != 0 { sa } else { sb };
-                        } else if ty.is_int()
-                            && let Some(cinst) = get_def_inst(cond, &func.val_def, &func.insts, &scratch.hoist_insts)
-                            && let Op::ICmp(cc, lhs, rhs) = cinst.op
-                        {
-                            let u_min = (matches!(cc, ICmpCond::Ult | ICmpCond::Ule) && sa == lhs && sb == rhs)
-                                || (matches!(cc, ICmpCond::Ugt | ICmpCond::Uge) && sa == rhs && sb == lhs);
-                            let c_opt = if scratch.val_kind[rhs.0 as usize] == VK_INT {
-                                Some((lhs, scratch.val_data[rhs.0 as usize]))
-                            } else if scratch.val_kind[lhs.0 as usize] == VK_INT {
-                                Some((rhs, scratch.val_data[lhs.0 as usize]))
-                            } else {
-                                None
-                            };
-                            if let Some((other, cu)) = c_opt {
-                                let cs = cu as i64;
-                                if u_min {
-                                    scratch.val_kind[d] = VK_URANGE;
-                                    scratch.val_data[d] = cu;
-                                } else if cs >= 0 {
-                                    let is_smax = (matches!(cc, ICmpCond::Sgt | ICmpCond::Sge) && sa == lhs && sb == rhs)
-                                        || (matches!(cc, ICmpCond::Slt | ICmpCond::Sle) && sa == rhs && sb == lhs);
-                                    let is_smin = (matches!(cc, ICmpCond::Slt | ICmpCond::Sle) && sa == lhs && sb == rhs)
-                                        || (matches!(cc, ICmpCond::Sgt | ICmpCond::Sge) && sa == rhs && sb == lhs);
-                                    if is_smax {
-                                        if let Some((_, tmax)) = signed_ty_bounds(ty) {
-                                            scratch.val_kind[d] = VK_SRANGE_POS;
-                                            scratch.val_data[d] = tmax as u64;
-                                        }
-                                    } else if is_smin
-                                        && let Some((omin, _)) = val_signed_range(other, ty, &scratch.val_kind, &scratch.val_data)
-                                    {
-                                        if omin >= 0 {
-                                            scratch.val_kind[d] = VK_SRANGE_POS;
-                                            scratch.val_data[d] = cu;
-                                        } else if omin >= -(cs as i128) {
-                                            scratch.val_kind[d] = VK_SRANGE_SYM;
-                                            scratch.val_data[d] = cu;
-                                        }
-                                    }
+                        } else if ty.is_int() {
+                            let (sak, sbk) = (
+                                scratch.val_kind[sa.0 as usize],
+                                scratch.val_kind[sb.0 as usize],
+                            );
+                            let mut mm_kind = 0u8; // 1=u_min, 2=s_min, 3=s_max
+                            if let Some(cinst) =
+                                get_def_inst(cond, &func.val_def, &func.insts, &scratch.hoist_insts)
+                                && let Op::ICmp(cc, lhs, rhs) = cinst.op
+                            {
+                                if (matches!(cc, ICmpCond::Ult | ICmpCond::Ule) && sa == lhs && sb == rhs)
+                                    || (matches!(cc, ICmpCond::Ugt | ICmpCond::Uge) && sa == rhs && sb == lhs)
+                                {
+                                    mm_kind = 1;
+                                } else if (matches!(cc, ICmpCond::Slt | ICmpCond::Sle) && sa == lhs && sb == rhs)
+                                    || (matches!(cc, ICmpCond::Sgt | ICmpCond::Sge) && sa == rhs && sb == lhs)
+                                {
+                                    mm_kind = 2;
+                                } else if (matches!(cc, ICmpCond::Sgt | ICmpCond::Sge) && sa == lhs && sb == rhs)
+                                    || (matches!(cc, ICmpCond::Slt | ICmpCond::Sle) && sa == rhs && sb == lhs)
+                                {
+                                    mm_kind = 3;
                                 }
+                            }
+                            if mm_kind != 0 || (vk_has_range(sak) && vk_has_range(sbk)) {
+                                transfer_select_fact(d, ty, sa, sb, mm_kind, scratch);
                             }
                         }
                     }
@@ -2646,7 +3905,13 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                 }
                 mem_live = saved_live;
                 mem_slot_mask = saved_smask;
-                scratch.guards.truncate(saved_gl as usize);
+                mem_meta_mask = saved_mmask;
+                while scratch.fact_undo.len() > saved_fu as usize {
+                    let (v, prev_k, prev_d) = scratch.fact_undo.pop().unwrap();
+                    scratch.val_kind[v.0 as usize] = prev_k;
+                    scratch.val_data[v.0 as usize] = prev_d;
+                }
+                scratch.fact_pool.truncate(saved_fp as usize);
                 scratch.cond_guards.truncate(saved_cl as usize);
                 while scratch.repl_undo.len() > saved_ru as usize {
                     let (v, prev) = scratch.repl_undo.pop().unwrap();
