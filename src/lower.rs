@@ -5789,9 +5789,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             .unwrap_or(Self::simd_int_lane(step));
         let vty = self.simd_vty(ety, step);
         let cv = match self.typed.expr_consts.get(&eid.0).copied() {
+            Some(ConstVal::Int(n)) if ety.is_float() => Some(ConstVal::Float(n as f64)),
             Some(c) => Some(c),
             None => match self.ast.expr(eid).kind {
+                ExprKind::Int(n) if ety.is_float() => Some(ConstVal::Float(n as f64)),
                 ExprKind::Int(n) => Some(ConstVal::Int(n as i64)),
+                ExprKind::IntWide(idx) if ety.is_float() => {
+                    Some(ConstVal::Float(self.ast.wide_ints[idx as usize] as f64))
+                }
                 ExprKind::IntWide(idx) => Some(ConstVal::Int(self.ast.wide_ints[idx as usize] as i64)),
                 ExprKind::Float(f) => Some(ConstVal::Float(f)),
                 ExprKind::Bool(b) => Some(ConstVal::Bool(b)),

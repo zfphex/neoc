@@ -59,6 +59,23 @@ impl TypeId {
     pub const ASM_U16X16: Self = Self(32);
     pub const ASM_U64X4: Self = Self(33);
     pub const ASM_F64X4: Self = Self(34);
+    /// Top bit marks a Pass 1.5 numeric inference variable indexed into `SemaScratch::infer_vars`.
+    pub const INFER_BIT: u32 = 1 << 31;
+
+    #[inline]
+    pub const fn infer(idx: u32) -> Self {
+        Self(idx | Self::INFER_BIT)
+    }
+
+    #[inline]
+    pub const fn is_infer(self) -> bool {
+        (self.0 as i32) < 0
+    }
+
+    #[inline]
+    pub const fn infer_idx(self) -> usize {
+        (self.0 & !Self::INFER_BIT) as usize
+    }
 
     #[inline]
     pub const fn is_signed_int(self) -> bool {
@@ -10571,6 +10588,103 @@ impl ScopeStack {
     }
 }
 
+// ---------------------------------------------------------------------------
+// Pass 1.5 O(1) Numeric Inference Variables (`TypeId::INFER_BIT`)
+// ---------------------------------------------------------------------------
+
+const NM_I8: u16 = 1 << 0;
+const NM_I16: u16 = 1 << 1;
+const NM_I32: u16 = 1 << 2;
+const NM_I64: u16 = 1 << 3;
+const NM_U8: u16 = 1 << 4;
+const NM_U16: u16 = 1 << 5;
+const NM_U32: u16 = 1 << 6;
+const NM_U64: u16 = 1 << 7;
+const NM_F32: u16 = 1 << 8;
+const NM_F64: u16 = 1 << 9;
+
+const NM_SIGNED: u16 = NM_I8 | NM_I16 | NM_I32 | NM_I64;
+const NM_UNSIGNED: u16 = NM_U8 | NM_U16 | NM_U32 | NM_U64;
+const NM_INT: u16 = NM_SIGNED | NM_UNSIGNED;
+const NM_FLOAT: u16 = NM_F32 | NM_F64;
+const NM_ALL: u16 = NM_INT | NM_FLOAT;
+
+const NF_TOUCHED: u16 = 1 << 10;
+const NF_FLOAT_DEF: u16 = 1 << 11;
+const NF_WIDE_DEF: u16 = 1 << 12;
+
+const NUM_SUPERTYPES: [u16; 10] = [
+    NM_I8 | NM_I16 | NM_I32 | NM_I64, // I8
+    NM_I16 | NM_I32 | NM_I64,         // I16
+    NM_I32 | NM_I64,                  // I32
+    NM_I64,                           // I64
+    NM_U8 | NM_U16 | NM_U32 | NM_U64, // U8
+    NM_U16 | NM_U32 | NM_U64,         // U16
+    NM_U32 | NM_U64,                  // U32
+    NM_U64,                           // U64
+    NM_F32 | NM_F64,                  // F32
+    NM_F64,                           // F64
+];
+
+const NUM_SUBTYPES: [u16; 10] = [
+    NM_I8,                            // I8
+    NM_I8 | NM_I16,                   // I16
+    NM_I8 | NM_I16 | NM_I32,          // I32
+    NM_I8 | NM_I16 | NM_I32 | NM_I64, // I64
+    NM_U8,                            // U8
+    NM_U8 | NM_U16,                   // U16
+    NM_U8 | NM_U16 | NM_U32,          // U32
+    NM_U8 | NM_U16 | NM_U32 | NM_U64, // U64
+    NM_F32,                           // F32
+    NM_F32 | NM_F64,                  // F64
+];
+
+#[inline]
+const fn num_bit(ty: TypeId) -> u16 {
+    let d = ty.0.wrapping_sub(TypeId::I8.0);
+    if d < 10 { 1u16 << d } else { 0 }
+}
+
+#[inline]
+const fn lowest_num_ty(mask: u16) -> TypeId {
+    TypeId(TypeId::I8.0 + (mask & NM_ALL).trailing_zeros())
+}
+
+#[inline]
+const fn infer_pick_final(mask: u16, hint: u8) -> TypeId {
+    let bits = mask & NM_ALL;
+    if hint != 0 {
+        let hty = TypeId(hint as u32);
+        if (num_bit(hty) & bits) != 0 {
+            return hty;
+        }
+    }
+    if (mask & NF_TOUCHED) != 0 {
+        return lowest_num_ty(bits);
+    }
+    if (mask & NF_FLOAT_DEF) != 0 && (bits & NM_F64) != 0 {
+        return TypeId::F64;
+    }
+    if (mask & NF_WIDE_DEF) != 0 && (bits & NM_I64) != 0 {
+        return TypeId::I64;
+    }
+    if (bits & NM_I32) != 0 {
+        return TypeId::I32;
+    }
+    lowest_num_ty(bits)
+}
+
+#[derive(Clone, Copy, Debug)]
+struct InferVar {
+    /// Concrete `TypeId` when `(link as i32) >= 0`, or union-find parent index with `INFER_BIT` set.
+    link: u32,
+    /// Allowed numeric type bits (`NM_*`) in `0..10` plus `NF_*` flags in `10..13`.
+    mask: u16,
+    /// Preferred concrete `TypeId` (`I8..=F64`) from the constraining site, or `0` if none.
+    hint: u8,
+    _pad: u8,
+}
+
 /// Reusable scratch buffers for Pass 1.5 body type/borrow/move checking.
 #[derive(Debug, Default)]
 pub struct SemaScratch {
@@ -10585,6 +10699,10 @@ pub struct SemaScratch {
     accesses: Vec<(LocalId, FieldPath, u64, u64)>,
     loop_move_marks: Vec<(usize, u32)>,
     rowid_origins: FxHashMap<LocalId, LocalId>,
+    infer_vars: Vec<InferVar>,
+    infer_exprs: Vec<u32>,
+    infer_calls: Vec<u32>,
+    simd_infer_tys: Vec<TypeId>,
 }
 
 impl SemaScratch {
@@ -10604,6 +10722,10 @@ impl SemaScratch {
         self.accesses.clear();
         self.loop_move_marks.clear();
         self.rowid_origins.clear();
+        self.infer_vars.clear();
+        self.infer_exprs.clear();
+        self.infer_calls.clear();
+        self.simd_infer_tys.clear();
     }
 }
 
@@ -10766,6 +10888,10 @@ pub fn check_body_with_scratch<I: SymInterner>(
         fields_of_stack: Vec::new(),
         loop_move_marks: &mut scratch.loop_move_marks,
         rowid_origins: &mut scratch.rowid_origins,
+        infer_vars: &mut scratch.infer_vars,
+        infer_exprs: &mut scratch.infer_exprs,
+        infer_calls: &mut scratch.infer_calls,
+        simd_infer_tys: &mut scratch.simd_infer_tys,
         diags,
     };
 
@@ -10806,6 +10932,9 @@ pub fn check_body_with_scratch<I: SymInterner>(
             }
         }
     }
+    if !checker.infer_vars.is_empty() {
+        checker.finalize_infer_types();
+    }
     if matches!(sig.kind, crate::ast::FnKind::Asm(_)) && !checker.diags.has_errors() {
         crate::asm_verify::verify_asm_body(
             index,
@@ -10828,6 +10957,7 @@ struct ActiveSimdLoop {
     valid: bool,
     cols: Vec<(ExprId, u16, bool, TypeId)>,
     slices: Vec<SimdSliceAccess>,
+    infer_tys_start: usize,
 }
 
 struct BodyChecker<'a, I: SymInterner> {
@@ -10866,10 +10996,412 @@ struct BodyChecker<'a, I: SymInterner> {
     loop_move_marks: &'a mut Vec<(usize, u32)>,
     /// Tracks which table local a `RowId[T]` (or `Option[RowId[T]]`) originated from (`data.table.rowid`).
     rowid_origins: &'a mut FxHashMap<LocalId, LocalId>,
+    /// Flat union-find table for deferred numeric inference variables (`TypeId::INFER_BIT`).
+    infer_vars: &'a mut Vec<InferVar>,
+    /// Sparse list of `ExprId`s whose `out.expr_types` entry holds an `InferVar`.
+    infer_exprs: &'a mut Vec<u32>,
+    /// Sparse list of `ExprId`s whose `out.call_targets` entry holds an `InferVar`.
+    infer_calls: &'a mut Vec<u32>,
+    /// Reusable scratch stack of deferred `InferVar`s encountered inside active `simd loop`s.
+    simd_infer_tys: &'a mut Vec<TypeId>,
     diags: &'a mut DiagBag,
 }
 
 impl<'a, I: SymInterner> BodyChecker<'a, I> {
+    #[cold]
+    #[inline(never)]
+    fn new_infer_int(&mut self, wide: bool) -> TypeId {
+        let idx = self.infer_vars.len() as u32;
+        let mask = NM_ALL | if wide { NF_WIDE_DEF } else { 0 };
+        self.infer_vars.push(InferVar {
+            link: idx | TypeId::INFER_BIT,
+            mask,
+            hint: 0,
+            _pad: 0,
+        });
+        TypeId::infer(idx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn new_infer_float(&mut self) -> TypeId {
+        let idx = self.infer_vars.len() as u32;
+        self.infer_vars.push(InferVar {
+            link: idx | TypeId::INFER_BIT,
+            mask: NM_FLOAT | NF_FLOAT_DEF,
+            hint: 0,
+            _pad: 0,
+        });
+        TypeId::infer(idx)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_infer_expr(&mut self, eid: u32) {
+        self.infer_exprs.push(eid);
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn record_infer_call(&mut self, eid: u32) {
+        self.infer_calls.push(eid);
+    }
+
+    #[inline]
+    fn infer_find(&mut self, mut idx: usize) -> (usize, Option<TypeId>) {
+        loop {
+            let link = self.infer_vars[idx].link;
+            if (link as i32) >= 0 {
+                return (idx, Some(TypeId(link)));
+            }
+            let parent = (link & !TypeId::INFER_BIT) as usize;
+            if parent == idx {
+                return (idx, None);
+            }
+            let gp = self.infer_vars[parent].link;
+            self.infer_vars[idx].link = gp;
+            if (gp as i32) >= 0 {
+                return (parent, Some(TypeId(gp)));
+            }
+            idx = parent;
+        }
+    }
+
+    #[inline]
+    fn infer_find_ro(&self, mut idx: usize) -> (usize, Option<TypeId>) {
+        loop {
+            let link = self.infer_vars[idx].link;
+            if (link as i32) >= 0 {
+                return (idx, Some(TypeId(link)));
+            }
+            let parent = (link & !TypeId::INFER_BIT) as usize;
+            if parent == idx {
+                return (idx, None);
+            }
+            idx = parent;
+        }
+    }
+
+    #[inline]
+    fn infer_resolve_now(&self, ty: TypeId) -> TypeId {
+        if !ty.is_infer() {
+            return ty;
+        }
+        match self.infer_find_ro(ty.infer_idx()) {
+            (_, Some(c)) => c,
+            (r, None) => TypeId::infer(r as u32),
+        }
+    }
+
+    #[inline]
+    fn infer_effective_ty(&self, ty: TypeId) -> TypeId {
+        if !ty.is_infer() {
+            return ty;
+        }
+        self.infer_effective_ty_cold(ty)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn infer_effective_ty_cold(&self, ty: TypeId) -> TypeId {
+        match self.infer_find_ro(ty.infer_idx()) {
+            (_, Some(c)) => c,
+            (r, None) => {
+                let iv = self.infer_vars[r];
+                infer_pick_final(iv.mask, iv.hint)
+            }
+        }
+    }
+
+    #[inline]
+    fn infer_materialize(&mut self, ty: TypeId) -> TypeId {
+        if !ty.is_infer() {
+            return ty;
+        }
+        self.infer_materialize_cold(ty)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn infer_materialize_cold(&mut self, ty: TypeId) -> TypeId {
+        match self.infer_find(ty.infer_idx()) {
+            (_, Some(c)) => c,
+            (r, None) => {
+                let iv = self.infer_vars[r];
+                let c = infer_pick_final(iv.mask, iv.hint);
+                self.infer_vars[r].link = c.0;
+                c
+            }
+        }
+    }
+
+    #[inline]
+    fn infer_mask(&self, ty: TypeId) -> u16 {
+        if !ty.is_infer() {
+            return num_bit(ty);
+        }
+        match self.infer_find_ro(ty.infer_idx()) {
+            (_, Some(c)) => num_bit(c),
+            (r, None) => self.infer_vars[r].mask & NM_ALL,
+        }
+    }
+
+    #[inline]
+    fn is_int_ty(&self, ty: TypeId) -> bool {
+        if !ty.is_infer() {
+            return ty.is_int();
+        }
+        (self.infer_mask(ty) & NM_INT) != 0
+    }
+
+    #[inline]
+    fn is_numeric_ty(&self, ty: TypeId) -> bool {
+        if !ty.is_infer() {
+            return ty.is_numeric();
+        }
+        (self.infer_mask(ty) & NM_ALL) != 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn constrain_infer_mask(
+        &mut self,
+        ty: TypeId,
+        allow: u16,
+        touched: bool,
+        hint_ty: u8,
+    ) -> Option<TypeId> {
+        if !ty.is_infer() {
+            return ((num_bit(ty) & allow) != 0).then_some(ty);
+        }
+        let (r, resolved) = self.infer_find(ty.infer_idx());
+        if let Some(c) = resolved {
+            return ((num_bit(c) & allow) != 0).then_some(c);
+        }
+        let iv = self.infer_vars[r];
+        let bits = (iv.mask & NM_ALL) & allow;
+        if bits == 0 {
+            return None;
+        }
+        if bits.count_ones() == 1 {
+            let c = lowest_num_ty(bits);
+            self.infer_vars[r].link = c.0;
+            Some(c)
+        } else {
+            let mut flags = iv.mask & !NM_ALL;
+            if touched {
+                flags |= NF_TOUCHED;
+            }
+            if (allow & NM_INT) == 0 && (allow & NM_FLOAT) != 0 {
+                flags |= NF_FLOAT_DEF;
+            }
+            self.infer_vars[r].mask = bits | flags;
+            if hint_ty != 0 {
+                let keep = iv.hint != 0 && (num_bit(TypeId(iv.hint as u32)) & bits) != 0;
+                if !keep {
+                    self.infer_vars[r].hint = hint_ty;
+                }
+            }
+            Some(TypeId::infer(r as u32))
+        }
+    }
+
+    #[inline]
+    fn constrain_int(&mut self, ty: TypeId) -> bool {
+        if !ty.is_infer() {
+            return ty.is_int();
+        }
+        self.constrain_infer_mask(ty, NM_INT, false, 0).is_some()
+    }
+
+    #[inline]
+    fn constrain_float(&mut self, ty: TypeId) -> bool {
+        if !ty.is_infer() {
+            return ty.is_float();
+        }
+        self.constrain_infer_mask(ty, NM_FLOAT, false, 0).is_some()
+    }
+
+    fn unify_infer_pair(&mut self, a: TypeId, b: TypeId) -> Option<TypeId> {
+        let ra = a.infer_idx();
+        let rb = b.infer_idx();
+        if ra == rb {
+            return Some(a);
+        }
+        let iva = self.infer_vars[ra];
+        let ivb = self.infer_vars[rb];
+        let bits = (iva.mask & NM_ALL) & (ivb.mask & NM_ALL);
+        if bits == 0 {
+            return None;
+        }
+        let flags = (iva.mask | ivb.mask) & !NM_ALL;
+        self.infer_vars[rb].link = (ra as u32) | TypeId::INFER_BIT;
+        if bits.count_ones() == 1 {
+            let c = lowest_num_ty(bits);
+            self.infer_vars[ra].link = c.0;
+            Some(c)
+        } else {
+            self.infer_vars[ra].mask = bits | flags;
+            let hint = if iva.hint != 0 && (num_bit(TypeId(iva.hint as u32)) & bits) != 0 {
+                iva.hint
+            } else if ivb.hint != 0 && (num_bit(TypeId(ivb.hint as u32)) & bits) != 0 {
+                ivb.hint
+            } else {
+                0
+            };
+            self.infer_vars[ra].hint = hint;
+            Some(a)
+        }
+    }
+
+    #[inline]
+    fn unify_numeric(&mut self, a: TypeId, b: TypeId) -> Option<TypeId> {
+        if ((a.0 | b.0) as i32) >= 0 {
+            return common_numeric(a, b);
+        }
+        self.unify_numeric_cold(a, b)
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unify_numeric_cold(&mut self, a: TypeId, b: TypeId) -> Option<TypeId> {
+        let a = self.infer_resolve_now(a);
+        let b = self.infer_resolve_now(b);
+        if ((a.0 | b.0) as i32) >= 0 {
+            return common_numeric(a, b);
+        }
+        if a.is_infer() && b.is_infer() {
+            return self.unify_infer_pair(a, b);
+        }
+        let (inf, conc) = if a.is_infer() { (a, b) } else { (b, a) };
+        let d = conc.0.wrapping_sub(TypeId::I8.0) as usize;
+        if d >= 10 {
+            return None;
+        }
+        if let Some(res) = self.constrain_infer_mask(inf, NUM_SUPERTYPES[d], true, conc.0 as u8) {
+            return Some(res);
+        }
+        if self.constrain_infer_mask(inf, NUM_SUBTYPES[d], true, conc.0 as u8).is_some() {
+            return Some(conc);
+        }
+        None
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn unify_assignable(&mut self, src: TypeId, dst: TypeId) -> bool {
+        let s = self.infer_resolve_now(src);
+        let d = self.infer_resolve_now(dst);
+        if ((s.0 | d.0) as i32) >= 0 {
+            return self.types_compatible_concrete(s, d);
+        }
+        if s == TypeId::ERROR || d == TypeId::ERROR || s == TypeId::NEVER {
+            return true;
+        }
+        if s.is_infer() && d.is_infer() {
+            return self.unify_infer_pair(s, d).is_some();
+        }
+        if s.is_infer() {
+            let idx = d.0.wrapping_sub(TypeId::I8.0) as usize;
+            if idx >= 10 {
+                return false;
+            }
+            return self.constrain_infer_mask(s, NUM_SUBTYPES[idx], true, d.0 as u8).is_some();
+        }
+        // `d` is infer, `s` is concrete: `s` must widen into `d`.
+        let idx = s.0.wrapping_sub(TypeId::I8.0) as usize;
+        if idx >= 10 {
+            return false;
+        }
+        self.constrain_infer_mask(d, NUM_SUPERTYPES[idx], true, s.0 as u8).is_some()
+    }
+
+    fn can_assign_ro(&self, src: TypeId, dst: TypeId) -> bool {
+        let s = self.infer_resolve_now(src);
+        let d = self.infer_resolve_now(dst);
+        if ((s.0 | d.0) as i32) >= 0 {
+            return self.types_compatible_concrete(s, d);
+        }
+        if s == TypeId::ERROR || d == TypeId::ERROR || s == TypeId::NEVER {
+            return true;
+        }
+        if s.is_infer() && d.is_infer() {
+            return (self.infer_mask(s) & self.infer_mask(d)) != 0;
+        }
+        if s.is_infer() {
+            let idx = d.0.wrapping_sub(TypeId::I8.0) as usize;
+            return idx < 10 && (self.infer_mask(s) & NUM_SUBTYPES[idx]) != 0;
+        }
+        let idx = s.0.wrapping_sub(TypeId::I8.0) as usize;
+        idx < 10 && (self.infer_mask(d) & NUM_SUPERTYPES[idx]) != 0
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn finalize_infer_types(&mut self) {
+        let n = self.infer_vars.len();
+        for i in 0..n {
+            let (root, resolved) = self.infer_find(i);
+            let concrete = match resolved {
+                Some(c) => c,
+                None => {
+                    let iv = self.infer_vars[root];
+                    let c = infer_pick_final(iv.mask, iv.hint);
+                    self.infer_vars[root].link = c.0;
+                    c
+                }
+            };
+            self.infer_vars[i].link = concrete.0;
+        }
+        let vars = &*self.infer_vars;
+        for loc in &mut self.out.locals {
+            if loc.ty.is_infer() {
+                loc.ty = TypeId(vars[loc.ty.infer_idx()].link);
+            }
+        }
+        for &eid in &*self.infer_exprs {
+            let ty = &mut self.out.expr_types[eid as usize];
+            if ty.is_infer() {
+                *ty = TypeId(vars[ty.infer_idx()].link);
+            }
+        }
+        for &eid in &*self.infer_calls {
+            match &mut self.out.call_targets[eid as usize] {
+                ResolvedCall::Select(t)
+                | ResolvedCall::PolyMath { ty: t, .. }
+                | ResolvedCall::BitIntrinsic { arg_ty: t, .. }
+                | ResolvedCall::Clone { arg_ty: t, .. }
+                | ResolvedCall::MemSwap { elem_ty: t, .. } => {
+                    if t.is_infer() {
+                        *t = TypeId(vars[t.infer_idx()].link);
+                    }
+                }
+                _ => {}
+            }
+        }
+        for fp in &mut self.out.fields_of_plans {
+            for it in &mut fp.iterations {
+                for ov in &mut it.expr_overrides {
+                    if ov.ty.is_infer() {
+                        ov.ty = TypeId(vars[ov.ty.infer_idx()].link);
+                    }
+                    match &mut ov.call {
+                        ResolvedCall::Select(t)
+                        | ResolvedCall::PolyMath { ty: t, .. }
+                        | ResolvedCall::BitIntrinsic { arg_ty: t, .. }
+                        | ResolvedCall::Clone { arg_ty: t, .. }
+                        | ResolvedCall::MemSwap { elem_ty: t, .. } => {
+                            if t.is_infer() {
+                                *t = TypeId(vars[t.infer_idx()].link);
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+    }
+
     #[inline]
     fn lookup_local(&self, sym: SymId) -> Option<LocalId> {
         self.scopes.lookup(sym)
@@ -11125,7 +11657,18 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
-    fn types_compatible(&self, src: TypeId, dst: TypeId) -> bool {
+    #[inline]
+    fn types_compatible(&mut self, src: TypeId, dst: TypeId) -> bool {
+        if src == dst {
+            return true;
+        }
+        if ((src.0 | dst.0) as i32) < 0 {
+            return self.unify_assignable(src, dst);
+        }
+        self.types_compatible_concrete(src, dst)
+    }
+
+    fn types_compatible_concrete(&self, src: TypeId, dst: TypeId) -> bool {
         if src == dst || src == TypeId::ERROR || dst == TypeId::ERROR || src == TypeId::NEVER {
             return true;
         }
@@ -11187,7 +11730,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.types_exact_eq(*a, *b)
                     || (is_option_null_niche_in(self.index, &self.out.extra_types, *a)
                         && is_option_null_niche_in(self.index, &self.out.extra_types, *b)
-                        && self.types_compatible(*a, *b))
+                        && self.types_compatible_concrete(*a, *b))
             }
             (TypeKind::Result(o1, e1), TypeKind::Result(o2, e2)) => {
                 self.types_exact_eq(*o1, *o2) && self.types_exact_eq(*e1, *e2)
@@ -11224,7 +11767,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 a.len() == b.len()
                     && a.iter()
                         .zip(b.iter())
-                        .all(|(&x, &y)| self.types_compatible(x, y))
+                        .all(|(&x, &y)| self.types_compatible_concrete(x, y))
             }
             (
                 TypeKind::GpuPtr { elem: a, is_rw: ra },
@@ -11716,10 +12259,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
 
     #[inline]
     fn tmeta(&self, tid: TypeId) -> &TypeMeta {
-        self.out.type_meta(self.index, tid)
+        let i = tid.0 as usize;
+        if i < self.index.types.len() {
+            &self.index.types[i]
+        } else if tid.is_infer() {
+            self.tmeta_infer_cold(tid)
+        } else {
+            &self.out.extra_types[i - self.index.types.len()]
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn tmeta_infer_cold(&self, tid: TypeId) -> &TypeMeta {
+        let eff = self.infer_effective_ty_cold(tid);
+        &self.index.types[eff.0 as usize]
     }
 
     fn fmt_ty(&self, tid: TypeId) -> String {
+        if tid.is_infer() {
+            let eff = self.infer_effective_ty(tid);
+            return self.index.format_type(Some(self.out), eff);
+        }
         self.index.format_type(Some(self.out), tid)
     }
 
@@ -11855,6 +12416,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             self.check_borrow_conflict(lid, field, false, span);
         }
         self.out.call_targets[eid.0 as usize] = ResolvedCall::Clone { arg, arg_ty };
+        if arg_ty.is_infer() {
+            self.record_infer_call(eid.0);
+        }
         arg_ty
     }
 
@@ -11873,6 +12437,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn intern_local_option(&mut self, inner: TypeId) -> TypeId {
+        let inner = self.infer_materialize(inner);
         if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Option(inner)) {
             return t;
         }
@@ -11889,6 +12454,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn intern_local_result(&mut self, ok: TypeId, err: TypeId) -> TypeId {
+        let ok = self.infer_materialize(ok);
+        let err = self.infer_materialize(err);
         if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Result(ok, err)) {
             return t;
         }
@@ -11924,6 +12491,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn intern_local_box(&mut self, elem: TypeId) -> TypeId {
+        let elem = self.infer_materialize(elem);
         self.intern_local_cached(CompositeKey::Box(elem), TypeKind::Box(elem), 8, 8, false)
     }
 
@@ -11936,6 +12504,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn intern_local_ptr_mut(&mut self, elem: TypeId, is_mut: bool) -> TypeId {
+        let elem = self.infer_materialize(elem);
         self.intern_local_cached(
             CompositeKey::Ptr(elem, is_mut),
             TypeKind::Ptr { elem, is_mut },
@@ -11946,6 +12515,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn intern_local_slice(&mut self, elem: TypeId, is_mut: bool) -> TypeId {
+        let elem = self.infer_materialize(elem);
         self.intern_local_cached(
             CompositeKey::Slice(elem, is_mut),
             TypeKind::Slice { elem, is_mut },
@@ -11956,6 +12526,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn intern_local_gpu_ptr(&mut self, elem: TypeId, is_rw: bool) -> TypeId {
+        let elem = self.infer_materialize(elem);
         if let Some(&t) = self
             .index
             .composite_cache
@@ -11967,6 +12538,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn intern_local_gpu_slice(&mut self, elem: TypeId, is_rw: bool) -> TypeId {
+        let elem = self.infer_materialize(elem);
         if let Some(&t) = self
             .index
             .composite_cache
@@ -12061,6 +12633,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn intern_local_vec(&mut self, elem: TypeId) -> TypeId {
+        let elem = self.infer_materialize(elem);
         if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Vec(elem)) {
             return t;
         }
@@ -12158,7 +12731,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if matches!(self.ast.expr(lit_e).kind, ExprKind::Int(0))
                         && let Some(lid) = self.out.expr_locals[var_e.0 as usize]
                         && lid.0 < 64
-                        && self.out.locals[lid.0 as usize].ty.is_int()
+                        && self.is_int_ty(self.out.locals[lid.0 as usize].ty)
                     {
                         1u64 << lid.0
                     } else {
@@ -12253,6 +12826,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn intern_local_array(&mut self, elem: TypeId, len: u32) -> TypeId {
+        let elem = self.infer_materialize(elem);
         if let Some(&t) = self.index.composite_cache.get(&CompositeKey::Array(elem, len)) {
             return t;
         }
@@ -12725,6 +13299,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             valid: valid_iter,
             cols: Vec::new(),
             slices: Vec::new(),
+            infer_tys_start: self.simd_infer_tys.len(),
         };
         if let TypeKind::Slice { elem, .. } = self.tmeta(iter_ty).kind {
             self.simd_plan_consider_ty(&mut plan, elem);
@@ -12736,8 +13311,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.active_simd.replace(plan)
     }
 
-    fn simd_plan_consider_ty(&self, plan: &mut ActiveSimdLoop, ty: TypeId) {
+    fn simd_plan_consider_ty(&mut self, plan: &mut ActiveSimdLoop, ty: TypeId) {
         if ty == TypeId::ERROR || ty == TypeId::VOID || ty == TypeId::NEVER {
+            return;
+        }
+        if ty.is_infer() {
+            self.simd_infer_tys.push(ty);
             return;
         }
         if matches!(
@@ -12769,7 +13348,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     fn finish_simd_plan(&mut self, sid: StmtId, prev: Option<ActiveSimdLoop>) {
         let plan = self.active_simd.take();
         self.active_simd = prev;
-        if let Some(p) = plan {
+        if let Some(mut p) = plan {
+            if self.simd_infer_tys.len() > p.infer_tys_start {
+                for i in p.infer_tys_start..self.simd_infer_tys.len() {
+                    let it = self.simd_infer_tys[i];
+                    let ct = self.infer_materialize(it);
+                    self.simd_plan_consider_ty(&mut p, ct);
+                }
+                self.simd_infer_tys.truncate(p.infer_tys_start);
+            }
             let step = if p.saw_any { p.min_lanes } else { 4 };
             let float_ok = p.float_lanes.is_none_or(|fl| fl == step);
             if p.valid && float_ok {
@@ -13084,7 +13671,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     ResolvedCall::Reinterpret => {
                         let cargs = &self.ast.call_args[args.as_usize()];
                         let ok_ty = |t: TypeId| {
-                            t.is_numeric()
+                            self.is_numeric_ty(t)
                                 || matches!(
                                     self.simd_shape(t),
                                     Some((TypeId::I16 | TypeId::U16, 2) | (TypeId::I8 | TypeId::U8, 4))
@@ -13722,6 +14309,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             });
                             self.move_states.push(MoveState::Live);
                             self.out.expr_types[target.0 as usize] = val_ty;
+                            if val_ty.is_infer() {
+                                self.record_infer_expr(target.0);
+                            }
                             self.out.expr_locals[target.0 as usize] = Some(lid);
                             self.out.stmt_locals[sid.0 as usize] = Some(lid);
                             self.scopes.push((sym, lid));
@@ -13732,7 +14322,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let target_span = target_expr.span;
                 let lhs_ty = self.check_lvalue(*target, *op == AssignOp::Assign, span);
                 let rhs_borrow_mark = self.borrows.len();
-                let rhs_ty = self.check_expr(*value, Some(lhs_ty));
+                let rhs_exp = if lhs_ty.is_infer() { None } else { Some(lhs_ty) };
+                let rhs_ty = self.check_expr(*value, rhs_exp);
                 let mut suppress_type_err = false;
                 if *op == AssignOp::Assign
                     && let ExprKind::Ident(_) = target_expr.kind
@@ -13786,22 +14377,51 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.nonzero_mask &= !(1u64 << lid.0);
                     }
                 }
-                let has_op_compound = if *op != AssignOp::Assign {
+                let op_compound_rhs = if *op != AssignOp::Assign {
                     if let (TypeKind::Struct(sm), Some(aop)) =
                         (&self.tmeta(lhs_ty).kind, assignop_to_attrop(*op))
                     {
-                        sm.ops.iter().any(|b| {
-                            !b.is_unary
-                                && b.op == aop
-                                && self.types_compatible(rhs_ty, b.rhs_ty)
-                                && b.ret_ty == lhs_ty
-                        })
+                        sm.ops
+                            .iter()
+                            .find(|b| {
+                                !b.is_unary
+                                    && b.op == aop
+                                    && self.can_assign_ro(rhs_ty, b.rhs_ty)
+                                    && b.ret_ty == lhs_ty
+                            })
+                            .map(|b| b.rhs_ty)
                     } else {
-                        false
+                        None
                     }
+                } else {
+                    None
+                };
+                let has_op_compound = if let Some(b_rhs) = op_compound_rhs {
+                    self.types_compatible(rhs_ty, b_rhs);
+                    true
                 } else {
                     false
                 };
+                if lhs_ty.is_infer()
+                    && matches!(
+                        op,
+                        AssignOp::WrappingAddAssign
+                            | AssignOp::WrappingSubAssign
+                            | AssignOp::WrappingMulAssign
+                            | AssignOp::SaturatingAddAssign
+                            | AssignOp::SaturatingSubAssign
+                            | AssignOp::SaturatingMulAssign
+                            | AssignOp::RemAssign
+                            | AssignOp::ShlAssign
+                            | AssignOp::ShrAssign
+                            | AssignOp::BitAndAssign
+                            | AssignOp::BitOrAssign
+                            | AssignOp::BitXorAssign
+                    )
+                    && self.is_int_ty(lhs_ty)
+                {
+                    self.constrain_int(lhs_ty);
+                }
                 let rhs_compat = self.types_compatible(rhs_ty, lhs_ty);
                 if !suppress_type_err && !has_op_compound && !rhs_compat {
                     let lhs_s = self.fmt_ty(lhs_ty);
@@ -13827,7 +14447,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         | AssignOp::SubAssign
                         | AssignOp::MulAssign
                         | AssignOp::DivAssign => {
-                            if !base.is_numeric() && !is_num_simd {
+                            if !self.is_numeric_ty(base) && !is_num_simd {
                                 let lhs_s = self.fmt_ty(lhs_ty);
                                 self.diags.emit(
                                     Diagnostic::error(
@@ -13847,7 +14467,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         | AssignOp::SaturatingAddAssign
                         | AssignOp::SaturatingSubAssign
                         | AssignOp::SaturatingMulAssign => {
-                            if !base.is_int() && !is_int_simd {
+                            if !self.is_int_ty(base) && !is_int_simd {
                                 let lhs_s = self.fmt_ty(lhs_ty);
                                 self.diags.emit(
                                     Diagnostic::error(
@@ -13862,7 +14482,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         }
                         AssignOp::RemAssign | AssignOp::ShlAssign | AssignOp::ShrAssign => {
-                            if !base.is_int() && !is_int_simd {
+                            if !self.is_int_ty(base) && !is_int_simd {
                                 let lhs_s = self.fmt_ty(lhs_ty);
                                 let op_name = match op {
                                     AssignOp::RemAssign => "`%=`",
@@ -13885,7 +14505,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         AssignOp::BitAndAssign
                         | AssignOp::BitOrAssign
                         | AssignOp::BitXorAssign => {
-                            let is_bitwise_target = base.is_int()
+                            let is_bitwise_target = self.is_int_ty(base)
                                 || is_int_simd
                                 || matches!(
                                     self.tmeta(lhs_ty).kind,
@@ -15164,6 +15784,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if let Some(lid) = self.lookup_local(sym) {
                     let info = self.out.locals[lid.0 as usize];
                     self.out.expr_types[target.0 as usize] = info.ty;
+                    if info.ty.is_infer() {
+                        self.record_infer_expr(target.0);
+                    }
                     self.out.expr_locals[target.0 as usize] = Some(lid);
                     // Plain `ident = rhs` immutability diagnostic is emitted in `StmtKind::Assign`
                     // once `rhs_ty` is known so accidental shadowing gets a tailored message and
@@ -15456,7 +16079,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     /// Argument and typed-binding compatibility: extends `types_compatible` with zero-copy
     /// `Vec[T]` -> `[T]` / `mut [T]` slice coercion (kept lexically borrow-checked so
     /// temporaries and local returns cannot produce dangling slices).
-    fn call_arg_compatible(&self, src: TypeId, dst: TypeId) -> bool {
+    fn call_arg_compatible(&mut self, src: TypeId, dst: TypeId) -> bool {
         if self.types_compatible(src, dst) {
             return true;
         }
@@ -15848,28 +16471,43 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let ty = match &expr.kind {
             ExprKind::Int(val) => match expected {
                 Some(t) if t.is_numeric() => t,
-                _ => {
-                    if *val <= i32::MAX as u64 {
-                        TypeId::I32
+                Some(t) if t.is_infer() => {
+                    let r = self.infer_resolve_now(t);
+                    if r.is_numeric() {
+                        r
                     } else {
-                        TypeId::I64
+                        self.new_infer_int(*val > i32::MAX as u64)
                     }
                 }
+                _ => self.new_infer_int(*val > i32::MAX as u64),
             },
             ExprKind::IntWide(idx) => match expected {
                 Some(t) if t.is_numeric() => t,
+                Some(t) if t.is_infer() => {
+                    let r = self.infer_resolve_now(t);
+                    if r.is_numeric() {
+                        r
+                    } else {
+                        let val = self.ast.wide_ints[*idx as usize];
+                        self.new_infer_int(val < i32::MIN as i128 || val > i32::MAX as i128)
+                    }
+                }
                 _ => {
                     let val = self.ast.wide_ints[*idx as usize];
-                    if val >= i32::MIN as i128 && val <= i32::MAX as i128 {
-                        TypeId::I32
-                    } else {
-                        TypeId::I64
-                    }
+                    self.new_infer_int(val < i32::MIN as i128 || val > i32::MAX as i128)
                 }
             },
             ExprKind::Float(_) => match expected {
-                Some(TypeId::F32) => TypeId::F32,
-                _ => TypeId::F64,
+                Some(t) if t == TypeId::F32 || t == TypeId::F64 => t,
+                Some(t) if t.is_infer() => {
+                    let r = self.infer_resolve_now(t);
+                    if r == TypeId::F32 || r == TypeId::F64 {
+                        r
+                    } else {
+                        self.new_infer_float()
+                    }
+                }
+                _ => self.new_infer_float(),
             },
             ExprKind::Bool(_) => TypeId::BOOL,
             ExprKind::Byte(_) => TypeId::U8,
@@ -15999,7 +16637,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                 }
                 match op {
-                    UnOp::Neg => it,
+                    UnOp::Neg => {
+                        if it.is_infer()
+                            && matches!(
+                                self.ast.expr(*inner).kind,
+                                ExprKind::Int(_) | ExprKind::IntWide(_)
+                            )
+                        {
+                            self.constrain_infer_mask(it, NM_SIGNED | NM_FLOAT, false, 0);
+                        }
+                        it
+                    }
                     UnOp::Not => {
                         if matches!(self.tmeta(it).kind, TypeKind::ColMask { .. }) {
                             it
@@ -16007,20 +16655,51 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             TypeId::BOOL
                         }
                     }
-                    UnOp::BitNot => it,
+                    UnOp::BitNot => {
+                        if it.is_infer() {
+                            self.constrain_int(it);
+                        }
+                        it
+                    }
                 }
             }
             ExprKind::Binary(BinOp::Range, l, r) => {
                 if matches!(self.ast.expr(*l).kind, ExprKind::Int(_) | ExprKind::IntWide(_)) {
-                    let rt = self.check_expr(*r, None);
+                    let r_hint = match self.ast.expr(*r).kind {
+                        ExprKind::Int(v) => Some(if v <= i32::MAX as u64 {
+                            TypeId::I32
+                        } else {
+                            TypeId::I64
+                        }),
+                        ExprKind::IntWide(idx) => {
+                            let v = self.ast.wide_ints[idx as usize];
+                            Some(if v >= i32::MIN as i128 && v <= i32::MAX as i128 {
+                                TypeId::I32
+                            } else {
+                                TypeId::I64
+                            })
+                        }
+                        _ => None,
+                    };
+                    let rt = self.check_expr(*r, r_hint);
                     if rt.is_int() {
                         self.check_expr(*l, Some(rt));
                         return rt;
                     }
+                    if rt.is_infer() && self.constrain_int(rt) {
+                        let lt = self.check_expr(*l, None);
+                        return self.unify_numeric(lt, rt).unwrap_or(rt);
+                    }
                 }
                 let lt = self.check_expr(*l, None);
-                self.check_expr(*r, Some(lt));
-                lt
+                let rt = self.check_expr(*r, if lt.is_infer() { None } else { Some(lt) });
+                if lt.is_infer() || rt.is_infer() {
+                    self.constrain_int(lt);
+                    self.constrain_int(rt);
+                    self.unify_numeric(lt, rt).unwrap_or(lt)
+                } else {
+                    lt
+                }
             }
             ExprKind::Binary(op, lhs, rhs) => {
                 self.check_binary(eid, *op, *lhs, *rhs, expected, span)
@@ -16230,7 +16909,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     false
                                 }
                             };
-                            if avail_ty != TypeId::ERROR && !avail_ty.is_int() {
+                            if avail_ty != TypeId::ERROR && !self.constrain_int(avail_ty) {
                                 let a_s = self.fmt_ty(avail_ty);
                                 self.diags.error(
                                     self.ast.call_args[astart + 1].span,
@@ -16356,7 +17035,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 "conc.ring.init",
                                 "`RingBuffer[T](cap: N)` expects exactly 1 capacity argument",
                             );
-                        } else if arg_tys[0] != TypeId::ERROR && !arg_tys[0].is_int() {
+                        } else if arg_tys[0] != TypeId::ERROR && !self.constrain_int(arg_tys[0]) {
                             let gs = self.fmt_ty(arg_tys[0]);
                             self.diags.error(
                                 self.ast.call_args[astart].span,
@@ -16378,7 +17057,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 "conc.triple.init",
                                 "`TripleBuffer[C]()` takes 0 arguments (or 1 optional initial capacity for `Table[T]`)",
                             );
-                        } else if alen == 1 && arg_tys[0] != TypeId::ERROR && !arg_tys[0].is_int() {
+                        } else if alen == 1 && arg_tys[0] != TypeId::ERROR && !self.constrain_int(arg_tys[0]) {
                             let gs = self.fmt_ty(arg_tys[0]);
                             self.diags.error(
                                 self.ast.call_args[astart].span,
@@ -16483,7 +17162,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     } else {
                         let data_ty = arg_tys[1];
                         let ok_data = data_ty == TypeId::ERROR
-                            || data_ty.is_int()
+                            || self.constrain_int(data_ty)
                             || match self.tmeta(data_ty).kind {
                                 TypeKind::Slice { elem: e, .. }
                                 | TypeKind::Array { elem: e, .. }
@@ -16536,7 +17215,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         ..
                     } => {
                         let it = self.check_expr(*idx, None);
-                        if !it.is_int() && it != TypeId::ERROR && !matches!(self.tmeta(it).kind, TypeKind::RowId(_)) {
+                        if !self.constrain_int(it) && it != TypeId::ERROR && !matches!(self.tmeta(it).kind, TypeKind::RowId(_)) {
                             let it_s = self.fmt_ty(it);
                             self.diags.error(
                                 span,
@@ -16624,7 +17303,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         );
                                     }
                                 }
-                            } else if !it.is_int() && it != TypeId::ERROR {
+                            } else if !self.constrain_int(it) && it != TypeId::ERROR {
                                 let it_s = self.fmt_ty(it);
                                 self.diags.error(
                                     span,
@@ -16658,7 +17337,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         };
                         if let Some(row_ty) = tbl_row_ty {
                             let it = self.check_expr(*idx, None);
-                            if it.is_int() {
+                            if self.is_int_ty(it) {
                                 // `data.table.access`: bare `t[i]` with integer index is disallowed!
                                 self.diags.error(
                                     span,
@@ -16762,7 +17441,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 _ => bty,
                             }
                         } else {
-                            self.check_expr(*idx, Some(TypeId::U64));
+                            let it = self.check_expr(*idx, Some(TypeId::U64));
+                            if it.is_infer() {
+                                self.constrain_int(it);
+                            }
                             if self.simd_loop_depth > 0
                                 && matches!(self.ast.expr(*idx).kind, ExprKind::Index(..))
                             {
@@ -16958,7 +17640,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         // Allowlist of valid casts:
                         let src_kind = &self.tmeta(src_ty).kind;
                         let dst_kind = &self.tmeta(dst_ty).kind;
-                        let numeric_cast = src_ty.is_numeric() && dst_ty.is_numeric();
+                        let numeric_cast = self.is_numeric_ty(src_ty) && dst_ty.is_numeric();
                         let bool_to_int = src_ty == TypeId::BOOL && dst_ty.is_int();
                         let flags_to_int = matches!(src_kind, TypeKind::Flags(_)) && dst_ty.is_int();
                         let src_is_ptr = matches!(
@@ -17016,7 +17698,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let ptr_cast = ptr_to_int
                             || (in_native_unsafe
                                 && ((src_is_ptr && dst_is_ptr)
-                                    || (dst_is_ptr && src_ty.is_int())));
+                                    || (dst_is_ptr && self.constrain_int(src_ty))));
                         let simd_cast = !(numeric_cast
                             || bool_to_int
                             || flags_to_int
@@ -17264,7 +17946,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     for &e in &self.ast.expr_ids[elems.as_usize()] {
                         let et = self.check_expr(e, None);
                         self.consume_expr(e);
-                        elem_tys.push(et);
+                        elem_tys.push(self.infer_materialize(et));
                     }
                     let mut offset = 0u32;
                     let mut max_align = 1u32;
@@ -17317,7 +17999,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     for i in 1..(n as usize) {
                         let eeid = self.ast.expr_ids[start + i];
-                        let ety = self.check_expr(eeid, Some(elem_ty));
+                        let exp_i = if elem_ty.is_infer() { None } else { Some(elem_ty) };
+                        let ety = self.check_expr(eeid, exp_i);
                         self.consume_expr(eeid);
                         if !self.types_compatible(ety, elem_ty) {
                             let exp_s = self.fmt_ty(elem_ty);
@@ -17367,6 +18050,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
         };
         self.out.expr_types[eid.0 as usize] = ty;
+        if ty.is_infer() {
+            self.record_infer_expr(eid.0);
+        }
         if self.active_simd.is_some() {
             self.record_simd_expr(eid, ty);
         }
@@ -17536,38 +18222,45 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
     }
 
-    fn find_struct_op(&self, lhs_ty: TypeId, op: BinOp, rhs_ty: TypeId) -> Option<(FnId, TypeId)> {
+    fn find_struct_op(&mut self, lhs_ty: TypeId, op: BinOp, rhs_ty: TypeId) -> Option<(FnId, TypeId)> {
         let aop = binop_to_attrop(op)?;
-        if let TypeKind::Struct(sm) = &self.tmeta(lhs_ty).kind {
-            if let Some(b) = sm
-                .ops
-                .iter()
-                .find(|b| !b.is_unary && b.op == aop && self.types_compatible(rhs_ty, b.rhs_ty))
-            {
-                return Some((b.fn_id, b.ret_ty));
+        let found = if let TypeKind::Struct(sm) = &self.tmeta(lhs_ty).kind {
+            if rhs_ty.is_infer() {
+                let mut matched: Option<(FnId, TypeId, TypeId)> = None;
+                let mut count = 0u32;
+                for b in &sm.ops {
+                    if !b.is_unary && b.op == aop && self.can_assign_ro(rhs_ty, b.rhs_ty) {
+                        matched = Some((b.fn_id, b.ret_ty, b.rhs_ty));
+                        count += 1;
+                    }
+                }
+                if count == 1 {
+                    matched
+                } else if count > 1 {
+                    let eff = self.infer_effective_ty(rhs_ty);
+                    sm.ops
+                        .iter()
+                        .find(|b| !b.is_unary && b.op == aop && self.types_compatible_concrete(eff, b.rhs_ty))
+                        .map(|b| (b.fn_id, b.ret_ty, b.rhs_ty))
+                } else {
+                    None
+                }
+            } else {
+                sm.ops
+                    .iter()
+                    .find(|b| !b.is_unary && b.op == aop && self.types_compatible_concrete(rhs_ty, b.rhs_ty))
+                    .map(|b| (b.fn_id, b.ret_ty, b.rhs_ty))
             }
+        } else {
+            None
+        };
+        if let Some((fid, rty, b_rhs)) = found {
+            if rhs_ty.is_infer() {
+                self.types_compatible(rhs_ty, b_rhs);
+            }
+            return Some((fid, rty));
         }
         None
-    }
-
-    fn is_untyped_float_lit(&self, eid: ExprId) -> bool {
-        match self.ast.expr(eid).kind {
-            ExprKind::Float(_) => true,
-            ExprKind::Unary(UnOp::Neg, inner) => {
-                matches!(self.ast.expr(inner).kind, ExprKind::Float(_))
-            }
-            _ => false,
-        }
-    }
-
-    fn is_untyped_int_lit(&self, eid: ExprId) -> bool {
-        match self.ast.expr(eid).kind {
-            ExprKind::Int(_) | ExprKind::IntWide(_) => true,
-            ExprKind::Unary(UnOp::Neg, inner) => {
-                matches!(self.ast.expr(inner).kind, ExprKind::Int(_) | ExprKind::IntWide(_))
-            }
-            _ => false,
-        }
     }
 
     fn check_binary(
@@ -17661,7 +18354,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     return self.intern_local_col_mask(owner_ty, is_view);
                 }
                 // Allow `(flags & mask) != 0` per `types.flags.typing`!
-                let rhs_exp = if matches!(self.tmeta(lt).kind, TypeKind::Flags(_) if matches!(op, BinOp::Eq | BinOp::Ne))
+                let rhs_exp = if lt.is_infer() {
+                    None
+                } else if matches!(self.tmeta(lt).kind, TypeKind::Flags(_) if matches!(op, BinOp::Eq | BinOp::Ne))
                 {
                     if let ExprKind::Int(0) = self.ast.expr(rhs).kind {
                         Some(match &self.tmeta(lt).kind {
@@ -17674,12 +18369,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 } else {
                     Some(lt)
                 };
-                let rt = self.check_expr(rhs, rhs_exp);
-                if lt == TypeId::F64 && rt == TypeId::F32 && self.is_untyped_float_lit(lhs) {
-                    lt = self.check_expr(lhs, Some(TypeId::F32));
-                } else if rt.is_float() && self.is_untyped_int_lit(lhs) {
-                    lt = self.check_expr(lhs, Some(rt));
-                }
+                let mut rt = self.check_expr(rhs, rhs_exp);
                 if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
                     self.out.used_fns.push(fid);
@@ -17688,22 +18378,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 // `@simd` lane-wise comparisons (`==`, `!=`, `<`, `<=`, `>`, `>=`) return `Mask[N]`,
                 // supporting both vector-vector and scalar broadcast (`chunk == '"'`, `v < 0.0`).
                 if let Some((lane, lanes)) = self.simd_shape(lt) {
-                    let mut rt_eff = rt;
-                    if rt_eff != lt
-                        && rt_eff != lane
-                        && matches!(
-                            self.ast.expr(rhs).kind,
-                            ExprKind::Int(_) | ExprKind::IntWide(_) | ExprKind::Float(_)
-                        )
-                    {
-                        rt_eff = self.check_expr(rhs, Some(lane));
+                    if rt.is_infer() && self.types_compatible(rt, lane) {
+                        rt = lane;
                     }
-                    if rt_eff == lt || rt_eff == lane {
+                    if rt == lt || rt == lane {
                         return self.intern_local_mask(lanes);
                     }
-                    if rt_eff != TypeId::ERROR {
+                    if rt != TypeId::ERROR {
                         let lt_s = self.fmt_ty(lt);
-                        let rt_s = self.fmt_ty(rt_eff);
+                        let rt_s = self.fmt_ty(rt);
                         self.diags.error(
                             span,
                             "types.struct.simd",
@@ -17713,20 +18396,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     return self.intern_local_mask(lanes);
                 }
                 if let Some((lane, lanes)) = self.simd_shape(rt) {
-                    let mut lt_eff = lt;
-                    if lt_eff != lane
-                        && matches!(
-                            self.ast.expr(lhs).kind,
-                            ExprKind::Int(_) | ExprKind::IntWide(_) | ExprKind::Float(_)
-                        )
-                    {
-                        lt_eff = self.check_expr(lhs, Some(lane));
+                    if lt.is_infer() && self.types_compatible(lt, lane) {
+                        lt = lane;
                     }
-                    if lt_eff == lane {
+                    if lt == lane {
                         return self.intern_local_mask(lanes);
                     }
-                    if lt_eff != TypeId::ERROR {
-                        let lt_s = self.fmt_ty(lt_eff);
+                    if lt != TypeId::ERROR {
+                        let lt_s = self.fmt_ty(lt);
                         let rt_s = self.fmt_ty(rt);
                         self.diags.error(
                             span,
@@ -17735,6 +18412,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                     return self.intern_local_mask(lanes);
+                }
+                if lt.is_infer() || rt.is_infer() {
+                    let _ = self.unify_numeric(lt, rt);
                 }
                 if lt != TypeId::ERROR
                     && rt != TypeId::ERROR
@@ -17800,12 +18480,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeId::BOOL
             }
             BinOp::BitAnd | BinOp::BitOr | BinOp::BitXor => {
-                let mut lt = self.check_expr(lhs, expected);
-                let rt = self.check_expr(rhs, Some(lt));
-                // A leading literal must not force a signed type on a typed bit mask.
-                if lt != rt && rt.is_int() && self.is_untyped_int_lit(lhs) {
-                    lt = self.check_expr(lhs, Some(rt));
-                }
+                let lt = self.check_expr(lhs, expected);
+                let rt = self.check_expr(rhs, if lt.is_infer() { None } else { Some(lt) });
                 if let Some((fid, rty)) = self.find_struct_op(lt, op, rt) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::DirectFn(fid);
                     self.out.used_fns.push(fid);
@@ -17891,8 +18567,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     return lt;
                 }
-                match common_numeric(lt, rt) {
-                    Some(t) if t.is_int() => t,
+                if lt.is_infer() {
+                    self.constrain_int(lt);
+                }
+                if rt.is_infer() {
+                    self.constrain_int(rt);
+                }
+                match self.unify_numeric(lt, rt) {
+                    Some(t) if self.is_int_ty(t) => t,
                     _ => {
                         if lt != TypeId::ERROR && rt != TypeId::ERROR {
                             let lt_s = self.fmt_ty(lt);
@@ -17928,46 +18610,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         | BinOp::SaturatingSub
                         | BinOp::SaturatingMul
                 );
-                let mut rt = self.check_expr(rhs, Some(lt));
-                // Contextual float/int literal typing (`lex.lit.float`, `lex.lit.int`):
-                // `1.0 / x_f32` -> `f32`, `1 + x_f64` -> `f64`.
-                if expected.is_none()
-                    && lt == TypeId::F64
-                    && rt == TypeId::F32
-                    && self.is_untyped_float_lit(lhs)
-                {
-                    lt = self.check_expr(lhs, Some(TypeId::F32));
-                } else if expected.is_none()
-                    && (rt.is_float() || (rt.is_int() && lt != rt))
-                    && self.is_untyped_int_lit(lhs)
-                {
-                    lt = self.check_expr(lhs, Some(rt));
-                }
-                // Re-type untyped literal on RHS for `@simd` scalar broadcast (`v * 2.0`, `v + 1.0`).
+                let mut rt = self.check_expr(rhs, if lt.is_infer() { None } else { Some(lt) });
+                // Constrain untyped operand on RHS for `@simd` scalar broadcast (`v * 2.0`, `v + dp`).
                 if let Some((lane, _)) = self.simd_shape(lt) {
-                    if is_broadcast_op || (is_int_only_simd_op && lane.is_int()) {
-                        if rt != lt
-                            && rt != lane
-                            && matches!(
-                                self.ast.expr(rhs).kind,
-                                ExprKind::Int(_) | ExprKind::IntWide(_) | ExprKind::Float(_)
-                            )
-                        {
-                            rt = self.check_expr(rhs, Some(lane));
-                        }
+                    if (is_broadcast_op || (is_int_only_simd_op && lane.is_int()))
+                        && rt.is_infer()
+                        && self.types_compatible(rt, lane)
+                    {
+                        rt = lane;
                     }
                 }
-                // Handle commutative `@simd` scalar-on-left (`0.5 * vec4`, `1.0 + vec4`).
+                // Handle commutative `@simd` scalar-on-left (`0.5 * vec4`, `dp + vec4`).
                 if let Some((lane, _)) = self.simd_shape(rt) {
-                    if is_broadcast_op || (is_int_only_simd_op && lane.is_int()) {
-                        if lt != lane
-                            && matches!(
-                                self.ast.expr(lhs).kind,
-                                ExprKind::Int(_) | ExprKind::IntWide(_) | ExprKind::Float(_)
-                            )
-                        {
-                            lt = self.check_expr(lhs, Some(lane));
-                        }
+                    if (is_broadcast_op || (is_int_only_simd_op && lane.is_int()))
+                        && lt.is_infer()
+                        && self.types_compatible(lt, lane)
+                    {
+                        lt = lane;
                     }
                 }
                 if lt == TypeId::ERROR || rt == TypeId::ERROR {
@@ -18041,7 +18700,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeId::ERROR
                     }
                 } else {
-                    let res = common_numeric(lt, rt);
                     let int_only = matches!(
                         op,
                         BinOp::Shl
@@ -18054,10 +18712,29 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             | BinOp::SaturatingSub
                             | BinOp::SaturatingMul
                     );
+                    let res = if ((lt.0 | rt.0) as i32) >= 0 {
+                        common_numeric(lt, rt)
+                    } else {
+                        if int_only {
+                            if lt.is_infer() {
+                                self.constrain_int(lt);
+                            }
+                            if rt.is_infer() {
+                                self.constrain_int(rt);
+                            }
+                        }
+                        self.unify_numeric_cold(lt, rt)
+                    };
                     match res {
-                        Some(t) if !int_only || t.is_int() => {
+                        Some(t) if !int_only || self.is_int_ty(t) => {
+                            let is_unsigned = if !t.is_infer() {
+                                t.is_unsigned_int()
+                            } else {
+                                let m = self.infer_mask(t);
+                                m != 0 && (m & !NM_UNSIGNED) == 0
+                            };
                             if matches!(op, BinOp::Div | BinOp::Rem)
-                                && t.is_unsigned_int()
+                                && is_unsigned
                                 && self.is_local_nonzero(rhs)
                             {
                                 self.out.mark_nonzero(rhs);
@@ -19047,6 +19724,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn check_as_bytes(&mut self, eid: ExprId, target_expr: ExprId, target_ty: TypeId, span: Span) -> TypeId {
+        let target_ty = self.infer_materialize(target_ty);
         let slice_elem = match self.tmeta(target_ty).kind {
             TypeKind::Slice { elem, .. } => Some(elem),
             TypeKind::Primitive if target_ty == TypeId::STR => Some(TypeId::U8),
@@ -19086,6 +19764,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     }
 
     fn check_sincos_call(&mut self, eid: ExprId, input_ty: TypeId, ufcs_recv: Option<ExprId>) -> TypeId {
+        let input_ty = if input_ty.is_infer() {
+            self.constrain_float(input_ty);
+            self.infer_materialize(input_ty)
+        } else {
+            input_ty
+        };
         let res_ty = if input_ty == TypeId::F32 {
             TypeId::F32
         } else {
@@ -19127,7 +19811,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             (t, self.ast.expr(arg_list[0].expr).span)
         };
         let base_ty = self.index.peel_distinct(aty);
-        if aty != TypeId::ERROR && !base_ty.is_int() {
+        if aty != TypeId::ERROR && !self.constrain_int(base_ty) {
             let aty_s = self.fmt_ty(aty);
             let msg = if ufcs_recv.is_some() {
                 format!("`.{name}()` requires an integer receiver, got `{aty_s}`")
@@ -19141,6 +19825,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             arg_ty: base_ty,
             ufcs_recv: ufcs_recv.map(|(r, _)| r),
         };
+        if base_ty.is_infer() {
+            self.record_infer_call(eid.0);
+        }
         TypeId::U32
     }
 
@@ -19373,7 +20060,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if self.check_builtin_arity(span, recv_ty, "get_unchecked", 1, arg_list.len(), call)
                 {
                     let it = self.check_expr(arg_list[0].expr, None);
-                    if !it.is_int() && it != TypeId::ERROR {
+                    if !self.constrain_int(it) && it != TypeId::ERROR {
                         let it_s = self.fmt_ty(it);
                         self.diags.error(
                             arg_list[0].span,
@@ -19416,7 +20103,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if self.check_builtin_arity(span, recv_ty, "set_unchecked", 2, arg_list.len(), call)
                 {
                     let it = self.check_expr(arg_list[0].expr, None);
-                    if !it.is_int() && it != TypeId::ERROR {
+                    if !self.constrain_int(it) && it != TypeId::ERROR {
                         let it_s = self.fmt_ty(it);
                         self.diags.error(
                             arg_list[0].span,
@@ -19543,7 +20230,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     if self.check_builtin_arity(span, rty, "alloc", 1, arg_list.len(), call) {
                         let lt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                        if !lt.is_int() && lt != TypeId::ERROR {
+                        if !self.constrain_int(lt) && lt != TypeId::ERROR {
                             let lt_s = self.fmt_ty(lt);
                             self.diags.error(
                                 arg_list[0].span,
@@ -19606,7 +20293,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = call;
                     if self.check_builtin_arity(span, rty, mname, 1, arg_list.len(), call) {
                         let it = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                        if !it.is_int() && it != TypeId::ERROR {
+                        if !self.constrain_int(it) && it != TypeId::ERROR {
                             let its = self.fmt_ty(it);
                             self.diags.error(
                                 arg_list[0].span,
@@ -19648,6 +20335,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 return TypeId::ERROR;
             }
             let src = self.check_expr(arg_list[0].expr, None);
+            let src = self.infer_materialize(src);
             let valid = |t: TypeId| {
                 t.is_numeric()
                     || self
@@ -20695,7 +21383,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, "insert", 2, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, None);
-                                if !it.is_int() && it != TypeId::ERROR {
+                                if !self.constrain_int(it) && it != TypeId::ERROR {
                                     let it_s = self.fmt_ty(it);
                                     self.diags.error(
                                         arg_list[0].span,
@@ -20725,7 +21413,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, None);
-                                if !it.is_int() && it != TypeId::ERROR {
+                                if !self.constrain_int(it) && it != TypeId::ERROR {
                                     let it_s = self.fmt_ty(it);
                                     self.diags.error(
                                         arg_list[0].span,
@@ -21366,7 +22054,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.diags.error(span, "asm.cursor", "`cursor.advance(N)` expects 1 argument");
                     } else {
                         let nt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                        if !nt.is_int() && nt != TypeId::ERROR {
+                        if !self.constrain_int(nt) && nt != TypeId::ERROR {
                             let nt_s = self.fmt_ty(nt);
                             self.diags.error(
                                 arg_list[0].span,
@@ -22117,7 +22805,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             if self.check_builtin_arity(span, recv_ty, "set", 2, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
                                 if it != TypeId::ERROR
-                                    && !it.is_int()
+                                    && !self.constrain_int(it)
                                     && !matches!(self.tmeta(it).kind, TypeKind::RowId(r) if r == row_ty)
                                 {
                                     let row_s = self.fmt_ty(row_ty);
@@ -22161,7 +22849,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                             if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let it = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                                if !it.is_int() && it != TypeId::ERROR {
+                                if !self.constrain_int(it) && it != TypeId::ERROR {
                                     let it_s = self.fmt_ty(it);
                                     self.diags.error(
                                         arg_list[0].span,
@@ -22410,7 +23098,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let mt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                                if mt != TypeId::ERROR && !mt.is_int() {
+                                if mt != TypeId::ERROR && !self.constrain_int(mt) {
                                     let gs = self.fmt_ty(mt);
                                     self.diags.error(
                                         arg_list[0].span,
@@ -22427,7 +23115,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.out.call_targets[eid.0 as usize] = call;
                             if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
                                 let ct = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                                if ct != TypeId::ERROR && !ct.is_int() {
+                                if ct != TypeId::ERROR && !self.constrain_int(ct) {
                                     let gs = self.fmt_ty(ct);
                                     self.diags.error(
                                         arg_list[0].span,
@@ -22546,17 +23234,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if let Some(op) = lookup_poly_math(mname) {
                 return self.check_poly_math_call(eid, op, Some((base, recv_ty)), &arg_list, span);
             }
-            if mname == "sincos" && arg_list.is_empty() && recv_ty.is_numeric() {
+            if mname == "sincos" && arg_list.is_empty() && self.is_numeric_ty(recv_ty) {
                 return self.check_sincos_call(eid, recv_ty, Some(base));
             }
             if let Some(rt) = lookup_math_intrinsic(mname) {
-                let res_ty = if recv_ty == TypeId::F32 {
+                let mut res_ty = if recv_ty.is_infer() {
+                    if self.constrain_float(recv_ty) {
+                        self.infer_resolve_now(recv_ty)
+                    } else {
+                        TypeId::F64
+                    }
+                } else if recv_ty == TypeId::F32 {
                     TypeId::F32
                 } else {
                     TypeId::F64
                 };
                 for a in arg_list {
-                    self.check_expr(a.expr, Some(res_ty));
+                    let at = self.check_expr(a.expr, if res_ty.is_infer() { None } else { Some(res_ty) });
+                    if res_ty.is_infer() || at.is_infer() {
+                        if let Some(merged) = self.unify_numeric(res_ty, at) {
+                            res_ty = merged;
+                        }
+                    }
                 }
                 self.out.call_targets[eid.0 as usize] = ResolvedCall::UfcsRuntime {
                     func: rt,
@@ -22872,30 +23571,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         );
                     }
                     let ta = self.check_expr(arg_list[1].expr, expected);
-                    let tb = self.check_expr(arg_list[2].expr, expected.or(Some(ta)));
+                    let tb = self.check_expr(
+                        arg_list[2].expr,
+                        expected.or(if ta.is_infer() { None } else { Some(ta) }),
+                    );
                     let res_ty = if ta == tb {
                         ta
-                    } else if expected.is_none()
-                        && ta == TypeId::F64
-                        && tb == TypeId::F32
-                        && self.is_untyped_float_lit(arg_list[1].expr)
-                    {
-                        self.check_expr(arg_list[1].expr, Some(TypeId::F32));
-                        TypeId::F32
-                    } else if expected.is_none()
-                        && (ta == TypeId::I32 || ta == TypeId::I64)
-                        && tb.is_int()
-                        && matches!(
-                            self.ast.expr(arg_list[1].expr).kind,
-                            ExprKind::Int(_) | ExprKind::IntWide(_)
-                        )
-                    {
-                        self.check_expr(arg_list[1].expr, Some(tb));
-                        tb
-                    } else if ta.can_widen_to(tb) {
-                        tb
-                    } else if tb.can_widen_to(ta) {
-                        ta
+                    } else if let Some(merged) = self.unify_numeric(ta, tb) {
+                        merged
                     } else if self.types_compatible(tb, ta) {
                         ta
                     } else if self.types_compatible(ta, tb) {
@@ -22913,6 +23596,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.consume_expr(arg_list[1].expr);
                     self.consume_expr(arg_list[2].expr);
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::Select(res_ty);
+                    if res_ty.is_infer() {
+                        self.record_infer_call(eid.0);
+                    }
                     return res_ty;
                 }
                 // Built-in `splat(val)` -> `[T, N]` (`types.array.ops`)
@@ -23120,20 +23806,41 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             }
                         }
                     }
-                    if ta != TypeId::ERROR && tb != TypeId::ERROR && !self.types_exact_eq(ta, tb) {
-                        let as_s = self.fmt_ty(ta);
-                        let bs_s = self.fmt_ty(tb);
-                        self.diags.error(
-                            span,
-                            "types.prim.widening",
-                            format!("`swap(a, b)` requires identical types, got `{as_s}` and `{bs_s}`"),
-                        );
+                    if ta != TypeId::ERROR && tb != TypeId::ERROR {
+                        let same = if ((ta.0 | tb.0) as i32) < 0 {
+                            let ra = self.infer_resolve_now(ta);
+                            let rb = self.infer_resolve_now(tb);
+                            if ra.is_infer() && rb.is_infer() {
+                                self.unify_infer_pair(ra, rb).is_some()
+                            } else if ra.is_infer() {
+                                self.constrain_infer_mask(ra, num_bit(rb), true, rb.0 as u8).is_some()
+                            } else if rb.is_infer() {
+                                self.constrain_infer_mask(rb, num_bit(ra), true, ra.0 as u8).is_some()
+                            } else {
+                                self.types_exact_eq(ra, rb)
+                            }
+                        } else {
+                            self.types_exact_eq(ta, tb)
+                        };
+                        if !same {
+                            let as_s = self.fmt_ty(ta);
+                            let bs_s = self.fmt_ty(tb);
+                            self.diags.error(
+                                span,
+                                "types.prim.widening",
+                                format!("`swap(a, b)` requires identical types, got `{as_s}` and `{bs_s}`"),
+                            );
+                        }
                     }
+                    let swap_ty = self.infer_resolve_now(ta);
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::MemSwap {
                         a: a_expr,
                         b: b_expr,
-                        elem_ty: ta,
+                        elem_ty: swap_ty,
                     };
+                    if swap_ty.is_infer() {
+                        self.record_infer_call(eid.0);
+                    }
                     return TypeId::VOID;
                 }
                 if name == "heap_alloc" && arg_list.len() == 1 {
@@ -23142,6 +23849,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.diags.error(span, "ffi.cap.mask", "`heap_alloc` is forbidden inside `@requires(no_alloc)`");
                     }
                     let vt = self.check_expr(arg_list[0].expr, None);
+                    let vt = self.infer_materialize(vt);
                     self.consume_expr(arg_list[0].expr);
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::HeapAlloc {
                         val: arg_list[0].expr,
@@ -23467,7 +24175,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let t0 = self.check_expr(arg_list[0].expr, None);
                     let t1 = self.check_expr(arg_list[1].expr, None);
                     let t2 = self.check_expr(arg_list[2].expr, Some(TypeId::U64));
-                    if !t2.is_int() && t2 != TypeId::ERROR {
+                    if !self.constrain_int(t2) && t2 != TypeId::ERROR {
                         let t2_s = self.fmt_ty(t2);
                         self.diags.error(
                             arg_list[2].span,
@@ -23685,12 +24393,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if let Some(rt) = lookup_math_intrinsic(name) {
                     let mut res_ty = TypeId::F64;
                     if let Some(first) = arg_list.first() {
-                        let a0 = self.check_expr(first.expr, expected.filter(|t| t.is_float()));
-                        if a0 == TypeId::F32 {
+                        let exp_f = expected
+                            .map(|t| self.infer_resolve_now(t))
+                            .filter(|t| t.is_float());
+                        let a0 = self.check_expr(first.expr, exp_f);
+                        if a0.is_infer() {
+                            if self.constrain_float(a0) {
+                                res_ty = self.infer_resolve_now(a0);
+                            }
+                        } else if a0 == TypeId::F32 {
                             res_ty = TypeId::F32;
                         }
                         for a in &arg_list[1..] {
-                            self.check_expr(a.expr, Some(res_ty));
+                            let at = self.check_expr(
+                                a.expr,
+                                if res_ty.is_infer() { None } else { Some(res_ty) },
+                            );
+                            if res_ty.is_infer() || at.is_infer() {
+                                if let Some(merged) = self.unify_numeric(res_ty, at) {
+                                    res_ty = merged;
+                                }
+                            }
                         }
                     }
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
@@ -24081,37 +24804,26 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return TypeId::ERROR;
         }
 
-        let first_is_untyped_flt =
-            receiver.is_none() && self.is_untyped_float_lit(arg_list[0].expr);
         let mut common_ty = if let Some((_, rty)) = receiver {
             rty
-        } else if first_is_untyped_flt {
-            let saved = self.active_simd.take();
-            let t = self.check_expr(arg_list[0].expr, None);
-            self.active_simd = saved;
-            t
         } else {
             self.check_expr(arg_list[0].expr, None)
         };
 
         let start_idx = if receiver.is_some() { 0 } else { 1 };
-        let hint = if first_is_untyped_flt {
-            None
-        } else if common_ty.is_numeric() {
-            Some(common_ty)
-        } else {
-            None
-        };
         for a in &arg_list[start_idx..] {
+            let hint = if common_ty.is_numeric() {
+                Some(common_ty)
+            } else {
+                None
+            };
             let aty = self.check_expr(a.expr, hint);
             if common_ty == TypeId::ERROR || aty == TypeId::ERROR {
                 return TypeId::ERROR;
             }
-            if first_is_untyped_flt && common_ty == TypeId::F64 && aty == TypeId::F32 {
-                common_ty = self.check_expr(arg_list[0].expr, Some(TypeId::F32));
-            } else if common_ty == aty && self.simd_shape(common_ty).is_some() {
+            if common_ty == aty && self.simd_shape(common_ty).is_some() {
                 // Same `@simd` type (component-wise min/max/abs/clamp/fma)
-            } else if let Some(merged) = common_numeric(common_ty, aty) {
+            } else if let Some(merged) = self.unify_numeric(common_ty, aty) {
                 common_ty = merged;
             } else {
                 let c_s = self.fmt_ty(common_ty);
@@ -24126,7 +24838,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         }
 
         let is_simd_ty = self.simd_shape(common_ty).is_some();
-        if !common_ty.is_numeric() && !is_simd_ty {
+        if !self.is_numeric_ty(common_ty) && !is_simd_ty {
             if common_ty != TypeId::ERROR {
                 let c_s = self.fmt_ty(common_ty);
                 self.diags.error(
@@ -24143,6 +24855,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ty: common_ty,
             receiver: receiver.map(|(r, _)| r),
         };
+        if common_ty.is_infer() {
+            self.record_infer_call(eid.0);
+        }
         common_ty
     }
 
@@ -24526,7 +25241,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     base_ty
                 };
                 let matched: Option<FmtModKind> = match mname {
-                    "f" if base.is_float() => {
+                    "f" if self.constrain_float(base) => {
                         let mut prec = 2u8;
                         if m_args.len() != 1 {
                             self.diags.error(span, "builtins.fmt", "`.f(n)` expects 1 precision argument");
@@ -24543,7 +25258,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         Some(FmtModKind::FloatPrec(prec))
                     }
-                    "pad" if base.is_int() => {
+                    "pad" if self.constrain_int(base) => {
                         let mut width = 2u8;
                         if m_args.len() != 1 {
                             self.diags.error(span, "builtins.fmt", "`.pad(n)` expects 1 width argument");
@@ -24560,19 +25275,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         Some(FmtModKind::IntPad(width))
                     }
-                    "hex" if base.is_int() => {
+                    "hex" if self.constrain_int(base) => {
                         if !m_args.is_empty() {
                             self.diags.error(span, "builtins.fmt", "`.hex()` takes no arguments");
                         }
                         Some(FmtModKind::Hex)
                     }
-                    "HEX" if base.is_int() => {
+                    "HEX" if self.constrain_int(base) => {
                         if !m_args.is_empty() {
                             self.diags.error(span, "builtins.fmt", "`.HEX()` takes no arguments");
                         }
                         Some(FmtModKind::HexUpper)
                     }
-                    "bin" if base.is_int() => {
+                    "bin" if self.constrain_int(base) => {
                         if !m_args.is_empty() {
                             self.diags.error(span, "builtins.fmt", "`.bin()` takes no arguments");
                         }
@@ -24604,8 +25319,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let is_displayable = base == TypeId::STR
             || base == TypeId::STRING
             || base == TypeId::BOOL
-            || base.is_int()
-            || base.is_float();
+            || self.is_numeric_ty(base);
         if !is_displayable {
             let ts = self.fmt_ty(ty);
             self.diags.emit(
@@ -24979,7 +25693,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return self.intern_local_slice(elem_ty, true);
         }
         let wt = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-        if !wt.is_int() && wt != TypeId::ERROR {
+        if !self.constrain_int(wt) && wt != TypeId::ERROR {
             let wt_s = self.fmt_ty(wt);
             self.diags.error(
                 arg_list[0].span,
@@ -25002,6 +25716,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         tid: TypeId,
         extra: Option<ExprId>,
     ) -> Option<TypeId> {
+        let tid = self.infer_materialize(tid);
         if let Some(val) = eval_comptime_reflection_for_type(self.index, self.interner, self.ast, name, tid, extra)
         {
             self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeInt(val);
@@ -25229,7 +25944,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             saved_then = Some(smark);
         }
         let et = if else_stmts.len > 0 {
-            self.check_block(else_stmts, expected.or(Some(tt)))
+            let else_exp = expected.or(if tt.is_infer() { None } else { Some(tt) });
+            self.check_block(else_stmts, else_exp)
         } else {
             TypeId::VOID
         };
@@ -25253,18 +25969,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             } else {
                 tt
             }
-        } else if expected.is_none() && tt == TypeId::F64 && et == TypeId::F32 {
-            let last_sid = self.ast.stmt_ids[then_stmts.as_usize()].last().copied();
-            let mut chosen = tt;
-            if let Some(sid) = last_sid {
-                if let StmtKind::Expr(te) = self.ast.stmt(sid).kind {
-                    if self.is_untyped_float_lit(te) {
-                        self.check_expr(te, Some(TypeId::F32));
-                        chosen = TypeId::F32;
-                    }
-                }
-            }
-            chosen
+        } else if let Some(merged) = self.unify_numeric(tt, et) {
+            merged
         } else if self.is_borrow_slice_coercion(tt, et) {
             et
         } else if self.is_borrow_slice_coercion(et, tt) {
@@ -25277,10 +25983,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         {
             let e = *e1;
             self.intern_local_slice(e, false)
-        } else if tt.can_widen_to(et) {
-            et
-        } else if et.can_widen_to(tt) {
-            tt
         } else if tt != TypeId::VOID
             && et != TypeId::VOID
             && tt != TypeId::ERROR
@@ -25500,7 +26202,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     &mut covered_bools,
                 );
             }
-            let aty = self.check_block(arm.body, result_ty);
+            let arm_exp = result_ty.filter(|t| !t.is_infer());
+            let aty = self.check_block(arm.body, arm_exp);
             if aty != TypeId::VOID && aty != TypeId::NEVER {
                 self.consume_block_tail(arm.body);
             }
@@ -25512,11 +26215,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 && aty != TypeId::NEVER
                 && aty != TypeId::ERROR
             {
-                if self.types_compatible(aty, prev) || self.is_borrow_slice_coercion(aty, prev) {
-                    // compatible with existing result type
-                } else if expected.is_none()
-                    && (prev.can_widen_to(aty) || self.is_borrow_slice_coercion(prev, aty))
+                if (expected.is_none() || prev.is_infer())
+                    && let Some(merged) = self.unify_numeric(prev, aty)
                 {
+                    result_ty = Some(merged);
+                } else if self.types_compatible(aty, prev) || self.is_borrow_slice_coercion(aty, prev) {
+                    // compatible with existing result type
+                } else if expected.is_none() && self.is_borrow_slice_coercion(prev, aty) {
                     result_ty = Some(aty);
                 } else if aty != TypeId::VOID || expected.is_some() {
                     let ps = self.fmt_ty(prev);

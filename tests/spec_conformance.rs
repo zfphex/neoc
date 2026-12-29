@@ -9822,6 +9822,321 @@ fn kmain() -> u64:
     }
 }
 
+#[test]
+fn test_deferred_numeric_inference() {
+    let src = r#"
+@simd
+struct Vec4:
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+
+struct Sample:
+    v: f32
+
+fn take_u32(x: u32) -> u32:
+    return x
+
+fn take_u64(x: u64) -> u64:
+    return x
+
+fn take_f32(x: f32) -> f32:
+    return x
+
+fn take_f64(x: f64) -> f64:
+    return x
+
+fn infer_xor_u32(mask: u32) -> u32:
+    mut v = 0
+    v ^= mask
+    return v
+
+fn infer_dp_f32(a: f32, b: f32) -> f32:
+    mut dp = 0.0
+    dp += a * b
+    return take_f32(dp)
+
+fn infer_dp_immut_f32(a: f32) -> f32:
+    dp = 0.0
+    x = dp + a
+    return take_f32(x)
+
+fn infer_chain_and_widening(a: u8, b: u32) -> u32:
+    x = 0
+    y = x + 1
+    mut z = y * 2
+    z += a
+    z ^= b
+    return take_u32(z)
+
+fn infer_f32_promotes_to_f64(a: f32, b: f64) -> f64:
+    mut dp = 0.0
+    dp += a
+    dp += b
+    return take_f64(dp)
+
+fn infer_hint_preserves_target_width() -> u64:
+    mut v = 0
+    v += 4000000000
+    a = take_u64(v)
+    dp = 0.0
+    _ = take_f64(dp)
+    return a
+
+fn infer_branches_math_and_simd(cond: bool, x: f32, k: u32) -> f32:
+    a = if cond:
+        0.0
+    else:
+        x
+    b = select(cond, 1.0, x)
+    c = min(0.0, x)
+    d = max(a, b)
+    s = sqrt(d - c)
+    scale = 2.0
+    vec = Vec4(1.0, 2.0, 3.0, 4.0) * scale
+    mut tbl = Table[Sample]()
+    loop i in 0..8:
+        tbl.push(Sample(v: (i as f32) + 1.0))
+    simd loop r in tbl.rows:
+        mut dp = 0.0
+        dp += tbl.v[r]
+        tbl.v[r] = dp * 2.0
+    mut hi = 0
+    hi ^= k
+    ext = hi as u64
+    arr = [0, k]
+    arrf = [0.0, x]
+    mut sa = 1
+    mut sb = 2
+    swap(sa, sb)
+    sa ^= k
+    if ext != (k as u64) || arr[1] != k || arrf[1] != x || sa != (2 ^ k) || sb != 1:
+        return -1.0
+    if take_f64(sqrt(sa)) <= 0.0:
+        return -2.0
+    return take_f32(s + vec.x + tbl.v[0])
+
+fn main() -> i32:
+    if infer_xor_u32(0xDEAD_BEEF) != 0xDEAD_BEEF:
+        return 1
+    if infer_dp_f32(3.0, 4.0) != 12.0:
+        return 2
+    if infer_dp_immut_f32(5.5) != 5.5:
+        return 3
+    if infer_chain_and_widening(3, 10) != ((2 + 3) ^ 10):
+        return 4
+    if infer_f32_promotes_to_f64(1.5, 2.5) != 4.0:
+        return 5
+    if infer_hint_preserves_target_width() != 4000000000:
+        return 6
+    # Unconstrained defaults stay i32 / f64
+    mut u_int = 0
+    u_int += 7
+    mut u_flt = 0.0
+    u_flt += 1.5
+    if u_int != 7 || u_flt != 1.5:
+        return 7
+    r = infer_branches_math_and_simd(false, 4.0, 0x8000_0000)
+    # a=4, b=4, c=0, d=4, s=2, vec.x=2, tbl.v[0]=2 -> 6.0
+    if r != 6.0:
+        return 8
+    return 42
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("deferred numeric inference JIT");
+    assert_eq!(res, 42);
+
+    // Negative cases: conflicting constraints must still be rejected cleanly.
+    let neg_cases: &[(&str, &str)] = &[
+        // Signed vs unsigned conflict
+        (
+            "fn main():\n    mut v = 0\n    a: i32 = 1\n    b: u32 = 2\n    v += a\n    v ^= b\n",
+            "types.prim.widening",
+        ),
+        // Float literal cannot do bitwise xor
+        (
+            "fn main():\n    mut dp = 0.0\n    x: u32 = 1\n    dp ^= x\n",
+            "types.prim.widening",
+        ),
+        // Promoted f64 cannot narrow back to f32
+        (
+            "fn take_f32(x: f32) -> f32:\n    x\nfn main():\n    mut dp = 0.0\n    b: f64 = 1.0\n    dp += b\n    _ = take_f32(dp)\n",
+            "types.prim.widening",
+        ),
+        // Negative integer literal cannot infer unsigned
+        (
+            "fn main():\n    mut v = -1\n    x: u32 = 1\n    v ^= x\n",
+            "types.prim.widening",
+        ),
+        // Bitwise compound assign with float literal rejected
+        (
+            "fn main():\n    mut v = 0\n    v ^= 1.5\n",
+            "types.prim.widening",
+        ),
+        // Match arm must not widen past an explicit expected type
+        (
+            "fn main() -> i32:\n    x: i64 = 1\n    y: i32 = match true:\n        true: x\n        false: 0\n    return y\n",
+            "expr.control.value",
+        ),
+    ];
+    for &(code, rule) in neg_cases {
+        let err = compile_source("infer_neg.neo", code, CompileOptions::default())
+            .err()
+            .unwrap_or_else(|| panic!("expected error `{rule}` for:\n{code}"));
+        assert!(err.has_rule(rule), "expected rule `{rule}`, got:\n{}", err.render());
+    }
+}
+
+#[test]
+fn test_deferred_numeric_inference_stress() {
+    let src = r#"
+struct FloatRow:
+    v: f32
+
+fn take_i8(x: i8) -> i8:
+    return x
+
+fn take_u16(x: u16) -> u16:
+    return x
+
+fn take_u64(x: u64) -> u64:
+    return x
+
+fn take_f32(x: f32) -> f32:
+    return x
+
+# Deep union-find chain + two-chain merge + late constraint from one end
+fn stress_union_find_chain(k: u64) -> u64:
+    a0 = 0
+    a1 = a0 + 1
+    a2 = a1 + 1
+    a3 = a2 + 1
+    a4 = a3 + 1
+    a5 = a4 + 1
+    a6 = a5 + 1
+    a7 = a6 + 1
+    a8 = a7 + 1
+    b0 = 10
+    b1 = b0 + 2
+    b2 = b1 + 2
+    b3 = b2 + 2
+    c = a8 + b3
+    mut d = c
+    d ^= k
+    return take_u64(d)
+
+# Upper + lower bound mask intersection and signed small-width negative literal
+fn stress_bounds_and_narrow(lo: u8, hi: u16) -> u16:
+    mut a = 0
+    _ = take_u16(a)
+    a += lo
+    a += hi
+    neg = -100
+    if take_i8(neg) != -100:
+        return 0
+    return take_u16(a)
+
+# Late-constrained infer_calls: popcnt, clone, select, clamp
+fn stress_deferred_calls(cond: bool, mask: u64) -> u64:
+    mut v = 0
+    pc = popcnt(v)
+    cl = clone(v)
+    sel = select(cond, v, 7)
+    clp = clamp(sel, 0, 10)
+    v |= mask
+    out = cl + clp + (pc as u64)
+    return take_u64(out)
+
+# Unannotated match arms progressively unifying InferVars
+fn stress_match_inference(tag: i32, a: u16, b: u32) -> u32:
+    m = match tag:
+        0: 1
+        1: a
+        _: b
+    return m
+
+# BitNot, wrapping ops, shifts, unsigned div/rem nonzero, and heap_alloc(0)
+fn stress_ops_and_heap(u: u8, d: u32) -> u32:
+    mut w = 250
+    w +=% u
+    mut inv = 0
+    inv = (~inv) & (w as u8)
+    mut q = 100
+    q ^= d
+    mut res: u32 = 0
+    if d != 0:
+        res = q / d
+    unsafe:
+        p = heap_alloc(0)
+        heap_free(p)
+    return res + (inv as u32)
+
+# Integer literal inferred as f32 (scalar + SIMD loop splat in lower.rs)
+fn stress_int_literal_as_f32() -> f32:
+    mut acc = 0
+    acc += 2.5
+    _ = take_f32(acc)
+    mut tbl = Table[FloatRow]()
+    loop i in 0..8:
+        tbl.push(FloatRow(v: i as f32))
+    simd loop r in tbl.rows:
+        tbl.v[r] = tbl.v[r] + 1
+    return take_f32(acc + tbl.v[3])
+
+fn main() -> i32:
+    # a8=8, b3=16, c=24 -> 24 ^ 0x1_0000_0001
+    if stress_union_find_chain(0x1_0000_0001) != (24 ^ 0x1_0000_0001):
+        return 1
+    if stress_bounds_and_narrow(5, 60000) != 60005:
+        return 2
+    # v = 0x1_0000_0000 (1 bit set), cl = 0, sel = 7, clp = 7, pc = 0 -> wait: v=0 at popcnt/clone/select
+    # v is 0 when popcnt/clone/select run, then v |= mask constrains v to u64!
+    if stress_deferred_calls(false, 0x1_0000_0000) != 7:
+        return 3
+    if stress_match_inference(0, 10, 20) != 1 || stress_match_inference(1, 10, 20) != 10 || stress_match_inference(2, 10, 20) != 20:
+        return 4
+    # w = (250 + 10) wrap u8 = 4, inv = 0xFF & 4 = 4, q = 100 ^ 5 = 97, q / 5 = 19 -> 23
+    if stress_ops_and_heap(10, 5) != 23:
+        return 5
+    # acc = 2.5, tbl.v[3] = 3.0 + 1.0 = 4.0 -> 6.5
+    if stress_int_literal_as_f32() != 6.5:
+        return 6
+    return 42
+"#;
+    let res = run_jit_i32(src, CompileOptions::default()).expect("deferred numeric inference stress JIT");
+    assert_eq!(res, 42);
+
+    let neg_cases: &[(&str, &str)] = &[
+        // Contradictory upper (<= u16) and lower (>= u32) bounds
+        (
+            "fn take_u16(x: u16) -> u16:\n    x\nfn main():\n    mut v = 0\n    _ = take_u16(v)\n    b: u32 = 1\n    v += b\n",
+            "types.prim.widening",
+        ),
+        // swap() rejects incompatible inferred locals (signed -1 vs unsigned u32)
+        (
+            "fn main():\n    mut a = -1\n    mut b = 0\n    x: u32 = 1\n    b ^= x\n    swap(a, b)\n",
+            "types.prim.widening",
+        ),
+        // Bit intrinsic rejects float InferVar
+        (
+            "fn main():\n    f = 0.0\n    _ = popcnt(f)\n",
+            "expr.call",
+        ),
+        // SIMD loop materializes outer f32 infer var; later f64 promotion must fail cleanly
+        (
+            "struct Row:\n    v: f32\nfn main():\n    mut tbl = Table[Row]()\n    mut scale = 2.0\n    simd loop r in tbl.rows:\n        tmp = scale + tbl.v[r]\n        tbl.v[r] = tmp as f32\n    b: f64 = 1.0\n    scale += b\n",
+            "types.prim.widening",
+        ),
+    ];
+    for &(code, rule) in neg_cases {
+        let err = compile_source("infer_stress_neg.neo", code, CompileOptions::default())
+            .err()
+            .unwrap_or_else(|| panic!("expected error `{rule}` for:\n{code}"));
+        assert!(err.has_rule(rule), "expected rule `{rule}`, got:\n{}", err.render());
+    }
+}
+
+
 
 
 
