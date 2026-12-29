@@ -3747,8 +3747,14 @@ pub fn pass_inline_with(
     if inline_irs.is_empty() {
         return;
     }
-    pass_devirtualize_with(func, &mut scratch.val_slot);
-    const MAX_INLINES: usize = 128;
+    if func
+        .insts
+        .iter()
+        .any(|i| matches!(i.op, Op::CallIndirect { .. }))
+    {
+        pass_devirtualize_with(func, &mut scratch.val_slot);
+    }
+    const MAX_INLINES: usize = 4096;
     let mut inlined = 0usize;
     let mut any_multiblock = false;
     let mut need_devirt = false;
@@ -3795,8 +3801,9 @@ pub fn pass_inline_with(
                     .extend_from_slice(&func.inst_meta[bi_range.start..first_call]);
             }
             let mut idx = first_call;
-        let mut did_single = false;
-        let mut did_split = false;
+            let mut did_single = false;
+            let mut did_split = false;
+            let mut single_had_call = false;
 
         while idx < bi_range.end {
             let mut eligible_callee: Option<(&IrFunc, ArgRange)> = None;
@@ -3897,6 +3904,9 @@ pub fn pass_inline_with(
                             slot_off,
                             &mut func.args,
                         );
+                        if matches!(new_op, Op::Call { .. } | Op::CallIndirect { .. }) {
+                            single_had_call = true;
+                        }
                         scratch.licm_new_insts.push(Inst {
                             dst: new_dst,
                             ty: ci.ty,
@@ -4089,7 +4099,7 @@ pub fn pass_inline_with(
             func.blocks[bi].insts_len = scratch.licm_new_insts.len() as u32;
         }
 
-        if !did_single {
+        if !did_single || did_split || !single_had_call {
             bi += 1;
         }
         }

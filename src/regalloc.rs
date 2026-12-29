@@ -793,6 +793,8 @@ fn compute_liveness(
     // Every defined value occupies at least `[start, start + 1)` so two simultaneous
     // definitions (e.g. block parameters at the same entry point) can never share a register.
     let has_calls = !scratch.call_positions.is_empty();
+    let ncalls = scratch.call_positions.len();
+    let mut call_hint = 0usize;
     scratch.has_gp = false;
     scratch.has_fp = false;
     for vi in 0..nvals {
@@ -824,12 +826,27 @@ fn compute_liveness(
         }
         let crosses_call = if !has_calls {
             false
-        } else if scratch.call_positions.len() == 1 {
+        } else if ncalls == 1 {
             let cp = scratch.call_positions[0];
             start < cp && end > cp
         } else {
-            let idx = scratch.call_positions.partition_point(|&cp| cp <= start);
-            idx < scratch.call_positions.len() && scratch.call_positions[idx] < end
+            // O(1) monotonic cursor hint (values are mostly ordered by `start`), falling back to binary search.
+            let idx = if call_hint < ncalls && scratch.call_positions[call_hint] > start {
+                if call_hint == 0 || scratch.call_positions[call_hint - 1] <= start {
+                    call_hint
+                } else {
+                    scratch.call_positions.partition_point(|&cp| cp <= start)
+                }
+            } else if call_hint == ncalls && scratch.call_positions[ncalls - 1] > start {
+                scratch.call_positions.partition_point(|&cp| cp <= start)
+            } else {
+                while call_hint < ncalls && scratch.call_positions[call_hint] <= start {
+                    call_hint += 1;
+                }
+                call_hint
+            };
+            call_hint = idx;
+            idx < ncalls && scratch.call_positions[idx] < end
         };
         let is_v256 = matches!(ty, IrType::V256(_));
         let no_callee_save =
@@ -1136,20 +1153,33 @@ fn try_branch_aware_linear_scan(
         }
     }
 
-    // Verify no interval starting inside arm `a` extends past `arm.end_pos`.
+    // Verify no interval starting inside arm `a` extends past `arm.end_pos` in O(V + narms)
+    // using a monotonic active-arm sweep (both `out.intervals` and `arms` are sorted by `start_pos`).
     let mut valid_mask: u64 = if narms == 64 {
         u64::MAX
     } else {
         (1u64 << narms) - 1
     };
-    for iv in &out.intervals {
-        let mut m = valid_mask;
-        while m != 0 {
-            let a = m.trailing_zeros() as usize;
-            m &= m - 1;
-            if iv.start >= arms[a].start_pos && iv.start < arms[a].end_pos && iv.end > arms[a].end_pos
-            {
-                valid_mask &= !(1u64 << a);
+    {
+        let mut next_arm = 0usize;
+        let mut open_mask = 0u64;
+        for iv in &out.intervals {
+            while next_arm < narms && arms[next_arm].start_pos <= iv.start {
+                if arms[next_arm].end_pos > iv.start {
+                    open_mask |= 1u64 << next_arm;
+                }
+                next_arm += 1;
+            }
+            let mut m = open_mask & valid_mask;
+            while m != 0 {
+                let a = m.trailing_zeros() as usize;
+                m &= m - 1;
+                if arms[a].end_pos <= iv.start {
+                    open_mask &= !(1u64 << a);
+                } else if iv.end > arms[a].end_pos {
+                    valid_mask &= !(1u64 << a);
+                    open_mask &= !(1u64 << a);
+                }
             }
         }
     }
@@ -1175,30 +1205,47 @@ fn try_branch_aware_linear_scan(
     }
 
     // Recompute `crosses_call` excluding calls inside arms where the value is dead.
+    // Sweeps `first_after` and `call_cursor` monotonically in O(V + narms + ncalls).
     let ncalls = scratch.call_positions.len();
     if ncalls > 0 && scratch.call_arm_mask.len() == ncalls {
+        let mut first_after = 0usize;
+        let mut after_mask = valid_mask;
+        let mut call_cursor = 0usize;
         for iv in &mut out.intervals {
             if !iv.crosses_call {
                 continue;
             }
+            while first_after < narms && arms[first_after].start_pos <= iv.start {
+                after_mask &= !(1u64 << first_after);
+                first_after += 1;
+            }
+            if first_after >= narms || iv.end <= arms[first_after].start_pos {
+                continue;
+            }
             let vi = iv.val.0 as usize;
             let needed = scratch.val_needed_arms[vi];
-            let mut dead_arms = valid_mask & !needed;
-            // Only arms that start after `iv.start` and before `iv.end` can shelter `iv`.
+            let mut dead_arms = after_mask & !needed;
+            if dead_arms == 0 {
+                continue;
+            }
+            // Clear arms starting at or after `iv.end` (early exit since `arms` is sorted).
             let mut m = dead_arms;
             while m != 0 {
                 let a = m.trailing_zeros() as usize;
-                m &= m - 1;
-                if !(iv.start < arms[a].start_pos && iv.end > arms[a].start_pos) {
-                    dead_arms &= !(1u64 << a);
+                if arms[a].start_pos >= iv.end {
+                    dead_arms &= !m;
+                    break;
                 }
+                m &= m - 1;
             }
             if dead_arms == 0 {
                 continue;
             }
-            let first = scratch.call_positions.partition_point(|&cp| cp <= iv.start);
+            while call_cursor < ncalls && scratch.call_positions[call_cursor] <= iv.start {
+                call_cursor += 1;
+            }
             let mut still_crosses = false;
-            for ci in first..ncalls {
+            for ci in call_cursor..ncalls {
                 let cp = scratch.call_positions[ci];
                 if cp >= iv.end {
                     break;
@@ -2225,19 +2272,21 @@ fn layout_stack_slots(
     scratch.slot_end.resize(nslots, 0);
     scratch.slot_escaping.clear();
     scratch.slot_escaping.resize(nslots, false);
-    let lf: &LoopForest = if let Some(lf) = precomputed_loops.filter(|lf| lf.layout.len() == nblocks) {
+    let lf: &LoopForest = if let Some(lf) =
+        precomputed_loops.filter(|lf| lf.block_lpos.len() == nblocks)
+    {
         lf
     } else {
-        if !scratch.loop_forest_valid || scratch.loop_forest.layout.len() != nblocks {
+        if !scratch.loop_forest_valid || scratch.loop_forest.block_lpos.len() != nblocks {
             scratch.loop_forest.analyze(func);
             scratch.loop_forest_valid = true;
         }
         &scratch.loop_forest
     };
     scratch.block_start.clear();
-    scratch.block_start.resize(nblocks, 0);
+    scratch.block_start.resize(lf.layout.len(), 0);
     scratch.block_end.clear();
-    scratch.block_end.resize(nblocks, 0);
+    scratch.block_end.resize(lf.layout.len(), 0);
 
     let val_slot = &mut scratch.slot_val;
     let slot_start = &mut scratch.slot_start;

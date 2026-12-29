@@ -344,13 +344,15 @@ pub struct LocalInterner<'a> {
     base: &'a Interner,
     base_len: u32,
     buf: String,
-    /// `(start, len, resolved_sym_id)` — tiny L1-hot per-function cache cleared per fn.
-    entries: Vec<(u32, u32, SymId)>,
+    /// `(start, len, resolved_sym_id, hash)` — tiny L1-hot per-function cache cleared per fn.
+    entries: Vec<(u32, u32, SymId, u32)>,
     /// Direct O(1) lookup for local-only symbols (`local_entries[id - base_len] = (start, len)`).
     local_entries: Vec<(u32, u32)>,
     /// 64-slot open-addressed index into `entries` (`entry_idx + 1`, `0` = empty).
     mini_table: [u16; 64],
     mini_overflow: bool,
+    /// Growable O(1) hash table allocated lazily only for large functions (>48 distinct idents).
+    overflow_table: Vec<u32>,
     next_local: u32,
     /// Worker-persistent cache of `base.lookup(s)` results (`0` = empty, `u32::MAX` = None, `id + 1` = Some(id)).
     base_cache_buf: String,
@@ -376,6 +378,7 @@ impl<'a> LocalInterner<'a> {
             local_entries: Vec::with_capacity(32),
             mini_table: [0; 64],
             mini_overflow: false,
+            overflow_table: Vec::new(),
             next_local: base_len,
             base_cache_buf,
             base_cache,
@@ -388,7 +391,13 @@ impl<'a> LocalInterner<'a> {
         self.entries.clear();
         self.local_entries.clear();
         self.mini_table = [0; 64];
-        self.mini_overflow = false;
+        if self.mini_overflow {
+            if self.overflow_table.len() > 4096 {
+                self.overflow_table.clear();
+                self.overflow_table.shrink_to(256);
+            }
+            self.mini_overflow = false;
+        }
         self.next_local = self.base_len;
         // Keep `base_cache` warm across functions! Reset only if its backing buffer grew huge.
         if self.base_cache_buf.len() > 64 * 1024 {
@@ -436,7 +445,6 @@ impl<'a> LocalInterner<'a> {
     pub fn intern(&mut self, s: &str) -> SymId {
         let sb = s.as_bytes();
         let slen = sb.len() as u32;
-        let buf_b = self.buf.as_bytes();
         // Fast low-latency hash mixing prefix, middle, and suffix bytes + length.
         let h = if slen >= 8 {
             let head = u32::from_ne_bytes([sb[0], sb[1], sb[2], sb[3]]) as u64;
@@ -470,27 +478,52 @@ impl<'a> LocalInterner<'a> {
         } else {
             0
         };
-        let mut slot = h & 63;
-        let mut probed = 0;
-        while probed < 8 {
-            let cell = self.mini_table[slot];
-            if cell == 0 {
-                break;
-            }
-            let (start, len, id) = self.entries[(cell - 1) as usize];
-            if len == slen && &buf_b[start as usize..(start + len) as usize] == sb {
-                return id;
-            }
-            slot = (slot + 1) & 63;
-            probed += 1;
-        }
-        // Fallback linear scan if mini_table had >8 collisions or overflowed.
-        if probed == 8 || self.mini_overflow {
-            for &(start, len, id) in &self.entries {
+        let h32 = h as u32;
+        let mut mini_slot = usize::MAX;
+        let mut overflow_slot = 0usize;
+        if !self.mini_overflow {
+            let buf_b = self.buf.as_bytes();
+            let mut slot = h & 63;
+            let mut probed = 0;
+            while probed < 8 {
+                let cell = self.mini_table[slot];
+                if cell == 0 {
+                    break;
+                }
+                let (start, len, id, _) = self.entries[(cell - 1) as usize];
                 if len == slen && &buf_b[start as usize..(start + len) as usize] == sb {
                     return id;
                 }
+                slot = (slot + 1) & 63;
+                probed += 1;
             }
+            if probed < 8 && self.entries.len() < 48 {
+                mini_slot = slot;
+            } else {
+                // Promote to O(1) overflow hash table for large functions (>48 distinct idents).
+                self.promote_overflow();
+            }
+        }
+        if mini_slot == usize::MAX {
+            if (self.entries.len() + 1) * 10 >= self.overflow_table.len() * 6 {
+                self.grow_overflow((self.overflow_table.len() * 2).max(256));
+            }
+            let buf_b = self.buf.as_bytes();
+            let mask = self.overflow_table.len() - 1;
+            let mut slot = h & mask;
+            loop {
+                let cell = self.overflow_table[slot];
+                if cell == 0 {
+                    break;
+                }
+                let (start, len, id, eh) = self.entries[(cell - 1) as usize];
+                if eh == h32 && len == slen && &buf_b[start as usize..(start + len) as usize] == sb
+                {
+                    return id;
+                }
+                slot = (slot + 1) & mask;
+            }
+            overflow_slot = slot;
         }
         let start = self.buf.len() as u32;
         self.buf.push_str(s);
@@ -503,13 +536,36 @@ impl<'a> LocalInterner<'a> {
             lid
         };
         let idx = self.entries.len();
-        self.entries.push((start, slen, id));
-        if probed < 8 && idx < (u16::MAX as usize) {
-            self.mini_table[slot] = (idx + 1) as u16;
+        self.entries.push((start, slen, id, h32));
+        if mini_slot != usize::MAX {
+            self.mini_table[mini_slot] = (idx + 1) as u16;
         } else {
-            self.mini_overflow = true;
+            self.overflow_table[overflow_slot] = (idx + 1) as u32;
         }
         id
+    }
+
+    #[cold]
+    fn promote_overflow(&mut self) {
+        self.mini_overflow = true;
+        let target = self.overflow_table.len().max(256);
+        self.grow_overflow(target);
+    }
+
+    #[cold]
+    fn grow_overflow(&mut self, new_len: usize) {
+        if self.overflow_table.len() < new_len {
+            self.overflow_table.resize(new_len, 0);
+        }
+        self.overflow_table.fill(0);
+        let mask = self.overflow_table.len() - 1;
+        for (idx, &(_, _, _, eh)) in self.entries.iter().enumerate() {
+            let mut slot = (eh as usize) & mask;
+            while self.overflow_table[slot] != 0 {
+                slot = (slot + 1) & mask;
+            }
+            self.overflow_table[slot] = (idx + 1) as u32;
+        }
     }
 
     #[inline]

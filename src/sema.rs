@@ -9542,10 +9542,128 @@ pub fn is_scalar_ir_extra_kind(kind: &TypeKind) -> bool {
     )
 }
 
+/// Scope stack with zero-overhead linear scan for small functions (`< 24` locals)
+/// and O(1) chained bucket lookup for large functions (`>= 24` locals in scope).
+#[derive(Debug, Default)]
+struct ScopeStack {
+    entries: Vec<(SymId, LocalId)>,
+    prev: Vec<u32>,
+    heads: Vec<u32>,
+    hashed: bool,
+}
+
+impl ScopeStack {
+    const BUCKETS: usize = 512;
+
+    #[inline]
+    fn bucket(sym: SymId) -> usize {
+        ((sym.0.wrapping_mul(0x9E37_79B9)) >> 23) as usize & (Self::BUCKETS - 1)
+    }
+
+    #[inline]
+    fn len(&self) -> usize {
+        self.entries.len()
+    }
+
+    #[inline]
+    fn as_slice(&self) -> &[(SymId, LocalId)] {
+        &self.entries
+    }
+
+    #[inline]
+    fn iter(&self) -> std::slice::Iter<'_, (SymId, LocalId)> {
+        self.entries.iter()
+    }
+
+    #[inline]
+    fn clear(&mut self) {
+        if self.hashed {
+            for &(s, _) in &self.entries {
+                self.heads[Self::bucket(s)] = u32::MAX;
+            }
+            self.prev.clear();
+            self.hashed = false;
+        }
+        self.entries.clear();
+    }
+
+    #[inline]
+    fn push(&mut self, item: (SymId, LocalId)) {
+        if !self.hashed {
+            self.entries.push(item);
+            if self.entries.len() == 24 {
+                self.activate_hash();
+            }
+            return;
+        }
+        let idx = self.entries.len() as u32;
+        let b = Self::bucket(item.0);
+        self.prev.push(self.heads[b]);
+        self.heads[b] = idx;
+        self.entries.push(item);
+    }
+
+    #[cold]
+    fn activate_hash(&mut self) {
+        if self.heads.len() < Self::BUCKETS {
+            self.heads.resize(Self::BUCKETS, u32::MAX);
+        }
+        self.prev.clear();
+        self.prev.reserve(self.entries.len());
+        for (i, &(s, _)) in self.entries.iter().enumerate() {
+            let b = Self::bucket(s);
+            self.prev.push(self.heads[b]);
+            self.heads[b] = i as u32;
+        }
+        self.hashed = true;
+    }
+
+    #[inline]
+    fn truncate(&mut self, mark: usize) {
+        if !self.hashed {
+            self.entries.truncate(mark);
+            return;
+        }
+        while self.entries.len() > mark {
+            let (s, _) = self.entries.pop().unwrap();
+            let p = self.prev.pop().unwrap();
+            self.heads[Self::bucket(s)] = p;
+        }
+    }
+
+    #[inline]
+    fn extend<I: IntoIterator<Item = (SymId, LocalId)>>(&mut self, iter: I) {
+        for item in iter {
+            self.push(item);
+        }
+    }
+
+    #[inline]
+    fn lookup(&self, sym: SymId) -> Option<LocalId> {
+        if !self.hashed {
+            for &(s, lid) in self.entries.iter().rev() {
+                if s == sym {
+                    return Some(lid);
+                }
+            }
+            return None;
+        }
+        let mut idx = self.heads[Self::bucket(sym)];
+        while idx != u32::MAX {
+            let (s, lid) = self.entries[idx as usize];
+            if s == sym {
+                return Some(lid);
+            }
+            idx = self.prev[idx as usize];
+        }
+        None
+    }
+}
+
 /// Reusable scratch buffers for Pass 1.5 body type/borrow/move checking.
 #[derive(Debug, Default)]
 pub struct SemaScratch {
-    scopes: Vec<(SymId, LocalId)>,
+    scopes: ScopeStack,
     move_states: Vec<MoveState>,
     move_spans: Vec<Span>,
     borrows: Vec<ActiveBorrow>,
@@ -9823,7 +9941,7 @@ struct BodyChecker<'a, I: SymInterner> {
     sig: &'a FnSig,
     ast: &'a AstArena,
     out: &'a mut TypedBody,
-    scopes: &'a mut Vec<(SymId, LocalId)>,
+    scopes: &'a mut ScopeStack,
     move_states: &'a mut Vec<MoveState>,
     move_spans: &'a mut Vec<Span>,
     borrows: &'a mut Vec<ActiveBorrow>,
@@ -9866,12 +9984,7 @@ struct BodyChecker<'a, I: SymInterner> {
 impl<'a, I: SymInterner> BodyChecker<'a, I> {
     #[inline]
     fn lookup_local(&self, sym: SymId) -> Option<LocalId> {
-        for &(s, lid) in self.scopes.iter().rev() {
-            if s == sym {
-                return Some(lid);
-            }
-        }
-        None
+        self.scopes.lookup(sym)
     }
 
     fn expr_rowid_origin(&self, eid: ExprId) -> Option<LocalId> {
@@ -14638,7 +14751,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let stmt_start = self.accesses.len();
             self.check_stmt(sid, None);
             if self.scopes.len() > scopes_base {
-                deferred_scopes.extend_from_slice(&self.scopes[scopes_base..]);
+                deferred_scopes.extend_from_slice(&self.scopes.as_slice()[scopes_base..]);
                 self.scopes.truncate(scopes_base);
             }
             let stmt_end = self.accesses.len();
@@ -25124,8 +25237,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     for i in 1..alen {
                         let alt = self.ast.pat_ids[astart + i];
                         self.bind_pattern(alt, scrutinee_ty, scrutinee_is_place, scrutinee_prov);
-                        let first_syms = &self.scopes[first_scopes_start..first_scopes_end];
-                        let alt_syms = &self.scopes[scopes_mark..];
+                        let first_syms = &self.scopes.as_slice()[first_scopes_start..first_scopes_end];
+                        let alt_syms = &self.scopes.as_slice()[scopes_mark..];
                         let same_bindings = alt_syms.len() == first_syms.len()
                             && first_syms
                                 .iter()

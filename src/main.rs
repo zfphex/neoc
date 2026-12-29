@@ -535,13 +535,36 @@ fn main() {
             );
         }
         if show_timings {
-            let io_ms = (wall_ms - (scan_ms + sema_ms + cg_ms + link_ms)).max(0.0);
+            let t = prog.timings;
+            let io_ms = t.io_load.as_secs_f64() * 1000.0;
+            let sm_ms = t.source_map.as_secs_f64() * 1000.0;
+            let p1_merge_ms = t.pass1_merge.as_secs_f64() * 1000.0;
+            let preload_ms = t.preload_libs.as_secs_f64() * 1000.0;
+            let inline_ms = t.inline_ir.as_secs_f64() * 1000.0;
+            let cg_merge_ms = t.cg_merge.as_secs_f64() * 1000.0;
+            let accounted = io_ms
+                + sm_ms
+                + scan_ms
+                + p1_merge_ms
+                + sema_ms
+                + preload_ms
+                + inline_ms
+                + cg_ms
+                + cg_merge_ms
+                + link_ms;
+            let other_ms = (wall_ms - accounted).max(0.0);
             let phases = [
                 ("io/load", io_ms),
+                ("srcmap", sm_ms),
                 ("scan", scan_ms),
+                ("p1merge", p1_merge_ms),
                 ("sema", sema_ms),
+                ("preload", preload_ms),
+                ("inline", inline_ms),
                 ("codegen", cg_ms),
+                ("cgmerge", cg_merge_ms),
                 ("link", link_ms),
+                ("other", other_ms),
             ];
             let denom = wall_ms.max(1e-6);
             for (idx, (label, ms)) in phases.into_iter().enumerate() {

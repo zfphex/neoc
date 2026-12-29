@@ -567,21 +567,34 @@ impl JitObjcSlots {
         }
     }
 
-    fn record_reloc(&mut self, kind: RelocKind, target_id: u32, rodata: &[Vec<u8>], cursor: &mut usize) {
+    fn record_reloc(
+        &mut self,
+        kind: RelocKind,
+        target_id: u32,
+        inline_rodata: &[Vec<u8>],
+        chunk_rodata: &[Vec<u8>],
+        cursor: &mut usize,
+    ) {
         let mode: u8 = match kind {
             RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => 0,
             RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => 1,
             RelocKind::Arm64ExternDataGot | RelocKind::X86ExternDataGot => 2,
             _ => return,
         };
-        if let Some(blob) = rodata.get(target_id as usize) {
-            let s = cstr_bytes_to_string(blob);
+        let inline_len = inline_rodata.len() as u32;
+        let blob = if target_id < inline_len {
+            inline_rodata.get(target_id as usize)
+        } else {
+            chunk_rodata.get((target_id - inline_len) as usize)
+        };
+        if let Some(blob) = blob {
+            let s = cstr_bytes_as_str(blob);
             let map = match mode {
                 0 => &mut self.sel,
                 1 => &mut self.cls,
                 _ => &mut self.ext_data,
             };
-            if !map.contains_key(&s) {
+            if !map.contains_key(s.as_ref()) {
                 *cursor = (*cursor + 7) & !7;
                 let off = *cursor;
                 let val = match mode {
@@ -591,7 +604,7 @@ impl JitObjcSlots {
                 };
                 *cursor += 8;
                 self.writes.push((off, val));
-                map.insert(s, off);
+                map.insert(s.into_owned(), off);
             }
         }
     }
@@ -612,17 +625,6 @@ impl JitObjcSlots {
     fn lookup_ext_data(&self, name: &str) -> usize {
         self.ext_data[name]
     }
-}
-
-/// Concatenates per-function compiled machine code buffers + static read-only data
-/// blobs into one flat executable image and patches all relocations in O(N).
-pub fn link_functions_with_rodata(
-    arch: TargetArch,
-    fn_bufs: &[CodeBuf],
-    rodata: &[Vec<u8>],
-    entry_fn: Option<usize>,
-) -> Result<LinkedProgram, String> {
-    link_functions_full(arch, fn_bufs, rodata, entry_fn, &[], false)
 }
 
 fn emit_aot_stub(arch: TargetArch, code: &mut Vec<u8>) -> usize {
@@ -651,211 +653,10 @@ fn emit_aot_stub(arch: TargetArch, code: &mut Vec<u8>) -> usize {
     off
 }
 
-/// Full linker supporting both JIT images and AOT executables with GOT/IAT stubs
-/// for `RuntimeFn` and `extern:` C-ABI calls (zero system linker required).
-pub fn link_functions_full(
-    arch: TargetArch,
-    fn_bufs: &[CodeBuf],
-    rodata: &[Vec<u8>],
-    entry_fn: Option<usize>,
-    extern_fn_names: &[Option<&str>],
-    aot: bool,
-) -> Result<LinkedProgram, String> {
-    use rustc_hash::FxHashMap;
-
-    let code_est: usize = fn_bufs.iter().map(|b| (b.len() + 15) & !15).sum();
-    let data_est: usize = rodata.iter().map(|d| (d.len() + 7) & !7).sum();
-    let mut code = Vec::with_capacity(code_est + data_est + 256);
-    let mut fn_offsets = Vec::with_capacity(fn_bufs.len());
-
-    for buf in fn_bufs {
-        while code.len() & 15 != 0 {
-            match arch {
-                TargetArch::X86_64 => code.push(0x90),
-                TargetArch::AArch64 => code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
-            }
-        }
-        fn_offsets.push(code.len());
-        code.extend_from_slice(buf.bytes());
-    }
-
-    // Append read-only data immediately after code so PC-relative addressing works in JIT & AOT.
-    let mut data_offsets = Vec::with_capacity(rodata.len());
-    for blob in rodata {
-        while code.len() & 7 != 0 {
-            code.push(0);
-        }
-        data_offsets.push(code.len());
-        code.extend_from_slice(blob);
-    }
-
-    // For JIT (`!aot`), pre-resolve Objective-C selector & foreign class pointer slots once at link time
-    // so execution loads them in a single PC-relative instruction with zero runtime calls.
-    let mut jit_objc = JitObjcSlots::new();
-    let mut objc_selref_patches: Vec<(usize, String)> = Vec::new();
-    let mut objc_classref_patches: Vec<(usize, String)> = Vec::new();
-    let mut extern_data_patches: Vec<(usize, String)> = Vec::new();
-    if !aot {
-        let mut cursor = code.len();
-        for buf in fn_bufs {
-            for &rel in buf.relocs() {
-                jit_objc.record_reloc(rel.kind, rel.target_fn, rodata, &mut cursor);
-            }
-        }
-        jit_objc.append_to_vec(&mut code);
-    }
-
-    // For AOT linking, append GOT/IAT jump stubs for every referenced runtime or extern symbol.
-    let mut imports: Vec<ImportEntry> = Vec::new();
-    let mut rt_stubs = [usize::MAX; crate::runtime::RuntimeFn::ALL.len()];
-    if aot {
-        let mut ext_stubs: FxHashMap<&str, usize> = FxHashMap::default();
-        for buf in fn_bufs {
-            for &rel in buf.relocs() {
-                match rel.kind {
-                    RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => {
-                        let rt = u16::try_from(rel.target_fn)
-                            .ok()
-                            .and_then(crate::runtime::RuntimeFn::from_u16)
-                            .ok_or_else(|| format!("invalid runtime fn id #{}", rel.target_fn))?;
-                        let slot = &mut rt_stubs[rel.target_fn as usize];
-                        if *slot == usize::MAX {
-                            let sym = rt.symbol_name();
-                            let off = if let Some(&existing) = ext_stubs.get(sym) {
-                                existing
-                            } else {
-                                let stub_off = emit_aot_stub(arch, &mut code);
-                                let lib = if sym.starts_with("objc_") {
-                                    ImportLib::Named("libobjc.A.dylib".to_string())
-                                } else {
-                                    ImportLib::Runtime
-                                };
-                                imports.push(ImportEntry {
-                                    name: sym.to_string(),
-                                    lib,
-                                    stub_offset: stub_off,
-                                });
-                                ext_stubs.insert(sym, stub_off);
-                                stub_off
-                            };
-                            *slot = off;
-                        }
-                    }
-                    RelocKind::Arm64Branch26
-                    | RelocKind::X86Rel32
-                    | RelocKind::Arm64FnAdr
-                    | RelocKind::X86FnRipRel32 => {
-                        if let Some(Some(ext_name)) = extern_fn_names.get(rel.target_fn as usize) {
-                            let sym = *ext_name;
-                            let stub_off = if let Some(&existing) = ext_stubs.get(sym) {
-                                existing
-                            } else {
-                                let off = emit_aot_stub(arch, &mut code);
-                                imports.push(ImportEntry {
-                                    name: sym.to_string(),
-                                    lib: classify_import_lib(sym),
-                                    stub_offset: off,
-                                });
-                                ext_stubs.insert(sym, off);
-                                off
-                            };
-                            fn_offsets[rel.target_fn as usize] = stub_off;
-                        }
-                    }
-                    _ => {}
-                }
-            }
-        }
-    }
-
-    for (fi, buf) in fn_bufs.iter().enumerate() {
-        let base = fn_offsets[fi];
-        for &rel in buf.relocs() {
-            let site = base + rel.offset as usize;
-            let target = match rel.kind {
-                RelocKind::X86Rel32
-                | RelocKind::Arm64Branch26
-                | RelocKind::Arm64FnAdr
-                | RelocKind::X86FnRipRel32 => *fn_offsets
-                    .get(rel.target_fn as usize)
-                    .ok_or_else(|| format!("relocation to invalid fn #{}", rel.target_fn))?,
-                RelocKind::X86RuntimeRel32 | RelocKind::Arm64RuntimeBranch26 => {
-                    let off = *rt_stubs
-                        .get(rel.target_fn as usize)
-                        .filter(|&&v| v != usize::MAX)
-                        .ok_or_else(|| format!("invalid runtime fn id #{}", rel.target_fn))?;
-                    off
-                }
-                RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => *data_offsets
-                    .get(rel.target_fn as usize)
-                    .ok_or_else(|| format!("relocation to invalid data #{}", rel.target_fn))?,
-                RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => {
-                    let blob = rodata
-                        .get(rel.target_fn as usize)
-                        .ok_or_else(|| format!("relocation to invalid objc sel #{}", rel.target_fn))?;
-                    let name = cstr_bytes_to_string(blob);
-                    if aot {
-                        objc_selref_patches.push((site, name));
-                        continue;
-                    }
-                    jit_objc.lookup(&name, false)
-                }
-                RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => {
-                    let blob = rodata
-                        .get(rel.target_fn as usize)
-                        .ok_or_else(|| format!("relocation to invalid objc class #{}", rel.target_fn))?;
-                    let name = cstr_bytes_to_string(blob);
-                    if aot {
-                        objc_classref_patches.push((site, name));
-                        continue;
-                    }
-                    jit_objc.lookup(&name, true)
-                }
-                RelocKind::Arm64ExternDataGot | RelocKind::X86ExternDataGot => {
-                    let blob = rodata
-                        .get(rel.target_fn as usize)
-                        .ok_or_else(|| format!("relocation to invalid extern data #{}", rel.target_fn))?;
-                    let name = cstr_bytes_to_string(blob);
-                    if aot {
-                        if !imports.iter().any(|i| i.name == name) {
-                            imports.push(ImportEntry {
-                                name: name.clone(),
-                                lib: classify_import_lib(&name),
-                                stub_offset: usize::MAX,
-                            });
-                        }
-                        extern_data_patches.push((site, name));
-                        continue;
-                    }
-                    jit_objc.lookup_ext_data(&name)
-                }
-            };
-            patch_reloc(&mut code, site, site, target, rel.kind)?;
-        }
-    }
-
-    let entry_offset = entry_fn.and_then(|i| fn_offsets.get(i).copied());
-    Ok(LinkedProgram {
-        arch,
-        code,
-        fn_offsets,
-        entry_offset,
-        imports,
-        fn_symbols: Vec::new(),
-        line_entries: Vec::new(),
-        source_files: Vec::new(),
-        link_libs: Vec::new(),
-        objc_selectors: Vec::new(),
-        objc_classes: Vec::new(),
-        objc_selref_patches,
-        objc_classref_patches,
-        extern_data_patches,
-    })
-}
-
-fn cstr_bytes_to_string(blob: &[u8]) -> String {
+#[inline]
+fn cstr_bytes_as_str(blob: &[u8]) -> std::borrow::Cow<'_, str> {
     let end = blob.iter().position(|&b| b == 0).unwrap_or(blob.len());
-    String::from_utf8_lossy(&blob[..end]).into_owned()
+    String::from_utf8_lossy(&blob[..end])
 }
 
 fn resolve_jit_objc_ref(name: &str, is_class: bool) -> usize {
@@ -1250,29 +1051,36 @@ pub mod jit {
         pub fn link_worker_chunks(
             arch: crate::config::TargetArch,
             chunks: &[super::WorkerCodeChunk],
+            inline_rodata: &[Vec<u8>],
             num_fns: usize,
             entry_fn: Option<usize>,
         ) -> Result<(Self, Option<usize>), String> {
             use super::RelocKind;
             use crate::config::TargetArch;
 
+            let inline_ro_len = inline_rodata.len() as u32;
             let mut chunk_bases = Vec::with_capacity(chunks.len());
             let mut data_base_indices = Vec::with_capacity(chunks.len());
             let mut fn_offsets = vec![0usize; num_fns];
             let mut cursor = 0usize;
-            let mut data_cursor = 0u32;
+            let mut data_cursor = inline_ro_len;
             for c in chunks {
                 cursor = (cursor + 15) & !15;
                 chunk_bases.push(cursor);
                 data_base_indices.push(data_cursor);
                 data_cursor += c.rodata.len() as u32;
-                for &(fid, loff) in &c.fn_offsets {
-                    fn_offsets[fid] = cursor + loff;
+                for e in &c.fn_entries {
+                    fn_offsets[e.fn_id] = cursor + e.code_start as usize;
                 }
                 cursor += c.code.len();
             }
             let code_end = cursor;
             let mut data_offsets = Vec::new();
+            for blob in inline_rodata {
+                cursor = (cursor + 7) & !7;
+                data_offsets.push(cursor);
+                cursor += blob.len();
+            }
             for c in chunks {
                 for blob in &c.rodata {
                     cursor = (cursor + 7) & !7;
@@ -1284,7 +1092,7 @@ pub mod jit {
             let mut jit_objc = super::JitObjcSlots::new();
             for c in chunks {
                 for &(_, target_id, kind) in &c.relocs {
-                    jit_objc.record_reloc(kind, target_id, &c.rodata, &mut cursor);
+                    jit_objc.record_reloc(kind, target_id, inline_rodata, &c.rodata, &mut cursor);
                 }
             }
             let objc_slot_writes = jit_objc.writes.as_slice();
@@ -1328,25 +1136,45 @@ pub mod jit {
                         | RelocKind::Arm64FnAdr
                         | RelocKind::X86FnRipRel32 => {
                             if (target_id & super::WORKER_THUNK_TAG) != 0 {
-                                base + c.thunk_offsets
+                                base + c.thunk_entries
                                     [(target_id & !super::WORKER_THUNK_TAG) as usize]
+                                    .code_start as usize
                             } else {
                                 fn_offsets[target_id as usize]
                             }
                         }
                         RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => {
-                            data_offsets[(data_base_idx + target_id) as usize]
+                            if target_id < inline_ro_len {
+                                data_offsets[target_id as usize]
+                            } else {
+                                data_offsets[(data_base_idx + (target_id - inline_ro_len)) as usize]
+                            }
                         }
                         RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => {
-                            let s = super::cstr_bytes_to_string(&c.rodata[target_id as usize]);
+                            let blob = if target_id < inline_ro_len {
+                                &inline_rodata[target_id as usize]
+                            } else {
+                                &c.rodata[(target_id - inline_ro_len) as usize]
+                            };
+                            let s = super::cstr_bytes_as_str(blob);
                             jit_objc.lookup(&s, false)
                         }
                         RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => {
-                            let s = super::cstr_bytes_to_string(&c.rodata[target_id as usize]);
+                            let blob = if target_id < inline_ro_len {
+                                &inline_rodata[target_id as usize]
+                            } else {
+                                &c.rodata[(target_id - inline_ro_len) as usize]
+                            };
+                            let s = super::cstr_bytes_as_str(blob);
                             jit_objc.lookup(&s, true)
                         }
                         RelocKind::Arm64ExternDataGot | RelocKind::X86ExternDataGot => {
-                            let s = super::cstr_bytes_to_string(&c.rodata[target_id as usize]);
+                            let blob = if target_id < inline_ro_len {
+                                &inline_rodata[target_id as usize]
+                            } else {
+                                &c.rodata[(target_id - inline_ro_len) as usize]
+                            };
+                            let s = super::cstr_bytes_as_str(blob);
                             jit_objc.lookup_ext_data(&s)
                         }
                         RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => continue,
@@ -1422,6 +1250,11 @@ pub mod jit {
                         #[cfg(target_os = "macos")]
                         pthread_jit_write_protect_np(0);
                         let mut di = 0usize;
+                        for blob in inline_rodata {
+                            let off = data_offsets[di] - code_end;
+                            data_out[off..off + blob.len()].copy_from_slice(blob);
+                            di += 1;
+                        }
                         for c in chunks {
                             for blob in &c.rodata {
                                 let off = data_offsets[di] - code_end;
@@ -1462,6 +1295,11 @@ pub mod jit {
                         }
                     }
                     let mut di = 0usize;
+                    for blob in inline_rodata {
+                        let off = data_offsets[di] - code_end;
+                        data_out[off..off + blob.len()].copy_from_slice(blob);
+                        di += 1;
+                    }
                     for c in chunks {
                         for blob in &c.rodata {
                             let off = data_offsets[di] - code_end;
@@ -2366,53 +2204,257 @@ pub mod jit {
 /// High-bit tag identifying a worker-local outlined concurrency thunk in `WorkerCodeChunk::relocs`.
 pub const WORKER_THUNK_TAG: u32 = 0x8000_0000;
 
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkFnEntry {
+    pub fn_id: usize,
+    pub code_start: u32,
+    pub code_len: u32,
+    pub reloc_start: u32,
+    pub reloc_len: u32,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub struct ChunkThunkEntry {
+    pub code_start: u32,
+    pub code_len: u32,
+    pub reloc_start: u32,
+    pub reloc_len: u32,
+}
+
 #[derive(Debug, Default)]
 pub struct WorkerCodeChunk {
     pub code: Vec<u8>,
-    /// `(fn_id, local_offset_in_chunk)`
-    pub fn_offsets: Vec<(usize, usize)>,
-    /// Local byte offset of each worker-local outlined thunk (`WORKER_THUNK_TAG | idx`).
-    pub thunk_offsets: Vec<usize>,
+    pub fn_entries: Vec<ChunkFnEntry>,
+    pub thunk_entries: Vec<ChunkThunkEntry>,
     /// `(site_offset_in_chunk, target_fn_or_data, kind)`
     pub relocs: Vec<(usize, u32, RelocKind)>,
     pub rodata: Vec<Vec<u8>>,
     pub total_spills: usize,
 }
 
-/// Links worker code chunks into one flat executable image in O(chunks + relocs).
-pub fn link_worker_chunks(
-    arch: TargetArch,
+impl WorkerCodeChunk {
+    pub fn clear(&mut self) {
+        self.code.clear();
+        self.fn_entries.clear();
+        self.thunk_entries.clear();
+        self.relocs.clear();
+        self.rodata.clear();
+        self.total_spills = 0;
+    }
+}
+
+/// Computes reachability of user functions and worker-local thunks from `roots`
+/// directly over `WorkerCodeChunk` relocations without allocating per-function `CodeBuf`s.
+pub fn compute_live_in_chunks(
     chunks: &[WorkerCodeChunk],
     num_fns: usize,
-    entry_fn: Option<usize>,
-) -> Result<LinkedProgram, String> {
-    let code_est: usize = chunks.iter().map(|c| (c.code.len() + 15) & !15).sum();
-    let data_est: usize = chunks
-        .iter()
-        .flat_map(|c| c.rodata.iter())
-        .map(|d| (d.len() + 7) & !7)
-        .sum();
-    let mut code = Vec::with_capacity(code_est + data_est + 32);
-    let mut chunk_bases = Vec::with_capacity(chunks.len());
-    let mut fn_offsets = vec![0usize; num_fns];
-
-    for c in chunks {
-        while code.len() & 15 != 0 {
-            match arch {
-                TargetArch::X86_64 => code.push(0x90),
-                TargetArch::AArch64 => code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
+    roots: &[usize],
+) -> (Vec<bool>, Vec<Vec<bool>>) {
+    let mut fn_loc: Vec<(u16, u32)> = vec![(u16::MAX, 0); num_fns];
+    for (ci, c) in chunks.iter().enumerate() {
+        for (ei, e) in c.fn_entries.iter().enumerate() {
+            if e.fn_id < num_fns {
+                fn_loc[e.fn_id] = (ci as u16, ei as u32);
             }
         }
-        let base = code.len();
-        chunk_bases.push(base);
-        code.extend_from_slice(&c.code);
-        for &(fid, loff) in &c.fn_offsets {
-            fn_offsets[fid] = base + loff;
+    }
+    let mut live_fns = vec![false; num_fns];
+    let mut live_thunks: Vec<Vec<bool>> = chunks
+        .iter()
+        .map(|c| vec![false; c.thunk_entries.len()])
+        .collect();
+
+    // Queue entries: `(is_thunk, chunk_or_0, idx)`
+    let mut q: Vec<(bool, u16, u32)> = Vec::with_capacity(roots.len() * 4 + 32);
+    for &r in roots {
+        if r < num_fns && !live_fns[r] {
+            live_fns[r] = true;
+            q.push((false, 0, r as u32));
+        }
+    }
+    let mut qi = 0usize;
+    while qi < q.len() {
+        let (is_thunk, ci_u16, idx) = q[qi];
+        qi += 1;
+        let (ci, r_start, r_end) = if is_thunk {
+            let ci = ci_u16 as usize;
+            let te = chunks[ci].thunk_entries[idx as usize];
+            (ci, te.reloc_start as usize, (te.reloc_start + te.reloc_len) as usize)
+        } else {
+            let (loc_ci, loc_ei) = fn_loc[idx as usize];
+            if loc_ci == u16::MAX {
+                continue;
+            }
+            let ci = loc_ci as usize;
+            let fe = chunks[ci].fn_entries[loc_ei as usize];
+            (ci, fe.reloc_start as usize, (fe.reloc_start + fe.reloc_len) as usize)
+        };
+        for &(_, target_id, kind) in &chunks[ci].relocs[r_start..r_end] {
+            if !matches!(
+                kind,
+                RelocKind::X86Rel32
+                    | RelocKind::Arm64Branch26
+                    | RelocKind::Arm64FnAdr
+                    | RelocKind::X86FnRipRel32
+            ) {
+                continue;
+            }
+            if (target_id & WORKER_THUNK_TAG) != 0 {
+                let ti = (target_id & !WORKER_THUNK_TAG) as usize;
+                if ti < live_thunks[ci].len() && !live_thunks[ci][ti] {
+                    live_thunks[ci][ti] = true;
+                    q.push((true, ci as u16, ti as u32));
+                }
+            } else {
+                let fi = target_id as usize;
+                if fi < num_fns && !live_fns[fi] {
+                    live_fns[fi] = true;
+                    q.push((false, 0, fi as u32));
+                }
+            }
+        }
+    }
+    (live_fns, live_thunks)
+}
+
+/// Unified chunk linker supporting JIT, AOT, shared `@inline` rodata, and optional DCE.
+pub fn link_worker_chunks_full(
+    arch: TargetArch,
+    chunks: &[WorkerCodeChunk],
+    inline_rodata: &[Vec<u8>],
+    num_fns: usize,
+    entry_fn: Option<usize>,
+    extern_fn_names: &[Option<&str>],
+    aot: bool,
+    live: Option<(&[bool], &[Vec<bool>])>,
+) -> Result<LinkedProgram, String> {
+    use rustc_hash::FxHashMap;
+    use std::borrow::Cow;
+
+    let inline_ro_len = inline_rodata.len() as u32;
+    let code_est: usize = if let Some((live_fns, live_thunks)) = live {
+        let mut total = 0usize;
+        for (ci, c) in chunks.iter().enumerate() {
+            for e in &c.fn_entries {
+                if live_fns[e.fn_id] {
+                    total += (e.code_len as usize + 15) & !15;
+                }
+            }
+            for (ti, te) in c.thunk_entries.iter().enumerate() {
+                if live_thunks[ci][ti] {
+                    total += (te.code_len as usize + 15) & !15;
+                }
+            }
+        }
+        total
+    } else {
+        chunks.iter().map(|c| (c.code.len() + 15) & !15).sum()
+    };
+    let data_est: usize = inline_rodata
+        .iter()
+        .chain(chunks.iter().flat_map(|c| c.rodata.iter()))
+        .map(|d| (d.len() + 7) & !7)
+        .sum();
+    let mut code = Vec::with_capacity(code_est + data_est + 256);
+    let mut fn_offsets = vec![0usize; num_fns];
+    let mut thunk_abs_offsets: Vec<Vec<usize>> = Vec::with_capacity(chunks.len());
+    // Flat L1-hot list of live reloc ranges: `(chunk_idx, abs_base, local_start, reloc_start, reloc_end)`.
+    let mut live_spans: Vec<(u16, usize, usize, u32, u32)> = Vec::with_capacity(num_fns);
+
+    if let Some((live_fns, live_thunks)) = live {
+        for (ci, c) in chunks.iter().enumerate() {
+            for e in &c.fn_entries {
+                if !live_fns[e.fn_id] {
+                    continue;
+                }
+                while code.len() & 15 != 0 {
+                    match arch {
+                        TargetArch::X86_64 => code.push(0x90),
+                        TargetArch::AArch64 => {
+                            code.extend_from_slice(&0xD503_201Fu32.to_le_bytes())
+                        }
+                    }
+                }
+                let abs_base = code.len();
+                fn_offsets[e.fn_id] = abs_base;
+                let s = e.code_start as usize;
+                code.extend_from_slice(&c.code[s..s + e.code_len as usize]);
+                if e.reloc_len != 0 {
+                    live_spans.push((
+                        ci as u16,
+                        abs_base,
+                        s,
+                        e.reloc_start,
+                        e.reloc_start + e.reloc_len,
+                    ));
+                }
+            }
+            let mut t_offs = vec![0usize; c.thunk_entries.len()];
+            for (ti, te) in c.thunk_entries.iter().enumerate() {
+                if !live_thunks[ci][ti] {
+                    continue;
+                }
+                while code.len() & 15 != 0 {
+                    match arch {
+                        TargetArch::X86_64 => code.push(0x90),
+                        TargetArch::AArch64 => {
+                            code.extend_from_slice(&0xD503_201Fu32.to_le_bytes())
+                        }
+                    }
+                }
+                let abs_base = code.len();
+                t_offs[ti] = abs_base;
+                let s = te.code_start as usize;
+                code.extend_from_slice(&c.code[s..s + te.code_len as usize]);
+                if te.reloc_len != 0 {
+                    live_spans.push((
+                        ci as u16,
+                        abs_base,
+                        s,
+                        te.reloc_start,
+                        te.reloc_start + te.reloc_len,
+                    ));
+                }
+            }
+            thunk_abs_offsets.push(t_offs);
+        }
+    } else {
+        for (ci, c) in chunks.iter().enumerate() {
+            while code.len() & 15 != 0 {
+                match arch {
+                    TargetArch::X86_64 => code.push(0x90),
+                    TargetArch::AArch64 => code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
+                }
+            }
+            let base = code.len();
+            code.extend_from_slice(&c.code);
+            for e in &c.fn_entries {
+                fn_offsets[e.fn_id] = base + e.code_start as usize;
+            }
+            let mut t_offs = Vec::with_capacity(c.thunk_entries.len());
+            for te in &c.thunk_entries {
+                t_offs.push(base + te.code_start as usize);
+            }
+            thunk_abs_offsets.push(t_offs);
+            if !c.relocs.is_empty() {
+                live_spans.push((ci as u16, base, 0, 0, c.relocs.len() as u32));
+            }
         }
     }
 
-    let mut data_offsets = Vec::new();
+    let mut data_offsets = Vec::with_capacity(
+        inline_rodata.len() + chunks.iter().map(|c| c.rodata.len()).sum::<usize>(),
+    );
+    for blob in inline_rodata {
+        while code.len() & 7 != 0 {
+            code.push(0);
+        }
+        data_offsets.push(code.len());
+        code.extend_from_slice(blob);
+    }
+    let mut data_base_indices = Vec::with_capacity(chunks.len());
     for c in chunks {
+        data_base_indices.push(data_offsets.len() as u32);
         for blob in &c.rodata {
             while code.len() & 7 != 0 {
                 code.push(0);
@@ -2423,50 +2465,169 @@ pub fn link_worker_chunks(
     }
 
     let mut jit_objc = JitObjcSlots::new();
-    let mut cursor = code.len();
-    for c in chunks {
-        for &(_, target_id, kind) in &c.relocs {
-            jit_objc.record_reloc(kind, target_id, &c.rodata, &mut cursor);
+    let mut objc_selref_patches: Vec<(usize, String)> = Vec::new();
+    let mut objc_classref_patches: Vec<(usize, String)> = Vec::new();
+    let mut extern_data_patches: Vec<(usize, String)> = Vec::new();
+    let mut imports: Vec<ImportEntry> = Vec::new();
+    let mut rt_stubs = [usize::MAX; crate::runtime::RuntimeFn::ALL.len()];
+    let mut ext_stubs: FxHashMap<Cow<'_, str>, usize> = FxHashMap::default();
+
+    if !aot {
+        let mut cursor = code.len();
+        for &(ci_u16, _, _, rs, re) in &live_spans {
+            let c = &chunks[ci_u16 as usize];
+            for &(_, target_id, kind) in &c.relocs[rs as usize..re as usize] {
+                jit_objc.record_reloc(kind, target_id, inline_rodata, &c.rodata, &mut cursor);
+            }
+        }
+        jit_objc.append_to_vec(&mut code);
+    } else {
+        for &(ci_u16, _, _, rs, re) in &live_spans {
+            let c = &chunks[ci_u16 as usize];
+            for &(_, target_id, kind) in &c.relocs[rs as usize..re as usize] {
+                match kind {
+                    RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => {
+                        let rt = u16::try_from(target_id)
+                            .ok()
+                            .and_then(crate::runtime::RuntimeFn::from_u16)
+                            .ok_or_else(|| format!("invalid runtime fn id #{target_id}"))?;
+                        let slot = &mut rt_stubs[target_id as usize];
+                        if *slot == usize::MAX {
+                            let sym = rt.symbol_name();
+                            let off = if let Some(&existing) = ext_stubs.get(sym) {
+                                existing
+                            } else {
+                                let stub_off = emit_aot_stub(arch, &mut code);
+                                let lib = if sym.starts_with("objc_") {
+                                    ImportLib::Named("libobjc.A.dylib".to_string())
+                                } else {
+                                    ImportLib::Runtime
+                                };
+                                imports.push(ImportEntry {
+                                    name: sym.to_string(),
+                                    lib,
+                                    stub_offset: stub_off,
+                                });
+                                ext_stubs.insert(Cow::Borrowed(sym), stub_off);
+                                stub_off
+                            };
+                            *slot = off;
+                        }
+                    }
+                    RelocKind::Arm64Branch26
+                    | RelocKind::X86Rel32
+                    | RelocKind::Arm64FnAdr
+                    | RelocKind::X86FnRipRel32
+                        if (target_id & WORKER_THUNK_TAG) == 0 =>
+                    {
+                        if let Some(Some(ext_name)) = extern_fn_names.get(target_id as usize) {
+                            let sym = *ext_name;
+                            let stub_off = if let Some(&existing) = ext_stubs.get(sym) {
+                                existing
+                            } else {
+                                let off = emit_aot_stub(arch, &mut code);
+                                imports.push(ImportEntry {
+                                    name: sym.to_string(),
+                                    lib: classify_import_lib(sym),
+                                    stub_offset: off,
+                                });
+                                ext_stubs.insert(Cow::Borrowed(sym), off);
+                                off
+                            };
+                            fn_offsets[target_id as usize] = stub_off;
+                        }
+                    }
+                    _ => {}
+                }
+            }
         }
     }
-    jit_objc.append_to_vec(&mut code);
 
-    let mut data_base_idx = 0u32;
-    for (ci, c) in chunks.iter().enumerate() {
-        let base = chunk_bases[ci];
-        for &(site_local, target_id, kind) in &c.relocs {
-            let site = base + site_local;
+    for &(ci_u16, abs_base, local_start, rs, re) in &live_spans {
+        let ci = ci_u16 as usize;
+        let c = &chunks[ci];
+        let data_base_idx = data_base_indices[ci];
+        for &(site_local, target_id, kind) in &c.relocs[rs as usize..re as usize] {
+            let site = abs_base + (site_local - local_start);
             let target = match kind {
                 RelocKind::X86Rel32
                 | RelocKind::Arm64Branch26
                 | RelocKind::Arm64FnAdr
                 | RelocKind::X86FnRipRel32 => {
                     if (target_id & WORKER_THUNK_TAG) != 0 {
-                        base + c.thunk_offsets[(target_id & !WORKER_THUNK_TAG) as usize]
+                        thunk_abs_offsets[ci][(target_id & !WORKER_THUNK_TAG) as usize]
                     } else {
-                        fn_offsets[target_id as usize]
+                        *fn_offsets
+                            .get(target_id as usize)
+                            .ok_or_else(|| format!("relocation to invalid fn #{target_id}"))?
                     }
                 }
+                RelocKind::X86RuntimeRel32 | RelocKind::Arm64RuntimeBranch26 => {
+                    if !aot {
+                        continue;
+                    }
+                    *rt_stubs
+                        .get(target_id as usize)
+                        .filter(|&&v| v != usize::MAX)
+                        .ok_or_else(|| format!("invalid runtime fn id #{target_id}"))?
+                }
                 RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => {
-                    data_offsets[(data_base_idx + target_id) as usize]
+                    if target_id < inline_ro_len {
+                        data_offsets[target_id as usize]
+                    } else {
+                        data_offsets[(data_base_idx + (target_id - inline_ro_len)) as usize]
+                    }
                 }
                 RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => {
-                    let s = cstr_bytes_to_string(&c.rodata[target_id as usize]);
-                    jit_objc.lookup(&s, false)
+                    let blob = if target_id < inline_ro_len {
+                        &inline_rodata[target_id as usize]
+                    } else {
+                        &c.rodata[(target_id - inline_ro_len) as usize]
+                    };
+                    let name = cstr_bytes_as_str(blob);
+                    if aot {
+                        objc_selref_patches.push((site, name.into_owned()));
+                        continue;
+                    }
+                    jit_objc.lookup(&name, false)
                 }
                 RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => {
-                    let s = cstr_bytes_to_string(&c.rodata[target_id as usize]);
-                    jit_objc.lookup(&s, true)
+                    let blob = if target_id < inline_ro_len {
+                        &inline_rodata[target_id as usize]
+                    } else {
+                        &c.rodata[(target_id - inline_ro_len) as usize]
+                    };
+                    let name = cstr_bytes_as_str(blob);
+                    if aot {
+                        objc_classref_patches.push((site, name.into_owned()));
+                        continue;
+                    }
+                    jit_objc.lookup(&name, true)
                 }
                 RelocKind::Arm64ExternDataGot | RelocKind::X86ExternDataGot => {
-                    let s = cstr_bytes_to_string(&c.rodata[target_id as usize]);
-                    jit_objc.lookup_ext_data(&s)
+                    let blob = if target_id < inline_ro_len {
+                        &inline_rodata[target_id as usize]
+                    } else {
+                        &c.rodata[(target_id - inline_ro_len) as usize]
+                    };
+                    let name = cstr_bytes_as_str(blob);
+                    if aot {
+                        if !ext_stubs.contains_key(name.as_ref()) {
+                            imports.push(ImportEntry {
+                                name: name.as_ref().to_string(),
+                                lib: classify_import_lib(&name),
+                                stub_offset: usize::MAX,
+                            });
+                            ext_stubs.insert(name.clone(), usize::MAX);
+                        }
+                        extern_data_patches.push((site, name.into_owned()));
+                        continue;
+                    }
+                    jit_objc.lookup_ext_data(&name)
                 }
-                RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => continue,
             };
             patch_reloc(&mut code, site, site, target, kind)?;
         }
-        data_base_idx += c.rodata.len() as u32;
     }
 
     let entry_offset = entry_fn.and_then(|i| fn_offsets.get(i).copied());
@@ -2475,16 +2636,16 @@ pub fn link_worker_chunks(
         code,
         fn_offsets,
         entry_offset,
-        imports: Vec::new(),
+        imports,
         fn_symbols: Vec::new(),
         line_entries: Vec::new(),
         source_files: Vec::new(),
         link_libs: Vec::new(),
         objc_selectors: Vec::new(),
         objc_classes: Vec::new(),
-        objc_selref_patches: Vec::new(),
-        objc_classref_patches: Vec::new(),
-        extern_data_patches: Vec::new(),
+        objc_selref_patches,
+        objc_classref_patches,
+        extern_data_patches,
     })
 }
 
