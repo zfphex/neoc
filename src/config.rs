@@ -309,6 +309,10 @@ pub struct CompileOptions {
     pub emit_asm: bool,
     /// When `true`, records tagged lowering telemetry (`FnLoweringReport`) during codegen.
     pub inspect: bool,
+    /// When `true`, reserves `RBP` and emits frame pointers on non-Win64 x86-64 for stack sampling.
+    pub frame_pointers: bool,
+    /// When `true`, records lightweight `(pc_offset, Span)` line mappings for profiler attribution.
+    pub record_lines: bool,
     /// When `true`, unresolved reachable `extern:` symbols fail compilation in JIT mode.
     pub require_externs: bool,
     /// When `true` (and `!aot`), preloads `@link(...)` dynamic libraries for JIT execution.
@@ -345,6 +349,8 @@ impl Default for CompileOptions {
             bench_mode: false,
             emit_asm: false,
             inspect: false,
+            frame_pointers: false,
+            record_lines: false,
             require_externs: false,
             preload_jit_libs: true,
             target_simd_bytes: target.default_simd_bytes(),

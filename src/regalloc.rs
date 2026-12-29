@@ -43,6 +43,7 @@ pub enum Loc {
 pub struct TargetDesc {
     pub arch: TargetArch,
     pub target_os: crate::config::TargetOs,
+    pub frame_pointers: bool,
     pub gp_caller: &'static [u8],
     pub gp_callee: &'static [u8],
     pub gp_caller_mask: u64,
@@ -79,6 +80,14 @@ impl TargetDesc {
     }
 
     pub fn for_arch_os(arch: TargetArch, target_os: crate::config::TargetOs) -> Self {
+        Self::for_arch_os_fp(arch, target_os, false)
+    }
+
+    pub fn for_arch_os_fp(
+        arch: TargetArch,
+        target_os: crate::config::TargetOs,
+        frame_pointers: bool,
+    ) -> Self {
         match arch {
             TargetArch::AArch64 => {
                 const GP_CALLER: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -90,6 +99,7 @@ impl TargetDesc {
                 Self {
                     arch,
                     target_os,
+                    frame_pointers,
                     gp_caller: GP_CALLER,
                     gp_callee: GP_CALLEE,
                     gp_caller_mask: regs_mask(GP_CALLER),
@@ -113,6 +123,7 @@ impl TargetDesc {
             TargetArch::X86_64 => {
                 const WIN_GP_CALLER: &[u8] = &[0, 1, 2, 8, 9];
                 const WIN_GP_CALLEE: &[u8] = &[3, 5, 6, 7, 12, 13, 14, 15];
+                const WIN_GP_CALLEE_FP: &[u8] = &[3, 6, 7, 12, 13, 14, 15];
                 const WIN_FP_CALLER: &[u8] = &[0, 1, 2, 3];
                 const WIN_FP_CALLEE: &[u8] = &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
                 const WIN_GP_ARGS: &[u8] = &[1, 2, 8, 9];
@@ -120,6 +131,7 @@ impl TargetDesc {
 
                 const SYSV_GP_CALLER: &[u8] = &[0, 7, 6, 2, 1, 8, 9];
                 const SYSV_GP_CALLEE: &[u8] = &[3, 5, 12, 13, 14, 15];
+                const SYSV_GP_CALLEE_FP: &[u8] = &[3, 12, 13, 14, 15];
                 const SYSV_FP_CALLER: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
                 const SYSV_FP_CALLEE: &[u8] = &[];
                 const SYSV_GP_ARGS: &[u8] = &[7, 6, 2, 1, 8, 9];
@@ -127,7 +139,12 @@ impl TargetDesc {
 
                 let is_win = target_os == crate::config::TargetOs::Windows;
                 let gp_caller = if is_win { WIN_GP_CALLER } else { SYSV_GP_CALLER };
-                let gp_callee = if is_win { WIN_GP_CALLEE } else { SYSV_GP_CALLEE };
+                let gp_callee = match (is_win, frame_pointers) {
+                    (true, false) => WIN_GP_CALLEE,
+                    (true, true) => WIN_GP_CALLEE_FP,
+                    (false, false) => SYSV_GP_CALLEE,
+                    (false, true) => SYSV_GP_CALLEE_FP,
+                };
                 let fp_caller = if is_win { WIN_FP_CALLER } else { SYSV_FP_CALLER };
                 let fp_callee = if is_win { WIN_FP_CALLEE } else { SYSV_FP_CALLEE };
                 let gp_args = if is_win { WIN_GP_ARGS } else { SYSV_GP_ARGS };
@@ -137,6 +154,7 @@ impl TargetDesc {
                 Self {
                     arch,
                     target_os,
+                    frame_pointers,
                     gp_caller,
                     gp_callee,
                     gp_caller_mask: regs_mask(gp_caller),
@@ -2157,12 +2175,13 @@ pub fn plan_frame_into(
 
     let stack_size = (off + 15) & !15;
 
+    let force_fp = target.frame_pointers;
     let is_pure_leaf =
         !alloc.has_calls && out.saved_gp.is_empty() && out.saved_fp.is_empty() && stack_size == 0;
 
-    let omit_frame = cfg.leaf_pruning && is_pure_leaf;
+    let omit_frame = !force_fp && cfg.leaf_pruning && is_pure_leaf;
 
-    let shrink_wrap = if cfg.shrink_wrap && !omit_frame {
+    let shrink_wrap = if !force_fp && cfg.shrink_wrap && !omit_frame {
         detect_shrink_wrap(func, target, alloc)
     } else {
         None

@@ -1534,8 +1534,9 @@ pub fn emit_x64_with_mode(
 
     // Compute exact 16-byte aligned RSP adjustment:
     // On entry, `call` pushed an 8-byte return address (RSP ≡ 8 mod 16).
-    // Pushing `saved_gp.len()` registers changes parity; add 8 if even so RSP ≡ 0 mod 16.
-    let pushed = frame.saved_gp.len();
+    // Pushing `saved_gp.len()` (+ RBP when `frame_pointers`) changes parity; add 8 if even so RSP ≡ 0 mod 16.
+    let use_fp = target.frame_pointers;
+    let pushed = frame.saved_gp.len() + usize::from(use_fp);
     let align_pad = if pushed % 2 == 0 { 8u32 } else { 0u32 };
     let sp_sub = if frame.omit_frame {
         0
@@ -1615,12 +1616,12 @@ pub fn emit_x64_with_mode(
         }
     }
 
-    let caller_arg_base = (sp_sub + (frame.saved_gp.len() as u32) * 8 + 8) as i32;
+    let caller_arg_base = (sp_sub + (pushed as u32) * 8 + 8) as i32;
     let has_v256 = alloc.has_v256;
 
     if frame.shrink_wrap.is_none() {
         if !frame.omit_frame {
-            emit_x64_prologue(frame, sp_sub, target.is_win64(), buf);
+            emit_x64_prologue(frame, sp_sub, target.is_win64(), use_fp, buf);
         }
         emit_x64_entry_moves(
             func,
@@ -1649,7 +1650,7 @@ pub fn emit_x64_with_mode(
             .shrink_wrap
             .is_some_and(|sw| sw.slow_entry_bb.0 as usize == bi)
         {
-            emit_x64_prologue(frame, sp_sub, target.is_win64(), buf);
+            emit_x64_prologue(frame, sp_sub, target.is_win64(), use_fp, buf);
             emit_x64_entry_moves(
                 func,
                 target,
@@ -2154,7 +2155,7 @@ pub fn emit_x64_with_mode(
                     X64Enc::new(buf).vzeroupper();
                 }
                 if !frame.omit_frame && !is_fast_exit {
-                    emit_x64_epilogue(frame, sp_sub, buf);
+                    emit_x64_epilogue(frame, sp_sub, use_fp, buf);
                 }
                 X64Enc::new(buf).ret();
             }
@@ -2180,7 +2181,7 @@ pub fn emit_x64_with_mode(
                     X64Enc::new(buf).vzeroupper();
                 }
                 if !frame.omit_frame && !is_fast_exit {
-                    emit_x64_epilogue(frame, sp_sub, buf);
+                    emit_x64_epilogue(frame, sp_sub, use_fp, buf);
                 }
                 X64Enc::new(buf).jmp_reloc(target_fn);
             }
@@ -2486,35 +2487,145 @@ fn emit_x64_entry_moves(
     }
 }
 
-fn emit_x64_prologue(frame: &FramePlan, sp_sub: u32, is_win64: bool, buf: &mut CodeBuf) {
+fn emit_x64_prologue(
+    frame: &FramePlan,
+    sp_sub: u32,
+    is_win64: bool,
+    use_fp: bool,
+    buf: &mut CodeBuf,
+) {
     let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
-    let mut e = X64Enc::new(buf);
-    for &r in &frame.saved_gp {
-        e.push(Gpr(r.0));
-    }
-    if is_win64 && sp_sub >= 4096 {
-        let mut rem = sp_sub;
-        while rem >= 4096 {
-            e.sub_imm(true, Gpr::RSP, 4096);
-            e.store(false, Mem::base_disp(Gpr::RSP, 0), Gpr::RAX);
-            rem -= 4096;
+    let prolog_start = buf.len() as u32;
+    // Stack-allocated Win64 UNWIND_CODE entries `(slot_count, [w0, w1, w2])` in forward order.
+    let mut uw_entries: [(u8, [u16; 3]); 64] = [(0, [0; 3]); 64];
+    let mut uw_len = 0usize;
+    let mut uw_overflow = false;
+    {
+        let mut e = X64Enc::new(buf);
+        if use_fp {
+            e.push(Gpr::RBP);
+            if is_win64 && uw_len < uw_entries.len() {
+                let off = (e.buf.len() as u32 - prolog_start) as u16;
+                uw_entries[uw_len] = (1, [off | ((Gpr::RBP.0 as u16) << 12), 0, 0]);
+                uw_len += 1;
+            }
+            e.mov(true, Gpr::RBP, Gpr::RSP);
         }
-        if rem > 0 {
-            e.sub_imm(true, Gpr::RSP, rem as i32);
+        for &r in &frame.saved_gp {
+            e.push(Gpr(r.0));
+            if is_win64 {
+                if uw_len < uw_entries.len() {
+                    let off = (e.buf.len() as u32 - prolog_start) as u16;
+                    uw_entries[uw_len] = (1, [off | ((r.0 as u16) << 12), 0, 0]);
+                    uw_len += 1;
+                } else {
+                    uw_overflow = true;
+                }
+            }
         }
-    } else if sp_sub > 0 {
-        e.sub_imm(true, Gpr::RSP, sp_sub as i32);
+        if sp_sub > 0 {
+            if is_win64 && sp_sub >= 4096 {
+                // Probe 4 KB stack guard pages downward via volatile R10/R11 before one single
+                // `sub rsp, sp_sub` so Win64 UNWIND_INFO stays a single UWOP_ALLOC_LARGE entry
+                // and never exceeds the 255-byte SizeOfProlog limit for huge frames.
+                e.mov(true, Gpr::R10, Gpr::RSP);
+                e.mov(true, Gpr::R11, Gpr::RSP);
+                e.sub_imm(true, Gpr::R11, sp_sub as i32);
+                let probe_loop = e.buf.new_label();
+                let probe_done = e.buf.new_label();
+                e.buf.bind_label(probe_loop);
+                e.sub_imm(true, Gpr::R10, 4096);
+                e.cmp(true, Gpr::R10, Gpr::R11);
+                e.jcc(Cond::Be, probe_done);
+                e.store(false, Mem::base_disp(Gpr::R10, 0), Gpr::RAX);
+                e.jmp(probe_loop);
+                e.buf.bind_label(probe_done);
+                e.store(false, Mem::base_disp(Gpr::R11, 0), Gpr::RAX);
+            }
+            e.sub_imm(true, Gpr::RSP, sp_sub as i32);
+            if is_win64 {
+                if uw_len < uw_entries.len() {
+                    let off = (e.buf.len() as u32 - prolog_start) as u16;
+                    if sp_sub <= 128 && (sp_sub & 7) == 0 {
+                        uw_entries[uw_len] =
+                            (1, [off | (2 << 8) | ((((sp_sub / 8) - 1) as u16) << 12), 0, 0]);
+                    } else if sp_sub <= 512 * 1024 - 8 && (sp_sub & 7) == 0 {
+                        uw_entries[uw_len] = (2, [off | (1 << 8), (sp_sub / 8) as u16, 0]);
+                    } else {
+                        uw_entries[uw_len] = (
+                            3,
+                            [
+                                off | (1 << 8) | (1 << 12),
+                                (sp_sub & 0xFFFF) as u16,
+                                (sp_sub >> 16) as u16,
+                            ],
+                        );
+                    }
+                    uw_len += 1;
+                } else {
+                    uw_overflow = true;
+                }
+            }
+        }
+        for (i, &r) in frame.saved_fp.iter().enumerate() {
+            let slot_off = frame.fp_save_base + i as u32 * 16;
+            e.movups_store(Mem::base_disp(Gpr::RSP, slot_off as i32), Xmm(r.0));
+            if is_win64 {
+                if uw_len < uw_entries.len() {
+                    let off = (e.buf.len() as u32 - prolog_start) as u16;
+                    if slot_off / 16 <= 0xFFFF {
+                        uw_entries[uw_len] = (
+                            2,
+                            [
+                                off | (8 << 8) | ((r.0 as u16) << 12),
+                                (slot_off / 16) as u16,
+                                0,
+                            ],
+                        );
+                    } else {
+                        uw_entries[uw_len] = (
+                            3,
+                            [
+                                off | (9 << 8) | ((r.0 as u16) << 12),
+                                (slot_off & 0xFFFF) as u16,
+                                (slot_off >> 16) as u16,
+                            ],
+                        );
+                    }
+                    uw_len += 1;
+                } else {
+                    uw_overflow = true;
+                }
+            }
+        }
     }
-    for (i, &r) in frame.saved_fp.iter().enumerate() {
-        e.movups_store(
-            Mem::base_disp(Gpr::RSP, (frame.fp_save_base + i as u32 * 16) as i32),
-            Xmm(r.0),
-        );
+    if is_win64 && !uw_overflow && uw_len > 0 {
+        let prolog_size = buf.len() as u32 - prolog_start;
+        if prolog_size <= 255 {
+            // Win64 UNWIND_INFO requires entries ordered from highest code offset to lowest.
+            let mut flat = [0u16; 128];
+            let mut flen = 0usize;
+            let mut fits = true;
+            for idx in (0..uw_len).rev() {
+                let (cnt, words) = uw_entries[idx];
+                if flen + cnt as usize > flat.len() {
+                    fits = false;
+                    break;
+                }
+                for w in &words[..cnt as usize] {
+                    flat[flen] = *w;
+                    flen += 1;
+                }
+            }
+            if fits && flen <= 255 {
+                buf.set_win64_unwind(prolog_start, prolog_size as u8, &flat[..flen]);
+            }
+        }
     }
     buf.pop_origin(prev);
 }
 
-fn emit_x64_epilogue(frame: &FramePlan, sp_sub: u32, buf: &mut CodeBuf) {
+fn emit_x64_epilogue(frame: &FramePlan, sp_sub: u32, use_fp: bool, buf: &mut CodeBuf) {
     let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
     let mut e = X64Enc::new(buf);
     for (i, &r) in frame.saved_fp.iter().enumerate() {
@@ -2528,6 +2639,9 @@ fn emit_x64_epilogue(frame: &FramePlan, sp_sub: u32, buf: &mut CodeBuf) {
     }
     for &r in frame.saved_gp.iter().rev() {
         e.pop(Gpr(r.0));
+    }
+    if use_fp {
+        e.pop(Gpr::RBP);
     }
     buf.pop_origin(prev);
 }

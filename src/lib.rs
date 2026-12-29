@@ -13,6 +13,7 @@ pub mod ast;
 pub mod config;
 pub mod diag;
 pub mod driver;
+pub mod flamegraph;
 pub mod fmt;
 pub mod gpu_msl;
 pub mod gpu_spirv;

@@ -58,6 +58,7 @@ pub extern "C" fn rt_app_run_main(entry: extern "C" fn() -> i32) -> i32 {
         .name("neolang-main".to_string())
         .stack_size(8 * 1024 * 1024)
         .spawn(move || {
+            let _prof_thread = crate::core::register_profile_thread("neolang-main");
             let f: extern "C" fn() -> i32 = unsafe { std::mem::transmute(entry_addr) };
             f()
         })
@@ -121,6 +122,18 @@ macro_rules! define_runtime_fns {
             pub fn from_symbol_name(name: &str) -> Option<Self> {
                 Self::ALL.iter().copied().find(|&f| f.symbol_name() == name)
             }
+        }
+
+        /// Returns all compiled runtime function `(address, symbol_name)` pairs for profiler attribution.
+        pub fn runtime_symbol_addrs() -> Vec<(usize, &'static str)> {
+            let mut out = Vec::with_capacity(RuntimeFn::ALL.len());
+            for &f in RuntimeFn::ALL {
+                let a = f.addr();
+                if a != 0 {
+                    out.push((a, f.symbol_name()));
+                }
+            }
+            out
         }
     };
 }
@@ -313,6 +326,7 @@ define_runtime_fns! {
     TimerOverhead       => rt_timer_overhead,
     ProfileEnter        => rt_profile_enter,
     ProfileExit         => rt_profile_exit,
+    FastExit            => rt_fast_exit,
 
     // I/O & Debug
     PrintI64            => rt_print_i64,

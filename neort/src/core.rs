@@ -5228,6 +5228,8 @@ impl ThreadPool {
     }
 
     fn worker_loop(&self, wid: usize) {
+        let tname = format!("worker-{wid}");
+        let _prof_thread = register_profile_thread(&tname);
         loop {
             if let Some(job) = self.try_pop_for(wid) {
                 (job.func)(job.ctx, job.arg);
@@ -5630,4 +5632,298 @@ pub extern "C" fn rt_task_drop(task_ptr: *mut u8) {
     let task = unsafe { Arc::from_raw(task_ptr as *const NeoTask) };
     task.cancelled.store(true, Ordering::Release);
     drop(task);
+}
+
+// ---------------------------------------------------------------------------
+// Lock-Free Active Thread Registry for In-Process Profiler Sampling
+// ---------------------------------------------------------------------------
+
+const PROFILE_THREAD_CAP: usize = 256;
+const PTS_ACTIVE: u32 = 1 << 31;
+const PTS_LOCKED: u32 = 1 << 30;
+const PTS_READERS_MASK: u32 = 0x3FFF_FFFF;
+
+#[derive(Clone, Copy)]
+pub struct ProfileThreadInfo {
+    pub os_handle: usize,
+    pub tid: u64,
+    pub stack_low: usize,
+    pub stack_high: usize,
+    pub name: [u8; 24],
+    pub name_len: u8,
+}
+
+impl ProfileThreadInfo {
+    #[inline]
+    pub fn name_str(&self) -> &str {
+        let len = (self.name_len as usize).min(self.name.len());
+        std::str::from_utf8(&self.name[..len]).unwrap_or("thread")
+    }
+}
+
+struct ProfileThreadSlot {
+    state: AtomicU32,
+    os_handle: std::cell::UnsafeCell<usize>,
+    tid: std::cell::UnsafeCell<u64>,
+    stack_low: std::cell::UnsafeCell<usize>,
+    stack_high: std::cell::UnsafeCell<usize>,
+    name: std::cell::UnsafeCell<[u8; 24]>,
+    name_len: std::cell::UnsafeCell<u8>,
+}
+
+// SAFETY: Payload cells are written only under `PTS_LOCKED` before `PTS_ACTIVE` is published,
+// and read only while holding a reader count under `PTS_ACTIVE`.
+unsafe impl Sync for ProfileThreadSlot {}
+
+impl ProfileThreadSlot {
+    const fn new() -> Self {
+        Self {
+            state: AtomicU32::new(0),
+            os_handle: std::cell::UnsafeCell::new(0),
+            tid: std::cell::UnsafeCell::new(0),
+            stack_low: std::cell::UnsafeCell::new(0),
+            stack_high: std::cell::UnsafeCell::new(0),
+            name: std::cell::UnsafeCell::new([0; 24]),
+            name_len: std::cell::UnsafeCell::new(0),
+        }
+    }
+}
+
+static PROFILE_THREAD_SLOTS: [ProfileThreadSlot; PROFILE_THREAD_CAP] =
+    [const { ProfileThreadSlot::new() }; PROFILE_THREAD_CAP];
+
+#[cfg(windows)]
+#[link(name = "kernel32")]
+unsafe extern "system" {
+    fn GetCurrentThreadId() -> u32;
+    fn OpenThread(desired_access: u32, inherit: i32, thread_id: u32) -> *mut core::ffi::c_void;
+    fn CloseHandle(handle: *mut core::ffi::c_void) -> i32;
+    fn GetCurrentThreadStackLimits(low_limit: *mut usize, high_limit: *mut usize);
+}
+
+#[cfg(target_os = "macos")]
+unsafe extern "C" {
+    static mach_task_self_: u32;
+    fn mach_thread_self() -> u32;
+    fn mach_port_deallocate(task: u32, name: u32) -> i32;
+    fn pthread_self() -> *mut core::ffi::c_void;
+    fn pthread_get_stackaddr_np(thread: *mut core::ffi::c_void) -> *mut core::ffi::c_void;
+    fn pthread_get_stacksize_np(thread: *mut core::ffi::c_void) -> usize;
+    fn pthread_threadid_np(thread: *mut core::ffi::c_void, thread_id: *mut u64) -> i32;
+}
+
+/// RAII handle keeping the current OS thread visible to the in-process profiler.
+pub struct ProfileThreadGuard {
+    slot: usize,
+}
+
+pub fn register_profile_thread(name: &str) -> ProfileThreadGuard {
+    #[cfg(windows)]
+    let (os_handle, tid, stack_low, stack_high) = unsafe {
+        const ACCESS: u32 = 0x0002 | 0x0008 | 0x0040; // SUSPEND_RESUME | GET_CONTEXT | QUERY_INFO
+        let tid = GetCurrentThreadId();
+        let h = OpenThread(ACCESS, 0, tid);
+        if h.is_null() {
+            return ProfileThreadGuard { slot: usize::MAX };
+        }
+        let mut low = 0usize;
+        let mut high = 0usize;
+        GetCurrentThreadStackLimits(&mut low, &mut high);
+        (h as usize, tid as u64, low, high)
+    };
+
+    #[cfg(target_os = "macos")]
+    let (os_handle, tid, stack_low, stack_high) = unsafe {
+        let port = mach_thread_self();
+        if port == 0 {
+            return ProfileThreadGuard { slot: usize::MAX };
+        }
+        let mut tid = 0u64;
+        pthread_threadid_np(std::ptr::null_mut(), &mut tid);
+        let pt = pthread_self();
+        let top = pthread_get_stackaddr_np(pt) as usize;
+        let sz = pthread_get_stacksize_np(pt);
+        (port as usize, tid, top.saturating_sub(sz), top)
+    };
+
+    #[cfg(not(any(windows, target_os = "macos")))]
+    let (os_handle, tid, stack_low, stack_high) = {
+        let _ = name;
+        return ProfileThreadGuard { slot: usize::MAX };
+    };
+
+    let mut name_buf = [0u8; 24];
+    let nb = name.as_bytes();
+    let nlen = nb.len().min(name_buf.len());
+    name_buf[..nlen].copy_from_slice(&nb[..nlen]);
+
+    // Reserve slot 0 for `"main"` so 64+ worker threads can never crowd out the main thread.
+    let start_idx = if name == "main" { 0 } else { 1 };
+    for idx in start_idx..PROFILE_THREAD_CAP {
+        let slot = &PROFILE_THREAD_SLOTS[idx];
+        if slot
+            .state
+            .compare_exchange(0, PTS_LOCKED, Ordering::AcqRel, Ordering::Relaxed)
+            .is_ok()
+        {
+            unsafe {
+                *slot.os_handle.get() = os_handle;
+                *slot.tid.get() = tid;
+                *slot.stack_low.get() = stack_low;
+                *slot.stack_high.get() = stack_high;
+                *slot.name.get() = name_buf;
+                *slot.name_len.get() = nlen as u8;
+            }
+            slot.state.store(PTS_ACTIVE, Ordering::Release);
+            return ProfileThreadGuard { slot: idx };
+        }
+    }
+
+    // Table full: release handle cleanly so we never leak OS handles.
+    #[cfg(windows)]
+    unsafe {
+        CloseHandle(os_handle as *mut core::ffi::c_void);
+    }
+    #[cfg(target_os = "macos")]
+    unsafe {
+        mach_port_deallocate(mach_task_self_, os_handle as u32);
+    }
+    ProfileThreadGuard { slot: usize::MAX }
+}
+
+impl Drop for ProfileThreadGuard {
+    fn drop(&mut self) {
+        if self.slot >= PROFILE_THREAD_CAP {
+            return;
+        }
+        let slot = &PROFILE_THREAD_SLOTS[self.slot];
+        // Clear ACTIVE and set LOCKED so no new readers acquire this slot.
+        let mut cur = slot.state.load(Ordering::Acquire);
+        loop {
+            let next = (cur & !PTS_ACTIVE) | PTS_LOCKED;
+            match slot
+                .state
+                .compare_exchange_weak(cur, next, Ordering::AcqRel, Ordering::Acquire)
+            {
+                Ok(_) => break,
+                Err(actual) => cur = actual,
+            }
+        }
+        // Wait for any active sampler pass on this slot to finish (~microseconds).
+        while (slot.state.load(Ordering::Acquire) & PTS_READERS_MASK) != 0 {
+            std::hint::spin_loop();
+        }
+        let handle = unsafe { *slot.os_handle.get() };
+        #[cfg(windows)]
+        if handle != 0 {
+            unsafe {
+                CloseHandle(handle as *mut core::ffi::c_void);
+            }
+        }
+        #[cfg(target_os = "macos")]
+        if handle != 0 {
+            unsafe {
+                mach_port_deallocate(mach_task_self_, handle as u32);
+            }
+        }
+        slot.state.store(0, Ordering::Release);
+    }
+}
+
+/// Acquires a reader ref on slot `idx` if active. Caller MUST pair with `release_profile_thread_slot(idx)`.
+pub fn acquire_profile_thread_slot(idx: usize) -> Option<ProfileThreadInfo> {
+    let slot = PROFILE_THREAD_SLOTS.get(idx)?;
+    let mut cur = slot.state.load(Ordering::Acquire);
+    loop {
+        if (cur & PTS_ACTIVE) == 0 || (cur & PTS_LOCKED) != 0 {
+            return None;
+        }
+        if (cur & PTS_READERS_MASK) >= PTS_READERS_MASK - 1 {
+            return None;
+        }
+        match slot
+            .state
+            .compare_exchange_weak(cur, cur + 1, Ordering::AcqRel, Ordering::Acquire)
+        {
+            Ok(_) => break,
+            Err(actual) => cur = actual,
+        }
+    }
+    Some(unsafe {
+        ProfileThreadInfo {
+            os_handle: *slot.os_handle.get(),
+            tid: *slot.tid.get(),
+            stack_low: *slot.stack_low.get(),
+            stack_high: *slot.stack_high.get(),
+            name: *slot.name.get(),
+            name_len: *slot.name_len.get(),
+        }
+    })
+}
+
+pub fn release_profile_thread_slot(idx: usize) {
+    if let Some(slot) = PROFILE_THREAD_SLOTS.get(idx) {
+        slot.state.fetch_sub(1, Ordering::Release);
+    }
+}
+
+pub const fn profile_thread_cap() -> usize {
+    PROFILE_THREAD_CAP
+}
+
+static FAST_EXIT_HOOK_FN: AtomicUsize = AtomicUsize::new(0);
+static FAST_EXIT_HOOK_CTX: AtomicUsize = AtomicUsize::new(0);
+
+pub fn set_fast_exit_hook(hook: Option<(extern "C" fn(*mut u8), *mut u8)>) {
+    match hook {
+        Some((f, ctx)) => {
+            FAST_EXIT_HOOK_CTX.store(ctx as usize, Ordering::Relaxed);
+            FAST_EXIT_HOOK_FN.store(f as usize, Ordering::Release);
+        }
+        None => {
+            FAST_EXIT_HOOK_FN.store(0, Ordering::Release);
+            FAST_EXIT_HOOK_CTX.store(0, Ordering::Relaxed);
+        }
+    }
+}
+
+/// Claims the flush slot (`hook_ptr -> 1`). Returns `true` if the caller should flush,
+/// or `false` if `rt_fast_exit` already claimed it.
+pub fn claim_fast_exit_flush() -> bool {
+    FAST_EXIT_HOOK_FN.swap(1, Ordering::AcqRel) > 1
+}
+
+pub fn finish_fast_exit_flush() {
+    FAST_EXIT_HOOK_FN.store(0, Ordering::Release);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_fast_exit(code: i32) -> ! {
+    let hook = FAST_EXIT_HOOK_FN.swap(1, Ordering::AcqRel);
+    if hook > 1 {
+        let ctx = FAST_EXIT_HOOK_CTX.load(Ordering::Acquire) as *mut u8;
+        let f: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(hook) };
+        f(ctx);
+    } else if hook == 1 {
+        while FAST_EXIT_HOOK_FN.load(Ordering::Acquire) == 1 {
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+    }
+    #[cfg(windows)]
+    {
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcess() -> *mut core::ffi::c_void;
+            fn TerminateProcess(process: *mut core::ffi::c_void, exit_code: u32) -> i32;
+        }
+        unsafe { TerminateProcess(GetCurrentProcess(), code as u32) };
+        std::process::exit(code);
+    }
+    #[cfg(not(windows))]
+    {
+        unsafe extern "C" {
+            fn _exit(status: i32) -> !;
+        }
+        unsafe { _exit(code) }
+    }
 }

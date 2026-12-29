@@ -1385,7 +1385,7 @@ pub fn run_jit_i32(src: &str, opts: CompileOptions) -> Result<i32, String> {
         .linked
         .entry_offset
         .ok_or_else(|| "no `main` function found".to_string())?;
-    let jit = JitMemory::from_code(&compiled.linked.code)?;
+    let jit = JitMemory::from_linked(&compiled.linked)?;
     let _guard = compiled.install_crash_guard(&jit);
     Ok(jit.call_i32(entry))
 }
@@ -1397,7 +1397,7 @@ pub fn run_jit_i64(src: &str, opts: CompileOptions) -> Result<i64, String> {
         .linked
         .entry_offset
         .ok_or_else(|| "no `main` function found".to_string())?;
-    let jit = JitMemory::from_code(&compiled.linked.code)?;
+    let jit = JitMemory::from_linked(&compiled.linked)?;
     let _guard = compiled.install_crash_guard(&jit);
     Ok(jit.call_i64(entry))
 }
@@ -1448,7 +1448,7 @@ pub fn run_compiled_tests_filtered(
             results: Vec::new(),
         });
     }
-    let jit = JitMemory::from_code(&prog.linked.code)?;
+    let jit = JitMemory::from_linked(&prog.linked)?;
     let _guard = prog.install_crash_guard(&jit);
     let mut results = Vec::with_capacity(prog.index.test_fns.len());
     for (fid, tname) in &prog.index.test_fns {
@@ -1545,7 +1545,7 @@ pub fn run_compiled_benches(
             results: Vec::new(),
         });
     }
-    let jit = JitMemory::from_code(&prog.linked.code)?;
+    let jit = JitMemory::from_linked(&prog.linked)?;
     let _guard = prog.install_crash_guard(&jit);
     let mut results = Vec::with_capacity(prog.index.bench_fns.len());
     for (fid, bname) in &prog.index.bench_fns {
@@ -1895,7 +1895,12 @@ fn run_codegen_worker(
     local_interner: &mut LocalInterner<'_>,
     mut chunk: WorkerCodeChunk,
 ) -> WorkerCodegenOut {
-    let target = TargetDesc::for_arch_os(opts.target, opts.target_os);
+    let target = TargetDesc::for_arch_os_fp(opts.target, opts.target_os, opts.frame_pointers);
+    if opts.record_lines {
+        scratch.code.enable_lines();
+    } else {
+        scratch.code.disable_lines();
+    }
     chunk.clear();
     let est_fns = num_fns.div_ceil(workers);
     chunk.code.reserve(est_fns * 1664);
@@ -1994,6 +1999,12 @@ fn run_codegen_worker(
                     code_len,
                     reloc_start,
                     reloc_len: 0,
+                    prolog_start: 0,
+                    prolog_size: 0,
+                    unwind_start: 0,
+                    unwind_len: 0,
+                    line_start: 0,
+                    line_len: 0,
                 });
                 continue;
             }
@@ -2002,6 +2013,7 @@ fn run_codegen_worker(
             let cached_inline = if sig.is_inline_always
                 && opts.opt.inline
                 && !opts.inspect
+                && !opts.record_lines
                 && !keep_ir
                 && !sig.contracts.needs_inspect()
                 && !sig.contracts.needs_meta()
@@ -2156,6 +2168,7 @@ fn run_codegen_worker(
                 scratch.lower.ro_base = inline_ro_len;
                 scratch.lower.preinterned_file_cstrs = true;
                 scratch.ir.record_meta = opts.inspect
+                    || opts.record_lines
                     || sig.contracts.needs_meta()
                     || !scratch.ast.loop_requirements.is_empty();
                 let t2 = if sample { Some(Instant::now()) } else { None };
@@ -2274,12 +2287,30 @@ fn run_codegen_worker(
                             .relocs
                             .push((fn_base + rel.offset as usize, tid, rel.kind));
                     }
+                    let (prolog_start, prolog_size, uw_codes) = scratch.code.win64_unwind();
+                    let unwind_start = chunk.unwind_codes.len() as u32;
+                    let unwind_len = uw_codes.len() as u16;
+                    if unwind_len > 0 {
+                        chunk.unwind_codes.extend_from_slice(uw_codes);
+                    }
+                    let line_start = chunk.line_spans.len() as u32;
+                    let lspans = scratch.code.line_spans();
+                    let line_len = lspans.len() as u32;
+                    if line_len > 0 {
+                        chunk.line_spans.extend_from_slice(lspans);
+                    }
                     chunk.fn_entries.push(ChunkFnEntry {
                         fn_id: fi,
                         code_start: fn_base as u32,
                         code_len: scratch.code.len() as u32,
                         reloc_start,
                         reloc_len: chunk.relocs.len() as u32 - reloc_start,
+                        prolog_start,
+                        prolog_size,
+                        unwind_start,
+                        unwind_len,
+                        line_start,
+                        line_len,
                     });
                 }
                 Err(e) => w_diags.error(sig.header_span, "codegen.emit", e),
@@ -2337,11 +2368,29 @@ fn run_codegen_worker(
                                 .relocs
                                 .push((t_base + rel.offset as usize, tid, rel.kind));
                         }
+                        let (prolog_start, prolog_size, uw_codes) = scratch.code.win64_unwind();
+                        let unwind_start = chunk.unwind_codes.len() as u32;
+                        let unwind_len = uw_codes.len() as u16;
+                        if unwind_len > 0 {
+                            chunk.unwind_codes.extend_from_slice(uw_codes);
+                        }
+                        let line_start = chunk.line_spans.len() as u32;
+                        let lspans = scratch.code.line_spans();
+                        let line_len = lspans.len() as u32;
+                        if line_len > 0 {
+                            chunk.line_spans.extend_from_slice(lspans);
+                        }
                         chunk.thunk_entries.push(ChunkThunkEntry {
                             code_start: t_base as u32,
                             code_len: scratch.code.len() as u32,
                             reloc_start,
                             reloc_len: chunk.relocs.len() as u32 - reloc_start,
+                            prolog_start,
+                            prolog_size,
+                            unwind_start,
+                            unwind_len,
+                            line_start,
+                            line_len,
                         });
                     }
                     Err(e) => {
@@ -2351,6 +2400,12 @@ fn run_codegen_worker(
                             code_len: 0,
                             reloc_start: chunk.relocs.len() as u32,
                             reloc_len: 0,
+                            prolog_start: 0,
+                            prolog_size: 0,
+                            unwind_start: 0,
+                            unwind_len: 0,
+                            line_start: 0,
+                            line_len: 0,
                         });
                     }
                 }
@@ -2591,16 +2646,33 @@ fn compile_files_core(
             if let Some(&pc_off) = linked.fn_offsets.get(fi) {
                 let fname = index.interner.resolve(sig.name).to_string();
                 linked.fn_symbols.push((fname, pc_off));
-                if let Some((_, lc)) = sources.line_col(sig.header_span) {
-                    linked.line_entries.push(LineEntry {
-                        pc_offset: pc_off,
-                        line: lc.line,
-                        col: lc.col,
-                        file_idx: sig.header_span.file.0,
-                    });
+                if !opts.record_lines {
+                    if let Some((_, lc)) = sources.line_col(sig.header_span) {
+                        linked.line_entries.push(LineEntry {
+                            pc_offset: pc_off,
+                            line: lc.line,
+                            col: lc.col,
+                            file_idx: sig.header_span.file.0,
+                        });
+                    }
                 }
             }
         }
+    }
+    if opts.record_lines {
+        let raw_spans = std::mem::take(&mut linked.raw_line_spans);
+        linked.line_entries.reserve(raw_spans.len());
+        for (pc_off, sp) in raw_spans {
+            if let Some((_, lc)) = sources.line_col(sp) {
+                linked.line_entries.push(LineEntry {
+                    pc_offset: pc_off,
+                    line: lc.line,
+                    col: lc.col,
+                    file_idx: sp.file.0,
+                });
+            }
+        }
+        linked.line_entries.sort_unstable_by_key(|e| e.pc_offset);
     }
     let asm_funcs = if opts.emit_asm {
         asm_raw_fns.sort_by_key(|x| x.0);

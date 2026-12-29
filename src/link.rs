@@ -186,6 +186,11 @@ pub struct CodeBuf {
     relocs: Vec<Reloc>,
     asm: Option<String>,
     inspect: Option<Box<InspectBuf>>,
+    win64_prolog_start: u32,
+    win64_prolog_size: u8,
+    win64_unwind_codes: Vec<u16>,
+    record_lines: bool,
+    line_spans: Vec<(u32, Span)>,
 }
 
 impl CodeBuf {
@@ -197,11 +202,45 @@ impl CodeBuf {
         self.inspect = None;
     }
 
+    pub fn enable_lines(&mut self) {
+        self.record_lines = true;
+    }
+
+    pub fn disable_lines(&mut self) {
+        self.record_lines = false;
+    }
+
+    #[inline]
+    pub fn set_win64_unwind(&mut self, prolog_start: u32, prolog_size: u8, codes: &[u16]) {
+        self.win64_prolog_start = prolog_start;
+        self.win64_prolog_size = prolog_size;
+        self.win64_unwind_codes.clear();
+        self.win64_unwind_codes.extend_from_slice(codes);
+    }
+
+    #[inline]
+    pub fn win64_unwind(&self) -> (u32, u8, &[u16]) {
+        (
+            self.win64_prolog_start,
+            self.win64_prolog_size,
+            &self.win64_unwind_codes,
+        )
+    }
+
+    #[inline]
+    pub fn line_spans(&self) -> &[(u32, Span)] {
+        &self.line_spans
+    }
+
     pub fn clear(&mut self) {
         self.bytes.clear();
         self.labels.clear();
         self.fixups.clear();
         self.relocs.clear();
+        self.win64_prolog_start = 0;
+        self.win64_prolog_size = 0;
+        self.win64_unwind_codes.clear();
+        self.line_spans.clear();
         if let Some(s) = &mut self.asm {
             s.clear();
         }
@@ -235,6 +274,10 @@ impl CodeBuf {
             ins.cur_spill_slot = u16::MAX;
             ins.last_byte_off = 0;
         }
+        let ps = self.win64_prolog_start;
+        let psz = self.win64_prolog_size;
+        self.win64_prolog_start = 0;
+        self.win64_prolog_size = 0;
         CodeBuf {
             bytes: std::mem::take(&mut self.bytes),
             labels: Vec::new(),
@@ -242,6 +285,11 @@ impl CodeBuf {
             relocs: std::mem::take(&mut self.relocs),
             asm: self.asm.as_mut().map(std::mem::take),
             inspect: None,
+            win64_prolog_start: ps,
+            win64_prolog_size: psz,
+            win64_unwind_codes: std::mem::take(&mut self.win64_unwind_codes),
+            record_lines: self.record_lines,
+            line_spans: std::mem::take(&mut self.line_spans),
         }
     }
 
@@ -272,7 +320,7 @@ impl CodeBuf {
 
     #[inline(always)]
     pub fn inspect_enabled(&self) -> bool {
-        self.inspect.is_some()
+        self.inspect.is_some() || self.record_lines
     }
 
     #[inline]
@@ -282,6 +330,24 @@ impl CodeBuf {
             ins.cur_span = span;
             ins.cur_origin = origin;
             ins.cur_spill_slot = u16::MAX;
+        }
+        if self.record_lines && span != Span::DUMMY {
+            let off = self.bytes.len() as u32;
+            let record = match self.line_spans.last() {
+                Some(&(last_off, last_sp)) => {
+                    last_sp.file != span.file || last_sp.start != span.start || last_off == off
+                }
+                None => true,
+            };
+            if record {
+                if let Some(last) = self.line_spans.last_mut() {
+                    if last.0 == off {
+                        last.1 = span;
+                        return;
+                    }
+                }
+                self.line_spans.push((off, span));
+            }
         }
     }
 
@@ -523,7 +589,7 @@ pub struct ImportEntry {
     pub stub_offset: usize,
 }
 
-/// Source-line mapping entry for DWARF v4 `.debug_line` emission.
+/// Source-line mapping entry for DWARF v4 `.debug_line` emission and profiler line attribution.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct LineEntry {
     pub pc_offset: usize,
@@ -532,15 +598,29 @@ pub struct LineEntry {
     pub file_idx: u32,
 }
 
+/// Compact Win64 x64 `.pdata` / `UNWIND_INFO` descriptor for one linked function or thunk.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Win64FnUnwind {
+    pub begin_off: u32,
+    pub end_off: u32,
+    pub prolog_size: u8,
+    pub codes_start: u32,
+    pub codes_len: u16,
+}
+
 #[derive(Debug)]
 pub struct LinkedProgram {
     pub arch: TargetArch,
     pub code: Vec<u8>,
     pub fn_offsets: Vec<usize>,
+    pub fn_sizes: Vec<u32>,
     pub entry_offset: Option<usize>,
     pub imports: Vec<ImportEntry>,
     pub fn_symbols: Vec<(String, usize)>,
     pub line_entries: Vec<LineEntry>,
+    pub raw_line_spans: Vec<(usize, Span)>,
+    pub win64_unwinds: Vec<Win64FnUnwind>,
+    pub win64_unwind_codes: Vec<u16>,
     pub source_files: Vec<String>,
     /// Foreign libraries/frameworks requested via `@link("target"[, weak])` (`ffi.link`).
     pub link_libs: Vec<(String, bool)>,
@@ -895,6 +975,21 @@ pub mod jit {
             back_trace: *mut *mut core::ffi::c_void,
             back_trace_hash: *mut u32,
         ) -> u16;
+        fn RtlAddFunctionTable(
+            function_table: *mut RuntimeFunction,
+            entry_count: u32,
+            base_address: u64,
+        ) -> u8;
+        fn RtlDeleteFunctionTable(function_table: *mut RuntimeFunction) -> u8;
+    }
+
+    #[cfg(windows)]
+    #[repr(C)]
+    #[derive(Clone, Copy)]
+    pub(super) struct RuntimeFunction {
+        begin_address: u32,
+        end_address: u32,
+        unwind_data: u32,
     }
 
     #[cfg(unix)]
@@ -1021,6 +1116,8 @@ pub mod jit {
         #[allow(dead_code)]
         cap: usize,
         pub code_len: usize,
+        #[cfg(windows)]
+        unwind_table: *mut RuntimeFunction,
     }
 
     // SAFETY: JitMemory is immutable RX code once constructed.
@@ -1029,26 +1126,112 @@ pub mod jit {
 
     impl JitMemory {
         pub fn from_code(code: &[u8]) -> Result<Self, String> {
+            Self::from_code_and_unwinds(code, &[], &[])
+        }
+
+        pub fn from_linked(prog: &super::LinkedProgram) -> Result<Self, String> {
+            Self::from_code_and_unwinds(&prog.code, &prog.win64_unwinds, &prog.win64_unwind_codes)
+        }
+
+        fn from_code_and_unwinds(
+            code: &[u8],
+            win64_unwinds: &[super::Win64FnUnwind],
+            win64_codes: &[u16],
+        ) -> Result<Self, String> {
             let page = 16384usize;
-            let cap = code
-                .len()
+            #[cfg(all(windows, target_arch = "x86_64"))]
+            let (total_bytes, rt_off, uw_count) = if !win64_unwinds.is_empty() {
+                let table_off = (code.len() + 15) & !15;
+                let rt_bytes = win64_unwinds.len() * core::mem::size_of::<RuntimeFunction>();
+                let mut info_bytes = 0usize;
+                for u in win64_unwinds {
+                    let padded_codes = ((u.codes_len as usize) + 1) & !1;
+                    info_bytes += 4 + padded_codes * 2;
+                }
+                (table_off + rt_bytes + info_bytes, table_off, win64_unwinds.len())
+            } else {
+                (code.len(), 0, 0)
+            };
+            #[cfg(not(all(windows, target_arch = "x86_64")))]
+            let (total_bytes, _rt_off, _uw_count) = {
+                let _ = (win64_unwinds, win64_codes);
+                (code.len(), 0usize, 0usize)
+            };
+            let cap = total_bytes
                 .max(1)
                 .checked_next_multiple_of(page)
                 .ok_or_else(|| "JIT code size overflow".to_string())?;
             let ptr = unsafe { alloc_jit_mem(cap)? };
+            #[cfg(windows)]
+            let mut unwind_table: *mut RuntimeFunction = ptr::null_mut();
             unsafe {
                 #[cfg(target_os = "macos")]
                 pthread_jit_write_protect_np(0);
                 ptr::copy_nonoverlapping(code.as_ptr(), ptr, code.len());
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if uw_count > 0 {
+                    // Win64 `RtlAddFunctionTable` requires entries sorted by `begin_address`.
+                    let already_sorted = win64_unwinds
+                        .windows(2)
+                        .all(|w| w[0].begin_off <= w[1].begin_off);
+                    let sorted_owned: Vec<super::Win64FnUnwind>;
+                    let entries: &[super::Win64FnUnwind] = if already_sorted {
+                        win64_unwinds
+                    } else {
+                        sorted_owned = {
+                            let mut v = win64_unwinds.to_vec();
+                            v.sort_unstable_by_key(|u| u.begin_off);
+                            v
+                        };
+                        &sorted_owned
+                    };
+                    let rt_ptr = ptr.add(rt_off) as *mut RuntimeFunction;
+                    let mut info_cur = rt_off + uw_count * core::mem::size_of::<RuntimeFunction>();
+                    for (idx, u) in entries.iter().enumerate() {
+                        let rf = RuntimeFunction {
+                            begin_address: u.begin_off,
+                            end_address: u.end_off,
+                            unwind_data: info_cur as u32,
+                        };
+                        ptr::write(rt_ptr.add(idx), rf);
+                        let dst = ptr.add(info_cur);
+                        *dst = 1; // Version = 1, Flags = 0
+                        *dst.add(1) = u.prolog_size;
+                        *dst.add(2) = u.codes_len as u8;
+                        *dst.add(3) = 0; // FrameRegister = 0, FrameOffset = 0
+                        let cs = u.codes_start as usize;
+                        let cl = u.codes_len as usize;
+                        for (ci, &w) in win64_codes[cs..cs + cl].iter().enumerate() {
+                            let bytes = w.to_le_bytes();
+                            *dst.add(4 + ci * 2) = bytes[0];
+                            *dst.add(4 + ci * 2 + 1) = bytes[1];
+                        }
+                        if (cl & 1) != 0 {
+                            *dst.add(4 + cl * 2) = 0;
+                            *dst.add(4 + cl * 2 + 1) = 0;
+                        }
+                        let padded_codes = (cl + 1) & !1;
+                        info_cur += 4 + padded_codes * 2;
+                    }
+                    unwind_table = rt_ptr;
+                }
                 if let Err(e) = protect_jit_mem(ptr, cap, code.len(), true) {
                     free_jit_mem(ptr, cap);
                     return Err(e);
+                }
+                #[cfg(all(windows, target_arch = "x86_64"))]
+                if !unwind_table.is_null() {
+                    if RtlAddFunctionTable(unwind_table, uw_count as u32, ptr as u64) == 0 {
+                        unwind_table = ptr::null_mut();
+                    }
                 }
             }
             Ok(Self {
                 ptr,
                 cap,
                 code_len: code.len(),
+                #[cfg(windows)]
+                unwind_table,
             })
         }
 
@@ -1343,6 +1526,8 @@ pub mod jit {
                     ptr,
                     cap,
                     code_len: total_len,
+                    #[cfg(windows)]
+                    unwind_table: ptr::null_mut(),
                 },
                 entry_offset,
             ))
@@ -2062,6 +2247,10 @@ pub mod jit {
 
     impl Drop for JitMemory {
         fn drop(&mut self) {
+            #[cfg(windows)]
+            if !self.unwind_table.is_null() {
+                unsafe { RtlDeleteFunctionTable(self.unwind_table) };
+            }
             unsafe { free_jit_mem(self.ptr, self.cap) };
         }
     }
@@ -2200,6 +2389,1883 @@ pub mod jit {
             }
         }
     }
+
+    // -----------------------------------------------------------------------
+    // In-Process Statistical Profiler Samplers (Windows ETW/Unwind & macOS Mach)
+    // -----------------------------------------------------------------------
+
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum SamplerMode {
+        Auto,
+        WinUnwind,
+        WinEtw,
+    }
+
+    pub struct RawProfile {
+        pub backend: &'static str,
+        pub wall_ns: u64,
+        pub sample_count: u64,
+        /// Packed records: `[thread_idx, weight, depth, pc_0, pc_1, ..., pc_{depth-1}]`.
+        pub records: Vec<usize>,
+        pub thread_names: Vec<String>,
+    }
+
+    const MAX_STACK_DEPTH: usize = 64;
+
+    static CTRLC_STOP: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+    #[inline]
+    pub fn ctrlc_requested() -> bool {
+        CTRLC_STOP.load(std::sync::atomic::Ordering::Acquire)
+    }
+
+    #[inline]
+    pub fn reset_ctrlc() {
+        CTRLC_STOP.store(false, std::sync::atomic::Ordering::Release);
+    }
+
+    /// Installs a Ctrl+C handler that sets `ctrlc_requested()` instead of immediately killing
+    /// the process. Only use when the caller actively polls `ctrlc_requested()` (e.g. `--bench`
+    /// or `--duration` loops). Restored automatically on drop.
+    pub struct CtrlcGuard {
+        active: bool,
+        #[cfg(target_os = "macos")]
+        prev: SigAction,
+    }
+
+    impl CtrlcGuard {
+        pub fn install() -> Self {
+            reset_ctrlc();
+            #[cfg(windows)]
+            {
+                win_prof::install_ctrlc();
+                Self { active: true }
+            }
+            #[cfg(target_os = "macos")]
+            {
+                let prev = mac_prof::install_ctrlc();
+                Self { active: true, prev }
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                Self { active: false }
+            }
+        }
+    }
+
+    impl Drop for CtrlcGuard {
+        fn drop(&mut self) {
+            if !self.active {
+                return;
+            }
+            #[cfg(windows)]
+            win_prof::remove_ctrlc();
+            #[cfg(target_os = "macos")]
+            mac_prof::remove_ctrlc(self.prev);
+        }
+    }
+
+    #[cfg(windows)]
+    mod win_prof {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        #[repr(C, align(16))]
+        #[derive(Clone, Copy)]
+        struct Win64Context {
+            p_home: [u64; 6],
+            context_flags: u32,
+            mx_csr: u32,
+            seg_cs: u16,
+            seg_ds: u16,
+            seg_es: u16,
+            seg_fs: u16,
+            seg_gs: u16,
+            seg_ss: u16,
+            eflags: u32,
+            dr: [u64; 6],
+            rax: u64,
+            rcx: u64,
+            rdx: u64,
+            rbx: u64,
+            rsp: u64,
+            rbp: u64,
+            rsi: u64,
+            rdi: u64,
+            r8: u64,
+            r9: u64,
+            r10: u64,
+            r11: u64,
+            r12: u64,
+            r13: u64,
+            r14: u64,
+            r15: u64,
+            rip: u64,
+            flt_save: [u8; 512],
+            vector_register: [u8; 416],
+            vector_control: u64,
+            debug_control: u64,
+            last_branch_to_rip: u64,
+            last_branch_from_rip: u64,
+            last_exception_to_rip: u64,
+            last_exception_from_rip: u64,
+        }
+
+        const _: () = assert!(core::mem::size_of::<Win64Context>() == 1232);
+        const _: () = assert!(core::mem::offset_of!(Win64Context, rsp) == 0x98);
+        const _: () = assert!(core::mem::offset_of!(Win64Context, rbp) == 0xA0);
+        const _: () = assert!(core::mem::offset_of!(Win64Context, rip) == 0xF8);
+
+        const CONTEXT_UNWIND: u32 = 0x0010_000B; // CONTEXT_AMD64 | CONTROL | INTEGER | FLOATING_POINT
+        const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
+        const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
+
+        #[link(name = "kernel32")]
+        unsafe extern "system" {
+            fn GetCurrentProcessId() -> u32;
+            fn SuspendThread(h: *mut core::ffi::c_void) -> u32;
+            fn ResumeThread(h: *mut core::ffi::c_void) -> u32;
+            fn GetThreadContext(h: *mut core::ffi::c_void, ctx: *mut Win64Context) -> i32;
+            fn QueryThreadCycleTime(h: *mut core::ffi::c_void, cycles: *mut u64) -> i32;
+            fn CreateWaitableTimerExW(
+                attrs: *mut core::ffi::c_void,
+                name: *const u16,
+                flags: u32,
+                desired_access: u32,
+            ) -> *mut core::ffi::c_void;
+            fn SetWaitableTimer(
+                timer: *mut core::ffi::c_void,
+                due_time: *const i64,
+                period_ms: i32,
+                completion: *const core::ffi::c_void,
+                arg: *mut core::ffi::c_void,
+                resume: i32,
+            ) -> i32;
+            fn WaitForSingleObject(h: *mut core::ffi::c_void, ms: u32) -> u32;
+            fn RtlLookupFunctionEntry(
+                control_pc: u64,
+                image_base: *mut u64,
+                history_table: *mut core::ffi::c_void,
+            ) -> *const RuntimeFunction;
+            fn RtlVirtualUnwind(
+                handler_type: u32,
+                image_base: u64,
+                control_pc: u64,
+                function_entry: *const RuntimeFunction,
+                context_record: *mut Win64Context,
+                handler_data: *mut *mut core::ffi::c_void,
+                establisher_frame: *mut u64,
+                context_pointers: *mut core::ffi::c_void,
+            ) -> *mut core::ffi::c_void;
+            fn SetConsoleCtrlHandler(
+                handler: Option<unsafe extern "system" fn(u32) -> i32>,
+                add: i32,
+            ) -> i32;
+        }
+
+        // --- Windows Kernel ETW structures & imports ---
+
+        #[repr(C)]
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Guid {
+            d1: u32,
+            d2: u16,
+            d3: u16,
+            d4: [u8; 8],
+        }
+
+        const PERF_INFO_GUID: Guid = Guid {
+            d1: 0xce1d_bfb4,
+            d2: 0x137e,
+            d3: 0x4da6,
+            d4: [0x87, 0xb0, 0x3f, 0x59, 0xaa, 0x10, 0x2c, 0xbc],
+        };
+        const STACK_WALK_GUID: Guid = Guid {
+            d1: 0xdef2_fe46,
+            d2: 0x7bd6,
+            d3: 0x4b80,
+            d4: [0xbd, 0x94, 0xf5, 0x7f, 0xe2, 0x0d, 0x0c, 0xe3],
+        };
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct WnodeHeader {
+            buffer_size: u32,
+            provider_id: u32,
+            historical_context: u64,
+            timestamp: i64,
+            guid: Guid,
+            client_context: u32,
+            flags: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct EventTraceProperties {
+            wnode: WnodeHeader,
+            buffer_size: u32,
+            minimum_buffers: u32,
+            maximum_buffers: u32,
+            maximum_file_size: u32,
+            log_file_mode: u32,
+            flush_timer: u32,
+            enable_flags: u32,
+            age_limit: i32,
+            number_of_buffers: u32,
+            free_buffers: u32,
+            events_lost: u32,
+            buffers_written: u32,
+            log_buffers_lost: u32,
+            real_time_buffers_lost: u32,
+            logger_thread_id: usize,
+            log_file_name_offset: u32,
+            logger_name_offset: u32,
+        }
+        const _: () = assert!(core::mem::size_of::<EventTraceProperties>() == 120);
+
+        #[repr(C)]
+        struct EventTracePropertiesWithName {
+            props: EventTraceProperties,
+            name: [u16; 128],
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ClassicEventId {
+            event_guid: Guid,
+            event_type: u8,
+            reserved: [u8; 7],
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct TraceProfileInterval {
+            source: u32,
+            interval: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct EventDescriptor {
+            id: u16,
+            version: u8,
+            channel: u8,
+            level: u8,
+            opcode: u8,
+            task: u16,
+            keyword: u64,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct EventHeader {
+            size: u16,
+            header_type: u16,
+            flags: u16,
+            event_property: u16,
+            thread_id: u32,
+            process_id: u32,
+            timestamp: i64,
+            provider_id: Guid,
+            event_descriptor: EventDescriptor,
+            kernel_time: u32,
+            user_time: u32,
+            activity_id: Guid,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct EventHeaderExtendedDataItem {
+            reserved1: u16,
+            ext_type: u16,
+            linkage: u16,
+            data_size: u16,
+            data_ptr: u64,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct EventRecord {
+            event_header: EventHeader,
+            processor_number: u8,
+            alignment: u8,
+            logger_id: u16,
+            extended_data_count: u16,
+            user_data_length: u16,
+            extended_data: *const EventHeaderExtendedDataItem,
+            user_data: *const u8,
+            user_context: *mut core::ffi::c_void,
+        }
+        const _: () = assert!(core::mem::size_of::<EventRecord>() == 112);
+
+        #[repr(C)]
+        struct EventTraceLogfileW {
+            log_file_name: *mut u16,
+            logger_name: *mut u16,
+            current_time: i64,
+            buffers_read: u32,
+            process_trace_mode: u32,
+            current_event: [u8; 88],
+            logfile_header: [u8; 280],
+            buffer_callback: Option<unsafe extern "system" fn(*mut core::ffi::c_void) -> u32>,
+            buffer_size: u32,
+            filled: u32,
+            events_lost: u32,
+            _pad0: u32,
+            event_record_callback: Option<unsafe extern "system" fn(*const EventRecord)>,
+            is_kernel_trace: u32,
+            _pad1: u32,
+            context: *mut core::ffi::c_void,
+        }
+        const _: () = assert!(core::mem::size_of::<EventTraceLogfileW>() == 448);
+        const _: () = assert!(core::mem::offset_of!(EventTraceLogfileW, event_record_callback) == 424);
+        const _: () = assert!(core::mem::offset_of!(EventTraceLogfileW, context) == 440);
+
+        #[link(name = "advapi32")]
+        unsafe extern "system" {
+            fn StartTraceW(
+                session_handle: *mut u64,
+                instance_name: *const u16,
+                properties: *mut EventTraceProperties,
+            ) -> u32;
+            fn ControlTraceW(
+                session_handle: u64,
+                instance_name: *const u16,
+                properties: *mut EventTraceProperties,
+                control_code: u32,
+            ) -> u32;
+            fn TraceSetInformation(
+                session_handle: u64,
+                info_class: u32,
+                info: *const core::ffi::c_void,
+                info_len: u32,
+            ) -> u32;
+            fn OpenTraceW(logfile: *mut EventTraceLogfileW) -> u64;
+            fn ProcessTrace(
+                handle_array: *const u64,
+                handle_count: u32,
+                start_time: *const i64,
+                end_time: *const i64,
+            ) -> u32;
+            fn CloseTrace(trace_handle: u64) -> u32;
+        }
+
+        const WNODE_FLAG_TRACED_GUID: u32 = 0x0002_0000;
+        const EVENT_TRACE_REAL_TIME_MODE: u32 = 0x0000_0100;
+        const EVENT_TRACE_SYSTEM_LOGGER_MODE: u32 = 0x0200_0000;
+        const EVENT_TRACE_FLAG_PROFILE: u32 = 0x0100_0000;
+        const EVENT_TRACE_CONTROL_STOP: u32 = 1;
+        const TRACE_STACK_TRACING_INFO: u32 = 3;
+        const TRACE_SAMPLED_PROFILE_INTERVAL_INFO: u32 = 5;
+        const PROCESS_TRACE_MODE_REAL_TIME: u32 = 0x0000_0100;
+        const PROCESS_TRACE_MODE_EVENT_RECORD: u32 = 0x1000_0000;
+        const INVALID_PROCESSTRACE_HANDLE: u64 = u64::MAX;
+        const EVENT_HEADER_EXT_TYPE_STACK_TRACE64: u16 = 6;
+
+        pub(super) struct EtwCollector {
+            target_pid: u32,
+            tids: Vec<u32>,
+            thread_names: Vec<String>,
+            records: Vec<usize>,
+            sample_count: u64,
+        }
+
+        impl EtwCollector {
+            #[inline]
+            fn thread_index(&mut self, tid: u32) -> usize {
+                for (idx, &t) in self.tids.iter().enumerate() {
+                    if t == tid {
+                        return idx;
+                    }
+                }
+                let mut label = String::new();
+                for slot in 0..crate::runtime::profile_thread_cap() {
+                    if let Some(info) = crate::runtime::acquire_profile_thread_slot(slot) {
+                        let matched = info.tid as u32 == tid;
+                        if matched {
+                            label.push_str(info.name_str());
+                        }
+                        crate::runtime::release_profile_thread_slot(slot);
+                        if matched {
+                            break;
+                        }
+                    }
+                }
+                if label.is_empty() {
+                    label = format!("tid-{tid}");
+                }
+                let idx = self.tids.len();
+                self.tids.push(tid);
+                self.thread_names.push(label);
+                idx
+            }
+        }
+
+        unsafe extern "system" fn etw_event_callback(rec: *const EventRecord) {
+            if rec.is_null() {
+                return;
+            }
+            let r = unsafe { &*rec };
+            if r.user_context.is_null() {
+                return;
+            }
+            let col = unsafe { &mut *(r.user_context as *mut EtwCollector) };
+
+            // Classic kernel StackWalk event (Opcode 32): `[EventTimeStamp: u64, StackProcess: u32, StackThread: u32, PCs: u64...]`.
+            if r.event_header.provider_id == STACK_WALK_GUID && r.event_header.event_descriptor.opcode == 32 {
+                if r.user_data.is_null() || (r.user_data_length as usize) < 24 {
+                    return;
+                }
+                let data = unsafe { core::slice::from_raw_parts(r.user_data, r.user_data_length as usize) };
+                let stack_pid = u32::from_le_bytes([data[8], data[9], data[10], data[11]]);
+                if stack_pid != col.target_pid {
+                    return;
+                }
+                let stack_tid = u32::from_le_bytes([data[12], data[13], data[14], data[15]]);
+                let pc_bytes = &data[16..];
+                let raw_n = (pc_bytes.len() / 8).min(MAX_STACK_DEPTH);
+                if raw_n == 0 {
+                    return;
+                }
+                let mut pcs = [0usize; MAX_STACK_DEPTH];
+                let mut n = 0usize;
+                for i in 0..raw_n {
+                    let off = i * 8;
+                    let pc = u64::from_le_bytes([
+                        pc_bytes[off],
+                        pc_bytes[off + 1],
+                        pc_bytes[off + 2],
+                        pc_bytes[off + 3],
+                        pc_bytes[off + 4],
+                        pc_bytes[off + 5],
+                        pc_bytes[off + 6],
+                        pc_bytes[off + 7],
+                    ]);
+                    if pc == 0 {
+                        break;
+                    }
+                    // Skip kernel-space addresses (top bit set on x64) so user stacks stay crisp.
+                    if (pc >> 48) != 0 {
+                        continue;
+                    }
+                    pcs[n] = if n == 0 { pc as usize } else { (pc as usize).saturating_sub(1) };
+                    n += 1;
+                }
+                if n > 0 {
+                    let tidx = col.thread_index(stack_tid);
+                    col.records.push(tidx);
+                    col.records.push(1);
+                    col.records.push(n);
+                    col.records.extend_from_slice(&pcs[..n]);
+                    col.sample_count += 1;
+                }
+                return;
+            }
+
+            // Newer Windows builds may attach extended `EVENT_HEADER_EXT_TYPE_STACK_TRACE64` directly to SampledProfile.
+            if r.event_header.provider_id == PERF_INFO_GUID
+                && r.event_header.event_descriptor.opcode == 46
+                && r.event_header.process_id == col.target_pid
+                && r.extended_data_count > 0
+                && !r.extended_data.is_null()
+            {
+                let items = unsafe {
+                    core::slice::from_raw_parts(r.extended_data, r.extended_data_count as usize)
+                };
+                for item in items {
+                    if item.ext_type == EVENT_HEADER_EXT_TYPE_STACK_TRACE64 && item.data_size >= 16 {
+                        let ptr = item.data_ptr as *const u8;
+                        let bytes = unsafe { core::slice::from_raw_parts(ptr, item.data_size as usize) };
+                        // Layout: `MatchId: u64`, then `Address[]: u64`.
+                        let pc_bytes = &bytes[8..];
+                        let raw_n = (pc_bytes.len() / 8).min(MAX_STACK_DEPTH);
+                        let mut pcs = [0usize; MAX_STACK_DEPTH];
+                        let mut n = 0usize;
+                        for i in 0..raw_n {
+                            let off = i * 8;
+                            let pc = u64::from_le_bytes([
+                                pc_bytes[off],
+                                pc_bytes[off + 1],
+                                pc_bytes[off + 2],
+                                pc_bytes[off + 3],
+                                pc_bytes[off + 4],
+                                pc_bytes[off + 5],
+                                pc_bytes[off + 6],
+                                pc_bytes[off + 7],
+                            ]);
+                            if pc == 0 || (pc >> 48) != 0 {
+                                continue;
+                            }
+                            pcs[n] = if n == 0 { pc as usize } else { (pc as usize).saturating_sub(1) };
+                            n += 1;
+                        }
+                        if n > 0 {
+                            let tidx = col.thread_index(r.event_header.thread_id);
+                            col.records.push(tidx);
+                            col.records.push(1);
+                            col.records.push(n);
+                            col.records.extend_from_slice(&pcs[..n]);
+                            col.sample_count += 1;
+                        }
+                    }
+                }
+            }
+        }
+
+        pub enum WinSampler {
+            Unwind {
+                stop: Arc<AtomicBool>,
+                handle: Option<std::thread::JoinHandle<RawProfile>>,
+                _main_thread: crate::runtime::ProfileThreadGuard,
+            },
+            Etw {
+                session_handle: u64,
+                trace_handle: u64,
+                session_name: Vec<u16>,
+                consumer: Option<std::thread::JoinHandle<Box<EtwCollector>>>,
+                started: Instant,
+                _main_thread: crate::runtime::ProfileThreadGuard,
+            },
+        }
+
+        fn try_start_etw(
+            hz: u32,
+            main_thread: crate::runtime::ProfileThreadGuard,
+        ) -> Result<WinSampler, (u32, crate::runtime::ProfileThreadGuard)> {
+            let pid = unsafe { GetCurrentProcessId() };
+            let mut sname: Vec<u16> = format!("neoc-etw-{pid}\0").encode_utf16().collect();
+            let mut props_box = Box::new(EventTracePropertiesWithName {
+                props: unsafe { core::mem::zeroed() },
+                name: [0u16; 128],
+            });
+            props_box.props.wnode.buffer_size =
+                core::mem::size_of::<EventTracePropertiesWithName>() as u32;
+            props_box.props.wnode.client_context = 1; // QPC
+            props_box.props.wnode.flags = WNODE_FLAG_TRACED_GUID;
+            props_box.props.buffer_size = 64;
+            props_box.props.minimum_buffers = 8;
+            props_box.props.maximum_buffers = 64;
+            props_box.props.log_file_mode =
+                EVENT_TRACE_REAL_TIME_MODE | EVENT_TRACE_SYSTEM_LOGGER_MODE;
+            props_box.props.flush_timer = 1;
+            props_box.props.enable_flags = EVENT_TRACE_FLAG_PROFILE;
+            props_box.props.logger_name_offset =
+                core::mem::size_of::<EventTraceProperties>() as u32;
+
+            let mut session_handle: u64 = 0;
+            let st = unsafe {
+                StartTraceW(&mut session_handle, sname.as_ptr(), &mut props_box.props)
+            };
+            if st != 0 {
+                return Err((st, main_thread));
+            }
+
+            // Configure SampledProfile stack walking and requested interval.
+            let classic = ClassicEventId {
+                event_guid: PERF_INFO_GUID,
+                event_type: 46,
+                reserved: [0; 7],
+            };
+            let stack_st = unsafe {
+                TraceSetInformation(
+                    session_handle,
+                    TRACE_STACK_TRACING_INFO,
+                    &classic as *const ClassicEventId as *const core::ffi::c_void,
+                    core::mem::size_of::<ClassicEventId>() as u32,
+                )
+            };
+            if stack_st != 0 {
+                unsafe {
+                    ControlTraceW(
+                        session_handle,
+                        sname.as_ptr(),
+                        &mut props_box.props,
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
+                return Err((stack_st, main_thread));
+            }
+            let interval_100ns = (10_000_000u32 / hz.clamp(100, 8000)).clamp(1221, 100_000);
+            let prof_iv = TraceProfileInterval {
+                source: 0,
+                interval: interval_100ns,
+            };
+            let _ = unsafe {
+                TraceSetInformation(
+                    0,
+                    TRACE_SAMPLED_PROFILE_INTERVAL_INFO,
+                    &prof_iv as *const TraceProfileInterval as *const core::ffi::c_void,
+                    core::mem::size_of::<TraceProfileInterval>() as u32,
+                )
+            };
+
+            let mut collector = Box::new(EtwCollector {
+                target_pid: pid,
+                tids: Vec::with_capacity(16),
+                thread_names: Vec::with_capacity(16),
+                records: Vec::with_capacity(64 * 1024),
+                sample_count: 0,
+            });
+            let col_ptr: *mut EtwCollector = &mut *collector;
+
+            let mut logfile: EventTraceLogfileW = unsafe { core::mem::zeroed() };
+            logfile.logger_name = sname.as_mut_ptr();
+            logfile.process_trace_mode =
+                PROCESS_TRACE_MODE_REAL_TIME | PROCESS_TRACE_MODE_EVENT_RECORD;
+            logfile.event_record_callback = Some(etw_event_callback);
+            logfile.context = col_ptr as *mut core::ffi::c_void;
+
+            let trace_handle = unsafe { OpenTraceW(&mut logfile) };
+            if trace_handle == INVALID_PROCESSTRACE_HANDLE {
+                unsafe {
+                    ControlTraceW(
+                        session_handle,
+                        sname.as_ptr(),
+                        &mut props_box.props,
+                        EVENT_TRACE_CONTROL_STOP,
+                    );
+                }
+                return Err((1, main_thread));
+            }
+
+            let started = Instant::now();
+            let consumer = match std::thread::Builder::new()
+                .name("neoc-etw-consumer".to_string())
+                .spawn(move || {
+                    let h = trace_handle;
+                    unsafe {
+                        ProcessTrace(&h, 1, ptr::null(), ptr::null());
+                    }
+                    collector
+                }) {
+                Ok(h) => Some(h),
+                Err(_) => {
+                    unsafe {
+                        ControlTraceW(
+                            session_handle,
+                            sname.as_ptr(),
+                            &mut props_box.props,
+                            EVENT_TRACE_CONTROL_STOP,
+                        );
+                        CloseTrace(trace_handle);
+                    }
+                    return Err((1, main_thread));
+                }
+            };
+
+            Ok(WinSampler::Etw {
+                session_handle,
+                trace_handle,
+                session_name: sname,
+                consumer,
+                started,
+                _main_thread: main_thread,
+            })
+        }
+
+        pub fn start(hz: u32, mode: SamplerMode) -> Result<WinSampler, String> {
+            let main_thread = crate::runtime::register_profile_thread("main");
+            if matches!(mode, SamplerMode::Auto | SamplerMode::WinEtw) {
+                match try_start_etw(hz, main_thread) {
+                    Ok(s) => return Ok(s),
+                    Err((code, mt)) => {
+                        if mode == SamplerMode::WinEtw {
+                            return Err(format!(
+                                "Windows ETW profiling failed (Win32 error {code}); run from an Administrator terminal for `--etw`, or omit `--etw` for unprivileged Win64 unwinding"
+                            ));
+                        }
+                        return start_unwind(hz, mt);
+                    }
+                }
+            }
+            start_unwind(hz, main_thread)
+        }
+
+        fn start_unwind(
+            hz: u32,
+            main_thread: crate::runtime::ProfileThreadGuard,
+        ) -> Result<WinSampler, String> {
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let hz_clamped = hz.clamp(100, 4000);
+            let interval_100ns = -(10_000_000i64 / hz_clamped as i64);
+
+            let handle = std::thread::Builder::new()
+                .name("neoc-win-sampler".to_string())
+                .spawn(move || {
+                    let started = Instant::now();
+                    let mut timer = unsafe {
+                        CreateWaitableTimerExW(
+                            ptr::null_mut(),
+                            ptr::null(),
+                            CREATE_WAITABLE_TIMER_HIGH_RESOLUTION,
+                            TIMER_ALL_ACCESS,
+                        )
+                    };
+                    if timer.is_null() {
+                        timer = unsafe {
+                            CreateWaitableTimerExW(
+                                ptr::null_mut(),
+                                ptr::null(),
+                                0,
+                                TIMER_ALL_ACCESS,
+                            )
+                        };
+                    }
+
+                    let cap = crate::runtime::profile_thread_cap();
+                    let mut prev_cycles = vec![0u64; cap];
+                    let mut slot_tids = vec![0u64; cap];
+                    let mut tid_map: Vec<(u64, usize)> = Vec::with_capacity(16);
+                    let mut thread_names: Vec<String> = Vec::with_capacity(16);
+                    let mut records: Vec<usize> = Vec::with_capacity(128 * 1024);
+                    let mut sample_count = 0u64;
+                    let mut pcs = [0usize; MAX_STACK_DEPTH];
+
+                    while !stop_c.load(Ordering::Acquire) {
+                        if !timer.is_null() {
+                            unsafe {
+                                SetWaitableTimer(
+                                    timer,
+                                    &interval_100ns,
+                                    0,
+                                    ptr::null(),
+                                    ptr::null_mut(),
+                                    0,
+                                );
+                                WaitForSingleObject(timer, 20);
+                            }
+                        } else {
+                            std::thread::sleep(std::time::Duration::from_micros(
+                                (1_000_000 / hz_clamped) as u64,
+                            ));
+                        }
+                        if stop_c.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        // Ensure capacity BEFORE suspending any thread (zero heap calls while paused).
+                        if records.capacity() - records.len() < (MAX_STACK_DEPTH + 4) * 32 {
+                            records.reserve(64 * 1024);
+                        }
+
+                        for slot in 0..cap {
+                            let Some(info) = crate::runtime::acquire_profile_thread_slot(slot) else {
+                                slot_tids[slot] = 0;
+                                prev_cycles[slot] = 0;
+                                continue;
+                            };
+                            let h = info.os_handle as *mut core::ffi::c_void;
+                            let mut cur_cycles = 0u64;
+                            let got_cyc = unsafe { QueryThreadCycleTime(h, &mut cur_cycles) } != 0;
+                            if slot_tids[slot] != info.tid {
+                                slot_tids[slot] = info.tid;
+                                prev_cycles[slot] = cur_cycles;
+                                crate::runtime::release_profile_thread_slot(slot);
+                                continue;
+                            }
+                            let delta = if got_cyc {
+                                cur_cycles.saturating_sub(prev_cycles[slot])
+                            } else {
+                                1
+                            };
+                            if got_cyc {
+                                prev_cycles[slot] = cur_cycles;
+                            }
+                            // Skip parked/sleeping threads burning zero CPU cycles.
+                            if delta == 0 {
+                                crate::runtime::release_profile_thread_slot(slot);
+                                continue;
+                            }
+
+                            let mut depth = 0usize;
+                            let prev_susp = unsafe { SuspendThread(h) };
+                            if prev_susp != u32::MAX {
+                                let mut ctx: Win64Context = unsafe { core::mem::zeroed() };
+                                ctx.context_flags = CONTEXT_UNWIND;
+                                if unsafe { GetThreadContext(h, &mut ctx) } != 0 {
+                                    let low = info.stack_low;
+                                    let high = info.stack_high;
+                                    let min_rsp = ctx.rsp as usize;
+                                    let stack_valid = low != 0
+                                        && high != 0
+                                        && min_rsp >= low
+                                        && min_rsp + 8 <= high
+                                        && (min_rsp & 7) == 0;
+                                    while depth < MAX_STACK_DEPTH && ctx.rip != 0 {
+                                        let control_pc = if depth == 0 {
+                                            ctx.rip
+                                        } else {
+                                            ctx.rip.saturating_sub(1)
+                                        };
+                                        pcs[depth] = control_pc as usize;
+                                        depth += 1;
+
+                                        if !stack_valid {
+                                            break;
+                                        }
+                                        let rsp = ctx.rsp as usize;
+                                        if rsp < min_rsp || rsp + 8 > high || (rsp & 7) != 0 {
+                                            break;
+                                        }
+                                        let prev_rsp = ctx.rsp;
+                                        let mut image_base = 0u64;
+                                        let rf = unsafe {
+                                            RtlLookupFunctionEntry(
+                                                control_pc,
+                                                &mut image_base,
+                                                ptr::null_mut(),
+                                            )
+                                        };
+                                        if !rf.is_null() {
+                                            // Pre-validate UNWIND_INFO (and chained links) so
+                                            // RtlVirtualUnwind never dereferences an invalid
+                                            // FrameRegister or reads outside [min_rsp, high).
+                                            let mut unwind_ok = image_base != 0;
+                                            let mut sim_rsp = rsp;
+                                            let mut cur_rf = rf;
+                                            let mut cur_pc = control_pc;
+                                            let mut has_machframe = false;
+                                            let mut chain_hops = 0u8;
+                                            while unwind_ok {
+                                                let rf_val = unsafe { *cur_rf };
+                                                if rf_val.unwind_data == 0 {
+                                                    unwind_ok = false;
+                                                    break;
+                                                }
+                                                if (rf_val.unwind_data & 1) != 0 {
+                                                    if chain_hops >= 8 {
+                                                        unwind_ok = false;
+                                                        break;
+                                                    }
+                                                    chain_hops += 1;
+                                                    cur_rf = (image_base
+                                                        + (rf_val.unwind_data & !1) as u64)
+                                                        as *const RuntimeFunction;
+                                                    continue;
+                                                }
+                                                let uw = (image_base + rf_val.unwind_data as u64)
+                                                    as *const u8;
+                                                let ver_flags = unsafe { *uw };
+                                                let ver = ver_flags & 0x07;
+                                                if ver != 1 && ver != 2 {
+                                                    unwind_ok = false;
+                                                    break;
+                                                }
+                                                let prolog_size = unsafe { *uw.add(1) } as u64;
+                                                let code_count = unsafe { *uw.add(2) } as usize;
+                                                let frame_reg_off = unsafe { *uw.add(3) };
+                                                let frame_reg = (frame_reg_off & 0x0F) as usize;
+                                                let frame_off =
+                                                    ((frame_reg_off >> 4) as usize) * 16;
+
+                                                let fn_begin = image_base
+                                                    .wrapping_add(rf_val.begin_address as u64);
+                                                let pc_off = cur_pc.saturating_sub(fn_begin);
+                                                let in_prolog =
+                                                    chain_hops == 0 && pc_off < prolog_size;
+
+                                                let codes = unsafe { uw.add(4) as *const u16 };
+                                                let mut ci = 0usize;
+                                                while ci < code_count {
+                                                    let w0 = unsafe { *codes.add(ci) };
+                                                    let code_off = (w0 & 0xFF) as u64;
+                                                    let op = ((w0 >> 8) & 0x0F) as u8;
+                                                    let info_nib = ((w0 >> 12) & 0x0F) as usize;
+                                                    let slots = match op {
+                                                        1 => if info_nib == 0 { 2 } else { 3 },
+                                                        4 | 8 => 2,
+                                                        5 | 7 | 9 => 3,
+                                                        6 => if ver == 2 { 1 } else { 2 },
+                                                        _ => 1,
+                                                    };
+                                                    if ci + slots > code_count {
+                                                        unwind_ok = false;
+                                                        break;
+                                                    }
+                                                    if !in_prolog || code_off <= pc_off {
+                                                        match op {
+                                                            0 => {
+                                                                if sim_rsp < min_rsp
+                                                                    || sim_rsp + 8 > high
+                                                                {
+                                                                    unwind_ok = false;
+                                                                    break;
+                                                                }
+                                                                sim_rsp += 8;
+                                                            }
+                                                            1 => {
+                                                                let sz = if info_nib == 0 {
+                                                                    (unsafe { *codes.add(ci + 1) }
+                                                                        as usize)
+                                                                        * 8
+                                                                } else {
+                                                                    (unsafe { *codes.add(ci + 1) }
+                                                                        as usize)
+                                                                        | ((unsafe {
+                                                                            *codes.add(ci + 2)
+                                                                        }
+                                                                            as usize)
+                                                                            << 16)
+                                                                };
+                                                                match sim_rsp.checked_add(sz) {
+                                                                    Some(next) if next <= high => {
+                                                                        sim_rsp = next
+                                                                    }
+                                                                    _ => {
+                                                                        unwind_ok = false;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                            2 => {
+                                                                let sz = info_nib * 8 + 8;
+                                                                match sim_rsp.checked_add(sz) {
+                                                                    Some(next) if next <= high => {
+                                                                        sim_rsp = next
+                                                                    }
+                                                                    _ => {
+                                                                        unwind_ok = false;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                            3 => {
+                                                                if frame_reg == 0 {
+                                                                    unwind_ok = false;
+                                                                    break;
+                                                                }
+                                                                let fp = unsafe {
+                                                                    *(&ctx.rax as *const u64)
+                                                                        .add(frame_reg)
+                                                                }
+                                                                    as usize;
+                                                                match fp.checked_sub(frame_off) {
+                                                                    Some(base)
+                                                                        if base >= min_rsp
+                                                                            && base + 8 <= high
+                                                                            && (base & 7) == 0 =>
+                                                                    {
+                                                                        sim_rsp = base;
+                                                                    }
+                                                                    _ => {
+                                                                        unwind_ok = false;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                            4 | 5 => {
+                                                                let off = if op == 4 {
+                                                                    (unsafe { *codes.add(ci + 1) }
+                                                                        as usize)
+                                                                        * 8
+                                                                } else {
+                                                                    (unsafe { *codes.add(ci + 1) }
+                                                                        as usize)
+                                                                        | ((unsafe {
+                                                                            *codes.add(ci + 2)
+                                                                        }
+                                                                            as usize)
+                                                                            << 16)
+                                                                };
+                                                                match sim_rsp
+                                                                    .checked_add(off)
+                                                                    .and_then(|a| a.checked_add(8))
+                                                                {
+                                                                    Some(end)
+                                                                        if sim_rsp >= min_rsp
+                                                                            && end <= high => {}
+                                                                    _ => {
+                                                                        unwind_ok = false;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                            8 | 9 => {
+                                                                let off = if op == 8 {
+                                                                    (unsafe { *codes.add(ci + 1) }
+                                                                        as usize)
+                                                                        * 16
+                                                                } else {
+                                                                    (unsafe { *codes.add(ci + 1) }
+                                                                        as usize)
+                                                                        | ((unsafe {
+                                                                            *codes.add(ci + 2)
+                                                                        }
+                                                                            as usize)
+                                                                            << 16)
+                                                                };
+                                                                match sim_rsp
+                                                                    .checked_add(off)
+                                                                    .and_then(|a| a.checked_add(16))
+                                                                {
+                                                                    Some(end)
+                                                                        if sim_rsp >= min_rsp
+                                                                            && end <= high => {}
+                                                                    _ => {
+                                                                        unwind_ok = false;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                            10 => {
+                                                                let need = if info_nib != 0 {
+                                                                    48
+                                                                } else {
+                                                                    40
+                                                                };
+                                                                match sim_rsp.checked_add(need) {
+                                                                    Some(end)
+                                                                        if sim_rsp >= min_rsp
+                                                                            && end <= high =>
+                                                                    {
+                                                                        has_machframe = true;
+                                                                    }
+                                                                    _ => {
+                                                                        unwind_ok = false;
+                                                                        break;
+                                                                    }
+                                                                }
+                                                            }
+                                                            6 | 7 => {}
+                                                            _ => {
+                                                                unwind_ok = false;
+                                                                break;
+                                                            }
+                                                        }
+                                                    }
+                                                    ci += slots;
+                                                }
+                                                if !unwind_ok {
+                                                    break;
+                                                }
+                                                if (ver_flags & 0x20) != 0 {
+                                                    if chain_hops >= 8 {
+                                                        unwind_ok = false;
+                                                        break;
+                                                    }
+                                                    chain_hops += 1;
+                                                    let padded = (code_count + 1) & !1;
+                                                    cur_rf = unsafe {
+                                                        codes.add(padded) as *const RuntimeFunction
+                                                    };
+                                                    cur_pc = u64::MAX;
+                                                } else {
+                                                    break;
+                                                }
+                                            }
+                                            if !unwind_ok
+                                                || (!has_machframe
+                                                    && (sim_rsp < min_rsp
+                                                        || sim_rsp + 8 > high
+                                                        || (sim_rsp & 7) != 0))
+                                            {
+                                                break;
+                                            }
+                                            let mut hdata = ptr::null_mut();
+                                            let mut estab = 0u64;
+                                            unsafe {
+                                                RtlVirtualUnwind(
+                                                    0,
+                                                    image_base,
+                                                    control_pc,
+                                                    rf,
+                                                    &mut ctx,
+                                                    &mut hdata,
+                                                    &mut estab,
+                                                    ptr::null_mut(),
+                                                );
+                                            }
+                                            if ctx.rsp <= prev_rsp {
+                                                break;
+                                            }
+                                        } else if depth == 1 {
+                                            // Frameless leaf function (only valid at innermost
+                                            // frame): return address sits at `[rsp]`.
+                                            let ret_pc = unsafe { *(rsp as *const u64) };
+                                            ctx.rip = ret_pc;
+                                            ctx.rsp = prev_rsp.wrapping_add(8);
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                }
+                                unsafe { ResumeThread(h) };
+                            }
+
+                            let mut tidx = usize::MAX;
+                            for &(t, idx) in &tid_map {
+                                if t == info.tid {
+                                    tidx = idx;
+                                    break;
+                                }
+                            }
+                            if tidx == usize::MAX {
+                                tidx = thread_names.len();
+                                tid_map.push((info.tid, tidx));
+                                thread_names.push(info.name_str().to_string());
+                            }
+                            crate::runtime::release_profile_thread_slot(slot);
+
+                            if depth > 0 {
+                                let w = delta.max(1) as usize;
+                                records.push(tidx);
+                                records.push(w);
+                                records.push(depth);
+                                records.extend_from_slice(&pcs[..depth]);
+                                sample_count += 1;
+                            }
+                        }
+                    }
+
+                    if !timer.is_null() {
+                        unsafe { CloseHandle(timer) };
+                    }
+                    RawProfile {
+                        backend: "windows-unwind",
+                        wall_ns: started.elapsed().as_nanos() as u64,
+                        sample_count,
+                        records,
+                        thread_names,
+                    }
+                })
+                .map_err(|e| format!("failed to spawn Windows profiler thread: {e}"))?;
+
+            Ok(WinSampler::Unwind {
+                stop,
+                handle: Some(handle),
+                _main_thread: main_thread,
+            })
+        }
+
+        impl WinSampler {
+            fn stop_and_collect(&mut self) -> RawProfile {
+                match self {
+                    WinSampler::Unwind {
+                        stop,
+                        handle,
+                        ..
+                    } => {
+                        stop.store(true, Ordering::Release);
+                        if let Some(h) = handle.take() {
+                            if let Ok(prof) = h.join() {
+                                return prof;
+                            }
+                        }
+                        RawProfile {
+                            backend: "windows-unwind",
+                            wall_ns: 0,
+                            sample_count: 0,
+                            records: Vec::new(),
+                            thread_names: Vec::new(),
+                        }
+                    }
+                    WinSampler::Etw {
+                        session_handle,
+                        trace_handle,
+                        session_name,
+                        consumer,
+                        started,
+                        ..
+                    } => {
+                        let wall_ns = started.elapsed().as_nanos() as u64;
+                        if *session_handle != 0 {
+                            let mut stop_props = EventTracePropertiesWithName {
+                                props: unsafe { core::mem::zeroed() },
+                                name: [0u16; 128],
+                            };
+                            stop_props.props.wnode.buffer_size =
+                                core::mem::size_of::<EventTracePropertiesWithName>() as u32;
+                            stop_props.props.logger_name_offset =
+                                core::mem::size_of::<EventTraceProperties>() as u32;
+                            unsafe {
+                                // Stop the kernel session first so ProcessTrace drains final buffers cleanly.
+                                ControlTraceW(
+                                    *session_handle,
+                                    session_name.as_ptr(),
+                                    &mut stop_props.props,
+                                    EVENT_TRACE_CONTROL_STOP,
+                                );
+                            }
+                            *session_handle = 0;
+                        }
+                        let col = consumer.take().and_then(|h| h.join().ok());
+                        if *trace_handle != INVALID_PROCESSTRACE_HANDLE {
+                            unsafe { CloseTrace(*trace_handle) };
+                            *trace_handle = INVALID_PROCESSTRACE_HANDLE;
+                        }
+                        if let Some(col) = col {
+                            return RawProfile {
+                                backend: "windows-etw",
+                                wall_ns,
+                                sample_count: col.sample_count,
+                                records: col.records,
+                                thread_names: col.thread_names,
+                            };
+                        }
+                        RawProfile {
+                            backend: "windows-etw",
+                            wall_ns,
+                            sample_count: 0,
+                            records: Vec::new(),
+                            thread_names: Vec::new(),
+                        }
+                    }
+                }
+            }
+
+            pub fn finish(mut self) -> RawProfile {
+                self.stop_and_collect()
+            }
+        }
+
+        impl Drop for WinSampler {
+            fn drop(&mut self) {
+                let _ = self.stop_and_collect();
+            }
+        }
+
+        unsafe extern "system" fn win_ctrlc_handler(ctrl_type: u32) -> i32 {
+            if ctrl_type == 0 || ctrl_type == 1 {
+                CTRLC_STOP.store(true, Ordering::Release);
+                return 1;
+            }
+            0
+        }
+
+        pub fn install_ctrlc() {
+            unsafe {
+                SetConsoleCtrlHandler(Some(win_ctrlc_handler), 1);
+            }
+        }
+
+        pub fn remove_ctrlc() {
+            unsafe {
+                SetConsoleCtrlHandler(Some(win_ctrlc_handler), 0);
+            }
+        }
+    }
+
+    #[cfg(target_os = "macos")]
+    mod mac_prof {
+        use super::*;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+        use std::time::Instant;
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MachTimebaseInfo {
+            numer: u32,
+            denom: u32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct MachTimeValue {
+            seconds: i32,
+            microseconds: i32,
+        }
+
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ThreadBasicInfo {
+            user_time: MachTimeValue,
+            system_time: MachTimeValue,
+            cpu_usage: i32,
+            policy: i32,
+            run_state: i32,
+            flags: i32,
+            suspend_count: i32,
+            sleep_time: i32,
+        }
+
+        const THREAD_BASIC_INFO: u32 = 3;
+        const THREAD_BASIC_INFO_COUNT: u32 =
+            (core::mem::size_of::<ThreadBasicInfo>() / core::mem::size_of::<u32>()) as u32;
+        const TH_STATE_RUNNING: i32 = 1;
+
+        #[cfg(target_arch = "aarch64")]
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct ArmThreadState64 {
+            x: [u64; 29],
+            fp: u64,
+            lr: u64,
+            sp: u64,
+            pc: u64,
+            cpsr: u32,
+            pad: u32,
+        }
+        #[cfg(target_arch = "aarch64")]
+        const ARM_THREAD_STATE64: u32 = 6;
+        #[cfg(target_arch = "aarch64")]
+        const ARM_THREAD_STATE64_COUNT: u32 =
+            (core::mem::size_of::<ArmThreadState64>() / core::mem::size_of::<u32>()) as u32;
+
+        #[cfg(target_arch = "x86_64")]
+        #[repr(C)]
+        #[derive(Clone, Copy)]
+        struct X86ThreadState64 {
+            rax: u64,
+            rbx: u64,
+            rcx: u64,
+            rdx: u64,
+            rdi: u64,
+            rsi: u64,
+            rbp: u64,
+            rsp: u64,
+            r8: u64,
+            r9: u64,
+            r10: u64,
+            r11: u64,
+            r12: u64,
+            r13: u64,
+            r14: u64,
+            r15: u64,
+            rip: u64,
+            rflags: u64,
+            cs: u64,
+            fs: u64,
+            gs: u64,
+        }
+        #[cfg(target_arch = "x86_64")]
+        const X86_THREAD_STATE64: u32 = 4;
+        #[cfg(target_arch = "x86_64")]
+        const X86_THREAD_STATE64_COUNT: u32 =
+            (core::mem::size_of::<X86ThreadState64>() / core::mem::size_of::<u32>()) as u32;
+
+        unsafe extern "C" {
+            fn mach_timebase_info(info: *mut MachTimebaseInfo) -> i32;
+            fn mach_absolute_time() -> u64;
+            fn mach_wait_until(deadline: u64) -> i32;
+            fn thread_suspend(target_act: u32) -> i32;
+            fn thread_resume(target_act: u32) -> i32;
+            fn thread_info(
+                target_act: u32,
+                flavor: u32,
+                info_out: *mut i32,
+                info_cnt: *mut u32,
+            ) -> i32;
+            fn thread_get_state(
+                target_act: u32,
+                flavor: u32,
+                old_state: *mut u32,
+                old_state_cnt: *mut u32,
+            ) -> i32;
+        }
+
+        pub struct MacSampler {
+            stop: Arc<AtomicBool>,
+            handle: Option<std::thread::JoinHandle<RawProfile>>,
+            _main_thread: crate::runtime::ProfileThreadGuard,
+        }
+
+        #[inline]
+        fn strip_pac(addr: u64) -> usize {
+            (addr & 0x0000_7FFF_FFFF_FFFF) as usize
+        }
+
+        pub fn start(hz: u32) -> Result<MacSampler, String> {
+            let main_thread = crate::runtime::register_profile_thread("main");
+            let stop = Arc::new(AtomicBool::new(false));
+            let stop_c = Arc::clone(&stop);
+            let hz_clamped = hz.clamp(100, 4000);
+
+            let handle = std::thread::Builder::new()
+                .name("neoc-mac-sampler".to_string())
+                .spawn(move || {
+                    let started = Instant::now();
+                    let mut tb = MachTimebaseInfo { numer: 1, denom: 1 };
+                    unsafe { mach_timebase_info(&mut tb) };
+                    let period_ns = 1_000_000_000u64 / hz_clamped as u64;
+                    let period_ticks = (period_ns as u128 * tb.denom as u128
+                        / (tb.numer.max(1) as u128)) as u64;
+                    let mut next_deadline = unsafe { mach_absolute_time() }.wrapping_add(period_ticks);
+
+                    let cap = crate::runtime::profile_thread_cap();
+                    let mut prev_us = vec![0u64; cap];
+                    let mut slot_tids = vec![0u64; cap];
+                    let mut tid_map: Vec<(u64, usize)> = Vec::with_capacity(16);
+                    let mut thread_names: Vec<String> = Vec::with_capacity(16);
+                    let mut records: Vec<usize> = Vec::with_capacity(128 * 1024);
+                    let mut sample_count = 0u64;
+                    let mut pcs = [0usize; MAX_STACK_DEPTH];
+
+                    while !stop_c.load(Ordering::Acquire) {
+                        unsafe { mach_wait_until(next_deadline) };
+                        let now = unsafe { mach_absolute_time() };
+                        next_deadline = now.wrapping_add(period_ticks);
+                        if stop_c.load(Ordering::Acquire) {
+                            break;
+                        }
+
+                        if records.capacity() - records.len() < (MAX_STACK_DEPTH + 4) * 32 {
+                            records.reserve(64 * 1024);
+                        }
+
+                        for slot in 0..cap {
+                            let Some(info) = crate::runtime::acquire_profile_thread_slot(slot) else {
+                                slot_tids[slot] = 0;
+                                prev_us[slot] = 0;
+                                continue;
+                            };
+                            let port = info.os_handle as u32;
+                            let mut binfo: ThreadBasicInfo = unsafe { core::mem::zeroed() };
+                            let mut cnt = THREAD_BASIC_INFO_COUNT;
+                            let kr = unsafe {
+                                thread_info(
+                                    port,
+                                    THREAD_BASIC_INFO,
+                                    &mut binfo as *mut ThreadBasicInfo as *mut i32,
+                                    &mut cnt,
+                                )
+                            };
+                            if kr != 0 {
+                                crate::runtime::release_profile_thread_slot(slot);
+                                continue;
+                            }
+                            let cur_us = (binfo.user_time.seconds.max(0) as u64) * 1_000_000
+                                + (binfo.user_time.microseconds.max(0) as u64)
+                                + (binfo.system_time.seconds.max(0) as u64) * 1_000_000
+                                + (binfo.system_time.microseconds.max(0) as u64);
+                            if slot_tids[slot] != info.tid {
+                                slot_tids[slot] = info.tid;
+                                prev_us[slot] = cur_us;
+                                crate::runtime::release_profile_thread_slot(slot);
+                                continue;
+                            }
+                            let delta_us = cur_us.saturating_sub(prev_us[slot]);
+                            prev_us[slot] = cur_us;
+                            if binfo.run_state != TH_STATE_RUNNING && delta_us == 0 {
+                                crate::runtime::release_profile_thread_slot(slot);
+                                continue;
+                            }
+
+                            let mut depth = 0usize;
+                            if unsafe { thread_suspend(port) } == 0 {
+                                let low = info.stack_low;
+                                let high = info.stack_high;
+                                #[cfg(target_arch = "aarch64")]
+                                {
+                                    let mut st: ArmThreadState64 = unsafe { core::mem::zeroed() };
+                                    let mut scnt = ARM_THREAD_STATE64_COUNT;
+                                    if unsafe {
+                                        thread_get_state(
+                                            port,
+                                            ARM_THREAD_STATE64,
+                                            &mut st as *mut ArmThreadState64 as *mut u32,
+                                            &mut scnt,
+                                        )
+                                    } == 0
+                                    {
+                                        let pc = strip_pac(st.pc);
+                                        if pc != 0 {
+                                            pcs[depth] = pc;
+                                            depth += 1;
+                                        }
+                                        let min_fp = (st.sp as usize).max(low);
+                                        let mut fp = strip_pac(st.fp);
+                                        if (fp == 0 || (fp & 7) != 0 || fp < min_fp || fp + 16 > high)
+                                            && depth < MAX_STACK_DEPTH
+                                        {
+                                            let lr = strip_pac(st.lr);
+                                            if lr != 0 {
+                                                pcs[depth] = lr.saturating_sub(4);
+                                                depth += 1;
+                                            }
+                                        }
+                                        while depth < MAX_STACK_DEPTH
+                                            && fp != 0
+                                            && (fp & 7) == 0
+                                            && fp >= min_fp
+                                            && fp + 16 <= high
+                                        {
+                                            let next_fp = strip_pac(unsafe { *(fp as *const u64) });
+                                            let ret_lr = strip_pac(unsafe { *((fp + 8) as *const u64) });
+                                            if ret_lr == 0 {
+                                                break;
+                                            }
+                                            pcs[depth] = ret_lr.saturating_sub(4);
+                                            depth += 1;
+                                            if next_fp <= fp {
+                                                break;
+                                            }
+                                            fp = next_fp;
+                                        }
+                                    }
+                                }
+                                #[cfg(target_arch = "x86_64")]
+                                {
+                                    let mut st: X86ThreadState64 = unsafe { core::mem::zeroed() };
+                                    let mut scnt = X86_THREAD_STATE64_COUNT;
+                                    if unsafe {
+                                        thread_get_state(
+                                            port,
+                                            X86_THREAD_STATE64,
+                                            &mut st as *mut X86ThreadState64 as *mut u32,
+                                            &mut scnt,
+                                        )
+                                    } == 0
+                                    {
+                                        if st.rip != 0 {
+                                            pcs[depth] = st.rip as usize;
+                                            depth += 1;
+                                        }
+                                        let min_fp = (st.rsp as usize).max(low);
+                                        let mut rbp = st.rbp as usize;
+                                        while depth < MAX_STACK_DEPTH
+                                            && rbp != 0
+                                            && (rbp & 7) == 0
+                                            && rbp >= min_fp
+                                            && rbp + 16 <= high
+                                        {
+                                            let next_rbp = unsafe { *(rbp as *const usize) };
+                                            let ret_ip = unsafe { *((rbp + 8) as *const usize) };
+                                            if ret_ip == 0 {
+                                                break;
+                                            }
+                                            pcs[depth] = ret_ip.saturating_sub(1);
+                                            depth += 1;
+                                            if next_rbp <= rbp {
+                                                break;
+                                            }
+                                            rbp = next_rbp;
+                                        }
+                                    }
+                                }
+                                unsafe { thread_resume(port) };
+                            }
+
+                            let mut tidx = usize::MAX;
+                            for &(t, idx) in &tid_map {
+                                if t == info.tid {
+                                    tidx = idx;
+                                    break;
+                                }
+                            }
+                            if tidx == usize::MAX {
+                                tidx = thread_names.len();
+                                tid_map.push((info.tid, tidx));
+                                thread_names.push(info.name_str().to_string());
+                            }
+                            crate::runtime::release_profile_thread_slot(slot);
+
+                            if depth > 0 {
+                                // Weight uniformly by 1 sample so coarse 10ms Mach CPU-time ticks never skew hits.
+                                records.push(tidx);
+                                records.push(1);
+                                records.push(depth);
+                                records.extend_from_slice(&pcs[..depth]);
+                                sample_count += 1;
+                            }
+                        }
+                    }
+
+                    RawProfile {
+                        backend: "macos-mach",
+                        wall_ns: started.elapsed().as_nanos() as u64,
+                        sample_count,
+                        records,
+                        thread_names,
+                    }
+                })
+                .map_err(|e| format!("failed to spawn macOS profiler thread: {e}"))?;
+
+            Ok(MacSampler {
+                stop,
+                handle: Some(handle),
+                _main_thread: main_thread,
+            })
+        }
+
+        impl MacSampler {
+            fn stop_and_collect(&mut self) -> RawProfile {
+                self.stop.store(true, Ordering::Release);
+                if let Some(h) = self.handle.take() {
+                    if let Ok(prof) = h.join() {
+                        return prof;
+                    }
+                }
+                RawProfile {
+                    backend: "macos-mach",
+                    wall_ns: 0,
+                    sample_count: 0,
+                    records: Vec::new(),
+                    thread_names: Vec::new(),
+                }
+            }
+
+            pub fn finish(mut self) -> RawProfile {
+                self.stop_and_collect()
+            }
+        }
+
+        impl Drop for MacSampler {
+            fn drop(&mut self) {
+                let _ = self.stop_and_collect();
+            }
+        }
+
+        unsafe extern "C" fn mac_sigint_handler(_sig: i32) {
+            CTRLC_STOP.store(true, Ordering::Release);
+        }
+
+        pub fn install_ctrlc() -> SigAction {
+            let mut prev = SigAction {
+                sa_sigaction: 0,
+                sa_mask: 0,
+                sa_flags: 0,
+            };
+            unsafe {
+                let act = SigAction {
+                    sa_sigaction: mac_sigint_handler as *const () as usize,
+                    sa_mask: 0,
+                    sa_flags: 0,
+                };
+                let _ = sigaction(2 /* SIGINT */, &act, &mut prev);
+            }
+            prev
+        }
+
+        pub fn remove_ctrlc(prev: SigAction) {
+            unsafe {
+                let _ = sigaction(2 /* SIGINT */, &prev, ptr::null_mut());
+            }
+        }
+    }
+
+    pub struct SamplerGuard {
+        #[cfg(windows)]
+        inner: win_prof::WinSampler,
+        #[cfg(target_os = "macos")]
+        inner: mac_prof::MacSampler,
+    }
+
+    impl SamplerGuard {
+        pub fn start(hz: u32, mode: SamplerMode) -> Result<Self, String> {
+            #[cfg(windows)]
+            {
+                Ok(Self {
+                    inner: win_prof::start(hz, mode)?,
+                })
+            }
+            #[cfg(target_os = "macos")]
+            {
+                if mode == SamplerMode::WinEtw || mode == SamplerMode::WinUnwind {
+                    return Err("Windows sampler mode is not available on macOS".to_string());
+                }
+                Ok(Self {
+                    inner: mac_prof::start(hz)?,
+                })
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                let _ = (hz, mode);
+                Err("`neoc flamegraph` supports Windows and macOS only".to_string())
+            }
+        }
+
+        pub fn finish(self) -> RawProfile {
+            #[cfg(any(windows, target_os = "macos"))]
+            {
+                self.inner.finish()
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                RawProfile {
+                    backend: "unsupported",
+                    wall_ns: 0,
+                    sample_count: 0,
+                    records: Vec::new(),
+                    thread_names: Vec::new(),
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    struct SharedDbgHelp {
+        proc_h: usize,
+        sym_from_addr: Option<
+            unsafe extern "system" fn(
+                *mut core::ffi::c_void,
+                u64,
+                *mut u64,
+                *mut DbgSymbolInfo,
+            ) -> i32,
+        >,
+    }
+
+    #[cfg(windows)]
+    static DBGHELP_STATE: std::sync::OnceLock<std::sync::Mutex<SharedDbgHelp>> =
+        std::sync::OnceLock::new();
+
+    /// Post-run native symbol resolver (lazily initialized once per process, thread-safe).
+    pub struct NativeSymbolizer;
+
+    impl NativeSymbolizer {
+        pub fn new() -> Self {
+            Self
+        }
+
+        /// Resolves a native PC to `(symbol_name, module_name)`.
+        pub fn resolve(&self, addr: usize) -> (String, String) {
+            #[cfg(windows)]
+            {
+                let mut mod_name = String::new();
+                let mut hmod: *mut core::ffi::c_void = ptr::null_mut();
+                let mut mod_path = [0u8; 260];
+                let got_mod = unsafe {
+                    GetModuleHandleExA(0x06, addr as *const u8, &mut hmod) != 0 && !hmod.is_null()
+                };
+                if got_mod {
+                    let n = unsafe {
+                        GetModuleFileNameA(hmod, mod_path.as_mut_ptr(), mod_path.len() as u32)
+                    } as usize;
+                    let slice = &mod_path[..n.min(mod_path.len())];
+                    let mut start = 0usize;
+                    for (k, &b) in slice.iter().enumerate() {
+                        if b == b'\\' || b == b'/' {
+                            start = k + 1;
+                        }
+                    }
+                    mod_name = String::from_utf8_lossy(&slice[start..]).into_owned();
+                }
+
+                let mtx = DBGHELP_STATE.get_or_init(|| {
+                    const LOAD_LIBRARY_SEARCH_SYSTEM32: u32 = 0x0000_0800;
+                    let proc_h = unsafe { GetCurrentProcess() };
+                    let dbghelp = unsafe {
+                        LoadLibraryExA(
+                            b"dbghelp.dll\0".as_ptr(),
+                            ptr::null_mut(),
+                            LOAD_LIBRARY_SEARCH_SYSTEM32,
+                        )
+                    };
+                    let mut sym_from_addr = None;
+                    if !dbghelp.is_null() {
+                        unsafe {
+                            let set_opts = GetProcAddress(dbghelp, b"SymSetOptions\0".as_ptr());
+                            let init_p = GetProcAddress(dbghelp, b"SymInitialize\0".as_ptr());
+                            let from_p = GetProcAddress(dbghelp, b"SymFromAddr\0".as_ptr());
+                            if !set_opts.is_null() {
+                                let f: unsafe extern "system" fn(u32) -> u32 =
+                                    core::mem::transmute(set_opts);
+                                f(0x02); // SYMOPT_UNDNAME
+                            }
+                            if !init_p.is_null() {
+                                let f: unsafe extern "system" fn(
+                                    *mut core::ffi::c_void,
+                                    *const u8,
+                                    i32,
+                                ) -> i32 = core::mem::transmute(init_p);
+                                let mut exe_dir = [0u8; 260];
+                                let elen = GetModuleFileNameA(
+                                    ptr::null_mut(),
+                                    exe_dir.as_mut_ptr(),
+                                    259,
+                                ) as usize;
+                                let mut search_ptr: *const u8 = ptr::null();
+                                if elen > 0 {
+                                    let mut slash = 0usize;
+                                    for (k, &b) in exe_dir[..elen].iter().enumerate() {
+                                        if b == b'\\' || b == b'/' {
+                                            slash = k;
+                                        }
+                                    }
+                                    if slash > 0 {
+                                        exe_dir[slash] = 0;
+                                        search_ptr = exe_dir.as_ptr();
+                                    }
+                                }
+                                if f(proc_h, search_ptr, 1) != 0 && !from_p.is_null() {
+                                    sym_from_addr = Some(core::mem::transmute(from_p));
+                                }
+                            }
+                        }
+                    }
+                    std::sync::Mutex::new(SharedDbgHelp {
+                        proc_h: proc_h as usize,
+                        sym_from_addr,
+                    })
+                });
+
+                if let Ok(guard) = mtx.lock() {
+                    if let Some(sfa) = guard.sym_from_addr {
+                        let mut sinfo: DbgSymbolInfo = unsafe { core::mem::zeroed() };
+                        sinfo.size_of_struct = 88;
+                        sinfo.max_name_len = 255;
+                        let mut disp: u64 = 0;
+                        if unsafe {
+                            sfa(
+                                guard.proc_h as *mut core::ffi::c_void,
+                                addr as u64,
+                                &mut disp,
+                                &mut sinfo,
+                            )
+                        } != 0
+                            && sinfo.name_len > 0
+                        {
+                            let nlen = (sinfo.name_len as usize).min(sinfo.name.len());
+                            let name = String::from_utf8_lossy(&sinfo.name[..nlen]).into_owned();
+                            return (name, mod_name);
+                        }
+                    }
+                }
+                if !mod_name.is_empty() {
+                    let rva = addr.saturating_sub(hmod as usize);
+                    return (format!("{mod_name}+0x{rva:x}"), mod_name);
+                }
+                (format!("0x{addr:x}"), String::new())
+            }
+            #[cfg(target_os = "macos")]
+            {
+                #[repr(C)]
+                struct DlInfo {
+                    dli_fname: *const i8,
+                    dli_fbase: *mut core::ffi::c_void,
+                    dli_sname: *const i8,
+                    dli_saddr: *mut core::ffi::c_void,
+                }
+                unsafe extern "C" {
+                    fn dladdr(addr: *const core::ffi::c_void, info: *mut DlInfo) -> i32;
+                }
+                let mut info = DlInfo {
+                    dli_fname: ptr::null(),
+                    dli_fbase: ptr::null_mut(),
+                    dli_sname: ptr::null(),
+                    dli_saddr: ptr::null_mut(),
+                };
+                if unsafe { dladdr(addr as *const core::ffi::c_void, &mut info) } != 0 {
+                    let mod_name = if !info.dli_fname.is_null() {
+                        let cstr = unsafe { std::ffi::CStr::from_ptr(info.dli_fname) };
+                        let s = cstr.to_string_lossy();
+                        s.rsplit('/').next().unwrap_or(&s).to_string()
+                    } else {
+                        String::new()
+                    };
+                    if !info.dli_sname.is_null() {
+                        let sname = unsafe { std::ffi::CStr::from_ptr(info.dli_sname) }
+                            .to_string_lossy()
+                            .into_owned();
+                        return (sname, mod_name);
+                    }
+                    if !mod_name.is_empty() {
+                        let rva = addr.saturating_sub(info.dli_fbase as usize);
+                        return (format!("{mod_name}+0x{rva:x}"), mod_name);
+                    }
+                }
+                (format!("0x{addr:x}"), String::new())
+            }
+            #[cfg(not(any(windows, target_os = "macos")))]
+            {
+                (format!("0x{addr:x}"), String::new())
+            }
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -2217,6 +4283,12 @@ pub struct ChunkFnEntry {
     pub code_len: u32,
     pub reloc_start: u32,
     pub reloc_len: u32,
+    pub prolog_start: u32,
+    pub prolog_size: u8,
+    pub unwind_start: u32,
+    pub unwind_len: u16,
+    pub line_start: u32,
+    pub line_len: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -2225,6 +4297,12 @@ pub struct ChunkThunkEntry {
     pub code_len: u32,
     pub reloc_start: u32,
     pub reloc_len: u32,
+    pub prolog_start: u32,
+    pub prolog_size: u8,
+    pub unwind_start: u32,
+    pub unwind_len: u16,
+    pub line_start: u32,
+    pub line_len: u32,
 }
 
 #[derive(Debug, Default)]
@@ -2235,6 +4313,8 @@ pub struct WorkerCodeChunk {
     /// `(site_offset_in_chunk, target_fn_or_data, kind)`
     pub relocs: Vec<(usize, u32, RelocKind)>,
     pub rodata: Vec<Vec<u8>>,
+    pub unwind_codes: Vec<u16>,
+    pub line_spans: Vec<(u32, Span)>,
     pub total_spills: usize,
 }
 
@@ -2245,6 +4325,8 @@ impl WorkerCodeChunk {
         self.thunk_entries.clear();
         self.relocs.clear();
         self.rodata.clear();
+        self.unwind_codes.clear();
+        self.line_spans.clear();
         self.total_spills = 0;
     }
 }
@@ -2363,6 +4445,10 @@ pub fn link_worker_chunks_full(
         .sum();
     let mut code = Vec::with_capacity(code_est + data_est + 256);
     let mut fn_offsets = vec![0usize; num_fns];
+    let mut fn_sizes = vec![0u32; num_fns];
+    let mut win64_unwinds: Vec<Win64FnUnwind> = Vec::new();
+    let mut win64_unwind_codes: Vec<u16> = Vec::new();
+    let mut raw_line_spans: Vec<(usize, Span)> = Vec::new();
     let mut thunk_abs_offsets: Vec<Vec<usize>> = Vec::with_capacity(chunks.len());
     // Flat L1-hot list of live reloc ranges: `(chunk_idx, abs_base, local_start, reloc_start, reloc_end)`.
     let mut live_spans: Vec<(u16, usize, usize, u32, u32)> = Vec::with_capacity(num_fns);
@@ -2383,8 +4469,28 @@ pub fn link_worker_chunks_full(
                 }
                 let abs_base = code.len();
                 fn_offsets[e.fn_id] = abs_base;
+                fn_sizes[e.fn_id] = e.code_len;
                 let s = e.code_start as usize;
                 code.extend_from_slice(&c.code[s..s + e.code_len as usize]);
+                if e.unwind_len > 0 {
+                    let cs = win64_unwind_codes.len() as u32;
+                    let us = e.unwind_start as usize;
+                    win64_unwind_codes
+                        .extend_from_slice(&c.unwind_codes[us..us + e.unwind_len as usize]);
+                    win64_unwinds.push(Win64FnUnwind {
+                        begin_off: abs_base as u32 + e.prolog_start,
+                        end_off: abs_base as u32 + e.code_len,
+                        prolog_size: e.prolog_size,
+                        codes_start: cs,
+                        codes_len: e.unwind_len,
+                    });
+                }
+                if e.line_len > 0 {
+                    let ls = e.line_start as usize;
+                    for &(lo, sp) in &c.line_spans[ls..ls + e.line_len as usize] {
+                        raw_line_spans.push((abs_base + lo as usize, sp));
+                    }
+                }
                 if e.reloc_len != 0 {
                     live_spans.push((
                         ci as u16,
@@ -2412,6 +4518,25 @@ pub fn link_worker_chunks_full(
                 t_offs[ti] = abs_base;
                 let s = te.code_start as usize;
                 code.extend_from_slice(&c.code[s..s + te.code_len as usize]);
+                if te.unwind_len > 0 {
+                    let cs = win64_unwind_codes.len() as u32;
+                    let us = te.unwind_start as usize;
+                    win64_unwind_codes
+                        .extend_from_slice(&c.unwind_codes[us..us + te.unwind_len as usize]);
+                    win64_unwinds.push(Win64FnUnwind {
+                        begin_off: abs_base as u32 + te.prolog_start,
+                        end_off: abs_base as u32 + te.code_len,
+                        prolog_size: te.prolog_size,
+                        codes_start: cs,
+                        codes_len: te.unwind_len,
+                    });
+                }
+                if te.line_len > 0 {
+                    let ls = te.line_start as usize;
+                    for &(lo, sp) in &c.line_spans[ls..ls + te.line_len as usize] {
+                        raw_line_spans.push((abs_base + lo as usize, sp));
+                    }
+                }
                 if te.reloc_len != 0 {
                     live_spans.push((
                         ci as u16,
@@ -2434,12 +4559,47 @@ pub fn link_worker_chunks_full(
             }
             let base = code.len();
             code.extend_from_slice(&c.code);
+            let uw_code_base = win64_unwind_codes.len() as u32;
+            win64_unwind_codes.extend_from_slice(&c.unwind_codes);
             for e in &c.fn_entries {
-                fn_offsets[e.fn_id] = base + e.code_start as usize;
+                let abs_base = base + e.code_start as usize;
+                fn_offsets[e.fn_id] = abs_base;
+                fn_sizes[e.fn_id] = e.code_len;
+                if e.unwind_len > 0 {
+                    win64_unwinds.push(Win64FnUnwind {
+                        begin_off: abs_base as u32 + e.prolog_start,
+                        end_off: abs_base as u32 + e.code_len,
+                        prolog_size: e.prolog_size,
+                        codes_start: uw_code_base + e.unwind_start,
+                        codes_len: e.unwind_len,
+                    });
+                }
+                if e.line_len > 0 {
+                    let ls = e.line_start as usize;
+                    for &(lo, sp) in &c.line_spans[ls..ls + e.line_len as usize] {
+                        raw_line_spans.push((abs_base + lo as usize, sp));
+                    }
+                }
             }
             let mut t_offs = Vec::with_capacity(c.thunk_entries.len());
             for te in &c.thunk_entries {
-                t_offs.push(base + te.code_start as usize);
+                let abs_base = base + te.code_start as usize;
+                t_offs.push(abs_base);
+                if te.unwind_len > 0 {
+                    win64_unwinds.push(Win64FnUnwind {
+                        begin_off: abs_base as u32 + te.prolog_start,
+                        end_off: abs_base as u32 + te.code_len,
+                        prolog_size: te.prolog_size,
+                        codes_start: uw_code_base + te.unwind_start,
+                        codes_len: te.unwind_len,
+                    });
+                }
+                if te.line_len > 0 {
+                    let ls = te.line_start as usize;
+                    for &(lo, sp) in &c.line_spans[ls..ls + te.line_len as usize] {
+                        raw_line_spans.push((abs_base + lo as usize, sp));
+                    }
+                }
             }
             thunk_abs_offsets.push(t_offs);
             if !c.relocs.is_empty() {
@@ -2641,10 +4801,14 @@ pub fn link_worker_chunks_full(
         arch,
         code,
         fn_offsets,
+        fn_sizes,
         entry_offset,
         imports,
         fn_symbols: Vec::new(),
         line_entries: Vec::new(),
+        raw_line_spans,
+        win64_unwinds,
+        win64_unwind_codes,
         source_files: Vec::new(),
         link_libs: Vec::new(),
         objc_selectors: Vec::new(),

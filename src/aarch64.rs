@@ -1797,7 +1797,8 @@ pub fn emit_arm64_with_mode(
         }
     }
 
-    let sp_adjust = compute_arm64_sp_adjust(alloc, frame);
+    let save_fp = alloc.has_calls || target.frame_pointers;
+    let sp_adjust = compute_arm64_sp_adjust(save_fp, frame);
     scratch.pre_locs.clear();
     if frame.shrink_wrap.is_some() {
         scratch.pre_locs.extend_from_slice(&alloc.locs);
@@ -1887,7 +1888,7 @@ pub fn emit_arm64_with_mode(
 
     if frame.shrink_wrap.is_none() {
         if !frame.omit_frame {
-            emit_arm64_prologue(alloc, frame, sp_adjust, buf);
+            emit_arm64_prologue(alloc, frame, sp_adjust, save_fp, buf);
         }
         emit_entry_param_moves(
             &mut scratch.tmp_copies,
@@ -1912,7 +1913,7 @@ pub fn emit_arm64_with_mode(
             .shrink_wrap
             .is_some_and(|sw| sw.slow_entry_bb.0 as usize == bi)
         {
-            emit_arm64_prologue(alloc, frame, sp_adjust, buf);
+            emit_arm64_prologue(alloc, frame, sp_adjust, save_fp, buf);
             emit_entry_param_moves(
             &mut scratch.tmp_copies,
             &mut scratch.resolved,
@@ -2265,7 +2266,7 @@ pub fn emit_arm64_with_mode(
                     }
                 }
                 if !frame.omit_frame && !is_fast_exit {
-                    emit_arm64_epilogue(alloc, frame, sp_adjust, buf);
+                    emit_arm64_epilogue(alloc, frame, sp_adjust, save_fp, buf);
                 }
                 Arm64Enc::new(buf).ret();
             }
@@ -2288,7 +2289,7 @@ pub fn emit_arm64_with_mode(
                     buf,
                 );
                 if !frame.omit_frame && !is_fast_exit {
-                    emit_arm64_epilogue(alloc, frame, sp_adjust, buf);
+                    emit_arm64_epilogue(alloc, frame, sp_adjust, save_fp, buf);
                 }
                 Arm64Enc::new(buf).b_reloc(target_fn);
             }
@@ -2528,8 +2529,8 @@ pub fn emit_arm64_with_mode(
     buf.finish_labels()
 }
 
-fn compute_arm64_sp_adjust(alloc: &RegAllocation, frame: &FramePlan) -> u32 {
-    let lr_bytes = if alloc.has_calls { 16 } else { 0 };
+fn compute_arm64_sp_adjust(save_fp: bool, frame: &FramePlan) -> u32 {
+    let lr_bytes = if save_fp { 16 } else { 0 };
     (frame.stack_size + lr_bytes + 15) & !15
 }
 
@@ -2694,11 +2695,12 @@ fn emit_arm64_prologue(
     alloc: &RegAllocation,
     frame: &FramePlan,
     sp_adjust: u32,
+    save_fp: bool,
     buf: &mut CodeBuf,
 ) {
     let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
     let mut e = Arm64Enc::new(buf);
-    if alloc.has_calls {
+    if save_fp {
         if sp_adjust <= 504 {
             emit_arm64_sp_sub(&mut e, sp_adjust);
             e.stp_off(Gpr::FP, Gpr::LR, Gpr::SP, (sp_adjust - 16) as i16);
@@ -2738,6 +2740,7 @@ fn emit_arm64_epilogue(
     alloc: &RegAllocation,
     frame: &FramePlan,
     sp_adjust: u32,
+    save_fp: bool,
     buf: &mut CodeBuf,
 ) {
     let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
@@ -2762,7 +2765,7 @@ fn emit_arm64_epilogue(
         emit_arm64_ldr_fp_sp(&mut e, true, Fpr(fr.0), off, S0);
         off += 8;
     }
-    if alloc.has_calls {
+    if save_fp {
         if sp_adjust <= 504 {
             e.ldp_off(Gpr::FP, Gpr::LR, Gpr::SP, (sp_adjust - 16) as i16);
             emit_arm64_sp_add(&mut e, sp_adjust);
@@ -6487,12 +6490,12 @@ mod tests {
         assert!(cs_base < frame.slot_offsets[0]);
         assert!(cs_base <= 504);
 
-        let sp_adjust = compute_arm64_sp_adjust(&alloc, &frame);
+        let sp_adjust = compute_arm64_sp_adjust(alloc.has_calls, &frame);
         assert!(sp_adjust > 40_960);
 
         let mut buf = CodeBuf::new();
-        emit_arm64_prologue(&alloc, &frame, sp_adjust, &mut buf);
-        emit_arm64_epilogue(&alloc, &frame, sp_adjust, &mut buf);
+        emit_arm64_prologue(&alloc, &frame, sp_adjust, alloc.has_calls, &mut buf);
+        emit_arm64_epilogue(&alloc, &frame, sp_adjust, alloc.has_calls, &mut buf);
         buf.finish_labels().unwrap();
 
         let w = words(&buf);

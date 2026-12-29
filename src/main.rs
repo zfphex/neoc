@@ -3,13 +3,22 @@
 use neoc::config::{CompileOptions, CompileProfile, TargetArch};
 use neoc::diag::{format_cli_error, render_diagnostics};
 use neoc::driver::{CompiledProgram, compile_file, run_compiled_benches, run_compiled_tests};
+use neoc::flamegraph::{
+    FrameBucket, ProfileSort, analyze_raw_profile, format_compare_table, format_fn_drilldown,
+    format_terminal_report, format_threads_report, parse_folded, serialize_folded,
+    write_flamegraph_svg,
+};
+#[cfg(target_os = "macos")]
+use neoc::flamegraph::parse_xctrace_xml;
 use neoc::inspect::{
     BenchBaselineRow, format_audit, format_bench_compare, format_fn_inspect,
     format_layout_inspect, parse_bench_baseline, serialize_bench_baseline,
 };
 use neoc::link::{
     PE_SUBSYSTEM_CONSOLE, PE_SUBSYSTEM_WINDOWS, emit_macho_64, emit_macho_object, emit_pe_64,
-    emit_stub_bundle, jit::JitMemory, link_macho_static, patch_pe_subsystem, StubSym,
+    emit_stub_bundle,
+    jit::{CtrlcGuard, JitMemory, SamplerGuard, SamplerMode, ctrlc_requested},
+    link_macho_static, patch_pe_subsystem, StubSym,
 };
 use neoc::lsp::LspServer;
 use std::env;
@@ -17,9 +26,142 @@ use std::fs;
 use std::io::{self, BufWriter, Write};
 use std::path::{Path, PathBuf};
 use std::process;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
-const USAGE: &str = "Usage: neoc [run|watch|build|check|test|bench|asm|inspect|audit|lsp|fmt|help] [file.neo] [--opt=FLAGS] [--profile=sandbox|native] [--overflow-checks=on|off] [--target=aarch64|aarch64-neon|x86_64|x86_64-sse|x86_64-avx2|x86_64-avx512] [--format=macho|obj|pe] [--subsystem=console|windows] [--runtime-lib=PATH] [--load=PATH] [--timings] [--fn=NAME] [--layout=TYPE] [--regs] [--sort=spills|size|stack|checks|insns|set|simd] [--top=N] [-o OUT]";
+fn print_help(topic: Option<&str>, to_stderr: bool) {
+    if let Some(t) = topic {
+        if !matches!(
+            t,
+            "run" | "watch" | "build" | "check" | "test" | "bench" | "flamegraph" | "asm"
+                | "inspect" | "audit" | "fmt" | "lsp" | "help"
+        ) {
+            eprintln!("{}", format_cli_error(&format!("unknown command `{t}`")));
+            process::exit(1);
+        }
+    }
+    let topic = if topic == Some("help") { None } else { topic };
+    const G: &str = "\x1b[1;32m";
+    const C: &str = "\x1b[1;36m";
+    const Y: &str = "\x1b[0;33m";
+    const D: &str = "\x1b[38;5;249m";
+    const B: &str = "\x1b[1m";
+    const R: &str = "\x1b[0m";
+    let (g, c, y, d, b, r) = (G, C, Y, D, B, R);
+
+    let mut out = String::with_capacity(4096);
+    use std::fmt::Write as _;
+
+    let _ = writeln!(out, "{g}neoc{r} {d}- Neolang compiler & toolchain{r}\n");
+    match topic {
+        Some("fmt") => {
+            let _ = writeln!(out, "{g}usage{r}\n  {b}neoc fmt{r} {d}[FLAGS] <file.neo ...>{r}\n");
+        }
+        Some("lsp") => {
+            let _ = writeln!(out, "{g}usage{r}\n  {b}neoc lsp{r}  {d}Start Language Server Protocol server on stdio{r}");
+            if to_stderr { eprint!("{out}"); } else { print!("{out}"); }
+            return;
+        }
+        Some(cmd) => {
+            let _ = writeln!(out, "{g}usage{r}\n  {b}neoc {cmd}{r} {d}[file.neo] [FLAGS] [-- ARGS...]{r}\n");
+        }
+        None => {
+            let _ = writeln!(out, "{g}usage{r}\n  {b}neoc{r} {c}[command]{r} {d}[file.neo] [FLAGS] [-- ARGS...]{r}\n");
+            let _ = writeln!(out, "{g}commands{r}");
+            let _ = writeln!(out, "  {c}{:<14}{r}Compile and JIT-run `fn main` {d}(default if omitted){r}", "run");
+            let _ = writeln!(out, "  {c}{:<14}{r}Recompile and rerun on file changes", "watch");
+            let _ = writeln!(out, "  {c}{:<14}{r}Compile to a standalone binary or object file", "build");
+            let _ = writeln!(out, "  {c}{:<14}{r}Type-check and compile without running", "check");
+            let _ = writeln!(out, "  {c}{:<14}{r}Compile and run `@test` functions", "test");
+            let _ = writeln!(out, "  {c}{:<14}{r}Compile and run `@bench` functions", "bench");
+            let _ = writeln!(out, "  {c}{:<14}{r}Sample-profile `main` or `@bench` and write SVG/folded stacks", "flamegraph");
+            let _ = writeln!(out, "  {c}{:<14}{r}Print generated assembly {d}(or write to -o){r}", "asm");
+            let _ = writeln!(out, "  {c}{:<14}{r}Print per-function lowering report or type layout", "inspect");
+            let _ = writeln!(out, "  {c}{:<14}{r}Rank all functions by spills, code size, checks, or SIMD", "audit");
+            let _ = writeln!(out, "  {c}{:<14}{r}Format `.neo` source files", "fmt");
+            let _ = writeln!(out, "  {c}{:<14}{r}Start LSP server on stdio", "lsp");
+            let _ = writeln!(out, "  {c}{:<14}{r}Show this help or `neoc help <command>`\n", "help");
+        }
+    }
+
+    let all = topic.is_none();
+    if all || !matches!(topic, Some("fmt" | "lsp")) {
+        let _ = writeln!(out, "{g}general{r}");
+        let _ = writeln!(out, "  {c}--opt{r}{d}{:<30}{r}Toggle passes: `none`, `default`, `[+|-]pass`, `regalloc=linear_scan|reverse_sweep`", "=FLAGS");
+        let _ = writeln!(out, "  {:<35}{d}passes: const_fold, sroa, inline, cse, licm, dce, tail_call, reg_hints,{r}", "");
+        let _ = writeln!(out, "  {:<35}{d}        addr_folding, leaf_pruning, shrink_wrap, peephole{r}", "");
+        let _ = writeln!(out, "  {c}--profile{r}{d}{:<26}{r}FFI/unsafe policy {d}(default: native){r}", "=native|sandbox");
+        let _ = writeln!(out, "    {d}├─{r} --overflow-checks{d}{:<13}{r}Trap on integer overflow {d}(default: on; {y}forced on by sandbox{d}){r}", "=on|off");
+        let _ = writeln!(out, "    {d}└─{r} --load{d}{:<24}{r}Preload dynamic library {d}({y}needs native{d}; forbidden in sandbox){r}", "=PATH");
+        let _ = writeln!(out, "  {c}--target{r}{d}{:<27}{r}Arch/SIMD: `aarch64[-neon]`, `x86_64[-sse|-avx2|-avx512]` {d}(arm64, x64){r}", "=SPEC");
+        let _ = writeln!(out, "  {c}--os{r}{d}{:<31}{r}Target OS {d}(default: host; aliases: darwin, win){r}", "=macos|windows|linux");
+        let _ = writeln!(out, "  {c}{:<35}{r}Emit profiling instrumentation hooks", "--enable-profiling");
+        let _ = writeln!(out, "  {c}{:<35}{r}Print per-phase compiler timing bars", "--timings");
+        let _ = writeln!(out, "  {c}-o{r} {d}{:<32}{r}Output file path {d}(build, asm, flamegraph){r}", "PATH");
+        let _ = writeln!(out, "  {c}--{r} {d}{:<32}{r}Forward remaining args to program {d}(run, watch, flamegraph){r}\n", "[ARGS...]");
+    }
+
+    if all || topic == Some("build") {
+        let _ = writeln!(out, "{g}build{r}");
+        let _ = writeln!(out, "  {c}--format{r}{d}{:<27}{r}Output binary format {d}(default: host OS){r}", "=macho|elf|obj|pe");
+        let _ = writeln!(out, "    {d}└─{r} --subsystem{d}{:<19}{r}Windows PE subsystem {d}(alias: gui; {y}needs --format=pe{d}){r}", "=console|windows");
+        let _ = writeln!(out, "  {c}--runtime-lib{r}{d}{:<22}{r}Path to `libneort.a` or `neort_stub.exe` {d}(also used by --xctrace){r}\n", "=PATH");
+    }
+
+    if all || topic == Some("test") {
+        let _ = writeln!(out, "{g}test{r}");
+        let _ = writeln!(out, "  {c}{:<35}{r}Verify `@abi` items against C headers", "--verify-abi");
+        let _ = writeln!(out, "    {d}└─{r} --abi-include{d}{:<17}{r}Extra C header include dir, repeatable {d}({y}needs --verify-abi{d}){r}\n", "=DIR");
+    }
+
+    if all || topic == Some("bench") {
+        let _ = writeln!(out, "{g}bench{r}");
+        let _ = writeln!(out, "  {c}--fn{r}{d}{:<31}{r}Run only `@bench` matching NAME", "=NAME");
+        let _ = writeln!(out, "  {c}--save{r}{d}{:<29}{r}Save benchmark results as baseline", "=PATH");
+        let _ = writeln!(out, "  {c}--compare{r}{d}{:<26}{r}Diff results against a saved baseline", "=PATH");
+        let _ = writeln!(out, "    {d}├─{r} --threshold{d}{:<19}{r}Regression threshold % {d}(default: 5.0; {y}needs --compare{d}){r}", "=PCT");
+        let _ = writeln!(out, "    {d}└─{r} {:<30}Exit non-zero on regression {d}({y}needs --compare{d}){r}\n", "--fail-on-regression");
+    }
+
+    if all || topic == Some("flamegraph") {
+        let _ = writeln!(out, "{g}flamegraph{r}");
+        let _ = writeln!(out, "  {c}--bench{r}{d}{:<28}{r}Profile `@bench` instead of `main` {d}({y}conflicts with --xctrace{d}){r}", "=NAME");
+        let _ = writeln!(out, "  {c}--duration{r}{d}{:<25}{r}Stop after SECS {d}(default: 0.5s with --bench; {y}ignored by --xctrace{d}){r}", "=SECS");
+        let _ = writeln!(out, "  {c}--hz{r}{d}{:<31}{r}Sample rate 100..=8000 {d}(default: 997; {y}ignored by --xctrace{d}){r}", "=N");
+        let _ = writeln!(out, "  {c}--etw{r} {d}|{r} {c}{:<27}{r}Windows sampler backend {d}(Windows only; {y}mutually exclusive{d}){r}", "--unwind");
+        let _ = writeln!(out, "  {c}{:<35}{r}Profile temp AOT binary via macOS xctrace {d}(macOS; {y}conflicts with --bench{d}){r}", "--xctrace");
+        let _ = writeln!(out, "  {c}--filter{r}{d}{:<27}{r}Filter frames: `user`, `std`, `neort`, `alloc`, `native`", "=BUCKET");
+        let _ = writeln!(out, "  {c}--sort{r}{d}{:<29}{r}Sort table: `self` {d}(default){r}, `total`, `alloc`, `spills`", "=KEY");
+        let _ = writeln!(out, "  {c}--top{r}{d}{:<30}{r}Show top N functions {d}(default: 15){r}", "=N");
+        let _ = writeln!(out, "  {c}--fn{r}{d}{:<31}{r}Hot-line source drill-down for function NAME", "=NAME");
+        let _ = writeln!(out, "  {c}{:<35}{r}Print per-thread sample breakdown", "--threads");
+        let _ = writeln!(out, "  {c}{:<35}{r}Write `.folded` stacks instead of `.svg` {d}({y}skipped by --no-svg{d}){r}", "--folded");
+        let _ = writeln!(out, "  {c}{:<35}{r}Terminal report only; skip writing output file", "--no-svg");
+        let _ = writeln!(out, "  {c}--save{r}{d}{:<29}{r}Save folded stack baseline", "=PATH");
+        let _ = writeln!(out, "  {c}--compare{r}{d}{:<26}{r}Diff against baseline {d}(also colors SVG unless --no-svg){r}\n", "=PATH");
+    }
+
+    if all || matches!(topic, Some("inspect" | "audit" | "asm")) {
+        let _ = writeln!(out, "{g}inspect, audit, asm{r}");
+        let _ = writeln!(out, "  {c}--fn{r}{d}{:<31}{r}Filter to function NAME {d}(asm, inspect){r}", "=NAME");
+        let _ = writeln!(out, "  {c}{:<35}{r}Show live register pressure per instruction {d}(inspect; {y}ignored with --layout{d}){r}", "--regs");
+        let _ = writeln!(out, "  {c}--layout{r}{d}{:<27}{r}Show type memory layout {d}(inspect; {y}overrides --fn, --regs{d}){r}", "=TYPE");
+        let _ = writeln!(out, "  {c}--sort{r}{d}{:<29}{r}Audit sort: `spills` {d}(default){r}, `size`, `stack`, `checks`, `elided`, `insns`, `set`, `simd`", "=KEY");
+        let _ = writeln!(out, "  {c}--top{r}{d}{:<30}{r}Limit audit table to top N functions {d}(audit){r}\n", "=N");
+    }
+
+    if all || topic == Some("fmt") {
+        let _ = writeln!(out, "{g}fmt{r}");
+        let _ = writeln!(out, "  {c}{:<35}{r}Exit non-zero if any file needs formatting", "--check");
+        let _ = writeln!(out, "  {c}{:<35}{r}Rewrite files in place {d}(default: print to stdout){r}", "--write, -w");
+        let _ = writeln!(out, "  {c}--width{r}{d}{:<28}{r}Max line width >= 20 {d}(default: 100){r}\n", "=N");
+    }
+
+    if to_stderr {
+        eprint!("{out}");
+    } else {
+        print!("{out}");
+    }
+}
 
 fn resolve_load_lib(path: PathBuf) -> String {
     if path.extension().is_some() {
@@ -43,20 +185,29 @@ fn resolve_load_lib(path: PathBuf) -> String {
 fn main() {
     let args: Vec<String> = env::args().skip(1).collect();
     if args.is_empty() {
-        eprintln!("{USAGE}");
-        process::exit(1);
+        print_help(None, false);
+        return;
     }
     if matches!(args[0].as_str(), "-h" | "--help" | "help") {
-        println!("{USAGE}");
+        let topic = if args[0] == "help" {
+            args.get(1).map(String::as_str)
+        } else {
+            None
+        };
+        print_help(topic, false);
         return;
     }
 
     let (cmd, mut i) = match args[0].as_str() {
-        c @ ("run" | "watch" | "build" | "check" | "test" | "bench" | "asm" | "inspect" | "audit"
-        | "lsp" | "fmt") => (c, 1),
+        c @ ("run" | "watch" | "build" | "check" | "test" | "bench" | "flamegraph" | "asm"
+        | "inspect" | "audit" | "lsp" | "fmt") => (c, 1),
         _ => ("run", 0),
     };
     if cmd == "lsp" {
+        if args.get(1).is_some_and(|a| a == "-h" || a == "--help") {
+            print_help(Some("lsp"), false);
+            return;
+        }
         if let Err(e) = LspServer::new().run() {
             eprintln!("[neoc-lsp] fatal error: {e}");
             process::exit(1);
@@ -80,12 +231,21 @@ fn main() {
     let mut layout_filter: Option<String> = None;
     let mut show_regs = false;
     let mut show_timings = false;
-    let mut sort_by = String::from("spills");
+    let mut sort_by_opt: Option<String> = None;
     let mut top_n: Option<usize> = None;
     let mut bench_save: Option<String> = None;
     let mut bench_compare: Option<String> = None;
     let mut bench_threshold = 5.0f64;
     let mut bench_fail_on_reg = false;
+    let mut fg_hz: u32 = 997;
+    let mut fg_filter: Option<FrameBucket> = None;
+    let mut fg_threads = false;
+    let mut fg_bench: Option<String> = None;
+    let mut fg_duration_secs: Option<f64> = None;
+    let mut fg_mode = SamplerMode::Auto;
+    let mut fg_xctrace = false;
+    let mut fg_folded = false;
+    let mut fg_no_svg = false;
     let mut opts = CompileOptions::default();
     let mut cli_opt = false;
     let mut cli_profile = false;
@@ -99,6 +259,8 @@ fn main() {
         opts.test_mode = true;
     } else if cmd == "bench" {
         opts.bench_mode = true;
+    } else if cmd == "flamegraph" {
+        opts.record_lines = true;
     } else if cmd == "asm" {
         opts.aot = true;
         opts.emit_asm = true;
@@ -110,7 +272,7 @@ fn main() {
     while i < args.len() {
         let a = args[i].as_str();
         if a == "-h" || a == "--help" {
-            println!("{USAGE}");
+            print_help(Some(cmd), false);
             return;
         }
         if let Some(flags) = a.strip_prefix("--opt=") {
@@ -206,12 +368,62 @@ fn main() {
             .strip_prefix("--sort=")
             .or_else(|| (a == "--sort" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
         {
-            sort_by = s.to_string();
+            sort_by_opt = Some(s.to_string());
         } else if let Some(t) = a
             .strip_prefix("--top=")
             .or_else(|| (a == "--top" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
         {
             top_n = t.parse::<usize>().ok();
+        } else if let Some(h) = a
+            .strip_prefix("--hz=")
+            .or_else(|| (a == "--hz" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            match h.parse::<u32>() {
+                Ok(v) if (100..=8000).contains(&v) => fg_hz = v,
+                _ => {
+                    eprintln!("error: invalid `--hz` value `{h}` (expected integer in 100..=8000)");
+                    process::exit(1);
+                }
+            }
+        } else if let Some(fl) = a
+            .strip_prefix("--filter=")
+            .or_else(|| (a == "--filter" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            match FrameBucket::parse_filter(fl) {
+                Some(b) => fg_filter = Some(b),
+                None => {
+                    eprintln!("error: unknown `--filter` `{fl}` (expected `user`, `std`, `neort`, `alloc`, or `native`)");
+                    process::exit(1);
+                }
+            }
+        } else if a == "--threads" {
+            fg_threads = true;
+        } else if let Some(b) = a
+            .strip_prefix("--bench=")
+            .or_else(|| (a == "--bench" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            fg_bench = Some(b.to_string());
+        } else if let Some(d) = a
+            .strip_prefix("--duration=")
+            .or_else(|| (a == "--duration" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
+        {
+            match d.parse::<f64>() {
+                Ok(v) if v > 0.0 => fg_duration_secs = Some(v),
+                _ => {
+                    eprintln!("error: invalid `--duration` value `{d}` (expected positive seconds)");
+                    process::exit(1);
+                }
+            }
+        } else if a == "--etw" {
+            fg_mode = SamplerMode::WinEtw;
+        } else if a == "--unwind" {
+            fg_mode = SamplerMode::WinUnwind;
+        } else if a == "--xctrace" {
+            fg_xctrace = true;
+        } else if a == "--folded" {
+            fg_folded = true;
+        } else if a == "--no-svg" {
+            fg_no_svg = true;
         } else if let Some(p) = a
             .strip_prefix("--save=")
             .or_else(|| (a == "--save" && i + 1 < args.len()).then(|| { i += 1; args[i].as_str() }))
@@ -316,7 +528,7 @@ fn main() {
                     }
                     "out" => {
                         check_cfg_rel(v, "out");
-                        if out_path.is_none() {
+                        if cmd == "build" && out_path.is_none() {
                             out_path = Some(dir.join(v).to_string_lossy().into_owned());
                         }
                     }
@@ -426,7 +638,7 @@ fn main() {
         process::exit(1);
     });
 
-    if matches!(cmd, "run" | "watch" | "test" | "bench") {
+    if matches!(cmd, "run" | "watch" | "test" | "bench" | "flamegraph") {
         opts.require_externs = true;
         if !load_libs.is_empty() && opts.profile == CompileProfile::Sandbox {
             eprintln!("error: `--load` / `neo.cfg` `load` is forbidden under `--profile=sandbox`");
@@ -439,6 +651,40 @@ fn main() {
             }
         }
     }
+
+    if cmd == "flamegraph" {
+        if fg_bench.is_some() {
+            opts.bench_mode = true;
+        }
+        if fg_xctrace {
+            if !cfg!(target_os = "macos") {
+                eprintln!("error: `--xctrace` is only supported on macOS");
+                process::exit(1);
+            }
+            if fg_bench.is_some() {
+                eprintln!("error: `--xctrace` cannot be combined with `--bench`");
+                process::exit(1);
+            }
+            opts.aot = true;
+        }
+        if !cli_opt {
+            opts.opt.tail_call = false;
+            if opts.target_os != neoc::config::TargetOs::Windows {
+                opts.opt.shrink_wrap = false;
+            }
+        }
+        if opts.target_os != neoc::config::TargetOs::Windows {
+            opts.frame_pointers = true;
+        }
+    }
+
+    let sort_by = sort_by_opt.unwrap_or_else(|| {
+        if cmd == "flamegraph" {
+            String::from("self")
+        } else {
+            String::from("spills")
+        }
+    });
 
     if cmd == "watch" {
         run_watch(path, prog_args, opts);
@@ -637,13 +883,389 @@ fn main() {
             full_args.push(path.clone());
             full_args.extend(prog_args);
             neort::file::set_program_args(full_args);
-            let jit = JitMemory::from_code(&prog.linked.code).unwrap_or_else(|e| {
+            let jit = JitMemory::from_linked(&prog.linked).unwrap_or_else(|e| {
                 eprintln!("jit error: {e}");
                 process::exit(1);
             });
             let _crash_guard = prog.install_crash_guard(&jit);
             let code = jit.call_i32(entry);
             process::exit(code);
+        }
+        "flamegraph" => {
+            let fg_sort = ProfileSort::parse(&sort_by).unwrap_or_else(|| {
+                eprintln!("error: unknown `--sort` `{sort_by}` for flamegraph (expected `self`, `total`, `alloc`, or `spills`)");
+                process::exit(1);
+            });
+            let mut exit_code = 0i32;
+            let label = match fg_bench.as_deref() {
+                Some(b) => format!("{disp_path} (@bench {b})"),
+                None => disp_path.clone(),
+            };
+            let top_n_val = top_n.unwrap_or(15);
+
+            struct FlamegraphEmitCfg<'a> {
+                prog: &'a neoc::driver::CompiledProgram,
+                label: &'a str,
+                fg_sort: ProfileSort,
+                top_n: usize,
+                fg_filter: Option<FrameBucket>,
+                fn_filter: Option<&'a str>,
+                fg_threads: bool,
+                bench_save: Option<&'a str>,
+                bench_compare: Option<&'a str>,
+                fg_no_svg: bool,
+                fg_folded: bool,
+                out_path: Option<&'a str>,
+            }
+
+            fn emit_flamegraph_report(
+                analysis: &neoc::flamegraph::ProfileAnalysis,
+                cfg: &FlamegraphEmitCfg<'_>,
+            ) {
+                let report = format_terminal_report(
+                    analysis,
+                    cfg.fg_sort,
+                    cfg.top_n,
+                    cfg.fg_filter,
+                    cfg.label,
+                );
+                eprint!("{report}");
+
+                if let Some(fn_name) = cfg.fn_filter {
+                    eprint!("{}", format_fn_drilldown(analysis, fn_name, Some(cfg.prog)));
+                }
+                if cfg.fg_threads {
+                    eprint!("{}", format_threads_report(analysis));
+                }
+
+                if let Some(save_path) = cfg.bench_save {
+                    let text = serialize_folded(analysis);
+                    fs::write(save_path, text).unwrap_or_else(|e| {
+                        eprintln!("error writing profile baseline `{save_path}`: {e}");
+                        process::exit(1);
+                    });
+                    eprintln!("\n  saved baseline to `{save_path}`");
+                }
+
+                let diff_base = cfg.bench_compare.map(|cmp_path| {
+                    let text = fs::read_to_string(cmp_path).unwrap_or_else(|e| {
+                        eprintln!("error reading profile baseline `{cmp_path}`: {e}");
+                        process::exit(1);
+                    });
+                    let parsed = parse_folded(&text).unwrap_or_else(|e| {
+                        eprintln!("error parsing profile baseline `{cmp_path}`: {e}");
+                        process::exit(1);
+                    });
+                    eprint!("{}", format_compare_table(analysis, &parsed, cfg.top_n));
+                    parsed
+                });
+
+                if !cfg.fg_no_svg {
+                    let out_file = cfg.out_path.map(str::to_string).unwrap_or_else(|| {
+                        if cfg.fg_folded {
+                            "flamegraph.folded".to_string()
+                        } else {
+                            "flamegraph.svg".to_string()
+                        }
+                    });
+                    let is_folded = cfg.fg_folded || out_file.ends_with(".folded");
+                    if is_folded {
+                        let text = serialize_folded(analysis);
+                        fs::write(&out_file, text).unwrap_or_else(|e| {
+                            eprintln!("error writing `{out_file}`: {e}");
+                            process::exit(1);
+                        });
+                    } else {
+                        let title = format!("neoc flamegraph: {}", cfg.label);
+                        write_flamegraph_svg(
+                            analysis,
+                            &title,
+                            diff_base.as_ref(),
+                            Path::new(&out_file),
+                        )
+                        .unwrap_or_else(|e| {
+                            eprintln!("error writing `{out_file}`: {e}");
+                            process::exit(1);
+                        });
+                    }
+                    eprintln!(
+                        "\n\x1b[1;32m{:>10}\x1b[0m \x1b[1m{out_file}\x1b[0m",
+                        "Wrote"
+                    );
+                }
+                let _ = io::stderr().flush();
+            }
+
+            let emit_cfg = FlamegraphEmitCfg {
+                prog: &prog,
+                label: &label,
+                fg_sort,
+                top_n: top_n_val,
+                fg_filter,
+                fn_filter: fn_filter.as_deref(),
+                fg_threads,
+                bench_save: bench_save.as_deref(),
+                bench_compare: bench_compare.as_deref(),
+                fg_no_svg,
+                fg_folded,
+                out_path: out_path.as_deref(),
+            };
+
+            if fg_xctrace {
+                #[cfg(target_os = "macos")]
+                {
+                    let tmp_dir = env::temp_dir();
+                    let pid = process::id();
+                    let tmp_bin = tmp_dir.join(format!("neoc_xctrace_{pid}"));
+                    let tmp_trace = tmp_dir.join(format!("neoc_xctrace_{pid}.trace"));
+                    let _ = fs::remove_dir_all(&tmp_trace);
+                    let _ = fs::remove_file(&tmp_bin);
+                    if prog.linked.imports.is_empty()
+                        && runtime_lib_override.is_none()
+                        && load_libs.is_empty()
+                    {
+                        let bin_bytes = emit_macho_64(&prog.linked);
+                        fs::write(&tmp_bin, &bin_bytes).unwrap_or_else(|e| {
+                            eprintln!("error writing `{}`: {e}", tmp_bin.display());
+                            process::exit(1);
+                        });
+                        #[cfg(unix)]
+                        {
+                            use std::os::unix::fs::PermissionsExt;
+                            let _ =
+                                fs::set_permissions(&tmp_bin, fs::Permissions::from_mode(0o755));
+                        }
+                    } else {
+                        let rt_staticlib = runtime_lib_override
+                            .as_deref()
+                            .map(PathBuf::from)
+                            .or_else(|| {
+                                env::current_exe().ok().and_then(|exe| {
+                                    let dir = exe.parent()?;
+                                    let cand = dir.join("libneort.a");
+                                    if cand.is_file() {
+                                        return Some(cand);
+                                    }
+                                    let parent_cand = dir.parent()?.join("libneort.a");
+                                    if parent_cand.is_file() {
+                                        return Some(parent_cand);
+                                    }
+                                    None
+                                })
+                            })
+                            .unwrap_or_else(|| {
+                                eprintln!(
+                                    "error: could not locate `libneort.a` next to `neoc` for `--xctrace` (pass `--runtime-lib=PATH`)"
+                                );
+                                process::exit(1);
+                            });
+                        if let Err(e) =
+                            link_macho_static(&prog.linked, &rt_staticlib, &tmp_bin, &load_libs)
+                        {
+                            eprintln!("error linking temp Mach-O for `--xctrace`: {e}");
+                            process::exit(1);
+                        }
+                    }
+                    let t_run = Instant::now();
+                    let mut rec = process::Command::new("xcrun");
+                    rec.arg("xctrace")
+                        .arg("record")
+                        .arg("--template")
+                        .arg("Time Profiler")
+                        .arg("--output")
+                        .arg(&tmp_trace)
+                        .arg("--launch")
+                        .arg("--")
+                        .arg(&tmp_bin)
+                        .args(&prog_args);
+                    let rec_status = rec.status().unwrap_or_else(|e| {
+                        eprintln!("error launching `xcrun xctrace`: {e}");
+                        process::exit(1);
+                    });
+                    let wall_ns = t_run.elapsed().as_nanos() as u64;
+                    if !rec_status.success() {
+                        let _ = fs::remove_file(&tmp_bin);
+                        let _ = fs::remove_dir_all(&tmp_trace);
+                        eprintln!("error: `xcrun xctrace record` failed with {rec_status}");
+                        process::exit(1);
+                    }
+                    let exp = process::Command::new("xcrun")
+                        .arg("xctrace")
+                        .arg("export")
+                        .arg("--input")
+                        .arg(&tmp_trace)
+                        .arg("--xpath")
+                        .arg(r#"/trace-toc/run[@number="1"]/data/table[@schema="time-profile"]"#)
+                        .output()
+                        .unwrap_or_else(|e| {
+                            eprintln!("error running `xcrun xctrace export`: {e}");
+                            process::exit(1);
+                        });
+                    let _ = fs::remove_file(&tmp_bin);
+                    let _ = fs::remove_dir_all(&tmp_trace);
+                    if !exp.status.success() {
+                        eprintln!(
+                            "error: `xcrun xctrace export` failed: {}",
+                            String::from_utf8_lossy(&exp.stderr)
+                        );
+                        process::exit(1);
+                    }
+                    let xml = String::from_utf8_lossy(&exp.stdout);
+                    let analysis = parse_xctrace_xml(&xml, &prog, wall_ns);
+                    emit_flamegraph_report(&analysis, &emit_cfg);
+                }
+                #[cfg(not(target_os = "macos"))]
+                {
+                    unreachable!()
+                }
+            } else {
+                // Validate target entry/bench BEFORE starting the sampler so errors never leak a session.
+                let bench_off: Option<usize> = if let Some(bench_target) = fg_bench.as_deref() {
+                    let mut found: Option<usize> = None;
+                    for (fid, bname) in &prog.index.bench_fns {
+                        let fname =
+                            prog.index.interner.resolve(prog.index.fns[fid.0 as usize].name);
+                        if bname == bench_target || fname == bench_target {
+                            found = prog.linked.fn_offsets.get(fid.0 as usize).copied();
+                            break;
+                        }
+                    }
+                    Some(found.unwrap_or_else(|| {
+                        eprintln!("error: no `@bench` named `{bench_target}` found");
+                        process::exit(1);
+                    }))
+                } else {
+                    None
+                };
+                let main_off: Option<usize> = if bench_off.is_none() {
+                    Some(prog.linked.entry_offset.unwrap_or_else(|| {
+                        eprintln!("error: no `fn main` found");
+                        process::exit(1);
+                    }))
+                } else {
+                    None
+                };
+
+                let jit = JitMemory::from_linked(&prog.linked).unwrap_or_else(|e| {
+                    eprintln!("jit error: {e}");
+                    process::exit(1);
+                });
+                let _crash_guard = prog.install_crash_guard(&jit);
+                let mut full_args = Vec::with_capacity(1 + prog_args.len());
+                full_args.push(path.clone());
+                full_args.extend(prog_args);
+                neort::file::set_program_args(full_args);
+
+                let sampler = SamplerGuard::start(fg_hz, fg_mode).unwrap_or_else(|e| {
+                    eprintln!("error: {e}");
+                    process::exit(1);
+                });
+
+                struct FastExitFlushCtx<'a> {
+                    sampler: Option<SamplerGuard>,
+                    jit: &'a JitMemory,
+                    emit_cfg: &'a FlamegraphEmitCfg<'a>,
+                }
+
+                extern "C" fn fast_exit_flush_cb(raw: *mut u8) {
+                    let ctx = unsafe { &mut *(raw as *mut FastExitFlushCtx<'_>) };
+                    if let Some(sampler) = ctx.sampler.take() {
+                        let raw_prof = sampler.finish();
+                        let analysis = analyze_raw_profile(&raw_prof, ctx.emit_cfg.prog, ctx.jit);
+                        emit_flamegraph_report(&analysis, ctx.emit_cfg);
+                    }
+                }
+
+                let mut flush_ctx = FastExitFlushCtx {
+                    sampler: Some(sampler),
+                    jit: &jit,
+                    emit_cfg: &emit_cfg,
+                };
+                neort::set_fast_exit_hook(Some((
+                    fast_exit_flush_cb,
+                    &mut flush_ctx as *mut FastExitFlushCtx<'_> as *mut u8,
+                )));
+
+                let mut timed_out_main = false;
+                if let Some(off) = bench_off {
+                    let _ctrlc = CtrlcGuard::install();
+                    let dur = Duration::from_secs_f64(fg_duration_secs.unwrap_or(0.5));
+                    // Calibrate batch size (~2ms per batch) so `Instant::elapsed()` never pollutes microbench profiles.
+                    let cal_t0 = Instant::now();
+                    let _ = jit.call_i64(off);
+                    let single_ns = (cal_t0.elapsed().as_nanos() as u64).max(1);
+                    let batch = (2_000_000u64 / single_ns).clamp(1, 65_536);
+                    let start = Instant::now();
+                    let mut sink = 0i64;
+                    while start.elapsed() < dur && !ctrlc_requested() {
+                        for _ in 0..batch {
+                            sink ^= jit.call_i64(off);
+                        }
+                    }
+                    std::hint::black_box(sink);
+                } else if let Some(dur_s) = fg_duration_secs {
+                    // Run `main` on a worker thread so `--duration` or Ctrl+C can flush cleanly.
+                    let _ctrlc = CtrlcGuard::install();
+                    let entry = main_off.unwrap();
+                    let entry_addr = jit.fn_ptr(entry);
+                    let done = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+                    let done_c = std::sync::Arc::clone(&done);
+                    let rc_cell = std::sync::Arc::new(std::sync::atomic::AtomicI32::new(0));
+                    let rc_c = std::sync::Arc::clone(&rc_cell);
+                    let _ = std::thread::Builder::new()
+                        .name("neoc-fg-main".to_string())
+                        .stack_size(8 * 1024 * 1024)
+                        .spawn(move || {
+                            let _reg = neort::register_profile_thread("main");
+                            let f: extern "C" fn() -> i32 =
+                                unsafe { std::mem::transmute(entry_addr) };
+                            let code = f();
+                            rc_c.store(code, std::sync::atomic::Ordering::Release);
+                            done_c.store(true, std::sync::atomic::Ordering::Release);
+                        });
+                    let dur = Duration::from_secs_f64(dur_s);
+                    let start = Instant::now();
+                    while !done.load(std::sync::atomic::Ordering::Acquire)
+                        && start.elapsed() < dur
+                        && !ctrlc_requested()
+                    {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    if done.load(std::sync::atomic::Ordering::Acquire) {
+                        exit_code = rc_cell.load(std::sync::atomic::Ordering::Acquire);
+                    } else {
+                        timed_out_main = true;
+                    }
+                } else {
+                    let entry = main_off.unwrap();
+                    exit_code = jit.call_i32(entry);
+                }
+
+                if neort::claim_fast_exit_flush() {
+                    if let Some(sampler) = flush_ctx.sampler.take() {
+                        let raw_prof = sampler.finish();
+                        let analysis = analyze_raw_profile(&raw_prof, &prog, &jit);
+                        emit_flamegraph_report(&analysis, &emit_cfg);
+                    }
+                    neort::finish_fast_exit_flush();
+                } else {
+                    // `rt_fast_exit` already claimed the flush and is about to terminate the process.
+                    loop {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
+
+                drop(_crash_guard);
+                if timed_out_main {
+                    // Keep `jit` mapped until process exit while the timed-out worker thread finishes.
+                    std::mem::forget(jit);
+                    process::exit(exit_code);
+                }
+            }
+
+            if exit_code != 0 {
+                process::exit(exit_code);
+            }
         }
         "test" => {
             if verify_abi {
@@ -1143,7 +1765,7 @@ fn run_fmt_cli(args: &[String]) {
                 }
             }
         } else if a == "--help" || a == "-h" {
-            eprintln!("Usage: neoc fmt [--check] [--write|-w] [--width=100] <file.neo ...>");
+            print_help(Some("fmt"), false);
             return;
         } else {
             files.push(a.clone());
@@ -1151,7 +1773,7 @@ fn run_fmt_cli(args: &[String]) {
     }
 
     if files.is_empty() {
-        eprintln!("Usage: neoc fmt [--check] [--write|-w] [--width=100] <file.neo ...>");
+        print_help(Some("fmt"), true);
         process::exit(1);
     }
 
@@ -1352,7 +1974,7 @@ fn compile_watch_build(path: &Path, disp_path: &str, opts: CompileOptions) -> Op
         eprintln!("error: no `fn main` found");
         return None;
     };
-    let jit = match JitMemory::from_code(&prog.linked.code) {
+    let jit = match JitMemory::from_linked(&prog.linked) {
         Ok(j) => j,
         Err(e) => {
             eprintln!("jit error: {e}");
