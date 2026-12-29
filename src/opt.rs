@@ -4115,6 +4115,18 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                 }
             }
         }
+        if any_block_dropped {
+            for bi in 0..nblocks {
+                if scratch.block_keep[bi] == u32::MAX {
+                    for ii in func.blocks[bi].insts_range() {
+                        let dst = func.insts[ii].dst;
+                        if dst != ValueId::NONE {
+                            func.val_def[dst.0 as usize] = u32::MAX;
+                        }
+                    }
+                }
+            }
+        }
         if is_monotonic {
             let mut write_i = 0usize;
             let mut write_bi = 0usize;
@@ -4137,6 +4149,9 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                 for ii in blk.insts_range() {
                     let inst = func.insts[ii];
                     if inst.is_nop() {
+                        if inst.dst != ValueId::NONE {
+                            func.val_def[inst.dst.0 as usize] = u32::MAX;
+                        }
                         continue;
                     }
                     if write_i != ii {
@@ -4144,9 +4159,9 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         if has_meta {
                             func.inst_meta[write_i] = func.inst_meta[ii];
                         }
-                        if inst.dst != ValueId::NONE {
-                            func.val_def[inst.dst.0 as usize] = write_i as u32;
-                        }
+                    }
+                    if inst.dst != ValueId::NONE {
+                        func.val_def[inst.dst.0 as usize] = write_i as u32;
                     }
                     write_i += 1;
                 }
@@ -4194,6 +4209,9 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                 for ii in blk.insts_range() {
                     let inst = func.insts[ii];
                     if inst.is_nop() {
+                        if inst.dst != ValueId::NONE {
+                            func.val_def[inst.dst.0 as usize] = u32::MAX;
+                        }
                         continue;
                     }
                     if inst.dst != ValueId::NONE {
@@ -4216,6 +4234,8 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                             if has_meta {
                                 scratch.compact_meta.push(scratch.hoist_meta[hi as usize]);
                             }
+                        } else if inst.dst != ValueId::NONE {
+                            func.val_def[inst.dst.0 as usize] = u32::MAX;
                         }
                         hi = scratch.hoist_next[hi as usize];
                     }

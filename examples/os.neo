@@ -193,7 +193,7 @@ fn uefi_print_ascii(con: Ptr[EfiSimpleTextOutput], s: str):
     utf16[n] = 0
     unsafe:
         proto = con.read()
-        _ = (proto.output_string)(con, utf16.as_ptr() as Ptr[u16])
+        _ = (proto.output_string)(con, utf16.as_ptr())
 
 # --- Kernel entry point (`@entry` implies C ABI) ---
 

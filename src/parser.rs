@@ -97,10 +97,20 @@ pub fn scan_top_level(
             continue;
         }
 
-        // Attribute line at column 0 (`@name(...)`)
+        // Attribute line at column 0 (`@name(...)` or file attribute `@!name(...)`)
         if b == b'@' {
+            let is_file_attr = pos + 1 < end && bytes[pos + 1] == b'!';
             let nl = find_newline(bytes, pos);
             let line_end = nl.min(end);
+            if is_file_attr && !pending_attrs.is_empty() {
+                for a in pending_attrs.drain(..) {
+                    diags.error(
+                        a.span,
+                        "items.attr",
+                        "dangling attribute before file attribute `@!...`",
+                    );
+                }
+            }
             lex_slice(
                 full_src,
                 pos as u32,
@@ -111,7 +121,15 @@ pub fn scan_top_level(
                 diags,
             );
             let mut p = TokCursor::new(&hdr_toks, full_src, file, interner, diags);
-            p.parse_attr_line(&mut pending_attrs);
+            if is_file_attr {
+                let mut file_attrs = Vec::new();
+                p.parse_attr_line(&mut file_attrs, true);
+                for a in file_attrs {
+                    items.push(TopItem::FileAttr(a));
+                }
+            } else {
+                p.parse_attr_line(&mut pending_attrs, false);
+            }
             pos = if nl < end { nl + 1 } else { end };
             continue;
         }
@@ -630,10 +648,13 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
         }
     }
 
-    fn parse_attr_line(&mut self, out: &mut Vec<Attr>) {
+    fn parse_attr_line(&mut self, out: &mut Vec<Attr>, is_file: bool) {
         let Some(at_sp) = self.expect(TokKind::At, "items.attr") else {
             return;
         };
+        if is_file && self.expect(TokKind::Bang, "items.attr").is_none() {
+            return;
+        }
         let mut first = true;
         loop {
             let item_start = if first { at_sp } else { self.cur_span() };
@@ -1316,7 +1337,7 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
             }
             let mut fattrs = Vec::new();
             while self.peek() == TokKind::At {
-                self.parse_attr_line(&mut fattrs);
+                self.parse_attr_line(&mut fattrs, false);
                 self.skip_newlines();
             }
             let (fname, fstart) = self.expect_ident("types.struct.layout")?;
@@ -1494,7 +1515,7 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
             let mut attr_sp: Option<Span> = None;
             while self.peek() == TokKind::At {
                 let mut f_attrs = Vec::new();
-                self.parse_attr_line(&mut f_attrs);
+                self.parse_attr_line(&mut f_attrs, false);
                 for a in f_attrs {
                     if attr_sp.is_none() {
                         attr_sp = Some(a.span);
@@ -1774,7 +1795,7 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
             }
             let mut fattrs = Vec::new();
             while self.peek() == TokKind::At {
-                self.parse_attr_line(&mut fattrs);
+                self.parse_attr_line(&mut fattrs, false);
                 self.skip_newlines();
             }
             if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
@@ -1842,7 +1863,7 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
             }
             let mut mattrs = Vec::new();
             while self.peek() == TokKind::At {
-                self.parse_attr_line(&mut mattrs);
+                self.parse_attr_line(&mut mattrs, false);
                 self.skip_newlines();
             }
             if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
@@ -1905,7 +1926,7 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
             }
             let mut mattrs = Vec::new();
             while self.peek() == TokKind::At {
-                self.parse_attr_line(&mut mattrs);
+                self.parse_attr_line(&mut mattrs, false);
                 self.skip_newlines();
             }
             if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {

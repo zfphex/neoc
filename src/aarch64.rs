@@ -7034,8 +7034,11 @@ fn emit_arm64_asm_op(
                 // Emit exact 2048-byte (16 x 128B) AArch64 VBAR_EL1 vector table.
                 let resolve_fid = |mut v: ValueId| -> Option<u32> {
                     for _ in 0..8 {
-                        let def_inst = func.insts.iter().find(|ins| !ins.is_nop() && ins.dst == v)?;
-                        match def_inst.op {
+                        let &idx = func.val_def.get(v.0 as usize)?;
+                        if idx == u32::MAX {
+                            return None;
+                        }
+                        match func.insts[idx as usize].op {
                             Op::FnAddr(fid) => return Some(fid),
                             Op::BitCast(inner)
                             | Op::Copy(inner)

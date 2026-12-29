@@ -2223,6 +2223,131 @@ impl ProgramIndex {
         self.fns.reserve(est_fns);
         self.fn_by_name.reserve(est_fns);
 
+        // Sub-pass 1.0: Validate and collect per-file `@!...` attributes (must appear at top of file).
+        #[derive(Clone, Default)]
+        struct FileDefaults {
+            seen_item: bool,
+            contracts: CodegenContracts,
+            forbids: u64,
+            needs: u64,
+            arch_mask: u8,
+            os_mask: u8,
+            allow_unused: bool,
+            allow_set_collision: bool,
+            requires_offthread: bool,
+        }
+        let mut file_defaults: Vec<FileDefaults> = vec![FileDefaults::default(); file_srcs.len().max(1)];
+        for item in items {
+            let file_id = match item {
+                TopItem::FileAttr(a) => a.span.file,
+                TopItem::Use(u) => u.span.file,
+                TopItem::Const(c) => c.span.file,
+                TopItem::DistinctType(dt) => dt.span.file,
+                TopItem::Struct(s) => s.span.file,
+                TopItem::Enum(e) => e.span.file,
+                TopItem::Flags(f) => f.span.file,
+                TopItem::View(v) => v.span.file,
+                TopItem::Vtable(vt) => vt.span.file,
+                TopItem::Objc(ob) => ob.span.file,
+                TopItem::Callable(h) => h.header_span.file,
+                TopItem::ExternBlock(eb) => eb.span.file,
+                TopItem::StaticAssert(sa) => sa.span.file,
+            };
+            let fi = file_id.0 as usize;
+            if fi >= file_defaults.len() {
+                file_defaults.resize(fi + 1, FileDefaults::default());
+            }
+            let TopItem::FileAttr(a) = item else {
+                file_defaults[fi].seen_item = true;
+                continue;
+            };
+            let fd = &mut file_defaults[fi];
+            if fd.seen_item {
+                diags.error(
+                    a.span,
+                    "items.attr",
+                    "file attributes (`@!...`) must appear at the top of the file before any declarations",
+                );
+            }
+            let aname = self.interner.resolve(a.name);
+            match aname {
+                "requires" => {
+                    for arg in &a.args {
+                        if matches!(arg, AttrArg::Contract(_)) {
+                            diags.error(
+                                a.span,
+                                "items.attr",
+                                "value preconditions are not allowed in file-level `@!requires(...)`",
+                            );
+                        }
+                    }
+                    let one = std::slice::from_ref(a);
+                    let (forb, nd, _) = parse_cap_masks(one, &self.interner, diags);
+                    let cc = extract_codegen_contracts(one, &self.interner, diags);
+                    fd.forbids |= forb;
+                    fd.needs |= nd;
+                    if has_attr_arg(one, &self.interner, "requires", Some("offthread")) {
+                        fd.requires_offthread = true;
+                    }
+                    fd.contracts.assert_no_calls |= cc.assert_no_calls;
+                    fd.contracts.assert_no_spills |= cc.assert_no_spills;
+                    fd.contracts.assert_no_checks |= cc.assert_no_checks;
+                    fd.contracts.assert_no_traps |= cc.assert_no_traps;
+                    fd.contracts.assert_no_tail |= cc.assert_no_tail;
+                    if let Some(n) = cc.max_bytes {
+                        fd.contracts.max_bytes = Some(fd.contracts.max_bytes.map_or(n, |cur| cur.min(n)));
+                    }
+                    if let Some(n) = cc.max_stack_bytes {
+                        fd.contracts.max_stack_bytes = Some(fd.contracts.max_stack_bytes.map_or(n, |cur| cur.min(n)));
+                    }
+                    if let Some(n) = cc.max_live_gp {
+                        fd.contracts.max_live_gp = Some(fd.contracts.max_live_gp.map_or(n, |cur| cur.min(n)));
+                    }
+                    if let Some(n) = cc.max_live_vec {
+                        fd.contracts.max_live_vec = Some(fd.contracts.max_live_vec.map_or(n, |cur| cur.min(n)));
+                    }
+                }
+                "arch" => {
+                    let m = parse_arch_mask(std::slice::from_ref(a), &self.interner, diags);
+                    fd.arch_mask = if fd.arch_mask == 0 { m } else { fd.arch_mask | m };
+                }
+                "os" => {
+                    let m = parse_os_mask(std::slice::from_ref(a), &self.interner, diags);
+                    fd.os_mask = if fd.os_mask == 0 { m } else { fd.os_mask | m };
+                }
+                "allow" => {
+                    for arg in &a.args {
+                        if let AttrArg::Ident(sym) = arg {
+                            match self.interner.resolve(*sym) {
+                                "unused" => fd.allow_unused = true,
+                                "set_collision" => fd.allow_set_collision = true,
+                                other => {
+                                    diags.error(
+                                        a.span,
+                                        "items.attr",
+                                        format!("unknown lint `{other}` in `@!allow(...)`"),
+                                    );
+                                }
+                            }
+                        } else {
+                            diags.error(
+                                a.span,
+                                "items.attr",
+                                "`@!allow(...)` expects lint names such as `unused` or `set_collision`",
+                            );
+                        }
+                    }
+                }
+                _ => {
+                    diags.error(
+                        a.span,
+                        "items.attr",
+                        format!("unsupported file attribute `@!{aname}` (expected `requires`, `arch`, `os`, or `allow`)"),
+                    );
+                }
+            }
+        }
+
         // Sub-pass 1a: Register named type shells (forward references per `intro.compile.forward-ref`).
         let host_os = self.target_os.mask();
         let host_arch = self.target_arch.mask();
@@ -2835,17 +2960,38 @@ impl ProgramIndex {
                         }
                         self.bench_fns.push((fid, bname.clone()));
                     }
-                    let contracts =
+                    let mut contracts =
                         extract_codegen_contracts(&hdr.attrs, &self.interner, diags);
+                    let fd = file_defaults
+                        .get(hdr.header_span.file.0 as usize)
+                        .cloned()
+                        .unwrap_or_default();
+                    contracts.assert_no_calls |= fd.contracts.assert_no_calls;
+                    contracts.assert_no_spills |= fd.contracts.assert_no_spills;
+                    contracts.assert_no_checks |= fd.contracts.assert_no_checks;
+                    contracts.assert_no_traps |= fd.contracts.assert_no_traps;
+                    contracts.assert_no_tail |= fd.contracts.assert_no_tail;
+                    if let Some(n) = fd.contracts.max_bytes {
+                        contracts.max_bytes = Some(contracts.max_bytes.map_or(n, |cur| cur.min(n)));
+                    }
+                    if let Some(n) = fd.contracts.max_stack_bytes {
+                        contracts.max_stack_bytes = Some(contracts.max_stack_bytes.map_or(n, |cur| cur.min(n)));
+                    }
+                    if let Some(n) = fd.contracts.max_live_gp {
+                        contracts.max_live_gp = Some(contracts.max_live_gp.map_or(n, |cur| cur.min(n)));
+                    }
+                    if let Some(n) = fd.contracts.max_live_vec {
+                        contracts.max_live_vec = Some(contracts.max_live_vec.map_or(n, |cur| cur.min(n)));
+                    }
                     let gpu_stage =
                         extract_gpu_stage(&hdr.attrs, &self.interner, hdr.header_span, diags);
                     if gpu_stage.is_some() {
                         self.has_gpu_fns = true;
                     }
-                    let allow_set_collision =
-                        has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
-                    let allow_unused =
-                        has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("unused"));
+                    let allow_set_collision = fd.allow_set_collision
+                        || has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
+                    let allow_unused = fd.allow_unused
+                        || has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("unused"));
                     let is_inline_always =
                         has_attr_arg(&hdr.attrs, &self.interner, "inline", None);
                     let is_wrapping =
@@ -2859,8 +3005,8 @@ impl ProgramIndex {
                     }
                     let is_offthread =
                         has_attr_arg(&hdr.attrs, &self.interner, "offthread", None);
-                    let requires_offthread =
-                        has_attr_arg(&hdr.attrs, &self.interner, "requires", Some("offthread"));
+                    let requires_offthread = fd.requires_offthread
+                        || has_attr_arg(&hdr.attrs, &self.interner, "requires", Some("offthread"));
                     let mut requires_with = false;
                     for a in &hdr.attrs {
                         if self.interner.resolve(a.name) == "with" {
@@ -2942,9 +3088,39 @@ impl ProgramIndex {
                     let is_c_abi = is_entry_attr
                         || is_interrupt
                         || has_attr_arg(&hdr.attrs, &self.interner, "extern", None);
-                    let os_mask = parse_os_mask(&hdr.attrs, &self.interner, diags);
-                    let arch_mask = parse_arch_mask(&hdr.attrs, &self.interner, diags);
-                    let (mut forbids, needs, mut grants) = parse_cap_masks(&hdr.attrs, &self.interner, diags);
+                    let mut os_mask = parse_os_mask(&hdr.attrs, &self.interner, diags);
+                    if fd.os_mask != 0 {
+                        if has_attr_arg(&hdr.attrs, &self.interner, "os", None) {
+                            if (os_mask & fd.os_mask) == 0 {
+                                diags.error(
+                                    hdr.header_span,
+                                    "ffi.os",
+                                    "conflicting `@os(...)` attribute on function inside `@!os(...)` file",
+                                );
+                            }
+                            os_mask &= fd.os_mask;
+                        } else {
+                            os_mask = fd.os_mask;
+                        }
+                    }
+                    let mut arch_mask = parse_arch_mask(&hdr.attrs, &self.interner, diags);
+                    if fd.arch_mask != 0 {
+                        if has_attr_arg(&hdr.attrs, &self.interner, "arch", None) {
+                            if (arch_mask & fd.arch_mask) == 0 {
+                                diags.error(
+                                    hdr.header_span,
+                                    "ffi.arch",
+                                    "conflicting `@arch(...)` attribute on function inside `@!arch(...)` file",
+                                );
+                            }
+                            arch_mask &= fd.arch_mask;
+                        } else {
+                            arch_mask = fd.arch_mask;
+                        }
+                    }
+                    let (mut forbids, mut needs, mut grants) = parse_cap_masks(&hdr.attrs, &self.interner, diags);
+                    forbids |= fd.forbids;
+                    needs |= fd.needs;
                     if is_interrupt {
                         forbids |= crate::config::CAP_NO_ALLOC
                             | crate::config::CAP_NO_BLOCKING
@@ -7375,6 +7551,7 @@ fn eval_const_expr_with_src(
 
 fn eval_comptime_reflection_for_type(
     index: &ProgramIndex,
+    interner: &dyn SymInterner,
     ast: &AstArena,
     name: &str,
     tid: TypeId,
@@ -7396,15 +7573,22 @@ fn eval_comptime_reflection_for_type(
         },
         "field_offset" => {
             let arg = extra_arg?;
-            let ExprKind::Int(idx) = ast.expr(arg).kind else {
+            let TypeKind::Struct(sm) = &meta.kind else {
                 return None;
             };
-            match &meta.kind {
-                TypeKind::Struct(sm) => sm
+            match ast.expr(arg).kind {
+                ExprKind::Int(idx) => sm
                     .fields
                     .iter()
                     .find(|f| f.decl_index == idx as u32)
                     .map(|f| f.offset as i64),
+                ExprKind::Ident(sym) => {
+                    let fname = interner.resolve_sym(sym);
+                    sm.fields
+                        .iter()
+                        .find(|f| index.interner.resolve(f.name) == fname)
+                        .map(|f| f.offset as i64)
+                }
                 _ => None,
             }
         }
@@ -7468,7 +7652,7 @@ fn eval_comptime_reflection_call<I: SymInterner>(
     }
     let tid = resolve_comptime_type_arg(index, interner, ast, args[0].expr)?;
     let extra = args.get(1).map(|a| a.expr);
-    eval_comptime_reflection_for_type(index, ast, name, tid, extra)
+    eval_comptime_reflection_for_type(index, interner, ast, name, tid, extra)
 }
 
 fn eval_comptime_reflection_str_for_type(
@@ -14975,64 +15159,85 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         // Check slice mutability on `s[i] = v` (`types.slice`) and GPU device mutability (`gpu.types.ptrs`).
         let mut is_gpu_rw_write = false;
         let mut is_mut_slice_write = false;
-        if let ExprKind::Index(base, _) = self.ast.expr(target).kind {
-            let bty = self.out.expr_types[base.0 as usize];
-            match self.tmeta(bty).kind {
-                TypeKind::Slice { is_mut: false, .. } => {
-                    self.diags.error(
-                        span,
-                        "types.slice",
-                        "cannot mutate elements through an immutable slice `[T]` (requires `mut [T]`)",
-                    );
+        let mut ptr_or_slice_err = false;
+        let mut cur_lval = target;
+        loop {
+            match self.ast.expr(cur_lval).kind {
+                ExprKind::Paren(inner) => cur_lval = inner,
+                ExprKind::Index(base, _) => {
+                    let bty = self.out.expr_types[base.0 as usize];
+                    match self.tmeta(bty).kind {
+                        TypeKind::Slice { is_mut: false, .. } => {
+                            self.diags.error(
+                                span,
+                                "types.slice",
+                                "cannot mutate elements through an immutable slice `[T]` (requires `mut [T]`)",
+                            );
+                            ptr_or_slice_err = true;
+                            break;
+                        }
+                        TypeKind::Slice { is_mut: true, .. } => {
+                            is_mut_slice_write = true;
+                            break;
+                        }
+                        TypeKind::Ptr { is_mut: false, .. } => {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "cannot write through read-only `Ptr[T]` (requires `mut Ptr[T]`)",
+                            );
+                            ptr_or_slice_err = true;
+                            break;
+                        }
+                        TypeKind::Ptr { is_mut: true, .. } => {
+                            is_mut_slice_write = true;
+                            break;
+                        }
+                        TypeKind::GpuPtr { is_rw: false, .. }
+                        | TypeKind::GpuSlice { is_rw: false, .. } => {
+                            self.diags.error(
+                                span,
+                                "gpu.types.ptrs",
+                                "cannot write through read-only GPU device memory (requires `GpuRw[T]` or `GpuSliceRw[T]`)",
+                            );
+                            ptr_or_slice_err = true;
+                            break;
+                        }
+                        TypeKind::GpuPtr { is_rw: true, .. }
+                        | TypeKind::GpuSlice { is_rw: true, .. } => {
+                            is_gpu_rw_write = true;
+                            break;
+                        }
+                        _ => cur_lval = base,
+                    }
                 }
-                TypeKind::Slice { is_mut: true, .. } => {
-                    is_mut_slice_write = true;
+                ExprKind::Field(base, _) => {
+                    let bty = self.out.expr_types[base.0 as usize];
+                    match self.tmeta(bty).kind {
+                        TypeKind::Ptr { is_mut: false, .. } => {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "cannot write field through read-only `Ptr[T]` (requires `mut Ptr[T]`)",
+                            );
+                            ptr_or_slice_err = true;
+                            break;
+                        }
+                        TypeKind::Ptr { is_mut: true, .. } => {
+                            is_mut_slice_write = true;
+                            break;
+                        }
+                        _ => cur_lval = base,
+                    }
                 }
-                TypeKind::Ptr { is_mut: false, .. } => {
-                    self.diags.error(
-                        span,
-                        "ffi.ptr.quarantine",
-                        "cannot write through read-only `Ptr[T]` (requires `mut Ptr[T]`)",
-                    );
-                }
-                TypeKind::Ptr { is_mut: true, .. } => {
-                    is_mut_slice_write = true;
-                }
-                TypeKind::GpuPtr { is_rw: false, .. }
-                | TypeKind::GpuSlice { is_rw: false, .. } => {
-                    self.diags.error(
-                        span,
-                        "gpu.types.ptrs",
-                        "cannot write through read-only GPU device memory (requires `GpuRw[T]` or `GpuSliceRw[T]`)",
-                    );
-                }
-                TypeKind::GpuPtr { is_rw: true, .. }
-                | TypeKind::GpuSlice { is_rw: true, .. } => {
-                    is_gpu_rw_write = true;
-                }
-                _ => {}
-            }
-        }
-        if let ExprKind::Field(base, _) = self.ast.expr(target).kind {
-            let bty = self.out.expr_types[base.0 as usize];
-            match self.tmeta(bty).kind {
-                TypeKind::Ptr { is_mut: false, .. } => {
-                    self.diags.error(
-                        span,
-                        "ffi.ptr.quarantine",
-                        "cannot write field through read-only `Ptr[T]` (requires `mut Ptr[T]`)",
-                    );
-                }
-                TypeKind::Ptr { is_mut: true, .. } => {
-                    is_mut_slice_write = true;
-                }
-                _ => {}
+                _ => break,
             }
         }
         if let Some((lid, field)) = self.resolve_place(target) {
             if !is_view_col_write
                 && !is_gpu_rw_write
                 && !is_mut_slice_write
+                && !ptr_or_slice_err
                 && !self.out.locals[lid.0 as usize].is_mut
             {
                 let loc = self.out.locals[lid.0 as usize];
@@ -20967,25 +21172,49 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
                         return TypeId::U64;
                     }
-                    "as_mut_slice" => {
+                    "as_slice" | "as_mut_slice" => {
+                        let want_mut = mname == "as_mut_slice";
                         if self.is_volatile_storage(base) {
                             self.diags.error(
                                 span,
                                 "ffi.volatile",
-                                "cannot borrow `Volatile[T]` as `mut [T]`",
+                                if want_mut {
+                                    "cannot borrow `Volatile[T]` as `mut [T]`"
+                                } else {
+                                    "cannot borrow `Volatile[T]` as `[T]`"
+                                },
                             );
                         }
                         let call = ResolvedCall::ArrayAsSlice { recv: base, elem_ty: elem, len };
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
-                        if let Some((lid, field)) = self.resolve_place(base) {
-                            if !self.out.locals[lid.0 as usize].is_mut {
-                                self.diags.error(span, "types.array.ops", "cannot borrow immutable array as `mut [T]`");
-                            }
-                            self.check_borrow_conflict(lid, field, true, span);
-                            self.push_borrow(lid, field, true, span);
+                        if want_mut && !self.place_is_mutable(base) {
+                            self.diags.error(span, "types.array.ops", "cannot borrow immutable array as `mut [T]`");
                         }
-                        return self.intern_local_slice(elem, true);
+                        if let Some((lid, field)) = self.resolve_place(base) {
+                            self.check_borrow_conflict(lid, field, want_mut, span);
+                            self.push_borrow(lid, field, want_mut, span);
+                        }
+                        return self.intern_local_slice(elem, want_mut);
+                    }
+                    "as_ptr" | "as_mut_ptr" => {
+                        let is_mut = mname == "as_mut_ptr";
+                        self.require_native(
+                            span,
+                            if is_mut { "`array.as_mut_ptr()`" } else { "`array.as_ptr()`" },
+                            true,
+                        );
+                        if is_mut && !self.place_is_mutable(base) {
+                            self.diags.error(
+                                span,
+                                "ffi.ptr.quarantine",
+                                "`.as_mut_ptr()` requires a `mut` binding",
+                            );
+                        }
+                        let call = ResolvedCall::AsPtr { recv: base, elem_ty: elem, is_mut };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
+                        return self.intern_local_ptr_mut(elem, is_mut);
                     }
                     _ => {}
                 },
@@ -24640,7 +24869,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         tid: TypeId,
         extra: Option<ExprId>,
     ) -> Option<TypeId> {
-        if let Some(val) = eval_comptime_reflection_for_type(self.index, self.ast, name, tid, extra)
+        if let Some(val) = eval_comptime_reflection_for_type(self.index, self.interner, self.ast, name, tid, extra)
         {
             self.out.call_targets[eid.0 as usize] = ResolvedCall::ComptimeInt(val);
             return Some(

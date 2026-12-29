@@ -1,13 +1,14 @@
 # Data-oriented SoA cooperative/preemptive scheduler and lock-free MPMC ring buffer IPC.
 
+@!requires(no_alloc, no_float, no_simd)
+
 use types
 use arch
 use mm
 
 # --- Lock-free Vyukov bounded MPMC ring buffer (64 slots) ---
 
-@requires(no_alloc, no_float, no_simd)
-fn mpmc_init(mut k: mut Ptr[Kernel]):
+fn mpmc_init(k: mut Ptr[Kernel]):
     unsafe:
         k.ring_head.store(0, Ordering.Relaxed)
         k.ring_tail.store(0, Ordering.Relaxed)
@@ -17,8 +18,7 @@ fn mpmc_init(mut k: mut Ptr[Kernel]):
         k.ipc_produced.store(0, Ordering.Relaxed)
         k.ipc_consumed.store(0, Ordering.Relaxed)
 
-@requires(no_alloc, no_float, no_simd)
-fn mpmc_try_push(mut k: mut Ptr[Kernel], val: u64) -> bool:
+fn mpmc_try_push(k: mut Ptr[Kernel], val: u64) -> bool:
     unsafe:
         loop:
             pos = k.ring_head.load(Ordering.Relaxed)
@@ -35,8 +35,7 @@ fn mpmc_try_push(mut k: mut Ptr[Kernel], val: u64) -> bool:
                 cpu_relax()
     return false
 
-@requires(no_alloc, no_float, no_simd)
-fn mpmc_try_pop(mut k: mut Ptr[Kernel]) -> Option[u64]:
+fn mpmc_try_pop(k: mut Ptr[Kernel]) -> Option[u64]:
     unsafe:
         loop:
             pos = k.ring_tail.load(Ordering.Relaxed)
@@ -56,8 +55,7 @@ fn mpmc_try_pop(mut k: mut Ptr[Kernel]) -> Option[u64]:
 
 # --- Data-oriented SoA Scheduler using deterministic `context_switch` ---
 
-@requires(no_alloc, no_float, no_simd)
-fn sched_init(mut k: mut Ptr[Kernel]):
+fn sched_init(k: mut Ptr[Kernel]):
     unsafe:
         k.sched_count = 0
         k.sched_cur = 0
@@ -70,7 +68,6 @@ fn sched_init(mut k: mut Ptr[Kernel]):
             k.sched_runs[i].store(0, Ordering.Relaxed)
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn sched_init_thread_frame(stack_top: u64, entry_rip: u64) -> u64:
     # Matches `x64.context_switch`: 9 qwords [r15, r14, r13, r12, rsi, rdi, rbp, rbx, rip].
     # Start 8 bytes below 16-byte aligned top so `ret` enters `entry_rip` with `RSP % 16 == 8`.
@@ -78,27 +75,25 @@ fn sched_init_thread_frame(stack_top: u64, entry_rip: u64) -> u64:
     unsafe:
         p = sp as mut Ptr[u64]
         loop i in 0..8:
-            p.add(i as u64).write(0)
+            p.add(i).write(0)
         p.add(8).write(entry_rip)
     return sp
 
 @arch(arm64)
-@requires(no_alloc, no_float, no_simd)
 fn sched_init_thread_frame(stack_top: u64, entry_pc: u64) -> u64:
     # Matches `arm64.context_switch`: 12 qwords [x19..x28, fp, lr(entry_pc)].
     sp = (stack_top & (~(15 as u64))) - 96
     unsafe:
         p = sp as mut Ptr[u64]
         loop i in 0..11:
-            p.add(i as u64).write(0)
+            p.add(i).write(0)
         p.add(11).write(entry_pc)
     return sp
 
-@requires(no_alloc, no_float, no_simd)
 fn sched_yield():
     unsafe:
         cpu = get_cpu_local_addr() as mut Ptr[CpuLocal]
-        mut k = cpu.kernel_ptr as mut Ptr[Kernel]
+        k = cpu.kernel_ptr as mut Ptr[Kernel]
         cur = k.sched_cur as u64
         count = k.sched_count as u64
         if count == 0:
@@ -111,32 +106,30 @@ fn sched_yield():
                 break
         if next_tid == count:
             if k.sched_main_rsp != 0:
-                old_slot = (k.sched_rsp.as_ptr() as Ptr[u64]).add(cur) as u64
+                old_slot = k.sched_rsp[cur].as_mut_ptr() as u64
                 arch_context_switch(old_slot, k.sched_main_rsp)
             return
         if k.sched_state[cur] == (ThreadState.Running as u8):
             k.sched_state[cur] = ThreadState.Ready as u8
         k.sched_state[next_tid] = ThreadState.Running as u8
         k.sched_cur = next_tid as u32
-        old_slot = (k.sched_rsp.as_ptr() as Ptr[u64]).add(cur) as u64
+        old_slot = k.sched_rsp[cur].as_mut_ptr() as u64
         new_sp = k.sched_rsp[next_tid]
         arch_context_switch(old_slot, new_sp)
 
-@requires(no_alloc, no_float, no_simd)
 fn sched_finish_current():
     unsafe:
         cpu = get_cpu_local_addr() as mut Ptr[CpuLocal]
-        mut k = cpu.kernel_ptr as mut Ptr[Kernel]
+        k = cpu.kernel_ptr as mut Ptr[Kernel]
         cur = k.sched_cur as u64
         k.sched_state[cur] = ThreadState.Done as u8
         _ = k.sched_done.fetch_add(1, Ordering.AcqRel)
         sched_yield()
 
-@requires(no_alloc, no_float, no_simd)
 fn worker_thread_entry():
     unsafe:
         cpu = get_cpu_local_addr() as mut Ptr[CpuLocal]
-        mut k = cpu.kernel_ptr as mut Ptr[Kernel]
+        k = cpu.kernel_ptr as mut Ptr[Kernel]
         tid = k.sched_cur as u64
         items: u64 = 500
         if (tid & 1) == 0:
@@ -162,8 +155,7 @@ fn worker_thread_entry():
                     sched_yield()
         sched_finish_current()
 
-@requires(no_alloc, no_float, no_simd)
-fn sched_spawn(mut k: mut Ptr[Kernel], entry_addr: u64) -> bool:
+fn sched_spawn(k: mut Ptr[Kernel], entry_addr: u64) -> bool:
     unsafe:
         idx = k.sched_count as u64
         if idx >= MAX_THREADS:
@@ -178,8 +170,7 @@ fn sched_spawn(mut k: mut Ptr[Kernel], entry_addr: u64) -> bool:
             return true
     return false
 
-@requires(no_alloc, no_float, no_simd)
-fn run_sched_and_ipc_test(mut k: mut Ptr[Kernel]) -> bool:
+fn run_sched_and_ipc_test(k: mut Ptr[Kernel]) -> bool:
     mpmc_init(k)
     sched_init(k)
     mut entry_addr: u64 = 0
@@ -191,7 +182,7 @@ fn run_sched_and_ipc_test(mut k: mut Ptr[Kernel]) -> bool:
     unsafe:
         k.sched_cur = 0
         k.sched_state[0] = ThreadState.Running as u8
-        main_slot = k.sched_main_rsp.as_ptr() as u64
+        main_slot = k.sched_main_rsp.as_mut_ptr() as u64
         arch_context_switch(main_slot, k.sched_rsp[0])
         done = k.sched_done.load(Ordering.Acquire)
         prod = k.ipc_produced.load(Ordering.Acquire)

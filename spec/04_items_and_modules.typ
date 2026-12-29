@@ -7,7 +7,10 @@ A Neolang source file consists of a sequence of top-level items:
 #syntax[
 ```
 SourceFile :
-    TopLevelItem* EOF
+    FileAttribute* TopLevelItem* EOF
+
+FileAttribute :
+    "@!" AttrItem ( "," AttrItem )* ","? NEWLINE
 
 TopLevelItem :
       Attribute* ( ConstDecl | DistinctTypeDecl | StructDecl | EnumDecl | FlagsDecl
@@ -39,7 +42,10 @@ AttrArg :
   Declarations (and statements where permitted) MAY be prefixed with one or more `@`
   attributes. Multiple attributes MAY be stacked on separate lines or combined on a single
   line separated by commas (e.g., `@simd, swizzle` is equivalent to `@simd` followed by
-  `@swizzle`). An `AttrName` MAY be either an `Identifier` or a reserved keyword (such as
+  `@swizzle`). File-level attributes prefixed with `@!` MAY appear at the top of a source
+  file before any declarations (`@!requires(...)`, `@!arch(...)`, `@!os(...)`, `@!allow(...)`)
+  and merge additively onto every function in that file. An `AttrName` MAY be either an
+  `Identifier` or a reserved keyword (such as
   `@simd` or `@profile`). Core attributes in v1 are:
   - `@simd` — lays out a homogeneous numeric `struct` (2, 3, or power-of-two lanes up to
     64 bytes) or distinct numeric array (`@simd type Name = [T, N]`) in hardware vector

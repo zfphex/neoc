@@ -871,6 +871,24 @@ impl<'a> FileFormatter<'a> {
 
     fn format_top_item(&mut self, item: &TopItem) -> Result<(), FmtError> {
         match item {
+            TopItem::FileAttr(a) => {
+                self.out.push_str("@!");
+                self.out.push_str(self.interner.resolve(a.name));
+                if !a.args.is_empty() {
+                    self.out.push('(');
+                    for (i, arg) in a.args.iter().enumerate() {
+                        if i > 0 {
+                            self.out.push_str(", ");
+                        }
+                        self.write_attr_arg(arg);
+                    }
+                    self.out.push(')');
+                }
+                let line = self.trivia.line_of(a.span.end.saturating_sub(1));
+                self.emit_trailing_comment_on_line(line);
+                self.out.push('\n');
+                Ok(())
+            }
             TopItem::Use(u) => self.format_use(u),
             TopItem::Const(c) => self.format_const(c),
             TopItem::DistinctType(dt) => self.format_distinct_type(dt),
@@ -3069,6 +3087,7 @@ fn extract_chain(arena: &AstArena, mut cur: ExprId) -> Option<(ExprId, Vec<Chain
 
 fn top_item_span(item: &TopItem) -> Span {
     match item {
+        TopItem::FileAttr(a) => a.span,
         TopItem::Use(u) => u.span,
         TopItem::Const(c) => c.span,
         TopItem::DistinctType(dt) => dt.span,

@@ -6902,10 +6902,13 @@ fn emit_x64_asm_op(
                 let mut fn_v = args[0];
                 let mut handler_fid = None;
                 for _ in 0..8 {
-                    let Some(def_inst) = func.insts.iter().find(|ins| !ins.is_nop() && ins.dst == fn_v) else {
+                    let Some(&idx) = func.val_def.get(fn_v.0 as usize) else {
                         break;
                     };
-                    match def_inst.op {
+                    if idx == u32::MAX {
+                        break;
+                    }
+                    match func.insts[idx as usize].op {
                         Op::FnAddr(fid) => {
                             handler_fid = Some(fid);
                             break;

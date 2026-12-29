@@ -1,9 +1,12 @@
 # Lock-free physical memory manager, per-CPU slab allocator, and x86-64 4-level paging.
 
+@!requires(no_alloc, no_float, no_simd)
+@!allow(unused)
+
 use types
 use arch
 
-@requires(no_alloc, no_float, no_simd, no_blocking)
+@requires(no_blocking)
 fn mem_zero_bytes(dst: u64, len: u64):
     unsafe:
         p = dst as mut Ptr[u64]
@@ -11,7 +14,6 @@ fn mem_zero_bytes(dst: u64, len: u64):
         loop i in 0..words:
             p.add(i).write(0)
 
-@requires(no_alloc, no_float, no_simd)
 fn mem_copy_bytes(dst: u64, src: u64, len: u64):
     unsafe:
         d = dst as mut Ptr[u8]
@@ -21,8 +23,7 @@ fn mem_copy_bytes(dst: u64, src: u64, len: u64):
 
 # --- Lock-free bitmap Physical Memory Manager (PMM) ---
 
-@requires(no_alloc, no_float, no_simd)
-fn pmm_init(mut k: mut Ptr[Kernel], pool_phys: u64, num_pages: u64):
+fn pmm_init(k: mut Ptr[Kernel], pool_phys: u64, num_pages: u64):
     unsafe:
         k.pmm_base = pool_phys
         capped = min(num_pages, PMM_MAX_PAGES)
@@ -30,8 +31,8 @@ fn pmm_init(mut k: mut Ptr[Kernel], pool_phys: u64, num_pages: u64):
         loop i in 0..PMM_WORDS:
             k.pmm_bitmap[i].store(0, Ordering.Relaxed)
 
-@requires(no_alloc, no_float, no_simd, no_blocking)
-fn pmm_alloc_page(mut k: mut Ptr[Kernel]) -> Option[PhysAddr]:
+@requires(no_blocking)
+fn pmm_alloc_page(k: mut Ptr[Kernel]) -> Option[PhysAddr]:
     unsafe:
         max_words = (k.pmm_total_pages + 63) / 64
         loop wi in 0..max_words:
@@ -50,8 +51,7 @@ fn pmm_alloc_page(mut k: mut Ptr[Kernel]) -> Option[PhysAddr]:
                     return Option.Some(PhysAddr(addr))
     return Option.None
 
-@requires(no_alloc, no_float, no_simd)
-fn pmm_free_page(mut k: mut Ptr[Kernel], phys: PhysAddr):
+fn pmm_free_page(k: mut Ptr[Kernel], phys: PhysAddr):
     unsafe:
         raw = phys as u64
         if raw < k.pmm_base:
@@ -66,8 +66,7 @@ fn pmm_free_page(mut k: mut Ptr[Kernel], phys: PhysAddr):
 
 # --- Lock-free Per-CPU 64-byte Slab Allocator ---
 
-@requires(no_alloc, no_float, no_simd)
-fn slab_refill(mut cpu: mut Ptr[CpuLocal], mut k: mut Ptr[Kernel]) -> bool:
+fn slab_refill(cpu: mut Ptr[CpuLocal], k: mut Ptr[Kernel]) -> bool:
     page_opt = pmm_alloc_page(k)
     if page_opt is Option.Some(phys):
         base = phys as u64
@@ -77,8 +76,7 @@ fn slab_refill(mut cpu: mut Ptr[CpuLocal], mut k: mut Ptr[Kernel]) -> bool:
         return true
     return false
 
-@requires(no_alloc, no_float, no_simd)
-fn slab_alloc(mut cpu: mut Ptr[CpuLocal], mut k: mut Ptr[Kernel]) -> u64:
+fn slab_alloc(cpu: mut Ptr[CpuLocal], k: mut Ptr[Kernel]) -> u64:
     unsafe:
         loop:
             head = cpu.slab_head.load(Ordering.Acquire)
@@ -92,8 +90,7 @@ fn slab_alloc(mut cpu: mut Ptr[CpuLocal], mut k: mut Ptr[Kernel]) -> u64:
                 return head
     return 0
 
-@requires(no_alloc, no_float, no_simd)
-fn slab_free(mut cpu: mut Ptr[CpuLocal], obj: u64):
+fn slab_free(cpu: mut Ptr[CpuLocal], obj: u64):
     if obj == 0:
         return
     unsafe:
@@ -109,8 +106,7 @@ fn slab_free(mut cpu: mut Ptr[CpuLocal], obj: u64):
 const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
-fn vmm_clone_pml4(mut k: mut Ptr[Kernel]) -> bool:
+fn vmm_clone_pml4(k: mut Ptr[Kernel]) -> bool:
     pml4_opt = pmm_alloc_page(k)
     if pml4_opt is Option.Some(new_phys):
         new_addr = new_phys as u64
@@ -123,8 +119,8 @@ fn vmm_clone_pml4(mut k: mut Ptr[Kernel]) -> bool:
     return false
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd, no_blocking)
-fn vmm_ensure_table(mut k: mut Ptr[Kernel], table_phys: u64, idx: u64, intermediate_flags: u64) -> u64:
+@requires(no_blocking)
+fn vmm_ensure_table(k: mut Ptr[Kernel], table_phys: u64, idx: u64, intermediate_flags: u64) -> u64:
     unsafe:
         entry_ptr = (table_phys + idx * 8) as mut Ptr[u64]
         cur = entry_ptr.read()
@@ -140,8 +136,8 @@ fn vmm_ensure_table(mut k: mut Ptr[Kernel], table_phys: u64, idx: u64, intermedi
     return 0
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd, no_blocking)
-fn vmm_map_4k(mut k: mut Ptr[Kernel], vaddr: u64, paddr: u64, flags: PteFlags) -> bool:
+@requires(no_blocking)
+fn vmm_map_4k(k: mut Ptr[Kernel], vaddr: u64, paddr: u64, flags: PteFlags) -> bool:
     unsafe:
         pml4 = k.pml4_phys
         if pml4 == 0:

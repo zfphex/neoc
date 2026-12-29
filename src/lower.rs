@@ -707,27 +707,28 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
     scratch.addr_taken_slots.resize(typed.locals.len(), None);
     // Any scalar local whose address is taken via `.as_ptr()` / `.as_mut_ptr()` or `swap(a, b)`
     // MUST live in a dedicated stack slot so mutations through the pointer are visible to subsequent reads.
-    let mut mark_addr_taken = |expr: ExprId, elem_ty: TypeId| {
+    let mut mark_addr_taken = |expr: ExprId| {
         let mut r = expr;
         while let ExprKind::Paren(p) = ast.expr(r).kind {
             r = p;
         }
+        let rty = typed.expr_types[r.0 as usize];
         if matches!(ast.expr(r).kind, ExprKind::Ident(_))
             && let Some(lid) = typed.expr_locals[r.0 as usize]
             && scratch.addr_taken_slots[lid.0 as usize].is_none()
-            && typed.is_scalar_ir(index, elem_ty)
+            && typed.is_scalar_ir(index, rty)
         {
-            let em = typed.type_meta(index, elem_ty);
+            let em = typed.type_meta(index, rty);
             let slot = out.new_slot(em.size.max(1), em.align.max(1));
             scratch.addr_taken_slots[lid.0 as usize] = Some(slot);
         }
     };
     for ct in &typed.call_targets {
         match *ct {
-            ResolvedCall::AsPtr { recv, elem_ty, .. } => mark_addr_taken(recv, elem_ty),
-            ResolvedCall::MemSwap { a, b, elem_ty } => {
-                mark_addr_taken(a, elem_ty);
-                mark_addr_taken(b, elem_ty);
+            ResolvedCall::AsPtr { recv, .. } => mark_addr_taken(recv),
+            ResolvedCall::MemSwap { a, b, .. } => {
+                mark_addr_taken(a);
+                mark_addr_taken(b);
             }
             _ => {}
         }
@@ -17673,7 +17674,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                 }
             }
-            ResolvedCall::AsPtr { recv, elem_ty, .. } => {
+            ResolvedCall::AsPtr { recv, .. } => {
                 if let ResolvedField::ExternStatic { id, .. } =
                     self.typed.field_targets[recv.0 as usize]
                 {
@@ -17686,6 +17687,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     return self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ExternDataAddr(did));
                 }
                 let r = self.strip_parens(recv);
+                let recv_ty = self.typed.expr_types[r.0 as usize];
                 if matches!(self.ast.expr(r).kind, ExprKind::Ident(_))
                     && let Some(lid) = self.typed.expr_locals[r.0 as usize]
                     && let Some(slot) = self.addr_taken_slots[lid.0 as usize]
@@ -17699,9 +17701,30 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let bp = self.lower_expr(base);
                     return self.emit_gep_offset(bp, offset);
                 }
+                if let ExprKind::Index(base, idx_expr) = self.ast.expr(r).kind {
+                    let bty = self.typed.expr_types[base.0 as usize];
+                    match self.tmeta(bty).kind {
+                        TypeKind::Ptr { .. } => {
+                            let bp = self.lower_expr(base);
+                            let idx64 = self.coerce_index_u64(idx_expr);
+                            return self.emit_unchecked_elem_ptr(bp, idx64, recv_ty);
+                        }
+                        TypeKind::Slice { .. } | TypeKind::Vec(_) => {
+                            let hdr = self.lower_expr(base);
+                            let idx64 = self.coerce_index_u64(idx_expr);
+                            return self.emit_bounds_checked_elem_ptr(hdr, idx64, recv_ty);
+                        }
+                        TypeKind::Array { len, .. } => {
+                            let bp = self.lower_expr(base);
+                            let idx64 = self.coerce_index_u64(idx_expr);
+                            return self.emit_array_bounds_checked_elem_ptr(bp, len, idx64, recv_ty);
+                        }
+                        _ => {}
+                    }
+                }
                 let v = self.lower_expr(recv);
-                if self.typed.is_scalar_ir(self.index, elem_ty) {
-                    self.spill_scalar_to_temp(v, elem_ty)
+                if self.typed.is_scalar_ir(self.index, recv_ty) {
+                    self.spill_scalar_to_temp(v, recv_ty)
                 } else {
                     v
                 }
@@ -24543,13 +24566,54 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn is_direct_branch_cond(&self, eid: ExprId) -> bool {
         match &self.ast.expr(eid).kind {
-            ExprKind::Paren(inner) | ExprKind::Unary(UnOp::Not, inner) => {
-                self.is_direct_branch_cond(*inner)
+            ExprKind::Paren(inner) => self.is_direct_branch_cond(*inner),
+            ExprKind::Unary(UnOp::Not, inner) => {
+                !self.cond_has_is(*inner) && self.is_direct_branch_cond(*inner)
             }
-            ExprKind::Binary(BinOp::And | BinOp::Or, l, r) => {
+            ExprKind::Is { scrutinee, .. } => {
+                self.tmeta(self.typed.expr_types[scrutinee.0 as usize]).is_copy
+                    || matches!(
+                        self.ast.expr(self.strip_parens(*scrutinee)).kind,
+                        ExprKind::Ident(_) | ExprKind::Field(..) | ExprKind::Index(..)
+                    )
+            }
+            ExprKind::Binary(BinOp::And, l, r) => {
+                (self.is_direct_branch_cond(*l) || self.is_simple_cond_leaf(*l))
+                    && (self.is_direct_branch_cond(*r) || self.is_simple_cond_leaf(*r))
+            }
+            ExprKind::Binary(BinOp::Or, l, r) => {
                 self.is_simple_cond_leaf(*l) && self.is_simple_cond_leaf(*r)
             }
             _ => false,
+        }
+    }
+
+    fn cond_has_is(&self, eid: ExprId) -> bool {
+        match &self.ast.expr(eid).kind {
+            ExprKind::Paren(inner) | ExprKind::Unary(_, inner) => self.cond_has_is(*inner),
+            ExprKind::Is { .. } => true,
+            ExprKind::Binary(BinOp::And | BinOp::Or, l, r) => {
+                self.cond_has_is(*l) || self.cond_has_is(*r)
+            }
+            _ => false,
+        }
+    }
+
+    fn init_cond_pat_drop_flags(&mut self, eid: ExprId) {
+        match self.ast.expr(eid).kind {
+            ExprKind::Paren(inner) => self.init_cond_pat_drop_flags(inner),
+            ExprKind::Binary(BinOp::And, l, r) => {
+                self.init_cond_pat_drop_flags(l);
+                self.init_cond_pat_drop_flags(r);
+            }
+            ExprKind::Is { pat, .. } => {
+                let mut bound = Vec::new();
+                self.collect_pat_locals(pat, &mut bound);
+                for lid in bound {
+                    self.ensure_drop_flag_zero(lid);
+                }
+            }
+            _ => {}
         }
     }
 
@@ -24597,6 +24661,48 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.terminated = false;
                 self.ir.begin_block(rhs_bb);
                 self.lower_cond_branch(rhs, true_bb, false_bb);
+            }
+            ExprKind::Is { scrutinee, pat } => {
+                let sty = self.typed.expr_types[scrutinee.0 as usize];
+                let sval = self.lower_expr(scrutinee);
+                let cond = self.emit_pat_cond(pat, sval, sty);
+                let mut bound = Vec::new();
+                self.collect_pat_locals(pat, &mut bound);
+                if bound.is_empty() {
+                    self.ir.set_term(
+                        self.cur_bb,
+                        Term::BrIf {
+                            cond,
+                            then_bb: true_bb,
+                            then_args: ArgRange::EMPTY,
+                            else_bb: false_bb,
+                            else_args: ArgRange::EMPTY,
+                        },
+                    );
+                    return;
+                }
+                let bind_bb = self.ir.create_block(&[]);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond,
+                        then_bb: bind_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: false_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+                self.cur_bb = bind_bb;
+                self.terminated = false;
+                self.ir.begin_block(bind_bb);
+                self.emit_pat_bindings(pat, sval, sty);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: true_bb,
+                        args: ArgRange::EMPTY,
+                    },
+                );
             }
             _ => {
                 let cv = self.lower_expr(eid);
@@ -24754,6 +24860,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
                 chunk_bind = Some((data_ptr, idx64, elem_ty, k, inner_pat, arr_ty));
             } else if let Some(ce) = cur_cond_expr {
+                self.init_cond_pat_drop_flags(ce);
                 self.lower_cond_branch(ce, then_bb, else_bb);
             } else {
                 self.ir.set_term(

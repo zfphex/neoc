@@ -10,7 +10,7 @@ use smp_user
 # --- Self-test reporting helpers ---
 
 @requires(no_alloc, no_float, no_simd)
-fn report_test(mut k: mut Ptr[Kernel], name: str, ok: bool):
+fn report_test(k: mut Ptr[Kernel], name: str, ok: bool):
     if ok:
         kprint("[PASS] ")
     else:
@@ -20,6 +20,7 @@ fn report_test(mut k: mut Ptr[Kernel], name: str, ok: bool):
     kprint(name)
     kprint("\r\n")
 
+@arch(x64)
 @requires(no_alloc, no_float, no_simd)
 fn trigger_freestanding_assert(v: u64):
     assert(v == 1)
@@ -31,7 +32,7 @@ fn trigger_freestanding_assert(v: u64):
 fn finish_kernel_tests_x64(cpu_addr: u64):
     unsafe:
         cpu = cpu_addr as mut Ptr[CpuLocal]
-        mut k = cpu.kernel_ptr as mut Ptr[Kernel]
+        k = cpu.kernel_ptr as mut Ptr[Kernel]
         user_ok = k.user_exited.load(Ordering.Acquire) == 1 && k.user_exit_code.load(Ordering.Acquire) == 223 && cpu.syscall_hits.load(Ordering.Acquire) == 3
         report_test(k, "ring3_syscall_sysretq", user_ok)
 
@@ -51,8 +52,8 @@ fn finish_kernel_tests_x64(cpu_addr: u64):
 @requires(no_alloc, no_float, no_simd)
 fn kernel_main_entry(cpu_addr: u64):
     unsafe:
-        mut cpu = cpu_addr as mut Ptr[CpuLocal]
-        mut k = cpu.kernel_ptr as mut Ptr[Kernel]
+        cpu = cpu_addr as mut Ptr[CpuLocal]
+        k = cpu.kernel_ptr as mut Ptr[Kernel]
 
         # 1. Per-CPU root via `GS_BASE` + `CR4.FSGSBASE` + `rdgsbase` + `gs:[0]`
         set_cpu_local(cpu_addr)
@@ -67,15 +68,15 @@ fn kernel_main_entry(cpu_addr: u64):
         # 2. GOP framebuffer MMIO + `volatile_copy` + PCI scan
         mut fb_ok = true
         if k.fb_base != 0 && k.fb_size >= 4096:
-            mut stripe: [u32, 16] = splat(0x0022_88EE)
+            stripe: [u32, 16] = splat(0x0022_88EE)
             fb_p = k.fb_base as mut Ptr[Volatile[u32]]
-            volatile_copy(fb_p, stripe, 16)
+            volatile_copy(fb_p, stripe.as_ptr(), 16)
             fb_ok = fb_p[0].load() == 0x0022_88EE
         k.pci_devices_found = pci_scan_bus0()
         report_test(k, "mmio_volatile_and_pci", fb_ok && k.pci_devices_found > 0)
 
         # 3. Over-aligned stack local (`@align(4096) PageTable`) dynamic realignment check
-        mut local_pt = PageTable(entries: splat(0))
+        local_pt = PageTable(entries: splat(0))
         pt_addr = local_pt.as_ptr() as u64
         report_test(k, "stack_align_4096", (pt_addr & 0xFFF) == 0)
 
@@ -147,8 +148,8 @@ fn kernel_main_entry(cpu_addr: u64):
 @requires(no_alloc, no_float, no_simd)
 fn kernel_main_entry(cpu_addr: u64):
     unsafe:
-        mut cpu = cpu_addr as mut Ptr[CpuLocal]
-        mut k = cpu.kernel_ptr as mut Ptr[Kernel]
+        cpu = cpu_addr as mut Ptr[CpuLocal]
+        k = cpu.kernel_ptr as mut Ptr[Kernel]
 
         # 1. Per-CPU root via `TPIDR_EL1`
         set_cpu_local(cpu_addr)
@@ -156,11 +157,12 @@ fn kernel_main_entry(cpu_addr: u64):
         report_test(k, "arm64_tpidr_el1_root", tpidr_ok)
 
         # 2. Over-aligned stack local (`@align(4096) PageTable`)
-        mut local_pt = PageTable(entries: splat(0))
+        local_pt = PageTable(entries: splat(0))
         pt_addr = local_pt.as_ptr() as u64
         report_test(k, "stack_align_4096", (pt_addr & 0xFFF) == 0)
 
-        # 3. `@naked @align(2048)` VBAR_EL1 vector table alignment
+        # 3. `@naked @align(2048)` VBAR_EL1 vector table install & alignment
+        arm64_init_vectors()
         vbar = (arm64_el1_vectors as Ptr[void]) as u64
         report_test(k, "arm64_vbar_align_2048", (vbar & 0x7FF) == 0)
 
@@ -179,7 +181,7 @@ fn kernel_main_entry(cpu_addr: u64):
         else:
             arch_qemu_exit(1)
 
-# --- UEFI GUID helpers ---
+# --- UEFI GUID helper ---
 
 @requires(no_alloc, no_float, no_simd)
 fn guid_eq(a: EfiGuid, b: EfiGuid) -> bool:
@@ -218,7 +220,7 @@ fn efi_main(image_handle: Ptr[void], st: Ptr[EfiSystemTable]) -> u64:
 
         mem_zero_bytes(k_phys, 16 * 4096)
         mem_zero_bytes(cpus_phys, 4 * 4096)
-        mut k = k_phys as mut Ptr[Kernel]
+        k = k_phys as mut Ptr[Kernel]
         k.cpus_base = cpus_phys
         k.idt_base = idt_phys
         if tramp_status == 0:
@@ -262,7 +264,7 @@ fn efi_main(image_handle: Ptr[void], st: Ptr[EfiSystemTable]) -> u64:
                 k.rsdp_addr = ent.vendor_table
 
         pmm_init(k, pmm_phys, 4096)
-        mut bsp = cpus_phys as mut Ptr[CpuLocal]
+        bsp = cpus_phys as mut Ptr[CpuLocal]
         bsp.self_ptr = cpus_phys
         bsp.kernel_ptr = k_phys
         bsp.cpu_id = 0

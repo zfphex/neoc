@@ -341,10 +341,10 @@ struct CpuLocal:
     tss: Tss64
     gdt_desc: DescriptorTablePtr
 
-static_assert(field_offset(CpuLocal, 0) == 0)
-static_assert(field_offset(CpuLocal, 1) == 8)
-static_assert(field_offset(CpuLocal, 2) == 16)
-static_assert(field_offset(CpuLocal, 3) == 24)
+static_assert(field_offset(CpuLocal, self_ptr) == 0)
+static_assert(field_offset(CpuLocal, kernel_ptr) == 8)
+static_assert(field_offset(CpuLocal, syscall_user_rsp) == 16)
+static_assert(field_offset(CpuLocal, syscall_kern_rsp) == 24)
 
 # Shared kernel root struct allocated from UEFI physical pages (zero mutable globals).
 @align(4096)

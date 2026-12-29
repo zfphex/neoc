@@ -2,6 +2,7 @@
 
 use neoc::config::{CompileOptions, OptConfig, TargetArch, TargetOs};
 use neoc::driver::{compile_file, compile_source, run_jit_i32};
+use neoc::fmt::{FmtConfig, format_source};
 use neoc::link::{
     emit_coff_object, emit_elf_object, emit_elf_with_symbols, emit_symbol_map, emit_uefi_pe,
 };
@@ -422,4 +423,138 @@ fn neokernel_builds_cleanly_for_both_x64_and_arm64_and_boots_in_qemu() {
         }
         let _ = std::fs::remove_dir_all(&esp);
     }
+}
+
+#[test]
+fn file_attributes_enforced_formatted_and_validated() {
+    // 1. `@!requires(no_alloc, no_float)` enforces across all fns in the file
+    let ok_src = r#"@!requires(no_alloc, no_float, no_simd)
+@!allow(unused)
+
+fn helper(x: u64) -> u64:
+    return x + 1
+
+fn main() -> i32:
+    return helper(41) as i32
+"#;
+    assert_eq!(run_jit_i32(ok_src, CompileOptions::default()).unwrap(), 42);
+
+    // Formatter preserves `@!...` idempotently
+    let formatted = format_source(ok_src, FmtConfig::default()).expect("format_source");
+    assert!(formatted.starts_with("@!requires(no_alloc, no_float, no_simd)\n@!allow(unused)\n"));
+    let formatted2 = format_source(&formatted, FmtConfig::default()).expect("format_source 2");
+    assert_eq!(formatted, formatted2);
+
+    // 2. Float inside a `@!requires(no_float)` file is rejected even without fn-level `@requires`
+    let bad_float = r#"@!requires(no_float)
+
+fn add_f(x: f32, y: f32) -> f32:
+    return x + y
+
+fn main() -> i32:
+    return add_f(1.5, 2.5) as i32
+"#;
+    assert!(compile_source("bad_float.neo", bad_float, CompileOptions::default()).is_err());
+
+    // 3. Misplaced `@!` after a declaration is rejected
+    let bad_place = r#"fn foo():
+    return
+
+@!requires(no_alloc)
+
+fn main() -> i32:
+    return 0
+"#;
+    assert!(compile_source("bad_place.neo", bad_place, CompileOptions::default()).is_err());
+
+    // 4. Conflicting `@arch` inside `@!arch(x64)` file is rejected
+    let bad_arch = r#"@!arch(x64)
+
+@arch(arm64)
+fn wrong():
+    return
+
+fn main() -> i32:
+    return 0
+"#;
+    assert!(compile_source("bad_arch.neo", bad_arch, CompileOptions::default()).is_err());
+
+    // 5. Unsupported file attribute is rejected
+    let bad_attr = r#"@!inline
+
+fn main() -> i32:
+    return 0
+"#;
+    assert!(compile_source("bad_attr.neo", bad_attr, CompileOptions::default()).is_err());
+}
+
+#[test]
+fn array_ptrs_place_addrs_mut_ptr_writes_field_offset_and_chained_is() {
+    let src = r#"
+@repr(c)
+struct Inner:
+    vals: [u64, 4]
+
+@repr(c)
+struct Outer:
+    tag: u64
+    inner: Inner
+    tail: u64
+
+static_assert(field_offset(Outer, tag) == 0)
+static_assert(field_offset(Outer, inner) == 8)
+static_assert(field_offset(Outer, tail) == 40)
+static_assert(field_offset(Outer, 2) == 40)
+
+fn mutate_via_ptr(p: mut Ptr[Outer], idx: u64):
+    unsafe:
+        p.inner.vals[idx] = 100
+        elem_p = p.inner.vals[idx].as_mut_ptr()
+        elem_p.write(elem_p.read() + 23)
+        p.tail = field_offset(Outer, tail)
+
+fn check_chained_is(a: Option[u64], b: Option[u64]) -> u64:
+    if a is Option.Some(x) && b is Option.Some(y) && x + y == 30:
+        return x * y
+    return 0
+
+fn main() -> i32:
+    mut o = Outer(tag: 1, inner: Inner(vals: [1, 2, 3, 4]), tail: 0)
+    unsafe:
+        # `array.as_ptr()` returns `Ptr[u64]`, stepping by 8 bytes per element
+        ap: Ptr[u64] = o.inner.vals.as_ptr()
+        assert(ap.add(2).read() == 3)
+        sl = o.inner.vals.as_slice()
+        assert(sl.len() == 4 && sl[3] == 4)
+        mutate_via_ptr(o.as_mut_ptr(), 2)
+    assert(o.inner.vals[2] == 123)
+    assert(o.tail == 40)
+    assert(check_chained_is(Option.Some(10), Option.Some(20)) == 200)
+    assert(check_chained_is(Option.Some(10), Option.None) == 0)
+    assert(check_chained_is(Option.None, Option.Some(20)) == 0)
+    return 0
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+    let mut no_opt = CompileOptions::default();
+    no_opt.opt = OptConfig::none();
+    assert_eq!(run_jit_i32(src, no_opt).unwrap(), 0);
+
+    // Read-only `Ptr[Outer]` must still reject nested writes
+    let bad_ro = r#"
+@repr(c)
+struct Inner:
+    vals: [u64, 4]
+
+@repr(c)
+struct Outer:
+    inner: Inner
+
+fn bad(p: Ptr[Outer]):
+    unsafe:
+        p.inner.vals[0] = 5
+
+fn main() -> i32:
+    return 0
+"#;
+    assert!(compile_source("bad_ro.neo", bad_ro, CompileOptions::default()).is_err());
 }

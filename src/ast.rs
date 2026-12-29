@@ -433,6 +433,7 @@ pub struct StaticAssertHeader {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum TopItem {
+    FileAttr(Attr),
     Use(UseHeader),
     Const(ConstHeader),
     DistinctType(DistinctTypeHeader),
@@ -576,6 +577,12 @@ pub fn remap_top_item(item: &mut TopItem, remap: &[SymId]) {
         }
     };
     match item {
+        TopItem::FileAttr(a) => {
+            r(&mut a.name);
+            for arg in &mut a.args {
+                remap_attr_arg(arg, remap);
+            }
+        }
         TopItem::Use(u) => {
             for s in &mut u.path {
                 r(s);

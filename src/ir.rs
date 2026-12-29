@@ -1509,6 +1509,16 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
                 if func.val_ty(inst.dst) != inst.ty {
                     return Err(format!("bb{bi}: dst v{} type mismatch", inst.dst.0));
                 }
+                if !inst.is_nop() {
+                    let global_ii = b.insts_start + ii as u32;
+                    let vd = func.val_def.get(idx).copied().unwrap_or(u32::MAX);
+                    if vd != global_ii {
+                        return Err(format!(
+                            "bb{bi}: stale val_def[v{}] = {vd} (expected {global_ii})",
+                            inst.dst.0
+                        ));
+                    }
+                }
                 if sc.def_block[idx] != u32::MAX {
                     return Err(format!("SSA violation: v{} defined more than once", inst.dst.0));
                 }

@@ -1,5 +1,8 @@
 # Architecture hardware layer using disjoint `@arch(x64)` and `@arch(arm64)` functions.
 
+@!requires(no_alloc, no_float, no_simd)
+@!allow(unused)
+
 use types
 
 const COM1: u16 = 0x3F8
@@ -8,7 +11,6 @@ const PL011_BASE: u64 = 0x0900_0000
 # --- Serial console ---
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn serial_init():
     unsafe:
         x64.outb(COM1 + 1, 0x00)
@@ -20,12 +22,11 @@ fn serial_init():
         x64.outb(COM1 + 4, 0x0B)
 
 @arch(arm64)
-@requires(no_alloc, no_float, no_simd)
 fn serial_init():
     return
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd, no_blocking)
+@requires(no_blocking)
 fn serial_write_byte(b: u8):
     unsafe:
         loop (x64.inb(COM1 + 5) & 0x20) == 0:
@@ -33,21 +34,21 @@ fn serial_write_byte(b: u8):
         x64.outb(COM1, b)
 
 @arch(arm64)
-@requires(no_alloc, no_float, no_simd, no_blocking)
+@requires(no_blocking)
 fn serial_write_byte(b: u8):
     unsafe:
         fr = (PL011_BASE + 0x18) as Ptr[Volatile[u32]]
-        mut dr = PL011_BASE as mut Ptr[Volatile[u32]]
+        dr = PL011_BASE as mut Ptr[Volatile[u32]]
         loop (fr[0].load() & 0x20) != 0:
             cpu_relax()
         dr[0].store(b as u32)
 
-@requires(no_alloc, no_float, no_simd, no_blocking)
+@requires(no_blocking)
 fn kprint(s: str):
     loop b in s.as_bytes():
         serial_write_byte(b)
 
-@requires(no_alloc, no_float, no_simd, no_blocking)
+@requires(no_blocking)
 fn kprint_hex(val: u64):
     kprint("0x")
     hex = "0123456789ABCDEF".as_bytes()
@@ -55,7 +56,6 @@ fn kprint_hex(val: u64):
         nib = (val >> (((15 - i) * 4) as u64)) & 0xF
         serial_write_byte(hex[nib])
 
-@requires(no_alloc, no_float, no_simd)
 fn kprint_dec(val: u64):
     if val == 0:
         serial_write_byte(48)
@@ -73,7 +73,6 @@ fn kprint_dec(val: u64):
 # --- Per-CPU hardware root (`GS_BASE` on x86-64, `TPIDR_EL1` on AArch64) ---
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn set_cpu_local(cpu_addr: u64):
     unsafe:
         # IA32_GS_BASE (0xC0000101) and IA32_KERNEL_GS_BASE (0xC0000102)
@@ -81,25 +80,23 @@ fn set_cpu_local(cpu_addr: u64):
         x64.wrmsr(0xC0000102, cpu_addr)
 
 @arch(arm64)
-@requires(no_alloc, no_float, no_simd)
 fn set_cpu_local(cpu_addr: u64):
     unsafe:
         arm64.write_tpidr_el1(cpu_addr)
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd, no_blocking)
+@requires(no_blocking)
 fn get_cpu_local_addr() -> u64:
     unsafe:
         return x64.read_gs_u64(0)
 
 @arch(arm64)
-@requires(no_alloc, no_float, no_simd, no_blocking)
+@requires(no_blocking)
 fn get_cpu_local_addr() -> u64:
     unsafe:
         return arm64.read_tpidr_el1()
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn arch_enable_fsgsbase() -> bool:
     mut info = CpuidResult(eax: 0, ebx: 0, ecx: 0, edx: 0)
     unsafe:
@@ -112,46 +109,39 @@ fn arch_enable_fsgsbase() -> bool:
     return false
 
 @arch(arm64)
-@requires(no_alloc, no_float, no_simd)
 fn arch_enable_fsgsbase() -> bool:
     return true
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn arch_rdtsc() -> u64:
     return x64.rdtsc()
 
 @arch(arm64)
-@requires(no_alloc, no_float, no_simd)
 fn arch_rdtsc() -> u64:
     return arm64.read_cntpct()
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn arch_context_switch(old_sp_ptr: u64, new_sp: u64):
     unsafe:
         x64.context_switch(old_sp_ptr, new_sp)
 
 @arch(arm64)
-@requires(no_alloc, no_float, no_simd)
 fn arch_context_switch(old_sp_ptr: u64, new_sp: u64):
     unsafe:
         arm64.context_switch(old_sp_ptr, new_sp)
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn arch_switch_stack(new_sp: u64, entry: u64, arg0: u64):
     unsafe:
         x64.switch_stack_and_jump(new_sp, entry, arg0)
 
 @arch(arm64)
-@requires(no_alloc, no_float, no_simd)
 fn arch_switch_stack(new_sp: u64, entry: u64, arg0: u64):
     unsafe:
         arm64.switch_stack_and_jump(new_sp, entry, arg0)
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd, no_blocking)
+@requires(no_blocking)
 fn arch_qemu_exit(code: u8):
     unsafe:
         # QEMU `-device isa-debug-exit,iobase=0xf4,iosize=0x04` exits with `(code << 1) | 1`.
@@ -162,7 +152,7 @@ fn arch_qemu_exit(code: u8):
             x64.hlt()
 
 @arch(arm64)
-@requires(no_alloc, no_float, no_simd, no_blocking)
+@requires(no_blocking)
 fn arch_qemu_exit(code: u8):
     _ = code
     unsafe:
@@ -175,8 +165,7 @@ fn arch_qemu_exit(code: u8):
 # --- x86-64 GDT, TSS, LAPIC, and PCI helpers ---
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
-fn x64_init_gdt_tss(mut cpu: mut Ptr[CpuLocal]):
+fn x64_init_gdt_tss(cpu: mut Ptr[CpuLocal]):
     unsafe:
         tss_addr = cpu.tss.as_ptr() as u64
         tss_limit: u64 = 103
@@ -210,21 +199,19 @@ fn x64_init_gdt_tss(mut cpu: mut Ptr[CpuLocal]):
         set_cpu_local(cpu.self_ptr)
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn lapic_read(lapic_base: u64, reg: u64) -> u32:
     unsafe:
         p = (lapic_base + reg) as Ptr[Volatile[u32]]
         return p[0].load()
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd, no_blocking)
+@requires(no_blocking)
 fn lapic_write(lapic_base: u64, reg: u64, val: u32):
     unsafe:
-        mut p = (lapic_base + reg) as mut Ptr[Volatile[u32]]
+        p = (lapic_base + reg) as mut Ptr[Volatile[u32]]
         p[0].store(val)
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn lapic_init(lapic_base: u64):
     unsafe:
         msr = x64.rdmsr(0x1B)
@@ -233,25 +220,22 @@ fn lapic_init(lapic_base: u64):
     lapic_write(lapic_base, 0x80, 0)
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd, no_blocking)
+@requires(no_blocking)
 fn lapic_eoi(lapic_base: u64):
     lapic_write(lapic_base, 0xB0, 0)
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn lapic_start_timer(lapic_base: u64, vec: u32, initial_count: u32):
     lapic_write(lapic_base, 0x3E0, 0x3)
     lapic_write(lapic_base, 0x320, vec | 0x20000)
     lapic_write(lapic_base, 0x380, initial_count)
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn lapic_stop_timer(lapic_base: u64):
     lapic_write(lapic_base, 0x320, 0x10000)
     lapic_write(lapic_base, 0x380, 0)
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn lapic_send_ipi(lapic_base: u64, dest_apic_id: u32, icr_lo: u32):
     loop (lapic_read(lapic_base, 0x300) & 0x1000) != 0:
         cpu_relax()
@@ -261,7 +245,6 @@ fn lapic_send_ipi(lapic_base: u64, dest_apic_id: u32, icr_lo: u32):
         cpu_relax()
 
 @arch(x64)
-@requires(no_alloc, no_float, no_simd)
 fn pci_scan_bus0() -> u32:
     mut found: u32 = 0
     loop dev in 0..32:
@@ -274,6 +257,5 @@ fn pci_scan_bus0() -> u32:
     return found
 
 @arch(arm64)
-@requires(no_alloc, no_float, no_simd)
 fn pci_scan_bus0() -> u32:
     return 0

@@ -1346,7 +1346,7 @@ const BUILTIN_FNS: &[(&str, &str, &str)] = &[
     ("simd_lanes", "comptime fn simd_lanes(T) -> u32", "Compile-time lane count of `@simd` type `T`."),
     ("simd_registers", "comptime fn simd_registers(T) -> u32", "Compile-time SIMD register count needed for `@simd` type `T`."),
     ("field_count", "comptime fn field_count(T) -> u64", "Compile-time number of fields in struct `T`."),
-    ("field_offset", "comptime fn field_offset(T, idx: u64) -> u64", "Compile-time byte offset of field `idx` in struct `T`."),
+    ("field_offset", "comptime fn field_offset(T, field: u64 | ident) -> u64", "Compile-time byte offset of field `field` (index or name) in struct `T`."),
     ("field_name", "comptime fn field_name(T, idx: u64) -> str", "Compile-time name of field `idx` in struct `T`."),
     ("column_count", "comptime fn column_count(T) -> u64", "Compile-time number of flattened SoA columns in struct or `Table` type `T`."),
     ("column_name", "comptime fn column_name(T, idx: u64) -> str", "Compile-time name of flattened SoA column `idx` in struct or `Table` type `T`."),

@@ -9089,9 +9089,9 @@ fn test_diagnostics_forward_relevant_types() {
         ),
         (
             "atomic_unsupported_type",
-            "fn f(a: Atomic[u8]):\n    _ = a\nfn main():\n    return\n",
+            "fn f(a: Atomic[str]):\n    _ = a\nfn main():\n    return\n",
             "conc.atomic.type",
-            &["`Atomic[u8]`"],
+            &["`Atomic[str]`"],
         ),
         (
             "main_invalid_return",
