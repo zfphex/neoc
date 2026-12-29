@@ -493,6 +493,7 @@ pub struct LowerScratch {
     pub enable_avx2: bool,
     pub target_arch: Option<crate::config::TargetArch>,
     pub ro_base: u32,
+    pub preinterned_file_cstrs: bool,
 }
 
 impl LowerScratch {
@@ -766,6 +767,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         typed: LowerTyped::from_body(typed),
         rodata,
         ro_base: scratch.ro_base,
+        preinterned_file_cstrs: scratch.preinterned_file_cstrs,
         ir: out,
         cur_bb: entry_bb,
         terminated: false,
@@ -1012,6 +1014,7 @@ struct Lowerer<'a, I: SymInterner> {
     typed: LowerTyped<'a>,
     rodata: &'a mut Vec<Vec<u8>>,
     ro_base: u32,
+    preinterned_file_cstrs: bool,
     ir: &'a mut IrFunc,
     cur_bb: BlockId,
     terminated: bool,
@@ -1206,21 +1209,30 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     #[inline]
     fn pack_trap_loc(&mut self, span: Span) -> u32 {
-        let did = match self.file_cstr_did {
-            Some((fid, d)) if fid == span.file => d,
-            _ => {
-                let name = self
-                    .index
-                    .file_names
-                    .get(span.file.0 as usize)
-                    .map(|s| s.as_str())
-                    .unwrap_or("");
-                let mut bytes = Vec::with_capacity(name.len() + 1);
-                bytes.extend_from_slice(name.as_bytes());
-                bytes.push(0);
-                let d = self.intern_rodata(&bytes);
-                self.file_cstr_did = Some((span.file, d));
-                d
+        let did = if self.preinterned_file_cstrs {
+            let fi = span.file.0 as usize;
+            if fi < self.index.file_names.len() {
+                DataId(span.file.0)
+            } else {
+                DataId(self.index.file_names.len() as u32)
+            }
+        } else {
+            match self.file_cstr_did {
+                Some((fid, d)) if fid == span.file => d,
+                _ => {
+                    let name = self
+                        .index
+                        .file_names
+                        .get(span.file.0 as usize)
+                        .map(|s| s.as_str())
+                        .unwrap_or("");
+                    let mut bytes = Vec::with_capacity(name.len() + 1);
+                    bytes.extend_from_slice(name.as_bytes());
+                    bytes.push(0);
+                    let d = self.intern_rodata(&bytes);
+                    self.file_cstr_did = Some((span.file, d));
+                    d
+                }
             }
         };
         let start = (span.start as usize).min(self.full_src.len());
@@ -25355,6 +25367,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 typed: self.typed.reborrow(),
                 rodata: self.rodata,
                 ro_base: self.ro_base,
+                preinterned_file_cstrs: self.preinterned_file_cstrs,
                 ir: &mut sub_ir,
                 cur_bb: entry_bb,
                 terminated: false,

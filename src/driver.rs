@@ -148,6 +148,7 @@ fn run_inline_chunk(
         scratch.lower.enable_avx2 = opts.use_avx2();
         scratch.lower.target_arch = Some(opts.target);
         scratch.lower.ro_base = 0;
+        scratch.lower.preinterned_file_cstrs = true;
         scratch.ir.record_meta = sig.contracts.needs_meta() || has_loop_req;
         lower_fn_with_outlining(
             fsrc,
@@ -220,9 +221,6 @@ fn finalize_inline_irs(
                             _ => {}
                         }
                     }
-                }
-                for (did, _) in &mut ir.trap_locs {
-                    did.0 += ro_base;
                 }
                 out[fi] = Some(ir);
                 needs_full[fi] = nf;
@@ -315,6 +313,18 @@ fn run_inline_and_codegen(
     inline_rodata: &mut Vec<Vec<u8>>,
     timings: &mut CompileTimings,
 ) -> Vec<WorkerCodegenOut> {
+    // Pre-intern canonical file-name C strings at DataId(0..=file_names.len()) so every
+    // worker and inlined callee shares identical trap_locs IDs deterministically.
+    debug_assert!(inline_rodata.is_empty());
+    inline_rodata.reserve(index.file_names.len() + 1);
+    for name in &index.file_names {
+        let mut bytes = Vec::with_capacity(name.len() + 1);
+        bytes.extend_from_slice(name.as_bytes());
+        bytes.push(0);
+        inline_rodata.push(bytes);
+    }
+    inline_rodata.push(vec![0]);
+
     let num_fns = index.fns.len();
     let inline_fns: Vec<usize> = if opts.opt.inline {
         (0..num_fns)
@@ -2144,6 +2154,7 @@ fn run_codegen_worker(
                 scratch.lower.enable_avx2 = opts.use_avx2();
                 scratch.lower.target_arch = Some(opts.target);
                 scratch.lower.ro_base = inline_ro_len;
+                scratch.lower.preinterned_file_cstrs = true;
                 scratch.ir.record_meta = opts.inspect
                     || sig.contracts.needs_meta()
                     || !scratch.ast.loop_requirements.is_empty();
