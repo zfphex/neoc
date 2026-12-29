@@ -311,6 +311,9 @@ fn run_inline_and_codegen(
                     && sig.gpu_stage.is_none()
                     && !(sig.test_name.is_some() && !opts.test_mode)
                     && !(sig.bench_name.is_some() && !opts.bench_mode)
+                    && (!index.is_std_file(sig.header_span.file)
+                        || ((sig.os_mask & opts.target_os.mask()) != 0
+                            && asm_target_matches_opts(sig.kind, opts)))
             })
             .collect()
     } else {
@@ -399,7 +402,6 @@ fn run_inline_and_codegen(
         return vec![res];
     }
 
-    // Small `@inline` sets run inline precompilation on thread 0 before spawning workers.
     if inline_fns.len() < 8 {
         let mut scratch0 = scratches.pop().unwrap();
         let chunk0 = chunks_in.pop().unwrap();
@@ -1261,7 +1263,7 @@ fn compile_borrowed_core(
     }
 
     let t_preload = Instant::now();
-    if !opts.aot {
+    if !opts.aot && opts.preload_jit_libs {
         preload_jit_link_libs(&index, opts.target_os.mask());
     }
     timings.preload_libs = t_preload.elapsed();
@@ -2359,7 +2361,7 @@ fn compile_files_core(
         return Err(CompileError::new(sources, diags));
     }
     let t_preload = Instant::now();
-    if !opts.aot {
+    if !opts.aot && opts.preload_jit_libs {
         preload_jit_link_libs(&index, opts.target_os.mask());
     }
     timings.preload_libs = t_preload.elapsed();
@@ -2522,23 +2524,25 @@ fn compile_files_core(
         }
     };
     populate_link_metadata(&index, opts.target_os.mask(), &mut linked);
-    for sf in sources.files() {
-        linked.source_files.push(sf.name.clone());
-    }
-    for (fi, sig) in index.fns.iter().enumerate() {
-        if sig.is_extern {
-            continue;
+    if opts.aot {
+        for sf in sources.files() {
+            linked.source_files.push(sf.name.clone());
         }
-        if let Some(&pc_off) = linked.fn_offsets.get(fi) {
-            let fname = index.interner.resolve(sig.name).to_string();
-            linked.fn_symbols.push((fname, pc_off));
-            if let Some((_, lc)) = sources.line_col(sig.header_span) {
-                linked.line_entries.push(LineEntry {
-                    pc_offset: pc_off,
-                    line: lc.line,
-                    col: lc.col,
-                    file_idx: sig.header_span.file.0,
-                });
+        for (fi, sig) in index.fns.iter().enumerate() {
+            if sig.is_extern {
+                continue;
+            }
+            if let Some(&pc_off) = linked.fn_offsets.get(fi) {
+                let fname = index.interner.resolve(sig.name).to_string();
+                linked.fn_symbols.push((fname, pc_off));
+                if let Some((_, lc)) = sources.line_col(sig.header_span) {
+                    linked.line_entries.push(LineEntry {
+                        pc_offset: pc_off,
+                        line: lc.line,
+                        col: lc.col,
+                        file_idx: sig.header_span.file.0,
+                    });
+                }
             }
         }
     }
@@ -2834,7 +2838,6 @@ pub fn compile_file(
         }
     }
 
-    let mut modules: Vec<(PathBuf, String)> = Vec::new();
     let mut wave: Vec<PathBuf> = Vec::new();
     collect_imports(
         entry_path,
@@ -2846,7 +2849,19 @@ pub fn compile_file(
         &mut seen_imports,
         &mut wave,
     );
-    modules.push((entry_path.to_path_buf(), entry_text));
+    if wave.is_empty() {
+        let io_load = t_io.elapsed();
+        let mut prog = compile_source(&entry_path.display().to_string(), &entry_text, opts)?;
+        prog.timings.io_load = io_load;
+        return Ok(prog);
+    }
+
+    let mut modules: Vec<crate::span::SourceFile> = Vec::new();
+    modules.push(crate::span::SourceFile::new(
+        FileId(0),
+        entry_path.display().to_string(),
+        entry_text,
+    ));
 
     let max_io_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -2854,18 +2869,20 @@ pub fn compile_file(
         .min(8);
 
     while !wave.is_empty() {
-        let loaded: Vec<(PathBuf, std::io::Result<String>)> =
+        let loaded: Vec<(PathBuf, std::io::Result<crate::span::SourceFile>)> =
             if wave.len() < 4 || max_io_threads <= 1 {
                 wave.into_iter()
                     .map(|p| {
-                        let res = std::fs::read_to_string(&p);
+                        let res = std::fs::read_to_string(&p).map(|text| {
+                            crate::span::SourceFile::new(FileId(0), p.display().to_string(), text)
+                        });
                         (p, res)
                     })
                     .collect()
             } else {
                 let n_threads = max_io_threads.min(wave.len());
                 let chunk_size = wave.len().div_ceil(n_threads);
-                let mut results: Vec<(PathBuf, std::io::Result<String>)> =
+                let mut results: Vec<(PathBuf, std::io::Result<crate::span::SourceFile>)> =
                     Vec::with_capacity(wave.len());
                 std::thread::scope(|s| {
                     let mut chunks = wave.chunks(chunk_size);
@@ -2875,14 +2892,24 @@ pub fn compile_file(
                             s.spawn(move || {
                                 let mut out = Vec::with_capacity(ch.len());
                                 for p in ch {
-                                    out.push((p.clone(), std::fs::read_to_string(p)));
+                                    let res = std::fs::read_to_string(p).map(|text| {
+                                        crate::span::SourceFile::new(
+                                            FileId(0),
+                                            p.display().to_string(),
+                                            text,
+                                        )
+                                    });
+                                    out.push((p.clone(), res));
                                 }
                                 out
                             })
                         })
                         .collect();
                     for p in first_chunk {
-                        results.push((p.clone(), std::fs::read_to_string(p)));
+                        let res = std::fs::read_to_string(p).map(|text| {
+                            crate::span::SourceFile::new(FileId(0), p.display().to_string(), text)
+                        });
+                        results.push((p.clone(), res));
                     }
                     for h in handles {
                         results.extend(h.join().unwrap());
@@ -2894,10 +2921,10 @@ pub fn compile_file(
         let mut next_wave: Vec<PathBuf> = Vec::new();
         for (p, res) in loaded {
             match res {
-                Ok(text) => {
+                Ok(sf) => {
                     collect_imports(
                         &p,
-                        &text,
+                        &sf.text,
                         &base_dir,
                         &mut std_dirs,
                         &mut dir_cache,
@@ -2905,7 +2932,7 @@ pub fn compile_file(
                         &mut seen_imports,
                         &mut next_wave,
                     );
-                    modules.push((p, text));
+                    modules.push(sf);
                 }
                 Err(_) => {
                     diags.error(
@@ -2923,12 +2950,6 @@ pub fn compile_file(
     if diags.has_errors() {
         return Err(CompileError::new(SourceMap::new(), diags));
     }
-    if modules.len() == 1 {
-        let (path, text) = modules.into_iter().next().unwrap();
-        let mut prog = compile_source(&path.display().to_string(), &text, opts)?;
-        prog.timings.io_load = io_load;
-        return Ok(prog);
-    }
 
     let mut timings = CompileTimings {
         io_load,
@@ -2936,10 +2957,7 @@ pub fn compile_file(
     };
     // Multi-file flat compilation with exact per-file SourceMap spans.
     let t_sm = Instant::now();
-    let mut sources = SourceMap::new();
-    for (path, text) in modules {
-        sources.add_file(path.display().to_string(), text);
-    }
+    let sources = SourceMap::from_files(modules);
     timings.source_map = t_sm.elapsed();
     let num_files = sources.files().len();
     let total_bytes: usize = sources.files().iter().map(|f| f.text.len()).sum();

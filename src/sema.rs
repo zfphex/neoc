@@ -9670,12 +9670,12 @@ pub struct SemaScratch {
     call_borrows: Vec<(LocalId, FieldPath, bool, Option<(u64, u64)>)>,
     call_borrow_indices: Vec<usize>,
     saved_moves: Vec<MoveState>,
+    move_log: Vec<(u32, MoveState)>,
     accesses: Vec<(LocalId, FieldPath, u64, u64)>,
     in_bounds_of: Vec<(u32, u32)>,
     le_len_of: Vec<(u32, u32)>,
     saved_bounds_stack: Vec<(u32, u32)>,
     tmp_bounds: Vec<(u32, u32)>,
-    loop_move_buf: Vec<MoveState>,
     loop_move_marks: Vec<(usize, u32)>,
     rowid_origins: FxHashMap<LocalId, LocalId>,
 }
@@ -9693,12 +9693,12 @@ impl SemaScratch {
         self.call_borrows.clear();
         self.call_borrow_indices.clear();
         self.saved_moves.clear();
+        self.move_log.clear();
         self.accesses.clear();
         self.in_bounds_of.clear();
         self.le_len_of.clear();
         self.saved_bounds_stack.clear();
         self.tmp_bounds.clear();
-        self.loop_move_buf.clear();
         self.loop_move_marks.clear();
         self.rowid_origins.clear();
     }
@@ -9847,6 +9847,7 @@ pub fn check_body_with_scratch<I: SymInterner>(
         call_borrows: &mut scratch.call_borrows,
         call_borrow_indices: &mut scratch.call_borrow_indices,
         saved_moves: &mut scratch.saved_moves,
+        move_log: &mut scratch.move_log,
         accesses: &mut scratch.accesses,
         track_accesses: false,
         has_non_copy,
@@ -9867,7 +9868,6 @@ pub fn check_body_with_scratch<I: SymInterner>(
         saved_bounds_stack: &mut scratch.saved_bounds_stack,
         tmp_bounds: &mut scratch.tmp_bounds,
         fields_of_stack: Vec::new(),
-        loop_move_buf: &mut scratch.loop_move_buf,
         loop_move_marks: &mut scratch.loop_move_marks,
         rowid_origins: &mut scratch.rowid_origins,
         diags,
@@ -9948,6 +9948,7 @@ struct BodyChecker<'a, I: SymInterner> {
     call_borrows: &'a mut Vec<(LocalId, FieldPath, bool, Option<(u64, u64)>)>,
     call_borrow_indices: &'a mut Vec<usize>,
     saved_moves: &'a mut Vec<MoveState>,
+    move_log: &'a mut Vec<(u32, MoveState)>,
     accesses: &'a mut Vec<(LocalId, FieldPath, u64, u64)>,
     track_accesses: bool,
     has_non_copy: bool,
@@ -9973,8 +9974,7 @@ struct BodyChecker<'a, I: SymInterner> {
     /// Reusable scratch buffer for temporary condition bounds lists.
     tmp_bounds: &'a mut Vec<(u32, u32)>,
     fields_of_stack: Vec<ActiveFieldsOfCheck>,
-    /// Flat reusable stack of pre-loop move state snapshots for loop back-edge checks.
-    loop_move_buf: &'a mut Vec<MoveState>,
+    /// Undo-log marks `(move_log_mark, outer_limit)` for loop back-edge move checks.
     loop_move_marks: &'a mut Vec<(usize, u32)>,
     /// Tracks which table local a `RowId[T]` (or `Option[RowId[T]]`) originated from (`data.table.rowid`).
     rowid_origins: &'a mut FxHashMap<LocalId, LocalId>,
@@ -10475,7 +10475,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
         }
-        self.move_states[lid.0 as usize] = MoveState::Moved;
+        let prev = self.move_states[lid.0 as usize];
+        if prev != MoveState::Moved {
+            self.move_log.push((lid.0, prev));
+            self.move_states[lid.0 as usize] = MoveState::Moved;
+        }
         if self.move_spans.len() <= lid.0 as usize {
             self.move_spans.resize(lid.0 as usize + 1, Span::DUMMY);
         }
@@ -10604,63 +10608,101 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
     #[inline]
     fn push_loop_move_check(&mut self, outer_limit: u32) {
         if self.has_non_copy {
-            let start = self.loop_move_buf.len();
-            let n = (outer_limit as usize).min(self.move_states.len());
-            self.loop_move_buf.extend_from_slice(&self.move_states[..n]);
-            self.loop_move_marks.push((start, n as u32));
+            let n = outer_limit.min(self.move_states.len() as u32);
+            self.loop_move_marks.push((self.move_log.len(), n));
         }
     }
 
-    fn check_loop_backedge_moves(&mut self, start: usize, len: u32, span: Span, is_continue: bool) {
-        let n = (len as usize).min(self.move_states.len());
+    fn merge_optional_moves(&mut self, log_mark: usize, n: usize) {
+        let smark = self.saved_moves.len();
+        self.saved_moves.extend_from_slice(&self.move_states[..n]);
+        for &(idx, old) in self.move_log[log_mark..].iter().rev() {
+            if (idx as usize) < self.move_states.len() {
+                self.move_states[idx as usize] = old;
+            }
+        }
+        self.move_log.truncate(log_mark);
         for i in 0..n {
-            if self.loop_move_buf[start + i] == MoveState::Live
-                && matches!(self.move_states[i], MoveState::Moved | MoveState::MaybeMoved)
+            let pre = self.move_states[i];
+            if pre != self.saved_moves[smark + i] {
+                self.out.locals[i].needs_drop_flag = true;
+                if pre != MoveState::MaybeMoved {
+                    self.move_log.push((i as u32, pre));
+                    self.move_states[i] = MoveState::MaybeMoved;
+                }
+            }
+        }
+        self.saved_moves.truncate(smark);
+    }
+
+    fn check_loop_backedge_moves(&mut self, log_mark: usize, limit: u32, span: Span, is_continue: bool) {
+        let end = self.move_log.len();
+        if end <= log_mark {
+            return;
+        }
+        for k in log_mark..end {
+            let (idx, old_st) = self.move_log[k];
+            if idx >= limit || old_st != MoveState::Live {
+                continue;
+            }
+            let i = idx as usize;
+            if i >= self.move_states.len()
+                || !matches!(self.move_states[i], MoveState::Moved | MoveState::MaybeMoved)
             {
-                let loc = self.out.locals[i];
-                if !self.tmeta(loc.ty).is_copy {
-                    let lname = self.interner.resolve_sym(loc.name).to_string();
-                    if is_continue {
-                        self.diags.emit(
-                            Diagnostic::error(
-                                span,
-                                format!("`continue` jumps to next iteration after moving `{lname}`"),
-                            )
-                            .with_rule("mem.own.affine")
-                            .with_primary_label("value would be moved on next iteration"),
-                        );
-                    } else {
-                        let mv_sp = self
-                            .move_spans
-                            .get(i)
-                            .copied()
-                            .filter(|&s| s != Span::DUMMY)
-                            .unwrap_or(span);
-                        self.diags.emit(
-                            Diagnostic::error(
-                                mv_sp,
-                                format!("cannot move `{lname}` inside a loop without reassigning it"),
-                            )
-                            .with_rule("mem.own.affine")
-                            .with_primary_label("value moved inside loop would be used-after-move on next iteration")
-                            .with_label(loc.span, format!("`{lname}` declared outside the loop here")),
-                        );
-                    }
+                continue;
+            }
+            let mut seen = false;
+            for p in log_mark..k {
+                if self.move_log[p].0 == idx {
+                    seen = true;
+                    break;
+                }
+            }
+            if seen {
+                continue;
+            }
+            let loc = self.out.locals[i];
+            if !self.tmeta(loc.ty).is_copy {
+                let lname = self.interner.resolve_sym(loc.name).to_string();
+                if is_continue {
+                    self.diags.emit(
+                        Diagnostic::error(
+                            span,
+                            format!("`continue` jumps to next iteration after moving `{lname}`"),
+                        )
+                        .with_rule("mem.own.affine")
+                        .with_primary_label("value would be moved on next iteration"),
+                    );
+                } else {
+                    let mv_sp = self
+                        .move_spans
+                        .get(i)
+                        .copied()
+                        .filter(|&s| s != Span::DUMMY)
+                        .unwrap_or(span);
+                    self.diags.emit(
+                        Diagnostic::error(
+                            mv_sp,
+                            format!("cannot move `{lname}` inside a loop without reassigning it"),
+                        )
+                        .with_rule("mem.own.affine")
+                        .with_primary_label("value moved inside loop would be used-after-move on next iteration")
+                        .with_label(loc.span, format!("`{lname}` declared outside the loop here")),
+                    );
                 }
             }
         }
     }
 
     fn pop_loop_move_check(&mut self, span: Span) {
-        if let Some((start, len)) = self.loop_move_marks.pop() {
-            self.check_loop_backedge_moves(start, len, span, false);
-            self.loop_move_buf.truncate(start);
+        if let Some((log_mark, limit)) = self.loop_move_marks.pop() {
+            self.check_loop_backedge_moves(log_mark, limit, span, false);
         }
     }
 
     fn check_continue_moves(&mut self, span: Span) {
-        if let Some(&(start, len)) = self.loop_move_marks.last() {
-            self.check_loop_backedge_moves(start, len, span, true);
+        if let Some(&(log_mark, limit)) = self.loop_move_marks.last() {
+            self.check_loop_backedge_moves(log_mark, limit, span, true);
         }
     }
 
@@ -13526,7 +13568,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     if let ExprKind::Ident(_) = target_expr.kind {
                         if let Some(lid) = self.out.expr_locals[target.0 as usize] {
                             let prev_state = self.move_states[lid.0 as usize];
-                            self.move_states[lid.0 as usize] = MoveState::Live;
+                            if prev_state != MoveState::Live {
+                                self.move_log.push((lid.0, prev_state));
+                                self.move_states[lid.0 as usize] = MoveState::Live;
+                            }
                             if !self.tmeta(lhs_ty).is_copy
                                 && (lid.0 < self.loop_local_mark
                                     || prev_state == MoveState::MaybeMoved)
@@ -13661,7 +13706,10 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 );
                             }
                             let prev_state = self.move_states[lid.0 as usize];
-                            self.move_states[lid.0 as usize] = MoveState::Live;
+                            if prev_state != MoveState::Live {
+                                self.move_log.push((lid.0, prev_state));
+                                self.move_states[lid.0 as usize] = MoveState::Live;
+                            }
                             if !self.tmeta(info.ty).is_copy
                                 && (lid.0 < self.loop_local_mark
                                     || prev_state == MoveState::MaybeMoved)
@@ -16735,27 +16783,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         TypeId::ERROR
                     }
                 };
-                let ft = if self.has_non_copy {
-                    let mark = self.saved_moves.len();
+                let ft = {
+                    let log_mark = self.move_log.len();
                     let n = self.move_states.len();
-                    self.saved_moves.extend_from_slice(self.move_states);
                     let ft = self.check_block(*stmts, Some(ok_ty));
                     if ft != TypeId::NEVER {
                         self.consume_block_tail(*stmts);
-                        for i in 0..n {
-                            if self.saved_moves[mark + i] != self.move_states[i] {
-                                self.move_states[i] = MoveState::MaybeMoved;
-                                self.out.locals[i].needs_drop_flag = true;
+                        if self.move_log.len() > log_mark {
+                            self.merge_optional_moves(log_mark, n);
+                        }
+                    } else if self.move_log.len() > log_mark {
+                        for &(idx, old) in self.move_log[log_mark..].iter().rev() {
+                            if (idx as usize) < self.move_states.len() {
+                                self.move_states[idx as usize] = old;
                             }
                         }
-                    } else {
-                        self.move_states[..n]
-                            .copy_from_slice(&self.saved_moves[mark..mark + n]);
+                        self.move_log.truncate(log_mark);
                     }
-                    self.saved_moves.truncate(mark);
                     ft
-                } else {
-                    self.check_block(*stmts, Some(ok_ty))
                 };
                 if ft != TypeId::NEVER
                     && ft != TypeId::ERROR
@@ -17209,20 +17254,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 self.scope_depth += 1;
                 let mark = self.scopes.len();
                 self.check_cond_expr(lhs);
-                if self.has_non_copy {
-                    let smark = self.saved_moves.len();
-                    let n = self.move_states.len();
-                    self.saved_moves.extend_from_slice(self.move_states);
-                    self.check_expr(rhs, Some(TypeId::BOOL));
-                    for i in 0..n {
-                        if self.saved_moves[smark + i] != self.move_states[i] {
-                            self.move_states[i] = MoveState::MaybeMoved;
-                            self.out.locals[i].needs_drop_flag = true;
-                        }
-                    }
-                    self.saved_moves.truncate(smark);
-                } else {
-                    self.check_expr(rhs, Some(TypeId::BOOL));
+                let log_mark = self.move_log.len();
+                let n = self.move_states.len();
+                self.check_expr(rhs, Some(TypeId::BOOL));
+                if self.move_log.len() > log_mark {
+                    self.merge_optional_moves(log_mark, n);
                 }
                 self.scopes.truncate(mark);
                 self.scope_depth -= 1;
@@ -17230,20 +17266,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             BinOp::Or => {
                 self.check_expr(lhs, Some(TypeId::BOOL));
-                if self.has_non_copy {
-                    let smark = self.saved_moves.len();
-                    let n = self.move_states.len();
-                    self.saved_moves.extend_from_slice(self.move_states);
-                    self.check_expr(rhs, Some(TypeId::BOOL));
-                    for i in 0..n {
-                        if self.saved_moves[smark + i] != self.move_states[i] {
-                            self.move_states[i] = MoveState::MaybeMoved;
-                            self.out.locals[i].needs_drop_flag = true;
-                        }
-                    }
-                    self.saved_moves.truncate(smark);
-                } else {
-                    self.check_expr(rhs, Some(TypeId::BOOL));
+                let log_mark = self.move_log.len();
+                let n = self.move_states.len();
+                self.check_expr(rhs, Some(TypeId::BOOL));
+                if self.move_log.len() > log_mark {
+                    self.merge_optional_moves(log_mark, n);
                 }
                 TypeId::BOOL
             }
@@ -24614,20 +24641,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             ExprKind::Binary(BinOp::And, lhs, rhs) => {
                 self.check_cond_expr(lhs);
-                if self.has_non_copy {
-                    let smark = self.saved_moves.len();
-                    let n = self.move_states.len();
-                    self.saved_moves.extend_from_slice(self.move_states);
-                    self.check_cond_expr(rhs);
-                    for i in 0..n {
-                        if self.saved_moves[smark + i] != self.move_states[i] {
-                            self.move_states[i] = MoveState::MaybeMoved;
-                            self.out.locals[i].needs_drop_flag = true;
-                        }
-                    }
-                    self.saved_moves.truncate(smark);
-                } else {
-                    self.check_cond_expr(rhs);
+                let log_mark = self.move_log.len();
+                let n = self.move_states.len();
+                self.check_cond_expr(rhs);
+                if self.move_log.len() > log_mark {
+                    self.merge_optional_moves(log_mark, n);
                 }
                 TypeId::BOOL
             }
@@ -24669,14 +24687,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let saved_bounds = self.save_bounds();
         let tb_mark = self.collect_lt_bounds_into_tmp(cond, false);
         let tb_end = self.tmp_bounds.len();
-        let saved_move_info = if self.has_non_copy {
-            let smark = self.saved_moves.len();
-            let slen = self.move_states.len();
-            self.saved_moves.extend_from_slice(self.move_states);
-            Some((smark, slen))
-        } else {
-            None
-        };
+        let if_log_mark = self.move_log.len();
+        let slen = self.move_states.len();
         self.nonzero_mask = saved_nonzero | then_nonzero_add;
         for idx in tb_mark..tb_end {
             let (i, s) = self.tmp_bounds[idx];
@@ -24687,10 +24699,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.nonzero_mask = saved_nonzero;
         self.scopes.truncate(mark);
         self.scope_depth -= 1;
-        if let Some((smark, slen)) = saved_move_info {
-            for i in 0..slen {
-                std::mem::swap(&mut self.move_states[i], &mut self.saved_moves[smark + i]);
+        let mut saved_then: Option<usize> = None;
+        if self.move_log.len() > if_log_mark {
+            let smark = self.saved_moves.len();
+            self.saved_moves.extend_from_slice(&self.move_states[..slen]);
+            for &(idx, old) in self.move_log[if_log_mark..].iter().rev() {
+                if (idx as usize) < self.move_states.len() {
+                    self.move_states[idx as usize] = old;
+                }
             }
+            self.move_log.truncate(if_log_mark);
+            saved_then = Some(smark);
         }
         let et = if else_stmts.len > 0 {
             self.restore_bounds(saved_bounds);
@@ -24775,56 +24794,96 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         if else_stmts.len > 0 {
             let then_borrow = self.is_borrow_slice_coercion(tt, res_ty);
             let else_borrow = self.is_borrow_slice_coercion(et, res_ty);
-            if then_borrow {
-                if let Some(te) = self.block_tail_expr(then_stmts) {
-                    self.register_borrow_coercion(te, tt, res_ty, self.ast.expr(te).span);
-                }
-            } else if let Some((smark, slen)) = saved_move_info
-                && tt != TypeId::VOID
-                && tt != TypeId::NEVER
-            {
-                for i in 0..slen {
-                    std::mem::swap(&mut self.move_states[i], &mut self.saved_moves[smark + i]);
-                }
-                self.consume_block_tail(then_stmts);
-                for i in 0..slen {
-                    std::mem::swap(&mut self.move_states[i], &mut self.saved_moves[smark + i]);
-                }
-            }
             if else_borrow {
                 if let Some(ee) = self.block_tail_expr(else_stmts) {
                     self.register_borrow_coercion(ee, et, res_ty, self.ast.expr(ee).span);
                 }
-            } else if saved_move_info.is_some() && et != TypeId::VOID && et != TypeId::NEVER {
+            } else if self.has_non_copy && et != TypeId::VOID && et != TypeId::NEVER {
                 self.consume_block_tail(else_stmts);
             }
+            if then_borrow {
+                if let Some(te) = self.block_tail_expr(then_stmts) {
+                    self.register_borrow_coercion(te, tt, res_ty, self.ast.expr(te).span);
+                }
+            } else if self.has_non_copy && tt != TypeId::VOID && tt != TypeId::NEVER {
+                if saved_then.is_none() && self.move_log.len() > if_log_mark {
+                    let smark = self.saved_moves.len();
+                    self.saved_moves.extend_from_slice(&self.move_states[..slen]);
+                    for &(idx, old) in self.move_log[if_log_mark..].iter().rev() {
+                        if (idx as usize) < slen {
+                            self.saved_moves[smark + idx as usize] = old;
+                        }
+                    }
+                    saved_then = Some(smark);
+                }
+                if let Some(smark) = saved_then {
+                    for i in 0..slen {
+                        std::mem::swap(&mut self.move_states[i], &mut self.saved_moves[smark + i]);
+                    }
+                    let tail_mark = self.move_log.len();
+                    self.consume_block_tail(then_stmts);
+                    self.move_log.truncate(tail_mark);
+                    for i in 0..slen {
+                        std::mem::swap(&mut self.move_states[i], &mut self.saved_moves[smark + i]);
+                    }
+                } else {
+                    self.consume_block_tail(then_stmts);
+                    if self.move_log.len() > if_log_mark {
+                        let smark = self.saved_moves.len();
+                        self.saved_moves.extend_from_slice(&self.move_states[..slen]);
+                        for &(idx, old) in self.move_log[if_log_mark..].iter().rev() {
+                            if (idx as usize) < self.move_states.len() {
+                                self.move_states[idx as usize] = old;
+                            }
+                        }
+                        self.move_log.truncate(if_log_mark);
+                        saved_then = Some(smark);
+                    }
+                }
+            }
         }
-        if let Some((smark, slen)) = saved_move_info {
+        if saved_then.is_some() || self.move_log.len() > if_log_mark {
+            let smark = match saved_then {
+                Some(m) => m,
+                None => {
+                    let m = self.saved_moves.len();
+                    self.saved_moves.extend_from_slice(&self.move_states[..slen]);
+                    for &(idx, old) in self.move_log[if_log_mark..].iter().rev() {
+                        if (idx as usize) < slen {
+                            self.saved_moves[m + idx as usize] = old;
+                        }
+                    }
+                    m
+                }
+            };
             let then_diverges = tt == TypeId::NEVER || self.block_diverges(then_stmts);
             let else_diverges = else_stmts.len > 0
                 && (et == TypeId::NEVER || self.block_diverges(else_stmts));
             if then_diverges && !else_diverges {
-                // `then` never reaches the join point; keep `else`/fallthrough move states.
-                // Still arm drop flags if a diverging path (e.g. `break`) moved an outer local.
                 for i in 0..slen {
                     if self.saved_moves[smark + i] != self.move_states[i] {
                         self.out.locals[i].needs_drop_flag = true;
                     }
                 }
             } else if else_diverges && !then_diverges {
-                // `else` never reaches the join point; restore `then` move states.
                 for i in 0..slen {
-                    if self.saved_moves[smark + i] != self.move_states[i] {
+                    let then_st = self.saved_moves[smark + i];
+                    let else_st = self.move_states[i];
+                    if then_st != else_st {
                         self.out.locals[i].needs_drop_flag = true;
+                        self.move_log.push((i as u32, else_st));
+                        self.move_states[i] = then_st;
                     }
-                    self.move_states[i] = self.saved_moves[smark + i];
                 }
             } else {
-                // Merge move states (`mem.own.drop-flags`): moved on one path -> `MaybeMoved` + drop flag!
                 for i in 0..slen {
-                    if self.saved_moves[smark + i] != self.move_states[i] {
-                        self.move_states[i] = MoveState::MaybeMoved;
+                    let else_st = self.move_states[i];
+                    if self.saved_moves[smark + i] != else_st {
                         self.out.locals[i].needs_drop_flag = true;
+                        if else_st != MoveState::MaybeMoved {
+                            self.move_log.push((i as u32, else_st));
+                            self.move_states[i] = MoveState::MaybeMoved;
+                        }
                     }
                 }
             }
@@ -24876,25 +24935,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let mut covered_bools = [false; 2];
         let mut result_ty = expected;
 
-        let saved_match_moves = if self.has_non_copy {
-            let saved_mark = self.saved_moves.len();
-            let n = self.move_states.len();
-            self.saved_moves.extend_from_slice(self.move_states);
-            let merged_mark = self.saved_moves.len();
-            self.saved_moves.resize(merged_mark + n, MoveState::Live);
-            Some((saved_mark, merged_mark, n))
-        } else {
-            None
-        };
+        let match_log_mark = self.move_log.len();
+        let n = self.move_states.len();
+        let mut saved_match: Option<(usize, usize, usize)> = None;
         let mut has_merged = false;
 
         let sprov = self.infer_slice_provenance(scrutinee);
 
         for i in 0..alen {
             let arm = self.ast.match_arms[astart + i];
-            if let Some((saved_mark, _, n)) = saved_match_moves {
+            if let Some((_, saved_mark, _)) = saved_match {
                 self.move_states[..n]
                     .copy_from_slice(&self.saved_moves[saved_mark..saved_mark + n]);
+                self.move_log.truncate(match_log_mark);
             }
             self.scope_depth += 1;
             let mark = self.scopes.len();
@@ -24912,9 +24965,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
                 // Guard moves happen before testing subsequent arms.
-                if let Some((saved_mark, _, n)) = saved_match_moves {
+                if let Some((_, saved_mark, _)) = saved_match {
                     self.saved_moves[saved_mark..saved_mark + n]
                         .copy_from_slice(&self.move_states[..n]);
+                } else if self.move_log.len() > match_log_mark {
+                    let pre_mark = self.saved_moves.len();
+                    self.saved_moves.extend_from_slice(&self.move_states[..n]);
+                    for &(idx, old) in self.move_log[match_log_mark..].iter().rev() {
+                        if (idx as usize) < n {
+                            self.saved_moves[pre_mark + idx as usize] = old;
+                        }
+                    }
+                    let saved_mark = self.saved_moves.len();
+                    self.saved_moves.extend_from_slice(&self.move_states[..n]);
+                    let merged_mark = self.saved_moves.len();
+                    self.saved_moves.extend_from_within(pre_mark..pre_mark + n);
+                    self.move_log.truncate(match_log_mark);
+                    saved_match = Some((pre_mark, saved_mark, merged_mark));
                 }
             } else {
                 self.record_pattern_coverage(
@@ -24954,8 +25021,23 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     );
                 }
             }
+            if saved_match.is_none() && self.move_log.len() > match_log_mark {
+                let pre_mark = self.saved_moves.len();
+                self.saved_moves.extend_from_slice(&self.move_states[..n]);
+                for &(idx, old) in self.move_log[match_log_mark..].iter().rev() {
+                    if (idx as usize) < n {
+                        self.saved_moves[pre_mark + idx as usize] = old;
+                    }
+                }
+                let saved_mark = self.saved_moves.len();
+                self.saved_moves.extend_from_within(pre_mark..pre_mark + n);
+                let merged_mark = self.saved_moves.len();
+                self.saved_moves.extend_from_within(pre_mark..pre_mark + n);
+                self.move_log.truncate(match_log_mark);
+                saved_match = Some((pre_mark, saved_mark, merged_mark));
+            }
             if aty != TypeId::NEVER {
-                if let Some((_, merged_mark, n)) = saved_match_moves {
+                if let Some((_, _, merged_mark)) = saved_match {
                     if has_merged {
                         for idx in 0..n {
                             if self.saved_moves[merged_mark + idx] != self.move_states[idx] {
@@ -24968,17 +25050,33 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             .copy_from_slice(&self.move_states[..n]);
                         has_merged = true;
                     }
+                } else {
+                    has_merged = true;
                 }
             }
             self.scopes.truncate(mark);
             self.scope_depth -= 1;
         }
-        if let Some((saved_mark, merged_mark, n)) = saved_match_moves {
+        if let Some((pre_mark, _, merged_mark)) = saved_match {
+            self.move_log.truncate(match_log_mark);
             if has_merged {
-                self.move_states[..n]
-                    .copy_from_slice(&self.saved_moves[merged_mark..merged_mark + n]);
+                for idx in 0..n {
+                    let pre = self.saved_moves[pre_mark + idx];
+                    let post = self.saved_moves[merged_mark + idx];
+                    self.move_states[idx] = post;
+                    if pre != post {
+                        self.move_log.push((idx as u32, pre));
+                    }
+                }
+            } else {
+                for idx in 0..n {
+                    let pre = self.saved_moves[pre_mark + idx];
+                    if pre != self.move_states[idx] {
+                        self.move_log.push((idx as u32, pre));
+                    }
+                }
             }
-            self.saved_moves.truncate(saved_mark);
+            self.saved_moves.truncate(pre_mark);
         }
         self.borrows.truncate(borrow_mark);
 

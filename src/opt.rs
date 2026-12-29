@@ -61,6 +61,7 @@ pub struct OptScratch {
     sroa_fields: Vec<[(i32, IrType, bool); 16]>,
     sroa_nfields: Vec<u8>,
     sroa_cur_val: Vec<[ValueId; 16]>,
+    sroa_accesses: Vec<(u32, u32)>,
     dom: DomEulerScratch,
     loop_forest: LoopForest,
     /// True when `loop_forest` matches the current `IrFunc` CFG (reusable by regalloc).
@@ -99,6 +100,7 @@ impl Default for OptScratch {
             sroa_fields: Vec::new(),
             sroa_nfields: Vec::new(),
             sroa_cur_val: Vec::new(),
+            sroa_accesses: Vec::new(),
             dom: DomEulerScratch::default(),
             loop_forest: LoopForest::default(),
             loop_forest_valid: false,
@@ -867,14 +869,17 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
     scratch.sroa_nfields.clear();
     scratch.sroa_nfields.resize(nslots, 0);
 
-    for b in &func.blocks {
-        for inst in &func.insts[b.insts_range()] {
-            if let Op::SlotAddr(sid) = inst.op {
-                if inst.dst != ValueId::NONE {
-                    scratch.val_slot[inst.dst.0 as usize] = sid.0;
-                }
+    let mut any_slot_addr = false;
+    for inst in &func.insts {
+        if let Op::SlotAddr(sid) = inst.op {
+            if inst.dst != ValueId::NONE {
+                scratch.val_slot[inst.dst.0 as usize] = sid.0;
+                any_slot_addr = true;
             }
         }
+    }
+    if !any_slot_addr {
+        return;
     }
 
     let mut remaining_eligible = nslots;
@@ -915,9 +920,12 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
     };
 
     // Pass A: identify the single `write_bb` per slot, track load blocks, validate non-escaping
-    // Load/Store uses, and collect up to 16 non-overlapping scalar fields.
+    // Load/Store uses, collect up to 16 non-overlapping scalar fields, and record candidate
+    // `(bi, ii)` slot accesses so subsequent phases never re-walk unrelated IR instructions.
+    scratch.sroa_accesses.clear();
     for (bi, b) in func.blocks.iter().enumerate() {
-        for inst in &func.insts[b.insts_range()] {
+        for ii in b.insts_range() {
+            let inst = func.insts[ii];
             match inst.op {
                 Op::Load { ptr, offset } if scratch.val_slot[ptr.0 as usize] != u32::MAX => {
                     let s = scratch.val_slot[ptr.0 as usize] as usize;
@@ -942,6 +950,8 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
                         if remaining_eligible == 0 {
                             return;
                         }
+                    } else {
+                        scratch.sroa_accesses.push((bi as u32, ii as u32));
                     }
                 }
                 Op::Store { ptr, offset, val } if scratch.val_slot[ptr.0 as usize] != u32::MAX => {
@@ -981,8 +991,11 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
                         if remaining_eligible == 0 {
                             return;
                         }
+                    } else {
+                        scratch.sroa_accesses.push((bi as u32, ii as u32));
                     }
                 }
+                Op::Nop | Op::ConstInt(_) | Op::ConstFloat(_) | Op::SlotAddr(_) => {}
                 other => {
                     func.for_each_op_use(other, |u| {
                         let s = scratch.val_slot[u.0 as usize];
@@ -1036,19 +1049,18 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
         return;
     }
 
-    // Verify dominance lazily if any load occurs in a different block from `write_bb`.
+    // Verify dominance lazily over only recorded slot loads if any load occurs outside `write_bb`.
     if any_multiblock {
         compute_dom_euler(func, &mut scratch.dom);
-        for (bi, b) in func.blocks.iter().enumerate() {
-            for inst in &func.insts[b.insts_range()] {
-                if let Op::Load { ptr, .. } = inst.op {
-                    let s = scratch.val_slot[ptr.0 as usize];
-                    if s != u32::MAX && scratch.slot_eligible[s as usize] {
-                        let wb = scratch.slot_block[s as usize] as usize;
-                        if wb != bi && !scratch.dom.dominates(wb, bi) {
-                            scratch.slot_eligible[s as usize] = false;
-                            remaining_eligible -= 1;
-                        }
+        for &(bi_u32, ii_u32) in &scratch.sroa_accesses {
+            if let Op::Load { ptr, .. } = func.insts[ii_u32 as usize].op {
+                let s = scratch.val_slot[ptr.0 as usize] as usize;
+                if scratch.slot_eligible[s] {
+                    let wb = scratch.slot_block[s] as usize;
+                    let bi = bi_u32 as usize;
+                    if wb != bi && !scratch.dom.dominates(wb, bi) {
+                        scratch.slot_eligible[s] = false;
+                        remaining_eligible -= 1;
                     }
                 }
             }
@@ -1058,68 +1070,54 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
         }
     }
 
-    // Verify in-block load-after-store ordering inside each slot's `write_bb` in a SINGLE
-    // O(I) pass over blocks that own at least one eligible slot.
-    let nblocks = func.blocks.len();
-    scratch.const_kind.clear();
-    scratch.const_kind.resize(nblocks, 0);
+    // Verify in-block load-after-store ordering inside each slot's `write_bb` over only
+    // recorded slot accesses (already in exact `(bi, ii)` order).
     if scratch.sroa_cur_val.len() < nslots {
         scratch.sroa_cur_val.resize(nslots, [ValueId::NONE; 16]);
     }
     for s in 0..nslots {
         if scratch.slot_eligible[s] {
             scratch.sroa_cur_val[s] = [ValueId::NONE; 16];
-            scratch.const_kind[scratch.slot_block[s] as usize] = 1;
         }
     }
-    for bi in 0..nblocks {
-        if scratch.const_kind[bi] == 0 {
-            continue;
-        }
-        for inst in &func.insts[func.blocks[bi].insts_range()] {
-            match inst.op {
-                Op::Store { ptr, offset, val } => {
-                    let s = scratch.val_slot[ptr.0 as usize];
-                    if s != u32::MAX && scratch.slot_eligible[s as usize] {
-                        let si = s as usize;
-                        let n = scratch.sroa_nfields[si] as usize;
-                        for fi in 0..n {
-                            if scratch.sroa_fields[si][fi].0 == offset {
-                                scratch.sroa_cur_val[si][fi] = val;
-                                break;
-                            }
+    for &(bi_u32, ii_u32) in &scratch.sroa_accesses {
+        let inst = func.insts[ii_u32 as usize];
+        match inst.op {
+            Op::Store { ptr, offset, val } => {
+                let s = scratch.val_slot[ptr.0 as usize] as usize;
+                if scratch.slot_eligible[s] {
+                    let n = scratch.sroa_nfields[s] as usize;
+                    for fi in 0..n {
+                        if scratch.sroa_fields[s][fi].0 == offset {
+                            scratch.sroa_cur_val[s][fi] = val;
+                            break;
                         }
                     }
                 }
-                Op::Load { ptr, offset } => {
-                    let s = scratch.val_slot[ptr.0 as usize];
-                    if s != u32::MAX
-                        && scratch.slot_eligible[s as usize]
-                        && scratch.slot_block[s as usize] == bi as u32
-                    {
-                        let si = s as usize;
-                        let n = scratch.sroa_nfields[si] as usize;
-                        for fi in 0..n {
-                            if scratch.sroa_fields[si][fi].0 == offset {
-                                if scratch.sroa_cur_val[si][fi] == ValueId::NONE {
-                                    scratch.slot_eligible[si] = false;
-                                    remaining_eligible -= 1;
-                                }
-                                break;
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
+            Op::Load { ptr, offset } => {
+                let s = scratch.val_slot[ptr.0 as usize] as usize;
+                if scratch.slot_eligible[s] && scratch.slot_block[s] == bi_u32 {
+                    let n = scratch.sroa_nfields[s] as usize;
+                    for fi in 0..n {
+                        if scratch.sroa_fields[s][fi].0 == offset {
+                            if scratch.sroa_cur_val[s][fi] == ValueId::NONE {
+                                scratch.slot_eligible[s] = false;
+                                remaining_eligible -= 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
     if remaining_eligible == 0 {
         return;
     }
 
-    // Pass C: substitute loads (in-block via running value; dominated blocks via final `write_bb` value)
-    // and NOP out promoted stores/loads in a SINGLE O(I) pass over write blocks.
+    // Pass C: substitute in-block loads and NOP out promoted stores/loads over only recorded accesses.
     scratch.replacements.clear();
     scratch.replacements.resize(nvals, ValueId::NONE);
     let mut any_changed = false;
@@ -1129,86 +1127,70 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
             scratch.sroa_cur_val[s] = [ValueId::NONE; 16];
         }
     }
-    for bi in 0..nblocks {
-        if scratch.const_kind[bi] == 0 {
-            continue;
-        }
-        let range = func.blocks[bi].insts_range();
-        for ii in range {
-            let inst = func.insts[ii];
-            match inst.op {
-                Op::Store { ptr, offset, val } => {
-                    let s = scratch.val_slot[ptr.0 as usize];
-                    if s != u32::MAX && scratch.slot_eligible[s as usize] {
-                        let si = s as usize;
-                        let mut rval = val;
-                        while scratch.replacements[rval.0 as usize] != ValueId::NONE {
-                            rval = scratch.replacements[rval.0 as usize];
-                        }
-                        let n = scratch.sroa_nfields[si] as usize;
-                        for fi in 0..n {
-                            if scratch.sroa_fields[si][fi].0 == offset {
-                                scratch.sroa_cur_val[si][fi] = rval;
-                                func.insts[ii].op = Op::Nop;
-                                any_changed = true;
-                                break;
-                            }
+    for &(bi_u32, ii_u32) in &scratch.sroa_accesses {
+        let ii = ii_u32 as usize;
+        let inst = func.insts[ii];
+        match inst.op {
+            Op::Store { ptr, offset, val } => {
+                let s = scratch.val_slot[ptr.0 as usize] as usize;
+                if scratch.slot_eligible[s] {
+                    let mut rval = val;
+                    while scratch.replacements[rval.0 as usize] != ValueId::NONE {
+                        rval = scratch.replacements[rval.0 as usize];
+                    }
+                    let n = scratch.sroa_nfields[s] as usize;
+                    for fi in 0..n {
+                        if scratch.sroa_fields[s][fi].0 == offset {
+                            scratch.sroa_cur_val[s][fi] = rval;
+                            func.insts[ii].op = Op::Nop;
+                            any_changed = true;
+                            break;
                         }
                     }
                 }
-                Op::Load { ptr, offset } => {
-                    let s = scratch.val_slot[ptr.0 as usize];
-                    if s != u32::MAX
-                        && scratch.slot_eligible[s as usize]
-                        && scratch.slot_block[s as usize] == bi as u32
-                    {
-                        let si = s as usize;
-                        let n = scratch.sroa_nfields[si] as usize;
-                        for fi in 0..n {
-                            if scratch.sroa_fields[si][fi].0 == offset
-                                && scratch.sroa_cur_val[si][fi] != ValueId::NONE
-                            {
-                                scratch.replacements[inst.dst.0 as usize] =
-                                    scratch.sroa_cur_val[si][fi];
-                                func.insts[ii].op = Op::Nop;
-                                any_changed = true;
-                                break;
-                            }
-                        }
-                    }
-                }
-                _ => {}
             }
+            Op::Load { ptr, offset } => {
+                let s = scratch.val_slot[ptr.0 as usize] as usize;
+                if scratch.slot_eligible[s] && scratch.slot_block[s] == bi_u32 {
+                    let n = scratch.sroa_nfields[s] as usize;
+                    for fi in 0..n {
+                        if scratch.sroa_fields[s][fi].0 == offset
+                            && scratch.sroa_cur_val[s][fi] != ValueId::NONE
+                        {
+                            scratch.replacements[inst.dst.0 as usize] =
+                                scratch.sroa_cur_val[s][fi];
+                            func.insts[ii].op = Op::Nop;
+                            any_changed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
     }
 
-    // Substitute dominated multi-block loads.
+    // Substitute dominated multi-block loads over only recorded accesses.
     if any_multiblock {
-        for bi in 0..func.blocks.len() {
-            let range = func.blocks[bi].insts_range();
-            for ii in range {
-                let inst = func.insts[ii];
-                if let Op::Load { ptr, offset } = inst.op {
-                    let s = scratch.val_slot[ptr.0 as usize];
-                    if s != u32::MAX
-                        && scratch.slot_eligible[s as usize]
-                        && scratch.slot_block[s as usize] as usize != bi
-                    {
-                        let si = s as usize;
-                        let n = scratch.sroa_nfields[si] as usize;
-                        for fi in 0..n {
-                            if scratch.sroa_fields[si][fi].0 == offset
-                                && scratch.sroa_cur_val[si][fi] != ValueId::NONE
-                            {
-                                let mut rval = scratch.sroa_cur_val[si][fi];
-                                while scratch.replacements[rval.0 as usize] != ValueId::NONE {
-                                    rval = scratch.replacements[rval.0 as usize];
-                                }
-                                scratch.replacements[inst.dst.0 as usize] = rval;
-                                func.insts[ii].op = Op::Nop;
-                                any_changed = true;
-                                break;
+        for &(bi_u32, ii_u32) in &scratch.sroa_accesses {
+            let ii = ii_u32 as usize;
+            let inst = func.insts[ii];
+            if let Op::Load { ptr, offset } = inst.op {
+                let s = scratch.val_slot[ptr.0 as usize] as usize;
+                if scratch.slot_eligible[s] && scratch.slot_block[s] != bi_u32 {
+                    let n = scratch.sroa_nfields[s] as usize;
+                    for fi in 0..n {
+                        if scratch.sroa_fields[s][fi].0 == offset
+                            && scratch.sroa_cur_val[s][fi] != ValueId::NONE
+                        {
+                            let mut rval = scratch.sroa_cur_val[s][fi];
+                            while scratch.replacements[rval.0 as usize] != ValueId::NONE {
+                                rval = scratch.replacements[rval.0 as usize];
                             }
+                            scratch.replacements[inst.dst.0 as usize] = rval;
+                            func.insts[ii].op = Op::Nop;
+                            any_changed = true;
+                            break;
                         }
                     }
                 }
@@ -1227,18 +1209,17 @@ fn pass_sroa(func: &mut IrFunc, scratch: &mut OptScratch) {
                 scratch.replacements[v] = cur;
             }
         }
-        for bi in 0..func.blocks.len() {
-            let range = func.blocks[bi].insts_range();
-            for ii in range {
-                let new_op =
-                    rewrite_op_uses(func.insts[ii].op, &scratch.replacements, &mut func.args);
-                func.insts[ii].op = new_op;
+        for inst in &mut func.insts {
+            if matches!(
+                inst.op,
+                Op::Nop | Op::ConstInt(_) | Op::ConstFloat(_) | Op::SlotAddr(_)
+            ) {
+                continue;
             }
-            rewrite_term_uses(
-                &mut func.blocks[bi].term,
-                &scratch.replacements,
-                &mut func.args,
-            );
+            inst.op = rewrite_op_uses(inst.op, &scratch.replacements, &mut func.args);
+        }
+        for blk in &mut func.blocks {
+            rewrite_term_uses(&mut blk.term, &scratch.replacements, &mut func.args);
         }
     }
 }

@@ -163,6 +163,13 @@ impl SourceMap {
         id
     }
 
+    pub fn from_files(mut files: Vec<SourceFile>) -> Self {
+        for (i, f) in files.iter_mut().enumerate() {
+            f.id = FileId(i as u32);
+        }
+        Self { files }
+    }
+
     #[inline]
     pub fn get(&self, id: FileId) -> &SourceFile {
         &self.files[id.0 as usize]

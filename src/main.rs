@@ -93,6 +93,8 @@ fn main() {
     let mut cli_target = false;
     if cmd == "build" {
         opts.aot = true;
+    } else if cmd == "check" {
+        opts.preload_jit_libs = false;
     } else if cmd == "test" {
         opts.test_mode = true;
     } else if cmd == "bench" {
