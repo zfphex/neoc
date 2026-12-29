@@ -16,7 +16,7 @@ use neoc::inspect::{
 };
 use neoc::link::{
     PE_SUBSYSTEM_CONSOLE, PE_SUBSYSTEM_WINDOWS, emit_macho_64, emit_macho_object, emit_pe_64,
-    emit_stub_bundle,
+    emit_stub_bundle, emit_uefi_pe,
     jit::{CtrlcGuard, JitMemory, SamplerGuard, SamplerMode, ctrlc_requested},
     link_macho_static, patch_pe_subsystem, StubSym,
 };
@@ -323,11 +323,19 @@ fn main() {
                 "macos" | "darwin" => neoc::config::TargetOs::MacOs,
                 "windows" | "win" => neoc::config::TargetOs::Windows,
                 "linux" => neoc::config::TargetOs::Linux,
+                "uefi" => {
+                    opts.freestanding = true;
+                    neoc::config::TargetOs::Uefi
+                }
                 other => {
-                    eprintln!("error: unknown --os value `{other}` (expected `macos`, `windows`, or `linux`)");
+                    eprintln!("error: unknown --os value `{other}` (expected `macos`, `windows`, `linux`, or `uefi`)");
                     process::exit(1);
                 }
             };
+        } else if a == "--freestanding" {
+            opts.freestanding = true;
+        } else if a == "--no-simd" {
+            opts.no_simd = true;
         } else if a == "--verify-abi" {
             verify_abi = true;
         } else if let Some(inc) = a.strip_prefix("--abi-include=") {
@@ -1379,20 +1387,23 @@ fn main() {
                 Elf,
                 Obj,
                 Pe,
+                Uefi,
             }
             let fmt = match format_override.as_deref() {
                 Some("macho") => BuildFmt::MachO,
                 Some("elf") => BuildFmt::Elf,
                 Some("obj") => BuildFmt::Obj,
                 Some("pe") => BuildFmt::Pe,
+                Some("uefi") => BuildFmt::Uefi,
                 Some(other) => {
-                    eprintln!("error: unknown format `{other}` (expected `macho`, `elf`, `obj`, or `pe`)");
+                    eprintln!("error: unknown format `{other}` (expected `macho`, `elf`, `obj`, `pe`, or `uefi`)");
                     process::exit(1);
                 }
                 None => match opts.target_os {
                     neoc::config::TargetOs::MacOs => BuildFmt::MachO,
                     neoc::config::TargetOs::Linux => BuildFmt::Elf,
                     neoc::config::TargetOs::Windows => BuildFmt::Pe,
+                    neoc::config::TargetOs::Uefi => BuildFmt::Uefi,
                 },
             };
             let mut out_file = out_path.unwrap_or_else(|| {
@@ -1404,10 +1415,14 @@ fn main() {
                     BuildFmt::MachO | BuildFmt::Elf => stem.to_string(),
                     BuildFmt::Obj => format!("{stem}.o"),
                     BuildFmt::Pe => format!("{stem}.exe"),
+                    BuildFmt::Uefi => format!("{stem}.efi"),
                 }
             });
             if matches!(fmt, BuildFmt::Pe) && Path::new(&out_file).extension().is_none() {
                 out_file.push_str(".exe");
+            }
+            if matches!(fmt, BuildFmt::Uefi) && Path::new(&out_file).extension().is_none() {
+                out_file.push_str(".efi");
             }
             if let Some(parent) = Path::new(&out_file).parent() {
                 if !parent.as_os_str().is_empty() {
@@ -1419,6 +1434,14 @@ fn main() {
             }
             let t_emit = Instant::now();
             let (total_bytes, mode_tag): (u64, &str) = match fmt {
+                BuildFmt::Uefi => {
+                    let bin = emit_uefi_pe(&prog.linked);
+                    fs::write(&out_file, &bin).unwrap_or_else(|e| {
+                        eprintln!("error writing `{out_file}`: {e}");
+                        process::exit(1);
+                    });
+                    (bin.len() as u64, "uefi")
+                }
                 BuildFmt::Elf => {
                     let bin = neoc::link::emit_elf_64(&prog.linked);
                     fs::write(&out_file, &bin).unwrap_or_else(|e| {

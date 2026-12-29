@@ -44,6 +44,8 @@ pub struct TargetDesc {
     pub arch: TargetArch,
     pub target_os: crate::config::TargetOs,
     pub frame_pointers: bool,
+    pub freestanding: bool,
+    pub no_simd: bool,
     pub gp_caller: &'static [u8],
     pub gp_callee: &'static [u8],
     pub gp_caller_mask: u64,
@@ -83,11 +85,19 @@ impl TargetDesc {
         Self::for_arch_os_fp(arch, target_os, false)
     }
 
+    pub fn for_opts(opts: crate::config::CompileOptions) -> Self {
+        let mut d = Self::for_arch_os_fp(opts.target, opts.target_os, opts.frame_pointers);
+        d.freestanding = opts.is_freestanding();
+        d.no_simd = opts.no_simd;
+        d
+    }
+
     pub fn for_arch_os_fp(
         arch: TargetArch,
         target_os: crate::config::TargetOs,
         frame_pointers: bool,
     ) -> Self {
+        let freestanding = target_os == crate::config::TargetOs::Uefi;
         match arch {
             TargetArch::AArch64 => {
                 const GP_CALLER: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
@@ -100,6 +110,8 @@ impl TargetDesc {
                     arch,
                     target_os,
                     frame_pointers,
+                    freestanding,
+                    no_simd: false,
                     gp_caller: GP_CALLER,
                     gp_callee: GP_CALLEE,
                     gp_caller_mask: regs_mask(GP_CALLER),
@@ -137,7 +149,10 @@ impl TargetDesc {
                 const SYSV_GP_ARGS: &[u8] = &[7, 6, 2, 1, 8, 9];
                 const SYSV_FP_ARGS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
 
-                let is_win = target_os == crate::config::TargetOs::Windows;
+                let is_win = matches!(
+                    target_os,
+                    crate::config::TargetOs::Windows | crate::config::TargetOs::Uefi
+                );
                 let gp_caller = if is_win { WIN_GP_CALLER } else { SYSV_GP_CALLER };
                 let gp_callee = match (is_win, frame_pointers) {
                     (true, false) => WIN_GP_CALLEE,
@@ -155,6 +170,8 @@ impl TargetDesc {
                     arch,
                     target_os,
                     frame_pointers,
+                    freestanding,
+                    no_simd: false,
                     gp_caller,
                     gp_callee,
                     gp_caller_mask: regs_mask(gp_caller),
@@ -180,7 +197,11 @@ impl TargetDesc {
 
     #[inline]
     pub fn is_win64(&self) -> bool {
-        self.arch == TargetArch::X86_64 && self.target_os == crate::config::TargetOs::Windows
+        self.arch == TargetArch::X86_64
+            && matches!(
+                self.target_os,
+                crate::config::TargetOs::Windows | crate::config::TargetOs::Uefi
+            )
     }
 
     #[inline]
@@ -2130,10 +2151,33 @@ pub fn plan_frame_into(
     let spill_base = off;
     off += (alloc.num_spills as u32) * spill_stride;
 
+    let is_interrupt = matches!(
+        func.call_conv,
+        CallConv::Interrupt | CallConv::InterruptErrorCode
+    );
     out.saved_gp.clear();
-    out.saved_gp.extend_from_slice(&alloc.used_callee_gp);
+    if is_interrupt {
+        match target.arch {
+            TargetArch::X86_64 => {
+                // Save all 15 GPRs (excluding RSP = 4) for hardware ISR safety.
+                out.saved_gp.extend_from_slice(&[
+                    PReg(0), PReg(1), PReg(2), PReg(3), PReg(5), PReg(6), PReg(7),
+                    PReg(8), PReg(9), PReg(10), PReg(11), PReg(12), PReg(13), PReg(14), PReg(15),
+                ]);
+            }
+            TargetArch::AArch64 => {
+                for r in 0u8..=28 {
+                    out.saved_gp.push(PReg(r));
+                }
+            }
+        }
+    } else {
+        out.saved_gp.extend_from_slice(&alloc.used_callee_gp);
+    }
     out.saved_fp.clear();
-    out.saved_fp.extend_from_slice(&alloc.used_callee_fp);
+    if !is_interrupt {
+        out.saved_fp.extend_from_slice(&alloc.used_callee_fp);
+    }
     out.remats.clear();
     if !alloc.remats.is_empty() {
         out.remats.extend_from_slice(&alloc.remats);
@@ -2176,12 +2220,15 @@ pub fn plan_frame_into(
     let stack_size = (off + 15) & !15;
 
     let force_fp = target.frame_pointers;
-    let is_pure_leaf =
-        !alloc.has_calls && out.saved_gp.is_empty() && out.saved_fp.is_empty() && stack_size == 0;
+    let is_pure_leaf = !is_interrupt
+        && !alloc.has_calls
+        && out.saved_gp.is_empty()
+        && out.saved_fp.is_empty()
+        && stack_size == 0;
 
-    let omit_frame = !force_fp && cfg.leaf_pruning && is_pure_leaf;
+    let omit_frame = !is_interrupt && !force_fp && cfg.leaf_pruning && is_pure_leaf;
 
-    let shrink_wrap = if !force_fp && cfg.shrink_wrap && !omit_frame {
+    let shrink_wrap = if !is_interrupt && !force_fp && cfg.shrink_wrap && !omit_frame {
         detect_shrink_wrap(func, target, alloc)
     } else {
         None

@@ -326,6 +326,8 @@ define_runtime_fns! {
     TimerOverhead       => rt_timer_overhead,
     ProfileEnter        => rt_profile_enter,
     ProfileExit         => rt_profile_exit,
+    ProfileThreadEnter  => rt_profile_thread_enter,
+    ProfileThreadExit   => rt_profile_thread_exit,
     FastExit            => rt_fast_exit,
 
     // I/O & Debug

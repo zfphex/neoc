@@ -87,6 +87,12 @@ StructField :
   - *C-compatible layout (`@repr(c)`):* A struct annotated with `@repr(c)` is laid out in
     exact declaration order with standard C natural alignment and tail padding, matching
     C and Rust `#[repr(C)]` types across FFI boundaries.
+  - *Packed layout (`@repr(packed)`):* A struct annotated with `@repr(packed)` is laid out
+    in exact declaration order with 1-byte field alignment and zero internal or tail
+    padding (for hardware descriptors such as `GDTR`/`IDTR`, ACPI tables, and wire headers).
+  - *Explicit alignment (`@align(N)`):* A struct annotated with `@align(N)` (power-of-two
+    byte alignment `N <= 1048576`) raises the struct's alignment to at least `N` and rounds
+    its total size up to a multiple of `N` (e.g., `@align(4096)` for hardware page tables).
 ]
 
 #rule("types.struct.construct")[

@@ -171,12 +171,16 @@ TestAttr :
     `file_size(f: File) -> Result[u64, FileError]`, `file_read(mut f: File, mut buf: mut [u8]) -> Result[u64, FileError]`,
     `file_write(mut f: File, data: [u8]) -> Result[u64, FileError]`, and idempotent
     `file_close(mut f: File)`.
-  - *One-shot helpers & environment:* `read_bytes(path: str) -> Result[Vec[u8], FileError]`
+  - *One-shot helpers, environment & process exit:* `read_bytes(path: str) -> Result[Vec[u8], FileError]`
     (single-allocation read via `Vec.resize`), `read_string(path: str) -> Result[String, FileError]`
     (zero-copy UTF-8 validation via `String.from_utf8`), `write_bytes(path: str, data: [u8]) -> Result[u64, FileError]`,
     `write_string(path: str, text: str) -> Result[u64, FileError]`, `file_exists(path: str) -> bool`,
-    and `env_var(name: str) -> Option[String]`, plus CLI argument accessors
-    `arg_count() -> i64` and `arg(idx: i64) -> Option[String]`.
+    `env_var(name: str) -> Option[String]`, CLI argument accessors
+    `arg_count() -> i64` and `arg(idx: i64) -> Option[String]`, and
+    `fast_exit(code: i32)` (terminates the process immediately with exit status `code` via
+    `TerminateProcess` on Windows or `_exit` on Unix without running C/C++ teardown
+    handlers; under `neoc flamegraph`, flushes the active profiler session and writes its
+    output before terminating).
 ]
 
 === Standard String Helpers (`std/str.neo`)

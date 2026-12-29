@@ -303,6 +303,8 @@ pub struct StructOpBinding {
 pub struct StructMeta {
     pub fields: Vec<StructFieldMeta>,
     pub repr_c: bool,
+    pub repr_packed: bool,
+    pub explicit_align: u32,
     pub is_simd: bool,
     pub is_swizzle: bool,
     pub simd_lane: Option<TypeId>,
@@ -418,8 +420,10 @@ pub struct CodegenContracts {
     pub assert_no_calls: bool,
     pub assert_no_spills: bool,
     pub assert_no_checks: bool,
+    pub assert_no_traps: bool,
     pub assert_no_tail: bool,
     pub max_bytes: Option<u32>,
+    pub max_stack_bytes: Option<u32>,
     pub max_live_gp: Option<u32>,
     pub max_live_vec: Option<u32>,
     pub is_cold: bool,
@@ -431,6 +435,7 @@ impl CodegenContracts {
         self.assert_no_calls
             || self.assert_no_spills
             || self.assert_no_checks
+            || self.assert_no_traps
             || self.assert_no_tail
             || self.max_bytes.is_some()
             || self.max_live_gp.is_some()
@@ -470,6 +475,8 @@ pub struct FnSig {
     pub origin_params: Vec<u32>,
     pub is_extern: bool,
     pub is_c_abi: bool,
+    pub is_interrupt: bool,
+    pub interrupt_error_code: bool,
     pub is_com_fn: bool,
     pub is_inline_always: bool,
     pub is_wrapping: bool,
@@ -518,6 +525,8 @@ impl FnSig {
             origin_params: Vec::new(),
             is_extern: false,
             is_c_abi: false,
+            is_interrupt: false,
+            interrupt_error_code: false,
             is_com_fn: false,
             is_inline_always: false,
             is_wrapping: false,
@@ -1183,10 +1192,12 @@ impl ProgramIndex {
         let sym_os_macos = interner.intern("OS_MACOS");
         let sym_os_windows = interner.intern("OS_WINDOWS");
         let sym_os_linux = interner.intern("OS_LINUX");
+        let sym_os_uefi = interner.intern("OS_UEFI");
         let sym_target_os = interner.intern("TARGET_OS");
         consts.insert(sym_os_macos, (TypeId::U8, ConstVal::Int(crate::config::OS_MACOS as i64)));
         consts.insert(sym_os_windows, (TypeId::U8, ConstVal::Int(crate::config::OS_WINDOWS as i64)));
         consts.insert(sym_os_linux, (TypeId::U8, ConstVal::Int(crate::config::OS_LINUX as i64)));
+        consts.insert(sym_os_uefi, (TypeId::U8, ConstVal::Int(crate::config::OS_UEFI as i64)));
         consts.insert(sym_target_os, (TypeId::U8, ConstVal::Int(target_os.mask() as i64)));
 
         let type_pkgs = vec![PackageId::GLOBAL; types.len()];
@@ -2203,7 +2214,26 @@ impl ProgramIndex {
                     let os_mask = parse_os_mask(&s.attrs, &self.interner, diags);
                     let tid = TypeId(self.types.len() as u32);
                     let pkg = self.file_pkg(s.span.file);
-                    let repr_c = has_attr_arg(&s.attrs, &self.interner, "repr", Some("c"));
+                    let repr_packed = has_attr_arg(&s.attrs, &self.interner, "repr", Some("packed"));
+                    let repr_c = repr_packed || has_attr_arg(&s.attrs, &self.interner, "repr", Some("c"));
+                    let mut explicit_align = 0u32;
+                    for a in &s.attrs {
+                        if self.interner.resolve(a.name) == "align" {
+                            if let Some(AttrArg::Int(v)) = a.args.first()
+                                && *v > 0
+                                && (*v as u64).is_power_of_two()
+                                && *v <= (1i64 << 20)
+                            {
+                                explicit_align = *v as u32;
+                            } else {
+                                diags.error(
+                                    a.span,
+                                    "types.struct.align",
+                                    "`@align(N)` requires a positive power-of-two integer (<= 1048576)",
+                                );
+                            }
+                        }
+                    }
                     let is_simd = has_attr_arg(&s.attrs, &self.interner, "simd", None);
                     let is_swizzle = has_attr_arg(&s.attrs, &self.interner, "swizzle", None);
                     let has_drop = find_attr_ident(&s.attrs, &self.interner, "drop").is_some();
@@ -2211,11 +2241,13 @@ impl ProgramIndex {
                     self.types.push(TypeMeta {
                         name: s.name,
                         size: 0,
-                        align: 1,
+                        align: explicit_align.max(1),
                         is_copy: !has_drop,
                         kind: TypeKind::Struct(StructMeta {
                             fields: Vec::new(),
                             repr_c,
+                            repr_packed,
+                            explicit_align,
                             is_simd,
                             is_swizzle,
                             simd_lane: None,
@@ -2828,18 +2860,46 @@ impl ProgramIndex {
                             );
                         }
                     }
-                    let is_c_abi = has_attr_arg(&hdr.attrs, &self.interner, "extern", None);
+                    let is_entry_attr = has_attr_arg(&hdr.attrs, &self.interner, "entry", None);
+                    let is_interrupt = has_attr_arg(&hdr.attrs, &self.interner, "interrupt", None);
+                    let interrupt_error_code =
+                        has_attr_arg(&hdr.attrs, &self.interner, "interrupt", Some("error_code"));
+                    let is_c_abi = is_entry_attr
+                        || is_interrupt
+                        || has_attr_arg(&hdr.attrs, &self.interner, "extern", None);
                     let os_mask = parse_os_mask(&hdr.attrs, &self.interner, diags);
-                    let (forbids, needs, grants) = parse_cap_masks(&hdr.attrs, &self.interner, diags);
+                    let (mut forbids, needs, mut grants) = parse_cap_masks(&hdr.attrs, &self.interner, diags);
+                    if is_interrupt {
+                        forbids |= crate::config::CAP_NO_ALLOC
+                            | crate::config::CAP_NO_BLOCKING
+                            | crate::config::CAP_NO_FLOAT
+                            | crate::config::CAP_NO_SIMD;
+                        grants |= crate::config::CAP_INTERRUPTS_DISABLED;
+                        if ret_ty != TypeId::VOID && ret_ty != TypeId::ERROR {
+                            diags.error(
+                                hdr.header_span,
+                                "items.fn.interrupt",
+                                "`@interrupt` handler must return `void`",
+                            );
+                        }
+                        let max_p = if interrupt_error_code { 2 } else { 1 };
+                        if params.len() > max_p {
+                            diags.error(
+                                hdr.header_span,
+                                "items.fn.interrupt",
+                                format!("`@interrupt` handler accepts at most {max_p} parameter(s)"),
+                            );
+                        }
+                    }
                     let cname = find_attr_str(&hdr.attrs, &self.interner, "cname");
                     let abi_verify = parse_abi_verify_attr(&hdr.attrs, &self.interner);
                     for attr in &hdr.attrs {
                         let aname = self.interner.resolve(attr.name);
                         match aname {
                             "inline" | "cold" | "requires" | "ensures" | "profile" | "test"
-                            | "bench" | "gpu" | "allow" | "offthread" | "extern" | "with"
-                            | "wrapping" | "os" | "grants" | "com_fn" | "cname" | "abi_verify"
-                            | "sel" | "link" => {}
+                            | "bench" | "gpu" | "allow" | "offthread" | "extern" | "entry"
+                            | "interrupt" | "with" | "wrapping" | "os" | "grants" | "com_fn"
+                            | "cname" | "abi_verify" | "sel" | "link" => {}
                             _ => {
                                 diags.error(
                                     attr.span,
@@ -2934,6 +2994,8 @@ impl ProgramIndex {
                     sig.ret_ty = ret_ty;
                     sig.origin_params = origin_params;
                     sig.is_c_abi = is_c_abi;
+                    sig.is_interrupt = is_interrupt;
+                    sig.interrupt_error_code = interrupt_error_code;
                     sig.is_inline_always = is_inline_always;
                     sig.is_wrapping = is_wrapping;
                     sig.is_offthread = is_offthread;
@@ -3004,13 +3066,31 @@ impl ProgramIndex {
                     } else {
                         let pkg = self.file_pkg(hdr.header_span.file);
                         self.insert_fn_name(pkg, hdr.name, fid, os_mask, host_os, hdr.header_span, diags);
-                        let is_entry = if self.multi_package {
+                        let is_main = if self.multi_package {
                             main_sym == Some(hdr.name) && pkg == PackageId(0)
                         } else {
                             main_sym == Some(hdr.name)
                         };
-                        if is_entry {
-                            self.entry_fn = Some(fid);
+                        if is_entry_attr {
+                            if self.entry_fn.is_some() {
+                                diags.error(
+                                    hdr.header_span,
+                                    "items.fn.entry",
+                                    "duplicate program entry point (`@entry` or `fn main` already defined)",
+                                );
+                            } else {
+                                self.entry_fn = Some(fid);
+                            }
+                        } else if is_main {
+                            if self.entry_fn.is_some() {
+                                diags.error(
+                                    hdr.header_span,
+                                    "items.fn.entry",
+                                    "cannot define both `@entry` and `fn main`",
+                                );
+                            } else {
+                                self.entry_fn = Some(fid);
+                            }
                             let sig = &self.fns[fid.0 as usize];
                             if !sig.params.is_empty() {
                                 diags.error(
@@ -3981,7 +4061,7 @@ impl ProgramIndex {
             .map(|b| self.resolve_type_in_file(vt.span.file, b).unwrap_or(TypeId::ERROR));
         let mut mode = VtableMode::Com;
         let mut iid_order = match self.target_os {
-            crate::config::TargetOs::Windows => IidOrder::Ms,
+            crate::config::TargetOs::Windows | crate::config::TargetOs::Uefi => IidOrder::Ms,
             crate::config::TargetOs::MacOs | crate::config::TargetOs::Linux => IidOrder::Be,
         };
         let mut no_interface = -1i32;
@@ -4828,6 +4908,8 @@ impl ProgramIndex {
                     }
                     TypeKind::Struct(sm) if !sm.is_simd => {
                         let repr_c = sm.repr_c;
+                        let repr_packed = sm.repr_packed;
+                        let explicit_align = sm.explicit_align;
                         let needs_sort = !repr_c
                             && sm.fields.windows(2).any(|w| {
                                 let aa = self.types[w[0].ty.0 as usize].align;
@@ -4841,14 +4923,16 @@ impl ProgramIndex {
                             let mut offsets_changed = false;
                             for f in &sm.fields {
                                 let fm = &self.types[f.ty.0 as usize];
-                                max_align = max_align.max(fm.align);
-                                offset = align_up(offset, fm.align);
+                                let fa = if repr_packed { 1 } else { fm.align };
+                                max_align = max_align.max(fa);
+                                offset = align_up(offset, fa);
                                 if f.offset != offset {
                                     offsets_changed = true;
                                 }
                                 offset += fm.size;
                                 is_copy &= fm.is_copy;
                             }
+                            max_align = max_align.max(explicit_align);
                             let total_size = align_up(offset, max_align);
                             if !offsets_changed
                                 && self.types[ti].size == total_size
@@ -4871,12 +4955,14 @@ impl ProgramIndex {
                         let mut is_copy = self.types[ti].is_copy;
                         for f in &mut fields {
                             let fm = &self.types[f.ty.0 as usize];
-                            max_align = max_align.max(fm.align);
-                            offset = align_up(offset, fm.align);
+                            let fa = if repr_packed { 1 } else { fm.align };
+                            max_align = max_align.max(fa);
+                            offset = align_up(offset, fa);
                             f.offset = offset;
                             offset += fm.size;
                             is_copy &= fm.is_copy;
                         }
+                        max_align = max_align.max(explicit_align);
                         let total_size = align_up(offset, max_align);
                         let meta = &mut self.types[ti];
                         meta.size = total_size;
@@ -5973,11 +6059,13 @@ impl ProgramIndex {
         span: Span,
         diags: &mut DiagBag,
     ) {
-        let (repr_c, is_simd, is_swizzle, already_non_copy) = {
+        let (repr_c, repr_packed, explicit_align, is_simd, is_swizzle, already_non_copy) = {
             let m = &self.types[tid.0 as usize];
             match &m.kind {
                 TypeKind::Struct(sm) => (
                     sm.repr_c,
+                    sm.repr_packed,
+                    sm.explicit_align,
                     sm.is_simd,
                     sm.is_swizzle,
                     !m.is_copy,
@@ -6000,7 +6088,7 @@ impl ProgramIndex {
         for f in &mut fields {
             if f.flex_len_field.is_some() {
                 if let TypeKind::Slice { elem, .. } = self.types[f.ty.0 as usize].kind {
-                    let ea = self.types[elem.0 as usize].align.max(1);
+                    let ea = if repr_packed { 1 } else { self.types[elem.0 as usize].align.max(1) };
                     max_align = max_align.max(ea);
                     offset = align_up(offset, ea);
                     f.offset = offset;
@@ -6009,12 +6097,14 @@ impl ProgramIndex {
                 continue;
             }
             let fm = &self.types[f.ty.0 as usize];
-            max_align = max_align.max(fm.align);
-            offset = align_up(offset, fm.align);
+            let fa = if repr_packed { 1 } else { fm.align };
+            max_align = max_align.max(fa);
+            offset = align_up(offset, fa);
             f.offset = offset;
             offset += fm.size;
             is_copy &= fm.is_copy;
         }
+        max_align = max_align.max(explicit_align);
         let mut total_size = align_up(offset, max_align);
 
         let mut simd_lane = None;
@@ -7931,6 +8021,15 @@ fn format_cap_mask(mask: u64) -> String {
     if (mask & crate::config::CAP_NO_IO) != 0 {
         parts.push("no_io");
     }
+    if (mask & crate::config::CAP_NO_BLOCKING) != 0 {
+        parts.push("no_blocking");
+    }
+    if (mask & crate::config::CAP_NO_FLOAT) != 0 {
+        parts.push("no_float");
+    }
+    if (mask & crate::config::CAP_NO_SIMD) != 0 {
+        parts.push("no_simd");
+    }
     if (mask & crate::config::CAP_MAIN_THREAD) != 0 {
         parts.push("main_thread");
     }
@@ -7942,6 +8041,9 @@ fn format_cap_mask(mask: u64) -> String {
     }
     if (mask & crate::config::CAP_OFFTHREAD) != 0 {
         parts.push("offthread");
+    }
+    if (mask & crate::config::CAP_INTERRUPTS_DISABLED) != 0 {
+        parts.push("interrupts_disabled");
     }
     if parts.is_empty() {
         "unknown".to_string()
@@ -7962,11 +8064,12 @@ fn parse_os_mask(attrs: &[Attr], interner: &Interner, diags: &mut DiagBag) -> u8
                     "macos" => mask |= crate::config::OS_MACOS,
                     "windows" => mask |= crate::config::OS_WINDOWS,
                     "linux" => mask |= crate::config::OS_LINUX,
+                    "uefi" => mask |= crate::config::OS_UEFI,
                     other => {
                         diags.error(
                             a.span,
                             "ffi.os",
-                            format!("unknown OS target `{other}` (expected `macos`, `windows`, or `linux`)"),
+                            format!("unknown OS target `{other}` (expected `macos`, `windows`, `linux`, or `uefi`)"),
                         );
                     }
                 }
@@ -7993,12 +8096,16 @@ fn parse_cap_masks(attrs: &[Attr], interner: &Interner, diags: &mut DiagBag) -> 
                             "no_alloc" => forbids |= crate::config::CAP_NO_ALLOC,
                             "no_lock" => forbids |= crate::config::CAP_NO_LOCK,
                             "no_io" => forbids |= crate::config::CAP_NO_IO,
+                            "no_blocking" => forbids |= crate::config::CAP_NO_BLOCKING,
+                            "no_float" => forbids |= crate::config::CAP_NO_FLOAT,
+                            "no_simd" => forbids |= crate::config::CAP_NO_SIMD,
                             "main_thread" => needs |= crate::config::CAP_MAIN_THREAD,
                             "com_sta" => needs |= crate::config::CAP_COM_STA,
                             "com_mta" => needs |= crate::config::CAP_COM_MTA,
                             "offthread" => needs |= crate::config::CAP_OFFTHREAD,
+                            "interrupts_disabled" => needs |= crate::config::CAP_INTERRUPTS_DISABLED,
                             // Codegen contracts validated by `extract_codegen_contracts`.
-                            "no_calls" | "no_spills" | "no_checks" | "no_tail" => {}
+                            "no_calls" | "no_spills" | "no_checks" | "no_traps" | "no_tail" => {}
                             other => {
                                 diags.error(
                                     a.span,
@@ -8018,6 +8125,7 @@ fn parse_cap_masks(attrs: &[Attr], interner: &Interner, diags: &mut DiagBag) -> 
                             "com_sta" => grants |= crate::config::CAP_COM_STA,
                             "com_mta" => grants |= crate::config::CAP_COM_MTA,
                             "offthread" => grants |= crate::config::CAP_OFFTHREAD,
+                            "interrupts_disabled" => grants |= crate::config::CAP_INTERRUPTS_DISABLED,
                             other => {
                                 diags.error(
                                     a.span,
@@ -8517,6 +8625,7 @@ fn extract_codegen_contracts(
                             "no_calls" => c.assert_no_calls = true,
                             "no_spills" => c.assert_no_spills = true,
                             "no_checks" => c.assert_no_checks = true,
+                            "no_traps" => c.assert_no_traps = true,
                             "no_tail" => c.assert_no_tail = true,
                             // Capability identifiers and unknown `@requires` names are validated by `parse_cap_masks`.
                             _ => {}
@@ -8530,6 +8639,17 @@ fn extract_codegen_contracts(
                                         a.span,
                                         "codegen.contract",
                                         "`@requires(max_bytes(N))` requires a non-negative byte limit",
+                                    );
+                                }
+                            }
+                            "max_stack_bytes" => {
+                                if *n >= 0 && *n <= u32::MAX as i64 {
+                                    c.max_stack_bytes = Some(*n as u32);
+                                } else {
+                                    diags.error(
+                                        a.span,
+                                        "codegen.contract",
+                                        "`@requires(max_stack_bytes(N))` requires a non-negative byte limit",
                                     );
                                 }
                             }
@@ -18142,6 +18262,27 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         self.out.call_targets[eid.0 as usize] = ResolvedCall::AsmIntrinsic { op, recv };
 
         let meta = op.meta();
+        if meta.privileged {
+            if self.index.profile != CompileProfile::Native {
+                self.diags.error(
+                    span,
+                    "ffi.profiles",
+                    format!(
+                        "privileged intrinsic `{}.{}` is forbidden in the `sandbox` profile",
+                        meta.ns, meta.name
+                    ),
+                );
+            } else if self.unsafe_depth == 0 {
+                self.diags.error(
+                    span,
+                    "asm.privileged",
+                    format!(
+                        "privileged intrinsic `{}.{}` requires an `unsafe:` block",
+                        meta.ns, meta.name
+                    ),
+                );
+            }
+        }
         let mut bound_v128: Option<TypeId> = if let Some(r) = recv
             && meta.params.first().is_some_and(|&(_, pt)| pt == AsmTy::SameV128)
         {
@@ -24018,7 +24159,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             );
         }
         // OS targeting check (`ffi.os`): caller OS set must be a subset of callee's available OS set.
-        if (self.scope_os_mask & !target_sig.os_call_mask) != 0 {
+        let check_scope = if self.index.target_os == crate::config::TargetOs::Uefi {
+            self.scope_os_mask
+        } else {
+            self.scope_os_mask & !crate::config::OS_UEFI
+        };
+        if (check_scope & !target_sig.os_call_mask) != 0 {
             let fn_name = self.index.interner.resolve(target_sig.name);
             self.diags.error(
                 span,

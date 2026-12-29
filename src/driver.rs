@@ -739,6 +739,91 @@ fn run_inline_and_codegen(
     out
 }
 
+/// Static worst-case stack usage (WCSU) checker for `@requires(max_stack_bytes(N))`.
+fn check_wcsu_contracts(index: &ProgramIndex, chunks: &[WorkerCodeChunk], diags: &mut DiagBag) {
+    if !index.fns.iter().any(|s| s.contracts.max_stack_bytes.is_some()) {
+        return;
+    }
+    let n = index.fns.len();
+    let mut own_stack = vec![0u32; n];
+    let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
+    for c in chunks {
+        for e in &c.fn_entries {
+            if e.fn_id >= n {
+                continue;
+            }
+            own_stack[e.fn_id] = e.stack_bytes;
+            let rs = e.reloc_start as usize;
+            let re = rs + e.reloc_len as usize;
+            for &(_, tgt, kind) in &c.relocs[rs..re] {
+                if matches!(kind, RelocKind::X86Rel32 | RelocKind::Arm64Branch26)
+                    && (tgt & WORKER_THUNK_TAG) == 0
+                    && (tgt as usize) < n
+                {
+                    edges[e.fn_id].push(tgt as usize);
+                }
+            }
+        }
+    }
+    // Memoized DFS: 0 = unvisited, 1 = on stack (cycle), 2 = done.
+    let mut state = vec![0u8; n];
+    let mut memo = vec![0u64; n];
+    fn dfs(
+        u: usize,
+        own: &[u32],
+        edges: &[Vec<usize>],
+        state: &mut [u8],
+        memo: &mut [u64],
+    ) -> Result<u64, usize> {
+        if state[u] == 2 {
+            return Ok(memo[u]);
+        }
+        if state[u] == 1 {
+            return Err(u);
+        }
+        state[u] = 1;
+        let mut max_child = 0u64;
+        for &v in &edges[u] {
+            let child = dfs(v, own, edges, state, memo)?;
+            if child > max_child {
+                max_child = child;
+            }
+        }
+        let total = own[u] as u64 + max_child;
+        state[u] = 2;
+        memo[u] = total;
+        Ok(total)
+    }
+    for (fi, sig) in index.fns.iter().enumerate() {
+        let Some(limit) = sig.contracts.max_stack_bytes else {
+            continue;
+        };
+        let fname = index.interner.resolve(sig.name);
+        match dfs(fi, &own_stack, &edges, &mut state, &mut memo) {
+            Err(cyc) => {
+                let cname = index.interner.resolve(index.fns[cyc].name);
+                diags.error(
+                    sig.header_span,
+                    "codegen.contract",
+                    format!(
+                        "`@requires(max_stack_bytes({limit}))` violated in `{fname}`: unbounded recursion through `{cname}`"
+                    ),
+                );
+            }
+            Ok(total) if total > limit as u64 => {
+                diags.error(
+                    sig.header_span,
+                    "codegen.contract",
+                    format!(
+                        "`@requires(max_stack_bytes({limit}))` violated in `{fname}`: worst-case stack usage is {total} bytes"
+                    ),
+                );
+            }
+            Ok(_) => {}
+        }
+    }
+}
+
 /// Emits a zero-frame tail-branch trampoline stub for an `extern:` function in JIT mode.
 /// Returns `true` if `sym_name` resolved, `false` if unresolved.
 fn emit_jit_extern_trampoline(arch: TargetArch, sym_name: &str, buf: &mut CodeBuf) -> bool {
@@ -1143,6 +1228,10 @@ pub fn compile_source_parallel(
     let (index, chunks, inline_rodata, total_spills, mut timings, mut diags) =
         compile_borrowed_core(name, src, opts)
             .map_err(|d| CompileError::from_source(name, src, d))?;
+    check_wcsu_contracts(&index, &chunks, &mut diags);
+    if diags.has_errors() {
+        return Err(CompileError::from_source(name, src, diags));
+    }
 
     // --- Linear Link ---
     let t_link = Instant::now();
@@ -1163,6 +1252,25 @@ pub fn compile_source_parallel(
         CompileError::from_source(name, src, diags.clone())
     })?;
     populate_link_metadata(&index, opts.target_os.mask(), &mut linked);
+    if opts.is_freestanding() {
+        let rt_syms: Vec<&str> = linked
+            .imports
+            .iter()
+            .filter(|i| i.lib == crate::link::ImportLib::Runtime)
+            .map(|i| i.name.as_str())
+            .collect();
+        if !rt_syms.is_empty() {
+            diags.error(
+                Span::DUMMY,
+                "link.freestanding",
+                format!(
+                    "freestanding build cannot depend on `neort` runtime symbol(s): {}",
+                    rt_syms.join(", ")
+                ),
+            );
+            return Err(CompileError::from_source(name, src, diags));
+        }
+    }
     return_chunks(chunks);
     timings.link = t_link.elapsed();
 
@@ -1895,7 +2003,7 @@ fn run_codegen_worker(
     local_interner: &mut LocalInterner<'_>,
     mut chunk: WorkerCodeChunk,
 ) -> WorkerCodegenOut {
-    let target = TargetDesc::for_arch_os_fp(opts.target, opts.target_os, opts.frame_pointers);
+    let target = TargetDesc::for_opts(opts);
     if opts.record_lines {
         scratch.code.enable_lines();
     } else {
@@ -2005,6 +2113,7 @@ fn run_codegen_worker(
                     unwind_len: 0,
                     line_start: 0,
                     line_len: 0,
+                    stack_bytes: 0,
                 });
                 continue;
             }
@@ -2249,6 +2358,18 @@ fn run_codegen_worker(
                                 &mut w_diags,
                             );
                         }
+                        if sig.contracts.assert_no_traps
+                            || (sig.forbids
+                                & (crate::config::CAP_NO_FLOAT | crate::config::CAP_NO_SIMD))
+                                != 0
+                        {
+                            crate::inspect::check_kernel_ir_contracts(
+                                sig,
+                                index_ref.interner.resolve(sig.name),
+                                &scratch.ir,
+                                &mut w_diags,
+                            );
+                        }
                     }
                     if opts.emit_asm {
                         if let Some(asm) = scratch.code.asm() {
@@ -2299,6 +2420,13 @@ fn run_codegen_worker(
                     if line_len > 0 {
                         chunk.line_spans.extend_from_slice(lspans);
                     }
+                    let stack_bytes = if scratch.frame.omit_frame {
+                        8
+                    } else {
+                        scratch.frame.stack_size
+                            + (scratch.frame.saved_gp.len() as u32) * 8
+                            + 16
+                    };
                     chunk.fn_entries.push(ChunkFnEntry {
                         fn_id: fi,
                         code_start: fn_base as u32,
@@ -2311,6 +2439,7 @@ fn run_codegen_worker(
                         unwind_len,
                         line_start,
                         line_len,
+                        stack_bytes,
                     });
                 }
                 Err(e) => w_diags.error(sig.header_span, "codegen.emit", e),
@@ -2549,6 +2678,10 @@ fn compile_files_core(
     if diags.has_errors() {
         return Err(CompileError::new(sources, diags));
     }
+    check_wcsu_contracts(&index, &chunks, &mut diags);
+    if diags.has_errors() {
+        return Err(CompileError::new(sources, diags));
+    }
     emit_unused_fn_warnings(
         &index,
         |i| used_fns[i].load(Ordering::Relaxed),
@@ -2635,6 +2768,25 @@ fn compile_files_core(
         }
     };
     populate_link_metadata(&index, opts.target_os.mask(), &mut linked);
+    if opts.is_freestanding() {
+        let rt_syms: Vec<&str> = linked
+            .imports
+            .iter()
+            .filter(|i| i.lib == crate::link::ImportLib::Runtime)
+            .map(|i| i.name.as_str())
+            .collect();
+        if !rt_syms.is_empty() {
+            diags.error(
+                Span::DUMMY,
+                "link.freestanding",
+                format!(
+                    "freestanding build cannot depend on `neort` runtime symbol(s): {}",
+                    rt_syms.join(", ")
+                ),
+            );
+            return Err(CompileError::new(sources, diags));
+        }
+    }
     if opts.aot {
         for sf in sources.files() {
             linked.source_files.push(sf.name.clone());

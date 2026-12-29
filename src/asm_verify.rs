@@ -271,6 +271,7 @@ pub struct AsmIntrinsicMeta {
     pub reg_constraint: AsmRegConstraint,
     pub imm_arg: Option<(u8, i64, i64)>,
     pub has_side_effect: bool,
+    pub privileged: bool,
     pub lower: AsmLower,
 }
 
@@ -296,6 +297,7 @@ impl AsmIntrinsicMeta {
             reg_constraint: AsmRegConstraint::Normal,
             imm_arg: None,
             has_side_effect: false,
+            privileged: false,
             lower: AsmLower::AsmOp,
         }
     }
@@ -332,6 +334,12 @@ impl AsmIntrinsicMeta {
 
     pub const fn side_effect(mut self) -> Self {
         self.has_side_effect = true;
+        self
+    }
+
+    pub const fn privileged(mut self) -> Self {
+        self.has_side_effect = true;
+        self.privileged = true;
         self
     }
 
@@ -1318,6 +1326,52 @@ pub enum AsmIntrinsic {
     Avx2Vunpckhps,
     Avx2Vunpcklpd,
     Avx2Vunpckhpd,
+
+    // --- Privileged OS / Hardware Intrinsics (`x64.*` and `arm64.*`) ---
+    X86Inb,
+    X86Inw,
+    X86Inl,
+    X86Outb,
+    X86Outw,
+    X86Outl,
+    X86Cli,
+    X86Sti,
+    X86Hlt,
+    X86ReadCr0,
+    X86WriteCr0,
+    X86ReadCr2,
+    X86ReadCr3,
+    X86WriteCr3,
+    X86ReadCr4,
+    X86WriteCr4,
+    X86Lgdt,
+    X86Lidt,
+    X86Ltr,
+    X86Invlpg,
+    X86Rdmsr,
+    X86Wrmsr,
+    X86Rdtsc,
+    X86Swapgs,
+    X86ContextSwitch,
+    Arm64Wfi,
+    Arm64Wfe,
+    Arm64Sev,
+    Arm64Isb,
+    Arm64DsbSy,
+    Arm64DmbSy,
+    Arm64DaifSet,
+    Arm64DaifClr,
+    Arm64ReadTpidrEl1,
+    Arm64WriteTpidrEl1,
+    Arm64ReadVbarEl1,
+    Arm64WriteVbarEl1,
+    Arm64ReadTtbr0El1,
+    Arm64WriteTtbr0El1,
+    Arm64ReadSctlrEl1,
+    Arm64WriteSctlrEl1,
+    Arm64ReadCntpct,
+    Arm64TlbiVmalle1,
+    Arm64ContextSwitch,
 }
 
 /// Complete catalog of all 1-to-1 assembly intrinsics, indexed directly by `AsmIntrinsic as usize`.
@@ -2188,6 +2242,53 @@ pub const ASM_INTRINSICS: &[AsmIntrinsicMeta] = {
         AsmIntrinsicMeta::new(I::Avx2Vunpckhps, "avx2", "vunpckhps", T::F32x8, &[("a", T::F32x8), ("b", T::F32x8)], "VUNPCKHPS ymm, ymm, ymm", "Per-128-bit-lane interleave of upper 2 `f32` lanes."),
         AsmIntrinsicMeta::new(I::Avx2Vunpcklpd, "avx2", "vunpcklpd", T::F64x4, &[("a", T::F64x4), ("b", T::F64x4)], "VUNPCKLPD ymm, ymm, ymm", "Per-128-bit-lane interleave of lower `f64` lanes."),
         AsmIntrinsicMeta::new(I::Avx2Vunpckhpd, "avx2", "vunpckhpd", T::F64x4, &[("a", T::F64x4), ("b", T::F64x4)], "VUNPCKHPD ymm, ymm, ymm", "Per-128-bit-lane interleave of upper `f64` lanes."),
+
+        // --- Privileged OS / Hardware Intrinsics ---
+        AsmIntrinsicMeta::new(I::X86Inb, "x64", "inb", T::U8, &[("port", T::U16)], "IN al, dx", "Read 8-bit value from x86 I/O port.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Inw, "x64", "inw", T::U16, &[("port", T::U16)], "IN ax, dx", "Read 16-bit value from x86 I/O port.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Inl, "x64", "inl", T::U32, &[("port", T::U16)], "IN eax, dx", "Read 32-bit value from x86 I/O port.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Outb, "x64", "outb", T::Void, &[("port", T::U16), ("val", T::U8)], "OUT dx, al", "Write 8-bit value to x86 I/O port.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Outw, "x64", "outw", T::Void, &[("port", T::U16), ("val", T::U16)], "OUT dx, ax", "Write 16-bit value to x86 I/O port.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Outl, "x64", "outl", T::Void, &[("port", T::U16), ("val", T::U32)], "OUT dx, eax", "Write 32-bit value to x86 I/O port.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Cli, "x64", "cli", T::Void, &[], "CLI", "Clear interrupt flag (disable maskable interrupts).").privileged(),
+        AsmIntrinsicMeta::new(I::X86Sti, "x64", "sti", T::Void, &[], "STI", "Set interrupt flag (enable maskable interrupts).").privileged(),
+        AsmIntrinsicMeta::new(I::X86Hlt, "x64", "hlt", T::Void, &[], "HLT", "Halt CPU until next interrupt.").privileged(),
+        AsmIntrinsicMeta::new(I::X86ReadCr0, "x64", "read_cr0", T::U64, &[], "MOV r64, cr0", "Read x86-64 CR0 control register.").privileged(),
+        AsmIntrinsicMeta::new(I::X86WriteCr0, "x64", "write_cr0", T::Void, &[("val", T::U64)], "MOV cr0, r64", "Write x86-64 CR0 control register.").privileged(),
+        AsmIntrinsicMeta::new(I::X86ReadCr2, "x64", "read_cr2", T::U64, &[], "MOV r64, cr2", "Read x86-64 CR2 page-fault linear address register.").privileged(),
+        AsmIntrinsicMeta::new(I::X86ReadCr3, "x64", "read_cr3", T::U64, &[], "MOV r64, cr3", "Read x86-64 CR3 page-table base register.").privileged(),
+        AsmIntrinsicMeta::new(I::X86WriteCr3, "x64", "write_cr3", T::Void, &[("val", T::U64)], "MOV cr3, r64", "Write x86-64 CR3 page-table base register.").privileged(),
+        AsmIntrinsicMeta::new(I::X86ReadCr4, "x64", "read_cr4", T::U64, &[], "MOV r64, cr4", "Read x86-64 CR4 control register.").privileged(),
+        AsmIntrinsicMeta::new(I::X86WriteCr4, "x64", "write_cr4", T::Void, &[("val", T::U64)], "MOV cr4, r64", "Write x86-64 CR4 control register.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Lgdt, "x64", "lgdt", T::Void, &[("desc_addr", T::U64)], "LGDT [r64]", "Load Global Descriptor Table register from 10-byte descriptor address.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Lidt, "x64", "lidt", T::Void, &[("desc_addr", T::U64)], "LIDT [r64]", "Load Interrupt Descriptor Table register from 10-byte descriptor address.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Ltr, "x64", "ltr", T::Void, &[("sel", T::U16)], "LTR r16", "Load Task Register selector.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Invlpg, "x64", "invlpg", T::Void, &[("addr", T::U64)], "INVLPG [r64]", "Invalidate TLB entry for virtual address.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Rdmsr, "x64", "rdmsr", T::U64, &[("msr", T::U32)], "RDMSR", "Read 64-bit Model-Specific Register.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Wrmsr, "x64", "wrmsr", T::Void, &[("msr", T::U32), ("val", T::U64)], "WRMSR", "Write 64-bit Model-Specific Register.").privileged(),
+        AsmIntrinsicMeta::new(I::X86Rdtsc, "x64", "rdtsc", T::U64, &[], "RDTSC", "Read 64-bit Time Stamp Counter.").side_effect(),
+        AsmIntrinsicMeta::new(I::X86Swapgs, "x64", "swapgs", T::Void, &[], "SWAPGS", "Swap GS base with IA32_KERNEL_GS_BASE MSR.").privileged(),
+        AsmIntrinsicMeta::new(I::X86ContextSwitch, "x64", "context_switch", T::Void, &[("old_sp_ptr", T::U64), ("new_sp", T::U64)], "PUSH/MOV RSP/POP", "Save callee-saved GPRs, store RSP to `*old_sp_ptr`, load `new_sp`, restore GPRs.").privileged(),
+
+        AsmIntrinsicMeta::new(I::Arm64Wfi, "arm64", "wfi", T::Void, &[], "WFI", "Wait for interrupt.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64Wfe, "arm64", "wfe", T::Void, &[], "WFE", "Wait for event.").side_effect(),
+        AsmIntrinsicMeta::new(I::Arm64Sev, "arm64", "sev", T::Void, &[], "SEV", "Send event to all cores.").side_effect(),
+        AsmIntrinsicMeta::new(I::Arm64Isb, "arm64", "isb", T::Void, &[], "ISB", "Instruction synchronization barrier.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64DsbSy, "arm64", "dsb_sy", T::Void, &[], "DSB SY", "Full-system data synchronization barrier.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64DmbSy, "arm64", "dmb_sy", T::Void, &[], "DMB SY", "Full-system data memory barrier.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64DaifSet, "arm64", "daif_set", T::Void, &[("imm", T::U8)], "MSR DAIFSet, #imm4", "Mask AArch64 DAIF exception bits.").imm(0, 0, 15).privileged(),
+        AsmIntrinsicMeta::new(I::Arm64DaifClr, "arm64", "daif_clr", T::Void, &[("imm", T::U8)], "MSR DAIFClr, #imm4", "Unmask AArch64 DAIF exception bits.").imm(0, 0, 15).privileged(),
+        AsmIntrinsicMeta::new(I::Arm64ReadTpidrEl1, "arm64", "read_tpidr_el1", T::U64, &[], "MRS Xd, TPIDR_EL1", "Read per-CPU kernel pointer register TPIDR_EL1.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64WriteTpidrEl1, "arm64", "write_tpidr_el1", T::Void, &[("val", T::U64)], "MSR TPIDR_EL1, Xn", "Write per-CPU kernel pointer register TPIDR_EL1.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64ReadVbarEl1, "arm64", "read_vbar_el1", T::U64, &[], "MRS Xd, VBAR_EL1", "Read EL1 exception vector base address register.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64WriteVbarEl1, "arm64", "write_vbar_el1", T::Void, &[("val", T::U64)], "MSR VBAR_EL1, Xn", "Write EL1 exception vector base address register.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64ReadTtbr0El1, "arm64", "read_ttbr0_el1", T::U64, &[], "MRS Xd, TTBR0_EL1", "Read EL1 translation table base register 0.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64WriteTtbr0El1, "arm64", "write_ttbr0_el1", T::Void, &[("val", T::U64)], "MSR TTBR0_EL1, Xn", "Write EL1 translation table base register 0.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64ReadSctlrEl1, "arm64", "read_sctlr_el1", T::U64, &[], "MRS Xd, SCTLR_EL1", "Read EL1 system control register.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64WriteSctlrEl1, "arm64", "write_sctlr_el1", T::Void, &[("val", T::U64)], "MSR SCTLR_EL1, Xn", "Write EL1 system control register.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64ReadCntpct, "arm64", "read_cntpct", T::U64, &[], "MRS Xd, CNTPCT_EL0", "Read physical counter timer register.").side_effect(),
+        AsmIntrinsicMeta::new(I::Arm64TlbiVmalle1, "arm64", "tlbi_vmalle1", T::Void, &[], "TLBI VMALLE1", "Invalidate all EL1 TLB entries.").privileged(),
+        AsmIntrinsicMeta::new(I::Arm64ContextSwitch, "arm64", "context_switch", T::Void, &[("old_sp_ptr", T::U64), ("new_sp", T::U64)], "STP/MOV SP/LDP", "Save callee-saved GPRs, store SP to `*old_sp_ptr`, load `new_sp`, restore GPRs.").privileged(),
     ]
 };
 
@@ -2933,7 +3034,7 @@ mod tests {
     fn asm_intrinsic_catalog_is_consistent() {
         assert_eq!(
             ASM_INTRINSICS.len(),
-            (AsmIntrinsic::Avx2Vunpckhpd as usize) + 1
+            (AsmIntrinsic::Arm64ContextSwitch as usize) + 1
         );
         for (idx, meta) in ASM_INTRINSICS.iter().enumerate() {
             assert_eq!(

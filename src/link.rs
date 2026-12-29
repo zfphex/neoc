@@ -4289,6 +4289,7 @@ pub struct ChunkFnEntry {
     pub unwind_len: u16,
     pub line_start: u32,
     pub line_len: u32,
+    pub stack_bytes: u32,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -6953,6 +6954,99 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
 
 pub const PE_SUBSYSTEM_WINDOWS: u16 = 2;
 pub const PE_SUBSYSTEM_CONSOLE: u16 = 3;
+pub const PE_SUBSYSTEM_EFI_APP: u16 = 10;
+
+/// Emits a self-contained freestanding UEFI PE32+ application image (`BOOTX64.EFI` / `BOOTAA64.EFI`)
+/// with zero imports, direct `AddressOfEntryPoint` to `@entry`, `Subsystem = 10` (`EFI_APPLICATION`),
+/// and a minimal `.reloc` section. Requires ZERO external linker.
+pub fn emit_uefi_pe(prog: &LinkedProgram) -> Vec<u8> {
+    const TEXT_RVA: u32 = 0x1000;
+    const FILE_ALIGN: u32 = 0x200;
+    const SECT_ALIGN: u32 = 0x1000;
+
+    let text_len = prog.code.len().max(1);
+    let text_vsize = text_len as u32;
+    let text_raw_size = align_up_usize(text_len, FILE_ALIGN as usize) as u32;
+    let reloc_rva = TEXT_RVA + align_up_usize(text_len, SECT_ALIGN as usize) as u32;
+    let reloc_vsize: u32 = 8; // Single empty IMAGE_BASE_RELOCATION block (all internal refs are PC-relative)
+    let reloc_raw_size: u32 = FILE_ALIGN;
+    let text_raw_ptr: u32 = FILE_ALIGN;
+    let reloc_raw_ptr: u32 = text_raw_ptr + text_raw_size;
+    let img_size: u32 = reloc_rva + SECT_ALIGN;
+
+    let mut out = vec![0u8; (reloc_raw_ptr + reloc_raw_size) as usize];
+    out[0] = b'M';
+    out[1] = b'Z';
+    out[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+
+    let mut pos = 0x80usize;
+    let write_slice = |buf: &mut [u8], p: &mut usize, data: &[u8]| {
+        buf[*p..*p + data.len()].copy_from_slice(data);
+        *p += data.len();
+    };
+
+    // PE signature + COFF File Header (24 bytes)
+    write_slice(&mut out, &mut pos, b"PE\0\0");
+    let machine: u16 = match prog.arch {
+        TargetArch::X86_64 => 0x8664,
+        TargetArch::AArch64 => 0xAA64,
+    };
+    write_slice(&mut out, &mut pos, &machine.to_le_bytes());
+    write_slice(&mut out, &mut pos, &2u16.to_le_bytes()); // NumberOfSections = 2 (.text, .reloc)
+    write_slice(&mut out, &mut pos, &[0u8; 12]);
+    write_slice(&mut out, &mut pos, &240u16.to_le_bytes()); // SizeOfOptionalHeader
+    write_slice(&mut out, &mut pos, &0x0022u16.to_le_bytes()); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    // PE32+ Optional Header (240 bytes)
+    let opt_start = pos;
+    let entry_rva = TEXT_RVA + prog.entry_offset.unwrap_or(0) as u32;
+    write_slice(&mut out, &mut pos, &0x020Bu16.to_le_bytes()); // PE32+ Magic
+    pos = opt_start + 16;
+    write_slice(&mut out, &mut pos, &entry_rva.to_le_bytes()); // AddressOfEntryPoint
+    pos = opt_start + 24;
+    write_slice(&mut out, &mut pos, &0x0001_4000_0000u64.to_le_bytes()); // ImageBase
+    write_slice(&mut out, &mut pos, &SECT_ALIGN.to_le_bytes()); // SectionAlignment
+    write_slice(&mut out, &mut pos, &FILE_ALIGN.to_le_bytes()); // FileAlignment
+    pos = opt_start + 56;
+    write_slice(&mut out, &mut pos, &img_size.to_le_bytes()); // SizeOfImage
+    write_slice(&mut out, &mut pos, &FILE_ALIGN.to_le_bytes()); // SizeOfHeaders
+    pos = opt_start + 68;
+    write_slice(&mut out, &mut pos, &PE_SUBSYSTEM_EFI_APP.to_le_bytes()); // IMAGE_SUBSYSTEM_EFI_APPLICATION
+    write_slice(&mut out, &mut pos, &0x0140u16.to_le_bytes()); // DYNAMIC_BASE | NX_COMPAT
+    pos = opt_start + 108;
+    write_slice(&mut out, &mut pos, &16u32.to_le_bytes()); // NumberOfRvaAndSizes = 16
+    // DataDirectory[5]: Base Relocation Table
+    pos = opt_start + 112 + 5 * 8;
+    write_slice(&mut out, &mut pos, &reloc_rva.to_le_bytes());
+    write_slice(&mut out, &mut pos, &reloc_vsize.to_le_bytes());
+    pos = opt_start + 240;
+
+    // Section Header 1: `.text`
+    write_slice(&mut out, &mut pos, b".text\0\0\0");
+    write_slice(&mut out, &mut pos, &text_vsize.to_le_bytes());
+    write_slice(&mut out, &mut pos, &TEXT_RVA.to_le_bytes());
+    write_slice(&mut out, &mut pos, &text_raw_size.to_le_bytes());
+    write_slice(&mut out, &mut pos, &text_raw_ptr.to_le_bytes());
+    pos += 12;
+    write_slice(&mut out, &mut pos, &0x6000_0020u32.to_le_bytes()); // CODE | EXECUTE | READ
+
+    // Section Header 2: `.reloc`
+    write_slice(&mut out, &mut pos, b".reloc\0\0");
+    write_slice(&mut out, &mut pos, &reloc_vsize.to_le_bytes());
+    write_slice(&mut out, &mut pos, &reloc_rva.to_le_bytes());
+    write_slice(&mut out, &mut pos, &reloc_raw_size.to_le_bytes());
+    write_slice(&mut out, &mut pos, &reloc_raw_ptr.to_le_bytes());
+    pos += 12;
+    write_slice(&mut out, &mut pos, &0x4200_0040u32.to_le_bytes()); // INITIALIZED_DATA | DISCARDABLE | READ
+
+    out[text_raw_ptr as usize..text_raw_ptr as usize + prog.code.len()]
+        .copy_from_slice(&prog.code);
+    // Minimal valid empty base relocation block: VirtualAddress = 0, SizeOfBlock = 8
+    let rp = reloc_raw_ptr as usize;
+    out[rp..rp + 4].copy_from_slice(&0u32.to_le_bytes());
+    out[rp + 4..rp + 8].copy_from_slice(&8u32.to_le_bytes());
+    out
+}
 
 /// Patches the PE32+ Optional Header `Subsystem` field (`2` = GUI, `3` = Console).
 pub fn patch_pe_subsystem(pe: &mut [u8], subsystem: u16) {

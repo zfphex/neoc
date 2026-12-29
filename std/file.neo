@@ -63,6 +63,7 @@ extern:
     fn neolang_file_rename(src_ptr: Ptr[u8], src_len: i64, dst_ptr: Ptr[u8], dst_len: i64) -> i64
     fn neolang_thread_set_qos(level: i32)
     fn neolang_thread_detach_pool(qos_level: i32)
+    fn rt_fast_exit(code: i32)
 
 fn file_err(code: i64) -> FileError:
     return match code:
@@ -344,3 +345,7 @@ fn thread_set_qos(level: i32):
 fn thread_detach_pool(qos_level: i32):
     unsafe:
         neolang_thread_detach_pool(qos_level)
+
+fn fast_exit(code: i32):
+    unsafe:
+        rt_fast_exit(code)

@@ -51,7 +51,9 @@ AttrArg :
     sub-columns (`data.table.packed`).
   - `@op(symbol, fn_name)` — binds an operator (`+`, `*`, `+|`, etc.) on a `struct` to a
     concrete function `fn_name(Self, Rhs) -> Ret` (or unary `fn_name(Self) -> Ret`).
-  - `@repr(c)` — lays out a `struct` in declaration order with C-ABI alignment for FFI.
+  - `@repr(c)` / `@repr(packed)` — lays out a `struct` in declaration order with C-ABI
+    natural alignment (`@repr(c)`) or 1-byte packed alignment with zero padding
+    (`@repr(packed)`).
   - `@drop(fn_name)` — registers a destructor `fn(mut x: T)` invoked automatically when
     an owned `T` leaves scope without being moved.
   - `@with` / `@with(fn_name)` — marks a `fn` as requiring a `with` block at call sites;
@@ -78,11 +80,16 @@ AttrArg :
     value preconditions on a `fn` / `kernel` / `asm` (or codegen contracts `no_calls`,
     `no_checks`, `no_spills` on a `loop` / `simd loop`).
     - *Codegen & capability contracts:* `no_calls` forbids direct, indirect, runtime, and
-      tail calls; `no_checks` forbids surviving bounds and overflow checks; `no_spills`
-      forbids register spills; `no_tail` forbids a scalar tail loop on `simd loop`;
-      `max_bytes(N)`, `max_live_gp(N)`, and `max_live_vec(N)` bound emitted code size and
-      allocated GP/vector registers; `offthread` requires being called from an `@offthread`
-      context. These are compile-time assertions, not directives to elide safety checks.
+      tail calls; `no_checks` forbids surviving bounds and overflow checks; `no_traps`
+      forbids any surviving trap instruction (`TrapBounds`, overflow traps, division/remainder,
+      `Trap`, or assert failure); `no_spills` forbids register spills; `no_tail` forbids a
+      scalar tail loop on `simd loop`; `max_bytes(N)`, `max_stack_bytes(N)`,
+      `max_live_gp(N)`, and `max_live_vec(N)` bound emitted code size, whole-call-graph
+      worst-case stack usage (rejecting unbounded recursion), and allocated GP/vector
+      registers; `no_alloc`, `no_lock`, `no_io`, `no_blocking`, `no_float`, `no_simd`,
+      `main_thread`, `com_sta`, `com_mta`, `offthread`, and `interrupts_disabled` enforce
+      execution-domain capabilities (`ffi.cap.mask`). These are compile-time assertions,
+      not directives to elide safety checks.
     - *Restricted value preconditions:* `@requires(...)` MAY also list comma-separated
       decidable predicates over parameters using six closed forms (evaluated in $O(1)$ during
       Pass 1 without an SMT solver):
@@ -107,13 +114,24 @@ AttrArg :
     to run off the OS main thread (useful for UI/window event-loop integration).
   - `@gpu` / `@gpu(vertex)` / `@gpu(fragment)` / `@gpu(compute)` / `@gpu(compute, x, y, z)`
     — marks a function as a GPU shader or helper (Chapter 10).
-  - `@align(N)` — requests power-of-two byte alignment (`N <= 4096`, e.g., `@align(64)`) on
-    a local stack binding or fixed-size array (`@align(64) mut tile: [u32, 1024]`).
+  - `@align(N)` — requests power-of-two byte alignment on a `struct` (`N <= 1048576`,
+    e.g., `@align(4096)` for page tables) or on a local stack binding / fixed-size array
+    (`N <= 4096`, e.g., `@align(64) mut tile: [u32, 1024]`).
   - `@uniform_skip` — marks an `if`, `simd loop`, or `par simd loop` for uniform
     all-inactive lane skipping (Chapter 7 / Chapter 11).
   - `@extern` — marks a top-level `fn` (in the `native` profile, with C-ABI-compatible
     parameters and return type) to use the platform C ABI so it may be passed as an
     `extern fn(...)` callback across FFI boundaries.
+  - `@entry` — marks a top-level `fn` as the program's custom entry point (implying C ABI
+    and C-ABI-compatible parameter/return validation without requiring `@extern`), used for
+    freestanding and UEFI targets (`fn efi_main(image: Ptr[void], st: Ptr[EfiSystemTable]) -> u64`).
+    Cannot be combined with `fn main` or another `@entry` function.
+  - `@interrupt` / `@interrupt(error_code)` — marks a `void`-returning top-level function
+    as a hardware interrupt or exception handler (`CallConv::Interrupt`). Saves and restores
+    all general-purpose registers, avoids floating-point/SIMD codegen, synthesizes
+    `Ptr[InterruptFrame]` (plus `error_code: u64` for `@interrupt(error_code)`), returns
+    via `iretq` (x86-64) or `eret` (AArch64), automatically requires
+    `no_alloc, no_blocking, no_float, no_simd`, and grants `interrupts_disabled`.
 ]
 
 == Imports (`use`) #status("Core v1")

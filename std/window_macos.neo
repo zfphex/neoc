@@ -489,6 +489,9 @@ fn _mac_stop_app_on_main(raw: mut Ptr[void]):
 @os(macos), extern
 fn _mac_app_thread_entry(arg: mut Ptr[void]) -> Option[mut Ptr[void]]:
     unsafe:
+        tname = "app"
+        prof_slot = rt_profile_thread_enter(tname.as_ptr(), tname.len())
+        defer rt_profile_thread_exit(prof_slot)
         ctx = arg as mut Ptr[MacAppThreadCtx]
         ctx.exit_code = (ctx.entry)()
         if ctx.notify_main:

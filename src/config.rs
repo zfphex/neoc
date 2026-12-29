@@ -17,12 +17,16 @@ pub enum CompileProfile {
 pub const OS_MACOS: u8 = 1 << 0;
 pub const OS_WINDOWS: u8 = 1 << 1;
 pub const OS_LINUX: u8 = 1 << 2;
-pub const OS_ALL: u8 = OS_MACOS | OS_WINDOWS | OS_LINUX;
+pub const OS_UEFI: u8 = 1 << 3;
+pub const OS_ALL: u8 = OS_MACOS | OS_WINDOWS | OS_LINUX | OS_UEFI;
 
 /// Execution-domain capability `forbids` bitmask (`ffi.cap.mask`, bits 0..=7).
 pub const CAP_NO_ALLOC: u64 = 1 << 0;
 pub const CAP_NO_LOCK: u64 = 1 << 1;
 pub const CAP_NO_IO: u64 = 1 << 2;
+pub const CAP_NO_BLOCKING: u64 = 1 << 3;
+pub const CAP_NO_FLOAT: u64 = 1 << 4;
+pub const CAP_NO_SIMD: u64 = 1 << 5;
 
 /// Execution-domain capability `needs`/`grants` bitmask (`ffi.cap.mask`, bits 8..=15).
 /// Disjoint from `forbids` bits so masks never collide when formatted or combined.
@@ -30,6 +34,7 @@ pub const CAP_MAIN_THREAD: u64 = 1 << 8;
 pub const CAP_COM_STA: u64 = 1 << 9;
 pub const CAP_COM_MTA: u64 = 1 << 10;
 pub const CAP_OFFTHREAD: u64 = 1 << 11;
+pub const CAP_INTERRUPTS_DISABLED: u64 = 1 << 12;
 
 /// Target operating system (`ffi.os`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -37,6 +42,7 @@ pub enum TargetOs {
     MacOs,
     Windows,
     Linux,
+    Uefi,
 }
 
 impl TargetOs {
@@ -65,6 +71,7 @@ impl TargetOs {
             TargetOs::MacOs => OS_MACOS,
             TargetOs::Windows => OS_WINDOWS,
             TargetOs::Linux => OS_LINUX,
+            TargetOs::Uefi => OS_UEFI,
         }
     }
 }
@@ -320,6 +327,11 @@ pub struct CompileOptions {
     /// Target hardware SIMD vector width in bytes (`16`, `32`, or `64`).
     /// Drives `TARGET_SIMD_BYTES`, `simd_registers(T)`, and AVX2/NEON vector lowering.
     pub target_simd_bytes: u32,
+    /// When `true` (or when `target_os == TargetOs::Uefi`), forbids `neort` runtime imports,
+    /// lowers bounds traps to bare `ud2`/`brk`, and skips OS stack probes.
+    pub freestanding: bool,
+    /// When `true`, avoids emitting SSE/XMM instructions in compiler-generated code (e.g. `Memcpy`).
+    pub no_simd: bool,
 }
 
 impl CompileOptions {
@@ -329,8 +341,13 @@ impl CompileOptions {
     }
 
     #[inline]
+    pub const fn is_freestanding(self) -> bool {
+        self.freestanding || matches!(self.target_os, TargetOs::Uefi)
+    }
+
+    #[inline]
     pub const fn use_avx2(self) -> bool {
-        matches!(self.target, TargetArch::X86_64) && self.target_simd_bytes >= 32
+        !self.no_simd && matches!(self.target, TargetArch::X86_64) && self.target_simd_bytes >= 32
     }
 }
 
@@ -354,6 +371,8 @@ impl Default for CompileOptions {
             require_externs: false,
             preload_jit_libs: true,
             target_simd_bytes: target.default_simd_bytes(),
+            freestanding: false,
+            no_simd: false,
         }
     }
 }

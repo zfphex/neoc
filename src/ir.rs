@@ -455,6 +455,15 @@ pub enum Op {
         val: ValueId,
         ord: u8,
     },
+    /// Inline atomic compare-and-exchange (`lock cmpxchg` on x86-64, `ldaxr`/`stlxr` on AArch64).
+    /// Produces `I8` (`1` if exchanged, `0` otherwise).
+    AtomicCas {
+        ptr: ValueId,
+        expected: ValueId,
+        desired: ValueId,
+        width: u8,
+        ord: u8,
+    },
     /// Inline relaxed 64-bit atomic load from `[ptr + offset]` (`mov` / `ldr`).
     LoadRelaxed64 {
         ptr: ValueId,
@@ -672,6 +681,7 @@ impl Inst {
             | Op::AtomicLoad { .. }
             | Op::AtomicStore { .. }
             | Op::AtomicRmw { .. }
+            | Op::AtomicCas { .. }
             | Op::LoadRelaxed64 { .. }
             | Op::VolatileLoad { .. }
             | Op::VolatileStore { .. }
@@ -715,6 +725,8 @@ impl Inst {
             | Op::AtomicLoad { .. }
             | Op::AtomicStore { .. }
             | Op::AtomicRmw { .. }
+            | Op::AtomicCas { .. }
+            | Op::VolatileLoad { .. }
             | Op::VolatileStore { .. }
             | Op::StoreRelaxed64 { .. }
             | Op::StoreRelease64 { .. }
@@ -855,7 +867,8 @@ impl Inst {
             Op::FFma(a, b, c)
             | Op::VFma(a, b, c)
             | Op::Select { cond: a, a: b, b: c }
-            | Op::VSelect { mask: a, a: b, b: c } => {
+            | Op::VSelect { mask: a, a: b, b: c }
+            | Op::AtomicCas { ptr: a, expected: b, desired: c, .. } => {
                 *a = repl[a.0 as usize];
                 *b = repl[b.0 as usize];
                 *c = repl[c.0 as usize];
@@ -893,6 +906,8 @@ pub enum CallConv {
     #[default]
     Default,
     ExternC,
+    Interrupt,
+    InterruptErrorCode,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -951,6 +966,7 @@ pub struct StackSlot {
 pub struct IrFunc {
     pub fn_id: u32,
     pub call_conv: CallConv,
+    pub no_simd: bool,
     pub ret_types: Vec<IrType>,
     pub param_types: Vec<IrType>,
     pub value_types: Vec<IrType>,
@@ -981,6 +997,7 @@ impl IrFunc {
     pub fn clear(&mut self) {
         self.fn_id = 0;
         self.call_conv = CallConv::Default;
+        self.no_simd = false;
         self.ret_types.clear();
         self.param_types.clear();
         self.value_types.clear();
@@ -1280,7 +1297,8 @@ impl IrFunc {
             Op::FFma(a, b, c)
             | Op::VFma(a, b, c)
             | Op::Select { cond: a, a: b, b: c }
-            | Op::VSelect { mask: a, a: b, b: c } => {
+            | Op::VSelect { mask: a, a: b, b: c }
+            | Op::AtomicCas { ptr: a, expected: b, desired: c, .. } => {
                 f(a);
                 f(b);
                 f(c);
@@ -2049,7 +2067,8 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: Inst) -> Result<(), String>
         | Op::VolatileStore { ptr, .. }
         | Op::AtomicOrRelaxed64 { ptr, .. }
         | Op::AtomicStore { ptr, .. }
-        | Op::AtomicRmw { ptr, .. } => {
+        | Op::AtomicRmw { ptr, .. }
+        | Op::AtomicCas { ptr, .. } => {
             if func.val_ty(ptr) != IrType::Ptr {
                 return Err(format!("bb{bi}: store ptr must have type Ptr"));
             }
@@ -2595,6 +2614,26 @@ fn interp_call(
                             mem[addr..addr + sz].copy_from_slice(&bytes[..sz]);
                         }
                         0
+                    }
+                    Op::AtomicCas { ptr, expected, desired, width, .. } => {
+                        let addr = vals[ptr.0 as usize] as usize;
+                        let sz = width as usize;
+                        if addr + sz <= mem.len() {
+                            let mut buf = [0u8; 8];
+                            buf[..sz].copy_from_slice(&mem[addr..addr + sz]);
+                            let mask = if sz == 8 { u64::MAX } else { (1u64 << (sz * 8)) - 1 };
+                            let cur = u64::from_le_bytes(buf) & mask;
+                            let exp = (vals[expected.0 as usize] as u64) & mask;
+                            if cur == exp {
+                                let des = vals[desired.0 as usize].to_le_bytes();
+                                mem[addr..addr + sz].copy_from_slice(&des[..sz]);
+                                1
+                            } else {
+                                0
+                            }
+                        } else {
+                            0
+                        }
                     }
                     Op::AtomicRmw { kind, ptr, val, .. } => {
                         let addr = vals[ptr.0 as usize] as usize;

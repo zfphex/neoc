@@ -146,7 +146,7 @@ DerivedLenExpr :
 === OS Targeting (`@os`) #status("v2")
 
 #rule("ffi.os")[
-  `@os(target)` (`macos`, `windows`, `linux`, or a comma-separated list such as
+  `@os(target)` (`macos`, `windows`, `linux`, `uefi`, or a comma-separated list such as
   `@os(macos, linux)`) scopes a top-level `extern:`, `fn`, `struct`, `enum`, `flags`,
   `type`, `const`, `vtable`, or `objc` item to the listed operating system(s):
   - All `@os(...)` declarations and function bodies are parsed and type-checked on every
@@ -525,9 +525,11 @@ objc DawnClipView : NSView:
 
 #rule("ffi.cap.mask")[
   Every function stores two 64-bit capability masks in its Pass 1 symbol entry:
-  - `forbids: u64` — disallowed operations (`no_alloc`, `no_lock`, `no_io`).
+  - `forbids: u64` — disallowed operations (`no_alloc`, `no_lock`, `no_io`, `no_blocking`,
+    `no_float`, `no_simd`). In addition to call-graph propagation, `no_float` rejects scalar
+    floating-point IR ops, and `no_simd` rejects vector IR ops and forces GP-only `Memcpy`.
   - `needs: u64` — required caller capabilities (`main_thread`, `com_sta`, `com_mta`,
-    `offthread`, `os_macos`, `os_windows`, `os_linux`).
+    `offthread`, `interrupts_disabled`, `os_macos`, `os_windows`, `os_linux`, `os_uefi`).
 
   At each call site inside a lexical scope with active masks `(scope_forbids, scope_grants)`:
   - If `(callee.uses & scope_forbids) != 0`, compilation fails.
@@ -547,6 +549,25 @@ objc DawnClipView : NSView:
     `com_sta` to `scope_grants`, and calls `CoUninitialize()` on exit.
   - A function annotated `@requires(cap)` or `@os(target)` grants that capability inside
     its own body and propagates the requirement to its callers.
+  - An `@interrupt` handler automatically forbids `no_alloc, no_blocking, no_float, no_simd`
+    and grants `interrupts_disabled` inside its body.
+]
+
+=== Freestanding and UEFI Compilation (`--os=uefi`, `--freestanding`, `--no-simd`) #status("v2")
+
+#rule("ffi.freestanding")[
+  Building with `--os=uefi` (which implies `--freestanding` and `--format=uefi`) or
+  `--freestanding` compiles standalone bare-metal binaries with zero external linker:
+  - Any surviving `neort` runtime import fails compilation (`link.freestanding`).
+  - Bounds traps (`Op::TrapBounds`) lower directly to hardware traps (`ud2` / `brk #0xFFF0`)
+    and Windows 4 KB stack probes are omitted.
+  - `Atomic[T].compare_exchange` with constant orderings lowers inline (`lock cmpxchg` on
+    x86-64; ARMv8.0-compatible `ldaxr`/`stlxr` loop on AArch64).
+  - `--format=uefi` emits a self-contained PE32+ image (`Subsystem = 10`,
+    `IMAGE_SUBSYSTEM_EFI_APPLICATION`) for x86-64 (`0x8664`, Win64 ABI) or AArch64
+    (`0xAA64`, AAPCS64) with zero imports, direct `AddressOfEntryPoint` to `@entry`, and
+    a minimal `.reloc` section.
+  - `--no-simd` disables AVX2 lowering and forces general-purpose register `Memcpy` loops.
 ]
 
 == Volatile Memory, `@shared` Structs, and Checked Pointer Overlays #status("v2")
@@ -556,7 +577,8 @@ objc DawnClipView : NSView:
   such as cross-process shared memory, DMA buffers, or memory-mapped I/O registers:
   - Plain immutable or mutable slice borrows (`[T]`, `mut [T]`) cannot be formed directly
     into `Volatile[T]` storage.
-  - Scalar accesses use `v.load() -> T` and `v.store(val: T)` (single volatile load/store).
+  - Scalar accesses use `v.load() -> T` and `v.store(val: T)` (single volatile load/store,
+    both acting as memory barriers for CSE and store-to-load forwarding).
   - Bulk transfers use `volatile_copy(dst, src, count: u64)`, where `dst` is a mutable
     slice, array, or `mut Ptr` and `src` is a slice, array, or `Ptr` of matching element
     type `T` or `Volatile[T]`, lowering to volatile/monotonic chunked bulk loads and

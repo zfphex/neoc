@@ -328,7 +328,9 @@ fn classify_c_abi_agg(
     if size == 0 {
         return CAbiAgg::Regs(CAbiLanes::EMPTY);
     }
-    if arch == crate::config::TargetArch::X86_64 && os == crate::config::TargetOs::Windows {
+    if arch == crate::config::TargetArch::X86_64
+        && matches!(os, crate::config::TargetOs::Windows | crate::config::TargetOs::Uefi)
+    {
         // Win64 ABI: power-of-two structs <= 8 bytes pass/return in a single GPR.
         return match size {
             1 => CAbiAgg::Regs(CAbiLanes::one((0, IrType::I8))),
@@ -607,9 +609,14 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
     scratch.clear();
     let sig = &index.fns[fn_id.0 as usize];
     out.fn_id = fn_id.0;
-    if sig.is_c_abi {
+    if sig.interrupt_error_code {
+        out.call_conv = CallConv::InterruptErrorCode;
+    } else if sig.is_interrupt {
+        out.call_conv = CallConv::Interrupt;
+    } else if sig.is_c_abi {
         out.call_conv = CallConv::ExternC;
     }
+    out.no_simd = (sig.forbids & crate::config::CAP_NO_SIMD) != 0;
     fill_fn_ir_ret_types(index, sig.ret_ty, &mut out.ret_types);
     let is_void_main = sig.owner_type.is_none()
         && sig.ret_ty == TypeId::VOID
@@ -19724,17 +19731,41 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let newv = self.lower_expr(call_args[1].expr);
                         let newv = self.coerce_value(newv, elem_ty);
                         let new_p = self.atomic_pack_val(newv, elem_ty);
-                        let succ = self.lower_expr(call_args[2].expr);
-                        let fail = self.lower_expr(call_args[3].expr);
-                        let r = self.ir.push_args(&[ap, exp_p, new_p, succ, fail]);
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::I8,
-                            Op::CallRuntime {
-                                func: pick_rt(RuntimeFn::AtomicCas8, RuntimeFn::AtomicCas32, RuntimeFn::AtomicCas64),
-                                args: r,
-                            },
-                        )
+                        let width: u8 = match raw_ir_ty {
+                            IrType::I8 => 1,
+                            IrType::I16 => 2,
+                            IrType::I32 => 4,
+                            _ => 8,
+                        };
+                        if let (Some(c_succ), Some(c_fail)) = (
+                            self.const_ordering_expr(call_args[2].expr),
+                            self.const_ordering_expr(call_args[3].expr),
+                        ) {
+                            let ord = c_succ.max(c_fail);
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I8,
+                                Op::AtomicCas {
+                                    ptr: ap,
+                                    expected: exp_p,
+                                    desired: new_p,
+                                    width,
+                                    ord,
+                                },
+                            )
+                        } else {
+                            let succ = self.lower_expr(call_args[2].expr);
+                            let fail = self.lower_expr(call_args[3].expr);
+                            let r = self.ir.push_args(&[ap, exp_p, new_p, succ, fail]);
+                            self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::I8,
+                                Op::CallRuntime {
+                                    func: pick_rt(RuntimeFn::AtomicCas8, RuntimeFn::AtomicCas32, RuntimeFn::AtomicCas64),
+                                    args: r,
+                                },
+                            )
+                        }
                     }
                     AtomicOp::Wait => {
                         let exp = self.lower_expr(call_args[0].expr);

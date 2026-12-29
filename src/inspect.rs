@@ -1113,7 +1113,7 @@ fn lower_and_alloc_typed_fn<I: SymInterner>(
     }
     run_ir_opts(&mut sc.ir, &opts.opt, &mut sc.opt);
 
-    let target = TargetDesc::for_arch_os(opts.target, opts.target_os);
+    let target = TargetDesc::for_opts(opts);
     allocate_regs_with_loops(
         &sc.ir,
         &target,
@@ -1950,6 +1950,143 @@ pub fn check_codegen_contracts(sig: &FnSig, r: &FnLoweringReport, diags: &mut Di
         unit: "insns",
     };
     check_codegen_contracts_common(sig, &r.name, &input, diags);
+}
+
+/// Checks OS/kernel IR contracts (`@requires(no_traps)`, `no_float`, and `no_simd`).
+pub fn check_kernel_ir_contracts(
+    sig: &FnSig,
+    fn_name: &str,
+    func: &IrFunc,
+    diags: &mut DiagBag,
+) {
+    let check_traps = sig.contracts.assert_no_traps;
+    let check_no_float = (sig.forbids & crate::config::CAP_NO_FLOAT) != 0;
+    let check_no_simd = (sig.forbids & crate::config::CAP_NO_SIMD) != 0;
+    if !check_traps && !check_no_float && !check_no_simd {
+        return;
+    }
+    let mut trap_count = 0u32;
+    let mut float_count = 0u32;
+    let mut simd_count = 0u32;
+    for b in &func.blocks {
+        for &inst in &func.insts[b.insts_range()] {
+            if inst.is_nop() {
+                continue;
+            }
+            if check_traps {
+                let is_trap = matches!(
+                    inst.op,
+                    Op::Trap
+                        | Op::TrapBounds { .. }
+                        | Op::SAddTrap(..)
+                        | Op::UAddTrap(..)
+                        | Op::SSubTrap(..)
+                        | Op::USubTrap(..)
+                        | Op::SMulTrap(..)
+                        | Op::UMulTrap(..)
+                        | Op::SDiv(..)
+                        | Op::UDiv(..)
+                        | Op::SRem(..)
+                        | Op::URem(..)
+                ) || matches!(
+                    inst.op,
+                    Op::CallRuntime {
+                        func: crate::runtime::RuntimeFn::TrapBounds
+                            | crate::runtime::RuntimeFn::TrapBoundsAt
+                            | crate::runtime::RuntimeFn::TrapBoundsLoc
+                            | crate::runtime::RuntimeFn::TrapOverflow
+                            | crate::runtime::RuntimeFn::TrapDivZero
+                            | crate::runtime::RuntimeFn::AssertFailBool
+                            | crate::runtime::RuntimeFn::AssertFailCmp,
+                        ..
+                    }
+                );
+                if is_trap {
+                    trap_count += 1;
+                }
+            }
+            if check_no_float {
+                let is_float = inst.ty.is_float()
+                    || matches!(
+                        inst.op,
+                        Op::ConstFloat(_)
+                            | Op::FAdd(..)
+                            | Op::FSub(..)
+                            | Op::FMul(..)
+                            | Op::FDiv(..)
+                            | Op::FNeg(_)
+                            | Op::FAbs(_)
+                            | Op::FMin(..)
+                            | Op::FMax(..)
+                            | Op::FSqrt(_)
+                            | Op::FFloor(_)
+                            | Op::FCeil(_)
+                            | Op::FRound(_)
+                            | Op::FTrunc(_)
+                            | Op::FFma(..)
+                            | Op::FCmp(..)
+                            | Op::IntToFloat { .. }
+                            | Op::FloatToInt { .. }
+                            | Op::FloatCast(_)
+                    );
+                if is_float {
+                    float_count += 1;
+                }
+            }
+            if check_no_simd {
+                let is_simd = matches!(inst.ty, crate::ir::IrType::V128(_) | crate::ir::IrType::V256(_))
+                    || matches!(
+                        inst.op,
+                        Op::VLoad { .. }
+                            | Op::VStore { .. }
+                            | Op::VStreamStore { .. }
+                            | Op::VLoadExtend { .. }
+                            | Op::VTruncStore { .. }
+                            | Op::VMoveMask(_)
+                            | Op::VPermuteU8 { .. }
+                            | Op::VSplat(_)
+                            | Op::VAdd(..)
+                            | Op::VSub(..)
+                            | Op::VMul(..)
+                            | Op::VDiv(..)
+                            | Op::VSelect { .. }
+                            | Op::VCmp(..)
+                            | Op::VFma(..)
+                            | Op::VReduce { .. }
+                    );
+                if is_simd {
+                    simd_count += 1;
+                }
+            }
+        }
+    }
+    if trap_count > 0 {
+        diags.error(
+            sig.header_span,
+            "codegen.contract",
+            format!(
+                "`@requires(no_traps)` violated in `{fn_name}`: {trap_count} trapping op(s) survived optimization"
+            ),
+        );
+    }
+    if float_count > 0 {
+        diags.error(
+            sig.header_span,
+            "ffi.cap.mask",
+            format!(
+                "`no_float` violated in `{fn_name}`: {float_count} floating-point op(s) emitted"
+            ),
+        );
+    }
+    if simd_count > 0 {
+        diags.error(
+            sig.header_span,
+            "ffi.cap.mask",
+            format!(
+                "`no_simd` violated in `{fn_name}`: {simd_count} SIMD/vector op(s) emitted"
+            ),
+        );
+    }
 }
 
 #[derive(Clone, Debug)]

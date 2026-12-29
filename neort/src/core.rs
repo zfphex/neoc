@@ -5871,6 +5871,25 @@ pub const fn profile_thread_cap() -> usize {
     PROFILE_THREAD_CAP
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_profile_thread_enter(name_ptr: *const u8, name_len: u64) -> usize {
+    let name = if name_ptr.is_null() || name_len == 0 {
+        "thread"
+    } else {
+        let bytes = unsafe { std::slice::from_raw_parts(name_ptr, name_len as usize) };
+        std::str::from_utf8(bytes).unwrap_or("thread")
+    };
+    let guard = register_profile_thread(name);
+    let slot = guard.slot;
+    std::mem::forget(guard);
+    slot
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_profile_thread_exit(slot: usize) {
+    drop(ProfileThreadGuard { slot });
+}
+
 static FAST_EXIT_HOOK_FN: AtomicUsize = AtomicUsize::new(0);
 static FAST_EXIT_HOOK_CTX: AtomicUsize = AtomicUsize::new(0);
 

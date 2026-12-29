@@ -1,4 +1,4 @@
-use neoc::asm_verify::{ASM_INTRINSICS, AsmIntrinsicMeta, AsmTy};
+use neoc::asm_verify::{ASM_INTRINSICS, AsmIntrinsic, AsmIntrinsicMeta, AsmTy};
 use neoc::config::{CompileOptions, TargetArch};
 use neoc::driver::{compile_source, compile_source_with_ir, run_jit_i32};
 use neoc::ir::interp_program_with_rodata;
@@ -712,7 +712,13 @@ fn asm_arm64_neon_every_intrinsic_differential_oracle() {
     }
     let mut tested = 0usize;
     for meta in ASM_INTRINSICS {
-        if meta.ns != "arm64" && meta.ns != "neon" {
+        if (meta.ns != "arm64" && meta.ns != "neon")
+            || meta.privileged
+            || matches!(
+                meta.op,
+                AsmIntrinsic::Arm64ReadCntpct | AsmIntrinsic::Arm64Wfe | AsmIntrinsic::Arm64Sev
+            )
+        {
             continue;
         }
         // Skip sqrt on negative f32/f64 lanes? Notice our f32/f64 test data has negatives at lane 1:
@@ -1285,7 +1291,11 @@ asm x64.hash128(out: [u8]) -> i64:
 fn asm_x64_sse_every_intrinsic_differential_oracle() {
     let ops: Vec<&AsmIntrinsicMeta> = ASM_INTRINSICS
         .iter()
-        .filter(|m| m.ns == "x64" || m.ns == "sse")
+        .filter(|m| {
+            (m.ns == "x64" || m.ns == "sse")
+                && !m.privileged
+                && !matches!(m.op, AsmIntrinsic::X86Rdtsc)
+        })
         .collect();
     assert!(
         ops.len() >= 180,

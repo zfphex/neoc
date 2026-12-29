@@ -1,0 +1,256 @@
+# Freestanding 64-bit UEFI OS Kernel Example
+# Build: neoc build examples/os.neo --os=uefi --target=x86_64 --no-simd -o esp/EFI/BOOT/BOOTX64.EFI
+# Boot:  qemu-system-x86_64 -bios edk2-x86_64-code.fd -drive format=raw,file=fat:rw:esp -serial stdio -display none
+
+# --- Hardware layout structs (`@repr(packed)` & `@align(4096)`) ---
+
+@repr(packed)
+struct DescriptorTablePtr:
+    limit: u16
+    base: u64
+
+@align(4096)
+@repr(c)
+struct PageTable:
+    entries: [u64, 512]
+
+@repr(c)
+struct InterruptFrame:
+    rip: u64
+    cs: u64
+    rflags: u64
+    rsp: u64
+    ss: u64
+
+static_assert(size_of(DescriptorTablePtr) == 10)
+static_assert(align_of(DescriptorTablePtr) == 1)
+static_assert(size_of(PageTable) == 4096)
+static_assert(align_of(PageTable) == 4096)
+static_assert(size_of(InterruptFrame) == 40)
+
+# --- UEFI 2.x ABI definitions (`@repr(c)`) ---
+
+@repr(c)
+struct EfiTableHeader:
+    signature: u64
+    revision: u32
+    header_size: u32
+    crc32: u32
+    reserved: u32
+
+@repr(c)
+struct EfiSimpleTextOutput:
+    reset: extern fn(Ptr[EfiSimpleTextOutput], u8) -> u64
+    output_string: extern fn(Ptr[EfiSimpleTextOutput], Ptr[u16]) -> u64
+    test_string: Ptr[void]
+    query_mode: Ptr[void]
+    set_mode: Ptr[void]
+    set_attribute: extern fn(Ptr[EfiSimpleTextOutput], u64) -> u64
+    clear_screen: extern fn(Ptr[EfiSimpleTextOutput]) -> u64
+
+@repr(c)
+struct EfiRuntimeServices:
+    hdr: EfiTableHeader
+    get_time: Ptr[void]
+    set_time: Ptr[void]
+    get_wakeup_time: Ptr[void]
+    set_wakeup_time: Ptr[void]
+    set_virtual_address_map: Ptr[void]
+    convert_pointer: Ptr[void]
+    get_variable: Ptr[void]
+    get_next_variable_name: Ptr[void]
+    set_variable: Ptr[void]
+    get_next_high_monotonic_count: Ptr[void]
+    reset_system: extern fn(u32, u64, u64, Option[Ptr[void]])
+
+@repr(c)
+struct EfiSystemTable:
+    hdr: EfiTableHeader
+    firmware_vendor: Ptr[u16]
+    firmware_revision: u32
+    console_in_handle: Ptr[void]
+    con_in: Ptr[void]
+    console_out_handle: Ptr[void]
+    con_out: Ptr[EfiSimpleTextOutput]
+    std_err_handle: Ptr[void]
+    std_err: Ptr[EfiSimpleTextOutput]
+    runtime_services: Ptr[EfiRuntimeServices]
+    boot_services: Ptr[void]
+
+static_assert(size_of(EfiTableHeader) == 24)
+
+# --- Privileged checked assembly kernels (x86-64 hardware I/O & control regs) ---
+
+@requires(no_alloc, no_float, no_simd)
+kernel hw_outb(port: u16, val: u8):
+    return
+
+@requires(no_alloc, no_float, no_simd)
+asm x64.hw_outb(port: u16, val: u8):
+    unsafe:
+        x64.outb(port, val)
+
+@requires(no_alloc, no_float, no_simd)
+kernel hw_outw(port: u16, val: u16):
+    return
+
+@requires(no_alloc, no_float, no_simd)
+asm x64.hw_outw(port: u16, val: u16):
+    unsafe:
+        x64.outw(port, val)
+
+@requires(no_alloc, no_float, no_simd)
+kernel hw_inb(port: u16) -> u8:
+    _ = port
+    return 0x20
+
+@requires(no_alloc, no_float, no_simd)
+asm x64.hw_inb(port: u16) -> u8:
+    unsafe:
+        return x64.inb(port)
+
+@requires(no_alloc, no_float, no_simd)
+kernel hw_rdtsc() -> u64:
+    return 0
+
+@requires(no_alloc, no_float, no_simd)
+asm x64.hw_rdtsc() -> u64:
+    return x64.rdtsc()
+
+@requires(no_alloc, no_float, no_simd)
+asm arm64.hw_rdtsc() -> u64:
+    return arm64.read_cntpct()
+
+@requires(no_alloc, no_float, no_simd)
+kernel hw_read_cr0() -> u64:
+    return 0
+
+@requires(no_alloc, no_float, no_simd)
+asm x64.hw_read_cr0() -> u64:
+    unsafe:
+        return x64.read_cr0()
+
+@requires(no_alloc, no_float, no_simd)
+kernel hw_read_cr3() -> u64:
+    return 0
+
+@requires(no_alloc, no_float, no_simd)
+asm x64.hw_read_cr3() -> u64:
+    unsafe:
+        return x64.read_cr3()
+
+@requires(no_alloc, no_float, no_simd)
+kernel hw_halt_forever():
+    loop:
+        cpu_relax()
+
+@requires(no_alloc, no_float, no_simd)
+asm x64.hw_halt_forever():
+    unsafe:
+        x64.cli()
+        loop:
+            x64.hlt()
+
+@requires(no_alloc, no_float, no_simd)
+asm arm64.hw_halt_forever():
+    unsafe:
+        arm64.daif_set(0xF)
+        loop:
+            arm64.wfi()
+
+# --- Verified interrupt handler (`@interrupt`, `@requires(no_traps, max_stack_bytes(512))`) ---
+
+@interrupt
+@requires(no_traps, max_stack_bytes(512))
+fn timer_isr(frame: Ptr[InterruptFrame]):
+    # Proven trap-free, float/SIMD-free, and <= 512 bytes worst-case stack.
+    _ = frame
+    return
+
+# --- 16550 COM1 UART serial driver (0x3F8) ---
+
+const COM1: u16 = 0x3F8
+
+@requires(no_alloc, no_float, no_simd)
+fn serial_init():
+    hw_outb(COM1 + 1, 0x00) # Disable interrupts
+    hw_outb(COM1 + 3, 0x80) # Enable DLAB (set baud rate divisor)
+    hw_outb(COM1 + 0, 0x03) # 38400 baud (lo byte)
+    hw_outb(COM1 + 1, 0x00) # (hi byte)
+    hw_outb(COM1 + 3, 0x03) # 8 bits, no parity, one stop bit
+    hw_outb(COM1 + 2, 0xC7) # Enable FIFO, clear them, 14-byte threshold
+    hw_outb(COM1 + 4, 0x0B) # IRQs enabled, RTS/DSR set
+
+@requires(no_alloc, no_float, no_simd)
+fn serial_write_byte(b: u8):
+    loop (hw_inb(COM1 + 5) & 0x20) == 0:
+        cpu_relax()
+    hw_outb(COM1, b)
+
+@requires(no_alloc, no_float, no_simd)
+fn serial_write_str(s: str):
+    loop b in s.as_bytes():
+        serial_write_byte(b)
+
+@requires(no_alloc, no_float, no_simd)
+fn serial_write_hex(val: u64):
+    serial_write_str("0x")
+    hex = "0123456789ABCDEF".as_bytes()
+    loop i in 0..16:
+        nib = (val >> (((15 - i) * 4) as u64)) & 0xF
+        serial_write_byte(hex[nib])
+
+fn uefi_print_ascii(con: Ptr[EfiSimpleTextOutput], s: str):
+    bytes = s.as_bytes()
+    mut utf16: [u16, 128] = splat(0)
+    n = min(bytes.len(), 127)
+    loop i in 0..n:
+        utf16[i] = bytes[i] as u16
+    utf16[n] = 0
+    unsafe:
+        proto = con.read()
+        _ = (proto.output_string)(con, utf16.as_ptr() as Ptr[u16])
+
+# --- Kernel entry point (`@entry` implies C ABI / Win64 on UEFI x86-64) ---
+
+@entry
+@requires(max_stack_bytes(4096))
+fn efi_main(image_handle: Ptr[void], st: Ptr[EfiSystemTable]) -> u64:
+    _ = image_handle
+    serial_init()
+    serial_write_str("\r\n[neoc-os] Booted 64-bit freestanding UEFI kernel!\r\n")
+
+    # Exercise UEFI ConOut protocol (Win64 C ABI indirect calls)
+    unsafe:
+        sys = st.read()
+        con = sys.con_out
+        proto = con.read()
+        _ = (proto.clear_screen)(con)
+        uefi_print_ascii(con, "neoc-os: booted on UEFI!\r\n")
+
+    # Exercise inline lock-free Atomic[u32].compare_exchange (zero neort dependency)
+    mut lock = Atomic[u32](0)
+    acquired = lock.compare_exchange(0, 1, Ordering.Acquire, Ordering.Relaxed)
+    if acquired:
+        serial_write_str("[neoc-os] Inline Atomic[u32] CAS lock: OK\r\n")
+    else:
+        serial_write_str("[neoc-os] Inline Atomic[u32] CAS lock: FAIL\r\n")
+
+    # Inspect live CPU hardware registers via checked privileged asm
+    serial_write_str("[neoc-os] CR0   = ")
+    serial_write_hex(hw_read_cr0())
+    serial_write_str("\r\n[neoc-os] CR3   = ")
+    serial_write_hex(hw_read_cr3())
+    serial_write_str("\r\n[neoc-os] RDTSC = ")
+    serial_write_hex(hw_rdtsc())
+    serial_write_str("\r\n[neoc-os] ISR   = verified (@interrupt, no_traps, no_float, no_simd, <=512B stack)\r\n")
+    serial_write_str("[neoc-os] Powering off via UEFI ResetSystem(Shutdown)...\r\n")
+
+    unsafe:
+        sys = st.read()
+        rs = sys.runtime_services.read()
+        (rs.reset_system)(2, 0, 0, Option.None)
+
+    hw_outw(0x604, 0x2000)
+    hw_halt_forever()
+    return 0

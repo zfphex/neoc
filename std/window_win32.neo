@@ -316,6 +316,9 @@ struct WinAppThreadCtx:
 @os(windows), extern
 fn _win32_app_thread_entry(arg: mut Ptr[void]) -> u32:
     unsafe:
+        tname = "app"
+        prof_slot = rt_profile_thread_enter(tname.as_ptr(), tname.len())
+        defer rt_profile_thread_exit(prof_slot)
         ctx = arg as mut Ptr[WinAppThreadCtx]
         ctx.exit_code = (ctx.entry)()
         if ctx.coord is Some(c):
