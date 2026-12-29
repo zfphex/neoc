@@ -57,10 +57,11 @@ TypeArg :
 ]
 
 #rule("types.prim.infer")[
-  Within a function body, untyped numeric literals and unannotated bindings initialized
+  Within a function body, unsuffixed numeric literals and unannotated bindings initialized
   from them carry a deferred numeric inference variable rather than committing immediately
-  to `i32` or `f64`. Each subsequent use intersects the variable's allowed numeric type
-  set:
+  to `i32` or `f64` (literals carrying an explicit suffix such as `0u32` or `0.0f32` have
+  that concrete type immediately and opt out of inference). Each subsequent use intersects
+  the variable's allowed numeric type set:
   - *Value flow:* Passing or assigning an inferred value to a concrete numeric target
     constrains it to that target or its lossless subtypes; receiving a concrete numeric
     operand (e.g., `v += x`, `v ^= mask`) constrains it to that operand or its lossless
@@ -73,7 +74,7 @@ TypeArg :
     and unsigned types, applying bitwise operations to a float literal, or narrowing after
     widening to a wider type) is a compile-time error.
   - *Finalization:* At type-forming boundaries (composite construction such as `Option`,
-    `Result`, `Box`, `Ptr`, `Slice`, `Vec`, tuples, fixed arrays, `as_bytes`, `reinterpret`,
+    `Result`, `Box`, `Ptr`, `[T]`, `Vec`, tuples, fixed arrays, `as_bytes`, `reinterpret`,
     `heap_alloc`, compile-time reflection, and `simd loop` exit) and at function end, any
     unresolved inference variable materializes to the constraining target's width when
     valid, the narrowest valid type if otherwise constrained, or the default (`i32`, `i64`
@@ -191,9 +192,12 @@ StructField :
     on AArch64.
   - *Register representation & `asm` interoperability:* 128-bit `@simd` types (e.g.
     `std.math.f32x4`, `std.math.i32x4`, `@simd type U8x16 = [u8, 16]`) are first-class
-    `V128` register values in CPU IR (passed and returned directly in `XMM`/`Q` registers
-    with zero `sret` stack slots) and interoperate directly with `asm` SIMD intrinsics
-    (`neon.*`, `sse.*`) without casts.
+    `V128` scalar register values in CPU IR—passed and returned directly in `XMM`/`Q`
+    registers (including multi-return tuples up to 4 scalar elements) with zero `sret`
+    stack slots, spilling to 16-byte stack slots only when register argument slots are
+    exhausted—and interoperate directly with `asm` SIMD intrinsics (`neon.*`, `sse.*`)
+    without casts. `@repr(c) @simd` structs crossing `extern:` / C-ABI boundaries still
+    follow platform C-ABI aggregate classification.
 ]
 
 #rule("types.simd.mask")[

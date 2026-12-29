@@ -288,6 +288,12 @@ AsmTarget :
     ops such as `(r, g, b, a) = neon.ld4_u8(cur, 0)` and widening ops such as
     `neon.umlal_lo_u8` / `neon.shrn_lo_u16`). Using an intrinsic unavailable on `<target>`
     is a compile-time error.
+  - *Unified 128-bit `@simd` interop:* 128-bit `@simd` structs and array newtypes (such as
+    `std.math.f32x4`, `std.math.i32x4`, or `@simd type U8x16 = [u8, 16]`) share the `V128`
+    register representation with `neon.*` and `sse.*` intrinsics. Values of matching lane
+    shape pass directly into `asm` intrinsics and UFCS vector methods (e.g.,
+    `prod.fadd_f32(bias)` / `prod.addps(bias)`) with zero casts, and intrinsic calls
+    preserve the nominal `@simd` type on return when matching an operand or expected type.
   - *Privileged OS / hardware intrinsics (`asm.privileged`, `ffi.arch`):* Safe `asm`
     kernels forbid privileged ring-0 instructions. Instead, privileged hardware intrinsics
     (`x64.inb`/`inw`/`inl`, `outb`/`outw`/`outl`, `cli`, `sti`, `hlt`,

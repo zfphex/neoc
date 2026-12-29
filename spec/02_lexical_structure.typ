@@ -173,14 +173,16 @@ BoolLiteral :
   Integer literals are parsed up to 128-bit precision (`i128` in the AST) and MAY carry an
   explicit type suffix (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, or on decimal
   literals `f32`/`f64`, optionally preceded by `_`, e.g. `0u32`, `1_000_u64`, `0xFF_u32`,
-  `0f32`). A suffixed literal fixes its concrete type directly and opts out of numeric
-  inference. Without a suffix, when checked against a concrete numeric target type, the
-  literal adopts that type directly (including float targets such as `mut x: f32 = 0` or
-  `draw_offset(42)`). Otherwise it introduces a body-local numeric inference variable (see
-  `types.prim.infer`) that is constrained by subsequent uses within the function body.
-  Unary `-` on an integer literal restricts it to signed integer or float types. When
-  unconstrained, an unsuffixed integer literal defaults to `i32` (or `i64` if outside `i32`
-  range).
+  `0f32`). Non-decimal literals (`0x`, `0b`, `0o`) accept only integer suffixes (in `0x`
+  literals, `f`, `3`, and `2` remain hexadecimal digits); a decimal literal with `f32` or
+  `f64` lexes as a float literal. A suffixed literal fixes its concrete type directly and
+  opts out of numeric inference. Without a suffix, when checked against a concrete numeric
+  target type, the literal adopts that type directly (including float targets such as
+  `mut x: f32 = 0` or `draw_offset(42)`). Otherwise it introduces a body-local numeric
+  inference variable (see `types.prim.infer`) that is constrained by subsequent uses within
+  the function body. Unary `-` on an integer literal restricts it to signed integer or
+  float types. When unconstrained, an unsuffixed integer literal defaults to `i32` (or
+  `i64` if outside `i32` range).
 ]
 
 #rule("lex.lit.float")[

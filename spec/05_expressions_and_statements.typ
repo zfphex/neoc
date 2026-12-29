@@ -302,10 +302,12 @@ From highest to lowest precedence:
 #rule("expr.reinterpret")[
   `reinterpret[T](x)` reinterprets the bit pattern of `x` as type `T` without numeric
   conversion, preserving signed zeros and NaN payloads. Both source and target types must
-  be numeric scalars or numeric `@simd` types of equal byte size; booleans, pointers, and
-  arbitrary aggregates are rejected. Scalar bitcasts lower to register moves (`fmov` on
-  AArch64, `movd`/`movq` on x86-64); inside `simd loop`, reinterpreting between packed
-  32-bit values and `[i16|u16, 2]` or `[i8|u8, 4]` lanes lowers to zero-cost vector
+  be numeric scalars, numeric `@simd` types, or `asm` vector values of equal byte size;
+  booleans, pointers, and arbitrary aggregates are rejected. Scalar bitcasts lower to
+  register moves (`fmov` on AArch64, `movd`/`movq` on x86-64); 128-bit `@simd` and `asm`
+  vector bitcasts (such as `reinterpret[i32x4](v)` and `reinterpret[f32x4](bits)`) stay in
+  vector registers with zero stack spills; inside `simd loop`, reinterpreting between
+  packed 32-bit values and `[i16|u16, 2]` or `[i8|u8, 4]` lanes lowers to zero-cost vector
   bitcasts.
 ]
 
@@ -340,6 +342,9 @@ From highest to lowest precedence:
     (deterministic dot product), `a.avg(b)` (overflow-free vectorized rounding average
     `(a + b + 1) >> 1`), and `x.rcp_approx()` / `x.rsqrt_approx()` (vectorized reciprocal
     and reciprocal square-root).
+  - *Streaming stores:* `v.stream_store(mut_slice)` emits non-temporal stores bypassing
+    cache (`movntdq` on x86-64, `stnp` on AArch64), and `Simd.stream_fence()` emits the
+    matching store-ordering fence (`sfence` on x86-64, `dmb st` on AArch64).
 ]
 
 === `if`, `is`, `select`, and `match` Expressions #status("Core v1")
