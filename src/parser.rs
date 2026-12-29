@@ -2646,9 +2646,25 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                                 self.expect(TokKind::RParen, "items.attr")?;
                                 align_val = Some((aspan, av));
                             }
+                            "cache_align" => {
+                                if self.peek() == TokKind::LParen {
+                                    let sp = self.cur_span();
+                                    self.diags.error(
+                                        sp,
+                                        "items.attr",
+                                        "`@cache_align` takes no arguments",
+                                    );
+                                    self.bump();
+                                    while self.peek() != TokKind::RParen && self.peek() != TokKind::Eof {
+                                        self.bump();
+                                    }
+                                    self.eat(TokKind::RParen);
+                                }
+                                align_val = Some((aspan, Some(0)));
+                            }
                             _ => {
                                 let msg = format!(
-                                    "unsupported statement attribute `@{}` (expected `@align(N)`, `@lanes(W)`, `@requires(...)`, `@stream`, `@wrapping`, `@cold`, or `@uniform_skip`)",
+                                    "unsupported statement attribute `@{}` (expected `@align(N)`, `@cache_align`, `@lanes(W)`, `@requires(...)`, `@stream`, `@wrapping`, `@cold`, or `@uniform_skip`)",
                                     attr_str
                                 );
                                 self.diags.error(aspan, "items.attr", msg);
@@ -2811,7 +2827,11 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                         self.diags.error(
                             aspan,
                             "items.attr",
-                            "`@align(N)` is only valid on variable bindings",
+                            if a_opt == Some(0) {
+                                "`@cache_align` is only valid on variable bindings"
+                            } else {
+                                "`@align(N)` is only valid on variable bindings"
+                            },
                         );
                     }
                 }

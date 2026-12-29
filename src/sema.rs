@@ -282,6 +282,7 @@ pub struct StructFieldMeta {
     pub offset: u32,
     pub decl_index: u32,
     pub is_packed: bool,
+    pub cache_align: bool,
     pub default_val: Option<ConstVal>,
     pub default_span: Option<Span>,
     pub cname: Option<String>,
@@ -2384,21 +2385,36 @@ impl ProgramIndex {
                     let repr_packed = has_attr_arg(&s.attrs, &self.interner, "repr", Some("packed"));
                     let repr_c = repr_packed || has_attr_arg(&s.attrs, &self.interner, "repr", Some("c"));
                     let mut explicit_align = 0u32;
+                    let cache_line = self.target_arch.cache_line_bytes();
                     for a in &s.attrs {
-                        if self.interner.resolve(a.name) == "align" {
-                            if let Some(AttrArg::Int(v)) = a.args.first()
-                                && *v > 0
-                                && (*v as u64).is_power_of_two()
-                                && *v <= (1i64 << 20)
-                            {
-                                explicit_align = *v as u32;
-                            } else {
-                                diags.error(
-                                    a.span,
-                                    "types.struct.align",
-                                    "`@align(N)` requires a positive power-of-two integer (<= 1048576)",
-                                );
+                        match self.interner.resolve(a.name) {
+                            "align" => {
+                                if let Some(AttrArg::Int(v)) = a.args.first()
+                                    && *v > 0
+                                    && (*v as u64).is_power_of_two()
+                                    && *v <= (1i64 << 20)
+                                {
+                                    explicit_align = explicit_align.max(*v as u32);
+                                } else {
+                                    diags.error(
+                                        a.span,
+                                        "types.struct.align",
+                                        "`@align(N)` requires a positive power-of-two integer (<= 1048576)",
+                                    );
+                                }
                             }
+                            "cache_align" => {
+                                if !a.args.is_empty() {
+                                    diags.error(
+                                        a.span,
+                                        "types.struct.align",
+                                        "`@cache_align` takes no arguments",
+                                    );
+                                } else {
+                                    explicit_align = explicit_align.max(cache_line);
+                                }
+                            }
+                            _ => {}
                         }
                     }
                     let is_simd = has_attr_arg(&s.attrs, &self.interner, "simd", None);
@@ -3095,12 +3111,23 @@ impl ProgramIndex {
                                     && (*v as u64).is_power_of_two()
                                     && *v <= 4096
                                 {
-                                    fn_align = *v as u16;
+                                    fn_align = fn_align.max(*v as u16);
                                 } else {
                                     diags.error(
                                         a.span,
                                         "items.attr",
                                         "`@align(N)` on functions requires a power-of-two integer up to 4096",
+                                    );
+                                }
+                            }
+                            "cache_align" => {
+                                if a.args.is_empty() {
+                                    fn_align = fn_align.max(self.target_arch.cache_line_bytes() as u16);
+                                } else {
+                                    diags.error(
+                                        a.span,
+                                        "items.attr",
+                                        "`@cache_align` takes no arguments",
                                     );
                                 }
                             }
@@ -5270,10 +5297,19 @@ impl ProgramIndex {
                         let repr_c = sm.repr_c;
                         let repr_packed = sm.repr_packed;
                         let explicit_align = sm.explicit_align;
+                        let cache_line = self.target_arch.cache_line_bytes();
                         let needs_sort = !repr_c
                             && sm.fields.windows(2).any(|w| {
-                                let aa = self.types[w[0].ty.0 as usize].align;
-                                let ba = self.types[w[1].ty.0 as usize].align;
+                                let aa = if w[0].cache_align {
+                                    self.types[w[0].ty.0 as usize].align.max(cache_line)
+                                } else {
+                                    self.types[w[0].ty.0 as usize].align
+                                };
+                                let ba = if w[1].cache_align {
+                                    self.types[w[1].ty.0 as usize].align.max(cache_line)
+                                } else {
+                                    self.types[w[1].ty.0 as usize].align
+                                };
                                 ba > aa || (ba == aa && w[1].decl_index < w[0].decl_index)
                             });
                         let old_size = self.types[ti].size;
@@ -5285,13 +5321,21 @@ impl ProgramIndex {
                         };
                         if needs_sort {
                             fields.sort_by(|a, b| {
-                                let aa = self.types[a.ty.0 as usize].align;
-                                let ba = self.types[b.ty.0 as usize].align;
+                                let aa = if a.cache_align {
+                                    self.types[a.ty.0 as usize].align.max(cache_line)
+                                } else {
+                                    self.types[a.ty.0 as usize].align
+                                };
+                                let ba = if b.cache_align {
+                                    self.types[b.ty.0 as usize].align.max(cache_line)
+                                } else {
+                                    self.types[b.ty.0 as usize].align
+                                };
                                 ba.cmp(&aa).then(a.decl_index.cmp(&b.decl_index))
                             });
                         }
                         let (total_size, max_align, is_copy, offsets_changed) =
-                            layout_struct_fields(&self.types, &mut fields, repr_packed, explicit_align, old_copy);
+                            layout_struct_fields(&self.types, &mut fields, repr_packed, explicit_align, cache_line, old_copy);
                         let meta = &mut self.types[ti];
                         meta.size = total_size;
                         meta.align = max_align;
@@ -5337,9 +5381,9 @@ impl ProgramIndex {
         let tid = self
             .resolve_type_in_file_for_os(s.span.file, s.name, os_mask)
             .unwrap_or(TypeId::ERROR);
-        let repr_c = match &self.types[tid.0 as usize].kind {
-            TypeKind::Struct(sm) => sm.repr_c,
-            _ => false,
+        let (repr_c, repr_packed) = match &self.types[tid.0 as usize].kind {
+            TypeKind::Struct(sm) => (sm.repr_c, sm.repr_packed),
+            _ => (false, false),
         };
         let mut fields = Vec::with_capacity(s.fields.len());
         let mut com_refs_field = None;
@@ -5427,12 +5471,33 @@ impl ProgramIndex {
                     format!("`@packed` can only be applied to nested `struct` fields, got `{fty_s}`"),
                 );
             }
+            let mut cache_align = false;
+            for a in &f.attrs {
+                if self.interner.resolve(a.name) == "cache_align" {
+                    if !a.args.is_empty() {
+                        diags.error(
+                            a.span,
+                            "types.struct.align",
+                            "`@cache_align` takes no arguments",
+                        );
+                    }
+                    if repr_packed {
+                        diags.error(
+                            a.span,
+                            "types.struct.align",
+                            "`@cache_align` cannot be used on fields of a `@repr(packed)` struct",
+                        );
+                    }
+                    cache_align = true;
+                }
+            }
             fields.push(StructFieldMeta {
                 name: f.name,
                 ty: fty,
                 offset: 0,
                 decl_index: i as u32,
                 is_packed,
+                cache_align,
                 default_val: None,
                 default_span: f.default_span,
                 cname,
@@ -6409,16 +6474,25 @@ impl ProgramIndex {
             }
         };
 
+        let cache_line = self.target_arch.cache_line_bytes();
         if !repr_c && !is_simd {
             fields.sort_by(|a, b| {
-                let aa = self.types[a.ty.0 as usize].align;
-                let ba = self.types[b.ty.0 as usize].align;
+                let aa = if a.cache_align {
+                    self.types[a.ty.0 as usize].align.max(cache_line)
+                } else {
+                    self.types[a.ty.0 as usize].align
+                };
+                let ba = if b.cache_align {
+                    self.types[b.ty.0 as usize].align.max(cache_line)
+                } else {
+                    self.types[b.ty.0 as usize].align
+                };
                 ba.cmp(&aa).then(a.decl_index.cmp(&b.decl_index))
             });
         }
 
         let (mut total_size, mut max_align, is_copy, _) =
-            layout_struct_fields(&self.types, &mut fields, repr_packed, explicit_align, !already_non_copy);
+            layout_struct_fields(&self.types, &mut fields, repr_packed, explicit_align, cache_line, !already_non_copy);
 
         let mut simd_lane = None;
         let mut simd_lanes = 0u8;
@@ -25973,6 +26047,7 @@ fn layout_struct_fields(
     fields: &mut [StructFieldMeta],
     repr_packed: bool,
     explicit_align: u32,
+    cache_line: u32,
     init_copy: bool,
 ) -> (u32, u32, bool, bool) {
     let mut offset = 0u32;
@@ -25994,7 +26069,13 @@ fn layout_struct_fields(
             continue;
         }
         let fm = &types[f.ty.0 as usize];
-        let fa = if repr_packed { 1 } else { fm.align };
+        let fa = if repr_packed {
+            1
+        } else if f.cache_align {
+            fm.align.max(cache_line)
+        } else {
+            fm.align
+        };
         max_align = max_align.max(fa);
         offset = align_up(offset, fa);
         if f.offset != offset {
@@ -26002,6 +26083,9 @@ fn layout_struct_fields(
             offsets_changed = true;
         }
         offset += fm.size;
+        if f.cache_align && !repr_packed {
+            offset = align_up(offset, cache_line);
+        }
         is_copy &= fm.is_copy;
     }
     max_align = max_align.max(explicit_align);

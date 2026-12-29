@@ -623,3 +623,116 @@ fn main() -> i32:
     // Scratch FP regs in Win64 ABI must be xmm4/xmm5, not SysV's xmm14/xmm15 (which are only saved/restored).
     assert!(win_asm.contains("xmm4"), "win64_caller should use Win64 scratch xmm4:\n{win_asm}");
 }
+
+#[test]
+fn cache_align_on_structs_fields_locals_fns_and_formatting() {
+    let x64_src = r#"
+@cache_align
+@repr(c)
+struct Slot:
+    seq: Atomic[u64]
+    val: u64
+
+@repr(c)
+struct Counters:
+    prefix: u8
+    @cache_align
+    head: Atomic[u64]
+    @cache_align
+    tail: Atomic[u64]
+    after: u8
+
+struct Reordered:
+    small_a: u8
+    @cache_align
+    hot: Atomic[u64]
+    small_b: u8
+
+static_assert(size_of(Slot) == 64)
+static_assert(align_of(Slot) == 64)
+static_assert(align_of(Counters) == 64)
+static_assert(field_offset(Counters, prefix) == 0)
+static_assert(field_offset(Counters, head) == 64)
+static_assert(field_offset(Counters, tail) == 128)
+static_assert(field_offset(Counters, after) == 192)
+static_assert(size_of(Counters) == 256)
+static_assert(align_of(Reordered) == 64)
+static_assert(field_offset(Reordered, hot) == 0)
+static_assert(field_offset(Reordered, small_a) == 64)
+static_assert(field_offset(Reordered, small_b) == 65)
+
+@cache_align
+fn check_local() -> u64:
+    @cache_align
+    mut buf: [u64, 4] = splat(0)
+    unsafe:
+        return (buf.as_ptr() as u64) & 63
+
+fn main() -> i32:
+    assert(check_local() == 0)
+    return 0
+"#;
+    let mut x64_opts = CompileOptions::default();
+    x64_opts.target = TargetArch::X86_64;
+    compile_source("cache_align_x64.neo", x64_src, x64_opts).expect("x64 @cache_align compiles");
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(run_jit_i32(x64_src, CompileOptions::default()).unwrap(), 0);
+
+    // On AArch64, `@cache_align` uses 128-byte destructive-interference lines.
+    let arm_src = r#"
+@cache_align
+@repr(c)
+struct Slot:
+    seq: Atomic[u64]
+    val: u64
+
+@repr(c)
+struct Counters:
+    prefix: u8
+    @cache_align
+    head: Atomic[u64]
+    after: u8
+
+static_assert(size_of(Slot) == 128)
+static_assert(align_of(Slot) == 128)
+static_assert(field_offset(Counters, head) == 128)
+static_assert(field_offset(Counters, after) == 256)
+static_assert(size_of(Counters) == 384)
+
+fn main() -> i32:
+    return 0
+"#;
+    let mut arm_opts = CompileOptions::default();
+    arm_opts.target = TargetArch::AArch64;
+    arm_opts.target_os = TargetOs::Linux;
+    compile_source("cache_align_arm64.neo", arm_src, arm_opts).expect("arm64 @cache_align compiles");
+
+    // Formatter must preserve `@cache_align` idempotently.
+    let formatted = neoc::fmt::format_source(x64_src, neoc::fmt::FmtConfig::default()).expect("format @cache_align");
+    assert!(formatted.contains("@cache_align\n"));
+    let formatted2 = neoc::fmt::format_source(&formatted, neoc::fmt::FmtConfig::default()).expect("reformat @cache_align");
+    assert_eq!(formatted, formatted2);
+
+    // Negative: `@cache_align` on field of `@repr(packed)` struct is rejected.
+    let bad_packed = r#"
+@repr(packed)
+struct BadPacked:
+    @cache_align
+    x: u64
+
+fn main() -> i32:
+    return 0
+"#;
+    assert!(compile_source("bad_packed_cache_align.neo", bad_packed, CompileOptions::default()).is_err());
+
+    // Negative: `@cache_align(64)` rejects arguments.
+    let bad_args = r#"
+@cache_align(64)
+struct BadArgs:
+    x: u64
+
+fn main() -> i32:
+    return 0
+"#;
+    assert!(compile_source("bad_args_cache_align.neo", bad_args, CompileOptions::default()).is_err());
+}

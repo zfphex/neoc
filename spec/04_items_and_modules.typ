@@ -121,8 +121,13 @@ AttrArg :
   - `@gpu` / `@gpu(vertex)` / `@gpu(fragment)` / `@gpu(compute)` / `@gpu(compute, x, y, z)`
     — marks a function as a GPU shader or helper (Chapter 10).
   - `@align(N)` — requests power-of-two byte alignment on a `struct` (`N <= 1048576`,
-    e.g., `@align(4096)` for page tables) or on a local stack binding / fixed-size array
-    (`N <= 4096`, e.g., `@align(64) mut tile: [u32, 1024]`).
+    e.g., `@align(4096)` for page tables), a function (`N <= 4096`), or a local stack
+    binding / fixed-size array (`N <= 4096`, e.g., `@align(64) mut tile: [u32, 1024]`).
+  - `@cache_align` — aligns to the target destructive-interference cache line (`64` bytes
+    on `x86_64`, `128` bytes on `aarch64`): on a `struct`, raises alignment and rounds
+    `size_of` to a cache-line multiple; on a struct field, aligns the field start and pads
+    after the field to the next cache line to prevent false sharing; on a function or local
+    stack binding, aligns entry or stack storage to a cache line.
   - `@uniform_skip` — marks an `if`, `simd loop`, or `par simd loop` for uniform
     all-inactive lane skipping (Chapter 7 / Chapter 11).
   - `@extern` — marks a top-level `fn` (in the `native` profile, with C-ABI-compatible

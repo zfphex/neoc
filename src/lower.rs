@@ -3413,7 +3413,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let dst_slot_p = if needs_own_slot {
                     let (sz, al) = {
                         let dm = self.tmeta(dst_ty);
-                        (dm.size, dm.align.max(1).max(align.unwrap_or(1)))
+                        let extra_al = match *align {
+                            Some(0) => self.target_arch.cache_line_bytes(),
+                            Some(a) => a,
+                            None => 1,
+                        };
+                        (dm.size, dm.align.max(1).max(extra_al))
                     };
                     let slot = self.ir.new_slot(sz.max(1), al);
                     Some((

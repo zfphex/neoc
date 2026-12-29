@@ -110,6 +110,13 @@ impl TargetArch {
         }
     }
 
+    pub const fn cache_line_bytes(self) -> u32 {
+        match self {
+            TargetArch::X86_64 => 64,
+            TargetArch::AArch64 => 128,
+        }
+    }
+
     pub fn default_simd_bytes(self) -> u32 {
         #[cfg(target_arch = "x86_64")]
         if self == TargetArch::X86_64 && std::is_x86_feature_detected!("avx2") {

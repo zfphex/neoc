@@ -1559,7 +1559,11 @@ impl<'a> FileFormatter<'a> {
             } => {
                 if let Some(a) = align {
                     self.push_indent(indent);
-                    let _ = writeln!(self.out, "@align({a})");
+                    if *a == 0 {
+                        self.out.push_str("@cache_align\n");
+                    } else {
+                        let _ = writeln!(self.out, "@align({a})");
+                    }
                 }
                 self.push_indent(indent);
                 let mut prefix = String::new();

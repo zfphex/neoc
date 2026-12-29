@@ -93,6 +93,12 @@ StructField :
   - *Explicit alignment (`@align(N)`):* A struct annotated with `@align(N)` (power-of-two
     byte alignment `N <= 1048576`) raises the struct's alignment to at least `N` and rounds
     its total size up to a multiple of `N` (e.g., `@align(4096)` for hardware page tables).
+  - *Cache-line isolation (`@cache_align`):* On a `struct`, raises alignment to the target
+    cache-line size (`64` bytes on `x86_64`, `128` bytes on `aarch64`) and rounds `size_of`
+    up to a multiple of that cache line. On a struct field, aligns the field's start offset
+    to the target cache line and rounds the following field offset up to the next cache
+    line so neither preceding nor following fields can share its cache line (invalid on
+    fields of `@repr(packed)` structs).
 ]
 
 #rule("types.struct.construct")[
