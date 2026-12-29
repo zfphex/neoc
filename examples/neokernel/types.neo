@@ -295,10 +295,13 @@ const MPMC_MASK: u64 = 63
 const PMM_WORDS: u64 = 64
 const PMM_MAX_PAGES: u64 = 4096
 
+@align(64)
 @repr(c)
 struct RingSlot:
     seq: Atomic[u64]
     val: u64
+
+static_assert(size_of(RingSlot) == 64)
 
 # 512-byte struct used to test `rep movsb` inside `@interrupt` when `RFLAGS.DF == 1`.
 @repr(c)
@@ -370,6 +373,7 @@ struct Kernel:
     # Lock-free physical page allocator (4096 pages = 16 MiB)
     pmm_base: u64
     pmm_total_pages: u64
+    pmm_next_word: Atomic[u64]
     pmm_bitmap: [Atomic[u64], 64]
     # Data-oriented SoA scheduler state
     sched_count: u32
@@ -377,26 +381,41 @@ struct Kernel:
     sched_state: [u8, 8]
     sched_rsp: [u64, 8]
     sched_stack_base: [u64, 8]
-    sched_runs: [Atomic[u64], 8]
     sched_done: Atomic[u32]
     sched_main_rsp: u64
-    # Lock-free MPMC ring buffer
+    # Strided by 8 qwords (64 bytes) so each thread's run counter sits on its own cache line.
+    _pad_sched_runs: [u64, 8]
+    sched_runs: [Atomic[u64], 64]
+    # Lock-free MPMC ring buffer (producer/consumer cursors on separate 64-byte cache lines)
+    _pad_ring0: [u64, 8]
     ring_head: Atomic[u64]
+    _pad_ring_head: [u64, 7]
     ring_tail: Atomic[u64]
+    _pad_ring_tail: [u64, 7]
     ring_slots: [RingSlot, 64]
     ipc_produced: Atomic[u64]
+    _pad_ipc_prod: [u64, 7]
     ipc_consumed: Atomic[u64]
-    # SMP multi-core torture test
+    _pad_ipc_cons: [u64, 7]
+    # SMP multi-core torture test (separate cache lines to avoid cross-counter false sharing)
     ap_trampoline_phys: u64
     ap_lapic_ids: [u32, 4]
     smp_online: Atomic[u32]
+    _pad_smp_online: [u8, 60]
     smp_go: Atomic[u32]
+    _pad_smp_go: [u8, 60]
     smp_done: Atomic[u32]
+    _pad_smp_done: [u8, 60]
     smp_sum_u8: Atomic[u8]
+    _pad_smp_u8: [u8, 63]
     smp_sum_u16: Atomic[u16]
+    _pad_smp_u16: [u8, 62]
     smp_sum_u32: Atomic[u32]
+    _pad_smp_u32: [u8, 60]
     smp_sum_u64: Atomic[u64]
+    _pad_smp_u64: [u64, 7]
     smp_xor_u64: Atomic[u64]
+    _pad_smp_xor: [u64, 7]
     # Ring 3 user-mode syscall test
     user_code_vaddr: u64
     user_stack_vaddr: u64
@@ -406,3 +425,5 @@ struct Kernel:
     user_exited: Atomic[u32]
     # Failure counter
     failures: Atomic[u32]
+
+static_assert(size_of(Kernel) <= 16 * 4096)

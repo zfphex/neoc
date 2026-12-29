@@ -16,10 +16,17 @@ fn mem_zero_bytes(dst: u64, len: u64):
 
 fn mem_copy_bytes(dst: u64, src: u64, len: u64):
     unsafe:
-        d = dst as mut Ptr[u8]
-        s = src as Ptr[u8]
-        loop i in 0..len:
-            d.add(i).write(s.add(i).read())
+        words = len / 8
+        d64 = dst as mut Ptr[u64]
+        s64 = src as Ptr[u64]
+        loop i in 0..words:
+            d64.add(i).write(s64.add(i).read())
+        mut off = words * 8
+        d8 = dst as mut Ptr[u8]
+        s8 = src as Ptr[u8]
+        loop off < len:
+            d8.add(off).write(s8.add(off).read())
+            off += 1
 
 # --- Lock-free bitmap Physical Memory Manager (PMM) ---
 
@@ -28,14 +35,21 @@ fn pmm_init(k: mut Ptr[Kernel], pool_phys: u64, num_pages: u64):
         k.pmm_base = pool_phys
         capped = min(num_pages, PMM_MAX_PAGES)
         k.pmm_total_pages = capped
+        k.pmm_next_word.store(0, Ordering.Relaxed)
         loop i in 0..PMM_WORDS:
             k.pmm_bitmap[i].store(0, Ordering.Relaxed)
 
 @requires(no_blocking)
-fn pmm_alloc_page(k: mut Ptr[Kernel]) -> Option[PhysAddr]:
+fn pmm_alloc_page_unzeroed(k: mut Ptr[Kernel]) -> Option[PhysAddr]:
     unsafe:
         max_words = (k.pmm_total_pages + 63) / 64
-        loop wi in 0..max_words:
+        if max_words == 0:
+            return Option.None
+        start_w = k.pmm_next_word.load(Ordering.Relaxed) % max_words
+        loop step in 0..max_words:
+            mut wi = start_w + step
+            if wi >= max_words:
+                wi -= max_words
             loop:
                 cur = k.pmm_bitmap[wi].load(Ordering.Acquire)
                 if cur == 0xFFFF_FFFF_FFFF_FFFF:
@@ -43,12 +57,20 @@ fn pmm_alloc_page(k: mut Ptr[Kernel]) -> Option[PhysAddr]:
                 bit = (~cur).ctz() as u64
                 page_idx = wi * 64 + bit
                 if page_idx >= k.pmm_total_pages:
-                    return Option.None
+                    break
                 next = cur | (1 << bit)
                 if k.pmm_bitmap[wi].compare_exchange(cur, next, Ordering.AcqRel, Ordering.Relaxed):
+                    k.pmm_next_word.store(wi, Ordering.Relaxed)
                     addr = k.pmm_base + page_idx * 4096
-                    mem_zero_bytes(addr, 4096)
                     return Option.Some(PhysAddr(addr))
+    return Option.None
+
+@requires(no_blocking)
+fn pmm_alloc_page(k: mut Ptr[Kernel]) -> Option[PhysAddr]:
+    pg_opt = pmm_alloc_page_unzeroed(k)
+    if pg_opt is Option.Some(phys):
+        mem_zero_bytes(phys as u64, 4096)
+        return Option.Some(phys)
     return Option.None
 
 fn pmm_free_page(k: mut Ptr[Kernel], phys: PhysAddr):
@@ -63,17 +85,25 @@ fn pmm_free_page(k: mut Ptr[Kernel], phys: PhysAddr):
         bit = idx % 64
         mask: u64 = ~(1 << bit)
         _ = k.pmm_bitmap[wi].fetch_and(mask, Ordering.Release)
+        k.pmm_next_word.store(wi, Ordering.Relaxed)
 
 # --- Lock-free Per-CPU 64-byte Slab Allocator ---
 
 fn slab_refill(cpu: mut Ptr[CpuLocal], k: mut Ptr[Kernel]) -> bool:
-    page_opt = pmm_alloc_page(k)
+    page_opt = pmm_alloc_page_unzeroed(k)
     if page_opt is Option.Some(phys):
         base = phys as u64
-        loop i in 0..64:
-            obj = base + (i as u64) * 64
-            slab_free(cpu, obj)
-        return true
+        unsafe:
+            loop i in 0..63:
+                obj = base + (i as u64) * 64
+                (obj as mut Ptr[u64]).write(obj + 64)
+            last = base + 63 * 64
+            loop:
+                head = cpu.slab_head.load(Ordering.Acquire)
+                (last as mut Ptr[u64]).write(head)
+                if cpu.slab_head.compare_exchange(head, base, Ordering.Release, Ordering.Relaxed):
+                    _ = cpu.slab_count.fetch_add(64, Ordering.Relaxed)
+                    return true
     return false
 
 fn slab_alloc(cpu: mut Ptr[CpuLocal], k: mut Ptr[Kernel]) -> u64:
@@ -107,7 +137,7 @@ const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000
 
 @arch(x64)
 fn vmm_clone_pml4(k: mut Ptr[Kernel]) -> bool:
-    pml4_opt = pmm_alloc_page(k)
+    pml4_opt = pmm_alloc_page_unzeroed(k)
     if pml4_opt is Option.Some(new_phys):
         new_addr = new_phys as u64
         unsafe:

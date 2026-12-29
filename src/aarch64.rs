@@ -4322,75 +4322,174 @@ fn emit_arm64_inst(
             let discard = inst.dst == ValueId::NONE;
             if !target.arm64_lse {
                 // Baseline ARMv8.0 LL/SC (`ldxr`/`ldaxr` + `stxr`/`stlxr`) loop.
+                // Operate directly on operand registers with `S0`/`S1` so the common case spills zero regs.
                 let acq_bit: u32 = if matches!(ord, 1 | 3 | 4) { 1 << 15 } else { 0 };
                 let rel_bit: u32 = if matches!(ord, 2 | 3 | 4) { 1 << 15 } else { 0 };
                 let l_ptr = loc_of(ptr);
                 let l_val = loc_of(val);
                 let rd = if discard { S0 } else { dst_gp_reg(dst_loc, S0) };
-                Arm64Enc::new(buf).stp_pre(Gpr::X0, Gpr::X1, Gpr::SP, -16);
-                Arm64Enc::new(buf).stp_pre(Gpr::X2, Gpr::X3, Gpr::SP, -16);
-                let load_adj = |loc: Loc, dst: Gpr, is64: bool, buf: &mut CodeBuf| match loc {
-                    Loc::Reg(r) => {
-                        let mut e = Arm64Enc::new(buf);
-                        match r.0 {
-                            0 => e.ldr_uoff(3, dst, Gpr::SP, 16),
-                            1 => e.ldr_uoff(3, dst, Gpr::SP, 24),
-                            2 => e.ldr_uoff(3, dst, Gpr::SP, 0),
-                            3 => e.ldr_uoff(3, dst, Gpr::SP, 8),
-                            _ => {
-                                if dst.0 != r.0 {
-                                    e.mov(is64, dst, Gpr(r.0));
+                let val_imm12: Option<u16> = if matches!(kind, AtomicRmwKind::Add | AtomicRmwKind::Sub)
+                    && let Loc::Remat(ri) = l_val
+                    && let RematOp::ConstInt(c) = frame.remats[ri as usize]
+                    && (0..4096).contains(&c)
+                {
+                    Some(c as u16)
+                } else {
+                    None
+                };
+                let val_zero = val_imm12.is_none()
+                    && matches!(l_val, Loc::Remat(ri) if matches!(frame.remats[ri as usize], RematOp::ConstInt(0)));
+                let mut used_mask: u32 = 0;
+                if let Loc::Reg(r) = l_ptr {
+                    used_mask |= 1u32 << r.0;
+                }
+                if let Loc::Reg(r) = l_val {
+                    used_mask |= 1u32 << r.0;
+                }
+                if !discard && let Loc::Reg(r) = dst_loc {
+                    used_mask |= 1u32 << r.0;
+                }
+                let mut saved = [Gpr::X0; 4];
+                let mut n_saved = 0usize;
+                let rp = if let Loc::Reg(r) = l_ptr {
+                    Gpr(r.0)
+                } else {
+                    let r = (!used_mask).trailing_zeros() as u8;
+                    used_mask |= 1u32 << r;
+                    saved[n_saved] = Gpr(r);
+                    n_saved += 1;
+                    Gpr(r)
+                };
+                let rv = if val_imm12.is_some() || val_zero {
+                    Gpr::XZR
+                } else if let Loc::Reg(r) = l_val {
+                    Gpr(r.0)
+                } else {
+                    let r = (!used_mask).trailing_zeros() as u8;
+                    used_mask |= 1u32 << r;
+                    saved[n_saved] = Gpr(r);
+                    n_saved += 1;
+                    Gpr(r)
+                };
+                let r_old = if discard {
+                    S0
+                } else if let Loc::Reg(dr) = dst_loc
+                    && Gpr(dr.0) != rp
+                    && (val_imm12.is_some() || val_zero || Gpr(dr.0) != rv)
+                {
+                    Gpr(dr.0)
+                } else {
+                    let r = (!used_mask).trailing_zeros() as u8;
+                    used_mask |= 1u32 << r;
+                    saved[n_saved] = Gpr(r);
+                    n_saved += 1;
+                    Gpr(r)
+                };
+                let sp_adj: u32 = if n_saved == 0 {
+                    0
+                } else if n_saved <= 2 {
+                    if n_saved == 1 {
+                        let r = (!used_mask).trailing_zeros() as u8;
+                        saved[1] = Gpr(r);
+                    }
+                    Arm64Enc::new(buf).stp_pre(saved[0], saved[1], Gpr::SP, -16);
+                    16
+                } else {
+                    let r = (!used_mask).trailing_zeros() as u8;
+                    saved[3] = Gpr(r);
+                    let mut e = Arm64Enc::new(buf);
+                    e.stp_pre(saved[0], saved[1], Gpr::SP, -16);
+                    e.stp_pre(saved[2], saved[3], Gpr::SP, -16);
+                    32
+                };
+                if !matches!(l_ptr, Loc::Reg(_)) {
+                    let mut e = Arm64Enc::new(buf);
+                    match l_ptr {
+                        Loc::Spill(slot) => emit_arm64_ldr_sp(&mut e, rp, arm64_spill_off(frame, slot) + sp_adj),
+                        Loc::Remat(ri) => match frame.remats[ri as usize] {
+                            RematOp::SlotAddr(s, disp) => {
+                                let off = (frame.slot_offsets[s.0 as usize] as i32 + disp) as u32 + sp_adj;
+                                if off < 4096 {
+                                    e.add_imm(true, rp, Gpr::SP, off as u16, false);
+                                } else {
+                                    e.add_imm(true, rp, Gpr::SP, (off >> 12) as u16, true);
+                                    if (off & 0xFFF) != 0 {
+                                        e.add_imm(true, rp, rp, (off & 0xFFF) as u16, false);
+                                    }
                                 }
                             }
-                        }
+                            other => emit_arm64_remat_gp(&mut e, rp, other, frame),
+                        },
+                        _ => {}
                     }
-                    Loc::Spill(slot) => {
-                        let off = frame.spill_base + slot as u32 * frame.spill_stride + 32;
-                        emit_arm64_ldr_sp(&mut Arm64Enc::new(buf), dst, off);
+                }
+                if val_imm12.is_none() && !val_zero && !matches!(l_val, Loc::Reg(_)) {
+                    let mut e = Arm64Enc::new(buf);
+                    match l_val {
+                        Loc::Spill(slot) => emit_arm64_ldr_sp(&mut e, rv, arm64_spill_off(frame, slot) + sp_adj),
+                        Loc::Remat(ri) => match frame.remats[ri as usize] {
+                            RematOp::SlotAddr(s, disp) => {
+                                let off = (frame.slot_offsets[s.0 as usize] as i32 + disp) as u32 + sp_adj;
+                                if off < 4096 {
+                                    e.add_imm(true, rv, Gpr::SP, off as u16, false);
+                                } else {
+                                    e.add_imm(true, rv, Gpr::SP, (off >> 12) as u16, true);
+                                    if (off & 0xFFF) != 0 {
+                                        e.add_imm(true, rv, rv, (off & 0xFFF) as u16, false);
+                                    }
+                                }
+                            }
+                            other => emit_arm64_remat_gp(&mut e, rv, other, frame),
+                        },
+                        _ => {}
                     }
-                    Loc::Remat(ri) => match frame.remats[ri as usize] {
-                        RematOp::SlotAddr(s, disp) => {
-                            let off = (frame.slot_offsets[s.0 as usize] as i32 + disp + 32) as u64;
-                            let mut e = Arm64Enc::new(buf);
-                            e.mov_imm64(S1, off);
-                            e.add(true, dst, Gpr::SP, S1);
-                        }
-                        other => emit_arm64_remat_gp(&mut Arm64Enc::new(buf), dst, other, frame),
-                    },
-                    Loc::None => {}
-                };
-                load_adj(l_ptr, Gpr::X0, true, buf);
-                load_adj(l_val, Gpr::X1, is_64, buf);
+                }
                 let mut e = Arm64Enc::new(buf);
                 let l_loop = e.buf.new_label();
                 e.buf.bind_label(l_loop);
-                let ldxr = ((sz as u32) << 30) | 0x085F_7C00u32 | acq_bit | (Gpr::X0.enc() << 5) | Gpr::X2.enc();
+                let ldxr = ((sz as u32) << 30) | 0x085F_7C00u32 | acq_bit | (rp.enc() << 5) | r_old.enc();
                 e.emit(ldxr);
-                asm!(e, "{} {}, [x0]", if acq_bit != 0 { "ldaxr" } else { "ldxr" }, Gpr::X2.name(is_64));
-                match kind {
-                    AtomicRmwKind::Swap => e.mov(is_64, Gpr::X3, Gpr::X1),
-                    AtomicRmwKind::Add => e.add(is_64, Gpr::X3, Gpr::X2, Gpr::X1),
-                    AtomicRmwKind::Sub => e.sub(is_64, Gpr::X3, Gpr::X2, Gpr::X1),
-                    AtomicRmwKind::Or => e.orr(is_64, Gpr::X3, Gpr::X2, Gpr::X1),
-                    AtomicRmwKind::And => e.and(is_64, Gpr::X3, Gpr::X2, Gpr::X1),
-                    AtomicRmwKind::Xor => e.eor(is_64, Gpr::X3, Gpr::X2, Gpr::X1),
-                }
+                asm!(e, "{} {}, [{}]", if acq_bit != 0 { "ldaxr" } else { "ldxr" }, r_old.name(is_64), rp.name(true));
+                let r_new = if matches!(kind, AtomicRmwKind::Swap) {
+                    rv
+                } else {
+                    if let Some(imm) = val_imm12 {
+                        match kind {
+                            AtomicRmwKind::Add => e.add_imm(is_64, S0, r_old, imm, false),
+                            _ => e.sub_imm(is_64, S0, r_old, imm, false),
+                        }
+                    } else {
+                        match kind {
+                            AtomicRmwKind::Add => e.add(is_64, S0, r_old, rv),
+                            AtomicRmwKind::Sub => e.sub(is_64, S0, r_old, rv),
+                            AtomicRmwKind::Or => e.orr(is_64, S0, r_old, rv),
+                            AtomicRmwKind::And => e.and(is_64, S0, r_old, rv),
+                            AtomicRmwKind::Xor => e.eor(is_64, S0, r_old, rv),
+                            AtomicRmwKind::Swap => {}
+                        }
+                    }
+                    S0
+                };
                 let stxr = ((sz as u32) << 30)
                     | 0x0800_7C00u32
                     | rel_bit
-                    | (S0.enc() << 16)
-                    | (Gpr::X0.enc() << 5)
-                    | Gpr::X3.enc();
+                    | (S1.enc() << 16)
+                    | (rp.enc() << 5)
+                    | r_new.enc();
                 e.emit(stxr);
-                asm!(e, "{} {}, {}, [x0]", if rel_bit != 0 { "stlxr" } else { "stxr" }, S0.name(false), Gpr::X3.name(is_64));
-                e.cbnz(false, S0, l_loop);
-                if !discard {
-                    e.mov(is_64, S0, Gpr::X2);
+                asm!(e, "{} {}, {}, [{}]", if rel_bit != 0 { "stlxr" } else { "stxr" }, S1.name(false), r_new.name(is_64), rp.name(true));
+                e.cbnz(false, S1, l_loop);
+                if !discard && r_old != rd {
+                    e.mov(is_64, S0, r_old);
                 }
-                e.ldp_post(Gpr::X2, Gpr::X3, Gpr::SP, 16);
-                e.ldp_post(Gpr::X0, Gpr::X1, Gpr::SP, 16);
+                if sp_adj == 32 {
+                    e.ldp_post(saved[2], saved[3], Gpr::SP, 16);
+                }
+                if sp_adj >= 16 {
+                    e.ldp_post(saved[0], saved[1], Gpr::SP, 16);
+                }
                 if !discard {
-                    if rd != S0 {
+                    if r_old != rd && rd != S0 {
                         Arm64Enc::new(buf).mov(is_64, rd, S0);
                     }
                     store_if_spilled_gp(dst_loc, rd, frame, buf);
@@ -4462,82 +4561,178 @@ fn emit_arm64_inst(
             let is_64 = sz == 3;
             if !target.arm64_lse {
                 // Baseline ARMv8.0 LL/SC CAS loop (`ldxr`/`ldaxr` + `stxr`/`stlxr` + `clrex`).
+                // `S0` holds `cur` and then `stxr` status (`Ws != Wt && Ws != Xn`); `S1` takes one non-reg operand or masked `expected`.
                 let acq_bit: u32 = if matches!(ord, 1 | 3 | 4) { 1 << 15 } else { 0 };
                 let rel_bit: u32 = if matches!(ord, 2 | 3 | 4) { 1 << 15 } else { 0 };
                 let l_ptr = loc_of(ptr);
                 let l_exp = loc_of(expected);
                 let l_des = loc_of(desired);
                 let rd = dst_gp_reg(dst_loc, S0);
-                Arm64Enc::new(buf).stp_pre(Gpr::X0, Gpr::X1, Gpr::SP, -16);
-                Arm64Enc::new(buf).stp_pre(Gpr::X2, Gpr::X3, Gpr::SP, -16);
-                let load_adj = |loc: Loc, dst: Gpr, is64: bool, buf: &mut CodeBuf| match loc {
-                    Loc::Reg(r) => {
-                        let mut e = Arm64Enc::new(buf);
-                        match r.0 {
-                            0 => e.ldr_uoff(3, dst, Gpr::SP, 16),
-                            1 => e.ldr_uoff(3, dst, Gpr::SP, 24),
-                            2 => e.ldr_uoff(3, dst, Gpr::SP, 0),
-                            3 => e.ldr_uoff(3, dst, Gpr::SP, 8),
-                            _ => {
-                                if dst.0 != r.0 {
-                                    e.mov(is64, dst, Gpr(r.0));
+                let exp_zero = matches!(l_exp, Loc::Remat(ri) if matches!(frame.remats[ri as usize], RematOp::ConstInt(0)));
+                let des_zero = matches!(l_des, Loc::Remat(ri) if matches!(frame.remats[ri as usize], RematOp::ConstInt(0)));
+                let mut used_mask: u32 = 0;
+                if let Loc::Reg(r) = l_ptr {
+                    used_mask |= 1u32 << r.0;
+                }
+                if let Loc::Reg(r) = l_exp {
+                    used_mask |= 1u32 << r.0;
+                }
+                if let Loc::Reg(r) = l_des {
+                    used_mask |= 1u32 << r.0;
+                }
+                if let Loc::Reg(r) = dst_loc {
+                    used_mask |= 1u32 << r.0;
+                }
+                let mut saved = [Gpr::X0; 2];
+                let mut n_saved = 0usize;
+                let mut s1_used = false;
+                let rexp = if exp_zero {
+                    Gpr::XZR
+                } else if sz < 2 {
+                    s1_used = true;
+                    S1
+                } else if let Loc::Reg(r) = l_exp {
+                    Gpr(r.0)
+                } else {
+                    s1_used = true;
+                    S1
+                };
+                let rp = if let Loc::Reg(r) = l_ptr {
+                    Gpr(r.0)
+                } else if !s1_used {
+                    s1_used = true;
+                    S1
+                } else {
+                    let r = (!used_mask).trailing_zeros() as u8;
+                    used_mask |= 1u32 << r;
+                    saved[n_saved] = Gpr(r);
+                    n_saved += 1;
+                    Gpr(r)
+                };
+                let rdes = if des_zero {
+                    Gpr::XZR
+                } else if let Loc::Reg(r) = l_des {
+                    Gpr(r.0)
+                } else if !s1_used {
+                    S1
+                } else {
+                    let r = (!used_mask).trailing_zeros() as u8;
+                    used_mask |= 1u32 << r;
+                    saved[n_saved] = Gpr(r);
+                    n_saved += 1;
+                    Gpr(r)
+                };
+                let sp_adj: u32 = if n_saved == 0 {
+                    0
+                } else {
+                    if n_saved == 1 {
+                        let r = (!used_mask).trailing_zeros() as u8;
+                        saved[1] = Gpr(r);
+                    }
+                    Arm64Enc::new(buf).stp_pre(saved[0], saved[1], Gpr::SP, -16);
+                    16
+                };
+                let mut e = Arm64Enc::new(buf);
+                if !matches!(l_ptr, Loc::Reg(_)) {
+                    match l_ptr {
+                        Loc::Spill(slot) => emit_arm64_ldr_sp(&mut e, rp, arm64_spill_off(frame, slot) + sp_adj),
+                        Loc::Remat(ri) => match frame.remats[ri as usize] {
+                            RematOp::SlotAddr(s, disp) => {
+                                let off = (frame.slot_offsets[s.0 as usize] as i32 + disp) as u32 + sp_adj;
+                                if off < 4096 {
+                                    e.add_imm(true, rp, Gpr::SP, off as u16, false);
+                                } else {
+                                    e.add_imm(true, rp, Gpr::SP, (off >> 12) as u16, true);
+                                    if (off & 0xFFF) != 0 {
+                                        e.add_imm(true, rp, rp, (off & 0xFFF) as u16, false);
+                                    }
                                 }
                             }
-                        }
+                            other => emit_arm64_remat_gp(&mut e, rp, other, frame),
+                        },
+                        _ => {}
                     }
-                    Loc::Spill(slot) => {
-                        let off = frame.spill_base + slot as u32 * frame.spill_stride + 32;
-                        emit_arm64_ldr_sp(&mut Arm64Enc::new(buf), dst, off);
-                    }
-                    Loc::Remat(ri) => match frame.remats[ri as usize] {
-                        RematOp::SlotAddr(s, disp) => {
-                            let off = (frame.slot_offsets[s.0 as usize] as i32 + disp + 32) as u64;
-                            let mut e = Arm64Enc::new(buf);
-                            e.mov_imm64(S1, off);
-                            e.add(true, dst, Gpr::SP, S1);
+                }
+                if !exp_zero {
+                    let mask_bits: u8 = if sz == 0 { 8 } else if sz == 1 { 16 } else { 0 };
+                    match l_exp {
+                        Loc::Reg(r) if mask_bits != 0 => e.and_low_mask(false, rexp, Gpr(r.0), mask_bits),
+                        Loc::Reg(_) => {}
+                        Loc::Spill(slot) => {
+                            emit_arm64_ldr_sp(&mut e, rexp, arm64_spill_off(frame, slot) + sp_adj);
+                            if mask_bits != 0 {
+                                e.and_low_mask(false, rexp, rexp, mask_bits);
+                            }
                         }
-                        other => emit_arm64_remat_gp(&mut Arm64Enc::new(buf), dst, other, frame),
-                    },
-                    Loc::None => {}
-                };
-                load_adj(l_ptr, Gpr::X0, true, buf);
-                load_adj(l_exp, Gpr::X1, is_64, buf);
-                load_adj(l_des, Gpr::X2, is_64, buf);
-                let mut e = Arm64Enc::new(buf);
-                if sz == 0 {
-                    e.and_low_mask(false, Gpr::X1, Gpr::X1, 8);
-                } else if sz == 1 {
-                    e.and_low_mask(false, Gpr::X1, Gpr::X1, 16);
+                        Loc::Remat(ri) => {
+                            match frame.remats[ri as usize] {
+                                RematOp::SlotAddr(s, disp) => {
+                                    let off = (frame.slot_offsets[s.0 as usize] as i32 + disp) as u32 + sp_adj;
+                                    if off < 4096 {
+                                        e.add_imm(true, rexp, Gpr::SP, off as u16, false);
+                                    } else {
+                                        e.add_imm(true, rexp, Gpr::SP, (off >> 12) as u16, true);
+                                        if (off & 0xFFF) != 0 {
+                                            e.add_imm(true, rexp, rexp, (off & 0xFFF) as u16, false);
+                                        }
+                                    }
+                                }
+                                other => emit_arm64_remat_gp(&mut e, rexp, other, frame),
+                            }
+                            if mask_bits != 0 {
+                                e.and_low_mask(false, rexp, rexp, mask_bits);
+                            }
+                        }
+                        Loc::None => {}
+                    }
+                }
+                if !des_zero && !matches!(l_des, Loc::Reg(_)) {
+                    match l_des {
+                        Loc::Spill(slot) => emit_arm64_ldr_sp(&mut e, rdes, arm64_spill_off(frame, slot) + sp_adj),
+                        Loc::Remat(ri) => match frame.remats[ri as usize] {
+                            RematOp::SlotAddr(s, disp) => {
+                                let off = (frame.slot_offsets[s.0 as usize] as i32 + disp) as u32 + sp_adj;
+                                if off < 4096 {
+                                    e.add_imm(true, rdes, Gpr::SP, off as u16, false);
+                                } else {
+                                    e.add_imm(true, rdes, Gpr::SP, (off >> 12) as u16, true);
+                                    if (off & 0xFFF) != 0 {
+                                        e.add_imm(true, rdes, rdes, (off & 0xFFF) as u16, false);
+                                    }
+                                }
+                            }
+                            other => emit_arm64_remat_gp(&mut e, rdes, other, frame),
+                        },
+                        _ => {}
+                    }
                 }
                 let l_loop = e.buf.new_label();
                 let l_fail = e.buf.new_label();
                 let l_done = e.buf.new_label();
                 e.buf.bind_label(l_loop);
-                let ldxr = ((sz as u32) << 30) | 0x085F_7C00u32 | acq_bit | (Gpr::X0.enc() << 5) | Gpr::X3.enc();
+                let ldxr = ((sz as u32) << 30) | 0x085F_7C00u32 | acq_bit | (rp.enc() << 5) | S0.enc();
                 e.emit(ldxr);
-                asm!(e, "{} {}, [x0]", if acq_bit != 0 { "ldaxr" } else { "ldxr" }, Gpr::X3.name(is_64));
-                e.cmp(is_64, Gpr::X3, Gpr::X1);
+                asm!(e, "{} {}, [{}]", if acq_bit != 0 { "ldaxr" } else { "ldxr" }, S0.name(is_64), rp.name(true));
+                e.cmp(is_64, S0, rexp);
                 e.b_cond(Cond::Ne, l_fail);
                 let stxr = ((sz as u32) << 30)
                     | 0x0800_7C00u32
                     | rel_bit
                     | (S0.enc() << 16)
-                    | (Gpr::X0.enc() << 5)
-                    | Gpr::X2.enc();
+                    | (rp.enc() << 5)
+                    | rdes.enc();
                 e.emit(stxr);
-                asm!(e, "{} {}, {}, [x0]", if rel_bit != 0 { "stlxr" } else { "stxr" }, S0.name(false), Gpr::X2.name(is_64));
+                asm!(e, "{} {}, {}, [{}]", if rel_bit != 0 { "stlxr" } else { "stxr" }, S0.name(false), rdes.name(is_64), rp.name(true));
                 e.cbnz(false, S0, l_loop);
-                e.mov_imm64(S0, 1);
+                e.mov_imm64(rd, 1);
                 e.b(l_done);
                 e.buf.bind_label(l_fail);
                 e.emit(0xD503_3F5Fu32);
                 asm!(e, "clrex");
-                e.mov_imm64(S0, 0);
+                e.mov_imm64(rd, 0);
                 e.buf.bind_label(l_done);
-                e.ldp_post(Gpr::X2, Gpr::X3, Gpr::SP, 16);
-                e.ldp_post(Gpr::X0, Gpr::X1, Gpr::SP, 16);
-                if rd != S0 {
-                    Arm64Enc::new(buf).mov(false, rd, S0);
+                if sp_adj == 16 {
+                    e.ldp_post(saved[0], saved[1], Gpr::SP, 16);
                 }
                 store_if_spilled_gp(dst_loc, rd, frame, buf);
             } else {
@@ -6947,41 +7142,50 @@ fn emit_arm64_asm_op(
             }
             I::Arm64Smc | I::Arm64Hvc => {
                 let rd = dst_gp_reg(dst_loc, S0);
-                Arm64Enc::new(buf).stp_pre(Gpr::X0, Gpr::X1, Gpr::SP, -16);
-                Arm64Enc::new(buf).stp_pre(Gpr::X2, Gpr::X3, Gpr::SP, -16);
-                let load_adj = |loc: Loc, dst: Gpr, buf: &mut CodeBuf| match loc {
-                    Loc::Reg(r) => {
-                        let mut e = Arm64Enc::new(buf);
-                        match r.0 {
-                            0 => e.ldr_uoff(3, dst, Gpr::SP, 16),
-                            1 => e.ldr_uoff(3, dst, Gpr::SP, 24),
-                            2 => e.ldr_uoff(3, dst, Gpr::SP, 0),
-                            3 => e.ldr_uoff(3, dst, Gpr::SP, 8),
-                            _ => {
-                                if dst.0 != r.0 { e.mov(true, dst, Gpr(r.0)); }
+                let mut e = Arm64Enc::new(buf);
+                e.stp_pre(Gpr::X0, Gpr::X1, Gpr::SP, -16);
+                e.stp_pre(Gpr::X2, Gpr::X3, Gpr::SP, -16);
+                let mut written_mask = 0u8;
+                for i in 0..4usize {
+                    let dst = Gpr(i as u8);
+                    match loc_of(args[i]) {
+                        Loc::Reg(r) => {
+                            if r.0 == i as u8 {
+                                continue;
+                            }
+                            if r.0 < 4 && (written_mask & (1u8 << r.0)) != 0 {
+                                let off = match r.0 {
+                                    0 => 16,
+                                    1 => 24,
+                                    2 => 0,
+                                    _ => 8,
+                                };
+                                e.ldr_uoff(3, dst, Gpr::SP, off);
+                            } else {
+                                e.mov(true, dst, Gpr(r.0));
                             }
                         }
-                    }
-                    Loc::Spill(slot) => {
-                        let off = frame.spill_base + slot as u32 * frame.spill_stride + 32;
-                        emit_arm64_ldr_sp(&mut Arm64Enc::new(buf), dst, off);
-                    }
-                    Loc::Remat(ri) => match frame.remats[ri as usize] {
-                        RematOp::SlotAddr(s, disp) => {
-                            let off = (frame.slot_offsets[s.0 as usize] as i32 + disp + 32) as u64;
-                            let mut e = Arm64Enc::new(buf);
-                            e.mov_imm64(S1, off);
-                            e.add(true, dst, Gpr::SP, S1);
+                        Loc::Spill(slot) => {
+                            emit_arm64_ldr_sp(&mut e, dst, arm64_spill_off(frame, slot) + 32);
                         }
-                        other => emit_arm64_remat_gp(&mut Arm64Enc::new(buf), dst, other, frame),
-                    },
-                    Loc::None => {}
-                };
-                load_adj(loc_of(args[0]), Gpr::X0, buf);
-                load_adj(loc_of(args[1]), Gpr::X1, buf);
-                load_adj(loc_of(args[2]), Gpr::X2, buf);
-                load_adj(loc_of(args[3]), Gpr::X3, buf);
-                let mut e = Arm64Enc::new(buf);
+                        Loc::Remat(ri) => match frame.remats[ri as usize] {
+                            RematOp::SlotAddr(s, disp) => {
+                                let off = (frame.slot_offsets[s.0 as usize] as i32 + disp) as u32 + 32;
+                                if off < 4096 {
+                                    e.add_imm(true, dst, Gpr::SP, off as u16, false);
+                                } else {
+                                    e.add_imm(true, dst, Gpr::SP, (off >> 12) as u16, true);
+                                    if (off & 0xFFF) != 0 {
+                                        e.add_imm(true, dst, dst, (off & 0xFFF) as u16, false);
+                                    }
+                                }
+                            }
+                            other => emit_arm64_remat_gp(&mut e, dst, other, frame),
+                        },
+                        Loc::None => continue,
+                    }
+                    written_mask |= 1u8 << i;
+                }
                 if op == I::Arm64Smc {
                     e.emit(0xD400_0003u32);
                     asm!(e, "smc #0");

@@ -12556,7 +12556,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         thunk_fid
     }
 
-    fn emit_volatile_copy_bytes(&mut self, dst: ValueId, src: ValueId, byte_len: ValueId, align: u32) {
+    fn emit_volatile_copy_bytes(
+        &mut self,
+        dst: ValueId,
+        src: ValueId,
+        byte_len: ValueId,
+        align: u32,
+        exact_multiple: bool,
+    ) {
         let (stride, wty): (i64, IrType) = if align >= 8 {
             (8, IrType::I64)
         } else if align >= 4 {
@@ -12566,20 +12573,31 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         } else {
             (1, IrType::I8)
         };
+        let need_tail = stride > 1 && !exact_multiple;
         let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
         let stride_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(stride));
         let hdr = self.ir.create_block(&[IrType::I64]);
         let body = self.ir.create_block(&[]);
-        let after = self.ir.create_block(&[IrType::I64]);
+        let after = if need_tail {
+            self.ir.create_block(&[IrType::I64])
+        } else {
+            self.ir.create_block(&[])
+        };
         let init_a = self.ir.push_args(&[zero]);
         self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: init_a });
 
         self.cur_bb = hdr;
         self.ir.begin_block(hdr);
         let off = self.ir.block_param(hdr, 0);
-        let next = self.ir.push_inst(hdr, IrType::I64, Op::Add(off, stride_v));
-        let ok = self.ir.push_inst(hdr, IrType::I8, Op::ICmp(ICmpCond::Ule, next, byte_len));
-        let exit_a = self.ir.push_args(&[off]);
+        let (next_hdr, ok, exit_a) = if need_tail {
+            let next = self.ir.push_inst(hdr, IrType::I64, Op::Add(off, stride_v));
+            let ok = self.ir.push_inst(hdr, IrType::I8, Op::ICmp(ICmpCond::Ule, next, byte_len));
+            let exit_a = self.ir.push_args(&[off]);
+            (Some(next), ok, exit_a)
+        } else {
+            let ok = self.ir.push_inst(hdr, IrType::I8, Op::ICmp(ICmpCond::Ult, off, byte_len));
+            (None, ok, ArgRange::EMPTY)
+        };
         self.ir.set_term(
             hdr,
             Term::BrIf {
@@ -12597,12 +12615,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let dp = self.ir.push_inst(body, IrType::Ptr, Op::Add(dst, off));
         let v = self.ir.push_inst(body, wty, Op::VolatileLoad { ptr: sp, offset: 0 });
         self.ir.push_inst(body, IrType::Void, Op::VolatileStore { ptr: dp, offset: 0, val: v });
+        let next = next_hdr.unwrap_or_else(|| self.ir.push_inst(body, IrType::I64, Op::Add(off, stride_v)));
         let back_a = self.ir.push_args(&[next]);
         self.ir.set_term(body, Term::Br { target: hdr, args: back_a });
 
         self.cur_bb = after;
         self.ir.begin_block(after);
-        if stride > 1 {
+        if need_tail {
             let rem_off = self.ir.block_param(after, 0);
             let one = self.ir.push_inst(after, IrType::I64, Op::ConstInt(1));
             let thdr = self.ir.create_block(&[IrType::I64]);
@@ -12643,8 +12662,37 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     fn emit_volatile_copy_ty(&mut self, dst: ValueId, src: ValueId, elem_ty: TypeId) {
         let em = self.tmeta(elem_ty);
-        let sz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(em.size as i64));
-        self.emit_volatile_copy_bytes(dst, src, sz_v, em.align.clamp(1, 8));
+        let size = em.size;
+        if size == 0 {
+            return;
+        }
+        let align = em.align.clamp(1, 8);
+        let (stride, wty): (u32, IrType) = if align >= 8 {
+            (8, IrType::I64)
+        } else if align >= 4 {
+            (4, IrType::I32)
+        } else if align >= 2 {
+            (2, IrType::I16)
+        } else {
+            (1, IrType::I8)
+        };
+        let ops = (size / stride) + (size % stride);
+        if ops <= 8 {
+            let mut off = 0u32;
+            while off + stride <= size {
+                let v = self.ir.push_inst(self.cur_bb, wty, Op::VolatileLoad { ptr: src, offset: off as i32 });
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VolatileStore { ptr: dst, offset: off as i32, val: v });
+                off += stride;
+            }
+            while off < size {
+                let v = self.ir.push_inst(self.cur_bb, IrType::I8, Op::VolatileLoad { ptr: src, offset: off as i32 });
+                self.ir.push_inst(self.cur_bb, IrType::Void, Op::VolatileStore { ptr: dst, offset: off as i32, val: v });
+                off += 1;
+            }
+            return;
+        }
+        let sz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(size as i64));
+        self.emit_volatile_copy_bytes(dst, src, sz_v, align, (size % stride) == 0);
     }
 
     /// Generates an Apple Objective-C runtime method type encoding string (e.g. `"B@:{NSPoint=dd}"`)
@@ -17794,13 +17842,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let em = self.tmeta(elem_ty);
                 let esz = em.size.max(1) as i64;
                 let eal = em.align.clamp(1, 8);
+                let stride: i64 = if eal >= 8 { 8 } else if eal >= 4 { 4 } else if eal >= 2 { 2 } else { 1 };
                 let byte_len = if esz == 1 {
                     cnt_v
                 } else {
                     let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
                     self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(cnt_v, esz_v))
                 };
-                self.emit_volatile_copy_bytes(dst_ptr, src_ptr, byte_len, eal);
+                self.emit_volatile_copy_bytes(dst_ptr, src_ptr, byte_len, eal, (esz % stride) == 0);
                 ValueId::NONE
             }
             ResolvedCall::PtrChecked {
@@ -24607,11 +24656,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.init_cond_pat_drop_flags(r);
             }
             ExprKind::Is { pat, .. } => {
-                let mut bound = Vec::new();
+                let mut bound = std::mem::take(self.mutated_buf);
+                let mark = bound.len();
                 self.collect_pat_locals(pat, &mut bound);
-                for lid in bound {
+                for &lid in &bound[mark..] {
                     self.ensure_drop_flag_zero(lid);
                 }
+                bound.truncate(mark);
+                *self.mutated_buf = bound;
             }
             _ => {}
         }
@@ -24666,9 +24718,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let sty = self.typed.expr_types[scrutinee.0 as usize];
                 let sval = self.lower_expr(scrutinee);
                 let cond = self.emit_pat_cond(pat, sval, sty);
-                let mut bound = Vec::new();
+                let mut bound = std::mem::take(self.mutated_buf);
+                let mark = bound.len();
                 self.collect_pat_locals(pat, &mut bound);
-                if bound.is_empty() {
+                let is_empty = bound.len() == mark;
+                bound.truncate(mark);
+                *self.mutated_buf = bound;
+                if is_empty {
                     self.ir.set_term(
                         self.cur_bb,
                         Term::BrIf {

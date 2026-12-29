@@ -481,7 +481,7 @@ pub struct FnSig {
     pub interrupt_error_code: bool,
     pub is_naked: bool,
     /// Optional function code alignment (`@align(N)`, power of two up to 4096; `0` = default 16).
-    pub fn_align: u32,
+    pub fn_align: u16,
     pub is_com_fn: bool,
     pub is_inline_always: bool,
     pub is_wrapping: bool,
@@ -2227,6 +2227,7 @@ impl ProgramIndex {
         #[derive(Clone, Default)]
         struct FileDefaults {
             seen_item: bool,
+            has_any: bool,
             contracts: CodegenContracts,
             forbids: u64,
             needs: u64,
@@ -2236,6 +2237,7 @@ impl ProgramIndex {
             allow_set_collision: bool,
             requires_offthread: bool,
         }
+        let empty_file_defaults = FileDefaults::default();
         let mut file_defaults: Vec<FileDefaults> = vec![FileDefaults::default(); file_srcs.len().max(1)];
         for item in items {
             let file_id = match item {
@@ -2262,6 +2264,7 @@ impl ProgramIndex {
                 continue;
             };
             let fd = &mut file_defaults[fi];
+            fd.has_any = true;
             if fd.seen_item {
                 diags.error(
                     a.span,
@@ -2960,71 +2963,171 @@ impl ProgramIndex {
                         }
                         self.bench_fns.push((fid, bname.clone()));
                     }
-                    let mut contracts =
-                        extract_codegen_contracts(&hdr.attrs, &self.interner, diags);
                     let fd = file_defaults
                         .get(hdr.header_span.file.0 as usize)
-                        .cloned()
-                        .unwrap_or_default();
-                    contracts.assert_no_calls |= fd.contracts.assert_no_calls;
-                    contracts.assert_no_spills |= fd.contracts.assert_no_spills;
-                    contracts.assert_no_checks |= fd.contracts.assert_no_checks;
-                    contracts.assert_no_traps |= fd.contracts.assert_no_traps;
-                    contracts.assert_no_tail |= fd.contracts.assert_no_tail;
-                    if let Some(n) = fd.contracts.max_bytes {
-                        contracts.max_bytes = Some(contracts.max_bytes.map_or(n, |cur| cur.min(n)));
+                        .unwrap_or(&empty_file_defaults);
+                    let mut contracts = if hdr.attrs.is_empty() {
+                        CodegenContracts::default()
+                    } else {
+                        extract_codegen_contracts(&hdr.attrs, &self.interner, diags)
+                    };
+                    if fd.has_any {
+                        contracts.assert_no_calls |= fd.contracts.assert_no_calls;
+                        contracts.assert_no_spills |= fd.contracts.assert_no_spills;
+                        contracts.assert_no_checks |= fd.contracts.assert_no_checks;
+                        contracts.assert_no_traps |= fd.contracts.assert_no_traps;
+                        contracts.assert_no_tail |= fd.contracts.assert_no_tail;
+                        if let Some(n) = fd.contracts.max_bytes {
+                            contracts.max_bytes = Some(contracts.max_bytes.map_or(n, |cur| cur.min(n)));
+                        }
+                        if let Some(n) = fd.contracts.max_stack_bytes {
+                            contracts.max_stack_bytes = Some(contracts.max_stack_bytes.map_or(n, |cur| cur.min(n)));
+                        }
+                        if let Some(n) = fd.contracts.max_live_gp {
+                            contracts.max_live_gp = Some(contracts.max_live_gp.map_or(n, |cur| cur.min(n)));
+                        }
+                        if let Some(n) = fd.contracts.max_live_vec {
+                            contracts.max_live_vec = Some(contracts.max_live_vec.map_or(n, |cur| cur.min(n)));
+                        }
                     }
-                    if let Some(n) = fd.contracts.max_stack_bytes {
-                        contracts.max_stack_bytes = Some(contracts.max_stack_bytes.map_or(n, |cur| cur.min(n)));
+                    let mut gpu_stage = None;
+                    let mut allow_set_collision = fd.allow_set_collision;
+                    let mut allow_unused = fd.allow_unused;
+                    let mut is_inline_always = false;
+                    let mut is_wrapping = false;
+                    let mut is_offthread = false;
+                    let mut requires_offthread = fd.requires_offthread;
+                    let mut requires_with = false;
+                    let mut is_entry_attr = false;
+                    let mut is_interrupt = false;
+                    let mut interrupt_error_code = false;
+                    let mut is_naked = false;
+                    let mut has_extern_attr = false;
+                    let mut has_os_attr = false;
+                    let mut has_arch_attr = false;
+                    let mut has_cap_attr = false;
+                    let mut has_gpu_attr = false;
+                    let mut has_cname_attr = false;
+                    let mut has_abi_verify_attr = false;
+                    let mut extern_abi = 0u8;
+                    let mut fn_align = 0u16;
+                    for a in &hdr.attrs {
+                        let an = self.interner.resolve(a.name);
+                        match an {
+                            "inline" => is_inline_always = true,
+                            "wrapping" => is_wrapping = true,
+                            "offthread" => is_offthread = true,
+                            "entry" => is_entry_attr = true,
+                            "naked" => is_naked = true,
+                            "gpu" => has_gpu_attr = true,
+                            "os" => has_os_attr = true,
+                            "arch" => has_arch_attr = true,
+                            "cname" => has_cname_attr = true,
+                            "abi_verify" => has_abi_verify_attr = true,
+                            "grants" => has_cap_attr = true,
+                            "requires" => {
+                                has_cap_attr = true;
+                                for arg in &a.args {
+                                    if let AttrArg::Ident(sym) = arg
+                                        && self.interner.resolve(*sym) == "offthread"
+                                    {
+                                        requires_offthread = true;
+                                    }
+                                }
+                            }
+                            "allow" => {
+                                for arg in &a.args {
+                                    if let AttrArg::Ident(sym) = arg {
+                                        match self.interner.resolve(*sym) {
+                                            "set_collision" => allow_set_collision = true,
+                                            "unused" => allow_unused = true,
+                                            _ => {}
+                                        }
+                                    }
+                                }
+                            }
+                            "interrupt" => {
+                                is_interrupt = true;
+                                for arg in &a.args {
+                                    if let AttrArg::Ident(sym) = arg
+                                        && self.interner.resolve(*sym) == "error_code"
+                                    {
+                                        interrupt_error_code = true;
+                                    }
+                                }
+                            }
+                            "with" => {
+                                requires_with = true;
+                                match a.args.as_slice() {
+                                    [] => {}
+                                    [AttrArg::Ident(sym)] => {
+                                        pending_with_exits.push((fid, *sym, a.span));
+                                    }
+                                    _ => {
+                                        diags.error(
+                                            a.span,
+                                            "stmt.with.required",
+                                            "`@with` expects either no arguments or a single exit function name: `@with` or `@with(fn_name)`",
+                                        );
+                                    }
+                                }
+                            }
+                            "extern" => {
+                                has_extern_attr = true;
+                                if let Some(AttrArg::Str(s)) = a.args.first() {
+                                    match s.as_str() {
+                                        "win64" => extern_abi = 1,
+                                        "sysv" => extern_abi = 2,
+                                        "c" | "C" => extern_abi = 0,
+                                        other => {
+                                            diags.error(
+                                                a.span,
+                                                "ffi.extern.abi",
+                                                format!("unknown `@extern` ABI `{other}` (expected `\"c\"`, `\"win64\"`, or `\"sysv\"`)"),
+                                            );
+                                        }
+                                    }
+                                }
+                            }
+                            "align" => {
+                                if let Some(AttrArg::Int(v)) = a.args.first()
+                                    && *v > 0
+                                    && (*v as u64).is_power_of_two()
+                                    && *v <= 4096
+                                {
+                                    fn_align = *v as u16;
+                                } else {
+                                    diags.error(
+                                        a.span,
+                                        "items.attr",
+                                        "`@align(N)` on functions requires a power-of-two integer up to 4096",
+                                    );
+                                }
+                            }
+                            "cold" | "ensures" | "profile" | "test" | "bench" | "com_fn"
+                            | "sel" | "link" => {}
+                            _ => {
+                                diags.error(
+                                    a.span,
+                                    "items.attr.unknown",
+                                    format!("unknown function attribute `@{an}`"),
+                                );
+                            }
+                        }
                     }
-                    if let Some(n) = fd.contracts.max_live_gp {
-                        contracts.max_live_gp = Some(contracts.max_live_gp.map_or(n, |cur| cur.min(n)));
+                    if has_gpu_attr {
+                        gpu_stage =
+                            extract_gpu_stage(&hdr.attrs, &self.interner, hdr.header_span, diags);
+                        if gpu_stage.is_some() {
+                            self.has_gpu_fns = true;
+                        }
                     }
-                    if let Some(n) = fd.contracts.max_live_vec {
-                        contracts.max_live_vec = Some(contracts.max_live_vec.map_or(n, |cur| cur.min(n)));
-                    }
-                    let gpu_stage =
-                        extract_gpu_stage(&hdr.attrs, &self.interner, hdr.header_span, diags);
-                    if gpu_stage.is_some() {
-                        self.has_gpu_fns = true;
-                    }
-                    let allow_set_collision = fd.allow_set_collision
-                        || has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("set_collision"));
-                    let allow_unused = fd.allow_unused
-                        || has_attr_arg(&hdr.attrs, &self.interner, "allow", Some("unused"));
-                    let is_inline_always =
-                        has_attr_arg(&hdr.attrs, &self.interner, "inline", None);
-                    let is_wrapping =
-                        has_attr_arg(&hdr.attrs, &self.interner, "wrapping", None);
                     if is_wrapping && self.profile == CompileProfile::Sandbox {
                         diags.error(
                             hdr.header_span,
                             "expr.arith.overflow",
                             "`@wrapping` is forbidden in the `sandbox` profile",
                         );
-                    }
-                    let is_offthread =
-                        has_attr_arg(&hdr.attrs, &self.interner, "offthread", None);
-                    let requires_offthread = fd.requires_offthread
-                        || has_attr_arg(&hdr.attrs, &self.interner, "requires", Some("offthread"));
-                    let mut requires_with = false;
-                    for a in &hdr.attrs {
-                        if self.interner.resolve(a.name) == "with" {
-                            requires_with = true;
-                            match a.args.as_slice() {
-                                [] => {}
-                                [AttrArg::Ident(sym)] => {
-                                    pending_with_exits.push((fid, *sym, a.span));
-                                }
-                                _ => {
-                                    diags.error(
-                                        a.span,
-                                        "stmt.with.required",
-                                        "`@with` expects either no arguments or a single exit function name: `@with` or `@with(fn_name)`",
-                                    );
-                                }
-                            }
-                        }
                     }
                     if is_offthread {
                         let is_main = owner_type.is_none()
@@ -3045,52 +3148,14 @@ impl ProgramIndex {
                             );
                         }
                     }
-                    let is_entry_attr = has_attr_arg(&hdr.attrs, &self.interner, "entry", None);
-                    let is_interrupt = has_attr_arg(&hdr.attrs, &self.interner, "interrupt", None);
-                    let interrupt_error_code =
-                        has_attr_arg(&hdr.attrs, &self.interner, "interrupt", Some("error_code"));
-                    let is_naked = has_attr_arg(&hdr.attrs, &self.interner, "naked", None);
-                    let mut extern_abi = 0u8;
-                    let mut fn_align = 0u32;
-                    for a in &hdr.attrs {
-                        let an = self.interner.resolve(a.name);
-                        if an == "extern" {
-                            if let Some(AttrArg::Str(s)) = a.args.first() {
-                                match s.as_str() {
-                                    "win64" => extern_abi = 1,
-                                    "sysv" => extern_abi = 2,
-                                    "c" | "C" => extern_abi = 0,
-                                    other => {
-                                        diags.error(
-                                            a.span,
-                                            "ffi.extern.abi",
-                                            format!("unknown `@extern` ABI `{other}` (expected `\"c\"`, `\"win64\"`, or `\"sysv\"`)"),
-                                        );
-                                    }
-                                }
-                            }
-                        } else if an == "align" {
-                            if let Some(AttrArg::Int(v)) = a.args.first()
-                                && *v > 0
-                                && (*v as u64).is_power_of_two()
-                                && *v <= 4096
-                            {
-                                fn_align = *v as u32;
-                            } else {
-                                diags.error(
-                                    a.span,
-                                    "items.attr",
-                                    "`@align(N)` on functions requires a power-of-two integer up to 4096",
-                                );
-                            }
-                        }
-                    }
-                    let is_c_abi = is_entry_attr
-                        || is_interrupt
-                        || has_attr_arg(&hdr.attrs, &self.interner, "extern", None);
-                    let mut os_mask = parse_os_mask(&hdr.attrs, &self.interner, diags);
+                    let is_c_abi = is_entry_attr || is_interrupt || has_extern_attr;
+                    let mut os_mask = if has_os_attr {
+                        parse_os_mask(&hdr.attrs, &self.interner, diags)
+                    } else {
+                        crate::config::OS_ALL
+                    };
                     if fd.os_mask != 0 {
-                        if has_attr_arg(&hdr.attrs, &self.interner, "os", None) {
+                        if has_os_attr {
                             if (os_mask & fd.os_mask) == 0 {
                                 diags.error(
                                     hdr.header_span,
@@ -3103,9 +3168,13 @@ impl ProgramIndex {
                             os_mask = fd.os_mask;
                         }
                     }
-                    let mut arch_mask = parse_arch_mask(&hdr.attrs, &self.interner, diags);
+                    let mut arch_mask = if has_arch_attr {
+                        parse_arch_mask(&hdr.attrs, &self.interner, diags)
+                    } else {
+                        crate::config::ARCH_ALL
+                    };
                     if fd.arch_mask != 0 {
-                        if has_attr_arg(&hdr.attrs, &self.interner, "arch", None) {
+                        if has_arch_attr {
                             if (arch_mask & fd.arch_mask) == 0 {
                                 diags.error(
                                     hdr.header_span,
@@ -3118,7 +3187,11 @@ impl ProgramIndex {
                             arch_mask = fd.arch_mask;
                         }
                     }
-                    let (mut forbids, mut needs, mut grants) = parse_cap_masks(&hdr.attrs, &self.interner, diags);
+                    let (mut forbids, mut needs, mut grants) = if has_cap_attr {
+                        parse_cap_masks(&hdr.attrs, &self.interner, diags)
+                    } else {
+                        (0, 0, 0)
+                    };
                     forbids |= fd.forbids;
                     needs |= fd.needs;
                     if is_interrupt {
@@ -3143,25 +3216,16 @@ impl ProgramIndex {
                             );
                         }
                     }
-                    let cname = find_attr_str(&hdr.attrs, &self.interner, "cname");
-                    let abi_verify = parse_abi_verify_attr(&hdr.attrs, &self.interner);
-                    for attr in &hdr.attrs {
-                        let aname = self.interner.resolve(attr.name);
-                        match aname {
-                            "inline" | "cold" | "requires" | "ensures" | "profile" | "test"
-                            | "bench" | "gpu" | "allow" | "offthread" | "extern" | "entry"
-                            | "interrupt" | "naked" | "align" | "with" | "wrapping" | "os"
-                            | "arch" | "grants" | "com_fn" | "cname" | "abi_verify" | "sel"
-                            | "link" => {}
-                            _ => {
-                                diags.error(
-                                    attr.span,
-                                    "items.attr.unknown",
-                                    format!("unknown function attribute `@{aname}`"),
-                                );
-                            }
-                        }
-                    }
+                    let cname = if has_cname_attr {
+                        find_attr_str(&hdr.attrs, &self.interner, "cname")
+                    } else {
+                        None
+                    };
+                    let abi_verify = if has_abi_verify_attr {
+                        parse_abi_verify_attr(&hdr.attrs, &self.interner)
+                    } else {
+                        None
+                    };
                     if is_c_abi {
                         if self.profile == CompileProfile::Sandbox
                             && !self.is_std_file(hdr.header_span.file)
@@ -7549,9 +7613,9 @@ fn eval_const_expr_with_src(
     res
 }
 
-fn eval_comptime_reflection_for_type(
+fn eval_comptime_reflection_for_type<I: SymInterner>(
     index: &ProgramIndex,
-    interner: &dyn SymInterner,
+    interner: &I,
     ast: &AstArena,
     name: &str,
     tid: TypeId,
@@ -7584,9 +7648,10 @@ fn eval_comptime_reflection_for_type(
                     .map(|f| f.offset as i64),
                 ExprKind::Ident(sym) => {
                     let fname = interner.resolve_sym(sym);
+                    let fid = index.interner.lookup(fname)?;
                     sm.fields
                         .iter()
-                        .find(|f| index.interner.resolve(f.name) == fname)
+                        .find(|f| f.name == fid)
                         .map(|f| f.offset as i64)
                 }
                 _ => None,

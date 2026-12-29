@@ -562,3 +562,64 @@ fn main() -> i32:
 "#;
     assert!(compile_source("bad_ro.neo", bad_ro, CompileOptions::default()).is_err());
 }
+
+#[test]
+fn cross_abi_win64_sysv_callee_saved_preserved() {
+    let src = r#"
+@extern("sysv")
+fn sysv_clobber(a: u64, b: u64, c: u64, d: u64, e: u64, f: u64) -> u64:
+    # Touch plenty of SysV caller-saved GP & FP regs (`rdi`, `rsi`, `xmm6..`).
+    x = a * 3 + b * 5 + c * 7 + d * 11 + e * 13 + f * 17
+    f1 = (a as f64) * 1.5 + (b as f64) * 2.5
+    f2 = (c as f64) * 3.5 + (d as f64) * 4.5
+    return x + ((f1 + f2) as u64)
+
+@extern("win64")
+fn win64_caller(a: u64, b: u64, c: u64, d: u64) -> u64:
+    # Keep values (including floats) live across the `@extern("sysv")` call.
+    k1 = a + 10
+    k2 = b + 20
+    k3 = c + 30
+    k4 = d + 40
+    k5 = a ^ b
+    k6 = c ^ d
+    k7 = a + c
+    k8 = b + d
+    fa = (a as f64) + 0.25
+    fb = (b as f64) + 0.5
+    r = sysv_clobber(a, b, c, d, k5, k6)
+    return r + k1 + k2 + k3 + k4 + k5 + k6 + k7 + k8 + ((fa + fb) as u64)
+
+fn main() -> i32:
+    got = win64_caller(1, 2, 3, 4)
+    # sysv_clobber(1,2,3,4,3,7):
+    #   x = 3 + 10 + 21 + 44 + 39 + 119 = 236
+    #   f1 = 1.5 + 5.0 = 6.5, f2 = 10.5 + 18.0 = 28.5, f1+f2 = 35.0 -> r = 271
+    # k1..k8 = 11+22+33+44+3+7+4+6 = 130, fa+fb = 1.25+2.5 = 3.75 -> 3
+    # total = 271 + 130 + 3 = 404
+    assert(got == 404)
+    return 0
+"#;
+    // Execute under native JIT (Win64 host calling SysV callee and vice-versa).
+    #[cfg(target_arch = "x86_64")]
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+
+    // Also verify compiling `@extern("win64")` on Linux target saves Win64 callee-saved regs when used.
+    let mut linux_opts = CompileOptions::default();
+    linux_opts.target = TargetArch::X86_64;
+    linux_opts.target_os = TargetOs::Linux;
+    linux_opts.emit_asm = true;
+    let prog = compile_source("cross_abi_linux.neo", src, linux_opts).unwrap();
+    let win_asm = prog
+        .asm_funcs
+        .iter()
+        .find(|(n, _)| n == "win64_caller")
+        .map(|(_, a)| a.as_str())
+        .unwrap();
+    // Win64 function calling a SysV callee must preserve Win64 callee-saved regs clobbered by SysV.
+    assert!(win_asm.contains("push rdi"), "win64_caller must save rdi:\n{win_asm}");
+    assert!(win_asm.contains("push rsi"), "win64_caller must save rsi:\n{win_asm}");
+    assert!(win_asm.contains("xmm6"), "win64_caller must save Win64 callee-saved xmm6..xmm15:\n{win_asm}");
+    // Scratch FP regs in Win64 ABI must be xmm4/xmm5, not SysV's xmm14/xmm15 (which are only saved/restored).
+    assert!(win_asm.contains("xmm4"), "win64_caller should use Win64 scratch xmm4:\n{win_asm}");
+}

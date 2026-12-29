@@ -2432,12 +2432,19 @@ fn run_codegen_worker(
                     }
                     let fn_align_sz = sig.fn_align.max(16) as usize;
                     let align_mask = fn_align_sz - 1;
-                    while chunk.code.len() & align_mask != 0 {
+                    let target_len = (chunk.code.len() + align_mask) & !align_mask;
+                    if target_len > chunk.code.len() {
                         match opts.target {
-                            TargetArch::X86_64 => chunk.code.push(0x90),
-                            TargetArch::AArch64 => chunk
-                                .code
-                                .extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
+                            TargetArch::X86_64 => chunk.code.resize(target_len, 0x90),
+                            TargetArch::AArch64 => {
+                                let nops = (target_len - chunk.code.len()) / 4;
+                                chunk.code.reserve(target_len - chunk.code.len());
+                                for _ in 0..nops {
+                                    chunk
+                                        .code
+                                        .extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+                                }
+                            }
                         }
                     }
                     let fn_base = chunk.code.len();

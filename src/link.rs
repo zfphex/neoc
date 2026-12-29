@@ -4447,18 +4447,32 @@ pub fn link_worker_chunks_full(
         for (ci, c) in chunks.iter().enumerate() {
             for e in &c.fn_entries {
                 if live_fns[e.fn_id] {
-                    total += (e.code_len as usize + 15) & !15;
+                    let align = (e.fn_align as usize).max(16);
+                    total = (total + align - 1) & !(align - 1);
+                    total += e.code_len as usize;
                 }
             }
             for (ti, te) in c.thunk_entries.iter().enumerate() {
                 if live_thunks[ci][ti] {
-                    total += (te.code_len as usize + 15) & !15;
+                    total = (total + 15) & !15;
+                    total += te.code_len as usize;
                 }
             }
         }
         total
     } else {
-        chunks.iter().map(|c| (c.code.len() + 15) & !15).sum()
+        let mut total = 0usize;
+        for c in chunks {
+            let max_align = c
+                .fn_entries
+                .iter()
+                .map(|e| (e.fn_align as usize).max(16))
+                .max()
+                .unwrap_or(16);
+            total = (total + max_align - 1) & !(max_align - 1);
+            total += c.code.len();
+        }
+        total
     };
     let data_est: usize = inline_rodata
         .iter()
@@ -4482,11 +4496,16 @@ pub fn link_worker_chunks_full(
                     continue;
                 }
                 let align_mask = (e.fn_align as usize).max(16) - 1;
-                while code.len() & align_mask != 0 {
+                let target_len = (code.len() + align_mask) & !align_mask;
+                if target_len > code.len() {
                     match arch {
-                        TargetArch::X86_64 => code.push(0x90),
+                        TargetArch::X86_64 => code.resize(target_len, 0x90),
                         TargetArch::AArch64 => {
-                            code.extend_from_slice(&0xD503_201Fu32.to_le_bytes())
+                            let nops = (target_len - code.len()) / 4;
+                            code.reserve(target_len - code.len());
+                            for _ in 0..nops {
+                                code.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+                            }
                         }
                     }
                 }
@@ -4581,10 +4600,17 @@ pub fn link_worker_chunks_full(
                 .max()
                 .unwrap_or(16);
             let align_mask = max_align - 1;
-            while code.len() & align_mask != 0 {
+            let target_len = (code.len() + align_mask) & !align_mask;
+            if target_len > code.len() {
                 match arch {
-                    TargetArch::X86_64 => code.push(0x90),
-                    TargetArch::AArch64 => code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
+                    TargetArch::X86_64 => code.resize(target_len, 0x90),
+                    TargetArch::AArch64 => {
+                        let nops = (target_len - code.len()) / 4;
+                        code.reserve(target_len - code.len());
+                        for _ in 0..nops {
+                            code.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+                        }
+                    }
                 }
             }
             let base = code.len();
@@ -7052,7 +7078,7 @@ pub fn emit_symbol_map(prog: &LinkedProgram) -> String {
         .iter()
         .map(|(n, o)| (*o, n.as_str()))
         .collect();
-    syms.sort_by_key(|&(o, _)| o);
+    syms.sort_unstable_by_key(|&(o, _)| o);
     let mut out = String::with_capacity(syms.len() * 40);
     for (i, &(off, name)) in syms.iter().enumerate() {
         let next = syms
@@ -7077,7 +7103,8 @@ pub fn emit_elf_with_symbols(prog: &LinkedProgram, text_vaddr: u64, is_reloc: bo
     let debug_line = emit_dwarf_line_table(prog, text_vaddr);
     let shstrtab: &[u8] = b"\0.text\0.symtab\0.strtab\0.debug_line\0.shstrtab\0";
     // Offsets into shstrtab: .text=1, .symtab=7, .strtab=15, .debug_line=23, .shstrtab=35
-    let mut strtab: Vec<u8> = vec![0];
+    let mut strtab: Vec<u8> = Vec::with_capacity(1 + prog.fn_symbols.len() * 24);
+    strtab.push(0);
     let mut symtab: Vec<u8> = Vec::with_capacity((prog.fn_symbols.len() + 2) * 24);
     symtab.extend_from_slice(&[0u8; 24]); // STN_UNDEF
     // Local section symbol for `.text` (index 1)
@@ -7093,7 +7120,7 @@ pub fn emit_elf_with_symbols(prog: &LinkedProgram, text_vaddr: u64, is_reloc: bo
         .iter()
         .map(|(n, o)| (*o, n.as_str()))
         .collect();
-    syms.sort_by_key(|&(o, _)| o);
+    syms.sort_unstable_by_key(|&(o, _)| o);
     for (i, &(off, name)) in syms.iter().enumerate() {
         let st_name = strtab.len() as u32;
         strtab.extend_from_slice(name.as_bytes());
@@ -7187,7 +7214,8 @@ pub fn emit_coff_object(prog: &LinkedProgram) -> Vec<u8> {
     let symtab_off = align_up_usize((text_off + text_len) as usize, 4) as u32;
 
     let mut syms_bytes: Vec<u8> = Vec::with_capacity(prog.fn_symbols.len() * 18);
-    let mut strtab: Vec<u8> = vec![0, 0, 0, 0]; // 4-byte total size header
+    let mut strtab: Vec<u8> = Vec::with_capacity(4 + prog.fn_symbols.len() * 20);
+    strtab.extend_from_slice(&[0, 0, 0, 0]); // 4-byte total size header
     for (name, off) in &prog.fn_symbols {
         let nb = name.as_bytes();
         if nb.len() <= 8 {

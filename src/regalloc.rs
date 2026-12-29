@@ -205,6 +205,48 @@ impl TargetDesc {
     }
 
     #[inline]
+    pub fn for_func_abi(&self, call_conv: CallConv, force_fp: bool) -> Option<Self> {
+        if self.arch != TargetArch::X86_64 {
+            return None;
+        }
+        let abi_is_win = match call_conv {
+            CallConv::ExternWin64 => true,
+            CallConv::ExternSysV => false,
+            _ => self.is_win64(),
+        };
+        let fp = self.frame_pointers || force_fp;
+        if abi_is_win == self.is_win64() && fp == self.frame_pointers {
+            return None;
+        }
+        let abi_os = if abi_is_win {
+            crate::config::TargetOs::Windows
+        } else {
+            crate::config::TargetOs::Linux
+        };
+        let mut t = Self::for_arch_os_fp(self.arch, abi_os, fp);
+        t.target_os = self.target_os;
+        t.freestanding = self.freestanding;
+        t.arm64_lse = self.arm64_lse;
+        Some(t)
+    }
+
+    #[inline]
+    pub fn call_conv_args(&self, cc: CallConv) -> (bool, &'static [u8], &'static [u8]) {
+        if self.arch == TargetArch::X86_64 {
+            const WIN_GP: &[u8] = &[1, 2, 8, 9];
+            const WIN_FP: &[u8] = &[0, 1, 2, 3];
+            const SYSV_GP: &[u8] = &[7, 6, 2, 1, 8, 9];
+            const SYSV_FP: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
+            match cc {
+                CallConv::ExternWin64 => return (true, WIN_GP, WIN_FP),
+                CallConv::ExternSysV => return (false, SYSV_GP, SYSV_FP),
+                _ => {}
+            }
+        }
+        (self.is_win64(), self.gp_args, self.fp_args)
+    }
+
+    #[inline]
     pub fn is_caller_saved(&self, cls: RegClass, r: PReg) -> bool {
         let m = match cls {
             RegClass::Gp => self.gp_caller_mask,
@@ -322,6 +364,7 @@ pub struct RegAllocScratch {
     has_gp: bool,
     has_fp: bool,
     has_arm64_ld4: bool,
+    has_sysv_call: bool,
     /// Bitmask of `SlotId(0..64)` seen via `Op::SlotAddr` during `compute_liveness`.
     slot_used_mask: u64,
     slot_used_valid: bool,
@@ -363,6 +406,7 @@ impl RegAllocScratch {
         self.has_gp = false;
         self.has_fp = false;
         self.has_arm64_ld4 = false;
+        self.has_sysv_call = false;
         self.slot_used_mask = 0;
         self.slot_used_valid = false;
         self.slot_val.clear();
@@ -406,15 +450,12 @@ pub fn allocate_regs_with_loops(
     let nvals = func.value_types.len();
     out.locs.resize(nvals, Loc::None);
 
-    let mut fp_target_storage = None;
-    let target = if target.arch == TargetArch::X86_64
+    let mut abi_target_storage = None;
+    let force_fp = target.arch == TargetArch::X86_64
         && !target.frame_pointers
-        && func.slots.iter().any(|s| s.align > 16)
-    {
-        let mut t = TargetDesc::for_arch_os_fp(target.arch, target.target_os, true);
-        t.freestanding = target.freestanding;
-        t.arm64_lse = target.arm64_lse;
-        fp_target_storage.insert(t)
+        && func.slots.iter().any(|s| s.align > 16);
+    let target = if let Some(t) = target.for_func_abi(func.call_conv, force_fp) {
+        abi_target_storage.insert(t)
     } else {
         target
     };
@@ -445,6 +486,15 @@ pub fn allocate_regs_with_loops(
         }
     }
 
+    // A Win64 function calling a SysV callee must preserve the Win64 callee-saved regs
+    // (`rsi`, `rdi`, and `xmm6..xmm15`) that the SysV callee is free to clobber.
+    if scratch.has_sysv_call {
+        used_gp_mask |= (1u64 << 6) | (1u64 << 7);
+        if !func.no_simd {
+            used_fp_mask |= target.fp_callee_mask;
+        }
+    }
+
     // Record sorted callee-saved regs actually used (O(1) bitmask check, zero value scan!).
     let gp_mask = used_gp_mask & target.gp_callee_mask;
     if gp_mask != 0 {
@@ -464,7 +514,7 @@ pub fn allocate_regs_with_loops(
     }
 
     #[cfg(any(debug_assertions, test))]
-    if let Err(e) = verify_regalloc_with(func, target, out, &scratch.parked_ok) {
+    if let Err(e) = verify_regalloc_with(func, target, out, &scratch.parked_ok, scratch.has_sysv_call) {
         panic!("Post-regalloc verifier failed: {e}\n{}", func.dump());
     }
 }
@@ -484,6 +534,7 @@ fn compute_liveness(
     scratch.block_start.clear();
     scratch.block_end.clear();
     scratch.call_positions.clear();
+    scratch.has_sysv_call = false;
     scratch.val_live.clear();
     scratch.val_live.resize(nvals, ValLive::INIT);
     scratch.def_order.clear();
@@ -544,7 +595,7 @@ fn compute_liveness(
     // - records def/use endpoints, call positions, register hints, and loop-weighted spill priority
     // - for any use inside a loop of a value defined outside that loop, extends the value's
     //   end to the end of the outermost loop containing the use but not the definition (Kohn et al.).
-    let is_win64 = target.is_win64();
+    let (entry_is_win64, entry_gp_args, entry_fp_args) = target.call_conv_args(func.call_conv);
     let mut pos = 0u32;
     let layout = &lf.layout;
     let layout_loop = &lf.layout_loop;
@@ -575,14 +626,14 @@ fn compute_liveness(
                 let ty = func.val_ty(pv);
                 let hint = match TargetDesc::reg_class(ty) {
                     Some(RegClass::Gp) => {
-                        let idx = if is_win64 { pi } else { e_gp };
+                        let idx = if entry_is_win64 { pi } else { e_gp };
                         e_gp += 1;
-                        target.gp_args.get(idx).copied().map_or(PReg::NONE, PReg)
+                        entry_gp_args.get(idx).copied().map_or(PReg::NONE, PReg)
                     }
                     Some(RegClass::Fp) => {
-                        let idx = if is_win64 { pi } else { e_fp };
+                        let idx = if entry_is_win64 { pi } else { e_fp };
                         e_fp += 1;
-                        target.fp_args.get(idx).copied().map_or(PReg::NONE, PReg)
+                        entry_fp_args.get(idx).copied().map_or(PReg::NONE, PReg)
                     }
                     None => PReg::NONE,
                 };
@@ -659,10 +710,19 @@ fn compute_liveness(
                 has_ctx_switch = true;
                 scratch.call_positions.push(cur_pos);
             }
-            if let Op::Call { args, .. }
-            | Op::CallIndirect { args, .. }
-            | Op::CallRuntime { args, .. } = inst.op
-            {
+            if let Some((args, call_cc)) = match inst.op {
+                Op::Call { args, call_conv, .. } => Some((args, call_conv)),
+                Op::CallIndirect { args, call_conv, .. } => Some((args, call_conv)),
+                Op::CallRuntime { args, .. } => Some((args, CallConv::ExternC)),
+                _ => None,
+            } {
+                if target.arch == TargetArch::X86_64
+                    && call_cc == CallConv::ExternSysV
+                    && (target.gp_callee_mask & ((1u64 << 6) | (1u64 << 7))) != 0
+                {
+                    scratch.has_sysv_call = true;
+                }
+                let (call_is_win64, call_gp_args, call_fp_args) = target.call_conv_args(call_cc);
                 let mut gp_i = 0usize;
                 let mut fp_i = 0usize;
                 let mut stack_bytes = 0u32;
@@ -676,36 +736,36 @@ fn compute_liveness(
                     };
                     match TargetDesc::reg_class(aty) {
                         Some(RegClass::Gp) => {
-                            let reg_idx = if is_win64 {
+                            let reg_idx = if call_is_win64 {
                                 let idx = (win_bytes / 8) as usize;
                                 win_bytes += slot_sz;
                                 idx
                             } else {
-                                if gp_i >= target.gp_args.len() {
+                                if gp_i >= call_gp_args.len() {
                                     stack_bytes += slot_sz;
                                 }
                                 gp_i
                             };
                             if cfg.reg_hints && scratch.val_hint[a.0 as usize] == PReg::NONE {
-                                if let Some(&r) = target.gp_args.get(reg_idx) {
+                                if let Some(&r) = call_gp_args.get(reg_idx) {
                                     scratch.val_hint[a.0 as usize] = PReg(r);
                                 }
                             }
                             gp_i += 1;
                         }
                         Some(RegClass::Fp) => {
-                            let reg_idx = if is_win64 {
+                            let reg_idx = if call_is_win64 {
                                 let idx = (win_bytes / 8) as usize;
                                 win_bytes += slot_sz;
                                 idx
                             } else {
-                                if fp_i >= target.fp_args.len() {
+                                if fp_i >= call_fp_args.len() {
                                     stack_bytes += slot_sz;
                                 }
                                 fp_i
                             };
                             if cfg.reg_hints && scratch.val_hint[a.0 as usize] == PReg::NONE {
-                                if let Some(&r) = target.fp_args.get(reg_idx) {
+                                if let Some(&r) = call_fp_args.get(reg_idx) {
                                     scratch.val_hint[a.0 as usize] = PReg(r);
                                 }
                             }
@@ -714,7 +774,7 @@ fn compute_liveness(
                         None => {}
                     }
                 }
-                let call_out = if is_win64 {
+                let call_out = if call_is_win64 {
                     win_bytes.max(32)
                 } else {
                     stack_bytes
@@ -1433,12 +1493,12 @@ fn run_linear_scan(
         let mut gp_i = 0usize;
         let mut fp_i = 0usize;
         let mut pos = 0usize;
-        let is_win64 = target.is_win64();
+        let (is_win64, gp_args, fp_args) = target.call_conv_args(func.call_conv);
         for &pv in &func.block_params[func.blocks[0].params_range()] {
             match TargetDesc::reg_class(func.val_ty(pv)) {
                 Some(RegClass::Gp) => {
                     let idx = if is_win64 { pos } else { gp_i };
-                    if let Some(&r) = target.gp_args.get(idx) {
+                    if let Some(&r) = gp_args.get(idx) {
                         gp_m |= 1u64 << r;
                     }
                     gp_i += 1;
@@ -1446,7 +1506,7 @@ fn run_linear_scan(
                 }
                 Some(RegClass::Fp) => {
                     let idx = if is_win64 { pos } else { fp_i };
-                    if let Some(&r) = target.fp_args.get(idx) {
+                    if let Some(&r) = fp_args.get(idx) {
                         fp_m |= 1u64 << r;
                     }
                     fp_i += 1;
@@ -1460,9 +1520,25 @@ fn run_linear_scan(
         (0, 0, 0)
     };
 
+    let (gp_caller_m, gp_callee_m, fp_caller_m, fp_callee_m) = if scratch.has_sysv_call {
+        let sysv_extra_clobber = (1u64 << 6) | (1u64 << 7);
+        (
+            target.gp_caller_mask | sysv_extra_clobber,
+            target.gp_callee_mask & !sysv_extra_clobber,
+            target.fp_caller_mask | target.fp_callee_mask,
+            0u64,
+        )
+    } else {
+        (
+            target.gp_caller_mask,
+            target.gp_callee_mask,
+            target.fp_caller_mask,
+            target.fp_callee_mask,
+        )
+    };
     let mut states = [
-        LinearScanClassState::new(target.gp_caller_mask, target.gp_callee_mask, sw_gp_mask),
-        LinearScanClassState::new(target.fp_caller_mask, target.fp_callee_mask, sw_fp_mask),
+        LinearScanClassState::new(gp_caller_m, gp_callee_m, sw_gp_mask),
+        LinearScanClassState::new(fp_caller_m, fp_callee_m, sw_fp_mask),
     ];
     scratch.spill_ends.clear();
     scratch.ba_arm_stack.clear();
@@ -1861,9 +1937,25 @@ fn run_reverse_sweep(
     out.intervals
         .sort_unstable_by(|a, b| b.end.cmp(&a.end).then(b.start.cmp(&a.start)));
 
+    let (gp_caller_m, gp_callee_m, fp_caller_m, fp_callee_m) = if scratch.has_sysv_call {
+        let sysv_extra_clobber = (1u64 << 6) | (1u64 << 7);
+        (
+            target.gp_caller_mask | sysv_extra_clobber,
+            target.gp_callee_mask & !sysv_extra_clobber,
+            target.fp_caller_mask | target.fp_callee_mask,
+            0u64,
+        )
+    } else {
+        (
+            target.gp_caller_mask,
+            target.gp_callee_mask,
+            target.fp_caller_mask,
+            target.fp_callee_mask,
+        )
+    };
     let mut states = [
-        ReverseSweepClassState::new(target.gp_caller_mask, target.gp_callee_mask),
-        ReverseSweepClassState::new(target.fp_caller_mask, target.fp_callee_mask),
+        ReverseSweepClassState::new(gp_caller_m, gp_callee_m),
+        ReverseSweepClassState::new(fp_caller_m, fp_callee_m),
     ];
 
     for idx in 0..out.intervals.len() {
@@ -2001,7 +2093,7 @@ pub fn verify_regalloc(
     target: &TargetDesc,
     alloc: &RegAllocation,
 ) -> Result<(), String> {
-    verify_regalloc_with(func, target, alloc, &[])
+    verify_regalloc_with(func, target, alloc, &[], false)
 }
 
 fn verify_regalloc_with(
@@ -2009,13 +2101,21 @@ fn verify_regalloc_with(
     target: &TargetDesc,
     alloc: &RegAllocation,
     parked_ok: &[(ValueId, u32, u32)],
+    has_sysv_call: bool,
 ) -> Result<(), String> {
     for iv in &alloc.intervals {
         let loc = alloc.loc(iv.val);
         match loc {
             Loc::None => return Err(format!("live value v{} has Loc::None", iv.val.0)),
             Loc::Reg(r) => {
-                if iv.crosses_call && (target.is_caller_saved(iv.cls, r) || iv.no_callee_save) {
+                let sysv_clobbered = has_sysv_call
+                    && match iv.cls {
+                        RegClass::Gp => r.0 == 6 || r.0 == 7,
+                        RegClass::Fp => true,
+                    };
+                if iv.crosses_call
+                    && (target.is_caller_saved(iv.cls, r) || sysv_clobbered || iv.no_callee_save)
+                {
                     return Err(format!(
                         "v{} crosses call but is assigned non-preserved reg {:?}",
                         iv.val.0, r
@@ -2163,6 +2263,12 @@ pub fn plan_frame_into(
     scratch: &mut RegAllocScratch,
     out: &mut FramePlan,
 ) {
+    let mut abi_target_storage = None;
+    let target = if let Some(t) = target.for_func_abi(func.call_conv, false) {
+        abi_target_storage.insert(t)
+    } else {
+        target
+    };
     // 1. Outgoing call stack arguments at [SP + 0 .. max_out_bytes].
     let mut off = if alloc.has_calls {
         alloc.max_out_bytes
@@ -2634,22 +2740,22 @@ fn detect_shrink_wrap(
     let mut gp_i = 0usize;
     let mut fp_i = 0usize;
     let mut pos = 0usize;
-    let win64 = target.is_win64();
+    let (win64, gp_args, fp_args) = target.call_conv_args(func.call_conv);
     for &pv in entry_params {
         if win64 {
             match TargetDesc::reg_class(func.val_ty(pv)) {
                 Some(RegClass::Gp) => {
-                    if pos >= target.gp_args.len() {
+                    if pos >= gp_args.len() {
                         return None;
                     }
-                    entry_gp_mask |= 1u64 << target.gp_args[pos];
+                    entry_gp_mask |= 1u64 << gp_args[pos];
                     pos += 1;
                 }
                 Some(RegClass::Fp) => {
-                    if pos >= target.fp_args.len() {
+                    if pos >= fp_args.len() {
                         return None;
                     }
-                    entry_fp_mask |= 1u64 << target.fp_args[pos];
+                    entry_fp_mask |= 1u64 << fp_args[pos];
                     pos += 1;
                 }
                 None => {}
@@ -2657,17 +2763,17 @@ fn detect_shrink_wrap(
         } else {
             match TargetDesc::reg_class(func.val_ty(pv)) {
                 Some(RegClass::Gp) => {
-                    if gp_i >= target.gp_args.len() {
+                    if gp_i >= gp_args.len() {
                         return None;
                     }
-                    entry_gp_mask |= 1u64 << target.gp_args[gp_i];
+                    entry_gp_mask |= 1u64 << gp_args[gp_i];
                     gp_i += 1;
                 }
                 Some(RegClass::Fp) => {
-                    if fp_i >= target.fp_args.len() {
+                    if fp_i >= fp_args.len() {
                         return None;
                     }
-                    entry_fp_mask |= 1u64 << target.fp_args[fp_i];
+                    entry_fp_mask |= 1u64 << fp_args[fp_i];
                     fp_i += 1;
                 }
                 None => {}

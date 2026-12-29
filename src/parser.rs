@@ -122,9 +122,8 @@ pub fn scan_top_level(
             );
             let mut p = TokCursor::new(&hdr_toks, full_src, file, interner, diags);
             if is_file_attr {
-                let mut file_attrs = Vec::new();
-                p.parse_attr_line(&mut file_attrs, true);
-                for a in file_attrs {
+                p.parse_attr_line(&mut pending_attrs, true);
+                for a in pending_attrs.drain(..) {
                     items.push(TopItem::FileAttr(a));
                 }
             } else {
