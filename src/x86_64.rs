@@ -1595,19 +1595,18 @@ pub fn emit_x64_with_mode(
         let mut gp_i = 0usize;
         let mut fp_i = 0usize;
         let mut pos = 0usize;
-        let (is_win64, gp_args, fp_args) = target.call_conv_args(func.call_conv);
         for &pv in &func.block_params[entry.params_range()] {
             let ty = func.val_ty(pv);
-            if is_win64 {
+            if target.abi_is_win64 {
                 match TargetDesc::reg_class(ty) {
                     Some(RegClass::Gp) => {
                         scratch.pre_prologue_alloc_locs[pv.0 as usize] =
-                            Loc::Reg(PReg(gp_args[pos]));
+                            Loc::Reg(PReg(target.gp_args[pos]));
                         pos += 1;
                     }
                     Some(RegClass::Fp) => {
                         scratch.pre_prologue_alloc_locs[pv.0 as usize] =
-                            Loc::Reg(PReg(fp_args[pos]));
+                            Loc::Reg(PReg(target.fp_args[pos]));
                         pos += 1;
                     }
                     None => {}
@@ -1616,12 +1615,12 @@ pub fn emit_x64_with_mode(
                 match TargetDesc::reg_class(ty) {
                     Some(RegClass::Gp) => {
                         scratch.pre_prologue_alloc_locs[pv.0 as usize] =
-                            Loc::Reg(PReg(gp_args[gp_i]));
+                            Loc::Reg(PReg(target.gp_args[gp_i]));
                         gp_i += 1;
                     }
                     Some(RegClass::Fp) => {
                         scratch.pre_prologue_alloc_locs[pv.0 as usize] =
-                            Loc::Reg(PReg(fp_args[fp_i]));
+                            Loc::Reg(PReg(target.fp_args[fp_i]));
                         fp_i += 1;
                     }
                     None => {}
@@ -2505,19 +2504,18 @@ fn emit_x64_entry_moves(
     let mut stack_i = 0i32;
     #[allow(non_snake_case)]
     let XFS0 = Xmm(target.fp_scratch0);
-    let (is_win64, gp_args, fp_args) = target.call_conv_args(func.call_conv);
     for &pv in &func.block_params[entry.params_range()] {
         let dst = locs[pv.0 as usize];
         let ty = func.val_ty(pv);
-        if is_win64 {
+        if target.abi_is_win64 {
             let cls = match TargetDesc::reg_class(ty) {
                 Some(c) => c,
                 None => continue,
             };
-            if pos < gp_args.len() {
+            if pos < target.gp_args.len() {
                 let src = match cls {
-                    RegClass::Gp => Loc::Reg(PReg(gp_args[pos])),
-                    RegClass::Fp => Loc::Reg(PReg(fp_args[pos])),
+                    RegClass::Gp => Loc::Reg(PReg(target.gp_args[pos])),
+                    RegClass::Fp => Loc::Reg(PReg(target.fp_args[pos])),
                 };
                 tmp_copies.push((dst, src, ty));
             } else if dst != Loc::None {
@@ -2527,8 +2525,8 @@ fn emit_x64_entry_moves(
         } else {
             match TargetDesc::reg_class(ty) {
                 Some(RegClass::Gp) => {
-                    if gp_i < gp_args.len() {
-                        tmp_copies.push((dst, Loc::Reg(PReg(gp_args[gp_i])), ty));
+                    if gp_i < target.gp_args.len() {
+                        tmp_copies.push((dst, Loc::Reg(PReg(target.gp_args[gp_i])), ty));
                         gp_i += 1;
                     } else {
                         if dst != Loc::None {
@@ -2538,8 +2536,8 @@ fn emit_x64_entry_moves(
                     }
                 }
                 Some(RegClass::Fp) => {
-                    if fp_i < fp_args.len() {
-                        tmp_copies.push((dst, Loc::Reg(PReg(fp_args[fp_i])), ty));
+                    if fp_i < target.fp_args.len() {
+                        tmp_copies.push((dst, Loc::Reg(PReg(target.fp_args[fp_i])), ty));
                         fp_i += 1;
                     } else {
                         if dst != Loc::None {
@@ -6837,6 +6835,8 @@ fn emit_x64_asm_op(
                 for (loc, sp_delta) in [
                     (locs[args[1].0 as usize], 8i32),  // user_rsp
                     (locs[args[2].0 as usize], 16i32), // rflags
+                    (Loc::Reg(PReg(XS1.0)), 24i32),    // cs
+                    (locs[args[0].0 as usize], 32i32), // rip
                 ] {
                     match loc {
                         Loc::Reg(r) => e.push(Gpr(r.0)),
@@ -6857,27 +6857,6 @@ fn emit_x64_asm_op(
                             e.xor(false, XS0, XS0);
                             e.push(XS0);
                         }
-                    }
-                }
-                e.push(XS1); // cs (sp_delta = 32)
-                match locs[args[0].0 as usize] {
-                    Loc::Reg(r) => e.push(Gpr(r.0)),
-                    Loc::Spill(slot) => {
-                        e.load(true, XS0, Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot) + 32));
-                        e.push(XS0);
-                    }
-                    Loc::Remat(ri) => {
-                        match frame.remats[ri as usize] {
-                            RematOp::SlotAddr(s, disp) => {
-                                e.lea(XS0, Mem::base_disp(Gpr::RSP, frame.slot_offsets[s.0 as usize] as i32 + disp + 32));
-                            }
-                            other => emit_x64_remat_gp(&mut e, XS0, other, frame),
-                        }
-                        e.push(XS0);
-                    }
-                    Loc::None => {
-                        e.xor(false, XS0, XS0);
-                        e.push(XS0);
                     }
                 }
                 e.buf.emit_bytes(&[0x48, 0xCF]);

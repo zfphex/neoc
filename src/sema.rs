@@ -3006,7 +3006,6 @@ impl ProgramIndex {
                             contracts.max_live_vec = Some(contracts.max_live_vec.map_or(n, |cur| cur.min(n)));
                         }
                     }
-                    let mut gpu_stage = None;
                     let mut allow_set_collision = fd.allow_set_collision;
                     let mut allow_unused = fd.allow_unused;
                     let mut is_inline_always = false;
@@ -3015,16 +3014,16 @@ impl ProgramIndex {
                     let mut requires_offthread = fd.requires_offthread;
                     let mut requires_with = false;
                     let mut is_entry_attr = false;
+                    let mut is_c_abi = false;
                     let mut is_interrupt = false;
                     let mut interrupt_error_code = false;
                     let mut is_naked = false;
-                    let mut has_extern_attr = false;
                     let mut has_os_attr = false;
                     let mut has_arch_attr = false;
                     let mut has_cap_attr = false;
                     let mut has_gpu_attr = false;
-                    let mut has_cname_attr = false;
-                    let mut has_abi_verify_attr = false;
+                    let mut cname = None;
+                    let mut abi_verify = None;
                     let mut extern_abi = 0u8;
                     let mut fn_align = 0u16;
                     for a in &hdr.attrs {
@@ -3033,13 +3032,28 @@ impl ProgramIndex {
                             "inline" => is_inline_always = true,
                             "wrapping" => is_wrapping = true,
                             "offthread" => is_offthread = true,
-                            "entry" => is_entry_attr = true,
+                            "entry" => { is_entry_attr = true; is_c_abi = true; }
                             "naked" => is_naked = true,
                             "gpu" => has_gpu_attr = true,
                             "os" => has_os_attr = true,
                             "arch" => has_arch_attr = true,
-                            "cname" => has_cname_attr = true,
-                            "abi_verify" => has_abi_verify_attr = true,
+                            "cname" => if cname.is_none() {
+                                for arg in &a.args {
+                                    if let AttrArg::Str(s) = arg {
+                                        cname = Some(s.clone());
+                                        break;
+                                    }
+                                }
+                            }
+                            "abi_verify" => if abi_verify.is_none()
+                                && let Some(AttrArg::Str(h)) = a.args.first()
+                            {
+                                let c = match a.args.get(1) {
+                                    Some(AttrArg::Str(s)) => Some(s.clone()),
+                                    _ => None,
+                                };
+                                abi_verify = Some((h.clone(), c));
+                            }
                             "grants" => has_cap_attr = true,
                             "requires" => {
                                 has_cap_attr = true;
@@ -3064,6 +3078,7 @@ impl ProgramIndex {
                             }
                             "interrupt" => {
                                 is_interrupt = true;
+                                is_c_abi = true;
                                 for arg in &a.args {
                                     if let AttrArg::Ident(sym) = arg
                                         && self.interner.resolve(*sym) == "error_code"
@@ -3089,7 +3104,7 @@ impl ProgramIndex {
                                 }
                             }
                             "extern" => {
-                                has_extern_attr = true;
+                                is_c_abi = true;
                                 if let Some(AttrArg::Str(s)) = a.args.first() {
                                     match s.as_str() {
                                         "win64" => extern_abi = 1,
@@ -3142,13 +3157,15 @@ impl ProgramIndex {
                             }
                         }
                     }
-                    if has_gpu_attr {
-                        gpu_stage =
-                            extract_gpu_stage(&hdr.attrs, &self.interner, hdr.header_span, diags);
-                        if gpu_stage.is_some() {
+                    let gpu_stage = if has_gpu_attr {
+                        let s = extract_gpu_stage(&hdr.attrs, &self.interner, hdr.header_span, diags);
+                        if s.is_some() {
                             self.has_gpu_fns = true;
                         }
-                    }
+                        s
+                    } else {
+                        None
+                    };
                     if is_wrapping && self.profile == CompileProfile::Sandbox {
                         diags.error(
                             hdr.header_span,
@@ -3175,12 +3192,7 @@ impl ProgramIndex {
                             );
                         }
                     }
-                    let is_c_abi = is_entry_attr || is_interrupt || has_extern_attr;
-                    let mut os_mask = if has_os_attr {
-                        parse_os_mask(&hdr.attrs, &self.interner, diags)
-                    } else {
-                        crate::config::OS_ALL
-                    };
+                    let mut os_mask = if has_os_attr { parse_os_mask(&hdr.attrs, &self.interner, diags) } else { crate::config::OS_ALL };
                     if fd.os_mask != 0 {
                         if has_os_attr {
                             if (os_mask & fd.os_mask) == 0 {
@@ -3195,11 +3207,7 @@ impl ProgramIndex {
                             os_mask = fd.os_mask;
                         }
                     }
-                    let mut arch_mask = if has_arch_attr {
-                        parse_arch_mask(&hdr.attrs, &self.interner, diags)
-                    } else {
-                        crate::config::ARCH_ALL
-                    };
+                    let mut arch_mask = if has_arch_attr { parse_arch_mask(&hdr.attrs, &self.interner, diags) } else { crate::config::ARCH_ALL };
                     if fd.arch_mask != 0 {
                         if has_arch_attr {
                             if (arch_mask & fd.arch_mask) == 0 {
@@ -3214,11 +3222,7 @@ impl ProgramIndex {
                             arch_mask = fd.arch_mask;
                         }
                     }
-                    let (mut forbids, mut needs, mut grants) = if has_cap_attr {
-                        parse_cap_masks(&hdr.attrs, &self.interner, diags)
-                    } else {
-                        (0, 0, 0)
-                    };
+                    let (mut forbids, mut needs, mut grants) = if has_cap_attr { parse_cap_masks(&hdr.attrs, &self.interner, diags) } else { (0, 0, 0) };
                     forbids |= fd.forbids;
                     needs |= fd.needs;
                     if is_interrupt {
@@ -3243,16 +3247,6 @@ impl ProgramIndex {
                             );
                         }
                     }
-                    let cname = if has_cname_attr {
-                        find_attr_str(&hdr.attrs, &self.interner, "cname")
-                    } else {
-                        None
-                    };
-                    let abi_verify = if has_abi_verify_attr {
-                        parse_abi_verify_attr(&hdr.attrs, &self.interner)
-                    } else {
-                        None
-                    };
                     if is_c_abi {
                         if self.profile == CompileProfile::Sandbox
                             && !self.is_std_file(hdr.header_span.file)

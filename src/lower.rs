@@ -12569,15 +12569,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         align: u32,
         exact_multiple: bool,
     ) {
-        let (stride, wty): (i64, IrType) = if align >= 8 {
-            (8, IrType::I64)
-        } else if align >= 4 {
-            (4, IrType::I32)
-        } else if align >= 2 {
-            (2, IrType::I16)
-        } else {
-            (1, IrType::I8)
-        };
+        let (stride, wty): (i64, IrType) = match align { 8.. => (8, IrType::I64), 4.. => (4, IrType::I32), 2.. => (2, IrType::I16), _ => (1, IrType::I8) };
         let need_tail = stride > 1 && !exact_multiple;
         let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
         let stride_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(stride));
@@ -12672,15 +12664,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             return;
         }
         let align = em.align.clamp(1, 8);
-        let (stride, wty): (u32, IrType) = if align >= 8 {
-            (8, IrType::I64)
-        } else if align >= 4 {
-            (4, IrType::I32)
-        } else if align >= 2 {
-            (2, IrType::I16)
-        } else {
-            (1, IrType::I8)
-        };
+        let (stride, wty): (u32, IrType) = match align { 8.. => (8, IrType::I64), 4.. => (4, IrType::I32), 2.. => (2, IrType::I16), _ => (1, IrType::I8) };
         let ops = (size / stride) + (size % stride);
         if ops <= 8 {
             let mut off = 0u32;
@@ -24661,14 +24645,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.init_cond_pat_drop_flags(r);
             }
             ExprKind::Is { pat, .. } => {
-                let mut bound = std::mem::take(self.mutated_buf);
-                let mark = bound.len();
+                let mut bound = Vec::new();
                 self.collect_pat_locals(pat, &mut bound);
-                for &lid in &bound[mark..] {
+                for lid in bound {
                     self.ensure_drop_flag_zero(lid);
                 }
-                bound.truncate(mark);
-                *self.mutated_buf = bound;
             }
             _ => {}
         }
@@ -24723,13 +24704,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let sty = self.typed.expr_types[scrutinee.0 as usize];
                 let sval = self.lower_expr(scrutinee);
                 let cond = self.emit_pat_cond(pat, sval, sty);
-                let mut bound = std::mem::take(self.mutated_buf);
-                let mark = bound.len();
+                let mut bound = Vec::new();
                 self.collect_pat_locals(pat, &mut bound);
-                let is_empty = bound.len() == mark;
-                bound.truncate(mark);
-                *self.mutated_buf = bound;
-                if is_empty {
+                if bound.is_empty() {
                     self.ir.set_term(
                         self.cur_bb,
                         Term::BrIf {

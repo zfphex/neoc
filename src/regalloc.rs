@@ -43,6 +43,7 @@ pub enum Loc {
 pub struct TargetDesc {
     pub arch: TargetArch,
     pub target_os: crate::config::TargetOs,
+    pub abi_is_win64: bool,
     pub frame_pointers: bool,
     pub freestanding: bool,
     pub arm64_lse: bool,
@@ -77,6 +78,11 @@ const fn regs_mask(regs: &[u8]) -> u64 {
 }
 
 impl TargetDesc {
+    const WIN64_GP_ARGS: &'static [u8] = &[1, 2, 8, 9];
+    const WIN64_FP_ARGS: &'static [u8] = &[0, 1, 2, 3];
+    const SYSV_GP_ARGS: &'static [u8] = &[7, 6, 2, 1, 8, 9];
+    const SYSV_FP_ARGS: &'static [u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
+
     pub fn for_arch(arch: TargetArch) -> Self {
         Self::for_arch_os(arch, crate::config::TargetOs::host())
     }
@@ -109,6 +115,7 @@ impl TargetDesc {
                 Self {
                     arch,
                     target_os,
+                    abi_is_win64: false,
                     frame_pointers,
                     freestanding,
                     arm64_lse: true,
@@ -138,16 +145,12 @@ impl TargetDesc {
                 const WIN_GP_CALLEE_FP: &[u8] = &[3, 6, 7, 12, 13, 14, 15];
                 const WIN_FP_CALLER: &[u8] = &[0, 1, 2, 3];
                 const WIN_FP_CALLEE: &[u8] = &[6, 7, 8, 9, 10, 11, 12, 13, 14, 15];
-                const WIN_GP_ARGS: &[u8] = &[1, 2, 8, 9];
-                const WIN_FP_ARGS: &[u8] = &[0, 1, 2, 3];
 
                 const SYSV_GP_CALLER: &[u8] = &[0, 7, 6, 2, 1, 8, 9];
                 const SYSV_GP_CALLEE: &[u8] = &[3, 5, 12, 13, 14, 15];
                 const SYSV_GP_CALLEE_FP: &[u8] = &[3, 12, 13, 14, 15];
                 const SYSV_FP_CALLER: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13];
                 const SYSV_FP_CALLEE: &[u8] = &[];
-                const SYSV_GP_ARGS: &[u8] = &[7, 6, 2, 1, 8, 9];
-                const SYSV_FP_ARGS: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
 
                 let is_win = matches!(
                     target_os,
@@ -162,13 +165,14 @@ impl TargetDesc {
                 };
                 let fp_caller = if is_win { WIN_FP_CALLER } else { SYSV_FP_CALLER };
                 let fp_callee = if is_win { WIN_FP_CALLEE } else { SYSV_FP_CALLEE };
-                let gp_args = if is_win { WIN_GP_ARGS } else { SYSV_GP_ARGS };
-                let fp_args = if is_win { WIN_FP_ARGS } else { SYSV_FP_ARGS };
+                let gp_args = if is_win { Self::WIN64_GP_ARGS } else { Self::SYSV_GP_ARGS };
+                let fp_args = if is_win { Self::WIN64_FP_ARGS } else { Self::SYSV_FP_ARGS };
                 let (fp_scratch0, fp_scratch1) = if is_win { (4, 5) } else { (14, 15) };
 
                 Self {
                     arch,
                     target_os,
+                    abi_is_win64: is_win,
                     frame_pointers,
                     freestanding,
                     arm64_lse: true,
@@ -233,17 +237,18 @@ impl TargetDesc {
     #[inline]
     pub fn call_conv_args(&self, cc: CallConv) -> (bool, &'static [u8], &'static [u8]) {
         if self.arch == TargetArch::X86_64 {
-            const WIN_GP: &[u8] = &[1, 2, 8, 9];
-            const WIN_FP: &[u8] = &[0, 1, 2, 3];
-            const SYSV_GP: &[u8] = &[7, 6, 2, 1, 8, 9];
-            const SYSV_FP: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
-            match cc {
-                CallConv::ExternWin64 => return (true, WIN_GP, WIN_FP),
-                CallConv::ExternSysV => return (false, SYSV_GP, SYSV_FP),
-                _ => {}
-            }
+            let win = match cc {
+                CallConv::ExternWin64 => true,
+                CallConv::ExternSysV => false,
+                _ => self.is_win64(),
+            };
+            return if win {
+                (true, Self::WIN64_GP_ARGS, Self::WIN64_FP_ARGS)
+            } else {
+                (false, Self::SYSV_GP_ARGS, Self::SYSV_FP_ARGS)
+            };
         }
-        (self.is_win64(), self.gp_args, self.fp_args)
+        (false, self.gp_args, self.fp_args)
     }
 
     #[inline]
@@ -595,7 +600,6 @@ fn compute_liveness(
     // - records def/use endpoints, call positions, register hints, and loop-weighted spill priority
     // - for any use inside a loop of a value defined outside that loop, extends the value's
     //   end to the end of the outermost loop containing the use but not the definition (Kohn et al.).
-    let (entry_is_win64, entry_gp_args, entry_fp_args) = target.call_conv_args(func.call_conv);
     let mut pos = 0u32;
     let layout = &lf.layout;
     let layout_loop = &lf.layout_loop;
@@ -626,14 +630,14 @@ fn compute_liveness(
                 let ty = func.val_ty(pv);
                 let hint = match TargetDesc::reg_class(ty) {
                     Some(RegClass::Gp) => {
-                        let idx = if entry_is_win64 { pi } else { e_gp };
+                        let idx = if target.abi_is_win64 { pi } else { e_gp };
                         e_gp += 1;
-                        entry_gp_args.get(idx).copied().map_or(PReg::NONE, PReg)
+                        target.gp_args.get(idx).copied().map_or(PReg::NONE, PReg)
                     }
                     Some(RegClass::Fp) => {
-                        let idx = if entry_is_win64 { pi } else { e_fp };
+                        let idx = if target.abi_is_win64 { pi } else { e_fp };
                         e_fp += 1;
-                        entry_fp_args.get(idx).copied().map_or(PReg::NONE, PReg)
+                        target.fp_args.get(idx).copied().map_or(PReg::NONE, PReg)
                     }
                     None => PReg::NONE,
                 };
@@ -1493,20 +1497,19 @@ fn run_linear_scan(
         let mut gp_i = 0usize;
         let mut fp_i = 0usize;
         let mut pos = 0usize;
-        let (is_win64, gp_args, fp_args) = target.call_conv_args(func.call_conv);
         for &pv in &func.block_params[func.blocks[0].params_range()] {
             match TargetDesc::reg_class(func.val_ty(pv)) {
                 Some(RegClass::Gp) => {
-                    let idx = if is_win64 { pos } else { gp_i };
-                    if let Some(&r) = gp_args.get(idx) {
+                    let idx = if target.abi_is_win64 { pos } else { gp_i };
+                    if let Some(&r) = target.gp_args.get(idx) {
                         gp_m |= 1u64 << r;
                     }
                     gp_i += 1;
                     pos += 1;
                 }
                 Some(RegClass::Fp) => {
-                    let idx = if is_win64 { pos } else { fp_i };
-                    if let Some(&r) = fp_args.get(idx) {
+                    let idx = if target.abi_is_win64 { pos } else { fp_i };
+                    if let Some(&r) = target.fp_args.get(idx) {
                         fp_m |= 1u64 << r;
                     }
                     fp_i += 1;
@@ -1520,25 +1523,11 @@ fn run_linear_scan(
         (0, 0, 0)
     };
 
-    let (gp_caller_m, gp_callee_m, fp_caller_m, fp_callee_m) = if scratch.has_sysv_call {
-        let sysv_extra_clobber = (1u64 << 6) | (1u64 << 7);
-        (
-            target.gp_caller_mask | sysv_extra_clobber,
-            target.gp_callee_mask & !sysv_extra_clobber,
-            target.fp_caller_mask | target.fp_callee_mask,
-            0u64,
-        )
-    } else {
-        (
-            target.gp_caller_mask,
-            target.gp_callee_mask,
-            target.fp_caller_mask,
-            target.fp_callee_mask,
-        )
-    };
+    let extra_gp = if scratch.has_sysv_call { (1u64 << 6) | (1u64 << 7) } else { 0 };
+    let extra_fp = if scratch.has_sysv_call { target.fp_callee_mask } else { 0 };
     let mut states = [
-        LinearScanClassState::new(gp_caller_m, gp_callee_m, sw_gp_mask),
-        LinearScanClassState::new(fp_caller_m, fp_callee_m, sw_fp_mask),
+        LinearScanClassState::new(target.gp_caller_mask | extra_gp, target.gp_callee_mask & !extra_gp, sw_gp_mask),
+        LinearScanClassState::new(target.fp_caller_mask | extra_fp, target.fp_callee_mask & !extra_fp, sw_fp_mask),
     ];
     scratch.spill_ends.clear();
     scratch.ba_arm_stack.clear();
@@ -1937,25 +1926,11 @@ fn run_reverse_sweep(
     out.intervals
         .sort_unstable_by(|a, b| b.end.cmp(&a.end).then(b.start.cmp(&a.start)));
 
-    let (gp_caller_m, gp_callee_m, fp_caller_m, fp_callee_m) = if scratch.has_sysv_call {
-        let sysv_extra_clobber = (1u64 << 6) | (1u64 << 7);
-        (
-            target.gp_caller_mask | sysv_extra_clobber,
-            target.gp_callee_mask & !sysv_extra_clobber,
-            target.fp_caller_mask | target.fp_callee_mask,
-            0u64,
-        )
-    } else {
-        (
-            target.gp_caller_mask,
-            target.gp_callee_mask,
-            target.fp_caller_mask,
-            target.fp_callee_mask,
-        )
-    };
+    let extra_gp = if scratch.has_sysv_call { (1u64 << 6) | (1u64 << 7) } else { 0 };
+    let extra_fp = if scratch.has_sysv_call { target.fp_callee_mask } else { 0 };
     let mut states = [
-        ReverseSweepClassState::new(gp_caller_m, gp_callee_m),
-        ReverseSweepClassState::new(fp_caller_m, fp_callee_m),
+        ReverseSweepClassState::new(target.gp_caller_mask | extra_gp, target.gp_callee_mask & !extra_gp),
+        ReverseSweepClassState::new(target.fp_caller_mask | extra_fp, target.fp_callee_mask & !extra_fp),
     ];
 
     for idx in 0..out.intervals.len() {
@@ -2740,22 +2715,21 @@ fn detect_shrink_wrap(
     let mut gp_i = 0usize;
     let mut fp_i = 0usize;
     let mut pos = 0usize;
-    let (win64, gp_args, fp_args) = target.call_conv_args(func.call_conv);
     for &pv in entry_params {
-        if win64 {
+        if target.abi_is_win64 {
             match TargetDesc::reg_class(func.val_ty(pv)) {
                 Some(RegClass::Gp) => {
-                    if pos >= gp_args.len() {
+                    if pos >= target.gp_args.len() {
                         return None;
                     }
-                    entry_gp_mask |= 1u64 << gp_args[pos];
+                    entry_gp_mask |= 1u64 << target.gp_args[pos];
                     pos += 1;
                 }
                 Some(RegClass::Fp) => {
-                    if pos >= fp_args.len() {
+                    if pos >= target.fp_args.len() {
                         return None;
                     }
-                    entry_fp_mask |= 1u64 << fp_args[pos];
+                    entry_fp_mask |= 1u64 << target.fp_args[pos];
                     pos += 1;
                 }
                 None => {}
@@ -2763,17 +2737,17 @@ fn detect_shrink_wrap(
         } else {
             match TargetDesc::reg_class(func.val_ty(pv)) {
                 Some(RegClass::Gp) => {
-                    if gp_i >= gp_args.len() {
+                    if gp_i >= target.gp_args.len() {
                         return None;
                     }
-                    entry_gp_mask |= 1u64 << gp_args[gp_i];
+                    entry_gp_mask |= 1u64 << target.gp_args[gp_i];
                     gp_i += 1;
                 }
                 Some(RegClass::Fp) => {
-                    if fp_i >= fp_args.len() {
+                    if fp_i >= target.fp_args.len() {
                         return None;
                     }
-                    entry_fp_mask |= 1u64 << fp_args[fp_i];
+                    entry_fp_mask |= 1u64 << target.fp_args[fp_i];
                     fp_i += 1;
                 }
                 None => {}
