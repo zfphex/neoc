@@ -2883,7 +2883,7 @@ fn main() -> i32:
     let has_vcmp = tbl_ir.iter().any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VCmp(..))));
     let has_vload_ext = tbl_ir.iter().any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VLoadExtend { .. })));
     let has_vcast = slice_ir.iter().any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VCast { .. })));
-    let has_vstep = tbl_ir.iter().any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VStep(..))));
+    let has_vstep = tbl_ir.iter().any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VStep(_))));
     assert!(has_vselect, "expected VSelect for where/if-else in simd loop");
     assert!(has_vcmp, "expected VCmp for lane mask in simd loop");
     assert!(has_vload_ext, "expected VLoadExtend for min_lanes bool/u8 widening");
@@ -3398,10 +3398,11 @@ fn main() -> i32:
         f.insts.iter().any(|inst| {
             matches!(
                 inst.op,
-                Op::CallRuntime {
-                    func: RuntimeFn::TrapBounds | RuntimeFn::TrapBoundsAt,
-                    ..
-                }
+                Op::TrapBounds { .. }
+                    | Op::CallRuntime {
+                        func: RuntimeFn::TrapBounds | RuntimeFn::TrapBoundsAt | RuntimeFn::TrapBoundsLoc,
+                        ..
+                    }
             )
         })
     };
@@ -4997,7 +4998,7 @@ fn main() -> i32:
 
 #[test]
 fn simd_stream_store_movemask_and_const_bounds_elision() {
-    use neoc::ir::Op;
+    // Verify VStreamStore + StoreFence + VMoveMask IR ops.
 
     let src = r#"
 @simd
@@ -5073,17 +5074,17 @@ fn main() -> i32:
     // Verify IR contains VStreamStore, StoreFence, VMoveMask, and fill_const_array has zero traps.
     assert!(
         ir.iter()
-            .any(|f| f.insts.iter().any(|i| matches!(i.op, Op::VStreamStore { .. }))),
+            .any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VStreamStore { .. }))),
         "expected Op::VStreamStore in IR"
     );
     assert!(
         ir.iter()
-            .any(|f| f.insts.iter().any(|i| matches!(i.op, Op::StoreFence))),
+            .any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::StoreFence))),
         "expected Op::StoreFence in IR"
     );
     assert!(
         ir.iter()
-            .any(|f| f.insts.iter().any(|i| matches!(i.op, Op::VMoveMask(_)))),
+            .any(|f| f.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::VMoveMask(_)))),
         "expected Op::VMoveMask in IR"
     );
     let fill_fn = ir
@@ -5091,7 +5092,7 @@ fn main() -> i32:
         .find(|f| p.index.interner.resolve(p.index.fns[f.fn_id as usize].name) == "fill_const_array")
         .expect("fill_const_array IR not found");
     assert!(
-        !fill_fn.insts.iter().any(|i| matches!(i.op, Op::Trap)),
+        !fill_fn.insts.iter().any(|i| matches!(i.op, neoc::ir::Op::Trap)),
         "expected fixed-array constant-range simd loop to elide OOB trap"
     );
 
@@ -6253,10 +6254,13 @@ fn main() -> i32:
                 f.insts[b.insts_range()].iter().any(|inst| {
                     matches!(
                         inst.op,
-                        neoc::ir::Op::CallRuntime {
-                            func: neoc::runtime::RuntimeFn::TrapBounds,
-                            ..
-                        }
+                        neoc::ir::Op::TrapBounds { .. }
+                            | neoc::ir::Op::CallRuntime {
+                                func: neoc::runtime::RuntimeFn::TrapBounds
+                                    | neoc::runtime::RuntimeFn::TrapBoundsAt
+                                    | neoc::runtime::RuntimeFn::TrapBoundsLoc,
+                                ..
+                            }
                     )
                 })
             });

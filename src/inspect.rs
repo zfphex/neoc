@@ -170,7 +170,7 @@ pub fn build_fn_report(
     for b in &func.blocks {
         pos += 2;
         for ii in b.insts_range() {
-            if matches!(func.insts[ii].op, Op::Nop) {
+            if func.insts[ii].is_nop() {
                 inst_pos[ii] = pos;
                 continue;
             }
@@ -1124,6 +1124,7 @@ fn lower_and_alloc_typed_fn<I: SymInterner>(
         &target,
         &opts.opt,
         sc.opt.loop_forest(),
+        sc.opt.acyclic_rpo(),
         &mut sc.ra,
         &mut sc.alloc,
     );
@@ -1159,6 +1160,7 @@ fn emit_fn_code(
             &sc.frame,
             &opts.opt,
             true,
+            sc.opt.use_counts(),
             &mut sc.arm_emit,
             &mut sc.code,
         ),
@@ -1169,6 +1171,7 @@ fn emit_fn_code(
             &sc.frame,
             &opts.opt,
             true,
+            sc.opt.use_counts(),
             &mut sc.x64_emit,
             &mut sc.code,
         ),
@@ -1620,7 +1623,7 @@ pub fn check_loop_contracts(
     for b in &func.blocks {
         for ii in b.insts_range() {
             let inst = func.insts[ii];
-            if matches!(inst.op, Op::Nop) {
+            if inst.is_nop() {
                 continue;
             }
             let Some(&(span, orig)) = func.inst_meta.get(ii) else {
@@ -1634,7 +1637,7 @@ pub fn check_loop_contracts(
             let mut has_spill = inst.dst != crate::ir::ValueId::NONE
                 && matches!(alloc.loc(inst.dst), Loc::Spill(_));
             if !has_spill && alloc.num_spills > 0 {
-                func.for_each_op_use(inst.op, |u| {
+                func.for_each_inst_use(inst, |u| {
                     if matches!(alloc.loc(u), Loc::Spill(_)) {
                         has_spill = true;
                     }
@@ -1687,7 +1690,9 @@ fn has_calls(func: &IrFunc) -> bool {
             || func.insts[b.insts_range()].iter().any(|i| {
                 matches!(
                     i.op,
-                    Op::Call { .. } | Op::CallRuntime { .. } | Op::CallIndirect { .. }
+                    crate::ir::Op::Call { .. }
+                        | crate::ir::Op::CallRuntime { .. }
+                        | crate::ir::Op::CallIndirect { .. }
                 )
             })
     })
@@ -1892,7 +1897,7 @@ pub fn check_codegen_contracts_fast(
     let mut simd_tail = 0u32;
     if (c.assert_no_checks || c.assert_no_tail) && !func.inst_meta.is_empty() {
         for (ii, inst) in func.insts.iter().enumerate() {
-            if matches!(inst.op, Op::Nop) {
+            if inst.is_nop() {
                 continue;
             }
             if let Some(&(_, orig)) = func.inst_meta.get(ii) {

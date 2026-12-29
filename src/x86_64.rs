@@ -1369,12 +1369,21 @@ use crate::regalloc::{
 const XS0: Gpr = Gpr::R10;
 const XS1: Gpr = Gpr::R11;
 
+#[derive(Clone, Copy, Debug)]
+struct ColdBoundsTrap {
+    label: Label,
+    idx_loc: Loc,
+    len_loc: Loc,
+    idx_const: Option<i64>,
+    len_const: Option<i64>,
+    file_did: DataId,
+    packed_line_col: u32,
+}
+
 /// Reusable scratch buffers for zero-allocation x86-64 code emission.
 #[derive(Debug, Default)]
 pub struct X64EmitScratch {
     labels: Vec<Label>,
-    const_ints: Vec<Option<i64>>,
-    vsplat_consts: Vec<Option<i64>>,
     use_counts: Vec<u32>,
     folded_uses: Vec<u32>,
     order: Vec<usize>,
@@ -1382,6 +1391,82 @@ pub struct X64EmitScratch {
     resolved: Vec<CopyMove>,
     pre_prologue_alloc_locs: Vec<Loc>,
     stack_loads: Vec<(Loc, i32, IrType)>,
+    cold_traps: Vec<ColdBoundsTrap>,
+    trap_files: Vec<(DataId, Label)>,
+}
+
+#[inline(always)]
+fn const_int_of(func: &IrFunc, v: ValueId) -> Option<i64> {
+    let ii = *func.val_def.get(v.0 as usize)?;
+    if ii != u32::MAX && (ii as usize) < func.insts.len() {
+        if let Op::ConstInt(c) = func.insts[ii as usize].op {
+            return Some(c);
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn vsplat_const_of(func: &IrFunc, v: ValueId) -> Option<i64> {
+    let ii = *func.val_def.get(v.0 as usize)?;
+    if ii != u32::MAX && (ii as usize) < func.insts.len() {
+        if let Op::VSplat(a) = func.insts[ii as usize].op {
+            return const_int_of(func, a);
+        }
+    }
+    None
+}
+
+#[inline(always)]
+fn record_folded_const_use(func: &IrFunc, inst: Inst, folded_uses: &mut [u32]) {
+    match inst.op {
+        Op::Add(a, b) | Op::And(a, b) | Op::Or(a, b) | Op::Xor(a, b) | Op::Mul(a, b) => {
+            let is_64 = inst.ty.is_64();
+            if const_int_of(func, b).is_some_and(|c| !is_64 || i32::try_from(c).is_ok()) {
+                folded_uses[b.0 as usize] += 1;
+            } else if const_int_of(func, a).is_some_and(|c| !is_64 || i32::try_from(c).is_ok()) {
+                folded_uses[a.0 as usize] += 1;
+            }
+        }
+        Op::Sub(_, b) => {
+            let is_64 = inst.ty.is_64();
+            if const_int_of(func, b).is_some_and(|c| !is_64 || i32::try_from(c).is_ok()) {
+                folded_uses[b.0 as usize] += 1;
+            }
+        }
+        Op::ICmp(_, a, b) => {
+            let a_64 = func.val_ty(a).is_64();
+            if const_int_of(func, b).is_some_and(|c| !a_64 || i32::try_from(c).is_ok()) {
+                folded_uses[b.0 as usize] += 1;
+            }
+        }
+        Op::Shl(_, b) | Op::LShr(_, b) | Op::AShr(_, b) => {
+            if const_int_of(func, b).is_some() {
+                folded_uses[b.0 as usize] += 1;
+            }
+        }
+        Op::TrapBounds { len: b, .. } => {
+            if const_int_of(func, b).is_some_and(|c| i32::try_from(c).is_ok()) {
+                folded_uses[b.0 as usize] += 1;
+            }
+        }
+        Op::UDiv(_, b) | Op::URem(_, b) if matches!(inst.ty, IrType::I32 | IrType::I64) => {
+            if let Some(c) = const_int_of(func, b) {
+                let u = c as u64;
+                let is_p2 = u > 1
+                    && u.is_power_of_two()
+                    && (matches!(inst.op, Op::UDiv(..))
+                        || !inst.ty.is_64()
+                        || (u - 1) <= i32::MAX as u64);
+                let is_u32_magic =
+                    !inst.ty.is_64() && (c as u32) >= 3 && !(c as u32).is_power_of_two();
+                if is_p2 || is_u32_magic {
+                    folded_uses[b.0 as usize] += 1;
+                }
+            }
+        }
+        _ => {}
+    }
 }
 
 impl X64EmitScratch {
@@ -1398,6 +1483,7 @@ pub fn emit_x64_with_mode(
     frame: &FramePlan,
     cfg: &OptConfig,
     aot: bool,
+    opt_use_counts: Option<&[u32]>,
     scratch: &mut X64EmitScratch,
     buf: &mut CodeBuf,
 ) -> Result<(), String> {
@@ -1413,71 +1499,33 @@ pub fn emit_x64_with_mode(
     for _ in 0..nblocks {
         scratch.labels.push(buf.new_label());
     }
+    scratch.cold_traps.clear();
+    scratch.trap_files.clear();
 
     let nvals = func.value_types.len();
-    let has_vec = alloc.has_v128 || alloc.has_v256;
-    scratch.const_ints.clear();
-    scratch.const_ints.resize(nvals, None);
-    if has_vec {
-        scratch.vsplat_consts.clear();
-        scratch.vsplat_consts.resize(nvals, None);
-    }
-    for inst in &func.insts {
-        if inst.dst != ValueId::NONE {
-            match inst.op {
-                Op::ConstInt(c) => scratch.const_ints[inst.dst.0 as usize] = Some(c),
-                Op::VSplat(s) if has_vec => {
-                    scratch.vsplat_consts[inst.dst.0 as usize] = scratch.const_ints[s.0 as usize]
-                }
-                _ => {}
-            }
-        }
-    }
-    scratch.use_counts.clear();
-    scratch.use_counts.resize(nvals, 0);
     scratch.folded_uses.clear();
     scratch.folded_uses.resize(nvals, 0);
-    for b in &func.blocks {
-        for inst in &func.insts[b.insts_range()] {
-            func.for_each_op_use(inst.op, |u| scratch.use_counts[u.0 as usize] += 1);
-            let is_64 = inst.ty.is_64();
-            match inst.op {
-                Op::Add(a, b) | Op::And(a, b) | Op::Or(a, b) | Op::Xor(a, b) | Op::Mul(a, b) => {
-                    if scratch.const_ints[b.0 as usize]
-                        .is_some_and(|c| !is_64 || i32::try_from(c).is_ok())
-                    {
-                        scratch.folded_uses[b.0 as usize] += 1;
-                    } else if scratch.const_ints[a.0 as usize]
-                        .is_some_and(|c| !is_64 || i32::try_from(c).is_ok())
-                    {
-                        scratch.folded_uses[a.0 as usize] += 1;
-                    }
-                }
-                Op::Sub(_, b) => {
-                    if scratch.const_ints[b.0 as usize]
-                        .is_some_and(|c| !is_64 || i32::try_from(c).is_ok())
-                    {
-                        scratch.folded_uses[b.0 as usize] += 1;
-                    }
-                }
-                Op::ICmp(_, a, b) => {
-                    let a_64 = func.val_ty(a).is_64();
-                    if scratch.const_ints[b.0 as usize]
-                        .is_some_and(|c| !a_64 || i32::try_from(c).is_ok())
-                    {
-                        scratch.folded_uses[b.0 as usize] += 1;
-                    }
-                }
-                Op::Shl(_, b) | Op::LShr(_, b) | Op::AShr(_, b) => {
-                    if scratch.const_ints[b.0 as usize].is_some() {
-                        scratch.folded_uses[b.0 as usize] += 1;
-                    }
-                }
-                _ => {}
+
+    let use_counts: &[u32] = if let Some(uc) = opt_use_counts.filter(|u| u.len() >= nvals) {
+        // Zero-rescan handoff: reuse Stage 2's exact use_counts and count immediate-foldable uses via val_def!
+        for b in &func.blocks {
+            for &inst in &func.insts[b.insts_range()] {
+                record_folded_const_use(func, inst, &mut scratch.folded_uses);
             }
         }
-        func.for_each_term_use(b.term, |u| scratch.use_counts[u.0 as usize] += 1);
-    }
+        uc
+    } else {
+        scratch.use_counts.clear();
+        scratch.use_counts.resize(nvals, 0);
+        for b in &func.blocks {
+            for &inst in &func.insts[b.insts_range()] {
+                func.for_each_inst_use(inst, |u| scratch.use_counts[u.0 as usize] += 1);
+                record_folded_const_use(func, inst, &mut scratch.folded_uses);
+            }
+            func.for_each_term_use(b.term, |u| scratch.use_counts[u.0 as usize] += 1);
+        }
+        scratch.use_counts.as_slice()
+    };
 
     // Compute exact 16-byte aligned RSP adjustment:
     // On entry, `call` pushed an 8-byte return address (RSP ≡ 8 mod 16).
@@ -1622,14 +1670,14 @@ pub fn emit_x64_with_mode(
         let mut fused_br: Option<(usize, ICmpCond, ValueId, ValueId)> = None;
         if cfg.addr_folding {
             if let Term::BrIf { cond, .. } = b.term {
-                if scratch.use_counts[cond.0 as usize] == 1 {
+                if use_counts[cond.0 as usize] == 1 {
                     for ci in range.clone().rev() {
-                        let op = func.insts[ci].op;
-                        if !matches!(op, Op::Nop) {
-                            if let Op::ICmp(cc, a, b) = op {
-                                if func.insts[ci].dst == cond {
-                                    fused_br = Some((ci, cc, a, b));
-                                }
+                        let cinst = func.insts[ci];
+                        if !cinst.is_nop() {
+                            if let Op::ICmp(cc, ca, cb) = cinst.op
+                                && cinst.dst == cond
+                            {
+                                fused_br = Some((ci, cc, ca, cb));
                             }
                             break;
                         }
@@ -1649,18 +1697,19 @@ pub fn emit_x64_with_mode(
             let inst = func.insts[cur_ii];
             if matches!(inst.op, Op::ConstInt(_))
                 && inst.dst != ValueId::NONE
-                && scratch.use_counts[inst.dst.0 as usize] > 0
-                && scratch.folded_uses[inst.dst.0 as usize] == scratch.use_counts[inst.dst.0 as usize]
+                && use_counts[inst.dst.0 as usize] > 0
+                && scratch.folded_uses[inst.dst.0 as usize] == use_counts[inst.dst.0 as usize]
             {
                 continue;
             }
             if cfg.addr_folding && ii < range.end {
                 if let Op::ICmp(cc, ca, cb) = inst.op {
-                    if inst.dst != ValueId::NONE && scratch.use_counts[inst.dst.0 as usize] == 1 {
+                    if inst.dst != ValueId::NONE && use_counts[inst.dst.0 as usize] == 1 {
                         let sel = func.insts[ii];
-                        if let Op::Select { cond, a: sa, b: sb } = sel.op {
-                            if cond == inst.dst
-                                && matches!(cur_locs[sa.0 as usize], Loc::Reg(_))
+                        if let Op::Select { cond: sc, a: sa, b: sb } = sel.op
+                            && sc == inst.dst
+                        {
+                            if matches!(cur_locs[sa.0 as usize], Loc::Reg(_))
                                 && matches!(cur_locs[sb.0 as usize], Loc::Reg(_))
                             {
                                 if buf.inspect_enabled() {
@@ -1680,7 +1729,6 @@ pub fn emit_x64_with_mode(
                                     cc,
                                     ca,
                                     cb,
-                                    &scratch.const_ints,
                                     buf,
                                 );
                                 let ra =
@@ -1711,25 +1759,22 @@ pub fn emit_x64_with_mode(
             }
             if cfg.addr_folding && cur_ii + 2 < range.end {
                 let shl_info = match inst.op {
-                    Op::Shl(idx, sh)
+                    Op::Shl(a, b)
                         if inst.dst != ValueId::NONE
-                            && scratch.use_counts[inst.dst.0 as usize] == 1 =>
+                            && use_counts[inst.dst.0 as usize] == 1 =>
                     {
-                        match scratch.const_ints[sh.0 as usize] {
-                            Some(1) => Some((idx, 2u8)),
-                            Some(2) => Some((idx, 4u8)),
-                            Some(3) => Some((idx, 8u8)),
+                        match const_int_of(func, b) {
+                            Some(1) => Some((a, 2u8)),
+                            Some(2) => Some((a, 4u8)),
+                            Some(3) => Some((a, 8u8)),
                             _ => None,
                         }
                     }
                     Op::Mul(a, b)
                         if inst.dst != ValueId::NONE
-                            && scratch.use_counts[inst.dst.0 as usize] == 1 =>
+                            && use_counts[inst.dst.0 as usize] == 1 =>
                     {
-                        match (
-                            scratch.const_ints[a.0 as usize],
-                            scratch.const_ints[b.0 as usize],
-                        ) {
+                        match (const_int_of(func, a), const_int_of(func, b)) {
                             (_, Some(2)) => Some((a, 2u8)),
                             (_, Some(4)) => Some((a, 4u8)),
                             (_, Some(8)) => Some((a, 8u8)),
@@ -1743,30 +1788,30 @@ pub fn emit_x64_with_mode(
                 };
                 if let Some((idx, scale)) = shl_info {
                     let i1 = func.insts[cur_ii + 1];
-                    let base_opt = match i1.op {
-                        Op::Add(a, b)
-                            if i1.dst != ValueId::NONE
-                                && scratch.use_counts[i1.dst.0 as usize] == 1 =>
-                        {
-                            if b == inst.dst {
-                                Some(a)
-                            } else if a == inst.dst {
-                                Some(b)
-                            } else {
-                                None
-                            }
+                    let base_opt = if let Op::Add(a1, b1) = i1.op
+                        && i1.dst != ValueId::NONE
+                        && use_counts[i1.dst.0 as usize] == 1
+                    {
+                        if b1 == inst.dst {
+                            Some(a1)
+                        } else if a1 == inst.dst {
+                            Some(b1)
+                        } else {
+                            None
                         }
-                        _ => None,
+                    } else {
+                        None
                     };
                     if let Some(base) = base_opt {
                         let i2 = func.insts[cur_ii + 2];
-                        let ptr_matches = match i2.op {
+                        let ptr_matches = matches!(
+                            i2.op,
                             Op::Load { ptr, .. }
-                            | Op::Store { ptr, .. }
-                            | Op::VLoad { ptr, .. }
-                            | Op::VStore { ptr, .. } => ptr == i1.dst,
-                            _ => false,
-                        };
+                                | Op::Store { ptr, .. }
+                                | Op::VLoad { ptr, .. }
+                                | Op::VStore { ptr, .. }
+                                if ptr == i1.dst
+                        );
                         if ptr_matches {
                             if let (Loc::Reg(rb), Loc::Reg(ri)) =
                                 (cur_locs[base.0 as usize], cur_locs[idx.0 as usize])
@@ -1794,8 +1839,6 @@ pub fn emit_x64_with_mode(
                                         cfg,
                                         aot,
                                         i2,
-                                        &scratch.const_ints,
-                                        &scratch.vsplat_consts,
                                         Some((gb, gi, scale)),
                                         &mut scratch.tmp_copies,
                                         &mut scratch.resolved,
@@ -1817,16 +1860,22 @@ pub fn emit_x64_with_mode(
                 buf.set_inspect_ctx(cur_ii as u32, sp, orig);
             }
             // Single-pass paired `UDiv`/`SDiv` + `URem`/`SRem` -> single `div`/`idiv`.
-            if cfg.addr_folding && matches!(inst.op, Op::UDiv(..) | Op::SDiv(..)) {
+            let const_fast_udiv = matches!(inst.ty, IrType::I32 | IrType::I64)
+                && matches!(inst.op, Op::UDiv(_, b) if const_int_of(func, b).is_some_and(|c| {
+                    let u = c as u64;
+                    (u > 1 && u.is_power_of_two() && (!inst.ty.is_64() || (u - 1) <= i32::MAX as u64))
+                        || (!inst.ty.is_64() && (c as u32) >= 3)
+                }));
+            if cfg.addr_folding && matches!(inst.op, Op::UDiv(..) | Op::SDiv(..)) && !const_fast_udiv {
                 let mut scan = ii;
                 while scan < range.end {
                     let s = func.insts[scan];
                     let folded_const = matches!(s.op, Op::ConstInt(_))
                         && s.dst != ValueId::NONE
-                        && scratch.use_counts[s.dst.0 as usize] > 0
+                        && use_counts[s.dst.0 as usize] > 0
                         && scratch.folded_uses[s.dst.0 as usize]
-                            == scratch.use_counts[s.dst.0 as usize];
-                    if matches!(s.op, Op::Nop) || folded_const {
+                            == use_counts[s.dst.0 as usize];
+                    if s.is_nop() || folded_const {
                         scan += 1;
                     } else {
                         break;
@@ -1834,20 +1883,12 @@ pub fn emit_x64_with_mode(
                 }
                 if scan < range.end {
                     let next = func.insts[scan];
-                    let pair_match = match (inst.op, next.op) {
-                        (Op::UDiv(a1, b1), Op::URem(a2, b2)) => {
-                            a1 == a2 && b1 == b2 && inst.ty == next.ty
-                        }
-                        (Op::SDiv(a1, b1), Op::SRem(a2, b2)) => {
-                            a1 == a2 && b1 == b2 && inst.ty == next.ty
-                        }
-                        _ => false,
+                    let pair = match (inst.op, next.op) {
+                        (Op::UDiv(a1, b1), Op::URem(a2, b2)) if a1 == a2 && b1 == b2 && inst.ty == next.ty => Some((a1, b1, false)),
+                        (Op::SDiv(a1, b1), Op::SRem(a2, b2)) if a1 == a2 && b1 == b2 && inst.ty == next.ty => Some((a1, b1, true)),
+                        _ => None,
                     };
-                    if pair_match {
-                        let (a, b) = match inst.op {
-                            Op::UDiv(a, b) | Op::SDiv(a, b) => (a, b),
-                            _ => unreachable!(),
-                        };
+                    if let Some((a, b, is_signed)) = pair {
                         let is_64 = inst.ty.is_64();
                         let ra = x64_load_gp(cur_locs[a.0 as usize], XS0, is_64, frame, buf);
                         let rb = x64_load_gp(cur_locs[b.0 as usize], XS1, is_64, frame, buf);
@@ -1858,7 +1899,7 @@ pub fn emit_x64_with_mode(
                             e.push(Gpr::RAX);
                             e.push(Gpr::RDX);
                             e.mov(is_64, Gpr::RAX, XS0);
-                            if matches!(inst.op, Op::SDiv(..)) {
+                            if is_signed {
                                 if is_64 {
                                     e.cqo();
                                 } else {
@@ -1891,9 +1932,45 @@ pub fn emit_x64_with_mode(
                     }
                 }
             }
+            if let Op::TrapBounds { idx, len, loc_id } = inst.op {
+                let is_ule = (loc_id & TRAP_BOUNDS_ULE) != 0;
+                let (file_did, packed_line_col) = func.trap_locs[(loc_id & !TRAP_BOUNDS_ULE) as usize];
+                let trap_lbl = buf.new_label();
+                let idx_loc = cur_locs[idx.0 as usize];
+                let len_loc = cur_locs[len.0 as usize];
+                let idx_const = const_int_of(func, idx);
+                let len_const = const_int_of(func, len);
+                scratch.cold_traps.push(ColdBoundsTrap {
+                    label: trap_lbl,
+                    idx_loc,
+                    len_loc,
+                    idx_const,
+                    len_const,
+                    file_did,
+                    packed_line_col,
+                });
+                let r_idx = if let Some(c) = idx_const {
+                    if matches!(idx_loc, Loc::Reg(_)) && scratch.folded_uses[idx.0 as usize] != use_counts[idx.0 as usize] {
+                        x64_load_gp(idx_loc, XS0, true, frame, buf)
+                    } else {
+                        X64Enc::new(buf).mov_imm64(XS0, c as u64);
+                        XS0
+                    }
+                } else {
+                    x64_load_gp(idx_loc, XS0, true, frame, buf)
+                };
+                if let Some(c) = len_const && let Ok(c32) = i32::try_from(c) {
+                    X64Enc::new(buf).cmp_imm(true, r_idx, c32);
+                } else {
+                    let r_len = x64_load_gp(len_loc, XS1, true, frame, buf);
+                    X64Enc::new(buf).cmp(true, r_idx, r_len);
+                }
+                X64Enc::new(buf).jcc(if is_ule { Cond::A } else { Cond::Ae }, trap_lbl);
+                continue;
+            }
             if matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. }) {
                 let mut scan = ii;
-                while scan < range.end && matches!(func.insts[scan].op, Op::Nop) {
+                while scan < range.end && func.insts[scan].is_nop() {
                     scan += 1;
                 }
                 if scan < range.end && matches!(func.insts[scan].op, Op::CallRet(_)) {
@@ -1909,8 +1986,6 @@ pub fn emit_x64_with_mode(
                         cfg,
                         aot,
                         call_no_dst,
-                        &scratch.const_ints,
-                        &scratch.vsplat_consts,
                         None,
                         &mut scratch.tmp_copies,
                         &mut scratch.resolved,
@@ -1919,7 +1994,8 @@ pub fn emit_x64_with_mode(
                     scratch.tmp_copies.clear();
                     let mut gp_i = 0usize;
                     let mut fp_i = 0usize;
-                    let ret0_loc = match TargetDesc::reg_class(inst.ty) {
+                    let inst_ty = inst.ty;
+                    let ret0_loc = match TargetDesc::reg_class(inst_ty) {
                         Some(RegClass::Gp) => {
                             let r = PReg(target.gp_rets[gp_i]);
                             gp_i += 1;
@@ -1927,7 +2003,7 @@ pub fn emit_x64_with_mode(
                                 && cur_locs[inst.dst.0 as usize] != Loc::None
                             {
                                 let gr = Gpr(r.0);
-                                match inst.ty {
+                                match inst_ty {
                                     IrType::I8 => X64Enc::new(buf).movzx_r8(gr, gr),
                                     IrType::I16 => X64Enc::new(buf).movzx_r16(gr, gr),
                                     _ => {}
@@ -1945,20 +2021,21 @@ pub fn emit_x64_with_mode(
                     if inst.dst != ValueId::NONE && ret0_loc != Loc::None {
                         let dst_loc = cur_locs[inst.dst.0 as usize];
                         if dst_loc != Loc::None {
-                            scratch.tmp_copies.push((dst_loc, ret0_loc, inst.ty));
+                            scratch.tmp_copies.push((dst_loc, ret0_loc, inst_ty));
                         }
                     }
                     ii = scan;
                     while ii < range.end {
                         let rinst = func.insts[ii];
-                        if matches!(rinst.op, Op::Nop) {
+                        if rinst.is_nop() {
                             ii += 1;
                             continue;
                         }
-                        let Op::CallRet(_) = rinst.op else {
+                        if !matches!(rinst.op, Op::CallRet(_)) {
                             break;
-                        };
-                        let rloc = match TargetDesc::reg_class(rinst.ty) {
+                        }
+                        let rty = rinst.ty;
+                        let rloc = match TargetDesc::reg_class(rty) {
                             Some(RegClass::Gp) => {
                                 let r = Loc::Reg(PReg(target.gp_rets[gp_i]));
                                 gp_i += 1;
@@ -1974,7 +2051,7 @@ pub fn emit_x64_with_mode(
                         if rinst.dst != ValueId::NONE && rloc != Loc::None {
                             let dloc = cur_locs[rinst.dst.0 as usize];
                             if dloc != Loc::None {
-                                scratch.tmp_copies.push((dloc, rloc, rinst.ty));
+                                scratch.tmp_copies.push((dloc, rloc, rty));
                             }
                         }
                         ii += 1;
@@ -2001,8 +2078,6 @@ pub fn emit_x64_with_mode(
                 cfg,
                 aot,
                 inst,
-                &scratch.const_ints,
-                &scratch.vsplat_consts,
                 None,
                 &mut scratch.tmp_copies,
                 &mut scratch.resolved,
@@ -2150,7 +2225,6 @@ pub fn emit_x64_with_mode(
                             cc,
                             a,
                             b,
-                            &scratch.const_ints,
                             buf,
                         );
                         X64Enc::new(buf).jcc(cond_x64, target_lbl);
@@ -2231,6 +2305,80 @@ pub fn emit_x64_with_mode(
                     }
                 }
             }
+        }
+    }
+
+    if !scratch.cold_traps.is_empty() {
+        let a0 = Gpr(target.gp_args[0]);
+        let a1 = Gpr(target.gp_args[1]);
+        let a2 = Gpr(target.gp_args[2]);
+        let a3 = Gpr(target.gp_args[3]);
+        for i in 0..scratch.cold_traps.len() {
+            let ct = scratch.cold_traps[i];
+            let common_lbl = if let Some(&(_, lbl)) = scratch.trap_files.iter().find(|&&(d, _)| d == ct.file_did) {
+                lbl
+            } else {
+                let lbl = buf.new_label();
+                scratch.trap_files.push((ct.file_did, lbl));
+                lbl
+            };
+            if buf.inspect_enabled() {
+                buf.set_inspect_ctx(
+                    u32::MAX,
+                    crate::span::Span::DUMMY,
+                    crate::link::OriginTag::BoundsCheck,
+                );
+            }
+            buf.bind_label(ct.label);
+            // Move `(idx -> a2, len -> a3)` safely even if their registers cross.
+            scratch.tmp_copies.clear();
+            if ct.idx_const.is_none() {
+                scratch.tmp_copies.push((Loc::Reg(PReg(a2.0)), ct.idx_loc, IrType::I64));
+            }
+            if ct.len_const.is_none() {
+                scratch.tmp_copies.push((Loc::Reg(PReg(a3.0)), ct.len_loc, IrType::I64));
+            }
+            if !scratch.tmp_copies.is_empty() {
+                resolve_parallel_copies(
+                    &scratch.tmp_copies,
+                    PReg(XS0.0),
+                    PReg(target.fp_scratch0),
+                    &mut scratch.resolved,
+                );
+                for &mv in &scratch.resolved {
+                    emit_x64_move(mv.dst, mv.src, mv.ty, target, frame, cfg, buf);
+                }
+            }
+            let mut e = X64Enc::new(buf);
+            if let Some(c) = ct.idx_const {
+                e.mov_imm64(a2, c as u64);
+            }
+            if let Some(c) = ct.len_const {
+                e.mov_imm64(a3, c as u64);
+            }
+            e.mov_imm32(a1, ct.packed_line_col);
+            e.jmp(common_lbl);
+        }
+        for &(file_did, common_lbl) in &scratch.trap_files {
+            buf.bind_label(common_lbl);
+            let mut e = X64Enc::new(buf);
+            e.lea_rip_data(a0, file_did.0);
+            if has_v256 {
+                e.vzeroupper();
+            }
+            // Align RSP to 16 bytes for noreturn call (safe even when `omit_frame` is true).
+            e.and_imm(true, Gpr::RSP, -16);
+            if target.is_win64() {
+                e.sub_imm(true, Gpr::RSP, 32);
+            }
+            let rt = crate::runtime::RuntimeFn::TrapBoundsLoc;
+            if aot {
+                e.call_runtime_reloc(rt as u32);
+            } else {
+                e.mov_imm64(XS0, rt.addr() as u64);
+                e.call_reg(XS0);
+            }
+            e.ud2();
         }
     }
 
@@ -2386,13 +2534,14 @@ fn emit_x64_inst(
     cfg: &OptConfig,
     aot: bool,
     inst: Inst,
-    const_ints: &[Option<i64>],
-    vsplat_consts: &[Option<i64>],
     sib: Option<(Gpr, Gpr, u8)>,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
     buf: &mut CodeBuf,
 ) {
+    if inst.is_nop() {
+        return;
+    }
     #[allow(non_snake_case)]
     let XFS0 = Xmm(target.fp_scratch0);
     #[allow(non_snake_case)]
@@ -2436,7 +2585,7 @@ fn emit_x64_inst(
         | Op::Xor(a, b) => {
             if let Op::Mul(ma, mb) = inst.op {
                 let max_shift = if is_64 { 63u32 } else { 31u32 };
-                let pow2 = match (const_ints[ma.0 as usize], const_ints[mb.0 as usize]) {
+                let pow2 = match (const_int_of(func, ma), const_int_of(func, mb)) {
                     (_, Some(c)) if c > 0 && (c as u64).is_power_of_two() => {
                         let s = (c as u64).trailing_zeros();
                         (s > 0 && s <= max_shift).then_some((ma, s as u8))
@@ -2458,7 +2607,7 @@ fn emit_x64_inst(
                     x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
                     return;
                 }
-                let imm_mul = match (const_ints[ma.0 as usize], const_ints[mb.0 as usize]) {
+                let imm_mul = match (const_int_of(func, ma), const_int_of(func, mb)) {
                     (_, Some(c)) if !is_64 || i32::try_from(c).is_ok() => Some((ma, c as i32)),
                     (Some(c), _) if !is_64 || i32::try_from(c).is_ok() => Some((mb, c as i32)),
                     _ => None,
@@ -2473,14 +2622,14 @@ fn emit_x64_inst(
             } else {
                 let fits_i32 = |c: i64| !is_64 || i32::try_from(c).is_ok();
                 let imm_pair = match inst.op {
-                    Op::Sub(sa, sb) => const_ints[sb.0 as usize]
+                    Op::Sub(sa, sb) => const_int_of(func, sb)
                         .filter(|&c| fits_i32(c))
                         .map(|c| (sa, c as i32)),
-                    _ => const_ints[b.0 as usize]
+                    _ => const_int_of(func, b)
                         .filter(|&c| fits_i32(c))
                         .map(|c| (a, c as i32))
                         .or_else(|| {
-                            const_ints[a.0 as usize]
+                            const_int_of(func, a)
                                 .filter(|&c| fits_i32(c))
                                 .map(|c| (b, c as i32))
                         }),
@@ -2649,6 +2798,59 @@ fn emit_x64_inst(
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::SDiv(a, b) | Op::UDiv(a, b) | Op::SRem(a, b) | Op::URem(a, b) => {
+            let want_rem = matches!(inst.op, Op::SRem(..) | Op::URem(..));
+            let is_unsigned = matches!(inst.op, Op::UDiv(..) | Op::URem(..));
+            if is_unsigned
+                && matches!(inst.ty, IrType::I32 | IrType::I64)
+                && let Some(c) = const_int_of(func, b)
+            {
+                let d64 = if is_64 { c as u64 } else { (c as u32) as u64 };
+                if d64 > 1 && d64.is_power_of_two() && (!want_rem || !is_64 || (d64 - 1) <= i32::MAX as u64) {
+                    let ra = x64_load_gp(locs[a.0 as usize], XS0, is_64, frame, buf);
+                    let rd = x64_dst_gp(dst_loc, XS0);
+                    let mut e = X64Enc::new(buf);
+                    if rd != ra {
+                        e.mov(is_64, rd, ra);
+                    }
+                    if want_rem {
+                        e.and_imm(is_64, rd, (d64 - 1) as i32);
+                    } else {
+                        e.shr_imm(is_64, rd, d64.trailing_zeros() as u8);
+                    }
+                    x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+                    return;
+                }
+                if !is_64 && (d64 as u32) >= 3 && !(d64 as u32).is_power_of_two() {
+                    let d32 = d64 as u32;
+                    let (mult, shift, needs_add) = magic_udiv32(d32);
+                    let ra = x64_load_gp(locs[a.0 as usize], XS0, false, frame, buf);
+                    let mut e = X64Enc::new(buf);
+                    // Zero-extend 32-bit numerator into 64-bit XS0.
+                    e.mov(false, XS0, ra);
+                    e.mov_imm32(XS1, mult);
+                    e.imul(true, XS1, XS0);
+                    if needs_add {
+                        e.shr_imm(true, XS1, 32);
+                        e.add(true, XS1, XS0);
+                        e.shr_imm(true, XS1, shift);
+                    } else {
+                        e.shr_imm(true, XS1, shift);
+                    }
+                    let res_reg = if want_rem {
+                        e.imul_imm32(false, XS1, XS1, d32 as i32);
+                        e.sub(false, XS0, XS1);
+                        XS0
+                    } else {
+                        XS1
+                    };
+                    let rd = x64_dst_gp(dst_loc, res_reg);
+                    if rd != res_reg {
+                        e.mov(false, rd, res_reg);
+                    }
+                    x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+                    return;
+                }
+            }
             let ra = x64_load_gp(locs[a.0 as usize], XS0, is_64, frame, buf);
             let rb = x64_load_gp(locs[b.0 as usize], XS1, is_64, frame, buf);
             let mut e = X64Enc::new(buf);
@@ -2672,7 +2874,6 @@ fn emit_x64_inst(
                     e.div(is_64, XS1);
                 }
             }
-            let want_rem = matches!(inst.op, Op::SRem(..) | Op::URem(..));
             e.mov(is_64, XS0, if want_rem { Gpr::RDX } else { Gpr::RAX });
             e.pop(Gpr::RDX);
             e.pop(Gpr::RAX);
@@ -2683,7 +2884,7 @@ fn emit_x64_inst(
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::Shl(a, b) | Op::LShr(a, b) | Op::AShr(a, b) => {
-            if let Some(c) = const_ints[b.0 as usize] {
+            if let Some(c) = const_int_of(func, b) {
                 let ra = x64_load_gp(locs[a.0 as usize], XS0, is_64, frame, buf);
                 let rd = x64_dst_gp(dst_loc, XS0);
                 let imm = (c as u64 & if is_64 { 63 } else { 31 }) as u8;
@@ -2800,7 +3001,7 @@ fn emit_x64_inst(
             x64_store_if_spilled_fp(dst_loc, xd, f64, frame, buf);
         }
         Op::ICmp(cc, a, b) => {
-            emit_x64_cmp_operands(func, locs, frame, cc, a, b, const_ints, buf);
+            emit_x64_cmp_operands(func, locs, frame, cc, a, b, buf);
             let rd = x64_dst_gp(dst_loc, XS0);
             let mut e = X64Enc::new(buf);
             e.setcc(icmp_to_x64(cc), rd);
@@ -3520,13 +3721,13 @@ fn emit_x64_inst(
         }
         Op::AsmOp { op, args_start, argc, imm } => {
             emit_x64_asm_op(
+                func,
                 op,
                 &func.args[args_start as usize..(args_start as usize) + (argc as usize)],
                 imm,
                 dst_loc,
                 locs,
                 frame,
-                const_ints,
                 XFS0,
                 XFS1,
                 buf,
@@ -4095,21 +4296,21 @@ fn emit_x64_inst(
                 Op::VShl(a, b) => (
                     a,
                     Some(b),
-                    vsplat_consts[b.0 as usize].map(|c| (c as u64).min(255) as u8),
+                    vsplat_const_of(func, b).map(|c| (c as u64).min(255) as u8),
                     true,
                     false,
                 ),
                 Op::VLShr(a, b) => (
                     a,
                     Some(b),
-                    vsplat_consts[b.0 as usize].map(|c| (c as u64).min(255) as u8),
+                    vsplat_const_of(func, b).map(|c| (c as u64).min(255) as u8),
                     false,
                     false,
                 ),
                 Op::VAShr(a, b) => (
                     a,
                     Some(b),
-                    vsplat_consts[b.0 as usize].map(|c| (c as u64).min(255) as u8),
+                    vsplat_const_of(func, b).map(|c| (c as u64).min(255) as u8),
                     false,
                     true,
                 ),
@@ -5179,6 +5380,7 @@ fn emit_x64_inst(
                 _ => emit_x64_move(dst_loc, locs[a.0 as usize], inst.ty, target, frame, cfg, buf),
             }
         }
+        Op::TrapBounds { .. } => {}
         Op::Trap => {
             X64Enc::new(buf).ud2();
         }
@@ -5406,13 +5608,13 @@ const fn x64_enc(op: crate::asm_verify::AsmIntrinsic) -> X64EncKind {
 
 #[allow(clippy::too_many_arguments, non_snake_case)]
 fn emit_x64_asm_op(
+    func: &IrFunc,
     op: crate::asm_verify::AsmIntrinsic,
     args: &[ValueId],
     imm: u8,
     dst_loc: Loc,
     locs: &[Loc],
     frame: &FramePlan,
-    const_ints: &[Option<i64>],
     XFS0: Xmm,
     XFS1: Xmm,
     buf: &mut CodeBuf,
@@ -5689,7 +5891,7 @@ fn emit_x64_asm_op(
         X64EncKind::Custom => match op {
             I::X86PrefetchT0 | I::X86PrefetchNta => {
                 let rp = x64_load_gp(locs[args[0].0 as usize], XS0, true, frame, buf);
-                let off = const_ints[args[1].0 as usize].unwrap_or(0) as i32;
+                let off = const_int_of(func, args[1]).unwrap_or(0) as i32;
                 let mem = Mem::base_disp(rp, off);
                 let (ext, mn) = if op == I::X86PrefetchT0 {
                     (1u8, "prefetcht0")
@@ -6315,7 +6517,6 @@ fn emit_x64_cmp_operands(
     cc: ICmpCond,
     a: ValueId,
     b: ValueId,
-    const_ints: &[Option<i64>],
     buf: &mut CodeBuf,
 ) {
     let ty = func.val_ty(a);
@@ -6335,7 +6536,7 @@ fn emit_x64_cmp_operands(
                 _ => unreachable!(),
             }
         }
-        if let Some(c) = const_ints[b.0 as usize] {
+        if let Some(c) = const_int_of(func, b) {
             let cn = match (ty, is_signed) {
                 (IrType::I8, true) => (c as i8) as i32,
                 (IrType::I8, false) => (c as u8) as i32,
@@ -6360,7 +6561,7 @@ fn emit_x64_cmp_operands(
     }
     let is_64 = ty.is_64();
     let ra = x64_load_gp(locs[a.0 as usize], XS0, is_64, frame, buf);
-    if let Some(c) = const_ints[b.0 as usize].filter(|&c| !is_64 || i32::try_from(c).is_ok()) {
+    if let Some(c) = const_int_of(func, b).filter(|&c| !is_64 || i32::try_from(c).is_ok()) {
         X64Enc::new(buf).cmp_imm(is_64, ra, c as i32);
     } else {
         let rb = x64_load_gp(locs[b.0 as usize], XS1, is_64, frame, buf);
@@ -6439,4 +6640,60 @@ mod tests {
             ]
         );
     }
+
+    #[test]
+    fn magic_udiv32_exact_for_all_divisors() {
+        let mut divisors: Vec<u32> = (3u32..=1024).filter(|d| !d.is_power_of_two()).collect();
+        divisors.extend_from_slice(&[44100, 48000, 65535, 65537, 1_000_000, u32::MAX - 1, u32::MAX]);
+        for d in divisors {
+            let (mult, shift, needs_add) = super::magic_udiv32(d);
+            let test_xs = [
+                0u32,
+                1,
+                d - 1,
+                d,
+                d.saturating_add(1),
+                d.saturating_mul(2).saturating_sub(1),
+                d.saturating_mul(2),
+                u32::MAX / 2,
+                u32::MAX - 1,
+                u32::MAX,
+            ];
+            for x in test_xs {
+                let x64 = x as u64;
+                let prod = x64.wrapping_mul(mult as u64);
+                let q = if needs_add {
+                    ((prod >> 32).wrapping_add(x64)) >> shift
+                } else {
+                    prod >> shift
+                } as u32;
+                assert_eq!(q, x / d, "magic_udiv32 failed for {x} / {d}");
+            }
+        }
+    }
+}
+
+/// Exact Granlund-Montgomery multiplier for unsigned 32-bit division by `d >= 3` (non-power-of-2),
+/// using 64-bit arithmetic with zero overflow and zero `div` instructions:
+/// - `needs_add == false`: `q = ((x as u64) * (mult as u64)) >> shift`
+/// - `needs_add == true`:  `q = ((((x as u64) * (mult as u64)) >> 32) + (x as u64)) >> shift`
+#[inline]
+pub(crate) const fn magic_udiv32(d: u32) -> (u32, u8, bool) {
+    let k = 32 - d.leading_zeros();
+    let d128 = d as u128;
+    let s1 = 31 + k;
+    let p1 = 1u128 << s1;
+    let rem1 = p1 % d128;
+    let r1 = if rem1 == 0 { 0 } else { d128 - rem1 };
+    if r1 * (u32::MAX as u128) < p1 {
+        let m1 = (p1 + r1) / d128;
+        if m1 <= u32::MAX as u128 {
+            return (m1 as u32, s1 as u8, false);
+        }
+    }
+    let s2 = 32 + k;
+    let p2 = 1u128 << s2;
+    let m2 = (p2 + d128 - 1) / d128;
+    let m_lo = (m2 - (1u128 << 32)) as u32;
+    (m_lo, k as u8, true)
 }

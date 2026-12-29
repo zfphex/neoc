@@ -336,16 +336,17 @@ pub fn allocate_regs(
     scratch: &mut RegAllocScratch,
     out: &mut RegAllocation,
 ) {
-    allocate_regs_with_loops(func, target, cfg, None, scratch, out);
+    allocate_regs_with_loops(func, target, cfg, None, None, scratch, out);
 }
 
-/// Same as `allocate_regs`, reusing an already-computed `LoopForest` (e.g. from `OptScratch`)
-/// when available to skip redundant loop-forest analysis.
+/// Same as `allocate_regs`, reusing an already-computed `LoopForest` or acyclic RPO order
+/// from `OptScratch` to skip redundant loop-forest analysis.
 pub fn allocate_regs_with_loops(
     func: &IrFunc,
     target: &TargetDesc,
     cfg: &OptConfig,
     precomputed_loops: Option<&LoopForest>,
+    acyclic_rpo: Option<&[u32]>,
     scratch: &mut RegAllocScratch,
     out: &mut RegAllocation,
 ) {
@@ -353,7 +354,7 @@ pub fn allocate_regs_with_loops(
     let nvals = func.value_types.len();
     out.locs.resize(nvals, Loc::None);
 
-    compute_liveness(func, target, cfg, precomputed_loops, scratch, out);
+    compute_liveness(func, target, cfg, precomputed_loops, acyclic_rpo, scratch, out);
 
     #[cfg(any(debug_assertions, test))]
     scratch.parked_ok.clear();
@@ -407,6 +408,7 @@ fn compute_liveness(
     target: &TargetDesc,
     cfg: &OptConfig,
     precomputed_loops: Option<&LoopForest>,
+    acyclic_rpo: Option<&[u32]>,
     scratch: &mut RegAllocScratch,
     out: &mut RegAllocation,
 ) {
@@ -437,11 +439,16 @@ fn compute_liveness(
         return;
     }
 
-    // Reuse precomputed loop forest when valid, or build Wei et al. loop forest (O(B), zero bitsets).
+    // Reuse precomputed loop forest when valid, skip Wei et al. completely on acyclic functions,
+    // or build Wei et al. loop forest (O(B), zero bitsets).
     let lf: &LoopForest = match precomputed_loops {
         Some(pre) => pre,
         None => {
-            scratch.loop_forest.analyze(func);
+            if let Some(rpo) = acyclic_rpo {
+                scratch.loop_forest.set_acyclic_rpo(rpo, nblocks);
+            } else {
+                scratch.loop_forest.analyze(func);
+            }
             scratch.loop_forest_valid = true;
             &scratch.loop_forest
         }
@@ -527,12 +534,12 @@ fn compute_liveness(
         } else {
             20u32 << ((block_depth[bi].min(3) as u32) * 3)
         };
-        for inst in &func.insts[b.insts_range()] {
-            if matches!(inst.op, Op::Nop) {
+        for &inst in &func.insts[b.insts_range()] {
+            if inst.is_nop() {
                 continue;
             }
             let cur_pos = pos;
-            func.for_each_op_use(inst.op, |u| {
+            func.for_each_inst_use(inst, |u| {
                 let ui = u.0 as usize;
                 if cur_pos > scratch.val_end[ui] {
                     scratch.val_end[ui] = cur_pos;
@@ -569,6 +576,7 @@ fn compute_liveness(
                     Op::CallRuntime {
                         func: crate::runtime::RuntimeFn::TrapBounds
                             | crate::runtime::RuntimeFn::TrapBoundsAt
+                            | crate::runtime::RuntimeFn::TrapBoundsLoc
                             | crate::runtime::RuntimeFn::TrapDivZero
                             | crate::runtime::RuntimeFn::TrapOverflow,
                         ..
@@ -646,9 +654,9 @@ fn compute_liveness(
                     scratch.val_def_lpos[di] = li as u32;
                 }
                 match inst.op {
-                    Op::SlotAddr(sid) => {
-                        if sid.0 < 64 {
-                            scratch.slot_used_mask |= 1u64 << sid.0;
+                    Op::SlotAddr(s) => {
+                        if s.0 < 64 {
+                            scratch.slot_used_mask |= 1u64 << s.0;
                         }
                     }
                     Op::Arm64LdN { .. } | Op::Arm64LdNLane { .. } => {
@@ -666,13 +674,14 @@ fn compute_liveness(
                             scratch.val_peer[di] = mask;
                         }
                     }
-                    Op::AsmOp { op, args_start, argc, .. } => {
-                        if op.reg_constraint() == crate::asm_verify::AsmRegConstraint::TiedArg0
+                    Op::AsmOp { op: aop, args_start, argc, .. } => {
+                        let argc = argc as usize;
+                        if aop.reg_constraint() == crate::asm_verify::AsmRegConstraint::TiedArg0
                             && argc >= 1
                         {
                             let s = args_start as usize;
                             let tied = func.args[s];
-                            for &other in &func.args[s + 1..s + (argc as usize)] {
+                            for &other in &func.args[s + 1..s + argc] {
                                 let oi = other.0 as usize;
                                 scratch.val_end[oi] = scratch.val_end[oi].max(dpos + 1);
                             }
@@ -871,56 +880,42 @@ fn compute_liveness(
 // Strategy 1: Hinted Linear-Scan Allocator
 // ---------------------------------------------------------------------------
 
-#[inline]
-fn ensure_val_def(func: &IrFunc, val_def: &mut Vec<u32>, ready: &mut bool) {
-    if *ready {
-        return;
-    }
-    let nvals = func.value_types.len();
-    val_def.clear();
-    val_def.resize(nvals, u32::MAX);
-    for (ii, inst) in func.insts.iter().enumerate() {
-        if inst.dst != ValueId::NONE {
-            val_def[inst.dst.0 as usize] = ii as u32;
-        }
-    }
-    *ready = true;
-}
-
-fn remat_op_for(func: &IrFunc, val_def: &[u32], v: ValueId) -> Option<RematOp> {
-    let ii = val_def[v.0 as usize];
-    if ii == u32::MAX {
+fn remat_op_for(func: &IrFunc, v: ValueId) -> Option<RematOp> {
+    let ii = *func.val_def.get(v.0 as usize)?;
+    if ii == u32::MAX || (ii as usize) >= func.insts.len() {
         return None;
     }
     let inst = func.insts[ii as usize];
+    let ty = inst.ty;
     match inst.op {
         Op::ConstInt(c) => Some(RematOp::ConstInt(c)),
-        Op::ConstFloat(bits) if matches!(inst.ty, IrType::F32 | IrType::F64) => {
-            Some(RematOp::ConstFloat(bits, inst.ty == IrType::F64))
+        Op::ConstFloat(bits) if matches!(ty, IrType::F32 | IrType::F64) => {
+            Some(RematOp::ConstFloat(bits, ty == IrType::F64))
         }
-        Op::VSplat(s) if matches!(inst.ty, IrType::V128(_) | IrType::V256(_)) => {
-            let si = val_def[s.0 as usize];
+        Op::VSplat(a) if matches!(ty, IrType::V128(_) | IrType::V256(_)) => {
+            let si = *func.val_def.get(a.0 as usize)?;
             if si == u32::MAX {
                 return None;
             }
-            match func.insts[si as usize].op {
-                Op::ConstInt(0) | Op::ConstFloat(0) => Some(RematOp::VZero),
-                _ => None,
+            if matches!(func.insts[si as usize].op, Op::ConstInt(0) | Op::ConstFloat(0)) {
+                Some(RematOp::VZero)
+            } else {
+                None
             }
         }
-        Op::SlotAddr(sid) => Some(RematOp::SlotAddr(sid, 0)),
-        Op::DataAddr(did) => Some(RematOp::DataAddr(did)),
-        Op::Add(a, b) if matches!(inst.ty, IrType::Ptr | IrType::I64) => {
-            let ai = val_def[a.0 as usize];
-            let bi = val_def[b.0 as usize];
+        Op::SlotAddr(s) => Some(RematOp::SlotAddr(s, 0)),
+        Op::DataAddr(d) => Some(RematOp::DataAddr(d)),
+        Op::Add(a, b) if matches!(ty, IrType::Ptr | IrType::I64) => {
+            let ai = *func.val_def.get(a.0 as usize)?;
+            let bi = *func.val_def.get(b.0 as usize)?;
             if ai == u32::MAX || bi == u32::MAX {
                 return None;
             }
             match (func.insts[ai as usize].op, func.insts[bi as usize].op) {
-                (Op::SlotAddr(sid), Op::ConstInt(c)) | (Op::ConstInt(c), Op::SlotAddr(sid))
+                (Op::SlotAddr(s), Op::ConstInt(c)) | (Op::ConstInt(c), Op::SlotAddr(s))
                     if c >= 0 && c <= i32::MAX as i64 =>
                 {
-                    Some(RematOp::SlotAddr(sid, c as i32))
+                    Some(RematOp::SlotAddr(s, c as i32))
                 }
                 _ => None,
             }
@@ -1002,7 +997,7 @@ fn try_branch_aware_linear_scan(
         if t == e || t >= nblocks || e >= nblocks {
             continue;
         }
-        let t_preds = scratch.dom.pred_offsets[t + 1] - scratch.dom.pred_offsets[t];
+        let t_preds = scratch.dom.pred_counts[t];
         if t_preds != 1 || scratch.dom.dom_in[t] == 0 {
             continue;
         }
@@ -1057,7 +1052,7 @@ fn try_branch_aware_linear_scan(
             continue;
         }
         if reaches_outside {
-            let e_preds = scratch.dom.pred_offsets[e + 1] - scratch.dom.pred_offsets[e];
+            let e_preds = scratch.dom.pred_counts[e];
             if e_preds != 1 || scratch.dom.dom_in[e] == 0 {
                 continue;
             }
@@ -1112,21 +1107,25 @@ fn try_branch_aware_linear_scan(
         let b = &func.blocks[bi];
         let use_mask = scratch.block_arm_mask[li] | scratch.block_live_through_arms[li];
         let arm_mask = scratch.block_arm_mask[li];
-        for inst in &func.insts[b.insts_range()] {
-            if matches!(inst.op, Op::Nop) {
+        for &inst in &func.insts[b.insts_range()] {
+            if inst.is_nop() {
                 continue;
             }
             if use_mask != 0 {
-                func.for_each_op_use(inst.op, |u| {
+                func.for_each_inst_use(inst, |u| {
                     scratch.val_needed_arms[u.0 as usize] |= use_mask;
                 });
             }
-            if let Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. } = inst.op {
+            if matches!(
+                inst.op,
+                Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. }
+            ) {
                 let is_noreturn_trap = matches!(
                     inst.op,
                     Op::CallRuntime {
                         func: crate::runtime::RuntimeFn::TrapBounds
                             | crate::runtime::RuntimeFn::TrapBoundsAt
+                            | crate::runtime::RuntimeFn::TrapBoundsLoc
                             | crate::runtime::RuntimeFn::TrapDivZero
                             | crate::runtime::RuntimeFn::TrapOverflow,
                         ..
@@ -1352,7 +1351,6 @@ fn run_linear_scan(
     if !scratch.has_gp && !scratch.has_fp {
         return (0, 0);
     }
-    let mut val_def_ready = false;
     // Linear scan only requires intervals sorted by `start` (O(N) fast path for SSA;
     // falls back to driftsort `sort_unstable_by_key` when out-of-order blocks pull starts earlier).
     let already_sorted = out.intervals.windows(2).all(|w| w[0].start <= w[1].start);
@@ -1596,10 +1594,10 @@ fn run_linear_scan(
         let mut ldn_group_reg: Option<(PReg, u8)> = None;
         let mut ldn_lane_hint = PReg::NONE;
         if ci == 1 && has_arm64_ld4 {
-            ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
-            let di = scratch.slot_val[iv.val.0 as usize];
-            if di != u32::MAX {
-                match func.insts[di as usize].op {
+            let di = func.val_def.get(iv.val.0 as usize).copied().unwrap_or(u32::MAX);
+            if di != u32::MAX && (di as usize) < func.insts.len() {
+                let dinst = func.insts[di as usize];
+                match dinst.op {
                     Op::Arm64LdN { count, .. } => {
                         let avail = (st.caller_mask | st.callee_mask) & !st.used_mask;
                         let group_mask = (1u64 << count) - 1;
@@ -1668,8 +1666,7 @@ fn run_linear_scan(
             let iv_len = (iv.end.saturating_sub(iv.start)).max(1) as u64;
             let iv_d = (scratch.val_weight[iv.val.0 as usize] as u64 * 1024) / iv_len;
             if cfg.reg_hints && out.remats.len() < u16::MAX as usize {
-                ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
-                let iv_rop = remat_op_for(func, &scratch.slot_val, iv.val);
+                let iv_rop = remat_op_for(func, iv.val);
                 let mut remat_r = usize::MAX;
                 let mut remat_op = iv_rop;
                 let mut remat_d = if iv_rop.is_some() { iv_d } else { u64::MAX };
@@ -1678,7 +1675,7 @@ fn run_linear_scan(
                 while rm != 0 {
                     let r = rm.trailing_zeros() as usize;
                     rm &= rm - 1;
-                    if let Some(rop) = remat_op_for(func, &scratch.slot_val, st.reg_val[r]) {
+                    if let Some(rop) = remat_op_for(func, st.reg_val[r]) {
                         let rd = st.reg_density[r];
                         if remat_op.is_none()
                             || rd < remat_d
@@ -1800,7 +1797,6 @@ fn run_reverse_sweep(
     if !scratch.has_gp && !scratch.has_fp {
         return (0, 0);
     }
-    let mut val_def_ready = false;
     // Sweep backward from highest `end` to lowest `end`.
     out.intervals
         .sort_unstable_by(|a, b| b.end.cmp(&a.end).then(b.start.cmp(&a.start)));
@@ -1889,8 +1885,7 @@ fn run_reverse_sweep(
                 iv.val
             };
             if cfg.reg_hints && out.remats.len() < u16::MAX as usize {
-                ensure_val_def(func, &mut scratch.slot_val, &mut val_def_ready);
-                if let Some(rop) = remat_op_for(func, &scratch.slot_val, spill_val) {
+                if let Some(rop) = remat_op_for(func, spill_val) {
                     let ridx = out.remats.len() as u16;
                     out.remats.push(rop);
                     out.locs[spill_val.0 as usize] = Loc::Remat(ridx);
@@ -2301,8 +2296,8 @@ fn layout_stack_slots(
         let bi = layout[li] as usize;
         let b = &func.blocks[bi];
         block_start[li] = pos;
-        for inst in &func.insts[b.insts_range()] {
-            if matches!(inst.op, Op::Nop) {
+        for &inst in &func.insts[b.insts_range()] {
+            if inst.is_nop() {
                 continue;
             }
             let p = pos;
@@ -2369,8 +2364,6 @@ fn layout_stack_slots(
                 | Op::VStore { val, .. }
                 | Op::VStreamStore { val, .. }
                 | Op::VTruncStore { val, .. } => {
-                    // Writing through `ptr` does not escape `ptr`, but storing a slot pointer
-                    // as `val` into memory DOES escape `val`.
                     let vs = val_slot[val.0 as usize];
                     if vs != NO_SLOT {
                         slot_escaping[vs as usize] = true;
@@ -2380,10 +2373,8 @@ fn layout_stack_slots(
                 | Op::VLoad { .. }
                 | Op::Memcpy { .. }
                 | Op::MemZero { .. }
-                | Op::ICmp(_, _, _) => {}
+                | Op::ICmp(..) => {}
                 Op::Call { call_conv, .. } => {
-                    // Internal Neo calls returning non-Ptr values cannot escape lexical stack-slot
-                    // borrows past the call; C ABI calls or Ptr-returning calls may capture pointers.
                     op_escapes_uses = inst.ty == IrType::Ptr || call_conv != CallConv::Default;
                 }
                 // Any other op (Bitcast, PtrToInt, IntToPtr, CallIndirect, CallRuntime,
@@ -2392,7 +2383,7 @@ fn layout_stack_slots(
                     op_escapes_uses = true;
                 }
             }
-            func.for_each_op_use(inst.op, |u| {
+            func.for_each_inst_use(inst, |u| {
                 let s = val_slot[u.0 as usize];
                 if s != NO_SLOT {
                     let si = s as usize;
@@ -2683,8 +2674,8 @@ fn block_is_shrink_wrap_safe(
     // itself does not read any entry parameter (it returns immediately without entering `slow_entry_bb`).
     let mut fast_uses_entry = false;
     if is_fast_ret_bb {
-        for inst in &func.insts[b.insts_range()] {
-            func.for_each_op_use(inst.op, |u| {
+        for &inst in &func.insts[b.insts_range()] {
+            func.for_each_inst_use(inst, |u| {
                 if is_entry_param(u) {
                     fast_uses_entry = true;
                 }
@@ -2723,13 +2714,10 @@ fn block_is_shrink_wrap_safe(
             Loc::None => true,
         }
     };
-    for inst in &func.insts[b.insts_range()] {
+    for &inst in &func.insts[b.insts_range()] {
         if matches!(
             inst.op,
-            Op::Call { .. }
-                | Op::CallIndirect { .. }
-                | Op::CallRuntime { .. }
-                | Op::SlotAddr(_)
+            Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. } | Op::SlotAddr(_)
         ) {
             return false;
         }
@@ -2737,7 +2725,7 @@ fn block_is_shrink_wrap_safe(
             return false;
         }
         let mut all_ok = true;
-        func.for_each_op_use(inst.op, |u| {
+        func.for_each_inst_use(inst, |u| {
             if !ok_val(u, false) {
                 all_ok = false;
             }

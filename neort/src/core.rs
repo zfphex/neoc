@@ -4254,6 +4254,41 @@ pub extern "C" fn rt_trap_bounds_at(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_trap_bounds_loc(
+    file_cstr: *const u8,
+    packed_line_col: u64,
+    idx: i64,
+    len: i64,
+) -> ! {
+    let file = if !file_cstr.is_null() {
+        let mut n = 0usize;
+        unsafe {
+            while *file_cstr.add(n) != 0 {
+                n += 1;
+            }
+            std::str::from_utf8(std::slice::from_raw_parts(file_cstr, n)).unwrap_or("")
+        }
+    } else {
+        ""
+    };
+    let line = packed_line_col >> 12;
+    let col = packed_line_col & 0xFFF;
+    let loc = if line == 0 {
+        String::new()
+    } else if !file.is_empty() {
+        format!("{file}:{line}:{col}")
+    } else {
+        format!("line {line}:{col}")
+    };
+    let detail = if len >= 0 {
+        format!("index out of bounds: the len is {len} but the index is {idx}")
+    } else {
+        "index out of bounds".to_string()
+    };
+    trap_runtime("runtime.bounds", &loc, &detail);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_div_zero() -> ! {
     trap_runtime("runtime.div_zero", "", "integer division or modulo by zero");
 }

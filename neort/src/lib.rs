@@ -347,6 +347,7 @@ define_runtime_fns! {
     // Traps & Assertions
     TrapBounds          => rt_trap_bounds,
     TrapBoundsAt        => rt_trap_bounds_at,
+    TrapBoundsLoc       => rt_trap_bounds_loc,
     TrapDivZero         => rt_trap_div_zero,
     TrapOverflow        => rt_trap_overflow,
     AssertFailBool      => rt_assert_fail_bool,

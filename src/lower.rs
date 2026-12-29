@@ -744,6 +744,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         extra_funcs,
         enable_outlining,
         trap_bb: None,
+        file_cstr_did: None,
         fields_of_targets: Vec::new(),
         in_validated_simd_tail: false,
         enable_avx2: scratch.enable_avx2,
@@ -973,6 +974,7 @@ struct Lowerer<'a, I: SymInterner> {
     extra_funcs: &'a mut Vec<IrFunc>,
     enable_outlining: bool,
     trap_bb: Option<BlockId>,
+    file_cstr_did: Option<(crate::span::FileId, DataId)>,
     fields_of_targets: Vec<(u32, ValueId)>,
     in_validated_simd_tail: bool,
     enable_avx2: bool,
@@ -992,7 +994,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     ) -> usize {
         let br = self.ir.blocks[self.cur_bb.0 as usize].insts_range();
         let is_reg_call = self.ir.insts[br].last().is_some_and(|inst| {
-            inst.dst == v0 && matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. })
+            inst.dst == v0
+                && matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. })
         });
         let mut ret_count = 0usize;
         if is_reg_call {
@@ -1139,15 +1142,61 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     #[inline]
-    fn get_bounds_trap_bb(&mut self) -> BlockId {
-        self.emit_bounds_trap_block(false)
+    fn pack_trap_loc(&mut self, span: Span) -> u32 {
+        let did = match self.file_cstr_did {
+            Some((fid, d)) if fid == span.file => d,
+            _ => {
+                let name = self
+                    .index
+                    .file_names
+                    .get(span.file.0 as usize)
+                    .map(|s| s.as_str())
+                    .unwrap_or("");
+                let mut bytes = Vec::with_capacity(name.len() + 1);
+                bytes.extend_from_slice(name.as_bytes());
+                bytes.push(0);
+                let d = self.intern_rodata(&bytes);
+                self.file_cstr_did = Some((span.file, d));
+                d
+            }
+        };
+        let start = (span.start as usize).min(self.full_src.len());
+        let (line, col) = if let Some(starts) = self.index.file_line_starts.get(span.file.0 as usize)
+            && !starts.is_empty()
+        {
+            let target = start as u32;
+            let idx = match starts.binary_search(&target) {
+                Ok(i) => i,
+                Err(i) => i.saturating_sub(1),
+            };
+            let line_start = starts[idx] as usize;
+            (idx + 1, start.saturating_sub(line_start) + 1)
+        } else {
+            let prefix = &self.full_src[..start];
+            let line = prefix.bytes().filter(|&b| b == b'\n').count() + 1;
+            let col = prefix.rfind('\n').map(|p| start - p).unwrap_or(start + 1);
+            (line, col)
+        };
+        let packed = (((line as u32).min(0xF_FFFF)) << 12) | ((col as u32).min(0xFFF));
+        let loc_id = self.ir.trap_locs.len() as u32;
+        self.ir.trap_locs.push((did, packed));
+        loc_id
     }
 
     #[inline]
-    fn get_bounds_trap_bb_vals(&mut self, idx: ValueId, len: ValueId) -> (BlockId, ArgRange) {
-        let bb = self.emit_bounds_trap_block(true);
-        let args = self.ir.push_args(&[idx, len]);
-        (bb, args)
+    fn emit_trap_bounds(&mut self, idx: ValueId, len: ValueId, is_ule: bool) {
+        let loc_id = self.pack_trap_loc(self.ir.cur_span)
+            | if is_ule { crate::ir::TRAP_BOUNDS_ULE } else { 0 };
+        self.ir.push_inst(
+            self.cur_bb,
+            IrType::Void,
+            Op::TrapBounds { idx, len, loc_id },
+        );
+    }
+
+    #[inline]
+    fn get_bounds_trap_bb(&mut self) -> BlockId {
+        self.emit_bounds_trap_block(false)
     }
 
     #[inline]
@@ -3092,13 +3141,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let cstart = cur.insts_start as usize;
                 let cend = cstart + cur.insts_len as usize;
                 for inst in self.ir.insts[cstart..cend].iter().rev().take(32) {
-                    if inst.dst == base_ptr {
-                        if let Op::SlotAddr(s) = inst.op {
+                    if let Op::SlotAddr(s) = inst.op {
+                        if inst.dst == base_ptr {
                             dst_slot = Some(s);
                         }
-                    }
-                    if inst.dst == val {
-                        if let Op::SlotAddr(s) = inst.op {
+                        if inst.dst == val {
                             val_slot = Some(s);
                         }
                     }
@@ -3111,13 +3158,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let estart = entry.insts_start as usize;
                     let eend = estart + entry.insts_len as usize;
                     for inst in &self.ir.insts[estart..eend] {
-                        if dst_slot.is_none() && inst.dst == base_ptr {
-                            if let Op::SlotAddr(s) = inst.op {
+                        if let Op::SlotAddr(s) = inst.op {
+                            if dst_slot.is_none() && inst.dst == base_ptr {
                                 dst_slot = Some(s);
                             }
-                        }
-                        if val_slot.is_none() && inst.dst == val {
-                            if let Op::SlotAddr(s) = inst.op {
+                            if val_slot.is_none() && inst.dst == val {
                                 val_slot = Some(s);
                             }
                         }
@@ -3266,8 +3311,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 if dst_slot_p.is_none() {
                     if let Some(a) = *align {
                         if let Some(inst) = self.ir.insts.iter().rev().find(|i| i.dst == v) {
-                            if let Op::SlotAddr(slot) = inst.op {
-                                let cur = &mut self.ir.slots[slot.0 as usize].align;
+                            if let Op::SlotAddr(s) = inst.op {
+                                let cur = &mut self.ir.slots[s.0 as usize].align;
                                 *cur = (*cur).max(a);
                             }
                         }
@@ -4833,7 +4878,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let is_zext32 = |v: ValueId| -> bool {
                     self.ir.insts.iter().rev().take(8).any(|ins| {
                         ins.dst == v
-                            && matches!(ins.op, Op::ZExt(s) if self.ir.val_ty(s) == IrType::I32)
+                            && matches!(ins.op, Op::ZExt(src) if self.ir.val_ty(src) == IrType::I32)
                     })
                 };
                 if op == BinOp::Mul && is_zext32(lv) && is_zext32(rv) {
@@ -9582,25 +9627,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             },
         );
         let cnt64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(cnt32));
-        let in_bounds = self.ir.push_inst(
-            self.cur_bb,
-            IrType::I8,
-            Op::ICmp(ICmpCond::Ult, idx_u64, cnt64),
-        );
-        let ok_bb = self.ir.create_block(&[]);
-        let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(idx_u64, cnt64);
-        self.ir.set_term(
-            self.cur_bb,
-            Term::BrIf {
-                cond: in_bounds,
-                then_bb: ok_bb,
-                then_args: ArgRange::EMPTY,
-                else_bb: trap_bb,
-                else_args: trap_args,
-            },
-        );
-        self.cur_bb = ok_bb;
-        self.ir.begin_block(ok_bb);
+        self.emit_trap_bounds(idx_u64, cnt64, false);
     }
 
     fn emit_int_div_rem(
@@ -9696,27 +9723,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     offset: 8,
                 },
             );
-            let in_bounds = self.ir.push_inst(
-                self.cur_bb,
-                IrType::I8,
-                Op::ICmp(ICmpCond::Ult, idx_u64, len),
-            );
+            self.emit_trap_bounds(idx_u64, len, false);
             self.ir.cur_origin = prev_orig;
-            let ok_bb = self.ir.create_block(&[]);
-            let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(idx_u64, len);
-            self.ir.set_term(
-                self.cur_bb,
-                Term::BrIf {
-                    cond: in_bounds,
-                    then_bb: ok_bb,
-                    then_args: ArgRange::EMPTY,
-                    else_bb: trap_bb,
-                    else_args: trap_args,
-                },
-            );
-
-            self.cur_bb = ok_bb;
-            self.ir.begin_block(ok_bb);
         }
         data_ptr
     }
@@ -9737,26 +9745,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             let len = self
                 .ir
                 .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(arr_len as i64));
-            let in_bounds = self.ir.push_inst(
-                self.cur_bb,
-                IrType::I8,
-                Op::ICmp(ICmpCond::Ult, idx_u64, len),
-            );
-            let ok_bb = self.ir.create_block(&[]);
-            let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(idx_u64, len);
-            self.ir.set_term(
-                self.cur_bb,
-                Term::BrIf {
-                    cond: in_bounds,
-                    then_bb: ok_bb,
-                    then_args: ArgRange::EMPTY,
-                    else_bb: trap_bb,
-                    else_args: trap_args,
-                },
-            );
-
-            self.cur_bb = ok_bb;
-            self.ir.begin_block(ok_bb);
+            self.emit_trap_bounds(idx_u64, len, false);
         }
         self.emit_unchecked_elem_ptr(arr_ptr, idx_u64, elem_ty)
     }
@@ -11570,52 +11559,26 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         lo: Option<ExprId>,
         hi: Option<ExprId>,
     ) -> ValueId {
-        let (lv64_opt, rv64, ok, trap_idx) = match (lo, hi) {
+        let (lv64_opt, rv64) = match (lo, hi) {
             (None, None) => return self.emit_slice_header(data_ptr, len),
             (None, Some(h)) => {
                 let rv64 = self.coerce_index_u64(h);
-                let ok = self
-                    .ir
-                    .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ule, rv64, len));
-                (None, rv64, ok, rv64)
+                self.emit_trap_bounds(rv64, len, true);
+                (None, rv64)
             }
             (Some(l), None) => {
                 let lv64 = self.coerce_index_u64(l);
-                let ok = self
-                    .ir
-                    .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ule, lv64, len));
-                (Some(lv64), len, ok, lv64)
+                self.emit_trap_bounds(lv64, len, true);
+                (Some(lv64), len)
             }
             (Some(l), Some(h)) => {
                 let lv64 = self.coerce_index_u64(l);
                 let rv64 = self.coerce_index_u64(h);
-                let ok1 = self
-                    .ir
-                    .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ule, lv64, rv64));
-                let ok2 = self
-                    .ir
-                    .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ule, rv64, len));
-                let ok = self
-                    .ir
-                    .push_inst(self.cur_bb, IrType::I8, Op::And(ok1, ok2));
-                (Some(lv64), rv64, ok, rv64)
+                self.emit_trap_bounds(lv64, rv64, true);
+                self.emit_trap_bounds(rv64, len, true);
+                (Some(lv64), rv64)
             }
         };
-        let ok_bb = self.ir.create_block(&[]);
-        let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(trap_idx, len);
-        self.ir.set_term(
-            self.cur_bb,
-            Term::BrIf {
-                cond: ok,
-                then_bb: ok_bb,
-                then_args: ArgRange::EMPTY,
-                else_bb: trap_bb,
-                else_args: trap_args,
-            },
-        );
-
-        self.cur_bb = ok_bb;
-        self.ir.begin_block(ok_bb);
         let (new_ptr, new_len) = match lv64_opt {
             None => (data_ptr, rv64),
             Some(lv64) => {
@@ -18428,25 +18391,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             Op::Load { ptr: sp, offset: 8 },
                         );
                         // Bounds check: mid <= len (unsigned)
-                        let oob = self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::I8,
-                            Op::ICmp(ICmpCond::Ugt, mid, len),
-                        );
-                        let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(mid, len);
-                        let ok_bb = self.ir.create_block(&[]);
-                        self.ir.set_term(
-                            self.cur_bb,
-                            Term::BrIf {
-                                cond: oob,
-                                then_bb: trap_bb,
-                                then_args: trap_args,
-                                else_bb: ok_bb,
-                                else_args: ArgRange::EMPTY,
-                            },
-                        );
-                        self.cur_bb = ok_bb;
-                        self.ir.begin_block(ok_bb);
+                        self.emit_trap_bounds(mid, len, true);
 
                         let esz = self.tmeta(elem_ty).size as i64;
                         let eszv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
@@ -22577,22 +22522,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     fn emit_vec_swap_remove(&mut self, vp: ValueId, iv: ValueId, elem_ty: TypeId, esz: i64) -> ValueId {
         let i64v = self.coerce_value(iv, TypeId::U64);
         let len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Load { ptr: vp, offset: 8 });
-        let in_bounds = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, i64v, len));
-        let ok_bb = self.ir.create_block(&[]);
-        let (trap_bb, trap_args) = self.get_bounds_trap_bb_vals(i64v, len);
-        self.ir.set_term(
-            self.cur_bb,
-            Term::BrIf {
-                cond: in_bounds,
-                then_bb: ok_bb,
-                then_args: ArgRange::EMPTY,
-                else_bb: trap_bb,
-                else_args: trap_args,
-            },
-        );
-
-        self.ir.begin_block(ok_bb);
-        self.cur_bb = ok_bb;
+        self.emit_trap_bounds(i64v, len, false);
         let dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: vp, offset: 0 });
         let eszv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
         let off = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(i64v, eszv));
@@ -23865,6 +23795,79 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.ir.block_param(join_bb, 0)
     }
 
+    fn is_direct_branch_cond(&self, eid: ExprId) -> bool {
+        match &self.ast.expr(eid).kind {
+            ExprKind::Paren(inner) | ExprKind::Unary(UnOp::Not, inner) => {
+                self.is_direct_branch_cond(*inner)
+            }
+            ExprKind::Binary(BinOp::And | BinOp::Or, l, r) => {
+                self.is_simple_cond_leaf(*l) && self.is_simple_cond_leaf(*r)
+            }
+            _ => false,
+        }
+    }
+
+    fn is_simple_cond_leaf(&self, eid: ExprId) -> bool {
+        let ty = self.typed.expr_types[eid.0 as usize];
+        if !self.tmeta(ty).is_copy {
+            return false;
+        }
+        match &self.ast.expr(eid).kind {
+            ExprKind::Bool(_)
+            | ExprKind::Int(_)
+            | ExprKind::Float(_)
+            | ExprKind::Byte(_)
+            | ExprKind::Ident(_) => true,
+            ExprKind::Paren(inner) | ExprKind::Unary(_, inner) | ExprKind::Cast(inner, _, _) => {
+                self.is_simple_cond_leaf(*inner)
+            }
+            ExprKind::Binary(_, l, r) => {
+                self.is_simple_cond_leaf(*l) && self.is_simple_cond_leaf(*r)
+            }
+            ExprKind::Field(base, _) => self.is_simple_cond_leaf(*base),
+            ExprKind::Index(base, idx) => {
+                self.is_simple_cond_leaf(*base) && self.is_simple_cond_leaf(*idx)
+            }
+            _ => false,
+        }
+    }
+
+    fn lower_cond_branch(&mut self, eid: ExprId, true_bb: BlockId, false_bb: BlockId) {
+        match self.ast.expr(eid).kind {
+            ExprKind::Paren(inner) => self.lower_cond_branch(inner, true_bb, false_bb),
+            ExprKind::Unary(UnOp::Not, inner) => self.lower_cond_branch(inner, false_bb, true_bb),
+            ExprKind::Binary(BinOp::And, lhs, rhs) => {
+                let rhs_bb = self.ir.create_block(&[]);
+                self.lower_cond_branch(lhs, rhs_bb, false_bb);
+                self.cur_bb = rhs_bb;
+                self.terminated = false;
+                self.ir.begin_block(rhs_bb);
+                self.lower_cond_branch(rhs, true_bb, false_bb);
+            }
+            ExprKind::Binary(BinOp::Or, lhs, rhs) => {
+                let rhs_bb = self.ir.create_block(&[]);
+                self.lower_cond_branch(lhs, true_bb, rhs_bb);
+                self.cur_bb = rhs_bb;
+                self.terminated = false;
+                self.ir.begin_block(rhs_bb);
+                self.lower_cond_branch(rhs, true_bb, false_bb);
+            }
+            _ => {
+                let cv = self.lower_expr(eid);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: cv,
+                        then_bb: true_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: false_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+            }
+        }
+    }
+
     fn lower_if(
         &mut self,
         cond: ExprId,
@@ -23873,7 +23876,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         result_ty: TypeId,
     ) -> ValueId {
         let cond_cleanup_depth = self.cleanups.len();
-        let cv = self.lower_expr(cond);
+        let direct_first = self.is_direct_branch_cond(cond);
+        let cv = if direct_first {
+            ValueId::NONE
+        } else {
+            self.lower_expr(cond)
+        };
         let save_mark = self.saved_locals_stack.len();
         self.saved_locals_stack.extend_from_slice(self.local_vals);
         self.saved_locals_stack.extend_from_slice(self.cursor_rems);
@@ -23910,6 +23918,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let mut any_fell_through = false;
         let mut last_fell_live = SavedLive::None;
 
+        let mut cur_cond_expr = if direct_first { Some(cond) } else { None };
         let mut cur_cv = cv;
         let mut cur_then = then_stmts;
         let mut cur_else = else_stmts;
@@ -23917,16 +23926,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         loop {
             let then_bb = self.ir.create_block(&[]);
             let else_bb = self.ir.create_block(&[]);
-            self.ir.set_term(
-                self.cur_bb,
-                Term::BrIf {
-                    cond: cur_cv,
-                    then_bb,
-                    then_args: ArgRange::EMPTY,
-                    else_bb,
-                    else_args: ArgRange::EMPTY,
-                },
-            );
+            if let Some(ce) = cur_cond_expr {
+                self.lower_cond_branch(ce, then_bb, else_bb);
+            } else {
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: cur_cv,
+                        then_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+            }
 
             self.cur_bb = then_bb;
             self.terminated = false;
@@ -24003,7 +24016,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             };
 
             if let Some((econd, ethen, eelse)) = next_elif {
-                cur_cv = self.lower_expr(econd);
+                if self.is_direct_branch_cond(econd) {
+                    cur_cond_expr = Some(econd);
+                } else {
+                    cur_cond_expr = None;
+                    cur_cv = self.lower_expr(econd);
+                }
                 cur_then = ethen;
                 cur_else = eelse;
                 continue;
@@ -24695,6 +24713,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 extra_funcs: self.extra_funcs,
                 enable_outlining: self.enable_outlining,
                 trap_bb: None,
+                file_cstr_did: None,
                 fields_of_targets: Vec::new(),
                 in_validated_simd_tail: false,
                 enable_avx2: self.enable_avx2,

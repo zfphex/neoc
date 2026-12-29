@@ -157,6 +157,32 @@ impl IrType {
             Self::V256(_) => 32,
         }
     }
+
+    #[inline(always)]
+    pub const fn to_u8(self) -> u8 {
+        match self {
+            Self::Void => 0,
+            Self::I8 => 1,
+            Self::I16 => 2,
+            Self::I32 => 3,
+            Self::I64 => 4,
+            Self::F32 => 5,
+            Self::F64 => 6,
+            Self::Ptr => 7,
+            Self::V128(V128Lane::I8x16) => 8,
+            Self::V128(V128Lane::I16x8) => 9,
+            Self::V128(V128Lane::I32x4) => 10,
+            Self::V128(V128Lane::I64x2) => 11,
+            Self::V128(V128Lane::F32x4) => 12,
+            Self::V128(V128Lane::F64x2) => 13,
+            Self::V256(V256Lane::I8x32) => 14,
+            Self::V256(V256Lane::I16x16) => 15,
+            Self::V256(V256Lane::I32x8) => 16,
+            Self::V256(V256Lane::I64x4) => 17,
+            Self::V256(V256Lane::F32x8) => 18,
+            Self::V256(V256Lane::F64x4) => 19,
+        }
+    }
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -186,6 +212,22 @@ impl ICmpCond {
             Self::Ule => Self::Ugt,
             Self::Ugt => Self::Ule,
             Self::Uge => Self::Ult,
+        }
+    }
+
+    #[inline(always)]
+    pub const fn swap(self) -> Self {
+        match self {
+            Self::Eq => Self::Eq,
+            Self::Ne => Self::Ne,
+            Self::Slt => Self::Sgt,
+            Self::Sle => Self::Sge,
+            Self::Sgt => Self::Slt,
+            Self::Sge => Self::Sle,
+            Self::Ult => Self::Ugt,
+            Self::Ule => Self::Uge,
+            Self::Ugt => Self::Ult,
+            Self::Uge => Self::Ule,
         }
     }
 }
@@ -225,6 +267,14 @@ pub enum AtomicRmwKind {
     Or = 3,
     And = 4,
 }
+
+/// Bit 31 of `Op::TrapBounds::loc_id`: `0` = trap if `idx >= len` (`Ult`), `1` = trap if `idx > len` (`Ule`).
+pub const TRAP_BOUNDS_ULE: u32 = 1 << 31;
+
+pub const IR_FLAG_HAS_SLOTS: u8 = 1 << 1;
+pub const IR_FLAG_HAS_CALL_INDIRECT: u8 = 1 << 2;
+pub const IR_FLAG_HAS_CALLS: u8 = 1 << 3;
+pub const IR_FLAG_HAS_FN_ADDR: u8 = 1 << 4;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -560,18 +610,256 @@ pub enum Op {
     },
     /// Reads secondary return register `idx` (1..4) immediately after `Op::Call`.
     CallRet(u8),
+    /// Inline bounds check: traps with exact `file:line:col` + `idx` + `len` if out of bounds.
+    /// `loc_id & !TRAP_BOUNDS_ULE` indexes `func.trap_locs`; bit 31 selects `idx > len` vs `idx >= len`.
+    TrapBounds {
+        idx: ValueId,
+        len: ValueId,
+        loc_id: u32,
+    },
     Trap,
 }
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Inst {
     pub dst: ValueId,
     pub ty: IrType,
     pub op: Op,
 }
 
-const _: () = assert!(std::mem::size_of::<Op>() == 16);
-const _: () = assert!(std::mem::size_of::<Inst>() == 24);
+impl Inst {
+    #[inline(always)]
+    pub const fn is_nop(self) -> bool {
+        matches!(self.op, Op::Nop)
+    }
+
+    #[inline(always)]
+    pub fn has_side_effects(self) -> bool {
+        match self.op {
+            Op::Store { .. }
+            | Op::Memcpy { .. }
+            | Op::MemZero { .. }
+            | Op::VStore { .. }
+            | Op::VStreamStore { .. }
+            | Op::VTruncStore { .. }
+            | Op::StoreFence
+            | Op::CpuRelax
+            | Op::AtomicFence(_)
+            | Op::AtomicLoad { .. }
+            | Op::AtomicStore { .. }
+            | Op::AtomicRmw { .. }
+            | Op::LoadRelaxed64 { .. }
+            | Op::VolatileLoad { .. }
+            | Op::VolatileStore { .. }
+            | Op::StoreRelaxed64 { .. }
+            | Op::StoreRelease64 { .. }
+            | Op::AtomicOrRelaxed64 { .. }
+            | Op::Arm64StN { .. }
+            | Op::Call { .. }
+            | Op::CallIndirect { .. }
+            | Op::CallRuntime { .. }
+            | Op::CallRet(_)
+            | Op::TrapBounds { .. }
+            | Op::Trap
+            | Op::SAddTrap(..)
+            | Op::UAddTrap(..)
+            | Op::SSubTrap(..)
+            | Op::USubTrap(..)
+            | Op::SMulTrap(..)
+            | Op::UMulTrap(..)
+            | Op::SDiv(..)
+            | Op::UDiv(..)
+            | Op::SRem(..)
+            | Op::URem(..) => true,
+            Op::AsmOp { op, .. } => !op.is_pure(),
+            _ => false,
+        }
+    }
+
+    #[inline(always)]
+    pub fn clobbers_mem(self) -> bool {
+        match self.op {
+            Op::Store { .. }
+            | Op::Memcpy { .. }
+            | Op::MemZero { .. }
+            | Op::VStore { .. }
+            | Op::VStreamStore { .. }
+            | Op::VTruncStore { .. }
+            | Op::StoreFence
+            | Op::AtomicFence(_)
+            | Op::AtomicLoad { .. }
+            | Op::AtomicStore { .. }
+            | Op::AtomicRmw { .. }
+            | Op::VolatileStore { .. }
+            | Op::StoreRelaxed64 { .. }
+            | Op::StoreRelease64 { .. }
+            | Op::AtomicOrRelaxed64 { .. }
+            | Op::Arm64StN { .. }
+            | Op::Call { .. }
+            | Op::CallIndirect { .. }
+            | Op::CallRuntime { .. } => true,
+            Op::AsmOp { op, .. } => !op.is_pure(),
+            _ => false,
+        }
+    }
+
+    #[inline]
+    pub fn rewrite_uses_id(&mut self, repl: &[ValueId], args_pool: &mut [ValueId]) {
+        match &mut self.op {
+            Op::Nop
+            | Op::ConstInt(_)
+            | Op::ConstFloat(_)
+            | Op::SlotAddr(_)
+            | Op::DataAddr(_)
+            | Op::ObjcSelRef(_)
+            | Op::ObjcClassRef(_)
+            | Op::ExternDataAddr(_)
+            | Op::FnAddr(_)
+            | Op::StoreFence
+            | Op::CpuRelax
+            | Op::AtomicFence(_)
+            | Op::CallRet(_)
+            | Op::Trap => {}
+            Op::Copy(a)
+            | Op::Neg(a)
+            | Op::Not(a)
+            | Op::Ctz(a)
+            | Op::Clz(a)
+            | Op::Popcnt(a)
+            | Op::FNeg(a)
+            | Op::FAbs(a)
+            | Op::FSqrt(a)
+            | Op::FFloor(a)
+            | Op::FCeil(a)
+            | Op::FRound(a)
+            | Op::FTrunc(a)
+            | Op::SExt(a)
+            | Op::ZExt(a)
+            | Op::Trunc(a)
+            | Op::FloatCast(a)
+            | Op::BitCast(a)
+            | Op::IntToFloat { src: a, .. }
+            | Op::FloatToInt { src: a, .. }
+            | Op::Load { ptr: a, .. }
+            | Op::VLoad { ptr: a, .. }
+            | Op::VLoadExtend { ptr: a, .. }
+            | Op::LoadRelaxed64 { ptr: a, .. }
+            | Op::VolatileLoad { ptr: a, .. }
+            | Op::AtomicLoad { ptr: a, .. }
+            | Op::MemZero { dst: a, .. }
+            | Op::VMoveMask(a)
+            | Op::VSplat(a)
+            | Op::VNeg(a)
+            | Op::VNot(a)
+            | Op::VShlImm(a, _)
+            | Op::VLShrImm(a, _)
+            | Op::VAShrImm(a, _)
+            | Op::VSqrt(a)
+            | Op::VAbs(a)
+            | Op::VStep(a)
+            | Op::VCast { val: a, .. }
+            | Op::VReduce { val: a, .. }
+            | Op::VExtractLane { vec: a, .. }
+            | Op::Arm64LdN { ptr: a, .. }
+            | Op::Arm64LdNLane { ld: a, .. } => {
+                *a = repl[a.0 as usize];
+            }
+            Op::Add(a, b)
+            | Op::Sub(a, b)
+            | Op::Mul(a, b)
+            | Op::SAddTrap(a, b)
+            | Op::UAddTrap(a, b)
+            | Op::SSubTrap(a, b)
+            | Op::USubTrap(a, b)
+            | Op::SMulTrap(a, b)
+            | Op::UMulTrap(a, b)
+            | Op::SDiv(a, b)
+            | Op::UDiv(a, b)
+            | Op::SRem(a, b)
+            | Op::URem(a, b)
+            | Op::And(a, b)
+            | Op::Or(a, b)
+            | Op::Xor(a, b)
+            | Op::Shl(a, b)
+            | Op::LShr(a, b)
+            | Op::AShr(a, b)
+            | Op::FAdd(a, b)
+            | Op::FSub(a, b)
+            | Op::FMul(a, b)
+            | Op::FDiv(a, b)
+            | Op::FMin(a, b)
+            | Op::FMax(a, b)
+            | Op::ICmp(_, a, b)
+            | Op::FCmp(_, a, b)
+            | Op::Store { ptr: a, val: b, .. }
+            | Op::VStore { ptr: a, val: b, .. }
+            | Op::VStreamStore { ptr: a, val: b, .. }
+            | Op::VTruncStore { ptr: a, val: b, .. }
+            | Op::VolatileStore { ptr: a, val: b, .. }
+            | Op::StoreRelaxed64 { ptr: a, val: b, .. }
+            | Op::StoreRelease64 { ptr: a, val: b, .. }
+            | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
+            | Op::AtomicStore { ptr: a, val: b, .. }
+            | Op::AtomicRmw { ptr: a, val: b, .. }
+            | Op::Memcpy { dst: a, src: b, .. }
+            | Op::VPermuteU8 { lut: a, idx: b, .. }
+            | Op::VAdd(a, b)
+            | Op::VSub(a, b)
+            | Op::VMul(a, b)
+            | Op::VDiv(a, b)
+            | Op::VUAddSat(a, b)
+            | Op::VSAddSat(a, b)
+            | Op::VUSubSat(a, b)
+            | Op::VSSubSat(a, b)
+            | Op::VCmp(_, a, b)
+            | Op::VAnd(a, b)
+            | Op::VOr(a, b)
+            | Op::VXor(a, b)
+            | Op::VShl(a, b)
+            | Op::VLShr(a, b)
+            | Op::VAShr(a, b)
+            | Op::VMin(a, b, _)
+            | Op::VMax(a, b, _)
+            | Op::VInsertLane { vec: a, val: b, .. }
+            | Op::TrapBounds { idx: a, len: b, .. } => {
+                *a = repl[a.0 as usize];
+                *b = repl[b.0 as usize];
+            }
+            Op::FFma(a, b, c)
+            | Op::VFma(a, b, c)
+            | Op::Select { cond: a, a: b, b: c }
+            | Op::VSelect { mask: a, a: b, b: c } => {
+                *a = repl[a.0 as usize];
+                *b = repl[b.0 as usize];
+                *c = repl[c.0 as usize];
+            }
+            Op::Call { args, .. } | Op::CallRuntime { args, .. } => {
+                for v in &mut args_pool[args.as_usize()] {
+                    *v = repl[v.0 as usize];
+                }
+            }
+            Op::CallIndirect { callee, args, .. } => {
+                *callee = repl[callee.0 as usize];
+                for v in &mut args_pool[args.as_usize()] {
+                    *v = repl[v.0 as usize];
+                }
+            }
+            Op::AsmOp { args_start, argc, .. } => {
+                let s = *args_start as usize;
+                for v in &mut args_pool[s..s + (*argc as usize)] {
+                    *v = repl[v.0 as usize];
+                }
+            }
+            Op::Arm64StN { ptr, vals_start, count, .. } => {
+                *ptr = repl[ptr.0 as usize];
+                let s = *vals_start as usize;
+                for v in &mut args_pool[s..s + (*count as usize)] {
+                    *v = repl[v.0 as usize];
+                }
+            }
+        }
+    }
+}
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum CallConv {
@@ -644,6 +932,12 @@ pub struct IrFunc {
     pub args: Vec<ValueId>,
     pub blocks: Vec<Block>,
     pub slots: Vec<StackSlot>,
+    /// Per-trap source locations `(file_cstr_data_id, (line << 12) | col)` for `Op::TrapBounds`.
+    pub trap_locs: Vec<(DataId, u32)>,
+    /// Bitflags (`IR_FLAG_*`) set during emission to skip unused analyses in O(1).
+    pub ir_flags: u8,
+    /// `val_def[v]` = instruction index defining `v` (`u32::MAX` for block params).
+    pub val_def: Vec<u32>,
     pub record_meta: bool,
     pub cur_span: Span,
     pub cur_origin: OriginTag,
@@ -668,6 +962,9 @@ impl IrFunc {
         self.args.clear();
         self.blocks.clear();
         self.slots.clear();
+        self.trap_locs.clear();
+        self.ir_flags = 0;
+        self.val_def.clear();
         self.cur_span = Span::DUMMY;
         self.cur_origin = OriginTag::UserWork;
         self.inst_meta.clear();
@@ -708,6 +1005,7 @@ impl IrFunc {
     pub fn new_value(&mut self, ty: IrType) -> ValueId {
         let id = ValueId(self.value_types.len() as u32);
         self.value_types.push(ty);
+        self.val_def.push(u32::MAX);
         id
     }
 
@@ -717,6 +1015,7 @@ impl IrFunc {
             size,
             align: align.max(1),
         });
+        self.ir_flags |= IR_FLAG_HAS_SLOTS;
         id
     }
 
@@ -769,6 +1068,17 @@ impl IrFunc {
             self.insts.len() as u32,
             "blocks must be populated contiguously"
         );
+        let inst_idx = self.insts.len() as u32;
+        if dst != ValueId::NONE {
+            self.val_def[dst.0 as usize] = inst_idx;
+        }
+        match op {
+            Op::SlotAddr(_) => self.ir_flags |= IR_FLAG_HAS_SLOTS,
+            Op::FnAddr(_) => self.ir_flags |= IR_FLAG_HAS_FN_ADDR,
+            Op::CallIndirect { .. } => self.ir_flags |= IR_FLAG_HAS_CALL_INDIRECT | IR_FLAG_HAS_CALLS,
+            Op::Call { .. } | Op::CallRuntime { .. } => self.ir_flags |= IR_FLAG_HAS_CALLS,
+            _ => {}
+        }
         self.insts.push(Inst { dst, ty, op });
         if self.record_meta {
             let origin = match op {
@@ -778,9 +1088,11 @@ impl IrFunc {
                 | Op::USubTrap(..)
                 | Op::SMulTrap(..)
                 | Op::UMulTrap(..) => OriginTag::OverflowTrap,
-                Op::CallRuntime {
+                Op::TrapBounds { .. }
+                | Op::CallRuntime {
                     func: crate::runtime::RuntimeFn::TrapBounds
-                        | crate::runtime::RuntimeFn::TrapBoundsAt,
+                        | crate::runtime::RuntimeFn::TrapBoundsAt
+                        | crate::runtime::RuntimeFn::TrapBoundsLoc,
                     ..
                 } => OriginTag::BoundsCheck,
                 Op::CallRuntime {
@@ -812,10 +1124,10 @@ impl IrFunc {
         &self.block_params[b.params_range()]
     }
 
-    /// Visits every `ValueId` used as an input by `op`.
+    /// Visits every `ValueId` used by `inst`.
     #[inline]
-    pub fn for_each_op_use(&self, op: Op, mut f: impl FnMut(ValueId)) {
-        match op {
+    pub fn for_each_inst_use(&self, inst: Inst, mut f: impl FnMut(ValueId)) {
+        match inst.op {
             Op::Nop
             | Op::ConstInt(_)
             | Op::ConstFloat(_)
@@ -825,10 +1137,10 @@ impl IrFunc {
             | Op::ObjcClassRef(_)
             | Op::ExternDataAddr(_)
             | Op::FnAddr(_)
-            | Op::CallRet(_)
             | Op::StoreFence
             | Op::CpuRelax
             | Op::AtomicFence(_)
+            | Op::CallRet(_)
             | Op::Trap => {}
             Op::Copy(a)
             | Op::Neg(a)
@@ -846,17 +1158,18 @@ impl IrFunc {
             | Op::SExt(a)
             | Op::ZExt(a)
             | Op::Trunc(a)
-            | Op::IntToFloat { src: a, .. }
-            | Op::FloatToInt { src: a, .. }
             | Op::FloatCast(a)
             | Op::BitCast(a)
+            | Op::IntToFloat { src: a, .. }
+            | Op::FloatToInt { src: a, .. }
             | Op::Load { ptr: a, .. }
-            | Op::LoadRelaxed64 { ptr: a, .. }
-            | Op::AtomicLoad { ptr: a, .. }
-            | Op::VolatileLoad { ptr: a, .. }
-            | Op::MemZero { dst: a, .. }
             | Op::VLoad { ptr: a, .. }
             | Op::VLoadExtend { ptr: a, .. }
+            | Op::LoadRelaxed64 { ptr: a, .. }
+            | Op::VolatileLoad { ptr: a, .. }
+            | Op::AtomicLoad { ptr: a, .. }
+            | Op::MemZero { dst: a, .. }
+            | Op::VMoveMask(a)
             | Op::VSplat(a)
             | Op::VNeg(a)
             | Op::VNot(a)
@@ -867,32 +1180,10 @@ impl IrFunc {
             | Op::VAbs(a)
             | Op::VStep(a)
             | Op::VCast { val: a, .. }
-            | Op::VMoveMask(a)
             | Op::VReduce { val: a, .. }
             | Op::VExtractLane { vec: a, .. }
             | Op::Arm64LdN { ptr: a, .. }
             | Op::Arm64LdNLane { ld: a, .. } => f(a),
-            Op::VPermuteU8 { lut, idx, .. } => {
-                f(lut);
-                f(idx);
-            }
-            Op::VInsertLane { vec, val, .. } => {
-                f(vec);
-                f(val);
-            }
-            Op::AsmOp { args_start, argc, .. } => {
-                let s = args_start as usize;
-                for &v in &self.args[s..s + (argc as usize)] {
-                    f(v);
-                }
-            }
-            Op::Arm64StN { ptr, vals_start, count, .. } => {
-                f(ptr);
-                let s = vals_start as usize;
-                for &v in &self.args[s..s + (count as usize)] {
-                    f(v);
-                }
-            }
             Op::Add(a, b)
             | Op::Sub(a, b)
             | Op::Mul(a, b)
@@ -921,16 +1212,17 @@ impl IrFunc {
             | Op::ICmp(_, a, b)
             | Op::FCmp(_, a, b)
             | Op::Store { ptr: a, val: b, .. }
+            | Op::VStore { ptr: a, val: b, .. }
+            | Op::VStreamStore { ptr: a, val: b, .. }
+            | Op::VTruncStore { ptr: a, val: b, .. }
+            | Op::VolatileStore { ptr: a, val: b, .. }
             | Op::StoreRelaxed64 { ptr: a, val: b, .. }
             | Op::StoreRelease64 { ptr: a, val: b, .. }
-            | Op::VolatileStore { ptr: a, val: b, .. }
             | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
             | Op::AtomicStore { ptr: a, val: b, .. }
             | Op::AtomicRmw { ptr: a, val: b, .. }
             | Op::Memcpy { dst: a, src: b, .. }
-            | Op::VStore { ptr: a, val: b, .. }
-            | Op::VStreamStore { ptr: a, val: b, .. }
-            | Op::VTruncStore { ptr: a, val: b, .. }
+            | Op::VPermuteU8 { lut: a, idx: b, .. }
             | Op::VAdd(a, b)
             | Op::VSub(a, b)
             | Op::VMul(a, b)
@@ -939,6 +1231,7 @@ impl IrFunc {
             | Op::VSAddSat(a, b)
             | Op::VUSubSat(a, b)
             | Op::VSSubSat(a, b)
+            | Op::VCmp(_, a, b)
             | Op::VAnd(a, b)
             | Op::VOr(a, b)
             | Op::VXor(a, b)
@@ -947,29 +1240,41 @@ impl IrFunc {
             | Op::VAShr(a, b)
             | Op::VMin(a, b, _)
             | Op::VMax(a, b, _)
-            | Op::VCmp(_, a, b) => {
+            | Op::VInsertLane { vec: a, val: b, .. }
+            | Op::TrapBounds { idx: a, len: b, .. } => {
                 f(a);
                 f(b);
             }
-            Op::FFma(a, b, c) | Op::VFma(a, b, c) => {
+            Op::FFma(a, b, c)
+            | Op::VFma(a, b, c)
+            | Op::Select { cond: a, a: b, b: c }
+            | Op::VSelect { mask: a, a: b, b: c } => {
                 f(a);
                 f(b);
                 f(c);
             }
-            Op::Select { cond: mask, a, b } | Op::VSelect { mask, a, b } => {
-                f(mask);
-                f(a);
-                f(b);
-            }
             Op::Call { args, .. } | Op::CallRuntime { args, .. } => {
-                for &a in &self.args[args.as_usize()] {
-                    f(a);
+                for &v in &self.args[args.as_usize()] {
+                    f(v);
                 }
             }
             Op::CallIndirect { callee, args, .. } => {
                 f(callee);
-                for &a in &self.args[args.as_usize()] {
-                    f(a);
+                for &v in &self.args[args.as_usize()] {
+                    f(v);
+                }
+            }
+            Op::AsmOp { args_start, argc, .. } => {
+                let s = args_start as usize;
+                for &v in &self.args[s..s + (argc as usize)] {
+                    f(v);
+                }
+            }
+            Op::Arm64StN { ptr, vals_start, count, .. } => {
+                f(ptr);
+                let s = vals_start as usize;
+                for &v in &self.args[s..s + (count as usize)] {
+                    f(v);
                 }
             }
         }
@@ -1015,7 +1320,7 @@ impl IrFunc {
                 let _ = write!(s, "v{}:{:?}", v.0, self.val_ty(v));
             }
             s.push_str("):\n");
-            for inst in &self.insts[b.insts_range()] {
+            for &inst in &self.insts[b.insts_range()] {
                 if inst.dst != ValueId::NONE {
                     let _ = write!(s, "    v{}:{:?} = ", inst.dst.0, inst.ty);
                 } else {
@@ -1038,163 +1343,6 @@ impl IrFunc {
             let _ = writeln!(s, "    {:?}", b.term);
         }
         s
-    }
-}
-
-impl Op {
-    /// Visits every `ValueId` operand of `self` mutably (including `args` entries for calls and `Arm64St4U8`).
-    #[inline]
-    pub fn visit_uses_mut(&mut self, args: &mut [ValueId], mut f: impl FnMut(&mut ValueId)) {
-        match self {
-            Op::Nop
-            | Op::ConstInt(_)
-            | Op::ConstFloat(_)
-            | Op::SlotAddr(_)
-            | Op::DataAddr(_)
-            | Op::ObjcSelRef(_)
-            | Op::ObjcClassRef(_)
-            | Op::ExternDataAddr(_)
-            | Op::FnAddr(_)
-            | Op::CallRet(_)
-            | Op::StoreFence
-            | Op::CpuRelax
-            | Op::AtomicFence(_)
-            | Op::Trap => {}
-            Op::Copy(a)
-            | Op::Neg(a)
-            | Op::Not(a)
-            | Op::Ctz(a)
-            | Op::Clz(a)
-            | Op::Popcnt(a)
-            | Op::FNeg(a)
-            | Op::FAbs(a)
-            | Op::FSqrt(a)
-            | Op::FFloor(a)
-            | Op::FCeil(a)
-            | Op::FRound(a)
-            | Op::FTrunc(a)
-            | Op::SExt(a)
-            | Op::ZExt(a)
-            | Op::Trunc(a)
-            | Op::IntToFloat { src: a, .. }
-            | Op::FloatToInt { src: a, .. }
-            | Op::FloatCast(a)
-            | Op::BitCast(a)
-            | Op::Load { ptr: a, .. }
-            | Op::LoadRelaxed64 { ptr: a, .. }
-            | Op::AtomicLoad { ptr: a, .. }
-            | Op::VolatileLoad { ptr: a, .. }
-            | Op::MemZero { dst: a, .. }
-            | Op::VLoad { ptr: a, .. }
-            | Op::VLoadExtend { ptr: a, .. }
-            | Op::VSplat(a)
-            | Op::VNeg(a)
-            | Op::VNot(a)
-            | Op::VShlImm(a, _)
-            | Op::VLShrImm(a, _)
-            | Op::VAShrImm(a, _)
-            | Op::VSqrt(a)
-            | Op::VAbs(a)
-            | Op::VStep(a)
-            | Op::VCast { val: a, .. }
-            | Op::VMoveMask(a)
-            | Op::VReduce { val: a, .. }
-            | Op::VExtractLane { vec: a, .. }
-            | Op::Arm64LdN { ptr: a, .. }
-            | Op::Arm64LdNLane { ld: a, .. } => f(a),
-            Op::VPermuteU8 { lut: a, idx: b, .. }
-            | Op::VInsertLane { vec: a, val: b, .. }
-            | Op::Add(a, b)
-            | Op::Sub(a, b)
-            | Op::Mul(a, b)
-            | Op::SAddTrap(a, b)
-            | Op::UAddTrap(a, b)
-            | Op::SSubTrap(a, b)
-            | Op::USubTrap(a, b)
-            | Op::SMulTrap(a, b)
-            | Op::UMulTrap(a, b)
-            | Op::SDiv(a, b)
-            | Op::UDiv(a, b)
-            | Op::SRem(a, b)
-            | Op::URem(a, b)
-            | Op::And(a, b)
-            | Op::Or(a, b)
-            | Op::Xor(a, b)
-            | Op::Shl(a, b)
-            | Op::LShr(a, b)
-            | Op::AShr(a, b)
-            | Op::FAdd(a, b)
-            | Op::FSub(a, b)
-            | Op::FMul(a, b)
-            | Op::FDiv(a, b)
-            | Op::FMin(a, b)
-            | Op::FMax(a, b)
-            | Op::ICmp(_, a, b)
-            | Op::FCmp(_, a, b)
-            | Op::Store { ptr: a, val: b, .. }
-            | Op::StoreRelaxed64 { ptr: a, val: b, .. }
-            | Op::StoreRelease64 { ptr: a, val: b, .. }
-            | Op::VolatileStore { ptr: a, val: b, .. }
-            | Op::AtomicOrRelaxed64 { ptr: a, val: b, .. }
-            | Op::AtomicStore { ptr: a, val: b, .. }
-            | Op::AtomicRmw { ptr: a, val: b, .. }
-            | Op::Memcpy { dst: a, src: b, .. }
-            | Op::VStore { ptr: a, val: b, .. }
-            | Op::VStreamStore { ptr: a, val: b, .. }
-            | Op::VTruncStore { ptr: a, val: b, .. }
-            | Op::VAdd(a, b)
-            | Op::VSub(a, b)
-            | Op::VMul(a, b)
-            | Op::VDiv(a, b)
-            | Op::VUAddSat(a, b)
-            | Op::VSAddSat(a, b)
-            | Op::VUSubSat(a, b)
-            | Op::VSSubSat(a, b)
-            | Op::VAnd(a, b)
-            | Op::VOr(a, b)
-            | Op::VXor(a, b)
-            | Op::VShl(a, b)
-            | Op::VLShr(a, b)
-            | Op::VAShr(a, b)
-            | Op::VMin(a, b, _)
-            | Op::VMax(a, b, _)
-            | Op::VCmp(_, a, b) => {
-                f(a);
-                f(b);
-            }
-            Op::FFma(a, b, c)
-            | Op::VFma(a, b, c)
-            | Op::Select { cond: a, a: b, b: c }
-            | Op::VSelect { mask: a, a: b, b: c } => {
-                f(a);
-                f(b);
-                f(c);
-            }
-            Op::AsmOp { args_start, argc, .. } => {
-                let s = *args_start as usize;
-                for v in &mut args[s..s + (*argc as usize)] {
-                    f(v);
-                }
-            }
-            Op::Arm64StN { ptr, vals_start, count, .. } => {
-                f(ptr);
-                let s = *vals_start as usize;
-                for v in &mut args[s..s + (*count as usize)] {
-                    f(v);
-                }
-            }
-            Op::Call { args: ar, .. } | Op::CallRuntime { args: ar, .. } => {
-                for v in &mut args[ar.as_usize()] {
-                    f(v);
-                }
-            }
-            Op::CallIndirect { callee, args: ar, .. } => {
-                f(callee);
-                for v in &mut args[ar.as_usize()] {
-                    f(v);
-                }
-            }
-        }
     }
 }
 
@@ -1265,7 +1413,7 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
         if end > func.insts.len() {
             return Err(format!("bb{bi}: inst slice out of bounds"));
         }
-        for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
+        for (ii, &inst) in func.insts[b.insts_range()].iter().enumerate() {
             match inst.op {
                 Op::Arm64StN { vals_start, count, .. } => {
                     if (vals_start as usize) + (count as usize) > func.args.len() {
@@ -1281,7 +1429,7 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
             }
             let mut bad_use = ValueId::NONE;
             let mut bad_kind: u8 = 0; // 1 = OOB, 2 = undef / use-before-def (single-block)
-            func.for_each_op_use(inst.op, |u| {
+            func.for_each_inst_use(inst, |u| {
                 if bad_kind == 0 {
                     let idx = u.0 as usize;
                     if idx >= nvals {
@@ -1419,12 +1567,12 @@ pub fn verify_ir_with(func: &IrFunc, sc: &mut VerifyScratch) -> Result<(), Strin
     for &bi32 in &dom.rpo {
         let bi = bi32 as usize;
         let b = &func.blocks[bi];
-        for (ii, inst) in func.insts[b.insts_range()].iter().enumerate() {
+        for (ii, &inst) in func.insts[b.insts_range()].iter().enumerate() {
             let pos = (ii as u32) + 1;
             let mut bad_use = ValueId::NONE;
             let mut bad_kind: u8 = 0; // 1 = undef, 2 = same-block before def, 3 = non-dom
             let mut bad_db: u32 = 0;
-            func.for_each_op_use(inst.op, |u| {
+            func.for_each_inst_use(inst, |u| {
                 if bad_kind == 0 {
                     let db = def_block[u.0 as usize];
                     if db == u32::MAX {
@@ -1515,14 +1663,12 @@ pub struct DomEulerScratch {
     pub dfs_stack: Vec<(u32, u8)>,
     pub rpo_idx: Vec<u32>,
     pub pred_counts: Vec<u32>,
-    pub pred_offsets: Vec<u32>,
-    pub pred_cursor: Vec<u32>,
-    pub pred_data: Vec<u32>,
     pub idom: Vec<u32>,
     pub dom_first_child: Vec<u32>,
     pub dom_next_sib: Vec<u32>,
     pub dom_in: Vec<u32>,
     pub dom_out: Vec<u32>,
+    pub has_backedge: bool,
 }
 
 impl DomEulerScratch {
@@ -1536,21 +1682,72 @@ impl DomEulerScratch {
     }
 }
 
-/// Computes Cooper–Harvey–Kennedy immediate dominators and Euler timestamps `(dom_in, dom_out)`
-/// into reusable `DomEulerScratch` buffers (zero per-call heap allocations once warmed).
-pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
+/// Computes Cooper-Harvey-Kennedy immediate dominators and dominator tree links
+/// (without Euler timestamps) into reusable `DomEulerScratch` buffers.
+pub fn compute_dom_tree(func: &IrFunc, sc: &mut DomEulerScratch) {
     let nblocks = func.blocks.len();
-    sc.dom_in.clear();
-    sc.dom_in.resize(nblocks, 0);
-    sc.dom_out.clear();
-    sc.dom_out.resize(nblocks, 0);
+    sc.rpo.clear();
+    sc.has_backedge = false;
     if nblocks == 0 {
+        return;
+    }
+    if nblocks == 2 {
+        let mut p0 = 0u32;
+        let mut p1 = 0u32;
+        let mut reach1 = false;
+        let check = |term: Term, src: u32, p0: &mut u32, p1: &mut u32, r1: &mut bool, back: &mut bool| {
+            let mut visit = |t: BlockId| {
+                if t.0 == 0 {
+                    *p0 += 1;
+                    *back = true;
+                } else if t.0 == 1 {
+                    *p1 += 1;
+                    *r1 = true;
+                    if src == 1 {
+                        *back = true;
+                    }
+                }
+            };
+            match term {
+                Term::Br { target, .. } => visit(target),
+                Term::BrIf { then_bb, else_bb, .. } => {
+                    visit(then_bb);
+                    if else_bb != then_bb {
+                        visit(else_bb);
+                    }
+                }
+                _ => {}
+            }
+        };
+        check(func.blocks[0].term, 0, &mut p0, &mut p1, &mut reach1, &mut sc.has_backedge);
+        if reach1 {
+            check(func.blocks[1].term, 1, &mut p0, &mut p1, &mut reach1, &mut sc.has_backedge);
+        }
+        sc.rpo.push(0);
+        sc.rpo_idx.clear();
+        sc.pred_counts.clear();
+        sc.idom.clear();
+        sc.dom_first_child.clear();
+        sc.dom_next_sib.clear();
+        if reach1 {
+            sc.rpo.push(1);
+            sc.rpo_idx.extend_from_slice(&[0, 1]);
+            sc.pred_counts.extend_from_slice(&[p0, p1]);
+            sc.idom.extend_from_slice(&[0, 0]);
+            sc.dom_first_child.extend_from_slice(&[1, u32::MAX]);
+            sc.dom_next_sib.extend_from_slice(&[u32::MAX, u32::MAX]);
+        } else {
+            sc.rpo_idx.extend_from_slice(&[0, u32::MAX]);
+            sc.pred_counts.extend_from_slice(&[p0, 0]);
+            sc.idom.extend_from_slice(&[0, u32::MAX]);
+            sc.dom_first_child.extend_from_slice(&[u32::MAX, u32::MAX]);
+            sc.dom_next_sib.extend_from_slice(&[u32::MAX, u32::MAX]);
+        }
         return;
     }
 
     sc.rpo_idx.clear();
     sc.rpo_idx.resize(nblocks, u32::MAX);
-    sc.rpo.clear();
     sc.dfs_stack.clear();
     sc.dfs_stack.push((0, 0));
     sc.rpo_idx[0] = 0;
@@ -1589,72 +1786,11 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
 
     sc.pred_counts.clear();
     sc.pred_counts.resize(nblocks, 0);
-    for &bi in &sc.rpo {
-        match func.blocks[bi as usize].term {
-            Term::Br { target, .. } => {
-                let t = target.0 as usize;
-                if t < nblocks && sc.rpo_idx[t] != u32::MAX {
-                    sc.pred_counts[t] += 1;
-                }
-            }
-            Term::BrIf {
-                then_bb, else_bb, ..
-            } => {
-                let t1 = then_bb.0 as usize;
-                let t2 = else_bb.0 as usize;
-                if t1 < nblocks && sc.rpo_idx[t1] != u32::MAX {
-                    sc.pred_counts[t1] += 1;
-                }
-                if t2 < nblocks && sc.rpo_idx[t2] != u32::MAX && t2 != t1 {
-                    sc.pred_counts[t2] += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-    sc.pred_offsets.clear();
-    sc.pred_offsets.resize(nblocks + 1, 0);
-    for i in 0..nblocks {
-        sc.pred_offsets[i + 1] = sc.pred_offsets[i] + sc.pred_counts[i];
-    }
-    let total_preds = sc.pred_offsets[nblocks] as usize;
-    sc.pred_data.clear();
-    sc.pred_data.resize(total_preds, 0);
-    sc.pred_cursor.clear();
-    sc.pred_cursor.extend_from_slice(&sc.pred_offsets[..nblocks]);
-    for &bi in &sc.rpo {
-        match func.blocks[bi as usize].term {
-            Term::Br { target, .. } => {
-                let t = target.0 as usize;
-                if t < nblocks && sc.rpo_idx[t] != u32::MAX {
-                    let pos = sc.pred_cursor[t] as usize;
-                    sc.pred_data[pos] = bi;
-                    sc.pred_cursor[t] += 1;
-                }
-            }
-            Term::BrIf {
-                then_bb, else_bb, ..
-            } => {
-                let t1 = then_bb.0 as usize;
-                let t2 = else_bb.0 as usize;
-                if t1 < nblocks && sc.rpo_idx[t1] != u32::MAX {
-                    let pos = sc.pred_cursor[t1] as usize;
-                    sc.pred_data[pos] = bi;
-                    sc.pred_cursor[t1] += 1;
-                }
-                if t2 < nblocks && sc.rpo_idx[t2] != u32::MAX && t2 != t1 {
-                    let pos = sc.pred_cursor[t2] as usize;
-                    sc.pred_data[pos] = bi;
-                    sc.pred_cursor[t2] += 1;
-                }
-            }
-            _ => {}
-        }
-    }
-
     sc.idom.clear();
     sc.idom.resize(nblocks, u32::MAX);
     sc.idom[0] = 0;
+    sc.has_backedge = false;
+
     let intersect = |mut a: u32, mut b: u32, idom: &[u32], rpo_idx: &[u32]| -> u32 {
         while a != b {
             while rpo_idx[a as usize] > rpo_idx[b as usize] {
@@ -1666,26 +1802,64 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
         }
         a
     };
-    let mut changed = true;
-    while changed {
-        changed = false;
-        for i in 1..sc.rpo.len() {
-            let bi = sc.rpo[i] as usize;
-            let mut new_idom = u32::MAX;
-            let pstart = sc.pred_offsets[bi] as usize;
-            let pend = sc.pred_offsets[bi + 1] as usize;
-            for &p in &sc.pred_data[pstart..pend] {
-                if sc.idom[p as usize] != u32::MAX {
-                    new_idom = if new_idom == u32::MAX {
-                        p
-                    } else {
-                        intersect(p, new_idom, &sc.idom, &sc.rpo_idx)
-                    };
-                }
+
+    // Pass 1 (RPO forward-edge push): computes pred_counts, has_backedge, and exact idom for all DAGs!
+    for (r_i, &bi) in sc.rpo.iter().enumerate() {
+        let bi_rpo = r_i as u32;
+        let (t1, t2) = match func.blocks[bi as usize].term {
+            Term::Br { target, .. } => (target.0 as usize, usize::MAX),
+            Term::BrIf { then_bb, else_bb, .. } => {
+                let a = then_bb.0 as usize;
+                let b = else_bb.0 as usize;
+                (a, if b != a { b } else { usize::MAX })
             }
-            if new_idom != u32::MAX && sc.idom[bi] != new_idom {
-                sc.idom[bi] = new_idom;
-                changed = true;
+            _ => continue,
+        };
+        for t in [t1, t2] {
+            if t >= nblocks || sc.rpo_idx[t] == u32::MAX {
+                continue;
+            }
+            sc.pred_counts[t] += 1;
+            if sc.rpo_idx[t] <= bi_rpo {
+                sc.has_backedge = true;
+            }
+            if t != 0 {
+                let cur = sc.idom[t];
+                sc.idom[t] = if cur == u32::MAX {
+                    bi
+                } else {
+                    intersect(bi, cur, &sc.idom, &sc.rpo_idx)
+                };
+            }
+        }
+    }
+
+    // Cyclic CFGs only: iterate forward-edge push until fixpoint (usually 1 extra pass).
+    if sc.has_backedge {
+        let mut changed = true;
+        while changed {
+            changed = false;
+            for &bi in &sc.rpo {
+                let (t1, t2) = match func.blocks[bi as usize].term {
+                    Term::Br { target, .. } => (target.0 as usize, usize::MAX),
+                    Term::BrIf { then_bb, else_bb, .. } => {
+                        let a = then_bb.0 as usize;
+                        let b = else_bb.0 as usize;
+                        (a, if b != a { b } else { usize::MAX })
+                    }
+                    _ => continue,
+                };
+                for t in [t1, t2] {
+                    if t == 0 || t >= nblocks || sc.rpo_idx[t] == u32::MAX {
+                        continue;
+                    }
+                    let cur = sc.idom[t];
+                    let ni = intersect(bi, cur, &sc.idom, &sc.rpo_idx);
+                    if ni != cur {
+                        sc.idom[t] = ni;
+                        changed = true;
+                    }
+                }
             }
         }
     }
@@ -1702,6 +1876,20 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
             sc.dom_first_child[p as usize] = bi;
         }
     }
+}
+
+/// Computes Cooper-Harvey-Kennedy immediate dominators and Euler timestamps `(dom_in, dom_out)`
+/// into reusable `DomEulerScratch` buffers (zero per-call heap allocations once warmed).
+pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
+    let nblocks = func.blocks.len();
+    sc.dom_in.clear();
+    sc.dom_in.resize(nblocks, 0);
+    sc.dom_out.clear();
+    sc.dom_out.resize(nblocks, 0);
+    if nblocks == 0 {
+        return;
+    }
+    compute_dom_tree(func, sc);
     let mut timer = 0u32;
     sc.dfs_stack.clear();
     sc.dfs_stack.push((0, 0));
@@ -1721,7 +1909,7 @@ pub fn compute_dom_euler(func: &IrFunc, sc: &mut DomEulerScratch) {
     }
 }
 
-fn verify_inst_types(func: &IrFunc, bi: usize, inst: &Inst) -> Result<(), String> {
+fn verify_inst_types(func: &IrFunc, bi: usize, inst: Inst) -> Result<(), String> {
     let check_bin = |a: ValueId, b: ValueId, expect_float: bool| -> Result<(), String> {
         let ta = func.val_ty(a);
         let tb = func.val_ty(b);
@@ -1968,7 +2156,7 @@ fn interp_call(
                 return Err("IR interpreter step limit exceeded".into());
             }
             let block = &func.blocks[bb.0 as usize];
-            for inst in &func.insts[block.insts_range()] {
+            for &inst in &func.insts[block.insts_range()] {
                 let res = match inst.op {
                     Op::Nop => 0,
                     Op::ConstInt(v) => mask_int(v, inst.ty),
@@ -3956,6 +4144,19 @@ fn interp_call(
                         }
                     }
                     Op::CallRet(idx) => last_rets.get(idx as usize).copied().unwrap_or(0),
+                    Op::TrapBounds { idx, len, loc_id } => {
+                        let iv = vals[idx.0 as usize] as u64;
+                        let lv = vals[len.0 as usize] as u64;
+                        let oob = if (loc_id & TRAP_BOUNDS_ULE) != 0 {
+                            iv > lv
+                        } else {
+                            iv >= lv
+                        };
+                        if oob {
+                            return Err("trap: index out of bounds".into());
+                        }
+                        0
+                    }
                     Op::Trap => return Err("trap executed".into()),
                 };
                 if inst.dst != ValueId::NONE {
@@ -4107,7 +4308,7 @@ fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, St
         | RuntimeFn::PrintDebugVal
         | RuntimeFn::PrintNewline
         | RuntimeFn::PrintSpace => 0,
-        RuntimeFn::TrapBounds | RuntimeFn::TrapBoundsAt => {
+        RuntimeFn::TrapBounds | RuntimeFn::TrapBoundsAt | RuntimeFn::TrapBoundsLoc => {
             return Err("trap: index out of bounds".into())
         }
         RuntimeFn::TrapDivZero => return Err("trap: division by zero".into()),
@@ -4181,6 +4382,39 @@ impl LoopForest {
         self.layout_loop.clear();
         self.block_depth.clear();
         self.loops.clear();
+    }
+
+    /// Populates `LoopForest` directly from a precomputed acyclic RPO order (O(B), zero DFS/Tarjan).
+    pub fn set_acyclic_rpo(&mut self, rpo: &[u32], nblocks: usize) {
+        self.layout.clear();
+        self.layout.extend_from_slice(rpo);
+        self.num_reachable = rpo.len();
+        self.block_lpos.clear();
+        self.block_lpos.resize(nblocks, u32::MAX);
+        for (li, &bi) in rpo.iter().enumerate() {
+            self.block_lpos[bi as usize] = li as u32;
+        }
+        if rpo.len() < nblocks {
+            for bi in 0..nblocks {
+                if self.block_lpos[bi] == u32::MAX {
+                    self.block_lpos[bi] = self.layout.len() as u32;
+                    self.layout.push(bi as u32);
+                }
+            }
+        }
+        self.layout_loop.clear();
+        self.layout_loop.resize(self.layout.len(), 0);
+        self.block_depth.clear();
+        self.block_depth.resize(nblocks, 0);
+        self.loops.clear();
+        self.loops.push(LoopInfo {
+            header: 0,
+            parent: 0,
+            begin: 0,
+            end: self.num_reachable as u32,
+            depth: 0,
+            irreducible: false,
+        });
     }
 
     /// Runs iterative Wei et al. loop detection and builds a loop-grouped RPO layout

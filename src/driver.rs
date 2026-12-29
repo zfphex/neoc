@@ -53,7 +53,13 @@ pub(crate) fn inline_required(
     if callees.is_empty() {
         return;
     }
-    pass_inline_with(ir, callees, opt_scratch);
+    if (ir.ir_flags & (crate::ir::IR_FLAG_HAS_CALLS | crate::ir::IR_FLAG_HAS_CALL_INDIRECT)) == 0 {
+        return;
+    }
+    let maybe_remaining = pass_inline_with(ir, callees, opt_scratch);
+    if !maybe_remaining {
+        return;
+    }
     for block in &ir.blocks {
         for i in block.insts_range() {
             let crate::ir::Op::Call { target_fn, .. } = ir.insts[i].op else {
@@ -204,15 +210,16 @@ fn finalize_inline_irs(
         if ro_base != 0 && !w_rodata.is_empty() {
             for (fi, mut ir, nf) in w_out {
                 for inst in &mut ir.insts {
-                    match inst.op {
-                        crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d))
-                        | crate::ir::Op::ObjcSelRef(crate::ir::DataId(ref mut d))
-                        | crate::ir::Op::ObjcClassRef(crate::ir::DataId(ref mut d))
-                        | crate::ir::Op::ExternDataAddr(crate::ir::DataId(ref mut d)) => {
-                            *d += ro_base;
-                        }
+                    match &mut inst.op {
+                        crate::ir::Op::DataAddr(d)
+                        | crate::ir::Op::ObjcSelRef(d)
+                        | crate::ir::Op::ObjcClassRef(d)
+                        | crate::ir::Op::ExternDataAddr(d) => d.0 += ro_base,
                         _ => {}
                     }
+                }
+                for (did, _) in &mut ir.trap_locs {
+                    did.0 += ro_base;
                 }
                 out[fi] = Some(ir);
                 needs_full[fi] = nf;
@@ -233,13 +240,15 @@ fn finalize_inline_irs(
         for &fi in inline_fns {
             let calls_inline = out[fi].as_ref().is_some_and(|ir| {
                 ir.insts.len() < MAX_FLATTENED_INSTS
-                    && ir.insts.iter().any(|inst| {
-                        matches!(
-                            inst.op,
-                            crate::ir::Op::Call { target_fn, .. }
-                                if target_fn != fi as u32
-                                    && out.get(target_fn as usize).is_some_and(|s| s.is_some())
-                        )
+                    && ir.blocks.iter().any(|b| {
+                        ir.insts[b.insts_range()].iter().any(|inst| {
+                            matches!(
+                                inst.op,
+                                crate::ir::Op::Call { target_fn, .. }
+                                    if target_fn != fi as u32
+                                        && out.get(target_fn as usize).is_some_and(|s| s.is_some())
+                            )
+                        })
                     })
             });
             if !calls_inline {
@@ -265,15 +274,17 @@ fn finalize_inline_irs(
     let mut cyclic = Vec::new();
     for &fi in inline_fns {
         let has_cycle = out[fi].as_ref().is_some_and(|ir| {
-            ir.insts.iter().any(|inst| {
-                matches!(
-                    inst.op,
-                    crate::ir::Op::Call { target_fn, .. }
-                        if index
-                            .fns
-                            .get(target_fn as usize)
-                            .is_some_and(|s| s.is_inline_always)
-                )
+            ir.blocks.iter().any(|b| {
+                ir.insts[b.insts_range()].iter().any(|inst| {
+                    matches!(
+                        inst.op,
+                        crate::ir::Op::Call { target_fn, .. }
+                            if index
+                                .fns
+                                .get(target_fn as usize)
+                                .is_some_and(|s| s.is_inline_always)
+                    )
+                })
             })
         });
         if has_cycle {
@@ -738,6 +749,7 @@ fn emit_jit_extern_trampoline(arch: TargetArch, sym_name: &str, buf: &mut CodeBu
 }
 
 /// L1-hot reusable arenas owned by each Pass 1.5 worker thread.
+#[repr(align(128))]
 #[derive(Debug, Default)]
 pub struct WorkerScratch {
     pub tokens: Tokens,
@@ -1288,8 +1300,11 @@ fn compile_borrowed_core(
     let mut chunks = Vec::with_capacity(worker_outputs.len());
     let mut total_spills = 0usize;
     let mut unresolved_externs: Vec<usize> = Vec::new();
-    timings.p15_sub = worker_outputs.first().map(|x| x.sub).unwrap_or_default();
+    timings.p15_sub = [Duration::ZERO; 6];
     for wo in worker_outputs {
+        for i in 0..6 {
+            timings.p15_sub[i] += wo.sub[i];
+        }
         diags.extend(wo.diags);
         total_spills += wo.chunk.total_spills;
         unresolved_externs.extend(wo.unresolved);
@@ -1775,6 +1790,7 @@ fn compile_ir_to_code(
         target,
         &opts.opt,
         scratch.opt.loop_forest(),
+        scratch.opt.acyclic_rpo(),
         &mut scratch.ra_scratch,
         &mut scratch.alloc,
     );
@@ -1800,6 +1816,7 @@ fn compile_ir_to_code(
             &scratch.frame,
             &opts.opt,
             opts.aot,
+            scratch.opt.use_counts(),
             &mut scratch.arm_emit,
             &mut scratch.code,
         ),
@@ -1810,6 +1827,7 @@ fn compile_ir_to_code(
             &scratch.frame,
             &opts.opt,
             opts.aot,
+            scratch.opt.use_counts(),
             &mut scratch.x64_emit,
             &mut scratch.code,
         ),
@@ -1823,7 +1841,7 @@ fn compile_ir_to_code(
 /// Unified Pass 1.5 worker emitting directly into a contiguous `WorkerCodeChunk`.
 #[allow(clippy::too_many_arguments)]
 fn run_codegen_worker(
-    w: usize,
+    _w: usize,
     workers: usize,
     num_fns: usize,
     inline_ro_len: u32,
@@ -1865,8 +1883,7 @@ fn run_codegen_worker(
     };
     let mut w_unresolved: Vec<usize> = Vec::new();
     let mut sub = [Duration::ZERO; 6];
-    let sample_worker = w == 0;
-    let sample_stride = num_fns >= 64;
+    let sample_stride = num_fns >= 4096;
     let sample_mult: u32 = if sample_stride { 16 } else { 1 };
     let mut w_fn_idx = 0usize;
     let sorted = fn_order_ref.is_some();
@@ -1969,6 +1986,7 @@ fn run_codegen_worker(
                     &target,
                     &opts.opt,
                     None,
+                    None,
                     &mut scratch.ra_scratch,
                     &mut scratch.alloc,
                 );
@@ -1989,6 +2007,7 @@ fn run_codegen_worker(
                         &scratch.frame,
                         &opts.opt,
                         opts.aot,
+                        None,
                         &mut scratch.arm_emit,
                         &mut scratch.code,
                     ),
@@ -1999,6 +2018,7 @@ fn run_codegen_worker(
                         &scratch.frame,
                         &opts.opt,
                         opts.aot,
+                        None,
                         &mut scratch.x64_emit,
                         &mut scratch.code,
                     ),
@@ -2016,7 +2036,7 @@ fn run_codegen_worker(
                     scratch.code.enable_inspect();
                 }
                 local_interner.clear();
-                let sample = sample_worker && (!sample_stride || (w_fn_idx & 15) == 0);
+                let sample = !sample_stride || (w_fn_idx & 15) == 15;
                 w_fn_idx += 1;
 
                 let t0 = if sample { Some(Instant::now()) } else { None };
@@ -2080,6 +2100,7 @@ fn run_codegen_worker(
                     || sig.contracts.needs_meta()
                     || !scratch.ast.loop_requirements.is_empty();
                 let t2 = if sample { Some(Instant::now()) } else { None };
+                let ro_before = chunk.rodata.len();
                 lower_fn_with_outlining(
                     fsrc,
                     index_ref,
@@ -2097,29 +2118,31 @@ fn run_codegen_worker(
                     true,
                     &mut scratch.ir,
                 );
-                if inline_ro_len != 0 && !chunk.rodata.is_empty() {
+                if inline_ro_len != 0 && chunk.rodata.len() > ro_before {
                     for inst in &mut scratch.ir.insts {
-                        match inst.op {
-                            crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d))
-                            | crate::ir::Op::ObjcSelRef(crate::ir::DataId(ref mut d))
-                            | crate::ir::Op::ObjcClassRef(crate::ir::DataId(ref mut d))
-                            | crate::ir::Op::ExternDataAddr(crate::ir::DataId(ref mut d)) => {
-                                *d += inline_ro_len;
-                            }
+                        match &mut inst.op {
+                            crate::ir::Op::DataAddr(d)
+                            | crate::ir::Op::ObjcSelRef(d)
+                            | crate::ir::Op::ObjcClassRef(d)
+                            | crate::ir::Op::ExternDataAddr(d) => d.0 += inline_ro_len,
                             _ => {}
                         }
                     }
+                    for (did, _) in &mut scratch.ir.trap_locs {
+                        did.0 += inline_ro_len;
+                    }
                     for t in &mut w_thunks {
                         for inst in &mut t.insts {
-                            match inst.op {
-                                crate::ir::Op::DataAddr(crate::ir::DataId(ref mut d))
-                                | crate::ir::Op::ObjcSelRef(crate::ir::DataId(ref mut d))
-                                | crate::ir::Op::ObjcClassRef(crate::ir::DataId(ref mut d))
-                                | crate::ir::Op::ExternDataAddr(crate::ir::DataId(ref mut d)) => {
-                                    *d += inline_ro_len;
-                                }
+                            match &mut inst.op {
+                                crate::ir::Op::DataAddr(d)
+                                | crate::ir::Op::ObjcSelRef(d)
+                                | crate::ir::Op::ObjcClassRef(d)
+                                | crate::ir::Op::ExternDataAddr(d) => d.0 += inline_ro_len,
                                 _ => {}
                             }
+                        }
+                        for (did, _) in &mut t.trap_locs {
+                            did.0 += inline_ro_len;
                         }
                     }
                 }
@@ -2403,9 +2426,12 @@ fn compile_files_core(
     let mut fn_stats = vec![(0u32, 0u16); num_fns];
     let mut total_spills = 0usize;
     let mut unresolved_externs: Vec<usize> = Vec::new();
-    timings.p15_sub = worker_outputs.first().map(|x| x.sub).unwrap_or_default();
+    timings.p15_sub = [Duration::ZERO; 6];
 
     for (ci, wo) in worker_outputs.into_iter().enumerate() {
+        for i in 0..6 {
+            timings.p15_sub[i] += wo.sub[i];
+        }
         for (fi, st) in wo.fn_stats {
             fn_stats[fi] = st;
         }
