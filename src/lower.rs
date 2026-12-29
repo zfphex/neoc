@@ -446,6 +446,7 @@ pub struct LowerScratch {
     vals_buf: Vec<ValueId>,
     pub enable_avx2: bool,
     pub target_arch: Option<crate::config::TargetArch>,
+    pub ro_base: u32,
 }
 
 impl LowerScratch {
@@ -718,6 +719,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         ast,
         typed: LowerTyped::from_body(typed),
         rodata,
+        ro_base: scratch.ro_base,
         ir: out,
         cur_bb: entry_bb,
         terminated: false,
@@ -950,6 +952,7 @@ struct Lowerer<'a, I: SymInterner> {
     ast: &'a AstArena,
     typed: LowerTyped<'a>,
     rodata: &'a mut Vec<Vec<u8>>,
+    ro_base: u32,
     ir: &'a mut IrFunc,
     cur_bb: BlockId,
     terminated: bool,
@@ -1042,10 +1045,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         for i in (start..n).rev() {
             let existing = &self.rodata[i];
             if existing.len() == bytes.len() && existing.as_slice() == bytes {
-                return DataId(i as u32);
+                return DataId(self.ro_base + i as u32);
             }
         }
-        let id = DataId(n as u32);
+        let id = DataId(self.ro_base + n as u32);
         self.rodata.push(bytes.to_vec());
         id
     }
@@ -10580,7 +10583,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             };
             let mut meta = Vec::new();
             self.encode_assert_type_desc(raw_ty, &mut meta);
-            let did = DataId(self.rodata.len() as u32);
+            let did = DataId(self.ro_base + self.rodata.len() as u32);
             let mlen = meta.len() as i64;
             self.rodata.push(meta);
             let mp = self
@@ -10639,7 +10642,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     },
                 );
             } else {
-                let did = DataId(self.rodata.len() as u32);
+                let did = DataId(self.ro_base + self.rodata.len() as u32);
                 self.rodata.push(spec.as_bytes().to_vec());
                 let sp_p = self
                     .ir
@@ -10676,7 +10679,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     Op::CallRuntime { func, args: r },
                 );
             } else {
-                let did = DataId(self.rodata.len() as u32);
+                let did = DataId(self.ro_base + self.rodata.len() as u32);
                 self.rodata.push(spec.as_bytes().to_vec());
                 let sp_p = self
                     .ir
@@ -10743,7 +10746,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 if buf.is_empty() {
                     return;
                 }
-                let did = DataId(this.rodata.len() as u32);
+                let did = DataId(this.ro_base + this.rodata.len() as u32);
                 let len = buf.len() as i64;
                 this.rodata.push(std::mem::take(buf));
                 let dp = this
@@ -10967,7 +10970,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         push_s(&mut meta, &loc_str);
         push_s(&mut meta, expr_src);
         self.encode_assert_type_desc(vty, &mut meta);
-        let did = DataId(self.rodata.len() as u32);
+        let did = DataId(self.ro_base + self.rodata.len() as u32);
         let mlen = meta.len() as i64;
         self.rodata.push(meta);
         let mp = self
@@ -11006,7 +11009,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             );
             self.emit_print_args(&call_args[1..], false);
         }
-        let did = DataId(self.rodata.len() as u32);
+        let did = DataId(self.ro_base + self.rodata.len() as u32);
         let mlen = meta.len() as i64;
         self.rodata.push(meta);
         let mp = self
@@ -17796,9 +17799,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         (b.as_slice(), RuntimeFn::GpuShaderSpirv)
                     }
                 };
-                let entry_id = DataId(self.rodata.len() as u32);
+                let entry_id = DataId(self.ro_base + self.rodata.len() as u32);
                 self.rodata.push(entry_name.as_bytes().to_vec());
-                let shader_id = DataId(self.rodata.len() as u32);
+                let shader_id = DataId(self.ro_base + self.rodata.len() as u32);
                 self.rodata.push(shader_bytes.to_vec());
 
                 let (stage_num, wg_x, wg_y, wg_z): (u64, u64, u64, u64) = match sig.gpu_stage {
@@ -21497,7 +21500,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 _ => blob.extend_from_slice(&v.to_le_bytes()),
             }
         }
-        let lut_did = DataId(self.rodata.len() as u32);
+        let lut_did = DataId(self.ro_base + self.rodata.len() as u32);
         self.rodata.push(blob);
 
         // Emit single unsigned range check + O(1) `.rodata` indexed load.
@@ -24689,6 +24692,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 ast: self.ast,
                 typed: self.typed.reborrow(),
                 rodata: self.rodata,
+                ro_base: self.ro_base,
                 ir: &mut sub_ir,
                 cur_bb: entry_bb,
                 terminated: false,

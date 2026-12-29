@@ -147,6 +147,7 @@ fn run_inline_chunk(
         let ro_before = w_rodata.len();
         scratch.lower.enable_avx2 = opts.use_avx2();
         scratch.lower.target_arch = Some(opts.target);
+        scratch.lower.ro_base = 0;
         scratch.ir.record_meta = sig.contracts.needs_meta() || has_loop_req;
         lower_fn_with_outlining(
             fsrc,
@@ -209,13 +210,15 @@ fn finalize_inline_irs(
         let ro_base = rodata.len() as u32;
         if ro_base != 0 && !w_rodata.is_empty() {
             for (fi, mut ir, nf) in w_out {
-                for inst in &mut ir.insts {
-                    match &mut inst.op {
-                        crate::ir::Op::DataAddr(d)
-                        | crate::ir::Op::ObjcSelRef(d)
-                        | crate::ir::Op::ObjcClassRef(d)
-                        | crate::ir::Op::ExternDataAddr(d) => d.0 += ro_base,
-                        _ => {}
+                if (ir.ir_flags & crate::ir::IR_FLAG_HAS_DATA) != 0 {
+                    for inst in &mut ir.insts {
+                        match &mut inst.op {
+                            crate::ir::Op::DataAddr(d)
+                            | crate::ir::Op::ObjcSelRef(d)
+                            | crate::ir::Op::ObjcClassRef(d)
+                            | crate::ir::Op::ExternDataAddr(d) => d.0 += ro_base,
+                            _ => {}
+                        }
                     }
                 }
                 for (did, _) in &mut ir.trap_locs {
@@ -2096,11 +2099,11 @@ fn run_codegen_worker(
                 };
                 scratch.lower.enable_avx2 = opts.use_avx2();
                 scratch.lower.target_arch = Some(opts.target);
+                scratch.lower.ro_base = inline_ro_len;
                 scratch.ir.record_meta = opts.inspect
                     || sig.contracts.needs_meta()
                     || !scratch.ast.loop_requirements.is_empty();
                 let t2 = if sample { Some(Instant::now()) } else { None };
-                let ro_before = chunk.rodata.len();
                 lower_fn_with_outlining(
                     fsrc,
                     index_ref,
@@ -2118,34 +2121,6 @@ fn run_codegen_worker(
                     true,
                     &mut scratch.ir,
                 );
-                if inline_ro_len != 0 && chunk.rodata.len() > ro_before {
-                    for inst in &mut scratch.ir.insts {
-                        match &mut inst.op {
-                            crate::ir::Op::DataAddr(d)
-                            | crate::ir::Op::ObjcSelRef(d)
-                            | crate::ir::Op::ObjcClassRef(d)
-                            | crate::ir::Op::ExternDataAddr(d) => d.0 += inline_ro_len,
-                            _ => {}
-                        }
-                    }
-                    for (did, _) in &mut scratch.ir.trap_locs {
-                        did.0 += inline_ro_len;
-                    }
-                    for t in &mut w_thunks {
-                        for inst in &mut t.insts {
-                            match &mut inst.op {
-                                crate::ir::Op::DataAddr(d)
-                                | crate::ir::Op::ObjcSelRef(d)
-                                | crate::ir::Op::ObjcClassRef(d)
-                                | crate::ir::Op::ExternDataAddr(d) => d.0 += inline_ro_len,
-                                _ => {}
-                            }
-                        }
-                        for (did, _) in &mut t.trap_locs {
-                            did.0 += inline_ro_len;
-                        }
-                    }
-                }
                 if let Some(t) = t2 {
                     sub[2] += t.elapsed() * sample_mult;
                 }

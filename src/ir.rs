@@ -271,6 +271,7 @@ pub enum AtomicRmwKind {
 /// Bit 31 of `Op::TrapBounds::loc_id`: `0` = trap if `idx >= len` (`Ult`), `1` = trap if `idx > len` (`Ule`).
 pub const TRAP_BOUNDS_ULE: u32 = 1 << 31;
 
+pub const IR_FLAG_HAS_DATA: u8 = 1 << 0;
 pub const IR_FLAG_HAS_SLOTS: u8 = 1 << 1;
 pub const IR_FLAG_HAS_CALL_INDIRECT: u8 = 1 << 2;
 pub const IR_FLAG_HAS_CALLS: u8 = 1 << 3;
@@ -1073,6 +1074,9 @@ impl IrFunc {
             self.val_def[dst.0 as usize] = inst_idx;
         }
         match op {
+            Op::DataAddr(_) | Op::ObjcSelRef(_) | Op::ObjcClassRef(_) | Op::ExternDataAddr(_) => {
+                self.ir_flags |= IR_FLAG_HAS_DATA;
+            }
             Op::SlotAddr(_) => self.ir_flags |= IR_FLAG_HAS_SLOTS,
             Op::FnAddr(_) => self.ir_flags |= IR_FLAG_HAS_FN_ADDR,
             Op::CallIndirect { .. } => self.ir_flags |= IR_FLAG_HAS_CALL_INDIRECT | IR_FLAG_HAS_CALLS,
