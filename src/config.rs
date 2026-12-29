@@ -342,8 +342,6 @@ pub struct CompileOptions {
     /// When `true` (or when `target_os == TargetOs::Uefi`), forbids `neort` runtime imports,
     /// lowers bounds traps to bare `ud2`/`brk`, and skips OS stack probes.
     pub freestanding: bool,
-    /// When `true`, avoids emitting SSE/XMM instructions in compiler-generated code (e.g. `Memcpy`).
-    pub no_simd: bool,
     /// When `true` on AArch64, emit ARMv8.1 LSE atomics (`ldadd`/`cas`); when `false` (`aarch64-v8`),
     /// emit baseline ARMv8.0 LL/SC (`ldxr`/`stxr`) loops.
     pub arm64_lse: bool,
@@ -362,7 +360,7 @@ impl CompileOptions {
 
     #[inline]
     pub const fn use_avx2(self) -> bool {
-        !self.no_simd && matches!(self.target, TargetArch::X86_64) && self.target_simd_bytes >= 32
+        matches!(self.target, TargetArch::X86_64) && self.target_simd_bytes >= 32
     }
 }
 
@@ -387,7 +385,6 @@ impl Default for CompileOptions {
             preload_jit_libs: true,
             target_simd_bytes: target.default_simd_bytes(),
             freestanding: false,
-            no_simd: false,
             arm64_lse: true,
         }
     }

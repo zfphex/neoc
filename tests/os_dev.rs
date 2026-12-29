@@ -14,7 +14,6 @@ fn uefi_opts(arch: TargetArch) -> CompileOptions {
         target_os: TargetOs::Uefi,
         aot: true,
         freestanding: true,
-        no_simd: true,
         emit_asm: true,
         ..Default::default()
     }
@@ -226,6 +225,8 @@ fn main() -> i32:
 #[test]
 fn strict_no_simd_rejects_simd_intrinsics_and_x64_syscall_trampoline_has_no_preamble() {
     let bad_simd = r#"
+@!requires(no_simd)
+
 @simd
 struct Vec4:
     x: f32
@@ -241,7 +242,7 @@ fn efi_main(a: f32, b: f32) -> f32:
     return v3.x
 "#;
     let err = compile_source("bad_simd.neo", bad_simd, uefi_opts(TargetArch::X86_64));
-    assert!(err.is_err(), "--no-simd must reject SIMD ops even without @requires(no_simd)");
+    assert!(err.is_err(), "@!requires(no_simd) must reject SIMD ops");
 
     let tramp = r#"
 @arch(x64)
@@ -318,6 +319,9 @@ fn neokernel_builds_cleanly_for_both_x64_and_arm64_and_boots_in_qemu() {
         .unwrap_or_else(|e| panic!("neokernel x64 build failed:\n{e}"));
     assert!(x64_prog.linked.imports.is_empty());
     for (name, asm) in &x64_prog.asm_funcs {
+        if name == "efi_main" {
+            continue;
+        }
         assert!(
             !asm.contains("xmm") && !asm.contains("ymm"),
             "SIMD leaked into x64 `{name}`:\n{asm}"

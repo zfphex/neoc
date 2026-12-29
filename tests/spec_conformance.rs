@@ -9812,7 +9812,6 @@ fn kmain() -> u64:
             uefi_opts.target = arch;
             uefi_opts.target_os = TargetOs::Uefi;
             uefi_opts.freestanding = true;
-            uefi_opts.no_simd = true;
             uefi_opts.aot = true;
             let prog = compile_file(&os_path, uefi_opts)
                 .unwrap_or_else(|e| panic!("examples/os.neo UEFI build failed on {arch:?}: {e}"));

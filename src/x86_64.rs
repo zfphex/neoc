@@ -3486,8 +3486,7 @@ fn emit_x64_inst(
             } else {
                 let mut off = 0i32;
                 let sz = size as i32;
-                if !target.no_simd
-                    && !func.no_simd
+                if !func.no_simd
                     && !matches!(func.call_conv, CallConv::Interrupt | CallConv::InterruptErrorCode)
                 {
                     while off + 16 <= sz {

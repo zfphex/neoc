@@ -500,7 +500,6 @@ pub struct LowerScratch {
     objc_thunk_entries: Vec<(DataId, u32, DataId)>,
     pub enable_avx2: bool,
     pub freestanding: bool,
-    pub no_simd: bool,
     pub target_arch: Option<crate::config::TargetArch>,
     pub ro_base: u32,
     pub preinterned_file_cstrs: bool,
@@ -635,7 +634,8 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
     } else if sig.is_c_abi {
         out.call_conv = CallConv::ExternC;
     }
-    out.no_simd = scratch.no_simd || (sig.forbids & crate::config::CAP_NO_SIMD) != 0;
+    let fn_no_simd = (sig.forbids & crate::config::CAP_NO_SIMD) != 0;
+    out.no_simd = fn_no_simd;
     fill_fn_ir_ret_types(index, sig.ret_ty, &mut out.ret_types);
     let is_void_main = sig.owner_type.is_none()
         && sig.ret_ty == TypeId::VOID
@@ -825,9 +825,9 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         file_cstr_did: None,
         fields_of_targets: Vec::new(),
         in_validated_simd_tail: false,
-        enable_avx2: scratch.enable_avx2,
+        enable_avx2: scratch.enable_avx2 && !fn_no_simd,
         freestanding: scratch.freestanding,
-        no_simd: scratch.no_simd,
+        no_simd: fn_no_simd,
         target_arch: scratch.target_arch.unwrap_or_else(crate::config::TargetArch::host),
         avx2_body: false,
         trampoline_stubs: &mut scratch.trampoline_stubs,

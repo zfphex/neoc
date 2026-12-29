@@ -340,8 +340,6 @@ fn main() {
             };
         } else if a == "--freestanding" {
             opts.freestanding = true;
-        } else if a == "--no-simd" {
-            opts.no_simd = true;
         } else if a == "--verify-abi" {
             verify_abi = true;
         } else if let Some(inc) = a.strip_prefix("--abi-include=") {

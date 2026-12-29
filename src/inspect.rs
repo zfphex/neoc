@@ -1334,7 +1334,7 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
         code_bytes,
         diags,
     );
-    check_kernel_ir_contracts(sig, index.interner.resolve(sig.name), &sc.ir, false, diags);
+    check_kernel_ir_contracts(sig, index.interner.resolve(sig.name), &sc.ir, diags);
 }
 
 pub(crate) fn profile_label(opts: CompileOptions) -> &'static str {
@@ -1958,12 +1958,11 @@ pub fn check_kernel_ir_contracts(
     sig: &FnSig,
     fn_name: &str,
     func: &IrFunc,
-    force_no_simd: bool,
     diags: &mut DiagBag,
 ) {
     let check_traps = sig.contracts.assert_no_traps;
     let check_no_float = (sig.forbids & crate::config::CAP_NO_FLOAT) != 0;
-    let check_no_simd = force_no_simd || (sig.forbids & crate::config::CAP_NO_SIMD) != 0;
+    let check_no_simd = (sig.forbids & crate::config::CAP_NO_SIMD) != 0;
     if !check_traps && !check_no_float && !check_no_simd {
         return;
     }

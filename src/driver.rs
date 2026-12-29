@@ -148,7 +148,6 @@ fn run_inline_chunk(
         let ro_before = w_rodata.len();
         scratch.lower.enable_avx2 = opts.use_avx2();
         scratch.lower.freestanding = opts.is_freestanding();
-        scratch.lower.no_simd = opts.no_simd;
         scratch.lower.target_arch = Some(opts.target);
         scratch.lower.ro_base = 0;
         scratch.lower.preinterned_file_cstrs = true;
@@ -2326,7 +2325,6 @@ fn run_codegen_worker(
                 };
                 scratch.lower.enable_avx2 = opts.use_avx2();
                 scratch.lower.freestanding = opts.is_freestanding();
-                scratch.lower.no_simd = opts.no_simd;
                 scratch.lower.target_arch = Some(opts.target);
                 scratch.lower.ro_base = inline_ro_len;
                 scratch.lower.preinterned_file_cstrs = true;
@@ -2412,8 +2410,7 @@ fn run_codegen_worker(
                                 &mut w_diags,
                             );
                         }
-                        if opts.no_simd
-                            || sig.contracts.assert_no_traps
+                        if sig.contracts.assert_no_traps
                             || (sig.forbids
                                 & (crate::config::CAP_NO_FLOAT | crate::config::CAP_NO_SIMD))
                                 != 0
@@ -2422,7 +2419,6 @@ fn run_codegen_worker(
                                 sig,
                                 index_ref.interner.resolve(sig.name),
                                 &scratch.ir,
-                                opts.no_simd,
                                 &mut w_diags,
                             );
                         }

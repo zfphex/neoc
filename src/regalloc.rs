@@ -45,7 +45,6 @@ pub struct TargetDesc {
     pub target_os: crate::config::TargetOs,
     pub frame_pointers: bool,
     pub freestanding: bool,
-    pub no_simd: bool,
     pub arm64_lse: bool,
     pub gp_caller: &'static [u8],
     pub gp_callee: &'static [u8],
@@ -89,7 +88,6 @@ impl TargetDesc {
     pub fn for_opts(opts: crate::config::CompileOptions) -> Self {
         let mut d = Self::for_arch_os_fp(opts.target, opts.target_os, opts.frame_pointers);
         d.freestanding = opts.is_freestanding();
-        d.no_simd = opts.no_simd;
         d.arm64_lse = opts.arm64_lse;
         d
     }
@@ -113,7 +111,6 @@ impl TargetDesc {
                     target_os,
                     frame_pointers,
                     freestanding,
-                    no_simd: false,
                     arm64_lse: true,
                     gp_caller: GP_CALLER,
                     gp_callee: GP_CALLEE,
@@ -174,7 +171,6 @@ impl TargetDesc {
                     target_os,
                     frame_pointers,
                     freestanding,
-                    no_simd: false,
                     arm64_lse: true,
                     gp_caller,
                     gp_callee,
@@ -417,7 +413,6 @@ pub fn allocate_regs_with_loops(
     {
         let mut t = TargetDesc::for_arch_os_fp(target.arch, target.target_os, true);
         t.freestanding = target.freestanding;
-        t.no_simd = target.no_simd;
         t.arm64_lse = target.arm64_lse;
         fp_target_storage.insert(t)
     } else {

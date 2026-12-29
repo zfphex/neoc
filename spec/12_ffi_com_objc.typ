@@ -568,7 +568,7 @@ objc DawnClipView : NSView:
     is a compile-time error.
 ]
 
-=== Freestanding and UEFI Compilation (`--os=uefi`, `--freestanding`, `--no-simd`) #status("v2")
+=== Freestanding and UEFI Compilation (`--os=uefi`, `--freestanding`) #status("v2")
 
 #rule("ffi.freestanding")[
   Building with `--os=uefi` (which implies `--freestanding` and `--format=uefi`) or
@@ -582,7 +582,9 @@ objc DawnClipView : NSView:
     `IMAGE_SUBSYSTEM_EFI_APPLICATION`) for x86-64 (`0x8664`, Win64 ABI) or AArch64
     (`0xAA64`, AAPCS64) with zero imports, direct `AddressOfEntryPoint` to `@entry`, and
     a minimal `.reloc` section.
-  - `--no-simd` disables AVX2 lowering and forces general-purpose register `Memcpy` loops.
+  - `@requires(no_simd)` (or file-level `@!requires(no_simd)`) disables AVX2 and
+    auto-vectorization, forces general-purpose register `Memcpy` loops, and rejects any
+    surviving SIMD IR operations.
 ]
 
 == Volatile Memory, `@shared` Structs, and Checked Pointer Overlays #status("v2")

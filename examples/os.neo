@@ -1,5 +1,5 @@
 # Freestanding 64-bit UEFI OS Kernel Example
-# Build: neoc build examples/os.neo --os=uefi --target=x86_64 --no-simd -o esp/EFI/BOOT/BOOTX64.EFI
+# Build: neoc build examples/os.neo --os=uefi --target=x86_64 -o esp/EFI/BOOT/BOOTX64.EFI
 # Boot:  qemu-system-x86_64 -machine pc -drive if=pflash,format=raw,readonly=on,file=edk2-x86_64-code.fd -drive format=raw,file=fat:rw:esp -serial stdio -display none
 
 # --- Hardware layout structs (`@repr(packed)` & `@align(4096)`) ---
