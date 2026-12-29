@@ -46,6 +46,7 @@ pub struct TargetDesc {
     pub frame_pointers: bool,
     pub freestanding: bool,
     pub no_simd: bool,
+    pub arm64_lse: bool,
     pub gp_caller: &'static [u8],
     pub gp_callee: &'static [u8],
     pub gp_caller_mask: u64,
@@ -89,6 +90,7 @@ impl TargetDesc {
         let mut d = Self::for_arch_os_fp(opts.target, opts.target_os, opts.frame_pointers);
         d.freestanding = opts.is_freestanding();
         d.no_simd = opts.no_simd;
+        d.arm64_lse = opts.arm64_lse;
         d
     }
 
@@ -112,6 +114,7 @@ impl TargetDesc {
                     frame_pointers,
                     freestanding,
                     no_simd: false,
+                    arm64_lse: true,
                     gp_caller: GP_CALLER,
                     gp_callee: GP_CALLEE,
                     gp_caller_mask: regs_mask(GP_CALLER),
@@ -172,6 +175,7 @@ impl TargetDesc {
                     frame_pointers,
                     freestanding,
                     no_simd: false,
+                    arm64_lse: true,
                     gp_caller,
                     gp_callee,
                     gp_caller_mask: regs_mask(gp_caller),
@@ -414,6 +418,7 @@ pub fn allocate_regs_with_loops(
         let mut t = TargetDesc::for_arch_os_fp(target.arch, target.target_os, true);
         t.freestanding = target.freestanding;
         t.no_simd = target.no_simd;
+        t.arm64_lse = target.arm64_lse;
         fp_target_storage.insert(t)
     } else {
         target
@@ -2184,12 +2189,15 @@ pub fn plan_frame_into(
     let spill_base = off;
     off += (alloc.num_spills as u32) * spill_stride;
 
+    let is_naked = func.call_conv == CallConv::Naked;
     let is_interrupt = matches!(
         func.call_conv,
         CallConv::Interrupt | CallConv::InterruptErrorCode
     );
     out.saved_gp.clear();
-    if is_interrupt {
+    if is_naked {
+        // `@naked` functions emit zero prologue/epilogue and save no registers.
+    } else if is_interrupt {
         match target.arch {
             TargetArch::X86_64 => {
                 // Save all 15 GPRs (excluding RSP = 4) for hardware ISR safety.
@@ -2208,7 +2216,7 @@ pub fn plan_frame_into(
         out.saved_gp.extend_from_slice(&alloc.used_callee_gp);
     }
     out.saved_fp.clear();
-    if !is_interrupt {
+    if !is_interrupt && !is_naked {
         out.saved_fp.extend_from_slice(&alloc.used_callee_fp);
     }
     out.remats.clear();
@@ -2254,16 +2262,16 @@ pub fn plan_frame_into(
     let stack_align = max_slot_align.max(16);
     let stack_size = (off + 15) & !15;
 
-    let force_fp = target.frame_pointers || stack_align > 16;
+    let force_fp = !is_naked && (target.frame_pointers || stack_align > 16);
     let is_pure_leaf = !is_interrupt
         && !alloc.has_calls
         && out.saved_gp.is_empty()
         && out.saved_fp.is_empty()
         && stack_size == 0;
 
-    let omit_frame = !is_interrupt && !force_fp && cfg.leaf_pruning && is_pure_leaf;
+    let omit_frame = is_naked || (!is_interrupt && !force_fp && cfg.leaf_pruning && is_pure_leaf);
 
-    let shrink_wrap = if !is_interrupt && !force_fp && cfg.shrink_wrap && !omit_frame {
+    let shrink_wrap = if !is_naked && !is_interrupt && !force_fp && cfg.shrink_wrap && !omit_frame {
         detect_shrink_wrap(func, target, alloc)
     } else {
         None

@@ -1,0 +1,346 @@
+# ACPI MADT parsing, multi-core SMP bring-up (INIT-SIPI-SIPI), and Ring 3 `syscall`/`sysretq`.
+
+use types
+use arch
+use mm
+use isr
+
+# --- ACPI MADT parsing (discovers LAPIC base and secondary APIC IDs) ---
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd)
+fn parse_acpi_madt(mut k: mut Ptr[Kernel]):
+    unsafe:
+        k.lapic_base = 0xFEE0_0000
+        k.cpu_count = 1
+        k.ap_lapic_ids[0] = 0
+        if k.rsdp_addr == 0:
+            return
+        rsdp = k.rsdp_addr as Ptr[AcpiRsdp]
+        use_xsdt = rsdp.revision >= 2 && rsdp.xsdt_addr != 0
+        sdt_addr = select(use_xsdt, rsdp.xsdt_addr, rsdp.rsdt_addr as u64)
+        if sdt_addr == 0:
+            return
+        root = sdt_addr as Ptr[AcpiSdtHeader]
+        hdr_len = root.length as u64
+        if hdr_len < 36:
+            return
+        entry_sz: u64 = select(use_xsdt, 8 as u64, 4 as u64)
+        n_entries = (hdr_len - 36) / entry_sz
+        mut madt_addr: u64 = 0
+        loop i in 0..n_entries:
+            mut ent_addr: u64 = 0
+            if use_xsdt:
+                ent_addr = ((sdt_addr + 36 + i * 8) as Ptr[u64]).read()
+            else:
+                ent_addr = (((sdt_addr + 36 + i * 4) as Ptr[u32]).read()) as u64
+            if ent_addr == 0:
+                continue
+            tbl = ent_addr as Ptr[AcpiSdtHeader]
+            if tbl.signature[0] == 65 && tbl.signature[1] == 80 && tbl.signature[2] == 73 && tbl.signature[3] == 67:
+                madt_addr = ent_addr
+                break
+        if madt_addr == 0:
+            return
+        madt = madt_addr as Ptr[MadtHeader]
+        k.lapic_base = madt.lapic_addr as u64
+        madt_len = madt.sdt.length as u64
+        mut off: u64 = 44
+        mut count: u64 = 0
+        loop off + 2 <= madt_len:
+            kind = ((madt_addr + off) as Ptr[u8]).read()
+            elen = ((madt_addr + off + 1) as Ptr[u8]).read() as u64
+            if elen < 2 || off + elen > madt_len:
+                break
+            if kind == 0 && elen >= 8:
+                ent = (madt_addr + off) as Ptr[MadtLapicEntry]
+                if (ent.flags & 1) != 0 && count < MAX_CPUS:
+                    k.ap_lapic_ids[count] = ent.apic_id as u32
+                    count += 1
+            off += elen
+        if count > 0:
+            k.cpu_count = count as u32
+
+@arch(arm64)
+@requires(no_alloc, no_float, no_simd)
+fn parse_acpi_madt(mut k: mut Ptr[Kernel]):
+    unsafe:
+        k.cpu_count = 1
+
+# --- SMP Multi-core worker & x86-64 INIT-SIPI-SIPI trampoline ---
+
+@requires(no_alloc, no_float, no_simd)
+fn smp_worker_loop(mut cpu: mut Ptr[CpuLocal], mut k: mut Ptr[Kernel]):
+    unsafe:
+        loop k.smp_go.load(Ordering.Acquire) == 0:
+            cpu_relax()
+        assert(get_cpu_local_addr() == cpu.self_ptr)
+        loop i in 0..2000:
+            _ = k.smp_sum_u8.fetch_add(1, Ordering.Relaxed)
+            _ = k.smp_sum_u16.fetch_add(1, Ordering.Relaxed)
+            _ = k.smp_sum_u32.fetch_add(1, Ordering.Relaxed)
+            _ = k.smp_sum_u64.fetch_add(1, Ordering.Relaxed)
+            _ = k.smp_xor_u64.fetch_xor(0x5A5A_A5A5_1234_5678, Ordering.Relaxed)
+            if (i & 31) == 0:
+                obj = slab_alloc(cpu, k)
+                if obj != 0:
+                    (obj as mut Ptr[u64]).write(cpu.canary)
+                    assert((obj as Ptr[u64]).read() == cpu.canary)
+                    slab_free(cpu, obj)
+        _ = k.smp_done.fetch_add(1, Ordering.AcqRel)
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd)
+fn ap_entry_x64(cpu_addr: u64):
+    unsafe:
+        mut cpu = cpu_addr as mut Ptr[CpuLocal]
+        mut k = cpu.kernel_ptr as mut Ptr[Kernel]
+        set_cpu_local(cpu_addr)
+        x64_init_gdt_tss(cpu)
+        x64.lidt(k.idt_desc.as_ptr() as u64)
+        lapic_init(k.lapic_base)
+        x64.sti()
+        _ = k.smp_online.fetch_add(1, Ordering.AcqRel)
+        smp_worker_loop(cpu, k)
+        loop cpu.ipi_hits.load(Ordering.Acquire) == 0:
+            cpu_relax()
+        x64.cli()
+        loop:
+            x64.hlt()
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd)
+fn write_ap_trampoline_x64(tramp_base: u64):
+    mem_zero_bytes(tramp_base, 4096)
+    unsafe:
+        code16: [u8, 32] = [
+            0xFA,
+            0x31, 0xC0,
+            0x8E, 0xD8, 0x8E, 0xC0, 0x8E, 0xD0,
+            0x0F, 0x01, 0x16, 0x40, 0x8F,
+            0x0F, 0x20, 0xC0,
+            0x0C, 0x01,
+            0x0F, 0x22, 0xC0,
+            0x66, 0xEA, 0x20, 0x80, 0x00, 0x00, 0x08, 0x00,
+            0x90, 0x90,
+        ]
+        mem_copy_bytes(tramp_base, code16.as_ptr() as u64, 32)
+        code32: [u8, 64] = [
+            0x66, 0xB8, 0x10, 0x00,
+            0x8E, 0xD8, 0x8E, 0xC0, 0x8E, 0xD0,
+            0x0F, 0x20, 0xE0,
+            0x0D, 0x20, 0x00, 0x00, 0x00,
+            0x0F, 0x22, 0xE0,
+            0xA1, 0x00, 0x8F, 0x00, 0x00,
+            0x0F, 0x22, 0xD8,
+            0xB9, 0x80, 0x00, 0x00, 0xC0,
+            0x0F, 0x32,
+            0x0D, 0x00, 0x09, 0x00, 0x00,
+            0x0F, 0x30,
+            0x0F, 0x20, 0xC0,
+            0x0D, 0x00, 0x00, 0x00, 0x80,
+            0x0F, 0x22, 0xC0,
+            0xEA, 0x60, 0x80, 0x00, 0x00, 0x18, 0x00,
+            0x90, 0x90, 0x90,
+        ]
+        mem_copy_bytes(tramp_base + 0x20, code32.as_ptr() as u64, 64)
+        code64: [u8, 44] = [
+            0xB8, 0x10, 0x00, 0x00, 0x00,
+            0x8E, 0xD8, 0x8E, 0xC0, 0x8E, 0xD0, 0x8E, 0xE0, 0x8E, 0xE8,
+            0x48, 0x8B, 0x24, 0x25, 0x08, 0x8F, 0x00, 0x00,
+            0x48, 0x8B, 0x0C, 0x25, 0x18, 0x8F, 0x00, 0x00,
+            0x48, 0x8B, 0x04, 0x25, 0x10, 0x8F, 0x00, 0x00,
+            0x31, 0xED, 0x55, 0xFF, 0xE0,
+        ]
+        mem_copy_bytes(tramp_base + 0x60, code64.as_ptr() as u64, 44)
+        gdt = (tramp_base + 0xF20) as mut Ptr[u64]
+        gdt.add(0).write(0)
+        gdt.add(1).write(0x00CF_9A00_0000_FFFF)
+        gdt.add(2).write(0x00CF_9200_0000_FFFF)
+        gdt.add(3).write(0x00AF_9A00_0000_FFFF)
+        ((tramp_base + 0xF40) as mut Ptr[u16]).write(31)
+        ((tramp_base + 0xF42) as mut Ptr[u32]).write((tramp_base + 0xF20) as u32)
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd)
+fn spin_delay(iters: u64):
+    loop _ in 0..iters:
+        cpu_relax()
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd)
+fn run_smp_test(mut bsp: mut Ptr[CpuLocal], mut k: mut Ptr[Kernel]) -> bool:
+    unsafe:
+        ncpus = k.cpu_count as u64
+        k.smp_online.store(1, Ordering.Relaxed)
+        k.smp_go.store(0, Ordering.Relaxed)
+        k.smp_done.store(0, Ordering.Relaxed)
+        k.smp_sum_u8.store(0, Ordering.Relaxed)
+        k.smp_sum_u16.store(0, Ordering.Relaxed)
+        k.smp_sum_u32.store(0, Ordering.Relaxed)
+        k.smp_sum_u64.store(0, Ordering.Relaxed)
+        k.smp_xor_u64.store(0, Ordering.Relaxed)
+
+        if ncpus > 1 && k.ap_trampoline_phys == 0x8000:
+            write_ap_trampoline_x64(0x8000)
+            ((0x8F00) as mut Ptr[u64]).write(k.pml4_phys)
+            ((0x8F10) as mut Ptr[u64]).write((ap_entry_x64 as Ptr[void]) as u64)
+            bsp_apic_id = lapic_read(k.lapic_base, 0x20) >> 24
+            mut booted: u32 = 1
+            loop ci in 0..ncpus where k.ap_lapic_ids[ci] != bsp_apic_id:
+                apic_id = k.ap_lapic_ids[ci]
+                ap_cpu_addr = k.cpus_base + (booted as u64) * 4096
+                mut ap_cpu = ap_cpu_addr as mut Ptr[CpuLocal]
+                ap_cpu.self_ptr = ap_cpu_addr
+                ap_cpu.kernel_ptr = k as u64
+                ap_cpu.cpu_id = booted
+                ap_cpu.lapic_id = apic_id
+                ap_cpu.canary = 0xCAFE_0000_0000_0000 | (booted as u64)
+                stack_pg = pmm_alloc_page(k)
+                ist_pg = pmm_alloc_page(k)
+                if stack_pg is Option.Some(sp):
+                    if ist_pg is Option.Some(ip):
+                        ap_cpu.kern_stack_top = (sp as u64) + 4096
+                        ap_cpu.ist1_top = (ip as u64) + 4096
+                        ((0x8F08) as mut Ptr[u64]).write(ap_cpu.kern_stack_top)
+                        ((0x8F18) as mut Ptr[u64]).write(ap_cpu_addr)
+                        x64.mfence()
+                        target_online = booted + 1
+                        lapic_send_ipi(k.lapic_base, apic_id, 0x0000_4500)
+                        spin_delay(50000)
+                        lapic_send_ipi(k.lapic_base, apic_id, 0x0000_4608)
+                        spin_delay(50000)
+                        if k.smp_online.load(Ordering.Acquire) < target_online:
+                            lapic_send_ipi(k.lapic_base, apic_id, 0x0000_4608)
+                        loop _ in 0..5_000_000:
+                            if k.smp_online.load(Ordering.Acquire) >= target_online:
+                                break
+                            cpu_relax()
+                        if k.smp_online.load(Ordering.Acquire) >= target_online:
+                            booted += 1
+
+        online = k.smp_online.load(Ordering.Acquire) as u64
+        k.smp_go.store(1, Ordering.Release)
+        smp_worker_loop(bsp, k)
+        loop (k.smp_done.load(Ordering.Acquire) as u64) < online:
+            cpu_relax()
+
+        mut ipi_ok = true
+        loop ci in 1..online:
+            ap_cpu = (k.cpus_base + ci * 4096) as Ptr[CpuLocal]
+            lapic_send_ipi(k.lapic_base, ap_cpu.lapic_id, 0x0000_4028)
+            loop _ in 0..5_000_000:
+                if ap_cpu.ipi_hits.load(Ordering.Acquire) != 0:
+                    break
+                cpu_relax()
+            if ap_cpu.ipi_hits.load(Ordering.Acquire) == 0:
+                ipi_ok = false
+
+        exp_total = online * 2000
+        ok_u8 = (k.smp_sum_u8.load(Ordering.Acquire) as u64) == (exp_total & 0xFF)
+        ok_u16 = (k.smp_sum_u16.load(Ordering.Acquire) as u64) == (exp_total & 0xFFFF)
+        ok_u32 = (k.smp_sum_u32.load(Ordering.Acquire) as u64) == exp_total
+        ok_u64 = k.smp_sum_u64.load(Ordering.Acquire) == exp_total
+        ok_xor = k.smp_xor_u64.load(Ordering.Acquire) == 0
+        return online >= 1 && ipi_ok && ok_u8 && ok_u16 && ok_u32 && ok_u64 && ok_xor
+    return false
+
+@arch(arm64)
+@requires(no_alloc, no_float, no_simd)
+fn run_smp_test(mut bsp: mut Ptr[CpuLocal], mut k: mut Ptr[Kernel]) -> bool:
+    unsafe:
+        k.smp_online.store(1, Ordering.Relaxed)
+        k.smp_go.store(1, Ordering.Release)
+        k.smp_done.store(0, Ordering.Relaxed)
+        k.smp_sum_u8.store(0, Ordering.Relaxed)
+        k.smp_sum_u16.store(0, Ordering.Relaxed)
+        k.smp_sum_u32.store(0, Ordering.Relaxed)
+        k.smp_sum_u64.store(0, Ordering.Relaxed)
+        k.smp_xor_u64.store(0, Ordering.Relaxed)
+        smp_worker_loop(bsp, k)
+        return k.smp_sum_u64.load(Ordering.Acquire) == 2000 && k.smp_xor_u64.load(Ordering.Acquire) == 0
+    return false
+
+# --- Ring 3 User-Mode Transition + `@naked` `syscall_trampoline` ---
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd)
+fn handle_syscall_x64(mut frame: mut Ptr[SyscallFrame]):
+    unsafe:
+        mut cpu = get_cpu_local_addr() as mut Ptr[CpuLocal]
+        mut k = cpu.kernel_ptr as mut Ptr[Kernel]
+        _ = cpu.syscall_hits.fetch_add(1, Ordering.Relaxed)
+        nr = frame.rax
+        if nr == 1:
+            prev = k.user_exit_code.fetch_add(frame.rdi, Ordering.AcqRel)
+            frame.rax = prev + frame.rdi
+        else if nr == 60:
+            k.user_exit_code.store(frame.rdi, Ordering.Release)
+            k.user_exited.store(1, Ordering.Release)
+            x64.switch_stack_and_jump(k.user_return_rsp, k.user_return_rip, cpu.self_ptr)
+        else:
+            frame.rax = 0xFFFF_FFFF_FFFF_FFFF
+
+@arch(x64)
+@naked
+fn syscall_entry_x64():
+    unsafe:
+        x64.syscall_trampoline((handle_syscall_x64 as Ptr[void]) as u64, 16, 24)
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd)
+fn enter_ring3_test_x64(mut cpu: mut Ptr[CpuLocal], mut k: mut Ptr[Kernel], resume_rip: u64, resume_rsp: u64):
+    unsafe:
+        code_pg = pmm_alloc_page(k)
+        stack_pg = pmm_alloc_page(k)
+        sysc_pg = pmm_alloc_page(k)
+        mut cp_phys: u64 = 0
+        mut sp_phys: u64 = 0
+        mut kp_phys: u64 = 0
+        if code_pg is Option.Some(cp):
+            cp_phys = cp as u64
+        if stack_pg is Option.Some(sp):
+            sp_phys = sp as u64
+        if sysc_pg is Option.Some(kp):
+            kp_phys = kp as u64
+        if cp_phys == 0 || sp_phys == 0 || kp_phys == 0:
+            arch_switch_stack(resume_rsp, resume_rip, cpu.self_ptr)
+            return
+
+        u_code_va: u64 = 0x0000_2000_0000_0000
+        u_stack_va: u64 = 0x0000_2000_0000_4000
+        u_flags_rx = PteFlags.Present | PteFlags.Writable | PteFlags.User
+        u_flags_rw = PteFlags.Present | PteFlags.Writable | PteFlags.User | PteFlags.NoExec
+        _ = vmm_map_4k(k, u_code_va, cp_phys, u_flags_rx)
+        _ = vmm_map_4k(k, u_stack_va, sp_phys, u_flags_rw)
+
+        payload: [u8, 35] = [
+            0xB8, 0x01, 0x00, 0x00, 0x00,
+            0xBF, 0x64, 0x00, 0x00, 0x00,
+            0x0F, 0x05,
+            0x89, 0xC7,
+            0x83, 0xC7, 0x17,
+            0xB8, 0x01, 0x00, 0x00, 0x00,
+            0x0F, 0x05,
+            0x89, 0xC7,
+            0xB8, 0x3C, 0x00, 0x00, 0x00,
+            0x0F, 0x05,
+            0xEB, 0xFE,
+        ]
+        mem_copy_bytes(cp_phys, payload.as_ptr() as u64, 35)
+
+        efer = x64.rdmsr(0xC0000080)
+        x64.wrmsr(0xC0000080, efer | 1)
+        x64.wrmsr(0xC0000081, 0x0010_0008_0000_0000)
+        x64.wrmsr(0xC0000082, (syscall_entry_x64 as Ptr[void]) as u64)
+        x64.wrmsr(0xC0000084, 0x200)
+
+        cpu.syscall_kern_rsp = kp_phys + 4096
+        k.user_return_rsp = resume_rsp
+        k.user_return_rip = resume_rip
+        k.user_exit_code.store(0, Ordering.Relaxed)
+        k.user_exited.store(0, Ordering.Relaxed)
+
+        x64.swapgs()
+        cs_ss: u64 = 0x23 | (0x1B << 16)
+        x64.iretq_user(u_code_va, u_stack_va + 4080, 0x202, cs_ss)

@@ -499,6 +499,8 @@ pub struct LowerScratch {
     objc_subclass_thunks: Vec<(TypeId, u32, u32)>,
     objc_thunk_entries: Vec<(DataId, u32, DataId)>,
     pub enable_avx2: bool,
+    pub freestanding: bool,
+    pub no_simd: bool,
     pub target_arch: Option<crate::config::TargetArch>,
     pub ro_base: u32,
     pub preinterned_file_cstrs: bool,
@@ -620,14 +622,20 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
     scratch.clear();
     let sig = &index.fns[fn_id.0 as usize];
     out.fn_id = fn_id.0;
-    if sig.interrupt_error_code {
+    if sig.is_naked {
+        out.call_conv = CallConv::Naked;
+    } else if sig.interrupt_error_code {
         out.call_conv = CallConv::InterruptErrorCode;
     } else if sig.is_interrupt {
         out.call_conv = CallConv::Interrupt;
+    } else if sig.extern_abi == 1 {
+        out.call_conv = CallConv::ExternWin64;
+    } else if sig.extern_abi == 2 {
+        out.call_conv = CallConv::ExternSysV;
     } else if sig.is_c_abi {
         out.call_conv = CallConv::ExternC;
     }
-    out.no_simd = (sig.forbids & crate::config::CAP_NO_SIMD) != 0;
+    out.no_simd = scratch.no_simd || (sig.forbids & crate::config::CAP_NO_SIMD) != 0;
     fill_fn_ir_ret_types(index, sig.ret_ty, &mut out.ret_types);
     let is_void_main = sig.owner_type.is_none()
         && sig.ret_ty == TypeId::VOID
@@ -817,6 +825,8 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         fields_of_targets: Vec::new(),
         in_validated_simd_tail: false,
         enable_avx2: scratch.enable_avx2,
+        freestanding: scratch.freestanding,
+        no_simd: scratch.no_simd,
         target_arch: scratch.target_arch.unwrap_or_else(crate::config::TargetArch::host),
         avx2_body: false,
         trampoline_stubs: &mut scratch.trampoline_stubs,
@@ -1064,6 +1074,8 @@ struct Lowerer<'a, I: SymInterner> {
     fields_of_targets: Vec<(u32, ValueId)>,
     in_validated_simd_tail: bool,
     enable_avx2: bool,
+    freestanding: bool,
+    no_simd: bool,
     target_arch: crate::config::TargetArch,
     avx2_body: bool,
     trampoline_stubs: &'a mut Vec<(TypeId, u32, u32)>,
@@ -1203,6 +1215,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         };
         self.ir.blocks[bb.0 as usize].is_cold = true;
         self.ir.begin_block(bb);
+        if self.freestanding {
+            self.ir.push_inst(bb, IrType::Void, Op::Trap);
+            self.ir.set_term(bb, Term::Unreachable);
+            return bb;
+        }
         let loc_str = self.format_span_loc(self.ir.cur_span);
         let loc_len = loc_str.len() as i64;
         let did = self.intern_rodata(loc_str.as_bytes());
@@ -7271,6 +7288,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         filter: Option<ExprId>,
         body: IdRange,
     ) -> bool {
+        if self.no_simd {
+            return false;
+        }
         let Some(plan) = self.typed.simd_plan(sid) else {
             return false;
         };
@@ -11522,6 +11542,28 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         while let ExprKind::Paren(inner) = self.ast.expr(cond_eid).kind {
             cond_eid = inner;
         }
+        if self.freestanding {
+            let cond_val = self.lower_expr(cond_eid);
+            let ok_bb = self.ir.create_block(&[]);
+            let fail_bb = self.ir.create_block(&[]);
+            self.ir.blocks[fail_bb.0 as usize].is_cold = true;
+            self.ir.set_term(
+                self.cur_bb,
+                Term::BrIf {
+                    cond: cond_val,
+                    then_bb: ok_bb,
+                    then_args: ArgRange::EMPTY,
+                    else_bb: fail_bb,
+                    else_args: ArgRange::EMPTY,
+                },
+            );
+            self.ir.begin_block(fail_bb);
+            self.ir.push_inst(fail_bb, IrType::Void, Op::Trap);
+            self.ir.set_term(fail_bb, Term::Unreachable);
+            self.ir.begin_block(ok_bb);
+            self.cur_bb = ok_bb;
+            return;
+        }
         let expr_sp = self.ast.expr(cond_eid).span;
         let expr_src = self
             .full_src
@@ -12513,19 +12555,95 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         thunk_fid
     }
 
+    fn emit_volatile_copy_bytes(&mut self, dst: ValueId, src: ValueId, byte_len: ValueId, align: u32) {
+        let (stride, wty): (i64, IrType) = if align >= 8 {
+            (8, IrType::I64)
+        } else if align >= 4 {
+            (4, IrType::I32)
+        } else if align >= 2 {
+            (2, IrType::I16)
+        } else {
+            (1, IrType::I8)
+        };
+        let zero = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+        let stride_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(stride));
+        let hdr = self.ir.create_block(&[IrType::I64]);
+        let body = self.ir.create_block(&[]);
+        let after = self.ir.create_block(&[IrType::I64]);
+        let init_a = self.ir.push_args(&[zero]);
+        self.ir.set_term(self.cur_bb, Term::Br { target: hdr, args: init_a });
+
+        self.cur_bb = hdr;
+        self.ir.begin_block(hdr);
+        let off = self.ir.block_param(hdr, 0);
+        let next = self.ir.push_inst(hdr, IrType::I64, Op::Add(off, stride_v));
+        let ok = self.ir.push_inst(hdr, IrType::I8, Op::ICmp(ICmpCond::Ule, next, byte_len));
+        let exit_a = self.ir.push_args(&[off]);
+        self.ir.set_term(
+            hdr,
+            Term::BrIf {
+                cond: ok,
+                then_bb: body,
+                then_args: ArgRange::EMPTY,
+                else_bb: after,
+                else_args: exit_a,
+            },
+        );
+
+        self.cur_bb = body;
+        self.ir.begin_block(body);
+        let sp = self.ir.push_inst(body, IrType::Ptr, Op::Add(src, off));
+        let dp = self.ir.push_inst(body, IrType::Ptr, Op::Add(dst, off));
+        let v = self.ir.push_inst(body, wty, Op::VolatileLoad { ptr: sp, offset: 0 });
+        self.ir.push_inst(body, IrType::Void, Op::VolatileStore { ptr: dp, offset: 0, val: v });
+        let back_a = self.ir.push_args(&[next]);
+        self.ir.set_term(body, Term::Br { target: hdr, args: back_a });
+
+        self.cur_bb = after;
+        self.ir.begin_block(after);
+        if stride > 1 {
+            let rem_off = self.ir.block_param(after, 0);
+            let one = self.ir.push_inst(after, IrType::I64, Op::ConstInt(1));
+            let thdr = self.ir.create_block(&[IrType::I64]);
+            let tbody = self.ir.create_block(&[]);
+            let tdone = self.ir.create_block(&[]);
+            let ta = self.ir.push_args(&[rem_off]);
+            self.ir.set_term(after, Term::Br { target: thdr, args: ta });
+
+            self.cur_bb = thdr;
+            self.ir.begin_block(thdr);
+            let toff = self.ir.block_param(thdr, 0);
+            let tok = self.ir.push_inst(thdr, IrType::I8, Op::ICmp(ICmpCond::Ult, toff, byte_len));
+            self.ir.set_term(
+                thdr,
+                Term::BrIf {
+                    cond: tok,
+                    then_bb: tbody,
+                    then_args: ArgRange::EMPTY,
+                    else_bb: tdone,
+                    else_args: ArgRange::EMPTY,
+                },
+            );
+
+            self.cur_bb = tbody;
+            self.ir.begin_block(tbody);
+            let tsp = self.ir.push_inst(tbody, IrType::Ptr, Op::Add(src, toff));
+            let tdp = self.ir.push_inst(tbody, IrType::Ptr, Op::Add(dst, toff));
+            let tv = self.ir.push_inst(tbody, IrType::I8, Op::VolatileLoad { ptr: tsp, offset: 0 });
+            self.ir.push_inst(tbody, IrType::Void, Op::VolatileStore { ptr: tdp, offset: 0, val: tv });
+            let tnext = self.ir.push_inst(tbody, IrType::I64, Op::Add(toff, one));
+            let tback = self.ir.push_args(&[tnext]);
+            self.ir.set_term(tbody, Term::Br { target: thdr, args: tback });
+
+            self.cur_bb = tdone;
+            self.ir.begin_block(tdone);
+        }
+    }
+
     fn emit_volatile_copy_ty(&mut self, dst: ValueId, src: ValueId, elem_ty: TypeId) {
         let em = self.tmeta(elem_ty);
         let sz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(em.size as i64));
-        let al_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(em.align.clamp(1, 8) as i64));
-        let r = self.ir.push_args(&[dst, src, sz_v, al_v]);
-        self.ir.push_inst(
-            self.cur_bb,
-            IrType::Void,
-            Op::CallRuntime {
-                func: RuntimeFn::VolatileCopy,
-                args: r,
-            },
-        );
+        self.emit_volatile_copy_bytes(dst, src, sz_v, em.align.clamp(1, 8));
     }
 
     /// Generates an Apple Objective-C runtime method type encoding string (e.g. `"B@:{NSPoint=dd}"`)
@@ -17652,23 +17770,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 };
                 let em = self.tmeta(elem_ty);
                 let esz = em.size.max(1) as i64;
-                let eal = em.align.clamp(1, 8) as i64;
+                let eal = em.align.clamp(1, 8);
                 let byte_len = if esz == 1 {
                     cnt_v
                 } else {
                     let esz_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
                     self.ir.push_inst(self.cur_bb, IrType::I64, Op::Mul(cnt_v, esz_v))
                 };
-                let al_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(eal));
-                let r = self.ir.push_args(&[dst_ptr, src_ptr, byte_len, al_v]);
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Void,
-                    Op::CallRuntime {
-                        func: RuntimeFn::VolatileCopy,
-                        args: r,
-                    },
-                );
+                self.emit_volatile_copy_bytes(dst_ptr, src_ptr, byte_len, eal);
                 ValueId::NONE
             }
             ResolvedCall::PtrChecked {
@@ -19548,12 +19657,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             ResolvedCall::AtomicMethod { recv, elem_ty, op } => {
                 let ap = self.lower_expr(recv);
-                let is_8 = elem_ty == TypeId::BOOL;
+                let is_8 = matches!(elem_ty, TypeId::BOOL | TypeId::I8 | TypeId::U8);
+                let is_16 = matches!(elem_ty, TypeId::I16 | TypeId::U16);
                 let is_ptr_opt = matches!(self.tmeta(elem_ty).kind, TypeKind::Option(_));
                 let is_64 = matches!(elem_ty, TypeId::I64 | TypeId::U64 | TypeId::F64) || is_ptr_opt;
                 let pick_rt = |r8, r32, r64| if is_8 { r8 } else if is_64 { r64 } else { r32 };
                 let raw_ir_ty = if is_8 {
                     IrType::I8
+                } else if is_16 {
+                    IrType::I16
                 } else if is_ptr_opt {
                     IrType::Ptr
                 } else if is_64 {
@@ -19588,8 +19700,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let val = self.coerce_value(val, elem_ty);
                         let packed = self.atomic_pack_val(val, elem_ty);
                         if let Some(c_ord) = self.const_ordering_expr(call_args[1].expr) {
-                            let width: u8 = if elem_ty == TypeId::BOOL {
+                            let width: u8 = if is_8 {
                                 1
+                            } else if is_16 {
+                                2
                             } else if is_64 {
                                 8
                             } else {
@@ -19707,7 +19821,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         };
                         self.atomic_unpack_val(raw, elem_ty)
                     }
-                    AtomicOp::FetchAdd | AtomicOp::FetchSub | AtomicOp::FetchOr | AtomicOp::FetchAnd => {
+                    AtomicOp::FetchAdd | AtomicOp::FetchSub | AtomicOp::FetchOr | AtomicOp::FetchAnd | AtomicOp::FetchXor => {
                         let delta = self.lower_expr(call_args[0].expr);
                         let delta = self.coerce_value(delta, elem_ty);
                         let packed = self.atomic_pack_val(delta, elem_ty);
@@ -19719,7 +19833,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 AtomicOp::FetchAdd => crate::ir::AtomicRmwKind::Add,
                                 AtomicOp::FetchSub => crate::ir::AtomicRmwKind::Sub,
                                 AtomicOp::FetchOr => crate::ir::AtomicRmwKind::Or,
-                                _ => crate::ir::AtomicRmwKind::And,
+                                AtomicOp::FetchAnd => crate::ir::AtomicRmwKind::And,
+                                _ => crate::ir::AtomicRmwKind::Xor,
                             };
                             self.ir.push_inst(
                                 self.cur_bb,
@@ -20770,13 +20885,19 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                 }
                 let range = self.ir.push_args(&self.vals_buf[vm..]);
+                let call_cc = match target_sig.extern_abi {
+                    1 => CallConv::ExternWin64,
+                    2 => CallConv::ExternSysV,
+                    _ if target_sig.is_c_abi => CallConv::ExternC,
+                    _ => CallConv::Default,
+                };
                 let res = self.ir.push_inst(
                     self.cur_bb,
                     call_ret_ty,
                     Op::Call {
                         target_fn: target_fid.0,
                         args: range,
-                        call_conv: CallConv::Default,
+                        call_conv: call_cc,
                     },
                 );
                 if target_sig.postconds_len > 0 {
@@ -25460,6 +25581,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 fields_of_targets: Vec::new(),
                 in_validated_simd_tail: false,
                 enable_avx2: self.enable_avx2,
+                freestanding: self.freestanding,
+                no_simd: self.no_simd,
                 target_arch: self.target_arch,
                 avx2_body: false,
                 trampoline_stubs: &mut sub_scratch.trampoline_stubs,

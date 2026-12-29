@@ -4235,6 +4235,7 @@ pub struct ChunkFnEntry {
     pub line_len: u32,
     pub stack_bytes: u32,
     pub has_unknown_call: bool,
+    pub fn_align: u16,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4480,7 +4481,8 @@ pub fn link_worker_chunks_full(
                 if !live_fns[e.fn_id] {
                     continue;
                 }
-                while code.len() & 15 != 0 {
+                let align_mask = (e.fn_align as usize).max(16) - 1;
+                while code.len() & align_mask != 0 {
                     match arch {
                         TargetArch::X86_64 => code.push(0x90),
                         TargetArch::AArch64 => {
@@ -4572,7 +4574,14 @@ pub fn link_worker_chunks_full(
         }
     } else {
         for (ci, c) in chunks.iter().enumerate() {
-            while code.len() & 15 != 0 {
+            let max_align = c
+                .fn_entries
+                .iter()
+                .map(|e| (e.fn_align as usize).max(16))
+                .max()
+                .unwrap_or(16);
+            let align_mask = max_align - 1;
+            while code.len() & align_mask != 0 {
                 match arch {
                     TargetArch::X86_64 => code.push(0x90),
                     TargetArch::AArch64 => code.extend_from_slice(&0xD503_201Fu32.to_le_bytes()),
@@ -7033,6 +7042,199 @@ pub fn emit_uefi_pe(prog: &LinkedProgram) -> Vec<u8> {
     let rp = reloc_raw_ptr as usize;
     out[rp..rp + 4].copy_from_slice(&0u32.to_le_bytes());
     out[rp + 4..rp + 8].copy_from_slice(&8u32.to_le_bytes());
+    out
+}
+
+/// Formats a flat `0xOFFSET SIZE NAME` symbol map for kernel debugging.
+pub fn emit_symbol_map(prog: &LinkedProgram) -> String {
+    let mut syms: Vec<(usize, &str)> = prog
+        .fn_symbols
+        .iter()
+        .map(|(n, o)| (*o, n.as_str()))
+        .collect();
+    syms.sort_by_key(|&(o, _)| o);
+    let mut out = String::with_capacity(syms.len() * 40);
+    for (i, &(off, name)) in syms.iter().enumerate() {
+        let next = syms
+            .get(i + 1)
+            .map(|&(no, _)| no)
+            .unwrap_or(prog.code.len());
+        let sz = next.saturating_sub(off);
+        use std::fmt::Write;
+        let _ = writeln!(out, "0x{off:08x} {sz:6} {name}");
+    }
+    out
+}
+
+/// Emits an ELF64 file with `.text`, `.symtab`, `.strtab`, `.debug_line`, and `.shstrtab`.
+/// When `is_reloc` is `true`, emits `ET_REL` (`.o`) for linking; otherwise emits `ET_EXEC`
+/// companion debug symbols (`add-symbol-file kernel.sym.elf <text_vaddr>` in GDB).
+pub fn emit_elf_with_symbols(prog: &LinkedProgram, text_vaddr: u64, is_reloc: bool) -> Vec<u8> {
+    let e_machine: u16 = match prog.arch {
+        TargetArch::X86_64 => 62,
+        TargetArch::AArch64 => 183,
+    };
+    let debug_line = emit_dwarf_line_table(prog, text_vaddr);
+    let shstrtab: &[u8] = b"\0.text\0.symtab\0.strtab\0.debug_line\0.shstrtab\0";
+    // Offsets into shstrtab: .text=1, .symtab=7, .strtab=15, .debug_line=23, .shstrtab=35
+    let mut strtab: Vec<u8> = vec![0];
+    let mut symtab: Vec<u8> = Vec::with_capacity((prog.fn_symbols.len() + 2) * 24);
+    symtab.extend_from_slice(&[0u8; 24]); // STN_UNDEF
+    // Local section symbol for `.text` (index 1)
+    symtab.extend_from_slice(&0u32.to_le_bytes());
+    symtab.push(3); // STB_LOCAL | STT_SECTION
+    symtab.push(0);
+    symtab.extend_from_slice(&1u16.to_le_bytes()); // shndx = 1 (.text)
+    symtab.extend_from_slice(&text_vaddr.to_le_bytes());
+    symtab.extend_from_slice(&0u64.to_le_bytes());
+
+    let mut syms: Vec<(usize, &str)> = prog
+        .fn_symbols
+        .iter()
+        .map(|(n, o)| (*o, n.as_str()))
+        .collect();
+    syms.sort_by_key(|&(o, _)| o);
+    for (i, &(off, name)) in syms.iter().enumerate() {
+        let st_name = strtab.len() as u32;
+        strtab.extend_from_slice(name.as_bytes());
+        strtab.push(0);
+        let sz = syms
+            .get(i + 1)
+            .map(|&(no, _)| no)
+            .unwrap_or(prog.code.len())
+            .saturating_sub(off) as u64;
+        symtab.extend_from_slice(&st_name.to_le_bytes());
+        symtab.push((1 << 4) | 2); // STB_GLOBAL | STT_FUNC
+        symtab.push(0);
+        symtab.extend_from_slice(&1u16.to_le_bytes()); // shndx = 1 (.text)
+        symtab.extend_from_slice(&(text_vaddr + off as u64).to_le_bytes());
+        symtab.extend_from_slice(&sz.to_le_bytes());
+    }
+
+    let text_off = 64u64;
+    let symtab_off = align_up_u64(text_off + prog.code.len() as u64, 8);
+    let strtab_off = align_up_u64(symtab_off + symtab.len() as u64, 8);
+    let dline_off = align_up_u64(strtab_off + strtab.len() as u64, 8);
+    let shstr_off = align_up_u64(dline_off + debug_line.len() as u64, 8);
+    let shoff = align_up_u64(shstr_off + shstrtab.len() as u64, 8);
+
+    let mut out = Vec::with_capacity(shoff as usize + 6 * 64);
+    out.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
+    out.extend_from_slice(&[0u8; 8]);
+    out.extend_from_slice(&(if is_reloc { 1u16 } else { 2u16 }).to_le_bytes()); // ET_REL or ET_EXEC
+    out.extend_from_slice(&e_machine.to_le_bytes());
+    out.extend_from_slice(&1u32.to_le_bytes());
+    let entry = if is_reloc {
+        0u64
+    } else {
+        text_vaddr + prog.entry_offset.unwrap_or(0) as u64
+    };
+    out.extend_from_slice(&entry.to_le_bytes());
+    out.extend_from_slice(&0u64.to_le_bytes()); // e_phoff
+    out.extend_from_slice(&shoff.to_le_bytes()); // e_shoff
+    out.extend_from_slice(&0u32.to_le_bytes());
+    out.extend_from_slice(&64u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes());
+    out.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
+    out.extend_from_slice(&6u16.to_le_bytes());  // e_shnum
+    out.extend_from_slice(&5u16.to_le_bytes());  // e_shstrndx = 5
+
+    out.extend_from_slice(&prog.code);
+    out.resize(symtab_off as usize, 0);
+    out.extend_from_slice(&symtab);
+    out.resize(strtab_off as usize, 0);
+    out.extend_from_slice(&strtab);
+    out.resize(dline_off as usize, 0);
+    out.extend_from_slice(&debug_line);
+    out.resize(shstr_off as usize, 0);
+    out.extend_from_slice(shstrtab);
+    out.resize(shoff as usize, 0);
+
+    let push_shdr = |buf: &mut Vec<u8>, name: u32, kind: u32, flags: u64, addr: u64, off: u64, sz: u64, link: u32, info: u32, align: u64, entsz: u64| {
+        buf.extend_from_slice(&name.to_le_bytes());
+        buf.extend_from_slice(&kind.to_le_bytes());
+        buf.extend_from_slice(&flags.to_le_bytes());
+        buf.extend_from_slice(&addr.to_le_bytes());
+        buf.extend_from_slice(&off.to_le_bytes());
+        buf.extend_from_slice(&sz.to_le_bytes());
+        buf.extend_from_slice(&link.to_le_bytes());
+        buf.extend_from_slice(&info.to_le_bytes());
+        buf.extend_from_slice(&align.to_le_bytes());
+        buf.extend_from_slice(&entsz.to_le_bytes());
+    };
+    push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); // 0: SHT_NULL
+    push_shdr(&mut out, 1, 1, 6, text_vaddr, text_off, prog.code.len() as u64, 0, 0, 16, 0); // 1: .text (ALLOC|EXECINSTR)
+    push_shdr(&mut out, 7, 2, 0, 0, symtab_off, symtab.len() as u64, 3, 2, 8, 24); // 2: .symtab (link=.strtab, info=first global=2)
+    push_shdr(&mut out, 15, 3, 0, 0, strtab_off, strtab.len() as u64, 0, 0, 1, 0); // 3: .strtab
+    push_shdr(&mut out, 23, 1, 0, 0, dline_off, debug_line.len() as u64, 0, 0, 1, 0); // 4: .debug_line
+    push_shdr(&mut out, 35, 3, 0, 0, shstr_off, shstrtab.len() as u64, 0, 0, 1, 0); // 5: .shstrtab
+    out
+}
+
+pub fn emit_elf_object(prog: &LinkedProgram) -> Vec<u8> {
+    emit_elf_with_symbols(prog, 0, true)
+}
+
+/// Emits a 64-bit COFF relocatable object file (`.obj`) with `.text` and COFF symbol table.
+pub fn emit_coff_object(prog: &LinkedProgram) -> Vec<u8> {
+    let machine: u16 = match prog.arch {
+        TargetArch::X86_64 => 0x8664,
+        TargetArch::AArch64 => 0xAA64,
+    };
+    let text_off = 20u32 + 40u32; // COFF header + 1 section header
+    let text_len = prog.code.len() as u32;
+    let symtab_off = align_up_usize((text_off + text_len) as usize, 4) as u32;
+
+    let mut syms_bytes: Vec<u8> = Vec::with_capacity(prog.fn_symbols.len() * 18);
+    let mut strtab: Vec<u8> = vec![0, 0, 0, 0]; // 4-byte total size header
+    for (name, off) in &prog.fn_symbols {
+        let nb = name.as_bytes();
+        if nb.len() <= 8 {
+            let mut slot = [0u8; 8];
+            slot[..nb.len()].copy_from_slice(nb);
+            syms_bytes.extend_from_slice(&slot);
+        } else {
+            let str_off = strtab.len() as u32;
+            strtab.extend_from_slice(nb);
+            strtab.push(0);
+            syms_bytes.extend_from_slice(&0u32.to_le_bytes());
+            syms_bytes.extend_from_slice(&str_off.to_le_bytes());
+        }
+        syms_bytes.extend_from_slice(&(*off as u32).to_le_bytes());
+        syms_bytes.extend_from_slice(&1i16.to_le_bytes()); // SectionNumber = 1 (.text)
+        syms_bytes.extend_from_slice(&0x0020u16.to_le_bytes()); // Type = function
+        syms_bytes.push(2); // IMAGE_SYM_CLASS_EXTERNAL
+        syms_bytes.push(0); // NumberOfAuxSymbols
+    }
+    let strtab_sz = strtab.len() as u32;
+    strtab[0..4].copy_from_slice(&strtab_sz.to_le_bytes());
+
+    let nsyms = prog.fn_symbols.len() as u32;
+    let mut out = Vec::with_capacity(symtab_off as usize + syms_bytes.len() + strtab.len());
+    // COFF File Header (20 bytes)
+    out.extend_from_slice(&machine.to_le_bytes());
+    out.extend_from_slice(&1u16.to_le_bytes()); // NumberOfSections
+    out.extend_from_slice(&0u32.to_le_bytes()); // TimeDateStamp
+    out.extend_from_slice(&symtab_off.to_le_bytes());
+    out.extend_from_slice(&nsyms.to_le_bytes());
+    out.extend_from_slice(&0u16.to_le_bytes()); // SizeOfOptionalHeader
+    out.extend_from_slice(&0u16.to_le_bytes()); // Characteristics
+    // Section Header 1: `.text` (40 bytes)
+    out.extend_from_slice(b".text\0\0\0");
+    out.extend_from_slice(&0u32.to_le_bytes()); // VirtualSize
+    out.extend_from_slice(&0u32.to_le_bytes()); // VirtualAddress
+    out.extend_from_slice(&text_len.to_le_bytes());
+    out.extend_from_slice(&text_off.to_le_bytes());
+    out.extend_from_slice(&0u32.to_le_bytes()); // PointerToRelocations
+    out.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
+    out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfRelocations
+    out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
+    out.extend_from_slice(&0x6050_0020u32.to_le_bytes()); // CNT_CODE | ALIGN_16BYTES | MEM_EXECUTE | MEM_READ
+    out.extend_from_slice(&prog.code);
+    out.resize(symtab_off as usize, 0);
+    out.extend_from_slice(&syms_bytes);
+    out.extend_from_slice(&strtab);
     out
 }
 

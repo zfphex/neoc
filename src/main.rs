@@ -15,8 +15,9 @@ use neoc::inspect::{
     format_layout_inspect, parse_bench_baseline, serialize_bench_baseline,
 };
 use neoc::link::{
-    PE_SUBSYSTEM_CONSOLE, PE_SUBSYSTEM_WINDOWS, emit_macho_64, emit_macho_object, emit_pe_64,
-    emit_stub_bundle, emit_uefi_pe,
+    PE_SUBSYSTEM_CONSOLE, PE_SUBSYSTEM_WINDOWS, emit_coff_object, emit_elf_object,
+    emit_elf_with_symbols, emit_macho_64, emit_macho_object, emit_pe_64, emit_stub_bundle,
+    emit_symbol_map, emit_uefi_pe,
     jit::{CtrlcGuard, JitMemory, SamplerGuard, SamplerMode, ctrlc_requested},
     link_macho_static, patch_pe_subsystem, StubSym,
 };
@@ -224,6 +225,8 @@ fn main() {
     let mut verify_abi = false;
     let mut abi_includes: Vec<String> = Vec::new();
     let mut format_override: Option<String> = None;
+    let mut emit_map_path: Option<String> = None;
+    let mut emit_sym_elf_path: Option<String> = None;
     let mut subsystem_override: Option<u16> = None;
     let mut runtime_lib_override: Option<String> = None;
     let mut load_libs: Vec<String> = Vec::new();
@@ -311,6 +314,9 @@ fn main() {
                 Some((arch, simd_bytes)) => {
                     opts.target = arch;
                     opts.target_simd_bytes = simd_bytes;
+                    if matches!(tgt, "aarch64-v8" | "arm64-v8") {
+                        opts.arm64_lse = false;
+                    }
                 }
                 None => {
                     eprintln!("error: unknown target `{tgt}`");
@@ -342,6 +348,11 @@ fn main() {
             abi_includes.push(inc.to_string());
         } else if let Some(fmt) = a.strip_prefix("--format=") {
             format_override = Some(fmt.to_string());
+        } else if let Some(mp) = a.strip_prefix("--emit-map=") {
+            emit_map_path = Some(mp.to_string());
+        } else if let Some(sp) = a.strip_prefix("--emit-sym-elf=") {
+            emit_sym_elf_path = Some(sp.to_string());
+            opts.record_lines = true;
         } else if let Some(sub) = a.strip_prefix("--subsystem=") {
             subsystem_override = Some(match sub {
                 "console" => PE_SUBSYSTEM_CONSOLE,
@@ -1456,7 +1467,13 @@ fn main() {
                     (bin.len() as u64, "elf")
                 }
                 BuildFmt::Obj => {
-                    let obj = emit_macho_object(&prog.linked);
+                    let obj = match opts.target_os {
+                        neoc::config::TargetOs::MacOs => emit_macho_object(&prog.linked),
+                        neoc::config::TargetOs::Linux => emit_elf_object(&prog.linked),
+                        neoc::config::TargetOs::Windows | neoc::config::TargetOs::Uefi => {
+                            emit_coff_object(&prog.linked)
+                        }
+                    };
                     fs::write(&out_file, &obj).unwrap_or_else(|e| {
                         eprintln!("error writing `{out_file}`: {e}");
                         process::exit(1);
@@ -1644,6 +1661,21 @@ fn main() {
                 }
             };
             let emit_ms = t_emit.elapsed().as_secs_f64() * 1000.0;
+            if let Some(ref mp) = emit_map_path {
+                let map_txt = emit_symbol_map(&prog.linked);
+                fs::write(mp, &map_txt).unwrap_or_else(|e| {
+                    eprintln!("error writing symbol map `{mp}`: {e}");
+                    process::exit(1);
+                });
+            }
+            if let Some(ref sp) = emit_sym_elf_path {
+                let sym_vaddr = if matches!(fmt, BuildFmt::Uefi) { 0x1000u64 } else { 0x40_1000u64 };
+                let elf = emit_elf_with_symbols(&prog.linked, sym_vaddr, false);
+                fs::write(sp, &elf).unwrap_or_else(|e| {
+                    eprintln!("error writing debug ELF `{sp}`: {e}");
+                    process::exit(1);
+                });
+            }
             let disp_out = match &cwd {
                 Some(c) => Path::new(&out_file)
                     .strip_prefix(c)

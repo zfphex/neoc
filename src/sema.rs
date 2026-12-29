@@ -475,8 +475,13 @@ pub struct FnSig {
     pub origin_params: Vec<u32>,
     pub is_extern: bool,
     pub is_c_abi: bool,
+    /// Explicit C ABI override (`0` = target default, `1` = Win64, `2` = SysV).
+    pub extern_abi: u8,
     pub is_interrupt: bool,
     pub interrupt_error_code: bool,
+    pub is_naked: bool,
+    /// Optional function code alignment (`@align(N)`, power of two up to 4096; `0` = default 16).
+    pub fn_align: u32,
     pub is_com_fn: bool,
     pub is_inline_always: bool,
     pub is_wrapping: bool,
@@ -527,8 +532,11 @@ impl FnSig {
             origin_params: Vec::new(),
             is_extern: false,
             is_c_abi: false,
+            extern_abi: 0,
             is_interrupt: false,
             interrupt_error_code: false,
+            is_naked: false,
+            fn_align: 0,
             is_com_fn: false,
             is_inline_always: false,
             is_wrapping: false,
@@ -1971,6 +1979,7 @@ impl ProgramIndex {
                     AtomicOp::FetchSub => format!("fn Atomic[{t}].fetch_sub(self, delta: {t}, ord: Ordering) -> {t}"),
                     AtomicOp::FetchOr => format!("fn Atomic[{t}].fetch_or(self, mask: {t}, ord: Ordering) -> {t}"),
                     AtomicOp::FetchAnd => format!("fn Atomic[{t}].fetch_and(self, mask: {t}, ord: Ordering) -> {t}"),
+                    AtomicOp::FetchXor => format!("fn Atomic[{t}].fetch_xor(self, mask: {t}, ord: Ordering) -> {t}"),
                     AtomicOp::CompareExchange => format!(
                         "fn Atomic[{t}].compare_exchange(self, expected: {t}, new: {t}, success: Ordering, failure: Ordering) -> bool"
                     ),
@@ -2894,6 +2903,42 @@ impl ProgramIndex {
                     let is_interrupt = has_attr_arg(&hdr.attrs, &self.interner, "interrupt", None);
                     let interrupt_error_code =
                         has_attr_arg(&hdr.attrs, &self.interner, "interrupt", Some("error_code"));
+                    let is_naked = has_attr_arg(&hdr.attrs, &self.interner, "naked", None);
+                    let mut extern_abi = 0u8;
+                    let mut fn_align = 0u32;
+                    for a in &hdr.attrs {
+                        let an = self.interner.resolve(a.name);
+                        if an == "extern" {
+                            if let Some(AttrArg::Str(s)) = a.args.first() {
+                                match s.as_str() {
+                                    "win64" => extern_abi = 1,
+                                    "sysv" => extern_abi = 2,
+                                    "c" | "C" => extern_abi = 0,
+                                    other => {
+                                        diags.error(
+                                            a.span,
+                                            "ffi.extern.abi",
+                                            format!("unknown `@extern` ABI `{other}` (expected `\"c\"`, `\"win64\"`, or `\"sysv\"`)"),
+                                        );
+                                    }
+                                }
+                            }
+                        } else if an == "align" {
+                            if let Some(AttrArg::Int(v)) = a.args.first()
+                                && *v > 0
+                                && (*v as u64).is_power_of_two()
+                                && *v <= 4096
+                            {
+                                fn_align = *v as u32;
+                            } else {
+                                diags.error(
+                                    a.span,
+                                    "items.attr",
+                                    "`@align(N)` on functions requires a power-of-two integer up to 4096",
+                                );
+                            }
+                        }
+                    }
                     let is_c_abi = is_entry_attr
                         || is_interrupt
                         || has_attr_arg(&hdr.attrs, &self.interner, "extern", None);
@@ -2929,8 +2974,9 @@ impl ProgramIndex {
                         match aname {
                             "inline" | "cold" | "requires" | "ensures" | "profile" | "test"
                             | "bench" | "gpu" | "allow" | "offthread" | "extern" | "entry"
-                            | "interrupt" | "with" | "wrapping" | "os" | "arch" | "grants"
-                            | "com_fn" | "cname" | "abi_verify" | "sel" | "link" => {}
+                            | "interrupt" | "naked" | "align" | "with" | "wrapping" | "os"
+                            | "arch" | "grants" | "com_fn" | "cname" | "abi_verify" | "sel"
+                            | "link" => {}
                             _ => {
                                 diags.error(
                                     attr.span,
@@ -3027,6 +3073,9 @@ impl ProgramIndex {
                     sig.is_c_abi = is_c_abi;
                     sig.is_interrupt = is_interrupt;
                     sig.interrupt_error_code = interrupt_error_code;
+                    sig.is_naked = is_naked;
+                    sig.fn_align = fn_align;
+                    sig.extern_abi = extern_abi;
                     sig.is_inline_always = is_inline_always;
                     sig.is_wrapping = is_wrapping;
                     sig.is_offthread = is_offthread;
@@ -6966,7 +7015,11 @@ fn resolve_type_ref_shared<I: SymInterner>(
                         && !is_copy_opt_ptr
                         && !matches!(
                             a0,
-                            TypeId::I32
+                            TypeId::I8
+                                | TypeId::U8
+                                | TypeId::I16
+                                | TypeId::U16
+                                | TypeId::I32
                                 | TypeId::I64
                                 | TypeId::U32
                                 | TypeId::U64
@@ -6979,7 +7032,7 @@ fn resolve_type_ref_shared<I: SymInterner>(
                         diags.error(
                             tr.span,
                             "conc.atomic.type",
-                            format!("`Atomic[{es}]` is unsupported; `Atomic[T]` only supports `i32`, `i64`, `u32`, `u64`, `f32`, `f64`, `bool`, and nullable pointer options (`Option[Ptr[T]]`, `Option[Id[T]]`, etc.)"),
+                            format!("`Atomic[{es}]` is unsupported; `Atomic[T]` only supports integer primitives, `f32`, `f64`, `bool`, and nullable pointer options (`Option[Ptr[T]]`, `Option[Id[T]]`, etc.)"),
                         );
                     }
                     let (sz, al) = {
@@ -8996,6 +9049,7 @@ pub enum AtomicOp {
     FetchSub,
     FetchOr,
     FetchAnd,
+    FetchXor,
     CompareExchange,
     Wait,
     WaitTimeout,
@@ -19340,7 +19394,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     || matches!(
                                         op,
                                         crate::asm_verify::AsmIntrinsic::X86Rdtsc
+                                            | crate::asm_verify::AsmIntrinsic::X86Rdgsbase
+                                            | crate::asm_verify::AsmIntrinsic::X86Rdfsbase
+                                            | crate::asm_verify::AsmIntrinsic::X86Cpuid
+                                            | crate::asm_verify::AsmIntrinsic::X86ReadRflags
+                                            | crate::asm_verify::AsmIntrinsic::X86ReadRsp
+                                            | crate::asm_verify::AsmIntrinsic::X86Mfence
+                                            | crate::asm_verify::AsmIntrinsic::X86Lfence
+                                            | crate::asm_verify::AsmIntrinsic::X86Pause
                                             | crate::asm_verify::AsmIntrinsic::Arm64ReadCntpct
+                                            | crate::asm_verify::AsmIntrinsic::Arm64ReadCntfrqEl0
                                             | crate::asm_verify::AsmIntrinsic::Arm64Wfe
                                             | crate::asm_verify::AsmIntrinsic::Arm64Sev
                                     ))
@@ -21792,19 +21855,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         }
                         return elem_ty;
                     }
-                    "store" | "swap" | "fetch_add" | "fetch_sub" | "fetch_or" | "fetch_and" => {
+                    "store" | "swap" | "fetch_add" | "fetch_sub" | "fetch_or" | "fetch_and" | "fetch_xor" => {
                         let (op, ord_kind, ret_ty) = match mname {
                             "store" => (AtomicOp::Store, "store", TypeId::VOID),
                             "swap" => (AtomicOp::Swap, "rmw", elem_ty),
                             "fetch_add" => (AtomicOp::FetchAdd, "rmw", elem_ty),
                             "fetch_sub" => (AtomicOp::FetchSub, "rmw", elem_ty),
                             "fetch_or" => (AtomicOp::FetchOr, "rmw", elem_ty),
-                            _ => (AtomicOp::FetchAnd, "rmw", elem_ty),
+                            "fetch_and" => (AtomicOp::FetchAnd, "rmw", elem_ty),
+                            _ => (AtomicOp::FetchXor, "rmw", elem_ty),
                         };
                         if matches!(op, AtomicOp::FetchAdd | AtomicOp::FetchSub)
                             && !matches!(
                                 elem_ty,
-                                TypeId::I32
+                                TypeId::I8
+                                    | TypeId::U8
+                                    | TypeId::I16
+                                    | TypeId::U16
+                                    | TypeId::I32
                                     | TypeId::I64
                                     | TypeId::U32
                                     | TypeId::U64
@@ -21816,10 +21884,20 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let es = self.fmt_ty(elem_ty);
                             self.diags.error(span, "conc.atomic.type", format!("`Atomic[{es}]` does not support `.{mname}`"));
                         }
-                        if matches!(op, AtomicOp::FetchOr | AtomicOp::FetchAnd)
-                            && !matches!(elem_ty, TypeId::I32 | TypeId::U32 | TypeId::I64 | TypeId::U64)
+                        if matches!(op, AtomicOp::FetchOr | AtomicOp::FetchAnd | AtomicOp::FetchXor)
+                            && !matches!(
+                                elem_ty,
+                                TypeId::I8
+                                    | TypeId::U8
+                                    | TypeId::I16
+                                    | TypeId::U16
+                                    | TypeId::I32
+                                    | TypeId::U32
+                                    | TypeId::I64
+                                    | TypeId::U64
+                            )
                         {
-                            self.diags.error(span, "conc.atomic.type", format!("`.{mname}` is only supported on 32/64-bit integer `Atomic[T]`"));
+                            self.diags.error(span, "conc.atomic.type", format!("`.{mname}` is only supported on integer `Atomic[T]`"));
                         }
                         let call = ResolvedCall::AtomicMethod { recv: base, elem_ty, op };
                         self.out.call_targets[eid.0 as usize] = call;

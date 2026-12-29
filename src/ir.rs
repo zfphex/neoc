@@ -266,6 +266,7 @@ pub enum AtomicRmwKind {
     Sub = 2,
     Or = 3,
     And = 4,
+    Xor = 5,
 }
 
 /// Bit 31 of `Op::TrapBounds::loc_id`: `0` = trap if `idx >= len` (`Ult`), `1` = trap if `idx > len` (`Ule`).
@@ -906,8 +907,11 @@ pub enum CallConv {
     #[default]
     Default,
     ExternC,
+    ExternWin64,
+    ExternSysV,
     Interrupt,
     InterruptErrorCode,
+    Naked,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -2649,6 +2653,7 @@ fn interp_call(
                                 AtomicRmwKind::Sub => old.wrapping_sub(rhs),
                                 AtomicRmwKind::Or => old | rhs,
                                 AtomicRmwKind::And => old & rhs,
+                                AtomicRmwKind::Xor => old ^ rhs,
                             };
                             mem[addr..addr + sz].copy_from_slice(&next.to_le_bytes()[..sz]);
                             old as i64

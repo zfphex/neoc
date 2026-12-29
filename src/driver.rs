@@ -147,6 +147,8 @@ fn run_inline_chunk(
         let needs_full = has_loop_req || !scratch.diags.items().is_empty();
         let ro_before = w_rodata.len();
         scratch.lower.enable_avx2 = opts.use_avx2();
+        scratch.lower.freestanding = opts.is_freestanding();
+        scratch.lower.no_simd = opts.no_simd;
         scratch.lower.target_arch = Some(opts.target);
         scratch.lower.ro_base = 0;
         scratch.lower.preinterned_file_cstrs = true;
@@ -2162,6 +2164,7 @@ fn run_codegen_worker(
                     line_len: 0,
                     stack_bytes: 0,
                     has_unknown_call: true,
+                    fn_align: 16,
                 });
                 continue;
             }
@@ -2322,6 +2325,8 @@ fn run_codegen_worker(
                     WORKER_THUNK_TAG | (chunk.thunk_entries.len() as u32)
                 };
                 scratch.lower.enable_avx2 = opts.use_avx2();
+                scratch.lower.freestanding = opts.is_freestanding();
+                scratch.lower.no_simd = opts.no_simd;
                 scratch.lower.target_arch = Some(opts.target);
                 scratch.lower.ro_base = inline_ro_len;
                 scratch.lower.preinterned_file_cstrs = true;
@@ -2407,7 +2412,8 @@ fn run_codegen_worker(
                                 &mut w_diags,
                             );
                         }
-                        if sig.contracts.assert_no_traps
+                        if opts.no_simd
+                            || sig.contracts.assert_no_traps
                             || (sig.forbids
                                 & (crate::config::CAP_NO_FLOAT | crate::config::CAP_NO_SIMD))
                                 != 0
@@ -2416,6 +2422,7 @@ fn run_codegen_worker(
                                 sig,
                                 index_ref.interner.resolve(sig.name),
                                 &scratch.ir,
+                                opts.no_simd,
                                 &mut w_diags,
                             );
                         }
@@ -2427,7 +2434,9 @@ fn run_codegen_worker(
                             }
                         }
                     }
-                    while chunk.code.len() & 15 != 0 {
+                    let fn_align_sz = sig.fn_align.max(16) as usize;
+                    let align_mask = fn_align_sz - 1;
+                    while chunk.code.len() & align_mask != 0 {
                         match opts.target {
                             TargetArch::X86_64 => chunk.code.push(0x90),
                             TargetArch::AArch64 => chunk
@@ -2534,6 +2543,7 @@ fn run_codegen_worker(
                         line_len,
                         stack_bytes,
                         has_unknown_call,
+                        fn_align: fn_align_sz as u16,
                     });
                 }
                 Err(e) => w_diags.error(sig.header_span, "codegen.emit", e),

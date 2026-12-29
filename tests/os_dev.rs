@@ -1,0 +1,425 @@
+//! Comprehensive OS-development compiler, codegen, object-format, and live QEMU boot tests.
+
+use neoc::config::{CompileOptions, OptConfig, TargetArch, TargetOs};
+use neoc::driver::{compile_file, compile_source, run_jit_i32};
+use neoc::link::{
+    emit_coff_object, emit_elf_object, emit_elf_with_symbols, emit_symbol_map, emit_uefi_pe,
+};
+use std::path::Path;
+
+fn uefi_opts(arch: TargetArch) -> CompileOptions {
+    CompileOptions {
+        target: arch,
+        target_os: TargetOs::Uefi,
+        aot: true,
+        freestanding: true,
+        no_simd: true,
+        emit_asm: true,
+        ..Default::default()
+    }
+}
+
+#[test]
+fn x64_interrupt_emits_cld_and_iretq_and_no_simd() {
+    let src = r#"
+@repr(c)
+struct Frame:
+    rip: u64
+    cs: u64
+    rflags: u64
+    rsp: u64
+    ss: u64
+
+@repr(c)
+struct Big512:
+    words: [u64, 64]
+
+@arch(x64)
+@interrupt
+@requires(no_traps, max_stack_bytes(2048))
+fn bp_isr(frame: Ptr[Frame]):
+    _ = frame
+    mut a = Big512(words: splat(0))
+    mut b = Big512(words: splat(0))
+    b = a
+    _ = b.words[0]
+
+@arch(x64)
+@interrupt(error_code)
+@requires(no_traps, max_stack_bytes(512))
+fn pf_isr(frame: Ptr[Frame], err: u64):
+    _ = frame
+    _ = err
+
+@entry
+fn efi_main() -> u64:
+    unsafe:
+        p1 = (bp_isr as Ptr[void]) as u64
+        p2 = (pf_isr as Ptr[void]) as u64
+        return p1 +% p2
+"#;
+    let prog = compile_source("isr_x64.neo", src, uefi_opts(TargetArch::X86_64))
+        .unwrap_or_else(|e| panic!("x64 ISR compile failed:\n{e}"));
+    assert!(prog.linked.imports.is_empty());
+    let bp_asm = prog
+        .asm_funcs
+        .iter()
+        .find(|(n, _)| n == "bp_isr")
+        .map(|(_, a)| a.as_str())
+        .expect("bp_isr emitted");
+    assert!(bp_asm.contains("cld"), "x64 @interrupt must emit cld:\n{bp_asm}");
+    assert!(bp_asm.contains("iretq"), "x64 @interrupt must emit iretq:\n{bp_asm}");
+    assert!(!bp_asm.contains("xmm") && !bp_asm.contains("ymm"), "no SIMD allowed:\n{bp_asm}");
+
+    let pf_asm = prog
+        .asm_funcs
+        .iter()
+        .find(|(n, _)| n == "pf_isr")
+        .map(|(_, a)| a.as_str())
+        .expect("pf_isr emitted");
+    assert!(pf_asm.contains("cld"), "x64 @interrupt(error_code) must emit cld:\n{pf_asm}");
+    assert!(pf_asm.contains("add rsp, 8"), "error_code ISR must pop error code:\n{pf_asm}");
+    assert!(pf_asm.contains("iretq"));
+}
+
+#[test]
+fn arm64_interrupt_restores_elr_before_x16_and_vbar_aligns_2048() {
+    let src = r#"
+@repr(c)
+struct Frame:
+    elr: u64
+    spsr: u64
+
+@arch(arm64)
+@interrupt
+@requires(no_traps, max_stack_bytes(512))
+fn sync_handler(frame: Ptr[Frame]):
+    _ = frame
+
+@arch(arm64)
+@naked
+@align(2048)
+fn el1_vectors():
+    unsafe:
+        arm64.vector_table_16(
+            (sync_handler as Ptr[void]) as u64,
+            (sync_handler as Ptr[void]) as u64,
+            (sync_handler as Ptr[void]) as u64,
+            (sync_handler as Ptr[void]) as u64,
+        )
+
+@entry
+fn efi_main() -> u64:
+    unsafe:
+        return (el1_vectors as Ptr[void]) as u64
+"#;
+    let prog = compile_source("isr_arm64.neo", src, uefi_opts(TargetArch::AArch64))
+        .unwrap_or_else(|e| panic!("arm64 ISR compile failed:\n{e}"));
+    let sync_asm = prog
+        .asm_funcs
+        .iter()
+        .find(|(n, _)| n == "sync_handler")
+        .map(|(_, a)| a.as_str())
+        .expect("sync_handler emitted");
+    let msr_elr = sync_asm.find("msr elr_el1").expect("msr elr_el1 in epilogue");
+    let ldp_x16 = sync_asm.rfind("ldp x16, x17").expect("ldp x16, x17 in epilogue");
+    assert!(
+        msr_elr < ldp_x16,
+        "ELR_EL1/SPSR_EL1 must be restored BEFORE X16/X17:\n{sync_asm}"
+    );
+    assert!(sync_asm.contains("eret"));
+
+    let vec_off = prog
+        .linked
+        .fn_symbols
+        .iter()
+        .find(|(n, _)| n == "el1_vectors")
+        .map(|(_, o)| *o)
+        .expect("el1_vectors symbol");
+    assert_eq!(vec_off % 2048, 0, "el1_vectors must be 2048-byte aligned (got {vec_off})");
+}
+
+#[test]
+fn freestanding_assert_volatile_copy_and_narrow_atomics_have_zero_neort_imports() {
+    let src = r#"
+@repr(c)
+struct MmioBlock:
+    a: u32
+    b: u32
+    c: u64
+
+@entry
+fn efi_main(ptr: mut Ptr[MmioBlock]) -> u64:
+    mut a8 = Atomic[u8](1)
+    mut a16 = Atomic[u16](2)
+    mut a32 = Atomic[u32](3)
+    mut a64 = Atomic[u64](4)
+    _ = a8.fetch_add(1, Ordering.AcqRel)
+    _ = a16.fetch_add(2, Ordering.AcqRel)
+    _ = a32.fetch_xor(7, Ordering.AcqRel)
+    _ = a64.fetch_xor(15, Ordering.AcqRel)
+    assert(a8.load(Ordering.Acquire) == 2)
+    assert(a16.load(Ordering.Acquire) == 4)
+    assert(a32.load(Ordering.Acquire) == 4)
+    assert(a64.load(Ordering.Acquire) == 11)
+
+    mut src_arr: [u32, 4] = [10, 20, 30, 40]
+    mut dst_arr: [Volatile[u32], 4] = [Volatile[u32](0), Volatile[u32](0), Volatile[u32](0), Volatile[u32](0)]
+    unsafe:
+        volatile_copy(dst_arr.as_mut_ptr() as mut Ptr[Volatile[u32]], src_arr, 4)
+        mut vp = ptr as mut Ptr[Volatile[MmioBlock]]
+        blk = MmioBlock(a: 1, b: 2, c: 3)
+        vp[0].store(blk)
+        got = vp[0].load()
+        return got.c
+"#;
+    for arch in [TargetArch::X86_64, TargetArch::AArch64] {
+        let mut opts = uefi_opts(arch);
+        opts.arm64_lse = false;
+        let prog = compile_source("freestanding_ops.neo", src, opts)
+            .unwrap_or_else(|e| panic!("freestanding_ops failed on {arch:?}:\n{e}"));
+        assert!(
+            prog.linked.imports.is_empty(),
+            "expected 0 neort imports on {arch:?}, got {:?}",
+            prog.linked.imports
+        );
+        if arch == TargetArch::AArch64 {
+            let asm = &prog.asm_funcs[0].1;
+            assert!(
+                asm.contains("ldaxr") && asm.contains("stlxr"),
+                "aarch64-v8 must emit LL/SC atomics:\n{asm}"
+            );
+            assert!(
+                !asm.contains("ldadd") && !asm.contains("ldeor"),
+                "aarch64-v8 must not emit LSE atomics:\n{asm}"
+            );
+        }
+    }
+}
+
+#[test]
+fn narrow_atomics_and_fetch_xor_execute_correctly_in_jit() {
+    let src = r#"
+fn main() -> i32:
+    mut a8 = Atomic[u8](0x10)
+    mut a16 = Atomic[u16](0x1234)
+    mut a64 = Atomic[u64](0xFF00)
+    assert(a8.fetch_add(5, Ordering.SeqCst) == 0x10)
+    assert(a8.load(Ordering.SeqCst) == 0x15)
+    assert(a8.fetch_xor(0x0F, Ordering.SeqCst) == 0x15)
+    assert(a8.load(Ordering.SeqCst) == 0x1A)
+    assert(a16.fetch_add(0x0010, Ordering.SeqCst) == 0x1234)
+    assert(a16.load(Ordering.SeqCst) == 0x1244)
+    assert(a16.fetch_xor(0x00FF, Ordering.SeqCst) == 0x1244)
+    assert(a16.load(Ordering.SeqCst) == 0x12BB)
+    assert(a64.fetch_xor(0x0FF0, Ordering.SeqCst) == 0xFF00)
+    assert(a64.load(Ordering.SeqCst) == 0xF0F0)
+    return 0
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).unwrap(), 0);
+    let mut no_opt = CompileOptions::default();
+    no_opt.opt = OptConfig::none();
+    assert_eq!(run_jit_i32(src, no_opt).unwrap(), 0);
+}
+
+#[test]
+fn strict_no_simd_rejects_simd_intrinsics_and_x64_syscall_trampoline_has_no_preamble() {
+    let bad_simd = r#"
+@simd
+struct Vec4:
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+
+@entry
+fn efi_main(a: f32, b: f32) -> f32:
+    v1 = Vec4(x: a, y: b, z: a, w: b)
+    v2 = Vec4(x: b, y: a, z: b, w: a)
+    v3 = v1 + v2
+    return v3.x
+"#;
+    let err = compile_source("bad_simd.neo", bad_simd, uefi_opts(TargetArch::X86_64));
+    assert!(err.is_err(), "--no-simd must reject SIMD ops even without @requires(no_simd)");
+
+    let tramp = r#"
+@arch(x64)
+fn handler(frame: u64):
+    _ = frame
+
+@arch(x64)
+@naked
+fn syscall_entry():
+    unsafe:
+        x64.syscall_trampoline((handler as Ptr[void]) as u64, 16, 24)
+
+@entry
+fn efi_main() -> u64:
+    unsafe:
+        return (syscall_entry as Ptr[void]) as u64
+"#;
+    let prog = compile_source("tramp.neo", tramp, uefi_opts(TargetArch::X86_64))
+        .unwrap_or_else(|e| panic!("tramp failed:\n{e}"));
+    let asm = prog
+        .asm_funcs
+        .iter()
+        .find(|(n, _)| n == "syscall_entry")
+        .map(|(_, a)| a.as_str())
+        .expect("syscall_entry emitted");
+    let first_insn = asm
+        .lines()
+        .map(str::trim)
+        .find(|l| !l.is_empty() && !l.ends_with(':'))
+        .unwrap_or("");
+    assert_eq!(first_insn, "swapgs", "syscall_entry must start immediately with swapgs:\n{asm}");
+    assert!(asm.contains("call handler"), "syscall_entry must call handler:\n{asm}");
+    assert!(asm.contains("sysretq"), "syscall_entry must end with sysretq:\n{asm}");
+}
+
+#[test]
+fn debug_sym_elf_symbol_map_and_elf_coff_objects_are_valid() {
+    let src = r#"
+@entry
+fn efi_main() -> u64:
+    return 42
+"#;
+    let mut opts = uefi_opts(TargetArch::X86_64);
+    opts.record_lines = true;
+    let prog = compile_source("objs.neo", src, opts).unwrap();
+
+    let map = emit_symbol_map(&prog.linked);
+    assert!(map.contains("efi_main"), "symbol map missing efi_main:\n{map}");
+
+    let sym_elf = emit_elf_with_symbols(&prog.linked, 0x1000, false);
+    assert_eq!(&sym_elf[0..4], b"\x7FELF");
+    assert_eq!(u16::from_le_bytes([sym_elf[16], sym_elf[17]]), 2); // ET_EXEC
+    assert_eq!(u16::from_le_bytes([sym_elf[60], sym_elf[61]]), 6); // 6 section headers
+
+    let elf_o = emit_elf_object(&prog.linked);
+    assert_eq!(&elf_o[0..4], b"\x7FELF");
+    assert_eq!(u16::from_le_bytes([elf_o[16], elf_o[17]]), 1); // ET_REL
+
+    let coff = emit_coff_object(&prog.linked);
+    assert_eq!(u16::from_le_bytes([coff[0], coff[1]]), 0x8664); // AMD64 COFF
+
+    let pe = emit_uefi_pe(&prog.linked);
+    assert_eq!(&pe[0..2], b"MZ");
+}
+
+#[test]
+fn neokernel_builds_cleanly_for_both_x64_and_arm64_and_boots_in_qemu() {
+    let entry = Path::new("examples/neokernel/main.neo");
+
+    // 1. Compile x86-64 UEFI image and verify zero imports + zero SIMD instructions
+    let mut x64_opts = uefi_opts(TargetArch::X86_64);
+    x64_opts.record_lines = true;
+    let x64_prog = compile_file(entry, x64_opts)
+        .unwrap_or_else(|e| panic!("neokernel x64 build failed:\n{e}"));
+    assert!(x64_prog.linked.imports.is_empty());
+    for (name, asm) in &x64_prog.asm_funcs {
+        assert!(
+            !asm.contains("xmm") && !asm.contains("ymm"),
+            "SIMD leaked into x64 `{name}`:\n{asm}"
+        );
+    }
+
+    // 2. Compile AArch64-v8 UEFI image and verify zero imports + zero LSE + 2048B vector alignment
+    let mut arm_opts = uefi_opts(TargetArch::AArch64);
+    arm_opts.arm64_lse = false;
+    let arm_prog = compile_file(entry, arm_opts)
+        .unwrap_or_else(|e| panic!("neokernel arm64-v8 build failed:\n{e}"));
+    assert!(arm_prog.linked.imports.is_empty());
+    let vbar_off = arm_prog
+        .linked
+        .fn_symbols
+        .iter()
+        .find(|(n, _)| n == "arm64_el1_vectors")
+        .map(|(_, o)| *o)
+        .expect("arm64_el1_vectors symbol");
+    assert_eq!(vbar_off % 2048, 0, "arm64_el1_vectors must be 2048-byte aligned");
+
+    // 3. Boot x86-64 UEFI kernel in 4-core QEMU if QEMU + OVMF are installed on host
+    let qemu_x64 = Path::new(r"C:\Program Files\qemu\qemu-system-x86_64.exe");
+    let ovmf_x64 = Path::new(r"C:\Program Files\qemu\share\edk2-x86_64-code.fd");
+    if qemu_x64.is_file() && ovmf_x64.is_file() {
+        let esp = std::env::temp_dir().join("neoc_test_esp_x64");
+        let boot_dir = esp.join("EFI").join("BOOT");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        std::fs::write(boot_dir.join("BOOTX64.EFI"), emit_uefi_pe(&x64_prog.linked)).unwrap();
+
+        let out = std::process::Command::new(qemu_x64)
+            .args([
+                "-machine", "pc",
+                "-cpu", "max",
+                "-smp", "4",
+                "-m", "256M",
+                "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", ovmf_x64.display()),
+                "-drive", &format!("format=raw,file=fat:rw:{}", esp.display()),
+                "-serial", "stdio",
+                "-display", "none",
+                "-no-reboot",
+                "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
+            ])
+            .output()
+            .expect("failed to launch qemu-system-x86_64");
+        let serial = String::from_utf8_lossy(&out.stdout);
+        for expected in [
+            "[PASS] per_cpu_gs_root",
+            "[PASS] mmio_volatile_and_pci",
+            "[PASS] stack_align_4096",
+            "[PASS] isr_breakpoint_df1_cld",
+            "[PASS] freestanding_assert_ud2_recovery",
+            "[PASS] vmm_4level_demand_pf",
+            "[PASS] apic_timer_irq",
+            "[PASS] sched_context_switch_mpmc_ipc",
+            "[PASS] smp_multicore_atomics_ipi",
+            "[PASS] ring3_syscall_sysretq",
+            "[PASS] ALL",
+        ] {
+            assert!(
+                serial.contains(expected),
+                "missing `{expected}` in QEMU x64 serial output:\n{serial}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&esp);
+    }
+
+    // 4. Boot AArch64-v8 UEFI kernel in QEMU (`cortex-a53`) if QEMU + AArch64 OVMF are installed
+    let qemu_arm = Path::new(r"C:\Program Files\qemu\qemu-system-aarch64.exe");
+    let ovmf_arm = Path::new(r"C:\Program Files\qemu\share\edk2-aarch64-code.fd");
+    if qemu_arm.is_file() && ovmf_arm.is_file() {
+        let esp = std::env::temp_dir().join("neoc_test_esp_arm64");
+        let boot_dir = esp.join("EFI").join("BOOT");
+        std::fs::create_dir_all(&boot_dir).unwrap();
+        std::fs::write(boot_dir.join("BOOTAA64.EFI"), emit_uefi_pe(&arm_prog.linked)).unwrap();
+
+        let out = std::process::Command::new(qemu_arm)
+            .args([
+                "-machine", "virt",
+                "-cpu", "cortex-a53",
+                "-m", "256M",
+                "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", ovmf_arm.display()),
+                "-drive", &format!("format=raw,file=fat:rw:{}", esp.display()),
+                "-serial", "stdio",
+                "-display", "none",
+                "-no-reboot",
+            ])
+            .output()
+            .expect("failed to launch qemu-system-aarch64");
+        let serial = String::from_utf8_lossy(&out.stdout);
+        for expected in [
+            "[PASS] arm64_tpidr_el1_root",
+            "[PASS] stack_align_4096",
+            "[PASS] arm64_vbar_align_2048",
+            "[PASS] sched_context_switch_mpmc_ipc",
+            "[PASS] arm64_atomics_slab",
+            "[PASS] ALL",
+        ] {
+            assert!(
+                serial.contains(expected),
+                "missing `{expected}` in QEMU arm64 serial output:\n{serial}"
+            );
+        }
+        let _ = std::fs::remove_dir_all(&esp);
+    }
+}

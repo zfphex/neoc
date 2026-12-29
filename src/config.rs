@@ -120,7 +120,8 @@ impl TargetArch {
 
     pub fn parse_spec(spec: &str) -> Option<(Self, u32)> {
         match spec {
-            "aarch64" | "arm64" | "aarch64-neon" | "arm64-neon" => Some((Self::AArch64, 16)),
+            "aarch64" | "arm64" | "aarch64-neon" | "arm64-neon" | "aarch64-v8" | "arm64-v8"
+            | "aarch64-lse" | "arm64-lse" => Some((Self::AArch64, 16)),
             "x86_64" | "x64" => Some((Self::X86_64, Self::X86_64.default_simd_bytes())),
             "x86_64-sse" | "x64-sse" => Some((Self::X86_64, 16)),
             "x86_64-avx2" | "x64-avx2" => Some((Self::X86_64, 32)),
@@ -343,6 +344,9 @@ pub struct CompileOptions {
     pub freestanding: bool,
     /// When `true`, avoids emitting SSE/XMM instructions in compiler-generated code (e.g. `Memcpy`).
     pub no_simd: bool,
+    /// When `true` on AArch64, emit ARMv8.1 LSE atomics (`ldadd`/`cas`); when `false` (`aarch64-v8`),
+    /// emit baseline ARMv8.0 LL/SC (`ldxr`/`stxr`) loops.
+    pub arm64_lse: bool,
 }
 
 impl CompileOptions {
@@ -384,6 +388,7 @@ impl Default for CompileOptions {
             target_simd_bytes: target.default_simd_bytes(),
             freestanding: false,
             no_simd: false,
+            arm64_lse: true,
         }
     }
 }

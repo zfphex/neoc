@@ -1,0 +1,169 @@
+# Lock-free physical memory manager, per-CPU slab allocator, and x86-64 4-level paging.
+
+use types
+use arch
+
+@requires(no_alloc, no_float, no_simd, no_blocking)
+fn mem_zero_bytes(dst: u64, len: u64):
+    unsafe:
+        p = dst as mut Ptr[u64]
+        words = len / 8
+        loop i in 0..words:
+            p.add(i).write(0)
+
+@requires(no_alloc, no_float, no_simd)
+fn mem_copy_bytes(dst: u64, src: u64, len: u64):
+    unsafe:
+        d = dst as mut Ptr[u8]
+        s = src as Ptr[u8]
+        loop i in 0..len:
+            d.add(i).write(s.add(i).read())
+
+# --- Lock-free bitmap Physical Memory Manager (PMM) ---
+
+@requires(no_alloc, no_float, no_simd)
+fn pmm_init(mut k: mut Ptr[Kernel], pool_phys: u64, num_pages: u64):
+    unsafe:
+        k.pmm_base = pool_phys
+        capped = min(num_pages, PMM_MAX_PAGES)
+        k.pmm_total_pages = capped
+        loop i in 0..PMM_WORDS:
+            k.pmm_bitmap[i].store(0, Ordering.Relaxed)
+
+@requires(no_alloc, no_float, no_simd, no_blocking)
+fn pmm_alloc_page(mut k: mut Ptr[Kernel]) -> Option[PhysAddr]:
+    unsafe:
+        max_words = (k.pmm_total_pages + 63) / 64
+        loop wi in 0..max_words:
+            loop:
+                cur = k.pmm_bitmap[wi].load(Ordering.Acquire)
+                if cur == 0xFFFF_FFFF_FFFF_FFFF:
+                    break
+                bit = (~cur).ctz() as u64
+                page_idx = wi * 64 + bit
+                if page_idx >= k.pmm_total_pages:
+                    return Option.None
+                next = cur | (1 << bit)
+                if k.pmm_bitmap[wi].compare_exchange(cur, next, Ordering.AcqRel, Ordering.Relaxed):
+                    addr = k.pmm_base + page_idx * 4096
+                    mem_zero_bytes(addr, 4096)
+                    return Option.Some(PhysAddr(addr))
+    return Option.None
+
+@requires(no_alloc, no_float, no_simd)
+fn pmm_free_page(mut k: mut Ptr[Kernel], phys: PhysAddr):
+    unsafe:
+        raw = phys as u64
+        if raw < k.pmm_base:
+            return
+        idx = (raw - k.pmm_base) / 4096
+        if idx >= k.pmm_total_pages:
+            return
+        wi = idx / 64
+        bit = idx % 64
+        mask: u64 = ~(1 << bit)
+        _ = k.pmm_bitmap[wi].fetch_and(mask, Ordering.Release)
+
+# --- Lock-free Per-CPU 64-byte Slab Allocator ---
+
+@requires(no_alloc, no_float, no_simd)
+fn slab_refill(mut cpu: mut Ptr[CpuLocal], mut k: mut Ptr[Kernel]) -> bool:
+    page_opt = pmm_alloc_page(k)
+    if page_opt is Option.Some(phys):
+        base = phys as u64
+        loop i in 0..64:
+            obj = base + (i as u64) * 64
+            slab_free(cpu, obj)
+        return true
+    return false
+
+@requires(no_alloc, no_float, no_simd)
+fn slab_alloc(mut cpu: mut Ptr[CpuLocal], mut k: mut Ptr[Kernel]) -> u64:
+    unsafe:
+        loop:
+            head = cpu.slab_head.load(Ordering.Acquire)
+            if head == 0:
+                if !slab_refill(cpu, k):
+                    return 0
+                continue
+            next = (head as Ptr[u64]).read()
+            if cpu.slab_head.compare_exchange(head, next, Ordering.AcqRel, Ordering.Relaxed):
+                _ = cpu.slab_count.fetch_sub(1, Ordering.Relaxed)
+                return head
+    return 0
+
+@requires(no_alloc, no_float, no_simd)
+fn slab_free(mut cpu: mut Ptr[CpuLocal], obj: u64):
+    if obj == 0:
+        return
+    unsafe:
+        loop:
+            head = cpu.slab_head.load(Ordering.Acquire)
+            (obj as mut Ptr[u64]).write(head)
+            if cpu.slab_head.compare_exchange(head, obj, Ordering.Release, Ordering.Relaxed):
+                _ = cpu.slab_count.fetch_add(1, Ordering.Relaxed)
+                return
+
+# --- x86-64 4-level Paging (`PML4 -> PDPT -> PD -> PT`) ---
+
+const PTE_ADDR_MASK: u64 = 0x000F_FFFF_FFFF_F000
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd)
+fn vmm_clone_pml4(mut k: mut Ptr[Kernel]) -> bool:
+    pml4_opt = pmm_alloc_page(k)
+    if pml4_opt is Option.Some(new_phys):
+        new_addr = new_phys as u64
+        unsafe:
+            old_cr3 = x64.read_cr3() & PTE_ADDR_MASK
+            mem_copy_bytes(new_addr, old_cr3, 4096)
+            k.pml4_phys = new_addr
+            x64.write_cr3(new_addr)
+        return true
+    return false
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd, no_blocking)
+fn vmm_ensure_table(mut k: mut Ptr[Kernel], table_phys: u64, idx: u64, intermediate_flags: u64) -> u64:
+    unsafe:
+        entry_ptr = (table_phys + idx * 8) as mut Ptr[u64]
+        cur = entry_ptr.read()
+        if (cur & 1) != 0:
+            if (intermediate_flags & 4) != 0 && (cur & 4) == 0:
+                entry_ptr.write(cur | 4)
+            return cur & PTE_ADDR_MASK
+        pg_opt = pmm_alloc_page(k)
+        if pg_opt is Option.Some(pg):
+            p = pg as u64
+            entry_ptr.write(p | intermediate_flags)
+            return p
+    return 0
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd, no_blocking)
+fn vmm_map_4k(mut k: mut Ptr[Kernel], vaddr: u64, paddr: u64, flags: PteFlags) -> bool:
+    unsafe:
+        pml4 = k.pml4_phys
+        if pml4 == 0:
+            return false
+        mut inter: u64 = 3
+        if flags.has(PteFlags.User):
+            inter = inter | 4
+        i4 = (vaddr >> 39) & 0x1FF
+        i3 = (vaddr >> 30) & 0x1FF
+        i2 = (vaddr >> 21) & 0x1FF
+        i1 = (vaddr >> 12) & 0x1FF
+        pdpt = vmm_ensure_table(k, pml4, i4, inter)
+        if pdpt == 0:
+            return false
+        pd = vmm_ensure_table(k, pdpt, i3, inter)
+        if pd == 0:
+            return false
+        pt = vmm_ensure_table(k, pd, i2, inter)
+        if pt == 0:
+            return false
+        pte_ptr = (pt + i1 * 8) as mut Ptr[u64]
+        pte_ptr.write((paddr & PTE_ADDR_MASK) | flags.bits())
+        x64.invlpg(vaddr)
+        return true
+    return false

@@ -1535,12 +1535,13 @@ pub fn emit_x64_with_mode(
     // Compute exact 16-byte aligned RSP adjustment:
     // On entry, `call` pushed an 8-byte return address (RSP ≡ 8 mod 16).
     // Pushing `saved_gp.len()` (+ RBP when `frame_pointers`) changes parity; add 8 if even so RSP ≡ 0 mod 16.
+    let is_naked = func.call_conv == CallConv::Naked;
     let is_interrupt = matches!(
         func.call_conv,
         CallConv::Interrupt | CallConv::InterruptErrorCode
     );
-    let over_align = frame.stack_align > 16;
-    let use_fp = (target.frame_pointers || over_align) && !is_interrupt;
+    let over_align = !is_naked && frame.stack_align > 16;
+    let use_fp = !is_naked && (target.frame_pointers || over_align) && !is_interrupt;
     let isr_fp = is_interrupt && over_align;
     let pushed = frame.saved_gp.len() + usize::from(use_fp);
     let entry_misalign = usize::from(func.call_conv != CallConv::InterruptErrorCode);
@@ -1631,7 +1632,7 @@ pub fn emit_x64_with_mode(
     let caller_arg_reg = if over_align { Gpr::RBP } else { Gpr::RSP };
     let has_v256 = alloc.has_v256;
 
-    if frame.shrink_wrap.is_none() {
+    if frame.shrink_wrap.is_none() && !is_naked {
         if !frame.omit_frame {
             emit_x64_prologue(
                 frame,
@@ -1753,6 +1754,9 @@ pub fn emit_x64_with_mode(
                 }
             }
             let inst = func.insts[cur_ii];
+            if is_naked && !inst.has_side_effects() {
+                continue;
+            }
             if do_fold
                 && matches!(inst.op, Op::ConstInt(_))
                 && inst.dst != ValueId::NONE
@@ -2209,7 +2213,9 @@ pub fn emit_x64_with_mode(
                 if !frame.omit_frame && !is_fast_exit {
                     emit_x64_epilogue(frame, sp_sub, use_fp, isr_fp, buf);
                 }
-                if is_interrupt {
+                if is_naked {
+                    // `@naked` functions emit no epilogue or `ret`.
+                } else if is_interrupt {
                     let mut e = X64Enc::new(buf);
                     if func.call_conv == CallConv::InterruptErrorCode {
                         e.add_imm(true, Gpr::RSP, 8);
@@ -2493,7 +2499,17 @@ fn emit_x64_entry_moves(
     let mut stack_i = 0i32;
     #[allow(non_snake_case)]
     let XFS0 = Xmm(target.fp_scratch0);
-    let is_win64 = target.is_win64();
+    let is_win64 = match func.call_conv {
+        CallConv::ExternWin64 => true,
+        CallConv::ExternSysV => false,
+        _ => target.is_win64(),
+    };
+    const WIN_GP: &[u8] = &[1, 2, 8, 9];
+    const WIN_FP: &[u8] = &[0, 1, 2, 3];
+    const SYSV_GP: &[u8] = &[7, 6, 2, 1, 8, 9];
+    const SYSV_FP: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
+    let gp_args = if is_win64 { WIN_GP } else { SYSV_GP };
+    let fp_args = if is_win64 { WIN_FP } else { SYSV_FP };
     for &pv in &func.block_params[entry.params_range()] {
         let dst = locs[pv.0 as usize];
         let ty = func.val_ty(pv);
@@ -2502,10 +2518,10 @@ fn emit_x64_entry_moves(
                 Some(c) => c,
                 None => continue,
             };
-            if pos < target.gp_args.len() {
+            if pos < gp_args.len() {
                 let src = match cls {
-                    RegClass::Gp => Loc::Reg(PReg(target.gp_args[pos])),
-                    RegClass::Fp => Loc::Reg(PReg(target.fp_args[pos])),
+                    RegClass::Gp => Loc::Reg(PReg(gp_args[pos])),
+                    RegClass::Fp => Loc::Reg(PReg(fp_args[pos])),
                 };
                 tmp_copies.push((dst, src, ty));
             } else if dst != Loc::None {
@@ -2515,8 +2531,8 @@ fn emit_x64_entry_moves(
         } else {
             match TargetDesc::reg_class(ty) {
                 Some(RegClass::Gp) => {
-                    if gp_i < target.gp_args.len() {
-                        tmp_copies.push((dst, Loc::Reg(PReg(target.gp_args[gp_i])), ty));
+                    if gp_i < gp_args.len() {
+                        tmp_copies.push((dst, Loc::Reg(PReg(gp_args[gp_i])), ty));
                         gp_i += 1;
                     } else {
                         if dst != Loc::None {
@@ -2526,8 +2542,8 @@ fn emit_x64_entry_moves(
                     }
                 }
                 Some(RegClass::Fp) => {
-                    if fp_i < target.fp_args.len() {
-                        tmp_copies.push((dst, Loc::Reg(PReg(target.fp_args[fp_i])), ty));
+                    if fp_i < fp_args.len() {
+                        tmp_copies.push((dst, Loc::Reg(PReg(fp_args[fp_i])), ty));
                         fp_i += 1;
                     } else {
                         if dst != Loc::None {
@@ -3800,6 +3816,7 @@ fn emit_x64_inst(
             use crate::ir::AtomicRmwKind;
             let width: u8 = match inst.ty {
                 IrType::I8 => 1,
+                IrType::I16 => 2,
                 IrType::I32 => 4,
                 _ => 8,
             };
@@ -3819,6 +3836,9 @@ fn emit_x64_inst(
                     e.buf.emit_bytes(opcodes);
                     e.emit_mem_modrm(reg.low3(), m);
                 } else {
+                    if width == 2 {
+                        e.buf.emit_u8(0x66);
+                    }
                     e.emit_mem_op(is_64, opcodes, reg.low3(), reg.hi(), m);
                 }
             };
@@ -3832,6 +3852,8 @@ fn emit_x64_inst(
                     if !discard {
                         if width == 1 {
                             e.movzx_r8(rd, XS1);
+                        } else if width == 2 {
+                            e.movzx_r16(rd, XS1);
                         } else if rd != XS1 {
                             e.mov(is_64, rd, XS1);
                         }
@@ -3850,22 +3872,30 @@ fn emit_x64_inst(
                     if !discard {
                         if width == 1 {
                             e.movzx_r8(rd, XS1);
+                        } else if width == 2 {
+                            e.movzx_r16(rd, XS1);
                         } else if rd != XS1 {
                             e.mov(is_64, rd, XS1);
                         }
                     }
                 }
-                AtomicRmwKind::Or | AtomicRmwKind::And => {
+                AtomicRmwKind::Or | AtomicRmwKind::And | AtomicRmwKind::Xor => {
                     if discard {
                         e.buf.emit_u8(0xF0);
                         let opc: &[u8] = match (kind, width == 1) {
                             (AtomicRmwKind::Or, true) => &[0x08],
                             (AtomicRmwKind::Or, false) => &[0x09],
                             (AtomicRmwKind::And, true) => &[0x20],
-                            _ => &[0x21],
+                            (AtomicRmwKind::And, false) => &[0x21],
+                            (AtomicRmwKind::Xor, true) => &[0x30],
+                            _ => &[0x31],
                         };
                         emit_rmw_mem(&mut e, opc, rv, mem);
-                        let mn = if matches!(kind, AtomicRmwKind::Or) { "or" } else { "and" };
+                        let mn = match kind {
+                            AtomicRmwKind::Or => "or",
+                            AtomicRmwKind::And => "and",
+                            _ => "xor",
+                        };
                         asm!(e, "lock {mn} {}, {}", mem, rv.name(is_64));
                     } else {
                         // Return old value via `lock cmpxchg` loop (`rax` = expected/old, `XS1` = desired).
@@ -3891,15 +3921,16 @@ fn emit_x64_inst(
                         let loop_mem = Mem::base_disp(ptr_reg, 0);
                         match width {
                             1 => e.load_u8(Gpr::RAX, loop_mem),
+                            2 => e.load_u16(Gpr::RAX, loop_mem),
                             4 => e.load(false, Gpr::RAX, loop_mem),
                             _ => e.load(true, Gpr::RAX, loop_mem),
                         }
                         let loop_start = e.buf.len();
                         e.mov(is_64, XS1, Gpr::RAX);
-                        if matches!(kind, AtomicRmwKind::Or) {
-                            e.or(is_64, XS1, val_reg);
-                        } else {
-                            e.and(is_64, XS1, val_reg);
+                        match kind {
+                            AtomicRmwKind::Or => e.or(is_64, XS1, val_reg),
+                            AtomicRmwKind::And => e.and(is_64, XS1, val_reg),
+                            _ => e.xor(is_64, XS1, val_reg),
                         }
                         e.buf.emit_u8(0xF0);
                         emit_rmw_mem(
@@ -3917,6 +3948,8 @@ fn emit_x64_inst(
                         }
                         if width == 1 {
                             e.movzx_r8(rd, Gpr::RAX);
+                        } else if width == 2 {
+                            e.movzx_r16(rd, Gpr::RAX);
                         } else if rd != Gpr::RAX {
                             e.mov(is_64, rd, Gpr::RAX);
                         }
@@ -4020,6 +4053,7 @@ fn emit_x64_inst(
         Op::AsmOp { op, args_start, argc, imm } => {
             emit_x64_asm_op(
                 func,
+                target,
                 op,
                 &func.args[args_start as usize..(args_start as usize) + (argc as usize)],
                 imm,
@@ -5907,6 +5941,7 @@ const fn x64_enc(op: crate::asm_verify::AsmIntrinsic) -> X64EncKind {
 #[allow(clippy::too_many_arguments, non_snake_case)]
 fn emit_x64_asm_op(
     func: &IrFunc,
+    target: &TargetDesc,
     op: crate::asm_verify::AsmIntrinsic,
     args: &[ValueId],
     imm: u8,
@@ -6589,6 +6624,427 @@ fn emit_x64_asm_op(
                 e.ret();
                 e.buf.bind_label(resume);
             }
+            I::X86Rdfsbase | I::X86Rdgsbase => {
+                let rd = x64_dst_gp(dst_loc, XS0);
+                let is_gs = op == I::X86Rdgsbase;
+                let mut e = X64Enc::new(buf);
+                e.buf.emit_u8(0xF3);
+                e.emit_rex_always(true, false, false, rd.hi());
+                e.buf.emit_bytes(&[0x0F, 0xAE]);
+                e.emit_modrm(0b11, if is_gs { 1 } else { 0 }, rd.low3());
+                asm!(e, "{} {}", if is_gs { "rdgsbase" } else { "rdfsbase" }, rd.name(true));
+                x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+            }
+            I::X86Wrfsbase | I::X86Wrgsbase => {
+                let ra = x64_load_gp(locs[args[0].0 as usize], XS0, true, frame, buf);
+                let is_gs = op == I::X86Wrgsbase;
+                let mut e = X64Enc::new(buf);
+                e.buf.emit_u8(0xF3);
+                e.emit_rex_always(true, false, false, ra.hi());
+                e.buf.emit_bytes(&[0x0F, 0xAE]);
+                e.emit_modrm(0b11, if is_gs { 3 } else { 2 }, ra.low3());
+                asm!(e, "{} {}", if is_gs { "wrgsbase" } else { "wrfsbase" }, ra.name(true));
+            }
+            I::X86ReadGsU64 => {
+                let rd = x64_dst_gp(dst_loc, XS0);
+                let mut e = X64Enc::new(buf);
+                if let Some(c) = const_int_of(func, args[0]) {
+                    let off = c as u32;
+                    e.buf.emit_u8(0x65);
+                    e.emit_rex_always(true, rd.hi(), false, false);
+                    e.buf.emit_bytes(&[0x8B, (rd.low3() << 3) | 0x04, 0x25]);
+                    e.buf.emit_u32(off);
+                    asm!(e, "mov {}, qword ptr gs:[{off}]", rd.name(true));
+                } else {
+                    let roff = x64_load_gp(locs[args[0].0 as usize], XS0, false, frame, e.buf);
+                    e.mov(false, XS0, roff);
+                    e.buf.emit_u8(0x65);
+                    e.emit_mem_op(true, &[0x8B], rd.low3(), rd.hi(), Mem::base_disp(XS0, 0));
+                    asm!(e, "mov {}, qword ptr gs:[{}]", rd.name(true), XS0.name(true));
+                }
+                x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+            }
+            I::X86WriteGsU64 => {
+                let rv = x64_load_gp(locs[args[1].0 as usize], XS1, true, frame, buf);
+                if rv != XS1 {
+                    X64Enc::new(buf).mov(true, XS1, rv);
+                }
+                let mut e = X64Enc::new(buf);
+                if let Some(c) = const_int_of(func, args[0]) {
+                    let off = c as u32;
+                    e.buf.emit_u8(0x65);
+                    e.emit_rex_always(true, XS1.hi(), false, false);
+                    e.buf.emit_bytes(&[0x89, (XS1.low3() << 3) | 0x04, 0x25]);
+                    e.buf.emit_u32(off);
+                    asm!(e, "mov qword ptr gs:[{off}], {}", XS1.name(true));
+                } else {
+                    let roff = x64_load_gp(locs[args[0].0 as usize], XS0, false, frame, e.buf);
+                    e.mov(false, XS0, roff);
+                    e.buf.emit_u8(0x65);
+                    e.emit_mem_op(true, &[0x89], XS1.low3(), XS1.hi(), Mem::base_disp(XS0, 0));
+                    asm!(e, "mov qword ptr gs:[{}], {}", XS0.name(true), XS1.name(true));
+                }
+            }
+            I::X86Cpuid => {
+                let load_pushed4 = |e: &mut X64Enc, loc: Loc, dst: Gpr, is64: bool| match loc {
+                    Loc::Reg(r) => match r.0 {
+                        0 => e.load(is64, dst, Mem::base_disp(Gpr::RSP, 24)),
+                        3 => e.load(is64, dst, Mem::base_disp(Gpr::RSP, 16)),
+                        1 => e.load(is64, dst, Mem::base_disp(Gpr::RSP, 8)),
+                        2 => e.load(is64, dst, Mem::base_disp(Gpr::RSP, 0)),
+                        _ => {
+                            if dst.0 != r.0 {
+                                e.mov(is64, dst, Gpr(r.0));
+                            }
+                        }
+                    },
+                    Loc::Spill(slot) => {
+                        let off = (frame.spill_base + slot as u32 * frame.spill_stride) as i32 + 32;
+                        e.load(is64, dst, Mem::base_disp(Gpr::RSP, off));
+                    }
+                    Loc::Remat(ri) => match frame.remats[ri as usize] {
+                        RematOp::ConstInt(c) => e.mov_imm64(dst, c as u64),
+                        RematOp::SlotAddr(s, disp) => {
+                            let off = frame.slot_offsets[s.0 as usize] as i32 + disp + 32;
+                            e.lea(dst, Mem::base_disp(Gpr::RSP, off));
+                        }
+                        RematOp::DataAddr(d) => e.lea_rip_data(dst, d.0),
+                        RematOp::ConstFloat(bits, _) => e.mov_imm64(dst, bits),
+                        RematOp::VZero => e.xor(false, dst, dst),
+                    },
+                    Loc::None => {}
+                };
+                let mut e = X64Enc::new(buf);
+                e.push(Gpr::RAX);
+                e.push(Gpr::RBX);
+                e.push(Gpr::RCX);
+                e.push(Gpr::RDX);
+                load_pushed4(&mut e, locs[args[2].0 as usize], XS0, true);
+                load_pushed4(&mut e, locs[args[0].0 as usize], Gpr::RAX, false);
+                load_pushed4(&mut e, locs[args[1].0 as usize], Gpr::RCX, false);
+                e.buf.emit_bytes(&[0x0F, 0xA2]);
+                asm!(e, "cpuid");
+                e.store(false, Mem::base_disp(XS0, 0), Gpr::RAX);
+                e.store(false, Mem::base_disp(XS0, 4), Gpr::RBX);
+                e.store(false, Mem::base_disp(XS0, 8), Gpr::RCX);
+                e.store(false, Mem::base_disp(XS0, 12), Gpr::RDX);
+                e.pop(Gpr::RDX);
+                e.pop(Gpr::RCX);
+                e.pop(Gpr::RBX);
+                e.pop(Gpr::RAX);
+            }
+            I::X86ReadRflags => {
+                let rd = x64_dst_gp(dst_loc, XS0);
+                let mut e = X64Enc::new(buf);
+                e.buf.emit_u8(0x9C);
+                asm!(e, "pushfq");
+                e.pop(rd);
+                x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+            }
+            I::X86WriteRflags => {
+                let ra = x64_load_gp(locs[args[0].0 as usize], XS0, true, frame, buf);
+                let mut e = X64Enc::new(buf);
+                e.push(ra);
+                e.buf.emit_u8(0x9D);
+                asm!(e, "popfq");
+            }
+            I::X86ReadRsp => {
+                let rd = x64_dst_gp(dst_loc, XS0);
+                X64Enc::new(buf).mov(true, rd, Gpr::RSP);
+                x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+            }
+            I::X86Int3 => {
+                let e = X64Enc::new(buf);
+                e.buf.emit_u8(0xCC);
+                asm!(e, "int3");
+            }
+            I::X86Mfence => {
+                let e = X64Enc::new(buf);
+                e.buf.emit_bytes(&[0x0F, 0xAE, 0xF0]);
+                asm!(e, "mfence");
+            }
+            I::X86Lfence => {
+                let e = X64Enc::new(buf);
+                e.buf.emit_bytes(&[0x0F, 0xAE, 0xE8]);
+                asm!(e, "lfence");
+            }
+            I::X86Pause => {
+                let e = X64Enc::new(buf);
+                e.buf.emit_bytes(&[0xF3, 0x90]);
+                asm!(e, "pause");
+            }
+            I::X86ReloadSegments => {
+                let rc = x64_load_gp(locs[args[0].0 as usize], XS0, false, frame, buf);
+                if rc != XS0 {
+                    X64Enc::new(buf).mov(false, XS0, rc);
+                }
+                let rd_sel = x64_load_gp(locs[args[1].0 as usize], XS1, false, frame, buf);
+                if rd_sel != XS1 {
+                    X64Enc::new(buf).mov(false, XS1, rd_sel);
+                }
+                let mut e = X64Enc::new(buf);
+                let l_next = e.buf.new_label();
+                e.push(Gpr::RAX);
+                e.movzx_r16(XS0, XS0);
+                e.push(XS0);
+                e.emit_rex(true, false, false, false);
+                e.buf.emit_bytes(&[0x8D, 0x05]);
+                let fix_off = e.buf.len();
+                e.buf.emit_u32(0);
+                e.buf.add_fixup(fix_off as u32, l_next, FixupKind::X86Rel32);
+                asm!(e, "lea rax, [rip + .L{}]", l_next.0);
+                e.push(Gpr::RAX);
+                e.buf.emit_bytes(&[0x48, 0xCB]);
+                asm!(e, "retfq");
+                e.buf.bind_label(l_next);
+                e.mov(false, Gpr::RAX, XS1);
+                e.buf.emit_bytes(&[0x8E, 0xD8]); // mov ds, ax
+                e.buf.emit_bytes(&[0x8E, 0xC0]); // mov es, ax
+                e.buf.emit_bytes(&[0x8E, 0xE0]); // mov fs, ax
+                e.buf.emit_bytes(&[0x8E, 0xE8]); // mov gs, ax
+                e.buf.emit_bytes(&[0x8E, 0xD0]); // mov ss, ax
+                asm!(e, "mov ds/es/fs/gs/ss, ax");
+                e.pop(Gpr::RAX);
+            }
+            I::X86SwitchStackAndJump => {
+                // Never returns: move new_rsp -> XS0, entry -> XS1, arg0 -> ABI arg0 reg, pivot RSP, jump.
+                let arg0_reg = Gpr(target.gp_args[0]);
+                let mut e = X64Enc::new(buf);
+                let r_sp = x64_load_gp(locs[args[0].0 as usize], XS0, true, frame, e.buf);
+                if r_sp != XS0 {
+                    e.mov(true, XS0, r_sp);
+                }
+                let r_ent = x64_load_gp(locs[args[1].0 as usize], XS1, true, frame, e.buf);
+                if r_ent != XS1 {
+                    e.mov(true, XS1, r_ent);
+                }
+                let r_a0 = x64_load_gp(locs[args[2].0 as usize], Gpr::RAX, true, frame, e.buf);
+                if r_a0 != arg0_reg {
+                    e.mov(true, arg0_reg, r_a0);
+                }
+                e.mov(true, Gpr::RSP, XS0);
+                e.and_imm(true, Gpr::RSP, -16);
+                e.xor(false, Gpr::RBP, Gpr::RBP);
+                e.push(Gpr::RBP);
+                e.jmp_reg(XS1);
+            }
+            I::X86IretqUser => {
+                // Never returns: args = (rip, user_rsp, rflags, cs_ss) where cs = cs_ss & 0xFFFF, ss = (cs_ss >> 16) & 0xFFFF.
+                let load_pushed4 = |e: &mut X64Enc, loc: Loc, dst: Gpr| match loc {
+                    Loc::Reg(r) => match r.0 {
+                        0 => e.load(true, dst, Mem::base_disp(Gpr::RSP, 24)),
+                        3 => e.load(true, dst, Mem::base_disp(Gpr::RSP, 16)),
+                        1 => e.load(true, dst, Mem::base_disp(Gpr::RSP, 8)),
+                        2 => e.load(true, dst, Mem::base_disp(Gpr::RSP, 0)),
+                        _ => {
+                            if dst.0 != r.0 {
+                                e.mov(true, dst, Gpr(r.0));
+                            }
+                        }
+                    },
+                    Loc::Spill(slot) => {
+                        let off = (frame.spill_base + slot as u32 * frame.spill_stride) as i32 + 32;
+                        e.load(true, dst, Mem::base_disp(Gpr::RSP, off));
+                    }
+                    Loc::Remat(ri) => match frame.remats[ri as usize] {
+                        RematOp::ConstInt(c) => e.mov_imm64(dst, c as u64),
+                        RematOp::SlotAddr(s, disp) => {
+                            let off = frame.slot_offsets[s.0 as usize] as i32 + disp + 32;
+                            e.lea(dst, Mem::base_disp(Gpr::RSP, off));
+                        }
+                        RematOp::DataAddr(d) => e.lea_rip_data(dst, d.0),
+                        RematOp::ConstFloat(bits, _) => e.mov_imm64(dst, bits),
+                        RematOp::VZero => e.xor(false, dst, dst),
+                    },
+                    Loc::None => {}
+                };
+                let mut e = X64Enc::new(buf);
+                e.push(Gpr::RAX);
+                e.push(Gpr::RBX);
+                e.push(Gpr::RCX);
+                e.push(Gpr::RDX);
+                load_pushed4(&mut e, locs[args[0].0 as usize], XS0); // rip
+                load_pushed4(&mut e, locs[args[1].0 as usize], Gpr::RBX); // user_rsp
+                load_pushed4(&mut e, locs[args[2].0 as usize], Gpr::RCX); // rflags
+                load_pushed4(&mut e, locs[args[3].0 as usize], Gpr::RDX); // cs_ss
+                e.mov(true, Gpr::RAX, Gpr::RDX);
+                e.shr_imm(true, Gpr::RAX, 16);
+                e.movzx_r16(Gpr::RAX, Gpr::RAX);
+                e.movzx_r16(Gpr::RDX, Gpr::RDX);
+                e.push(Gpr::RAX); // ss
+                e.push(Gpr::RBX); // user_rsp
+                e.push(Gpr::RCX); // rflags
+                e.push(Gpr::RDX); // cs
+                e.push(XS0);      // rip
+                e.buf.emit_bytes(&[0x48, 0xCF]);
+                asm!(e, "iretq");
+            }
+            I::X86Sysretq => {
+                // Never returns: args = (rip, rflags, user_rsp) -> RCX=rip, R11=rflags, RSP=user_rsp, sysretq.
+                let mut e = X64Enc::new(buf);
+                let r_rip = x64_load_gp(locs[args[0].0 as usize], XS0, true, frame, e.buf);
+                if r_rip != XS0 {
+                    e.mov(true, XS0, r_rip);
+                }
+                let r_flg = x64_load_gp(locs[args[1].0 as usize], XS1, true, frame, e.buf);
+                if r_flg != XS1 {
+                    e.mov(true, XS1, r_flg);
+                }
+                let r_sp = x64_load_gp(locs[args[2].0 as usize], Gpr::RAX, true, frame, e.buf);
+                e.mov(true, Gpr::RSP, r_sp);
+                e.mov(true, Gpr::RCX, XS0);
+                e.buf.emit_bytes(&[0x48, 0x0F, 0x07]);
+                asm!(e, "sysretq");
+            }
+            I::X86SyscallTrampoline => {
+                // Complete `@naked` Ring 3 syscall trampoline:
+                // args = (handler_fn, gs_user_rsp_off, gs_kern_rsp_off).
+                let mut fn_v = args[0];
+                let mut handler_fid = None;
+                for _ in 0..8 {
+                    let Some(def_inst) = func.insts.iter().find(|ins| !ins.is_nop() && ins.dst == fn_v) else {
+                        break;
+                    };
+                    match def_inst.op {
+                        Op::FnAddr(fid) => {
+                            handler_fid = Some(fid);
+                            break;
+                        }
+                        Op::BitCast(inner)
+                        | Op::Copy(inner)
+                        | Op::ZExt(inner)
+                        | Op::SExt(inner)
+                        | Op::Trunc(inner) => fn_v = inner,
+                        _ => break,
+                    }
+                }
+                let user_off = const_int_of(func, args[1]).unwrap_or(16) as u32;
+                let kern_off = const_int_of(func, args[2]).unwrap_or(24) as u32;
+                let mut e = X64Enc::new(buf);
+                e.buf.emit_bytes(&[0x0F, 0x01, 0xF8]);
+                asm!(e, "swapgs");
+                // mov qword ptr gs:[user_off], rsp
+                e.buf.emit_bytes(&[0x65, 0x48, 0x89, 0x24, 0x25]);
+                e.buf.emit_u32(user_off);
+                asm!(e, "mov qword ptr gs:[{user_off}], rsp");
+                // mov rsp, qword ptr gs:[kern_off]
+                e.buf.emit_bytes(&[0x65, 0x48, 0x8B, 0x24, 0x25]);
+                e.buf.emit_u32(kern_off);
+                asm!(e, "mov rsp, qword ptr gs:[{kern_off}]");
+                // push qword ptr gs:[user_off] (SyscallFrame.user_rsp)
+                e.buf.emit_bytes(&[0x65, 0xFF, 0x34, 0x25]);
+                e.buf.emit_u32(user_off);
+                asm!(e, "push qword ptr gs:[{user_off}]");
+                let frame_regs = [
+                    Gpr::R11, Gpr::RCX, Gpr::RAX, Gpr::RDI, Gpr::RSI, Gpr::RDX,
+                    Gpr::R10, Gpr::R8, Gpr::R9, Gpr::RBX, Gpr::RBP,
+                    Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15,
+                ];
+                for r in frame_regs {
+                    e.push(r);
+                }
+                e.buf.emit_u8(0xFC);
+                asm!(e, "cld");
+                let arg0_reg = Gpr(target.gp_args[0]);
+                e.mov(true, arg0_reg, Gpr::RSP);
+                if target.is_win64() {
+                    e.sub_imm(true, Gpr::RSP, 32);
+                }
+                if let Some(fid) = handler_fid {
+                    e.call_reloc(fid);
+                } else {
+                    e.ud2();
+                }
+                if target.is_win64() {
+                    e.add_imm(true, Gpr::RSP, 32);
+                }
+                for r in frame_regs.into_iter().rev() {
+                    e.pop(r);
+                }
+                e.pop(Gpr::RSP);
+                e.buf.emit_bytes(&[0x0F, 0x01, 0xF8]);
+                asm!(e, "swapgs");
+                e.buf.emit_bytes(&[0x48, 0x0F, 0x07]);
+                asm!(e, "sysretq");
+            }
+            I::X86Fxsave | I::X86Fxrstor => {
+                let ra = x64_load_gp(locs[args[0].0 as usize], XS0, true, frame, buf);
+                let is_save = op == I::X86Fxsave;
+                let mut e = X64Enc::new(buf);
+                e.emit_mem_op(false, &[0x0F, 0xAE], if is_save { 0 } else { 1 }, false, Mem::base_disp(ra, 0));
+                asm!(e, "{} [{}]", if is_save { "fxsave" } else { "fxrstor" }, ra.name(true));
+            }
+            I::X86Xsave | I::X86Xrstor => {
+                let rbuf = x64_load_gp(locs[args[0].0 as usize], XS0, true, frame, buf);
+                if rbuf != XS0 {
+                    X64Enc::new(buf).mov(true, XS0, rbuf);
+                }
+                let rmask = x64_load_gp(locs[args[1].0 as usize], XS1, true, frame, buf);
+                if rmask != XS1 {
+                    X64Enc::new(buf).mov(true, XS1, rmask);
+                }
+                let is_save = op == I::X86Xsave;
+                let mut e = X64Enc::new(buf);
+                e.push(Gpr::RAX);
+                e.push(Gpr::RDX);
+                e.mov(false, Gpr::RAX, XS1);
+                e.mov(true, Gpr::RDX, XS1);
+                e.shr_imm(true, Gpr::RDX, 32);
+                e.emit_mem_op(false, &[0x0F, 0xAE], if is_save { 4 } else { 5 }, false, Mem::base_disp(XS0, 0));
+                asm!(e, "{} [{}]", if is_save { "xsave" } else { "xrstor" }, XS0.name(true));
+                e.pop(Gpr::RDX);
+                e.pop(Gpr::RAX);
+            }
+            I::X86Xgetbv => {
+                let ridx = x64_load_gp(locs[args[0].0 as usize], XS0, false, frame, buf);
+                if ridx != XS0 {
+                    X64Enc::new(buf).mov(false, XS0, ridx);
+                }
+                let rd = x64_dst_gp(dst_loc, XS0);
+                let save_rax = rd != Gpr::RAX;
+                let save_rcx = rd != Gpr::RCX;
+                let save_rdx = rd != Gpr::RDX;
+                let mut e = X64Enc::new(buf);
+                if save_rax { e.push(Gpr::RAX); }
+                if save_rcx { e.push(Gpr::RCX); }
+                if save_rdx { e.push(Gpr::RDX); }
+                e.mov(false, Gpr::RCX, XS0);
+                e.buf.emit_bytes(&[0x0F, 0x01, 0xD0]);
+                asm!(e, "xgetbv");
+                e.shl_imm(true, Gpr::RDX, 32);
+                e.or(true, Gpr::RAX, Gpr::RDX);
+                if save_rax { e.mov(true, XS0, Gpr::RAX); }
+                if save_rdx { e.pop(Gpr::RDX); }
+                if save_rcx { e.pop(Gpr::RCX); }
+                if save_rax {
+                    e.pop(Gpr::RAX);
+                    if rd != XS0 { e.mov(true, rd, XS0); }
+                }
+                x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+            }
+            I::X86Xsetbv => {
+                let ridx = x64_load_gp(locs[args[0].0 as usize], XS0, false, frame, buf);
+                if ridx != XS0 {
+                    X64Enc::new(buf).mov(false, XS0, ridx);
+                }
+                let rval = x64_load_gp(locs[args[1].0 as usize], XS1, true, frame, buf);
+                if rval != XS1 {
+                    X64Enc::new(buf).mov(true, XS1, rval);
+                }
+                let mut e = X64Enc::new(buf);
+                e.push(Gpr::RAX);
+                e.push(Gpr::RCX);
+                e.push(Gpr::RDX);
+                e.mov(false, Gpr::RCX, XS0);
+                e.mov(false, Gpr::RAX, XS1);
+                e.mov(true, Gpr::RDX, XS1);
+                e.shr_imm(true, Gpr::RDX, 32);
+                e.buf.emit_bytes(&[0x0F, 0x01, 0xD1]);
+                asm!(e, "xsetbv");
+                e.pop(Gpr::RDX);
+                e.pop(Gpr::RCX);
+                e.pop(Gpr::RAX);
+            }
             _ => unreachable!("unhandled x86-64 AsmOp: {op:?}"),
         },
     }
@@ -6603,7 +7059,7 @@ fn emit_x64_call_args(
     cfg: &OptConfig,
     args: ArgRange,
     extra_callee: Option<(Loc, Gpr)>,
-    _call_conv: CallConv,
+    call_conv: CallConv,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
     buf: &mut CodeBuf,
@@ -6615,7 +7071,17 @@ fn emit_x64_call_args(
     let mut stack_i = 0i32;
     #[allow(non_snake_case)]
     let XFS0 = Xmm(target.fp_scratch0);
-    let is_win64 = target.is_win64();
+    let is_win64 = match call_conv {
+        CallConv::ExternWin64 => true,
+        CallConv::ExternSysV => false,
+        _ => target.is_win64(),
+    };
+    const WIN_GP: &[u8] = &[1, 2, 8, 9];
+    const WIN_FP: &[u8] = &[0, 1, 2, 3];
+    const SYSV_GP: &[u8] = &[7, 6, 2, 1, 8, 9];
+    const SYSV_FP: &[u8] = &[0, 1, 2, 3, 4, 5, 6, 7];
+    let gp_args = if is_win64 { WIN_GP } else { SYSV_GP };
+    let fp_args = if is_win64 { WIN_FP } else { SYSV_FP };
     for &a in &func.args[args.as_usize()] {
         let ty = func.val_ty(a);
         let src = locs[a.0 as usize];
@@ -6624,10 +7090,10 @@ fn emit_x64_call_args(
                 Some(c) => c,
                 None => continue,
             };
-            if pos < target.gp_args.len() {
+            if pos < gp_args.len() {
                 let dst = match cls {
-                    RegClass::Gp => Loc::Reg(PReg(target.gp_args[pos])),
-                    RegClass::Fp => Loc::Reg(PReg(target.fp_args[pos])),
+                    RegClass::Gp => Loc::Reg(PReg(gp_args[pos])),
+                    RegClass::Fp => Loc::Reg(PReg(fp_args[pos])),
                 };
                 tmp_copies.push((dst, src, ty));
             } else {
@@ -6648,8 +7114,8 @@ fn emit_x64_call_args(
         } else {
             match TargetDesc::reg_class(ty) {
                 Some(RegClass::Gp) => {
-                    if gp_i < target.gp_args.len() {
-                        tmp_copies.push((Loc::Reg(PReg(target.gp_args[gp_i])), src, ty));
+                    if gp_i < gp_args.len() {
+                        tmp_copies.push((Loc::Reg(PReg(gp_args[gp_i])), src, ty));
                         gp_i += 1;
                     } else {
                         let mem = Mem::base_disp(Gpr::RSP, stack_i * 8);
@@ -6659,8 +7125,8 @@ fn emit_x64_call_args(
                     }
                 }
                 Some(RegClass::Fp) => {
-                    if fp_i < target.fp_args.len() {
-                        tmp_copies.push((Loc::Reg(PReg(target.fp_args[fp_i])), src, ty));
+                    if fp_i < fp_args.len() {
+                        tmp_copies.push((Loc::Reg(PReg(fp_args[fp_i])), src, ty));
                         fp_i += 1;
                     } else {
                         let mem = Mem::base_disp(Gpr::RSP, stack_i * 8);

@@ -1713,6 +1713,7 @@ fn resolved_call_desc(call: ResolvedCall) -> &'static str {
             AtomicOp::FetchSub => "Atomically subtracts `delta` and returns the previous value.",
             AtomicOp::FetchOr => "Atomically bitwise-ORs `mask` and returns the previous value.",
             AtomicOp::FetchAnd => "Atomically bitwise-ANDs `mask` and returns the previous value.",
+            AtomicOp::FetchXor => "Atomically bitwise-XORs `mask` and returns the previous value.",
             AtomicOp::CompareExchange => "Atomically replaces `expected` with `new` if equal; returns `true` on success.",
             AtomicOp::Wait => "Blocks the calling thread while the atomic value equals `expected` (futex wait).",
             AtomicOp::WaitTimeout => "Blocks the calling thread while the atomic value equals `expected` up to `timeout_ms` milliseconds; returns `true` if value changed.",

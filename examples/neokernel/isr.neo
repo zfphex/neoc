@@ -1,0 +1,193 @@
+# Real hardware exception, page fault, trap recovery, and APIC IRQ handlers.
+
+use types
+use arch
+use mm
+
+# --- x86-64 IDT construction ---
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd)
+fn idt_set_gate(idt_base: u64, vec: u64, handler: u64, ist: u8, type_attr: u8):
+    unsafe:
+        mut ent = (idt_base + vec * 16) as mut Ptr[IdtEntry]
+        ent.offset_lo = (handler & 0xFFFF) as u16
+        ent.selector = 0x08
+        ent.ist = ist
+        ent.type_attr = type_attr
+        ent.offset_mid = ((handler >> 16) & 0xFFFF) as u16
+        ent.offset_hi = ((handler >> 32) & 0xFFFF_FFFF) as u32
+        ent.zero = 0
+
+# --- x86-64 `@interrupt` handlers ---
+
+# Vector 3 (#BP): tests `cld` fix by copying 512 bytes while interrupted code had `RFLAGS.DF == 1`.
+@arch(x64)
+@interrupt
+@requires(no_traps, max_stack_bytes(2048))
+fn isr_breakpoint(frame: Ptr[InterruptFrame]):
+    _ = frame
+    unsafe:
+        mut cpu = get_cpu_local_addr() as mut Ptr[CpuLocal]
+        mut src = CopyBlock512(words: splat(0))
+        mut dst = CopyBlock512(words: splat(0))
+        loop i in 0..64:
+            src.words[i] = 0xA500_0000_0000_0000 | (i as u64)
+        # 512-byte struct copy lowers to `rep movsb`; fails immediately if `cld` is missing!
+        dst = src
+        mut ok: u64 = 1
+        loop i in 0..64:
+            if dst.words[i] != (0xA500_0000_0000_0000 | (i as u64)):
+                ok = 0
+        cpu.df_test_ok = ok
+        _ = cpu.bp_hits.fetch_add(1, Ordering.Relaxed)
+
+# Vector 6 (#UD): catches freestanding `ud2` traps (`assert`/bounds) from a leaf test fn and returns to caller.
+@arch(x64)
+@interrupt
+@requires(no_traps, max_stack_bytes(512))
+fn isr_invalid_opcode(frame: Ptr[InterruptFrame]):
+    unsafe:
+        mut cpu = get_cpu_local_addr() as mut Ptr[CpuLocal]
+        _ = cpu.ud_hits.fetch_add(1, Ordering.Relaxed)
+        # Leaf trap function has `omit_frame`: top of `frame.rsp` is the caller return address!
+        mut mf = (frame as u64) as mut Ptr[InterruptFrame]
+        ret_addr = (mf.rsp as Ptr[u64]).read()
+        mf.rip = ret_addr
+        mf.rsp = mf.rsp +% 8
+
+# Vector 14 (#PF): `@interrupt(error_code)` reads CR2, demand-maps a physical frame, `invlpg`, resumes.
+@arch(x64)
+@interrupt(error_code)
+@requires(max_stack_bytes(1024))
+fn isr_page_fault(frame: Ptr[InterruptFrame], err_code: u64):
+    _ = frame
+    unsafe:
+        cr2 = x64.read_cr2()
+        mut cpu = get_cpu_local_addr() as mut Ptr[CpuLocal]
+        mut k = cpu.kernel_ptr as mut Ptr[Kernel]
+        cpu.last_cr2 = cr2
+        cpu.last_pf_err = err_code
+        _ = cpu.pf_hits.fetch_add(1, Ordering.Relaxed)
+        if k.demand_vaddr != 0 && (cr2 & (~(0xFFF as u64))) == k.demand_vaddr:
+            pg_opt = pmm_alloc_page(k)
+            if pg_opt is Option.Some(phys):
+                k.demand_mapped_phys = phys as u64
+                fl = PteFlags.Present | PteFlags.Writable | PteFlags.NoExec
+                _ = vmm_map_4k(k, k.demand_vaddr, phys as u64, fl)
+                return
+        kprint("\r\n[FATAL] Unhandled #PF cr2=")
+        kprint_hex(cr2)
+        kprint(" err=")
+        kprint_hex(err_code)
+        kprint(" rip=")
+        kprint_hex(frame.rip)
+        kprint("\r\n")
+        arch_qemu_exit(2)
+
+# Vector 32: Local APIC periodic timer IRQ.
+@arch(x64)
+@interrupt
+@requires(no_traps, max_stack_bytes(512))
+fn isr_apic_timer(frame: Ptr[InterruptFrame]):
+    _ = frame
+    unsafe:
+        mut cpu = get_cpu_local_addr() as mut Ptr[CpuLocal]
+        k = cpu.kernel_ptr as Ptr[Kernel]
+        _ = cpu.irq_ticks.fetch_add(1, Ordering.Relaxed)
+        lapic_eoi(k.lapic_base)
+
+# Vector 40: Cross-core SMP IPI handler.
+@arch(x64)
+@interrupt
+@requires(no_traps, max_stack_bytes(512))
+fn isr_smp_ipi(frame: Ptr[InterruptFrame]):
+    _ = frame
+    unsafe:
+        mut cpu = get_cpu_local_addr() as mut Ptr[CpuLocal]
+        k = cpu.kernel_ptr as Ptr[Kernel]
+        _ = cpu.ipi_hits.fetch_add(1, Ordering.Relaxed)
+        lapic_eoi(k.lapic_base)
+
+@arch(x64)
+@interrupt(error_code)
+fn isr_general_protection(frame: Ptr[InterruptFrame], err_code: u64):
+    unsafe:
+        kprint("\r\n[FATAL] #GP err=")
+        kprint_hex(err_code)
+        kprint(" rip=")
+        kprint_hex(frame.rip)
+        kprint(" cs=")
+        kprint_hex(frame.cs)
+        kprint(" rsp=")
+        kprint_hex(frame.rsp)
+        kprint("\r\n")
+        arch_qemu_exit(3)
+
+@arch(x64)
+@interrupt(error_code)
+fn isr_double_fault(frame: Ptr[InterruptFrame], err_code: u64):
+    _ = err_code
+    unsafe:
+        kprint("\r\n[FATAL] #DF rip=")
+        kprint_hex(frame.rip)
+        kprint("\r\n")
+        arch_qemu_exit(4)
+
+@arch(x64)
+@requires(no_alloc, no_float, no_simd)
+fn x64_init_idt(mut k: mut Ptr[Kernel]):
+    unsafe:
+        idt = k.idt_base
+        mem_zero_bytes(idt, 4096)
+        idt_set_gate(idt, 3, (isr_breakpoint as Ptr[void]) as u64, 0, 0x8E)
+        idt_set_gate(idt, 6, (isr_invalid_opcode as Ptr[void]) as u64, 0, 0x8E)
+        idt_set_gate(idt, 8, (isr_double_fault as Ptr[void]) as u64, 1, 0x8E)
+        idt_set_gate(idt, 13, (isr_general_protection as Ptr[void]) as u64, 0, 0x8E)
+        idt_set_gate(idt, 14, (isr_page_fault as Ptr[void]) as u64, 0, 0x8E)
+        idt_set_gate(idt, 32, (isr_apic_timer as Ptr[void]) as u64, 0, 0x8E)
+        idt_set_gate(idt, 40, (isr_smp_ipi as Ptr[void]) as u64, 0, 0x8E)
+        k.idt_desc.limit = 4095
+        k.idt_desc.base = idt
+        x64.lidt(k.idt_desc.as_ptr() as u64)
+
+# --- AArch64 `@interrupt` handlers + `@naked @align(2048)` VBAR_EL1 vector table ---
+
+@arch(arm64)
+@interrupt
+@requires(no_traps, max_stack_bytes(512))
+fn arm64_sync_el1(frame: Ptr[InterruptFrame]):
+    unsafe:
+        mut cpu = get_cpu_local_addr() as mut Ptr[CpuLocal]
+        _ = cpu.ud_hits.fetch_add(1, Ordering.Relaxed)
+        mut mf = (frame as u64) as mut Ptr[InterruptFrame]
+        mf.rip = mf.rip +% 4
+
+@arch(arm64)
+@interrupt
+@requires(no_traps, max_stack_bytes(512))
+fn arm64_irq_el1(frame: Ptr[InterruptFrame]):
+    _ = frame
+    unsafe:
+        mut cpu = get_cpu_local_addr() as mut Ptr[CpuLocal]
+        _ = cpu.irq_ticks.fetch_add(1, Ordering.Relaxed)
+
+@arch(arm64)
+@naked
+@align(2048)
+fn arm64_el1_vectors():
+    unsafe:
+        arm64.vector_table_16(
+            (arm64_sync_el1 as Ptr[void]) as u64,
+            (arm64_irq_el1 as Ptr[void]) as u64,
+            (arm64_sync_el1 as Ptr[void]) as u64,
+            (arm64_irq_el1 as Ptr[void]) as u64,
+        )
+
+@arch(arm64)
+@requires(no_alloc, no_float, no_simd)
+fn arm64_init_vectors():
+    unsafe:
+        vbar = (arm64_el1_vectors as Ptr[void]) as u64
+        arm64.write_vbar_el1(vbar)
+        arm64.isb()
