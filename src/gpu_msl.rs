@@ -1059,7 +1059,7 @@ impl<'a> BodyEmitter<'a> {
         let ety = self.cf.typed.expr_types[eid.0 as usize];
         let expr = &self.cf.ast.expr(eid).kind;
         match expr {
-            ExprKind::Int(v) => {
+            ExprKind::Int(v, _) => {
                 let _ = write!(self.out, "{v}");
                 if ety == TypeId::U32 {
                     self.out.push('u');
@@ -1067,7 +1067,7 @@ impl<'a> BodyEmitter<'a> {
                     self.out.push_str("ul");
                 }
             }
-            ExprKind::IntWide(idx) => {
+            ExprKind::IntWide(idx, _) => {
                 let v = self.cf.ast.wide_ints[*idx as usize];
                 let _ = write!(self.out, "{v}");
                 if ety == TypeId::U32 {
@@ -1076,7 +1076,7 @@ impl<'a> BodyEmitter<'a> {
                     self.out.push_str("ul");
                 }
             }
-            ExprKind::Float(v) => {
+            ExprKind::Float(v, _) => {
                 if v.fract() == 0.0 {
                     let _ = write!(self.out, "{v:.1}f");
                 } else {

@@ -526,7 +526,7 @@ fn _mac_dispatch_async_trampoline(raw: mut Ptr[void]):
         mut f: extern fn(mut Ptr[void]) = _mac_dispatch_sync_trampoline
         mut d = raw
         if true:
-            ctx = box_from_raw(raw as mut Ptr[MacDispatchCtx])
+            ctx = Box.from_raw(raw as mut Ptr[MacDispatchCtx])
             f = ctx.f
             d = ctx.data
         f(d)
@@ -549,7 +549,7 @@ fn _mac_dispatch_main_async(f: extern fn(mut Ptr[void]), data: mut Ptr[void]):
         if pthread_main_np() != 0:
             f(data)
             return
-        ctx = box_into_raw(Box(MacDispatchCtx(f: f, data: data)))
+        ctx = Box(MacDispatchCtx(f: f, data: data)).into_raw()
         dispatch_async_f(_dispatch_main_q.as_ptr(), ctx, _mac_dispatch_async_trampoline)
 
 @os(macos)
@@ -925,7 +925,7 @@ fn _mac_create_on_main(raw: mut Ptr[void]):
 
             view = NeoWinView.init_with_frame(NeoWinView.alloc(), rect)
             with mut NeoWinView.ivar(view) as st:
-                st.shared = Some(shared_from_raw(args.shared_raw))
+                st.shared = Some(Shared.from_raw(args.shared_raw))
             view.set_wants_layer(true)
             view.set_layer_contents_placement(11)
             if NSString.string_with_utf8("public.file-url") is Some(file_url_type):
@@ -1060,7 +1060,7 @@ struct MacSetTitleArgs:
 fn _mac_set_title_on_main(raw: mut Ptr[void]):
     with _mac_assume_main_thread():
         unsafe:
-            args = box_from_raw(raw as mut Ptr[MacSetTitleArgs])
+            args = Box.from_raw(raw as mut Ptr[MacSetTitleArgs])
             ts = args.title.as_str()
             title_ns = NSString.init_with_bytes(NSString.alloc(), ts.as_ptr(), ts.len(), MAC_NS_UTF8_STRING_ENCODING) or return
             args.win.set_title(title_ns)
@@ -1248,7 +1248,7 @@ fn _win_platform_create(title: str, width: i32, height: i32, gpu: bool) -> (Plat
             title_len: title.len(),
             width: width,
             height: height,
-            shared_raw: shared_into_raw(shared.share()),
+            shared_raw: shared.share().into_raw(),
             out_win: out_win.as_mut_ptr(),
             out_view: out_view.as_mut_ptr(),
             out_layer: None,
@@ -1419,7 +1419,7 @@ fn _win_platform_poll_extra(shared: Ptr[WinSharedState]):
 fn _win_platform_set_title(pw: PlatformWindow, title: str):
     if pw.ns_window is Some(win):
         unsafe:
-            args = box_into_raw(Box(MacSetTitleArgs(win: win as Id[NSWindow], title: String.from(title))))
+            args = Box(MacSetTitleArgs(win: win as Id[NSWindow], title: String.from(title))).into_raw()
             _mac_dispatch_main_async(_mac_set_title_on_main, args)
 
 @os(macos)

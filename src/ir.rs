@@ -2176,7 +2176,7 @@ pub fn interp_program_with_rodata(
         data_addrs.push(aligned as i64);
         mem.extend_from_slice(blob);
     }
-    let rets = interp_call(funcs, &data_addrs, entry, entry_args, &mut mem, 0)?;
+    let (rets, _) = interp_call(funcs, &data_addrs, entry, entry_args, &[], &mut mem, 0)?;
     Ok(rets.first().copied().unwrap_or(0))
 }
 
@@ -2185,14 +2185,16 @@ fn interp_call(
     data_addrs: &[i64],
     fn_idx: usize,
     call_args: &[i64],
+    call_vecs: &[[u32; 8]],
     mem: &mut Vec<u8>,
     depth: u32,
-) -> Result<Vec<i64>, String> {
+) -> Result<(Vec<i64>, Vec<[u32; 8]>), String> {
     if depth > 4096 {
         return Err("IR interpreter stack overflow".into());
     }
     let mut cur_fn_idx = fn_idx;
     let mut cur_args: Vec<i64> = call_args.to_vec();
+    let mut cur_vecs: Vec<[u32; 8]> = call_vecs.to_vec();
 
     'tail: loop {
         let func = &funcs[cur_fn_idx];
@@ -2209,9 +2211,13 @@ fn interp_call(
         let mut next_vals: Vec<i64> = Vec::new();
         let mut next_vecs: Vec<[u32; 8]> = Vec::new();
         let mut last_rets: Vec<i64> = Vec::new();
+        let mut last_ret_vecs: Vec<[u32; 8]> = Vec::new();
         let entry = &func.blocks[0];
         for (i, &p) in func.block_params[entry.params_range()].iter().enumerate() {
             vals[p.0 as usize] = cur_args[i];
+            if let Some(&v) = cur_vecs.get(i) {
+                vecs[p.0 as usize] = v;
+            }
         }
 
         let mut bb = BlockId(0);
@@ -2600,13 +2606,26 @@ fn interp_call(
                     | Op::LoadRelaxed64 { ptr, offset }
                     | Op::VolatileLoad { ptr, offset } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
-                        let sz = inst.ty.byte_size() as usize;
-                        if addr + sz <= mem.len() {
-                            let mut buf = [0u8; 8];
-                            buf[..sz].copy_from_slice(&mem[addr..addr + sz]);
-                            i64::from_le_bytes(buf)
-                        } else {
+                        if matches!(inst.ty, IrType::V128(_) | IrType::V256(_)) {
+                            let n = if matches!(inst.ty, IrType::V256(_)) { 8 } else { 4 };
+                            let mut lanes = [0u32; 8];
+                            if addr + n * 4 <= mem.len() {
+                                for k in 0..n {
+                                    let off = addr + k * 4;
+                                    lanes[k] = u32::from_le_bytes(mem[off..off + 4].try_into().unwrap());
+                                }
+                            }
+                            vecs[inst.dst.0 as usize] = lanes;
                             0
+                        } else {
+                            let sz = inst.ty.byte_size() as usize;
+                            if addr + sz <= mem.len() {
+                                let mut buf = [0u8; 8];
+                                buf[..sz].copy_from_slice(&mem[addr..addr + sz]);
+                                i64::from_le_bytes(buf)
+                            } else {
+                                0
+                            }
                         }
                     }
                     Op::AtomicLoad { ptr, .. } => {
@@ -2676,10 +2695,22 @@ fn interp_call(
                     | Op::StoreRelease64 { ptr, offset, val }
                     | Op::VolatileStore { ptr, offset, val } => {
                         let addr = (vals[ptr.0 as usize] + offset as i64) as usize;
-                        let sz = func.val_ty(val).byte_size() as usize;
-                        let bytes = vals[val.0 as usize].to_le_bytes();
-                        if addr + sz <= mem.len() {
-                            mem[addr..addr + sz].copy_from_slice(&bytes[..sz]);
+                        let vty = func.val_ty(val);
+                        if matches!(vty, IrType::V128(_) | IrType::V256(_)) {
+                            let n = if matches!(vty, IrType::V256(_)) { 8 } else { 4 };
+                            let lanes = vecs[val.0 as usize];
+                            if addr + n * 4 <= mem.len() {
+                                for k in 0..n {
+                                    let off = addr + k * 4;
+                                    mem[off..off + 4].copy_from_slice(&lanes[k].to_le_bytes());
+                                }
+                            }
+                        } else {
+                            let sz = vty.byte_size() as usize;
+                            let bytes = vals[val.0 as usize].to_le_bytes();
+                            if addr + sz <= mem.len() {
+                                mem[addr..addr + sz].copy_from_slice(&bytes[..sz]);
+                            }
                         }
                         0
                     }
@@ -4119,14 +4150,26 @@ fn interp_call(
                             .iter()
                             .map(|a| vals[a.0 as usize])
                             .collect();
-                        last_rets = interp_call(
+                        let cvecs: Vec<[u32; 8]> = func.args[args.as_usize()]
+                            .iter()
+                            .map(|a| vecs[a.0 as usize])
+                            .collect();
+                        let (r, rv) = interp_call(
                             funcs,
                             data_addrs,
                             target_fn as usize,
                             &cargs,
+                            &cvecs,
                             mem,
                             depth + 1,
                         )?;
+                        last_rets = r;
+                        last_ret_vecs = rv;
+                        if inst.dst != ValueId::NONE {
+                            if let Some(&v0) = last_ret_vecs.first() {
+                                vecs[inst.dst.0 as usize] = v0;
+                            }
+                        }
                         last_rets.first().copied().unwrap_or(0)
                     }
                     Op::CallIndirect { callee, args, .. } => {
@@ -4135,14 +4178,26 @@ fn interp_call(
                             .iter()
                             .map(|a| vals[a.0 as usize])
                             .collect();
-                        last_rets = interp_call(
+                        let cvecs: Vec<[u32; 8]> = func.args[args.as_usize()]
+                            .iter()
+                            .map(|a| vecs[a.0 as usize])
+                            .collect();
+                        let (r, rv) = interp_call(
                             funcs,
                             data_addrs,
                             target_fn,
                             &cargs,
+                            &cvecs,
                             mem,
                             depth + 1,
                         )?;
+                        last_rets = r;
+                        last_ret_vecs = rv;
+                        if inst.dst != ValueId::NONE {
+                            if let Some(&v0) = last_ret_vecs.first() {
+                                vecs[inst.dst.0 as usize] = v0;
+                            }
+                        }
                         last_rets.first().copied().unwrap_or(0)
                     }
                     Op::CallRuntime { func: rt, args } => {
@@ -4161,6 +4216,7 @@ fn interp_call(
                                         data_addrs,
                                         thunk_fn,
                                         &[0, 0, count, env_ptr],
+                                        &[],
                                         mem,
                                         depth + 1,
                                     )?;
@@ -4183,6 +4239,7 @@ fn interp_call(
                                         data_addrs,
                                         fid,
                                         &[env_ptr],
+                                        &[],
                                         mem,
                                         depth + 1,
                                     )?;
@@ -4200,6 +4257,7 @@ fn interp_call(
                                     data_addrs,
                                     thunk_fn,
                                     &[env_ptr, out_addr as i64],
+                                    &[],
                                     mem,
                                     depth + 1,
                                 )?;
@@ -4231,7 +4289,12 @@ fn interp_call(
                             _ => interp_runtime(rt, &cargs)?,
                         }
                     }
-                    Op::CallRet(idx) => last_rets.get(idx as usize).copied().unwrap_or(0),
+                    Op::CallRet(idx) => {
+                        if let Some(&v) = last_ret_vecs.get(idx as usize) {
+                            vecs[inst.dst.0 as usize] = v;
+                        }
+                        last_rets.get(idx as usize).copied().unwrap_or(0)
+                    }
                     Op::TrapBounds { idx, len, loc_id } => {
                         let iv = vals[idx.0 as usize] as u64;
                         let lv = vals[len.0 as usize] as u64;
@@ -4298,13 +4361,21 @@ fn interp_call(
                         .iter()
                         .map(|v| vals[v.0 as usize])
                         .collect();
+                    let out_v: Vec<[u32; 8]> = func.args[args.as_usize()]
+                        .iter()
+                        .map(|v| vecs[v.0 as usize])
+                        .collect();
                     mem.truncate(mem_base);
-                    return Ok(out);
+                    return Ok((out, out_v));
                 }
                 Term::TailCall { target_fn, args, .. } => {
                     cur_args = func.args[args.as_usize()]
                         .iter()
                         .map(|a| vals[a.0 as usize])
+                        .collect();
+                    cur_vecs = func.args[args.as_usize()]
+                        .iter()
+                        .map(|a| vecs[a.0 as usize])
                         .collect();
                     mem.truncate(mem_base);
                     cur_fn_idx = target_fn as usize;

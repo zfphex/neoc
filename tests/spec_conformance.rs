@@ -1001,7 +1001,7 @@ fn phase6_reflection_profiling_ffi_packages_and_aot() {
     let sc_src = r#"
 fn main() -> i32:
     s, c = sincos(0.0)
-    t = clock_cycles()
+    t = clock.cycles()
     ok = select(t > 0, 1, 0)
     return (s * 100.0 + c * 100.0) as i32 + ok
 "#;
@@ -4049,8 +4049,8 @@ fn main() -> i32:
     with mut arr[1] as elem:
         elem += 10
     unsafe:
-        p = arr.as_mut_slice().as_ptr()
-        mut s = slice_from_raw_parts_mut(p, 3)
+        p = arr.as_mut_slice().as_mut_ptr()
+        mut s = p.as_mut_slice(3)
         s[2] = 30
     big = sum12(1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12)
     return c.val + arr[1] + arr[2] + big
@@ -4060,7 +4060,7 @@ fn main() -> i32:
     assert_eq!(res, 135);
 
     expect_error_rule(
-        "fn main():\n    mut arr: [i32, 2] = [1, 2]\n    unsafe:\n        p = arr[..].as_ptr()\n    _ = slice_from_raw_parts(p, 2)\n",
+        "fn main():\n    mut arr: [i32, 2] = [1, 2]\n    p = unsafe:\n        arr[..].as_ptr()\n    _ = p.as_slice(2)\n",
         "ffi.ptr.quarantine",
     );
 }
@@ -5050,15 +5050,15 @@ fn main() -> i32:
     stream_mixed_slice(scratch.as_mut_slice(), dst.as_mut_slice(), src)
     s_sum = dst[0] + dst[16] + scratch[15]
 
-    # 3. simd_movemask on f32x4, i32x4, f64x2
+    # 3. .movemask() on f32x4, i32x4, f64x2
     vf = Vec4f(-1.0, 2.0, -3.0, 4.0)
-    mf = simd_movemask(vf)
+    mf = vf.movemask()
     # lanes 0 and 2 negative => 0b0101 = 5
     vi = Vec4i(1, -2, 3, -4)
-    mi = simd_movemask(vi)
+    mi = vi.movemask()
     # lanes 1 and 3 negative => 0b1010 = 10
     vd = Vec2d(-1.0, 1.0)
-    md = simd_movemask(vd)
+    md = vd.movemask()
     # lane 0 negative => 0b01 = 1
 
     return (c_sum + s_sum + mf + mi + md) as i32
@@ -8198,15 +8198,15 @@ fn pair_exit(mut p: PairScope) -> (i32, i32):
 
 @drop(token_drop)
 struct DropToken:
-    counter: Ptr[i32]
+    counter: mut Ptr[i32]
 
 fn token_drop(mut t: DropToken):
     unsafe:
-        mut s = slice_from_raw_parts_mut(t.counter, 1)
+        mut s = t.counter.as_mut_slice(1)
         s[0] = s[0] + 1
 
 struct DropScope:
-    counter: Ptr[i32]
+    counter: mut Ptr[i32]
 
 @with(drop_scope_exit)
 fn DropScope.enter(mut s: DropScope):
@@ -8260,7 +8260,7 @@ fn main() -> i32:
     mut drops = Vec[i32]()
     drops.push(0)
     p = unsafe:
-        drops.as_mut_slice().as_ptr()
+        drops.as_mut_slice().as_mut_ptr()
     mut ds = DropScope(counter: p)
     with ds.enter():
         _ = 0
@@ -10135,6 +10135,356 @@ fn main() -> i32:
         assert!(err.has_rule(rule), "expected rule `{rule}`, got:\n{}", err.render());
     }
 }
+
+#[test]
+fn test_numeric_literal_suffixes_and_format() {
+    let src = r#"
+const C_U32: u32 = 0xFF_u32
+const C_F32: f32 = 0.5f32
+const C_U64: u64 = 1_000_u64
+
+fn chk_u8(x: u8) -> i64:
+    return x as i64
+fn chk_i8(x: i8) -> i64:
+    return x as i64
+fn chk_u16(x: u16) -> i64:
+    return x as i64
+fn chk_i16(x: i16) -> i64:
+    return x as i64
+fn chk_u32(x: u32) -> i64:
+    return x as i64
+fn chk_i32(x: i32) -> i64:
+    return x as i64
+fn chk_u64(x: u64) -> i64:
+    return x as i64
+fn chk_i64(x: i64) -> i64:
+    return x
+fn chk_f32(x: f32) -> f64:
+    return x as f64
+fn chk_f64(x: f64) -> f64:
+    return x
+
+fn main() -> i32:
+    a = 0u8
+    b = 1i8
+    c = 2u16
+    d = -3i16
+    e = 4u32
+    f = -5i32
+    g = 1_000_u64
+    h = -2_000_i64
+    hx = 0x10_u32
+    bn = 0b1010_u8
+    oc = 0o10_i16
+    fl1 = 0.0f32
+    fl2 = 1.5_f64
+    fl3 = 3f32
+    fl4 = 2_f64
+    fl5 = 1.0e2f32
+
+    # Check exact types via typed helper calls + check values:
+    # 0+1+2-3+4-5+1000-2000+16+10+8 = -967; C_U32(255)+C_U64(1000) = 1255
+    # fl1(0)+fl3(3)+fl5(100)+C_F32(0.5) = 103.5; fl2(1.5)+fl4(2.0) = 3.5 -> 107
+    # -967 + 1255 + 107 = 395
+    isum = chk_u8(a) + chk_i8(b) + chk_u16(c) + chk_i16(d) + chk_u32(e) + chk_i32(f) + chk_u64(g) + chk_i64(h) + chk_u32(hx) + chk_u8(bn) + chk_i16(oc) + chk_u32(C_U32) + chk_u64(C_U64)
+    fsum = chk_f32(fl1) + chk_f64(fl2) + chk_f32(fl3) + chk_f64(fl4) + chk_f32(fl5) + chk_f32(C_F32)
+    return (isum as i32) + (fsum as i32)
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).expect("literal suffixes JIT"), 395);
+
+    // Suffixed literals opt out of numeric inference.
+    expect_error_rule(
+        "fn main():\n    mut v = 0u32\n    b: u64 = 1\n    v += b\n",
+        "types.prim.widening",
+    );
+    expect_error_rule(
+        "fn main():\n    mut dp = 0.0f32\n    b: f64 = 1.0\n    dp += b\n",
+        "types.prim.widening",
+    );
+
+    // Invalid literal suffixes are rejected by the lexer.
+    for bad in [
+        "fn main():\n    _ = 0u128\n",
+        "fn main():\n    _ = 1.0f16\n",
+        "fn main():\n    _ = 1.0u32\n",
+        "fn main():\n    _ = 0b10f32\n",
+        "fn main():\n    _ = 0o77_f32\n",
+        "fn main():\n    _ = 0xFF_z32\n",
+    ] {
+        assert!(
+            compile_source("bad_suffix.neo", bad, CompileOptions::default()).is_err(),
+            "expected lex error for:\n{bad}"
+        );
+    }
+
+    // Formatter preserves literal suffixes cleanly.
+    let fmt_src = "fn main():\n    a = 0u32\n    b = 0.5f32\n    c = 10_i64\n";
+    let formatted =
+        neoc::fmt::format_source(fmt_src, neoc::fmt::FmtConfig::default()).expect("format suffixes");
+    assert!(formatted.contains("0u32"), "missing 0u32 in:\n{formatted}");
+    assert!(formatted.contains("0.5f32"), "missing 0.5f32 in:\n{formatted}");
+    assert!(formatted.contains("10_i64"), "missing 10_i64 in:\n{formatted}");
+}
+
+#[test]
+fn test_namespaced_builtins_and_ptr_as_str() {
+    let src = r#"
+@simd
+struct V4:
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+
+fn main() -> i32:
+    bytes: [u8, 5] = [104, 101, 108, 108, 111]
+    s_len = unsafe:
+        p = bytes[..].as_ptr()
+        s = p.as_str(5)
+        assert(s == "hello")
+        s.len() as i32
+
+    b = Box[i32](77)
+    b_val = unsafe:
+        rp = b.into_raw()
+        b2 = Box.from_raw(rp)
+        b2.as_ptr().read()
+
+    sh = Shared[i32](33)
+    sh_val = unsafe:
+        sp = sh.into_raw()
+        sh_clone = Shared.clone_raw(sp)
+        sh_orig = Shared.from_raw(sp)
+        sh_clone.as_ptr().read() + sh_orig.as_ptr().read()
+
+    Atomic.fence(Ordering.SeqCst)
+    v = V4(-1.0, 2.0, -3.0, 4.0)
+    mm = v.movemask() as i32
+    Simd.stream_fence()
+
+    _ = clock.cycles()
+    _ = clock.nanos()
+    _ = clock.seconds()
+    _ = clock.unix_seconds()
+    _ = clock.utc_offset()
+    _ = clock.frequency()
+    _ = clock.timer_overhead()
+
+    # 5 + 77 + 66 + 5 (bits 0 and 2 set => 0b0101 = 5) = 153
+    return s_len + b_val + sh_val + mm
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).expect("namespaced builtins"), 153);
+
+    // `p.as_str` requires `unsafe:` and `Ptr[u8]`.
+    expect_error_rule(
+        "fn main():\n    buf: [u8, 2] = [65, 66]\n    p = unsafe:\n        buf[..].as_ptr()\n    _ = p.as_str(2)\n",
+        "ffi.ptr.quarantine",
+    );
+    assert!(
+        compile_source(
+            "as_str_wrong_ptr.neo",
+            "fn main():\n    buf: [i32, 2] = [1, 2]\n    unsafe:\n        p = buf[..].as_ptr()\n        _ = p.as_str(2)\n",
+            CompileOptions::default(),
+        )
+        .is_err()
+    );
+
+    // `p.as_mut_slice` requires `mut Ptr[T]`.
+    assert!(
+        compile_source(
+            "as_mut_slice_immut.neo",
+            "fn main():\n    buf: [i32, 2] = [1, 2]\n    unsafe:\n        p = buf[..].as_ptr()\n        _ = p.as_mut_slice(2)\n",
+            CompileOptions::default(),
+        )
+        .is_err()
+    );
+
+    // Removed flat builtin names must not resolve.
+    for old in [
+        "fn main():\n    buf: [u8, 2] = [65, 66]\n    unsafe:\n        _ = str_from_raw_parts(buf[..].as_ptr(), 2)\n",
+        "fn main():\n    Atomic_x = atomic_fence(Ordering.SeqCst)\n",
+        "fn main():\n    _ = clock_cycles()\n",
+    ] {
+        assert!(
+            compile_source("old_builtin.neo", old, CompileOptions::default()).is_err(),
+            "old builtin should fail:\n{old}"
+        );
+    }
+}
+
+#[test]
+fn test_simd_v128_first_class_registers_and_abi() {
+    let src = r#"
+@simd, swizzle
+struct f32x4:
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+
+@simd, swizzle
+struct i32x4:
+    x: i32
+    y: i32
+    z: i32
+    w: i32
+
+fn add_v(a: f32x4, b: f32x4) -> f32x4:
+    return a + b
+
+fn sum6_v(a: f32x4, b: f32x4, c: f32x4, d: f32x4, e: f32x4, f: f32x4) -> f32x4:
+    return (a + b) + (c + d) + (e + f)
+
+fn split_v(v: f32x4) -> (f32x4, i32):
+    return (v * 2.0, (v.x + v.w) as i32)
+
+fn main() -> i32:
+    mut a = f32x4(1.0, 2.0, 3.0, 4.0)
+    b = f32x4(10.0, 20.0, 30.0, 40.0)
+    a.x += 5.0
+    a.w = 8.0
+    # a = (6, 2, 3, 8)
+
+    c = add_v(a, b)
+    # c = (16, 22, 33, 48)
+    sw = c.wzyx
+    # sw = (48, 33, 22, 16)
+
+    s6 = sum6_v(
+        f32x4(1.0),
+        f32x4(2.0),
+        f32x4(3.0),
+        f32x4(4.0),
+        f32x4(5.0),
+        f32x4(6.0),
+    )
+    # s6 = (21, 21, 21, 21)
+
+    (dbl, tag) = split_v(a)
+    # dbl = (12, 4, 6, 16), tag = 14
+
+    picked = select(tag > 10, dbl, s6)
+    bits = reinterpret[i32x4](f32x4(1.0, 0.0, 0.0, 0.0))
+    back = reinterpret[f32x4](bits)
+    assert(bits.x == 0x3F80_0000 && back.x == 1.0)
+
+    # sw.x(48) + s6.y(21) + picked.w(16) + tag(14) + back.x(1) = 100
+    return (sw.x as i32) + (s6.y as i32) + (picked.w as i32) + tag + (back.x as i32)
+"#;
+    let (prog, ir_funcs) =
+        neoc::driver::compile_source_with_ir("simd_v128_abi.neo", src, CompileOptions::default())
+            .expect("simd v128 compile");
+
+    // Verify `add_v(f32x4, f32x4) -> f32x4` uses V128 registers directly with zero `sret`.
+    let v_f32x4 = neoc::ir::IrType::V128(neoc::ir::V128Lane::F32x4);
+    assert!(
+        ir_funcs
+            .iter()
+            .any(|f| f.param_types == [v_f32x4, v_f32x4] && f.ret_types == [v_f32x4]),
+        "expected add_v to have direct V128 params & V128 return (no sret)"
+    );
+    assert!(
+        ir_funcs
+            .iter()
+            .any(|f| f.param_types == [v_f32x4] && f.ret_types == [v_f32x4, neoc::ir::IrType::I32]),
+        "expected split_v to multi-return (V128, I32) directly in registers"
+    );
+
+    let entry = prog.linked.entry_offset.expect("main entry");
+    let jit = neoc::link::jit::JitMemory::from_code(&prog.linked.code).expect("jit");
+    assert_eq!(jit.call_i32(entry), 100);
+
+    // Also verify `use math` (`std.math.f32x4` and `f32x4x4`) end-to-end via `compile_file`.
+    let tmp_dir = std::env::temp_dir().join("neolang_simd_v128_math_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let math_path = tmp_dir.join("std_math_v128.neo");
+    let math_src = r#"use math
+
+fn main() -> i32:
+    m = f32x4x4.identity()
+    v = f32x4(3.0, 4.0, 5.0, 6.0)
+    out = m * v
+    d = dot4(out, f32x4(1.0, 1.0, 1.0, 1.0))
+    return d as i32
+"#;
+    std::fs::write(&math_path, math_src).expect("write math test");
+    let mprog = neoc::driver::compile_file(&math_path, CompileOptions::default())
+        .unwrap_or_else(|e| panic!("std.math v128 compile failed:\n{}", e.render()));
+    let mentry = mprog.linked.entry_offset.expect("math main");
+    let mjit = neoc::link::jit::JitMemory::from_code(&mprog.linked.code).expect("math jit");
+    assert_eq!(mjit.call_i32(mentry), 18);
+}
+
+#[test]
+fn test_review_fixes_literals_simd_and_builtins() {
+    // 1. Valid boundary suffixed literals, integer exponents without decimal point, V128 Mask.select & as-cast & swizzle,
+    //    and compound target types in `Ptr.checked`.
+    let src = r#"
+@simd, swizzle
+struct f32x4:
+    x: f32
+    y: f32
+    z: f32
+    w: f32
+
+@simd, swizzle
+struct i32x4:
+    x: i32
+    y: i32
+    z: i32
+    w: i32
+
+fn main() -> i32:
+    lo8 = -128i8
+    hi8 = 127i8
+    lo16 = -32768i16
+    sci = 1e3f32
+    assert(lo8 == -128 && hi8 == 127 && lo16 == -32768 && sci == 1000.0)
+
+    a = f32x4(1.0, 2.0, 3.0, 4.0)
+    b = f32x4(10.0, 20.0, 30.0, 40.0)
+    m = a < f32x4(2.5)
+    sel = m.select(a, b)
+    # sel = (1, 2, 30, 40) -> sw = (40, 30, 2, 1)
+    sw = sel.wzyx
+    iv = sw as i32x4
+    assert(iv.x == 40 && iv.y == 30 && iv.z == 2 && iv.w == 1)
+
+    buf: [u8, 8] = [1, 2, 3, 4, 5, 6, 7, 8]
+    p_ok = unsafe:
+        buf[..].as_ptr().checked[[u8, 4]](8)
+    assert(p_ok is Some(_))
+
+    return iv.x + iv.y + iv.z + iv.w
+"#;
+    assert_eq!(run_jit_i32(src, CompileOptions::default()).expect("review fixes JIT"), 73);
+
+    // 2. Suffixed integer literal overflow must be diagnosed.
+    for bad in [
+        "fn main():\n    _ = 300u8\n",
+        "fn main():\n    _ = 128i8\n",
+        "fn main():\n    _ = -129i8\n",
+        "fn main():\n    _ = 99999i16\n",
+        "const X = 300u8\nfn main():\n    _ = X\n",
+    ] {
+        assert!(
+            compile_source("lit_overflow.neo", bad, CompileOptions::default()).is_err(),
+            "expected overflow diagnostic for:\n{bad}"
+        );
+    }
+
+    // 3. Wrong arity on `Com.init` / `Com.ptr` reports `ffi.com.vtbl` rather than falling through.
+    expect_error_rule(
+        "fn main():\n    unsafe:\n        Com.init()\n",
+        "ffi.com.vtbl",
+    );
+    expect_error_rule(
+        "fn main():\n    unsafe:\n        _ = Com.ptr()\n",
+        "ffi.com.vtbl",
+    );
+}
+
+
 
 
 

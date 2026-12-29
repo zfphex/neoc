@@ -7,6 +7,57 @@
 
 use crate::span::{DiagBag, FileId, Span};
 
+/// Optional explicit numeric type suffix on an integer or float literal (`0u32`, `0.0f32`).
+/// Discriminants match `sema::TypeId::I8..=F64` directly.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum LitSuffix {
+    None = 0,
+    I8 = 2,
+    I16 = 3,
+    I32 = 4,
+    I64 = 5,
+    U8 = 6,
+    U16 = 7,
+    U32 = 8,
+    U64 = 9,
+    F32 = 10,
+    F64 = 11,
+}
+
+impl LitSuffix {
+    #[inline]
+    pub const fn from_bytes(b: &[u8]) -> Option<Self> {
+        match b {
+            b"i8" => Some(Self::I8), b"i16" => Some(Self::I16), b"i32" => Some(Self::I32), b"i64" => Some(Self::I64),
+            b"u8" => Some(Self::U8), b"u16" => Some(Self::U16), b"u32" => Some(Self::U32), b"u64" => Some(Self::U64),
+            b"f32" => Some(Self::F32), b"f64" => Some(Self::F64),
+            _ => None,
+        }
+    }
+
+    #[inline]
+    pub const fn as_str(self) -> &'static str {
+        ["", "", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64"][self as usize]
+    }
+}
+
+/// Splits an optional trailing numeric type suffix (`i8..u64`, `f32`, `f64`) off a literal token slice.
+#[inline]
+pub fn split_lit_suffix(text: &str) -> (&str, LitSuffix) {
+    let b = text.as_bytes();
+    let is_hex = b.len() >= 2 && b[0] == b'0' && matches!(b[1], b'x' | b'X');
+    for slen in [3usize, 2] {
+        if b.len() > slen
+            && let Some(suf) = LitSuffix::from_bytes(&b[b.len() - slen..])
+            && !(is_hex && matches!(suf, LitSuffix::F32 | LitSuffix::F64))
+        {
+            return (&text[..b.len() - slen], suf);
+        }
+    }
+    (text, LitSuffix::None)
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[repr(u8)]
 pub enum TokKind {
@@ -634,10 +685,13 @@ pub fn lex_slice(
             }
             b'0'..=b'9' => {
                 let start = i;
+                let mut kind = TokKind::IntLit;
+                let mut is_radix = false;
                 if b == b'0'
                     && i + 1 < end
                     && matches!(bytes[i + 1], b'x' | b'X' | b'b' | b'B' | b'o' | b'O')
                 {
+                    is_radix = true;
                     let prefix = bytes[i + 1];
                     i += 2;
                     let mut has_digit = false;
@@ -674,7 +728,6 @@ pub fn lex_slice(
                             "expected digits after integer base prefix",
                         );
                     }
-                    out.push(TokKind::IntLit, start as u32, i as u32);
                 } else {
                     i += 1;
                     while i < end && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
@@ -682,33 +735,48 @@ pub fn lex_slice(
                     }
                     // `lex.lit.float`: requires digits on both sides of `.` so `0..10` lexes cleanly.
                     if i + 1 < end && bytes[i] == b'.' && bytes[i + 1].is_ascii_digit() {
+                        kind = TokKind::FloatLit;
                         i += 2;
                         while i < end && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
                             i += 1;
                         }
-                        if i < end && matches!(bytes[i], b'e' | b'E') {
-                            let exp_start = i;
+                    }
+                    if i < end && matches!(bytes[i], b'e' | b'E') {
+                        kind = TokKind::FloatLit;
+                        let exp_start = i;
+                        i += 1;
+                        if i < end && matches!(bytes[i], b'+' | b'-') {
                             i += 1;
-                            if i < end && matches!(bytes[i], b'+' | b'-') {
-                                i += 1;
-                            }
-                            let d_start = i;
-                            while i < end && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
-                                i += 1;
-                            }
-                            if i == d_start {
-                                diags.error(
-                                    Span::new(file, exp_start as u32, i as u32),
-                                    "lex.lit.float",
-                                    "expected exponent digits in float literal",
-                                );
-                            }
                         }
-                        out.push(TokKind::FloatLit, start as u32, i as u32);
-                    } else {
-                        out.push(TokKind::IntLit, start as u32, i as u32);
+                        let d_start = i;
+                        while i < end && (bytes[i].is_ascii_digit() || bytes[i] == b'_') {
+                            i += 1;
+                        }
+                        if i == d_start {
+                            diags.error(
+                                Span::new(file, exp_start as u32, i as u32),
+                                "lex.lit.float",
+                                "expected exponent digits in float literal",
+                            );
+                        }
                     }
                 }
+                if i < end && bytes[i].is_ascii_alphabetic() {
+                    let s = i;
+                    while i < end && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
+                        i += 1;
+                    }
+                    match LitSuffix::from_bytes(&bytes[s..i]) {
+                        Some(LitSuffix::F32 | LitSuffix::F64) if !is_radix => kind = TokKind::FloatLit,
+                        Some(suf) if kind == TokKind::IntLit && !matches!(suf, LitSuffix::F32 | LitSuffix::F64) => {}
+                        _ => diags.error(
+                            Span::new(file, s as u32, i as u32),
+                            if kind == TokKind::FloatLit { "lex.lit.float" } else { "lex.lit.int" },
+                            "invalid numeric literal suffix",
+                        ),
+                    }
+                }
+                out.push(kind, start as u32, i as u32);
             }
             b'"' => {
                 i = lex_quoted_string(
@@ -1115,6 +1183,9 @@ pub fn parse_int_literal(text: &str) -> Result<i128, &'static str> {
 
 #[cold]
 fn parse_int_literal_slow(bytes: &[u8]) -> Result<i128, &'static str> {
+    let text = std::str::from_utf8(bytes).map_err(|_| "invalid digit in integer literal")?;
+    let (digits_str, _) = split_lit_suffix(text);
+    let bytes = digits_str.as_bytes();
     let (radix, start) = if bytes.len() >= 2 && bytes[0] == b'0' {
         match bytes[1] {
             b'x' | b'X' => (16i128, 2),
@@ -1148,6 +1219,7 @@ fn parse_int_literal_slow(bytes: &[u8]) -> Result<i128, &'static str> {
 }
 
 /// Parses a Neolang float literal token slice (stripping `_`) into `f64`.
+/// Callers with raw token text should strip any type suffix first via `split_lit_suffix`.
 pub fn parse_float_literal(text: &str) -> Result<f64, &'static str> {
     let bytes = text.as_bytes();
     if !bytes.contains(&b'_') {

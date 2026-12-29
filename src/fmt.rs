@@ -2625,17 +2625,17 @@ impl<'a> FileFormatter<'a> {
             }
         }
         match &expr.kind {
-            ExprKind::Int(n) => {
-                let raw = self.raw_span_or(expr.span, || n.to_string());
+            ExprKind::Int(n, suf) => {
+                let raw = self.raw_span_or(expr.span, || format!("{n}{}", suf.as_str()));
                 self.doc.text(&raw)
             }
-            ExprKind::IntWide(idx) => {
+            ExprKind::IntWide(idx, suf) => {
                 let n = arena.wide_ints[*idx as usize];
-                let raw = self.raw_span_or(expr.span, || n.to_string());
+                let raw = self.raw_span_or(expr.span, || format!("{n}{}", suf.as_str()));
                 self.doc.text(&raw)
             }
-            ExprKind::Float(f) => {
-                let raw = self.raw_span_or(expr.span, || format!("{f}"));
+            ExprKind::Float(f, suf) => {
+                let raw = self.raw_span_or(expr.span, || format!("{f}{}", suf.as_str()));
                 self.doc.text(&raw)
             }
             ExprKind::Bool(b) => self.doc.text(if *b { "true" } else { "false" }),

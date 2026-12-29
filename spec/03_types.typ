@@ -56,6 +56,30 @@ TypeArg :
   conversions MUST use an explicit `expr as TargetType` cast.
 ]
 
+#rule("types.prim.infer")[
+  Within a function body, untyped numeric literals and unannotated bindings initialized
+  from them carry a deferred numeric inference variable rather than committing immediately
+  to `i32` or `f64`. Each subsequent use intersects the variable's allowed numeric type
+  set:
+  - *Value flow:* Passing or assigning an inferred value to a concrete numeric target
+    constrains it to that target or its lossless subtypes; receiving a concrete numeric
+    operand (e.g., `v += x`, `v ^= mask`) constrains it to that operand or its lossless
+    supertypes. Combining two inferred values unifies their allowed sets.
+  - *Operator constraints:* Bitwise, shift, remainder, wrapping/saturating arithmetic,
+    indexing, and bit-scan intrinsics (`ctz`, `clz`, `popcnt`) restrict the variable to
+    integer types; float math intrinsics restrict it to `f32`/`f64`; `swap(a, b)` requires
+    identical types.
+  - *Conflicts:* Any operation that reduces the allowed set to empty (such as mixing signed
+    and unsigned types, applying bitwise operations to a float literal, or narrowing after
+    widening to a wider type) is a compile-time error.
+  - *Finalization:* At type-forming boundaries (composite construction such as `Option`,
+    `Result`, `Box`, `Ptr`, `Slice`, `Vec`, tuples, fixed arrays, `as_bytes`, `reinterpret`,
+    `heap_alloc`, compile-time reflection, and `simd loop` exit) and at function end, any
+    unresolved inference variable materializes to the constraining target's width when
+    valid, the narrowest valid type if otherwise constrained, or the default (`i32`, `i64`
+    for out-of-range integer literals, or `f64` for float literals) if unconstrained.
+]
+
 #rule("types.prim.targets")[
   Neolang targets 64-bit x86-64 and AArch64 architectures. Accordingly, `str` and `[T]`
   use 64-bit lengths (`u64`) for native pointer arithmetic and exact Rust FFI layout
@@ -160,11 +184,16 @@ StructField :
   - *Lane access:* `@simd` structs support direct scalar field reads and in-place lane
     mutation (`v.x = 45.0`). `@simd` array newtypes support scalar lane reads/writes
     `v[i]` and structural SIMD shuffles (`expr.simd.ops`).
-  - *Mask extraction:* The built-in `simd_movemask(v) -> u32` extracts the sign bit (MSB)
+  - *Mask extraction:* The method `v.movemask() -> u32` extracts the sign bit (MSB)
     of each lane of any `@simd` value (up to 32 lanes) into bits `0..N` of a `u32` bitmask
     (with unused padding lanes on 2- or 3-lane structs masked to `0`), lowering to
     `movmskps` / `movmskpd` / `pmovmskb` on x86-64 and a register-only NEON/SWAR sequence
     on AArch64.
+  - *Register representation & `asm` interoperability:* 128-bit `@simd` types (e.g.
+    `std.math.f32x4`, `std.math.i32x4`, `@simd type U8x16 = [u8, 16]`) are first-class
+    `V128` register values in CPU IR (passed and returned directly in `XMM`/`Q` registers
+    with zero `sret` stack slots) and interoperate directly with `asm` SIMD intrinsics
+    (`neon.*`, `sse.*`) without casts.
 ]
 
 #rule("types.simd.mask")[
@@ -562,8 +591,8 @@ SliceType :
     and frees the heap allocation.
   - *Raw FFI handoff (`native` profile + `unsafe:`):* `b.as_ptr() -> Ptr[T]`,
     `b.as_mut_ptr() -> mut Ptr[T]` (requiring `mut b`),
-    `box_into_raw(own b: Box[T]) -> mut Ptr[T]` (consumes `b` without freeing), and
-    `box_from_raw(p: mut Ptr[T]) -> Box[T]` (reclaims ownership).
+    `b.into_raw() -> mut Ptr[T]` (consumes `b` without freeing), and
+    `Box.from_raw(p: mut Ptr[T]) -> Box[T]` (reclaims ownership).
 ]
 
 #rule("types.table")[

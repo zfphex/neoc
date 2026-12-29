@@ -2016,9 +2016,9 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
     fn emit_expr(&mut self, eid: ExprId) -> u32 {
         let ety = self.cf.typed.expr_types[eid.0 as usize];
         match self.cf.ast.expr(eid).kind {
-            ExprKind::Int(v) => self.m.const_int_for_ty(ety, v as i128),
-            ExprKind::IntWide(idx) => self.m.const_int_for_ty(ety, self.cf.ast.wide_ints[idx as usize]),
-            ExprKind::Float(v) => self.m.const_f32(v as f32),
+            ExprKind::Int(v, _) => self.m.const_int_for_ty(ety, v as i128),
+            ExprKind::IntWide(idx, _) => self.m.const_int_for_ty(ety, self.cf.ast.wide_ints[idx as usize]),
+            ExprKind::Float(v, _) => self.m.const_f32(v as f32),
             ExprKind::Bool(b) => self.m.const_bool(b),
             ExprKind::Byte(b) => self.m.const_int_for_ty(ety, b as i128),
             ExprKind::Ident(sym) => {

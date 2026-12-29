@@ -7,7 +7,7 @@
 use crate::ast::*;
 use crate::lexer::{
     TokKind, Tokens, find_newline, lex_slice, parse_float_literal, parse_int_literal,
-    skip_indented_body, unescape_string_literal,
+    skip_indented_body, split_lit_suffix, unescape_string_literal,
 };
 use crate::span::{DiagBag, Diagnostic, FileId, Interner, Span, SymId, SymInterner};
 
@@ -3828,7 +3828,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             TokKind::IntLit => {
                 let txt = self.cur_text();
                 let sp = self.bump().1;
-                let val = match parse_int_literal(txt) {
+                let (digits, suffix) = split_lit_suffix(txt);
+                let val = match parse_int_literal(digits) {
                     Ok(v) => v,
                     Err(msg) => {
                         self.diags.error(sp, "lex.lit.int", msg);
@@ -3836,25 +3837,26 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                     }
                 };
                 let kind = if val >= 0 && val <= u64::MAX as i128 {
-                    ExprKind::Int(val as u64)
+                    ExprKind::Int(val as u64, suffix)
                 } else {
                     let idx = self.arena.wide_ints.len() as u32;
                     self.arena.wide_ints.push(val);
-                    ExprKind::IntWide(idx)
+                    ExprKind::IntWide(idx, suffix)
                 };
                 Some(self.arena.alloc_expr(kind, sp))
             }
             TokKind::FloatLit => {
                 let txt = self.cur_text();
                 let sp = self.bump().1;
-                let val = match parse_float_literal(txt) {
+                let (digits, suffix) = split_lit_suffix(txt);
+                let val = match parse_float_literal(digits) {
                     Ok(v) => v,
                     Err(msg) => {
                         self.diags.error(sp, "lex.lit.float", msg);
                         0.0
                     }
                 };
-                Some(self.arena.alloc_expr(ExprKind::Float(val), sp))
+                Some(self.arena.alloc_expr(ExprKind::Float(val, suffix), sp))
             }
             TokKind::KwTrue => {
                 let sp = self.bump().1;
@@ -3897,9 +3899,6 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                             | "GpuBuffer"
                             | "Soa"
                             | "Block"
-                            | "com_query"
-                            | "ext_query"
-                            | "ptr_checked"
                     )
                 {
                     let is_soa = matches!(txt, "Soa" | "Block");

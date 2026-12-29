@@ -2560,8 +2560,8 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
             return Some(n);
         }
         match self.ast.expr(eid).kind {
-            ExprKind::Int(v) => Some(v as i64),
-            ExprKind::IntWide(idx) => i64::try_from(self.ast.wide_ints[idx as usize]).ok(),
+            ExprKind::Int(v, _) => Some(v as i64),
+            ExprKind::IntWide(idx, _) => i64::try_from(self.ast.wide_ints[idx as usize]).ok(),
             ExprKind::Unary(crate::ast::UnOp::Neg, inner) => {
                 self.const_int(inner).map(|n| -n)
             }
@@ -3119,9 +3119,9 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
                     self.verify_expr(h, env);
                 }
             }
-            ExprKind::Int(_)
-            | ExprKind::IntWide(_)
-            | ExprKind::Float(_)
+            ExprKind::Int(_, _)
+            | ExprKind::IntWide(_, _)
+            | ExprKind::Float(_, _)
             | ExprKind::Bool(_)
             | ExprKind::Byte(_)
             | ExprKind::Str(_)

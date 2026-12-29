@@ -192,8 +192,8 @@ fn clock_seconds_and_std_rand() {
     let src = r#"use rand
 
 fn main() -> i32:
-    t0 = clock_seconds()
-    t1 = clock_seconds()
+    t0 = clock.seconds()
+    t1 = clock.seconds()
     assert(t0 >= 0.0)
     assert(t1 >= t0)
 
@@ -856,27 +856,27 @@ fn main() -> i32:
     unsafe:
         pf = vf.as_ptr()
         pf_off = pf.add(2)
-        s = slice_from_raw_parts(pf_off, 2)
+        s = pf_off.as_slice(2)
         assert(s[0] == 3.0)
         assert(s[1] == 4.0)
 
         # byte_add on Ptr[u8] and Ptr[void]
         pb = vb.as_ptr()
         pb_off = pb.byte_add(3)
-        sb = slice_from_raw_parts(pb_off, 3)
+        sb = pb_off.as_slice(3)
         assert(sb[0] == ('l' as u8))
         assert(sb[1] == ('o' as u8))
         assert(sb[2] == ('!' as u8))
 
         pv = pb as Ptr[void]
         pv_off = pv.byte_add(2) as Ptr[u8]
-        sb2 = slice_from_raw_parts(pv_off, 1)
+        sb2 = pv_off.as_slice(1)
         assert(sb2[0] == ('l' as u8))
 
         # add on struct pointer scales by sizeof(Pair) == 8
         pp = vp.as_ptr()
         pp1 = pp.add(1)
-        sp1 = slice_from_raw_parts(pp1, 1)
+        sp1 = pp1.as_slice(1)
         assert(sp1[0].a == 20)
         assert(sp1[0].b == 2.5)
 

@@ -39,16 +39,16 @@ UnsafeStmt :
     `Box[T]`, `Shared[T]`, or `str`) and `val.as_mut_ptr() -> mut Ptr[T]` (requiring a `mut`
     binding, `mut [T]`, or `mut Box[T]`). Empty containers and empty slices return non-null
     dangling pointers aligned to `align_of(T)`.
-  - Forming bounded slices via `slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]`,
-    `slice_from_raw_parts_mut(ptr: mut Ptr[T], len: u64) -> mut [T]`, and borrowed UTF-8
-    strings via `str_from_raw_parts(ptr: Ptr[u8], len: u64) -> str`.
-  - Owned single-value heap handoff (`box_into_raw(own b: Box[T]) -> mut Ptr[T]`,
-    `box_from_raw(ptr: mut Ptr[T]) -> Box[T]`), raw heap allocation
+  - Forming bounded slices via `ptr.as_slice(len: u64) -> [T]`,
+    `ptr.as_mut_slice(len: u64) -> mut [T]` (requiring `mut Ptr[T]`), and borrowed UTF-8
+    strings via `ptr.as_str(len: u64) -> str` (on `Ptr[u8]`).
+  - Owned single-value heap handoff (`b.into_raw() -> mut Ptr[T]`,
+    `Box.from_raw(ptr: mut Ptr[T]) -> Box[T]`), raw heap allocation
     (`heap_alloc(own val: T) -> mut Ptr[T]`, `heap_free(ptr: mut Ptr[T])`), and raw
     `Shared[T]` ownership handoff across opaque C callbacks
-    (`shared_into_raw(own s: Shared[T]) -> Ptr[T]`,
-    `shared_from_raw(ptr: Ptr[T]) -> Shared[T]`,
-    `shared_clone_raw(ptr: Ptr[T]) -> Shared[T]`).
+    (`s.into_raw() -> Ptr[T]`,
+    `Shared.from_raw(ptr: Ptr[T]) -> Shared[T]`,
+    `Shared.clone_raw(ptr: Ptr[T]) -> Shared[T]`).
   - Invoking any foreign declaration (`extern:`, `vtable`, or `objc`) and allocating
     uninitialized `Copy` storage via `uninit()` (restricted to `Copy` types; emits no
     zero-initialization writes for stack aggregates).
@@ -329,13 +329,13 @@ VtableMember :
 
 #rule("ffi.vtable.query")[
   Capability queries are typed by target `vtable`:
-  - `com_query[Target](src: ComRef[Base]) -> Result[Com[Target], i32]` invokes
+  - `Com.query[Target](src: ComRef[Base]) -> Result[Com[Target], i32]` invokes
     `query_interface` with `Target`'s compile-time `id` (`[u8, 16]`) and returns an owned
     `Com[Target]` on `0`.
-  - `ext_query[Target](src: Ptr[InlineVtable]) -> Option[Ptr[Target]] from src` invokes
+  - `Com.ext_query[Target](src: Ptr[InlineVtable]) -> Option[Ptr[Target]] from src` invokes
     `get_extension` with `Target`'s compile-time `id` (`CStr`) and ties the returned
     pointer to `src`'s lexical scope.
-  - `with com_query[Target](src) as dst:` acquires `Target` on entry and calls `release`
+  - `with Com.query[Target](src) as dst:` acquires `Target` on entry and calls `release`
     on every exit path.
 ]
 
@@ -401,8 +401,8 @@ vtable ClapPluginGui:
     - If `Struct` has no `@com_refs` field (e.g., host-owned flat-array objects), `AddRef`
       and `Release` return `1`.
     - Any explicit `@com_fn(...)` binding overrides the synthesized default.
-  - `com_init(mut s: Struct)` initializes all `Vtbl[V]` fields in `s`, and
-    `com_ptr(s.vtbl_field) -> ComRef[V]` returns a borrowed interface pointer to that
+  - `Com.init(mut s: Struct)` initializes all `Vtbl[V]` fields in `s`, and
+    `Com.ptr(s.vtbl_field) -> ComRef[V]` returns a borrowed interface pointer to that
     field.
 ]
 
@@ -459,7 +459,7 @@ ObjcMember :
     compiler selects `objc_msgSend`, `objc_msgSend_stret`, or `objc_msgSend_fpret` from
     the return type's ABI classification. Instance methods are callable as
     `Name.method(obj, ...)` or via UFCS as `obj.method(...)`.
-  - *Hot-loop `IMP` caching:* `objc_imp(obj, Name.method)` resolves `methodForSelector:`
+  - *Hot-loop `IMP` caching:* `Objc.imp(obj, Name.method)` resolves `methodForSelector:`
     once and returns a typed `extern fn(...)` function pointer for direct calls inside
     inner loops (such as Metal command encoding).
   - *Subtyping and ownership:* `objc Child : Parent:` declares nominal subtyping so
@@ -486,7 +486,7 @@ ObjcMember :
     subclass method bodies) or on individual method bodies—for example,
     `@grants(main_thread)` on an `NSView` subclass whose callbacks AppKit guarantees run
     on Thread 0.
-  - `objc_super(Super.method, v, args...)` lowers directly to `objc_msgSendSuper`.
+  - `Objc.super(Super.method, v, args...)` lowers directly to `objc_msgSendSuper`.
 ]
 
 ```neo
@@ -518,7 +518,7 @@ objc DawnClipView : NSView:
         if !rect_contains(st.clip_rect, pt):
             return Option.None
         unsafe:
-            return objc_super(NSView.hit_test, v, pt)
+            return Objc.super(NSView.hit_test, v, pt)
 ```
 
 == Execution-Domain Capabilities (`@requires` Bitmask) #status("v2")
@@ -621,8 +621,8 @@ objc DawnClipView : NSView:
   - *Flexible array members (`@flex(len(field_name))`):* A trailing slice field on a
     `@repr(c)` struct yields a lexically scoped `view` slice (`from hdr`) at
     `ptr + field_offset` of length `hdr.field_name`.
-  - *Checked pointer casts (`ptr_checked[T](ptr, avail_bytes) -> Option[Ptr[T]]` /
-    `Option[mut Ptr[T]]`):* Inside `unsafe:`, accepts either `Ptr[U]` or `Option[Ptr[U]]`,
+  - *Checked pointer casts (`ptr.checked[T](avail_bytes) -> Option[Ptr[T]]` /
+    `Option[mut Ptr[T]]`):* Inside `unsafe:`, callable on either `Ptr[U]` or `Option[Ptr[U]]`,
     verifies `ptr != 0`, `avail_bytes >= size_of(T)`, and `(ptr & (align_of(T) - 1)) == 0`
     in branchless arithmetic, preserving `mut` qualification and returning `Option.None` if
     any check fails.
@@ -672,7 +672,7 @@ objc DawnClipView : NSView:
   [`objc` & `@ivar`], [Mach-O `__objc_selrefs` / `__objc_classrefs` + direct `objc_msgSend` GOT + lazy subclass init], [$O(1)$ per call/fn],
   [`Com[V]` / `ComRef[V]` / `Objc[T]`], [Affine move + `@drop` + `Copy` borrowed handles], [$O(1)$ per stmt],
   [`@requires` capabilities], [64-bit `forbids` / `needs` bitmask on `fn` and `fn(...)` types], [$O(1)$ per call],
-  [`Volatile[T]`, `@shared` & `ptr_checked`], [Linear field scan + volatile bulk copy + branchless ptr check], [$O("fields")$],
+  [`Volatile[T]`, `@shared` & `Ptr.checked`], [Linear field scan + volatile bulk copy + branchless ptr check], [$O("fields")$],
   [`from` out-params / derived len / `CStr` / `WStr`], [Direct call-site arg lowering + `Region` scratch + validity gate], [$O("args")$],
   [`@abi_verify`], [Opt-in sidecar `static_assert` emitter], [$O(N)$ opt-in],
 )

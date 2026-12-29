@@ -120,6 +120,19 @@ impl TypeId {
     }
 }
 
+const _: () = assert!(
+    LitSuffix::I8 as u32 == TypeId::I8.0
+        && LitSuffix::I16 as u32 == TypeId::I16.0
+        && LitSuffix::I32 as u32 == TypeId::I32.0
+        && LitSuffix::I64 as u32 == TypeId::I64.0
+        && LitSuffix::U8 as u32 == TypeId::U8.0
+        && LitSuffix::U16 as u32 == TypeId::U16.0
+        && LitSuffix::U32 as u32 == TypeId::U32.0
+        && LitSuffix::U64 as u32 == TypeId::U64.0
+        && LitSuffix::F32 as u32 == TypeId::F32.0
+        && LitSuffix::F64 as u32 == TypeId::F64.0
+);
+
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum ConstVal {
     Int(i64),
@@ -1174,7 +1187,7 @@ impl ProgramIndex {
         }
 
         // Pre-intern builtin call and namespace names so `check_call` skips string checks on user calls.
-        let builtin_call_names: [&str; 93] = [
+        let builtin_call_names: [&str; 68] = [
             "assert", "static_assert",
             "size_of", "align_of", "type_id", "simd_lanes", "simd_registers",
             "field_count", "field_offset", "column_count", "variant_count", "variant_value",
@@ -1183,29 +1196,26 @@ impl ProgramIndex {
             "String", "format", "fmt", "print", "write", "debug", "clone", "as_bytes", "Region",
             "min", "max", "abs", "clamp", "fma", "lerp", "sign",
             "Some", "Ok", "Err",
-            "select", "splat", "uninit", "simd_stream_fence", "simd_movemask",
+            "select", "splat", "uninit",
             "ctz", "clz", "popcnt",
-            "slice_from_raw_parts", "slice_from_raw_parts_mut", "str_from_raw_parts",
-            "uuid", "com_query", "ext_query", "com_init", "com_ptr",
-            "objc_imp", "objc_super",
-            "volatile_copy", "ptr_checked", "try_fault",
-            "atomic_fence", "cpu_relax", "heap_alloc", "heap_free",
-            "shared_into_raw", "shared_from_raw", "shared_clone_raw",
-            "Box", "box_into_raw", "box_from_raw", "swap",
+            "uuid",
+            "volatile_copy", "try_fault",
+            "cpu_relax", "heap_alloc", "heap_free",
+            "Box", "swap",
             "sincos",
             "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
             "sqrt", "pow", "floor", "ceil", "round", "trunc", "exp", "log", "log10",
-            "clock_cycles", "clock_nanos", "clock_seconds", "clock_unix_seconds", "clock_utc_offset", "clock_frequency", "timer_overhead",
         ];
-        let builtin_ns_names: [&str; 11] = [
+        let builtin_ns_names: [&str; 18] = [
             "arm64", "neon", "x64", "sse", "avx2",
             "String", "Task", "Option", "Result", "gpu", "Region",
+            "Box", "Shared", "Atomic", "clock", "Simd", "Com", "Objc",
         ];
-        let mut call_syms = [SymId::INVALID; 93];
+        let mut call_syms = [SymId::INVALID; 68];
         for (i, &s) in builtin_call_names.iter().enumerate() {
             call_syms[i] = interner.intern(s);
         }
-        let mut ns_syms = [SymId::INVALID; 11];
+        let mut ns_syms = [SymId::INVALID; 18];
         for (i, &s) in builtin_ns_names.iter().enumerate() {
             ns_syms[i] = interner.intern(s);
         }
@@ -2157,8 +2167,75 @@ impl ProgramIndex {
         }
     }
 
+    /// If `ty` is a 128-bit `@simd` value (`struct`, `distinct [T, N]`, or `SimdVec`)
+    /// matching a hardware `V128Lane`, returns that lane.
+    #[inline]
+    pub fn simd_v128_lane(&self, extra: &[TypeMeta], ty: TypeId) -> Option<crate::ir::V128Lane> {
+        if ty.0 <= TypeId::ASM_F64X4.0 || ty.is_infer() {
+            return None;
+        }
+        let meta = if (ty.0 as usize) < self.types.len() {
+            &self.types[ty.0 as usize]
+        } else {
+            extra.get(ty.0 as usize - self.types.len())?
+        };
+        let (lane_ty, lanes) = match &meta.kind {
+            TypeKind::Struct(sm) if sm.is_simd && sm.simd_lane.is_some() => {
+                (sm.simd_lane.unwrap(), sm.simd_lanes)
+            }
+            TypeKind::Distinct {
+                underlying,
+                is_simd: true,
+                ..
+            } => {
+                let um = if (underlying.0 as usize) < self.types.len() {
+                    &self.types[underlying.0 as usize]
+                } else {
+                    extra.get(underlying.0 as usize - self.types.len())?
+                };
+                match um.kind {
+                    TypeKind::Array { elem, len } if elem.is_numeric() && len <= 64 => {
+                        (elem, len as u8)
+                    }
+                    _ => return None,
+                }
+            }
+            TypeKind::SimdVec { elem, len } => (*elem, *len),
+            _ => return None,
+        };
+        match (lane_ty, lanes) {
+            (TypeId::F32, 4) => Some(crate::ir::V128Lane::F32x4),
+            (TypeId::F64, 2) => Some(crate::ir::V128Lane::F64x2),
+            (TypeId::I32 | TypeId::U32, 4) => Some(crate::ir::V128Lane::I32x4),
+            (TypeId::I64 | TypeId::U64, 2) => Some(crate::ir::V128Lane::I64x2),
+            (TypeId::I16 | TypeId::U16, 8) => Some(crate::ir::V128Lane::I16x8),
+            (TypeId::I8 | TypeId::U8, 16) => Some(crate::ir::V128Lane::I8x16),
+            _ => None,
+        }
+    }
+
+    /// Returns the 128-bit hardware vector lane for either an `AsmVec(V128)` or a 128-bit `@simd` type.
+    #[inline]
+    pub fn v128_lane_of(&self, extra: &[TypeMeta], ty: TypeId) -> Option<crate::ir::V128Lane> {
+        if ty.0 < TypeId::ASM_U8X16.0 || ty.is_infer() {
+            return None;
+        }
+        let meta = if (ty.0 as usize) < self.types.len() {
+            &self.types[ty.0 as usize]
+        } else {
+            extra.get(ty.0 as usize - self.types.len())?
+        };
+        if let TypeKind::AsmVec(crate::ir::IrType::V128(lane)) = meta.kind {
+            return Some(lane);
+        }
+        self.simd_v128_lane(extra, ty)
+    }
+
     /// True if `ty` lives in a single scalar SSA register (no `StackSlot` needed).
     pub fn is_scalar_ir(&self, ty: TypeId) -> bool {
+        if self.simd_v128_lane(&[], ty).is_some() {
+            return true;
+        }
         let ty = self.peel_distinct(ty);
         if ty.is_numeric()
             || ty == TypeId::BOOL
@@ -7726,7 +7803,7 @@ fn eval_comptime_reflection_for_type<I: SymInterner>(
                 return None;
             };
             match ast.expr(arg).kind {
-                ExprKind::Int(idx) => sm
+                ExprKind::Int(idx, _) => sm
                     .fields
                     .iter()
                     .find(|f| f.decl_index == idx as u32)
@@ -7759,7 +7836,7 @@ fn eval_comptime_reflection_for_type<I: SymInterner>(
         },
         "variant_value" => {
             let arg = extra_arg?;
-            let ExprKind::Int(idx) = ast.expr(arg).kind else {
+            let ExprKind::Int(idx, _) = ast.expr(arg).kind else {
                 return None;
             };
             match &meta.kind {
@@ -7831,7 +7908,7 @@ fn eval_comptime_reflection_str_for_type(
         }
         "field_name" => {
             let arg = extra_arg?;
-            let ExprKind::Int(idx) = ast.expr(arg).kind else {
+            let ExprKind::Int(idx, _) = ast.expr(arg).kind else {
                 return None;
             };
             match &meta.kind {
@@ -7845,7 +7922,7 @@ fn eval_comptime_reflection_str_for_type(
         }
         "variant_name" => {
             let arg = extra_arg?;
-            let ExprKind::Int(idx) = ast.expr(arg).kind else {
+            let ExprKind::Int(idx, _) = ast.expr(arg).kind else {
                 return None;
             };
             match &meta.kind {
@@ -7862,7 +7939,7 @@ fn eval_comptime_reflection_str_for_type(
         }
         "column_name" => {
             let arg = extra_arg?;
-            let ExprKind::Int(idx) = ast.expr(arg).kind else {
+            let ExprKind::Int(idx, _) = ast.expr(arg).kind else {
                 return None;
             };
             let cols = match &meta.kind {
@@ -7921,7 +7998,24 @@ fn eval_const_expr_inner<I: SymInterner>(
         ExprKind::Paren(inner) => {
             eval_const_expr_inner(index, interner, ast, *inner, expected, local_consts, aggs)
         }
-        ExprKind::Int(v) => {
+        ExprKind::Int(v, suf) if *suf != LitSuffix::None => {
+            let max: u64 = match suf {
+                LitSuffix::I8 => i8::MAX as u64,
+                LitSuffix::I16 => i16::MAX as u64,
+                LitSuffix::I32 => i32::MAX as u64,
+                LitSuffix::I64 => i64::MAX as u64,
+                LitSuffix::U8 => u8::MAX as u64,
+                LitSuffix::U16 => u16::MAX as u64,
+                LitSuffix::U32 => u32::MAX as u64,
+                LitSuffix::U64 => u64::MAX,
+                _ => u64::MAX,
+            };
+            if *v > max {
+                return None;
+            }
+            Some((TypeId(*suf as u32), ConstVal::Int(*v as i64)))
+        }
+        ExprKind::Int(v, _) => {
             if let Some(exp) = expected {
                 let ep = index.peel_distinct(exp);
                 if ep.is_float() {
@@ -7938,7 +8032,25 @@ fn eval_const_expr_inner<I: SymInterner>(
             };
             Some((default_ty, ConstVal::Int(*v as i64)))
         }
-        ExprKind::IntWide(idx) => {
+        ExprKind::IntWide(idx, suf) if *suf != LitSuffix::None => {
+            let v = ast.wide_ints[*idx as usize];
+            let fits = match suf {
+                LitSuffix::I8 => (0..=i8::MAX as i128).contains(&v),
+                LitSuffix::I16 => (0..=i16::MAX as i128).contains(&v),
+                LitSuffix::I32 => (0..=i32::MAX as i128).contains(&v),
+                LitSuffix::I64 => (0..=i64::MAX as i128).contains(&v),
+                LitSuffix::U8 => (0..=u8::MAX as i128).contains(&v),
+                LitSuffix::U16 => (0..=u16::MAX as i128).contains(&v),
+                LitSuffix::U32 => (0..=u32::MAX as i128).contains(&v),
+                LitSuffix::U64 => (0..=u64::MAX as i128).contains(&v),
+                _ => false,
+            };
+            if !fits {
+                return None;
+            }
+            Some((TypeId(*suf as u32), ConstVal::Int(v as i64)))
+        }
+        ExprKind::IntWide(idx, _) => {
             let v = ast.wide_ints[*idx as usize];
             if let Some(exp) = expected {
                 let ep = index.peel_distinct(exp);
@@ -7956,7 +8068,8 @@ fn eval_const_expr_inner<I: SymInterner>(
             };
             Some((default_ty, ConstVal::Int(v as i64)))
         }
-        ExprKind::Float(v) => {
+        ExprKind::Float(v, suf) if *suf != LitSuffix::None => Some((TypeId(*suf as u32), ConstVal::Float(*v))),
+        ExprKind::Float(v, _) => {
             let ty = expected
                 .filter(|&t| index.peel_distinct(t).is_float())
                 .unwrap_or(TypeId::F64);
@@ -8217,6 +8330,36 @@ fn eval_const_expr_inner<I: SymInterner>(
                 _ => None,
             }
         }
+        ExprKind::Unary(UnOp::Neg, inner) => {
+            if let ExprKind::Int(v, suf) = ast.expr(*inner).kind
+                && matches!(suf, LitSuffix::I8 | LitSuffix::I16 | LitSuffix::I32 | LitSuffix::I64)
+            {
+                let max_neg: u64 = match suf {
+                    LitSuffix::I8 => (i8::MAX as u64) + 1,
+                    LitSuffix::I16 => (i16::MAX as u64) + 1,
+                    LitSuffix::I32 => (i32::MAX as u64) + 1,
+                    _ => (i64::MAX as u64) + 1,
+                };
+                if v > max_neg {
+                    return None;
+                }
+                return Some((TypeId(suf as u32), ConstVal::Int((v as i64).wrapping_neg())));
+            }
+            let (ty, val) = eval_const_expr_inner(
+                index,
+                interner,
+                ast,
+                *inner,
+                expected,
+                local_consts,
+                aggs,
+            )?;
+            match val {
+                ConstVal::Int(n) => Some((ty, ConstVal::Int(n.wrapping_neg()))),
+                ConstVal::Float(f) => Some((ty, ConstVal::Float(-f))),
+                _ => None,
+            }
+        }
         ExprKind::Unary(op, inner) => {
             let (ty, val) = eval_const_expr_inner(
                 index,
@@ -8228,8 +8371,6 @@ fn eval_const_expr_inner<I: SymInterner>(
                 aggs,
             )?;
             match (op, val) {
-                (UnOp::Neg, ConstVal::Int(n)) => Some((ty, ConstVal::Int(n.wrapping_neg()))),
-                (UnOp::Neg, ConstVal::Float(f)) => Some((ty, ConstVal::Float(-f))),
                 (UnOp::BitNot, ConstVal::Int(n)) => Some((ty, ConstVal::Int(!n))),
                 (UnOp::Not, ConstVal::Bool(b)) => Some((TypeId::BOOL, ConstVal::Bool(!b))),
                 _ => None,
@@ -9771,9 +9912,12 @@ pub enum ResolvedCall {
     ArraySplat(TypeId),
     /// Unsafe uninitialized `Copy` value `uninit()` -> `T`
     Uninit(TypeId),
-    /// Extract lane sign-bit mask `simd_movemask(v) -> u32`
-    SimdMoveMask(TypeId),
-    /// Explicit non-temporal streaming store fence `simd_stream_fence()` (`sfence` on x86-64, no-op on AArch64)
+    /// Extract lane sign-bit mask `v.movemask() -> u32`
+    SimdMoveMask {
+        recv: ExprId,
+        ty: TypeId,
+    },
+    /// Explicit non-temporal streaming store fence `Simd.stream_fence()` (`sfence` on x86-64, no-op on AArch64)
     SimdStreamFence,
     /// Integer bit-scan / population count intrinsic: `ctz(x)`, `clz(x)`, `popcnt(x)` -> `u32`
     BitIntrinsic {
@@ -9796,12 +9940,15 @@ pub enum ResolvedCall {
         k: u32,
         checked_opt: bool,
     },
-    /// `slice_from_raw_parts(ptr, len)` / `slice_from_raw_parts_mut(ptr, len)` (`ffi.ptr.quarantine`)
+    /// `ptr.as_slice(len)` / `ptr.as_mut_slice(len)` (`ffi.ptr.quarantine`)
     SliceFromRawParts {
+        recv: ExprId,
         is_mut: bool,
     },
-    /// `str_from_raw_parts(ptr, len) -> str` (`ffi.ptr.quarantine`)
-    StrFromRawParts,
+    /// `ptr.as_str(len) -> str` (`ffi.ptr.quarantine`)
+    StrFromRawParts {
+        recv: ExprId,
+    },
     /// `cpu_relax()` spin-loop yield/pause hint
     CpuRelax,
     /// Enum variant constructor `E.V(...)`
@@ -10429,6 +10576,9 @@ impl TypedBody {
         if (tid.0 as usize) < index.types.len() {
             index.is_scalar_ir(tid)
         } else {
+            if index.simd_v128_lane(&self.extra_types, tid).is_some() {
+                return true;
+            }
             let k = &self.type_meta(index, tid).kind;
             match k {
                 TypeKind::Option(inner) => is_option_null_niche_in(index, &self.extra_types, *inner),
@@ -11723,6 +11873,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Cursor { elem: e2, is_mut: m2 },
             ) => m1 == m2 && self.types_exact_eq(*e1, *e2),
             (TypeKind::AsmVec(a), TypeKind::AsmVec(b)) => a == b,
+            (TypeKind::AsmVec(crate::ir::IrType::V128(lane)), _) => {
+                self.index.simd_v128_lane(&self.out.extra_types, dst) == Some(*lane)
+            }
+            (_, TypeKind::AsmVec(crate::ir::IrType::V128(lane))) => {
+                self.index.simd_v128_lane(&self.out.extra_types, src) == Some(*lane)
+            }
             (TypeKind::Map(k1, v1), TypeKind::Map(k2, v2)) => {
                 self.types_exact_eq(*k1, *k2) && self.types_exact_eq(*v1, *v2)
             }
@@ -12728,7 +12884,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 if (want_eq && op == BinOp::Eq) || (!want_eq && op == BinOp::Ne) =>
             {
                 let check_side = |var_e: ExprId, lit_e: ExprId| -> u64 {
-                    if matches!(self.ast.expr(lit_e).kind, ExprKind::Int(0))
+                    if matches!(self.ast.expr(lit_e).kind, ExprKind::Int(0, _))
                         && let Some(lid) = self.out.expr_locals[var_e.0 as usize]
                         && lid.0 < 64
                         && self.is_int_ty(self.out.locals[lid.0 as usize].ty)
@@ -13470,9 +13626,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 Some(l) if l.0 > var_lid.0 => 2,
                 _ => 0,
             },
-            ExprKind::Int(_)
-            | ExprKind::IntWide(_)
-            | ExprKind::Float(_)
+            ExprKind::Int(_, _)
+            | ExprKind::IntWide(_, _)
+            | ExprKind::Float(_, _)
             | ExprKind::Bool(_)
             | ExprKind::Byte(_) => 0,
             ExprKind::Paren(inner) => self.classify_simd_affine_iv(inner, var_lid),
@@ -13511,9 +13667,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             return;
         };
         match self.ast.expr(eid).kind {
-            ExprKind::Int(_)
-            | ExprKind::IntWide(_)
-            | ExprKind::Float(_)
+            ExprKind::Int(_, _)
+            | ExprKind::IntWide(_, _)
+            | ExprKind::Float(_, _)
             | ExprKind::Bool(_)
             | ExprKind::Byte(_)
             | ExprKind::Ident(_) => {
@@ -16249,7 +16405,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Call { args, spread, .. } => {
                 let arg_list = &self.ast.call_args[args.as_usize()];
                 match self.out.call_targets[eid.0 as usize] {
-                    ResolvedCall::SliceFromRawParts { .. } | ResolvedCall::StrFromRawParts => (Some(0), 0),
+                    ResolvedCall::SliceFromRawParts { .. } | ResolvedCall::StrFromRawParts { .. } => (Some(0), 0),
                     ResolvedCall::StructInit(_) | ResolvedCall::EnumInit { .. } => {
                         let mut acc = (Some(0u64), 0u32);
                         for a in arg_list {
@@ -16469,7 +16625,51 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let expr = self.ast.expr(eid);
         let span = expr.span;
         let ty = match &expr.kind {
-            ExprKind::Int(val) => match expected {
+            ExprKind::Int(val, suf) if *suf != LitSuffix::None => {
+                let max: u64 = match suf {
+                    LitSuffix::I8 => i8::MAX as u64,
+                    LitSuffix::I16 => i16::MAX as u64,
+                    LitSuffix::I32 => i32::MAX as u64,
+                    LitSuffix::I64 => i64::MAX as u64,
+                    LitSuffix::U8 => u8::MAX as u64,
+                    LitSuffix::U16 => u16::MAX as u64,
+                    LitSuffix::U32 => u32::MAX as u64,
+                    LitSuffix::U64 => u64::MAX,
+                    _ => u64::MAX,
+                };
+                if *val > max {
+                    self.diags.error(
+                        span,
+                        "lex.lit.int",
+                        format!("integer literal `{val}` out of range for `{}`", suf.as_str()),
+                    );
+                }
+                TypeId(*suf as u32)
+            }
+            ExprKind::IntWide(idx, suf) if *suf != LitSuffix::None => {
+                let val = self.ast.wide_ints[*idx as usize];
+                let fits = match suf {
+                    LitSuffix::I8 => (0..=i8::MAX as i128).contains(&val),
+                    LitSuffix::I16 => (0..=i16::MAX as i128).contains(&val),
+                    LitSuffix::I32 => (0..=i32::MAX as i128).contains(&val),
+                    LitSuffix::I64 => (0..=i64::MAX as i128).contains(&val),
+                    LitSuffix::U8 => (0..=u8::MAX as i128).contains(&val),
+                    LitSuffix::U16 => (0..=u16::MAX as i128).contains(&val),
+                    LitSuffix::U32 => (0..=u32::MAX as i128).contains(&val),
+                    LitSuffix::U64 => (0..=u64::MAX as i128).contains(&val),
+                    _ => false,
+                };
+                if !fits {
+                    self.diags.error(
+                        span,
+                        "lex.lit.int",
+                        format!("integer literal `{val}` out of range for `{}`", suf.as_str()),
+                    );
+                }
+                TypeId(*suf as u32)
+            }
+            ExprKind::Float(_, suf) if *suf != LitSuffix::None => TypeId(*suf as u32),
+            ExprKind::Int(val, _) => match expected {
                 Some(t) if t.is_numeric() => t,
                 Some(t) if t.is_infer() => {
                     let r = self.infer_resolve_now(t);
@@ -16481,7 +16681,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 _ => self.new_infer_int(*val > i32::MAX as u64),
             },
-            ExprKind::IntWide(idx) => match expected {
+            ExprKind::IntWide(idx, _) => match expected {
                 Some(t) if t.is_numeric() => t,
                 Some(t) if t.is_infer() => {
                     let r = self.infer_resolve_now(t);
@@ -16497,7 +16697,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.new_infer_int(val < i32::MIN as i128 || val > i32::MAX as i128)
                 }
             },
-            ExprKind::Float(_) => match expected {
+            ExprKind::Float(_, _) => match expected {
                 Some(t) if t == TypeId::F32 || t == TypeId::F64 => t,
                 Some(t) if t.is_infer() => {
                     let r = self.infer_resolve_now(t);
@@ -16619,6 +16819,28 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             ExprKind::Unary(op, inner) => {
+                if *op == UnOp::Neg
+                    && let ExprKind::Int(val, suf) = self.ast.expr(*inner).kind
+                    && matches!(suf, LitSuffix::I8 | LitSuffix::I16 | LitSuffix::I32 | LitSuffix::I64)
+                {
+                    let max_neg: u64 = match suf {
+                        LitSuffix::I8 => (i8::MAX as u64) + 1,
+                        LitSuffix::I16 => (i16::MAX as u64) + 1,
+                        LitSuffix::I32 => (i32::MAX as u64) + 1,
+                        _ => (i64::MAX as u64) + 1,
+                    };
+                    if val > max_neg {
+                        self.diags.error(
+                            span,
+                            "lex.lit.int",
+                            format!("integer literal `-{val}` out of range for `{}`", suf.as_str()),
+                        );
+                    }
+                    let tid = TypeId(suf as u32);
+                    self.out.expr_types[inner.0 as usize] = tid;
+                    self.out.expr_types[eid.0 as usize] = tid;
+                    return tid;
+                }
                 let it = self.check_expr(*inner, expected);
                 if let TypeKind::Struct(sm) = &self.tmeta(it).kind {
                     let want = match op {
@@ -16641,7 +16863,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         if it.is_infer()
                             && matches!(
                                 self.ast.expr(*inner).kind,
-                                ExprKind::Int(_) | ExprKind::IntWide(_)
+                                ExprKind::Int(_, LitSuffix::None)
+                                    | ExprKind::IntWide(_, LitSuffix::None)
                             )
                         {
                             self.constrain_infer_mask(it, NM_SIGNED | NM_FLOAT, false, 0);
@@ -16664,14 +16887,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             ExprKind::Binary(BinOp::Range, l, r) => {
-                if matches!(self.ast.expr(*l).kind, ExprKind::Int(_) | ExprKind::IntWide(_)) {
+                if matches!(
+                    self.ast.expr(*l).kind,
+                    ExprKind::Int(_, LitSuffix::None) | ExprKind::IntWide(_, LitSuffix::None)
+                ) {
                     let r_hint = match self.ast.expr(*r).kind {
-                        ExprKind::Int(v) => Some(if v <= i32::MAX as u64 {
+                        ExprKind::Int(v, LitSuffix::None) => Some(if v <= i32::MAX as u64 {
                             TypeId::I32
                         } else {
                             TypeId::I64
                         }),
-                        ExprKind::IntWide(idx) => {
+                        ExprKind::IntWide(idx, LitSuffix::None) => {
                             let v = self.ast.wide_ints[idx as usize];
                             Some(if v >= i32::MIN as i128 && v <= i32::MAX as i128 {
                                 TypeId::I32
@@ -16752,190 +16978,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             ExprKind::Paren(inner) => self.check_expr(*inner, expected),
             ExprKind::GenericInit { type_ref, method: _, args } => {
-                // Intercept generic FFI intrinsics (`com_query[V]`, `ext_query[V]`, `ptr_checked[T]`).
-                #[derive(Clone, Copy)]
-                enum FfiGenericIntrinsic {
-                    ComQuery,
-                    ExtQuery,
-                    PtrChecked,
-                }
-                let special_ffi = match &self.ast.type_ref(*type_ref).kind {
-                    TypeRefKind::Generic(gsym, gargs) if gargs.len() == 1 => {
-                        let kind = match self.interner.resolve_sym(*gsym) {
-                            "com_query" => Some((FfiGenericIntrinsic::ComQuery, "`com_query`")),
-                            "ext_query" => Some((FfiGenericIntrinsic::ExtQuery, "`ext_query`")),
-                            "ptr_checked" => Some((FfiGenericIntrinsic::PtrChecked, "`ptr_checked`")),
-                            _ => None,
-                        };
-                        kind.map(|(k, label)| {
-                            let mut sink = TypeSink::Local {
-                                index: self.index,
-                                interner: self.interner,
-                                out: self.out,
-                                os_mask: self.scope_os_mask,
-                            };
-                            let target_ty = resolve_type_ref_shared(
-                                &mut sink,
-                                self.sig.header_span.file,
-                                &gargs[0],
-                                self.diags,
-                            );
-                            (k, label, target_ty)
-                        })
-                    }
-                    _ => None,
-                };
-                if let Some((kind, label, target_ty)) = special_ffi {
-                    let astart = args.start as usize;
-                    let alen = args.len as usize;
-                    self.require_native(span, label, true);
-                    match kind {
-                        FfiGenericIntrinsic::ComQuery => {
-                            if alen != 1 {
-                                self.diags.error(span, "ffi.vtable.query", "`com_query[Target](src)` expects 1 argument");
-                                return TypeId::ERROR;
-                            }
-                            if target_ty != TypeId::ERROR {
-                                match &self.tmeta(target_ty).kind {
-                                    TypeKind::Vtable(vm) if vm.mode == VtableMode::Com && vm.iid_bytes.is_some() => {}
-                                    _ => {
-                                        let t_s = self.fmt_ty(target_ty);
-                                        self.diags.error(
-                                            span,
-                                            "ffi.vtable.query",
-                                            format!("`com_query[{t_s}]` requires a COM `vtable` with an `id(...)`"),
-                                        );
-                                    }
-                                }
-                            }
-                            let src_e = self.ast.call_args[astart].expr;
-                            let src_ty = self.check_expr(src_e, None);
-                            if src_ty != TypeId::ERROR
-                                && !matches!(self.tmeta(src_ty).kind, TypeKind::Com(_) | TypeKind::ComRef(_))
-                            {
-                                let s_s = self.fmt_ty(src_ty);
-                                self.diags.error(
-                                    self.ast.call_args[astart].span,
-                                    "ffi.vtable.query",
-                                    format!("`com_query` source must be `Com[V]` or `ComRef[V]`, got `{s_s}`"),
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::ComQuery {
-                                src: src_e,
-                                target_vtable: target_ty,
-                            };
-                            let com_ty = self.intern_local_com(target_ty);
-                            let rty = self.intern_local_result(com_ty, TypeId::I32);
-                            self.out.expr_types[eid.0 as usize] = rty;
-                            return rty;
-                        }
-                        FfiGenericIntrinsic::ExtQuery => {
-                            if alen != 1 {
-                                self.diags.error(span, "ffi.vtable.query", "`ext_query[Target](src)` expects 1 argument");
-                                return TypeId::ERROR;
-                            }
-                            if target_ty != TypeId::ERROR {
-                                match &self.tmeta(target_ty).kind {
-                                    TypeKind::Vtable(vm) if vm.mode == VtableMode::Inline && vm.ext_id.is_some() => {}
-                                    _ => {
-                                        let t_s = self.fmt_ty(target_ty);
-                                        self.diags.error(
-                                            span,
-                                            "ffi.vtable.query",
-                                            format!("`ext_query[{t_s}]` requires an inline `vtable` with an `id(\"...\")`"),
-                                        );
-                                    }
-                                }
-                            }
-                            let src_e = self.ast.call_args[astart].expr;
-                            let src_ty = self.check_expr(src_e, None);
-                            if src_ty != TypeId::ERROR
-                                && !matches!(self.tmeta(src_ty).kind, TypeKind::Ptr { elem, .. } if matches!(self.tmeta(elem).kind, TypeKind::Vtable(_)))
-                            {
-                                let s_s = self.fmt_ty(src_ty);
-                                self.diags.error(
-                                    self.ast.call_args[astart].span,
-                                    "ffi.vtable.query",
-                                    format!("`ext_query` source must be `Ptr[InlineVtable]`, got `{s_s}`"),
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::ExtQuery {
-                                src: src_e,
-                                target_vtable: target_ty,
-                            };
-                            let ptr_ty = self.intern_local_ptr(target_ty);
-                            let oty = self.intern_local_option(ptr_ty);
-                            self.out.expr_types[eid.0 as usize] = oty;
-                            return oty;
-                        }
-                        FfiGenericIntrinsic::PtrChecked => {
-                            if alen != 2 {
-                                self.diags.error(
-                                    span,
-                                    "ffi.overlay",
-                                    "`ptr_checked[T](ptr, avail_bytes)` expects 2 arguments",
-                                );
-                                return TypeId::ERROR;
-                            }
-                            let ptr_e = self.ast.call_args[astart].expr;
-                            let avail_e = self.ast.call_args[astart + 1].expr;
-                            let ptr_ty = self.check_expr(ptr_e, None);
-                            let avail_ty = self.check_expr(avail_e, Some(TypeId::U64));
-                            let is_mut_ptr = match self.tmeta(ptr_ty).kind {
-                                TypeKind::Ptr { is_mut, .. } => is_mut,
-                                TypeKind::Option(inner) => match self.tmeta(inner).kind {
-                                    TypeKind::Ptr { is_mut, .. } => is_mut,
-                                    _ => {
-                                        if ptr_ty != TypeId::ERROR {
-                                            let p_s = self.fmt_ty(ptr_ty);
-                                            self.diags.error(
-                                                self.ast.call_args[astart].span,
-                                                "ffi.overlay",
-                                                format!("`ptr_checked` first argument must be `Ptr[U]` or `Option[Ptr[U]]`, got `{p_s}`"),
-                                            );
-                                        }
-                                        false
-                                    }
-                                },
-                                _ => {
-                                    if ptr_ty != TypeId::ERROR {
-                                        let p_s = self.fmt_ty(ptr_ty);
-                                        self.diags.error(
-                                            self.ast.call_args[astart].span,
-                                            "ffi.overlay",
-                                            format!("`ptr_checked` first argument must be `Ptr[U]` or `Option[Ptr[U]]`, got `{p_s}`"),
-                                        );
-                                    }
-                                    false
-                                }
-                            };
-                            if avail_ty != TypeId::ERROR && !self.constrain_int(avail_ty) {
-                                let a_s = self.fmt_ty(avail_ty);
-                                self.diags.error(
-                                    self.ast.call_args[astart + 1].span,
-                                    "ffi.overlay",
-                                    format!("`ptr_checked` byte count must be an integer, got `{a_s}`"),
-                                );
-                            }
-                            if target_ty != TypeId::ERROR && target_ty == TypeId::VOID {
-                                self.diags.error(
-                                    span,
-                                    "ffi.overlay",
-                                    "`ptr_checked[void]` requires a sized target type `T`",
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::PtrChecked {
-                                ptr: ptr_e,
-                                avail_bytes: avail_e,
-                                target_ty,
-                            };
-                            let out_ptr = self.intern_local_ptr_mut(target_ty, is_mut_ptr);
-                            let oty = self.intern_local_option(out_ptr);
-                            self.out.expr_types[eid.0 as usize] = oty;
-                            return oty;
-                        }
-                    }
-                }
                 let tid = self.resolve_local_type_ref(*type_ref);
                 if let TypeKind::Soa { elem, len } = self.tmeta(tid).kind {
                     if self.sig.gpu_stage.is_some() {
@@ -17531,7 +17573,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             ExprKind::Cast(inner, tr, _kind) => {
                 let dst_ty = self.resolve_local_type_ref(*tr);
                 let inner_expected = match self.ast.expr(*inner).kind {
-                    ExprKind::Int(v) if dst_ty.is_int() => {
+                    ExprKind::Int(v, LitSuffix::None) if dst_ty.is_int() => {
                         let fits = match dst_ty {
                             TypeId::I8 => v <= i8::MAX as u64,
                             TypeId::U8 => v <= u8::MAX as u64,
@@ -17545,7 +17587,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         };
                         fits.then_some(dst_ty)
                     }
-                    ExprKind::IntWide(idx) if dst_ty.is_int() => {
+                    ExprKind::IntWide(idx, LitSuffix::None) if dst_ty.is_int() => {
                         let v = self.ast.wide_ints[idx as usize];
                         let fits = match dst_ty {
                             TypeId::I8 => (i8::MIN as i128..=i8::MAX as i128).contains(&v),
@@ -17679,8 +17721,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             zero_inner = p;
                         }
                         let is_zero_lit = match self.ast.expr(zero_inner).kind {
-                            ExprKind::Int(0) => true,
-                            ExprKind::IntWide(idx) => self.ast.wide_ints[idx as usize] == 0,
+                            ExprKind::Int(0, _) => true,
+                            ExprKind::IntWide(idx, _) => self.ast.wide_ints[idx as usize] == 0,
                             _ => false,
                         };
                         if dst_is_ptr && is_zero_lit {
@@ -18358,7 +18400,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     None
                 } else if matches!(self.tmeta(lt).kind, TypeKind::Flags(_) if matches!(op, BinOp::Eq | BinOp::Ne))
                 {
-                    if let ExprKind::Int(0) = self.ast.expr(rhs).kind {
+                    if let ExprKind::Int(0, _) = self.ast.expr(rhs).kind {
                         Some(match &self.tmeta(lt).kind {
                             TypeKind::Flags(fm) => fm.repr_ty,
                             _ => lt,
@@ -18424,7 +18466,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 {
                     let is_zero_test = matches!(op, BinOp::Eq | BinOp::Ne)
                         && matches!(self.tmeta(lt).kind, TypeKind::Flags(_))
-                        && matches!(self.ast.expr(rhs).kind, ExprKind::Int(0));
+                        && matches!(self.ast.expr(rhs).kind, ExprKind::Int(0, _));
                     if !is_zero_test {
                         let lt_s = self.fmt_ty(lt);
                         let rt_s = self.fmt_ty(rt);
@@ -19365,6 +19407,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         target: crate::ast::AsmTarget,
         recv: Option<ExprId>,
         arg_list: &[CallArg],
+        expected: Option<TypeId>,
         span: Span,
     ) -> TypeId {
         use crate::asm_verify::AsmTy;
@@ -19412,6 +19455,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         } else {
             None
         };
+        let mut first_simd_arg: Option<TypeId> = recv
+            .map(|r| self.out.expr_types[r.0 as usize])
+            .filter(|&t| self.index.simd_v128_lane(&self.out.extra_types, t).is_some());
         let mut bound_v256: Option<TypeId> = if let Some(r) = recv
             && meta.params.first().is_some_and(|&(_, pt)| pt == AsmTy::SameV256)
         {
@@ -19456,10 +19502,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     AsmTy::AnyV128 => {
                         let got = self.check_expr(arg_list[idx].expr, None);
                         if got != TypeId::ERROR
-                            && !matches!(
-                                self.tmeta(got).kind,
-                                TypeKind::AsmVec(crate::ir::IrType::V128(_))
-                            )
+                            && self.index.v128_lane_of(&self.out.extra_types, got).is_none()
                         {
                             let gs = self.fmt_ty(got);
                             self.diags.error(
@@ -19484,10 +19527,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         } else {
                             let got = self.check_expr(arg_list[idx].expr, None);
                             if got != TypeId::ERROR {
-                                if matches!(
-                                    self.tmeta(got).kind,
-                                    TypeKind::AsmVec(crate::ir::IrType::V128(_))
-                                ) {
+                                if self.index.v128_lane_of(&self.out.extra_types, got).is_some() {
                                     bound_v128 = Some(got);
                                 } else {
                                     let gs = self.fmt_ty(got);
@@ -19550,6 +19590,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     _ => {
                         let want = want_kind.to_type_id();
                         let got = self.check_expr(arg_list[idx].expr, Some(want));
+                        if first_simd_arg.is_none()
+                            && self.index.simd_v128_lane(&self.out.extra_types, got).is_some()
+                        {
+                            first_simd_arg = Some(got);
+                        }
                         if got != TypeId::ERROR && !self.types_compatible(got, want) {
                             let ws = self.fmt_ty(want);
                             let gs = self.fmt_ty(got);
@@ -19577,7 +19622,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     true,
                 )
             }
-            ret => ret.to_type_id(),
+            ret => {
+                let raw = ret.to_type_id();
+                if let TypeKind::AsmVec(crate::ir::IrType::V128(lane)) = self.tmeta(raw).kind {
+                    if let Some(exp) = expected
+                        && self.index.simd_v128_lane(&self.out.extra_types, exp) == Some(lane)
+                    {
+                        return exp;
+                    }
+                    if let Some(arg_simd) = first_simd_arg
+                        && self.index.simd_v128_lane(&self.out.extra_types, arg_simd) == Some(lane)
+                    {
+                        return arg_simd;
+                    }
+                }
+                raw
+            }
         }
     }
 
@@ -20168,12 +20228,215 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             && let ExprKind::Field(recv, msym) = self.ast.expr(base).kind
         {
             let mname = self.interner.resolve_sym(msym);
+            if (mname == "query" || mname == "ext_query")
+                && let ExprKind::Ident(rsym) = self.ast.expr(recv).kind
+                && self.interner.resolve_sym(rsym) == "Com"
+                && self.lookup_local(rsym).is_none()
+            {
+                let is_ext = mname == "ext_query";
+                let label = if is_ext { "`Com.ext_query`" } else { "`Com.query`" };
+                self.require_native(span, label, true);
+                let target_ty = match self.ast.expr(n_expr).kind {
+                    ExprKind::Ident(sym) => self
+                        .index
+                        .resolve_type_in_file_for_os(self.sig.header_span.file, sym, self.scope_os_mask)
+                        .unwrap_or(TypeId::ERROR),
+                    _ => self.index.reinterpret_target(self.ast, n_expr).unwrap_or(TypeId::ERROR),
+                };
+                if arg_list.len() != 1 {
+                    self.diags.error(
+                        span,
+                        "ffi.vtable.query",
+                        format!("{label}[Target](src) expects 1 argument"),
+                    );
+                    return TypeId::ERROR;
+                }
+                if target_ty == TypeId::ERROR {
+                    self.diags.error(
+                        self.ast.expr(n_expr).span,
+                        "ffi.vtable.query",
+                        format!("{label} requires a valid target `vtable` type"),
+                    );
+                } else if !is_ext {
+                    match &self.tmeta(target_ty).kind {
+                        TypeKind::Vtable(vm) if vm.mode == VtableMode::Com && vm.iid_bytes.is_some() => {}
+                        _ => {
+                            let t_s = self.fmt_ty(target_ty);
+                            self.diags.error(
+                                span,
+                                "ffi.vtable.query",
+                                format!("`Com.query[{t_s}]` requires a COM `vtable` with an `id(...)`"),
+                            );
+                        }
+                    }
+                } else {
+                    match &self.tmeta(target_ty).kind {
+                        TypeKind::Vtable(vm) if vm.mode == VtableMode::Inline && vm.ext_id.is_some() => {}
+                        _ => {
+                            let t_s = self.fmt_ty(target_ty);
+                            self.diags.error(
+                                span,
+                                "ffi.vtable.query",
+                                format!("`Com.ext_query[{t_s}]` requires an inline `vtable` with an `id(\"...\")`"),
+                            );
+                        }
+                    }
+                }
+                let src_e = arg_list[0].expr;
+                let src_ty = self.check_expr(src_e, None);
+                if !is_ext {
+                    if src_ty != TypeId::ERROR
+                        && !matches!(self.tmeta(src_ty).kind, TypeKind::Com(_) | TypeKind::ComRef(_))
+                    {
+                        let s_s = self.fmt_ty(src_ty);
+                        self.diags.error(
+                            arg_list[0].span,
+                            "ffi.vtable.query",
+                            format!("`Com.query` source must be `Com[V]` or `ComRef[V]`, got `{s_s}`"),
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ComQuery {
+                        src: src_e,
+                        target_vtable: target_ty,
+                    };
+                    let com_ty = self.intern_local_com(target_ty);
+                    return self.intern_local_result(com_ty, TypeId::I32);
+                } else {
+                    if src_ty != TypeId::ERROR
+                        && !matches!(self.tmeta(src_ty).kind, TypeKind::Ptr { elem, .. } if matches!(self.tmeta(elem).kind, TypeKind::Vtable(_)))
+                    {
+                        let s_s = self.fmt_ty(src_ty);
+                        self.diags.error(
+                            arg_list[0].span,
+                            "ffi.vtable.query",
+                            format!("`Com.ext_query` source must be `Ptr[InlineVtable]`, got `{s_s}`"),
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ExtQuery {
+                        src: src_e,
+                        target_vtable: target_ty,
+                    };
+                    let ptr_ty = self.intern_local_ptr(target_ty);
+                    return self.intern_local_option(ptr_ty);
+                }
+            }
+            if mname == "checked" {
+                let peek_non_ptr = if let ExprKind::Ident(rsym) = self.ast.expr(recv).kind
+                    && let Some(lid) = self.lookup_local(rsym)
+                {
+                    let lt = self.out.locals[lid.0 as usize].ty;
+                    !matches!(self.tmeta(lt).kind, TypeKind::Ptr { .. })
+                        && !matches!(self.tmeta(lt).kind, TypeKind::Option(inner) if matches!(self.tmeta(inner).kind, TypeKind::Ptr { .. }))
+                } else {
+                    false
+                };
+                let n_is_index_val = matches!(
+                    self.ast.expr(n_expr).kind,
+                    ExprKind::Int(_, _) | ExprKind::IntWide(_, _)
+                ) || (matches!(self.ast.expr(n_expr).kind, ExprKind::Ident(s) if self.lookup_local(s).is_some()));
+                if !peek_non_ptr && !n_is_index_val {
+                    let ptr_ty = self.check_expr(recv, None);
+                    let ptr_mut = match self.tmeta(ptr_ty).kind {
+                        TypeKind::Ptr { is_mut, .. } => Some(is_mut),
+                        TypeKind::Option(inner) => match self.tmeta(inner).kind {
+                            TypeKind::Ptr { is_mut, .. } => Some(is_mut),
+                            _ => None,
+                        },
+                        _ => None,
+                    };
+                    if let Some(is_mut_ptr) = ptr_mut {
+                        self.require_native(span, "`Ptr.checked`", true);
+                        let cur_file = self.sig.header_span.file;
+                        let target_ty = match self.ast.expr(n_expr).kind {
+                            ExprKind::Ident(sym) => self
+                                .index
+                                .resolve_type_in_file_for_os(cur_file, sym, self.scope_os_mask)
+                                .unwrap_or(TypeId::ERROR),
+                            ExprKind::Index(pbase, pelem)
+                                if matches!(self.ast.expr(pbase).kind, ExprKind::Ident(ps) if self.interner.resolve_sym(ps) == "Ptr") =>
+                            {
+                                let et = match self.ast.expr(pelem).kind {
+                                    ExprKind::Ident(sym) => self
+                                        .index
+                                        .resolve_type_in_file_for_os(cur_file, sym, self.scope_os_mask)
+                                        .unwrap_or(TypeId::ERROR),
+                                    _ => self.index.reinterpret_target(self.ast, pelem).unwrap_or(TypeId::ERROR),
+                                };
+                                if et == TypeId::ERROR { TypeId::ERROR } else { self.intern_local_ptr(et) }
+                            }
+                            ExprKind::ArrayLit(elems) if elems.len == 2 => {
+                                let pair = &self.ast.expr_ids[elems.as_usize()];
+                                let et = match self.ast.expr(pair[0]).kind {
+                                    ExprKind::Ident(sym) => self
+                                        .index
+                                        .resolve_type_in_file_for_os(cur_file, sym, self.scope_os_mask)
+                                        .unwrap_or(TypeId::ERROR),
+                                    _ => self.index.reinterpret_target(self.ast, pair[0]).unwrap_or(TypeId::ERROR),
+                                };
+                                let len = match self.ast.expr(pair[1]).kind {
+                                    ExprKind::Int(n, _) => Some(n as u32),
+                                    _ => None,
+                                };
+                                match (et, len) {
+                                    (t, Some(n)) if t != TypeId::ERROR => {
+                                        let em = self.tmeta(t);
+                                        let sz = em.size.saturating_mul(n);
+                                        let al = em.align;
+                                        let cp = em.is_copy;
+                                        self.intern_local_type(TypeKind::Array { elem: t, len: n }, sz, al, cp)
+                                    }
+                                    _ => TypeId::ERROR,
+                                }
+                            }
+                            _ => self.index.reinterpret_target(self.ast, n_expr).unwrap_or(TypeId::ERROR),
+                        };
+                        if target_ty == TypeId::ERROR {
+                            self.diags.error(
+                                self.ast.expr(n_expr).span,
+                                "ffi.overlay",
+                                "`Ptr.checked[T](avail_bytes)` requires a valid target type `T`",
+                            );
+                        } else if target_ty == TypeId::VOID {
+                            self.diags.error(
+                                span,
+                                "ffi.overlay",
+                                "`Ptr.checked[void]` requires a sized target type `T`",
+                            );
+                        }
+                        if arg_list.len() != 1 {
+                            self.diags.error(
+                                span,
+                                "ffi.overlay",
+                                "`Ptr.checked[T](avail_bytes)` expects 1 argument",
+                            );
+                            return TypeId::ERROR;
+                        }
+                        let avail_e = arg_list[0].expr;
+                        let avail_ty = self.check_expr(avail_e, Some(TypeId::U64));
+                        if avail_ty != TypeId::ERROR && !self.constrain_int(avail_ty) {
+                            let a_s = self.fmt_ty(avail_ty);
+                            self.diags.error(
+                                arg_list[0].span,
+                                "ffi.overlay",
+                                format!("`Ptr.checked` byte count must be an integer, got `{a_s}`"),
+                            );
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::PtrChecked {
+                            ptr: recv,
+                            avail_bytes: avail_e,
+                            target_ty,
+                        };
+                        let out_ptr = self.intern_local_ptr_mut(target_ty, is_mut_ptr);
+                        return self.intern_local_option(out_ptr);
+                    }
+                }
+            }
             if mname == "stack"
                 && let ExprKind::Ident(rsym) = self.ast.expr(recv).kind
                 && self.interner.resolve_sym(rsym) == "Region"
             {
                 let cap = match self.ast.expr(n_expr).kind {
-                    ExprKind::Int(n) => n as u32,
+                    ExprKind::Int(n, _) => n as u32,
                     _ => {
                         self.diags.error(
                             span,
@@ -20256,7 +20519,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 };
                 if let Some(elem) = elem_ty {
                     let k_opt = match self.ast.expr(n_expr).kind {
-                        ExprKind::Int(v) if (1..=4096).contains(&v) => Some(v as u32),
+                        ExprKind::Int(v, _) if (1..=4096).contains(&v) => Some(v as u32),
                         ExprKind::Ident(csym) => self
                             .index
                             .resolve_const_in_file(self.sig.header_span.file, csym)
@@ -20338,6 +20601,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             let src = self.infer_materialize(src);
             let valid = |t: TypeId| {
                 t.is_numeric()
+                    || matches!(self.tmeta(t).kind, TypeKind::AsmVec(_))
                     || self
                         .simd_shape(t)
                         .is_some_and(|(lane, _)| lane.is_numeric())
@@ -20403,7 +20667,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     );
                                     return TypeId::ERROR;
                                 }
-                                return self.check_asm_intrinsic(eid, op, target, None, arg_list, span);
+                                return self.check_asm_intrinsic(eid, op, target, None, arg_list, expected, span);
                             }
                             if matches!(bname, "neon" | "sse") {
                                 self.diags.error(
@@ -20448,7 +20712,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                         ),
                                     );
                                 }
-                                return self.check_asm_intrinsic(eid, op, target, None, arg_list, span);
+                                return self.check_asm_intrinsic(eid, op, target, None, arg_list, expected, span);
                             }
                         }
                         if let Some(target) = crate::ast::AsmTarget::from_str(bname) {
@@ -20605,6 +20869,263 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         if let Some((op, rty)) = intr {
                             self.out.call_targets[eid.0 as usize] = ResolvedCall::GpuIntrinsic(op);
                             return rty;
+                        }
+                    }
+                    // Built-in `Simd.stream_fence()` (`data.simd-loop`)
+                    if bname == "Simd" && mname == "stream_fence" && self.lookup_local(bsym).is_none() {
+                        if !arg_list.is_empty() {
+                            self.diags.error(
+                                span,
+                                "data.simd-loop",
+                                "`Simd.stream_fence` takes no arguments",
+                            );
+                        }
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdStreamFence;
+                        return TypeId::VOID;
+                    }
+                    // Built-in `Atomic.fence(ord)` (`conc.atomic`)
+                    if bname == "Atomic" && mname == "fence" && self.lookup_local(bsym).is_none() {
+                        if arg_list.len() != 1 {
+                            self.diags.error(
+                                span,
+                                "conc.atomic.type",
+                                "`Atomic.fence(ord)` expects 1 argument",
+                            );
+                            return TypeId::VOID;
+                        }
+                        self.check_atomic_ordering(arg_list[0].expr, arg_list[0].span, "rmw");
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::AtomicFence { ord: arg_list[0].expr };
+                        return TypeId::VOID;
+                    }
+                    // Built-in `clock.*` timing intrinsics
+                    if bname == "clock" && self.lookup_local(bsym).is_none() {
+                        if let Some((rt, ret_ty)) = lookup_clock_intrinsic(mname) {
+                            if !arg_list.is_empty() {
+                                self.diags.error(
+                                    span,
+                                    "builtins.clock",
+                                    format!("`clock.{mname}()` takes no arguments"),
+                                );
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
+                            return ret_ty;
+                        }
+                    }
+                    // Built-in `Box.from_raw(p)` (`ffi.ptr.quarantine`)
+                    if bname == "Box" && mname == "from_raw" && self.lookup_local(bsym).is_none() {
+                        self.require_native(span, "`Box.from_raw`", true);
+                        if arg_list.len() != 1 {
+                            self.diags.error(span, "ffi.ptr.quarantine", "`Box.from_raw(ptr)` expects 1 argument");
+                            return TypeId::ERROR;
+                        }
+                        let pt = self.check_expr(arg_list[0].expr, None);
+                        let inner_ty = match self.tmeta(pt).kind {
+                            TypeKind::Ptr { elem, is_mut: true } => elem,
+                            _ => {
+                                if pt != TypeId::ERROR {
+                                    let pt_s = self.fmt_ty(pt);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "ffi.ptr.quarantine",
+                                        format!("`Box.from_raw` expects `mut Ptr[T]`, got `{pt_s}`"),
+                                    );
+                                }
+                                TypeId::ERROR
+                            }
+                        };
+                        self.out.call_targets[eid.0 as usize] = ResolvedCall::BoxFromRaw {
+                            arg: arg_list[0].expr,
+                            inner_ty,
+                        };
+                        return self.intern_local_box(inner_ty);
+                    }
+                    // Built-in `Shared.from_raw(p)` / `Shared.clone_raw(p)` (`ffi.ptr.quarantine`)
+                    if bname == "Shared"
+                        && (mname == "from_raw" || mname == "clone_raw")
+                        && self.lookup_local(bsym).is_none()
+                    {
+                        let label = if mname == "from_raw" { "`Shared.from_raw`" } else { "`Shared.clone_raw`" };
+                        self.require_native(span, label, true);
+                        if arg_list.len() != 1 {
+                            self.diags.error(span, "ffi.ptr.quarantine", format!("{label}(ptr) expects 1 argument"));
+                            return TypeId::ERROR;
+                        }
+                        let pt = self.check_expr(arg_list[0].expr, None);
+                        let inner_ty = match self.tmeta(pt).kind {
+                            TypeKind::Ptr { elem, .. } => elem,
+                            _ => {
+                                if pt != TypeId::ERROR {
+                                    let pt_s = self.fmt_ty(pt);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "ffi.ptr.quarantine",
+                                        format!("{label} expects `Ptr[T]`, got `{pt_s}`"),
+                                    );
+                                }
+                                TypeId::ERROR
+                            }
+                        };
+                        self.out.call_targets[eid.0 as usize] = if mname == "from_raw" {
+                            ResolvedCall::SharedFromRaw { arg: arg_list[0].expr, inner_ty }
+                        } else {
+                            ResolvedCall::SharedCloneRaw { arg: arg_list[0].expr, inner_ty }
+                        };
+                        return self.intern_local_type(TypeKind::Shared(inner_ty), 8, 8, false);
+                    }
+                    // Built-in `Com.init(s)` / `Com.ptr(field)` (`ffi.com.vtbl`)
+                    if bname == "Com" && self.lookup_local(bsym).is_none() {
+                        if mname == "init" {
+                            self.require_native(span, "`Com.init`", true);
+                            if arg_list.len() != 1 {
+                                self.diags.error(span, "ffi.com.vtbl", "`Com.init(s)` expects 1 argument");
+                                return TypeId::VOID;
+                            }
+                            let raw_ty = self.check_expr(arg_list[0].expr, None);
+                            let (st, is_mut_ptr) = match self.tmeta(raw_ty).kind {
+                                TypeKind::Ptr { elem, is_mut: true } => (elem, true),
+                                _ => (raw_ty, false),
+                            };
+                            if st != TypeId::ERROR {
+                                let ok = match &self.tmeta(st).kind {
+                                    TypeKind::Struct(sm) => {
+                                        sm.repr_c
+                                            && sm
+                                                .fields
+                                                .iter()
+                                                .any(|f| matches!(self.tmeta(f.ty).kind, TypeKind::Vtbl(_)))
+                                    }
+                                    _ => false,
+                                };
+                                if !ok {
+                                    let raw_s = self.fmt_ty(raw_ty);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "ffi.com.vtbl",
+                                        format!("`Com.init` requires a `@repr(c)` struct (or `mut Ptr[Struct]`) containing at least one `Vtbl[V]` field, got `{raw_s}`"),
+                                    );
+                                }
+                                if !is_mut_ptr && !self.place_is_mutable(arg_list[0].expr) {
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "ffi.com.vtbl",
+                                        "`Com.init` requires a mutable struct binding or `mut Ptr[Struct]`",
+                                    );
+                                }
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::ComInit {
+                                target: arg_list[0].expr,
+                                struct_ty: st,
+                            };
+                            return TypeId::VOID;
+                        }
+                        if mname == "ptr" {
+                            self.require_native(span, "`Com.ptr`", true);
+                            if arg_list.len() != 1 {
+                                self.diags.error(span, "ffi.com.vtbl", "`Com.ptr(field)` expects 1 argument");
+                                return TypeId::ERROR;
+                            }
+                            let ft = self.check_expr(arg_list[0].expr, None);
+                            let vty = match self.tmeta(ft).kind {
+                                TypeKind::Vtbl(v) => v,
+                                _ => {
+                                    if ft != TypeId::ERROR {
+                                        let ft_s = self.fmt_ty(ft);
+                                        self.diags.error(
+                                            arg_list[0].span,
+                                            "ffi.com.vtbl",
+                                            format!("`Com.ptr` argument must be a `Vtbl[V]` field, got `{ft_s}`"),
+                                        );
+                                    }
+                                    TypeId::ERROR
+                                }
+                            };
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::ComPtr {
+                                field_expr: arg_list[0].expr,
+                                vtable_ty: vty,
+                            };
+                            return self.intern_local_com_ref(vty);
+                        }
+                    }
+                    // Built-in `Objc.imp(obj, Class.method)` / `Objc.super(Super.method, self, ...)`
+                    if bname == "Objc" && self.lookup_local(bsym).is_none() {
+                        if mname == "imp" {
+                            self.require_native(span, "`Objc.imp`", true);
+                            if arg_list.len() != 2 {
+                                self.diags.error(span, "ffi.objc.send", "`Objc.imp(obj, Class.method)` expects 2 arguments");
+                                return TypeId::ERROR;
+                            }
+                            let obj_e = arg_list[0].expr;
+                            let meth_e = arg_list[1].expr;
+                            let obj_ty = self.check_expr(obj_e, None);
+                            let mty = self.check_expr(meth_e, None);
+                            let Some(&fid) = self.out.expr_fn_refs.get(&meth_e.0) else {
+                                self.diags.error(
+                                    arg_list[1].span,
+                                    "ffi.objc.send",
+                                    "`Objc.imp(obj, Class.method)` second argument must name an `objc` method",
+                                );
+                                return TypeId::ERROR;
+                            };
+                            let Some(cls_ty) = self.index.fns.get(fid.0 as usize).and_then(|s| s.objc_owner) else {
+                                self.diags.error(
+                                    arg_list[1].span,
+                                    "ffi.objc.send",
+                                    "`Objc.imp(obj, Class.method)` target is not an `objc` method",
+                                );
+                                return TypeId::ERROR;
+                            };
+                            if obj_ty != TypeId::ERROR {
+                                let ok = match self.tmeta(obj_ty).kind {
+                                    TypeKind::Id(c) | TypeKind::Objc(c) => self.index.objc_is_subtype(c, cls_ty),
+                                    _ => false,
+                                };
+                                if !ok {
+                                    let obj_s = self.fmt_ty(obj_ty);
+                                    let cls_s = self.fmt_ty(cls_ty);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "ffi.objc.send",
+                                        format!("`Objc.imp` receiver `{obj_s}` is not compatible with Objective-C class `{cls_s}`"),
+                                    );
+                                }
+                            }
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::ObjcImp {
+                                recv: obj_e,
+                                cls_ty,
+                                fn_id: fid,
+                            };
+                            return mty;
+                        }
+                        if mname == "super" {
+                            self.require_native(span, "`Objc.super`", true);
+                            if arg_list.len() < 2 {
+                                self.diags.error(span, "ffi.objc.subclass", "`Objc.super(Super.method, self, ...)` expects at least 2 arguments");
+                                return TypeId::ERROR;
+                            }
+                            let meth_e = arg_list[0].expr;
+                            self.check_expr(meth_e, None);
+                            let Some(&fid) = self.out.expr_fn_refs.get(&meth_e.0) else {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "ffi.objc.subclass",
+                                    "`Objc.super(Super.method, self, ...)` first argument must name a superclass `objc` method",
+                                );
+                                return TypeId::ERROR;
+                            };
+                            let Some(super_cls) = self.index.fns.get(fid.0 as usize).and_then(|s| s.objc_owner) else {
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "ffi.objc.subclass",
+                                    "`Objc.super` target is not an `objc` method",
+                                );
+                                return TypeId::ERROR;
+                            };
+                            let ret = self.check_direct_fn_call(eid, fid, None, &arg_list[1..], span);
+                            self.out.call_targets[eid.0 as usize] = ResolvedCall::ObjcSuper {
+                                super_cls,
+                                fn_id: fid,
+                            };
+                            return ret;
                         }
                     }
                 }
@@ -21248,6 +21769,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.check_builtin_arity(span, recv_ty, "as_ptr", 0, arg_list.len(), call);
                         return self.intern_local_ptr(inner);
                     }
+                    if mname == "into_raw" {
+                        self.require_native(span, "`Shared[T].into_raw()`", true);
+                        self.consume_expr(base);
+                        let call = ResolvedCall::SharedIntoRaw { arg: base, inner_ty: inner };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "into_raw", 0, arg_list.len(), call);
+                        return self.intern_local_ptr(inner);
+                    }
                     inner
                 }
                 TypeKind::Box(inner) => {
@@ -21270,6 +21799,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let call = ResolvedCall::BoxAsMutPtr { recv: base, inner_ty: inner };
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, "as_mut_ptr", 0, arg_list.len(), call);
+                        return self.intern_local_ptr_mut(inner, true);
+                    }
+                    if mname == "into_raw" {
+                        self.require_native(span, "`Box[T].into_raw()`", true);
+                        self.consume_expr(base);
+                        let call = ResolvedCall::BoxIntoRaw { arg: base, inner_ty: inner };
+                        self.out.call_targets[eid.0 as usize] = call;
+                        self.check_builtin_arity(span, recv_ty, "into_raw", 0, arg_list.len(), call);
                         return self.intern_local_ptr_mut(inner, true);
                     }
                     inner
@@ -22072,7 +22609,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         && let Some(op) =
                             crate::asm_verify::AsmIntrinsic::find_ufcs_for_vec(target, recv_asm_ty, mname)
                     {
-                        return self.check_asm_intrinsic(eid, op, target, Some(base), arg_list, span);
+                        return self.check_asm_intrinsic(eid, op, target, Some(base), arg_list, expected, span);
                     }
                 }
                 RecvKind::CStr => match mname {
@@ -22151,6 +22688,65 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 self.check_expr(arg_list[0].expr, Some(elem));
                             }
                             return TypeId::VOID;
+                        }
+                        "as_slice" | "as_mut_slice" => {
+                            let want_mut = mname == "as_mut_slice";
+                            if self.index.profile != CompileProfile::Native {
+                                self.diags.error(
+                                    span,
+                                    "ffi.profiles",
+                                    format!("`Ptr.{mname}` is forbidden in the `sandbox` profile"),
+                                );
+                            } else if self.unsafe_depth == 0 {
+                                self.diags.error(
+                                    span,
+                                    "ffi.ptr.quarantine",
+                                    format!("`Ptr.{mname}` requires an `unsafe:` block"),
+                                );
+                            }
+                            if want_mut && !is_mut {
+                                let r_s = self.fmt_ty(recv_ty);
+                                self.diags.error(
+                                    span,
+                                    "ffi.ptr.quarantine",
+                                    format!("`Ptr.as_mut_slice` requires `mut Ptr[T]`, got `{r_s}`"),
+                                );
+                            }
+                            let call = ResolvedCall::SliceFromRawParts { recv: base, is_mut: want_mut };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            }
+                            return self.intern_local_slice(elem, want_mut);
+                        }
+                        "as_str" => {
+                            if self.index.profile != CompileProfile::Native {
+                                self.diags.error(
+                                    span,
+                                    "ffi.profiles",
+                                    "`Ptr.as_str` is forbidden in the `sandbox` profile",
+                                );
+                            } else if self.unsafe_depth == 0 {
+                                self.diags.error(
+                                    span,
+                                    "ffi.ptr.quarantine",
+                                    "`Ptr.as_str` requires an `unsafe:` block",
+                                );
+                            }
+                            if elem != TypeId::U8 && elem != TypeId::ERROR {
+                                let r_s = self.fmt_ty(recv_ty);
+                                self.diags.error(
+                                    span,
+                                    "ffi.ptr.quarantine",
+                                    format!("`Ptr.as_str` expects `Ptr[u8]`, got `{r_s}`"),
+                                );
+                            }
+                            let call = ResolvedCall::StrFromRawParts { recv: base };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "as_str", 1, arg_list.len(), call) {
+                                self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                            }
+                            return TypeId::STR;
                         }
                         _ => {}
                     }
@@ -22473,6 +23069,15 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     return TypeId::VOID;
                 }
                 RecvKind::SimdTarget => {
+                    if let crate::ast::FnKind::Asm(target) = self.sig.kind
+                        && let Some(lane) = self.index.simd_v128_lane(&self.out.extra_types, recv_ty)
+                        && let Some(recv_asm_ty) =
+                            crate::asm_verify::AsmTy::from_ir_vec(crate::ir::IrType::V128(lane))
+                        && let Some(op) =
+                            crate::asm_verify::AsmIntrinsic::find_ufcs_for_vec(target, recv_asm_ty, mname)
+                    {
+                        return self.check_asm_intrinsic(eid, op, target, Some(base), arg_list, expected, span);
+                    }
                     if let Some((lane_ty, lanes)) = self.simd_shape(recv_ty) {
                         match mname {
                             "lookup" if arg_list.len() == 1 => {
@@ -22516,7 +23121,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 }
                                 let k_cv = self.out.expr_consts.get(&arg_list[1].expr.0).copied()
                                     .or_else(|| match self.ast.expr(arg_list[1].expr).kind {
-                                        ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
+                                        ExprKind::Int(v, _) => Some(ConstVal::Int(v as i64)),
                                         _ => None,
                                     });
                                 if !matches!(k_cv, Some(ConstVal::Int(k)) if k >= 0 && k <= lanes as i64) {
@@ -22547,7 +23152,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     for a in arg_list {
                                         let cv = self.out.expr_consts.get(&a.expr.0).copied()
                                             .or_else(|| match self.ast.expr(a.expr).kind {
-                                                ExprKind::Int(v) => Some(ConstVal::Int(v as i64)),
+                                                ExprKind::Int(v, _) => Some(ConstVal::Int(v as i64)),
                                                 _ => None,
                                             });
                                         if !matches!(cv, Some(ConstVal::Int(k)) if k >= 0 && k < lanes as i64) {
@@ -22634,6 +23239,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     t_al,
                                     true,
                                 );
+                            }
+                            "movemask" if arg_list.is_empty() => {
+                                self.out.call_targets[eid.0 as usize] =
+                                    ResolvedCall::SimdMoveMask { recv: base, ty: recv_ty };
+                                return TypeId::U32;
                             }
                             "store" if arg_list.len() == 1 => {
                                 let at = self.check_expr(arg_list[0].expr, None);
@@ -23701,38 +24311,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::Uninit(target_ty);
                     return target_ty;
                 }
-                if name == "simd_stream_fence" {
-                    if !arg_list.is_empty() {
-                        self.diags.error(
-                            span,
-                            "data.simd-loop",
-                            "`simd_stream_fence` takes no arguments",
-                        );
-                    }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdStreamFence;
-                    return TypeId::VOID;
-                }
-                if name == "simd_movemask" {
-                    if arg_list.len() != 1 {
-                        self.diags.error(
-                            span,
-                            "types.struct.simd",
-                            "`simd_movemask` expects exactly 1 argument: `simd_movemask(v)`",
-                        );
-                        return TypeId::U32;
-                    }
-                    let vty = self.check_expr(arg_list[0].expr, None);
-                    if vty != TypeId::ERROR && self.simd_shape(vty).is_none() {
-                        let vty_s = self.fmt_ty(vty);
-                        self.diags.error(
-                            self.ast.expr(arg_list[0].expr).span,
-                            "types.struct.simd",
-                            format!("`simd_movemask` requires a `@simd` value argument, got `{vty_s}`"),
-                        );
-                    }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdMoveMask(vty);
-                    return TypeId::U32;
-                }
                 if let Some(bit_op) = match name {
                     "ctz" => Some(BitOp::Ctz),
                     "clz" => Some(BitOp::Clz),
@@ -23740,11 +24318,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     _ => None,
                 } {
                     return self.check_bit_intrinsic(eid, name, bit_op, None, arg_list, span);
-                }
-                if name == "atomic_fence" && arg_list.len() == 1 {
-                    self.check_atomic_ordering(arg_list[0].expr, arg_list[0].span, "rmw");
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::AtomicFence { ord: arg_list[0].expr };
-                    return TypeId::VOID;
                 }
                 if name == "swap"
                     && arg_list.len() == 2
@@ -23768,7 +24341,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 (ExprKind::Index(_, ia), ExprKind::Index(_, ib)) => {
                                     break matches!(
                                         (&self.ast.expr(*ia).kind, &self.ast.expr(*ib).kind),
-                                        (ExprKind::Int(va), ExprKind::Int(vb)) if va != vb
+                                        (ExprKind::Int(va, _), ExprKind::Int(vb, _)) if va != vb
                                     );
                                 }
                                 _ => break false,
@@ -23880,54 +24453,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     };
                     return TypeId::VOID;
                 }
-                if name == "shared_into_raw" && arg_list.len() == 1 {
-                    self.require_native(span, "`shared_into_raw`", true);
-                    let st = self.check_expr(arg_list[0].expr, None);
-                    self.consume_expr(arg_list[0].expr);
-                    let inner_ty = match self.tmeta(st).kind {
-                        TypeKind::Shared(inner) => inner,
-                        _ => {
-                            if st != TypeId::ERROR {
-                                let st_s = self.fmt_ty(st);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "ffi.ptr.quarantine",
-                                    format!("`shared_into_raw` expects `Shared[T]`, got `{st_s}`"),
-                                );
-                            }
-                            TypeId::ERROR
-                        }
-                    };
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SharedIntoRaw {
-                        arg: arg_list[0].expr,
-                        inner_ty,
-                    };
-                    return self.intern_local_ptr(inner_ty);
-                }
-                if (name == "shared_from_raw" || name == "shared_clone_raw") && arg_list.len() == 1 {
-                    self.require_native(span, if name == "shared_from_raw" { "`shared_from_raw`" } else { "`shared_clone_raw`" }, true);
-                    let pt = self.check_expr(arg_list[0].expr, None);
-                    let inner_ty = match self.tmeta(pt).kind {
-                        TypeKind::Ptr { elem, .. } => elem,
-                        _ => {
-                            if pt != TypeId::ERROR {
-                                let pt_s = self.fmt_ty(pt);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "ffi.ptr.quarantine",
-                                    format!("`{name}` expects `Ptr[T]`, got `{pt_s}`"),
-                                );
-                            }
-                            TypeId::ERROR
-                        }
-                    };
-                    self.out.call_targets[eid.0 as usize] = if name == "shared_from_raw" {
-                        ResolvedCall::SharedFromRaw { arg: arg_list[0].expr, inner_ty }
-                    } else {
-                        ResolvedCall::SharedCloneRaw { arg: arg_list[0].expr, inner_ty }
-                    };
-                    return self.intern_local_type(TypeKind::Shared(inner_ty), 8, 8, false);
-                }
                 if name == "Box"
                     && self
                         .index
@@ -23988,187 +24513,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     let box_ty = self.intern_local_box(elem_ty);
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::ContainerInit(box_ty);
                     return box_ty;
-                }
-                if name == "box_into_raw" && arg_list.len() == 1 {
-                    self.require_native(span, "`box_into_raw`", true);
-                    let bt = self.check_expr(arg_list[0].expr, None);
-                    self.consume_expr(arg_list[0].expr);
-                    let inner_ty = match self.tmeta(bt).kind {
-                        TypeKind::Box(inner) => inner,
-                        _ => {
-                            if bt != TypeId::ERROR {
-                                let bt_s = self.fmt_ty(bt);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "ffi.ptr.quarantine",
-                                    format!("`box_into_raw` expects `Box[T]`, got `{bt_s}`"),
-                                );
-                            }
-                            TypeId::ERROR
-                        }
-                    };
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::BoxIntoRaw {
-                        arg: arg_list[0].expr,
-                        inner_ty,
-                    };
-                    return self.intern_local_ptr_mut(inner_ty, true);
-                }
-                if name == "box_from_raw" && arg_list.len() == 1 {
-                    self.require_native(span, "`box_from_raw`", true);
-                    let pt = self.check_expr(arg_list[0].expr, None);
-                    let inner_ty = match self.tmeta(pt).kind {
-                        TypeKind::Ptr { elem, is_mut: true } => elem,
-                        _ => {
-                            if pt != TypeId::ERROR {
-                                let pt_s = self.fmt_ty(pt);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "ffi.ptr.quarantine",
-                                    format!("`box_from_raw` expects `mut Ptr[T]`, got `{pt_s}`"),
-                                );
-                            }
-                            TypeId::ERROR
-                        }
-                    };
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::BoxFromRaw {
-                        arg: arg_list[0].expr,
-                        inner_ty,
-                    };
-                    return self.intern_local_box(inner_ty);
-                }
-                if name == "com_init" && arg_list.len() == 1 {
-                    self.require_native(span, "`com_init`", true);
-                    let raw_ty = self.check_expr(arg_list[0].expr, None);
-                    let (st, is_mut_ptr) = match self.tmeta(raw_ty).kind {
-                        TypeKind::Ptr { elem, is_mut: true } => (elem, true),
-                        _ => (raw_ty, false),
-                    };
-                    if st != TypeId::ERROR {
-                        let ok = match &self.tmeta(st).kind {
-                            TypeKind::Struct(sm) => {
-                                sm.repr_c
-                                    && sm
-                                        .fields
-                                        .iter()
-                                        .any(|f| matches!(self.tmeta(f.ty).kind, TypeKind::Vtbl(_)))
-                            }
-                            _ => false,
-                        };
-                        if !ok {
-                            let raw_s = self.fmt_ty(raw_ty);
-                            self.diags.error(
-                                arg_list[0].span,
-                                "ffi.com.vtbl",
-                                format!("`com_init` requires a `@repr(c)` struct (or `mut Ptr[Struct]`) containing at least one `Vtbl[V]` field, got `{raw_s}`"),
-                            );
-                        }
-                        if !is_mut_ptr && !self.place_is_mutable(arg_list[0].expr) {
-                            self.diags.error(
-                                arg_list[0].span,
-                                "ffi.com.vtbl",
-                                "`com_init` requires a mutable struct binding or `mut Ptr[Struct]`",
-                            );
-                        }
-                    }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ComInit {
-                        target: arg_list[0].expr,
-                        struct_ty: st,
-                    };
-                    return TypeId::VOID;
-                }
-                if name == "com_ptr" && arg_list.len() == 1 {
-                    self.require_native(span, "`com_ptr`", true);
-                    let ft = self.check_expr(arg_list[0].expr, None);
-                    let vty = match self.tmeta(ft).kind {
-                        TypeKind::Vtbl(v) => v,
-                        _ => {
-                            if ft != TypeId::ERROR {
-                                let ft_s = self.fmt_ty(ft);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "ffi.com.vtbl",
-                                    format!("`com_ptr` argument must be a `Vtbl[V]` field, got `{ft_s}`"),
-                                );
-                            }
-                            TypeId::ERROR
-                        }
-                    };
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ComPtr {
-                        field_expr: arg_list[0].expr,
-                        vtable_ty: vty,
-                    };
-                    return self.intern_local_com_ref(vty);
-                }
-                if name == "objc_imp" && arg_list.len() == 2 {
-                    self.require_native(span, "`objc_imp`", true);
-                    let obj_e = arg_list[0].expr;
-                    let meth_e = arg_list[1].expr;
-                    let obj_ty = self.check_expr(obj_e, None);
-                    let mty = self.check_expr(meth_e, None);
-                    let Some(&fid) = self.out.expr_fn_refs.get(&meth_e.0) else {
-                        self.diags.error(
-                            arg_list[1].span,
-                            "ffi.objc.send",
-                            "`objc_imp(obj, Class.method)` second argument must name an `objc` method",
-                        );
-                        return TypeId::ERROR;
-                    };
-                    let Some(cls_ty) = self.index.fns.get(fid.0 as usize).and_then(|s| s.objc_owner) else {
-                        self.diags.error(
-                            arg_list[1].span,
-                            "ffi.objc.send",
-                            "`objc_imp(obj, Class.method)` target is not an `objc` method",
-                        );
-                        return TypeId::ERROR;
-                    };
-                    if obj_ty != TypeId::ERROR {
-                        let ok = match self.tmeta(obj_ty).kind {
-                            TypeKind::Id(c) | TypeKind::Objc(c) => self.index.objc_is_subtype(c, cls_ty),
-                            _ => false,
-                        };
-                        if !ok {
-                            let obj_s = self.fmt_ty(obj_ty);
-                            let cls_s = self.fmt_ty(cls_ty);
-                            self.diags.error(
-                                arg_list[0].span,
-                                "ffi.objc.send",
-                                format!("`objc_imp` receiver `{obj_s}` is not compatible with Objective-C class `{cls_s}`"),
-                            );
-                        }
-                    }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ObjcImp {
-                        recv: obj_e,
-                        cls_ty,
-                        fn_id: fid,
-                    };
-                    return mty;
-                }
-                if name == "objc_super" && arg_list.len() >= 2 {
-                    self.require_native(span, "`objc_super`", true);
-                    let meth_e = arg_list[0].expr;
-                    self.check_expr(meth_e, None);
-                    let Some(&fid) = self.out.expr_fn_refs.get(&meth_e.0) else {
-                        self.diags.error(
-                            arg_list[0].span,
-                            "ffi.objc.subclass",
-                            "`objc_super(Super.method, self, ...)` first argument must name a superclass `objc` method",
-                        );
-                        return TypeId::ERROR;
-                    };
-                    let Some(super_cls) = self.index.fns.get(fid.0 as usize).and_then(|s| s.objc_owner) else {
-                        self.diags.error(
-                            arg_list[0].span,
-                            "ffi.objc.subclass",
-                            "`objc_super` target is not an `objc` method",
-                        );
-                        return TypeId::ERROR;
-                    };
-                    let ret = self.check_direct_fn_call(eid, fid, None, &arg_list[1..], span);
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::ObjcSuper {
-                        super_cls,
-                        fn_id: fid,
-                    };
-                    return ret;
                 }
                 if name == "volatile_copy" && arg_list.len() == 3 {
                     self.require_native(span, "`volatile_copy`", true);
@@ -24316,72 +24660,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     };
                     return self.intern_local_result(TypeId::VOID, TypeId::FOREIGN_FAULT);
                 }
-                if (name == "slice_from_raw_parts" || name == "slice_from_raw_parts_mut")
-                    && arg_list.len() == 2
-                {
-                    let is_mut = name == "slice_from_raw_parts_mut";
-                    if self.index.profile != CompileProfile::Native {
-                        self.diags.error(
-                            span,
-                            "ffi.profiles",
-                            format!("`{name}` is forbidden in the `sandbox` profile"),
-                        );
-                    } else if self.unsafe_depth == 0 {
-                        self.diags.error(
-                            span,
-                            "ffi.ptr.quarantine",
-                            format!("`{name}` requires an `unsafe:` block"),
-                        );
-                    }
-                    let ptr_ty = self.check_expr(arg_list[0].expr, None);
-                    self.check_expr(arg_list[1].expr, Some(TypeId::U64));
-                    let elem_ty = match self.tmeta(ptr_ty).kind {
-                        TypeKind::Ptr { elem, .. } => elem,
-                        _ => {
-                            if ptr_ty != TypeId::ERROR {
-                                let ptr_s = self.fmt_ty(ptr_ty);
-                                self.diags.error(
-                                    arg_list[0].span,
-                                    "ffi.ptr.quarantine",
-                                    format!("`{name}` expects `Ptr[T]` first argument, got `{ptr_s}`"),
-                                );
-                            }
-                            return TypeId::ERROR;
-                        }
-                    };
-                    self.out.call_targets[eid.0 as usize] =
-                        ResolvedCall::SliceFromRawParts { is_mut };
-                    return self.intern_local_slice(elem_ty, is_mut);
-                }
-                if name == "str_from_raw_parts" && arg_list.len() == 2 {
-                    if self.index.profile != CompileProfile::Native {
-                        self.diags.error(
-                            span,
-                            "ffi.profiles",
-                            "`str_from_raw_parts` is forbidden in the `sandbox` profile",
-                        );
-                    } else if self.unsafe_depth == 0 {
-                        self.diags.error(
-                            span,
-                            "ffi.ptr.quarantine",
-                            "`str_from_raw_parts` requires an `unsafe:` block",
-                        );
-                    }
-                    let ptr_ty = self.check_expr(arg_list[0].expr, None);
-                    self.check_expr(arg_list[1].expr, Some(TypeId::U64));
-                    if ptr_ty != TypeId::ERROR
-                        && !matches!(self.tmeta(ptr_ty).kind, TypeKind::Ptr { elem: TypeId::U8, .. })
-                    {
-                        let ptr_s = self.fmt_ty(ptr_ty);
-                        self.diags.error(
-                            arg_list[0].span,
-                            "ffi.ptr.quarantine",
-                            format!("`str_from_raw_parts` expects `Ptr[u8]` first argument, got `{ptr_s}`"),
-                        );
-                    }
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::StrFromRawParts;
-                    return TypeId::STR;
-                }
                 if name == "cpu_relax" && arg_list.is_empty() {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::CpuRelax;
                     return TypeId::VOID;
@@ -24418,10 +24696,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
                     return res_ty;
-                }
-                if let Some((rt, ret_ty)) = lookup_clock_intrinsic(name) {
-                    self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
-                    return ret_ty;
                 }
             }
             // Struct or Distinct newtype constructor `T(args...)`
@@ -25248,7 +25522,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         } else {
                             self.check_expr(m_args[0].expr, None);
                             match self.ast.expr(m_args[0].expr).kind {
-                                ExprKind::Int(n) if (0..=99).contains(&n) => prec = n as u8,
+                                ExprKind::Int(n, _) if (0..=99).contains(&n) => prec = n as u8,
                                 _ => self.diags.error(
                                     m_args[0].span,
                                     "builtins.fmt",
@@ -25265,7 +25539,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         } else {
                             self.check_expr(m_args[0].expr, None);
                             match self.ast.expr(m_args[0].expr).kind {
-                                ExprKind::Int(n) if (1..=99).contains(&n) => width = n as u8,
+                                ExprKind::Int(n, _) if (1..=99).contains(&n) => width = n as u8,
                                 _ => self.diags.error(
                                     m_args[0].span,
                                     "builtins.fmt",
@@ -26794,12 +27068,12 @@ fn layout_struct_fields(
 
 fn lookup_clock_intrinsic(name: &str) -> Option<(RuntimeFn, TypeId)> {
     const CLOCK_BUILTINS: &[(&str, RuntimeFn, TypeId)] = &[
-        ("clock_cycles", RuntimeFn::ClockCycles, TypeId::U64),
-        ("clock_nanos", RuntimeFn::ClockNanos, TypeId::U64),
-        ("clock_seconds", RuntimeFn::ClockSeconds, TypeId::F64),
-        ("clock_unix_seconds", RuntimeFn::ClockUnixSeconds, TypeId::I64),
-        ("clock_utc_offset", RuntimeFn::ClockUtcOffset, TypeId::I64),
-        ("clock_frequency", RuntimeFn::ClockFrequency, TypeId::U64),
+        ("cycles", RuntimeFn::ClockCycles, TypeId::U64),
+        ("nanos", RuntimeFn::ClockNanos, TypeId::U64),
+        ("seconds", RuntimeFn::ClockSeconds, TypeId::F64),
+        ("unix_seconds", RuntimeFn::ClockUnixSeconds, TypeId::I64),
+        ("utc_offset", RuntimeFn::ClockUtcOffset, TypeId::I64),
+        ("frequency", RuntimeFn::ClockFrequency, TypeId::U64),
         ("timer_overhead", RuntimeFn::TimerOverhead, TypeId::U64),
     ];
     CLOCK_BUILTINS

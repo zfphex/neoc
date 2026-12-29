@@ -353,9 +353,9 @@ fn _win32_dispatch_main_async(f: extern fn(mut Ptr[void]), data: mut Ptr[void]):
         if coord_raw == 0:
             f(data)
             return
-        cmd = box_into_raw(Box(WinMainCmd(f: f, data: data)))
+        cmd = Box(WinMainCmd(f: f, data: data)).into_raw()
         if PostMessageW(Hwnd(coord_raw as Ptr[void]), WIN_WM_APP_CMD_ASYNC, 0, cmd as i64) == 0:
-            _ = box_from_raw(cmd)
+            _ = Box.from_raw(cmd)
 
 # ------------------------------------------------------------------------------
 # Native COM `IDropTarget` Implementation
@@ -373,7 +373,7 @@ struct Win32DropTarget:
 @os(windows)
 fn _win32_drop_target_free(p: mut Ptr[Win32DropTarget]):
     unsafe:
-        _ = box_from_raw(p)
+        _ = Box.from_raw(p)
 
 @os(windows)
 fn _win32_extract_hdrop_paths(data_obj: Option[ComRef[WinIDataObject]]) -> Vec[String]:
@@ -495,7 +495,7 @@ fn _win32_wnd_proc(hwnd: Hwnd, msg: u32, wparam: u64, lparam: i64) -> i64:
                 mut f: extern fn(mut Ptr[void]) = _win32_destroy_on_main
                 mut d = lparam as mut Ptr[void]
                 if true:
-                    cmd = box_from_raw(lparam as mut Ptr[WinMainCmd])
+                    cmd = Box.from_raw(lparam as mut Ptr[WinMainCmd])
                     f = cmd.f
                     d = cmd.data
                 f(d)
@@ -671,15 +671,15 @@ fn _win32_register_drop_on_main(raw: mut Ptr[void]):
         if rt_host_get_ctx() is Some(hp_raw):
             if !(hp_raw as Ptr[WinHostState]).ole_initialized.swap(true, Ordering.AcqRel):
                 _ = OleInitialize(None)
-        target = box_into_raw(Box(Win32DropTarget(
+        target = Box(Win32DropTarget(
             vtbl: uninit(),
             refs: Atomic[u32](1),
             hwnd: hwnd,
             shared: raw_shared as Ptr[WinSharedState],
             valid: false,
-        )))
-        com_init(target)
-        cref = com_ptr(target.vtbl)
+        )).into_raw()
+        Com.init(target)
+        cref = Com.ptr(target.vtbl)
         _ = RegisterDragDrop(hwnd, cref)
         _ = cref.release()
 
@@ -700,7 +700,7 @@ struct Win32SetTitleArgs:
 @os(windows), extern
 fn _win32_set_title_on_main(raw: mut Ptr[void]):
     unsafe:
-        args = box_from_raw(raw as mut Ptr[Win32SetTitleArgs])
+        args = Box.from_raw(raw as mut Ptr[Win32SetTitleArgs])
         mut scratch = Region.stack[512]()
         _ = SetWindowTextW(args.hwnd, scratch.wstr(args.title.as_str()))
 
@@ -1018,7 +1018,7 @@ fn _win_platform_poll_extra(shared: Ptr[WinSharedState]):
 fn _win_platform_set_title(pw: PlatformWindow, title: str):
     hwnd = pw.hwnd or return
     unsafe:
-        args = box_into_raw(Box(Win32SetTitleArgs(hwnd: hwnd, title: String.from(title))))
+        args = Box(Win32SetTitleArgs(hwnd: hwnd, title: String.from(title))).into_raw()
         _win32_dispatch_main_async(_win32_set_title_on_main, args)
 
 @os(windows)
@@ -1054,8 +1054,8 @@ fn _win_platform_clipboard_set(text: str) -> bool:
             mut copied = false
             with _win32_global_lock(h) as locked:
                 if locked.ptr is Some(dst_raw):
-                    mut dst = slice_from_raw_parts_mut(dst_raw as mut Ptr[u16], total_u16)
-                    dst.copy_from(slice_from_raw_parts(wp, total_u16))
+                    mut dst = (dst_raw as mut Ptr[u16]).as_mut_slice(total_u16)
+                    dst.copy_from(wp.as_slice(total_u16))
                     copied = true
             if !copied:
                 _ = GlobalFree(h)

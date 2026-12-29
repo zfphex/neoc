@@ -133,14 +133,20 @@ Literal :
     | ByteLiteral
     | BoolLiteral
 
+IntSuffix :
+    "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64"
+
+FloatSuffix :
+    "f32" | "f64"
+
 IntLiteral :
-      [0-9] [0-9_]*
-    | ("0x" | "0X") [0-9a-fA-F_]* [0-9a-fA-F] [0-9a-fA-F_]*
-    | ("0b" | "0B") [01_]* [01] [01_]*
-    | ("0o" | "0O") [0-7_]* [0-7] [0-7_]*
+      [0-9] [0-9_]* (IntSuffix | FloatSuffix)?
+    | ("0x" | "0X") [0-9a-fA-F_]* [0-9a-fA-F] [0-9a-fA-F_]* IntSuffix?
+    | ("0b" | "0B") [01_]* [01] [01_]* IntSuffix?
+    | ("0o" | "0O") [0-7_]* [0-7] [0-7_]* IntSuffix?
 
 FloatLiteral :
-    [0-9] [0-9_]* "." [0-9] [0-9_]* ([eE] [+-]? [0-9_]* [0-9] [0-9_]*)?
+    [0-9] [0-9_]* "." [0-9] [0-9_]* ([eE] [+-]? [0-9_]* [0-9] [0-9_]*)? FloatSuffix?
 
 StringLiteral :
       '"' ( EscapeSeq | [^"\\\n] )* '"'
@@ -164,19 +170,29 @@ BoolLiteral :
 ]
 
 #rule("lex.lit.int")[
-  Integer literals are parsed up to 128-bit precision (`i128` in the AST) and typed via
-  contextual inference, defaulting to `i32` (or `i64` if out of `i32` range). When an
-  integer literal appears in a float-typed context (e.g., `mut x: f32 = 0` or
-  `draw_offset(42)`), it is contextually typed and converted to that float type.
+  Integer literals are parsed up to 128-bit precision (`i128` in the AST) and MAY carry an
+  explicit type suffix (`i8`, `i16`, `i32`, `i64`, `u8`, `u16`, `u32`, `u64`, or on decimal
+  literals `f32`/`f64`, optionally preceded by `_`, e.g. `0u32`, `1_000_u64`, `0xFF_u32`,
+  `0f32`). A suffixed literal fixes its concrete type directly and opts out of numeric
+  inference. Without a suffix, when checked against a concrete numeric target type, the
+  literal adopts that type directly (including float targets such as `mut x: f32 = 0` or
+  `draw_offset(42)`). Otherwise it introduces a body-local numeric inference variable (see
+  `types.prim.infer`) that is constrained by subsequent uses within the function body.
+  Unary `-` on an integer literal restricts it to signed integer or float types. When
+  unconstrained, an unsuffixed integer literal defaults to `i32` (or `i64` if outside `i32`
+  range).
 ]
 
 #rule("lex.lit.float")[
   Floating-point literals require digits on both sides of the decimal point (so `0..10`
-  lexes unambiguously as `IntLiteral` `DotDot` `IntLiteral`). Float literals are
-  contextually typed as `f32` or `f64` from their surrounding target type—including binary
-  operations with a concrete float operand (e.g., `1.0 / x`), `if`/`match` branches where
-  another branch has a concrete float type, and polymorphic math intrinsics (`min`, `max`,
-  `clamp`)—and default to `f64` only when unconstrained.
+  lexes unambiguously as `IntLiteral` `DotDot` `IntLiteral`) and MAY carry an explicit
+  `f32` or `f64` suffix (e.g. `0.0f32`, `1.5_f64`). A suffixed float literal has that
+  concrete type directly. Without a suffix, when checked against `f32` or `f64`, the
+  literal adopts that type directly. Otherwise it introduces a body-local float inference
+  variable (`f32` or `f64`, see `types.prim.infer`) that is constrained by subsequent uses
+  within the function body—including local bindings (`mut dp = 0.0; dp += a * b`), binary
+  and compound operations, function arguments, `if`/`match`/`select` branches, `@simd`
+  scalar broadcasts, and math intrinsics—and defaults to `f64` only when unconstrained.
 ]
 
 #rule("lex.lit.str")[

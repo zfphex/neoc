@@ -79,7 +79,7 @@ fn name(list: AudioDeviceList, idx: i64) -> String:
     mut buf = Vec[u8]()
     buf.resize(n as u64, 0)
     unsafe:
-        src = slice_from_raw_parts(ptr, n as u64)
+        src = ptr.as_slice(n as u64)
         mut dst = buf.as_mut_slice()
         mut i: u64 = 0
         loop i < (n as u64):

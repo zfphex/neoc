@@ -231,14 +231,14 @@ fn main() -> i32:
     unsafe:
         hp = ev.as_ptr() as Ptr[EvHdr]
         if hp.kind == 5:
-            if ptr_checked[EvNote](hp, hp.size) is Some(n):
+            if hp.checked[EvNote](hp.size) is Some(n):
                 out = n.key
         # Too small -> None
-        if ptr_checked[EvNote](hp, 4 as u32) is Some(_):
+        if hp.checked[EvNote](4 as u32) is Some(_):
             out = -1
         # Null pointer -> None
         null_p: Option[Ptr[EvHdr]] = None
-        if ptr_checked[EvNote](null_p, 64 as u32) is Some(_):
+        if null_p.checked[EvNote](64 as u32) is Some(_):
             out = -2
     return out
 "#;
@@ -428,13 +428,13 @@ fn main() -> i32:
             val: 10,
             dropped: drop_flag.as_mut_slice().as_mut_ptr(),
         )
-        com_init(obj)
-        a_ref = com_ptr(obj.a_vtbl)
-        b_ref = com_ptr(obj.b_vtbl)
+        Com.init(obj)
+        a_ref = Com.ptr(obj.a_vtbl)
+        b_ref = Com.ptr(obj.b_vtbl)
         total += a_ref.get_a(5)   # 15
         total += b_ref.get_b(3)   # 30 (uses non-zero offset adjustment thunk!)
         # Synthesized QueryInterface from IAlpha -> IBeta
-        match com_query[IBeta](a_ref):
+        match Com.query[IBeta](a_ref):
             Ok(b_owned):
                 total += b_owned.get_b(2) # 20 (and b_owned drops on scope exit, decrementing refs)
             Err(_):
@@ -703,7 +703,7 @@ objc NeoCounterObj : NSObject:
     @sel("hash")
     fn hash(v: Id[NSObject], st: CounterState) -> u64:
         unsafe:
-            base = objc_super(NSObject.hash, v)
+            base = Objc.super(NSObject.hash, v)
             return base + (st.value as u64)
 
 @os(macos)
@@ -1067,10 +1067,10 @@ fn main() -> i32:
 fn main():
     x: i32 = 1
     unsafe:
-        objc_super(x, x)
+        Objc.super(x, x)
 "#,
         native_opts(),
-        "objc_super",
+        "Objc.super",
     );
 }
 
@@ -1181,8 +1181,8 @@ fn main() -> i32:
     mut res: i32 = 0
     unsafe:
         mut obj = PtObj(vtbl: uninit(), bias: 5)
-        com_init(obj)
-        r = com_ptr(obj.vtbl)
+        Com.init(obj)
+        r = Com.ptr(obj.vtbl)
         res = r.on_point(2, Pt(x: 3, y: 7))
     return res
 "#;
@@ -1353,7 +1353,7 @@ fn main() -> i32:
     s.bits.fetch_or(0x55, Ordering.Relaxed)
     s.bits.fetch_and(0x0F, Ordering.Relaxed)
     assert(s.bits.load(Ordering.Acquire) == 0x05)
-    atomic_fence(Ordering.SeqCst)
+    Atomic.fence(Ordering.SeqCst)
     # wait_timeout with matching expected value and 1ms timeout returns false (timed out)
     assert(!s.seq.wait_timeout(1, 1))
     # wait_timeout with mismatched expected value returns true immediately
@@ -1361,9 +1361,9 @@ fn main() -> i32:
 
     mut out: i32 = s.bits.load(Ordering.Relaxed) as i32
     unsafe:
-        p = shared_into_raw(s)
-        s2 = shared_clone_raw(p)
-        s1 = shared_from_raw(p)
+        p = s.into_raw()
+        s2 = Shared.clone_raw(p)
+        s1 = Shared.from_raw(p)
         s2.bits.fetch_or(0x10, Ordering.Relaxed)
         out += s1.bits.load(Ordering.Acquire) as i32
 
@@ -1373,8 +1373,8 @@ fn main() -> i32:
             base: 10,
             flag: dropped.as_mut_slice().as_mut_ptr(),
         ))
-        com_init(hp)
-        cref = com_ptr(hp.vtbl)
+        Com.init(hp)
+        cref = Com.ptr(hp.vtbl)
         out += cref.add_val(7)
         rem = cref.release()
         assert(rem == 0)
@@ -1455,9 +1455,9 @@ fn exercise_atomics(mut b: AtomicBox) -> i32:
     b1 = b.bits.fetch_and(0x0F, Ordering.Acquire)
     b2 = b.bits.load(Ordering.Acquire)
 
-    atomic_fence(Ordering.Acquire)
-    atomic_fence(Ordering.Release)
-    atomic_fence(Ordering.SeqCst)
+    Atomic.fence(Ordering.Acquire)
+    Atomic.fence(Ordering.Release)
+    Atomic.fence(Ordering.SeqCst)
 
     assert(f0 && f1 && !f2)
     assert(c0 == 10 && c1 == 20 && c2 == 15 && c3 == 99)
@@ -1595,7 +1595,7 @@ fn slice_from_raw_parts_scalarizes_constant_index() {
     let src = r#"
 fn read_third(p: Ptr[i32]) -> i32:
     unsafe:
-        s = slice_from_raw_parts(p, 4)
+        s = p.as_slice(4)
         return s[2]
 
 fn main() -> i32:
@@ -1658,10 +1658,10 @@ fn main() -> i32:
         # 2. box_into_raw / box_from_raw roundtrip
         if true:
             b2 = Box[Tracked](Tracked(val: 20, counter: cp))
-            raw = box_into_raw(b2)
+            raw = b2.into_raw()
             assert((raw as u64) != 0)
             assert(drops[0] == 15)
-            b2_back = box_from_raw(raw)
+            b2_back = Box.from_raw(raw)
             assert(b2_back.val == 20)
         assert(drops[0] == 35)
 
@@ -1919,7 +1919,7 @@ fn main() -> i32:
         mut vu32 = Vec[u32]()
         vu32.resize(n, 0)
         unsafe:
-            mut s32 = slice_from_raw_parts_mut(vu32.as_mut_ptr(), n)
+            mut s32 = vu32.as_mut_ptr().as_mut_slice(n)
             fill_u32_buf(s32, 0xCAFEBABE)
         loop i in 0..n:
             assert(vu32[i] == 0xCAFEBABE)
@@ -1927,7 +1927,7 @@ fn main() -> i32:
     mut vu8 = Vec[u8]()
     vu8.resize(275, 0)
     unsafe:
-        mut s8 = slice_from_raw_parts_mut(vu8.as_mut_ptr(), 275)
+        mut s8 = vu8.as_mut_ptr().as_mut_slice(275)
         fill_u8_buf(s8, 0xA5)
     loop i in 0..275:
         assert(vu8[i] == 0xA5)
@@ -1935,7 +1935,7 @@ fn main() -> i32:
     mut vu64 = Vec[u64]()
     vu64.resize(99, 0)
     unsafe:
-        mut s64 = slice_from_raw_parts_mut(vu64.as_mut_ptr(), 99)
+        mut s64 = vu64.as_mut_ptr().as_mut_slice(99)
         fill_u64_buf(s64, 0x0123_4567_89AB_CDEF)
     loop i in 0..99:
         assert(vu64[i] == 0x0123_4567_89AB_CDEF)
@@ -1943,7 +1943,7 @@ fn main() -> i32:
     mut vf32 = Vec[f32]()
     vf32.resize(77, 0.0)
     unsafe:
-        mut sf = slice_from_raw_parts_mut(vf32.as_mut_ptr(), 77)
+        mut sf = vf32.as_mut_ptr().as_mut_slice(77)
         fill_f32_buf(sf, 3.5)
     loop i in 0..77:
         assert(vf32[i] == 3.5)

@@ -248,7 +248,7 @@ fn DirList.entries(list: DirList) -> [DirEntry] from list:
         return []
     ep = list.entries_ptr or return []
     unsafe:
-        return slice_from_raw_parts(ep, list.entries_len)
+        return ep.as_slice(list.entries_len)
 
 fn FileMap.empty() -> FileMap:
     return FileMap(handle: None, ptr: None, len: 0)
@@ -293,7 +293,7 @@ fn FileMap.as_slice(m: FileMap) -> [u8] from m:
         return []
     p = m.ptr or return []
     unsafe:
-        return slice_from_raw_parts(p, m.len)
+        return p.as_slice(m.len)
 
 fn FileMap.prefetch(m: FileMap, offset: u64, len: u64):
     if len > 0:

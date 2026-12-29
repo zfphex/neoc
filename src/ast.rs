@@ -1,6 +1,7 @@
 //! Flat arena AST (`AstArena`) using compact 4-byte indices (`ExprId`, `StmtId`, etc.).
 //! Reusable per-worker inside `WorkerScratch` via `clear()`.
 
+pub use crate::lexer::LitSuffix;
 use crate::span::{Span, SymId};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
@@ -776,9 +777,9 @@ pub enum CastKind {
 
 #[derive(Clone, Debug)]
 pub enum ExprKind {
-    Int(u64),
-    IntWide(u32), // into `wide_ints`
-    Float(f64),
+    Int(u64, LitSuffix),
+    IntWide(u32, LitSuffix), // into `wide_ints`
+    Float(f64, LitSuffix),
     Bool(bool),
     Byte(u8),
     Str(Span),

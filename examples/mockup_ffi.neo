@@ -162,7 +162,7 @@ fn coreaudio_io_proc(
         loop i in 0..bufs.len():
             if bufs[i].data is Some(dp):
                 frames = (bufs[i].data_byte_size / 4) as u64
-                mut samples = slice_from_raw_parts_mut(dp, frames)
+                mut samples = dp.as_mut_slice(frames)
                 simd loop j in 0..samples.len():
                     samples[j] = 0.0
     return 0
@@ -405,7 +405,7 @@ fn vst3_process_block(inst: Vst3Instance, mut data: ProcessData) -> Result[i32, 
         return Ok(ctx.status)
 
 # ==============================================================================
-# 5. CLAP: Inline VTables, @nullable Slots, ext_query, and ptr_checked Events
+# 5. CLAP: Inline VTables, @nullable Slots, Com.ext_query, and Ptr.checked Events
 # ==============================================================================
 
 const CLAP_EVENT_NOTE_ON: u16 = 0
@@ -447,14 +447,14 @@ vtable ClapPluginGui:
 fn clap_query_gui_size(plugin: Ptr[ClapPlugin]) -> Option[(u32, u32)]:
     unsafe:
         plugin.on_main_thread()   # @nullable: safe no-op if NULL
-        gui = ext_query[ClapPluginGui](plugin)?
+        gui = Com.ext_query[ClapPluginGui](plugin)?
         (w, h) = gui.get_size(plugin) or return None
         return Some((w, h))
 
 fn handle_clap_event(hdr: Ptr[ClapEventHeader]):
     unsafe:
         if hdr.kind == CLAP_EVENT_NOTE_ON:
-            if ptr_checked[ClapEventNote](hdr, hdr.size) is Some(note):
+            if hdr.checked[ClapEventNote](hdr.size) is Some(note):
                 _ = note.key
                 _ = note.velocity
 
@@ -514,7 +514,7 @@ objc DawnClipView : NSView:
         if pt.x < r.origin.x || pt.y < r.origin.y:
             return None
         unsafe:
-            return objc_super(NSView.hit_test, v, pt)
+            return Objc.super(NSView.hit_test, v, pt)
 
 @os(macos), requires(main_thread)
 fn update_clip_view(view: Id[DawnClipView], new_clip: NSRect):
@@ -530,7 +530,7 @@ objc MTLRenderCommandEncoder : NSObject:
 @os(macos)
 fn metal_draw_batch(enc: Id[MTLRenderCommandEncoder], count: u64):
     unsafe:
-        draw_imp = objc_imp(enc, MTLRenderCommandEncoder.draw)
+        draw_imp = Objc.imp(enc, MTLRenderCommandEncoder.draw)
         loop i in 0..count:
             draw_imp(enc, 3, i * 6, 6)
 

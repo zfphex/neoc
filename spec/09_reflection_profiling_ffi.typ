@@ -54,9 +54,9 @@ ProfileStmt :
 ]
 
 #rule("prof.intrinsics")[
-  Hardware timing intrinsics `clock_cycles()`, `clock_nanos()`, `clock_seconds() -> f64`,
-  `clock_frequency()`, and `timer_overhead()` expose calibrated sub-nanosecond counters
-  directly.
+  Hardware timing intrinsics `clock.cycles()`, `clock.nanos()`, `clock.seconds() -> f64`,
+  `clock.unix_seconds() -> i64`, `clock.utc_offset() -> i32`, `clock.frequency()`, and
+  `clock.timer_overhead()` expose calibrated sub-nanosecond counters directly.
 ]
 
 == Built-In I/O, Debug, and Math Intrinsics #status("Core v1")

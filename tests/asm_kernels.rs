@@ -1702,3 +1702,146 @@ asm avx2.k(src: [u8]):
         "expected vextracti128 range error, got:\n{err}"
     );
 }
+
+#[test]
+fn asm_simd_f32x4_unified_x64_and_arm64() {
+    let body = r#"
+kernel scale_bias4(v: f32x4, scale: f32x4, bias: f32x4) -> f32x4:
+    return v * scale + bias
+
+asm x64.scale_bias4(v: f32x4, scale: f32x4, bias: f32x4) -> f32x4:
+    prod = sse.mulps(v, scale)
+    return prod.addps(bias)
+
+asm arm64.scale_bias4(v: f32x4, scale: f32x4, bias: f32x4) -> f32x4:
+    prod = neon.fmul_f32(v, scale)
+    return prod.fadd_f32(bias)
+
+kernel dot_block(a: [f32], b: [f32]) -> f32x4:
+    mut acc = f32x4(0.0)
+    mut i: u64 = 0
+    loop:
+        if i + 4 > a.len():
+            break
+        va = f32x4(a[i], a[i + 1], a[i + 2], a[i + 3])
+        vb = f32x4(b[i], b[i + 1], b[i + 2], b[i + 3])
+        acc = acc + va * vb
+        i += 4
+    return acc
+
+asm x64.dot_block(a: [f32], b: [f32]) -> f32x4:
+    mut ca = a.cursor()
+    mut cb = b.cursor()
+    mut acc = f32x4(0.0)
+    loop ca.remaining >= 4 && cb.remaining >= 4:
+        va = sse.movdqu_load_f32(ca, 0)
+        vb = sse.movdqu_load_f32(cb, 0)
+        acc = sse.addps(acc, sse.mulps(va, vb))
+        ca.advance(4)
+        cb.advance(4)
+    return acc
+
+asm arm64.dot_block(a: [f32], b: [f32]) -> f32x4:
+    mut ca = a.cursor()
+    mut cb = b.cursor()
+    mut acc = f32x4(0.0)
+    loop ca.remaining >= 4 && cb.remaining >= 4:
+        va = neon.ld1_f32(ca, 0)
+        vb = neon.ld1_f32(cb, 0)
+        acc = neon.fadd_f32(acc, neon.fmul_f32(va, vb))
+        ca.advance(4)
+        cb.advance(4)
+    return acc
+
+fn main() -> i32:
+    r = scale_bias4(f32x4(1.0, 2.0, 3.0, 4.0), f32x4(2.0), f32x4(1.0, 0.0, 1.0, 0.0))
+    # r = (3, 4, 7, 8) -> sum = 22
+    a: [f32, 8] = [1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0]
+    b: [f32, 8] = [2.0, 2.0, 2.0, 2.0, 1.0, 1.0, 1.0, 1.0]
+    d = dot_block(a[..], b[..])
+    # d = (7, 10, 13, 16) -> sum = 46
+    # 22 + 46 = 68
+    return ((r.x + r.y + r.z + r.w) + (d.x + d.y + d.z + d.w)) as i32
+"#;
+
+    let inline_src = format!(
+        "@simd, swizzle\nstruct f32x4:\n    x: f32\n    y: f32\n    z: f32\n    w: f32\n{body}"
+    );
+    let v_f32x4 = neoc::ir::IrType::V128(neoc::ir::V128Lane::F32x4);
+
+    // 1. Verify both x86_64 and AArch64 compile, use V128 registers directly, and evaluate to 68 in IR interp.
+    for target in [TargetArch::X86_64, TargetArch::AArch64] {
+        let (prog, ir_funcs) = compile_source_with_ir(
+            "asm_simd_unified.neo",
+            &inline_src,
+            CompileOptions {
+                target,
+                emit_asm: true,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("unified f32x4+asm compile failed for {target:?}:\n{e}"));
+
+        assert!(
+            ir_funcs.iter().any(|f| {
+                f.param_types == [v_f32x4, v_f32x4, v_f32x4] && f.ret_types == [v_f32x4]
+            }),
+            "expected scale_bias4 to take/return V128 directly for {target:?}"
+        );
+
+        let main_id = ir_funcs
+            .iter()
+            .position(|f| f.param_types.is_empty() && f.ret_types == [neoc::ir::IrType::I32])
+            .expect("main fn");
+        let iv = interp_program_with_rodata(&ir_funcs, &prog.rodata, main_id, &[])
+            .unwrap_or_else(|e| panic!("IR interp failed for {target:?}: {e}"));
+        assert_eq!(iv, 68, "IR interp mismatch for {target:?}");
+
+        if target == TargetArch::host() {
+            let entry = prog.linked.entry_offset.expect("main entry");
+            let jit = JitMemory::from_code(&prog.linked.code).expect("jit");
+            assert_eq!(jit.call_i32(entry), 68, "host JIT mismatch for {target:?}");
+        }
+    }
+
+    // 2. Verify real `use math` (`std.math.f32x4`) with `asm x64.*` & `asm arm64.*` via `compile_file`.
+    let tmp_dir = std::env::temp_dir().join("neolang_asm_simd_math_test");
+    let _ = std::fs::create_dir_all(&tmp_dir);
+    let math_path = tmp_dir.join("asm_std_math_f32x4.neo");
+    std::fs::write(&math_path, format!("use math\n{body}")).expect("write math asm test");
+    for target in [TargetArch::X86_64, TargetArch::AArch64] {
+        let prog = neoc::driver::compile_file(
+            &math_path,
+            CompileOptions {
+                target,
+                ..CompileOptions::default()
+            },
+        )
+        .unwrap_or_else(|e| panic!("std.math + asm failed for {target:?}:\n{}", e.render()));
+        if target == TargetArch::host() {
+            let entry = prog.linked.entry_offset.expect("main entry");
+            let jit = JitMemory::from_code(&prog.linked.code).expect("jit");
+            assert_eq!(jit.call_i32(entry), 68);
+        }
+    }
+
+    // 3. Mismatched lane shape (i32x4 passed to f32x4 sse.addps) must still be rejected.
+    let bad_lane = r#"
+@simd
+struct i32x4:
+    x: i32
+    y: i32
+    z: i32
+    w: i32
+
+kernel k(a: i32x4, b: i32x4) -> i32x4:
+    return a + b
+asm x64.k(a: i32x4, b: i32x4) -> i32x4:
+    return sse.addps(a, b)
+"#;
+    assert!(
+        compile_source("bad_lane_mismatch.neo", bad_lane, CompileOptions::default()).is_err(),
+        "i32x4 passed to sse.addps should fail typechecking"
+    );
+}
+

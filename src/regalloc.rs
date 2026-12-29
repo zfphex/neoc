@@ -729,8 +729,9 @@ fn compute_liveness(
                 let (call_is_win64, call_gp_args, call_fp_args) = target.call_conv_args(call_cc);
                 let mut gp_i = 0usize;
                 let mut fp_i = 0usize;
+                let mut win_pos = 0usize;
                 let mut stack_bytes = 0u32;
-                let mut win_bytes = 0u32;
+                let mut win_bytes = 32u32;
                 for &a in &func.args[args.as_usize()] {
                     let aty = func.val_ty(a);
                     let slot_sz: u32 = match aty {
@@ -741,8 +742,11 @@ fn compute_liveness(
                     match TargetDesc::reg_class(aty) {
                         Some(RegClass::Gp) => {
                             let reg_idx = if call_is_win64 {
-                                let idx = (win_bytes / 8) as usize;
-                                win_bytes += slot_sz;
+                                let idx = win_pos;
+                                if win_pos >= call_gp_args.len() {
+                                    win_bytes += slot_sz;
+                                }
+                                win_pos += 1;
                                 idx
                             } else {
                                 if gp_i >= call_gp_args.len() {
@@ -759,8 +763,11 @@ fn compute_liveness(
                         }
                         Some(RegClass::Fp) => {
                             let reg_idx = if call_is_win64 {
-                                let idx = (win_bytes / 8) as usize;
-                                win_bytes += slot_sz;
+                                let idx = win_pos;
+                                if win_pos >= call_fp_args.len() {
+                                    win_bytes += slot_sz;
+                                }
+                                win_pos += 1;
                                 idx
                             } else {
                                 if fp_i >= call_fp_args.len() {
@@ -779,7 +786,7 @@ fn compute_liveness(
                     }
                 }
                 let call_out = if call_is_win64 {
-                    win_bytes.max(32)
+                    win_bytes
                 } else {
                     stack_bytes
                 };

@@ -684,7 +684,7 @@ fn _ui_init(own win: Option[Window], win_w: i32, win_h: i32) -> Ui:
     tw_keys: [u64, 256] = splat(0)
     tw_lens: [i32, 256] = splat(0)
     tw_vals: [f32, 256] = splat(0.0)
-    now = clock_seconds()
+    now = clock.seconds()
     mut ui = Ui(
         window: win,
         cache: RenderCache.new(0),
@@ -953,7 +953,7 @@ fn Ui.begin_raw(
 fn begin_frame_from_window(mut ui: Ui):
     if ui.window is None:
         return
-    now = clock_seconds()
+    now = clock.seconds()
     dt = (now - ui.last_time) as f32
     ui.last_time = now
     mut fi = FrameInput(..default)
@@ -1406,7 +1406,7 @@ fn Ui.image_pixels(mut ui: Ui, img_id: i32, pw: i32, ph: i32) -> mut [u32] from 
             ptr = Some(img.pixels.as_mut_ptr())
     p = ptr or return []
     unsafe:
-        mut out = slice_from_raw_parts_mut(p, need)
+        mut out = p.as_mut_slice(need)
         if clear:
             fill_span_u32(out, 0)
         return out
@@ -3511,7 +3511,7 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
             ui.cache.force_full = true
             return false
         unsafe:
-            mut fb_s = slice_from_raw_parts_mut(fb_ptr as mut Ptr[u32], (sw as u64) * (sh as u64))
+            mut fb_s = (fb_ptr as mut Ptr[u32]).as_mut_slice((sw as u64) * (sh as u64))
             dirty_count = ui.render_to_buffer(fb_s, fb_w, fb_h, win_scale, bg_color)
         if dirty_count > 0 && ui.cache.damage_rects.len() > 0:
             w.present_rects(ui.cache.damage_rects)
@@ -3566,7 +3566,7 @@ fn Ui.dump_png(mut ui: Ui, path: str) -> bool:
         if sw <= 0 || sh <= 0:
             return false
         unsafe:
-            fb = slice_from_raw_parts(fb_ptr, (sw as u64) * (sh as u64))
+            fb = fb_ptr.as_slice((sw as u64) * (sh as u64))
             return write_argb_png(path, fb, fb_w, fb_h)
     ensure_frame(ui)
     win_scale = max(1, ui.win_scale)

@@ -1300,15 +1300,14 @@ const BUILTIN_FNS: &[(&str, &str, &str)] = &[
     ("splat", "fn splat(val: T) -> [T, N]", "Creates a fixed-size array with every element set to `val`."),
     ("uninit", "unsafe fn uninit() -> T", "Allocates uninitialized storage for a `Copy` type without zeroing."),
     ("reinterpret", "fn reinterpret[T](val) -> T", "Reinterprets the raw bits of an equal-sized numeric scalar or SIMD value as type `T`."),
-    ("simd_movemask", "fn simd_movemask(v: Simd) -> u32", "Extracts the sign bit (MSB) of each lane of a `@simd` value into a `u32` bitmask."),
-    ("simd_stream_fence", "fn simd_stream_fence()", "Emits a store fence for prior `@stream(unfenced)` streaming stores (`sfence` on x86-64, no-op on AArch64)."),
+    ("Simd.stream_fence", "fn Simd.stream_fence()", "Emits a store fence for prior `@stream(unfenced)` streaming stores (`sfence` on x86-64, no-op on AArch64)."),
     ("ctz", "fn ctz(x: Int) -> u32", "Counts trailing zero bits in `x` (returns bit-width for `0`)."),
     ("clz", "fn clz(x: Int) -> u32", "Counts leading zero bits in `x` (returns bit-width for `0`)."),
     ("popcnt", "fn popcnt(x: Int) -> u32", "Counts the number of set (`1`) bits in `x`."),
-    ("slice_from_raw_parts", "unsafe fn slice_from_raw_parts(ptr: Ptr[T], len: u64) -> [T]", "Creates a read-only slice of `len` elements starting at raw pointer `ptr`."),
-    ("slice_from_raw_parts_mut", "unsafe fn slice_from_raw_parts_mut(ptr: Ptr[T], len: u64) -> mut [T]", "Creates a mutable slice of `len` elements starting at raw pointer `ptr`."),
-    ("box_into_raw", "unsafe fn box_into_raw(own b: Box[T]) -> mut Ptr[T]", "Consumes a `Box[T]` and returns its raw heap pointer without freeing it."),
-    ("box_from_raw", "unsafe fn box_from_raw(p: mut Ptr[T]) -> Box[T]", "Reconstructs an owning `Box[T]` from a raw heap pointer previously returned by `box_into_raw`."),
+    ("Ptr.as_slice", "unsafe fn Ptr[T].as_slice(self, len: u64) -> [T]", "Creates a read-only slice of `len` elements starting at raw pointer `self`."),
+    ("Ptr.as_mut_slice", "unsafe fn mut Ptr[T].as_mut_slice(self, len: u64) -> mut [T]", "Creates a mutable slice of `len` elements starting at raw pointer `self`."),
+    ("Ptr.as_str", "unsafe fn Ptr[u8].as_str(self, len: u64) -> str", "Forms a borrowed `str` from a raw UTF-8 pointer and byte length (`unsafe`)."),
+    ("Box.from_raw", "unsafe fn Box.from_raw(p: mut Ptr[T]) -> Box[T]", "Reconstructs an owning `Box[T]` from a raw heap pointer previously returned by `Box.into_raw`."),
     ("sin", "fn sin(x: f64 | f32) -> f64 | f32", "Computes the sine of `x` in radians."),
     ("cos", "fn cos(x: f64 | f32) -> f64 | f32", "Computes the cosine of `x` in radians."),
     ("tan", "fn tan(x: f64 | f32) -> f64 | f32", "Computes the tangent of `x` in radians."),
@@ -1333,13 +1332,13 @@ const BUILTIN_FNS: &[(&str, &str, &str)] = &[
     ("lerp", "fn lerp(a: T, b: T, t: T) -> T", "Linearly interpolates between `a` and `b` by factor `t`."),
     ("sign", "fn sign(x: T) -> T", "Returns `-1`, `0`, or `1` matching the sign of `x`."),
     ("sincos", "fn sincos(x: f64 | f32) -> (f64 | f32, f64 | f32)", "Computes `(sin(x), cos(x))` simultaneously."),
-    ("clock_cycles", "fn clock_cycles() -> u64", "Reads the hardware CPU cycle counter."),
-    ("clock_nanos", "fn clock_nanos() -> u64", "Reads the monotonic clock in nanoseconds."),
-    ("clock_seconds", "fn clock_seconds() -> f64", "Reads the monotonic clock in seconds."),
-    ("clock_unix_seconds", "fn clock_unix_seconds() -> i64", "Returns the current wall-clock time in seconds since 1970-01-01 UTC."),
-    ("clock_utc_offset", "fn clock_utc_offset() -> i64", "Returns the local timezone's UTC offset in seconds."),
-    ("clock_frequency", "fn clock_frequency() -> u64", "Returns the hardware cycle counter frequency in Hz."),
-    ("timer_overhead", "fn timer_overhead() -> u64", "Returns the measured cycle overhead of reading `clock_cycles()`."),
+    ("clock.cycles", "fn clock.cycles() -> u64", "Reads the hardware CPU cycle counter."),
+    ("clock.nanos", "fn clock.nanos() -> u64", "Reads the monotonic clock in nanoseconds."),
+    ("clock.seconds", "fn clock.seconds() -> f64", "Reads the monotonic clock in seconds."),
+    ("clock.unix_seconds", "fn clock.unix_seconds() -> i64", "Returns the current wall-clock time in seconds since 1970-01-01 UTC."),
+    ("clock.utc_offset", "fn clock.utc_offset() -> i64", "Returns the local timezone's UTC offset in seconds."),
+    ("clock.frequency", "fn clock.frequency() -> u64", "Returns the hardware cycle counter frequency in Hz."),
+    ("clock.timer_overhead", "fn clock.timer_overhead() -> u64", "Returns the measured cycle overhead of reading `clock.cycles()`."),
     ("size_of", "comptime fn size_of(T) -> u64", "Compile-time size of type `T` in bytes."),
     ("align_of", "comptime fn align_of(T) -> u64", "Compile-time alignment of type `T` in bytes."),
     ("type_id", "comptime fn type_id(T) -> u32", "Compile-time numeric ID of type `T`."),
@@ -1435,13 +1434,13 @@ fn format_runtime_fn(rf: RuntimeFn) -> String {
         RuntimeFn::MathExp => "exp",
         RuntimeFn::MathLog => "log",
         RuntimeFn::MathLog10 => "log10",
-        RuntimeFn::ClockCycles => "clock_cycles",
-        RuntimeFn::ClockNanos => "clock_nanos",
-        RuntimeFn::ClockSeconds => "clock_seconds",
-        RuntimeFn::ClockUnixSeconds => "clock_unix_seconds",
-        RuntimeFn::ClockUtcOffset => "clock_utc_offset",
-        RuntimeFn::ClockFrequency => "clock_frequency",
-        RuntimeFn::TimerOverhead => "timer_overhead",
+        RuntimeFn::ClockCycles => "clock.cycles",
+        RuntimeFn::ClockNanos => "clock.nanos",
+        RuntimeFn::ClockSeconds => "clock.seconds",
+        RuntimeFn::ClockUnixSeconds => "clock.unix_seconds",
+        RuntimeFn::ClockUtcOffset => "clock.utc_offset",
+        RuntimeFn::ClockFrequency => "clock.frequency",
+        RuntimeFn::TimerOverhead => "clock.timer_overhead",
         _ => return format!("```neolang\n(builtin) {rf:?}\n```\n*(builtin)* Runtime intrinsic."),
     };
     builtin_hover(name)
@@ -1803,11 +1802,11 @@ fn hover_from_resolved_call(
             &format!("unsafe fn uninit() -> {}", format_type(index, Some(typed), ty)),
             "Allocates uninitialized storage for a `Copy` type without zeroing.",
         )),
-        ResolvedCall::SimdMoveMask(vty) => Some(fmt_builtin_md(
-            &format!("fn simd_movemask(v: {}) -> u32", format_type(index, Some(typed), vty)),
+        ResolvedCall::SimdMoveMask { ty: vty, .. } => Some(fmt_builtin_md(
+            &format!("fn {}.movemask(self) -> u32", format_type(index, Some(typed), vty)),
             "Extracts the sign bit (MSB) of each lane of a `@simd` value into a `u32` bitmask.",
         )),
-        ResolvedCall::SimdStreamFence => builtin_hover("simd_stream_fence"),
+        ResolvedCall::SimdStreamFence => builtin_hover("Simd.stream_fence"),
         ResolvedCall::BitIntrinsic { op, arg_ty, .. } => {
             let (name, desc) = match op {
                 BitOp::Ctz => ("ctz", "Counts trailing zero bits (returns bit-width for `0`)."),
@@ -1825,12 +1824,10 @@ fn hover_from_resolved_call(
             }
         }
         ResolvedCall::Reinterpret => builtin_hover("reinterpret"),
-        ResolvedCall::SliceFromRawParts { is_mut } => {
-            builtin_hover(if is_mut { "slice_from_raw_parts_mut" } else { "slice_from_raw_parts" })
+        ResolvedCall::SliceFromRawParts { is_mut, .. } => {
+            builtin_hover(if is_mut { "Ptr.as_mut_slice" } else { "Ptr.as_slice" })
         }
-        ResolvedCall::StrFromRawParts => {
-            Some(fmt_builtin_md("fn str_from_raw_parts(ptr: Ptr[u8], len: u64) -> str", "Forms a borrowed `str` from a raw UTF-8 pointer and byte length (`unsafe`)."))
-        }
+        ResolvedCall::StrFromRawParts { .. } => builtin_hover("Ptr.as_str"),
         ResolvedCall::CpuRelax => {
             Some(fmt_builtin_md("fn cpu_relax()", "Emits a spin-loop CPU relax hint (`yield` on AArch64, `pause` on x86-64)."))
         }
@@ -2070,16 +2067,16 @@ fn hover_from_resolved_call(
         }
         ResolvedCall::ComQuery { target_vtable, .. } => {
             let v = index.format_type(Some(typed), target_vtable);
-            Some(format!("```neolang\nunsafe fn com_query[{v}](src) -> Result[Com[{v}], i32]\n```"))
+            Some(format!("```neolang\nunsafe fn Com.query[{v}](src) -> Result[Com[{v}], i32]\n```"))
         }
         ResolvedCall::ExtQuery { target_vtable, .. } => {
             let v = index.format_type(Some(typed), target_vtable);
-            Some(format!("```neolang\nunsafe fn ext_query[{v}](src) -> Option[Ptr[{v}]]\n```"))
+            Some(format!("```neolang\nunsafe fn Com.ext_query[{v}](src) -> Option[Ptr[{v}]]\n```"))
         }
-        ResolvedCall::ComInit { .. } => Some("```neolang\nfn com_init(mut s)\n```\nInitializes all `Vtbl[V]` fields on a COM struct.".into()),
+        ResolvedCall::ComInit { .. } => Some("```neolang\nfn Com.init(mut s)\n```\nInitializes all `Vtbl[V]` fields on a COM struct.".into()),
         ResolvedCall::ComPtr { vtable_ty, .. } => {
             let v = index.format_type(Some(typed), vtable_ty);
-            Some(format!("```neolang\nfn com_ptr(field) -> ComRef[{v}]\n```"))
+            Some(format!("```neolang\nfn Com.ptr(field) -> ComRef[{v}]\n```"))
         }
         ResolvedCall::VtableCall { fn_id, .. }
         | ResolvedCall::ObjcCall { fn_id, .. }
@@ -2108,7 +2105,7 @@ fn hover_from_resolved_call(
         ResolvedCall::PtrChecked { target_ty, .. } => {
             let t = index.format_type(Some(typed), target_ty);
             Some(format!(
-                "```neolang\nunsafe fn ptr_checked[{t}](ptr, avail_bytes: u64) -> Option[Ptr[{t}]]\n```"
+                "```neolang\nunsafe fn Ptr.checked[{t}](self, avail_bytes: u64) -> Option[Ptr[{t}]]\n```"
             ))
         }
         ResolvedCall::TryFault { .. } => {
@@ -2120,15 +2117,15 @@ fn hover_from_resolved_call(
         }
         ResolvedCall::SharedIntoRaw { inner_ty, .. } => {
             let t = index.format_type(Some(typed), inner_ty);
-            Some(format!("```neolang\nunsafe fn shared_into_raw(own s: Shared[{t}]) -> Ptr[{t}]\n```"))
+            Some(format!("```neolang\nunsafe fn Shared[{t}].into_raw(own self) -> Ptr[{t}]\n```"))
         }
         ResolvedCall::SharedFromRaw { inner_ty, .. } => {
             let t = index.format_type(Some(typed), inner_ty);
-            Some(format!("```neolang\nunsafe fn shared_from_raw(p: Ptr[{t}]) -> Shared[{t}]\n```"))
+            Some(format!("```neolang\nunsafe fn Shared.from_raw(p: Ptr[{t}]) -> Shared[{t}]\n```"))
         }
         ResolvedCall::SharedCloneRaw { inner_ty, .. } => {
             let t = index.format_type(Some(typed), inner_ty);
-            Some(format!("```neolang\nunsafe fn shared_clone_raw(p: Ptr[{t}]) -> Shared[{t}]\n```"))
+            Some(format!("```neolang\nunsafe fn Shared.clone_raw(p: Ptr[{t}]) -> Shared[{t}]\n```"))
         }
         ResolvedCall::BoxAsPtr { inner_ty, .. } => {
             let t = index.format_type(Some(typed), inner_ty);
@@ -2140,14 +2137,14 @@ fn hover_from_resolved_call(
         }
         ResolvedCall::BoxIntoRaw { inner_ty, .. } => {
             let t = index.format_type(Some(typed), inner_ty);
-            Some(format!("```neolang\nunsafe fn box_into_raw(own b: Box[{t}]) -> mut Ptr[{t}]\n```"))
+            Some(format!("```neolang\nunsafe fn Box[{t}].into_raw(own self) -> mut Ptr[{t}]\n```"))
         }
         ResolvedCall::BoxFromRaw { inner_ty, .. } => {
             let t = index.format_type(Some(typed), inner_ty);
-            Some(format!("```neolang\nunsafe fn box_from_raw(p: mut Ptr[{t}]) -> Box[{t}]\n```"))
+            Some(format!("```neolang\nunsafe fn Box.from_raw(p: mut Ptr[{t}]) -> Box[{t}]\n```"))
         }
         ResolvedCall::AtomicFence { .. } => {
-            Some("```neolang\nfn atomic_fence(ord: Ordering)\n```".into())
+            Some("```neolang\nfn Atomic.fence(ord: Ordering)\n```".into())
         }
         ResolvedCall::MemSwap { elem_ty, .. } => {
             let t = index.format_type(Some(typed), elem_ty);
@@ -9793,7 +9790,7 @@ fn main():
     s = String.from(\"hi\")
     _ = s.len()
     a = sin(1.0)
-    b = clock_nanos()
+    b = clock.nanos()
     c = ctz(8 as u64)
     _ = a
     _ = b
@@ -9817,8 +9814,8 @@ fn main():
             object! { jsonrpc: "2.0", id: 5, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 10, character: 16 } } },
             // line 12: `    a = sin(1.0)` -> col 9 (`sin`)
             object! { jsonrpc: "2.0", id: 6, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 12, character: 9 } } },
-            // line 13: `    b = clock_nanos()` -> col 10 (`clock_nanos`)
-            object! { jsonrpc: "2.0", id: 7, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 13, character: 10 } } },
+            // line 13: `    b = clock.nanos()` -> col 15 (`nanos`)
+            object! { jsonrpc: "2.0", id: 7, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 13, character: 15 } } },
             // line 14: `    c = ctz(8 as u64)` -> col 9 (`ctz`)
             object! { jsonrpc: "2.0", id: 8, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 14, character: 9 } } },
             object! { jsonrpc: "2.0", method: "exit" },
@@ -9850,7 +9847,7 @@ fn main():
         assert!(h_sin.contains("fn sin(") && h_sin.contains("*(builtin)*") && h_sin.contains("sine"), "sin hover: {h_sin}");
 
         let h_clock = hover_val(7);
-        assert!(h_clock.contains("fn clock_nanos()") && h_clock.contains("*(builtin)*") && h_clock.contains("nanoseconds"), "clock_nanos hover: {h_clock}");
+        assert!(h_clock.contains("fn clock.nanos()") && h_clock.contains("*(builtin)*") && h_clock.contains("nanoseconds"), "clock.nanos hover: {h_clock}");
 
         let h_ctz = hover_val(8);
         assert!(h_ctz.contains("fn ctz(") && h_ctz.contains("*(builtin)*") && h_ctz.contains("trailing zero"), "ctz hover: {h_ctz}");
