@@ -1539,7 +1539,9 @@ pub fn emit_x64_with_mode(
         func.call_conv,
         CallConv::Interrupt | CallConv::InterruptErrorCode
     );
-    let use_fp = target.frame_pointers && !is_interrupt;
+    let over_align = frame.stack_align > 16;
+    let use_fp = (target.frame_pointers || over_align) && !is_interrupt;
+    let isr_fp = is_interrupt && over_align;
     let pushed = frame.saved_gp.len() + usize::from(use_fp);
     let entry_misalign = usize::from(func.call_conv != CallConv::InterruptErrorCode);
     let align_pad = if (pushed + entry_misalign) % 2 == 1 { 8u32 } else { 0u32 };
@@ -1621,26 +1623,46 @@ pub fn emit_x64_with_mode(
         }
     }
 
-    let caller_arg_base = (sp_sub + (pushed as u32) * 8 + 8) as i32;
+    let caller_arg_base = if over_align {
+        16i32
+    } else {
+        (sp_sub + (pushed as u32) * 8 + 8) as i32
+    };
+    let caller_arg_reg = if over_align { Gpr::RBP } else { Gpr::RSP };
     let has_v256 = alloc.has_v256;
 
     if frame.shrink_wrap.is_none() {
         if !frame.omit_frame {
-            emit_x64_prologue(frame, sp_sub, target.is_win64(), target.freestanding, use_fp, buf);
+            emit_x64_prologue(
+                frame,
+                sp_sub,
+                target.is_win64(),
+                target.freestanding,
+                use_fp,
+                isr_fp,
+                buf,
+            );
         }
         if is_interrupt {
+            // Clear direction flag (DF=0) so `rep movsb`/`rep stosb` never run backwards.
+            let mut e = X64Enc::new(buf);
+            e.buf.emit_u8(0xFC);
+            asm!(e, "cld");
             // Synthesize `(frame: Ptr[InterruptFrame], [error_code: u64])` into ABI arg registers
             // before `emit_x64_entry_moves` moves them to their allocated locations.
-            let saved_bytes = sp_sub as i32 + (pushed as i32) * 8;
+            let (base_reg, saved_bytes) = if isr_fp {
+                (Gpr::RBP, (pushed as i32) * 8)
+            } else {
+                (Gpr::RSP, sp_sub as i32 + (pushed as i32) * 8)
+            };
             let has_err = func.call_conv == CallConv::InterruptErrorCode;
             let frame_off = saved_bytes + if has_err { 8 } else { 0 };
             let nparams = func.blocks[0].params_len;
-            let mut e = X64Enc::new(buf);
             if nparams >= 1 {
-                e.lea(Gpr(target.gp_args[0]), Mem::base_disp(Gpr::RSP, frame_off));
+                e.lea(Gpr(target.gp_args[0]), Mem::base_disp(base_reg, frame_off));
             }
             if has_err && nparams >= 2 {
-                e.load(true, Gpr(target.gp_args[1]), Mem::base_disp(Gpr::RSP, saved_bytes));
+                e.load(true, Gpr(target.gp_args[1]), Mem::base_disp(base_reg, saved_bytes));
             }
         }
         emit_x64_entry_moves(
@@ -1649,6 +1671,7 @@ pub fn emit_x64_with_mode(
             &alloc.locs,
             frame,
             cfg,
+            caller_arg_reg,
             caller_arg_base,
             &mut scratch.tmp_copies,
             &mut scratch.resolved,
@@ -1670,13 +1693,22 @@ pub fn emit_x64_with_mode(
             .shrink_wrap
             .is_some_and(|sw| sw.slow_entry_bb.0 as usize == bi)
         {
-            emit_x64_prologue(frame, sp_sub, target.is_win64(), target.freestanding, use_fp, buf);
+            emit_x64_prologue(
+                frame,
+                sp_sub,
+                target.is_win64(),
+                target.freestanding,
+                use_fp,
+                isr_fp,
+                buf,
+            );
             emit_x64_entry_moves(
                 func,
                 target,
                 &alloc.locs,
                 frame,
                 cfg,
+                caller_arg_reg,
                 caller_arg_base,
                 &mut scratch.tmp_copies,
                 &mut scratch.resolved,
@@ -2175,7 +2207,7 @@ pub fn emit_x64_with_mode(
                     X64Enc::new(buf).vzeroupper();
                 }
                 if !frame.omit_frame && !is_fast_exit {
-                    emit_x64_epilogue(frame, sp_sub, use_fp, buf);
+                    emit_x64_epilogue(frame, sp_sub, use_fp, isr_fp, buf);
                 }
                 if is_interrupt {
                     let mut e = X64Enc::new(buf);
@@ -2210,7 +2242,7 @@ pub fn emit_x64_with_mode(
                     X64Enc::new(buf).vzeroupper();
                 }
                 if !frame.omit_frame && !is_fast_exit {
-                    emit_x64_epilogue(frame, sp_sub, use_fp, buf);
+                    emit_x64_epilogue(frame, sp_sub, use_fp, isr_fp, buf);
                 }
                 X64Enc::new(buf).jmp_reloc(target_fn);
             }
@@ -2445,6 +2477,7 @@ fn emit_x64_entry_moves(
     locs: &[Loc],
     frame: &FramePlan,
     cfg: &OptConfig,
+    caller_arg_reg: Gpr,
     caller_arg_base: i32,
     tmp_copies: &mut Vec<(Loc, Loc, IrType)>,
     resolved: &mut Vec<CopyMove>,
@@ -2512,7 +2545,7 @@ fn emit_x64_entry_moves(
         emit_x64_move(mv.dst, mv.src, mv.ty, target, frame, cfg, buf);
     }
     for &(dst, off, ty) in stack_loads.iter() {
-        let mem = Mem::base_disp(Gpr::RSP, off);
+        let mem = Mem::base_disp(caller_arg_reg, off);
         if matches!(ty, IrType::V128(_)) {
             let xd = x64_dst_fp(dst, XFS0);
             X64Enc::new(buf).movups_load(xd, mem);
@@ -2536,14 +2569,16 @@ fn emit_x64_prologue(
     is_win64: bool,
     freestanding: bool,
     use_fp: bool,
+    isr_fp: bool,
     buf: &mut CodeBuf,
 ) {
+    let over_align = frame.stack_align > 16;
     let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
     let prolog_start = buf.len() as u32;
     // Stack-allocated Win64 UNWIND_CODE entries `(slot_count, [w0, w1, w2])` in forward order.
     let mut uw_entries: [(u8, [u16; 3]); 64] = [(0, [0; 3]); 64];
     let mut uw_len = 0usize;
-    let mut uw_overflow = false;
+    let mut uw_overflow = over_align;
     {
         let mut e = X64Enc::new(buf);
         if use_fp {
@@ -2567,14 +2602,18 @@ fn emit_x64_prologue(
                 }
             }
         }
-        if sp_sub > 0 {
-            if is_win64 && !freestanding && sp_sub >= 4096 {
+        if isr_fp {
+            e.mov(true, Gpr::RBP, Gpr::RSP);
+        }
+        let probe_total = sp_sub.saturating_add(if over_align { frame.stack_align } else { 0 });
+        if sp_sub > 0 || over_align {
+            if is_win64 && !freestanding && probe_total >= 4096 {
                 // Probe 4 KB stack guard pages downward via volatile R10/R11 before one single
                 // `sub rsp, sp_sub` so Win64 UNWIND_INFO stays a single UWOP_ALLOC_LARGE entry
                 // and never exceeds the 255-byte SizeOfProlog limit for huge frames.
                 e.mov(true, Gpr::R10, Gpr::RSP);
                 e.mov(true, Gpr::R11, Gpr::RSP);
-                e.sub_imm(true, Gpr::R11, sp_sub as i32);
+                e.sub_imm(true, Gpr::R11, probe_total as i32);
                 let probe_loop = e.buf.new_label();
                 let probe_done = e.buf.new_label();
                 e.buf.bind_label(probe_loop);
@@ -2586,29 +2625,34 @@ fn emit_x64_prologue(
                 e.buf.bind_label(probe_done);
                 e.store(false, Mem::base_disp(Gpr::R11, 0), Gpr::RAX);
             }
-            e.sub_imm(true, Gpr::RSP, sp_sub as i32);
-            if is_win64 {
-                if uw_len < uw_entries.len() {
-                    let off = (e.buf.len() as u32 - prolog_start) as u16;
-                    if sp_sub <= 128 && (sp_sub & 7) == 0 {
-                        uw_entries[uw_len] =
-                            (1, [off | (2 << 8) | ((((sp_sub / 8) - 1) as u16) << 12), 0, 0]);
-                    } else if sp_sub <= 512 * 1024 - 8 && (sp_sub & 7) == 0 {
-                        uw_entries[uw_len] = (2, [off | (1 << 8), (sp_sub / 8) as u16, 0]);
+            if sp_sub > 0 {
+                e.sub_imm(true, Gpr::RSP, sp_sub as i32);
+                if is_win64 {
+                    if uw_len < uw_entries.len() {
+                        let off = (e.buf.len() as u32 - prolog_start) as u16;
+                        if sp_sub <= 128 && (sp_sub & 7) == 0 {
+                            uw_entries[uw_len] =
+                                (1, [off | (2 << 8) | ((((sp_sub / 8) - 1) as u16) << 12), 0, 0]);
+                        } else if sp_sub <= 512 * 1024 - 8 && (sp_sub & 7) == 0 {
+                            uw_entries[uw_len] = (2, [off | (1 << 8), (sp_sub / 8) as u16, 0]);
+                        } else {
+                            uw_entries[uw_len] = (
+                                3,
+                                [
+                                    off | (1 << 8) | (1 << 12),
+                                    (sp_sub & 0xFFFF) as u16,
+                                    (sp_sub >> 16) as u16,
+                                ],
+                            );
+                        }
+                        uw_len += 1;
                     } else {
-                        uw_entries[uw_len] = (
-                            3,
-                            [
-                                off | (1 << 8) | (1 << 12),
-                                (sp_sub & 0xFFFF) as u16,
-                                (sp_sub >> 16) as u16,
-                            ],
-                        );
+                        uw_overflow = true;
                     }
-                    uw_len += 1;
-                } else {
-                    uw_overflow = true;
                 }
+            }
+            if over_align {
+                e.and_imm(true, Gpr::RSP, -(frame.stack_align as i32));
             }
         }
         for (i, &r) in frame.saved_fp.iter().enumerate() {
@@ -2669,7 +2713,13 @@ fn emit_x64_prologue(
     buf.pop_origin(prev);
 }
 
-fn emit_x64_epilogue(frame: &FramePlan, sp_sub: u32, use_fp: bool, buf: &mut CodeBuf) {
+fn emit_x64_epilogue(
+    frame: &FramePlan,
+    sp_sub: u32,
+    use_fp: bool,
+    isr_fp: bool,
+    buf: &mut CodeBuf,
+) {
     let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
     let mut e = X64Enc::new(buf);
     for (i, &r) in frame.saved_fp.iter().enumerate() {
@@ -2678,7 +2728,16 @@ fn emit_x64_epilogue(frame: &FramePlan, sp_sub: u32, use_fp: bool, buf: &mut Cod
             Mem::base_disp(Gpr::RSP, (frame.fp_save_base + i as u32 * 16) as i32),
         );
     }
-    if sp_sub > 0 {
+    if isr_fp {
+        e.mov(true, Gpr::RSP, Gpr::RBP);
+    } else if frame.stack_align > 16 {
+        let saved_gp_bytes = (frame.saved_gp.len() as i32) * 8;
+        if saved_gp_bytes == 0 {
+            e.mov(true, Gpr::RSP, Gpr::RBP);
+        } else {
+            e.lea(Gpr::RSP, Mem::base_disp(Gpr::RBP, -saved_gp_bytes));
+        }
+    } else if sp_sub > 0 {
         e.add_imm(true, Gpr::RSP, sp_sub as i32);
     }
     for &r in frame.saved_gp.iter().rev() {
@@ -6261,9 +6320,15 @@ fn emit_x64_asm_op(
                     X64Enc::new(buf).mov(false, XS0, rp);
                 }
                 let rd = x64_dst_gp(dst_loc, XS0);
+                let save_rax = rd != Gpr::RAX;
+                let save_rdx = rd != Gpr::RDX;
                 let mut e = X64Enc::new(buf);
-                e.push(Gpr::RAX);
-                e.push(Gpr::RDX);
+                if save_rax {
+                    e.push(Gpr::RAX);
+                }
+                if save_rdx {
+                    e.push(Gpr::RDX);
+                }
                 e.mov(false, Gpr::RDX, XS0);
                 match op {
                     I::X86Inb => {
@@ -6282,8 +6347,12 @@ fn emit_x64_asm_op(
                         e.mov(false, XS0, Gpr::RAX);
                     }
                 }
-                e.pop(Gpr::RDX);
-                e.pop(Gpr::RAX);
+                if save_rdx {
+                    e.pop(Gpr::RDX);
+                }
+                if save_rax {
+                    e.pop(Gpr::RAX);
+                }
                 if rd != XS0 {
                     e.mov(false, rd, XS0);
                 }
@@ -6395,18 +6464,30 @@ fn emit_x64_asm_op(
             }
             I::X86Rdtsc => {
                 let rd = x64_dst_gp(dst_loc, XS0);
+                let save_rax = rd != Gpr::RAX;
+                let save_rdx = rd != Gpr::RDX;
                 let mut e = X64Enc::new(buf);
-                e.push(Gpr::RAX);
-                e.push(Gpr::RDX);
+                if save_rax {
+                    e.push(Gpr::RAX);
+                }
+                if save_rdx {
+                    e.push(Gpr::RDX);
+                }
                 e.buf.emit_bytes(&[0x0F, 0x31]);
                 asm!(e, "rdtsc");
                 e.shl_imm(true, Gpr::RDX, 32);
                 e.or(true, Gpr::RAX, Gpr::RDX);
-                e.mov(true, XS0, Gpr::RAX);
-                e.pop(Gpr::RDX);
-                e.pop(Gpr::RAX);
-                if rd != XS0 {
-                    e.mov(true, rd, XS0);
+                if save_rax {
+                    e.mov(true, XS0, Gpr::RAX);
+                }
+                if save_rdx {
+                    e.pop(Gpr::RDX);
+                }
+                if save_rax {
+                    e.pop(Gpr::RAX);
+                    if rd != XS0 {
+                        e.mov(true, rd, XS0);
+                    }
                 }
                 x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
             }
@@ -6416,21 +6497,38 @@ fn emit_x64_asm_op(
                     X64Enc::new(buf).mov(false, XS0, rm);
                 }
                 let rd = x64_dst_gp(dst_loc, XS0);
+                let save_rax = rd != Gpr::RAX;
+                let save_rcx = rd != Gpr::RCX;
+                let save_rdx = rd != Gpr::RDX;
                 let mut e = X64Enc::new(buf);
-                e.push(Gpr::RAX);
-                e.push(Gpr::RCX);
-                e.push(Gpr::RDX);
+                if save_rax {
+                    e.push(Gpr::RAX);
+                }
+                if save_rcx {
+                    e.push(Gpr::RCX);
+                }
+                if save_rdx {
+                    e.push(Gpr::RDX);
+                }
                 e.mov(false, Gpr::RCX, XS0);
                 e.buf.emit_bytes(&[0x0F, 0x32]);
                 asm!(e, "rdmsr");
                 e.shl_imm(true, Gpr::RDX, 32);
                 e.or(true, Gpr::RAX, Gpr::RDX);
-                e.mov(true, XS0, Gpr::RAX);
-                e.pop(Gpr::RDX);
-                e.pop(Gpr::RCX);
-                e.pop(Gpr::RAX);
-                if rd != XS0 {
-                    e.mov(true, rd, XS0);
+                if save_rax {
+                    e.mov(true, XS0, Gpr::RAX);
+                }
+                if save_rdx {
+                    e.pop(Gpr::RDX);
+                }
+                if save_rcx {
+                    e.pop(Gpr::RCX);
+                }
+                if save_rax {
+                    e.pop(Gpr::RAX);
+                    if rd != XS0 {
+                        e.mov(true, rd, XS0);
+                    }
                 }
                 x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
             }
@@ -6467,6 +6565,15 @@ fn emit_x64_asm_op(
                     X64Enc::new(buf).mov(true, XS1, new_sp);
                 }
                 let mut e = X64Enc::new(buf);
+                let resume = e.buf.new_label();
+                // Push resume RIP so `ret` switches directly into the resumed task even if inlined.
+                e.emit_rex(true, false, false, false);
+                e.buf.emit_bytes(&[0x8D, 0x05]);
+                let fix_off = e.buf.len();
+                e.buf.emit_u32(0);
+                e.buf.add_fixup(fix_off as u32, resume, FixupKind::X86Rel32);
+                asm!(e, "lea rax, [rip + .L{}]", resume.0);
+                e.push(Gpr::RAX);
                 let regs = [
                     Gpr::RBX, Gpr::RBP, Gpr::RDI, Gpr::RSI,
                     Gpr::R12, Gpr::R13, Gpr::R14, Gpr::R15,
@@ -6479,6 +6586,8 @@ fn emit_x64_asm_op(
                 for r in regs.into_iter().rev() {
                     e.pop(r);
                 }
+                e.ret();
+                e.buf.bind_label(resume);
             }
             _ => unreachable!("unhandled x86-64 AsmOp: {op:?}"),
         },

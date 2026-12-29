@@ -492,6 +492,12 @@ pub struct LowerScratch {
     mutated_buf: Vec<LocalId>,
     tys_buf: Vec<IrType>,
     vals_buf: Vec<ValueId>,
+    /// Per-function flat caches for synthesized FFI thunks
+    trampoline_stubs: Vec<(TypeId, u32, u32)>,
+    com_vtbl_thunks: Vec<(TypeId, u32, u32, u32)>,
+    com_vtbl_fids: Vec<u32>,
+    objc_subclass_thunks: Vec<(TypeId, u32, u32)>,
+    objc_thunk_entries: Vec<(DataId, u32, DataId)>,
     pub enable_avx2: bool,
     pub target_arch: Option<crate::config::TargetArch>,
     pub ro_base: u32,
@@ -516,6 +522,11 @@ impl LowerScratch {
         self.mutated_buf.clear();
         self.tys_buf.clear();
         self.vals_buf.clear();
+        self.trampoline_stubs.clear();
+        self.com_vtbl_thunks.clear();
+        self.com_vtbl_fids.clear();
+        self.objc_subclass_thunks.clear();
+        self.objc_thunk_entries.clear();
     }
 }
 
@@ -808,9 +819,11 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         enable_avx2: scratch.enable_avx2,
         target_arch: scratch.target_arch.unwrap_or_else(crate::config::TargetArch::host),
         avx2_body: false,
-        trampoline_stubs: std::collections::HashMap::new(),
-        com_vtbl_thunks: std::collections::HashMap::new(),
-        objc_subclass_thunks: std::collections::HashMap::new(),
+        trampoline_stubs: &mut scratch.trampoline_stubs,
+        com_vtbl_thunks: &mut scratch.com_vtbl_thunks,
+        com_vtbl_fids: &mut scratch.com_vtbl_fids,
+        objc_subclass_thunks: &mut scratch.objc_subclass_thunks,
+        objc_thunk_entries: &mut scratch.objc_thunk_entries,
     };
 
     // Register `own` non-Copy parameters for drop on scope exit (disarmed automatically if moved).
@@ -1053,9 +1066,11 @@ struct Lowerer<'a, I: SymInterner> {
     enable_avx2: bool,
     target_arch: crate::config::TargetArch,
     avx2_body: bool,
-    trampoline_stubs: std::collections::HashMap<TypeId, Vec<u32>>,
-    com_vtbl_thunks: std::collections::HashMap<(TypeId, usize), Vec<u32>>,
-    objc_subclass_thunks: std::collections::HashMap<TypeId, Vec<(String, u32, String)>>,
+    trampoline_stubs: &'a mut Vec<(TypeId, u32, u32)>,
+    com_vtbl_thunks: &'a mut Vec<(TypeId, u32, u32, u32)>,
+    com_vtbl_fids: &'a mut Vec<u32>,
+    objc_subclass_thunks: &'a mut Vec<(TypeId, u32, u32)>,
+    objc_thunk_entries: &'a mut Vec<(DataId, u32, DataId)>,
 }
 
 impl<'a, I: SymInterner> Lowerer<'a, I> {
@@ -2196,10 +2211,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     TypeKind::Vec(e) => e,
                     _ => TypeId::U8,
                 };
-                let esz = self.tmeta(elem_ty).size.max(1) as i64;
+                let em = self.tmeta(elem_ty);
+                let esz = em.size.max(1) as i64;
+                let esz_meta = if em.align > 16 {
+                    esz | ((em.align.trailing_zeros() as i64) << 56)
+                } else {
+                    esz
+                };
                 let esz_v = self
                     .ir
-                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz_meta));
                 if self.tmeta(elem_ty).is_copy {
                     let args = self.ir.push_args(&[dst, src, esz_v]);
                     self.ir.push_inst(
@@ -2889,8 +2910,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     TypeKind::Vec(e) => e,
                     _ => TypeId::U8,
                 };
-                let esz = self.tmeta(elem_ty).size.max(1) as i64;
-                if !self.tmeta(elem_ty).is_copy {
+                let em = self.tmeta(elem_ty);
+                let esz = em.size.max(1) as i64;
+                let esz_meta = if em.align > 16 {
+                    esz | ((em.align.trailing_zeros() as i64) << 56)
+                } else {
+                    esz
+                };
+                if !em.is_copy {
                     let data_ptr = self.ir.push_inst(
                         self.cur_bb,
                         IrType::Ptr,
@@ -2911,7 +2938,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
                 let ev = self
                     .ir
-                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                    .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz_meta));
                 let args = self.ir.push_args(&[val, ev]);
                 self.ir.push_inst(
                     self.cur_bb,
@@ -12581,11 +12608,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         } else {
             (0, 1)
         };
-            // Deduplicate subclass method thunks per `ObjcClass` across all call sites in this function.
-        let thunks: Vec<(String, u32, String)> = if let Some(cached) = self.objc_subclass_thunks.get(&cls_ty) {
-            cached.clone()
+        // Deduplicate subclass method thunks per `ObjcClass` across all call sites in this function.
+        let (thunk_start, n_meth) = if let Some(&(_, start, len)) =
+            self.objc_subclass_thunks.iter().find(|&&(t, _, _)| t == cls_ty)
+        {
+            (start as usize, len as usize)
         } else {
-            let mut built = Vec::with_capacity(impl_fids.len() + 1);
+            let start = self.objc_thunk_entries.len();
+            let mut has_dealloc = false;
             let has_ivar = ivar_ty.is_some();
             let skip_params = if has_ivar { 2 } else { 1 };
             let cls_hash = fnv1a_str(&cls_name);
@@ -12677,13 +12707,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     thunk.set_term(entry, Term::Ret(ArgRange::EMPTY));
                 }
                 self.extra_funcs.push(thunk);
-                built.push((sel_s, thunk_fid, enc_s));
+                if sel_s == "dealloc" {
+                    has_dealloc = true;
+                }
+                let sel_did = self.intern_cstr_data(&sel_s);
+                let enc_did = self.intern_cstr_data(&enc_s);
+                self.objc_thunk_entries.push((sel_did, thunk_fid, enc_did));
             }
             // B3: Synthesize `dealloc` for non-Copy `@ivar` structs so owned fields (`Shared`, `Vec`, `@drop`)
             // are deterministically dropped before forwarding to `[super dealloc]`.
             if let Some(ity) = ivar_ty
                 && !self.tmeta(ity).is_copy
-                && !built.iter().any(|(s, _, _)| s == "dealloc")
+                && !has_dealloc
             {
                 let dealloc_fid = self.extra_fn_base + self.extra_funcs.len() as u32;
                 let mut dthunk = IrFunc::new();
@@ -12731,19 +12766,21 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.cur_bb = saved_bb;
                 self.terminated = saved_term;
                 self.extra_funcs.push(dthunk);
-                built.push(("dealloc".to_string(), dealloc_fid, "v@:".to_string()));
+                let enc_did = self.intern_cstr_data("v@:");
+                self.objc_thunk_entries.push((dealloc_sel_did, dealloc_fid, enc_did));
             }
-            self.objc_subclass_thunks.insert(cls_ty, built.clone());
-            built
+            let len = self.objc_thunk_entries.len() - start;
+            self.objc_subclass_thunks.push((cls_ty, start as u32, len as u32));
+            (start, len)
         };
-        let n_meth = thunks.len();
         let descs_ptr = if n_meth > 0 {
             let sl = self.ir.new_slot((n_meth * 24) as u32, 8);
             let dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(sl));
-            for (mi, (sel_s, thunk_fid, enc_s)) in thunks.iter().enumerate() {
-                let sel_p = self.intern_cstr_rodata(sel_s);
-                let types_p = self.intern_cstr_rodata(enc_s);
-                let imp_val = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(*thunk_fid));
+            for mi in 0..n_meth {
+                let (sel_did, thunk_fid, enc_did) = self.objc_thunk_entries[thunk_start + mi];
+                let sel_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(sel_did));
+                let types_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(enc_did));
+                let imp_val = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(thunk_fid));
                 let off = (mi * 24) as i32;
                 self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: dp, offset: off, val: sel_p });
                 self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: dp, offset: off + 8, val: imp_val });
@@ -13085,10 +13122,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             if n_slots == 0 {
                 continue;
             }
-            let slot_fids: Vec<u32> = if let Some(cached) = self.com_vtbl_thunks.get(&(struct_ty, f_off as usize)) {
-                cached.clone()
+            let (fid_start, fid_len) = if let Some(&(_, _, start, len)) =
+                self.com_vtbl_thunks.iter().find(|&&(t, o, _, _)| t == struct_ty && o == f_off)
+            {
+                (start as usize, len as usize)
             } else {
-                let mut built = Vec::with_capacity(n_slots);
+                let start = self.com_vtbl_fids.len();
                 for (si, &(slot_sym, _)) in slots.iter().enumerate() {
                     let slot_name = self.index.interner.resolve(slot_sym);
                     let explicit_fid = self
@@ -13261,15 +13300,17 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     } else {
                         None
                     };
-                    built.push(final_fid.unwrap_or(u32::MAX));
+                    self.com_vtbl_fids.push(final_fid.unwrap_or(u32::MAX));
                 }
-                self.com_vtbl_thunks.insert((struct_ty, f_off as usize), built.clone());
-                built
+                let len = self.com_vtbl_fids.len() - start;
+                self.com_vtbl_thunks.push((struct_ty, f_off, start as u32, len as u32));
+                (start, len)
             };
 
             let tbl_slot = self.ir.new_slot((n_slots * 8) as u32, 8);
             let tbl_stack_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(tbl_slot));
-            for (si, &fid) in slot_fids.iter().enumerate() {
+            for si in 0..fid_len {
+                let fid = self.com_vtbl_fids[fid_start + si];
                 let fn_val = if fid != u32::MAX {
                     self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(fid))
                 } else {
@@ -15982,7 +16023,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.emit_print_args(call_args, newline);
                 ValueId::NONE
             }
-            ResolvedCall::BuiltinFormat => {
+            call_target @ (ResolvedCall::BuiltinFormat | ResolvedCall::BuiltinFmt) => {
+                let is_format = matches!(call_target, ResolvedCall::BuiltinFormat);
                 self.ir.push_inst(
                     self.cur_bb,
                     IrType::Void,
@@ -15991,33 +16033,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         args: ArgRange::EMPTY,
                     },
                 );
-                self.emit_print_args(call_args, false);
-                let slot = self.ir.new_slot(24, 8);
-                let sp = self
-                    .ir
-                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
-                let r = self.ir.push_args(&[sp]);
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Void,
-                    Op::CallRuntime {
-                        func: RuntimeFn::FmtEndString,
-                        args: r,
-                    },
-                );
-                sp
-            }
-            ResolvedCall::BuiltinFmt => {
-                self.ir.push_inst(
-                    self.cur_bb,
-                    IrType::Void,
-                    Op::CallRuntime {
-                        func: RuntimeFn::FmtBegin,
-                        args: ArgRange::EMPTY,
-                    },
-                );
-                for a in call_args {
-                    self.emit_fmt_val(a.expr, "");
+                if is_format {
+                    self.emit_print_args(call_args, false);
+                } else {
+                    for a in call_args {
+                        self.emit_fmt_val(a.expr, "");
+                    }
                 }
                 let slot = self.ir.new_slot(24, 8);
                 let sp = self
@@ -16860,7 +16881,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             },
             ResolvedCall::VecMethod { recv, elem_ty, op } => {
                 let vp = self.lower_expr(recv);
-                let esz = self.tmeta(elem_ty).size.max(1) as i64;
+                let em = self.tmeta(elem_ty);
+                let esz = em.size.max(1) as i64;
+                let esz_meta = if em.align > 16 {
+                    esz | ((em.align.trailing_zeros() as i64) << 56)
+                } else {
+                    esz
+                };
                 match op {
                     VecOp::Push => {
                         let ev = self.lower_expr(call_args[0].expr);
@@ -16974,7 +17001,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             let ep = self.spill_scalar_to_temp(ev, elem_ty);
                             let eszv = self
                                 .ir
-                                .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                                .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz_meta));
                             let r = self.ir.push_args(&[vp, eszv, ep]);
                             self.ir.push_inst(
                                 self.cur_bb,
@@ -16998,7 +17025,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             let ep = self.spill_scalar_to_temp(ev, elem_ty);
                             let eszv = self
                                 .ir
-                                .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                                .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz_meta));
                             let r = self.ir.push_args(&[vp, eszv, ep]);
                             self.ir.push_inst(
                                 self.cur_bb,
@@ -17072,7 +17099,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let ep = self.spill_scalar_to_temp(ev, elem_ty);
                         let eszv = self
                             .ir
-                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz_meta));
                         let r = self.ir.push_args(&[vp, eszv, i64v, ep]);
                         self.ir.push_inst(
                             self.cur_bb,
@@ -17179,7 +17206,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let n64 = self.coerce_value(nv, TypeId::U64);
                         let eszv = self
                             .ir
-                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz_meta));
                         let r = self.ir.push_args(&[vp, eszv, n64]);
                         self.ir.push_inst(
                             self.cur_bb,
@@ -17199,7 +17226,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let fp = self.spill_scalar_to_temp(fv, elem_ty);
                         let eszv = self
                             .ir
-                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz_meta));
                         let r = self.ir.push_args(&[vp, eszv, n64, fp]);
                         self.ir.push_inst(
                             self.cur_bb,
@@ -17242,7 +17269,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         };
                         let eszv = self
                             .ir
-                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz_meta));
                         let r = self.ir.push_args(&[vp, eszv, src_dp, src_ln]);
                         self.ir.push_inst(
                             self.cur_bb,
@@ -17936,16 +17963,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 // Key pool by distinct trampoline `TypeId` so two distinct `@trampoline` types
                 // with identical signatures never collide.
                 let pool_key = ((distinct_ty.0 as u64) << 16) | (cap as u64);
-                let stub_fids = if let Some(cached) = self.trampoline_stubs.get(&distinct_ty) {
-                    cached.clone()
+                let base_fid = if let Some(&(_, base, _)) =
+                    self.trampoline_stubs.iter().find(|&&(t, _, _)| t == distinct_ty)
+                {
+                    base
                 } else {
                     let (fp_params, fp_ret) = match &self.tmeta(fn_ptr_ty).kind {
                         TypeKind::FnPtr(fp) => (fp.params.clone(), fp.ret),
                         _ => (Vec::new(), TypeId::VOID),
                     };
-                    let mut fids = Vec::with_capacity(n);
+                    let base = self.extra_fn_base + self.extra_funcs.len() as u32;
                     for k in 0..n {
-                        let stub_fid = self.extra_fn_base + self.extra_funcs.len() as u32;
+                        let stub_fid = base + k as u32;
                         let mut stub = IrFunc::new();
                         stub.fn_id = stub_fid;
                         stub.call_conv = CallConv::ExternC;
@@ -17985,15 +18014,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             stub.set_term(entry, Term::Ret(ArgRange::EMPTY));
                         }
                         self.extra_funcs.push(stub);
-                        fids.push(stub_fid);
                     }
-                    self.trampoline_stubs.insert(distinct_ty, fids.clone());
-                    fids
+                    self.trampoline_stubs.push((distinct_ty, base, n as u32));
+                    base
                 };
                 let stubs_slot = self.ir.new_slot((n * 8) as u32, 8);
                 let stubs_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(stubs_slot));
-                for (k, &stub_fid) in stub_fids.iter().enumerate() {
-                    let stub_addr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(stub_fid));
+                for k in 0..n {
+                    let stub_addr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::FnAddr(base_fid + k as u32));
                     self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: stubs_ptr, offset: (k * 8) as i32, val: stub_addr });
                 }
                 let pk_v = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(pool_key as i64));
@@ -18243,16 +18271,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let vp =
                             self.ir
                                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(vec_slot));
-                        let r_new = self.ir.push_args(&[vp]);
-                        self.ir.push_inst(
-                            self.cur_bb,
-                            IrType::Void,
-                            Op::CallRuntime {
-                                func: RuntimeFn::VecNew,
-                                args: r_new,
-                            },
-                        );
-                        let r_res = self.ir.push_args(&[vp, esz_v, len]);
+                        let em = self.tmeta(elem_ty);
+                        let esz_meta = if em.align > 16 {
+                            esz | ((em.align.trailing_zeros() as i64) << 56)
+                        } else {
+                            esz
+                        };
+                        let esz_meta_v = if esz_meta != esz {
+                            self.ir
+                                .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz_meta))
+                        } else {
+                            esz_v
+                        };
+                        self.emit_empty_vec(vp, em.align.max(1));
+                        let r_res = self.ir.push_args(&[vp, esz_meta_v, len]);
                         self.ir.push_inst(
                             self.cur_bb,
                             IrType::Void,
@@ -25430,9 +25462,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 enable_avx2: self.enable_avx2,
                 target_arch: self.target_arch,
                 avx2_body: false,
-                trampoline_stubs: std::collections::HashMap::new(),
-                com_vtbl_thunks: std::collections::HashMap::new(),
-                objc_subclass_thunks: std::collections::HashMap::new(),
+                trampoline_stubs: &mut sub_scratch.trampoline_stubs,
+                com_vtbl_thunks: &mut sub_scratch.com_vtbl_thunks,
+                com_vtbl_fids: &mut sub_scratch.com_vtbl_fids,
+                objc_subclass_thunks: &mut sub_scratch.objc_subclass_thunks,
+                objc_thunk_entries: &mut sub_scratch.objc_thunk_entries,
             };
             build(&mut sub, entry_bb);
             if !sub.terminated {
@@ -26615,9 +26649,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 if spec.op == ReduceOp::Collect {
                     match self.tmeta(info.ty).kind {
                         TypeKind::Vec(elem_ty) => {
-                            let esz = self.tmeta(elem_ty).size.max(1) as u64;
+                            let em = self.tmeta(elem_ty);
+                            let esz = em.size.max(1) as u64;
+                            let esz_meta = if em.align > 16 {
+                                esz | ((em.align.trailing_zeros() as u64) << 56)
+                            } else {
+                                esz
+                            };
                             let bslot = self.ir.new_slot(64 * 24, 8);
-                            collects.push((lid, false, esz, bslot));
+                            collects.push((lid, false, esz_meta, bslot));
                         }
                         TypeKind::Table(_) => {
                             let bslot = self.ir.new_slot(64 * 8, 8);

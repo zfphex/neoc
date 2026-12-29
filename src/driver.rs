@@ -138,6 +138,7 @@ fn run_inline_chunk(
         collect_used_fns_atomic(&scratch.typed, used_ref);
         if !asm_target_matches_opts(index.fns[fi].kind, opts)
             || (sig.os_mask & opts.target_os.mask()) == 0
+            || (sig.arch_mask & opts.target.mask()) == 0
         {
             continue;
         }
@@ -337,6 +338,7 @@ fn run_inline_and_codegen(
                     && !(sig.bench_name.is_some() && !opts.bench_mode)
                     && (!index.is_std_file(sig.header_span.file)
                         || ((sig.os_mask & opts.target_os.mask()) != 0
+                            && (sig.arch_mask & opts.target.mask()) != 0
                             && asm_target_matches_opts(sig.kind, opts)))
             })
             .collect()
@@ -539,10 +541,10 @@ fn run_inline_and_codegen(
     let (tx, rx) = std::sync::mpsc::channel::<(usize, InlineChunkRes)>();
     let inline_ready: std::sync::OnceLock<Option<(Vec<Option<IrFunc>>, Vec<bool>, u32)>> =
         std::sync::OnceLock::new();
-    let ready_flag = AtomicBool::new(false);
+    let ready_gate = (Mutex::new(false), std::sync::Condvar::new());
     let inline_fns_ref = inline_fns.as_slice();
     let inline_ready_ref = &inline_ready;
-    let ready_flag_ref = &ready_flag;
+    let ready_gate_ref = &ready_gate;
 
     let t_inline = Instant::now();
     let mut panic_payload: Option<Box<dyn std::any::Any + Send>> = None;
@@ -572,13 +574,10 @@ fn run_inline_and_codegen(
                     )
                 }));
                 let _ = tx_w.send((w, res));
-                let mut spins = 0u32;
-                while !ready_flag_ref.load(Ordering::Acquire) {
-                    if spins < 64 {
-                        std::hint::spin_loop();
-                        spins += 1;
-                    } else {
-                        std::thread::yield_now();
+                {
+                    let mut ready = ready_gate_ref.0.lock().unwrap();
+                    while !*ready {
+                        ready = ready_gate_ref.1.wait(ready).unwrap();
                     }
                 }
                 let Some((inline_irs, inline_needs_full, inline_ro_len)) =
@@ -660,7 +659,11 @@ fn run_inline_and_codegen(
         }
         timings.inline_ir = t_inline.elapsed();
         t_cg = Instant::now();
-        ready_flag_ref.store(true, Ordering::Release);
+        {
+            let mut ready = ready_gate_ref.0.lock().unwrap();
+            *ready = true;
+            ready_gate_ref.1.notify_all();
+        }
 
         let first = if let Some((inline_irs, inline_needs_full, inline_ro_len)) =
             inline_ready_ref.get().and_then(|o| o.as_ref())
@@ -746,6 +749,7 @@ fn check_wcsu_contracts(index: &ProgramIndex, chunks: &[WorkerCodeChunk], diags:
     }
     let n = index.fns.len();
     let mut own_stack = vec![0u32; n];
+    let mut unknown_call = vec![false; n];
     let mut edges: Vec<Vec<usize>> = vec![Vec::new(); n];
     for c in chunks {
         for e in &c.fn_entries {
@@ -753,6 +757,7 @@ fn check_wcsu_contracts(index: &ProgramIndex, chunks: &[WorkerCodeChunk], diags:
                 continue;
             }
             own_stack[e.fn_id] = e.stack_bytes;
+            unknown_call[e.fn_id] = e.has_unknown_call;
             let rs = e.reloc_start as usize;
             let re = rs + e.reloc_len as usize;
             for &(_, tgt, kind) in &c.relocs[rs..re] {
@@ -760,10 +765,20 @@ fn check_wcsu_contracts(index: &ProgramIndex, chunks: &[WorkerCodeChunk], diags:
                     && (tgt & WORKER_THUNK_TAG) == 0
                     && (tgt as usize) < n
                 {
-                    edges[e.fn_id].push(tgt as usize);
+                    if index.fns[tgt as usize].is_extern {
+                        unknown_call[e.fn_id] = true;
+                    } else {
+                        edges[e.fn_id].push(tgt as usize);
+                    }
+                } else if matches!(kind, RelocKind::X86RuntimeRel32 | RelocKind::Arm64RuntimeBranch26) {
+                    unknown_call[e.fn_id] = true;
                 }
             }
         }
+    }
+    enum WcsuErr {
+        Cycle(usize),
+        UnknownCall(usize),
     }
     // Memoized DFS: 0 = unvisited, 1 = on stack (cycle), 2 = done.
     let mut state = vec![0u8; n];
@@ -771,22 +786,33 @@ fn check_wcsu_contracts(index: &ProgramIndex, chunks: &[WorkerCodeChunk], diags:
     fn dfs(
         u: usize,
         own: &[u32],
+        unknown: &[bool],
         edges: &[Vec<usize>],
         state: &mut [u8],
         memo: &mut [u64],
-    ) -> Result<u64, usize> {
+    ) -> Result<u64, WcsuErr> {
         if state[u] == 2 {
             return Ok(memo[u]);
         }
         if state[u] == 1 {
-            return Err(u);
+            return Err(WcsuErr::Cycle(u));
+        }
+        if unknown[u] {
+            return Err(WcsuErr::UnknownCall(u));
         }
         state[u] = 1;
         let mut max_child = 0u64;
         for &v in &edges[u] {
-            let child = dfs(v, own, edges, state, memo)?;
-            if child > max_child {
-                max_child = child;
+            match dfs(v, own, unknown, edges, state, memo) {
+                Ok(child) => {
+                    if child > max_child {
+                        max_child = child;
+                    }
+                }
+                Err(e) => {
+                    state[u] = 0;
+                    return Err(e);
+                }
             }
         }
         let total = own[u] as u64 + max_child;
@@ -799,14 +825,24 @@ fn check_wcsu_contracts(index: &ProgramIndex, chunks: &[WorkerCodeChunk], diags:
             continue;
         };
         let fname = index.interner.resolve(sig.name);
-        match dfs(fi, &own_stack, &edges, &mut state, &mut memo) {
-            Err(cyc) => {
+        match dfs(fi, &own_stack, &unknown_call, &edges, &mut state, &mut memo) {
+            Err(WcsuErr::Cycle(cyc)) => {
                 let cname = index.interner.resolve(index.fns[cyc].name);
                 diags.error(
                     sig.header_span,
                     "codegen.contract",
                     format!(
                         "`@requires(max_stack_bytes({limit}))` violated in `{fname}`: unbounded recursion through `{cname}`"
+                    ),
+                );
+            }
+            Err(WcsuErr::UnknownCall(unk)) => {
+                let uname = index.interner.resolve(index.fns[unk].name);
+                diags.error(
+                    sig.header_span,
+                    "codegen.contract",
+                    format!(
+                        "`@requires(max_stack_bytes({limit}))` violated in `{fname}`: indirect, extern, or runtime call in `{uname}` has unbounded stack usage"
                     ),
                 );
             }
@@ -1188,6 +1224,27 @@ pub struct CompiledJitProgram {
     pub diags: DiagBag,
 }
 
+/// Populates AOT/JIT link metadata and enforces freestanding zero-import rules.
+fn finish_linked_program(
+    index: &ProgramIndex,
+    opts: CompileOptions,
+    linked: &mut LinkedProgram,
+    diags: &mut DiagBag,
+) {
+    populate_link_metadata(index, opts.target_os.mask(), linked);
+    if opts.is_freestanding() && !linked.imports.is_empty() {
+        let syms: Vec<&str> = linked.imports.iter().map(|i| i.name.as_str()).collect();
+        diags.error(
+            Span::DUMMY,
+            "link.freestanding",
+            format!(
+                "freestanding build cannot depend on external or runtime symbol(s): {}",
+                syms.join(", ")
+            ),
+        );
+    }
+}
+
 /// Multi-threaded parallel 1.5-pass compiler linking directly into `JitMemory`
 /// (zero intermediate code buffer copy; ideal for `neoc run` & JIT benchmarks).
 pub fn compile_source_parallel_jit(
@@ -1197,6 +1254,10 @@ pub fn compile_source_parallel_jit(
     let (index, chunks, inline_rodata, total_spills, mut timings, mut diags) =
         compile_borrowed_core("<input>", src, opts)
             .map_err(|d| CompileError::from_source("<input>", src, d))?;
+    check_wcsu_contracts(&index, &chunks, &mut diags);
+    if diags.has_errors() {
+        return Err(CompileError::from_source("<input>", src, diags));
+    }
     let t_link = Instant::now();
     let num_fns = index.fns.len();
     let entry_idx = index.entry_fn.map(|f| f.0 as usize);
@@ -1251,25 +1312,9 @@ pub fn compile_source_parallel(
         diags.error(Span::DUMMY, "link", e);
         CompileError::from_source(name, src, diags.clone())
     })?;
-    populate_link_metadata(&index, opts.target_os.mask(), &mut linked);
-    if opts.is_freestanding() {
-        let rt_syms: Vec<&str> = linked
-            .imports
-            .iter()
-            .filter(|i| i.lib == crate::link::ImportLib::Runtime)
-            .map(|i| i.name.as_str())
-            .collect();
-        if !rt_syms.is_empty() {
-            diags.error(
-                Span::DUMMY,
-                "link.freestanding",
-                format!(
-                    "freestanding build cannot depend on `neort` runtime symbol(s): {}",
-                    rt_syms.join(", ")
-                ),
-            );
-            return Err(CompileError::from_source(name, src, diags));
-        }
+    finish_linked_program(&index, opts, &mut linked, &mut diags);
+    if diags.has_errors() {
+        return Err(CompileError::from_source(name, src, diags));
     }
     return_chunks(chunks);
     timings.link = t_link.elapsed();
@@ -1394,6 +1439,7 @@ fn compile_borrowed_core(
     let t_sema = Instant::now();
     let mut index = ProgramIndex::new(master_interner, opts.profile, opts.target_simd_bytes);
     index.set_target_os(opts.target_os);
+    index.set_target_arch(opts.target);
     index.file_names.push(name.to_string());
     if src.len() <= 8 * 1024 * 1024 {
         let mut starts = vec![0u32];
@@ -1897,6 +1943,7 @@ pub fn compile_package(
 
     let mut index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
     index.set_target_os(opts.target_os);
+    index.set_target_arch(opts.target);
     index.configure_packages(file_pkgs, &file_imports);
     let (prog, _) = compile_files_core(sources, index, &all_items, opts, timings, diags, false)?;
     Ok(prog)
@@ -2114,6 +2161,7 @@ fn run_codegen_worker(
                     line_start: 0,
                     line_len: 0,
                     stack_bytes: 0,
+                    has_unknown_call: true,
                 });
                 continue;
             }
@@ -2263,6 +2311,7 @@ fn run_codegen_worker(
                 }
                 if !asm_target_matches_opts(sig.kind, opts)
                     || (sig.os_mask & opts.target_os.mask()) == 0
+                    || (sig.arch_mask & opts.target.mask()) == 0
                 {
                     continue;
                 }
@@ -2420,13 +2469,57 @@ fn run_codegen_worker(
                     if line_len > 0 {
                         chunk.line_spans.extend_from_slice(lspans);
                     }
-                    let stack_bytes = if scratch.frame.omit_frame {
-                        8
-                    } else {
-                        scratch.frame.stack_size
-                            + (scratch.frame.saved_gp.len() as u32) * 8
-                            + 16
+                    let is_interrupt = matches!(
+                        scratch.ir.call_conv,
+                        crate::ir::CallConv::Interrupt | crate::ir::CallConv::InterruptErrorCode
+                    );
+                    let over_align = scratch.frame.stack_align > 16;
+                    let stack_bytes = match opts.target {
+                        TargetArch::AArch64 => {
+                            if scratch.frame.omit_frame {
+                                0
+                            } else {
+                                let save_fp = scratch.alloc.has_calls
+                                    || target.frame_pointers
+                                    || over_align
+                                    || is_interrupt;
+                                let lr_bytes = if save_fp { 16 } else { 0 };
+                                let base = (scratch.frame.stack_size + lr_bytes + 15) & !15;
+                                base + if over_align { scratch.frame.stack_align - 16 } else { 0 }
+                            }
+                        }
+                        TargetArch::X86_64 => {
+                            let entry_bytes: u32 = match scratch.ir.call_conv {
+                                crate::ir::CallConv::InterruptErrorCode => 48,
+                                crate::ir::CallConv::Interrupt => 40,
+                                _ => 8,
+                            };
+                            if scratch.frame.omit_frame {
+                                entry_bytes
+                            } else {
+                                let use_fp = (target.frame_pointers || over_align) && !is_interrupt;
+                                let pushed = scratch.frame.saved_gp.len() + usize::from(use_fp);
+                                let entry_misalign = usize::from(
+                                    scratch.ir.call_conv != crate::ir::CallConv::InterruptErrorCode,
+                                );
+                                let align_pad = if (pushed + entry_misalign) % 2 == 1 { 8 } else { 0 };
+                                entry_bytes
+                                    + (pushed as u32) * 8
+                                    + scratch.frame.stack_size
+                                    + align_pad
+                                    + if over_align { scratch.frame.stack_align - 16 } else { 0 }
+                            }
+                        }
                     };
+                    let has_unknown_call = scratch.ir.blocks.iter().any(|b| {
+                        scratch.ir.insts[b.insts_range()].iter().any(|inst| {
+                            matches!(
+                                inst.op,
+                                crate::ir::Op::CallIndirect { .. }
+                                    | crate::ir::Op::CallRuntime { .. }
+                            )
+                        })
+                    });
                     chunk.fn_entries.push(ChunkFnEntry {
                         fn_id: fi,
                         code_start: fn_base as u32,
@@ -2440,6 +2533,7 @@ fn run_codegen_worker(
                         line_start,
                         line_len,
                         stack_bytes,
+                        has_unknown_call,
                     });
                 }
                 Err(e) => w_diags.error(sig.header_span, "codegen.emit", e),
@@ -2570,6 +2664,7 @@ fn compile_files_core(
     let t_sm = Instant::now();
     let file_srcs: Vec<&str> = sources.files().iter().map(|f| f.text.as_str()).collect();
     index.set_target_os(opts.target_os);
+    index.set_target_arch(opts.target);
     index.file_names = sources.files().iter().map(|f| f.name.clone()).collect();
     index.file_line_starts = sources
         .files()
@@ -2767,25 +2862,9 @@ fn compile_files_core(
             return Err(CompileError::new(sources, diags));
         }
     };
-    populate_link_metadata(&index, opts.target_os.mask(), &mut linked);
-    if opts.is_freestanding() {
-        let rt_syms: Vec<&str> = linked
-            .imports
-            .iter()
-            .filter(|i| i.lib == crate::link::ImportLib::Runtime)
-            .map(|i| i.name.as_str())
-            .collect();
-        if !rt_syms.is_empty() {
-            diags.error(
-                Span::DUMMY,
-                "link.freestanding",
-                format!(
-                    "freestanding build cannot depend on `neort` runtime symbol(s): {}",
-                    rt_syms.join(", ")
-                ),
-            );
-            return Err(CompileError::new(sources, diags));
-        }
+    finish_linked_program(&index, opts, &mut linked, &mut diags);
+    if diags.has_errors() {
+        return Err(CompileError::new(sources, diags));
     }
     if opts.aot {
         for sf in sources.files() {

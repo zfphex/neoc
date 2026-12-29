@@ -28,6 +28,14 @@ pub struct NeoVec {
 
 const DANGLING_VEC_PTR: *mut u8 = 16 as *mut u8;
 
+#[inline(always)]
+fn vec_elem_layout(elem_meta: u64) -> (usize, usize) {
+    let shift = (elem_meta >> 56) as u32;
+    let align = if shift == 0 { 16usize } else { (1usize << shift).max(16) };
+    let esz = (elem_meta & 0x00FF_FFFF_FFFF_FFFF) as usize;
+    (esz, align)
+}
+
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_new(out: *mut NeoVec) {
     unsafe {
@@ -82,14 +90,15 @@ pub extern "C" fn rt_vec_reserve(v: *mut NeoVec, elem_size: u64, new_cap: u64) {
             eprintln!("neoc runtime abort: Vec capacity overflow");
             std::process::abort();
         };
-        let esz = (elem_size as usize).max(1);
+        let (raw_esz, align) = vec_elem_layout(elem_size);
+        let esz = raw_esz.max(1);
         let Some(new_bytes) = (cap as usize).checked_mul(esz) else {
             eprintln!("neoc runtime abort: Vec byte-size overflow");
             std::process::abort();
         };
-        let new_layout = layout_checked(new_bytes, 16);
+        let new_layout = layout_checked(new_bytes, align);
         let new_ptr = if v.cap > 0 {
-            let old_layout = Layout::from_size_align_unchecked(v.cap as usize * esz, 16);
+            let old_layout = Layout::from_size_align_unchecked(v.cap as usize * esz, align);
             let p = std::alloc::realloc(v.ptr, old_layout, new_layout.size());
             if p.is_null() {
                 std::alloc::handle_alloc_error(new_layout);
@@ -119,7 +128,7 @@ pub extern "C" fn rt_vec_push(v: *mut NeoVec, elem_size: u64, elem_ptr: *const u
             rt_vec_reserve(v, elem_size, next);
         }
         let rv = &mut *v;
-        let esz = elem_size as usize;
+        let (esz, _) = vec_elem_layout(elem_size);
         let dst = rv.ptr.add(rv.len as usize * esz);
         std::ptr::copy_nonoverlapping(elem_ptr, dst, esz);
         rv.len += 1;
@@ -134,7 +143,7 @@ pub extern "C" fn rt_vec_pop(v: *mut NeoVec, elem_size: u64, out_ptr: *mut u8) -
             return 0;
         }
         rv.len -= 1;
-        let esz = elem_size as usize;
+        let (esz, _) = vec_elem_layout(elem_size);
         let src = rv.ptr.add(rv.len as usize * esz);
         std::ptr::copy_nonoverlapping(src, out_ptr, esz);
         1
@@ -156,7 +165,7 @@ pub extern "C" fn rt_vec_insert(v: *mut NeoVec, elem_size: u64, idx: u64, elem_p
             rt_vec_reserve(v, elem_size, next);
         }
         let rv = &mut *v;
-        let esz = elem_size as usize;
+        let (esz, _) = vec_elem_layout(elem_size);
         let pos = idx as usize;
         let cur_len = rv.len as usize;
         let dst = rv.ptr.add(pos * esz);
@@ -175,7 +184,7 @@ pub extern "C" fn rt_vec_remove(v: *mut NeoVec, elem_size: u64, idx: u64, out_pt
         if idx >= rv.len {
             rt_trap_bounds();
         }
-        let esz = elem_size as usize;
+        let (esz, _) = vec_elem_layout(elem_size);
         let pos = idx as usize;
         let src = rv.ptr.add(pos * esz);
         if !out_ptr.is_null() {
@@ -203,7 +212,7 @@ pub extern "C" fn rt_vec_resize(v: *mut NeoVec, elem_size: u64, new_len: u64, va
         if new_len > old_len {
             rt_vec_reserve(v, elem_size, new_len);
             let rv = &mut *v;
-            let esz = elem_size as usize;
+            let (esz, _) = vec_elem_layout(elem_size);
             let add = (new_len - old_len) as usize;
             if esz == 1 {
                 std::ptr::write_bytes(rv.ptr.add(old_len as usize), *val_ptr, add);
@@ -224,7 +233,7 @@ pub extern "C" fn rt_vec_extend(v: *mut NeoVec, elem_size: u64, src_ptr: *const 
         if src_len == 0 {
             return;
         }
-        let esz = elem_size as usize;
+        let (esz, _) = vec_elem_layout(elem_size);
         let old_len = (*v).len;
         let Some(new_len) = old_len.checked_add(src_len) else {
             eprintln!("neoc runtime abort: Vec length overflow");
@@ -259,10 +268,11 @@ pub extern "C" fn rt_vec_extend(v: *mut NeoVec, elem_size: u64, src_ptr: *const 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_clone_copy(dst: *mut NeoVec, src: *const NeoVec, elem_size: u64) {
     unsafe {
+        let (raw_esz, align) = vec_elem_layout(elem_size);
         let s = &*src;
         let d = &mut *dst;
         if s.len == 0 {
-            d.ptr = DANGLING_VEC_PTR;
+            d.ptr = align as *mut u8;
             d.len = 0;
             d.cap = 0;
             return;
@@ -271,12 +281,12 @@ pub extern "C" fn rt_vec_clone_copy(dst: *mut NeoVec, src: *const NeoVec, elem_s
             eprintln!("neoc runtime abort: Vec capacity overflow");
             std::process::abort();
         };
-        let esz = (elem_size as usize).max(1);
+        let esz = raw_esz.max(1);
         let Some(alloc_bytes) = (cap as usize).checked_mul(esz) else {
             eprintln!("neoc runtime abort: Vec byte-size overflow");
             std::process::abort();
         };
-        let ptr = alloc_checked(alloc_bytes, 16);
+        let ptr = alloc_checked(alloc_bytes, align);
         std::ptr::copy_nonoverlapping(s.ptr, ptr, s.len as usize * esz);
         d.ptr = ptr;
         d.len = s.len;
@@ -294,7 +304,7 @@ pub extern "C" fn rt_vec_append(dst: *mut NeoVec, src: *const NeoVec, elem_size:
         let d_len = (*dst).len;
         rt_vec_reserve(dst, elem_size, d_len + s.len);
         let d = &mut *dst;
-        let esz = elem_size as usize;
+        let (esz, _) = vec_elem_layout(elem_size);
         std::ptr::copy_nonoverlapping(
             s.ptr,
             d.ptr.add(d.len as usize * esz),
@@ -566,13 +576,14 @@ pub extern "C" fn rt_vec_sort_by_key(
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_drop(v: *mut NeoVec, elem_size: u64) {
     unsafe {
+        let (raw_esz, align) = vec_elem_layout(elem_size);
         let rv = &mut *v;
         if rv.cap > 0 && !rv.ptr.is_null() {
-            let esz = (elem_size as usize).max(1);
-            let layout = Layout::from_size_align(rv.cap as usize * esz, 16).unwrap();
+            let esz = raw_esz.max(1);
+            let layout = Layout::from_size_align(rv.cap as usize * esz, align).unwrap();
             dealloc(rv.ptr, layout);
         }
-        rv.ptr = DANGLING_VEC_PTR;
+        rv.ptr = align as *mut u8;
         rv.len = 0;
         rv.cap = 0;
     }
@@ -5052,15 +5063,107 @@ pub struct WorkItem {
 
 unsafe impl Send for WorkItem {}
 
-/// Lightweight multi-core work-stealing thread pool with per-worker deques,
-/// global injection queue, and zero-busy-wait Condvar parking.
+const WORK_RING_CAP: usize = 256;
+const WORK_RING_MASK: usize = WORK_RING_CAP - 1;
+
+struct RingSlot {
+    seq: AtomicUsize,
+    val: std::cell::UnsafeCell<std::mem::MaybeUninit<WorkItem>>,
+}
+
+/// Bounded lock-free MPMC ring buffer (Vyukov sequence-numbered slots).
+struct WorkRing {
+    head: CachePadded<AtomicUsize>,
+    tail: CachePadded<AtomicUsize>,
+    slots: Box<[RingSlot; WORK_RING_CAP]>,
+}
+
+unsafe impl Sync for WorkRing {}
+unsafe impl Send for WorkRing {}
+
+impl WorkRing {
+    fn new() -> Self {
+        let slots: Box<[RingSlot; WORK_RING_CAP]> = Box::new(std::array::from_fn(|i| RingSlot {
+            seq: AtomicUsize::new(i),
+            val: std::cell::UnsafeCell::new(std::mem::MaybeUninit::uninit()),
+        }));
+        Self {
+            head: CachePadded(AtomicUsize::new(0)),
+            tail: CachePadded(AtomicUsize::new(0)),
+            slots,
+        }
+    }
+
+    #[inline]
+    fn try_push(&self, item: WorkItem) -> bool {
+        let mut pos = self.tail.0.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[pos & WORK_RING_MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos) as isize;
+            if diff == 0 {
+                match self.tail.0.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        unsafe {
+                            (*slot.val.get()).write(item);
+                        }
+                        slot.seq.store(pos.wrapping_add(1), Ordering::Release);
+                        return true;
+                    }
+                    Err(actual) => pos = actual,
+                }
+            } else if diff < 0 {
+                return false;
+            } else {
+                pos = self.tail.0.load(Ordering::Relaxed);
+            }
+        }
+    }
+
+    #[inline]
+    fn try_pop(&self) -> Option<WorkItem> {
+        let mut pos = self.head.0.load(Ordering::Relaxed);
+        loop {
+            let slot = &self.slots[pos & WORK_RING_MASK];
+            let seq = slot.seq.load(Ordering::Acquire);
+            let diff = seq.wrapping_sub(pos.wrapping_add(1)) as isize;
+            if diff == 0 {
+                match self.head.0.compare_exchange_weak(
+                    pos,
+                    pos.wrapping_add(1),
+                    Ordering::Relaxed,
+                    Ordering::Relaxed,
+                ) {
+                    Ok(_) => {
+                        let item = unsafe { (*slot.val.get()).assume_init_read() };
+                        slot.seq.store(pos.wrapping_add(WORK_RING_CAP), Ordering::Release);
+                        return Some(item);
+                    }
+                    Err(actual) => pos = actual,
+                }
+            } else if diff < 0 {
+                return None;
+            } else {
+                pos = self.head.0.load(Ordering::Relaxed);
+            }
+        }
+    }
+}
+
+/// Lightweight multi-core work-stealing thread pool with lock-free per-worker rings,
+/// overflow global queue, cache-line padded atomics, and zero-busy-wait Condvar parking.
 pub struct ThreadPool {
     workers: usize,
-    queues: Vec<Mutex<VecDeque<WorkItem>>>,
+    queues: Vec<WorkRing>,
     global: Mutex<VecDeque<WorkItem>>,
-    pending: AtomicUsize,
-    parked: AtomicUsize,
-    help_cursor: AtomicUsize,
+    pending: CachePadded<AtomicUsize>,
+    parked: CachePadded<AtomicUsize>,
+    help_cursor: CachePadded<AtomicUsize>,
     park_lock: Mutex<()>,
     park_cvar: Condvar,
 }
@@ -5105,15 +5208,15 @@ impl ThreadPool {
     pub fn new(workers: usize) -> Arc<Self> {
         let mut queues = Vec::with_capacity(workers);
         for _ in 0..workers {
-            queues.push(Mutex::new(VecDeque::new()));
+            queues.push(WorkRing::new());
         }
         let pool = Arc::new(Self {
             workers,
             queues,
             global: Mutex::new(VecDeque::new()),
-            pending: AtomicUsize::new(0),
-            parked: AtomicUsize::new(0),
-            help_cursor: AtomicUsize::new(0),
+            pending: CachePadded(AtomicUsize::new(0)),
+            parked: CachePadded(AtomicUsize::new(0)),
+            help_cursor: CachePadded(AtomicUsize::new(0)),
             park_lock: Mutex::new(()),
             park_cvar: Condvar::new(),
         });
@@ -5131,10 +5234,12 @@ impl ThreadPool {
     }
 
     pub fn submit(&self, item: WorkItem) {
-        self.pending.fetch_add(1, Ordering::Release);
-        self.global.lock().unwrap().push_back(item);
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.parked.load(Ordering::SeqCst) > 0 {
+        let wid = self.help_cursor.0.fetch_add(1, Ordering::Relaxed) % self.workers;
+        if !self.queues[wid].try_push(item) {
+            self.global.lock().unwrap().push_back(item);
+        }
+        self.pending.0.fetch_add(1, Ordering::SeqCst);
+        if self.parked.0.load(Ordering::SeqCst) > 0 {
             let _g = self.park_lock.lock().unwrap();
             self.park_cvar.notify_one();
         }
@@ -5145,19 +5250,15 @@ impl ThreadPool {
             return;
         }
         let count = items.len();
-        self.pending.fetch_add(count, Ordering::Release);
-        let start = self.help_cursor.fetch_add(1, Ordering::Relaxed);
+        let start = self.help_cursor.0.fetch_add(1, Ordering::Relaxed);
+        let mut spill_start = usize::MAX;
+        let mut spill_mask: u64 = 0;
         if count <= 64 {
-            let mut spill_mask: u64 = 0;
             for (i, &item) in items.iter().enumerate() {
-                if i < self.workers {
-                    let wid = (start + i) % self.workers;
-                    if let Ok(mut lq) = self.queues[wid].try_lock() {
-                        lq.push_back(item);
-                        continue;
-                    }
+                let wid = (start + i) % self.workers;
+                if !self.queues[wid].try_push(item) {
+                    spill_mask |= 1u64 << i;
                 }
-                spill_mask |= 1u64 << i;
             }
             if spill_mask != 0 {
                 let mut g = self.global.lock().unwrap();
@@ -5168,13 +5269,22 @@ impl ThreadPool {
                 }
             }
         } else {
-            let mut g = self.global.lock().unwrap();
-            for &item in items {
-                g.push_back(item);
+            for (i, &item) in items.iter().enumerate() {
+                let wid = (start + i) % self.workers;
+                if !self.queues[wid].try_push(item) {
+                    spill_start = i;
+                    break;
+                }
+            }
+            if spill_start != usize::MAX {
+                let mut g = self.global.lock().unwrap();
+                for &item in &items[spill_start..] {
+                    g.push_back(item);
+                }
             }
         }
-        std::sync::atomic::fence(Ordering::SeqCst);
-        if self.parked.load(Ordering::SeqCst) > 0 {
+        self.pending.0.fetch_add(count, Ordering::SeqCst);
+        if self.parked.0.load(Ordering::SeqCst) > 0 {
             let _g = self.park_lock.lock().unwrap();
             if count == 1 {
                 self.park_cvar.notify_one();
@@ -5185,28 +5295,24 @@ impl ThreadPool {
     }
 
     fn try_pop_for(&self, wid: usize) -> Option<WorkItem> {
-        // 1. Try own local deque (LIFO for cache locality).
-        if let Ok(mut q) = self.queues[wid].try_lock() {
-            if let Some(job) = q.pop_back() {
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-                return Some(job);
-            }
+        // 1. Try own lock-free ring first.
+        if let Some(job) = self.queues[wid].try_pop() {
+            self.pending.0.fetch_sub(1, Ordering::AcqRel);
+            return Some(job);
         }
-        // 2. Try global injection queue (FIFO).
-        if let Ok(mut g) = self.global.try_lock() {
-            if let Some(job) = g.pop_front() {
-                self.pending.fetch_sub(1, Ordering::AcqRel);
-                return Some(job);
-            }
-        }
-        // 3. Steal from peer worker deques (FIFO from front).
+        // 2. Steal from peer lock-free rings.
         for step in 1..self.workers {
             let victim = (wid + step) % self.workers;
-            if let Ok(mut vq) = self.queues[victim].try_lock() {
-                if let Some(job) = vq.pop_front() {
-                    self.pending.fetch_sub(1, Ordering::AcqRel);
-                    return Some(job);
-                }
+            if let Some(job) = self.queues[victim].try_pop() {
+                self.pending.0.fetch_sub(1, Ordering::AcqRel);
+                return Some(job);
+            }
+        }
+        // 3. Fallback: overflow global queue.
+        if let Ok(mut g) = self.global.try_lock() {
+            if let Some(job) = g.pop_front() {
+                self.pending.0.fetch_sub(1, Ordering::AcqRel);
+                return Some(job);
             }
         }
         None
@@ -5215,10 +5321,10 @@ impl ThreadPool {
     /// Attempts to steal and run one available job on the calling thread
     /// (prevents deadlock when fork-join constructs are nested).
     pub fn help_one(&self) -> bool {
-        if self.pending.load(Ordering::Acquire) == 0 {
+        if self.pending.0.load(Ordering::Acquire) == 0 {
             return false;
         }
-        let start = self.help_cursor.fetch_add(1, Ordering::Relaxed) % self.workers;
+        let start = self.help_cursor.0.fetch_add(1, Ordering::Relaxed) % self.workers;
         if let Some(job) = self.try_pop_for(start) {
             (job.func)(job.ctx, job.arg);
             true
@@ -5239,7 +5345,7 @@ impl ThreadPool {
             let mut found = None;
             for _ in 0..256 {
                 std::hint::spin_loop();
-                if self.pending.load(Ordering::Acquire) > 0 {
+                if self.pending.0.load(Ordering::Acquire) > 0 {
                     if let Some(job) = self.try_pop_for(wid) {
                         found = Some(job);
                         break;
@@ -5251,12 +5357,11 @@ impl ThreadPool {
                 continue;
             }
             let guard = self.park_lock.lock().unwrap();
-            self.parked.fetch_add(1, Ordering::SeqCst);
-            std::sync::atomic::fence(Ordering::SeqCst);
-            if self.pending.load(Ordering::Acquire) == 0 {
+            self.parked.0.fetch_add(1, Ordering::SeqCst);
+            if self.pending.0.load(Ordering::SeqCst) == 0 {
                 let _g = self.park_cvar.wait(guard).unwrap();
             }
-            self.parked.fetch_sub(1, Ordering::Relaxed);
+            self.parked.0.fetch_sub(1, Ordering::Relaxed);
         }
     }
 }

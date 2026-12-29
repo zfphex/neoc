@@ -126,6 +126,9 @@ AttrArg :
     and C-ABI-compatible parameter/return validation without requiring `@extern`), used for
     freestanding and UEFI targets (`fn efi_main(image: Ptr[void], st: Ptr[EfiSystemTable]) -> u64`).
     Cannot be combined with `fn main` or another `@entry` function.
+  - `@arch(x64)` / `@arch(arm64)` — scopes a `fn` to a specific CPU architecture (`ffi.arch`),
+    permitting disjoint architecture-specific overloads sharing a name and enabling direct
+    calls to hardware/privileged intrinsics (`x64.*`, `arm64.*`) inside `unsafe:` blocks.
   - `@interrupt` / `@interrupt(error_code)` — marks a `void`-returning top-level function
     as a hardware interrupt or exception handler (`CallConv::Interrupt`). Saves and restores
     all general-purpose registers, avoids floating-point/SIMD codegen, synthesizes

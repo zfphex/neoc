@@ -406,6 +406,19 @@ pub fn allocate_regs_with_loops(
     let nvals = func.value_types.len();
     out.locs.resize(nvals, Loc::None);
 
+    let mut fp_target_storage = None;
+    let target = if target.arch == TargetArch::X86_64
+        && !target.frame_pointers
+        && func.slots.iter().any(|s| s.align > 16)
+    {
+        let mut t = TargetDesc::for_arch_os_fp(target.arch, target.target_os, true);
+        t.freestanding = target.freestanding;
+        t.no_simd = target.no_simd;
+        fp_target_storage.insert(t)
+    } else {
+        target
+    };
+
     compute_liveness(func, target, cfg, precomputed_loops, acyclic_rpo, scratch, out);
 
     #[cfg(any(debug_assertions, test))]
@@ -538,6 +551,7 @@ fn compute_liveness(
     let block_depth = &lf.block_depth;
     let loops = &lf.loops;
 
+    let mut has_ctx_switch = false;
     for li in 0..layout.len() {
         let bi = layout[li] as usize;
         let b = &func.blocks[bi];
@@ -614,9 +628,9 @@ fn compute_liveness(
                     }
                 }
             });
-            if let Op::Call { args, .. }
-            | Op::CallIndirect { args, .. }
-            | Op::CallRuntime { args, .. } = inst.op
+            if let Op::Call { .. }
+            | Op::CallIndirect { .. }
+            | Op::CallRuntime { .. } = inst.op
             {
                 out.has_calls = true;
                 let is_noreturn_trap = matches!(
@@ -633,6 +647,22 @@ fn compute_liveness(
                 if !is_noreturn_trap {
                     scratch.call_positions.push(cur_pos);
                 }
+            } else if matches!(
+                inst.op,
+                Op::AsmOp {
+                    op: crate::asm_verify::AsmIntrinsic::X86ContextSwitch
+                        | crate::asm_verify::AsmIntrinsic::Arm64ContextSwitch,
+                    ..
+                }
+            ) {
+                out.has_calls = true;
+                has_ctx_switch = true;
+                scratch.call_positions.push(cur_pos);
+            }
+            if let Op::Call { args, .. }
+            | Op::CallIndirect { args, .. }
+            | Op::CallRuntime { args, .. } = inst.op
+            {
                 let mut gp_i = 0usize;
                 let mut fp_i = 0usize;
                 let mut stack_bytes = 0u32;
@@ -898,8 +928,9 @@ fn compute_liveness(
             call_hint < ncalls && scratch.call_positions[call_hint] < end
         };
         let is_v256 = matches!(ty, IrType::V256(_));
-        let no_callee_save =
-            is_v256 || (target.arch == TargetArch::AArch64 && matches!(ty, IrType::V128(_)));
+        let no_callee_save = is_v256
+            || (target.arch == TargetArch::AArch64 && matches!(ty, IrType::V128(_)))
+            || (has_ctx_switch && cls == RegClass::Fp);
         out.intervals.push(LiveInterval {
             val: ValueId(vi_u32),
             cls,
@@ -2087,6 +2118,8 @@ pub struct FramePlan {
     /// Total 16-byte-aligned stack frame size in bytes (excluding saved FP/LR pair on ARM64
     /// or return address on x86-64).
     pub stack_size: u32,
+    /// Required runtime stack alignment in bytes (normally 16; > 16 when any live slot has `@align(N > 16)`).
+    pub stack_align: u32,
     /// Byte offset from SP where spill slot `i` lives (`spill_base + i * spill_stride`).
     pub spill_base: u32,
     pub spill_stride: u32,
@@ -2188,11 +2221,12 @@ pub fn plan_frame_into(
     let mut fp_save_base = 0u32;
     match target.arch {
         TargetArch::AArch64 => {
-            if !out.saved_gp.is_empty() || !out.saved_fp.is_empty() {
+            if !out.saved_gp.is_empty() || !out.saved_fp.is_empty() || is_interrupt {
                 off = (off + 15) & !15;
                 let gp_pairs = (out.saved_gp.len() + 1) / 2;
                 let fp_pairs = (out.saved_fp.len() + 1) / 2;
-                off += ((gp_pairs + fp_pairs) * 16) as u32;
+                let isr_elr_bytes = if is_interrupt { 16 } else { 0 };
+                off += ((gp_pairs + fp_pairs) * 16 + isr_elr_bytes) as u32;
             }
         }
         TargetArch::X86_64 => {
@@ -2208,7 +2242,7 @@ pub fn plan_frame_into(
     // Use lifetime-based interval coloring when enabled (`cfg.sroa`) and the function
     // has blocks so non-overlapping temporaries (e.g. per-callsite `set` props / sret)
     // share stack space and dead SROA'd slots consume 0 bytes.
-    off = layout_stack_slots(
+    let (off, max_slot_align) = layout_stack_slots(
         func,
         off,
         cfg.sroa,
@@ -2217,9 +2251,10 @@ pub fn plan_frame_into(
         &mut out.slot_offsets,
     );
 
+    let stack_align = max_slot_align.max(16);
     let stack_size = (off + 15) & !15;
 
-    let force_fp = target.frame_pointers;
+    let force_fp = target.frame_pointers || stack_align > 16;
     let is_pure_leaf = !is_interrupt
         && !alloc.has_calls
         && out.saved_gp.is_empty()
@@ -2237,6 +2272,7 @@ pub fn plan_frame_into(
     out.omit_frame = omit_frame;
     out.shrink_wrap = shrink_wrap;
     out.stack_size = stack_size;
+    out.stack_align = stack_align;
     out.spill_base = spill_base;
     out.spill_stride = spill_stride;
     out.fp_save_base = fp_save_base;
@@ -2253,21 +2289,23 @@ fn layout_stack_slots(
     precomputed_loops: Option<&LoopForest>,
     scratch: &mut RegAllocScratch,
     slot_offsets: &mut Vec<u32>,
-) -> u32 {
+) -> (u32, u32) {
     let nslots = func.slots.len();
     slot_offsets.clear();
     if nslots == 0 {
-        return base_off;
+        return (base_off, 16);
     }
     if !enable_coloring || func.blocks.is_empty() {
         let mut off = base_off;
+        let mut max_al = 16u32;
         for s in &func.slots {
             let a = s.align.max(1);
+            max_al = max_al.max(a);
             off = (off + a - 1) & !(a - 1);
             slot_offsets.push(off);
             off += s.size;
         }
-        return off;
+        return (off, max_al);
     }
     // O(1) fast path using `slot_used_mask` from `compute_liveness`:
     // dead slots get 0 bytes; if <= 1 live slot or total live bytes <= 128, skip coloring IR scan!
@@ -2283,17 +2321,19 @@ fn layout_stack_slots(
         }
         if live_count <= 1 || total_live_bytes <= 128 {
             let mut off = base_off;
+            let mut max_al = 16u32;
             for (si, s) in func.slots.iter().enumerate() {
                 if (mask & (1u64 << si)) == 0 {
                     slot_offsets.push(0);
                 } else {
                     let a = s.align.max(1);
+                    max_al = max_al.max(a);
                     off = (off + a - 1) & !(a - 1);
                     slot_offsets.push(off);
                     off += s.size;
                 }
             }
-            return off;
+            return (off, max_al);
         }
     } else if nslots == 1 {
         let live = func.blocks.iter().any(|b| {
@@ -2303,13 +2343,13 @@ fn layout_stack_slots(
         });
         if !live {
             slot_offsets.push(0);
-            return base_off;
+            return (base_off, 16);
         }
         let s = func.slots[0];
         let a = s.align.max(1);
         let off = (base_off + a - 1) & !(a - 1);
         slot_offsets.push(off);
-        return off + s.size;
+        return (off + s.size, a.max(16));
     }
 
     let nvals = func.value_types.len();
@@ -2507,7 +2547,7 @@ fn layout_stack_slots(
         }
     }
     if scratch.slot_live.is_empty() {
-        return base_off;
+        return (base_off, 16);
     }
 
     // Active-list interval coloring sorted by start asc, size desc, align desc:
@@ -2522,11 +2562,13 @@ fn layout_stack_slots(
 
     scratch.slot_active.clear();
     let mut max_off = base_off;
+    let mut max_al = 16u32;
 
     for i in 0..scratch.slot_live.len() {
         let s = scratch.slot_live[i];
         let sz = func.slots[s].size;
         let al = func.slots[s].align.max(1);
+        max_al = max_al.max(al);
         let s_lo = slot_start[s];
         let s_hi = slot_end[s];
 
@@ -2552,7 +2594,7 @@ fn layout_stack_slots(
         scratch.slot_active.insert(ins, (s_hi, cand, end));
     }
 
-    max_off
+    (max_off, max_al)
 }
 
 fn detect_shrink_wrap(

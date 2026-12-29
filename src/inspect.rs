@@ -1334,6 +1334,7 @@ pub fn check_typed_fn_contracts<I: SymInterner>(
         code_bytes,
         diags,
     );
+    check_kernel_ir_contracts(sig, index.interner.resolve(sig.name), &sc.ir, diags);
 }
 
 pub(crate) fn profile_label(opts: CompileOptions) -> &'static str {
@@ -2028,7 +2029,15 @@ pub fn check_kernel_ir_contracts(
                             | Op::IntToFloat { .. }
                             | Op::FloatToInt { .. }
                             | Op::FloatCast(_)
-                    );
+                    )
+                    || matches!(inst.op, Op::AsmOp { op, .. } if {
+                        use crate::asm_verify::AsmTy as AT;
+                        let m = op.meta();
+                        matches!(m.ret, AT::F32 | AT::F64 | AT::F32x4 | AT::F64x2 | AT::F32x8 | AT::F64x4)
+                            || m.params.iter().any(|&(_, pt)| {
+                                matches!(pt, AT::F32 | AT::F64 | AT::F32x4 | AT::F64x2 | AT::F32x8 | AT::F64x4)
+                            })
+                    });
                 if is_float {
                     float_count += 1;
                 }
@@ -2053,6 +2062,10 @@ pub fn check_kernel_ir_contracts(
                             | Op::VCmp(..)
                             | Op::VFma(..)
                             | Op::VReduce { .. }
+                    )
+                    || matches!(
+                        inst.op,
+                        Op::AsmOp { op, .. } if matches!(op.meta().ns, "sse" | "avx2" | "neon")
                     );
                 if is_simd {
                     simd_count += 1;

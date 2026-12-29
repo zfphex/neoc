@@ -553,6 +553,21 @@ objc DawnClipView : NSView:
     and grants `interrupts_disabled` inside its body.
 ]
 
+=== Architecture Targeting (`@arch`) #status("v2")
+
+#rule("ffi.arch")[
+  `@arch(target)` (`x64`, `arm64`, or `@arch(x64, arm64)`) scopes a top-level `fn` to the
+  listed CPU architecture(s), following the same disjoint-overload model as `@os(...)`:
+  - All `@arch(...)` bodies are parsed and type-checked on every host platform, while
+    inactive-architecture functions are skipped during code generation.
+  - Multiple functions with disjoint `@arch(...)` masks (e.g., `@arch(x64) fn arch_halt()`
+    and `@arch(arm64) fn arch_halt()`) MAY share the same name; calls from portable code
+    dispatch to the active target's implementation.
+  - Calling an `@arch(...)`-restricted function without a covering disjoint overload, or
+    calling `x64.*` / `arm64.*` hardware intrinsics outside a matching `@arch(...)` scope,
+    is a compile-time error.
+]
+
 === Freestanding and UEFI Compilation (`--os=uefi`, `--freestanding`, `--no-simd`) #status("v2")
 
 #rule("ffi.freestanding")[
@@ -562,7 +577,7 @@ objc DawnClipView : NSView:
   - Bounds traps (`Op::TrapBounds`) lower directly to hardware traps (`ud2` / `brk #0xFFF0`)
     and Windows 4 KB stack probes are omitted.
   - `Atomic[T].compare_exchange` with constant orderings lowers inline (`lock cmpxchg` on
-    x86-64; ARMv8.0-compatible `ldaxr`/`stlxr` loop on AArch64).
+    x86-64; ARMv8.1 LSE `cas`/`casal` on AArch64).
   - `--format=uefi` emits a self-contained PE32+ image (`Subsystem = 10`,
     `IMAGE_SUBSYSTEM_EFI_APPLICATION`) for x86-64 (`0x8664`, Win64 ABI) or AArch64
     (`0xAA64`, AAPCS64) with zero imports, direct `AddressOfEntryPoint` to `@entry`, and

@@ -497,6 +497,8 @@ pub struct FnSig {
     pub allow_unused: bool,
     pub os_mask: u8,
     pub os_call_mask: u8,
+    pub arch_mask: u8,
+    pub arch_call_mask: u8,
     pub forbids: u64,
     pub needs: u64,
     pub grants: u64,
@@ -547,6 +549,8 @@ impl FnSig {
             allow_unused: false,
             os_mask: crate::config::OS_ALL,
             os_call_mask: crate::config::OS_ALL,
+            arch_mask: crate::config::ARCH_ALL,
+            arch_call_mask: crate::config::ARCH_ALL,
             forbids: 0,
             needs: 0,
             grants: 0,
@@ -627,6 +631,7 @@ pub struct ProgramIndex {
     pub gpu_shaders: Vec<(FnId, CompiledShader)>,
     pub profile: CompileProfile,
     pub target_os: crate::config::TargetOs,
+    pub target_arch: crate::config::TargetArch,
     /// Target hardware SIMD vector width in bytes (`16`, `32`, or `64`).
     pub target_simd_bytes: u32,
     /// Registered `@com_fn(Struct.field, Vtable.slot)` bindings.
@@ -638,8 +643,9 @@ pub struct ProgramIndex {
     pub type_os_masks: Vec<u8>,
     /// Disjoint-OS type variants `(os_mask, TypeId)` when multiple `@os(...)` types share a name.
     pub os_type_variants: FxHashMap<(PackageId, SymId), Vec<(u8, TypeId)>>,
-    /// Disjoint-OS function variants `(os_mask, FnId)` when multiple `@os(...)` fns share a name.
-    pub os_fn_variants: FxHashMap<(PackageId, SymId), Vec<(u8, FnId)>>,
+    /// Disjoint-OS / disjoint-arch function variants `(os_mask, arch_mask, FnId)` when multiple
+    /// `@os(...)` or `@arch(...)` fns share a name.
+    pub os_fn_variants: FxHashMap<(PackageId, SymId), Vec<(u8, u8, FnId)>>,
     /// Active `@os(...)` mask during Pass 1 type-ref resolution (`OS_ALL` outside `@os` items).
     cur_resolve_os_mask: u8,
     /// Per-const `@os(...)` bitmask for disjoint-OS const overloads.
@@ -1186,6 +1192,7 @@ impl ProgramIndex {
         }
 
         let target_os = crate::config::TargetOs::host();
+        let target_arch = crate::config::TargetArch::host();
         let mut consts = FxHashMap::default();
         let sym_simd_bytes = interner.intern("TARGET_SIMD_BYTES");
         consts.insert(sym_simd_bytes, (TypeId::U32, ConstVal::Int(target_simd_bytes as i64)));
@@ -1240,6 +1247,7 @@ impl ProgramIndex {
             gpu_shaders: Vec::new(),
             profile,
             target_os,
+            target_arch,
             target_simd_bytes,
             com_fn_bindings: Vec::new(),
             extern_statics: Vec::new(),
@@ -1258,6 +1266,10 @@ impl ProgramIndex {
         self.target_os = os;
         let sym = self.interner.intern("TARGET_OS");
         self.consts.insert(sym, (TypeId::U8, ConstVal::Int(os.mask() as i64)));
+    }
+
+    pub fn set_target_arch(&mut self, arch: crate::config::TargetArch) {
+        self.target_arch = arch;
     }
 
     pub fn resolve_extern_static_in_file(&self, f: FileId, sym: SymId) -> Option<u32> {
@@ -1460,17 +1472,34 @@ impl ProgramIndex {
     }
 
     pub fn resolve_fn_in_file_for_os(&self, f: FileId, sym: SymId, os_mask: u8) -> Option<FnId> {
-        if os_mask != crate::config::OS_ALL && !self.os_fn_variants.is_empty() {
+        self.resolve_fn_in_file_for_target(f, sym, os_mask, crate::config::ARCH_ALL)
+    }
+
+    pub fn resolve_fn_in_file_for_target(
+        &self,
+        f: FileId,
+        sym: SymId,
+        os_mask: u8,
+        arch_mask: u8,
+    ) -> Option<FnId> {
+        if (os_mask != crate::config::OS_ALL || arch_mask != crate::config::ARCH_ALL)
+            && !self.os_fn_variants.is_empty()
+        {
             let key_pkg = if self.multi_package {
                 self.file_pkg(f)
             } else {
                 PackageId::GLOBAL
             };
             if let Some(vars) = self.os_fn_variants.get(&(key_pkg, sym)) {
-                if let Some(&(_, fid)) = vars.iter().find(|&&(m, _)| m == os_mask) {
+                if let Some(&(_, _, fid)) = vars
+                    .iter()
+                    .find(|&&(mo, ma, _)| mo == os_mask && ma == arch_mask)
+                {
                     return Some(fid);
                 }
-                if let Some(&(_, fid)) = vars.iter().find(|&&(m, _)| (os_mask & m) == os_mask) {
+                if let Some(&(_, _, fid)) = vars.iter().find(|&&(mo, ma, _)| {
+                    (os_mask & mo) == os_mask && (arch_mask & ma) == arch_mask
+                }) {
                     return Some(fid);
                 }
             }
@@ -2187,6 +2216,7 @@ impl ProgramIndex {
 
         // Sub-pass 1a: Register named type shells (forward references per `intro.compile.forward-ref`).
         let host_os = self.target_os.mask();
+        let host_arch = self.target_arch.mask();
         let mut vtable_tids: Vec<(usize, TypeId)> = Vec::new();
         let mut objc_tids: Vec<(usize, TypeId)> = Vec::new();
         for (item_idx, item) in items.iter().enumerate() {
@@ -2868,6 +2898,7 @@ impl ProgramIndex {
                         || is_interrupt
                         || has_attr_arg(&hdr.attrs, &self.interner, "extern", None);
                     let os_mask = parse_os_mask(&hdr.attrs, &self.interner, diags);
+                    let arch_mask = parse_arch_mask(&hdr.attrs, &self.interner, diags);
                     let (mut forbids, needs, mut grants) = parse_cap_masks(&hdr.attrs, &self.interner, diags);
                     if is_interrupt {
                         forbids |= crate::config::CAP_NO_ALLOC
@@ -2898,8 +2929,8 @@ impl ProgramIndex {
                         match aname {
                             "inline" | "cold" | "requires" | "ensures" | "profile" | "test"
                             | "bench" | "gpu" | "allow" | "offthread" | "extern" | "entry"
-                            | "interrupt" | "with" | "wrapping" | "os" | "grants" | "com_fn"
-                            | "cname" | "abi_verify" | "sel" | "link" => {}
+                            | "interrupt" | "with" | "wrapping" | "os" | "arch" | "grants"
+                            | "com_fn" | "cname" | "abi_verify" | "sel" | "link" => {}
                             _ => {
                                 diags.error(
                                     attr.span,
@@ -3020,6 +3051,8 @@ impl ProgramIndex {
                     sig.allow_unused = allow_unused;
                     sig.os_mask = os_mask;
                     sig.os_call_mask = os_mask;
+                    sig.arch_mask = arch_mask;
+                    sig.arch_call_mask = arch_mask;
                     sig.forbids = forbids;
                     sig.needs = needs;
                     sig.grants = grants;
@@ -3065,7 +3098,17 @@ impl ProgramIndex {
                         }
                     } else {
                         let pkg = self.file_pkg(hdr.header_span.file);
-                        self.insert_fn_name(pkg, hdr.name, fid, os_mask, host_os, hdr.header_span, diags);
+                        self.insert_fn_name(
+                            pkg,
+                            hdr.name,
+                            fid,
+                            os_mask,
+                            host_os,
+                            arch_mask,
+                            host_arch,
+                            hdr.header_span,
+                            diags,
+                        );
                         let is_main = if self.multi_package {
                             main_sym == Some(hdr.name) && pkg == PackageId(0)
                         } else {
@@ -3138,7 +3181,17 @@ impl ProgramIndex {
                             diags,
                         );
                         let pkg = self.file_pkg(ef.span.file);
-                        self.insert_fn_name(pkg, ef.name, fid, block_os, host_os, ef.span, diags);
+                        self.insert_fn_name(
+                            pkg,
+                            ef.name,
+                            fid,
+                            block_os,
+                            host_os,
+                            crate::config::ARCH_ALL,
+                            host_arch,
+                            ef.span,
+                            diags,
+                        );
                     }
                     for es in &eb.statics {
                         let es_os = {
@@ -4000,6 +4053,7 @@ impl ProgramIndex {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn insert_fn_name(
         &mut self,
         pkg: PackageId,
@@ -4007,6 +4061,8 @@ impl ProgramIndex {
         fid: FnId,
         os_mask: u8,
         host_os: u8,
+        arch_mask: u8,
+        host_arch: u8,
         span: Span,
         diags: &mut DiagBag,
     ) {
@@ -4019,21 +4075,27 @@ impl ProgramIndex {
             None => fid,
             Some(prev_fid) => {
                 let prev_os = self.fns[prev_fid.0 as usize].os_mask;
-                let prev_union = self.fns[prev_fid.0 as usize].os_call_mask;
-                if (prev_union & os_mask) == 0 {
+                let prev_os_union = self.fns[prev_fid.0 as usize].os_call_mask;
+                let prev_arch = self.fns[prev_fid.0 as usize].arch_mask;
+                let prev_arch_union = self.fns[prev_fid.0 as usize].arch_call_mask;
+                let os_disjoint = (prev_os_union & os_mask) == 0;
+                let arch_disjoint = (prev_arch_union & arch_mask) == 0;
+                if os_disjoint || arch_disjoint {
                     let key_pkg = if self.multi_package { pkg } else { PackageId::GLOBAL };
                     let entry = self.os_fn_variants.entry((key_pkg, name)).or_default();
-                    if !entry.iter().any(|&(_, f)| f == prev_fid) {
-                        entry.push((prev_os, prev_fid));
+                    if !entry.iter().any(|&(_, _, f)| f == prev_fid) {
+                        entry.push((prev_os, prev_arch, prev_fid));
                     }
-                    entry.push((os_mask, fid));
-                    let combined = prev_union | os_mask;
-                    let w = if (os_mask & host_os) != 0 || (prev_os & host_os) == 0 {
+                    entry.push((os_mask, arch_mask, fid));
+                    let new_matches = (os_mask & host_os) != 0 && (arch_mask & host_arch) != 0;
+                    let prev_matches = (prev_os & host_os) != 0 && (prev_arch & host_arch) != 0;
+                    let w = if new_matches || !prev_matches {
                         fid
                     } else {
                         prev_fid
                     };
-                    self.fns[w.0 as usize].os_call_mask = combined;
+                    self.fns[w.0 as usize].os_call_mask = prev_os_union | os_mask;
+                    self.fns[w.0 as usize].arch_call_mask = prev_arch_union | arch_mask;
                     w
                 } else {
                     if prev_os != crate::config::OS_ALL && os_mask != crate::config::OS_ALL {
@@ -4042,6 +4104,15 @@ impl ProgramIndex {
                             span,
                             "ffi.os",
                             format!("overlapping `@os(...)` definitions for function `{fname}`"),
+                        );
+                    } else if prev_arch != crate::config::ARCH_ALL
+                        && arch_mask != crate::config::ARCH_ALL
+                    {
+                        let fname = self.interner.resolve(name);
+                        diags.error(
+                            span,
+                            "ffi.arch",
+                            format!("overlapping `@arch(...)` definitions for function `{fname}`"),
                         );
                     }
                     fid
@@ -4916,33 +4987,13 @@ impl ProgramIndex {
                                 let ba = self.types[w[1].ty.0 as usize].align;
                                 ba > aa || (ba == aa && w[1].decl_index < w[0].decl_index)
                             });
-                        if !needs_sort {
-                            let mut offset = 0u32;
-                            let mut max_align = 1u32;
-                            let mut is_copy = self.types[ti].is_copy;
-                            let mut offsets_changed = false;
-                            for f in &sm.fields {
-                                let fm = &self.types[f.ty.0 as usize];
-                                let fa = if repr_packed { 1 } else { fm.align };
-                                max_align = max_align.max(fa);
-                                offset = align_up(offset, fa);
-                                if f.offset != offset {
-                                    offsets_changed = true;
-                                }
-                                offset += fm.size;
-                                is_copy &= fm.is_copy;
-                            }
-                            max_align = max_align.max(explicit_align);
-                            let total_size = align_up(offset, max_align);
-                            if !offsets_changed
-                                && self.types[ti].size == total_size
-                                && self.types[ti].align == max_align
-                                && self.types[ti].is_copy == is_copy
-                            {
-                                continue;
-                            }
-                        }
-                        let mut fields = sm.fields.clone();
+                        let old_size = self.types[ti].size;
+                        let old_align = self.types[ti].align;
+                        let old_copy = self.types[ti].is_copy;
+                        let mut fields = match &mut self.types[ti].kind {
+                            TypeKind::Struct(sm_mut) => std::mem::take(&mut sm_mut.fields),
+                            _ => unreachable!(),
+                        };
                         if needs_sort {
                             fields.sort_by(|a, b| {
                                 let aa = self.types[a.ty.0 as usize].align;
@@ -4950,20 +5001,8 @@ impl ProgramIndex {
                                 ba.cmp(&aa).then(a.decl_index.cmp(&b.decl_index))
                             });
                         }
-                        let mut offset = 0u32;
-                        let mut max_align = 1u32;
-                        let mut is_copy = self.types[ti].is_copy;
-                        for f in &mut fields {
-                            let fm = &self.types[f.ty.0 as usize];
-                            let fa = if repr_packed { 1 } else { fm.align };
-                            max_align = max_align.max(fa);
-                            offset = align_up(offset, fa);
-                            f.offset = offset;
-                            offset += fm.size;
-                            is_copy &= fm.is_copy;
-                        }
-                        max_align = max_align.max(explicit_align);
-                        let total_size = align_up(offset, max_align);
+                        let (total_size, max_align, is_copy, offsets_changed) =
+                            layout_struct_fields(&self.types, &mut fields, repr_packed, explicit_align, old_copy);
                         let meta = &mut self.types[ti];
                         meta.size = total_size;
                         meta.align = max_align;
@@ -4971,7 +5010,14 @@ impl ProgramIndex {
                         if let TypeKind::Struct(sm_mut) = &mut meta.kind {
                             sm_mut.fields = fields;
                         }
-                        changed = true;
+                        if needs_sort
+                            || offsets_changed
+                            || old_size != total_size
+                            || old_align != max_align
+                            || old_copy != is_copy
+                        {
+                            changed = true;
+                        }
                     }
                     _ => {}
                 }
@@ -6082,30 +6128,8 @@ impl ProgramIndex {
             });
         }
 
-        let mut offset = 0u32;
-        let mut max_align = 1u32;
-        let mut is_copy = !already_non_copy;
-        for f in &mut fields {
-            if f.flex_len_field.is_some() {
-                if let TypeKind::Slice { elem, .. } = self.types[f.ty.0 as usize].kind {
-                    let ea = if repr_packed { 1 } else { self.types[elem.0 as usize].align.max(1) };
-                    max_align = max_align.max(ea);
-                    offset = align_up(offset, ea);
-                    f.offset = offset;
-                    is_copy = false;
-                }
-                continue;
-            }
-            let fm = &self.types[f.ty.0 as usize];
-            let fa = if repr_packed { 1 } else { fm.align };
-            max_align = max_align.max(fa);
-            offset = align_up(offset, fa);
-            f.offset = offset;
-            offset += fm.size;
-            is_copy &= fm.is_copy;
-        }
-        max_align = max_align.max(explicit_align);
-        let mut total_size = align_up(offset, max_align);
+        let (mut total_size, mut max_align, is_copy, _) =
+            layout_struct_fields(&self.types, &mut fields, repr_packed, explicit_align, !already_non_copy);
 
         let mut simd_lane = None;
         let mut simd_lanes = 0u8;
@@ -8049,6 +8073,35 @@ fn format_cap_mask(mask: u64) -> String {
         "unknown".to_string()
     } else {
         parts.join(", ")
+    }
+}
+
+fn parse_arch_mask(attrs: &[Attr], interner: &Interner, diags: &mut DiagBag) -> u8 {
+    let mut mask = 0u8;
+    for a in attrs {
+        if interner.resolve(a.name) != "arch" {
+            continue;
+        }
+        for arg in &a.args {
+            if let AttrArg::Ident(sym) = arg {
+                match interner.resolve(*sym) {
+                    "x64" => mask |= crate::config::ARCH_X64,
+                    "arm64" => mask |= crate::config::ARCH_ARM64,
+                    other => {
+                        diags.error(
+                            a.span,
+                            "ffi.arch",
+                            format!("unknown architecture target `{other}` (expected `x64` or `arm64`)"),
+                        );
+                    }
+                }
+            }
+        }
+    }
+    if mask == 0 {
+        crate::config::ARCH_ALL
+    } else {
+        mask
     }
 }
 
@@ -15504,7 +15557,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     tid
                 } else if self.index.resolve_import(cur_file, *sym).is_some() {
                     TypeId::VOID
-                } else if let Some(fid) = self.index.resolve_fn_in_file_for_os(cur_file, *sym, self.scope_os_mask) {
+                } else if let Some(fid) = self.index.resolve_fn_in_file_for_target(cur_file, *sym, self.scope_os_mask, self.sig.arch_mask) {
                     self.out.expr_fn_refs.insert(eid.0, fid);
                     self.out.used_fns.push(fid);
                     self.fn_ptr_type_for_fn(fid, span)
@@ -19252,13 +19305,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 // Fast-path skip all 10 builtin namespace checks for normal user variables/types.
                 if self.index.has_builtin_tag(bsym, TAG_BUILTIN_NS) {
-                    // Structured-asm ISA intrinsics (`arm64.*`, `neon.*`, `x64.*`, `sse.*`, `avx2.*`)
+                    // Structured-asm ISA intrinsics (`arm64.*`, `neon.*`, `x64.*`, `sse.*`, `avx2.*`),
+                    // hardware/privileged intrinsics inside `@arch(x64|arm64)` `fn` bodies,
                     // and direct target-namespaced calls (`arm64.foo(...)`, `x64.foo(...)`, `avx2.foo(...)`).
                     if matches!(bname, "arm64" | "neon" | "x64" | "sse" | "avx2") {
                         if let crate::ast::FnKind::Asm(target) = self.sig.kind {
                             if let Some(op) =
                                 crate::asm_verify::AsmIntrinsic::from_ns_name(bname, mname)
                             {
+                                if op.meta().privileged {
+                                    self.diags.error(
+                                        span,
+                                        "asm.privileged",
+                                        format!(
+                                            "privileged intrinsic `{bname}.{mname}` is not allowed inside safe `asm` kernels; call it inside an `@arch({bname})` `fn` with `unsafe:`"
+                                        ),
+                                    );
+                                    return TypeId::ERROR;
+                                }
                                 return self.check_asm_intrinsic(eid, op, target, None, arg_list, span);
                             }
                             if matches!(bname, "neon" | "sse") {
@@ -19268,6 +19332,34 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     format!("unknown asm intrinsic `{bname}.{mname}`"),
                                 );
                                 return TypeId::ERROR;
+                            }
+                        } else if matches!(bname, "x64" | "arm64") {
+                            if let Some(op) =
+                                crate::asm_verify::AsmIntrinsic::from_ns_name(bname, mname)
+                                && (op.meta().privileged
+                                    || matches!(
+                                        op,
+                                        crate::asm_verify::AsmIntrinsic::X86Rdtsc
+                                            | crate::asm_verify::AsmIntrinsic::Arm64ReadCntpct
+                                            | crate::asm_verify::AsmIntrinsic::Arm64Wfe
+                                            | crate::asm_verify::AsmIntrinsic::Arm64Sev
+                                    ))
+                            {
+                                let (req_mask, target) = if bname == "x64" {
+                                    (crate::config::ARCH_X64, crate::ast::AsmTarget::X64)
+                                } else {
+                                    (crate::config::ARCH_ARM64, crate::ast::AsmTarget::Arm64)
+                                };
+                                if (self.sig.arch_mask & !req_mask) != 0 {
+                                    self.diags.error(
+                                        span,
+                                        "ffi.arch",
+                                        format!(
+                                            "hardware intrinsic `{bname}.{mname}` requires `@arch({bname})` on the enclosing function"
+                                        ),
+                                    );
+                                }
+                                return self.check_asm_intrinsic(eid, op, target, None, arg_list, span);
                             }
                         }
                         if let Some(target) = crate::ast::AsmTarget::from_str(bname) {
@@ -19358,6 +19450,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 return TypeId::ERROR;
                             };
                             self.consume_expr(arg_list[0].expr);
+                            if (self.scope_forbids & crate::config::CAP_NO_BLOCKING) != 0 {
+                                self.diags.error(
+                                    span,
+                                    "ffi.cap.mask",
+                                    "`Task.join_all` is forbidden inside a `@requires(no_blocking)` scope",
+                                );
+                            }
                             self.out.call_targets[eid.0 as usize] =
                                 ResolvedCall::TaskJoinAll { elem_ty };
                             return if elem_ty == TypeId::VOID {
@@ -19698,7 +19797,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if mname == "shader" && arg_list.len() == 1 {
                 let cur_file = self.sig.header_span.file;
                 let shader_fid = match self.ast.expr(arg_list[0].expr).kind {
-                    ExprKind::Ident(fn_sym) => self.index.resolve_fn_in_file_for_os(cur_file, fn_sym, self.scope_os_mask),
+                    ExprKind::Ident(fn_sym) => self.index.resolve_fn_in_file_for_target(cur_file, fn_sym, self.scope_os_mask, self.sig.arch_mask),
                     ExprKind::Field(pkg_e, fn_sym) => {
                         if let ExprKind::Ident(pkg_sym) = self.ast.expr(pkg_e).kind {
                             self.index.resolve_qualified_fn(cur_file, pkg_sym, fn_sym)
@@ -20649,10 +20748,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return self.intern_local_ptr(TypeId::U8);
                         }
                     } else {
-                        let is_mut_op = matches!(
-                            mname,
-                            "push_str" | "push" | "pop" | "truncate" | "push_fmt" | "reserve" | "clear"
-                        );
+                        const STR_METHODS: &[(&str, StringOp, Option<TypeId>, TypeId, bool)] = &[
+                            ("len", StringOp::Len, None, TypeId::U64, false),
+                            ("cap", StringOp::Cap, None, TypeId::U64, false),
+                            ("is_empty", StringOp::IsEmpty, None, TypeId::BOOL, false),
+                            ("push_str", StringOp::PushStr, Some(TypeId::STR), TypeId::VOID, true),
+                            ("push", StringOp::Push, Some(TypeId::U8), TypeId::VOID, true),
+                            ("truncate", StringOp::Truncate, Some(TypeId::U64), TypeId::VOID, true),
+                            ("reserve", StringOp::Reserve, Some(TypeId::U64), TypeId::VOID, true),
+                            ("clear", StringOp::Clear, None, TypeId::VOID, true),
+                        ];
+                        let table_hit = STR_METHODS.iter().find(|&&(n, ..)| n == mname).copied();
+                        let is_mut_op = table_hit.is_some_and(|x| x.4)
+                            || matches!(mname, "pop" | "push_fmt");
                         let bmark = self.borrows.len();
                         if is_mut_op {
                             if let Some((lid, field)) = self.resolve_place(base) {
@@ -20667,77 +20775,41 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 self.push_borrow(lid, field, true, span);
                             }
                         }
-                        let mut_ret = match mname {
-                            "len" => {
-                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Len };
-                                self.out.call_targets[eid.0 as usize] = call;
-                                self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
-                                Some(TypeId::U64)
-                            }
-                            "cap" => {
-                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Cap };
-                                self.out.call_targets[eid.0 as usize] = call;
-                                self.check_builtin_arity(span, recv_ty, "cap", 0, arg_list.len(), call);
-                                Some(TypeId::U64)
-                            }
-                            "is_empty" => {
-                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::IsEmpty };
-                                self.out.call_targets[eid.0 as usize] = call;
-                                self.check_builtin_arity(span, recv_ty, "is_empty", 0, arg_list.len(), call);
-                                Some(TypeId::BOOL)
-                            }
-                            "push_str" | "push" | "truncate" => {
-                                let (op, want_ty, want_name) = match mname {
-                                    "push_str" => (StringOp::PushStr, TypeId::STR, "str"),
-                                    "push" => (StringOp::Push, TypeId::U8, "u8"),
-                                    _ => (StringOp::Truncate, TypeId::U64, "u64"),
-                                };
-                                let call = ResolvedCall::StringMethod { recv: base, op };
-                                self.out.call_targets[eid.0 as usize] = call;
-                                if self.check_builtin_arity(span, recv_ty, mname, 1, arg_list.len(), call) {
-                                    let at = self.check_expr(arg_list[0].expr, Some(want_ty));
-                                    if !self.types_compatible(at, want_ty) {
-                                        let got_s = self.fmt_ty(at);
-                                        self.diags.error(
-                                            arg_list[0].span,
-                                            "types.string",
-                                            format!("`String.{mname}` expects `{want_name}`, found `{got_s}`"),
-                                        );
-                                    }
+                        let mut_ret = if let Some((_, op, arg_ty, ret_ty, _)) = table_hit {
+                            let call = ResolvedCall::StringMethod { recv: base, op };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            let arity = usize::from(arg_ty.is_some());
+                            if self.check_builtin_arity(span, recv_ty, mname, arity, arg_list.len(), call)
+                                && let Some(want_ty) = arg_ty
+                            {
+                                let at = self.check_expr(arg_list[0].expr, Some(want_ty));
+                                if mname != "reserve" && !self.types_compatible(at, want_ty) {
+                                    let want_s = self.fmt_ty(want_ty);
+                                    let got_s = self.fmt_ty(at);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.string",
+                                        format!("`String.{mname}` expects `{want_s}`, found `{got_s}`"),
+                                    );
                                 }
-                                Some(TypeId::VOID)
                             }
-                            "pop" => {
-                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Pop };
-                                self.out.call_targets[eid.0 as usize] = call;
-                                self.check_builtin_arity(span, recv_ty, "pop", 0, arg_list.len(), call);
-                                Some(self.intern_local_option(TypeId::U8))
-                            }
-                            "push_fmt" => {
-                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::PushFmt };
-                                self.out.call_targets[eid.0 as usize] = call;
-                                if self.check_builtin_min_arity(span, recv_ty, "push_fmt", 1, arg_list.len(), call) {
-                                    for a in arg_list {
-                                        self.check_expr(a.expr, None);
-                                    }
+                            Some(ret_ty)
+                        } else if mname == "pop" {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Pop };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "pop", 0, arg_list.len(), call);
+                            Some(self.intern_local_option(TypeId::U8))
+                        } else if mname == "push_fmt" {
+                            let call = ResolvedCall::StringMethod { recv: base, op: StringOp::PushFmt };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_min_arity(span, recv_ty, "push_fmt", 1, arg_list.len(), call) {
+                                for a in arg_list {
+                                    self.check_expr(a.expr, None);
                                 }
-                                Some(TypeId::VOID)
                             }
-                            "reserve" => {
-                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Reserve };
-                                self.out.call_targets[eid.0 as usize] = call;
-                                if self.check_builtin_arity(span, recv_ty, "reserve", 1, arg_list.len(), call) {
-                                    self.check_expr(arg_list[0].expr, Some(TypeId::U64));
-                                }
-                                Some(TypeId::VOID)
-                            }
-                            "clear" => {
-                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Clear };
-                                self.out.call_targets[eid.0 as usize] = call;
-                                self.check_builtin_arity(span, recv_ty, "clear", 0, arg_list.len(), call);
-                                Some(TypeId::VOID)
-                            }
-                            _ => None,
+                            Some(TypeId::VOID)
+                        } else {
+                            None
                         };
                         if is_mut_op {
                             self.borrows.truncate(bmark);
@@ -21788,6 +21860,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return TypeId::BOOL;
                     }
                     "wait" => {
+                        if (self.scope_forbids & crate::config::CAP_NO_BLOCKING) != 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.cap.mask",
+                                "`Atomic.wait` is forbidden inside a `@requires(no_blocking)` scope",
+                            );
+                        }
                         if elem_ty != TypeId::U32 && elem_ty != TypeId::ERROR {
                             let es = self.fmt_ty(elem_ty);
                             self.diags.error(
@@ -21808,6 +21887,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         return TypeId::VOID;
                     }
                     "wait_timeout" => {
+                        if (self.scope_forbids & crate::config::CAP_NO_BLOCKING) != 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.cap.mask",
+                                "`Atomic.wait_timeout` is forbidden inside a `@requires(no_blocking)` scope",
+                            );
+                        }
                         if elem_ty != TypeId::U32 && elem_ty != TypeId::ERROR {
                             let es = self.fmt_ty(elem_ty);
                             self.diags.error(
@@ -21944,6 +22030,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 RecvKind::Task(inner) => match mname {
                     "join" => {
+                        if (self.scope_forbids & crate::config::CAP_NO_BLOCKING) != 0 {
+                            self.diags.error(
+                                span,
+                                "ffi.cap.mask",
+                                "`Task.join` is forbidden inside a `@requires(no_blocking)` scope",
+                            );
+                        }
                         let call = ResolvedCall::TaskJoin(base);
                         self.out.call_targets[eid.0 as usize] = call;
                         self.check_builtin_arity(span, recv_ty, mname, 0, arg_list.len(), call);
@@ -21989,7 +22082,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             if let Some(fid) = self.index.get_method_fast(recv_ty, method_sym) {
                 return self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
             }
-            if let Some(fid) = self.index.resolve_fn_in_file_for_os(cur_file, method_sym, self.scope_os_mask) {
+            if let Some(fid) = self.index.resolve_fn_in_file_for_target(cur_file, method_sym, self.scope_os_mask, self.sig.arch_mask) {
                 return self.check_direct_fn_call(eid, fid, Some(base), &arg_list, span);
             }
             if let Some(def_pkg) = self.index.type_pkg(recv_ty) {
@@ -23163,13 +23256,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
                     return res_ty;
                 }
-                if let Some(rt) = lookup_clock_intrinsic(name) {
+                if let Some((rt, ret_ty)) = lookup_clock_intrinsic(name) {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
-                    return match rt {
-                        RuntimeFn::ClockSeconds => TypeId::F64,
-                        RuntimeFn::ClockUnixSeconds | RuntimeFn::ClockUtcOffset => TypeId::I64,
-                        _ => TypeId::U64,
-                    };
+                    return ret_ty;
                 }
             }
             // Struct or Distinct newtype constructor `T(args...)`
@@ -23183,7 +23272,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
             }
             // Direct free function call
-            if let Some(fid) = self.index.resolve_fn_in_file_for_os(cur_file, sym, self.scope_os_mask) {
+            if let Some(fid) = self.index.resolve_fn_in_file_for_target(cur_file, sym, self.scope_os_mask, self.sig.arch_mask) {
                 return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
             }
         } else {
@@ -24121,6 +24210,14 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         span: Span,
     ) -> TypeId {
         let target_sig = &self.index.fns[fid.0 as usize];
+        if target_sig.is_interrupt {
+            let fn_name = self.index.interner.resolve(target_sig.name);
+            self.diags.error(
+                span,
+                "items.fn.interrupt",
+                format!("cannot call `@interrupt` handler `{fn_name}` directly"),
+            );
+        }
         if self.sig.gpu_stage.is_none() && target_sig.gpu_stage.is_some() {
             self.diags.error(
                 span,
@@ -24159,6 +24256,16 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             );
         }
         // OS targeting check (`ffi.os`): caller OS set must be a subset of callee's available OS set.
+        if (self.sig.arch_mask & !target_sig.arch_call_mask) != 0 {
+            let fn_name = self.index.interner.resolve(target_sig.name);
+            self.diags.error(
+                span,
+                "ffi.arch",
+                format!(
+                    "cannot call `@arch(...)`-restricted function `{fn_name}` from an incompatible architecture scope"
+                ),
+            );
+        }
         let check_scope = if self.index.target_os == crate::config::TargetOs::Uefi {
             self.scope_os_mask
         } else {
@@ -25488,17 +25595,62 @@ fn lookup_math_intrinsic(name: &str) -> Option<RuntimeFn> {
     })
 }
 
-fn lookup_clock_intrinsic(name: &str) -> Option<RuntimeFn> {
-    Some(match name {
-        "clock_cycles" => RuntimeFn::ClockCycles,
-        "clock_nanos" => RuntimeFn::ClockNanos,
-        "clock_seconds" => RuntimeFn::ClockSeconds,
-        "clock_unix_seconds" => RuntimeFn::ClockUnixSeconds,
-        "clock_utc_offset" => RuntimeFn::ClockUtcOffset,
-        "clock_frequency" => RuntimeFn::ClockFrequency,
-        "timer_overhead" => RuntimeFn::TimerOverhead,
-        _ => return None,
-    })
+/// Computes field offsets, total size, alignment, and Copy-ness for a struct in one pass.
+fn layout_struct_fields(
+    types: &[TypeMeta],
+    fields: &mut [StructFieldMeta],
+    repr_packed: bool,
+    explicit_align: u32,
+    init_copy: bool,
+) -> (u32, u32, bool, bool) {
+    let mut offset = 0u32;
+    let mut max_align = 1u32;
+    let mut is_copy = init_copy;
+    let mut offsets_changed = false;
+    for f in fields {
+        if f.flex_len_field.is_some() {
+            if let TypeKind::Slice { elem, .. } = types[f.ty.0 as usize].kind {
+                let ea = if repr_packed { 1 } else { types[elem.0 as usize].align.max(1) };
+                max_align = max_align.max(ea);
+                offset = align_up(offset, ea);
+                if f.offset != offset {
+                    f.offset = offset;
+                    offsets_changed = true;
+                }
+                is_copy = false;
+            }
+            continue;
+        }
+        let fm = &types[f.ty.0 as usize];
+        let fa = if repr_packed { 1 } else { fm.align };
+        max_align = max_align.max(fa);
+        offset = align_up(offset, fa);
+        if f.offset != offset {
+            f.offset = offset;
+            offsets_changed = true;
+        }
+        offset += fm.size;
+        is_copy &= fm.is_copy;
+    }
+    max_align = max_align.max(explicit_align);
+    let total_size = align_up(offset, max_align);
+    (total_size, max_align, is_copy, offsets_changed)
+}
+
+fn lookup_clock_intrinsic(name: &str) -> Option<(RuntimeFn, TypeId)> {
+    const CLOCK_BUILTINS: &[(&str, RuntimeFn, TypeId)] = &[
+        ("clock_cycles", RuntimeFn::ClockCycles, TypeId::U64),
+        ("clock_nanos", RuntimeFn::ClockNanos, TypeId::U64),
+        ("clock_seconds", RuntimeFn::ClockSeconds, TypeId::F64),
+        ("clock_unix_seconds", RuntimeFn::ClockUnixSeconds, TypeId::I64),
+        ("clock_utc_offset", RuntimeFn::ClockUtcOffset, TypeId::I64),
+        ("clock_frequency", RuntimeFn::ClockFrequency, TypeId::U64),
+        ("timer_overhead", RuntimeFn::TimerOverhead, TypeId::U64),
+    ];
+    CLOCK_BUILTINS
+        .iter()
+        .find(|&&(n, ..)| n == name)
+        .map(|&(_, rt, ty)| (rt, ty))
 }
 
 fn common_numeric(a: TypeId, b: TypeId) -> Option<TypeId> {
@@ -25561,6 +25713,8 @@ pub fn is_unused_fn_candidate(
         || sig.bench_name.is_some()
         || sig.gpu_stage.is_some()
         || index.entry_fn == Some(sig.id)
+        || (sig.arch_mask & index.target_arch.mask()) == 0
+        || (sig.os_mask & index.target_os.mask()) == 0
         || index.is_std_file(sig.header_span.file)
     {
         return false;

@@ -1437,7 +1437,7 @@ fn phase7_minwin_host_bindings_native_and_sandbox() {
                         assert!(p1.linked.link_libs.iter().any(|(l, _)| l == "user32.dll"));
                         assert!(p1.linked.link_libs.iter().any(|(l, _)| l == "ole32.dll"));
                     }
-                    neoc::config::TargetOs::Linux => {}
+                    neoc::config::TargetOs::Linux | neoc::config::TargetOs::Uefi => {}
                 }
             }
         }
@@ -9507,6 +9507,322 @@ fn main() -> i32:
         assert!(err.has_rule("codegen.contract"), "{tag}: {err}");
     }
 }
+
+#[test]
+fn review_fixes_regression_suite() {
+    use neoc::config::{CompileOptions, TargetArch, TargetOs};
+    use neoc::driver::{compile_file, compile_source, compile_source_parallel_jit, run_jit_i32};
+    use neoc::link::emit_uefi_pe;
+
+    // 1. Negative GEP offset folding must compile on both AArch64 and x86-64 and run correctly in JIT.
+    let neg_gep_src = r#"
+fn read_prev(p: Ptr[i64]) -> i64:
+    unsafe:
+        return p.byte_add((-8) as u64).read() + p.byte_add((-512) as u64).read()
+
+fn write_prev(p: mut Ptr[i64], v: i64):
+    unsafe:
+        p.byte_add((-8) as u64).write(v)
+        p.byte_add((-512) as u64).write(v + 5)
+
+fn main() -> i32:
+    mut buf: [i64, 128] = splat(0)
+    unsafe:
+        mid = (buf.as_mut_ptr() as mut Ptr[i64]).add(64)
+        write_prev(mid, 17)
+        return read_prev(mid as Ptr[i64]) as i32
+"#;
+    for arch in [TargetArch::AArch64, TargetArch::X86_64] {
+        let mut opts = CompileOptions::default();
+        opts.target = arch;
+        compile_source("<neg_gep>", neg_gep_src, opts)
+            .unwrap_or_else(|e| panic!("negative GEP failed on {arch:?}: {e}"));
+    }
+    assert_eq!(
+        run_jit_i32(neg_gep_src, CompileOptions::default()).expect("run negative GEP"),
+        39
+    );
+
+    // 2. Over-aligned stack slots (`@align(64)` and `@align(4096)`) and `Vec[T]` alignment.
+    let align_src = r#"
+@align(64)
+@repr(c)
+struct CacheBlock:
+    data: [u64, 8]
+
+@align(4096)
+@repr(c)
+struct PageBlock:
+    entries: [u64, 512]
+
+fn check_stack_and_vec(a: i64, b: i64, c: i64, d: i64, e: i64, f: i64, g: i64) -> i32:
+    mut cb = CacheBlock(data: splat(0))
+    mut pb = PageBlock(entries: splat(0))
+    cb.data[0] = (a + b + c + d + e + f + g) as u64
+    pb.entries[0] = cb.data[0]
+    mut ok: i32 = 0
+    unsafe:
+        ca = cb.data.as_ptr() as u64
+        pa = pb.entries.as_ptr() as u64
+        if (ca & 63) == 0:
+            ok += 1
+        if (pa & 4095) == 0:
+            ok += 1
+    mut v = Vec[PageBlock]()
+    v.push(pb)
+    v.push(pb)
+    unsafe:
+        va = v.as_ptr() as u64
+        if (va & 4095) == 0:
+            ok += 1
+    if v[0].entries[0] == 28:
+        ok += 1
+    return ok
+
+fn main() -> i32:
+    return check_stack_and_vec(1, 2, 3, 4, 5, 6, 7)
+"#;
+    assert_eq!(
+        run_jit_i32(align_src, CompileOptions::default()).expect("run over-aligned stack + Vec"),
+        4
+    );
+    for arch in [TargetArch::AArch64, TargetArch::X86_64] {
+        let mut opts = CompileOptions::default();
+        opts.target = arch;
+        compile_source("<align_arch>", align_src, opts)
+            .unwrap_or_else(|e| panic!("over-align failed on {arch:?}: {e}"));
+    }
+
+    // 3. AArch64 LSE AtomicCas emits `cas*` (no `ldaxr`/`stlxr`), and `@interrupt` emits `cld` (x64) / `elr_el1` (arm64).
+    let os_asm_src = r#"
+@repr(c)
+struct InterruptFrame:
+    a: u64
+    b: u64
+
+@interrupt
+@requires(no_traps, max_stack_bytes(512))
+fn isr_handler(frame: Ptr[InterruptFrame]):
+    _ = frame
+    return
+
+fn do_cas(mut a: Atomic[u32]) -> bool:
+    return a.compare_exchange(0, 1, Ordering.AcqRel, Ordering.Relaxed)
+
+fn main() -> i32:
+    mut a = Atomic[u32](0)
+    if do_cas(mut a):
+        unsafe:
+            return (((isr_handler as Ptr[void]) as u64) & 1) as i32
+    return 0
+"#;
+    let mut a64_opts = CompileOptions::default();
+    a64_opts.target = TargetArch::AArch64;
+    a64_opts.emit_asm = true;
+    let a64_prog = compile_source("<a64_os>", os_asm_src, a64_opts).expect("a64 os compile");
+    let a64_asm: String = a64_prog.asm_funcs.iter().map(|(_, s)| s.as_str()).collect();
+    assert!(a64_asm.contains("casal"), "expected LSE casal on AArch64:\n{a64_asm}");
+    assert!(!a64_asm.contains("ldaxr"), "unexpected LL/SC ldaxr on AArch64:\n{a64_asm}");
+    assert!(a64_asm.contains("elr_el1"), "expected AArch64 ISR to save/restore elr_el1:\n{a64_asm}");
+    assert!(a64_asm.contains("eret"), "expected AArch64 ISR to emit eret:\n{a64_asm}");
+
+    let mut x64_opts = CompileOptions::default();
+    x64_opts.target = TargetArch::X86_64;
+    x64_opts.emit_asm = true;
+    let x64_prog = compile_source("<x64_os>", os_asm_src, x64_opts).expect("x64 os compile");
+    let x64_asm: String = x64_prog.asm_funcs.iter().map(|(_, s)| s.as_str()).collect();
+    assert!(x64_asm.contains("cld"), "expected x86-64 ISR to emit cld:\n{x64_asm}");
+    assert!(x64_asm.contains("iretq"), "expected x86-64 ISR to emit iretq:\n{x64_asm}");
+
+    // 4. Direct call to `@interrupt` must be rejected.
+    let direct_isr_call = r#"
+@repr(c)
+struct InterruptFrame:
+    rip: u64
+
+@interrupt
+fn my_isr(frame: Ptr[InterruptFrame]):
+    _ = frame
+
+fn main() -> i32:
+    unsafe:
+        my_isr(0 as Ptr[InterruptFrame])
+    return 0
+"#;
+    let err = compile_source("<direct_isr>", direct_isr_call, CompileOptions::default())
+        .err()
+        .expect("direct call to @interrupt must fail");
+    assert!(err.has_rule("items.fn.interrupt"), "{err}");
+
+    // 5. WCSU: cycle in one function must NOT poison a later valid function; indirect calls rejected; JIT checks WCSU.
+    let wcsu_multi = r#"
+fn shared_leaf() -> i64:
+    return 42
+
+@requires(max_stack_bytes(256))
+fn cyc_entry() -> i64:
+    return shared_leaf() + cyc_entry()
+
+@requires(max_stack_bytes(256))
+fn good_entry() -> i64:
+    return shared_leaf()
+
+fn main() -> i32:
+    return good_entry() as i32
+"#;
+    let wcsu_err = compile_source("<wcsu_multi>", wcsu_multi, CompileOptions::default())
+        .err()
+        .expect("cyclic WCSU must fail");
+    let wcsu_msg = wcsu_err.to_string();
+    assert!(wcsu_msg.contains("cyc_entry"), "expected cyc_entry error: {wcsu_msg}");
+    assert!(
+        !wcsu_msg.contains("good_entry"),
+        "cycle in cyc_entry must not poison good_entry: {wcsu_msg}"
+    );
+    assert!(
+        compile_source_parallel_jit(wcsu_multi, CompileOptions::default()).is_err(),
+        "parallel JIT path must also enforce max_stack_bytes"
+    );
+
+    let wcsu_indirect = r#"
+fn helper(x: i64) -> i64:
+    return x + 1
+
+@requires(max_stack_bytes(512))
+fn calls_fp(f: fn(i64) -> i64) -> i64:
+    return f(10)
+
+fn main() -> i32:
+    return calls_fp(helper) as i32
+"#;
+    let ind_err = compile_source("<wcsu_indirect>", wcsu_indirect, CompileOptions::default())
+        .err()
+        .expect("indirect call inside max_stack_bytes must fail");
+    assert!(ind_err.has_rule("codegen.contract"), "{ind_err}");
+
+    // 6. CAP_NO_BLOCKING rejects Atomic.wait and Task.join; no_simd rejects SSE/NEON AsmOp.
+    let bad_blocking = r#"
+@requires(no_blocking)
+fn blocked(mut a: Atomic[u32]):
+    a.wait(0)
+
+fn main() -> i32:
+    return 0
+"#;
+    let blk_err = compile_source("<no_blocking>", bad_blocking, CompileOptions::default())
+        .err()
+        .expect("Atomic.wait in no_blocking must fail");
+    assert!(blk_err.has_rule("ffi.cap.mask"), "{blk_err}");
+
+    let bad_no_simd_asm = r#"
+@requires(no_simd)
+kernel bad_vec(a: [u8]) -> u32:
+    _ = a
+    return 0
+
+@requires(no_simd)
+asm x64.bad_vec(a: [u8]) -> u32:
+    mut cur = a.cursor()
+    if cur.remaining >= 16:
+        v = sse.movdqu_load_u8(cur, 0)
+        return sse.pmovmskb(v)
+    return 0
+
+fn main() -> i32:
+    return 0
+"#;
+    let mut x64_only = CompileOptions::default();
+    x64_only.target = TargetArch::X86_64;
+    let simd_err = compile_source("<no_simd_asm>", bad_no_simd_asm, x64_only)
+        .err()
+        .expect("SSE AsmOp inside no_simd must fail");
+    assert!(simd_err.has_rule("ffi.cap.mask"), "{simd_err}");
+
+    let bad_no_float_asm = r#"
+@requires(no_float)
+kernel bad_flt(x: f32) -> f32:
+    return x
+
+@requires(no_float)
+asm x64.bad_flt(x: f32) -> f32:
+    return x64.roundss(x, 0)
+
+fn main() -> i32:
+    return 0
+"#;
+    let flt_err = compile_source("<no_float_asm>", bad_no_float_asm, x64_only)
+        .err()
+        .expect("FP AsmOp inside no_float must fail");
+    assert!(flt_err.has_rule("ffi.cap.mask"), "{flt_err}");
+
+    // 6c. `context_switch` with live caller-saved GPRs and FP values compiles cleanly on both x64 and arm64.
+    let ctx_sw_src = r#"
+@arch(x64)
+fn sw_x64(old_p: u64, new_sp: u64, x: i64, y: f64) -> i64:
+    a = x + 3
+    b = y + 1.5
+    unsafe:
+        x64.context_switch(old_p, new_sp)
+    return a + (b as i64)
+
+@arch(arm64)
+fn sw_arm64(old_p: u64, new_sp: u64, x: i64, y: f64) -> i64:
+    a = x + 3
+    b = y + 1.5
+    unsafe:
+        arm64.context_switch(old_p, new_sp)
+    return a + (b as i64)
+
+fn main() -> i32:
+    return 0
+"#;
+    for arch in [TargetArch::X86_64, TargetArch::AArch64] {
+        let mut opts = CompileOptions::default();
+        opts.target = arch;
+        compile_source("<ctx_sw>", ctx_sw_src, opts)
+            .unwrap_or_else(|e| panic!("context_switch compile failed on {arch:?}: {e}"));
+    }
+
+    // 7. Freestanding rejects non-runtime System/Named extern imports too.
+    let bad_freestanding_ext = r#"
+extern:
+    fn puts(s: Ptr[u8]) -> i32
+
+@entry
+fn kmain() -> u64:
+    s = "hi"
+    unsafe:
+        _ = puts(s.as_ptr())
+    return 0
+"#;
+    let mut fs_opts = CompileOptions::default();
+    fs_opts.target_os = TargetOs::Uefi;
+    fs_opts.freestanding = true;
+    fs_opts.aot = true;
+    let fs_err = compile_source("<fs_ext>", bad_freestanding_ext, fs_opts)
+        .err()
+        .expect("freestanding build with extern import must fail");
+    assert!(fs_err.has_rule("link.freestanding"), "{fs_err}");
+
+    // 8. `examples/os.neo` compiles cleanly for UEFI on both x86-64 and AArch64.
+    let os_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("examples/os.neo");
+    if os_path.exists() {
+        for arch in [TargetArch::X86_64, TargetArch::AArch64] {
+            let mut uefi_opts = CompileOptions::default();
+            uefi_opts.target = arch;
+            uefi_opts.target_os = TargetOs::Uefi;
+            uefi_opts.freestanding = true;
+            uefi_opts.no_simd = true;
+            uefi_opts.aot = true;
+            let prog = compile_file(&os_path, uefi_opts)
+                .unwrap_or_else(|e| panic!("examples/os.neo UEFI build failed on {arch:?}: {e}"));
+            let efi = emit_uefi_pe(&prog.linked);
+            assert_eq!(&efi[0..2], b"MZ");
+            assert_eq!(&efi[0x80..0x84], b"PE\0\0");
+        }
+    }
+}
+
 
 
 

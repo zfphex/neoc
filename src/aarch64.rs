@@ -663,6 +663,70 @@ impl<'a> Arm64Enc<'a> {
         }
     }
 
+    /// Unscaled signed-offset load: `ldur{b,h,,} rt, [rn, #simm9]`.
+    pub fn ldur(&mut self, size_log2: u8, rt: Gpr, rn: Gpr, offset_bytes: i16) {
+        assert!(size_log2 <= 3 && (-256..=255).contains(&offset_bytes));
+        self.emit(
+            ((size_log2 as u32) << 30)
+                | 0x3840_0000
+                | (((offset_bytes as u32) & 0x1FF) << 12)
+                | (rn.enc() << 5)
+                | rt.enc(),
+        );
+        let mn = match size_log2 {
+            0 => "ldurb",
+            1 => "ldurh",
+            _ => "ldur",
+        };
+        asm!(self, "{mn} {}, [{}, #{}]", rt.name(size_log2 == 3), rn.sp(), offset_bytes);
+    }
+
+    /// Unscaled signed-offset store: `stur{b,h,,} rt, [rn, #simm9]`.
+    pub fn stur(&mut self, size_log2: u8, rt: Gpr, rn: Gpr, offset_bytes: i16) {
+        assert!(size_log2 <= 3 && (-256..=255).contains(&offset_bytes));
+        self.emit(
+            ((size_log2 as u32) << 30)
+                | 0x3800_0000
+                | (((offset_bytes as u32) & 0x1FF) << 12)
+                | (rn.enc() << 5)
+                | rt.enc(),
+        );
+        let mn = match size_log2 {
+            0 => "sturb",
+            1 => "sturh",
+            _ => "stur",
+        };
+        asm!(self, "{mn} {}, [{}, #{}]", rt.name(size_log2 == 3), rn.sp(), offset_bytes);
+    }
+
+    /// Unscaled signed-offset FP load: `ldur {s,d}t, [rn, #simm9]`.
+    pub fn ldur_fp(&mut self, is_f64: bool, rt: Fpr, rn: Gpr, offset_bytes: i16) {
+        assert!((-256..=255).contains(&offset_bytes));
+        let sz = if is_f64 { 3u32 } else { 2u32 };
+        self.emit(
+            (sz << 30)
+                | 0x3C40_0000
+                | (((offset_bytes as u32) & 0x1FF) << 12)
+                | (rn.enc() << 5)
+                | rt.enc(),
+        );
+        asm!(self, "ldur {}, [{}, #{}]", rt.sd(is_f64), rn.sp(), offset_bytes);
+    }
+
+    /// Unscaled signed-offset FP store: `stur {s,d}t, [rn, #simm9]`.
+    pub fn stur_fp(&mut self, is_f64: bool, rt: Fpr, rn: Gpr, offset_bytes: i16) {
+        assert!((-256..=255).contains(&offset_bytes));
+        let sz = if is_f64 { 3u32 } else { 2u32 };
+        self.emit(
+            (sz << 30)
+                | 0x3C00_0000
+                | (((offset_bytes as u32) & 0x1FF) << 12)
+                | (rn.enc() << 5)
+                | rt.enc(),
+        );
+        asm!(self, "stur {}, [{}, #{}]", rt.sd(is_f64), rn.sp(), offset_bytes);
+    }
+
     /// Register-indexed load: `ldr{b,h,w,x} rt, [rn, rm, lsl #size_log2]`.
     pub fn ldr_reg(&mut self, size_log2: u8, rt: Gpr, rn: Gpr, rm: Gpr) {
         assert!(size_log2 <= 3);
@@ -1797,7 +1861,12 @@ pub fn emit_arm64_with_mode(
         }
     }
 
-    let save_fp = alloc.has_calls || target.frame_pointers;
+    let is_interrupt = matches!(
+        func.call_conv,
+        CallConv::Interrupt | CallConv::InterruptErrorCode
+    );
+    let over_align = frame.stack_align > 16;
+    let save_fp = alloc.has_calls || target.frame_pointers || over_align || is_interrupt;
     let sp_adjust = compute_arm64_sp_adjust(save_fp, frame);
     scratch.pre_locs.clear();
     if frame.shrink_wrap.is_some() {
@@ -1841,7 +1910,8 @@ pub fn emit_arm64_with_mode(
                         gp_i += 1;
                         Loc::Reg(r)
                     } else {
-                        stack_params.push((dst, sp_adjust + stack_i * 8, ty));
+                        let base_off = if over_align { 16 } else { sp_adjust };
+                        stack_params.push((dst, base_off + stack_i * 8, ty));
                         stack_i += 1;
                         continue;
                     }
@@ -1852,7 +1922,8 @@ pub fn emit_arm64_with_mode(
                         fp_i += 1;
                         Loc::Reg(r)
                     } else {
-                        stack_params.push((dst, sp_adjust + stack_i * 8, ty));
+                        let base_off = if over_align { 16 } else { sp_adjust };
+                        stack_params.push((dst, base_off + stack_i * 8, ty));
                         stack_i += 1;
                         continue;
                     }
@@ -1873,12 +1944,35 @@ pub fn emit_arm64_with_mode(
                 Some(RegClass::Fp) => {
                     let is_f64 = ty == IrType::F64;
                     let fd = dst_fp_reg(dst, FS0);
-                    emit_arm64_ldr_fp_sp(&mut Arm64Enc::new(buf), is_f64, fd, off, S1);
+                    if over_align {
+                        let mut e = Arm64Enc::new(buf);
+                        let shift = if is_f64 { 3 } else { 2 };
+                        if (off >> shift) < 4096 {
+                            e.ldr_fp_uoff(is_f64, fd, Gpr::FP, off);
+                        } else {
+                            e.mov_imm64(S1, off as u64);
+                            e.add(true, S1, Gpr::FP, S1);
+                            e.ldr_fp_uoff(is_f64, fd, S1, 0);
+                        }
+                    } else {
+                        emit_arm64_ldr_fp_sp(&mut Arm64Enc::new(buf), is_f64, fd, off, S1);
+                    }
                     store_if_spilled_fp(dst, fd, is_f64, frame, buf);
                 }
                 Some(RegClass::Gp) => {
                     let rd = dst_gp_reg(dst, S0);
-                    emit_arm64_ldr_sp(&mut Arm64Enc::new(buf), rd, off);
+                    if over_align {
+                        let mut e = Arm64Enc::new(buf);
+                        if (off >> 3) < 4096 {
+                            e.ldr_uoff(3, rd, Gpr::FP, off);
+                        } else {
+                            e.mov_imm64(S1, off as u64);
+                            e.add(true, S1, Gpr::FP, S1);
+                            e.ldr_uoff(3, rd, S1, 0);
+                        }
+                    } else {
+                        emit_arm64_ldr_sp(&mut Arm64Enc::new(buf), rd, off);
+                    }
                     store_if_spilled_gp(dst, rd, frame, buf);
                 }
                 None => {}
@@ -1888,7 +1982,19 @@ pub fn emit_arm64_with_mode(
 
     if frame.shrink_wrap.is_none() {
         if !frame.omit_frame {
-            emit_arm64_prologue(alloc, frame, sp_adjust, save_fp, buf);
+            emit_arm64_prologue(alloc, frame, sp_adjust, save_fp, is_interrupt, buf);
+        }
+        if is_interrupt && func.blocks[0].params_len >= 1 {
+            // Pass `Ptr[InterruptFrame]` (`[elr_el1, spsr_el1]`) in X0 before entry param moves.
+            let isr_off = arm64_callee_save_base(alloc, frame)
+                + ((frame.saved_gp.len() + 1) / 2 * 16) as u32;
+            let mut e = Arm64Enc::new(buf);
+            if isr_off < 4096 {
+                e.add_imm(true, Gpr::X0, Gpr::SP, isr_off as u16, false);
+            } else {
+                e.mov_imm64(S0, isr_off as u64);
+                e.add(true, Gpr::X0, Gpr::SP, S0);
+            }
         }
         emit_entry_param_moves(
             &mut scratch.tmp_copies,
@@ -1913,7 +2019,7 @@ pub fn emit_arm64_with_mode(
             .shrink_wrap
             .is_some_and(|sw| sw.slow_entry_bb.0 as usize == bi)
         {
-            emit_arm64_prologue(alloc, frame, sp_adjust, save_fp, buf);
+            emit_arm64_prologue(alloc, frame, sp_adjust, save_fp, is_interrupt, buf);
             emit_entry_param_moves(
             &mut scratch.tmp_copies,
             &mut scratch.resolved,
@@ -2266,7 +2372,7 @@ pub fn emit_arm64_with_mode(
                     }
                 }
                 if !frame.omit_frame && !is_fast_exit {
-                    emit_arm64_epilogue(alloc, frame, sp_adjust, save_fp, buf);
+                    emit_arm64_epilogue(alloc, frame, sp_adjust, save_fp, is_interrupt, buf);
                 }
                 if matches!(func.call_conv, CallConv::Interrupt | CallConv::InterruptErrorCode) {
                     let mut e = Arm64Enc::new(buf);
@@ -2295,7 +2401,7 @@ pub fn emit_arm64_with_mode(
                     buf,
                 );
                 if !frame.omit_frame && !is_fast_exit {
-                    emit_arm64_epilogue(alloc, frame, sp_adjust, save_fp, buf);
+                    emit_arm64_epilogue(alloc, frame, sp_adjust, save_fp, is_interrupt, buf);
                 }
                 Arm64Enc::new(buf).b_reloc(target_fn);
             }
@@ -2716,12 +2822,13 @@ fn emit_arm64_prologue(
     frame: &FramePlan,
     sp_adjust: u32,
     save_fp: bool,
+    is_interrupt: bool,
     buf: &mut CodeBuf,
 ) {
     let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
     let mut e = Arm64Enc::new(buf);
     if save_fp {
-        if sp_adjust <= 504 {
+        if sp_adjust <= 504 && frame.stack_align <= 16 {
             emit_arm64_sp_sub(&mut e, sp_adjust);
             e.stp_off(Gpr::FP, Gpr::LR, Gpr::SP, (sp_adjust - 16) as i16);
             e.add_imm(true, Gpr::FP, Gpr::SP, (sp_adjust - 16) as u16, false);
@@ -2729,6 +2836,12 @@ fn emit_arm64_prologue(
             e.stp_pre(Gpr::FP, Gpr::LR, Gpr::SP, -16);
             e.mov(true, Gpr::FP, Gpr::SP);
             emit_arm64_sp_sub(&mut e, sp_adjust - 16);
+            if frame.stack_align > 16 {
+                e.add_imm(true, S0, Gpr::SP, 0, false);
+                e.mov_imm64(S1, !(frame.stack_align as u64 - 1));
+                e.and(true, S0, S0, S1);
+                e.add_imm(true, Gpr::SP, S0, 0, false);
+            }
         }
     } else if sp_adjust > 0 {
         emit_arm64_sp_sub(&mut e, sp_adjust);
@@ -2749,6 +2862,14 @@ fn emit_arm64_prologue(
         emit_arm64_str_sp(&mut e, Gpr(frame.saved_gp[i].0), off, S0);
         off += 16;
     }
+    if is_interrupt {
+        e.emit(0xD538_4020u32 | S0.enc());
+        asm!(e, "mrs {}, elr_el1", S0.name(true));
+        e.emit(0xD538_4000u32 | S1.enc());
+        asm!(e, "mrs {}, spsr_el1", S1.name(true));
+        emit_arm64_store_pair(&mut e, S0, S1, off);
+        off += 16;
+    }
     for &fr in &frame.saved_fp {
         emit_arm64_str_fp_sp(&mut e, true, Fpr(fr.0), off, S0);
         off += 8;
@@ -2761,6 +2882,7 @@ fn emit_arm64_epilogue(
     frame: &FramePlan,
     sp_adjust: u32,
     save_fp: bool,
+    is_interrupt: bool,
     buf: &mut CodeBuf,
 ) {
     let prev = buf.push_origin(crate::link::OriginTag::PrologueEpilogue, u16::MAX);
@@ -2781,12 +2903,23 @@ fn emit_arm64_epilogue(
         emit_arm64_ldr_sp(&mut e, Gpr(frame.saved_gp[i].0), off);
         off += 16;
     }
+    if is_interrupt {
+        emit_arm64_load_pair(&mut e, S0, S1, off);
+        e.emit(0xD518_4020u32 | S0.enc());
+        asm!(e, "msr elr_el1, {}", S0.name(true));
+        e.emit(0xD518_4000u32 | S1.enc());
+        asm!(e, "msr spsr_el1, {}", S1.name(true));
+        off += 16;
+    }
     for &fr in &frame.saved_fp {
         emit_arm64_ldr_fp_sp(&mut e, true, Fpr(fr.0), off, S0);
         off += 8;
     }
     if save_fp {
-        if sp_adjust <= 504 {
+        if frame.stack_align > 16 {
+            e.add_imm(true, Gpr::SP, Gpr::FP, 0, false);
+            e.ldp_post(Gpr::FP, Gpr::LR, Gpr::SP, 16);
+        } else if sp_adjust <= 504 {
             e.ldp_off(Gpr::FP, Gpr::LR, Gpr::SP, (sp_adjust - 16) as i16);
             emit_arm64_sp_add(&mut e, sp_adjust);
         } else {
@@ -3846,36 +3979,49 @@ fn emit_arm64_inst(
                 return;
             }
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
-            assert!(offset >= 0);
-            let off = offset as u32;
             if inst.ty.is_float() {
+                let is_f64 = inst.ty == IrType::F64;
                 let fd = dst_fp_reg(dst_loc, FS0);
-                let align = if inst.ty == IrType::F64 { 8 } else { 4 };
-                if off % align == 0 && (off / align) < 4096 {
-                    Arm64Enc::new(buf).ldr_fp_uoff(inst.ty == IrType::F64, fd, rp, off);
+                let align = if is_f64 { 8u32 } else { 4u32 };
+                if offset >= 0 && (offset as u32) % align == 0 && ((offset as u32) / align) < 4096 {
+                    Arm64Enc::new(buf).ldr_fp_uoff(is_f64, fd, rp, offset as u32);
+                } else if (-256..=255).contains(&offset) {
+                    Arm64Enc::new(buf).ldur_fp(is_f64, fd, rp, offset as i16);
                 } else {
                     let mut e = Arm64Enc::new(buf);
-                    if off < 4096 {
-                        e.add_imm(true, S0, rp, off as u16, false);
+                    let abs = offset.unsigned_abs();
+                    if abs < 4096 {
+                        if offset > 0 {
+                            e.add_imm(true, S0, rp, abs as u16, false);
+                        } else {
+                            e.sub_imm(true, S0, rp, abs as u16, false);
+                        }
                     } else {
-                        e.mov_imm64(S1, off as u64);
+                        e.mov_imm64(S1, offset as i64 as u64);
                         e.add(true, S0, rp, S1);
                     }
-                    e.ldr_fp_uoff(inst.ty == IrType::F64, fd, S0, 0);
+                    e.ldr_fp_uoff(is_f64, fd, S0, 0);
                 }
-                store_if_spilled_fp(dst_loc, fd, inst.ty == IrType::F64, frame, buf);
+                store_if_spilled_fp(dst_loc, fd, is_f64, frame, buf);
             } else {
                 let rd = dst_gp_reg(dst_loc, S0);
                 let sz = inst.ty.byte_size().trailing_zeros() as u8;
                 let align = 1u32 << sz;
-                if off % align == 0 && (off >> sz) < 4096 {
-                    Arm64Enc::new(buf).ldr_uoff(sz, rd, rp, off);
+                if offset >= 0 && (offset as u32) % align == 0 && ((offset as u32) >> sz) < 4096 {
+                    Arm64Enc::new(buf).ldr_uoff(sz, rd, rp, offset as u32);
+                } else if (-256..=255).contains(&offset) {
+                    Arm64Enc::new(buf).ldur(sz, rd, rp, offset as i16);
                 } else {
                     let mut e = Arm64Enc::new(buf);
-                    if off < 4096 {
-                        e.add_imm(true, S0, rp, off as u16, false);
+                    let abs = offset.unsigned_abs();
+                    if abs < 4096 {
+                        if offset > 0 {
+                            e.add_imm(true, S0, rp, abs as u16, false);
+                        } else {
+                            e.sub_imm(true, S0, rp, abs as u16, false);
+                        }
                     } else {
-                        e.mov_imm64(S1, off as u64);
+                        e.mov_imm64(S1, offset as i64 as u64);
                         e.add(true, S0, rp, S1);
                     }
                     e.ldr_uoff(sz, rd, S0, 0);
@@ -3904,46 +4050,64 @@ fn emit_arm64_inst(
             }
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
             let vty = func.val_ty(val);
-            assert!(offset >= 0);
-            let off = offset as u32;
             if vty.is_float() {
-                let fv = load_fp_reg(loc_of(val), FS0, vty == IrType::F64, frame, buf);
-                let align = if vty == IrType::F64 { 8 } else { 4 };
-                if off % align == 0 && (off / align) < 4096 {
-                    Arm64Enc::new(buf).str_fp_uoff(vty == IrType::F64, fv, rp, off);
+                let is_f64 = vty == IrType::F64;
+                let fv = load_fp_reg(loc_of(val), FS0, is_f64, frame, buf);
+                let align = if is_f64 { 8u32 } else { 4u32 };
+                if offset >= 0 && (offset as u32) % align == 0 && ((offset as u32) / align) < 4096 {
+                    Arm64Enc::new(buf).str_fp_uoff(is_f64, fv, rp, offset as u32);
+                } else if (-256..=255).contains(&offset) {
+                    Arm64Enc::new(buf).stur_fp(is_f64, fv, rp, offset as i16);
                 } else {
                     let mut e = Arm64Enc::new(buf);
-                    if off < 4096 {
-                        e.add_imm(true, S0, rp, off as u16, false);
+                    let abs = offset.unsigned_abs();
+                    if abs < 4096 {
+                        if offset > 0 {
+                            e.add_imm(true, S0, rp, abs as u16, false);
+                        } else {
+                            e.sub_imm(true, S0, rp, abs as u16, false);
+                        }
                     } else {
-                        e.mov_imm64(S1, off as u64);
+                        e.mov_imm64(S1, offset as i64 as u64);
                         e.add(true, S0, rp, S1);
                     }
-                    e.str_fp_uoff(vty == IrType::F64, fv, S0, 0);
+                    e.str_fp_uoff(is_f64, fv, S0, 0);
                 }
             } else {
                 let sz = vty.byte_size().trailing_zeros() as u8;
                 let align = 1u32 << sz;
-                if off % align == 0 && (off >> sz) < 4096 {
+                if offset >= 0 && (offset as u32) % align == 0 && ((offset as u32) >> sz) < 4096 {
                     let rv = load_gp_reg(loc_of(val), S1, vty.is_64(), frame, buf);
-                    Arm64Enc::new(buf).str_uoff(sz, rv, rp, off);
+                    Arm64Enc::new(buf).str_uoff(sz, rv, rp, offset as u32);
+                } else if (-256..=255).contains(&offset) {
+                    let rv = load_gp_reg(loc_of(val), S1, vty.is_64(), frame, buf);
+                    Arm64Enc::new(buf).stur(sz, rv, rp, offset as i16);
                 } else {
                     {
                         let mut e = Arm64Enc::new(buf);
-                        if off < (1 << 24) {
-                            let hi = (off >> 12) as u16;
-                            let lo = (off & 0xFFF) as u16;
+                        let abs = offset.unsigned_abs();
+                        if abs < (1 << 24) {
+                            let hi = (abs >> 12) as u16;
+                            let lo = (abs & 0xFFF) as u16;
                             let base = if hi != 0 {
-                                e.add_imm(true, S0, rp, hi, true);
+                                if offset > 0 {
+                                    e.add_imm(true, S0, rp, hi, true);
+                                } else {
+                                    e.sub_imm(true, S0, rp, hi, true);
+                                }
                                 S0
                             } else {
                                 rp
                             };
                             if lo != 0 {
-                                e.add_imm(true, S0, base, lo, false);
+                                if offset > 0 {
+                                    e.add_imm(true, S0, base, lo, false);
+                                } else {
+                                    e.sub_imm(true, S0, base, lo, false);
+                                }
                             }
                         } else {
-                            e.mov_imm64(S1, off as u64);
+                            e.mov_imm64(S1, offset as i64 as u64);
                             e.add(true, S0, rp, S1);
                         }
                     }
@@ -4206,20 +4370,59 @@ fn emit_arm64_inst(
                 _ => 3,
             };
             let is_64 = sz == 3;
-            let acq_bit: u32 = if matches!(ord, 1 | 3 | 4) { 1 << 15 } else { 0 };
-            let rel_bit: u32 = if matches!(ord, 2 | 3 | 4) { 1 << 15 } else { 0 };
-            // Save X0..X3 on stack, copy (ptr, expected, desired) into (X0, X1, X2) safely.
-            Arm64Enc::new(buf).stp_pre(Gpr::X0, Gpr::X1, Gpr::SP, -16);
-            Arm64Enc::new(buf).stp_pre(Gpr::X2, Gpr::X3, Gpr::SP, -16);
-            let load_adj = |loc: Loc, dst: Gpr, is64: bool, buf: &mut CodeBuf| {
-                match loc {
+            let l_bit: u32 = if matches!(ord, 1 | 3 | 4) { 1 << 22 } else { 0 };
+            let r_bit: u32 = if matches!(ord, 2 | 3 | 4) { 1 << 15 } else { 0 };
+            let ord_sfx = match (l_bit != 0, r_bit != 0) {
+                (true, true) => "al",
+                (true, false) => "a",
+                (false, true) => "l",
+                (false, false) => "",
+            };
+            let sz_sfx = match sz {
+                0 => "b",
+                1 => "h",
+                _ => "",
+            };
+            let l_ptr = loc_of(ptr);
+            let l_exp = loc_of(expected);
+            let l_des = loc_of(desired);
+            let rd = dst_gp_reg(dst_loc, S0);
+            // Zero-spill fast path: `ptr` and `desired` in regs (or one in S1 when sz >= 2 & exp in reg).
+            if let (Loc::Reg(rp), Loc::Reg(re), Loc::Reg(rdes)) = (l_ptr, l_exp, l_des) {
+                let mut e = Arm64Enc::new(buf);
+                let cmp_exp = if sz == 0 {
+                    e.and_low_mask(false, S1, Gpr(re.0), 8);
+                    e.mov(false, S0, S1);
+                    S1
+                } else if sz == 1 {
+                    e.and_low_mask(false, S1, Gpr(re.0), 16);
+                    e.mov(false, S0, S1);
+                    S1
+                } else {
+                    e.mov(is_64, S0, Gpr(re.0));
+                    Gpr(re.0)
+                };
+                let cas = ((sz as u32) << 30)
+                    | 0x08A0_7C00u32
+                    | l_bit
+                    | r_bit
+                    | (S0.enc() << 16)
+                    | (Gpr(rp.0).enc() << 5)
+                    | Gpr(rdes.0).enc();
+                e.emit(cas);
+                asm!(e, "cas{ord_sfx}{sz_sfx} {}, {}, [{}]", S0.name(is_64), Gpr(rdes.0).name(is_64), Gpr(rp.0).name(true));
+                e.cmp(is_64, S0, cmp_exp);
+                e.cset(false, rd, Cond::Eq);
+                store_if_spilled_gp(dst_loc, rd, frame, buf);
+            } else {
+                // Slow path when one or more operands are spilled/remat: save only 1 pair (X0, X1).
+                Arm64Enc::new(buf).stp_pre(Gpr::X0, Gpr::X1, Gpr::SP, -16);
+                let load_adj = |loc: Loc, dst: Gpr, is64: bool, buf: &mut CodeBuf| match loc {
                     Loc::Reg(r) => {
                         let mut e = Arm64Enc::new(buf);
                         match r.0 {
-                            0 => e.ldr_uoff(3, dst, Gpr::SP, 16),
-                            1 => e.ldr_uoff(3, dst, Gpr::SP, 24),
-                            2 => e.ldr_uoff(3, dst, Gpr::SP, 0),
-                            3 => e.ldr_uoff(3, dst, Gpr::SP, 8),
+                            0 => e.ldr_uoff(3, dst, Gpr::SP, 0),
+                            1 => e.ldr_uoff(3, dst, Gpr::SP, 8),
                             _ => {
                                 if dst.0 != r.0 {
                                     e.mov(is64, dst, Gpr(r.0));
@@ -4228,12 +4431,12 @@ fn emit_arm64_inst(
                         }
                     }
                     Loc::Spill(slot) => {
-                        let off = frame.spill_base + slot as u32 * frame.spill_stride + 32;
+                        let off = frame.spill_base + slot as u32 * frame.spill_stride + 16;
                         emit_arm64_ldr_sp(&mut Arm64Enc::new(buf), dst, off);
                     }
                     Loc::Remat(ri) => match frame.remats[ri as usize] {
                         RematOp::SlotAddr(s, disp) => {
-                            let off = (frame.slot_offsets[s.0 as usize] as i32 + disp + 32) as u64;
+                            let off = (frame.slot_offsets[s.0 as usize] as i32 + disp + 16) as u64;
                             let mut e = Arm64Enc::new(buf);
                             e.mov_imm64(S1, off);
                             e.add(true, dst, Gpr::SP, S1);
@@ -4241,44 +4444,34 @@ fn emit_arm64_inst(
                         other => emit_arm64_remat_gp(&mut Arm64Enc::new(buf), dst, other, frame),
                     },
                     Loc::None => {}
+                };
+                load_adj(l_ptr, Gpr::X0, true, buf);
+                load_adj(l_exp, Gpr::X1, is_64, buf);
+                load_adj(l_des, S1, is_64, buf);
+                let mut e = Arm64Enc::new(buf);
+                if sz == 0 {
+                    e.and_low_mask(false, Gpr::X1, Gpr::X1, 8);
+                } else if sz == 1 {
+                    e.and_low_mask(false, Gpr::X1, Gpr::X1, 16);
                 }
-            };
-            load_adj(loc_of(ptr), Gpr::X0, true, buf);
-            load_adj(loc_of(expected), Gpr::X1, is_64, buf);
-            load_adj(loc_of(desired), Gpr::X2, is_64, buf);
-            let mut e = Arm64Enc::new(buf);
-            if sz == 0 {
-                e.and_low_mask(false, Gpr::X1, Gpr::X1, 8);
-            } else if sz == 1 {
-                e.and_low_mask(false, Gpr::X1, Gpr::X1, 16);
+                e.mov(is_64, S0, Gpr::X1);
+                let cas = ((sz as u32) << 30)
+                    | 0x08A0_7C00u32
+                    | l_bit
+                    | r_bit
+                    | (S0.enc() << 16)
+                    | (Gpr::X0.enc() << 5)
+                    | S1.enc();
+                e.emit(cas);
+                asm!(e, "cas{ord_sfx}{sz_sfx} {}, {}, [x0]", S0.name(is_64), S1.name(is_64));
+                e.cmp(is_64, S0, Gpr::X1);
+                e.cset(false, S0, Cond::Eq);
+                e.ldp_post(Gpr::X0, Gpr::X1, Gpr::SP, 16);
+                if rd != S0 {
+                    Arm64Enc::new(buf).mov(false, rd, S0);
+                }
+                store_if_spilled_gp(dst_loc, rd, frame, buf);
             }
-            let l_loop = e.buf.new_label();
-            let l_fail = e.buf.new_label();
-            let l_done = e.buf.new_label();
-            e.buf.bind_label(l_loop);
-            let ldxr = ((sz as u32) << 30) | 0x085F_7C00u32 | acq_bit | (Gpr::X0.enc() << 5) | S0.enc();
-            e.emit(ldxr);
-            asm!(e, "ldaxr {}, [x0]", S0.name(is_64));
-            e.cmp(is_64, S0, Gpr::X1);
-            e.b_cond(Cond::Ne, l_fail);
-            let stxr = ((sz as u32) << 30) | 0x0800_7C00u32 | rel_bit | (S1.enc() << 16) | (Gpr::X0.enc() << 5) | Gpr::X2.enc();
-            e.emit(stxr);
-            asm!(e, "stlxr w17, {}, [x0]", Gpr::X2.name(is_64));
-            e.cbnz(false, S1, l_loop);
-            e.movz(false, S0, 1, 0);
-            e.b(l_done);
-            e.buf.bind_label(l_fail);
-            e.emit(0xD503_3F5Fu32); // clrex
-            asm!(e, "clrex");
-            e.movz(false, S0, 0, 0);
-            e.buf.bind_label(l_done);
-            e.ldp_post(Gpr::X2, Gpr::X3, Gpr::SP, 16);
-            e.ldp_post(Gpr::X0, Gpr::X1, Gpr::SP, 16);
-            let rd = dst_gp_reg(dst_loc, S0);
-            if rd != S0 {
-                Arm64Enc::new(buf).mov(false, rd, S0);
-            }
-            store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::LoadRelaxed64 { ptr, offset } => {
             let rp = load_gp_reg(loc_of(ptr), S0, true, frame, buf);
@@ -6535,23 +6728,30 @@ fn emit_arm64_asm_op(
                     Arm64Enc::new(buf).mov(true, S1, new_sp);
                 }
                 let mut e = Arm64Enc::new(buf);
+                let adr_pos = e.buf.len();
+                // adr x0, #68 (points immediately after `ret` below).
+                e.emit(0x1000_0220u32);
+                asm!(e, "adr x0, #68");
+                e.stp_pre(Gpr::FP, Gpr::X0, Gpr::SP, -16);
                 let pairs = [
-                    (Gpr::X19, Gpr::X20),
-                    (Gpr::X21, Gpr::X22),
-                    (Gpr::X23, Gpr::X24),
-                    (Gpr::X25, Gpr::X26),
                     (Gpr::X27, Gpr::X28),
-                    (Gpr::FP, Gpr::LR),
+                    (Gpr::X25, Gpr::X26),
+                    (Gpr::X23, Gpr::X24),
+                    (Gpr::X21, Gpr::X22),
+                    (Gpr::X19, Gpr::X20),
                 ];
                 for (a, b) in pairs {
                     e.stp_pre(a, b, Gpr::SP, -16);
                 }
-                e.add_imm(true, Gpr::X19, Gpr::SP, 0, false);
-                e.str_uoff(3, Gpr::X19, S0, 0);
+                e.add_imm(true, Gpr::X0, Gpr::SP, 0, false);
+                e.str_uoff(3, Gpr::X0, S0, 0);
                 e.add_imm(true, Gpr::SP, S1, 0, false);
                 for (a, b) in pairs.into_iter().rev() {
                     e.ldp_post(a, b, Gpr::SP, 16);
                 }
+                e.ldp_post(Gpr::FP, Gpr::LR, Gpr::SP, 16);
+                e.ret();
+                debug_assert_eq!(e.buf.len() - adr_pos, 68);
             }
             _ => {
                 Arm64Enc::new(buf).brk(3);
@@ -6703,8 +6903,8 @@ mod tests {
         assert!(sp_adjust > 40_960);
 
         let mut buf = CodeBuf::new();
-        emit_arm64_prologue(&alloc, &frame, sp_adjust, alloc.has_calls, &mut buf);
-        emit_arm64_epilogue(&alloc, &frame, sp_adjust, alloc.has_calls, &mut buf);
+        emit_arm64_prologue(&alloc, &frame, sp_adjust, alloc.has_calls, false, &mut buf);
+        emit_arm64_epilogue(&alloc, &frame, sp_adjust, alloc.has_calls, false, &mut buf);
         buf.finish_labels().unwrap();
 
         let w = words(&buf);

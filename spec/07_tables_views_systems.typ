@@ -288,15 +288,18 @@ AsmTarget :
     ops such as `(r, g, b, a) = neon.ld4_u8(cur, 0)` and widening ops such as
     `neon.umlal_lo_u8` / `neon.shrn_lo_u16`). Using an intrinsic unavailable on `<target>`
     is a compile-time error.
-  - *Privileged OS / hardware intrinsics (`asm.privileged`):* Target namespaces also expose
-    1-to-1 system instructions for bare-metal kernel development (`x64.inb`/`inw`/`inl`,
-    `outb`/`outw`/`outl`, `cli`, `sti`, `hlt`, `read_cr0`/`2`/`3`/`4`, `write_cr0`/`3`/`4`,
-    `lgdt`, `lidt`, `ltr`, `invlpg`, `rdmsr`, `wrmsr`, `rdtsc`, `swapgs`, `context_switch`;
-    `arm64.wfi`, `wfe`, `sev`, `isb`, `dsb_sy`, `dmb_sy`, `daif_set`, `daif_clr`,
-    `read_tpidr_el1`/`write_tpidr_el1`, `read_vbar_el1`/`write_vbar_el1`,
-    `read_ttbr0_el1`/`write_ttbr0_el1`, `read_sctlr_el1`/`write_sctlr_el1`, `read_cntpct`,
-    `tlbi_vmalle1`, `context_switch`). Privileged intrinsics are forbidden in `--profile=sandbox`,
-    require an `unsafe:` block, and act as optimization/memory barriers.
+  - *Privileged OS / hardware intrinsics (`asm.privileged`, `ffi.arch`):* Safe `asm`
+    kernels forbid privileged ring-0 instructions. Instead, privileged hardware intrinsics
+    (`x64.inb`/`inw`/`inl`, `outb`/`outw`/`outl`, `cli`, `sti`, `hlt`,
+    `read_cr0`/`2`/`3`/`4`, `write_cr0`/`3`/`4`, `lgdt`, `lidt`, `ltr`, `invlpg`,
+    `rdmsr`, `wrmsr`, `rdtsc`, `swapgs`, `context_switch`; `arm64.wfi`, `wfe`, `sev`,
+    `isb`, `dsb_sy`, `dmb_sy`, `daif_set`, `daif_clr`, `read_tpidr_el1`/`write_tpidr_el1`,
+    `read_vbar_el1`/`write_vbar_el1`, `read_ttbr0_el1`/`write_ttbr0_el1`,
+    `read_sctlr_el1`/`write_sctlr_el1`, `read_cntpct`, `tlbi_vmalle1`, `context_switch`)
+    are called directly from normal `fn` bodies annotated with `@arch(x64)` or
+    `@arch(arm64)`, preserving normal overflow checks. Privileged intrinsics are forbidden
+    in `--profile=sandbox`, require an `unsafe:` block, and act as optimization/memory
+    barriers.
   - *Cross-platform compile-time memory safety (`asm.safety`):* Every `asm <target>.<name>`
     body is type-checked and verified on *all* host platforms (even when compiling for a
     different CPU architecture) by a fast abstract-interpretation cursor verifier:

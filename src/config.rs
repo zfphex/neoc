@@ -76,7 +76,11 @@ impl TargetOs {
     }
 }
 
-/// Supported 64-bit native targets (`types.prim.targets`).
+/// Supported 64-bit native targets (`types.prim.targets`, `@arch(x64|arm64)`).
+pub const ARCH_X64: u8 = 1 << 0;
+pub const ARCH_ARM64: u8 = 1 << 1;
+pub const ARCH_ALL: u8 = ARCH_X64 | ARCH_ARM64;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TargetArch {
     X86_64,
@@ -84,6 +88,13 @@ pub enum TargetArch {
 }
 
 impl TargetArch {
+    #[inline]
+    pub const fn mask(self) -> u8 {
+        match self {
+            TargetArch::X86_64 => ARCH_X64,
+            TargetArch::AArch64 => ARCH_ARM64,
+        }
+    }
     pub const fn host() -> Self {
         #[cfg(target_arch = "aarch64")]
         {

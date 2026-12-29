@@ -1244,9 +1244,6 @@ pub mod jit {
             num_fns: usize,
             entry_fn: Option<usize>,
         ) -> Result<(Self, Option<usize>), String> {
-            use super::RelocKind;
-            use crate::config::TargetArch;
-
             let inline_ro_len = inline_rodata.len() as u32;
             let mut chunk_bases = Vec::with_capacity(chunks.len());
             let mut data_base_indices = Vec::with_capacity(chunks.len());
@@ -1298,75 +1295,22 @@ pub mod jit {
                                         data_offsets: &[usize]|
              -> Result<(), String> {
                 chunk_slice[..c.code.len()].copy_from_slice(&c.code);
-                let mut cur = c.code.len();
-                let slice_len = chunk_slice.len();
-                while cur < slice_len {
-                    match arch {
-                        TargetArch::X86_64 => {
-                            chunk_slice[cur] = 0x90;
-                            cur += 1;
-                        }
-                        TargetArch::AArch64 => {
-                            if cur + 4 <= slice_len {
-                                chunk_slice[cur..cur + 4]
-                                    .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
-                                cur += 4;
-                            } else {
-                                chunk_slice[cur] = 0;
-                                cur += 1;
-                            }
-                        }
-                    }
-                }
+                super::fill_nop_padding(arch, &mut chunk_slice[c.code.len()..]);
                 for &(site_local, target_id, kind) in &c.relocs {
-                    let target = match kind {
-                        RelocKind::X86Rel32
-                        | RelocKind::Arm64Branch26
-                        | RelocKind::Arm64FnAdr
-                        | RelocKind::X86FnRipRel32 => {
-                            if (target_id & super::WORKER_THUNK_TAG) != 0 {
-                                base + c.thunk_entries
-                                    [(target_id & !super::WORKER_THUNK_TAG) as usize]
-                                    .code_start as usize
-                            } else {
-                                fn_offsets[target_id as usize]
-                            }
-                        }
-                        RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => {
-                            if target_id < inline_ro_len {
-                                data_offsets[target_id as usize]
-                            } else {
-                                data_offsets[(data_base_idx + (target_id - inline_ro_len)) as usize]
-                            }
-                        }
-                        RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => {
-                            let blob = if target_id < inline_ro_len {
-                                &inline_rodata[target_id as usize]
-                            } else {
-                                &c.rodata[(target_id - inline_ro_len) as usize]
-                            };
-                            let s = super::cstr_bytes_as_str(blob);
-                            jit_objc.lookup(&s, false)
-                        }
-                        RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => {
-                            let blob = if target_id < inline_ro_len {
-                                &inline_rodata[target_id as usize]
-                            } else {
-                                &c.rodata[(target_id - inline_ro_len) as usize]
-                            };
-                            let s = super::cstr_bytes_as_str(blob);
-                            jit_objc.lookup(&s, true)
-                        }
-                        RelocKind::Arm64ExternDataGot | RelocKind::X86ExternDataGot => {
-                            let blob = if target_id < inline_ro_len {
-                                &inline_rodata[target_id as usize]
-                            } else {
-                                &c.rodata[(target_id - inline_ro_len) as usize]
-                            };
-                            let s = super::cstr_bytes_as_str(blob);
-                            jit_objc.lookup_ext_data(&s)
-                        }
-                        RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => continue,
+                    let Some(target) = super::resolve_jit_reloc_target(
+                        kind,
+                        target_id,
+                        inline_ro_len,
+                        data_base_idx,
+                        inline_rodata,
+                        c,
+                        fn_offsets,
+                        data_offsets,
+                        &jit_objc,
+                        |ti| base + c.thunk_entries[ti].code_start as usize,
+                    )?
+                    else {
+                        continue;
                     };
                     super::patch_reloc(chunk_slice, site_local, base + site_local, target, kind)?;
                 }
@@ -4290,6 +4234,7 @@ pub struct ChunkFnEntry {
     pub line_start: u32,
     pub line_len: u32,
     pub stack_bytes: u32,
+    pub has_unknown_call: bool,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -4404,6 +4349,81 @@ pub fn compute_live_in_chunks(
         }
     }
     (live_fns, live_thunks)
+}
+
+/// Fills inter-chunk alignment padding with architecture-appropriate NOPs.
+fn fill_nop_padding(arch: TargetArch, slice: &mut [u8]) {
+    match arch {
+        TargetArch::X86_64 => slice.fill(0x90),
+        TargetArch::AArch64 => {
+            let mut cur = 0usize;
+            while cur + 4 <= slice.len() {
+                slice[cur..cur + 4].copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                cur += 4;
+            }
+            if cur < slice.len() {
+                slice[cur..].fill(0);
+            }
+        }
+    }
+}
+
+/// Resolves the absolute byte target for one JIT chunk relocation (shared by direct-JIT and full linkers).
+#[allow(clippy::too_many_arguments)]
+fn resolve_jit_reloc_target(
+    kind: RelocKind,
+    target_id: u32,
+    inline_ro_len: u32,
+    data_base_idx: u32,
+    inline_rodata: &[Vec<u8>],
+    c: &WorkerCodeChunk,
+    fn_offsets: &[usize],
+    data_offsets: &[usize],
+    jit_objc: &JitObjcSlots,
+    thunk_offset: impl FnOnce(usize) -> usize,
+) -> Result<Option<usize>, String> {
+    let ro_blob = |tid: u32| -> &[u8] {
+        if tid < inline_ro_len {
+            &inline_rodata[tid as usize]
+        } else {
+            &c.rodata[(tid - inline_ro_len) as usize]
+        }
+    };
+    let target = match kind {
+        RelocKind::X86Rel32
+        | RelocKind::Arm64Branch26
+        | RelocKind::Arm64FnAdr
+        | RelocKind::X86FnRipRel32 => {
+            if (target_id & WORKER_THUNK_TAG) != 0 {
+                thunk_offset((target_id & !WORKER_THUNK_TAG) as usize)
+            } else {
+                *fn_offsets
+                    .get(target_id as usize)
+                    .ok_or_else(|| format!("relocation to invalid fn #{target_id}"))?
+            }
+        }
+        RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => {
+            if target_id < inline_ro_len {
+                data_offsets[target_id as usize]
+            } else {
+                data_offsets[(data_base_idx + (target_id - inline_ro_len)) as usize]
+            }
+        }
+        RelocKind::Arm64ObjcSelRef | RelocKind::X86ObjcSelRef => {
+            let s = cstr_bytes_as_str(ro_blob(target_id));
+            jit_objc.lookup(&s, false)
+        }
+        RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => {
+            let s = cstr_bytes_as_str(ro_blob(target_id));
+            jit_objc.lookup(&s, true)
+        }
+        RelocKind::Arm64ExternDataGot | RelocKind::X86ExternDataGot => {
+            let s = cstr_bytes_as_str(ro_blob(target_id));
+            jit_objc.lookup_ext_data(&s)
+        }
+        RelocKind::Arm64RuntimeBranch26 | RelocKind::X86RuntimeRel32 => return Ok(None),
+    };
+    Ok(Some(target))
 }
 
 /// Unified chunk linker supporting JIT, AOT, shared `@inline` rodata, and optional DCE.
@@ -4716,6 +4736,25 @@ pub fn link_worker_chunks_full(
         let data_base_idx = data_base_indices[ci];
         for &(site_local, target_id, kind) in &c.relocs[rs as usize..re as usize] {
             let site = abs_base + (site_local - local_start);
+            if !aot {
+                let Some(target) = resolve_jit_reloc_target(
+                    kind,
+                    target_id,
+                    inline_ro_len,
+                    data_base_idx,
+                    inline_rodata,
+                    c,
+                    &fn_offsets,
+                    &data_offsets,
+                    &jit_objc,
+                    |ti| thunk_abs_offsets[ci][ti],
+                )?
+                else {
+                    continue;
+                };
+                patch_reloc(&mut code, site, site, target, kind)?;
+                continue;
+            }
             let target = match kind {
                 RelocKind::X86Rel32
                 | RelocKind::Arm64Branch26
@@ -4729,15 +4768,10 @@ pub fn link_worker_chunks_full(
                             .ok_or_else(|| format!("relocation to invalid fn #{target_id}"))?
                     }
                 }
-                RelocKind::X86RuntimeRel32 | RelocKind::Arm64RuntimeBranch26 => {
-                    if !aot {
-                        continue;
-                    }
-                    *rt_stubs
-                        .get(target_id as usize)
-                        .filter(|&&v| v != usize::MAX)
-                        .ok_or_else(|| format!("invalid runtime fn id #{target_id}"))?
-                }
+                RelocKind::X86RuntimeRel32 | RelocKind::Arm64RuntimeBranch26 => *rt_stubs
+                    .get(target_id as usize)
+                    .filter(|&&v| v != usize::MAX)
+                    .ok_or_else(|| format!("invalid runtime fn id #{target_id}"))?,
                 RelocKind::Arm64DataAdr | RelocKind::X86DataRipRel32 => {
                     if target_id < inline_ro_len {
                         data_offsets[target_id as usize]
@@ -4751,12 +4785,8 @@ pub fn link_worker_chunks_full(
                     } else {
                         &c.rodata[(target_id - inline_ro_len) as usize]
                     };
-                    let name = cstr_bytes_as_str(blob);
-                    if aot {
-                        objc_selref_patches.push((site, name.into_owned()));
-                        continue;
-                    }
-                    jit_objc.lookup(&name, false)
+                    objc_selref_patches.push((site, cstr_bytes_as_str(blob).into_owned()));
+                    continue;
                 }
                 RelocKind::Arm64ObjcClassRef | RelocKind::X86ObjcClassRef => {
                     let blob = if target_id < inline_ro_len {
@@ -4764,12 +4794,8 @@ pub fn link_worker_chunks_full(
                     } else {
                         &c.rodata[(target_id - inline_ro_len) as usize]
                     };
-                    let name = cstr_bytes_as_str(blob);
-                    if aot {
-                        objc_classref_patches.push((site, name.into_owned()));
-                        continue;
-                    }
-                    jit_objc.lookup(&name, true)
+                    objc_classref_patches.push((site, cstr_bytes_as_str(blob).into_owned()));
+                    continue;
                 }
                 RelocKind::Arm64ExternDataGot | RelocKind::X86ExternDataGot => {
                     let blob = if target_id < inline_ro_len {
@@ -4778,19 +4804,16 @@ pub fn link_worker_chunks_full(
                         &c.rodata[(target_id - inline_ro_len) as usize]
                     };
                     let name = cstr_bytes_as_str(blob);
-                    if aot {
-                        if !ext_stubs.contains_key(name.as_ref()) {
-                            imports.push(ImportEntry {
-                                name: name.as_ref().to_string(),
-                                lib: classify_import_lib(&name),
-                                stub_offset: usize::MAX,
-                            });
-                            ext_stubs.insert(name.clone(), usize::MAX);
-                        }
-                        extern_data_patches.push((site, name.into_owned()));
-                        continue;
+                    if !ext_stubs.contains_key(name.as_ref()) {
+                        imports.push(ImportEntry {
+                            name: name.as_ref().to_string(),
+                            lib: classify_import_lib(&name),
+                            stub_offset: usize::MAX,
+                        });
+                        ext_stubs.insert(name.clone(), usize::MAX);
                     }
-                    jit_objc.lookup_ext_data(&name)
+                    extern_data_patches.push((site, name.into_owned()));
+                    continue;
                 }
             };
             patch_reloc(&mut code, site, site, target, kind)?;
@@ -6829,79 +6852,20 @@ pub fn emit_pe_64(prog: &LinkedProgram) -> Vec<u8> {
 
     // Pre-size final PE buffer once: copy `prog.code` directly and patch in place.
     let mut out = vec![0u8; (rdata_raw_ptr + rdata_raw_size) as usize];
-    // DOS header ("MZ") + e_lfanew = 0x80
-    out[0] = b'M';
-    out[1] = b'Z';
-    out[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-
-    let mut pos = 0x80usize;
-    let write_slice = |buf: &mut [u8], p: &mut usize, data: &[u8]| {
-        buf[*p..*p + data.len()].copy_from_slice(data);
-        *p += data.len();
-    };
-
-    // PE signature + COFF File Header (24 bytes)
-    write_slice(&mut out, &mut pos, b"PE\0\0");
-    let machine: u16 = match prog.arch {
-        TargetArch::X86_64 => 0x8664,
-        TargetArch::AArch64 => 0xAA64,
-    };
-    write_slice(&mut out, &mut pos, &machine.to_le_bytes());
-    write_slice(&mut out, &mut pos, &2u16.to_le_bytes()); // NumberOfSections = 2 (.text, .rdata)
-    write_slice(&mut out, &mut pos, &[0u8; 12]);
-    write_slice(&mut out, &mut pos, &240u16.to_le_bytes()); // SizeOfOptionalHeader
-    write_slice(&mut out, &mut pos, &0x0022u16.to_le_bytes()); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
-
-    // PE32+ Optional Header (240 bytes)
-    let opt_start = pos;
-    let entry_rva = TEXT_RVA + start_off as u32;
-    write_slice(&mut out, &mut pos, &0x020Bu16.to_le_bytes()); // PE32+ Magic
-    pos = opt_start + 16;
-    write_slice(&mut out, &mut pos, &entry_rva.to_le_bytes()); // AddressOfEntryPoint
-    pos = opt_start + 24;
-    write_slice(&mut out, &mut pos, &0x0001_4000_0000u64.to_le_bytes()); // ImageBase
-    write_slice(&mut out, &mut pos, &SECT_ALIGN.to_le_bytes()); // SectionAlignment
-    write_slice(&mut out, &mut pos, &FILE_ALIGN.to_le_bytes()); // FileAlignment
-    pos = opt_start + 40;
-    write_slice(&mut out, &mut pos, &6u16.to_le_bytes()); // MajorOSVersion
-    pos = opt_start + 48;
-    write_slice(&mut out, &mut pos, &6u16.to_le_bytes()); // MajorSubsystemVersion
-    pos = opt_start + 56;
-    write_slice(&mut out, &mut pos, &img_size.to_le_bytes()); // SizeOfImage
-    write_slice(&mut out, &mut pos, &FILE_ALIGN.to_le_bytes()); // SizeOfHeaders
-    pos = opt_start + 68;
-    write_slice(&mut out, &mut pos, &3u16.to_le_bytes()); // IMAGE_SUBSYSTEM_WINDOWS_CUI
-    // DllCharacteristics: HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | NO_SEH
-    write_slice(&mut out, &mut pos, &0x0560u16.to_le_bytes());
-    pos = opt_start + 108;
-    write_slice(&mut out, &mut pos, &16u32.to_le_bytes()); // NumberOfRvaAndSizes = 16
-    // DataDirectory[1]: Import Directory Table
-    pos = opt_start + 112 + 8;
-    write_slice(&mut out, &mut pos, &idt_rva.to_le_bytes());
-    write_slice(&mut out, &mut pos, &idt_size.to_le_bytes());
-    // DataDirectory[12]: Import Address Table
-    pos = opt_start + 112 + 12 * 8;
-    write_slice(&mut out, &mut pos, &iat_rva.to_le_bytes());
-    write_slice(&mut out, &mut pos, &iat_size.to_le_bytes());
-    pos = opt_start + 240;
-
-    // Section Header 1: `.text` (40 bytes)
-    write_slice(&mut out, &mut pos, b".text\0\0\0");
-    write_slice(&mut out, &mut pos, &text_vsize.to_le_bytes());
-    write_slice(&mut out, &mut pos, &TEXT_RVA.to_le_bytes());
-    write_slice(&mut out, &mut pos, &text_raw_size.to_le_bytes());
-    write_slice(&mut out, &mut pos, &text_raw_ptr.to_le_bytes());
-    pos += 12;
-    write_slice(&mut out, &mut pos, &0x6000_0020u32.to_le_bytes()); // CODE | EXECUTE | READ
-
-    // Section Header 2: `.rdata` (40 bytes)
-    write_slice(&mut out, &mut pos, b".rdata\0\0");
-    write_slice(&mut out, &mut pos, &rdata_vsize.to_le_bytes());
-    write_slice(&mut out, &mut pos, &rdata_rva.to_le_bytes());
-    write_slice(&mut out, &mut pos, &rdata_raw_size.to_le_bytes());
-    write_slice(&mut out, &mut pos, &rdata_raw_ptr.to_le_bytes());
-    pos += 12;
-    write_slice(&mut out, &mut pos, &0x4000_0040u32.to_le_bytes()); // INITIALIZED_DATA | READ
+    write_pe32plus_headers(
+        &mut out,
+        prog.arch,
+        TEXT_RVA + start_off as u32,
+        img_size,
+        6,
+        PE_SUBSYSTEM_CONSOLE,
+        0x0560, // HIGH_ENTROPY_VA | DYNAMIC_BASE | NX_COMPAT | NO_SEH
+        &[(1, idt_rva, idt_size), (12, iat_rva, iat_size)],
+        &[
+            (*b".text\0\0\0", text_vsize, TEXT_RVA, text_raw_size, text_raw_ptr, 0x6000_0020),
+            (*b".rdata\0\0", rdata_vsize, rdata_rva, rdata_raw_size, rdata_raw_ptr, 0x4000_0040),
+        ],
+    );
 
     // Write `.text` directly into `out`, append `_start`, and patch IAT stubs in place.
     let text_slice = &mut out[text_raw_ptr as usize..text_raw_ptr as usize + text_len];
@@ -6956,6 +6920,79 @@ pub const PE_SUBSYSTEM_WINDOWS: u16 = 2;
 pub const PE_SUBSYSTEM_CONSOLE: u16 = 3;
 pub const PE_SUBSYSTEM_EFI_APP: u16 = 10;
 
+/// Shared PE32+ DOS/COFF/Optional Header and section table writer for `emit_pe_64` and `emit_uefi_pe`.
+#[allow(clippy::too_many_arguments)]
+fn write_pe32plus_headers(
+    out: &mut [u8],
+    arch: TargetArch,
+    entry_rva: u32,
+    img_size: u32,
+    os_ver: u16,
+    subsystem: u16,
+    dll_chars: u16,
+    data_dirs: &[(usize, u32, u32)],
+    sections: &[([u8; 8], u32, u32, u32, u32, u32)],
+) {
+    const FILE_ALIGN: u32 = 0x200;
+    const SECT_ALIGN: u32 = 0x1000;
+    out[0] = b'M';
+    out[1] = b'Z';
+    out[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
+    let mut pos = 0x80usize;
+    let put = |buf: &mut [u8], p: &mut usize, data: &[u8]| {
+        buf[*p..*p + data.len()].copy_from_slice(data);
+        *p += data.len();
+    };
+    let machine: u16 = match arch {
+        TargetArch::X86_64 => 0x8664,
+        TargetArch::AArch64 => 0xAA64,
+    };
+    put(out, &mut pos, b"PE\0\0");
+    put(out, &mut pos, &machine.to_le_bytes());
+    put(out, &mut pos, &(sections.len() as u16).to_le_bytes());
+    put(out, &mut pos, &[0u8; 12]);
+    put(out, &mut pos, &240u16.to_le_bytes()); // SizeOfOptionalHeader
+    put(out, &mut pos, &0x0022u16.to_le_bytes()); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
+
+    let opt = pos;
+    put(out, &mut pos, &0x020Bu16.to_le_bytes()); // PE32+ Magic
+    pos = opt + 16;
+    put(out, &mut pos, &entry_rva.to_le_bytes());
+    pos = opt + 24;
+    put(out, &mut pos, &0x0001_4000_0000u64.to_le_bytes()); // ImageBase
+    put(out, &mut pos, &SECT_ALIGN.to_le_bytes());
+    put(out, &mut pos, &FILE_ALIGN.to_le_bytes());
+    if os_ver != 0 {
+        pos = opt + 40;
+        put(out, &mut pos, &os_ver.to_le_bytes());
+        pos = opt + 48;
+        put(out, &mut pos, &os_ver.to_le_bytes());
+    }
+    pos = opt + 56;
+    put(out, &mut pos, &img_size.to_le_bytes());
+    put(out, &mut pos, &FILE_ALIGN.to_le_bytes()); // SizeOfHeaders
+    pos = opt + 68;
+    put(out, &mut pos, &subsystem.to_le_bytes());
+    put(out, &mut pos, &dll_chars.to_le_bytes());
+    pos = opt + 108;
+    put(out, &mut pos, &16u32.to_le_bytes()); // NumberOfRvaAndSizes
+    for &(dir_idx, rva, sz) in data_dirs {
+        pos = opt + 112 + dir_idx * 8;
+        put(out, &mut pos, &rva.to_le_bytes());
+        put(out, &mut pos, &sz.to_le_bytes());
+    }
+    pos = opt + 240;
+    for &(name, vsize, rva, raw_sz, raw_ptr, chars) in sections {
+        put(out, &mut pos, &name);
+        put(out, &mut pos, &vsize.to_le_bytes());
+        put(out, &mut pos, &rva.to_le_bytes());
+        put(out, &mut pos, &raw_sz.to_le_bytes());
+        put(out, &mut pos, &raw_ptr.to_le_bytes());
+        pos += 12;
+        put(out, &mut pos, &chars.to_le_bytes());
+    }
+}
+
 /// Emits a self-contained freestanding UEFI PE32+ application image (`BOOTX64.EFI` / `BOOTAA64.EFI`)
 /// with zero imports, direct `AddressOfEntryPoint` to `@entry`, `Subsystem = 10` (`EFI_APPLICATION`),
 /// and a minimal `.reloc` section. Requires ZERO external linker.
@@ -6975,69 +7012,20 @@ pub fn emit_uefi_pe(prog: &LinkedProgram) -> Vec<u8> {
     let img_size: u32 = reloc_rva + SECT_ALIGN;
 
     let mut out = vec![0u8; (reloc_raw_ptr + reloc_raw_size) as usize];
-    out[0] = b'M';
-    out[1] = b'Z';
-    out[0x3C..0x40].copy_from_slice(&0x80u32.to_le_bytes());
-
-    let mut pos = 0x80usize;
-    let write_slice = |buf: &mut [u8], p: &mut usize, data: &[u8]| {
-        buf[*p..*p + data.len()].copy_from_slice(data);
-        *p += data.len();
-    };
-
-    // PE signature + COFF File Header (24 bytes)
-    write_slice(&mut out, &mut pos, b"PE\0\0");
-    let machine: u16 = match prog.arch {
-        TargetArch::X86_64 => 0x8664,
-        TargetArch::AArch64 => 0xAA64,
-    };
-    write_slice(&mut out, &mut pos, &machine.to_le_bytes());
-    write_slice(&mut out, &mut pos, &2u16.to_le_bytes()); // NumberOfSections = 2 (.text, .reloc)
-    write_slice(&mut out, &mut pos, &[0u8; 12]);
-    write_slice(&mut out, &mut pos, &240u16.to_le_bytes()); // SizeOfOptionalHeader
-    write_slice(&mut out, &mut pos, &0x0022u16.to_le_bytes()); // EXECUTABLE_IMAGE | LARGE_ADDRESS_AWARE
-
-    // PE32+ Optional Header (240 bytes)
-    let opt_start = pos;
-    let entry_rva = TEXT_RVA + prog.entry_offset.unwrap_or(0) as u32;
-    write_slice(&mut out, &mut pos, &0x020Bu16.to_le_bytes()); // PE32+ Magic
-    pos = opt_start + 16;
-    write_slice(&mut out, &mut pos, &entry_rva.to_le_bytes()); // AddressOfEntryPoint
-    pos = opt_start + 24;
-    write_slice(&mut out, &mut pos, &0x0001_4000_0000u64.to_le_bytes()); // ImageBase
-    write_slice(&mut out, &mut pos, &SECT_ALIGN.to_le_bytes()); // SectionAlignment
-    write_slice(&mut out, &mut pos, &FILE_ALIGN.to_le_bytes()); // FileAlignment
-    pos = opt_start + 56;
-    write_slice(&mut out, &mut pos, &img_size.to_le_bytes()); // SizeOfImage
-    write_slice(&mut out, &mut pos, &FILE_ALIGN.to_le_bytes()); // SizeOfHeaders
-    pos = opt_start + 68;
-    write_slice(&mut out, &mut pos, &PE_SUBSYSTEM_EFI_APP.to_le_bytes()); // IMAGE_SUBSYSTEM_EFI_APPLICATION
-    write_slice(&mut out, &mut pos, &0x0140u16.to_le_bytes()); // DYNAMIC_BASE | NX_COMPAT
-    pos = opt_start + 108;
-    write_slice(&mut out, &mut pos, &16u32.to_le_bytes()); // NumberOfRvaAndSizes = 16
-    // DataDirectory[5]: Base Relocation Table
-    pos = opt_start + 112 + 5 * 8;
-    write_slice(&mut out, &mut pos, &reloc_rva.to_le_bytes());
-    write_slice(&mut out, &mut pos, &reloc_vsize.to_le_bytes());
-    pos = opt_start + 240;
-
-    // Section Header 1: `.text`
-    write_slice(&mut out, &mut pos, b".text\0\0\0");
-    write_slice(&mut out, &mut pos, &text_vsize.to_le_bytes());
-    write_slice(&mut out, &mut pos, &TEXT_RVA.to_le_bytes());
-    write_slice(&mut out, &mut pos, &text_raw_size.to_le_bytes());
-    write_slice(&mut out, &mut pos, &text_raw_ptr.to_le_bytes());
-    pos += 12;
-    write_slice(&mut out, &mut pos, &0x6000_0020u32.to_le_bytes()); // CODE | EXECUTE | READ
-
-    // Section Header 2: `.reloc`
-    write_slice(&mut out, &mut pos, b".reloc\0\0");
-    write_slice(&mut out, &mut pos, &reloc_vsize.to_le_bytes());
-    write_slice(&mut out, &mut pos, &reloc_rva.to_le_bytes());
-    write_slice(&mut out, &mut pos, &reloc_raw_size.to_le_bytes());
-    write_slice(&mut out, &mut pos, &reloc_raw_ptr.to_le_bytes());
-    pos += 12;
-    write_slice(&mut out, &mut pos, &0x4200_0040u32.to_le_bytes()); // INITIALIZED_DATA | DISCARDABLE | READ
+    write_pe32plus_headers(
+        &mut out,
+        prog.arch,
+        TEXT_RVA + prog.entry_offset.unwrap_or(0) as u32,
+        img_size,
+        0,
+        PE_SUBSYSTEM_EFI_APP,
+        0x0140, // DYNAMIC_BASE | NX_COMPAT
+        &[(5, reloc_rva, reloc_vsize)],
+        &[
+            (*b".text\0\0\0", text_vsize, TEXT_RVA, text_raw_size, text_raw_ptr, 0x6000_0020),
+            (*b".reloc\0\0", reloc_vsize, reloc_rva, reloc_raw_size, reloc_raw_ptr, 0x4200_0040),
+        ],
+    );
 
     out[text_raw_ptr as usize..text_raw_ptr as usize + prog.code.len()]
         .copy_from_slice(&prog.code);
