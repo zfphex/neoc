@@ -4287,7 +4287,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     };
                     if let Some(x_expr) = sincos_expr {
                         let xv = self.lower_expr(x_expr);
-                        let x64 = self.coerce_value(xv, TypeId::F64);
+                        let x64 = self.cast_value(xv, self.typed.expr_types[x_expr.0 as usize], TypeId::F64);
                         let r1 = self.ir.push_args(&[x64]);
                         let sv = self.ir.push_inst(
                             self.cur_bb,
@@ -12285,7 +12285,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             if let Some(ae) = arg_expr {
                 let mut av = self.lower_expr(ae);
                 if self.ir.val_ty(av) != ir_ty {
-                    av = self.ir.push_inst(self.cur_bb, ir_ty, Op::FloatCast(av));
+                    let dst_ty = if ir_ty == IrType::F32 { TypeId::F32 } else { TypeId::F64 };
+                    av = self.cast_value(av, self.typed.expr_types[ae.0 as usize], dst_ty);
                 }
                 let op = match rt {
                     RuntimeFn::MathSqrt => Op::FSqrt(av),
@@ -12302,9 +12303,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let mut n_args = 0usize;
         if let Some(recv) = receiver {
             let rv = self.lower_expr(recv);
-            let rv = if self.ir.val_ty(rv) == IrType::F32 {
-                self.ir
-                    .push_inst(self.cur_bb, IrType::F64, Op::FloatCast(rv))
+            let rv = if self.ir.val_ty(rv) != IrType::F64 {
+                self.cast_value(rv, self.typed.expr_types[recv.0 as usize], TypeId::F64)
             } else {
                 rv
             };
@@ -12313,9 +12313,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
         for a in call_args {
             let v = self.lower_expr(a.expr);
-            let v = if self.ir.val_ty(v) == IrType::F32 {
-                self.ir
-                    .push_inst(self.cur_bb, IrType::F64, Op::FloatCast(v))
+            let v = if self.ir.val_ty(v) != IrType::F64 {
+                self.cast_value(v, self.typed.expr_types[a.expr.0 as usize], TypeId::F64)
             } else {
                 v
             };
@@ -16797,7 +16796,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     _ => call_args[0].expr,
                 };
                 let xv = self.lower_expr(x_expr);
-                let x64 = self.coerce_value(xv, TypeId::F64);
+                let x64 = self.cast_value(xv, self.typed.expr_types[x_expr.0 as usize], TypeId::F64);
                 let elem_ty = match &self.tmeta(ty).kind {
                     TypeKind::Tuple(elems) if !elems.is_empty() => elems[0],
                     _ => TypeId::F64,
