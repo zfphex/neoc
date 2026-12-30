@@ -1,8 +1,11 @@
 use neoc::config::{CompileOptions, TargetOs};
 use neoc::driver::compile_source;
+#[cfg(any(windows, target_os = "macos"))]
 use neoc::flamegraph::{
-    FrameBucket, ProfileSort, analyze_raw_profile, format_compare_table, format_fn_drilldown,
-    format_terminal_report, format_threads_report, parse_folded, parse_xctrace_xml,
+    format_compare_table, format_fn_drilldown, format_threads_report, parse_folded,
+};
+use neoc::flamegraph::{
+    FrameBucket, ProfileSort, analyze_raw_profile, format_terminal_report, parse_xctrace_xml,
     serialize_folded, write_flamegraph_svg,
 };
 use neoc::link::jit::{JitMemory, RawProfile, SamplerGuard, SamplerMode};
@@ -18,6 +21,7 @@ fn profile_opts() -> CompileOptions {
     opts
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn flamegraph_unwinds_deep_stacks_and_ranks_hot_fns() {
     let src = r#"
@@ -173,6 +177,7 @@ fn main() -> i32:
     assert_eq!(a.bucket_weights[FrameBucket::User as usize], 4_500_000);
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn flamegraph_unwinds_huge_128kb_stack_frame_and_recursion() {
     let src = r#"
@@ -228,6 +233,7 @@ fn main() -> i32:
     );
 }
 
+#[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn flamegraph_tracks_par_loop_workers_and_neort_allocs() {
     let src = r#"
@@ -307,4 +313,17 @@ fn main() -> i32:
     let tmp_svg = std::env::temp_dir().join("neoc_test_empty.svg");
     write_flamegraph_svg(&a, "empty", None, &tmp_svg).expect("write empty svg");
     let _ = std::fs::remove_file(&tmp_svg);
+}
+
+#[cfg(not(any(windows, target_os = "macos")))]
+#[test]
+fn flamegraph_sampler_reports_unsupported_platform() {
+    let err = match SamplerGuard::start(997, SamplerMode::Auto) {
+        Ok(_) => panic!("expected unsupported-platform error on this OS"),
+        Err(err) => err,
+    };
+    assert!(
+        err.contains("Windows and macOS only"),
+        "unexpected error: {err}"
+    );
 }
