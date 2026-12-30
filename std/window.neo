@@ -367,6 +367,12 @@ fn framebuffer(win: Window) -> Option[Ptr[u32]]:
         p = _win_platform_framebuffer_ptr(win.inner.platform, false) or return None
         return Some(p)
 
+fn framebuffer_discard(win: Window) -> Option[Ptr[u32]]:
+    unsafe:
+        _win_platform_sync_framebuffer(win.inner.platform, win.inner.state.scaled_w, win.inner.state.scaled_h)
+        p = _win_platform_framebuffer_ptr(win.inner.platform, true) or return None
+        return Some(p)
+
 fn framebuffer_slice(mut win: Window) -> mut [u32] from win:
     unsafe:
         sw = win.inner.state.scaled_w

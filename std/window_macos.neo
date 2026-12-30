@@ -1348,7 +1348,9 @@ fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):
                     pw.surfaces[i & 3].dirty_rects.clear()
                 else:
                     loop r in rects:
-                        win_record_dirty_rect(pw.surfaces[i & 3].dirty_rects, pw.surfaces[i & 3].full_dirty, r, pw.fb_w, pw.fb_h)
+                        if pw.surfaces[i & 3].full_dirty:
+                            break
+                        pw.surfaces[i & 3].full_dirty = win_record_dirty_rect(pw.surfaces[i & 3].dirty_rects, pw.surfaces[i & 3].full_dirty, r, pw.fb_w, pw.fb_h)
             present_surface = pw.surfaces[(target_idx as u64) & 3].surface
             pw.front_surface = target_idx
 

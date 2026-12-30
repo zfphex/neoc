@@ -501,31 +501,30 @@ fn win_utf16_to_string(p: Ptr[u16], len: u64) -> String:
 # Damage Rect Merging Helper (shared by IOSurface swapchain)
 # ------------------------------------------------------------------------------
 
-fn win_record_dirty_rect(mut list: Vec[DamageRect], mut full: bool, r: DamageRect, fb_w: i32, fb_h: i32):
+fn win_record_dirty_rect(mut list: Vec[DamageRect], full: bool, r: DamageRect, fb_w: i32, fb_h: i32) -> bool:
     if full:
-        return
+        return true
     x0 = max(r.x, 0)
     y0 = max(r.y, 0)
     x1 = clamp(r.x + r.w, 0, fb_w)
     y1 = clamp(r.y + r.h, 0, fb_h)
     if x1 <= x0 || y1 <= y0:
-        return
+        return false
     clamped = DamageRect(x: x0, y: y0, w: x1 - x0, h: y1 - y0)
     if clamped.w == fb_w && clamped.h == fb_h:
-        full = true
         list.clear()
-        return
+        return true
     loop i in 0..list.len():
         ex = list[i]
         ex1 = ex.x + ex.w
         ey1 = ex.y + ex.h
         if x0 >= ex.x && y0 >= ex.y && x1 <= ex1 && y1 <= ey1:
-            return
+            return false
         if ex.x >= x0 && ex.y >= y0 && ex1 <= x1 && ey1 <= y1:
             list[i] = clamped
-            return
+            return false
     if list.len() >= 32:
-        full = true
         list.clear()
-    else:
-        list.push(clamped)
+        return true
+    list.push(clamped)
+    return false

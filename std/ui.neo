@@ -3450,6 +3450,519 @@ fn Ui.animate_i32(mut ui: Ui, mut a: Anim, target: i32, duration: f32, ease_type
 # 10. Frame Presentation & Event Loop Integration
 # ------------------------------------------------------------------------------
 
+fn Ui.prepare_damage(
+    mut ui: Ui,
+    fb_w: i32,
+    fb_h: i32,
+    win_scale: i32,
+    bg_color: u32,
+) -> (i32, bool):
+    if fb_w <= 0 || fb_h <= 0:
+        return 0, false
+    s = win_scale as f32
+
+    cols = (fb_w +% TILE_W -% 1) >> TILE_W_SHIFT
+    rows = (fb_h +% TILE_H -% 1) >> TILE_H_SHIFT
+    tile_count = cols *% rows
+    tile_count_u = tile_count as u64
+    cols_u = cols as u64
+    rows_u = rows as u64
+
+    if ui.cache.curr_hashes.len() < tile_count_u:
+        ui.cache.prev_hashes.resize(tile_count_u, 0)
+        ui.cache.curr_hashes.resize(tile_count_u, 0)
+        ui.cache.dirty_flags.resize(tile_count_u, 0)
+
+    if ui.cache.width != fb_w || ui.cache.height != fb_h:
+        ui.cache.width = fb_w
+        ui.cache.height = fb_h
+        ui.cache.cols = cols
+        ui.cache.rows = rows
+        ui.cache.force_full = true
+
+    if ui.rects.len() > 0:
+        prep_rects_simd(ui.rects, s, fb_w, fb_h)
+    if ui.circles.len() > 0:
+        prep_circles_simd(ui.circles, s, fb_w, fb_h)
+    if ui.tris.len() > 0:
+        prep_tris_simd(ui.tris, s, fb_w, fb_h)
+    if ui.lines.len() > 0:
+        prep_lines_simd(ui.lines, s, fb_w, fb_h)
+    if ui.curves.len() > 0:
+        prep_curves_simd(ui.curves, s, fb_w, fb_h)
+    if ui.blits.len() > 0:
+        prep_blits_simd(ui.blits, s, fb_w, fb_h)
+    if ui.has_font && ui.texts.len() > 0:
+        prep_texts_simd(ui.texts, s, fb_w, fb_h)
+
+    use_sorted = ui.max_depth > 0
+    if use_sorted:
+        sort_cmds_by_depth(ui.cache, ui.draw_cmds, ui.draw_depths)
+
+    mut curr_h_full = ui.cache.curr_hashes.as_mut_slice()
+    if tile_count_u > curr_h_full.len():
+        return 0, false
+    mut curr_h = curr_h_full[0..tile_count_u]
+    seed: u64 = (((bg_color as u64) | ((win_scale as u32 as u64) << 32)) ^ HASH_PRIME) *% HASH_PRIME
+    simd loop t in (0 as i32)..tile_count:
+        curr_h[t] = seed
+
+    mut font_cfg_bits: u32 = ui.font_renderer.subpixel_mode as u32
+    if ui.font_renderer.gamma_correct:
+        font_cfg_bits = font_cfg_bits | 8
+    font_cfg_hash: u64 = (
+        ((font_cfg_bits as u64) | (((ui.font_renderer.contrast * 1000.0) as u32 as u64) << 32))
+            ^ (ui.font_renderer.atlas_gen as u64)
+    ) *% HASH_PRIME
+
+    cmds = if use_sorted:
+        ui.cache.sorted_cmds[..ui.draw_cmds.len()]
+    else:
+        ui.draw_cmds[..]
+    mut ci: u64 = 0
+    loop ci < cmds.len():
+        tag = cmds[ci]
+        ci = ci +% 1
+        kind = tag >> CMD_TAG_SHIFT
+        idx_u = (tag & CMD_IDX_MASK) as u64
+        mut vx0 = 0
+        mut vy0 = 0
+        mut vx1 = 0
+        mut vy1 = 0
+        mut h: u64 = (0xCBF29CE484222325 ^ (kind as u64)) *% HASH_PRIME
+        if kind == CMD_RECT:
+            r = ui.rects.row_assert(idx_u)
+            vx0 = ui.rects.vx0[r]
+            vy0 = ui.rects.vy0[r]
+            vx1 = ui.rects.vx1[r]
+            vy1 = ui.rects.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0:
+                continue
+            bt_q = (ui.rects.border_thickness[r] * 16.0) as i32 as u32 as u64
+            rad_q = (ui.rects.radius[r] * 16.0) as i32 as u32 as u64
+            x0_q = (ui.rects.x0[r] * 16.0) as i32 as u32 as u64
+            y0_q = (ui.rects.y0[r] * 16.0) as i32 as u32 as u64
+            x1_q = (ui.rects.x1[r] * 16.0) as i32 as u32 as u64
+            y1_q = (ui.rects.y1[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ ((ui.rects.color[r] as u64) | ((ui.rects.border_color[r] as u64) << 32))) *% HASH_PRIME
+            h = (h ^ (bt_q | (rad_q << 32)) ^ ((ui.rects.border_sides[r] as u64) << 56)) *% HASH_PRIME
+            h = (h ^ (x0_q | (y0_q << 32))) *% HASH_PRIME
+            h = (h ^ (x1_q | (y1_q << 32))) *% HASH_PRIME
+            g_idx = ui.rects.grad_idx[r]
+            if g_idx >= 0:
+                g_u = g_idx as u64
+                if g_u < ui.grads.len():
+                    g = ui.grads[g_u]
+                    sc = g.stop_count as i32
+                    h = (h ^ (sc as u64)) *% HASH_PRIME
+                    h = (h ^ ((g.s0_col as u64) | ((reinterpret[u32](g.s0_pos) as u64) << 32))) *% HASH_PRIME
+                    h = (h ^ ((g.s1_col as u64) | ((reinterpret[u32](g.s1_pos) as u64) << 32))) *% HASH_PRIME
+                    if sc >= 3:
+                        h = (h ^ ((g.s2_col as u64) | ((reinterpret[u32](g.s2_pos) as u64) << 32))) *% HASH_PRIME
+                    if sc >= 4:
+                        h = (h ^ ((g.s3_col as u64) | ((reinterpret[u32](g.s3_pos) as u64) << 32))) *% HASH_PRIME
+                    if sc >= 5:
+                        h = (h ^ ((g.s4_col as u64) | ((reinterpret[u32](g.s4_pos) as u64) << 32))) *% HASH_PRIME
+        else if kind == CMD_CIRCLE:
+            r = ui.circles.row_assert(idx_u)
+            vx0 = ui.circles.vx0[r]
+            vy0 = ui.circles.vy0[r]
+            vx1 = ui.circles.vx1[r]
+            vy1 = ui.circles.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0:
+                continue
+            cx_q = (ui.circles.cx[r] * 16.0) as i32 as u32 as u64
+            cy_q = (ui.circles.cy[r] * 16.0) as i32 as u32 as u64
+            r_q = (ui.circles.r[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ ((ui.circles.color[r] as u64) | (r_q << 32))) *% HASH_PRIME
+            h = (h ^ (cx_q | (cy_q << 32))) *% HASH_PRIME
+        else if kind == CMD_TRI:
+            r = ui.tris.row_assert(idx_u)
+            vx0 = ui.tris.vx0[r]
+            vy0 = ui.tris.vy0[r]
+            vx1 = ui.tris.vx1[r]
+            vy1 = ui.tris.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0:
+                continue
+            ax_q = (ui.tris.ax[r] * 16.0) as i32 as u32 as u64
+            ay_q = (ui.tris.ay[r] * 16.0) as i32 as u32 as u64
+            bx_q = (ui.tris.bx[r] * 16.0) as i32 as u32 as u64
+            by_q = (ui.tris.by[r] * 16.0) as i32 as u32 as u64
+            cx_q = (ui.tris.cx[r] * 16.0) as i32 as u32 as u64
+            cy_q = (ui.tris.cy[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ (ui.tris.color[r] as u64)) *% HASH_PRIME
+            h = (h ^ (ax_q | (ay_q << 32))) *% HASH_PRIME
+            h = (h ^ (bx_q | (by_q << 32))) *% HASH_PRIME
+            h = (h ^ (cx_q | (cy_q << 32))) *% HASH_PRIME
+        else if kind == CMD_LINE:
+            r = ui.lines.row_assert(idx_u)
+            vx0 = ui.lines.vx0[r]
+            vy0 = ui.lines.vy0[r]
+            vx1 = ui.lines.vx1[r]
+            vy1 = ui.lines.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0:
+                continue
+            x0_q = (ui.lines.x0[r] * 16.0) as i32 as u32 as u64
+            y0_q = (ui.lines.y0[r] * 16.0) as i32 as u32 as u64
+            x1_q = (ui.lines.x1[r] * 16.0) as i32 as u32 as u64
+            y1_q = (ui.lines.y1[r] * 16.0) as i32 as u32 as u64
+            t_q = (ui.lines.thickness[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ ((ui.lines.color[r] as u64) | (t_q << 32))) *% HASH_PRIME
+            h = (h ^ (x0_q | (y0_q << 32))) *% HASH_PRIME
+            h = (h ^ (x1_q | (y1_q << 32))) *% HASH_PRIME
+        else if kind == CMD_CURVE:
+            r = ui.curves.row_assert(idx_u)
+            vx0 = ui.curves.vx0[r]
+            vy0 = ui.curves.vy0[r]
+            vx1 = ui.curves.vx1[r]
+            vy1 = ui.curves.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0:
+                continue
+            x0_q = (ui.curves.x0[r] * 16.0) as i32 as u32 as u64
+            y0_q = (ui.curves.y0[r] * 16.0) as i32 as u32 as u64
+            x1_q = (ui.curves.x1[r] * 16.0) as i32 as u32 as u64
+            y1_q = (ui.curves.y1[r] * 16.0) as i32 as u32 as u64
+            c_q = (ui.curves.curve[r] * 1024.0) as i32 as u32 as u64
+            t_q = (ui.curves.thickness[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ (ui.curves.color[r] as u64)) *% HASH_PRIME
+            h = (h ^ (x0_q | (y0_q << 32))) *% HASH_PRIME
+            h = (h ^ (x1_q | (y1_q << 32))) *% HASH_PRIME
+            h = (h ^ (c_q | (t_q << 32))) *% HASH_PRIME
+        else if kind == CMD_BLIT:
+            r = ui.blits.row_assert(idx_u)
+            vx0 = ui.blits.vx0[r]
+            vy0 = ui.blits.vy0[r]
+            vx1 = ui.blits.vx1[r]
+            vy1 = ui.blits.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0:
+                continue
+            x_q = (ui.blits.x[r] * 16.0) as i32 as u32 as u64
+            y_q = (ui.blits.y[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ (((((ui.blits.img_id[r] as u32) << 1) | (ui.blits.opaque[r] as u32)) as u64) | ((ui.blits.gen[r] as u64) << 32))) *% HASH_PRIME
+            h = (h ^ (x_q | (y_q << 32))) *% HASH_PRIME
+            h = (h ^ ((ui.blits.src_w[r] as u32 as u64) | ((ui.blits.src_h[r] as u32 as u64) << 32))) *% HASH_PRIME
+        else:
+            r = ui.texts.row_assert(idx_u)
+            vx0 = ui.texts.vx0[r]
+            vy0 = ui.texts.vy0[r]
+            vx1 = ui.texts.vx1[r]
+            vy1 = ui.texts.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0:
+                continue
+            tx_q = (ui.texts.x[r] * 16.0) as i32 as u32 as u64
+            ty_q = (ui.texts.y[r] * 16.0) as i32 as u32 as u64
+            px_q = (ui.texts.px_size[r] * 16.0) as i32 as u32 as u64
+            h = (h ^ ((ui.texts.color[r] as u64) | ((ui.texts.str_hash[r] as u64) << 32))) *% HASH_PRIME
+            h = (h ^ (px_q | ((ui.texts.text_len[r] as u64) << 32))) *% HASH_PRIME
+            h = (h ^ (tx_q | (ty_q << 32))) *% HASH_PRIME
+            h = (h ^ font_cfg_hash) *% HASH_PRIME
+
+        h = (h ^ ((vx0 as u32 as u64) | ((vy0 as u32 as u64) << 32))) *% HASH_PRIME
+        h = (h ^ ((vx1 as u32 as u64) | ((vy1 as u32 as u64) << 32))) *% HASH_PRIME
+        h = h ^ (h >> 33)
+        tx0_u = (vx0 >> TILE_W_SHIFT) as u64
+        ty0_u = (vy0 >> TILE_H_SHIFT) as u64
+        tx1_u = min(((vx1 -% 1) >> TILE_W_SHIFT) as u64, cols_u -% 1)
+        ty1_u = min(((vy1 -% 1) >> TILE_H_SHIFT) as u64, rows_u -% 1)
+        if tx0_u == tx1_u && ty0_u <= ty1_u:
+            mut idx = ty0_u *% cols_u +% tx0_u
+            mut rem_ty = ty1_u -% ty0_u +% 1
+            loop rem_ty > 0:
+                v = curr_h[idx]
+                curr_h[idx] = ((v << 7) +% v) ^ (v >> 9) ^ h
+                idx = idx +% cols_u
+                rem_ty = rem_ty -% 1
+        else if tx0_u < tx1_u && ty0_u <= ty1_u:
+            span_len = (tx1_u -% tx0_u +% 1) as i32
+            mut ty = ty0_u
+            loop ty <= ty1_u:
+                row_start = ty *% cols_u +% tx0_u
+                mut row = curr_h[row_start..(row_start +% (span_len as u64))]
+                simd loop i in (0 as i32)..span_len:
+                    v = row[i]
+                    row[i] = ((v << 7) +% v) ^ (v >> 9) ^ h
+                ty = ty +% 1
+
+    force_u8: u8 = select(ui.cache.force_full, 1, 0)
+    prev_h = ui.cache.prev_hashes.as_mut_slice()
+    d_flags = ui.cache.dirty_flags.as_mut_slice()
+    simd loop t in (0 as i32)..tile_count:
+        ch = curr_h[t]
+        changed: u8 = select(ch != prev_h[t], 1, 0)
+        d_flags[t] = changed | force_u8
+        prev_h[t] = ch
+    ui.cache.force_full = false
+
+    if ui.debug_damage:
+        if ui.cache.tile_heat.len() < tile_count_u:
+            ui.cache.tile_heat.resize(tile_count_u, 0)
+        mut heat_s = ui.cache.tile_heat.as_mut_slice()
+        mut t: u64 = 0
+        loop t < tile_count_u:
+            if t < d_flags.len() && t < heat_s.len():
+                was_dirty = d_flags[t] != 0
+                mut h = heat_s[t]
+                if h > 0:
+                    if h > 12:
+                        h = h -% 12
+                    else:
+                        h = 0
+                    if !was_dirty:
+                        d_flags[t] = 1
+                if was_dirty:
+                    h = min(h +% 48, 255 as u32)
+                heat_s[t] = h
+                if h > 0:
+                    ui.animating = true
+            t = t +% 1
+
+    ui.cache.damage_rects.clear()
+    mut dirty_count = 0
+    mut is_full = false
+    if force_u8 != 0:
+        dirty_count = tile_count
+        is_full = true
+        ui.cache.damage_rects.push(DamageRect(x: 0, y: 0, w: fb_w, h: fb_h))
+    else:
+        loop ty in 0..rows:
+            row_base = (ty as u64) *% cols_u
+            row_end = row_base +% cols_u
+            if row_end > d_flags.len():
+                break
+            row_flags = d_flags[row_base..row_end]
+            tile_y0 = ty << TILE_H_SHIFT
+            copy_h = min(TILE_H, fb_h -% tile_y0)
+            mut tx: u64 = 0
+            loop tx < row_flags.len():
+                if row_flags[tx] == 0:
+                    tx = tx +% 1
+                    continue
+                start_tx = tx
+                tx = tx +% 1
+                loop tx < row_flags.len() && row_flags[tx] != 0:
+                    tx = tx +% 1
+                dirty_count = dirty_count +% ((tx -% start_tx) as i32)
+                px = (start_tx as i32) << TILE_W_SHIFT
+                rx1 = min((tx as i32) << TILE_W_SHIFT, fb_w)
+                rw = rx1 -% px
+                mut merged = false
+                mut mi = (ui.cache.damage_rects.len() as i32) -% 1
+                loop mi >= 0:
+                    prev = ui.cache.damage_rects[mi]
+                    if prev.y +% prev.h < tile_y0:
+                        break
+                    if prev.x == px && prev.w == rw && prev.y +% prev.h == tile_y0:
+                        ui.cache.damage_rects[mi] = DamageRect(
+                            x: prev.x,
+                            y: prev.y,
+                            w: prev.w,
+                            h: prev.h +% copy_h,
+                        )
+                        merged = true
+                        break
+                    mi = mi -% 1
+                if !merged:
+                    ui.cache.damage_rects.push(DamageRect(x: px, y: tile_y0, w: rw, h: copy_h))
+
+        if dirty_count == 0:
+            return 0, false
+        if dirty_count *% 100 >= tile_count *% 95 || (ui.cache.damage_rects.len() as i32) > 64:
+            is_full = true
+            ui.cache.damage_rects.clear()
+            ui.cache.damage_rects.push(DamageRect(x: 0, y: 0, w: fb_w, h: fb_h))
+
+    return dirty_count, is_full
+
+fn Ui.rasterize_prepared(
+    mut ui: Ui,
+    mut fb: mut [u32],
+    fb_w: i32,
+    fb_h: i32,
+    win_scale: i32,
+    bg_color: u32,
+):
+    s = win_scale as f32
+    fb_w_u = fb_w as u64
+    cmds = if ui.max_depth > 0:
+        ui.cache.sorted_cmds[..ui.draw_cmds.len()]
+    else:
+        ui.draw_cmds[..]
+    dr_slice = ui.cache.damage_rects[..]
+    mut di: u64 = 0
+    loop di < dr_slice.len():
+        dr = dr_slice[di]
+        if dr.x == 0 && dr.w == fb_w:
+            start_px = (dr.y as u64) *% fb_w_u
+            end_px = start_px +% ((dr.h as u64) *% fb_w_u)
+            if end_px <= fb.len():
+                fill_span_u32(fb[start_px..end_px], bg_color)
+        else if dr.w > 0 && dr.h > 0:
+            dy1 = dr.y +% dr.h
+            w_u = dr.w as u64
+            mut base = (dr.y as u64) *% fb_w_u +% (dr.x as u64)
+            loop sy in dr.y..dy1:
+                end = base +% w_u
+                if end <= fb.len():
+                    fill_span_u32(fb[base..end], bg_color)
+                base = base +% fb_w_u
+        di = di +% 1
+
+    mut ux0 = fb_w
+    mut uy0 = fb_h
+    mut ux1 = 0
+    mut uy1 = 0
+    di = 0
+    loop di < dr_slice.len():
+        dr = dr_slice[di]
+        ux0 = min(ux0, dr.x)
+        uy0 = min(uy0, dr.y)
+        ux1 = max(ux1, dr.x +% dr.w)
+        uy1 = max(uy1, dr.y +% dr.h)
+        di = di +% 1
+
+    mut ci: u64 = 0
+    loop ci < cmds.len():
+        tag = cmds[ci]
+        ci = ci +% 1
+        kind = tag >> CMD_TAG_SHIFT
+        idx_u = (tag & CMD_IDX_MASK) as u64
+        if kind == CMD_RECT:
+            r = ui.rects.row_assert(idx_u)
+            vx0 = ui.rects.vx0[r]
+            vy0 = ui.rects.vy0[r]
+            vx1 = ui.rects.vx1[r]
+            vy1 = ui.rects.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                continue
+            di = 0
+            loop di < dr_slice.len():
+                dr = dr_slice[di]
+                dx0 = dr.x
+                dy0 = dr.y
+                dx1 = dr.x +% dr.w
+                dy1 = dr.y +% dr.h
+                if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                    raster_rect_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.rects, ui.grads, s, r)
+                di = di +% 1
+        else if kind == CMD_TEXT:
+            r = ui.texts.row_assert(idx_u)
+            vx0 = ui.texts.vx0[r]
+            vy0 = ui.texts.vy0[r]
+            vx1 = ui.texts.vx1[r]
+            vy1 = ui.texts.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                continue
+            di = 0
+            loop di < dr_slice.len():
+                dr = dr_slice[di]
+                dx0 = dr.x
+                dy0 = dr.y
+                dx1 = dr.x +% dr.w
+                dy1 = dr.y +% dr.h
+                if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                    raster_text_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.texts, ui.text_arena.as_str(), ui.font_renderer, s, r)
+                di = di +% 1
+        else if kind == CMD_CIRCLE:
+            r = ui.circles.row_assert(idx_u)
+            vx0 = ui.circles.vx0[r]
+            vy0 = ui.circles.vy0[r]
+            vx1 = ui.circles.vx1[r]
+            vy1 = ui.circles.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                continue
+            di = 0
+            loop di < dr_slice.len():
+                dr = dr_slice[di]
+                dx0 = dr.x
+                dy0 = dr.y
+                dx1 = dr.x +% dr.w
+                dy1 = dr.y +% dr.h
+                if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                    raster_circle_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.circles, s, r)
+                di = di +% 1
+        else if kind == CMD_LINE:
+            r = ui.lines.row_assert(idx_u)
+            vx0 = ui.lines.vx0[r]
+            vy0 = ui.lines.vy0[r]
+            vx1 = ui.lines.vx1[r]
+            vy1 = ui.lines.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                continue
+            di = 0
+            loop di < dr_slice.len():
+                dr = dr_slice[di]
+                dx0 = dr.x
+                dy0 = dr.y
+                dx1 = dr.x +% dr.w
+                dy1 = dr.y +% dr.h
+                if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                    raster_line_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.lines, s, r)
+                di = di +% 1
+        else if kind == CMD_CURVE:
+            r = ui.curves.row_assert(idx_u)
+            vx0 = ui.curves.vx0[r]
+            vy0 = ui.curves.vy0[r]
+            vx1 = ui.curves.vx1[r]
+            vy1 = ui.curves.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                continue
+            di = 0
+            loop di < dr_slice.len():
+                dr = dr_slice[di]
+                dx0 = dr.x
+                dy0 = dr.y
+                dx1 = dr.x +% dr.w
+                dy1 = dr.y +% dr.h
+                if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                    raster_curve_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.curves, s, r)
+                di = di +% 1
+        else if kind == CMD_BLIT:
+            r = ui.blits.row_assert(idx_u)
+            vx0 = ui.blits.vx0[r]
+            vy0 = ui.blits.vy0[r]
+            vx1 = ui.blits.vx1[r]
+            vy1 = ui.blits.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                continue
+            di = 0
+            loop di < dr_slice.len():
+                dr = dr_slice[di]
+                dx0 = dr.x
+                dy0 = dr.y
+                dx1 = dr.x +% dr.w
+                dy1 = dr.y +% dr.h
+                if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                    raster_blit_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.blits, ui.images, s, r)
+                di = di +% 1
+        else:
+            r = ui.tris.row_assert(idx_u)
+            vx0 = ui.tris.vx0[r]
+            vy0 = ui.tris.vy0[r]
+            vx1 = ui.tris.vx1[r]
+            vy1 = ui.tris.vy1[r]
+            if vx1 <= vx0 || vy1 <= vy0 || vx0 >= ux1 || vx1 <= ux0 || vy0 >= uy1 || vy1 <= uy0:
+                continue
+            di = 0
+            loop di < dr_slice.len():
+                dr = dr_slice[di]
+                dx0 = dr.x
+                dy0 = dr.y
+                dx1 = dr.x +% dr.w
+                dy1 = dr.y +% dr.h
+                if vx0 < dx1 && vx1 > dx0 && vy0 < dy1 && vy1 > dy0:
+                    raster_tri_fb(fb, fb_w, dx0, dy0, dx1, dy1, ui.tris, s, r)
+                di = di +% 1
+    if ui.debug_damage:
+        overlay_debug_damage_grid(
+            fb,
+            fb_w,
+            fb_h,
+            ui.cache.cols,
+            ui.cache.rows,
+            ui.cache.tile_heat,
+            ui.cache.dirty_flags,
+        )
+
 fn Ui.render_to_buffer(
     mut ui: Ui,
     mut fb: mut [u32],
@@ -3458,31 +3971,9 @@ fn Ui.render_to_buffer(
     win_scale: i32,
     bg_color: u32,
 ) -> i32:
-    dirty_count, any_hot = ui.cache.render_buffer(
-        ui.rects,
-        ui.grads,
-        ui.circles,
-        ui.tris,
-        ui.lines,
-        ui.curves,
-        ui.blits,
-        ui.images,
-        ui.texts,
-        ui.text_arena.as_str(),
-        ui.draw_cmds,
-        ui.draw_depths,
-        ui.max_depth,
-        ui.font_renderer,
-        ui.has_font,
-        ui.debug_damage,
-        fb,
-        fb_w,
-        fb_h,
-        win_scale,
-        bg_color,
-    )
-    if any_hot:
-        ui.animating = true
+    dirty_count, _ = ui.prepare_damage(fb_w, fb_h, win_scale, bg_color)
+    if dirty_count > 0 && ui.cache.damage_rects.len() > 0:
+        ui.rasterize_prepared(fb, fb_w, fb_h, win_scale, bg_color)
     return dirty_count
 
 fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
@@ -3500,22 +3991,28 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
         ui.cache.force_full = true
         return false
     win_scale = max(1, ui.win_scale)
-    mut dirty_count = 0
     if ui.window is Some(w):
-        fb_ptr = w.framebuffer() or:
-            ui.cache.force_full = true
+        dirty_count, is_full = ui.prepare_damage(fb_w, fb_h, win_scale, bg_color)
+        if dirty_count <= 0 || ui.cache.damage_rects.len() == 0:
             return false
         sw = w.scaled_width()
         sh = w.scaled_height()
         if (sw as i64) * (sh as i64) < (fb_w as i64) * (fb_h as i64):
             ui.cache.force_full = true
             return false
+        discard_fb = is_full && fb_w == sw && fb_h == sh
+        fb_opt = if discard_fb:
+            w.framebuffer_discard()
+        else:
+            w.framebuffer()
+        fb_ptr = fb_opt or:
+            ui.cache.force_full = true
+            return false
         unsafe:
             mut fb_s = (fb_ptr as mut Ptr[u32]).as_mut_slice((sw as u64) * (sh as u64))
-            dirty_count = ui.render_to_buffer(fb_s, fb_w, fb_h, win_scale, bg_color)
-        if dirty_count > 0 && ui.cache.damage_rects.len() > 0:
-            w.present_rects(ui.cache.damage_rects)
-            return true
+            ui.rasterize_prepared(fb_s, fb_w, fb_h, win_scale, bg_color)
+        w.present_rects(ui.cache.damage_rects)
+        return true
     return false
 
 fn Ui.input_changed(ui: Ui) -> bool:
