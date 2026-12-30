@@ -1187,7 +1187,7 @@ impl ProgramIndex {
         }
 
         // Pre-intern builtin call and namespace names so `check_call` skips string checks on user calls.
-        let builtin_call_names: [&str; 68] = [
+        let builtin_call_names: [&str; 76] = [
             "assert", "static_assert",
             "size_of", "align_of", "type_id", "simd_lanes", "simd_registers",
             "field_count", "field_offset", "column_count", "variant_count", "variant_value",
@@ -1196,7 +1196,7 @@ impl ProgramIndex {
             "String", "format", "fmt", "print", "write", "debug", "clone", "as_bytes", "Region",
             "min", "max", "abs", "clamp", "fma", "lerp", "sign",
             "Some", "Ok", "Err",
-            "select", "splat", "uninit",
+            "select", "splat", "uninit", "simd_stream_fence",
             "ctz", "clz", "popcnt",
             "uuid",
             "volatile_copy", "try_fault",
@@ -1205,17 +1205,19 @@ impl ProgramIndex {
             "sincos",
             "sin", "cos", "tan", "asin", "acos", "atan", "atan2",
             "sqrt", "pow", "floor", "ceil", "round", "trunc", "exp", "log", "log10",
+            "clock_cycles", "clock_nanos", "clock_seconds", "clock_unix_seconds",
+            "clock_utc_offset", "clock_frequency", "timer_overhead",
         ];
-        let builtin_ns_names: [&str; 18] = [
+        let builtin_ns_names: [&str; 16] = [
             "arm64", "neon", "x64", "sse", "avx2",
             "String", "Task", "Option", "Result", "gpu", "Region",
-            "Box", "Shared", "Atomic", "clock", "Simd", "Com", "Objc",
+            "Box", "Shared", "Atomic", "Com", "Objc",
         ];
-        let mut call_syms = [SymId::INVALID; 68];
+        let mut call_syms = [SymId::INVALID; 76];
         for (i, &s) in builtin_call_names.iter().enumerate() {
             call_syms[i] = interner.intern(s);
         }
-        let mut ns_syms = [SymId::INVALID; 18];
+        let mut ns_syms = [SymId::INVALID; 16];
         for (i, &s) in builtin_ns_names.iter().enumerate() {
             ns_syms[i] = interner.intern(s);
         }
@@ -9917,7 +9919,7 @@ pub enum ResolvedCall {
         recv: ExprId,
         ty: TypeId,
     },
-    /// Explicit non-temporal streaming store fence `Simd.stream_fence()` (`sfence` on x86-64, no-op on AArch64)
+    /// Explicit non-temporal streaming store fence `simd_stream_fence()` (`sfence` on x86-64, no-op on AArch64)
     SimdStreamFence,
     /// Integer bit-scan / population count intrinsic: `ctz(x)`, `clz(x)`, `popcnt(x)` -> `u32`
     BitIntrinsic {
@@ -20871,18 +20873,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             return rty;
                         }
                     }
-                    // Built-in `Simd.stream_fence()` (`data.simd-loop`)
-                    if bname == "Simd" && mname == "stream_fence" && self.lookup_local(bsym).is_none() {
-                        if !arg_list.is_empty() {
-                            self.diags.error(
-                                span,
-                                "data.simd-loop",
-                                "`Simd.stream_fence` takes no arguments",
-                            );
-                        }
-                        self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdStreamFence;
-                        return TypeId::VOID;
-                    }
                     // Built-in `Atomic.fence(ord)` (`conc.atomic`)
                     if bname == "Atomic" && mname == "fence" && self.lookup_local(bsym).is_none() {
                         if arg_list.len() != 1 {
@@ -20896,20 +20886,6 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         self.check_atomic_ordering(arg_list[0].expr, arg_list[0].span, "rmw");
                         self.out.call_targets[eid.0 as usize] = ResolvedCall::AtomicFence { ord: arg_list[0].expr };
                         return TypeId::VOID;
-                    }
-                    // Built-in `clock.*` timing intrinsics
-                    if bname == "clock" && self.lookup_local(bsym).is_none() {
-                        if let Some((rt, ret_ty)) = lookup_clock_intrinsic(mname) {
-                            if !arg_list.is_empty() {
-                                self.diags.error(
-                                    span,
-                                    "builtins.clock",
-                                    format!("`clock.{mname}()` takes no arguments"),
-                                );
-                            }
-                            self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
-                            return ret_ty;
-                        }
                     }
                     // Built-in `Box.from_raw(p)` (`ffi.ptr.quarantine`)
                     if bname == "Box" && mname == "from_raw" && self.lookup_local(bsym).is_none() {
@@ -24311,6 +24287,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::Uninit(target_ty);
                     return target_ty;
                 }
+                if name == "simd_stream_fence" {
+                    if !arg_list.is_empty() {
+                        self.diags.error(
+                            span,
+                            "data.simd-loop",
+                            "`simd_stream_fence` takes no arguments",
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::SimdStreamFence;
+                    return TypeId::VOID;
+                }
                 if let Some(bit_op) = match name {
                     "ctz" => Some(BitOp::Ctz),
                     "clz" => Some(BitOp::Clz),
@@ -24696,6 +24683,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                     }
                     self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
                     return res_ty;
+                }
+                if let Some((rt, ret_ty)) = lookup_clock_intrinsic(name) {
+                    if !arg_list.is_empty() {
+                        self.diags.error(
+                            span,
+                            "prof.intrinsics",
+                            format!("`{name}()` takes no arguments"),
+                        );
+                    }
+                    self.out.call_targets[eid.0 as usize] = ResolvedCall::Runtime(rt);
+                    return ret_ty;
                 }
             }
             // Struct or Distinct newtype constructor `T(args...)`
@@ -27068,12 +27066,12 @@ fn layout_struct_fields(
 
 fn lookup_clock_intrinsic(name: &str) -> Option<(RuntimeFn, TypeId)> {
     const CLOCK_BUILTINS: &[(&str, RuntimeFn, TypeId)] = &[
-        ("cycles", RuntimeFn::ClockCycles, TypeId::U64),
-        ("nanos", RuntimeFn::ClockNanos, TypeId::U64),
-        ("seconds", RuntimeFn::ClockSeconds, TypeId::F64),
-        ("unix_seconds", RuntimeFn::ClockUnixSeconds, TypeId::I64),
-        ("utc_offset", RuntimeFn::ClockUtcOffset, TypeId::I64),
-        ("frequency", RuntimeFn::ClockFrequency, TypeId::U64),
+        ("clock_cycles", RuntimeFn::ClockCycles, TypeId::U64),
+        ("clock_nanos", RuntimeFn::ClockNanos, TypeId::U64),
+        ("clock_seconds", RuntimeFn::ClockSeconds, TypeId::F64),
+        ("clock_unix_seconds", RuntimeFn::ClockUnixSeconds, TypeId::I64),
+        ("clock_utc_offset", RuntimeFn::ClockUtcOffset, TypeId::I64),
+        ("clock_frequency", RuntimeFn::ClockFrequency, TypeId::U64),
         ("timer_overhead", RuntimeFn::TimerOverhead, TypeId::U64),
     ];
     CLOCK_BUILTINS

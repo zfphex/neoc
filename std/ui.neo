@@ -684,7 +684,7 @@ fn _ui_init(own win: Option[Window], win_w: i32, win_h: i32) -> Ui:
     tw_keys: [u64, 256] = splat(0)
     tw_lens: [i32, 256] = splat(0)
     tw_vals: [f32, 256] = splat(0.0)
-    now = clock.seconds()
+    now = clock_seconds()
     mut ui = Ui(
         window: win,
         cache: RenderCache.new(0),
@@ -953,7 +953,7 @@ fn Ui.begin_raw(
 fn begin_frame_from_window(mut ui: Ui):
     if ui.window is None:
         return
-    now = clock.seconds()
+    now = clock_seconds()
     dt = (now - ui.last_time) as f32
     ui.last_time = now
     mut fi = FrameInput(..default)

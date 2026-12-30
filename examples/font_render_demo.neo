@@ -358,7 +358,7 @@ fn main() -> i32:
 
         if dirty:
             dirty = false
-            t0 = clock.seconds()
+            t0 = clock_seconds()
             half_w = fb_w / 2
             bar_h = 44
 
@@ -423,7 +423,7 @@ fn main() -> i32:
                 if show_loupe && mx >= 0 && my >= 0:
                     draw_loupe(fb, fb_w, fb_h, mx, my, loupe_snap)
 
-            t1 = clock.seconds()
+            t1 = clock_seconds()
             last_us = ((t1 - t0) * 1000000.0) as i64
 
             win.present()

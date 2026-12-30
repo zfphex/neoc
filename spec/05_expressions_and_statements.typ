@@ -343,7 +343,7 @@ From highest to lowest precedence:
     `(a + b + 1) >> 1`), and `x.rcp_approx()` / `x.rsqrt_approx()` (vectorized reciprocal
     and reciprocal square-root).
   - *Streaming stores:* `v.stream_store(mut_slice)` emits non-temporal stores bypassing
-    cache (`movntdq` on x86-64, `stnp` on AArch64), and `Simd.stream_fence()` emits the
+    cache (`movntdq` on x86-64, `stnp` on AArch64), and `simd_stream_fence()` emits the
     matching store-ordering fence (`sfence` on x86-64, `dmb st` on AArch64).
 ]
 

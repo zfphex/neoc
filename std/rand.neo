@@ -7,7 +7,7 @@ fn Rng.seeded(seed: u64) -> Rng:
     return Rng(state: seed)
 
 fn Rng.from_clock() -> Rng:
-    return Rng(state: clock.nanos() ^ (0x9E3779B97F4A7C15 as u64))
+    return Rng(state: clock_nanos() ^ (0x9E3779B97F4A7C15 as u64))
 
 @inline
 fn Rng.next_u64(mut r: Rng) -> u64:

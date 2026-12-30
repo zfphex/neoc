@@ -192,8 +192,8 @@ fn clock_seconds_and_std_rand() {
     let src = r#"use rand
 
 fn main() -> i32:
-    t0 = clock.seconds()
-    t1 = clock.seconds()
+    t0 = clock_seconds()
+    t1 = clock_seconds()
     assert(t0 >= 0.0)
     assert(t1 >= t0)
 

@@ -1300,7 +1300,7 @@ const BUILTIN_FNS: &[(&str, &str, &str)] = &[
     ("splat", "fn splat(val: T) -> [T, N]", "Creates a fixed-size array with every element set to `val`."),
     ("uninit", "unsafe fn uninit() -> T", "Allocates uninitialized storage for a `Copy` type without zeroing."),
     ("reinterpret", "fn reinterpret[T](val) -> T", "Reinterprets the raw bits of an equal-sized numeric scalar or SIMD value as type `T`."),
-    ("Simd.stream_fence", "fn Simd.stream_fence()", "Emits a store fence for prior `@stream(unfenced)` streaming stores (`sfence` on x86-64, no-op on AArch64)."),
+    ("simd_stream_fence", "fn simd_stream_fence()", "Emits a store fence for prior `@stream(unfenced)` streaming stores (`sfence` on x86-64, no-op on AArch64)."),
     ("ctz", "fn ctz(x: Int) -> u32", "Counts trailing zero bits in `x` (returns bit-width for `0`)."),
     ("clz", "fn clz(x: Int) -> u32", "Counts leading zero bits in `x` (returns bit-width for `0`)."),
     ("popcnt", "fn popcnt(x: Int) -> u32", "Counts the number of set (`1`) bits in `x`."),
@@ -1332,13 +1332,13 @@ const BUILTIN_FNS: &[(&str, &str, &str)] = &[
     ("lerp", "fn lerp(a: T, b: T, t: T) -> T", "Linearly interpolates between `a` and `b` by factor `t`."),
     ("sign", "fn sign(x: T) -> T", "Returns `-1`, `0`, or `1` matching the sign of `x`."),
     ("sincos", "fn sincos(x: f64 | f32) -> (f64 | f32, f64 | f32)", "Computes `(sin(x), cos(x))` simultaneously."),
-    ("clock.cycles", "fn clock.cycles() -> u64", "Reads the hardware CPU cycle counter."),
-    ("clock.nanos", "fn clock.nanos() -> u64", "Reads the monotonic clock in nanoseconds."),
-    ("clock.seconds", "fn clock.seconds() -> f64", "Reads the monotonic clock in seconds."),
-    ("clock.unix_seconds", "fn clock.unix_seconds() -> i64", "Returns the current wall-clock time in seconds since 1970-01-01 UTC."),
-    ("clock.utc_offset", "fn clock.utc_offset() -> i64", "Returns the local timezone's UTC offset in seconds."),
-    ("clock.frequency", "fn clock.frequency() -> u64", "Returns the hardware cycle counter frequency in Hz."),
-    ("clock.timer_overhead", "fn clock.timer_overhead() -> u64", "Returns the measured cycle overhead of reading `clock.cycles()`."),
+    ("clock_cycles", "fn clock_cycles() -> u64", "Reads the hardware CPU cycle counter."),
+    ("clock_nanos", "fn clock_nanos() -> u64", "Reads the monotonic clock in nanoseconds."),
+    ("clock_seconds", "fn clock_seconds() -> f64", "Reads the monotonic clock in seconds."),
+    ("clock_unix_seconds", "fn clock_unix_seconds() -> i64", "Returns the current wall-clock time in seconds since 1970-01-01 UTC."),
+    ("clock_utc_offset", "fn clock_utc_offset() -> i64", "Returns the local timezone's UTC offset in seconds."),
+    ("clock_frequency", "fn clock_frequency() -> u64", "Returns the hardware cycle counter frequency in Hz."),
+    ("timer_overhead", "fn timer_overhead() -> u64", "Returns the measured cycle overhead of reading `clock_cycles()`."),
     ("size_of", "comptime fn size_of(T) -> u64", "Compile-time size of type `T` in bytes."),
     ("align_of", "comptime fn align_of(T) -> u64", "Compile-time alignment of type `T` in bytes."),
     ("type_id", "comptime fn type_id(T) -> u32", "Compile-time numeric ID of type `T`."),
@@ -1434,13 +1434,13 @@ fn format_runtime_fn(rf: RuntimeFn) -> String {
         RuntimeFn::MathExp => "exp",
         RuntimeFn::MathLog => "log",
         RuntimeFn::MathLog10 => "log10",
-        RuntimeFn::ClockCycles => "clock.cycles",
-        RuntimeFn::ClockNanos => "clock.nanos",
-        RuntimeFn::ClockSeconds => "clock.seconds",
-        RuntimeFn::ClockUnixSeconds => "clock.unix_seconds",
-        RuntimeFn::ClockUtcOffset => "clock.utc_offset",
-        RuntimeFn::ClockFrequency => "clock.frequency",
-        RuntimeFn::TimerOverhead => "clock.timer_overhead",
+        RuntimeFn::ClockCycles => "clock_cycles",
+        RuntimeFn::ClockNanos => "clock_nanos",
+        RuntimeFn::ClockSeconds => "clock_seconds",
+        RuntimeFn::ClockUnixSeconds => "clock_unix_seconds",
+        RuntimeFn::ClockUtcOffset => "clock_utc_offset",
+        RuntimeFn::ClockFrequency => "clock_frequency",
+        RuntimeFn::TimerOverhead => "timer_overhead",
         _ => return format!("```neolang\n(builtin) {rf:?}\n```\n*(builtin)* Runtime intrinsic."),
     };
     builtin_hover(name)
@@ -1806,7 +1806,7 @@ fn hover_from_resolved_call(
             &format!("fn {}.movemask(self) -> u32", format_type(index, Some(typed), vty)),
             "Extracts the sign bit (MSB) of each lane of a `@simd` value into a `u32` bitmask.",
         )),
-        ResolvedCall::SimdStreamFence => builtin_hover("Simd.stream_fence"),
+        ResolvedCall::SimdStreamFence => builtin_hover("simd_stream_fence"),
         ResolvedCall::BitIntrinsic { op, arg_ty, .. } => {
             let (name, desc) = match op {
                 BitOp::Ctz => ("ctz", "Counts trailing zero bits (returns bit-width for `0`)."),
@@ -9790,7 +9790,7 @@ fn main():
     s = String.from(\"hi\")
     _ = s.len()
     a = sin(1.0)
-    b = clock.nanos()
+    b = clock_nanos()
     c = ctz(8 as u64)
     _ = a
     _ = b
@@ -9814,8 +9814,8 @@ fn main():
             object! { jsonrpc: "2.0", id: 5, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 10, character: 16 } } },
             // line 12: `    a = sin(1.0)` -> col 9 (`sin`)
             object! { jsonrpc: "2.0", id: 6, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 12, character: 9 } } },
-            // line 13: `    b = clock.nanos()` -> col 15 (`nanos`)
-            object! { jsonrpc: "2.0", id: 7, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 13, character: 15 } } },
+            // line 13: `    b = clock_nanos()` -> col 10 (`clock_nanos`)
+            object! { jsonrpc: "2.0", id: 7, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 13, character: 10 } } },
             // line 14: `    c = ctz(8 as u64)` -> col 9 (`ctz`)
             object! { jsonrpc: "2.0", id: 8, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 14, character: 9 } } },
             object! { jsonrpc: "2.0", method: "exit" },
@@ -9847,7 +9847,7 @@ fn main():
         assert!(h_sin.contains("fn sin(") && h_sin.contains("*(builtin)*") && h_sin.contains("sine"), "sin hover: {h_sin}");
 
         let h_clock = hover_val(7);
-        assert!(h_clock.contains("fn clock.nanos()") && h_clock.contains("*(builtin)*") && h_clock.contains("nanoseconds"), "clock.nanos hover: {h_clock}");
+        assert!(h_clock.contains("fn clock_nanos()") && h_clock.contains("*(builtin)*") && h_clock.contains("nanoseconds"), "clock_nanos hover: {h_clock}");
 
         let h_ctz = hover_val(8);
         assert!(h_ctz.contains("fn ctz(") && h_ctz.contains("*(builtin)*") && h_ctz.contains("trailing zero"), "ctz hover: {h_ctz}");

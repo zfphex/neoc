@@ -1001,7 +1001,7 @@ fn phase6_reflection_profiling_ffi_packages_and_aot() {
     let sc_src = r#"
 fn main() -> i32:
     s, c = sincos(0.0)
-    t = clock.cycles()
+    t = clock_cycles()
     ok = select(t > 0, 1, 0)
     return (s * 100.0 + c * 100.0) as i32 + ok
 "#;
@@ -10260,15 +10260,15 @@ fn main() -> i32:
     Atomic.fence(Ordering.SeqCst)
     v = V4(-1.0, 2.0, -3.0, 4.0)
     mm = v.movemask() as i32
-    Simd.stream_fence()
+    simd_stream_fence()
 
-    _ = clock.cycles()
-    _ = clock.nanos()
-    _ = clock.seconds()
-    _ = clock.unix_seconds()
-    _ = clock.utc_offset()
-    _ = clock.frequency()
-    _ = clock.timer_overhead()
+    _ = clock_cycles()
+    _ = clock_nanos()
+    _ = clock_seconds()
+    _ = clock_unix_seconds()
+    _ = clock_utc_offset()
+    _ = clock_frequency()
+    _ = timer_overhead()
 
     # 5 + 77 + 66 + 5 (bits 0 and 2 set => 0b0101 = 5) = 153
     return s_len + b_val + sh_val + mm
@@ -10299,11 +10299,12 @@ fn main() -> i32:
         .is_err()
     );
 
-    // Removed flat builtin names must not resolve.
+    // Removed flat builtin names (and retired non-type namespaces) must not resolve.
     for old in [
         "fn main():\n    buf: [u8, 2] = [65, 66]\n    unsafe:\n        _ = str_from_raw_parts(buf[..].as_ptr(), 2)\n",
         "fn main():\n    Atomic_x = atomic_fence(Ordering.SeqCst)\n",
-        "fn main():\n    _ = clock_cycles()\n",
+        "fn main():\n    _ = clock.cycles()\n",
+        "fn main():\n    Simd.stream_fence()\n",
     ] {
         assert!(
             compile_source("old_builtin.neo", old, CompileOptions::default()).is_err(),
