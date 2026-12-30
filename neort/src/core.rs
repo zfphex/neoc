@@ -1778,9 +1778,9 @@ mod fault_asm {
         #[cfg(unix)]
         {
             unsafe extern "C" {
-                fn pthread_self() -> usize;
+                fn pthread_self() -> *mut core::ffi::c_void;
             }
-            let id = unsafe { pthread_self() };
+            let id = unsafe { pthread_self() as usize };
             if id == 0 { 1 } else { id }
         }
         #[cfg(windows)]

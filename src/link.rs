@@ -2100,6 +2100,7 @@ pub mod jit {
 
     #[cfg(target_os = "macos")]
     #[repr(C)]
+    #[derive(Clone, Copy)]
     struct SigAction {
         sa_sigaction: usize,
         sa_mask: u32,
