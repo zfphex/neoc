@@ -3214,8 +3214,6 @@ static HOST_WATCH_WAKER_FN: AtomicUsize = AtomicUsize::new(0);
 static HOST_WATCH_WAKER_DROP: AtomicUsize = AtomicUsize::new(0);
 static HOST_WATCH_ACTIVE_GPU: AtomicBool = AtomicBool::new(false);
 static HOST_WATCH_PARKED_PTR: AtomicUsize = AtomicUsize::new(0);
-static HOST_WATCH_PARKED_DROP: AtomicUsize = AtomicUsize::new(0);
-static HOST_WATCH_PARKED_GPU: AtomicBool = AtomicBool::new(false);
 
 #[inline]
 fn host_watch_lock() {
@@ -3320,15 +3318,14 @@ pub fn host_watch_reload_requested() -> bool {
     HOST_WATCH_RELOAD.load(Ordering::Acquire)
 }
 
+pub fn host_watch_clear_waker() {
+    rt_watch_set_active_waker(std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut(), 0);
+}
+
 pub fn host_watch_clear_parked() {
     host_watch_lock();
-    let ptr = HOST_WATCH_PARKED_PTR.swap(0, Ordering::AcqRel);
-    let df = HOST_WATCH_PARKED_DROP.swap(0, Ordering::AcqRel);
+    HOST_WATCH_PARKED_PTR.store(0, Ordering::Release);
     host_watch_unlock();
-    if ptr != 0 && df != 0 {
-        let f: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(df) };
-        f(ptr as *mut u8);
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -3356,36 +3353,21 @@ pub extern "C" fn rt_watch_set_active_waker(
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_watch_take_parked(want_gpu: i32) -> *mut u8 {
+pub extern "C" fn rt_watch_take_parked() -> *mut u8 {
     host_watch_lock();
     let ptr = HOST_WATCH_PARKED_PTR.swap(0, Ordering::AcqRel);
-    let df = HOST_WATCH_PARKED_DROP.swap(0, Ordering::AcqRel);
-    let was_gpu = HOST_WATCH_PARKED_GPU.load(Ordering::Relaxed);
     host_watch_unlock();
-    if ptr == 0 {
-        return std::ptr::null_mut();
-    }
-    if was_gpu == (want_gpu != 0) {
-        return ptr as *mut u8;
-    }
-    if df != 0 {
-        let f: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(df) };
-        f(ptr as *mut u8);
-    }
-    std::ptr::null_mut()
+    ptr as *mut u8
 }
 
 #[unsafe(no_mangle)]
-pub extern "C" fn rt_watch_park_window(handle: *mut u8, drop_fn: *mut u8, is_gpu: i32) {
+pub extern "C" fn rt_watch_park_window(handle: *mut u8) -> i32 {
     host_watch_lock();
-    let prev = HOST_WATCH_PARKED_PTR.swap(handle as usize, Ordering::AcqRel);
-    let prev_df = HOST_WATCH_PARKED_DROP.swap(drop_fn as usize, Ordering::AcqRel);
-    HOST_WATCH_PARKED_GPU.store(is_gpu != 0, Ordering::Relaxed);
+    let parked = HOST_WATCH_PARKED_PTR
+        .compare_exchange(0, handle as usize, Ordering::AcqRel, Ordering::Relaxed)
+        .is_ok();
     host_watch_unlock();
-    if prev != 0 && prev_df != 0 {
-        let f: extern "C" fn(*mut u8) = unsafe { std::mem::transmute(prev_df) };
-        f(prev as *mut u8);
-    }
+    i32::from(parked)
 }
 
 /// Allocates a `Shared[T]` block: `[refcount: AtomicUsize, pad..., payload: T]`.

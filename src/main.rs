@@ -1965,6 +1965,7 @@ extern "C" fn watch_app_entry() -> i32 {
             let _crash_guard = build.prog.install_crash_guard(&build.jit);
             build.jit.call_i32(build.entry)
         };
+        neort::host_watch_clear_waker();
         drop(build);
 
         if !neort::host_watch_reload_requested() {

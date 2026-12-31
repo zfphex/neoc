@@ -79,12 +79,6 @@ fn _win_waker_drop_raw(raw: Option[Ptr[WinSharedState]]):
     unsafe:
         _ = Shared.from_raw(s)
 
-@extern
-fn _win_parked_drop_raw(raw: Option[mut Ptr[WindowInner]]):
-    inner = raw or return
-    unsafe:
-        _ = Box.from_raw(inner)
-
 # ------------------------------------------------------------------------------
 # Internal Window Lifecycle & Event Polling
 # ------------------------------------------------------------------------------
@@ -228,12 +222,16 @@ fn _win_create_impl(title: str, width: i32, height: i32, gpu: bool) -> Window:
     unsafe:
         assert(rt_host_is_offthread_active() != 0)
         want_gpu = gpu as i32
-        inner = if rt_watch_take_parked(want_gpu) is Some(parked):
+        inner = if rt_watch_take_parked() is Some(parked):
             mut h = parked as mut Ptr[WindowInner]
-            _win_platform_set_title(h.platform, title)
-            h.state.open = 1
-            _win_inner_poll(h)
-            h
+            if h.gpu == gpu && _win_platform_unpark(h.platform):
+                _win_platform_set_title(h.platform, title)
+                h.state.open = 1
+                _win_inner_poll(h)
+                h
+            else:
+                _ = Box.from_raw(h)
+                _win_inner_create(title, width, height, gpu)
         else:
             _win_inner_create(title, width, height, gpu)
         rt_watch_set_active_waker(
@@ -557,8 +555,9 @@ fn destroy(mut win: Window):
     unsafe:
         rt_watch_set_active_waker(None, None, None, 0)
         if rt_watch_is_reloading() != 0 && win.inner.shared.open.load(Ordering.Acquire):
-            rt_watch_park_window(win.inner, _win_parked_drop_raw as Ptr[void], win.inner.gpu as i32)
-            return
+            _win_platform_park(win.inner.platform)
+            if rt_watch_park_window(win.inner) != 0:
+                return
         _ = Box.from_raw(win.inner)
 
 fn waker(win: Window) -> WindowWaker:

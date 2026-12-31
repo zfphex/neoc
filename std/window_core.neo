@@ -149,8 +149,8 @@ extern:
     fn rt_host_claim_app_launched() -> i32
     fn rt_watch_is_reloading() -> i32
     fn rt_watch_set_active_waker(waker_ptr: Option[Ptr[void]], wake_fn: Option[Ptr[void]], drop_fn: Option[Ptr[void]], is_gpu: i32)
-    fn rt_watch_take_parked(want_gpu: i32) -> Option[Ptr[void]]
-    fn rt_watch_park_window(handle: Ptr[void], drop_fn: Ptr[void], is_gpu: i32)
+    fn rt_watch_take_parked() -> Option[Ptr[void]]
+    fn rt_watch_park_window(handle: Ptr[void]) -> i32
     fn rt_profile_thread_enter(name_ptr: Ptr[u8], name_len: u64) -> u64
     fn rt_profile_thread_exit(slot: u64)
 

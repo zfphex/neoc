@@ -1425,6 +1425,15 @@ fn _win_platform_set_title(pw: PlatformWindow, title: str):
             _mac_dispatch_main_async(_mac_set_title_on_main, args)
 
 @os(macos)
+fn _win_platform_park(mut pw: PlatformWindow):
+    _ = pw.fb_w
+
+@os(macos)
+fn _win_platform_unpark(mut pw: PlatformWindow) -> bool:
+    _ = pw.fb_w
+    return true
+
+@os(macos)
 fn _win_platform_close(pw: PlatformWindow, shared: Ptr[WinSharedState]):
     _ = pw.fb_w
     unsafe:

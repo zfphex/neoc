@@ -81,6 +81,7 @@ const WIN_SW_SHOW: i32 = 5
 const WIN_DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20
 const WIN_DWMWA_USE_IMMERSIVE_DARK_MODE_OLD: u32 = 19
 const WIN_CW_USEDEFAULT: i32 = -2147483648
+const WIN_GWLP_WNDPROC: i32 = -4
 const WIN_GWLP_USERDATA: i32 = -21
 const WIN_SRCCOPY: u32 = 0x00CC0020
 const WIN_DIB_RGB_COLORS: u32 = 0
@@ -132,7 +133,7 @@ struct WinMsg:
 struct WndClassExW:
     cb_size: u32 = 0
     style: u32 = 0
-    lpfn_wnd_proc: extern fn(Hwnd, u32, u64, i64) -> i64
+    lpfn_wnd_proc: Ptr[void]
     cb_cls_extra: i32 = 0
     cb_wnd_extra: i32 = 0
     h_instance: Option[Hinstance] = None
@@ -215,6 +216,7 @@ vtable WinIDropTarget : WinIUnknown:
 @os(windows), link("kernel32.dll")
 extern:
     fn GetModuleHandleW(name: Option[Ptr[u16]]) -> Option[Hinstance]
+    fn GetProcAddress(hmod: Hinstance, name: CStr) -> Option[Ptr[void]]
     fn GetCurrentThreadId() -> u32
     fn CreateEventW(attrs: Option[Ptr[void]], manual_reset: i32, initial_state: i32, name: Option[Ptr[u16]]) -> Option[WinHandle]
     fn SetEvent(handle: WinHandle) -> i32
@@ -234,6 +236,7 @@ extern:
     fn RegisterClassExW(wc: Ptr[WndClassExW]) -> u16
     fn LoadCursorW(hinst: Option[Hinstance], name: Ptr[u16]) -> Option[Hcursor]
     fn CreateWindowExW(ex_style: u32, class_name: WStr, window_name: Option[Ptr[u16]], style: WinStyle, x: i32, y: i32, width: i32, height: i32, parent: Option[Hwnd], menu: Option[Hmenu], instance: Option[Hinstance], param: Option[Ptr[void]]) -> Option[Hwnd]
+    fn IsWindow(hwnd: Hwnd) -> i32
     fn DestroyWindow(hwnd: Hwnd) -> i32
     fn ShowWindow(hwnd: Hwnd, cmd_show: i32) -> i32
     fn DefWindowProcW(hwnd: Hwnd, msg: u32, wparam: u64, lparam: i64) -> i64
@@ -652,6 +655,7 @@ fn _win32_create_on_main(raw: mut Ptr[void]):
             mut client = WinRect(left: 0, top: 0, right: args.width * scale, bottom: args.height * scale)
             if AdjustWindowRectExForDpi(client.as_mut_ptr(), style, 0, 0, dpi as u32) != 0:
                 _ = SetWindowPos(hwnd, None, 0, 0, client.right - client.left, client.bottom - client.top, SwpFlags.NoMove | SwpFlags.NoZOrder | SwpFlags.NoActivate)
+        _ = SetWindowLongPtrW(hwnd, WIN_GWLP_WNDPROC, (_win32_wnd_proc as Ptr[void]) as i64)
         _ = SetWindowLongPtrW(hwnd, WIN_GWLP_USERDATA, args.shared as i64)
         _ = ShowWindow(hwnd, WIN_SW_SHOW)
         mut crc = WinRect(left: 0, top: 0, right: args.width, bottom: args.height)
@@ -682,6 +686,38 @@ fn _win32_register_drop_on_main(raw: mut Ptr[void]):
         cref = Com.ptr(target.vtbl)
         _ = RegisterDragDrop(hwnd, cref)
         _ = cref.release()
+
+@os(windows)
+fn _win32_def_wnd_proc() -> Ptr[void]:
+    unsafe:
+        u32_w: WStr = "user32.dll"
+        if GetModuleHandleW(Some(u32_w as Ptr[u16])) is Some(u32_mod):
+            if GetProcAddress(u32_mod, "DefWindowProcW") is Some(p):
+                return p
+        return _win32_wnd_proc as Ptr[void]
+
+@os(windows), extern
+fn _win32_park_on_main(raw: mut Ptr[void]):
+    unsafe:
+        hwnd = (raw as Ptr[Hwnd]).read()
+        if rt_host_get_ctx() is Some(hp_raw) && (hp_raw as Ptr[WinHostState]).ole_initialized.load(Ordering.Acquire):
+            _ = RevokeDragDrop(hwnd)
+        _ = SetWindowLongPtrW(hwnd, WIN_GWLP_WNDPROC, _win32_def_wnd_proc() as i64)
+
+@os(windows), repr(c)
+struct Win32UnparkArgs:
+    hwnd: Hwnd
+    alive: i32
+
+@os(windows), extern
+fn _win32_unpark_on_main(raw: mut Ptr[void]):
+    unsafe:
+        args = raw as mut Ptr[Win32UnparkArgs]
+        if IsWindow(args.hwnd) == 0:
+            args.alive = 0
+            return
+        _ = SetWindowLongPtrW(args.hwnd, WIN_GWLP_WNDPROC, (_win32_wnd_proc as Ptr[void]) as i64)
+        args.alive = 1
 
 @os(windows), extern
 fn _win32_destroy_on_main(raw: mut Ptr[void]):
@@ -839,7 +875,7 @@ fn _win_platform_run_main(entry: extern fn() -> i32) -> i32:
             cls_w: WStr = "NeoWinClass"
             wc = WndClassExW(
                 cb_size: size_of(WndClassExW) as u32,
-                lpfn_wnd_proc: _win32_wnd_proc,
+                lpfn_wnd_proc: _win32_def_wnd_proc(),
                 h_instance: hinst,
                 h_cursor: LoadCursorW(None, (32512 as u64) as Ptr[u16]),
                 lpsz_class_name: Some(cls_w as Ptr[u16]),
@@ -862,6 +898,7 @@ fn _win_platform_run_main(entry: extern fn() -> i32) -> i32:
                 None,
             )
             if coord is Some(c):
+                _ = SetWindowLongPtrW(c, WIN_GWLP_WNDPROC, (_win32_wnd_proc as Ptr[void]) as i64)
                 host.coord_hwnd.store((c as Ptr[void]) as u64, Ordering.Release)
 
             mut ctx = WinAppThreadCtx(entry: entry, exit_code: 0, coord: coord)
@@ -1020,6 +1057,29 @@ fn _win_platform_set_title(pw: PlatformWindow, title: str):
     unsafe:
         args = Box(Win32SetTitleArgs(hwnd: hwnd, title: String.from(title))).into_raw()
         _win32_dispatch_main_async(_win32_set_title_on_main, args)
+
+@os(windows)
+fn _win_platform_park(mut pw: PlatformWindow):
+    pw.drop_registered = false
+    unsafe:
+        _win32_signal_present_shared(pw.shared.as_ptr())
+        if pw.hwnd is Some(h):
+            mut h_copy = h
+            _win32_dispatch_main_sync(_win32_park_on_main, h_copy.as_mut_ptr())
+
+@os(windows)
+fn _win_platform_unpark(mut pw: PlatformWindow) -> bool:
+    h = pw.hwnd or return false
+    mut args = Win32UnparkArgs(hwnd: h, alive: 0)
+    unsafe:
+        _win32_dispatch_main_sync(_win32_unpark_on_main, args.as_mut_ptr())
+        if args.alive == 0:
+            pw.hwnd = None
+            return false
+        if pw.gpu:
+            pw.drop_registered = true
+            _win32_dispatch_main_async(_win32_register_drop_on_main, (h as Ptr[void]) as mut Ptr[void])
+    return true
 
 @os(windows)
 fn _win_platform_close(pw: PlatformWindow, shared: Ptr[WinSharedState]):

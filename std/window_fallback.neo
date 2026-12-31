@@ -65,6 +65,15 @@ fn _win_platform_set_title(pw: PlatformWindow, title: str):
     _ = title
 
 @os(linux)
+fn _win_platform_park(mut pw: PlatformWindow):
+    _ = pw
+
+@os(linux)
+fn _win_platform_unpark(mut pw: PlatformWindow) -> bool:
+    _ = pw
+    return true
+
+@os(linux)
 fn _win_platform_close(pw: PlatformWindow, shared: Ptr[WinSharedState]):
     _ = pw.dummy
     unsafe:

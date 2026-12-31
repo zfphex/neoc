@@ -981,6 +981,23 @@ pub mod jit {
             base_address: u64,
         ) -> u8;
         fn RtlDeleteFunctionTable(function_table: *mut RuntimeFunction) -> u8;
+        #[cfg(target_arch = "x86_64")]
+        fn RtlLookupFunctionEntry(
+            control_pc: u64,
+            image_base: *mut u64,
+            history_table: *mut core::ffi::c_void,
+        ) -> *const RuntimeFunction;
+        #[cfg(target_arch = "x86_64")]
+        fn RtlVirtualUnwind(
+            handler_type: u32,
+            image_base: u64,
+            control_pc: u64,
+            function_entry: *const RuntimeFunction,
+            context_record: *mut Win64Context,
+            handler_data: *mut *mut core::ffi::c_void,
+            establisher_frame: *mut u64,
+            context_pointers: *mut core::ffi::c_void,
+        ) -> *mut core::ffi::c_void;
     }
 
     #[cfg(windows)]
@@ -991,6 +1008,57 @@ pub mod jit {
         end_address: u32,
         unwind_data: u32,
     }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    #[repr(C, align(16))]
+    #[derive(Clone, Copy)]
+    struct Win64Context {
+        p_home: [u64; 6],
+        context_flags: u32,
+        mx_csr: u32,
+        seg_cs: u16,
+        seg_ds: u16,
+        seg_es: u16,
+        seg_fs: u16,
+        seg_gs: u16,
+        seg_ss: u16,
+        eflags: u32,
+        dr: [u64; 6],
+        rax: u64,
+        rcx: u64,
+        rdx: u64,
+        rbx: u64,
+        rsp: u64,
+        rbp: u64,
+        rsi: u64,
+        rdi: u64,
+        r8: u64,
+        r9: u64,
+        r10: u64,
+        r11: u64,
+        r12: u64,
+        r13: u64,
+        r14: u64,
+        r15: u64,
+        rip: u64,
+        flt_save: [u8; 512],
+        vector_register: [u8; 416],
+        vector_control: u64,
+        debug_control: u64,
+        last_branch_to_rip: u64,
+        last_branch_from_rip: u64,
+        last_exception_to_rip: u64,
+        last_exception_from_rip: u64,
+    }
+
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    const _: () = assert!(core::mem::size_of::<Win64Context>() == 1232);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    const _: () = assert!(core::mem::offset_of!(Win64Context, rsp) == 0x98);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    const _: () = assert!(core::mem::offset_of!(Win64Context, rbp) == 0xA0);
+    #[cfg(all(windows, target_arch = "x86_64"))]
+    const _: () = assert!(core::mem::offset_of!(Win64Context, rip) == 0xF8);
 
     #[cfg(unix)]
     const PROT_READ: i32 = 0x1;
@@ -1579,6 +1647,62 @@ pub mod jit {
     static CRASH_HANDLER_INSTALLED: std::sync::atomic::AtomicBool =
         std::sync::atomic::AtomicBool::new(false);
 
+    const FREED_JIT_SLOTS: usize = 16;
+
+    struct FreedJitSlot {
+        base: std::sync::atomic::AtomicUsize,
+        len: std::sync::atomic::AtomicUsize,
+        epoch: std::sync::atomic::AtomicU32,
+    }
+
+    impl FreedJitSlot {
+        const fn new() -> Self {
+            Self {
+                base: std::sync::atomic::AtomicUsize::new(0),
+                len: std::sync::atomic::AtomicUsize::new(0),
+                epoch: std::sync::atomic::AtomicU32::new(0),
+            }
+        }
+    }
+
+    static FREED_JIT_SLOTS_BUF: [FreedJitSlot; FREED_JIT_SLOTS] =
+        [const { FreedJitSlot::new() }; FREED_JIT_SLOTS];
+    static FREED_JIT_NEXT: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    fn record_freed_jit(base: usize, len: usize) {
+        if base == 0 || len == 0 {
+            return;
+        }
+        let idx = FREED_JIT_NEXT.fetch_add(1, std::sync::atomic::Ordering::AcqRel);
+        let slot = &FREED_JIT_SLOTS_BUF[idx % FREED_JIT_SLOTS];
+        slot.len.store(0, std::sync::atomic::Ordering::Release);
+        slot.base.store(base, std::sync::atomic::Ordering::Relaxed);
+        slot.epoch
+            .store((idx + 1) as u32, std::sync::atomic::Ordering::Relaxed);
+        slot.len.store(len, std::sync::atomic::Ordering::Release);
+    }
+
+    fn lookup_freed_jit(addr: usize) -> Option<(u32, usize)> {
+        let mut best: Option<(u32, usize)> = None;
+        let mut i = 0;
+        while i < FREED_JIT_SLOTS {
+            let slot = &FREED_JIT_SLOTS_BUF[i];
+            let len = slot.len.load(std::sync::atomic::Ordering::Acquire);
+            if len > 0 {
+                let base = slot.base.load(std::sync::atomic::Ordering::Relaxed);
+                let epoch = slot.epoch.load(std::sync::atomic::Ordering::Relaxed);
+                if addr >= base && addr < base.saturating_add(len) {
+                    if best.is_none_or(|(be, _)| epoch > be) {
+                        best = Some((epoch, addr - base));
+                    }
+                }
+            }
+            i += 1;
+        }
+        best
+    }
+
     #[inline]
     fn load_active_crash_ctx() -> CrashCtx {
         let local = ACTIVE_CRASH_CTX.with(|cell| cell.get());
@@ -1784,7 +1908,15 @@ pub mod jit {
         if !matched {
             push_bytes(buf, &mut pos, b" at 0x");
             push_hex(buf, &mut pos, pc as u64);
-            push_bytes(buf, &mut pos, b" (outside JIT image)");
+            if let Some((epoch, off)) = lookup_freed_jit(pc) {
+                push_bytes(buf, &mut pos, b" (freed JIT image #");
+                push_dec(buf, &mut pos, epoch);
+                push_bytes(buf, &mut pos, b" +0x");
+                push_hex(buf, &mut pos, off as u64);
+                push_bytes(buf, &mut pos, b")");
+            } else {
+                push_bytes(buf, &mut pos, b" (outside JIT image)");
+            }
         }
         push_bytes(buf, &mut pos, b"\n");
         if is_trap {
@@ -1952,38 +2084,96 @@ pub mod jit {
             }
         }
 
-        // Capture stack frames and resolve both JIT and native (module+RVA / PDB) frames.
-        let mut frames = [ptr::null_mut::<core::ffi::c_void>(); 32];
-        let captured = unsafe { RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), ptr::null_mut()) } as usize;
-
         // Build final address list: faulting PC first, then stack callers after it.
+        // On Win64 x86_64, unwind directly from the exception CONTEXT so execute AVs
+        // (e.g. jumping to a freed JIT callback) still recover the caller chain via [RSP].
         let mut addrs = [0usize; 33];
         let mut n_addrs = 0usize;
         addrs[n_addrs] = rec.address;
         n_addrs += 1;
-        let mut start_idx = 0usize;
-        let mut found_fault = false;
-        let mut i = 0usize;
-        while i < captured {
-            let a = frames[i] as usize;
-            if a == rec.address || a.abs_diff(rec.address) < 16 {
-                start_idx = i + 1;
-                found_fault = true;
-                break;
-            }
-            i += 1;
-        }
-        if !found_fault {
-            start_idx = captured.min(2);
-        }
-        i = start_idx;
-        while i < captured && n_addrs < addrs.len() {
-            let a = frames[i] as usize;
-            if a != 0 {
-                addrs[n_addrs] = a.saturating_sub(1);
+
+        #[cfg(target_arch = "x86_64")]
+        let ctx_unwound = if !unsafe { (*ep).context }.is_null() {
+            let mut ctx: Win64Context = unsafe { ptr::read_unaligned((*ep).context as *const Win64Context) };
+            let mut step = 0usize;
+            while step < 32 && n_addrs < addrs.len() {
+                let rip = ctx.rip;
+                let rsp = ctx.rsp;
+                if rip == 0 || rsp < 0x10000 {
+                    break;
+                }
+                let lookup_pc = if step == 0 { rip } else { rip.saturating_sub(1) };
+                let mut img_base: u64 = 0;
+                let fn_entry = unsafe {
+                    RtlLookupFunctionEntry(lookup_pc, &mut img_base, ptr::null_mut())
+                };
+                if !fn_entry.is_null() {
+                    let mut handler_data: *mut core::ffi::c_void = ptr::null_mut();
+                    let mut establisher: u64 = 0;
+                    unsafe {
+                        RtlVirtualUnwind(
+                            0,
+                            img_base,
+                            lookup_pc,
+                            fn_entry,
+                            &mut ctx,
+                            &mut handler_data,
+                            &mut establisher,
+                            ptr::null_mut(),
+                        );
+                    }
+                } else if step == 0 && rec.code != 0xC000_00FD && (rsp & 7) == 0 {
+                    // Leaf frame or execute AV on an unmapped/freed address: caller return address is at [RSP].
+                    ctx.rip = unsafe { *(rsp as *const u64) };
+                    ctx.rsp = rsp.saturating_add(8);
+                } else {
+                    break;
+                }
+                let next_rip = ctx.rip;
+                let next_rsp = ctx.rsp;
+                if next_rip == 0 || (next_rip == rip && next_rsp == rsp) || next_rsp < rsp {
+                    break;
+                }
+                addrs[n_addrs] = (next_rip as usize).saturating_sub(1);
                 n_addrs += 1;
+                step += 1;
             }
-            i += 1;
+            n_addrs > 1
+        } else {
+            false
+        };
+        #[cfg(not(target_arch = "x86_64"))]
+        let ctx_unwound = false;
+
+        if !ctx_unwound {
+            let mut frames = [ptr::null_mut::<core::ffi::c_void>(); 32];
+            let captured = unsafe {
+                RtlCaptureStackBackTrace(0, frames.len() as u32, frames.as_mut_ptr(), ptr::null_mut())
+            } as usize;
+            let mut start_idx = 0usize;
+            let mut found_fault = false;
+            let mut i = 0usize;
+            while i < captured {
+                let a = frames[i] as usize;
+                if a == rec.address || a.abs_diff(rec.address) < 16 {
+                    start_idx = i + 1;
+                    found_fault = true;
+                    break;
+                }
+                i += 1;
+            }
+            if !found_fault {
+                start_idx = captured.min(2);
+            }
+            i = start_idx;
+            while i < captured && n_addrs < addrs.len() {
+                let a = frames[i] as usize;
+                if a != 0 {
+                    addrs[n_addrs] = a.saturating_sub(1);
+                    n_addrs += 1;
+                }
+                i += 1;
+            }
         }
 
         push_bytes(&mut buf, &mut pos, b"  backtrace:\n");
@@ -2018,6 +2208,16 @@ pub mod jit {
                         push_dec(&mut buf, &mut pos, sym.line);
                     }
                 }
+            }
+
+            if !resolved && let Some((epoch, off)) = lookup_freed_jit(addr) {
+                resolved = true;
+                push_bytes(&mut buf, &mut pos, b"[freed JIT #");
+                push_dec(&mut buf, &mut pos, epoch);
+                push_bytes(&mut buf, &mut pos, b" +0x");
+                push_hex(&mut buf, &mut pos, off as u64);
+                push_bytes(&mut buf, &mut pos, b"] 0x");
+                push_hex(&mut buf, &mut pos, addr as u64);
             }
 
             if !resolved {
@@ -2192,6 +2392,7 @@ pub mod jit {
 
     impl Drop for JitMemory {
         fn drop(&mut self) {
+            record_freed_jit(self.ptr as usize, self.code_len);
             #[cfg(windows)]
             if !self.unwind_table.is_null() {
                 unsafe { RtlDeleteFunctionTable(self.unwind_table) };
@@ -2417,52 +2618,6 @@ pub mod jit {
         use std::sync::Arc;
         use std::time::Instant;
 
-        #[repr(C, align(16))]
-        #[derive(Clone, Copy)]
-        struct Win64Context {
-            p_home: [u64; 6],
-            context_flags: u32,
-            mx_csr: u32,
-            seg_cs: u16,
-            seg_ds: u16,
-            seg_es: u16,
-            seg_fs: u16,
-            seg_gs: u16,
-            seg_ss: u16,
-            eflags: u32,
-            dr: [u64; 6],
-            rax: u64,
-            rcx: u64,
-            rdx: u64,
-            rbx: u64,
-            rsp: u64,
-            rbp: u64,
-            rsi: u64,
-            rdi: u64,
-            r8: u64,
-            r9: u64,
-            r10: u64,
-            r11: u64,
-            r12: u64,
-            r13: u64,
-            r14: u64,
-            r15: u64,
-            rip: u64,
-            flt_save: [u8; 512],
-            vector_register: [u8; 416],
-            vector_control: u64,
-            debug_control: u64,
-            last_branch_to_rip: u64,
-            last_branch_from_rip: u64,
-            last_exception_to_rip: u64,
-            last_exception_from_rip: u64,
-        }
-
-        const _: () = assert!(core::mem::size_of::<Win64Context>() == 1232);
-        const _: () = assert!(core::mem::offset_of!(Win64Context, rsp) == 0x98);
-        const _: () = assert!(core::mem::offset_of!(Win64Context, rbp) == 0xA0);
-        const _: () = assert!(core::mem::offset_of!(Win64Context, rip) == 0xF8);
-
         const CONTEXT_UNWIND: u32 = 0x0010_000B; // CONTEXT_AMD64 | CONTROL | INTEGER | FLOATING_POINT
         const CREATE_WAITABLE_TIMER_HIGH_RESOLUTION: u32 = 0x0000_0002;
         const TIMER_ALL_ACCESS: u32 = 0x001F_0003;
@@ -2489,21 +2644,6 @@ pub mod jit {
                 resume: i32,
             ) -> i32;
             fn WaitForSingleObject(h: *mut core::ffi::c_void, ms: u32) -> u32;
-            fn RtlLookupFunctionEntry(
-                control_pc: u64,
-                image_base: *mut u64,
-                history_table: *mut core::ffi::c_void,
-            ) -> *const RuntimeFunction;
-            fn RtlVirtualUnwind(
-                handler_type: u32,
-                image_base: u64,
-                control_pc: u64,
-                function_entry: *const RuntimeFunction,
-                context_record: *mut Win64Context,
-                handler_data: *mut *mut core::ffi::c_void,
-                establisher_frame: *mut u64,
-                context_pointers: *mut core::ffi::c_void,
-            ) -> *mut core::ffi::c_void;
             fn SetConsoleCtrlHandler(
                 handler: Option<unsafe extern "system" fn(u32) -> i32>,
                 add: i32,
