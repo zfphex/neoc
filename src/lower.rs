@@ -1136,46 +1136,25 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         elem_tys: &[TypeId],
         ret_arr: &mut [ValueId; 4],
     ) -> usize {
-        let br = self.ir.blocks[self.cur_bb.0 as usize].insts_range();
-        let is_reg_call = self.ir.insts[br].last().is_some_and(|inst| {
-            inst.dst == v0
-                && matches!(inst.op, Op::Call { .. } | Op::CallIndirect { .. })
-        });
         let mut ret_count = 0usize;
-        if is_reg_call {
-            ret_arr[0] = v0;
-            ret_count = 1;
-            for (k, &et) in elem_tys.iter().enumerate().skip(1).take(3) {
-                ret_arr[ret_count] =
-                    self.ir
-                        .push_inst(self.cur_bb, self.scalar_ty(et), Op::CallRet(k as u8));
-                ret_count += 1;
-            }
-            for i in 0..ret_count {
-                if let Some(&et) = elem_tys.get(i) {
-                    ret_arr[i] = self.coerce_value(ret_arr[i], et);
-                }
-            }
-        } else {
-            let mut off = 0u32;
-            for (i, &et) in elem_tys.iter().take(4).enumerate() {
-                let (em_align, em_size) = {
-                    let em = self.tmeta(et);
-                    (em.align, em.size)
-                };
-                off = align_up(off, em_align);
-                let ir_ty = self.ir.ret_types[i];
-                ret_arr[ret_count] = self.ir.push_inst(
-                    self.cur_bb,
-                    ir_ty,
-                    Op::Load {
-                        ptr: v0,
-                        offset: off as i32,
-                    },
-                );
-                ret_count += 1;
-                off += em_size;
-            }
+        let mut off = 0u32;
+        for (i, &et) in elem_tys.iter().take(4).enumerate() {
+            let (em_align, em_size) = {
+                let em = self.tmeta(et);
+                (em.align.max(1), em.size)
+            };
+            off = align_up(off, em_align);
+            let ir_ty = self.ir.ret_types[i];
+            ret_arr[ret_count] = self.ir.push_inst(
+                self.cur_bb,
+                ir_ty,
+                Op::Load {
+                    ptr: v0,
+                    offset: off as i32,
+                },
+            );
+            ret_count += 1;
+            off += em_size;
         }
         ret_count
     }
@@ -4350,61 +4329,21 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 }
                             }
                         } else if let TypeKind::Tuple(elems) = &self.tmeta(vt).kind {
-                            let br = self.ir.blocks[self.cur_bb.0 as usize].insts_range();
-                            let is_reg_call = self.ir.insts[br].last().is_some_and(|inst| {
-                                inst.dst == v0
-                                    && matches!(
-                                        inst.op,
-                                        Op::Call { .. } | Op::CallIndirect { .. }
-                                    )
-                            });
-                            let sret_tuple = !is_reg_call
-                                || elems.len() > 4
-                                || !elems
-                                    .iter()
-                                    .all(|&e| self.typed.is_scalar_ir(self.index, e));
-                            if sret_tuple {
-                                // Callee returned a pointer to the `sret` tuple buffer: unpack each element!
-                                if elems.len() > 8 {
-                                    rhs_heap.reserve(elems.len());
-                                }
-                                let mut off = 0u32;
-                                for &et in elems {
-                                    let em = self.tmeta(et);
-                                    off = align_up(off, em.align);
-                                    let st = self.scalar_ty(et);
-                                    let ev = if matches!(st, IrType::V128(_) | IrType::V256(_)) {
-                                        self.ir.push_inst(
-                                            self.cur_bb,
-                                            st,
-                                            Op::VLoad {
-                                                ptr: v0,
-                                                offset: off as i32,
-                                            },
-                                        )
-                                    } else {
-                                        self.load_field_val(v0, off as i32, et)
-                                    };
-                                    if elems.len() <= 8 {
-                                        rhs_stack[rhs_len] = (ev, et);
-                                        rhs_len += 1;
-                                    } else {
-                                        rhs_heap.push((ev, et));
-                                    }
-                                    off += em.size;
-                                }
-                            } else {
-                                rhs_stack[0] = (v0, elems[0]);
-                                rhs_len = 1;
-                                for (k, &et) in elems.iter().enumerate().skip(1) {
-                                    let rk = self.ir.push_inst(
-                                        self.cur_bb,
-                                        self.scalar_ty(et),
-                                        Op::CallRet(k as u8),
-                                    );
-                                    rhs_stack[rhs_len] = (rk, et);
+                            if elems.len() > 8 {
+                                rhs_heap.reserve(elems.len());
+                            }
+                            let mut off = 0u32;
+                            for &et in elems {
+                                let em = self.tmeta(et);
+                                off = align_up(off, em.align.max(1));
+                                let ev = self.load_field_val(v0, off as i32, et);
+                                if elems.len() <= 8 {
+                                    rhs_stack[rhs_len] = (ev, et);
                                     rhs_len += 1;
+                                } else {
+                                    rhs_heap.push((ev, et));
                                 }
+                                off += em.size;
                             }
                         } else {
                             rhs_stack[0] = (v0, vt);
@@ -21635,13 +21574,50 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         call_conv: call_cc,
                     },
                 );
+                let out_val = if let Some(p) = sret_val {
+                    p
+                } else if let TypeKind::Tuple(elems) =
+                    &self.index.type_meta(target_sig.ret_ty).kind
+                    && !elems.is_empty()
+                {
+                    let n = elems.len().min(4);
+                    let mut vals = [ValueId::NONE; 4];
+                    vals[0] = res;
+                    for k in 1..n {
+                        vals[k] = self.ir.push_inst(
+                            self.cur_bb,
+                            self.scalar_ty(elems[k]),
+                            Op::CallRet(k as u8),
+                        );
+                    }
+                    let m = self.index.type_meta(target_sig.ret_ty);
+                    let ptr = self.dest_or_slot(dest, ty, m.size.max(1), m.align.max(1));
+                    let mut off = 0u32;
+                    for k in 0..n {
+                        let em = self.tmeta(elems[k]);
+                        off = align_up(off, em.align.max(1));
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr,
+                                offset: off as i32,
+                                val: vals[k],
+                            },
+                        );
+                        off += em.size;
+                    }
+                    ptr
+                } else {
+                    res
+                };
                 if target_sig.postconds_len > 0 {
                     for &c in self.index.fn_postconds(target_sig) {
                         self.emit_value_contract_assume(c, Some(arg_base), &target_sig.params);
                     }
                 }
                 self.vals_buf.truncate(vm);
-                sret_val.unwrap_or(res)
+                out_val
             }
             ResolvedCall::IndirectFn { callee, fn_ty } => {
                 let TypeKind::FnPtr(fp) = &self.tmeta(fn_ty).kind else {
@@ -21711,7 +21687,50 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         call_conv,
                     },
                 );
-                sret_val.unwrap_or(res)
+                if let Some(p) = sret_val {
+                    p
+                } else if let TypeKind::Tuple(elems) = &self.tmeta(ret_ty).kind
+                    && !elems.is_empty()
+                {
+                    let n = elems.len().min(4);
+                    let mut elem_tys = [TypeId::VOID; 4];
+                    elem_tys[..n].copy_from_slice(&elems[..n]);
+                    let mut vals = [ValueId::NONE; 4];
+                    vals[0] = res;
+                    for k in 1..n {
+                        vals[k] = self.ir.push_inst(
+                            self.cur_bb,
+                            self.scalar_ty(elem_tys[k]),
+                            Op::CallRet(k as u8),
+                        );
+                    }
+                    let (sz, al) = {
+                        let m = self.tmeta(ret_ty);
+                        (m.size.max(1), m.align.max(1))
+                    };
+                    let ptr = self.dest_or_slot(dest, ty, sz, al);
+                    let mut off = 0u32;
+                    for k in 0..n {
+                        let (esz, eal) = {
+                            let em = self.tmeta(elem_tys[k]);
+                            (em.size, em.align.max(1))
+                        };
+                        off = align_up(off, eal);
+                        self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Void,
+                            Op::Store {
+                                ptr,
+                                offset: off as i32,
+                                val: vals[k],
+                            },
+                        );
+                        off += esz;
+                    }
+                    ptr
+                } else {
+                    res
+                }
             }
             ResolvedCall::CursorInit { recv, .. } => {
                 let sptr = self.lower_expr(recv);

@@ -5255,6 +5255,52 @@ fn main() -> i32:
 }
 
 #[test]
+fn test_scalar_tuple_return_in_select_and_exprs() {
+    let src = r#"
+fn pos_a(x: f32) -> (f32, f32):
+    return (x + 1.0, x + 2.0)
+
+fn pos_b(x: f32) -> (f32, f32):
+    return (x * 2.0, x * 3.0)
+
+fn triple_a(v: i32) -> (i64, i32, i64):
+    return ((v as i64) + 10, v + 20, (v as i64) + 30)
+
+fn triple_b(v: i32) -> (i64, i32, i64):
+    return ((v as i64) + 1, v + 2, (v as i64) + 3)
+
+fn sum_pair(p: (f32, f32)) -> f32:
+    (a, b) = p
+    return a + b
+
+fn pick_pos(cond: bool, x: f32) -> (f32, f32):
+    return select(cond, pos_a(x), pos_b(x))
+
+fn main() -> i32:
+    (ax, ay) = select(true, pos_a(10.0), pos_b(10.0))
+    (bx, by) = select(false, pos_a(10.0), pos_b(10.0))
+    local_p = (4.0 as f32, 6.0 as f32)
+    (cx, cy) = select(false, pos_a(10.0), local_p)
+    (dx, dy) = pick_pos(true, 5.0)
+    (t0, t1, t2) = select(true, triple_a(1), triple_b(1))
+    saved = pos_a(2.0)
+    s1 = sum_pair(saved)
+    s2 = sum_pair(pos_b(3.0))
+    k: i32 = 1
+    (mx, my) = match k:
+        0: pos_a(4.0)
+        _: pos_b(4.0)
+    fp: fn(f32) -> (f32, f32) = pos_a
+    (fx, fy) = select(true, fp(6.0), pos_b(6.0))
+    total = ax + ay + bx + by + cx + cy + dx + dy + s1 + s2 + mx + my + fx + fy
+    return (total as i32) + (t0 as i32) + t1 + (t2 as i32)
+"#;
+    // ax+ay=23, bx+by=50, cx+cy=10, dx+dy=13, s1=7, s2=15, mx+my=20, fx+fy=15 => total=153
+    // t0+t1+t2 = 11+21+31 = 63 => 153 + 63 = 216
+    verify_differential_i32(src, 216);
+}
+
+#[test]
 fn test_multiline_dot_chaining() {
     let src = r#"
 struct Box:
