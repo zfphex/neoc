@@ -1330,7 +1330,7 @@ fn _win_platform_framebuffer_ptr(mut pw: PlatformWindow, discard: bool) -> Optio
 fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):
     if pw.gpu || (pw.surface_count == 0 && pw.fb.len() == 0):
         return
-    if pw.ns_view is Some(v):
+    if pw.ns_view is Some(_):
         mut present_surface: Option[mut Ptr[void]] = None
         if pw.surface_count > 0:
             target_idx = _mac_unlock_backbuffer(pw)
@@ -1363,16 +1363,17 @@ fn _win_platform_present(mut pw: PlatformWindow, rects: [DamageRect]):
                     dispatch_async_f(_dispatch_main_q.as_ptr(), pw.present_slot.as_ptr() as mut Ptr[void], _mac_present_async_on_main)
             return
 
-        unsafe:
-            mut args = MacPresentArgs(
-                view: v as Id[NSView],
-                layer: pw.present_slot.layer,
-                shared: pw.present_slot.shared,
-                pixels: pw.fb.as_ptr(),
-                w: pw.fb_w as u64,
-                h: pw.fb_h as u64,
-            )
-            _mac_dispatch_main_sync(_mac_present_on_main, args.as_mut_ptr())
+        if pw.ns_view is Some(v):
+            unsafe:
+                mut args = MacPresentArgs(
+                    view: v as Id[NSView],
+                    layer: pw.present_slot.layer,
+                    shared: pw.present_slot.shared,
+                    pixels: pw.fb.as_ptr(),
+                    w: pw.fb_w as u64,
+                    h: pw.fb_h as u64,
+                )
+                _mac_dispatch_main_sync(_mac_present_on_main, args.as_mut_ptr())
 
 @os(macos)
 fn _win_platform_signal_present(pw: PlatformWindow):

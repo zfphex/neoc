@@ -132,16 +132,16 @@ unsafe fn format_sym(dst: &mut [u8], pos: &mut usize, rel_pc: usize) -> bool {
         return false;
     }
     let strs = unsafe { std::slice::from_raw_parts(sptr, slen) };
-    let ns = s.name_off as usize;
-    let ne = (ns + s.name_len as usize).min(slen);
+    let ns = (s.name_off as usize).min(slen);
+    let ne = ns.saturating_add(s.name_len as usize).min(slen);
     buf_push(dst, pos, b"`");
     buf_push(dst, pos, &strs[ns..ne]);
     buf_push(dst, pos, b"` (+0x");
     buf_push_hex(dst, pos, rel_pc.saturating_sub(s.fn_off as usize) as u64);
     buf_push(dst, pos, b")");
     if s.file_len > 0 {
-        let fs = s.file_off as usize;
-        let fe = (fs + s.file_len as usize).min(slen);
+        let fs = (s.file_off as usize).min(slen);
+        let fe = fs.saturating_add(s.file_len as usize).min(slen);
         buf_push(dst, pos, b" at ");
         buf_push(dst, pos, &strs[fs..fe]);
         if s.line > 0 {
@@ -187,7 +187,7 @@ extern "C" fn lazy_resolve_import(idx: u32) -> usize {
                     eprintln!("neort_stub: unresolved runtime symbol `{name}`");
                     process::exit(1);
                 });
-                unsafe { std::ptr::write_volatile(*slot_ptr, addr) };
+                unsafe { AtomicUsize::from_ptr(*slot_ptr).store(addr, Ordering::Release) };
             }
             LAZY_STATE.store(2, Ordering::Release);
         } else {
@@ -196,7 +196,7 @@ extern "C" fn lazy_resolve_import(idx: u32) -> usize {
             }
         }
     }
-    unsafe { std::ptr::read_volatile(table.slots[idx as usize].1) }
+    unsafe { AtomicUsize::from_ptr(table.slots[idx as usize].1).load(Ordering::Acquire) }
 }
 
 #[cfg(all(windows, target_arch = "x86_64"))]
@@ -302,6 +302,11 @@ unsafe extern "system" {
     ) -> i32;
     fn CloseHandle(handle: *mut std::ffi::c_void) -> i32;
     fn GetCurrentProcess() -> *mut std::ffi::c_void;
+    fn FlushInstructionCache(
+        process: *mut std::ffi::c_void,
+        base: *const u8,
+        size: usize,
+    ) -> i32;
     fn GetCurrentProcessId() -> u32;
     fn GetCurrentThreadId() -> u32;
     fn LoadLibraryA(name: *const u8) -> *mut std::ffi::c_void;
@@ -526,6 +531,10 @@ unsafe extern "C" {
         offset: isize,
     ) -> *mut u8;
     fn mprotect(addr: *mut u8, len: usize, prot: i32) -> i32;
+    #[cfg(target_os = "macos")]
+    fn sys_icache_invalidate(start: *const u8, len: usize);
+    #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+    fn __clear_cache(start: *mut u8, end: *mut u8);
     fn write(fd: i32, buf: *const core::ffi::c_void, count: usize) -> isize;
     fn open(path: *const core::ffi::c_char, flags: i32, ...) -> i32;
     fn close(fd: i32) -> i32;
@@ -604,28 +613,66 @@ fn main() {
     let lib_count = u32::from_le_bytes(footer[20..24].try_into().unwrap()) as usize;
     let sym_count = u32::from_le_bytes(footer[24..28].try_into().unwrap()) as usize;
     let payload_end = file_len - FOOTER_SIZE as u64;
-    if payload_off > payload_end || (payload_end - payload_off) < code_len as u64 {
+    if payload_off > payload_end
+        || (payload_end - payload_off) < code_len as u64
+        || entry_off >= code_len
+    {
         eprintln!("neort_stub: corrupt payload header");
         process::exit(1);
     }
 
-    let code_aligned = (code_len + 7) & !7;
+    let Some(code_aligned) = code_len.checked_add(7).map(|v| v & !7) else {
+        eprintln!("neort_stub: payload size overflow");
+        process::exit(1);
+    };
+    let Some(got_bytes) = import_count.checked_mul(8) else {
+        eprintln!("neort_stub: import table size overflow");
+        process::exit(1);
+    };
     // Reserve space for optional lazy-PLT trampolines on Win64 + page-aligned RW GOT.
     #[cfg(all(windows, target_arch = "x86_64"))]
     let (rx_size, got_base_off, total_exec) = if lib_count > 0 {
-        let tramp_cap = COMMON_RESOLVER.len() + import_count * 10;
-        let rx = ((code_aligned + tramp_cap + 4095) & !4095).max(4096);
-        let got_size = ((import_count * 8 + 4095) & !4095).max(4096);
-        (rx, rx, rx + got_size)
+        let Some(tramp_cap) = import_count
+            .checked_mul(10)
+            .and_then(|v| v.checked_add(COMMON_RESOLVER.len()))
+        else {
+            eprintln!("neort_stub: trampoline size overflow");
+            process::exit(1);
+        };
+        let Some(rx) = code_aligned
+            .checked_add(tramp_cap)
+            .and_then(|v| v.checked_add(4095))
+            .map(|v| (v & !4095).max(4096))
+        else {
+            eprintln!("neort_stub: executable size overflow");
+            process::exit(1);
+        };
+        let Some(got_size) = got_bytes.checked_add(4095).map(|v| (v & !4095).max(4096)) else {
+            eprintln!("neort_stub: GOT size overflow");
+            process::exit(1);
+        };
+        let Some(total) = rx.checked_add(got_size) else {
+            eprintln!("neort_stub: total allocation size overflow");
+            process::exit(1);
+        };
+        (rx, rx, total)
     } else {
-        let tot = (code_aligned + import_count * 8).max(4096);
+        let Some(tot) = code_aligned.checked_add(got_bytes).map(|v| v.max(4096)) else {
+            eprintln!("neort_stub: executable size overflow");
+            process::exit(1);
+        };
         (tot, code_aligned, tot)
     };
     #[cfg(not(all(windows, target_arch = "x86_64")))]
-    let (_rx_size, got_base_off, total_exec) = {
-        let tot = (code_aligned + import_count * 8).max(4096);
+    let (rx_size, got_base_off, total_exec) = {
+        let Some(tot) = code_aligned.checked_add(got_bytes).map(|v| v.max(4096)) else {
+            eprintln!("neort_stub: executable size overflow");
+            process::exit(1);
+        };
         (tot, code_aligned, tot)
     };
+    #[cfg(not(windows))]
+    let _ = rx_size;
 
     #[cfg(windows)]
     let mem = {
@@ -665,7 +712,10 @@ fn main() {
         process::exit(1);
     });
 
-    let imp_bytes_len = (payload_end - payload_off) as usize - code_len;
+    let imp_bytes_len = usize::try_from((payload_end - payload_off) - code_len as u64).unwrap_or_else(|_| {
+        eprintln!("neort_stub: import table too large");
+        process::exit(1);
+    });
     let mut imp_bytes = vec![0u8; imp_bytes_len];
     file.read_exact(&mut imp_bytes).unwrap_or_else(|e| {
         eprintln!("neort_stub: failed to read import table: {e}");
@@ -673,15 +723,15 @@ fn main() {
     });
 
     let mut pos = 0usize;
-    let mut lib_paths = Vec::with_capacity(lib_count);
+    let mut lib_paths = Vec::with_capacity(lib_count.min(imp_bytes.len() / 2));
     for _ in 0..lib_count {
-        if pos + 2 > imp_bytes.len() {
+        if imp_bytes.len() - pos < 2 {
             eprintln!("neort_stub: truncated loaded library table");
             process::exit(1);
         }
         let path_len = u16::from_le_bytes(imp_bytes[pos..pos + 2].try_into().unwrap()) as usize;
         pos += 2;
-        if pos + path_len > imp_bytes.len() {
+        if imp_bytes.len() - pos < path_len {
             eprintln!("neort_stub: truncated loaded library path");
             process::exit(1);
         }
@@ -713,7 +763,7 @@ fn main() {
     };
 
     for i in 0..import_count {
-        if pos + 6 > imp_bytes.len() {
+        if imp_bytes.len() - pos < 6 {
             eprintln!("neort_stub: truncated import table");
             process::exit(1);
         }
@@ -722,8 +772,17 @@ fn main() {
         let stub_off = (raw_off & 0x7FFF_FFFF) as usize;
         let name_len = u16::from_le_bytes(imp_bytes[pos + 4..pos + 6].try_into().unwrap()) as usize;
         pos += 6;
-        if pos + name_len > imp_bytes.len() {
+        if imp_bytes.len() - pos < name_len {
             eprintln!("neort_stub: truncated import name");
+            process::exit(1);
+        }
+        #[cfg(target_arch = "x86_64")]
+        let patch_len = if is_data_got { 4usize } else { 6usize };
+        #[cfg(target_arch = "aarch64")]
+        let patch_len = if is_data_got { 8usize } else { 12usize };
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+        if stub_off.checked_add(patch_len).is_none_or(|end| end > code_len) {
+            eprintln!("neort_stub: corrupt import patch offset");
             process::exit(1);
         }
         let name = std::str::from_utf8(&imp_bytes[pos..pos + name_len]).unwrap_or("");
@@ -826,15 +885,16 @@ fn main() {
     CRASH_CODE_LEN.store(code_len, Ordering::Release);
     #[cfg(windows)]
     {
-        let sym_bytes = sym_count.saturating_mul(std::mem::size_of::<SymEntry>());
-        if sym_count > 0 && pos + sym_bytes <= imp_bytes.len() {
-            let str_off = pos + sym_bytes;
-            let str_len = imp_bytes.len() - str_off;
-            let raw = Box::into_raw(imp_bytes.into_boxed_slice()) as *mut u8;
-            CRASH_SYMS_PTR.store(unsafe { raw.add(pos) }, Ordering::Release);
-            CRASH_SYMS_LEN.store(sym_count, Ordering::Release);
-            CRASH_STRS_PTR.store(unsafe { raw.add(str_off) }, Ordering::Release);
-            CRASH_STRS_LEN.store(str_len, Ordering::Release);
+        if let Some(sym_bytes) = sym_count.checked_mul(std::mem::size_of::<SymEntry>()) {
+            if sym_count > 0 && sym_bytes <= imp_bytes.len() - pos {
+                let str_off = pos + sym_bytes;
+                let str_len = imp_bytes.len() - str_off;
+                let raw = Box::into_raw(imp_bytes.into_boxed_slice()) as *mut u8;
+                CRASH_SYMS_PTR.store(unsafe { raw.add(pos) }, Ordering::Release);
+                CRASH_SYMS_LEN.store(sym_count, Ordering::Release);
+                CRASH_STRS_PTR.store(unsafe { raw.add(str_off) }, Ordering::Release);
+                CRASH_STRS_LEN.store(str_len, Ordering::Release);
+            }
         }
     }
     #[cfg(not(windows))]
@@ -891,6 +951,7 @@ fn main() {
             eprintln!("neort_stub: VirtualProtect RX failed");
             process::exit(1);
         }
+        unsafe { FlushInstructionCache(GetCurrentProcess(), mem, rx_size) };
     }
 
     #[cfg(unix)]
@@ -899,6 +960,14 @@ fn main() {
         if unsafe { mprotect(mem, total_exec, PROT_RX) } != 0 {
             eprintln!("neort_stub: mprotect RX failed");
             process::exit(1);
+        }
+        #[cfg(target_os = "macos")]
+        unsafe {
+            sys_icache_invalidate(mem, total_exec);
+        }
+        #[cfg(all(not(target_os = "macos"), target_arch = "aarch64"))]
+        unsafe {
+            __clear_cache(mem, mem.add(total_exec));
         }
     }
 

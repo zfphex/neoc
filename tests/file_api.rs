@@ -338,13 +338,14 @@ fn main() -> i32:
     mut m1 = FileMap.open(p) or return 5
     assert(m1.len == payload.len())
     m1.prefetch(0, m1.len)
-    sl = m1.as_slice()
-    assert(sl.len() == payload.len())
-    assert(sl[0] == 68) # 'D'
-    mut i: u64 = 0
-    loop i < sl.len():
-        expected += sl[i] as u64
-        i += 1
+    if true:
+        sl = m1.as_slice()
+        assert(sl.len() == payload.len())
+        assert(sl[0] == 68) # 'D'
+        mut i: u64 = 0
+        loop i < sl.len():
+            expected += sl[i] as u64
+            i += 1
     m2 = m1.share()
     t = spawn bg_read_sum(m2)
     got = t.join()

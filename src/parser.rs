@@ -6,8 +6,8 @@
 
 use crate::ast::*;
 use crate::lexer::{
-    TokKind, Tokens, find_newline, lex_slice, parse_float_literal, parse_int_literal,
-    skip_indented_body, split_lit_suffix, unescape_string_literal,
+    TokKind, Tokens, find_newline, has_raw_string, lex_slice, parse_float_literal,
+    parse_int_literal, skip_indented_body_fast, split_lit_suffix, unescape_string_literal,
 };
 use crate::span::{DiagBag, Diagnostic, FileId, Interner, Span, SymId, SymInterner};
 
@@ -75,6 +75,29 @@ pub fn scan_top_level(
     byte_start: usize,
     byte_end: usize,
     file: FileId,
+    interner: &mut Interner,
+    diags: &mut DiagBag,
+) -> Vec<TopItem> {
+    let bytes = full_src.as_bytes();
+    let end = byte_end.min(bytes.len());
+    let chunk_has_raw = has_raw_string(&bytes[byte_start..end]);
+    scan_top_level_with_raw(
+        full_src,
+        byte_start,
+        byte_end,
+        file,
+        chunk_has_raw,
+        interner,
+        diags,
+    )
+}
+
+pub fn scan_top_level_with_raw(
+    full_src: &str,
+    byte_start: usize,
+    byte_end: usize,
+    file: FileId,
+    chunk_has_raw: bool,
     interner: &mut Interner,
     diags: &mut DiagBag,
 ) -> Vec<TopItem> {
@@ -159,7 +182,7 @@ pub fn scan_top_level(
                 } else {
                     crate::ast::LeadingSetHint::None
                 };
-                let body_end = skip_indented_body(bytes, body_start).min(end);
+                let body_end = skip_indented_body_fast(&bytes[..end], body_start, chunk_has_raw);
                 if let Some(mut hdr) = hdr_opt {
                     hdr.body_span = Span::new(file, body_start as u32, body_end as u32);
                     hdr.leading_set = leading_set;
@@ -169,7 +192,7 @@ pub fn scan_top_level(
             }
             b"struct" | b"enum" | b"flags" | b"view" | b"vtable" | b"objc" | b"extern" => {
                 let hdr_end = find_header_colon_eol(bytes, pos, end);
-                let block_end = skip_indented_body(bytes, hdr_end).min(end);
+                let block_end = skip_indented_body_fast(&bytes[..end], hdr_end, chunk_has_raw);
                 lex_slice(
                     full_src,
                     item_start as u32,
@@ -467,7 +490,7 @@ fn peek_leading_set_hint(
 }
 
 /// Finds the byte position immediately after the newline terminating a top-level
-/// header (respecting balanced `()`, `[]`, `{}` across multi-line signatures).
+/// header (respecting balanced `()`, `[]`, `{}` and raw strings across multi-line headers).
 fn find_header_colon_eol(bytes: &[u8], mut i: usize, end: usize) -> usize {
     let mut depth: u32 = 0;
     let mut in_str = false;
@@ -475,17 +498,81 @@ fn find_header_colon_eol(bytes: &[u8], mut i: usize, end: usize) -> usize {
         let b = bytes[i];
         if in_str {
             if b == b'\\' {
-                i += 2;
+                if i + 1 < end && bytes[i + 1] != b'\n' {
+                    i += 2;
+                    continue;
+                }
+                in_str = false;
+                i += 1;
                 continue;
             }
             if b == b'"' {
                 in_str = false;
+            } else if b == b'\n' {
+                in_str = false;
+                if depth == 0 {
+                    return i + 1;
+                }
             }
             i += 1;
             continue;
         }
         match b {
             b'"' => in_str = true,
+            b'\'' => {
+                i += 1;
+                while i < end {
+                    let c = bytes[i];
+                    if c == b'\\' {
+                        if i + 1 < end && bytes[i + 1] != b'\n' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    if c == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    if c == b'\n' {
+                        break;
+                    }
+                    i += 1;
+                }
+                continue;
+            }
+            b'r' if (i == 0
+                || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+                && i + 1 < end
+                && matches!(bytes[i + 1], b'"' | b'#') =>
+            {
+                let mut p = i + 1;
+                while p < end && bytes[p] == b'#' {
+                    p += 1;
+                }
+                if p < end && bytes[p] == b'"' {
+                    let hashes = p - (i + 1);
+                    i = p + 1;
+                    while i < end {
+                        while i < end && bytes[i] != b'"' {
+                            i += 1;
+                        }
+                        if i >= end {
+                            break;
+                        }
+                        let mut h = 0;
+                        while h < hashes && i + 1 + h < end && bytes[i + 1 + h] == b'#' {
+                            h += 1;
+                        }
+                        i += 1 + h;
+                        if h == hashes {
+                            break;
+                        }
+                    }
+                    continue;
+                }
+            }
             b'#' => {
                 let nl = find_newline(bytes, i);
                 if depth == 0 {

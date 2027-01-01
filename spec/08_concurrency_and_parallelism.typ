@@ -77,7 +77,9 @@ SpawnExpr :
   `(tx, rx) = RingBuffer[T](cap: N)` allocates a cache-line-padded bounded SPSC ring
   buffer (capacity rounded up to a power of two) and returns two affine endpoints
   `(RingTx[T], RingRx[T])`, statically enforcing single-producer/single-consumer access
-  across `spawn`. `T` MUST be `Copy`.
+  across `spawn`. `T` MUST be `Copy`, contain no lexical borrows, and be
+  zero-initializable (all-zero bit pattern valid; non-null types such as `fn(...)` or
+  `Ptr[T]` MUST be wrapped in `Option[...]`).
   - Producer: `with tx.write_slice(max) as mut dst:` yields a contiguous mutable `Slice[T]`
     (directly usable with `simd loop`) and atomically commits `dst.len` elements on block
     exit (`Release`), with an optional `tx.commit(n)` override for partial writes.

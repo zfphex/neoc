@@ -3166,9 +3166,12 @@ fn Ui.text_input(
         if ui.ti_anchor > buf.len():
             ui.ti_anchor = buf.len()
 
-        if ui.window is Some(win):
-            ctrl = win.is_key_down(KeyCode.Control) || win.is_key_down(KeyCode.Logo)
-            shift = win.is_key_down(KeyCode.Shift)
+        if ui.window is Some(_):
+            mut ctrl = false
+            mut shift = false
+            if ui.window is Some(win):
+                ctrl = win.is_key_down(KeyCode.Control) || win.is_key_down(KeyCode.Logo)
+                shift = win.is_key_down(KeyCode.Shift)
 
             # Compute current scroll for accurate mouse hit-testing
             mut pre_cx: f32 = 0.0
@@ -3212,129 +3215,130 @@ fn Ui.text_input(
             else if !ui.mouse_down:
                 ui.ti_dragging = false
 
-            # Keyboard shortcuts: Ctrl+A/C/X/V, navigation, word jump, Backspace/Delete
-            if ctrl && win.is_key_pressed(KeyCode.A):
-                ui.ti_anchor = 0
-                ui.ti_caret = buf.len()
-
-            if ctrl && win.is_key_pressed(KeyCode.C):
-                s_lo = min(ui.ti_caret, ui.ti_anchor)
-                s_hi = max(ui.ti_caret, ui.ti_anchor)
-                if s_hi > s_lo:
-                    with buf.as_str() as bsc:
-                        _ = clipboard_set(bsc[s_lo..s_hi])
-
-            if ctrl && win.is_key_pressed(KeyCode.X):
-                s_lo = min(ui.ti_caret, ui.ti_anchor)
-                s_hi = max(ui.ti_caret, ui.ti_anchor)
-                if s_hi > s_lo:
-                    with buf.as_str() as bsx:
-                        _ = clipboard_set(bsx[s_lo..s_hi])
-                    buf.remove_range(s_lo, s_hi)
-                    ui.ti_caret = s_lo
-                    ui.ti_anchor = s_lo
-                    changed = true
-
-            if ctrl && win.is_key_pressed(KeyCode.V):
-                clip = clipboard_get()
-                if clip.len() > 0:
-                    mut clean = String.with_capacity(clip.len())
-                    with clip.as_str() as cs:
-                        mut ci: u64 = 0
-                        loop ci < cs.len():
-                            bch = cs[ci]
-                            if bch != '\r' && bch != '\n':
-                                clean.push(bch)
-                            ci += 1
-                    if clean.len() > 0:
-                        d_lo = min(ui.ti_caret, ui.ti_anchor)
-                        d_hi = max(ui.ti_caret, ui.ti_anchor)
-                        new_pos = buf.replace_range(d_lo, d_hi, clean.as_str())
-                        ui.ti_caret = new_pos
-                        ui.ti_anchor = new_pos
-                        changed = true
-
-            if win.is_key_repeated(KeyCode.Left):
-                if !shift && ui.ti_caret != ui.ti_anchor:
-                    ui.ti_caret = min(ui.ti_caret, ui.ti_anchor)
-                    ui.ti_anchor = ui.ti_caret
-                else:
-                    with buf.as_str() as bsl:
-                        ui.ti_caret = select(ctrl, ti_prev_word(bsl, ui.ti_caret), ti_prev_cp(bsl, ui.ti_caret))
-                    if !shift:
-                        ui.ti_anchor = ui.ti_caret
-
-            if win.is_key_repeated(KeyCode.Right):
-                if !shift && ui.ti_caret != ui.ti_anchor:
-                    ui.ti_caret = max(ui.ti_caret, ui.ti_anchor)
-                    ui.ti_anchor = ui.ti_caret
-                else:
-                    with buf.as_str() as bsr:
-                        ui.ti_caret = select(ctrl, ti_next_word(bsr, ui.ti_caret), ti_next_cp(bsr, ui.ti_caret))
-                    if !shift:
-                        ui.ti_anchor = ui.ti_caret
-
-            if win.is_key_pressed(KeyCode.Home):
-                ui.ti_caret = 0
-                if !shift:
+            if ui.window is Some(win):
+                # Keyboard shortcuts: Ctrl+A/C/X/V, navigation, word jump, Backspace/Delete
+                if ctrl && win.is_key_pressed(KeyCode.A):
                     ui.ti_anchor = 0
+                    ui.ti_caret = buf.len()
 
-            if win.is_key_pressed(KeyCode.End):
-                ui.ti_caret = buf.len()
-                if !shift:
-                    ui.ti_anchor = buf.len()
+                if ctrl && win.is_key_pressed(KeyCode.C):
+                    s_lo = min(ui.ti_caret, ui.ti_anchor)
+                    s_hi = max(ui.ti_caret, ui.ti_anchor)
+                    if s_hi > s_lo:
+                        with buf.as_str() as bsc:
+                            _ = clipboard_set(bsc[s_lo..s_hi])
 
-            if win.is_key_repeated(KeyCode.Backspace):
-                mut d_lo = min(ui.ti_caret, ui.ti_anchor)
-                mut d_hi = max(ui.ti_caret, ui.ti_anchor)
-                if d_lo == d_hi && ui.ti_caret > 0:
-                    with buf.as_str() as bsb:
-                        d_lo = select(ctrl, ti_prev_word(bsb, ui.ti_caret), ti_prev_cp(bsb, ui.ti_caret))
-                    d_hi = ui.ti_caret
-                if d_hi > d_lo:
-                    buf.remove_range(d_lo, d_hi)
-                    ui.ti_caret = d_lo
-                    ui.ti_anchor = d_lo
-                    changed = true
-
-            if win.is_key_repeated(KeyCode.Delete):
-                mut d_lo = min(ui.ti_caret, ui.ti_anchor)
-                mut d_hi = max(ui.ti_caret, ui.ti_anchor)
-                if d_lo == d_hi && ui.ti_caret < buf.len():
-                    d_lo = ui.ti_caret
-                    with buf.as_str() as bsd:
-                        d_hi = select(ctrl, ti_next_word(bsd, ui.ti_caret), ti_next_cp(bsd, ui.ti_caret))
-                if d_hi > d_lo:
-                    buf.remove_range(d_lo, d_hi)
-                    ui.ti_caret = d_lo
-                    ui.ti_anchor = d_lo
-                    changed = true
-
-            # Typed characters (ignore control codes and Ctrl-modified shortcuts)
-            if !ctrl:
-                chars = win.typed_chars()
-                clen = chars.len() as i32
-                loop ci in 0..clen:
-                    cp = chars[ci as u64]
-                    if cp >= 0x20 && cp != 0x7F:
-                        d_lo = min(ui.ti_caret, ui.ti_anchor)
-                        d_hi = max(ui.ti_caret, ui.ti_anchor)
-                        if d_hi > d_lo:
-                            buf.remove_range(d_lo, d_hi)
-                        new_pos = buf.insert_char(d_lo, cp)
-                        ui.ti_caret = new_pos
-                        ui.ti_anchor = new_pos
+                if ctrl && win.is_key_pressed(KeyCode.X):
+                    s_lo = min(ui.ti_caret, ui.ti_anchor)
+                    s_hi = max(ui.ti_caret, ui.ti_anchor)
+                    if s_hi > s_lo:
+                        with buf.as_str() as bsx:
+                            _ = clipboard_set(bsx[s_lo..s_hi])
+                        buf.remove_range(s_lo, s_hi)
+                        ui.ti_caret = s_lo
+                        ui.ti_anchor = s_lo
                         changed = true
 
-            if win.is_key_pressed(KeyCode.Enter):
-                submitted = true
-                ui.ti_focus_key = 0
-                ui.ti_dragging = false
-            if win.is_key_pressed(KeyCode.Escape):
-                is_focused = false
-                cancelled = true
-                ui.ti_focus_key = 0
-                ui.ti_dragging = false
+                if ctrl && win.is_key_pressed(KeyCode.V):
+                    clip = clipboard_get()
+                    if clip.len() > 0:
+                        mut clean = String.with_capacity(clip.len())
+                        with clip.as_str() as cs:
+                            mut ci: u64 = 0
+                            loop ci < cs.len():
+                                bch = cs[ci]
+                                if bch != '\r' && bch != '\n':
+                                    clean.push(bch)
+                                ci += 1
+                        if clean.len() > 0:
+                            d_lo = min(ui.ti_caret, ui.ti_anchor)
+                            d_hi = max(ui.ti_caret, ui.ti_anchor)
+                            new_pos = buf.replace_range(d_lo, d_hi, clean.as_str())
+                            ui.ti_caret = new_pos
+                            ui.ti_anchor = new_pos
+                            changed = true
+
+                if win.is_key_repeated(KeyCode.Left):
+                    if !shift && ui.ti_caret != ui.ti_anchor:
+                        ui.ti_caret = min(ui.ti_caret, ui.ti_anchor)
+                        ui.ti_anchor = ui.ti_caret
+                    else:
+                        with buf.as_str() as bsl:
+                            ui.ti_caret = select(ctrl, ti_prev_word(bsl, ui.ti_caret), ti_prev_cp(bsl, ui.ti_caret))
+                        if !shift:
+                            ui.ti_anchor = ui.ti_caret
+
+                if win.is_key_repeated(KeyCode.Right):
+                    if !shift && ui.ti_caret != ui.ti_anchor:
+                        ui.ti_caret = max(ui.ti_caret, ui.ti_anchor)
+                        ui.ti_anchor = ui.ti_caret
+                    else:
+                        with buf.as_str() as bsr:
+                            ui.ti_caret = select(ctrl, ti_next_word(bsr, ui.ti_caret), ti_next_cp(bsr, ui.ti_caret))
+                        if !shift:
+                            ui.ti_anchor = ui.ti_caret
+
+                if win.is_key_pressed(KeyCode.Home):
+                    ui.ti_caret = 0
+                    if !shift:
+                        ui.ti_anchor = 0
+
+                if win.is_key_pressed(KeyCode.End):
+                    ui.ti_caret = buf.len()
+                    if !shift:
+                        ui.ti_anchor = buf.len()
+
+                if win.is_key_repeated(KeyCode.Backspace):
+                    mut d_lo = min(ui.ti_caret, ui.ti_anchor)
+                    mut d_hi = max(ui.ti_caret, ui.ti_anchor)
+                    if d_lo == d_hi && ui.ti_caret > 0:
+                        with buf.as_str() as bsb:
+                            d_lo = select(ctrl, ti_prev_word(bsb, ui.ti_caret), ti_prev_cp(bsb, ui.ti_caret))
+                        d_hi = ui.ti_caret
+                    if d_hi > d_lo:
+                        buf.remove_range(d_lo, d_hi)
+                        ui.ti_caret = d_lo
+                        ui.ti_anchor = d_lo
+                        changed = true
+
+                if win.is_key_repeated(KeyCode.Delete):
+                    mut d_lo = min(ui.ti_caret, ui.ti_anchor)
+                    mut d_hi = max(ui.ti_caret, ui.ti_anchor)
+                    if d_lo == d_hi && ui.ti_caret < buf.len():
+                        d_lo = ui.ti_caret
+                        with buf.as_str() as bsd:
+                            d_hi = select(ctrl, ti_next_word(bsd, ui.ti_caret), ti_next_cp(bsd, ui.ti_caret))
+                    if d_hi > d_lo:
+                        buf.remove_range(d_lo, d_hi)
+                        ui.ti_caret = d_lo
+                        ui.ti_anchor = d_lo
+                        changed = true
+
+                # Typed characters (ignore control codes and Ctrl-modified shortcuts)
+                if !ctrl:
+                    chars = win.typed_chars()
+                    clen = chars.len() as i32
+                    loop ci in 0..clen:
+                        cp = chars[ci as u64]
+                        if cp >= 0x20 && cp != 0x7F:
+                            d_lo = min(ui.ti_caret, ui.ti_anchor)
+                            d_hi = max(ui.ti_caret, ui.ti_anchor)
+                            if d_hi > d_lo:
+                                buf.remove_range(d_lo, d_hi)
+                            new_pos = buf.insert_char(d_lo, cp)
+                            ui.ti_caret = new_pos
+                            ui.ti_anchor = new_pos
+                            changed = true
+
+                if win.is_key_pressed(KeyCode.Enter):
+                    submitted = true
+                    ui.ti_focus_key = 0
+                    ui.ti_dragging = false
+                if win.is_key_pressed(KeyCode.Escape):
+                    is_focused = false
+                    cancelled = true
+                    ui.ti_focus_key = 0
+                    ui.ti_dragging = false
 
     bg = select(st.hovered && !is_focused && color_alpha(style.hover) > 0, style.hover, style.bg)
     bcol = select(is_focused && color_alpha(style.focus_border) > 0, style.focus_border, style.border)
@@ -3991,27 +3995,33 @@ fn render_ui_cached(mut ui: Ui, bg_color: u32) -> bool:
         ui.cache.force_full = true
         return false
     win_scale = max(1, ui.win_scale)
-    if ui.window is Some(w):
+    if ui.window is Some(_):
         dirty_count, is_full = ui.prepare_damage(fb_w, fb_h, win_scale, bg_color)
         if dirty_count <= 0 || ui.cache.damage_rects.len() == 0:
             return false
-        sw = w.scaled_width()
-        sh = w.scaled_height()
+        mut sw: i32 = 0
+        mut sh: i32 = 0
+        mut fb_opt: Option[Ptr[u32]] = None
+        if ui.window is Some(w):
+            sw = w.scaled_width()
+            sh = w.scaled_height()
+            if (sw as i64) * (sh as i64) >= (fb_w as i64) * (fb_h as i64):
+                discard_fb = is_full && fb_w == sw && fb_h == sh
+                fb_opt = if discard_fb:
+                    w.framebuffer_discard()
+                else:
+                    w.framebuffer()
         if (sw as i64) * (sh as i64) < (fb_w as i64) * (fb_h as i64):
             ui.cache.force_full = true
             return false
-        discard_fb = is_full && fb_w == sw && fb_h == sh
-        fb_opt = if discard_fb:
-            w.framebuffer_discard()
-        else:
-            w.framebuffer()
         fb_ptr = fb_opt or:
             ui.cache.force_full = true
             return false
         unsafe:
             mut fb_s = (fb_ptr as mut Ptr[u32]).as_mut_slice((sw as u64) * (sh as u64))
             ui.rasterize_prepared(fb_s, fb_w, fb_h, win_scale, bg_color)
-        w.present_rects(ui.cache.damage_rects)
+        if ui.window is Some(w):
+            w.present_rects(ui.cache.damage_rects)
         return true
     return false
 

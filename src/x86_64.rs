@@ -768,6 +768,13 @@ impl<'a> X64Enc<'a> {
             imm
         );
     }
+    pub fn vpxor256_mem(&mut self, dst: Xmm, src1: Xmm, mem: Mem) {
+        let idx_hi = mem.index.is_some_and(|(idx, _)| idx.hi());
+        self.emit_vex3(1, 1, true, false, dst.hi(), idx_hi, mem.base.hi(), src1.0);
+        self.buf.emit_u8(0xEF);
+        self.emit_mem_modrm(dst.low3(), mem);
+        asm!(self, "vpxor {}, {}, {}", dst.ymm_name(), src1.ymm_name(), mem);
+    }
     pub fn popcnt(&mut self, is_64: bool, dst: Gpr, src: Gpr) {
         self.buf.emit_u8(0xF3);
         self.emit_rex(is_64, dst.hi(), false, src.hi());
@@ -1353,6 +1360,24 @@ impl<'a> X64Enc<'a> {
         self.buf.emit_u8(imm);
         asm!(self, "{mn} {}, {}", dst.name(), imm);
     }
+
+    pub fn pextrq(&mut self, dst: Gpr, src: Xmm, imm: u8) {
+        self.buf.emit_u8(0x66);
+        self.emit_rex(true, src.hi(), false, dst.hi());
+        self.buf.emit_bytes(&[0x0F, 0x3A, 0x16]);
+        self.emit_modrm(0b11, src.low3(), dst.low3());
+        self.buf.emit_u8(imm);
+        asm!(self, "pextrq {}, {}, {}", dst.r64(), src.name(), imm);
+    }
+
+    pub fn pinsrq(&mut self, dst: Xmm, src: Gpr, imm: u8) {
+        self.buf.emit_u8(0x66);
+        self.emit_rex(true, dst.hi(), false, src.hi());
+        self.buf.emit_bytes(&[0x0F, 0x3A, 0x22]);
+        self.emit_modrm(0b11, dst.low3(), src.low3());
+        self.buf.emit_u8(imm);
+        asm!(self, "pinsrq {}, {}, {}", dst.name(), src.r64(), imm);
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1420,11 +1445,34 @@ fn vsplat_const_of(func: &IrFunc, v: ValueId) -> Option<i64> {
 #[inline(always)]
 fn record_folded_const_use(func: &IrFunc, inst: Inst, folded_uses: &mut [u32]) {
     match inst.op {
-        Op::Add(a, b) | Op::And(a, b) | Op::Or(a, b) | Op::Xor(a, b) | Op::Mul(a, b) => {
+        Op::Add(a, b) | Op::And(a, b) | Op::Or(a, b) | Op::Xor(a, b) => {
             let is_64 = inst.ty.is_64();
             if const_int_of(func, b).is_some_and(|c| !is_64 || i32::try_from(c).is_ok()) {
                 folded_uses[b.0 as usize] += 1;
             } else if const_int_of(func, a).is_some_and(|c| !is_64 || i32::try_from(c).is_ok()) {
+                folded_uses[a.0 as usize] += 1;
+            }
+        }
+        Op::Mul(a, b) => {
+            let is_64 = inst.ty.is_64();
+            let max_shift = if is_64 { 63u32 } else { 31u32 };
+            let ca = const_int_of(func, a);
+            let cb = const_int_of(func, b);
+            if let Some(c) = cb
+                && c > 0
+                && (c as u64).is_power_of_two()
+                && (1..=max_shift).contains(&(c as u64).trailing_zeros())
+            {
+                folded_uses[b.0 as usize] += 1;
+            } else if let Some(c) = ca
+                && c > 0
+                && (c as u64).is_power_of_two()
+                && (1..=max_shift).contains(&(c as u64).trailing_zeros())
+            {
+                folded_uses[a.0 as usize] += 1;
+            } else if cb.is_some_and(|c| !is_64 || i32::try_from(c).is_ok()) {
+                folded_uses[b.0 as usize] += 1;
+            } else if ca.is_some_and(|c| !is_64 || i32::try_from(c).is_ok()) {
                 folded_uses[a.0 as usize] += 1;
             }
         }
@@ -1963,8 +2011,28 @@ pub fn emit_x64_with_mode(
                         let rb = x64_load_gp(cur_locs[b.0 as usize], XS1, is_64, frame, buf);
                         {
                             let mut e = X64Enc::new(buf);
-                            e.mov(is_64, XS1, rb);
-                            e.mov(is_64, XS0, ra);
+                            match (inst.ty, is_signed) {
+                                (IrType::I8, true) => {
+                                    e.movsx_r8(false, XS1, rb);
+                                    e.movsx_r8(false, XS0, ra);
+                                }
+                                (IrType::I8, false) => {
+                                    e.movzx_r8(XS1, rb);
+                                    e.movzx_r8(XS0, ra);
+                                }
+                                (IrType::I16, true) => {
+                                    e.movsx_r16(false, XS1, rb);
+                                    e.movsx_r16(false, XS0, ra);
+                                }
+                                (IrType::I16, false) => {
+                                    e.movzx_r16(XS1, rb);
+                                    e.movzx_r16(XS0, ra);
+                                }
+                                _ => {
+                                    e.mov(is_64, XS1, rb);
+                                    e.mov(is_64, XS0, ra);
+                                }
+                            }
                             e.push(Gpr::RAX);
                             e.push(Gpr::RDX);
                             e.mov(is_64, Gpr::RAX, XS0);
@@ -2134,7 +2202,15 @@ pub fn emit_x64_with_mode(
                         &mut scratch.resolved,
                     );
                     for &mv in &scratch.resolved {
-                        emit_x64_move(mv.dst, mv.src, mv.ty, target, frame, cfg, buf);
+                        emit_x64_move(
+                            mv.dst,
+                            mv.src,
+                            mv.ty,
+                            Xmm(target.fp_scratch1),
+                            frame,
+                            cfg,
+                            buf,
+                        );
                     }
                     continue;
                 }
@@ -2195,7 +2271,15 @@ pub fn emit_x64_with_mode(
                         &mut scratch.resolved,
                     );
                     for &mv in &scratch.resolved {
-                        emit_x64_move(mv.dst, mv.src, mv.ty, target, frame, cfg, buf);
+                        emit_x64_move(
+                            mv.dst,
+                            mv.src,
+                            mv.ty,
+                            Xmm(target.fp_scratch1),
+                            frame,
+                            cfg,
+                            buf,
+                        );
                     }
                 }
                 let need_vzeroupper = if has_v256 {
@@ -2236,6 +2320,42 @@ pub fn emit_x64_with_mode(
                 args,
                 call_conv,
             } => {
+                #[cfg(debug_assertions)]
+                {
+                    let (tc_win64, tc_gp_args, tc_fp_args) = target.call_conv_args(call_conv);
+                    let (mut gp_n, mut fp_n, mut pos_n) = (0usize, 0usize, 0usize);
+                    for &a in &func.args[args.as_usize()] {
+                        if let Some(cls) = TargetDesc::reg_class(func.val_ty(a)) {
+                            if tc_win64 {
+                                pos_n += 1;
+                                debug_assert!(
+                                    pos_n <= tc_gp_args.len(),
+                                    "tail call in fn#{} spills stack args on Win64",
+                                    func.fn_id
+                                );
+                            } else {
+                                match cls {
+                                    RegClass::Gp => {
+                                        gp_n += 1;
+                                        debug_assert!(
+                                            gp_n <= tc_gp_args.len(),
+                                            "tail call in fn#{} spills GP stack args on SysV",
+                                            func.fn_id
+                                        );
+                                    }
+                                    RegClass::Fp => {
+                                        fp_n += 1;
+                                        debug_assert!(
+                                            fp_n <= tc_fp_args.len(),
+                                            "tail call in fn#{} spills FP stack args on SysV",
+                                            func.fn_id
+                                        );
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
                 emit_x64_call_args(
                     func,
                     target,
@@ -2404,10 +2524,11 @@ pub fn emit_x64_with_mode(
             }
             X64Enc::new(buf).ud2();
         } else {
-            let a0 = Gpr(target.gp_args[0]);
-            let a1 = Gpr(target.gp_args[1]);
-            let a2 = Gpr(target.gp_args[2]);
-            let a3 = Gpr(target.gp_args[3]);
+            let (rt_win64, rt_gp_args, _) = target.call_conv_args(CallConv::ExternC);
+            let a0 = Gpr(rt_gp_args[0]);
+            let a1 = Gpr(rt_gp_args[1]);
+            let a2 = Gpr(rt_gp_args[2]);
+            let a3 = Gpr(rt_gp_args[3]);
             for i in 0..scratch.cold_traps.len() {
                 let ct = scratch.cold_traps[i];
                 let common_lbl = if let Some(&(_, lbl)) = scratch.trap_files.iter().find(|&&(d, _)| d == ct.file_did) {
@@ -2441,7 +2562,15 @@ pub fn emit_x64_with_mode(
                         &mut scratch.resolved,
                     );
                     for &mv in &scratch.resolved {
-                        emit_x64_move(mv.dst, mv.src, mv.ty, target, frame, cfg, buf);
+                        emit_x64_move(
+                            mv.dst,
+                            mv.src,
+                            mv.ty,
+                            Xmm(target.fp_scratch1),
+                            frame,
+                            cfg,
+                            buf,
+                        );
                     }
                 }
                 let mut e = X64Enc::new(buf);
@@ -2463,7 +2592,7 @@ pub fn emit_x64_with_mode(
                 }
                 // Align RSP to 16 bytes for noreturn call (safe even when `omit_frame` is true).
                 e.and_imm(true, Gpr::RSP, -16);
-                if target.is_win64() {
+                if rt_win64 {
                     e.sub_imm(true, Gpr::RSP, 32);
                 }
                 let rt = crate::runtime::RuntimeFn::TrapBoundsLoc;
@@ -2561,7 +2690,7 @@ fn emit_x64_entry_moves(
     }
     resolve_parallel_copies(tmp_copies, PReg(XS0.0), PReg(XFS0.0), resolved);
     for &mv in resolved.iter() {
-        emit_x64_move(mv.dst, mv.src, mv.ty, target, frame, cfg, buf);
+        emit_x64_move(mv.dst, mv.src, mv.ty, Xmm(target.fp_scratch1), frame, cfg, buf);
     }
     for &(dst, off, ty) in stack_loads.iter() {
         let mem = Mem::base_disp(caller_arg_reg, off);
@@ -2829,7 +2958,15 @@ fn emit_x64_inst(
             e.movq_gx(xd, XS0);
             x64_store_if_spilled_fp(dst_loc, xd, inst.ty == IrType::F64, frame, buf);
         }
-        Op::Copy(a) => emit_x64_move(dst_loc, locs[a.0 as usize], inst.ty, target, frame, cfg, buf),
+        Op::Copy(a) => emit_x64_move(
+            dst_loc,
+            locs[a.0 as usize],
+            inst.ty,
+            Xmm(target.fp_scratch1),
+            frame,
+            cfg,
+            buf,
+        ),
         Op::Add(a, b)
         | Op::Sub(a, b)
         | Op::Mul(a, b)
@@ -2838,16 +2975,22 @@ fn emit_x64_inst(
         | Op::Xor(a, b) => {
             if let Op::Mul(ma, mb) = inst.op {
                 let max_shift = if is_64 { 63u32 } else { 31u32 };
-                let pow2 = match (const_int_of(func, ma), const_int_of(func, mb)) {
-                    (_, Some(c)) if c > 0 && (c as u64).is_power_of_two() => {
-                        let s = (c as u64).trailing_zeros();
-                        (s > 0 && s <= max_shift).then_some((ma, s as u8))
-                    }
-                    (Some(c), _) if c > 0 && (c as u64).is_power_of_two() => {
-                        let s = (c as u64).trailing_zeros();
-                        (s > 0 && s <= max_shift).then_some((mb, s as u8))
-                    }
-                    _ => None,
+                let ca = const_int_of(func, ma);
+                let cb = const_int_of(func, mb);
+                let pow2 = if let Some(c) = cb
+                    && c > 0
+                    && (c as u64).is_power_of_two()
+                    && (1..=max_shift).contains(&(c as u64).trailing_zeros())
+                {
+                    Some((ma, (c as u64).trailing_zeros() as u8))
+                } else if let Some(c) = ca
+                    && c > 0
+                    && (c as u64).is_power_of_two()
+                    && (1..=max_shift).contains(&(c as u64).trailing_zeros())
+                {
+                    Some((mb, (c as u64).trailing_zeros() as u8))
+                } else {
+                    None
                 };
                 if let Some((src, shift)) = pow2 {
                     let ra = x64_load_gp(locs[src.0 as usize], XS0, is_64, frame, buf);
@@ -2860,10 +3003,16 @@ fn emit_x64_inst(
                     x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
                     return;
                 }
-                let imm_mul = match (const_int_of(func, ma), const_int_of(func, mb)) {
-                    (_, Some(c)) if !is_64 || i32::try_from(c).is_ok() => Some((ma, c as i32)),
-                    (Some(c), _) if !is_64 || i32::try_from(c).is_ok() => Some((mb, c as i32)),
-                    _ => None,
+                let imm_mul = if let Some(c) = cb
+                    && (!is_64 || i32::try_from(c).is_ok())
+                {
+                    Some((ma, c as i32))
+                } else if let Some(c) = ca
+                    && (!is_64 || i32::try_from(c).is_ok())
+                {
+                    Some((mb, c as i32))
+                } else {
+                    None
                 };
                 if let Some((src, imm)) = imm_mul {
                     let ra = x64_load_gp(locs[src.0 as usize], XS0, is_64, frame, buf);
@@ -3107,8 +3256,28 @@ fn emit_x64_inst(
             let ra = x64_load_gp(locs[a.0 as usize], XS0, is_64, frame, buf);
             let rb = x64_load_gp(locs[b.0 as usize], XS1, is_64, frame, buf);
             let mut e = X64Enc::new(buf);
-            e.mov(is_64, XS1, rb);
-            e.mov(is_64, XS0, ra);
+            match (inst.ty, is_unsigned) {
+                (IrType::I8, false) => {
+                    e.movsx_r8(false, XS1, rb);
+                    e.movsx_r8(false, XS0, ra);
+                }
+                (IrType::I8, true) => {
+                    e.movzx_r8(XS1, rb);
+                    e.movzx_r8(XS0, ra);
+                }
+                (IrType::I16, false) => {
+                    e.movsx_r16(false, XS1, rb);
+                    e.movsx_r16(false, XS0, ra);
+                }
+                (IrType::I16, true) => {
+                    e.movzx_r16(XS1, rb);
+                    e.movzx_r16(XS0, ra);
+                }
+                _ => {
+                    e.mov(is_64, XS1, rb);
+                    e.mov(is_64, XS0, ra);
+                }
+            }
             // Preserve RAX & RDX across idiv/div.
             e.push(Gpr::RAX);
             e.push(Gpr::RDX);
@@ -3142,8 +3311,13 @@ fn emit_x64_inst(
                 let rd = x64_dst_gp(dst_loc, XS0);
                 let imm = (c as u64 & if is_64 { 63 } else { 31 }) as u8;
                 let mut e = X64Enc::new(buf);
-                if rd != ra {
-                    e.mov(is_64, rd, ra);
+                match (inst.op, inst.ty) {
+                    (Op::LShr(..), IrType::I8) => e.movzx_r8(rd, ra),
+                    (Op::LShr(..), IrType::I16) => e.movzx_r16(rd, ra),
+                    (Op::AShr(..), IrType::I8) => e.movsx_r8(false, rd, ra),
+                    (Op::AShr(..), IrType::I16) => e.movsx_r16(false, rd, ra),
+                    _ if rd != ra => e.mov(is_64, rd, ra),
+                    _ => {}
                 }
                 if imm != 0 {
                     match inst.op {
@@ -3159,7 +3333,13 @@ fn emit_x64_inst(
             let ra = x64_load_gp(locs[a.0 as usize], XS0, is_64, frame, buf);
             let rb = x64_load_gp(locs[b.0 as usize], XS1, false, frame, buf);
             let mut e = X64Enc::new(buf);
-            e.mov(is_64, XS0, ra);
+            match (inst.op, inst.ty) {
+                (Op::LShr(..), IrType::I8) => e.movzx_r8(XS0, ra),
+                (Op::LShr(..), IrType::I16) => e.movzx_r16(XS0, ra),
+                (Op::AShr(..), IrType::I8) => e.movsx_r8(false, XS0, ra),
+                (Op::AShr(..), IrType::I16) => e.movsx_r16(false, XS0, ra),
+                _ => e.mov(is_64, XS0, ra),
+            }
             e.mov(false, XS1, rb);
             e.push(Gpr::RCX);
             e.mov(false, Gpr::RCX, XS1);
@@ -3396,9 +3576,36 @@ fn emit_x64_inst(
             let src_f64 = func.val_ty(src) == IrType::F64;
             let xa = x64_load_fp(locs[src.0 as usize], XFS0, src_f64, frame, buf);
             let rd = x64_dst_gp(dst_loc, XS0);
-            // For unsigned u32/u16/u8, convert to 64-bit signed (covers full [0, 2^32-1]).
-            let cvt_64 = is_64 || !signed;
-            X64Enc::new(buf).cvttfp2si(cvt_64, src_f64, rd, xa);
+            if !signed && is_64 {
+                let mut e = X64Enc::new(buf);
+                let lbl_big = e.buf.new_label();
+                let lbl_done = e.buf.new_label();
+                if src_f64 {
+                    e.mov_imm64(XS1, 0x43E0_0000_0000_0000u64);
+                    e.movq_gx(XFS1, XS1);
+                    e.ucomisd(xa, XFS1);
+                } else {
+                    e.mov_imm32(XS1, 0x5F00_0000u32);
+                    e.movq_gx(XFS1, XS1);
+                    e.ucomiss(xa, XFS1);
+                }
+                e.jcc(Cond::Ae, lbl_big);
+                e.cvttfp2si(true, src_f64, rd, xa);
+                e.jmp(lbl_done);
+                e.buf.bind_label(lbl_big);
+                if xa != XFS0 {
+                    e.movfp(src_f64, XFS0, xa);
+                }
+                e.subfp(src_f64, XFS0, XFS1);
+                e.cvttfp2si(true, src_f64, rd, XFS0);
+                e.mov_imm64(XS1, 0x8000_0000_0000_0000u64);
+                e.or(true, rd, XS1);
+                e.buf.bind_label(lbl_done);
+            } else {
+                // For unsigned u32/u16/u8, convert to 64-bit signed (covers full [0, 2^32-1]).
+                let cvt_64 = is_64 || !signed;
+                X64Enc::new(buf).cvttfp2si(cvt_64, src_f64, rd, xa);
+            }
             x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
         }
         Op::SlotAddr(slot) => {
@@ -3598,7 +3805,15 @@ fn emit_x64_inst(
                     Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_rets[idx as usize])),
                     None => Loc::None,
                 };
-                emit_x64_move(dst_loc, ret_loc, inst.ty, target, frame, cfg, buf);
+                emit_x64_move(
+                    dst_loc,
+                    ret_loc,
+                    inst.ty,
+                    Xmm(target.fp_scratch1),
+                    frame,
+                    cfg,
+                    buf,
+                );
             }
         }
         Op::Call { .. } | Op::CallIndirect { .. } | Op::CallRuntime { .. } => {
@@ -3679,7 +3894,15 @@ fn emit_x64_inst(
                     Some(RegClass::Fp) => Loc::Reg(PReg(target.fp_ret)),
                     None => Loc::None,
                 };
-                emit_x64_move(dst_loc, ret_loc, inst.ty, target, frame, cfg, buf);
+                emit_x64_move(
+                    dst_loc,
+                    ret_loc,
+                    inst.ty,
+                    Xmm(target.fp_scratch1),
+                    frame,
+                    cfg,
+                    buf,
+                );
             }
         }
         Op::VLoad { ptr, offset } => {
@@ -4282,14 +4505,17 @@ fn emit_x64_inst(
                     e.movq_gx(XFS1, XS0);
                     e.sse_rr(Some(0x66), &[0x0F, 0x6C], XFS1, XFS1, None, "punpcklqdq");
                     e.sse_rr(Some(0x66), &[0x0F, 0xDC], XFS1, xidx, None, "paddusb");
+                } else if work != XFS0 {
+                    e.movq_gx(XFS0, XS0);
+                    e.sse_rr(Some(0x66), &[0x0F, 0x6C], XFS0, XFS0, None, "punpcklqdq");
+                    e.sse_rr(Some(0x66), &[0x0F, 0xDC], XFS1, XFS0, None, "paddusb");
                 } else {
-                    e.push(XS0);
-                    e.push(XS0);
-                    e.buf.emit_u8(0x66);
-                    e.emit_rex(false, XFS1.hi(), false, false);
-                    e.buf.emit_bytes(&[0x0F, 0xDC]);
-                    e.emit_modrm(0b00, XFS1.low3(), 0b100);
-                    e.buf.emit_u8(0x24);
+                    e.sub_imm(true, Gpr::RSP, 16);
+                    e.movups_store(Mem::base_disp(Gpr::RSP, 0), XFS0);
+                    e.movq_gx(XFS0, XS0);
+                    e.sse_rr(Some(0x66), &[0x0F, 0x6C], XFS0, XFS0, None, "punpcklqdq");
+                    e.sse_rr(Some(0x66), &[0x0F, 0xDC], XFS1, XFS0, None, "paddusb");
+                    e.movups_load(XFS0, Mem::base_disp(Gpr::RSP, 0));
                     e.add_imm(true, Gpr::RSP, 16);
                 }
                 XFS1
@@ -4312,11 +4538,30 @@ fn emit_x64_inst(
                         e.emit_modrm(0b11, rd.low3(), xa.low3());
                         asm!(e, "vmovmskpd {}, {}", rd.name(false), xa.ymm_name());
                     }
-                    V256Lane::I8x32 | V256Lane::I16x16 => {
+                    V256Lane::I8x32 => {
                         e.emit_vex3(1, 1, true, false, rd.hi(), false, xa.hi(), 0);
                         e.buf.emit_u8(0xD7);
                         e.emit_modrm(0b11, rd.low3(), xa.low3());
                         asm!(e, "vpmovmskb {}, {}", rd.name(false), xa.ymm_name());
+                    }
+                    V256Lane::I16x16 => {
+                        e.vex256_shift_imm(0x71, 4, XFS0, xa, 15, "vpsraw");
+                        // vextracti128 XFS1, XFS0, 1 (VEX.256.66.0F3A.W0 39 /r ib, MR)
+                        e.emit_vex3(3, 1, true, false, XFS0.hi(), false, XFS1.hi(), 0);
+                        e.buf.emit_u8(0x39);
+                        e.emit_modrm(0b11, XFS0.low3(), XFS1.low3());
+                        e.buf.emit_u8(1);
+                        asm!(e, "vextracti128 {}, {}, 1", XFS1.name(), XFS0.ymm_name());
+                        // vpacksswb XFS0, XFS0, XFS1 (VEX.128.66.0F.WIG 63 /r)
+                        e.emit_vex3(1, 1, false, false, XFS0.hi(), false, XFS1.hi(), XFS0.0);
+                        e.buf.emit_u8(0x63);
+                        e.emit_modrm(0b11, XFS0.low3(), XFS1.low3());
+                        asm!(e, "vpacksswb {}, {}, {}", XFS0.name(), XFS0.name(), XFS1.name());
+                        // vpmovmskb rd, XFS0 (VEX.128.66.0F.WIG D7 /r, zero-extends 16-bit mask)
+                        e.emit_vex3(1, 1, false, false, rd.hi(), false, XFS0.hi(), 0);
+                        e.buf.emit_u8(0xD7);
+                        e.emit_modrm(0b11, rd.low3(), XFS0.low3());
+                        asm!(e, "vpmovmskb {}, {}", rd.name(false), XFS0.name());
                     }
                     V256Lane::F32x8 | V256Lane::I32x8 => {
                         e.emit_vex3(1, 0, true, false, rd.hi(), false, xa.hi(), 0);
@@ -4502,6 +4747,107 @@ fn emit_x64_inst(
                     (Op::VSAddSat(..), V256Lane::I8x32) => e.vex256_rrr(1, 1, 0xEC, xd, xa, xb, "vpaddsb"),
                     (Op::VUSubSat(..), V256Lane::I8x32) => e.vex256_rrr(1, 1, 0xD8, xd, xa, xb, "vpsubusb"),
                     (Op::VSSubSat(..), V256Lane::I8x32) => e.vex256_rrr(1, 1, 0xE8, xd, xa, xb, "vpsubsb"),
+                    (Op::VMul(..), V256Lane::I8x32) => {
+                        if xd != xa && xd != xb {
+                            e.vex256_rrr(1, 1, 0xD5, xd, xa, xb, "vpmullw");
+                            e.vex256_shift_imm(0x71, 6, xd, xd, 8, "vpsllw");
+                            e.vex256_shift_imm(0x71, 2, xd, xd, 8, "vpsrlw");
+                            e.vex256_shift_imm(0x71, 2, XFS0, xa, 8, "vpsrlw");
+                            e.vex256_shift_imm(0x71, 2, XFS1, xb, 8, "vpsrlw");
+                            e.vex256_rrr(1, 1, 0xD5, XFS0, XFS0, XFS1, "vpmullw");
+                            e.vex256_shift_imm(0x71, 6, XFS0, XFS0, 8, "vpsllw");
+                            e.vex256_rrr(1, 1, 0xEB, xd, xd, XFS0, "vpor");
+                        } else {
+                            e.sub_imm(true, Gpr::RSP, 64);
+                            e.vmovdqu256_store(Mem::base_disp(Gpr::RSP, 0), xa);
+                            e.vmovdqu256_store(Mem::base_disp(Gpr::RSP, 32), xb);
+                            e.vex256_rrr(1, 1, 0xD5, XFS0, xa, xb, "vpmullw");
+                            e.vex256_shift_imm(0x71, 6, XFS0, XFS0, 8, "vpsllw");
+                            e.vex256_shift_imm(0x71, 2, XFS0, XFS0, 8, "vpsrlw");
+                            e.vmovdqu256_load(XFS1, Mem::base_disp(Gpr::RSP, 0));
+                            e.vmovdqu256_store(Mem::base_disp(Gpr::RSP, 0), XFS0);
+                            e.vmovdqu256_load(XFS0, Mem::base_disp(Gpr::RSP, 32));
+                            e.vex256_shift_imm(0x71, 2, XFS1, XFS1, 8, "vpsrlw");
+                            e.vex256_shift_imm(0x71, 2, XFS0, XFS0, 8, "vpsrlw");
+                            e.vex256_rrr(1, 1, 0xD5, XFS0, XFS0, XFS1, "vpmullw");
+                            e.vex256_shift_imm(0x71, 6, XFS0, XFS0, 8, "vpsllw");
+                            e.vmovdqu256_load(XFS1, Mem::base_disp(Gpr::RSP, 0));
+                            e.vex256_rrr(1, 1, 0xEB, xd, XFS0, XFS1, "vpor");
+                            e.add_imm(true, Gpr::RSP, 64);
+                        }
+                    }
+                    (Op::VMul(..), V256Lane::I64x4) => {
+                        e.sub_imm(true, Gpr::RSP, 64);
+                        e.vmovdqu256_store(Mem::base_disp(Gpr::RSP, 0), xa);
+                        e.vmovdqu256_store(Mem::base_disp(Gpr::RSP, 32), xb);
+                        for k in 0..4 {
+                            let off = k * 8;
+                            e.load(true, XS0, Mem::base_disp(Gpr::RSP, off));
+                            e.load(true, XS1, Mem::base_disp(Gpr::RSP, 32 + off));
+                            e.imul(true, XS0, XS1);
+                            e.store(true, Mem::base_disp(Gpr::RSP, off), XS0);
+                        }
+                        e.vmovdqu256_load(xd, Mem::base_disp(Gpr::RSP, 0));
+                        e.add_imm(true, Gpr::RSP, 64);
+                    }
+                    (
+                        Op::VDiv(..),
+                        V256Lane::I8x32 | V256Lane::I16x16 | V256Lane::I32x8 | V256Lane::I64x4,
+                    ) => {
+                        let elem_bytes = lane.elem_bytes() as i32;
+                        let is_64 = elem_bytes == 8;
+                        e.sub_imm(true, Gpr::RSP, 64);
+                        e.vmovdqu256_store(Mem::base_disp(Gpr::RSP, 0), xa);
+                        e.vmovdqu256_store(Mem::base_disp(Gpr::RSP, 32), xb);
+                        e.push(Gpr::RAX);
+                        e.push(Gpr::RDX);
+                        e.xor(false, XS0, XS0);
+                        let lbl_loop = e.buf.new_label();
+                        e.buf.bind_label(lbl_loop);
+                        let mem_a = Mem::sib(Gpr::RSP, XS0, 1, 16);
+                        let mem_b = Mem::sib(Gpr::RSP, XS0, 1, 48);
+                        match elem_bytes {
+                            1 => {
+                                e.load_u8(Gpr::RAX, mem_a);
+                                e.movsx_r8(false, Gpr::RAX, Gpr::RAX);
+                                e.load_u8(XS1, mem_b);
+                                e.movsx_r8(false, XS1, XS1);
+                            }
+                            2 => {
+                                e.load_u16(Gpr::RAX, mem_a);
+                                e.movsx_r16(false, Gpr::RAX, Gpr::RAX);
+                                e.load_u16(XS1, mem_b);
+                                e.movsx_r16(false, XS1, XS1);
+                            }
+                            4 => {
+                                e.load(false, Gpr::RAX, mem_a);
+                                e.load(false, XS1, mem_b);
+                            }
+                            _ => {
+                                e.load(true, Gpr::RAX, mem_a);
+                                e.load(true, XS1, mem_b);
+                            }
+                        }
+                        if is_64 {
+                            e.cqo();
+                        } else {
+                            e.cdq();
+                        }
+                        e.idiv(is_64, XS1);
+                        match elem_bytes {
+                            1 => e.store_u8(mem_a, Gpr::RAX),
+                            2 => e.store_u16(mem_a, Gpr::RAX),
+                            4 => e.store(false, mem_a, Gpr::RAX),
+                            _ => e.store(true, mem_a, Gpr::RAX),
+                        }
+                        e.add_imm(false, XS0, elem_bytes);
+                        e.cmp_imm(false, XS0, 32);
+                        e.jcc(Cond::L, lbl_loop);
+                        e.pop(Gpr::RDX);
+                        e.pop(Gpr::RAX);
+                        e.vmovdqu256_load(xd, Mem::base_disp(Gpr::RSP, 0));
+                        e.add_imm(true, Gpr::RSP, 64);
+                    }
                     _ => e.ud2(),
                 }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
@@ -4510,6 +4856,127 @@ fn emit_x64_inst(
             let xa = x64_load_v128(locs[a.0 as usize], XFS0, frame, buf);
             let xb = x64_load_v128(locs[b.0 as usize], XFS1, frame, buf);
             let xd = x64_dst_fp(dst_loc, XFS0);
+            if matches!(inst.op, Op::VMul(..)) && inst.ty == IrType::V128(V128Lane::I8x16) {
+                let mut e = X64Enc::new(buf);
+                if xd != XFS0 && xd != xa && xd != xb {
+                    e.movaps(xd, xa);
+                    e.sse_rr(Some(0x66), &[0x0F, 0xD5], xd, xb, None, "pmullw");
+                    e.sse_shift_imm(0x71, 6, xd, 8, "psllw");
+                    e.sse_shift_imm(0x71, 2, xd, 8, "psrlw");
+                    if xa != XFS0 {
+                        e.movaps(XFS0, xa);
+                    }
+                    if xb != XFS1 {
+                        e.movaps(XFS1, xb);
+                    }
+                    e.sse_shift_imm(0x71, 2, XFS0, 8, "psrlw");
+                    e.sse_shift_imm(0x71, 2, XFS1, 8, "psrlw");
+                    e.sse_rr(Some(0x66), &[0x0F, 0xD5], XFS0, XFS1, None, "pmullw");
+                    e.sse_shift_imm(0x71, 6, XFS0, 8, "psllw");
+                    e.orps(xd, XFS0);
+                } else {
+                    e.sub_imm(true, Gpr::RSP, 32);
+                    e.movups_store(Mem::base_disp(Gpr::RSP, 0), xa);
+                    e.movups_store(Mem::base_disp(Gpr::RSP, 16), xb);
+                    if xa != XFS0 {
+                        e.movaps(XFS0, xa);
+                    }
+                    e.sse_rr(Some(0x66), &[0x0F, 0xD5], XFS0, xb, None, "pmullw");
+                    e.sse_shift_imm(0x71, 6, XFS0, 8, "psllw");
+                    e.sse_shift_imm(0x71, 2, XFS0, 8, "psrlw");
+                    e.movups_load(XFS1, Mem::base_disp(Gpr::RSP, 0));
+                    e.movups_store(Mem::base_disp(Gpr::RSP, 0), XFS0);
+                    e.movups_load(XFS0, Mem::base_disp(Gpr::RSP, 16));
+                    e.sse_shift_imm(0x71, 2, XFS1, 8, "psrlw");
+                    e.sse_shift_imm(0x71, 2, XFS0, 8, "psrlw");
+                    e.sse_rr(Some(0x66), &[0x0F, 0xD5], XFS0, XFS1, None, "pmullw");
+                    e.sse_shift_imm(0x71, 6, XFS0, 8, "psllw");
+                    e.movups_load(XFS1, Mem::base_disp(Gpr::RSP, 0));
+                    e.orps(XFS0, XFS1);
+                    e.add_imm(true, Gpr::RSP, 32);
+                    if xd != XFS0 {
+                        e.movaps(xd, XFS0);
+                    }
+                }
+                x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
+                return;
+            }
+            if matches!(inst.op, Op::VMul(..)) && inst.ty == IrType::V128(V128Lane::I64x2) {
+                let mut e = X64Enc::new(buf);
+                e.movd_xg(true, XS0, xa);
+                e.movd_xg(true, XS1, xb);
+                e.imul(true, XS0, XS1);
+                e.push(XS0);
+                e.pextrq(XS0, xa, 1);
+                e.pextrq(XS1, xb, 1);
+                e.imul(true, XS0, XS1);
+                e.pop(XS1);
+                e.movq_gx(xd, XS1);
+                e.pinsrq(xd, XS0, 1);
+                x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
+                return;
+            }
+            if matches!(inst.op, Op::VDiv(..))
+                && let IrType::V128(lane) = inst.ty
+                && !lane.is_float()
+            {
+                let elem_bytes = lane.elem_bytes() as i32;
+                let is_64 = elem_bytes == 8;
+                let mut e = X64Enc::new(buf);
+                e.sub_imm(true, Gpr::RSP, 32);
+                e.movups_store(Mem::base_disp(Gpr::RSP, 0), xa);
+                e.movups_store(Mem::base_disp(Gpr::RSP, 16), xb);
+                e.push(Gpr::RAX);
+                e.push(Gpr::RDX);
+                e.xor(false, XS0, XS0);
+                let lbl_loop = e.buf.new_label();
+                e.buf.bind_label(lbl_loop);
+                let mem_a = Mem::sib(Gpr::RSP, XS0, 1, 16);
+                let mem_b = Mem::sib(Gpr::RSP, XS0, 1, 32);
+                match elem_bytes {
+                    1 => {
+                        e.load_u8(Gpr::RAX, mem_a);
+                        e.movsx_r8(false, Gpr::RAX, Gpr::RAX);
+                        e.load_u8(XS1, mem_b);
+                        e.movsx_r8(false, XS1, XS1);
+                    }
+                    2 => {
+                        e.load_u16(Gpr::RAX, mem_a);
+                        e.movsx_r16(false, Gpr::RAX, Gpr::RAX);
+                        e.load_u16(XS1, mem_b);
+                        e.movsx_r16(false, XS1, XS1);
+                    }
+                    4 => {
+                        e.load(false, Gpr::RAX, mem_a);
+                        e.load(false, XS1, mem_b);
+                    }
+                    _ => {
+                        e.load(true, Gpr::RAX, mem_a);
+                        e.load(true, XS1, mem_b);
+                    }
+                }
+                if is_64 {
+                    e.cqo();
+                } else {
+                    e.cdq();
+                }
+                e.idiv(is_64, XS1);
+                match elem_bytes {
+                    1 => e.store_u8(mem_a, Gpr::RAX),
+                    2 => e.store_u16(mem_a, Gpr::RAX),
+                    4 => e.store(false, mem_a, Gpr::RAX),
+                    _ => e.store(true, mem_a, Gpr::RAX),
+                }
+                e.add_imm(false, XS0, elem_bytes);
+                e.cmp_imm(false, XS0, 16);
+                e.jcc(Cond::L, lbl_loop);
+                e.pop(Gpr::RDX);
+                e.pop(Gpr::RAX);
+                e.movups_load(xd, Mem::base_disp(Gpr::RSP, 0));
+                e.add_imm(true, Gpr::RSP, 32);
+                x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
+                return;
+            }
             let work = if xd == xb && xd != xa { XFS0 } else { xd };
             let mut e = X64Enc::new(buf);
             if work != xa {
@@ -4681,24 +5148,173 @@ fn emit_x64_inst(
                 _ => unreachable!(),
             };
             if let IrType::V256(lane) = inst.ty {
-                let xa = x64_load_v256(locs[a.0 as usize], XFS0, frame, buf);
                 let xd = x64_dst_fp(dst_loc, XFS0);
                 if let Some(imm) = const_imm {
-                    let (opc, mn, ext) = match (lane, is_shl, is_ashr) {
-                        (V256Lane::I16x16, true, _) => (0x71u8, "vpsllw", 6u8),
-                        (V256Lane::I16x16, false, false) => (0x71, "vpsrlw", 2),
-                        (V256Lane::I16x16, false, true) => (0x71, "vpsraw", 4),
-                        (V256Lane::I64x4, true, _) => (0x73, "vpsllq", 6),
-                        (V256Lane::I64x4, false, _) => (0x73, "vpsrlq", 2),
-                        (_, true, _) => (0x72, "vpslld", 6),
-                        (_, false, false) => (0x72, "vpsrld", 2),
-                        (_, false, true) => (0x72, "vpsrad", 4),
-                    };
-                    X64Enc::new(buf).vex256_shift_imm(opc, ext, xd, xa, imm, mn);
+                    let xa = x64_load_v256(locs[a.0 as usize], XFS0, frame, buf);
+                    let mut e = X64Enc::new(buf);
+                    if lane == V256Lane::I64x4 && is_ashr {
+                        let s = imm.min(63);
+                        if s == 0 {
+                            if xd != xa {
+                                e.vmovaps256(xd, xa);
+                            }
+                        } else {
+                            e.vex256_rrr(1, 1, 0x76, XFS1, XFS1, XFS1, "vpcmpeqd");
+                            e.vex256_shift_imm(0x73, 6, XFS1, XFS1, 63, "vpsllq");
+                            e.vex256_rrr(1, 1, 0xEF, xd, xa, XFS1, "vpxor");
+                            e.vex256_shift_imm(0x73, 2, xd, xd, s, "vpsrlq");
+                            e.vex256_shift_imm(0x73, 2, XFS1, XFS1, s, "vpsrlq");
+                            e.vex256_rrr(1, 1, 0xFB, xd, xd, XFS1, "vpsubq");
+                        }
+                    } else if lane == V256Lane::I8x32 {
+                        if is_ashr {
+                            let s = imm.min(7);
+                            if s == 0 {
+                                if xd != xa {
+                                    e.vmovaps256(xd, xa);
+                                }
+                            } else {
+                                let m = 0xFFu8 >> s;
+                                e.mov_imm32(XS0, u32::from_ne_bytes([m, m, m, m]));
+                                e.vmovq_gx(XFS1, XS0);
+                                e.vpbroadcast256(0x58, "vpbroadcastd", XFS1, XFS1);
+                                e.vex256_shift_imm(0x71, 2, xd, xa, s, "vpsrlw");
+                                e.vex256_rrr(1, 1, 0xDB, xd, xd, XFS1, "vpand");
+                                let sb = 0x80u8 >> s;
+                                e.mov_imm32(XS0, u32::from_ne_bytes([sb, sb, sb, sb]));
+                                e.vmovq_gx(XFS1, XS0);
+                                e.vpbroadcast256(0x58, "vpbroadcastd", XFS1, XFS1);
+                                e.vex256_rrr(1, 1, 0xEF, xd, xd, XFS1, "vpxor");
+                                e.vex256_rrr(1, 1, 0xF8, xd, xd, XFS1, "vpsubb");
+                            }
+                        } else if imm >= 8 {
+                            e.vex256_rrr(1, 1, 0xEF, xd, xd, xd, "vpxor");
+                        } else if imm == 0 {
+                            if xd != xa {
+                                e.vmovaps256(xd, xa);
+                            }
+                        } else {
+                            let (mn, ext, m) = if is_shl {
+                                ("vpsllw", 6u8, 0xFFu8 << imm)
+                            } else {
+                                ("vpsrlw", 2u8, 0xFFu8 >> imm)
+                            };
+                            e.vex256_shift_imm(0x71, ext, xd, xa, imm, mn);
+                            e.mov_imm32(XS0, u32::from_ne_bytes([m, m, m, m]));
+                            e.vmovq_gx(XFS1, XS0);
+                            e.vpbroadcast256(0x58, "vpbroadcastd", XFS1, XFS1);
+                            e.vex256_rrr(1, 1, 0xDB, xd, xd, XFS1, "vpand");
+                        }
+                    } else {
+                        let (opc, mn, ext) = match (lane, is_shl, is_ashr) {
+                            (V256Lane::I16x16, true, _) => (0x71u8, "vpsllw", 6u8),
+                            (V256Lane::I16x16, false, false) => (0x71, "vpsrlw", 2),
+                            (V256Lane::I16x16, false, true) => (0x71, "vpsraw", 4),
+                            (V256Lane::I64x4, true, _) => (0x73, "vpsllq", 6),
+                            (V256Lane::I64x4, false, _) => (0x73, "vpsrlq", 2),
+                            (_, true, _) => (0x72, "vpslld", 6),
+                            (_, false, false) => (0x72, "vpsrld", 2),
+                            (_, false, true) => (0x72, "vpsrad", 4),
+                        };
+                        e.vex256_shift_imm(opc, ext, xd, xa, imm, mn);
+                    }
                 } else {
                     let b = b_opt.unwrap();
-                    let xb = x64_load_v256(locs[b.0 as usize], XFS1, frame, buf);
-                    if lane == V256Lane::I64x4 {
+                    if lane == V256Lane::I64x4 && is_ashr {
+                        let a_loc = locs[a.0 as usize];
+                        let b_loc = locs[b.0 as usize];
+                        if matches!(b_loc, Loc::Remat(_)) {
+                            let xa = x64_load_v256(a_loc, XFS0, frame, buf);
+                            if xd != xa {
+                                X64Enc::new(buf).vmovaps256(xd, xa);
+                            }
+                        } else {
+                            {
+                                let mut e = X64Enc::new(buf);
+                                e.vex256_rrr(1, 1, 0x76, XFS0, XFS0, XFS0, "vpcmpeqd");
+                                e.vex256_shift_imm(0x73, 6, XFS0, XFS0, 63, "vpsllq");
+                                match a_loc {
+                                    Loc::Reg(r) => e.vex256_rrr(1, 1, 0xEF, XFS0, Xmm(r.0), XFS0, "vpxor"),
+                                    Loc::Spill(slot) => e.vpxor256_mem(
+                                        XFS0,
+                                        XFS0,
+                                        Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
+                                    ),
+                                    Loc::Remat(_) | Loc::None => {}
+                                }
+                            }
+                            let xb = x64_load_v256(b_loc, XFS1, frame, buf);
+                            let mut e = X64Enc::new(buf);
+                            e.vex256_rrr_w1(2, 1, 0x45, XFS0, XFS0, xb, "vpsrlvq");
+                            if xb != XFS1 {
+                                e.vex256_rrr(1, 1, 0x76, XFS1, XFS1, XFS1, "vpcmpeqd");
+                                e.vex256_shift_imm(0x73, 6, XFS1, XFS1, 63, "vpsllq");
+                                e.vex256_rrr_w1(2, 1, 0x45, XFS1, XFS1, xb, "vpsrlvq");
+                                e.vex256_rrr(1, 1, 0xFB, xd, XFS0, XFS1, "vpsubq");
+                            } else if xd != XFS0 {
+                                e.vex256_rrr(1, 1, 0x76, xd, xd, xd, "vpcmpeqd");
+                                e.vex256_shift_imm(0x73, 6, xd, xd, 63, "vpsllq");
+                                e.vex256_rrr_w1(2, 1, 0x45, xd, xd, XFS1, "vpsrlvq");
+                                e.vex256_rrr(1, 1, 0xFB, xd, XFS0, xd, "vpsubq");
+                            } else if let Loc::Spill(slot_d) = dst_loc {
+                                let mem_d = Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot_d));
+                                e.vmovups256_store(mem_d, XFS0);
+                                e.vex256_rrr(1, 1, 0x76, XFS0, XFS0, XFS0, "vpcmpeqd");
+                                e.vex256_shift_imm(0x73, 6, XFS0, XFS0, 63, "vpsllq");
+                                e.vex256_rrr_w1(2, 1, 0x45, XFS0, XFS0, XFS1, "vpsrlvq");
+                                e.vmovups256_load(XFS1, mem_d);
+                                e.vex256_rrr(1, 1, 0xFB, XFS0, XFS1, XFS0, "vpsubq");
+                            }
+                        }
+                    } else if matches!(lane, V256Lane::I8x32 | V256Lane::I16x16) {
+                        let xa = x64_load_v256(locs[a.0 as usize], XFS0, frame, buf);
+                        let xb = x64_load_v256(locs[b.0 as usize], XFS1, frame, buf);
+                        let elem_bytes = lane.elem_bytes() as i32;
+                        let mut e = X64Enc::new(buf);
+                        e.sub_imm(true, Gpr::RSP, 64);
+                        e.vmovdqu256_store(Mem::base_disp(Gpr::RSP, 0), xa);
+                        e.vmovdqu256_store(Mem::base_disp(Gpr::RSP, 32), xb);
+                        e.push(Gpr::RCX);
+                        e.xor(false, XS0, XS0);
+                        let lbl_loop = e.buf.new_label();
+                        e.buf.bind_label(lbl_loop);
+                        let mem_a = Mem::sib(Gpr::RSP, XS0, 1, 8);
+                        let mem_b = Mem::sib(Gpr::RSP, XS0, 1, 40);
+                        e.load_u8(Gpr::RCX, mem_b);
+                        if elem_bytes == 1 {
+                            e.load_u8(XS1, mem_a);
+                            if is_ashr {
+                                e.movsx_r8(false, XS1, XS1);
+                            }
+                            e.and_imm(false, Gpr::RCX, 7);
+                        } else {
+                            e.load_u16(XS1, mem_a);
+                            if is_ashr {
+                                e.movsx_r16(false, XS1, XS1);
+                            }
+                            e.and_imm(false, Gpr::RCX, 15);
+                        }
+                        if is_shl {
+                            e.shl_cl(false, XS1);
+                        } else if is_ashr {
+                            e.sar_cl(false, XS1);
+                        } else {
+                            e.shr_cl(false, XS1);
+                        }
+                        if elem_bytes == 1 {
+                            e.store_u8(mem_a, XS1);
+                        } else {
+                            e.store_u16(mem_a, XS1);
+                        }
+                        e.add_imm(false, XS0, elem_bytes);
+                        e.cmp_imm(false, XS0, 32);
+                        e.jcc(Cond::L, lbl_loop);
+                        e.pop(Gpr::RCX);
+                        e.vmovdqu256_load(xd, Mem::base_disp(Gpr::RSP, 0));
+                        e.add_imm(true, Gpr::RSP, 64);
+                    } else if lane == V256Lane::I64x4 {
+                        let xa = x64_load_v256(locs[a.0 as usize], XFS0, frame, buf);
+                        let xb = x64_load_v256(locs[b.0 as usize], XFS1, frame, buf);
                         let (mn, opc) = if is_shl {
                             ("vpsllvq", 0x47u8)
                         } else {
@@ -4706,6 +5322,8 @@ fn emit_x64_inst(
                         };
                         X64Enc::new(buf).vex256_rrr_w1(2, 1, opc, xd, xa, xb, mn);
                     } else {
+                        let xa = x64_load_v256(locs[a.0 as usize], XFS0, frame, buf);
+                        let xb = x64_load_v256(locs[b.0 as usize], XFS1, frame, buf);
                         let (mn, opc) = if is_shl {
                             ("vpsllvd", 0x47u8)
                         } else if !is_ashr {
@@ -4726,7 +5344,17 @@ fn emit_x64_inst(
                 if xd != xa {
                     e.movaps(xd, xa);
                 }
-                if inst.ty == IrType::V128(V128Lane::I8x16) {
+                if inst.ty == IrType::V128(V128Lane::I64x2) && is_ashr {
+                    let s = imm.min(63);
+                    if s > 0 {
+                        e.pcmpeqd(XFS1, XFS1);
+                        e.sse_shift_imm(0x73, 6, XFS1, 63, "psllq");
+                        e.sse_rr(Some(0x66), &[0x0F, 0xEF], xd, XFS1, None, "pxor");
+                        e.sse_shift_imm(0x73, 2, xd, s, "psrlq");
+                        e.sse_shift_imm(0x73, 2, XFS1, s, "psrlq");
+                        e.sse_rr(Some(0x66), &[0x0F, 0xFB], xd, XFS1, None, "psubq");
+                    }
+                } else if inst.ty == IrType::V128(V128Lane::I8x16) {
                     if is_ashr {
                         let s = imm.min(7);
                         if s > 0 {
@@ -4777,33 +5405,97 @@ fn emit_x64_inst(
             let xa = x64_load_v128(locs[a.0 as usize], XFS0, frame, buf);
             let xb = x64_load_v128(locs[b.0 as usize], XFS1, frame, buf);
             let xd = x64_dst_fp(dst_loc, XFS0);
-            let mut e = X64Enc::new(buf);
-            if xa != XFS0 {
-                e.movaps(XFS0, xa);
-            }
-            // Extract lane 0 shift count cleanly into XFS1 low 64 bits (zero-extended)
-            let is_64 = matches!(inst.ty, IrType::V128(V128Lane::I64x2));
-            e.movd_xg(is_64, XS0, xb);
-            if matches!(inst.ty, IrType::V128(V128Lane::I16x8)) {
-                e.and_imm(false, XS0, 0xFFFF);
-            } else if matches!(inst.ty, IrType::V128(V128Lane::I8x16)) {
-                e.and_imm(false, XS0, 0xFF);
-            }
-            e.movq_gx(XFS1, XS0);
-            let (mn, opc) = match (inst.ty, is_shl, is_ashr) {
-                (IrType::V128(V128Lane::I32x4), true, _) => ("pslld", 0xF2u8),
-                (IrType::V128(V128Lane::I32x4), false, false) => ("psrld", 0xD2),
-                (IrType::V128(V128Lane::I32x4), false, true) => ("psrad", 0xE2),
-                (IrType::V128(V128Lane::I16x8), true, _) => ("psllw", 0xF1),
-                (IrType::V128(V128Lane::I16x8), false, false) => ("psrlw", 0xD1),
-                (IrType::V128(V128Lane::I16x8), false, true) => ("psraw", 0xE1),
-                (IrType::V128(V128Lane::I64x2), true, _) => ("psllq", 0xF3),
-                (IrType::V128(V128Lane::I64x2), false, _) => ("psrlq", 0xD3),
-                _ => ("psllw", 0xF1),
-            };
-            e.sse_rr(Some(0x66), &[0x0F, opc], XFS0, XFS1, None, mn);
-            if xd != XFS0 {
-                e.movaps(xd, XFS0);
+            let b_is_splat = func
+                .val_def
+                .get(b.0 as usize)
+                .copied()
+                .filter(|&ii| ii != u32::MAX && (ii as usize) < func.insts.len())
+                .is_some_and(|ii| matches!(func.insts[ii as usize].op, Op::VSplat(_)));
+            if b_is_splat
+                && matches!(
+                    inst.ty,
+                    IrType::V128(V128Lane::I16x8 | V128Lane::I32x4)
+                        | IrType::V128(V128Lane::I64x2)
+                )
+                && !(inst.ty == IrType::V128(V128Lane::I64x2) && is_ashr)
+            {
+                let mut e = X64Enc::new(buf);
+                if xa != XFS0 {
+                    e.movaps(XFS0, xa);
+                }
+                let mask = match inst.ty {
+                    IrType::V128(V128Lane::I16x8) => 15,
+                    IrType::V128(V128Lane::I32x4) => 31,
+                    _ => 63,
+                };
+                e.movd_xg(false, XS0, xb);
+                e.and_imm(false, XS0, mask);
+                e.movq_gx(XFS1, XS0);
+                let (mn, opc) = match (inst.ty, is_shl, is_ashr) {
+                    (IrType::V128(V128Lane::I32x4), true, _) => ("pslld", 0xF2u8),
+                    (IrType::V128(V128Lane::I32x4), false, false) => ("psrld", 0xD2),
+                    (IrType::V128(V128Lane::I32x4), false, true) => ("psrad", 0xE2),
+                    (IrType::V128(V128Lane::I16x8), true, _) => ("psllw", 0xF1),
+                    (IrType::V128(V128Lane::I16x8), false, false) => ("psrlw", 0xD1),
+                    (IrType::V128(V128Lane::I16x8), false, true) => ("psraw", 0xE1),
+                    (IrType::V128(V128Lane::I64x2), true, _) => ("psllq", 0xF3),
+                    _ => ("psrlq", 0xD3),
+                };
+                e.sse_rr(Some(0x66), &[0x0F, opc], XFS0, XFS1, None, mn);
+                if xd != XFS0 {
+                    e.movaps(xd, XFS0);
+                }
+            } else if let IrType::V128(lane) = inst.ty {
+                let elem_bytes = lane.elem_bytes() as i32;
+                let is_64 = elem_bytes == 8;
+                let mut e = X64Enc::new(buf);
+                e.sub_imm(true, Gpr::RSP, 32);
+                e.movups_store(Mem::base_disp(Gpr::RSP, 0), xa);
+                e.movups_store(Mem::base_disp(Gpr::RSP, 16), xb);
+                e.push(Gpr::RCX);
+                e.xor(false, XS0, XS0);
+                let lbl_loop = e.buf.new_label();
+                e.buf.bind_label(lbl_loop);
+                let mem_a = Mem::sib(Gpr::RSP, XS0, 1, 8);
+                let mem_b = Mem::sib(Gpr::RSP, XS0, 1, 24);
+                e.load_u8(Gpr::RCX, mem_b);
+                match elem_bytes {
+                    1 => {
+                        e.load_u8(XS1, mem_a);
+                        if is_ashr {
+                            e.movsx_r8(false, XS1, XS1);
+                        }
+                        e.and_imm(false, Gpr::RCX, 7);
+                    }
+                    2 => {
+                        e.load_u16(XS1, mem_a);
+                        if is_ashr {
+                            e.movsx_r16(false, XS1, XS1);
+                        }
+                        e.and_imm(false, Gpr::RCX, 15);
+                    }
+                    4 => e.load(false, XS1, mem_a),
+                    _ => e.load(true, XS1, mem_a),
+                }
+                if is_shl {
+                    e.shl_cl(is_64, XS1);
+                } else if is_ashr {
+                    e.sar_cl(is_64, XS1);
+                } else {
+                    e.shr_cl(is_64, XS1);
+                }
+                match elem_bytes {
+                    1 => e.store_u8(mem_a, XS1),
+                    2 => e.store_u16(mem_a, XS1),
+                    4 => e.store(false, mem_a, XS1),
+                    _ => e.store(true, mem_a, XS1),
+                }
+                e.add_imm(false, XS0, elem_bytes);
+                e.cmp_imm(false, XS0, 16);
+                e.jcc(Cond::L, lbl_loop);
+                e.pop(Gpr::RCX);
+                e.movups_load(xd, Mem::base_disp(Gpr::RSP, 0));
+                e.add_imm(true, Gpr::RSP, 32);
             }
             x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
         }
@@ -4816,8 +5508,8 @@ fn emit_x64_inst(
                     true
                 };
                 let use_fma = fma_hw
-                    && (!matches!(locs[b.0 as usize], Loc::Spill(_))
-                        || !matches!(locs[c.0 as usize], Loc::Spill(_)));
+                    && (!matches!(locs[b.0 as usize], Loc::Spill(_) | Loc::Remat(_))
+                        || !matches!(locs[c.0 as usize], Loc::Spill(_) | Loc::Remat(_)));
                 let xa = x64_load_v256(locs[a.0 as usize], XFS0, frame, buf);
                 let xd = x64_dst_fp(dst_loc, XFS0);
                 if use_fma {
@@ -4986,6 +5678,16 @@ fn emit_x64_inst(
                 IrType::V128(V128Lane::I32x4) => e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x1E], XFS0, xa, None, "pabsd"),
                 IrType::V128(V128Lane::I16x8) => e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x1D], XFS0, xa, None, "pabsw"),
                 IrType::V128(V128Lane::I8x16) => e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x1C], XFS0, xa, None, "pabsb"),
+                IrType::V128(V128Lane::I64x2) => {
+                    if xa != XFS1 {
+                        e.movaps(XFS1, xa);
+                    }
+                    e.sse_rr(Some(0x66), &[0x0F, 0xEF], XFS0, XFS0, None, "pxor");
+                    e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x37], XFS0, XFS1, None, "pcmpgtq");
+                    e.sse_rr(Some(0x66), &[0x0F, 0xEF], XFS1, XFS0, None, "pxor");
+                    e.sse_rr(Some(0x66), &[0x0F, 0xFB], XFS1, XFS0, None, "psubq");
+                    e.movaps(XFS0, XFS1);
+                }
                 _ => {
                     if xa != XFS0 {
                         e.movaps(XFS0, xa);
@@ -5021,7 +5723,27 @@ fn emit_x64_inst(
                     (V256Lane::I8x32, false, false) => e.vex256_rrr(2, 1, 0x3C, xd, xa, xb, "vpmaxsb"),
                     (V256Lane::I8x32, true, true) => e.vex256_rrr(1, 1, 0xDA, xd, xa, xb, "vpminub"),
                     (V256Lane::I8x32, false, true) => e.vex256_rrr(1, 1, 0xDE, xd, xa, xb, "vpmaxub"),
-                    (V256Lane::I64x4, _, _) => e.ud2(),
+                    (V256Lane::I64x4, _, _) => {
+                        let cc = match (is_min, unsigned) {
+                            (true, true) => Cond::B,
+                            (true, false) => Cond::L,
+                            (false, true) => Cond::A,
+                            (false, false) => Cond::G,
+                        };
+                        e.sub_imm(true, Gpr::RSP, 64);
+                        e.vmovdqu256_store(Mem::base_disp(Gpr::RSP, 0), xa);
+                        e.vmovdqu256_store(Mem::base_disp(Gpr::RSP, 32), xb);
+                        for k in 0..4 {
+                            let off = k * 8;
+                            e.load(true, XS0, Mem::base_disp(Gpr::RSP, off));
+                            e.load(true, XS1, Mem::base_disp(Gpr::RSP, 32 + off));
+                            e.cmp(true, XS1, XS0);
+                            e.cmovcc(true, cc, XS0, XS1);
+                            e.store(true, Mem::base_disp(Gpr::RSP, off), XS0);
+                        }
+                        e.vmovdqu256_load(xd, Mem::base_disp(Gpr::RSP, 0));
+                        e.add_imm(true, Gpr::RSP, 64);
+                    }
                 }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
                 return;
@@ -5029,6 +5751,29 @@ fn emit_x64_inst(
             let xa = x64_load_v128(locs[a.0 as usize], XFS0, frame, buf);
             let xb = x64_load_v128(locs[b.0 as usize], XFS1, frame, buf);
             let xd = x64_dst_fp(dst_loc, XFS0);
+            if inst.ty == IrType::V128(V128Lane::I64x2) {
+                let cc = match (is_min, unsigned) {
+                    (true, true) => Cond::B,
+                    (true, false) => Cond::L,
+                    (false, true) => Cond::A,
+                    (false, false) => Cond::G,
+                };
+                let mut e = X64Enc::new(buf);
+                e.movd_xg(true, XS0, xa);
+                e.movd_xg(true, XS1, xb);
+                e.cmp(true, XS1, XS0);
+                e.cmovcc(true, cc, XS0, XS1);
+                e.push(XS0);
+                e.pextrq(XS0, xa, 1);
+                e.pextrq(XS1, xb, 1);
+                e.cmp(true, XS1, XS0);
+                e.cmovcc(true, cc, XS0, XS1);
+                e.pop(XS1);
+                e.movq_gx(xd, XS1);
+                e.pinsrq(xd, XS0, 1);
+                x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
+                return;
+            }
             let work = if xd == xb && xd != xa { XFS0 } else { xd };
             let mut e = X64Enc::new(buf);
             if work != xa {
@@ -5088,6 +5833,26 @@ fn emit_x64_inst(
                     e.movq_gx(XFS1, XS1);
                     e.sse_rr(Some(0x66), &[0x0F, 0x6C], xd, XFS1, None, "punpcklqdq");
                 }
+                IrType::V128(V128Lane::I16x8) => {
+                    e.movq_gx(xd, rb);
+                    e.sse_rr(Some(0xF2), &[0x0F, 0x70], xd, xd, Some(0), "pshuflw");
+                    e.sse_rr(Some(0x66), &[0x0F, 0x6C], xd, xd, None, "punpcklqdq");
+                    e.mov_imm64(XS1, 0x0003_0002_0001_0000u64);
+                    e.movq_gx(XFS1, XS1);
+                    e.mov_imm64(XS1, 0x0007_0006_0005_0004u64);
+                    e.pinsrq(XFS1, XS1, 1);
+                    e.sse_rr(Some(0x66), &[0x0F, 0xFD], xd, XFS1, None, "paddw");
+                }
+                IrType::V128(V128Lane::I8x16) => {
+                    e.movq_gx(xd, rb);
+                    e.xorps(XFS1, XFS1);
+                    e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x00], xd, XFS1, None, "pshufb");
+                    e.mov_imm64(XS1, 0x0706_0504_0302_0100u64);
+                    e.movq_gx(XFS1, XS1);
+                    e.mov_imm64(XS1, 0x0F0E_0D0C_0B0A_0908u64);
+                    e.pinsrq(XFS1, XS1, 1);
+                    e.sse_rr(Some(0x66), &[0x0F, 0xFC], xd, XFS1, None, "paddb");
+                }
                 _ => {
                     // Default I32x4: splat base, then add [0, 1, 2, 3]
                     e.movq_gx(xd, rb);
@@ -5095,12 +5860,7 @@ fn emit_x64_inst(
                     e.mov_imm64(XS1, 0x0000_0001_0000_0000u64);
                     e.movq_gx(XFS1, XS1);
                     e.mov_imm64(XS1, 0x0000_0003_0000_0002u64);
-                    e.buf.emit_u8(0x66);
-                    e.emit_rex(true, XFS1.hi(), false, XS1.hi());
-                    e.buf.emit_bytes(&[0x0F, 0x3A, 0x22]); // PINSRQ XFS1, XS1, 1 (SSE4.1)
-                    e.emit_modrm(0b11, XFS1.low3(), XS1.low3());
-                    e.buf.emit_u8(1);
-                    asm!(e, "pinsrq {}, {}, 1", XFS1.name(), XS1.r64());
+                    e.pinsrq(XFS1, XS1, 1);
                     e.paddd(xd, XFS1);
                 }
             }
@@ -5154,14 +5914,36 @@ fn emit_x64_inst(
             if let IrType::V128(lane) = func.val_ty(val) {
                 let n = lane.lanes();
                 let db = dst_bytes as i32;
-                let is_64 = matches!(lane, V128Lane::I64x2 | V128Lane::F64x2);
                 for k in 0..n {
-                    e.buf.emit_u8(0x66);
-                    e.emit_rex(is_64, xv.hi(), false, XS1.hi());
-                    e.buf.emit_bytes(&[0x0F, 0x3A, 0x16]); // PEXTRD / PEXTRQ r/m, xmm, imm8
-                    e.emit_modrm(0b11, xv.low3(), XS1.low3());
-                    e.buf.emit_u8(k as u8);
-                    asm!(e, "{} {}, {}, {}", if is_64 { "pextrq" } else { "pextrd" }, XS1.name(is_64), xv.name(), k);
+                    match lane {
+                        V128Lane::I8x16 => {
+                            // PEXTRB r/m32, xmm, imm8: 66 [REX] 0F 3A 14 /r ib (reg = src xmm, rm = dst gp)
+                            e.buf.emit_u8(0x66);
+                            e.emit_rex(false, xv.hi(), false, XS1.hi());
+                            e.buf.emit_bytes(&[0x0F, 0x3A, 0x14]);
+                            e.emit_modrm(0b11, xv.low3(), XS1.low3());
+                            e.buf.emit_u8(k as u8);
+                            asm!(e, "pextrb {}, {}, {}", XS1.r32(), xv.name(), k);
+                        }
+                        V128Lane::I16x8 => {
+                            // PEXTRW r32, xmm, imm8: 66 [REX] 0F C5 /r ib (reg = dst gp, rm = src xmm)
+                            e.buf.emit_u8(0x66);
+                            e.emit_rex(false, XS1.hi(), false, xv.hi());
+                            e.buf.emit_bytes(&[0x0F, 0xC5]);
+                            e.emit_modrm(0b11, XS1.low3(), xv.low3());
+                            e.buf.emit_u8(k as u8);
+                            asm!(e, "pextrw {}, {}, {}", XS1.r32(), xv.name(), k);
+                        }
+                        _ => {
+                            let is_64 = matches!(lane, V128Lane::I64x2 | V128Lane::F64x2);
+                            e.buf.emit_u8(0x66);
+                            e.emit_rex(is_64, xv.hi(), false, XS1.hi());
+                            e.buf.emit_bytes(&[0x0F, 0x3A, 0x16]); // PEXTRD / PEXTRQ r/m, xmm, imm8
+                            e.emit_modrm(0b11, xv.low3(), XS1.low3());
+                            e.buf.emit_u8(k as u8);
+                            asm!(e, "{} {}, {}, {}", if is_64 { "pextrq" } else { "pextrd" }, XS1.name(is_64), xv.name(), k);
+                        }
+                    }
                     let m = Mem::base_disp(rp, offset + (k as i32) * db);
                     match db {
                         1 => e.store_u8(m, XS1),
@@ -5172,49 +5954,262 @@ fn emit_x64_inst(
             }
         }
         Op::VCast { val, signed } => {
+            let val_loc = locs[val.0 as usize];
             if matches!(inst.ty, IrType::V256(_)) {
-                let xa = x64_load_v256(locs[val.0 as usize], XFS0, frame, buf);
                 let xd = x64_dst_fp(dst_loc, XFS0);
-                let mut e = X64Enc::new(buf);
-                match (func.val_ty(val), inst.ty) {
-                    (IrType::V256(V256Lane::I32x8), IrType::V256(V256Lane::F32x8)) => {
-                        e.vcvtdq2ps256(xd, xa);
+                match (func.val_ty(val), inst.ty, signed) {
+                    (IrType::V256(V256Lane::I32x8), IrType::V256(V256Lane::F32x8), true) => {
+                        let xa = x64_load_v256(val_loc, XFS0, frame, buf);
+                        X64Enc::new(buf).vcvtdq2ps256(xd, xa);
                     }
-                    (IrType::V256(V256Lane::F32x8), IrType::V256(V256Lane::I32x8)) => {
-                        e.vcvttps2dq256(xd, xa);
+                    (IrType::V256(V256Lane::I32x8), IrType::V256(V256Lane::F32x8), false) => {
+                        let xa1 = x64_load_v256(val_loc, XFS1, frame, buf);
+                        {
+                            let mut e = X64Enc::new(buf);
+                            e.vex256_shift_imm(0x72, 2, XFS1, xa1, 16, "vpsrld");
+                            e.vcvtdq2ps256(XFS1, XFS1);
+                            e.mov_imm32(XS0, 0x4780_0000u32);
+                            e.vmovq_gx(XFS0, XS0);
+                            e.vbroadcastss256(XFS0, XFS0);
+                            e.vex256_rrr(1, 0, 0x59, XFS1, XFS1, XFS0, "vmulps");
+                        }
+                        let xa0 = x64_load_v256(val_loc, XFS0, frame, buf);
+                        let mut e = X64Enc::new(buf);
+                        e.vex256_shift_imm(0x72, 6, XFS0, xa0, 16, "vpslld");
+                        e.vex256_shift_imm(0x72, 2, XFS0, XFS0, 16, "vpsrld");
+                        e.vcvtdq2ps256(XFS0, XFS0);
+                        e.vex256_rrr(1, 0, 0x58, xd, XFS0, XFS1, "vaddps");
+                    }
+                    (IrType::V256(V256Lane::F32x8), IrType::V256(V256Lane::I32x8), true) => {
+                        let xa = x64_load_v256(val_loc, XFS0, frame, buf);
+                        X64Enc::new(buf).vcvttps2dq256(xd, xa);
+                    }
+                    (IrType::V256(V256Lane::F32x8), IrType::V256(V256Lane::I32x8), false) => {
+                        {
+                            let mut e = X64Enc::new(buf);
+                            e.mov_imm32(XS0, 0x4F00_0000u32);
+                            e.vmovq_gx(XFS0, XS0);
+                            e.vbroadcastss256(XFS0, XFS0);
+                        }
+                        let xa1 = x64_load_v256(val_loc, XFS1, frame, buf);
+                        {
+                            let mut e = X64Enc::new(buf);
+                            e.vcmpps256(XFS0, XFS0, xa1, 2);
+                            e.vmovq_gx(XFS1, XS0);
+                            e.vbroadcastss256(XFS1, XFS1);
+                            e.vex256_rrr(1, 0, 0x54, XFS0, XFS0, XFS1, "vandps");
+                        }
+                        let xa2 = x64_load_v256(val_loc, XFS1, frame, buf);
+                        let mut e = X64Enc::new(buf);
+                        e.vex256_rrr(1, 0, 0x5C, XFS1, xa2, XFS0, "vsubps");
+                        e.vcvttps2dq256(XFS1, XFS1);
+                        e.vex256_shift_imm(0x72, 6, XFS0, XFS0, 7, "vpslld");
+                        e.vex256_rrr(1, 0, 0x56, xd, XFS1, XFS0, "vorps");
                     }
                     _ => {
+                        let xa = x64_load_v256(val_loc, XFS0, frame, buf);
                         if xd != xa {
-                            e.vmovaps256(xd, xa);
+                            X64Enc::new(buf).vmovaps256(xd, xa);
                         }
                     }
                 }
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
                 return;
             }
-            let xa = x64_load_v128(locs[val.0 as usize], XFS0, frame, buf);
             let xd = x64_dst_fp(dst_loc, XFS0);
-            let mut e = X64Enc::new(buf);
             match (func.val_ty(val), inst.ty, signed) {
-                (IrType::V128(V128Lane::I32x4), IrType::V128(V128Lane::F32x4), _) => {
-                    e.sse_rr(None, &[0x0F, 0x5B], xd, xa, None, "cvtdq2ps");
+                (IrType::V128(V128Lane::I32x4), IrType::V128(V128Lane::F32x4), true) => {
+                    let xa = x64_load_v128(val_loc, XFS0, frame, buf);
+                    X64Enc::new(buf).sse_rr(None, &[0x0F, 0x5B], xd, xa, None, "cvtdq2ps");
                 }
-                (IrType::V128(V128Lane::F32x4), IrType::V128(V128Lane::I32x4), _) => {
-                    e.sse_rr(Some(0xF3), &[0x0F, 0x5B], xd, xa, None, "cvttps2dq");
+                (IrType::V128(V128Lane::I32x4), IrType::V128(V128Lane::F32x4), false) => {
+                    let xa1 = x64_load_v128(val_loc, XFS1, frame, buf);
+                    {
+                        let mut e = X64Enc::new(buf);
+                        if xa1 != XFS1 {
+                            e.movaps(XFS1, xa1);
+                        }
+                        e.sse_shift_imm(0x72, 2, XFS1, 16, "psrld");
+                        e.sse_rr(None, &[0x0F, 0x5B], XFS1, XFS1, None, "cvtdq2ps");
+                        e.mov_imm32(XS0, 0x4780_0000u32);
+                        e.movq_gx(XFS0, XS0);
+                        e.shufps(XFS0, XFS0, 0x00);
+                        e.mulps(XFS1, XFS0);
+                    }
+                    let xa0 = x64_load_v128(val_loc, XFS0, frame, buf);
+                    let mut e = X64Enc::new(buf);
+                    if xa0 != XFS0 {
+                        e.movaps(XFS0, xa0);
+                    }
+                    e.sse_shift_imm(0x72, 6, XFS0, 16, "pslld");
+                    e.sse_shift_imm(0x72, 2, XFS0, 16, "psrld");
+                    e.sse_rr(None, &[0x0F, 0x5B], XFS0, XFS0, None, "cvtdq2ps");
+                    e.addps(XFS0, XFS1);
+                    if xd != XFS0 {
+                        e.movaps(xd, XFS0);
+                    }
+                }
+                (IrType::V128(V128Lane::F32x4), IrType::V128(V128Lane::I32x4), true) => {
+                    let xa = x64_load_v128(val_loc, XFS0, frame, buf);
+                    X64Enc::new(buf).sse_rr(Some(0xF3), &[0x0F, 0x5B], xd, xa, None, "cvttps2dq");
+                }
+                (IrType::V128(V128Lane::F32x4), IrType::V128(V128Lane::I32x4), false) => {
+                    {
+                        let mut e = X64Enc::new(buf);
+                        e.mov_imm32(XS0, 0x4F00_0000u32);
+                        e.movq_gx(XFS0, XS0);
+                        e.shufps(XFS0, XFS0, 0x00);
+                    }
+                    let xa1 = x64_load_v128(val_loc, XFS1, frame, buf);
+                    {
+                        let mut e = X64Enc::new(buf);
+                        e.cmpps(XFS0, xa1, 2);
+                        e.movq_gx(XFS1, XS0);
+                        e.shufps(XFS1, XFS1, 0x00);
+                        e.andps(XFS0, XFS1);
+                    }
+                    let xa2 = x64_load_v128(val_loc, XFS1, frame, buf);
+                    let mut e = X64Enc::new(buf);
+                    if xa2 != XFS1 {
+                        e.movaps(XFS1, xa2);
+                    }
+                    e.subps(XFS1, XFS0);
+                    e.sse_rr(Some(0xF3), &[0x0F, 0x5B], XFS1, XFS1, None, "cvttps2dq");
+                    e.sse_shift_imm(0x72, 6, XFS0, 7, "pslld");
+                    e.orps(XFS1, XFS0);
+                    if xd != XFS1 {
+                        e.movaps(xd, XFS1);
+                    }
+                }
+                (IrType::V128(V128Lane::I64x2), IrType::V128(V128Lane::F64x2), _) => {
+                    let xa = x64_load_v128(val_loc, XFS0, frame, buf);
+                    let mut e = X64Enc::new(buf);
+                    // Convert lane 1 into XFS1 first so `xa` (possibly XFS0) remains intact.
+                    for lane_i in [1u8, 0u8] {
+                        let dst_x = if lane_i == 1 { XFS1 } else { XFS0 };
+                        if lane_i == 1 {
+                            e.pextrq(XS0, xa, 1);
+                        } else {
+                            e.movd_xg(true, XS0, xa);
+                        }
+                        if signed {
+                            e.cvtsi2fp(true, true, dst_x, XS0);
+                        } else {
+                            let lbl_big = e.buf.new_label();
+                            let lbl_done = e.buf.new_label();
+                            e.test(true, XS0, XS0);
+                            e.jcc(Cond::L, lbl_big);
+                            e.cvtsi2fp(true, true, dst_x, XS0);
+                            e.jmp(lbl_done);
+                            e.buf.bind_label(lbl_big);
+                            e.mov(true, XS1, XS0);
+                            e.shr_imm(true, XS1, 1);
+                            e.and_imm(true, XS0, 1);
+                            e.or(true, XS1, XS0);
+                            e.cvtsi2fp(true, true, dst_x, XS1);
+                            e.addfp(true, dst_x, dst_x);
+                            e.buf.bind_label(lbl_done);
+                        }
+                    }
+                    e.sse_rr(Some(0x66), &[0x0F, 0x6C], XFS0, XFS1, None, "punpcklqdq");
+                    if xd != XFS0 {
+                        e.movaps(xd, XFS0);
+                    }
+                }
+                (IrType::V128(V128Lane::F64x2), IrType::V128(V128Lane::I64x2), true) => {
+                    let xa = x64_load_v128(val_loc, XFS0, frame, buf);
+                    let mut e = X64Enc::new(buf);
+                    e.cvttfp2si(true, true, XS0, xa);
+                    e.movhlps(XFS1, xa);
+                    e.cvttfp2si(true, true, XS1, XFS1);
+                    e.movq_gx(xd, XS0);
+                    e.pinsrq(xd, XS1, 1);
+                }
+                (IrType::V128(V128Lane::F64x2), IrType::V128(V128Lane::I64x2), false) => {
+                    let xa = x64_load_v128(val_loc, XFS0, frame, buf);
+                    let mut e = X64Enc::new(buf);
+                    if xa != XFS0 {
+                        e.movaps(XFS0, xa);
+                    }
+                    e.mov_imm64(XS1, 0x43E0_0000_0000_0000u64);
+                    e.movq_gx(XFS1, XS1);
+                    for lane_i in 0..2 {
+                        if lane_i == 1 {
+                            e.movhlps(XFS0, XFS0);
+                        }
+                        let lbl_big = e.buf.new_label();
+                        let lbl_done = e.buf.new_label();
+                        e.ucomisd(XFS0, XFS1);
+                        e.jcc(Cond::Ae, lbl_big);
+                        e.cvttfp2si(true, true, XS0, XFS0);
+                        e.jmp(lbl_done);
+                        e.buf.bind_label(lbl_big);
+                        e.subfp(true, XFS0, XFS1);
+                        e.cvttfp2si(true, true, XS0, XFS0);
+                        e.mov_imm64(XS1, 0x8000_0000_0000_0000u64);
+                        e.or(true, XS0, XS1);
+                        e.buf.bind_label(lbl_done);
+                        if lane_i == 0 {
+                            e.push(XS0);
+                        }
+                    }
+                    e.pop(XS1);
+                    e.movq_gx(xd, XS1);
+                    e.pinsrq(xd, XS0, 1);
                 }
                 _ => {
+                    let xa = x64_load_v128(val_loc, XFS0, frame, buf);
                     if xd != xa {
-                        e.movaps(xd, xa);
+                        X64Enc::new(buf).movaps(xd, xa);
                     }
                 }
             }
             x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
         }
         Op::VCmp(cc, a, b) => {
+            let is_unsigned_ord = matches!(
+                cc,
+                ICmpCond::Ult | ICmpCond::Ule | ICmpCond::Ugt | ICmpCond::Uge
+            );
             if let IrType::V256(lane) = func.val_ty(a) {
+                let xd = x64_dst_fp(dst_loc, XFS0);
+                if lane == V256Lane::I64x4 && is_unsigned_ord {
+                    let (a_loc, b_loc) = (locs[a.0 as usize], locs[b.0 as usize]);
+                    let (lhs_loc, rhs_loc, invert) = match cc {
+                        ICmpCond::Ugt => (a_loc, b_loc, false),
+                        ICmpCond::Ule => (a_loc, b_loc, true),
+                        ICmpCond::Ult => (b_loc, a_loc, false),
+                        ICmpCond::Uge => (b_loc, a_loc, true),
+                        _ => unreachable!(),
+                    };
+                    {
+                        let mut e = X64Enc::new(buf);
+                        e.vex256_rrr(1, 1, 0x76, XFS0, XFS0, XFS0, "vpcmpeqd");
+                        e.vex256_shift_imm(0x73, 6, XFS0, XFS0, 63, "vpsllq");
+                    }
+                    let xrhs = x64_load_v256(rhs_loc, XFS1, frame, buf);
+                    let mut e = X64Enc::new(buf);
+                    e.vex256_rrr(1, 1, 0xEF, XFS1, xrhs, XFS0, "vpxor");
+                    match lhs_loc {
+                        Loc::Reg(r) => e.vex256_rrr(1, 1, 0xEF, XFS0, Xmm(r.0), XFS0, "vpxor"),
+                        Loc::Spill(slot) => e.vpxor256_mem(
+                            XFS0,
+                            XFS0,
+                            Mem::base_disp(Gpr::RSP, x64_spill_off(frame, slot)),
+                        ),
+                        Loc::Remat(_) | Loc::None => {}
+                    }
+                    e.vex256_rrr(2, 1, 0x37, xd, XFS0, XFS1, "vpcmpgtq");
+                    if invert {
+                        let inv = if xd != XFS1 { XFS1 } else { XFS0 };
+                        e.vex256_rrr(1, 1, 0x76, inv, inv, inv, "vpcmpeqd");
+                        e.vex256_rrr(1, 1, 0xEF, xd, xd, inv, "vpxor");
+                    }
+                    x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
+                    return;
+                }
                 let xa = x64_load_v256(locs[a.0 as usize], XFS0, frame, buf);
                 let xb = x64_load_v256(locs[b.0 as usize], XFS1, frame, buf);
-                let xd = x64_dst_fp(dst_loc, XFS0);
                 let mut e = X64Enc::new(buf);
                 if matches!(lane, V256Lane::F32x8 | V256Lane::F64x4) {
                     let imm = match cc {
@@ -5222,8 +6217,8 @@ fn emit_x64_inst(
                         ICmpCond::Slt | ICmpCond::Ult => 1,
                         ICmpCond::Sle | ICmpCond::Ule => 2,
                         ICmpCond::Ne => 4,
-                        ICmpCond::Sge | ICmpCond::Uge => 5,
-                        ICmpCond::Sgt | ICmpCond::Ugt => 6,
+                        ICmpCond::Sge | ICmpCond::Uge => 13,
+                        ICmpCond::Sgt | ICmpCond::Ugt => 14,
                     };
                     if lane == V256Lane::F32x8 {
                         e.vcmpps256(xd, xa, xb, imm);
@@ -5241,13 +6236,12 @@ fn emit_x64_inst(
                             imm
                         );
                     }
-                } else if matches!(
-                    cc,
-                    ICmpCond::Ult | ICmpCond::Ule | ICmpCond::Ugt | ICmpCond::Uge
-                ) && matches!(
-                    lane,
-                    V256Lane::I8x32 | V256Lane::I16x16 | V256Lane::I32x8
-                ) {
+                } else if is_unsigned_ord
+                    && matches!(
+                        lane,
+                        V256Lane::I8x32 | V256Lane::I16x16 | V256Lane::I32x8
+                    )
+                {
                     let use_max = matches!(cc, ICmpCond::Ult | ICmpCond::Uge);
                     let invert = matches!(cc, ICmpCond::Ult | ICmpCond::Ugt);
                     let (mm_map, mm_op, mm_mn, eq_op, eq_mn) = match (lane, use_max) {
@@ -5295,31 +6289,110 @@ fn emit_x64_inst(
                 x64_store_if_spilled_v256(dst_loc, xd, frame, buf);
                 return;
             }
+            let xd = x64_dst_fp(dst_loc, XFS0);
+            if func.val_ty(a) == IrType::V128(V128Lane::I64x2) && is_unsigned_ord {
+                let (a_loc, b_loc) = (locs[a.0 as usize], locs[b.0 as usize]);
+                let (lhs_loc, rhs_loc, invert) = match cc {
+                    ICmpCond::Ugt => (a_loc, b_loc, false),
+                    ICmpCond::Ule => (a_loc, b_loc, true),
+                    ICmpCond::Ult => (b_loc, a_loc, false),
+                    ICmpCond::Uge => (b_loc, a_loc, true),
+                    _ => unreachable!(),
+                };
+                let xlhs = x64_load_v128(lhs_loc, XFS0, frame, buf);
+                let mut e = X64Enc::new(buf);
+                if xlhs != XFS0 {
+                    e.movaps(XFS0, xlhs);
+                }
+                e.pcmpeqd(XFS1, XFS1);
+                e.sse_shift_imm(0x73, 6, XFS1, 63, "psllq");
+                e.sse_rr(Some(0x66), &[0x0F, 0xEF], XFS0, XFS1, None, "pxor");
+                match rhs_loc {
+                    Loc::Reg(r) => e.sse_rr(Some(0x66), &[0x0F, 0xEF], XFS1, Xmm(r.0), None, "pxor"),
+                    Loc::Remat(_) | Loc::None => {}
+                    Loc::Spill(slot) => {
+                        let off = x64_spill_off(frame, slot);
+                        e.mov_imm64(XS1, 0x8000_0000_0000_0000u64);
+                        e.load(true, XS0, Mem::base_disp(Gpr::RSP, off));
+                        e.xor(true, XS0, XS1);
+                        e.movq_gx(XFS1, XS0);
+                        e.load(true, XS0, Mem::base_disp(Gpr::RSP, off + 8));
+                        e.xor(true, XS0, XS1);
+                        e.pinsrq(XFS1, XS0, 1);
+                    }
+                }
+                e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x37], XFS0, XFS1, None, "pcmpgtq");
+                if invert {
+                    e.pcmpeqd(XFS1, XFS1);
+                    e.xorps(XFS0, XFS1);
+                }
+                if xd != XFS0 {
+                    e.movaps(xd, XFS0);
+                }
+                x64_store_if_spilled_v128(dst_loc, xd, frame, buf);
+                return;
+            }
             let xa = x64_load_v128(locs[a.0 as usize], XFS0, frame, buf);
             let xb = x64_load_v128(locs[b.0 as usize], XFS1, frame, buf);
-            let xd = x64_dst_fp(dst_loc, XFS0);
             let mut e = X64Enc::new(buf);
             match func.val_ty(a) {
                 IrType::V128(V128Lane::F32x4) | IrType::V128(V128Lane::F64x2) => {
                     let is_f64 = matches!(func.val_ty(a), IrType::V128(V128Lane::F64x2));
-                    let imm = match cc {
-                        ICmpCond::Eq => 0,
-                        ICmpCond::Slt | ICmpCond::Ult => 1,
-                        ICmpCond::Sle | ICmpCond::Ule => 2,
-                        ICmpCond::Ne => 4,
-                        ICmpCond::Sge | ICmpCond::Uge => 5,
-                        ICmpCond::Sgt | ICmpCond::Ugt => 6,
+                    let (lhs, rhs, imm) = match cc {
+                        ICmpCond::Eq => (xa, xb, 0u8),
+                        ICmpCond::Slt | ICmpCond::Ult => (xa, xb, 1),
+                        ICmpCond::Sle | ICmpCond::Ule => (xa, xb, 2),
+                        ICmpCond::Ne => (xa, xb, 4),
+                        ICmpCond::Sge | ICmpCond::Uge => (xb, xa, 2),
+                        ICmpCond::Sgt | ICmpCond::Ugt => (xb, xa, 1),
                     };
-                    let work = if xd == xb && xd != xa { XFS0 } else { xd };
-                    if work != xa {
-                        e.movaps(work, xa);
+                    let work = if xd == rhs && xd != lhs {
+                        if rhs != XFS0 { XFS0 } else { XFS1 }
+                    } else {
+                        xd
+                    };
+                    if work != lhs {
+                        e.movaps(work, lhs);
                     }
-                    if is_f64 {
-                        e.buf.emit_u8(0x66);
-                    }
-                    e.cmpps(work, xb, imm);
+                    e.sse_rr(
+                        if is_f64 { Some(0x66) } else { None },
+                        &[0x0F, 0xC2],
+                        work,
+                        rhs,
+                        Some(imm),
+                        if is_f64 { "cmppd" } else { "cmpps" },
+                    );
                     if work != xd {
                         e.movaps(xd, work);
+                    }
+                }
+                IrType::V128(lane @ (V128Lane::I8x16 | V128Lane::I16x8 | V128Lane::I32x4))
+                    if is_unsigned_ord =>
+                {
+                    let use_max = matches!(cc, ICmpCond::Ult | ICmpCond::Uge);
+                    let invert = matches!(cc, ICmpCond::Ult | ICmpCond::Ugt);
+                    let (mm_op, mm_mn, eq_op, eq_mn): (&[u8], &str, &[u8], &str) =
+                        match (lane, use_max) {
+                            (V128Lane::I8x16, false) => (&[0x0F, 0xDA], "pminub", &[0x0F, 0x74], "pcmpeqb"),
+                            (V128Lane::I8x16, true) => (&[0x0F, 0xDE], "pmaxub", &[0x0F, 0x74], "pcmpeqb"),
+                            (V128Lane::I16x8, false) => (&[0x0F, 0x38, 0x3A], "pminuw", &[0x0F, 0x75], "pcmpeqw"),
+                            (V128Lane::I16x8, true) => (&[0x0F, 0x38, 0x3E], "pmaxuw", &[0x0F, 0x75], "pcmpeqw"),
+                            (_, false) => (&[0x0F, 0x38, 0x3B], "pminud", &[0x0F, 0x76], "pcmpeqd"),
+                            (_, true) => (&[0x0F, 0x38, 0x3F], "pmaxud", &[0x0F, 0x76], "pcmpeqd"),
+                        };
+                    let tmp = if xd != xa { xd } else { XFS1 };
+                    if tmp != xb {
+                        e.movaps(tmp, xb);
+                    }
+                    e.sse_rr(Some(0x66), mm_op, tmp, xa, None, mm_mn);
+                    e.sse_rr(Some(0x66), eq_op, tmp, xa, None, eq_mn);
+                    if invert {
+                        let inv = if tmp != XFS1 { XFS1 } else { XFS0 };
+                        e.pcmpeqd(inv, inv);
+                        e.xorps(tmp, inv);
+                    }
+                    if tmp != xd {
+                        e.movaps(xd, tmp);
                     }
                 }
                 ty => {
@@ -5538,6 +6611,79 @@ fn emit_x64_inst(
                     e.movd_xg(true, rd, XFS0);
                     x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
                 }
+                IrType::V128(V128Lane::I16x8) => {
+                    for shift in [8u8, 4, 2] {
+                        e.movaps(XFS1, XFS0);
+                        e.sse_shift_imm(0x73, 3, XFS1, shift, "psrldq");
+                        match op {
+                            VReduceOp::Sum => e.sse_rr(Some(0x66), &[0x0F, 0xFD], XFS0, XFS1, None, "paddw"),
+                            VReduceOp::Prod => e.sse_rr(Some(0x66), &[0x0F, 0xD5], XFS0, XFS1, None, "pmullw"),
+                            VReduceOp::Min => {
+                                if unsigned {
+                                    e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x3A], XFS0, XFS1, None, "pminuw");
+                                } else {
+                                    e.sse_rr(Some(0x66), &[0x0F, 0xEA], XFS0, XFS1, None, "pminsw");
+                                }
+                            }
+                            VReduceOp::Max => {
+                                if unsigned {
+                                    e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x3E], XFS0, XFS1, None, "pmaxuw");
+                                } else {
+                                    e.sse_rr(Some(0x66), &[0x0F, 0xEE], XFS0, XFS1, None, "pmaxsw");
+                                }
+                            }
+                            VReduceOp::BitOr => e.orps(XFS0, XFS1),
+                            VReduceOp::BitAnd => e.andps(XFS0, XFS1),
+                        }
+                    }
+                    let rd = x64_dst_gp(dst_loc, XS0);
+                    e.movd_xg(false, rd, XFS0);
+                    e.movzx_r16(rd, rd);
+                    x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+                }
+                IrType::V128(V128Lane::I8x16) => {
+                    if matches!(op, VReduceOp::Prod) {
+                        e.movaps(XFS1, XFS0);
+                        e.sse_shift_imm(0x73, 3, XFS1, 8, "psrldq");
+                        e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x30], XFS0, XFS0, None, "pmovzxbw");
+                        e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x30], XFS1, XFS1, None, "pmovzxbw");
+                        e.sse_rr(Some(0x66), &[0x0F, 0xD5], XFS0, XFS1, None, "pmullw");
+                        for shift in [8u8, 4, 2] {
+                            e.movaps(XFS1, XFS0);
+                            e.sse_shift_imm(0x73, 3, XFS1, shift, "psrldq");
+                            e.sse_rr(Some(0x66), &[0x0F, 0xD5], XFS0, XFS1, None, "pmullw");
+                        }
+                    } else {
+                        for shift in [8u8, 4, 2, 1] {
+                            e.movaps(XFS1, XFS0);
+                            e.sse_shift_imm(0x73, 3, XFS1, shift, "psrldq");
+                            match op {
+                                VReduceOp::Sum => e.sse_rr(Some(0x66), &[0x0F, 0xFC], XFS0, XFS1, None, "paddb"),
+                                VReduceOp::Min => {
+                                    if unsigned {
+                                        e.sse_rr(Some(0x66), &[0x0F, 0xDA], XFS0, XFS1, None, "pminub");
+                                    } else {
+                                        e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x38], XFS0, XFS1, None, "pminsb");
+                                    }
+                                }
+                                VReduceOp::Max => {
+                                    if unsigned {
+                                        e.sse_rr(Some(0x66), &[0x0F, 0xDE], XFS0, XFS1, None, "pmaxub");
+                                    } else {
+                                        e.sse_rr(Some(0x66), &[0x0F, 0x38, 0x3C], XFS0, XFS1, None, "pmaxsb");
+                                    }
+                                }
+                                VReduceOp::BitOr => e.orps(XFS0, XFS1),
+                                VReduceOp::BitAnd => e.andps(XFS0, XFS1),
+                                VReduceOp::Prod => unreachable!(),
+                            }
+                        }
+                    }
+                    let rd = x64_dst_gp(dst_loc, XS0);
+                    e.movd_xg(false, rd, XFS0);
+                    e.movzx_r8(rd, rd);
+                    x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
+                }
                 _ => {
                     for step in 0..2 {
                         if step == 0 {
@@ -5741,7 +6887,15 @@ fn emit_x64_inst(
                     X64Enc::new(buf).movd_xg(is_64, rd, xa);
                     x64_store_if_spilled_gp(dst_loc, rd, frame, buf);
                 }
-                _ => emit_x64_move(dst_loc, locs[a.0 as usize], inst.ty, target, frame, cfg, buf),
+                _ => emit_x64_move(
+                    dst_loc,
+                    locs[a.0 as usize],
+                    inst.ty,
+                    Xmm(target.fp_scratch1),
+                    frame,
+                    cfg,
+                    buf,
+                ),
             }
         }
         Op::TrapBounds { .. } | Op::Assume { .. } => {}
@@ -7184,9 +8338,14 @@ fn emit_x64_call_args(
     if let Some((cloc, cgpr)) = extra_callee {
         tmp_copies.push((Loc::Reg(PReg(cgpr.0)), cloc, IrType::Ptr));
     }
-    resolve_parallel_copies(tmp_copies, PReg(XS0.0), PReg(XFS0.0), resolved);
+    let (scratch_fp0, scratch_fp1) = if !is_win64 && target.abi_is_win64 {
+        (PReg(14), Xmm(15))
+    } else {
+        (PReg(XFS0.0), Xmm(target.fp_scratch1))
+    };
+    resolve_parallel_copies(tmp_copies, PReg(XS0.0), scratch_fp0, resolved);
     for &mv in resolved.iter() {
-        emit_x64_move(mv.dst, mv.src, mv.ty, target, frame, cfg, buf);
+        emit_x64_move(mv.dst, mv.src, mv.ty, scratch_fp1, frame, cfg, buf);
     }
 }
 
@@ -7215,7 +8374,7 @@ fn emit_x64_edge_copies(
     }
     resolve_parallel_copies(tmp_copies, PReg(XS0.0), PReg(target.fp_scratch0), resolved);
     for &mv in resolved.iter() {
-        emit_x64_move(mv.dst, mv.src, mv.ty, target, frame, cfg, buf);
+        emit_x64_move(mv.dst, mv.src, mv.ty, Xmm(target.fp_scratch1), frame, cfg, buf);
     }
 }
 
@@ -7228,13 +8387,13 @@ fn emit_x64_move(
     dst: Loc,
     src: Loc,
     ty: IrType,
-    target: &TargetDesc,
+    fp_scratch1: Xmm,
     frame: &FramePlan,
     cfg: &OptConfig,
     buf: &mut CodeBuf,
 ) {
     #[allow(non_snake_case)]
-    let XFS1 = Xmm(target.fp_scratch1);
+    let XFS1 = fp_scratch1;
     if dst == Loc::None || src == Loc::None || (cfg.peephole && dst == src) {
         return;
     }

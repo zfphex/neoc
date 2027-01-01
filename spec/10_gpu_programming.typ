@@ -65,9 +65,10 @@ GpuAttr :
 ]
 
 #rule("gpu.restrictions")[
-  Inside any `@gpu` function:
+  Inside any `@gpu` function or dual-compiled helper reachable from `@gpu`:
   - CPU heap containers (`String`, `Vec[T]`, `Map[K, V]`, `str`), dynamic allocation,
-    `extern:`, `unsafe:`, `defer`, `@drop`, and recursion are compile-time errors.
+    `extern:`, `unsafe:`, `defer`, `@drop`, `f64`, misaligned `@repr(packed)` structs,
+    and direct or mutual recursion are compile-time errors.
   - Only POD structs, scalars, GPU vector/matrix types, device pointers/slices, and
     bindless handles are permitted.
 ]
@@ -214,8 +215,12 @@ fn tri_frag(v_in: VertexOut) -> f32x4:
   Neolang's two compilation profiles extend cleanly to GPU execution:
   - *`native` profile:* Permits raw zero-overhead `Gpu[T]` and `GpuRw[T]` BDA pointers
     alongside `GpuSlice[T]`, delivering full native Metal 4 / Vulkan 1.4 performance.
-  - *`sandbox` profile (future browser):* Forbids unbounded `Gpu[T]` / `GpuRw[T]` pointer
-    indexing and requires `GpuSlice[T]` / `GpuSliceRw[T]`. The compiler automatically emits
-    bounds checks into the generated SPIR-V and MSL shaders, delivering 100% memory-safe
-    modern GPU programming in the browser without WebGPU's legacy binding API.
+  - *`sandbox` profile (future browser):* Allows read-only field loads on the entry
+    `root: Gpu[Root]` parameter, but forbids unbounded `Gpu[T]` / `GpuRw[T]` pointer
+    indexing, `GpuSlice.ptr()`, `Gpu.add()`, `Gpu.as_rw()`, `GpuRw.atomic_*`, and writes
+    through `Gpu[T]`, requiring `GpuSlice[T]` / `GpuSliceRw[T]` for buffer access. The
+    compiler automatically emits bounds checks for `GpuSlice` and fixed `[T, N]` arrays
+    and clamps static sampler indices (`< 12`) in the generated SPIR-V and MSL shaders,
+    delivering 100% memory-safe modern GPU programming in the browser without WebGPU's
+    legacy binding API.
 ]

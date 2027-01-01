@@ -119,18 +119,36 @@ pub extern "C" fn rt_vec_reserve(v: *mut NeoVec, elem_size: u64, new_cap: u64) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_push(v: *mut NeoVec, elem_size: u64, elem_ptr: *const u8) {
     unsafe {
-        let (len, cap) = {
+        let (esz, _) = vec_elem_layout(elem_size);
+        let (len, cap, old_ptr) = {
             let rv = &*v;
-            (rv.len, rv.cap)
+            (rv.len, rv.cap, rv.ptr as usize)
+        };
+        let src_addr = elem_ptr as usize;
+        let alias_off = if cap > 0
+            && src_addr >= old_ptr
+            && src_addr < old_ptr.saturating_add((cap as usize).saturating_mul(esz))
+        {
+            Some(src_addr - old_ptr)
+        } else {
+            None
         };
         if len == cap {
-            let next = if cap == 0 { 8 } else { cap * 2 };
+            let Some(next) = (if cap == 0 { Some(8) } else { cap.checked_mul(2) }) else {
+                eprintln!("neoc runtime abort: Vec capacity overflow");
+                std::process::abort();
+            };
             rt_vec_reserve(v, elem_size, next);
         }
         let rv = &mut *v;
-        let (esz, _) = vec_elem_layout(elem_size);
-        let dst = rv.ptr.add(rv.len as usize * esz);
-        std::ptr::copy_nonoverlapping(elem_ptr, dst, esz);
+        if esz > 0 {
+            let dst = rv.ptr.add(rv.len as usize * esz);
+            if let Some(off) = alias_off {
+                std::ptr::copy(rv.ptr.add(off), dst, esz);
+            } else {
+                std::ptr::copy_nonoverlapping(elem_ptr, dst, esz);
+            }
+        }
         rv.len += 1;
     }
 }
@@ -153,26 +171,49 @@ pub extern "C" fn rt_vec_pop(v: *mut NeoVec, elem_size: u64, out_ptr: *mut u8) -
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_insert(v: *mut NeoVec, elem_size: u64, idx: u64, elem_ptr: *const u8) {
     unsafe {
-        let (len, cap) = {
+        let (esz, _) = vec_elem_layout(elem_size);
+        let (len, cap, old_ptr) = {
             let rv = &*v;
-            (rv.len, rv.cap)
+            (rv.len, rv.cap, rv.ptr as usize)
         };
         if idx > len {
             rt_trap_bounds();
         }
+        let src_addr = elem_ptr as usize;
+        let alias_off = if cap > 0
+            && src_addr >= old_ptr
+            && src_addr < old_ptr.saturating_add((cap as usize).saturating_mul(esz))
+        {
+            Some(src_addr - old_ptr)
+        } else {
+            None
+        };
         if len == cap {
-            let next = if cap == 0 { 8 } else { cap * 2 };
+            let Some(next) = (if cap == 0 { Some(8) } else { cap.checked_mul(2) }) else {
+                eprintln!("neoc runtime abort: Vec capacity overflow");
+                std::process::abort();
+            };
             rt_vec_reserve(v, elem_size, next);
         }
         let rv = &mut *v;
-        let (esz, _) = vec_elem_layout(elem_size);
-        let pos = idx as usize;
-        let cur_len = rv.len as usize;
-        let dst = rv.ptr.add(pos * esz);
-        if pos < cur_len {
-            std::ptr::copy(dst, dst.add(esz), (cur_len - pos) * esz);
+        if esz > 0 {
+            let pos = idx as usize;
+            let cur_len = rv.len as usize;
+            let dst = rv.ptr.add(pos * esz);
+            if pos < cur_len {
+                std::ptr::copy(dst, dst.add(esz), (cur_len - pos) * esz);
+            }
+            if let Some(off) = alias_off {
+                let src_off = if pos < cur_len && off >= pos * esz && off < cur_len * esz {
+                    off + esz
+                } else {
+                    off
+                };
+                std::ptr::copy(rv.ptr.add(src_off), dst, esz);
+            } else {
+                std::ptr::copy_nonoverlapping(elem_ptr, dst, esz);
+            }
         }
-        std::ptr::copy_nonoverlapping(elem_ptr, dst, esz);
         rv.len += 1;
     }
 }
@@ -208,18 +249,42 @@ pub extern "C" fn rt_vec_clear(v: *mut NeoVec) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_resize(v: *mut NeoVec, elem_size: u64, new_len: u64, val_ptr: *const u8) {
     unsafe {
-        let old_len = (*v).len;
+        let (esz, _) = vec_elem_layout(elem_size);
+        let (old_len, old_cap, old_ptr) = {
+            let rv = &*v;
+            (rv.len, rv.cap, rv.ptr as usize)
+        };
         if new_len > old_len {
+            let src_addr = val_ptr as usize;
+            let alias_off = if old_cap > 0
+                && src_addr >= old_ptr
+                && src_addr < old_ptr.saturating_add((old_cap as usize).saturating_mul(esz))
+            {
+                Some(src_addr - old_ptr)
+            } else {
+                None
+            };
             rt_vec_reserve(v, elem_size, new_len);
             let rv = &mut *v;
-            let (esz, _) = vec_elem_layout(elem_size);
             let add = (new_len - old_len) as usize;
             if esz == 1 {
-                std::ptr::write_bytes(rv.ptr.add(old_len as usize), *val_ptr, add);
+                let b = match alias_off {
+                    Some(off) => *rv.ptr.add(off),
+                    None => *val_ptr,
+                };
+                std::ptr::write_bytes(rv.ptr.add(old_len as usize), b, add);
             } else if esz > 0 {
+                let src = match alias_off {
+                    Some(off) => rv.ptr.add(off) as *const u8,
+                    None => val_ptr,
+                };
                 for i in 0..add {
                     let dst = rv.ptr.add((old_len as usize + i) * esz);
-                    std::ptr::copy_nonoverlapping(val_ptr, dst, esz);
+                    if alias_off.is_some() {
+                        std::ptr::copy(src, dst, esz);
+                    } else {
+                        std::ptr::copy_nonoverlapping(src, dst, esz);
+                    }
                 }
             }
         }
@@ -297,20 +362,41 @@ pub extern "C" fn rt_vec_clone_copy(dst: *mut NeoVec, src: *const NeoVec, elem_s
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_vec_append(dst: *mut NeoVec, src: *const NeoVec, elem_size: u64) {
     unsafe {
-        let s = &*src;
-        if s.len == 0 {
+        let s_len = (*src).len;
+        if s_len == 0 {
             return;
         }
         let d_len = (*dst).len;
-        rt_vec_reserve(dst, elem_size, d_len + s.len);
-        let d = &mut *dst;
+        let Some(new_len) = d_len.checked_add(s_len) else {
+            eprintln!("neoc runtime abort: Vec length overflow");
+            std::process::abort();
+        };
         let (esz, _) = vec_elem_layout(elem_size);
-        std::ptr::copy_nonoverlapping(
-            s.ptr,
-            d.ptr.add(d.len as usize * esz),
-            s.len as usize * esz,
-        );
-        d.len += s.len;
+        let same = dst as *const NeoVec == src;
+        let (s_ptr_before, d_ptr_before, d_cap_before) = ((*src).ptr as usize, (*dst).ptr as usize, (*dst).cap);
+        let alias_off = if !same
+            && d_cap_before > 0
+            && s_ptr_before >= d_ptr_before
+            && s_ptr_before < d_ptr_before.saturating_add((d_cap_before as usize).saturating_mul(esz))
+        {
+            Some(s_ptr_before - d_ptr_before)
+        } else {
+            None
+        };
+        rt_vec_reserve(dst, elem_size, new_len);
+        let d_ptr = (*dst).ptr;
+        if esz > 0 {
+            let bytes = s_len as usize * esz;
+            let dst_write = d_ptr.add(d_len as usize * esz);
+            if same {
+                std::ptr::copy(d_ptr, dst_write, bytes);
+            } else if let Some(off) = alias_off {
+                std::ptr::copy(d_ptr.add(off), dst_write, bytes);
+            } else {
+                std::ptr::copy_nonoverlapping((*src).ptr, dst_write, bytes);
+            }
+        }
+        (*dst).len = new_len;
     }
 }
 
@@ -648,8 +734,8 @@ unsafe fn map_key_slice<'a>(key_ptr: *const u8, key_size: usize, key_is_string: 
     unsafe {
         if key_is_string {
             // Both `str` ({ ptr, len }) and `String`/`NeoVec` ({ ptr, len, cap }) have ptr@0, len@8.
-            let p = *(key_ptr as *const *const u8);
-            let len = *(key_ptr.add(8) as *const u64) as usize;
+            let p = std::ptr::read_unaligned(key_ptr as *const *const u8);
+            let len = std::ptr::read_unaligned(key_ptr.add(8) as *const u64) as usize;
             if len == 0 || p.is_null() {
                 &[]
             } else {
@@ -745,7 +831,10 @@ impl NeoMapImpl {
         let mut new_arena = Vec::with_capacity(live_bytes);
         for span in &mut self.str_spans {
             let (off, len) = *span;
-            let new_off = new_arena.len() as u32;
+            let Ok(new_off) = u32::try_from(new_arena.len()) else {
+                eprintln!("neoc runtime abort: Map string arena overflow");
+                std::process::abort();
+            };
             new_arena.extend_from_slice(&self.str_arena[off as usize..off as usize + len as usize]);
             *span = (new_off, len);
         }
@@ -759,8 +848,11 @@ impl Drop for NeoMapImpl {
         if self.val_is_string {
             for dense in 0..self.len {
                 let off = dense * self.val_size;
-                let ptr = unsafe { self.vals.as_mut_ptr().add(off) as *mut NeoVec };
-                rt_vec_drop(ptr, 1);
+                unsafe {
+                    let mut nv =
+                        std::ptr::read_unaligned(self.vals.as_ptr().add(off) as *const NeoVec);
+                    rt_vec_drop(&mut nv, 1);
+                }
             }
         }
     }
@@ -818,7 +910,9 @@ pub extern "C" fn rt_map_insert(map: *mut u8, key_ptr: *const u8, val_ptr: *cons
                 if m.dense_key_bytes(dense) == key {
                     let voff = dense * m.val_size;
                     if m.val_is_string {
-                        rt_vec_drop(m.vals.as_mut_ptr().add(voff) as *mut NeoVec, 1);
+                        let mut nv =
+                            std::ptr::read_unaligned(m.vals.as_ptr().add(voff) as *const NeoVec);
+                        rt_vec_drop(&mut nv, 1);
                     }
                     std::ptr::copy_nonoverlapping(val_ptr, m.vals.as_mut_ptr().add(voff), m.val_size);
                     return;
@@ -843,18 +937,32 @@ pub extern "C" fn rt_map_insert(map: *mut u8, key_ptr: *const u8, val_ptr: *cons
             m.tombstones -= 1;
         }
 
-        let dense = m.len;
+        let Ok(dense_u32) = u32::try_from(m.len) else {
+            eprintln!("neoc runtime abort: Map entry count overflow");
+            std::process::abort();
+        };
         if m.key_is_string {
-            let off = m.str_arena.len() as u32;
+            let Ok(off) = u32::try_from(m.str_arena.len()) else {
+                eprintln!("neoc runtime abort: Map string arena overflow");
+                std::process::abort();
+            };
+            let Ok(klen) = u32::try_from(key.len()) else {
+                eprintln!("neoc runtime abort: Map string key length overflow");
+                std::process::abort();
+            };
+            if off.checked_add(klen).is_none() {
+                eprintln!("neoc runtime abort: Map string arena overflow");
+                std::process::abort();
+            }
             m.str_arena.extend_from_slice(key);
-            m.str_spans.push((off, key.len() as u32));
+            m.str_spans.push((off, klen));
         } else {
             m.keys.extend_from_slice(key);
         }
         let vbytes = std::slice::from_raw_parts(val_ptr, m.val_size);
         m.vals.extend_from_slice(vbytes);
         m.ctrl[insert_idx] = tag;
-        m.slots[insert_idx] = dense as u32;
+        m.slots[insert_idx] = dense_u32;
         m.len += 1;
     }
 }
@@ -870,9 +978,9 @@ pub extern "C" fn rt_map_get(map: *mut u8, key_ptr: *const u8, out_val: *mut u8)
             let voff = dense * m.val_size;
             if m.val_is_string {
                 // Return borrowed `str` ({ ptr, len }, 16 bytes) pointing into the owned NeoVec.
-                let nv = &*(m.vals.as_ptr().add(voff) as *const NeoVec);
-                *(out_val as *mut *const u8) = nv.ptr as *const u8;
-                *(out_val.add(8) as *mut u64) = nv.len;
+                let nv = std::ptr::read_unaligned(m.vals.as_ptr().add(voff) as *const NeoVec);
+                std::ptr::write_unaligned(out_val as *mut *const u8, nv.ptr as *const u8);
+                std::ptr::write_unaligned(out_val.add(8) as *mut u64, nv.len);
             } else {
                 std::ptr::copy_nonoverlapping(m.vals.as_ptr().add(voff), out_val, m.val_size);
             }
@@ -913,7 +1021,10 @@ pub extern "C" fn rt_map_remove(map: *mut u8, key_ptr: *const u8) -> u8 {
         m.tombstones += 1;
 
         if m.val_is_string {
-            rt_vec_drop(m.vals.as_mut_ptr().add(dense * m.val_size) as *mut NeoVec, 1);
+            let mut nv = std::ptr::read_unaligned(
+                m.vals.as_ptr().add(dense * m.val_size) as *const NeoVec,
+            );
+            rt_vec_drop(&mut nv, 1);
         }
 
         if dense != last {
@@ -978,13 +1089,17 @@ pub extern "C" fn rt_map_clone(map: *const u8) -> *mut u8 {
     unsafe {
         let src = &*(map as *const NeoMapImpl);
         let vals = if src.val_is_string {
-            let mut v: Vec<u8> = Vec::with_capacity(src.vals.len());
-            v.set_len(src.vals.len());
+            let mut v: Vec<u8> = vec![0u8; src.vals.len()];
             for dense in 0..src.len {
                 let off = dense * src.val_size;
-                let s_ptr = src.vals.as_ptr().add(off) as *const NeoVec;
-                let d_ptr = v.as_mut_ptr().add(off) as *mut NeoVec;
-                rt_vec_clone_copy(d_ptr, s_ptr, 1);
+                let s_nv = std::ptr::read_unaligned(src.vals.as_ptr().add(off) as *const NeoVec);
+                let mut d_nv = NeoVec {
+                    ptr: DANGLING_VEC_PTR,
+                    len: 0,
+                    cap: 0,
+                };
+                rt_vec_clone_copy(&mut d_nv, &s_nv, 1);
+                std::ptr::write_unaligned(v.as_mut_ptr().add(off) as *mut NeoVec, d_nv);
             }
             v
         } else {
@@ -1030,8 +1145,11 @@ struct NeoRegion {
     spill: *mut NeoRegion,
     current: *mut NeoRegion,
     chunk_idx: u32,
+    next_chunk_idx: u32,
     is_stack: bool,
 }
+
+const _: () = assert!(std::mem::size_of::<NeoRegion>() <= 64);
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_region_new(cap_bytes: u64) -> *mut u8 {
@@ -1044,6 +1162,7 @@ pub extern "C" fn rt_region_new(cap_bytes: u64) -> *mut u8 {
         spill: std::ptr::null_mut(),
         current: std::ptr::null_mut(),
         chunk_idx: 0,
+        next_chunk_idx: 1,
         is_stack: false,
     }));
     unsafe { (*raw).current = raw };
@@ -1063,6 +1182,7 @@ pub extern "C" fn rt_region_stack_init(slot_ptr: *mut u8, cap_bytes: u64) -> *mu
             spill: std::ptr::null_mut(),
             current: r,
             chunk_idx: 0,
+            next_chunk_idx: 1,
             is_stack: true,
         });
         slot_ptr
@@ -1074,45 +1194,51 @@ unsafe fn region_alloc_raw(reg: *mut u8, size: u64, align: u64) -> *mut u8 {
         rt_trap_bounds();
     }
     unsafe {
-        let root = &mut *(reg as *mut NeoRegion);
+        let root = reg as *mut NeoRegion;
         let a = (align as usize).max(1);
         let sz = size as usize;
-        let mut cur = &mut *root.current;
+        let mut cur = (*root).current;
         loop {
             // Align the actual pointer address `(cur.buf + cur.offset)`, not just `cur.offset`,
             // so `Region.stack` satisfies arbitrary alignment > stack-slot alignment.
-            let base_addr = cur.buf as usize;
-            let cur_addr = base_addr.saturating_add(cur.offset);
+            let base_addr = (*cur).buf as usize;
+            let cur_addr = base_addr.saturating_add((*cur).offset);
             let aligned_addr = cur_addr
                 .checked_add(a - 1)
                 .map(|v| v & !(a - 1))
                 .unwrap_or(usize::MAX);
             let aligned_off = aligned_addr.saturating_sub(base_addr);
             if let Some(end) = aligned_off.checked_add(sz)
-                && end <= cur.cap
+                && end <= (*cur).cap
             {
-                cur.offset = end;
-                return cur.buf.add(aligned_off);
+                (*cur).offset = end;
+                return (*cur).buf.add(aligned_off);
             }
-            if !cur.spill.is_null() {
-                let next = &mut *cur.spill;
-                if next.offset == 0 && sz <= next.cap {
-                    root.current = cur.spill;
+            if !(*cur).spill.is_null() {
+                let next = (*cur).spill;
+                if (*next).offset == 0 && sz <= (*next).cap {
+                    (*root).current = next;
                     cur = next;
                     continue;
                 }
             }
-            let spill_cap = cur
+            let spill_cap = (*cur)
                 .cap
                 .saturating_mul(2)
                 .max(sz.saturating_add(a))
                 .max(4096);
+            let next_idx = (*root).next_chunk_idx;
+            if next_idx >= (1u32 << 24) {
+                eprintln!("neoc runtime abort: Region spill chunk index overflow");
+                std::process::abort();
+            }
+            (*root).next_chunk_idx = next_idx + 1;
             let next = rt_region_new(spill_cap as u64) as *mut NeoRegion;
-            (*next).chunk_idx = cur.chunk_idx.saturating_add(1);
-            (*next).spill = cur.spill;
-            cur.spill = next;
-            root.current = next;
-            cur = &mut *next;
+            (*next).chunk_idx = next_idx;
+            (*next).spill = (*cur).spill;
+            (*cur).spill = next;
+            (*root).current = next;
+            cur = next;
         }
     }
 }
@@ -1177,25 +1303,29 @@ pub extern "C" fn rt_region_checkpoint(reg: *mut u8) -> u64 {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_region_restore(reg: *mut u8, checkpoint: u64) {
     unsafe {
-        let root = &mut *(reg as *mut NeoRegion);
+        let root = reg as *mut NeoRegion;
         let target_idx = (checkpoint >> 40) as u32;
         let target_off = (checkpoint & ((1u64 << 40) - 1)) as usize;
-        let mut p = root as *mut NeoRegion;
+        let mut p = root;
         let mut found = false;
         while !p.is_null() {
-            let idx = (*p).chunk_idx;
-            if idx == target_idx {
-                (*p).offset = target_off.min((*p).cap);
-                root.current = p;
-                found = true;
-            } else if idx > target_idx {
+            if found {
                 (*p).offset = 0;
+            } else if (*p).chunk_idx == target_idx {
+                (*p).offset = target_off.min((*p).cap);
+                (*root).current = p;
+                found = true;
             }
             p = (*p).spill;
         }
         if !found {
-            root.offset = target_off.min(root.cap);
-            root.current = root as *mut NeoRegion;
+            (*root).offset = target_off.min((*root).cap);
+            (*root).current = root;
+            let mut sp = (*root).spill;
+            while !sp.is_null() {
+                (*sp).offset = 0;
+                sp = (*sp).spill;
+            }
         }
     }
 }
@@ -1329,27 +1459,46 @@ fn find_or_init_trampoline_pool(pool_key: u64, cap: usize) -> Option<&'static [T
     let start = trampoline_pool_start(pool_key);
     for probe in 0..MAX_TRAMPOLINE_POOLS {
         let hdr = &TRAMPOLINE_POOLS[(start + probe) & (MAX_TRAMPOLINE_POOLS - 1)];
-        let k = load_settled_pool_key(hdr);
-        if k == tagged {
-            let base = hdr.base.load(Ordering::Acquire);
-            let c = hdr.cap.load(Ordering::Acquire);
-            return TRAMPOLINE_SLOTS.get(base..base + c);
-        }
-        if k == 0
-            && hdr
+        loop {
+            let k = load_settled_pool_key(hdr);
+            if k == tagged {
+                let base = hdr.base.load(Ordering::Acquire);
+                let c = hdr.cap.load(Ordering::Acquire);
+                return TRAMPOLINE_SLOTS.get(base..base.checked_add(c)?);
+            }
+            if k != 0 {
+                break;
+            }
+            if hdr
                 .key
                 .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
                 .is_ok()
-        {
-            let base = TRAMPOLINE_NEXT_SLOT.fetch_add(n, Ordering::AcqRel);
-            if base + n > MAX_TRAMPOLINE_SLOTS {
-                hdr.key.store(0, Ordering::Release);
-                return None;
+            {
+                let mut base = TRAMPOLINE_NEXT_SLOT.load(Ordering::Acquire);
+                let end = loop {
+                    let Some(e) = base.checked_add(n) else {
+                        hdr.key.store(0, Ordering::Release);
+                        return None;
+                    };
+                    if e > MAX_TRAMPOLINE_SLOTS {
+                        hdr.key.store(0, Ordering::Release);
+                        return None;
+                    }
+                    match TRAMPOLINE_NEXT_SLOT.compare_exchange_weak(
+                        base,
+                        e,
+                        Ordering::AcqRel,
+                        Ordering::Acquire,
+                    ) {
+                        Ok(_) => break e,
+                        Err(cur) => base = cur,
+                    }
+                };
+                hdr.base.store(base, Ordering::Release);
+                hdr.cap.store(n, Ordering::Release);
+                hdr.key.store(tagged, Ordering::Release);
+                return TRAMPOLINE_SLOTS.get(base..end);
             }
-            hdr.base.store(base, Ordering::Release);
-            hdr.cap.store(n, Ordering::Release);
-            hdr.key.store(tagged, Ordering::Release);
-            return TRAMPOLINE_SLOTS.get(base..base + n);
         }
     }
     None
@@ -1511,7 +1660,10 @@ pub extern "C" fn rt_com_query_interface(
                 *out = base_obj.add(e.target_offset as usize);
                 if desc.refs_offset >= 0 {
                     let rptr = base_obj.add(desc.refs_offset as usize) as *const AtomicU32;
-                    (*rptr).fetch_add(1, Ordering::Relaxed);
+                    if (*rptr).fetch_add(1, Ordering::Relaxed) >= i32::MAX as u32 {
+                        eprintln!("neoc runtime abort: COM refcount overflow");
+                        std::process::abort();
+                    }
                 }
                 return 0;
             }
@@ -1533,7 +1685,12 @@ pub extern "C" fn rt_com_add_ref(this: *mut u8, field_off: u64, desc_ptr: *const
         }
         let base_obj = this.sub(field_off as usize);
         let rptr = base_obj.add(desc.refs_offset as usize) as *const AtomicU32;
-        (*rptr).fetch_add(1, Ordering::Relaxed).wrapping_add(1)
+        let prev = (*rptr).fetch_add(1, Ordering::Relaxed);
+        if prev >= i32::MAX as u32 {
+            eprintln!("neoc runtime abort: COM refcount overflow");
+            std::process::abort();
+        }
+        prev + 1
     }
 }
 
@@ -1577,6 +1734,13 @@ mod fault_asm {
     #[repr(C, align(16))]
     pub struct FaultJmpBuf([u64; 32]);
 
+    impl FaultJmpBuf {
+        #[inline]
+        pub const fn zeroed() -> Self {
+            Self([0u64; 32])
+        }
+    }
+
     // --- AArch64 (macOS / Linux / Windows) ---
     #[cfg(target_arch = "aarch64")]
     macro_rules! def_fault_asm_aarch64 {
@@ -1597,6 +1761,9 @@ mod fault_asm {
                 "stp d10, d11, [x2, #120]",
                 "stp d12, d13, [x2, #136]",
                 "stp d14, d15, [x2, #152]",
+                "cbz x3, 1f",
+                "stlr x2, [x3]",
+                "1:",
                 "stp x29, x30, [sp, #-16]!",
                 "mov x29, sp",
                 "mov x9, x0",
@@ -1649,6 +1816,10 @@ mod fault_asm {
                 "mov [rdx + 48], rax",
                 "mov rax, [rsp]",
                 "mov [rdx + 56], rax",
+                "test rcx, rcx",
+                "jz 2f",
+                "mov [rcx], rdx",
+                "2:",
                 "sub rsp, 8",
                 "mov rax, rdi",
                 "mov rdi, rsi",
@@ -1706,6 +1877,10 @@ mod fault_asm {
         "movdqu [r8 + 192], xmm13",
         "movdqu [r8 + 208], xmm14",
         "movdqu [r8 + 224], xmm15",
+        "test r9, r9",
+        "jz 2f",
+        "mov [r9], r8",
+        "2:",
         "sub rsp, 40",
         "mov rax, rcx",
         "mov rcx, rdx",
@@ -1741,12 +1916,13 @@ mod fault_asm {
     );
 
     unsafe extern "C" {
-        fn neort_fault_trampoline(
+        pub(super) fn neort_fault_trampoline(
             f: extern "C" fn(*mut u8),
             ctx: *mut u8,
             jmp_buf: *mut FaultJmpBuf,
+            arm_slot: *mut usize,
         ) -> u8;
-        fn neort_fault_restore();
+        pub(super) fn neort_fault_restore(jmp_buf: *mut FaultJmpBuf) -> !;
     }
 
     // Async-signal-safe per-thread slot table (zero Rust `thread_local!`, zero locks).
@@ -2065,9 +2241,9 @@ mod fault_asm {
             f(ctx);
             return 1;
         };
-        let mut buf = core::mem::MaybeUninit::<FaultJmpBuf>::uninit();
-        let prev = slot.jmp_buf.swap(buf.as_mut_ptr() as usize, Ordering::AcqRel);
-        let ok = unsafe { neort_fault_trampoline(f, ctx, buf.as_mut_ptr()) };
+        let mut buf = FaultJmpBuf::zeroed();
+        let prev = slot.jmp_buf.load(Ordering::Acquire);
+        let ok = unsafe { neort_fault_trampoline(f, ctx, &mut buf, slot.jmp_buf.as_ptr()) };
         slot.jmp_buf.store(prev, Ordering::Release);
         if ok == 0 && !out_fault.is_null() {
             unsafe {
@@ -2075,6 +2251,9 @@ mod fault_asm {
                 (*out_fault)._pad = 0;
                 (*out_fault).addr = slot.fault_addr.load(Ordering::Acquire);
             }
+        }
+        if prev == 0 {
+            slot.tid.store(0, Ordering::Release);
         }
         ok
     }
@@ -2296,9 +2475,17 @@ pub extern "C" fn rt_objc_register_subclass(
                 if !iv.is_null() {
                     let off = objc_ffi::ivar_getOffset(iv);
                     let h = fnv1a_cstr(name);
-                    let slot = &OBJC_IVAR_DIRECT[(h as usize) & 255];
-                    slot.offset.store(off, Ordering::Release);
-                    slot.name_hash.store(h, Ordering::Release);
+                    if h != 0 && h != 1 {
+                        let slot = &OBJC_IVAR_DIRECT[(h as usize) & 255];
+                        if slot
+                            .name_hash
+                            .compare_exchange(0, 1, Ordering::AcqRel, Ordering::Acquire)
+                            .is_ok()
+                        {
+                            slot.offset.store(off, Ordering::Relaxed);
+                            slot.name_hash.store(h, Ordering::Release);
+                        }
+                    }
                 }
             }
             map.insert(cname, cls as usize);
@@ -2356,11 +2543,13 @@ pub extern "C" fn rt_objc_ivar_ptr_fast(obj: *mut u8, name_hash: u64, cls_name: 
         if obj.is_null() {
             return std::ptr::null_mut();
         }
-        let slot = &OBJC_IVAR_DIRECT[(name_hash as usize) & 255];
-        if slot.name_hash.load(Ordering::Acquire) == name_hash {
-            let off = slot.offset.load(Ordering::Relaxed);
-            if off > 0 {
-                return unsafe { obj.offset(off) };
+        if name_hash != 0 && name_hash != 1 {
+            let slot = &OBJC_IVAR_DIRECT[(name_hash as usize) & 255];
+            if slot.name_hash.load(Ordering::Acquire) == name_hash {
+                let off = slot.offset.load(Ordering::Relaxed);
+                if off > 0 {
+                    return unsafe { obj.offset(off) };
+                }
             }
         }
         rt_objc_ivar_ptr(obj, cls_name)
@@ -2529,7 +2718,14 @@ unsafe fn table_alloc_slot_for_dense(cold: &mut NeoTableCold, dense_idx: u32) ->
         cold.slots[s as usize].dense_idx = dense_idx;
         (s, cold.slots[s as usize].generation)
     } else {
-        let s = cold.slots.len() as u32;
+        let Ok(s) = u32::try_from(cold.slots.len()) else {
+            eprintln!("neoc runtime abort: Table handle slot overflow");
+            std::process::abort();
+        };
+        if s == u32::MAX {
+            eprintln!("neoc runtime abort: Table handle slot overflow");
+            std::process::abort();
+        }
         cold.slots.push(TableSlot {
             dense_idx,
             generation: 1,
@@ -2573,7 +2769,11 @@ const SIMD_PAD_ROWS: u32 = 16; // Pads up to 16-row multiples (64 bytes for 32-b
 
 fn pad_capacity(cap: u32) -> u32 {
     let min_cap = cap.max(SIMD_PAD_ROWS);
-    (min_cap + SIMD_PAD_ROWS - 1) & !(SIMD_PAD_ROWS - 1)
+    let Some(sum) = min_cap.checked_add(SIMD_PAD_ROWS - 1) else {
+        eprintln!("neoc runtime abort: Table capacity overflow");
+        std::process::abort();
+    };
+    sum & !(SIMD_PAD_ROWS - 1)
 }
 
 #[unsafe(no_mangle)]
@@ -2661,7 +2861,8 @@ pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
         };
         let cold = &mut *cold_ptr;
         let col_ptrs = table_col_ptrs_mut(tbl, num_cols);
-        let new_cap = pad_capacity(needed.max(capacity.saturating_mul(2)));
+        let grow = capacity.saturating_mul(2).min(u32::MAX & !(SIMD_PAD_ROWS - 1));
+        let new_cap = pad_capacity(needed.max(grow));
         let mask = TABLE_COL_ALIGN - 1;
         let ncols = num_cols as usize;
 
@@ -2679,10 +2880,13 @@ pub extern "C" fn rt_table_reserve(tbl: *mut u8, needed: u32) {
                 };
                 let raw_col = (padded & !mask).max(TABLE_COL_ALIGN);
                 // Add 1 cache line of stagger on 1 KB+ multiples to avoid L1d set & 4 KB aliasing across columns.
-                let col_bytes = if (raw_col & 1023) == 0 {
-                    raw_col + TABLE_COL_ALIGN
+                let Some(col_bytes) = (if (raw_col & 1023) == 0 {
+                    raw_col.checked_add(TABLE_COL_ALIGN)
                 } else {
-                    raw_col
+                    Some(raw_col)
+                }) else {
+                    eprintln!("neoc runtime abort: Table column stagger overflow");
+                    std::process::abort();
                 };
                 let Some(next_total) = total_bytes.checked_add(col_bytes) else {
                     eprintln!("neoc runtime abort: Table slab byte-size overflow");
@@ -2759,8 +2963,12 @@ unsafe fn table_push_row_inner(
             let t = &*(tbl as *const NeoTableHeader);
             (t.count, t.capacity)
         };
+        let Some(next_count) = count.checked_add(1) else {
+            eprintln!("neoc runtime abort: Table row count overflow");
+            std::process::abort();
+        };
         if count == capacity {
-            rt_table_reserve(tbl, count + 1);
+            rt_table_reserve(tbl, next_count);
         }
         let (idx, num_cols, cold_ptr) = {
             let t = &*(tbl as *const NeoTableHeader);
@@ -2790,7 +2998,7 @@ unsafe fn table_push_row_inner(
             std::ptr::copy_nonoverlapping(src, dst, esz);
         }
         let hdr = &mut *(tbl as *mut NeoTableHeader);
-        hdr.count += 1;
+        hdr.count = next_count;
         let (slot_idx, generation) = if force_alloc_slot {
             table_alloc_slot_for_dense(cold, idx as u32)
         } else {
@@ -2830,6 +3038,9 @@ pub extern "C" fn rt_table_resolve_handle(tbl: *mut u8, handle: u64) -> i64 {
         let cold = &*t.cold;
         let slot_idx = (handle & 0xFFFF_FFFF) as u32;
         let generation = (handle >> 32) as u32;
+        if generation == 0 {
+            return -1;
+        }
         if let Some(slot) = cold.slots.get(slot_idx as usize) {
             if slot.generation == generation && slot.dense_idx < t.count {
                 return slot.dense_idx as i64;
@@ -2887,12 +3098,20 @@ pub extern "C" fn rt_table_swap_remove(tbl: *mut u8, dense_idx: u64) -> u8 {
         }
         let hdr = &mut *(tbl as *mut NeoTableHeader);
         hdr.count -= 1;
+        if cold.dense_to_slot.len() > hdr.count as usize {
+            cold.dense_to_slot.truncate(hdr.count as usize);
+        }
         if let Some(slot_idx) = dead_slot {
-            if (slot_idx as usize) < cold.slots.len() {
-                let g = cold.slots[slot_idx as usize].generation;
-                cold.slots[slot_idx as usize].generation = g.wrapping_add(1);
-                cold.slots[slot_idx as usize].dense_idx = cold.free_head;
-                cold.free_head = slot_idx;
+            if slot_idx != u32::MAX && (slot_idx as usize) < cold.slots.len() {
+                let next_g = cold.slots[slot_idx as usize].generation.wrapping_add(1);
+                if next_g == 0 {
+                    cold.slots[slot_idx as usize].generation = 0;
+                    cold.slots[slot_idx as usize].dense_idx = u32::MAX;
+                } else {
+                    cold.slots[slot_idx as usize].generation = next_g;
+                    cold.slots[slot_idx as usize].dense_idx = cold.free_head;
+                    cold.free_head = slot_idx;
+                }
             }
         }
         1
@@ -2910,20 +3129,32 @@ pub extern "C" fn rt_table_append(dst_tbl: *mut u8, src_tbl: *mut u8) {
             return;
         }
         let d_count = (*(dst_tbl as *const NeoTableHeader)).count;
-        rt_table_reserve(dst_tbl, d_count + s_count);
+        let Some(new_count) = d_count.checked_add(s_count) else {
+            eprintln!("neoc runtime abort: Table row count overflow");
+            std::process::abort();
+        };
+        rt_table_reserve(dst_tbl, new_count);
         let (d_num_cols, d_cold_ptr) = {
             let d = &*(dst_tbl as *const NeoTableHeader);
             (d.num_cols, d.cold)
         };
         let d_cold = &mut *d_cold_ptr;
         let d_ptrs = table_col_ptrs(dst_tbl, d_num_cols);
-        let s_ptrs = table_col_ptrs(src_tbl, s_num_cols);
-        for c in 0..d_num_cols as usize {
-            let esz = d_cold.col_elem_sizes[c] as usize;
-            let dst = d_ptrs[c].add(d_count as usize * esz);
-            std::ptr::copy_nonoverlapping(s_ptrs[c], dst, s_count as usize * esz);
+        let same = dst_tbl == src_tbl;
+        if same {
+            for c in 0..d_num_cols as usize {
+                let esz = d_cold.col_elem_sizes[c] as usize;
+                let dst = d_ptrs[c].add(d_count as usize * esz);
+                std::ptr::copy(d_ptrs[c], dst, s_count as usize * esz);
+            }
+        } else {
+            let s_ptrs = table_col_ptrs(src_tbl, s_num_cols);
+            for c in 0..d_num_cols as usize {
+                let esz = d_cold.col_elem_sizes[c] as usize;
+                let dst = d_ptrs[c].add(d_count as usize * esz);
+                std::ptr::copy_nonoverlapping(s_ptrs[c], dst, s_count as usize * esz);
+            }
         }
-        let new_count = d_count + s_count;
         if new_count < d_cold.dirty_end {
             let tail_end = new_count.next_multiple_of(SIMD_PAD_ROWS).min(d_cold.dirty_end);
             let zero_rows = (tail_end - new_count) as usize;
@@ -3389,7 +3620,12 @@ pub extern "C" fn rt_shared_clone(ptr: *mut u8, header_size: u64) -> *mut u8 {
     if !ptr.is_null() {
         unsafe {
             let base = ptr.sub(header_size as usize);
-            (*(base as *const AtomicUsize)).fetch_add(1, Ordering::Relaxed);
+            if (*(base as *const AtomicUsize)).fetch_add(1, Ordering::Relaxed)
+                > isize::MAX as usize
+            {
+                eprintln!("neoc runtime abort: Shared refcount overflow");
+                std::process::abort();
+            }
         }
     }
     ptr
@@ -3819,7 +4055,7 @@ pub extern "C" fn rt_ring_read_end(ptr: *mut u8) {
 struct NeoTripleBuffer {
     is_table: bool,
     elem_size: u64,
-    slots: [NeoVec; 3],
+    slots: [std::cell::UnsafeCell<NeoVec>; 3],
     refcount: AtomicU32,
     back_idx: CachePadded<Cell<u8>>,
     staging: CachePadded<AtomicU8>, // bits 0..2 = slot index (0..3), bit 2 (0x4) = dirty
@@ -3828,18 +4064,15 @@ struct NeoTripleBuffer {
 
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_triple_new_vec(elem_size: u64) -> *mut u8 {
-    let empty = NeoVec {
-        ptr: DANGLING_VEC_PTR,
-        len: 0,
-        cap: 0,
-    };
+    let (_, align) = vec_elem_layout(elem_size);
+    let empty_ptr = align as *mut u8;
     let tb = Box::new(NeoTripleBuffer {
         is_table: false,
         elem_size,
         slots: [
-            NeoVec { ..empty },
-            NeoVec { ..empty },
-            NeoVec { ..empty },
+            std::cell::UnsafeCell::new(NeoVec { ptr: empty_ptr, len: 0, cap: 0 }),
+            std::cell::UnsafeCell::new(NeoVec { ptr: empty_ptr, len: 0, cap: 0 }),
+            std::cell::UnsafeCell::new(NeoVec { ptr: empty_ptr, len: 0, cap: 0 }),
         ],
         refcount: AtomicU32::new(2), // 1 for TripleWriter, 1 for TripleReader
         back_idx: CachePadded(Cell::new(0)),
@@ -3855,9 +4088,9 @@ pub extern "C" fn rt_triple_new_table(t0: *mut u8, t1: *mut u8, t2: *mut u8) -> 
         is_table: true,
         elem_size: 0,
         slots: [
-            NeoVec { ptr: t0, len: 0, cap: 0 },
-            NeoVec { ptr: t1, len: 0, cap: 0 },
-            NeoVec { ptr: t2, len: 0, cap: 0 },
+            std::cell::UnsafeCell::new(NeoVec { ptr: t0, len: 0, cap: 0 }),
+            std::cell::UnsafeCell::new(NeoVec { ptr: t1, len: 0, cap: 0 }),
+            std::cell::UnsafeCell::new(NeoVec { ptr: t2, len: 0, cap: 0 }),
         ],
         refcount: AtomicU32::new(2),
         back_idx: CachePadded(Cell::new(0)),
@@ -3876,15 +4109,16 @@ pub extern "C" fn rt_triple_drop(ptr: *mut u8) {
                 let mut boxed = Box::from_raw(ptr as *mut NeoTripleBuffer);
                 if boxed.is_table {
                     for slot in &mut boxed.slots {
-                        if !slot.ptr.is_null() {
-                            rt_table_drop(slot.ptr);
-                            slot.ptr = std::ptr::null_mut();
+                        let s = slot.get_mut();
+                        if !s.ptr.is_null() {
+                            rt_table_drop(s.ptr);
+                            s.ptr = std::ptr::null_mut();
                         }
                     }
                 } else {
                     let esz = boxed.elem_size;
                     for slot in &mut boxed.slots {
-                        rt_vec_drop(slot as *mut NeoVec, esz);
+                        rt_vec_drop(slot.get_mut() as *mut NeoVec, esz);
                     }
                 }
             }
@@ -3895,12 +4129,13 @@ pub extern "C" fn rt_triple_drop(ptr: *mut u8) {
 #[unsafe(no_mangle)]
 pub extern "C" fn rt_triple_back_ptr(ptr: *mut u8) -> *mut u8 {
     unsafe {
-        let tb = &mut *(ptr as *mut NeoTripleBuffer);
+        let tb = &*(ptr as *const NeoTripleBuffer);
         let idx = tb.back_idx.0.get() as usize;
+        let slot = tb.slots[idx].get();
         if tb.is_table {
-            tb.slots[idx].ptr
+            (*slot).ptr
         } else {
-            &mut tb.slots[idx] as *mut NeoVec as *mut u8
+            slot as *mut u8
         }
     }
 }
@@ -3910,10 +4145,11 @@ pub extern "C" fn rt_triple_front_ptr(ptr: *mut u8) -> *mut u8 {
     unsafe {
         let tb = &*(ptr as *const NeoTripleBuffer);
         let idx = tb.front_idx.0.get() as usize;
+        let slot = tb.slots[idx].get();
         if tb.is_table {
-            tb.slots[idx].ptr
+            (*slot).ptr
         } else {
-            &tb.slots[idx] as *const NeoVec as *mut u8
+            slot as *mut u8
         }
     }
 }
@@ -4106,9 +4342,8 @@ pub extern "C" fn rt_print_fmt_i64(spec_ptr: *const u8, spec_len: u64, v: i64) {
     let spec = if spec_len == 0 || spec_ptr.is_null() {
         ""
     } else {
-        unsafe {
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
-        }
+        let bytes = unsafe { std::slice::from_raw_parts(spec_ptr, spec_len as usize) };
+        std::str::from_utf8(bytes).unwrap_or("")
     };
     let s = format_i64_spec(spec, v);
     emit_print(format_args!("{s}"));
@@ -4120,9 +4355,8 @@ pub extern "C" fn rt_print_fmt_f64(spec_ptr: *const u8, spec_len: u64, v: f64) {
     let spec = if spec_len == 0 || spec_ptr.is_null() {
         ""
     } else {
-        unsafe {
-            std::str::from_utf8_unchecked(std::slice::from_raw_parts(spec_ptr, spec_len as usize))
-        }
+        let bytes = unsafe { std::slice::from_raw_parts(spec_ptr, spec_len as usize) };
+        std::str::from_utf8(bytes).unwrap_or("")
     };
     let s = format_f64_spec(spec, v);
     emit_print(format_args!("{s}"));
@@ -4180,9 +4414,13 @@ pub extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
     if len == 0 || ptr.is_null() {
         return;
     }
-    unsafe {
-        let s = std::str::from_utf8_unchecked(std::slice::from_raw_parts(ptr, len as usize));
-        emit_print(format_args!("{s}"));
+    let bytes = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    match std::str::from_utf8(bytes) {
+        Ok(s) => emit_print(format_args!("{s}")),
+        Err(_) => {
+            let lossy = String::from_utf8_lossy(bytes);
+            emit_print(format_args!("{lossy}"));
+        }
     }
 }
 #[unsafe(no_mangle)]
@@ -4340,11 +4578,30 @@ pub extern "C" fn rt_string_push_str(s: *mut NeoVec, ptr: *const u8, len: u64) {
     }
     unsafe {
         let cur_len = (*s).len;
-        let new_len = cur_len.saturating_add(len);
+        let Some(new_len) = cur_len.checked_add(len) else {
+            eprintln!("neoc runtime abort: String length overflow");
+            std::process::abort();
+        };
+        let old_ptr = (*s).ptr as usize;
+        let old_cap = (*s).cap as usize;
+        let src_addr = ptr as usize;
+        let alias_off = if old_cap > 0
+            && src_addr >= old_ptr
+            && src_addr < old_ptr.saturating_add(old_cap)
+        {
+            Some(src_addr - old_ptr)
+        } else {
+            None
+        };
         if new_len > (*s).cap {
             rt_vec_reserve(s, 1, new_len);
         }
-        std::ptr::copy_nonoverlapping(ptr, (*s).ptr.add(cur_len as usize), len as usize);
+        let dst = (*s).ptr.add(cur_len as usize);
+        if let Some(off) = alias_off {
+            std::ptr::copy((*s).ptr.add(off), dst, len as usize);
+        } else {
+            std::ptr::copy_nonoverlapping(ptr, dst, len as usize);
+        }
         (*s).len = new_len;
     }
 }
@@ -4561,31 +4818,36 @@ pub extern "C" fn rt_fmt_end_region(reg: *mut u8, out: *mut NeoStrSlice) {
     }
 }
 
-#[cfg(unix)]
-unsafe extern "C" {
-    fn setjmp(env: *mut u8) -> i32;
-    fn longjmp(env: *mut u8, val: i32) -> !;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+struct JitTestCtx {
+    fn_ptr: usize,
+    sret_ptr: *mut u8,
 }
 
-#[cfg(windows)]
-unsafe extern "C" {
-    fn _setjmp(env: *mut u8, frame: *mut u8) -> i32;
-    fn longjmp(env: *mut u8, val: i32) -> !;
+#[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+extern "C" fn jit_test_entry(ctx: *mut u8) {
+    unsafe {
+        let c = &*(ctx as *const JitTestCtx);
+        if !c.sret_ptr.is_null() {
+            let f: extern "C" fn(*mut u8) = std::mem::transmute(c.fn_ptr);
+            f(c.sret_ptr);
+        } else {
+            let f: extern "C" fn() = std::mem::transmute(c.fn_ptr);
+            f();
+        }
+    }
 }
-
-#[repr(C, align(16))]
-struct TestJmpBuf([u64; 64]);
 
 fn fail_active_test_or_panic(msg: String) -> ! {
     FMT_CAPTURE_DEPTH.set(0);
     FMT_CAPTURE_STACK.with(|st| st.borrow_mut().clear());
-    #[cfg(any(unix, windows))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
     {
         let jmp = TEST_JMP_BUF.with(|c| c.get());
         if !jmp.is_null() {
             TEST_FAILURE_MSG.with(|f| *f.borrow_mut() = Some(msg));
             unsafe {
-                longjmp(jmp, 1);
+                fault_asm::neort_fault_restore(jmp as *mut fault_asm::FaultJmpBuf);
             }
         }
     }
@@ -4602,16 +4864,31 @@ pub fn run_jit_test_catching(fn_ptr: usize, result_size: Option<usize>) -> Resul
     FMT_CAPTURE_DEPTH.set(0);
     FMT_CAPTURE_STACK.with(|st| st.borrow_mut().clear());
 
-    let mut jmp_buf = TestJmpBuf([0u64; 64]);
-    let jmp_ptr = jmp_buf.0.as_mut_ptr() as *mut u8;
-    let prev_jmp = TEST_JMP_BUF.with(|c| {
-        let p = c.get();
-        c.set(jmp_ptr);
-        p
-    });
-
     let mut sret_buf = result_size.map(|sz| vec![0u8; sz.max(16)]);
-    let mut invoke = || unsafe {
+
+    #[cfg(any(target_arch = "aarch64", target_arch = "x86_64"))]
+    {
+        let mut jmp_buf = fault_asm::FaultJmpBuf::zeroed();
+        let jmp_ptr = &mut jmp_buf as *mut fault_asm::FaultJmpBuf as *mut u8;
+        let prev_jmp = TEST_JMP_BUF.with(|c| c.replace(jmp_ptr));
+        let mut ctx = JitTestCtx {
+            fn_ptr,
+            sret_ptr: sret_buf
+                .as_mut()
+                .map_or(std::ptr::null_mut(), |b| b.as_mut_ptr()),
+        };
+        let _ok = unsafe {
+            fault_asm::neort_fault_trampoline(
+                jit_test_entry,
+                &mut ctx as *mut JitTestCtx as *mut u8,
+                &mut jmp_buf,
+                std::ptr::null_mut(),
+            )
+        };
+        TEST_JMP_BUF.with(|c| c.set(prev_jmp));
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "x86_64")))]
+    unsafe {
         if let Some(ref mut buf) = sret_buf {
             let f: extern "C" fn(*mut u8) = std::mem::transmute(fn_ptr);
             f(buf.as_mut_ptr());
@@ -4619,26 +4896,8 @@ pub fn run_jit_test_catching(fn_ptr: usize, result_size: Option<usize>) -> Resul
             let f: extern "C" fn() = std::mem::transmute(fn_ptr);
             f();
         }
-    };
-
-    #[cfg(unix)]
-    unsafe {
-        if setjmp(jmp_ptr) == 0 {
-            invoke();
-        }
-    }
-    #[cfg(windows)]
-    unsafe {
-        if _setjmp(jmp_ptr, std::ptr::null_mut()) == 0 {
-            invoke();
-        }
-    }
-    #[cfg(not(any(unix, windows)))]
-    {
-        invoke();
     }
 
-    TEST_JMP_BUF.with(|c| c.set(prev_jmp));
     FMT_CAPTURE_DEPTH.set(0);
     FMT_CAPTURE_STACK.with(|st| st.borrow_mut().clear());
 
@@ -4768,7 +5027,7 @@ unsafe fn fmt_value_into(desc: &AssertTypeDesc, ptr: *const u8, out: &mut String
     }
     macro_rules! fmt_scalar {
         ($t:ty) => {{
-            let _ = write!(out, "{}", *(ptr as *const $t));
+            let _ = write!(out, "{}", std::ptr::read_unaligned(ptr as *const $t));
         }};
     }
     unsafe {
@@ -4785,8 +5044,8 @@ unsafe fn fmt_value_into(desc: &AssertTypeDesc, ptr: *const u8, out: &mut String
             AssertTypeDesc::F64 => fmt_scalar!(f64),
             AssertTypeDesc::Bool => out.push_str(if *ptr != 0 { "true" } else { "false" }),
             AssertTypeDesc::Str => {
-                let data = *(ptr as *const *const u8);
-                let len = *(ptr.add(8) as *const u64) as usize;
+                let data = std::ptr::read_unaligned(ptr as *const *const u8);
+                let len = std::ptr::read_unaligned(ptr.add(8) as *const u64) as usize;
                 let s = if data.is_null() || len == 0 {
                     ""
                 } else {
@@ -4802,10 +5061,10 @@ unsafe fn fmt_value_into(desc: &AssertTypeDesc, ptr: *const u8, out: &mut String
                 variants,
             } => {
                 let tag: i64 = match tag_size {
-                    1 => *(ptr as *const i8) as i64,
-                    2 => *(ptr as *const i16) as i64,
-                    4 => *(ptr as *const i32) as i64,
-                    _ => *(ptr as *const i64),
+                    1 => std::ptr::read_unaligned(ptr as *const i8) as i64,
+                    2 => std::ptr::read_unaligned(ptr as *const i16) as i64,
+                    4 => std::ptr::read_unaligned(ptr as *const i32) as i64,
+                    _ => std::ptr::read_unaligned(ptr as *const i64),
                 };
                 if let Some((vname, _)) = variants.iter().find(|(_, t)| *t == tag) {
                     let _ = write!(out, "{name}.{vname}");
@@ -4827,8 +5086,8 @@ unsafe fn fmt_value_into(desc: &AssertTypeDesc, ptr: *const u8, out: &mut String
                 out.push(')');
             }
             AssertTypeDesc::Slice { elem_size, elem } => {
-                let data = *(ptr as *const *const u8);
-                let len = *(ptr.add(8) as *const u64) as usize;
+                let data = std::ptr::read_unaligned(ptr as *const *const u8);
+                let len = std::ptr::read_unaligned(ptr.add(8) as *const u64) as usize;
                 fmt_seq_into(elem, data, len, *elem_size, out);
             }
             AssertTypeDesc::Array {
@@ -4850,7 +5109,7 @@ unsafe fn fmt_value_into(desc: &AssertTypeDesc, ptr: *const u8, out: &mut String
                 out.push(')');
             }
             AssertTypeDesc::Ptr => {
-                let addr = *(ptr as *const u64);
+                let addr = std::ptr::read_unaligned(ptr as *const u64);
                 let _ = write!(out, "0x{addr:x}");
             }
             AssertTypeDesc::Unknown { size } => {
@@ -4869,7 +5128,8 @@ unsafe fn format_value_desc(desc: &AssertTypeDesc, ptr: *const u8) -> String {
 unsafe fn read_numeric_diff(desc: &AssertTypeDesc, lp: *const u8, rp: *const u8) -> Option<String> {
     macro_rules! diff {
         ($t:ty, $wide:ty) => {{
-            let d = (*(lp as *const $t) as $wide) - (*(rp as *const $t) as $wide);
+            let d = (std::ptr::read_unaligned(lp as *const $t) as $wide)
+                - (std::ptr::read_unaligned(rp as *const $t) as $wide);
             Some(format!("{d:+}"))
         }};
     }
@@ -4991,10 +5251,10 @@ pub extern "C" fn rt_assert_fail_cmp(
                 }
             }
             (AssertTypeDesc::Slice { elem_size, elem }, "==") => {
-                let ldata = *(lhs_ptr as *const *const u8);
-                let llen = *(lhs_ptr.add(8) as *const u64) as usize;
-                let rdata = *(rhs_ptr as *const *const u8);
-                let rlen = *(rhs_ptr.add(8) as *const u64) as usize;
+                let ldata = std::ptr::read_unaligned(lhs_ptr as *const *const u8);
+                let llen = std::ptr::read_unaligned(lhs_ptr.add(8) as *const u64) as usize;
+                let rdata = std::ptr::read_unaligned(rhs_ptr as *const *const u8);
+                let rlen = std::ptr::read_unaligned(rhs_ptr.add(8) as *const u64) as usize;
                 let common = llen.min(rlen);
                 let mut mismatch = None;
                 for i in 0..common {
@@ -5216,11 +5476,11 @@ impl ThreadPool {
     }
 
     pub fn submit(&self, item: WorkItem) {
+        self.pending.0.fetch_add(1, Ordering::SeqCst);
         let wid = self.help_cursor.0.fetch_add(1, Ordering::Relaxed) % self.workers;
         if !self.queues[wid].try_push(item) {
             self.global.lock().unwrap().push_back(item);
         }
-        self.pending.0.fetch_add(1, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) > 0 {
             let _g = self.park_lock.lock().unwrap();
             self.park_cvar.notify_one();
@@ -5232,6 +5492,7 @@ impl ThreadPool {
             return;
         }
         let count = items.len();
+        self.pending.0.fetch_add(count, Ordering::SeqCst);
         let start = self.help_cursor.0.fetch_add(1, Ordering::Relaxed);
         let mut spill_start = usize::MAX;
         let mut spill_mask: u64 = 0;
@@ -5265,7 +5526,6 @@ impl ThreadPool {
                 }
             }
         }
-        self.pending.0.fetch_add(count, Ordering::SeqCst);
         if self.parked.0.load(Ordering::SeqCst) > 0 {
             let _g = self.park_lock.lock().unwrap();
             if count == 1 {
@@ -5308,7 +5568,9 @@ impl ThreadPool {
         }
         let start = self.help_cursor.0.fetch_add(1, Ordering::Relaxed) % self.workers;
         if let Some(job) = self.try_pop_for(start) {
+            let prev = TEST_JMP_BUF.with(|c| c.replace(std::ptr::null_mut()));
             (job.func)(job.ctx, job.arg);
+            TEST_JMP_BUF.with(|c| c.set(prev));
             true
         } else {
             false
@@ -5410,6 +5672,7 @@ pub extern "C" fn rt_par_for(
         return 1;
     }
 
+    let prev_jmp = TEST_JMP_BUF.with(|c| c.replace(std::ptr::null_mut()));
     let state = ParForState {
         thunk,
         env_ptr,
@@ -5445,6 +5708,7 @@ pub extern "C" fn rt_par_for(
             std::thread::yield_now();
         }
     }
+    TEST_JMP_BUF.with(|c| c.set(prev_jmp));
     num_chunks as i64
 }
 
@@ -5479,6 +5743,7 @@ pub extern "C" fn rt_parallel_run(
         return;
     }
     let pool = ThreadPool::global();
+    let prev_jmp = TEST_JMP_BUF.with(|c| c.replace(std::ptr::null_mut()));
     let state = ParallelRunState {
         env_ptr,
         thunks_ptr,
@@ -5515,18 +5780,24 @@ pub extern "C" fn rt_parallel_run(
             std::thread::yield_now();
         }
     }
+    TEST_JMP_BUF.with(|c| c.set(prev_jmp));
 }
 
 const TASK_RUNNING: u8 = 0;
 const TASK_COMPLETED: u8 = 1;
 const TASK_TAKEN: u8 = 2;
+const TASK_CANCELLED: u8 = 3;
+
+#[repr(C, align(64))]
+#[derive(Clone, Copy)]
+struct Aligned64([u8; 64]);
 
 struct NeoTask {
     status: AtomicU8,
     cancelled: AtomicBool,
     wait_lock: Mutex<()>,
     cvar: Condvar,
-    result: std::cell::UnsafeCell<Vec<u8>>,
+    result: std::cell::UnsafeCell<Vec<Aligned64>>,
 }
 
 unsafe impl Sync for NeoTask {}
@@ -5534,18 +5805,22 @@ unsafe impl Sync for NeoTask {}
 struct TaskWork {
     task: Arc<NeoTask>,
     thunk: extern "C" fn(*mut u8, *mut u8),
-    env_copy: Vec<u8>,
+    env_copy: Vec<Aligned64>,
 }
 
 fn task_worker(ctx: *mut u8, _arg: usize) {
     let mut work = unsafe { Box::from_raw(ctx as *mut TaskWork) };
-    if !work.task.cancelled.load(Ordering::Acquire) {
-        let out_ptr = unsafe { (*work.task.result.get()).as_mut_ptr() };
+    let status = if work.task.cancelled.load(Ordering::Acquire) && Arc::strong_count(&work.task) == 1
+    {
+        TASK_CANCELLED
+    } else {
+        let out_ptr = unsafe { (*work.task.result.get()).as_mut_ptr() as *mut u8 };
         let prev = CURRENT_TASK_CANCEL.replace(&work.task.cancelled as *const AtomicBool);
-        (work.thunk)(work.env_copy.as_mut_ptr(), out_ptr);
+        (work.thunk)(work.env_copy.as_mut_ptr() as *mut u8, out_ptr);
         CURRENT_TASK_CANCEL.set(prev);
-    }
-    work.task.status.store(TASK_COMPLETED, Ordering::Release);
+        TASK_COMPLETED
+    };
+    work.task.status.store(status, Ordering::Release);
     let _g = work.task.wait_lock.lock().unwrap();
     work.task.cvar.notify_all();
 }
@@ -5564,17 +5839,22 @@ pub extern "C" fn rt_task_spawn(
     ret_size: u64,
 ) -> *mut u8 {
     let env_copy = if env_size > 0 && !env_ptr.is_null() {
-        unsafe { std::slice::from_raw_parts(env_ptr, env_size as usize).to_vec() }
+        let chunks = (env_size as usize).div_ceil(64);
+        let mut buf = vec![Aligned64([0u8; 64]); chunks];
+        unsafe {
+            std::ptr::copy_nonoverlapping(env_ptr, buf.as_mut_ptr() as *mut u8, env_size as usize);
+        }
+        buf
     } else {
         Vec::new()
     };
-    let rsize = (ret_size as usize).max(8);
+    let rchunks = (ret_size as usize).max(8).div_ceil(64);
     let task = Arc::new(NeoTask {
         status: AtomicU8::new(TASK_RUNNING),
         cancelled: AtomicBool::new(false),
         wait_lock: Mutex::new(()),
         cvar: Condvar::new(),
-        result: std::cell::UnsafeCell::new(vec![0u8; rsize]),
+        result: std::cell::UnsafeCell::new(vec![Aligned64([0u8; 64]); rchunks]),
     });
     let work = Box::into_raw(Box::new(TaskWork {
         task: Arc::clone(&task),
@@ -5613,10 +5893,17 @@ pub extern "C" fn rt_task_join(task_ptr: *mut u8, out_ptr: *mut u8, ret_size: u6
         if ret_size > 0 && !out_ptr.is_null() {
             unsafe {
                 let res = &*task.result.get();
-                let n = (ret_size as usize).min(res.len());
-                std::ptr::copy_nonoverlapping(res.as_ptr(), out_ptr, n);
+                let n = (ret_size as usize).min(res.len() * 64);
+                std::ptr::copy_nonoverlapping(res.as_ptr() as *const u8, out_ptr, n);
             }
         }
+    } else if ret_size > 0 {
+        drop(task);
+        trap_runtime(
+            "runtime.task",
+            "",
+            "Task.join() called after result was already taken or cancelled",
+        );
     }
 }
 
@@ -5636,8 +5923,8 @@ pub extern "C" fn rt_task_try_take(task_ptr: *mut u8, out_ptr: *mut u8, ret_size
         if ret_size > 0 && !out_ptr.is_null() {
             unsafe {
                 let res = &*task.result.get();
-                let n = (ret_size as usize).min(res.len());
-                std::ptr::copy_nonoverlapping(res.as_ptr(), out_ptr, n);
+                let n = (ret_size as usize).min(res.len() * 64);
+                std::ptr::copy_nonoverlapping(res.as_ptr() as *const u8, out_ptr, n);
             }
         }
         1
@@ -5678,16 +5965,17 @@ pub extern "C" fn rt_task_join_all(tasks_vec: *mut NeoVec, out_vec: *mut NeoVec,
     if tasks_vec.is_null() {
         return;
     }
+    let (esz, _) = vec_elem_layout(elem_size);
     let (ptr, len) = unsafe { ((*tasks_vec).ptr, (*tasks_vec).len as usize) };
     if len > 0 {
-        let has_out = elem_size > 0 && !out_vec.is_null();
+        let has_out = esz > 0 && !out_vec.is_null();
         if has_out {
             rt_vec_reserve(out_vec, elem_size, len as u64);
         }
         let task_ptrs = ptr as *const *mut u8;
         let out_data = if has_out {
             let p = unsafe { (*out_vec).ptr };
-            unsafe { std::ptr::write_bytes(p, 0, len * elem_size as usize) };
+            unsafe { std::ptr::write_bytes(p, 0, len * esz) };
             p
         } else {
             std::ptr::null_mut()
@@ -5695,11 +5983,11 @@ pub extern "C" fn rt_task_join_all(tasks_vec: *mut NeoVec, out_vec: *mut NeoVec,
         for i in 0..len {
             let tptr = unsafe { *task_ptrs.add(i) };
             let dst = if has_out {
-                unsafe { out_data.add(i * elem_size as usize) }
+                unsafe { out_data.add(i * esz) }
             } else {
                 std::ptr::null_mut()
             };
-            rt_task_join(tptr, dst, elem_size);
+            rt_task_join(tptr, dst, esz as u64);
         }
         if has_out {
             unsafe {

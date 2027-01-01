@@ -285,8 +285,8 @@ pub const IR_FLAG_HAS_DATA: u8 = 1 << 0;
 pub const IR_FLAG_HAS_SLOTS: u8 = 1 << 1;
 pub const IR_FLAG_HAS_CALL_INDIRECT: u8 = 1 << 2;
 pub const IR_FLAG_HAS_ALIGN_QUERY: u8 = 1 << 3;
-pub const IR_FLAG_HAS_CALLS: u8 = 1 << 3;
-pub const IR_FLAG_HAS_FN_ADDR: u8 = 1 << 4;
+pub const IR_FLAG_HAS_CALLS: u8 = 1 << 4;
+pub const IR_FLAG_HAS_FN_ADDR: u8 = 1 << 5;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Op {
@@ -907,6 +907,8 @@ pub enum CallConv {
     #[default]
     Default,
     ExternC,
+    /// AAPCS64 C-ABI call/function whose first IR arg/param is the indirect result pointer passed in `X8`.
+    ExternCSretX8,
     ExternWin64,
     ExternSysV,
     Interrupt,
@@ -963,6 +965,9 @@ impl Block {
 pub struct StackSlot {
     pub size: u32,
     pub align: u32,
+    /// Compiler-generated call-scoped temporary (e.g. `set ..Struct` props) that
+    /// cannot escape across `CallConv::Default` calls.
+    pub no_escape: bool,
 }
 
 /// Flat per-function SSA IR reusable inside `WorkerScratch`.
@@ -971,6 +976,7 @@ pub struct IrFunc {
     pub fn_id: u32,
     pub call_conv: CallConv,
     pub no_simd: bool,
+    pub target_is_win64: bool,
     pub ret_types: Vec<IrType>,
     pub param_types: Vec<IrType>,
     pub value_types: Vec<IrType>,
@@ -1002,6 +1008,7 @@ impl IrFunc {
         self.fn_id = 0;
         self.call_conv = CallConv::Default;
         self.no_simd = false;
+        self.target_is_win64 = false;
         self.ret_types.clear();
         self.param_types.clear();
         self.value_types.clear();
@@ -1062,6 +1069,18 @@ impl IrFunc {
         self.slots.push(StackSlot {
             size,
             align: align.max(1),
+            no_escape: false,
+        });
+        self.ir_flags |= IR_FLAG_HAS_SLOTS;
+        id
+    }
+
+    pub fn new_no_escape_slot(&mut self, size: u32, align: u32) -> SlotId {
+        let id = SlotId(self.slots.len() as u32);
+        self.slots.push(StackSlot {
+            size,
+            align: align.max(1),
+            no_escape: true,
         });
         self.ir_flags |= IR_FLAG_HAS_SLOTS;
         id

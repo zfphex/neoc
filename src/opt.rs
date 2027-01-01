@@ -687,11 +687,11 @@ fn transfer_binop_fact(
                 fd.s_lo = fa.s_lo - fb.s_hi;
                 fd.s_hi = fa.s_hi - fb.s_lo;
             }
-            if bk == VK_INT
-                && bv <= u32::MAX as u64
-                && (was_usub_trap || fa.u_lo >= bv)
-            {
-                set_provenance(&mut fd, a, bv as u32, false);
+            if bk == VK_INT {
+                let bv_m = bv & m;
+                if bv_m <= u32::MAX as u64 && (was_usub_trap || fa.u_lo >= bv_m) {
+                    set_provenance(&mut fd, a, bv_m as u32, false);
+                }
             }
         }
         Op::Mul(..) | Op::UMulTrap(..) | Op::SMulTrap(..) => {
@@ -733,8 +733,8 @@ fn transfer_binop_fact(
                 fd.u_hi = fa.u_hi << sh;
             }
         }
-        Op::URem(..) if bk == VK_INT && bv > 0 => {
-            fd.u_hi = fa.u_hi.min(bv - 1);
+        Op::URem(..) if bk == VK_INT && (bv & m) > 0 => {
+            fd.u_hi = fa.u_hi.min((bv & m) - 1);
         }
         _ => {}
     }
@@ -1375,8 +1375,10 @@ fn get_def_inst(v: ValueId, val_def: &[u32], insts: &[Inst], hoist: &[Inst]) -> 
 
 #[inline]
 fn fold_const_int_bin(op: Op, ty: IrType, av: u64, bv: u64) -> Option<u64> {
+    let m = ty_mask(ty);
+    let (av, bv) = (av & m, bv & m);
     let (sa, sb) = (av as i64, bv as i64);
-    match op {
+    let res = match op {
         Op::Add(..) => Some(av.wrapping_add(bv)),
         Op::Sub(..) => Some(av.wrapping_sub(bv)),
         Op::Mul(..) => Some(av.wrapping_mul(bv)),
@@ -1471,7 +1473,8 @@ fn fold_const_int_bin(op: Op, ty: IrType, av: u64, bv: u64) -> Option<u64> {
             _ => av.checked_rem(bv),
         },
         _ => None,
-    }
+    }?;
+    Some(res & m)
 }
 
 #[inline(always)]
@@ -1613,6 +1616,15 @@ fn try_convert_tail_call(
     max_tco_args: u16,
     val_def: &mut [u32],
 ) -> bool {
+    if matches!(
+        fn_cc,
+        CallConv::Interrupt
+            | CallConv::InterruptErrorCode
+            | CallConv::Naked
+            | CallConv::ExternCSretX8
+    ) {
+        return false;
+    }
     let Op::Call { target_fn, args, call_conv } = last_inst.op else {
         return false;
     };
@@ -1853,13 +1865,31 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                     if d == u32::MAX || (d as usize) >= func.insts.len() {
                                         break;
                                     }
-                                    match func.insts[d as usize].op {
-                                        Op::Load { offset: 0, .. } | Op::LoadMeta { .. } => {
-                                            from_data_load = true;
+                                    let di = func.insts[d as usize];
+                                    match di.op {
+                                        Op::LoadMeta { ptr: ep, offset: 0 }
+                                            if di.ty == IrType::Ptr =>
+                                        {
+                                            from_data_load = if ep.0 < 64 {
+                                                (entry_param_mask & (1u64 << ep.0)) != 0
+                                            } else if !entry_params_all_low {
+                                                func.blocks[0]
+                                                    .params_range()
+                                                    .any(|pi| func.block_params[pi] == ep)
+                                            } else {
+                                                false
+                                            };
                                             break;
                                         }
+                                        Op::Copy(x) => p = x,
                                         Op::Add(a, b) => {
-                                            p = if func.val_ty(a) == IrType::Ptr { a } else { b };
+                                            if func.val_ty(a) == IrType::Ptr {
+                                                p = a;
+                                            } else if func.val_ty(b) == IrType::Ptr {
+                                                p = b;
+                                            } else {
+                                                break;
+                                            }
                                         }
                                         _ => break,
                                     }
@@ -2336,11 +2366,36 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     }
                 }
             } else if mem_live != 0 {
-                let keep_meta = if cur_loop != 0
-                    && scratch.loop_forest.loops[cur_loop].header == bi_u32
-                    && (scratch.loop_mem_effects[cur_loop] & (1u64 << 62)) == 0
-                {
-                    mem_meta_mask
+                let mut single_entry_hdr = false;
+                if cur_loop != 0 && scratch.loop_forest.loops[cur_loop].header == bi_u32 {
+                    let lp = scratch.loop_forest.loops[cur_loop];
+                    if !lp.irreducible {
+                        let mut ext_pred = u32::MAX;
+                        let mut ok = true;
+                        let mut ei = scratch.hdr_edge_head[bi];
+                        while ei != u32::MAX {
+                            let (pi, _, next) = scratch.hdr_edges[ei as usize];
+                            ei = next;
+                            if !lp.contains_lpos(scratch.loop_forest.block_lpos[pi as usize]) {
+                                if ext_pred == u32::MAX {
+                                    ext_pred = pi;
+                                } else if ext_pred != pi {
+                                    ok = false;
+                                    break;
+                                }
+                            }
+                        }
+                        single_entry_hdr = ok && ext_pred != u32::MAX && ext_pred == scratch.dom.idom[bi];
+                    }
+                }
+                let keep_non_slot = if single_entry_hdr {
+                    if (scratch.loop_mem_effects[cur_loop] & (1u64 << 63)) == 0 {
+                        mem_live & !mem_slot_mask
+                    } else if (scratch.loop_mem_effects[cur_loop] & (1u64 << 62)) == 0 {
+                        mem_meta_mask
+                    } else {
+                        0
+                    }
                 } else {
                     0
                 };
@@ -2356,7 +2411,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         keep_slots &= !(1u16 << mi);
                     }
                 }
-                mem_live &= keep_slots | keep_meta;
+                mem_live &= keep_slots | keep_non_slot;
             }
         }
 
@@ -2596,6 +2651,37 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     } else {
                         u32::MAX
                     };
+                    let mut store_meta_hdr = ValueId::NONE;
+                    if slot == u32::MAX && (mem_live & mem_meta_mask) != 0 {
+                        let mut p = base;
+                        for _ in 0..4 {
+                            let Some(pi) = get_def_inst(
+                                p,
+                                &func.val_def,
+                                &func.insts,
+                                &scratch.hoist_insts,
+                            ) else {
+                                break;
+                            };
+                            match pi.op {
+                                Op::LoadMeta { ptr: hdr, offset: 0 } if pi.ty == IrType::Ptr => {
+                                    store_meta_hdr = scratch.repl[hdr.0 as usize];
+                                    break;
+                                }
+                                Op::Copy(x) => p = x,
+                                Op::Add(a, b) => {
+                                    if func.val_ty(a) == IrType::Ptr {
+                                        p = a;
+                                    } else if func.val_ty(b) == IrType::Ptr {
+                                        p = b;
+                                    } else {
+                                        break;
+                                    }
+                                }
+                                _ => break,
+                            }
+                        }
+                    }
                     let mut m = mem_live;
                     while m != 0 {
                         let mi = m.trailing_zeros() as usize;
@@ -2609,7 +2695,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                             (off as i64) < (e.offset as i64 + e.size as i64)
                                 && (e.offset as i64) < (off as i64 + sz as i64)
                         } else if (mem_meta_mask & (1u16 << mi)) != 0 {
-                            false
+                            slot == u32::MAX && store_meta_hdr != scratch.repl[e.base.0 as usize]
                         } else {
                             e.slot == u32::MAX && slot == u32::MAX
                         };
@@ -2654,11 +2740,64 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         gvn_epoch = scratch.next_gvn_gen();
                     }
                     mem_live &= mem_slot_mask;
-                } else if matches!(
-                    inst.op,
-                    Op::VStore { .. } | Op::VStreamStore { .. } | Op::VTruncStore { .. }
-                ) {
-                    mem_live &= mem_slot_mask | mem_meta_mask;
+                } else if let Op::VStore { ptr, .. }
+                    | Op::VStreamStore { ptr, .. }
+                    | Op::VTruncStore { ptr, .. } = inst.op
+                {
+                    let mut keep_meta = 0u16;
+                    if (mem_live & mem_meta_mask) != 0 {
+                        let is_non_esc_slot = any_non_escaping_slot
+                            && scratch.val_kind[ptr.0 as usize] == VK_SLOT_ADDR
+                            && (scratch.slot_state[scratch.val_data[ptr.0 as usize] as usize]
+                                & SLOT_NON_ESCAPING)
+                                != 0;
+                        if is_non_esc_slot {
+                            keep_meta = mem_meta_mask;
+                        } else {
+                            let mut vstore_hdr = ValueId::NONE;
+                            let mut p = ptr;
+                            for _ in 0..4 {
+                                let Some(pi) = get_def_inst(
+                                    p,
+                                    &func.val_def,
+                                    &func.insts,
+                                    &scratch.hoist_insts,
+                                ) else {
+                                    break;
+                                };
+                                match pi.op {
+                                    Op::LoadMeta { ptr: hdr, offset: 0 }
+                                        if pi.ty == IrType::Ptr =>
+                                    {
+                                        vstore_hdr = scratch.repl[hdr.0 as usize];
+                                        break;
+                                    }
+                                    Op::Copy(x) => p = x,
+                                    Op::Add(a, b) => {
+                                        if func.val_ty(a) == IrType::Ptr {
+                                            p = a;
+                                        } else if func.val_ty(b) == IrType::Ptr {
+                                            p = b;
+                                        } else {
+                                            break;
+                                        }
+                                    }
+                                    _ => break,
+                                }
+                            }
+                            if vstore_hdr != ValueId::NONE {
+                                let mut m = mem_live & mem_meta_mask;
+                                while m != 0 {
+                                    let mi = m.trailing_zeros() as usize;
+                                    m &= m - 1;
+                                    if scratch.repl[mem_entries[mi].base.0 as usize] == vstore_hdr {
+                                        keep_meta |= 1u16 << mi;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    mem_live &= mem_slot_mask | keep_meta;
                 } else {
                     mem_live &= mem_slot_mask;
                 }
@@ -2742,10 +2881,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                             mem_meta_mask &= !(1u16 << mi);
                         } else {
                             mem_slot_mask &= !(1u16 << mi);
-                            // Structural `LoadMeta` from an entry param, escaped header slot,
-                            // or nested struct field header. Non-escaping local slots stay in
-                            // `mem_slot_mask` only so loop-mutated local slices cannot survive
-                            // loop headers.
+                            // Structural `LoadMeta` from an entry parameter header only.
                             let base_is_ep = if base.0 < 64 {
                                 (entry_param_mask & (1u64 << base.0)) != 0
                             } else if !entry_params_all_low {
@@ -2755,33 +2891,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                             } else {
                                 false
                             };
-                            let mut safe_meta = is_meta_load
-                                && (base_is_ep
-                                    || scratch.val_kind[base.0 as usize] == VK_SLOT_ADDR);
-                            if is_meta_load
-                                && !safe_meta
-                                && let Some(bi_inst) = get_def_inst(
-                                    base,
-                                    &func.val_def,
-                                    &func.insts,
-                                    &scratch.hoist_insts,
-                                )
-                                && let Op::Load { ptr: p2, .. } | Op::LoadMeta { ptr: p2, .. } =
-                                    bi_inst.op
-                            {
-                                let p2_is_ep = if p2.0 < 64 {
-                                    (entry_param_mask & (1u64 << p2.0)) != 0
-                                } else if !entry_params_all_low {
-                                    func.blocks[0]
-                                        .params_range()
-                                        .any(|pi| func.block_params[pi] == p2)
-                                } else {
-                                    false
-                                };
-                                safe_meta = p2_is_ep
-                                    || scratch.val_kind[p2.0 as usize] == VK_SLOT_ADDR;
-                            }
-                            if safe_meta {
+                            if is_meta_load && base_is_ep {
                                 mem_meta_mask |= 1u16 << mi;
                             } else {
                                 mem_meta_mask &= !(1u16 << mi);
@@ -2807,7 +2917,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                     }
                     Op::ConstInt(c) => {
                         scratch.val_kind[d] = VK_INT;
-                        scratch.val_data[d] = c as u64;
+                        scratch.val_data[d] = (c as u64) & ty_mask(ty);
                     }
                     Op::ConstFloat(bits) => {
                         scratch.val_kind[d] = VK_FLOAT;
@@ -2851,19 +2961,24 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         }
                     }
                     Op::VShl(a, b) | Op::VLShr(a, b) | Op::VAShr(a, b) => {
-                        if scratch.val_kind[b.0 as usize] == VK_VSPLAT_INT
-                            && matches!(
-                                ty,
-                                IrType::V128(V128Lane::I16x8 | V128Lane::I32x4 | V128Lane::I64x2)
-                                    | IrType::V256(V256Lane::I16x16 | V256Lane::I32x8)
-                            )
-                        {
-                            let imm = scratch.val_data[b.0 as usize].min(255) as u8;
-                            inst.op = match inst.op {
-                                Op::VShl(..) => Op::VShlImm(a, imm),
-                                Op::VLShr(..) => Op::VLShrImm(a, imm),
-                                _ => Op::VAShrImm(a, imm),
+                        if scratch.val_kind[b.0 as usize] == VK_VSPLAT_INT {
+                            let lane_bits: u8 = match ty {
+                                IrType::V128(
+                                    lane @ (V128Lane::I16x8 | V128Lane::I32x4 | V128Lane::I64x2),
+                                ) => (lane.elem_bytes() * 8) as u8,
+                                IrType::V256(lane @ (V256Lane::I16x16 | V256Lane::I32x8)) => {
+                                    (lane.elem_bytes() * 8) as u8
+                                }
+                                _ => 0,
                             };
+                            if lane_bits != 0 {
+                                let imm = (scratch.val_data[b.0 as usize] as u8) & (lane_bits - 1);
+                                inst.op = match inst.op {
+                                    Op::VShl(..) => Op::VShlImm(a, imm),
+                                    Op::VLShr(..) => Op::VLShrImm(a, imm),
+                                    _ => Op::VAShrImm(a, imm),
+                                };
+                            }
                         }
                     }
                     Op::Add(mut a, mut b)
@@ -3091,43 +3206,44 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                             );
                                         }
                                     } else if bk == VK_INT {
+                                        let bv_m = bv & m;
                                         match inst.op {
                                             Op::And(..) => {
                                                 let mut fd = ValFact::for_type(ty);
-                                                fd.u_hi = bv & m;
-                                                fd.known_zeros = !(bv & m);
+                                                fd.u_hi = bv_m;
+                                                fd.known_zeros = !bv_m;
                                                 fact_sync_nonneg(&mut fd, ty);
                                                 set_def_fact(d, ty, &fd, scratch);
                                             }
-                                            Op::LShr(..) if bv < ty_bits(ty) => {
-                                                let sh = bv as u32;
+                                            Op::LShr(..) if bv_m < ty_bits(ty) => {
+                                                let sh = bv_m as u32;
                                                 let mut fd = ValFact::for_type(ty);
                                                 fd.u_hi = m >> sh;
                                                 fd.known_zeros = !(m >> sh);
                                                 fact_sync_nonneg(&mut fd, ty);
                                                 set_def_fact(d, ty, &fd, scratch);
                                             }
-                                            Op::URem(..) if bv > 0 => {
+                                            Op::URem(..) if bv_m > 0 => {
                                                 let mut fd = ValFact::for_type(ty);
-                                                fd.u_hi = (bv - 1).min(m);
+                                                fd.u_hi = (bv_m - 1).min(m);
                                                 fact_sync_nonneg(&mut fd, ty);
                                                 set_def_fact(d, ty, &fd, scratch);
                                             }
-                                            Op::Shl(..) if track_align && bv > 0 && bv < ty_bits(ty) => {
+                                            Op::Shl(..) if track_align && bv_m > 0 && bv_m < ty_bits(ty) => {
                                                 let mut fd = ValFact::for_type(ty);
-                                                fd.known_zeros = ((1u64 << (bv as u32)) - 1) | !m;
+                                                fd.known_zeros = ((1u64 << (bv_m as u32)) - 1) | !m;
                                                 set_def_fact(d, ty, &fd, scratch);
                                             }
-                                            Op::Mul(..) if track_align && bv.trailing_zeros() > 0 => {
-                                                let tz = bv.trailing_zeros();
+                                            Op::Mul(..) if track_align && bv_m.trailing_zeros() > 0 => {
+                                                let tz = bv_m.trailing_zeros();
                                                 let mut fd = ValFact::for_type(ty);
                                                 fd.known_zeros =
                                                     (if tz >= 64 { u64::MAX } else { (1u64 << tz) - 1 }) | !m;
                                                 set_def_fact(d, ty, &fd, scratch);
                                             }
-                                            Op::USubTrap(..) if bv <= u32::MAX as u64 => {
+                                            Op::USubTrap(..) if bv_m <= u32::MAX as u64 => {
                                                 let mut fd = ValFact::for_type(ty);
-                                                set_provenance(&mut fd, a, bv as u32, false);
+                                                set_provenance(&mut fd, a, bv_m as u32, false);
                                                 set_def_fact(d, ty, &fd, scratch);
                                             }
                                             _ => {}
@@ -3151,11 +3267,11 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         if scratch.val_kind[a.0 as usize] == VK_INT {
                             let av = scratch.val_data[a.0 as usize];
                             let v = if matches!(inst.op, Op::Neg(..)) {
-                                (av as i64).wrapping_neg()
+                                ((av as i64).wrapping_neg() as u64) & ty_mask(ty)
                             } else {
-                                (!av) as i64
+                                (!av) & ty_mask(ty)
                             };
-                            inst.op = Op::ConstInt(v);
+                            inst.op = Op::ConstInt(v as i64);
                         }
                     }
                     Op::Ctz(a) | Op::Clz(a) | Op::Popcnt(a) => {
@@ -3186,7 +3302,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                                 IrType::I32 => (x as i32) as i64,
                                 _ => x,
                             };
-                            inst.op = Op::ConstInt(r);
+                            inst.op = Op::ConstInt(((r as u64) & ty_mask(ty)) as i64);
                         } else {
                             let fa = get_fact(a, st, scratch);
                             let mut fd = ValFact::for_type(ty);
@@ -3412,14 +3528,22 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                         let av = scratch.val_data[src.0 as usize];
                         let f = if func.val_ty(src) == IrType::F32 { f32::from_bits(av as u32) as f64 } else { f64::from_bits(av) };
                         if f.is_finite() {
-                            inst.op = Op::ConstInt(if signed { f as i64 } else { (f as u64) as i64 });
+                            let v = if signed { f as i64 as u64 } else { f as u64 };
+                            inst.op = Op::ConstInt((v & ty_mask(ty)) as i64);
                         }
                     }
                     Op::Select { cond, a: sa, b: sb } => {
                         if sa == sb {
                             replaced_with = sa;
                         } else if scratch.val_kind[cond.0 as usize] == VK_INT {
-                            replaced_with = if scratch.val_data[cond.0 as usize] != 0 { sa } else { sb };
+                            replaced_with = if (scratch.val_data[cond.0 as usize]
+                                & ty_mask(func.val_ty(cond)))
+                                != 0
+                            {
+                                sa
+                            } else {
+                                sb
+                            };
                         } else if ty.is_int() {
                             let (sak, sbk) = (
                                 scratch.val_kind[sa.0 as usize],
@@ -3466,7 +3590,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
                 }
                 if let Op::ConstInt(c) = inst.op {
                     scratch.val_kind[d] = VK_INT;
-                    scratch.val_data[d] = c as u64;
+                    scratch.val_data[d] = (c as u64) & ty_mask(ty);
                     if has_meta && func.inst_meta[ii].1 == OriginTag::OverflowTrap {
                         func.inst_meta[ii].1 = OriginTag::UserWork;
                     }
@@ -3680,7 +3804,7 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
             && let Term::BrIf { cond, then_bb, then_args, else_bb, else_args } = term
         {
             let known = if scratch.val_kind[cond.0 as usize] == VK_INT {
-                Some(scratch.val_data[cond.0 as usize] != 0)
+                Some((scratch.val_data[cond.0 as usize] & ty_mask(func.val_ty(cond))) != 0)
             } else {
                 scratch.cond_guards.iter().find_map(|&(kc, kv)| (kc == cond).then_some(kv != 0))
             };
@@ -4081,7 +4205,9 @@ fn run_two_stage(func: &mut IrFunc, cfg: &OptConfig, scratch: &mut OptScratch) {
         scratch.loop_forest_valid = false;
     }
 
-    let max_tco_args: u16 = if cfg!(windows) { 4 } else { 6 };
+    let fn_is_win64 = matches!(func.call_conv, CallConv::ExternWin64)
+        || (!matches!(func.call_conv, CallConv::ExternSysV) && func.target_is_win64);
+    let max_tco_args: u16 = if fn_is_win64 { 4 } else { 6 };
     let has_hoists = !scratch.hoist_insts.is_empty();
 
     if !has_hoists && !any_nop && !any_block_dropped {
@@ -4672,7 +4798,6 @@ pub fn pass_inline_with(
                             func.inst_meta.push((call_meta.0, m.1));
                         }
                     }
-                    let insts_len = func.insts.len() as u32 - insts_start;
                     let copy_args = |range: ArgRange, dst_args: &mut Vec<ValueId>| -> ArgRange {
                         if range.len == 0 {
                             return ArgRange::EMPTY;
@@ -4704,12 +4829,60 @@ pub fn pass_inline_with(
                                 &mut func.args,
                             ),
                         },
-                        Term::TailCall { target_fn, args, call_conv } => Term::TailCall {
-                            target_fn,
-                            args: copy_args(args, &mut func.args),
-                            call_conv,
-                        },
+                        Term::TailCall { target_fn, args, call_conv } => {
+                            let call_args = copy_args(args, &mut func.args);
+                            func.ir_flags |= IR_FLAG_HAS_CALLS;
+                            let br_args = if results == 0 {
+                                func.insts.push(Inst {
+                                    dst: ValueId::NONE,
+                                    ty: IrType::Void,
+                                    op: Op::Call { target_fn, args: call_args, call_conv },
+                                });
+                                if has_meta {
+                                    func.inst_meta.push(call_meta);
+                                }
+                                ArgRange::EMPTY
+                            } else {
+                                let br_start = func.args.len() as u32;
+                                let r0_ty = func.insts[idx].ty;
+                                let r0 = func.new_value(r0_ty);
+                                let call_ii = func.insts.len() as u32;
+                                func.val_def[r0.0 as usize] = call_ii;
+                                func.insts.push(Inst {
+                                    dst: r0,
+                                    ty: r0_ty,
+                                    op: Op::Call { target_fn, args: call_args, call_conv },
+                                });
+                                if has_meta {
+                                    func.inst_meta.push(call_meta);
+                                }
+                                func.args.push(r0);
+                                for j in 1..results {
+                                    let rj_inst = func.insts[idx + j];
+                                    let ret_idx = if let Op::CallRet(k) = rj_inst.op {
+                                        k
+                                    } else {
+                                        j as u8
+                                    };
+                                    let rj = func.new_value(rj_inst.ty);
+                                    let rj_ii = func.insts.len() as u32;
+                                    func.val_def[rj.0 as usize] = rj_ii;
+                                    func.insts.push(Inst {
+                                        dst: rj,
+                                        ty: rj_inst.ty,
+                                        op: Op::CallRet(ret_idx),
+                                    });
+                                    if has_meta {
+                                        func.inst_meta.push(call_meta);
+                                    }
+                                    func.args.push(rj);
+                                }
+                                ArgRange { start: br_start, len: results as u16 }
+                            };
+                            Term::Br { target: cont_id, args: br_args }
+                        }
                     };
+                    let insts_len = func.insts.len() as u32 - insts_start;
                     func.blocks.push(Block {
                         params_start, params_len, insts_start, insts_len, term,
                         is_cold: cblk.is_cold || orig_cold,

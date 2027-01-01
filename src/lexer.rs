@@ -1500,82 +1500,277 @@ pub fn find_newline(bytes: &[u8], start: usize) -> usize {
     len
 }
 
-/// Skips an indented top-level block starting at `body_start` (immediately after
-/// the header's `\n`) at raw memory-bandwidth speed without tokenizing it.
-/// Returns the byte offset of the first non-blank, non-comment column-0 line
-/// (or `bytes.len()`).
+/// 256-byte lookup table for Pass 1 body skipping and chunk boundary scanning:
+/// 0 = normal byte, 1 = `\n`, 2 = open delim `([{`, 3 = close delim `)]}`,
+/// 4 = `"`, 5 = `#`, 6 = `'`.
+const BODY_SCAN_CLASS: [u8; 256] = {
+    let mut t = [0u8; 256];
+    t[b'\n' as usize] = 1;
+    t[b'(' as usize] = 2;
+    t[b'[' as usize] = 2;
+    t[b'{' as usize] = 2;
+    t[b')' as usize] = 3;
+    t[b']' as usize] = 3;
+    t[b'}' as usize] = 3;
+    t[b'"' as usize] = 4;
+    t[b'#' as usize] = 5;
+    t[b'\'' as usize] = 6;
+    t
+};
+
+/// Advances past one logical line starting at `i` (consuming any multiline raw strings
+/// `r#*"..."#*` in full) while updating `depth` for balanced `()`, `[]`, `{}`.
+/// Returns the byte offset immediately after the terminating `\n` (or `bytes.len()`).
 #[inline]
-pub fn skip_indented_body(bytes: &[u8], mut pos: usize) -> usize {
+fn advance_line_tracking_depth(bytes: &[u8], mut i: usize, depth: &mut u32) -> usize {
     let len = bytes.len();
-    while pos < len {
-        let b = bytes[pos];
-        if b == b' ' || b == b'\t' || b == b'\n' || b == b'\r' || b == b'#' {
-            let nl = find_newline(bytes, pos);
-            pos = if nl < len { nl + 1 } else { len };
-        } else {
-            break;
+    while i < len {
+        while i + 4 <= len
+            && (BODY_SCAN_CLASS[bytes[i] as usize]
+                | BODY_SCAN_CLASS[bytes[i + 1] as usize]
+                | BODY_SCAN_CLASS[bytes[i + 2] as usize]
+                | BODY_SCAN_CLASS[bytes[i + 3] as usize])
+                == 0
+        {
+            i += 4;
         }
-    }
-    pos
-}
-
-/// Splits a large source buffer into `num_chunks` byte ranges aligned on
-/// column-0 top-level declaration boundaries (never splitting inside a body or
-/// between an `@attr` and its declaration).
-pub fn split_top_level_chunks(bytes: &[u8], num_chunks: usize) -> Vec<(usize, usize)> {
-    let len = bytes.len();
-    if len == 0 || num_chunks <= 1 {
-        return vec![(0, len)];
-    }
-    let chunk_size = len / num_chunks;
-    if chunk_size < 4096 {
-        return vec![(0, len)];
-    }
-
-    let mut bounds = Vec::with_capacity(num_chunks + 1);
-    bounds.push(0usize);
-
-    for k in 1..num_chunks {
-        let approx = k * chunk_size;
-        let prev = *bounds.last().unwrap();
-        if approx <= prev {
-            continue;
+        while i < len && BODY_SCAN_CLASS[bytes[i] as usize] == 0 {
+            i += 1;
         }
-        // Advance to next newline, then scan forward to a column-0 non-attribute item start.
-        let mut p = find_newline(bytes, approx);
-        if p < len {
-            p += 1;
+        if i >= len {
+            return len;
         }
-        while p < len {
-            let b = bytes[p];
-            // Only split at a column-0 non-whitespace, non-comment, non-attribute line
-            // whose previous non-blank line was NOT an attribute (`@`).
-            if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' && b != b'#' && b != b'@' {
-                // Check if this is safe (not immediately preceded by `@` attribute line).
-                if !prev_line_is_attr(bytes, p) {
-                    break;
+        match BODY_SCAN_CLASS[bytes[i] as usize] {
+            1 => return i + 1,
+            2 => {
+                *depth += 1;
+                i += 1;
+            }
+            3 => {
+                *depth = depth.saturating_sub(1);
+                i += 1;
+            }
+            4 => {
+                // `"` — either `r"..."` raw string or normal `"..."` string.
+                if i >= 1
+                    && bytes[i - 1] == b'r'
+                    && (i == 1 || !IDENT_CONT[bytes[i - 2] as usize])
+                {
+                    i += 1;
+                    while i < len && bytes[i] != b'"' {
+                        i += 1;
+                    }
+                    if i < len {
+                        i += 1;
+                    }
+                } else {
+                    i += 1;
+                    while i < len {
+                        let c = bytes[i];
+                        if c == b'\\' {
+                            if i + 1 < len && bytes[i + 1] != b'\n' {
+                                i += 2;
+                                continue;
+                            }
+                            i += 1;
+                            break;
+                        }
+                        if c == b'"' {
+                            i += 1;
+                            break;
+                        }
+                        if c == b'\n' {
+                            break;
+                        }
+                        i += 1;
+                    }
                 }
             }
-            let nl = find_newline(bytes, p);
-            p = if nl < len { nl + 1 } else { len };
-        }
-        if p > prev && p < len {
-            bounds.push(p);
+            5 => {
+                // `#` — either `r#+"..."#+` raw string or `#` line comment.
+                if i >= 1
+                    && bytes[i - 1] == b'r'
+                    && (i == 1 || !IDENT_CONT[bytes[i - 2] as usize])
+                {
+                    let mut p = i + 1;
+                    while p < len && bytes[p] == b'#' {
+                        p += 1;
+                    }
+                    if p < len && bytes[p] == b'"' {
+                        let hashes = p - i;
+                        i = p + 1;
+                        while i < len {
+                            while i < len && bytes[i] != b'"' {
+                                i += 1;
+                            }
+                            if i >= len {
+                                break;
+                            }
+                            let mut h = 0;
+                            while h < hashes && i + 1 + h < len && bytes[i + 1 + h] == b'#' {
+                                h += 1;
+                            }
+                            i += 1 + h;
+                            if h == hashes {
+                                break;
+                            }
+                        }
+                        continue;
+                    }
+                }
+                let nl = find_newline(bytes, i + 1);
+                return if nl < len { nl + 1 } else { len };
+            }
+            _ => {
+                // `'` — byte literal.
+                i += 1;
+                while i < len {
+                    let c = bytes[i];
+                    if c == b'\\' {
+                        if i + 1 < len && bytes[i + 1] != b'\n' {
+                            i += 2;
+                            continue;
+                        }
+                        i += 1;
+                        break;
+                    }
+                    if c == b'\'' {
+                        i += 1;
+                        break;
+                    }
+                    if c == b'\n' {
+                        break;
+                    }
+                    i += 1;
+                }
+            }
         }
     }
-    bounds.push(len);
-
-    bounds.windows(2).map(|w| (w[0], w[1])).collect()
+    len
 }
 
-fn prev_line_is_attr(bytes: &[u8], pos: usize) -> bool {
-    if pos == 0 {
+#[inline]
+fn is_raw_string_quote(bytes: &[u8], q: usize) -> bool {
+    let mut p = q;
+    while p > 0 && bytes[p - 1] == b'#' {
+        p -= 1;
+    }
+    p > 0 && bytes[p - 1] == b'r' && (p == 1 || !IDENT_CONT[bytes[p - 2] as usize])
+}
+
+/// Fast 32-byte unrolled SWAR check for whether `bytes` may contain any raw string (`r"..."` or `r#+"..."#+`).
+#[inline]
+pub fn has_raw_string(bytes: &[u8]) -> bool {
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const QUOT: u64 = 0x2222_2222_2222_2222;
+    let len = bytes.len();
+    let mut i = 0usize;
+    while i + 32 <= len {
+        let w0 = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap()) ^ QUOT;
+        let w1 = u64::from_ne_bytes(bytes[i + 8..i + 16].try_into().unwrap()) ^ QUOT;
+        let w2 = u64::from_ne_bytes(bytes[i + 16..i + 24].try_into().unwrap()) ^ QUOT;
+        let w3 = u64::from_ne_bytes(bytes[i + 24..i + 32].try_into().unwrap()) ^ QUOT;
+        let m0 = w0.wrapping_sub(LO) & !w0 & HI;
+        let m1 = w1.wrapping_sub(LO) & !w1 & HI;
+        let m2 = w2.wrapping_sub(LO) & !w2 & HI;
+        let m3 = w3.wrapping_sub(LO) & !w3 & HI;
+        if (m0 | m1 | m2 | m3) != 0 {
+            for k in 0..32 {
+                if bytes[i + k] == b'"' && is_raw_string_quote(bytes, i + k) {
+                    return true;
+                }
+            }
+        }
+        i += 32;
+    }
+    while i < len {
+        if bytes[i] == b'"' && is_raw_string_quote(bytes, i) {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+#[inline]
+fn starts_kw(rest: &[u8], kw: &[u8]) -> bool {
+    rest.starts_with(kw) && {
+        let after = rest.get(kw.len()).copied().unwrap_or(b' ');
+        !(after.is_ascii_alphanumeric() || after == b'_')
+    }
+}
+
+#[inline]
+fn starts_top_level_decl(bytes: &[u8], pos: usize) -> bool {
+    let rest = &bytes[pos..];
+    if rest.is_empty() {
         return false;
     }
-    let mut end = pos;
-    while end > 0 {
-        // Step back over '\n' (and optional '\r')
-        let mut line_end = end - 1;
+    match rest[0] {
+        b'@' => true,
+        b'f' => starts_kw(rest, b"fn") || starts_kw(rest, b"flags"),
+        b's' => starts_kw(rest, b"struct") || starts_kw(rest, b"static_assert"),
+        b'e' => starts_kw(rest, b"enum") || starts_kw(rest, b"extern"),
+        b'v' => starts_kw(rest, b"view") || starts_kw(rest, b"vtable"),
+        b'a' => starts_kw(rest, b"asm"),
+        b'k' => starts_kw(rest, b"kernel"),
+        b't' => starts_kw(rest, b"type"),
+        b'c' => starts_kw(rest, b"const"),
+        b'u' => starts_kw(rest, b"use"),
+        b'o' => starts_kw(rest, b"objc"),
+        _ => false,
+    }
+}
+
+/// Column-0 declaration starter that cannot validly appear inside a multiline expression or type.
+#[inline]
+fn starts_safe_split_decl(bytes: &[u8], pos: usize) -> bool {
+    let rest = &bytes[pos..];
+    if rest.is_empty() {
+        return false;
+    }
+    if rest.starts_with(b"fn ") || rest.starts_with(b"fn\t") {
+        let mut p = 3;
+        while p < rest.len() && (rest[p] == b' ' || rest[p] == b'\t') {
+            p += 1;
+        }
+        return p < rest.len() && (rest[p].is_ascii_alphabetic() || rest[p] == b'_');
+    }
+    let kw: &[u8] = match rest[0] {
+        b's' => {
+            if rest.starts_with(b"static_assert") {
+                let after = rest.get(13).copied().unwrap_or(b' ');
+                return after == b' ' || after == b'\t' || after == b'(';
+            }
+            b"struct"
+        }
+        b'e' => b"enum",
+        b'f' => b"flags",
+        b'v' => {
+            if rest.starts_with(b"vtable") {
+                b"vtable"
+            } else {
+                b"view"
+            }
+        }
+        b't' => b"type",
+        b'c' => b"const",
+        b'u' => b"use",
+        b'o' => b"objc",
+        b'a' => b"asm",
+        b'k' => b"kernel",
+        _ => return false,
+    };
+    rest.starts_with(kw) && matches!(rest.get(kw.len()).copied().unwrap_or(b' '), b' ' | b'\t')
+}
+
+/// Walks backwards over any immediately preceding column-0 `@attr` lines (ignoring blank/comment
+/// lines) so a chunk split lands before the item's first attribute.
+fn rewind_leading_attrs(bytes: &[u8], mut pos: usize) -> usize {
+    let mut best = pos;
+    while pos > 0 {
+        let mut line_end = pos - 1;
         if line_end > 0 && bytes[line_end - 1] == b'\r' {
             line_end -= 1;
         }
@@ -1589,12 +1784,173 @@ fn prev_line_is_attr(bytes: &[u8], pos: usize) -> bool {
             first += 1;
         }
         if first == line.len() || line[first] == b'#' {
-            end = line_start;
+            pos = line_start;
             continue;
         }
-        return line[0] == b'@';
+        if line[0] == b'@' {
+            best = line_start;
+            pos = line_start;
+            continue;
+        }
+        break;
     }
-    false
+    best
+}
+
+/// Skips an indented top-level block starting at `body_start` (immediately after
+/// the header's `\n`) while respecting multiline raw strings (`r#*"..."#*`) and
+/// balanced `()`, `[]`, `{}` delimiter depth.
+/// Returns the byte offset of the first non-blank, non-comment column-0 line
+/// at delimiter depth 0 (or `bytes.len()`).
+#[inline]
+pub fn skip_indented_body(bytes: &[u8], mut pos: usize) -> usize {
+    let len = bytes.len();
+    let mut depth: u32 = 0;
+    while pos < len {
+        let b = bytes[pos];
+        if depth == 0 {
+            if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' && b != b'#' {
+                break;
+            }
+        } else if starts_top_level_decl(bytes, pos) {
+            // Recover from unclosed `(` / `[` in incomplete files (e.g. LSP edits).
+            break;
+        }
+        pos = advance_line_tracking_depth(bytes, pos, &mut depth);
+    }
+    pos
+}
+
+/// Fast path for `skip_indented_body` when the caller already verified whether the chunk
+/// contains any raw strings (`r#*"..."#*`). Uses 8-byte SWAR newline skipping on the common path.
+#[inline]
+pub fn skip_indented_body_fast(bytes: &[u8], body_start: usize, chunk_has_raw: bool) -> usize {
+    if chunk_has_raw {
+        return skip_indented_body(bytes, body_start);
+    }
+    let len = bytes.len();
+    let mut pos = body_start;
+    while pos < len {
+        let b = bytes[pos];
+        if b != b' ' && b != b'\t' && b != b'\n' && b != b'\r' && b != b'#' {
+            if starts_top_level_decl(bytes, pos) {
+                return pos;
+            }
+            // Rare column-0 continuation line (e.g. multiline `(` / `[`): verify exact depth.
+            return skip_indented_body(bytes, body_start);
+        }
+        let nl = find_newline(bytes, pos);
+        pos = if nl < len { nl + 1 } else { len };
+    }
+    len
+}
+
+/// Splits a large source buffer into `num_chunks` byte ranges aligned on
+/// column-0 top-level declaration boundaries (never splitting inside a body,
+/// multiline raw string, unclosed delimiter, or between an `@attr` and its declaration).
+pub fn split_top_level_chunks(bytes: &[u8], num_chunks: usize) -> Vec<(usize, usize)> {
+    split_top_level_chunks_with_raw(bytes, num_chunks).0
+}
+
+/// Same as `split_top_level_chunks`, also returning whether the buffer contains any raw string
+/// (`r"..."` / `r#+"..."#+`) so callers can avoid re-scanning each chunk in `scan_top_level`.
+pub fn split_top_level_chunks_with_raw(
+    bytes: &[u8],
+    num_chunks: usize,
+) -> (Vec<(usize, usize)>, bool) {
+    let len = bytes.len();
+    if len == 0 || num_chunks <= 1 {
+        return (vec![(0, len)], has_raw_string(bytes));
+    }
+    let chunk_size = len / num_chunks;
+    if chunk_size < 4096 {
+        return (vec![(0, len)], has_raw_string(bytes));
+    }
+
+    let any_raw = has_raw_string(bytes);
+
+    let mut bounds = Vec::with_capacity(num_chunks + 1);
+    bounds.push(0usize);
+
+    if !any_raw {
+        for k in 1..num_chunks {
+            let approx = k * chunk_size;
+            let prev = *bounds.last().unwrap();
+            if approx <= prev {
+                continue;
+            }
+            let mut p = find_newline(bytes, approx);
+            if p < len {
+                p += 1;
+            }
+            while p < len {
+                if starts_safe_split_decl(bytes, p) {
+                    let split = rewind_leading_attrs(bytes, p);
+                    if split > prev {
+                        bounds.push(split);
+                        break;
+                    }
+                }
+                let nl = find_newline(bytes, p);
+                p = if nl < len { nl + 1 } else { len };
+            }
+        }
+        bounds.push(len);
+        return (bounds.windows(2).map(|w| (w[0], w[1])).collect(), false);
+    }
+
+    let mut next_k = 1usize;
+    let mut target = chunk_size;
+    let mut depth: u32 = 0;
+    let mut prev_is_attr = false;
+    let mut pos = 0usize;
+
+    while pos < len {
+        if depth == 0 {
+            let b = bytes[pos];
+            if b == b'@' {
+                if pos >= target && !prev_is_attr {
+                    bounds.push(pos);
+                    while next_k < num_chunks && next_k * chunk_size <= pos {
+                        next_k += 1;
+                    }
+                    if next_k >= num_chunks {
+                        break;
+                    }
+                    target = next_k * chunk_size;
+                }
+                prev_is_attr = true;
+            } else if b == b'\n' || b == b'\r' || b == b'#' {
+                // Blank or column-0 comment line: preserve `prev_is_attr`.
+            } else if b == b' ' || b == b'\t' {
+                if prev_is_attr {
+                    let mut p = pos + 1;
+                    while p < len && (bytes[p] == b' ' || bytes[p] == b'\t') {
+                        p += 1;
+                    }
+                    if p < len && bytes[p] != b'\n' && bytes[p] != b'\r' && bytes[p] != b'#' {
+                        prev_is_attr = false;
+                    }
+                }
+            } else {
+                if pos >= target && !prev_is_attr {
+                    bounds.push(pos);
+                    while next_k < num_chunks && next_k * chunk_size <= pos {
+                        next_k += 1;
+                    }
+                    if next_k >= num_chunks {
+                        break;
+                    }
+                    target = next_k * chunk_size;
+                }
+                prev_is_attr = false;
+            }
+        }
+        pos = advance_line_tracking_depth(bytes, pos, &mut depth);
+    }
+
+    bounds.push(len);
+    (bounds.windows(2).map(|w| (w[0], w[1])).collect(), true)
 }
 
 #[inline]

@@ -453,7 +453,7 @@ mod platform {
             *mut PdhFmtCounterValueItemW,
         ) -> u32,
         close: unsafe extern "system" fn(*mut c_void) -> u32,
-        buf: Vec<u8>,
+        buf: Vec<u64>,
     }
 
     impl PdhGpu {
@@ -515,7 +515,7 @@ mod platform {
                 if (self.collect)(self.query) != 0 {
                     return None;
                 }
-                let mut buf_size = self.buf.len() as u32;
+                let mut buf_size = u32::try_from(self.buf.len() * 8).ok()?;
                 let mut item_count: u32 = 0;
                 let ptr = if self.buf.is_empty() {
                     null_mut()
@@ -530,7 +530,8 @@ mod platform {
                     ptr,
                 );
                 if status == PDH_MORE_DATA && buf_size > 0 {
-                    self.buf.resize(buf_size as usize, 0);
+                    self.buf.resize((buf_size as usize).div_ceil(8), 0);
+                    buf_size = u32::try_from(self.buf.len() * 8).ok()?;
                     status = (self.get_array)(
                         self.counter,
                         PDH_FMT_DOUBLE,
@@ -541,6 +542,14 @@ mod platform {
                 }
                 if status != 0 {
                     return if item_count == 0 { Some(0.0) } else { None };
+                }
+                if item_count == 0 {
+                    return Some(0.0);
+                }
+                let need = (item_count as usize)
+                    .checked_mul(std::mem::size_of::<PdhFmtCounterValueItemW>())?;
+                if need > self.buf.len() * 8 {
+                    return None;
                 }
                 let items = std::slice::from_raw_parts(
                     self.buf.as_ptr() as *const PdhFmtCounterValueItemW,

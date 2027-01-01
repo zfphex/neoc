@@ -657,7 +657,9 @@ FnParamType :
     are defined via `type Name = fn(...)`.
   - *Non-null & `Copy`:* Function pointers are `Copy`, support `==` and `!=`, and MAY be
     stored in `struct` fields, `Vec[T]`, `Map[K, V]`, `[T, N]`, `Option[T]`, and passed to
-    `spawn` or `RingBuffer[T]`. Nullable function pointers are represented as `Option[fn(...)]`.
+    `spawn`. Nullable function pointers are represented as `Option[fn(...)]` (use
+    `RingBuffer[Option[fn(...)]]` when sending function pointers through a ring buffer,
+    since `RingBuffer[T]` requires zero-initializable `T`).
   - *Obtaining & calling:* Referring to a top-level function (`f`, `pkg.f`, or `Type.method`)
     in expression position without an immediate `(` yields its function pointer value.
     Invoking a function-pointer-typed expression uses standard call syntax `cb(args...)` and
@@ -674,7 +676,10 @@ FnParamType :
   - Function pointers are NOT permitted in `as_bytes` (preventing address disclosure in
     `sandbox` builds) and CANNOT be cast to or from integers (even inside `unsafe:`). In
     the `native` profile inside an `unsafe:` block, a function pointer MAY be cast one-way
-    to `Ptr[void]` (`cb as Ptr[void]`) for C FFI interop.
+    to `Ptr[void]` (`cb as Ptr[void]`) for C FFI interop. `@interrupt`, `@naked`, and
+    incompatible-`@arch` top-level function names cannot form callable `fn(...)` values,
+    but their raw code address MAY likewise be cast via `f as Ptr[void]` inside `unsafe:`
+    in `native` (e.g., to populate interrupt or descriptor tables).
   - `extern fn(...) -> Ret` is restricted to the `native` profile, accepts only C-ABI-compatible
     parameter and return types, is valid in `@repr(c)` structs and `extern:` signatures, and
     requires an `unsafe:` block to call. Plain `fn(...) -> Ret` is memory-safe in both

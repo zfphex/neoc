@@ -106,6 +106,8 @@ ProfileStmt :
   any slice `[T]` of a POD element type, or of the UTF-8 contents of a `str` or `String`:
   - Calling `as_bytes` on a composite containing heap handles, pointers, slices, `str`, or `@drop`
     is a compile-time error.
+  - Compiler-inserted internal or tail padding bytes in initialized POD structs are
+    zero-initialized so `as_bytes` never exposes uninitialized stack or heap memory.
   - Because the returned `[u8]` slice is read-only and bounds-checked, `as_bytes` is memory-safe
     and permitted in both `native` and `sandbox` profiles without `unsafe:`.
 ]

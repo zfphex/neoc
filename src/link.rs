@@ -1623,19 +1623,25 @@ pub mod jit {
         };
     }
     const CRASH_SLOTS: usize = 16;
+    // Bit 0 (1): owned/init/draining; bit 1 (2): live; bits 2..31: active reader count (step 4).
+    const SLOT_FREE: u32 = 0;
+    const SLOT_OWNED: u32 = 1;
+    const SLOT_LIVE: u32 = 2;
+    const SLOT_READER: u32 = 4;
 
     struct CrashSlot {
-        state: std::sync::atomic::AtomicU8,
+        state: std::sync::atomic::AtomicU32,
         ctx: core::cell::UnsafeCell<CrashCtx>,
     }
 
-    // SAFETY: `ctx` is only written while `state == 1` (exclusively claimed) and read while `state == 2`.
+    // SAFETY: `ctx` is only written while `state == SLOT_OWNED` (exclusively owned, 0 readers)
+    // and only read while a crash-handler reader holds a reader count (`state >= SLOT_READER`).
     unsafe impl Sync for CrashSlot {}
 
     impl CrashSlot {
         const fn new() -> Self {
             Self {
-                state: std::sync::atomic::AtomicU8::new(0),
+                state: std::sync::atomic::AtomicU32::new(SLOT_FREE),
                 ctx: core::cell::UnsafeCell::new(CrashCtx::EMPTY),
             }
         }
@@ -1703,22 +1709,72 @@ pub mod jit {
         best
     }
 
+    #[allow(dead_code)]
+    struct ActiveCrashCtx {
+        ctx: CrashCtx,
+        slot: usize,
+    }
+
+    impl Drop for ActiveCrashCtx {
+        fn drop(&mut self) {
+            if self.slot < CRASH_SLOTS {
+                GLOBAL_CRASH_SLOTS[self.slot]
+                    .state
+                    .fetch_sub(SLOT_READER, std::sync::atomic::Ordering::Release);
+            }
+        }
+    }
+
+    #[allow(dead_code)]
     #[inline]
-    fn load_active_crash_ctx() -> CrashCtx {
+    fn acquire_active_crash_ctx() -> ActiveCrashCtx {
         let local = ACTIVE_CRASH_CTX.with(|cell| cell.get());
         if local.trampoline.is_some() {
-            return local;
+            return ActiveCrashCtx {
+                ctx: local,
+                slot: usize::MAX,
+            };
         }
-        let idx = GLOBAL_CRASH_SLOT.load(std::sync::atomic::Ordering::Acquire);
-        if idx < CRASH_SLOTS
-            && GLOBAL_CRASH_SLOTS[idx]
-                .state
-                .load(std::sync::atomic::Ordering::Acquire)
-                == 2
-        {
-            return unsafe { *GLOBAL_CRASH_SLOTS[idx].ctx.get() };
+        let hint = GLOBAL_CRASH_SLOT.load(std::sync::atomic::Ordering::Acquire);
+        let mut attempt = 0usize;
+        while attempt <= CRASH_SLOTS {
+            let idx = if attempt == 0 {
+                if hint < CRASH_SLOTS {
+                    hint
+                } else {
+                    attempt += 1;
+                    continue;
+                }
+            } else {
+                let i = attempt - 1;
+                if i == hint {
+                    attempt += 1;
+                    continue;
+                }
+                i
+            };
+            let slot = &GLOBAL_CRASH_SLOTS[idx];
+            let mut st = slot.state.load(std::sync::atomic::Ordering::Acquire);
+            while (st & SLOT_LIVE) != 0 && st < u32::MAX - SLOT_READER {
+                match slot.state.compare_exchange_weak(
+                    st,
+                    st + SLOT_READER,
+                    std::sync::atomic::Ordering::AcqRel,
+                    std::sync::atomic::Ordering::Acquire,
+                ) {
+                    Ok(_) => {
+                        let ctx = unsafe { *slot.ctx.get() };
+                        return ActiveCrashCtx { ctx, slot: idx };
+                    }
+                    Err(next) => st = next,
+                }
+            }
+            attempt += 1;
         }
-        CrashCtx::EMPTY
+        ActiveCrashCtx {
+            ctx: CrashCtx::EMPTY,
+            slot: usize::MAX,
+        }
     }
 
     /// RAII guard that registers a JIT image with the OS crash handler on the current
@@ -1727,7 +1783,6 @@ pub mod jit {
     pub struct CrashGuard<'a> {
         prev: CrashCtx,
         slot: usize,
-        prev_slot: usize,
         _borrow: core::marker::PhantomData<&'a ()>,
     }
 
@@ -1772,8 +1827,8 @@ pub mod jit {
                 if GLOBAL_CRASH_SLOTS[i]
                     .state
                     .compare_exchange(
-                        0,
-                        1,
+                        SLOT_FREE,
+                        SLOT_OWNED,
                         std::sync::atomic::Ordering::AcqRel,
                         std::sync::atomic::Ordering::Relaxed,
                     )
@@ -1782,21 +1837,18 @@ pub mod jit {
                     unsafe { *GLOBAL_CRASH_SLOTS[i].ctx.get() = cur };
                     GLOBAL_CRASH_SLOTS[i]
                         .state
-                        .store(2, std::sync::atomic::Ordering::Release);
+                        .store(SLOT_LIVE, std::sync::atomic::Ordering::Release);
                     slot = i;
                     break;
                 }
                 i += 1;
             }
-            let prev_slot = if slot < CRASH_SLOTS {
-                GLOBAL_CRASH_SLOT.swap(slot, std::sync::atomic::Ordering::AcqRel)
-            } else {
-                usize::MAX
-            };
+            if slot < CRASH_SLOTS {
+                GLOBAL_CRASH_SLOT.store(slot, std::sync::atomic::Ordering::Release);
+            }
             Self {
                 prev,
                 slot,
-                prev_slot,
                 _borrow: core::marker::PhantomData,
             }
         }
@@ -1806,15 +1858,47 @@ pub mod jit {
         fn drop(&mut self) {
             ACTIVE_CRASH_CTX.with(|c| c.set(self.prev));
             if self.slot < CRASH_SLOTS {
-                let _ = GLOBAL_CRASH_SLOT.compare_exchange(
-                    self.slot,
-                    self.prev_slot,
-                    std::sync::atomic::Ordering::AcqRel,
-                    std::sync::atomic::Ordering::Relaxed,
-                );
-                GLOBAL_CRASH_SLOTS[self.slot]
-                    .state
-                    .store(0, std::sync::atomic::Ordering::Release);
+                let slot = &GLOBAL_CRASH_SLOTS[self.slot];
+                // Atomically transition LIVE -> OWNED/DRAINING (bit 1 -> bit 0) while preserving
+                // active reader count in upper bits; blocks new readers and slot reclamation.
+                slot.state
+                    .fetch_xor(SLOT_LIVE | SLOT_OWNED, std::sync::atomic::Ordering::AcqRel);
+                if GLOBAL_CRASH_SLOT
+                    .compare_exchange(
+                        self.slot,
+                        usize::MAX,
+                        std::sync::atomic::Ordering::AcqRel,
+                        std::sync::atomic::Ordering::Relaxed,
+                    )
+                    .is_ok()
+                {
+                    let mut i = 0;
+                    while i < CRASH_SLOTS {
+                        if i != self.slot
+                            && (GLOBAL_CRASH_SLOTS[i]
+                                .state
+                                .load(std::sync::atomic::Ordering::Acquire)
+                                & SLOT_LIVE)
+                                != 0
+                        {
+                            let _ = GLOBAL_CRASH_SLOT.compare_exchange(
+                                usize::MAX,
+                                i,
+                                std::sync::atomic::Ordering::AcqRel,
+                                std::sync::atomic::Ordering::Relaxed,
+                            );
+                            break;
+                        }
+                        i += 1;
+                    }
+                }
+                // Wait until all active crash-handler readers finish reading `ctx`
+                // before returning (ending `'a`) and freeing the slot.
+                while slot.state.load(std::sync::atomic::Ordering::Acquire) != SLOT_OWNED {
+                    core::hint::spin_loop();
+                }
+                slot.state
+                    .store(SLOT_FREE, std::sync::atomic::Ordering::Release);
             }
         }
     }
@@ -1983,7 +2067,8 @@ pub mod jit {
 
     #[cfg(windows)]
     unsafe extern "system" fn windows_veh_handler(ep: *const ExceptionPointers) -> i32 {
-        let c = load_active_crash_ctx();
+        let active = acquire_active_crash_ctx();
+        let c = active.ctx;
         if c.trampoline.is_none() || ep.is_null() {
             return 0; // EXCEPTION_CONTINUE_SEARCH
         }
@@ -2295,6 +2380,7 @@ pub mod jit {
                 WriteFile(stderr, buf.as_ptr(), pos as u32, &mut written, ptr::null_mut());
             }
         }
+        drop(active);
         unsafe { ExitProcess(rec.code) };
     }
 
@@ -2328,7 +2414,8 @@ pub mod jit {
 
     #[cfg(target_os = "macos")]
     unsafe extern "C" fn macos_sig_handler(sig: i32, _info: *const u8, uctx: *const u8) {
-        let c = load_active_crash_ctx();
+        let active = acquire_active_crash_ctx();
+        let c = active.ctx;
         let mut pc: usize = 0;
         if !uctx.is_null() {
             // 64-bit Darwin ucontext_t: uc_mcontext pointer is at byte offset 48.
@@ -2356,6 +2443,7 @@ pub mod jit {
         };
         let mut buf = [0u8; 512];
         let len = unsafe { format_crash_msg(&mut buf, reason, sig as u32, pc, is_trap, c) };
+        drop(active);
         unsafe {
             let _ = write(2, buf.as_ptr().cast(), len);
             _exit(128 + sig);
@@ -6304,7 +6392,7 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
                 // X86_64_RELOC_GOT_LOAD (3, pcrel=1)
                 let r: u32 =
                     (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (3 << 28);
-                text_relocs.extend_from_slice(&((*site + 3) as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&(*site as i32).to_le_bytes());
                 text_relocs.extend_from_slice(&r.to_le_bytes());
             }
         }
@@ -6329,7 +6417,7 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
                 // X86_64_RELOC_SIGNED (1, pcrel=1)
                 let r: u32 =
                     (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (1 << 28);
-                text_relocs.extend_from_slice(&((*site + 3) as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&(*site as i32).to_le_bytes());
                 text_relocs.extend_from_slice(&r.to_le_bytes());
             }
         }
@@ -6350,7 +6438,7 @@ pub fn emit_macho_object(prog: &LinkedProgram) -> Vec<u8> {
             TargetArch::X86_64 => {
                 let r: u32 =
                     (sym_idx & 0x00FF_FFFF) | (1 << 24) | (2 << 25) | (1 << 27) | (1 << 28);
-                text_relocs.extend_from_slice(&((*site + 3) as i32).to_le_bytes());
+                text_relocs.extend_from_slice(&(*site as i32).to_le_bytes());
                 text_relocs.extend_from_slice(&r.to_le_bytes());
             }
         }
@@ -6700,8 +6788,30 @@ pub fn emit_elf_64(prog: &LinkedProgram) -> Vec<u8> {
 
     let text_fileoff = PAGE_SIZE;
     let text_vaddr = BASE_VADDR + text_fileoff;
-    let text_size = prog.code.len() as u64;
-    let entry_vaddr = text_vaddr + prog.entry_offset.unwrap_or(0) as u64;
+    // Append a Linux `_start` trampoline for standard `main` executables, while keeping
+    // direct `e_entry` for custom freestanding `@entry` kernels.
+    let emit_start = prog.entry_offset.is_some_and(|main_off| {
+        !prog
+            .fn_symbols
+            .iter()
+            .any(|(name, off)| *off == main_off && name != "main")
+    });
+    let start_off = align_up_usize(prog.code.len(), 16);
+    let start_stub_len = match prog.arch {
+        TargetArch::X86_64 => 18,
+        TargetArch::AArch64 => 16,
+    };
+    let text_size = if emit_start {
+        (start_off + start_stub_len) as u64
+    } else {
+        prog.code.len() as u64
+    };
+    let entry_vaddr = text_vaddr
+        + if emit_start {
+            start_off as u64
+        } else {
+            prog.entry_offset.unwrap_or(0) as u64
+        };
 
     // Build dynamic tables: `.dynstr`, `.dynsym`, SysV `.hash`, `.rela.dyn`, `.got`, `.dynamic`.
     let mut dynstr: Vec<u8> = vec![0];
@@ -6851,6 +6961,41 @@ pub fn emit_elf_64(prog: &LinkedProgram) -> Vec<u8> {
     out.resize(text_fileoff as usize, 0);
     let text_start = out.len();
     out.extend_from_slice(&prog.code);
+    if emit_start {
+        let main_off = prog.entry_offset.unwrap();
+        match prog.arch {
+            TargetArch::X86_64 => {
+                out.resize(text_start + start_off, 0x90);
+                let disp = (main_off as i64 - (start_off as i64 + 7)) as i32;
+                let mut stub = [
+                    0x31, 0xED, // xor ebp, ebp
+                    0xE8, 0, 0, 0, 0, // call rel32(main)
+                    0x89, 0xC7, // mov edi, eax
+                    0xB8, 0xE7, 0x00, 0x00, 0x00, // mov eax, 231 (SYS_exit_group)
+                    0x0F, 0x05, // syscall
+                    0x0F, 0x0B, // ud2
+                ];
+                stub[3..7].copy_from_slice(&disp.to_le_bytes());
+                out.extend_from_slice(&stub);
+            }
+            TargetArch::AArch64 => {
+                while out.len() - text_start < start_off {
+                    if start_off - (out.len() - text_start) >= 4 {
+                        out.extend_from_slice(&0xD503_201Fu32.to_le_bytes());
+                    } else {
+                        out.push(0);
+                    }
+                }
+                let imm26 =
+                    (((main_off as isize - start_off as isize) >> 2) as u32) & 0x03FF_FFFF;
+                let bl = 0x9400_0000u32 | imm26;
+                out.extend_from_slice(&bl.to_le_bytes());
+                out.extend_from_slice(&0xD280_0BC8u32.to_le_bytes()); // mov x8, #94 (SYS_exit_group)
+                out.extend_from_slice(&0xD400_0001u32.to_le_bytes()); // svc #0
+                out.extend_from_slice(&0xD420_0000u32.to_le_bytes()); // brk #0
+            }
+        }
+    }
     let text_end = out.len();
 
     // Patch GOT jump stubs in `.text` to point to `.got[idx]`.
@@ -7241,9 +7386,8 @@ pub fn emit_elf_with_symbols(prog: &LinkedProgram, text_vaddr: u64, is_reloc: bo
         TargetArch::X86_64 => 62,
         TargetArch::AArch64 => 183,
     };
+    let text_align: u64 = if prog.arch == TargetArch::AArch64 { 4096 } else { 16 };
     let debug_line = emit_dwarf_line_table(prog, text_vaddr);
-    let shstrtab: &[u8] = b"\0.text\0.symtab\0.strtab\0.debug_line\0.shstrtab\0";
-    // Offsets into shstrtab: .text=1, .symtab=7, .strtab=15, .debug_line=23, .shstrtab=35
     let mut strtab: Vec<u8> = Vec::with_capacity(1 + prog.fn_symbols.len() * 24);
     strtab.push(0);
     let mut symtab: Vec<u8> = Vec::with_capacity((prog.fn_symbols.len() + 2) * 24);
@@ -7279,14 +7423,124 @@ pub fn emit_elf_with_symbols(prog: &LinkedProgram, text_vaddr: u64, is_reloc: bo
         symtab.extend_from_slice(&sz.to_le_bytes());
     }
 
+    let has_patches = is_reloc
+        && (prog.imports.iter().any(|i| i.stub_offset != usize::MAX)
+            || !prog.extern_data_patches.is_empty());
+    let mut patched_code: Vec<u8> = if has_patches {
+        prog.code.clone()
+    } else {
+        Vec::new()
+    };
+    let mut rela_text: Vec<u8> = Vec::new();
+    if has_patches {
+        let mut sym_count: u32 = 2 + syms.len() as u32;
+        let mut undef_syms: FxHashMap<&str, u32> = FxHashMap::default();
+        for imp in &prog.imports {
+            if imp.stub_offset == usize::MAX {
+                continue;
+            }
+            let sym_idx = if let Some(&idx) = undef_syms.get(imp.name.as_str()) {
+                idx
+            } else {
+                let st_name = strtab.len() as u32;
+                strtab.extend_from_slice(imp.name.as_bytes());
+                strtab.push(0);
+                symtab.extend_from_slice(&st_name.to_le_bytes());
+                symtab.push(1 << 4); // STB_GLOBAL | STT_NOTYPE
+                symtab.push(0);
+                symtab.extend_from_slice(&0u16.to_le_bytes()); // SHN_UNDEF
+                symtab.extend_from_slice(&0u64.to_le_bytes());
+                symtab.extend_from_slice(&0u64.to_le_bytes());
+                let idx = sym_count;
+                sym_count += 1;
+                undef_syms.insert(imp.name.as_str(), idx);
+                idx
+            };
+            match prog.arch {
+                TargetArch::X86_64 => {
+                    patched_code[imp.stub_offset..imp.stub_offset + 6]
+                        .copy_from_slice(&[0xE9, 0, 0, 0, 0, 0x90]);
+                    let r_info = ((sym_idx as u64) << 32) | 4; // R_X86_64_PLT32
+                    rela_text.extend_from_slice(&((imp.stub_offset + 1) as u64).to_le_bytes());
+                    rela_text.extend_from_slice(&r_info.to_le_bytes());
+                    rela_text.extend_from_slice(&(-4i64).to_le_bytes());
+                }
+                TargetArch::AArch64 => {
+                    patched_code[imp.stub_offset..imp.stub_offset + 4]
+                        .copy_from_slice(&0x1400_0000u32.to_le_bytes());
+                    patched_code[imp.stub_offset + 4..imp.stub_offset + 8]
+                        .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                    patched_code[imp.stub_offset + 8..imp.stub_offset + 12]
+                        .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                    let r_info = ((sym_idx as u64) << 32) | 282; // R_AARCH64_JUMP26
+                    rela_text.extend_from_slice(&(imp.stub_offset as u64).to_le_bytes());
+                    rela_text.extend_from_slice(&r_info.to_le_bytes());
+                    rela_text.extend_from_slice(&0i64.to_le_bytes());
+                }
+            }
+        }
+        for (site, sym) in &prog.extern_data_patches {
+            let sym_idx = if let Some(&idx) = undef_syms.get(sym.as_str()) {
+                idx
+            } else {
+                let st_name = strtab.len() as u32;
+                strtab.extend_from_slice(sym.as_bytes());
+                strtab.push(0);
+                symtab.extend_from_slice(&st_name.to_le_bytes());
+                symtab.push(1 << 4); // STB_GLOBAL | STT_NOTYPE
+                symtab.push(0);
+                symtab.extend_from_slice(&0u16.to_le_bytes()); // SHN_UNDEF
+                symtab.extend_from_slice(&0u64.to_le_bytes());
+                symtab.extend_from_slice(&0u64.to_le_bytes());
+                let idx = sym_count;
+                sym_count += 1;
+                undef_syms.insert(sym.as_str(), idx);
+                idx
+            };
+            match prog.arch {
+                TargetArch::X86_64 => {
+                    let r_info = ((sym_idx as u64) << 32) | 9; // R_X86_64_GOTPCREL
+                    rela_text.extend_from_slice(&(*site as u64).to_le_bytes());
+                    rela_text.extend_from_slice(&r_info.to_le_bytes());
+                    rela_text.extend_from_slice(&(-4i64).to_le_bytes());
+                }
+                TargetArch::AArch64 => {
+                    let r1 = ((sym_idx as u64) << 32) | 311; // R_AARCH64_ADR_GOT_PAGE
+                    let r2 = ((sym_idx as u64) << 32) | 312; // R_AARCH64_LD64_GOT_LO12_NC
+                    rela_text.extend_from_slice(&(*site as u64).to_le_bytes());
+                    rela_text.extend_from_slice(&r1.to_le_bytes());
+                    rela_text.extend_from_slice(&0i64.to_le_bytes());
+                    rela_text.extend_from_slice(&((*site + 4) as u64).to_le_bytes());
+                    rela_text.extend_from_slice(&r2.to_le_bytes());
+                    rela_text.extend_from_slice(&0i64.to_le_bytes());
+                }
+            }
+        }
+    }
+
+    let has_rela = !rela_text.is_empty();
+    // Offsets into shstrtab: .text=1, .symtab=7, .strtab=15, .debug_line=23, .shstrtab=35, .rela.text=45
+    let shstrtab: &[u8] = if has_rela {
+        b"\0.text\0.symtab\0.strtab\0.debug_line\0.shstrtab\0.rela.text\0"
+    } else {
+        b"\0.text\0.symtab\0.strtab\0.debug_line\0.shstrtab\0"
+    };
+    let shnum: u16 = if has_rela { 7 } else { 6 };
+
+    let code_slice: &[u8] = if has_patches { &patched_code } else { &prog.code };
     let text_off = 64u64;
-    let symtab_off = align_up_u64(text_off + prog.code.len() as u64, 8);
+    let symtab_off = align_up_u64(text_off + code_slice.len() as u64, 8);
     let strtab_off = align_up_u64(symtab_off + symtab.len() as u64, 8);
     let dline_off = align_up_u64(strtab_off + strtab.len() as u64, 8);
     let shstr_off = align_up_u64(dline_off + debug_line.len() as u64, 8);
-    let shoff = align_up_u64(shstr_off + shstrtab.len() as u64, 8);
+    let rela_off = align_up_u64(shstr_off + shstrtab.len() as u64, 8);
+    let shoff = if has_rela {
+        align_up_u64(rela_off + rela_text.len() as u64, 8)
+    } else {
+        rela_off
+    };
 
-    let mut out = Vec::with_capacity(shoff as usize + 6 * 64);
+    let mut out = Vec::with_capacity(shoff as usize + (shnum as usize) * 64);
     out.extend_from_slice(&[0x7F, b'E', b'L', b'F', 2, 1, 1, 0]);
     out.extend_from_slice(&[0u8; 8]);
     out.extend_from_slice(&(if is_reloc { 1u16 } else { 2u16 }).to_le_bytes()); // ET_REL or ET_EXEC
@@ -7305,10 +7559,10 @@ pub fn emit_elf_with_symbols(prog: &LinkedProgram, text_vaddr: u64, is_reloc: bo
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&0u16.to_le_bytes());
     out.extend_from_slice(&64u16.to_le_bytes()); // e_shentsize
-    out.extend_from_slice(&6u16.to_le_bytes());  // e_shnum
+    out.extend_from_slice(&shnum.to_le_bytes()); // e_shnum
     out.extend_from_slice(&5u16.to_le_bytes());  // e_shstrndx = 5
 
-    out.extend_from_slice(&prog.code);
+    out.extend_from_slice(code_slice);
     out.resize(symtab_off as usize, 0);
     out.extend_from_slice(&symtab);
     out.resize(strtab_off as usize, 0);
@@ -7317,6 +7571,10 @@ pub fn emit_elf_with_symbols(prog: &LinkedProgram, text_vaddr: u64, is_reloc: bo
     out.extend_from_slice(&debug_line);
     out.resize(shstr_off as usize, 0);
     out.extend_from_slice(shstrtab);
+    if has_rela {
+        out.resize(rela_off as usize, 0);
+        out.extend_from_slice(&rela_text);
+    }
     out.resize(shoff as usize, 0);
 
     let push_shdr = |buf: &mut Vec<u8>, name: u32, kind: u32, flags: u64, addr: u64, off: u64, sz: u64, link: u32, info: u32, align: u64, entsz: u64| {
@@ -7332,11 +7590,14 @@ pub fn emit_elf_with_symbols(prog: &LinkedProgram, text_vaddr: u64, is_reloc: bo
         buf.extend_from_slice(&entsz.to_le_bytes());
     };
     push_shdr(&mut out, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0); // 0: SHT_NULL
-    push_shdr(&mut out, 1, 1, 6, text_vaddr, text_off, prog.code.len() as u64, 0, 0, 16, 0); // 1: .text (ALLOC|EXECINSTR)
+    push_shdr(&mut out, 1, 1, 6, text_vaddr, text_off, code_slice.len() as u64, 0, 0, text_align, 0); // 1: .text (ALLOC|EXECINSTR)
     push_shdr(&mut out, 7, 2, 0, 0, symtab_off, symtab.len() as u64, 3, 2, 8, 24); // 2: .symtab (link=.strtab, info=first global=2)
     push_shdr(&mut out, 15, 3, 0, 0, strtab_off, strtab.len() as u64, 0, 0, 1, 0); // 3: .strtab
     push_shdr(&mut out, 23, 1, 0, 0, dline_off, debug_line.len() as u64, 0, 0, 1, 0); // 4: .debug_line
     push_shdr(&mut out, 35, 3, 0, 0, shstr_off, shstrtab.len() as u64, 0, 0, 1, 0); // 5: .shstrtab
+    if has_rela {
+        push_shdr(&mut out, 45, 4, 0x40, 0, rela_off, rela_text.len() as u64, 2, 1, 8, 24); // 6: .rela.text
+    }
     out
 }
 
@@ -7344,7 +7605,7 @@ pub fn emit_elf_object(prog: &LinkedProgram) -> Vec<u8> {
     emit_elf_with_symbols(prog, 0, true)
 }
 
-/// Emits a 64-bit COFF relocatable object file (`.obj`) with `.text` and COFF symbol table.
+/// Emits a 64-bit COFF relocatable object file (`.obj`) with `.text`, relocations, and COFF symbol table.
 pub fn emit_coff_object(prog: &LinkedProgram) -> Vec<u8> {
     let machine: u16 = match prog.arch {
         TargetArch::X86_64 => 0x8664,
@@ -7352,7 +7613,6 @@ pub fn emit_coff_object(prog: &LinkedProgram) -> Vec<u8> {
     };
     let text_off = 20u32 + 40u32; // COFF header + 1 section header
     let text_len = prog.code.len() as u32;
-    let symtab_off = align_up_usize((text_off + text_len) as usize, 4) as u32;
 
     let mut syms_bytes: Vec<u8> = Vec::with_capacity(prog.fn_symbols.len() * 18);
     let mut strtab: Vec<u8> = Vec::with_capacity(4 + prog.fn_symbols.len() * 20);
@@ -7376,10 +7636,153 @@ pub fn emit_coff_object(prog: &LinkedProgram) -> Vec<u8> {
         syms_bytes.push(2); // IMAGE_SYM_CLASS_EXTERNAL
         syms_bytes.push(0); // NumberOfAuxSymbols
     }
+
+    let mut nsyms = prog.fn_symbols.len() as u32;
+    let has_patches = prog.imports.iter().any(|i| i.stub_offset != usize::MAX)
+        || !prog.extern_data_patches.is_empty();
+    let mut patched_code: Vec<u8> = if has_patches {
+        prog.code.clone()
+    } else {
+        Vec::new()
+    };
+    let mut relocs_bytes: Vec<u8> = Vec::new();
+    if has_patches {
+        let mut undef_syms: FxHashMap<&str, u32> = FxHashMap::default();
+        for imp in &prog.imports {
+            if imp.stub_offset == usize::MAX {
+                continue;
+            }
+            let sym_idx = if let Some(&idx) = undef_syms.get(imp.name.as_str()) {
+                idx
+            } else {
+                let nb = imp.name.as_bytes();
+                if nb.len() <= 8 {
+                    let mut slot = [0u8; 8];
+                    slot[..nb.len()].copy_from_slice(nb);
+                    syms_bytes.extend_from_slice(&slot);
+                } else {
+                    let str_off = strtab.len() as u32;
+                    strtab.extend_from_slice(nb);
+                    strtab.push(0);
+                    syms_bytes.extend_from_slice(&0u32.to_le_bytes());
+                    syms_bytes.extend_from_slice(&str_off.to_le_bytes());
+                }
+                syms_bytes.extend_from_slice(&0u32.to_le_bytes());
+                syms_bytes.extend_from_slice(&0i16.to_le_bytes()); // IMAGE_SYM_UNDEFINED
+                syms_bytes.extend_from_slice(&0x0020u16.to_le_bytes()); // Type = function
+                syms_bytes.push(2); // IMAGE_SYM_CLASS_EXTERNAL
+                syms_bytes.push(0);
+                let idx = nsyms;
+                nsyms += 1;
+                undef_syms.insert(imp.name.as_str(), idx);
+                idx
+            };
+            match prog.arch {
+                TargetArch::X86_64 => {
+                    patched_code[imp.stub_offset..imp.stub_offset + 6]
+                        .copy_from_slice(&[0xE9, 0, 0, 0, 0, 0x90]);
+                    relocs_bytes.extend_from_slice(&((imp.stub_offset + 1) as u32).to_le_bytes());
+                    relocs_bytes.extend_from_slice(&sym_idx.to_le_bytes());
+                    relocs_bytes.extend_from_slice(&0x0004u16.to_le_bytes()); // IMAGE_REL_AMD64_REL32
+                }
+                TargetArch::AArch64 => {
+                    patched_code[imp.stub_offset..imp.stub_offset + 4]
+                        .copy_from_slice(&0x1400_0000u32.to_le_bytes());
+                    patched_code[imp.stub_offset + 4..imp.stub_offset + 8]
+                        .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                    patched_code[imp.stub_offset + 8..imp.stub_offset + 12]
+                        .copy_from_slice(&0xD503_201Fu32.to_le_bytes());
+                    relocs_bytes.extend_from_slice(&(imp.stub_offset as u32).to_le_bytes());
+                    relocs_bytes.extend_from_slice(&sym_idx.to_le_bytes());
+                    relocs_bytes.extend_from_slice(&0x0003u16.to_le_bytes()); // IMAGE_REL_ARM64_BRANCH26
+                }
+            }
+        }
+        for (site, sym) in &prog.extern_data_patches {
+            let sym_idx = if let Some(&idx) = undef_syms.get(sym.as_str()) {
+                idx
+            } else {
+                let nb = sym.as_bytes();
+                if nb.len() <= 8 {
+                    let mut slot = [0u8; 8];
+                    slot[..nb.len()].copy_from_slice(nb);
+                    syms_bytes.extend_from_slice(&slot);
+                } else {
+                    let str_off = strtab.len() as u32;
+                    strtab.extend_from_slice(nb);
+                    strtab.push(0);
+                    syms_bytes.extend_from_slice(&0u32.to_le_bytes());
+                    syms_bytes.extend_from_slice(&str_off.to_le_bytes());
+                }
+                syms_bytes.extend_from_slice(&0u32.to_le_bytes());
+                syms_bytes.extend_from_slice(&0i16.to_le_bytes()); // IMAGE_SYM_UNDEFINED
+                syms_bytes.extend_from_slice(&0u16.to_le_bytes()); // Type = data
+                syms_bytes.push(2); // IMAGE_SYM_CLASS_EXTERNAL
+                syms_bytes.push(0);
+                let idx = nsyms;
+                nsyms += 1;
+                undef_syms.insert(sym.as_str(), idx);
+                idx
+            };
+            match prog.arch {
+                TargetArch::X86_64 => {
+                    if *site >= 2 && patched_code[*site - 2] == 0x8B {
+                        patched_code[*site - 2] = 0x8D; // mov -> lea for direct COFF symbol address
+                    }
+                    relocs_bytes.extend_from_slice(&(*site as u32).to_le_bytes());
+                    relocs_bytes.extend_from_slice(&sym_idx.to_le_bytes());
+                    relocs_bytes.extend_from_slice(&0x0004u16.to_le_bytes()); // IMAGE_REL_AMD64_REL32
+                }
+                TargetArch::AArch64 => {
+                    if *site + 8 <= patched_code.len() {
+                        let w1 = u32::from_le_bytes(
+                            patched_code[*site + 4..*site + 8].try_into().unwrap(),
+                        );
+                        let rd = w1 & 0x1F;
+                        // Rewrite `ldr rd, [rd, #0]` to `add rd, rd, #0` for direct COFF address
+                        patched_code[*site + 4..*site + 8]
+                            .copy_from_slice(&(0x9100_0000u32 | (rd << 5) | rd).to_le_bytes());
+                    }
+                    relocs_bytes.extend_from_slice(&(*site as u32).to_le_bytes());
+                    relocs_bytes.extend_from_slice(&sym_idx.to_le_bytes());
+                    relocs_bytes.extend_from_slice(&0x0004u16.to_le_bytes()); // IMAGE_REL_ARM64_PAGEBASE_REL21
+                    relocs_bytes.extend_from_slice(&((*site + 4) as u32).to_le_bytes());
+                    relocs_bytes.extend_from_slice(&sym_idx.to_le_bytes());
+                    relocs_bytes.extend_from_slice(&0x0005u16.to_le_bytes()); // IMAGE_REL_ARM64_PAGEOFFSET_12A
+                }
+            }
+        }
+    }
+
     let strtab_sz = strtab.len() as u32;
     strtab[0..4].copy_from_slice(&strtab_sz.to_le_bytes());
 
-    let nsyms = prog.fn_symbols.len() as u32;
+    let nrelocs = relocs_bytes.len() / 10;
+    let reloc_ovfl = nrelocs > 0xFFFF;
+    let total_reloc_bytes = relocs_bytes.len() + if reloc_ovfl { 10 } else { 0 };
+    let relocs_off = if nrelocs > 0 {
+        align_up_usize((text_off + text_len) as usize, 4) as u32
+    } else {
+        0
+    };
+    let symtab_off = align_up_usize(
+        if nrelocs > 0 {
+            relocs_off as usize + total_reloc_bytes
+        } else {
+            (text_off + text_len) as usize
+        },
+        4,
+    ) as u32;
+    let mut text_chars: u32 = match prog.arch {
+        TargetArch::X86_64 => 0x6050_0020,  // CNT_CODE | ALIGN_16BYTES | MEM_EXECUTE | MEM_READ
+        TargetArch::AArch64 => 0x60D0_0020, // CNT_CODE | ALIGN_4096BYTES | MEM_EXECUTE | MEM_READ
+    };
+    if reloc_ovfl {
+        text_chars |= 0x0100_0000; // IMAGE_SCN_LNK_NRELOC_OVFL
+    }
+    let hdr_nrelocs: u16 = if reloc_ovfl { 0xFFFF } else { nrelocs as u16 };
+    let code_slice: &[u8] = if has_patches { &patched_code } else { &prog.code };
+
     let mut out = Vec::with_capacity(symtab_off as usize + syms_bytes.len() + strtab.len());
     // COFF File Header (20 bytes)
     out.extend_from_slice(&machine.to_le_bytes());
@@ -7395,12 +7798,21 @@ pub fn emit_coff_object(prog: &LinkedProgram) -> Vec<u8> {
     out.extend_from_slice(&0u32.to_le_bytes()); // VirtualAddress
     out.extend_from_slice(&text_len.to_le_bytes());
     out.extend_from_slice(&text_off.to_le_bytes());
-    out.extend_from_slice(&0u32.to_le_bytes()); // PointerToRelocations
+    out.extend_from_slice(&relocs_off.to_le_bytes()); // PointerToRelocations
     out.extend_from_slice(&0u32.to_le_bytes()); // PointerToLinenumbers
-    out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfRelocations
+    out.extend_from_slice(&hdr_nrelocs.to_le_bytes()); // NumberOfRelocations
     out.extend_from_slice(&0u16.to_le_bytes()); // NumberOfLinenumbers
-    out.extend_from_slice(&0x6050_0020u32.to_le_bytes()); // CNT_CODE | ALIGN_16BYTES | MEM_EXECUTE | MEM_READ
-    out.extend_from_slice(&prog.code);
+    out.extend_from_slice(&text_chars.to_le_bytes());
+    out.extend_from_slice(code_slice);
+    if nrelocs > 0 {
+        out.resize(relocs_off as usize, 0);
+        if reloc_ovfl {
+            out.extend_from_slice(&((nrelocs + 1) as u32).to_le_bytes());
+            out.extend_from_slice(&0u32.to_le_bytes());
+            out.extend_from_slice(&0u16.to_le_bytes());
+        }
+        out.extend_from_slice(&relocs_bytes);
+    }
     out.resize(symtab_off as usize, 0);
     out.extend_from_slice(&syms_bytes);
     out.extend_from_slice(&strtab);

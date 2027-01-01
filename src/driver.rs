@@ -8,7 +8,7 @@ use crate::diag::render_diagnostics;
 use crate::ir::{IrFunc, VerifyScratch};
 #[cfg(any(debug_assertions, test))]
 use crate::ir::verify_ir_with;
-use crate::lexer::{Tokens, split_top_level_chunks};
+use crate::lexer::{Tokens, split_top_level_chunks, split_top_level_chunks_with_raw};
 use crate::link::{
     ChunkFnEntry, ChunkThunkEntry, CodeBuf, LineEntry, LinkedProgram, RelocKind, WORKER_THUNK_TAG,
     WorkerCodeChunk, compute_live_in_chunks, jit::JitMemory, link_worker_chunks_full,
@@ -16,7 +16,9 @@ use crate::link::{
 use crate::lower::lower_fn_with_outlining;
 use crate::lower::LowerScratch;
 use crate::opt::{OptScratch, pass_inline_with, run_ir_opts};
-use crate::parser::{ParserScratch, parse_body_with_scratch, scan_top_level};
+use crate::parser::{
+    ParserScratch, parse_body_with_scratch, scan_top_level, scan_top_level_with_raw,
+};
 use crate::regalloc::{
     FramePlan, RegAllocScratch, RegAllocation, TargetDesc, allocate_regs_with_loops,
     plan_frame_into,
@@ -143,8 +145,13 @@ fn run_inline_chunk(
             continue;
         }
         let has_loop_req = !scratch.ast.loop_requirements.is_empty();
-        // If parse/sema emitted warnings, force the standalone copy through the full path so warnings aren't lost.
-        let needs_full = has_loop_req || !scratch.diags.items().is_empty();
+        // If parse/sema emitted warnings or the function has IR/codegen contracts,
+        // force the standalone copy through the full path so warnings and contracts are always checked.
+        let needs_full = has_loop_req
+            || !scratch.diags.items().is_empty()
+            || sig.contracts.needs_inspect()
+            || sig.contracts.assert_no_traps
+            || (sig.forbids & (crate::config::CAP_NO_FLOAT | crate::config::CAP_NO_SIMD)) != 0;
         let ro_before = w_rodata.len();
         scratch.lower.enable_avx2 = opts.use_avx2();
         scratch.lower.freestanding = opts.is_freestanding();
@@ -1368,18 +1375,19 @@ fn compile_borrowed_core(
 
     // --- Pass 1: Parallel Column-0 Byte-Range Scan (skips all function bodies!) ---
     let t_p1 = Instant::now();
-    let byte_chunks = split_top_level_chunks(src.as_bytes(), num_threads);
+    let (byte_chunks, any_raw) = split_top_level_chunks_with_raw(src.as_bytes(), num_threads);
     let (all_items, master_interner) = if let Some((&(start0, end0), rest)) =
         byte_chunks.split_first()
     {
         let (items0, mut master_interner, diags0, rest_results) = if rest.is_empty() {
             let mut local_interner = Interner::with_capacity(1024);
             let mut local_diags = DiagBag::new();
-            let items = scan_top_level(
+            let items = scan_top_level_with_raw(
                 src,
                 start0,
                 end0,
                 file_id,
+                any_raw,
                 &mut local_interner,
                 &mut local_diags,
             );
@@ -1391,11 +1399,12 @@ fn compile_borrowed_core(
                     handles.push(s.spawn(move || {
                         let mut local_interner = Interner::with_capacity(1024);
                         let mut local_diags = DiagBag::new();
-                        let items = scan_top_level(
+                        let items = scan_top_level_with_raw(
                             src,
                             start,
                             end,
                             file_id,
+                            any_raw,
                             &mut local_interner,
                             &mut local_diags,
                         );
@@ -1404,7 +1413,8 @@ fn compile_borrowed_core(
                 }
                 let mut int0 = Interner::with_capacity(1024);
                 let mut d0 = DiagBag::new();
-                let items0 = scan_top_level(src, start0, end0, file_id, &mut int0, &mut d0);
+                let items0 =
+                    scan_top_level_with_raw(src, start0, end0, file_id, any_raw, &mut int0, &mut d0);
                 let mut rest_out = Vec::with_capacity(handles.len());
                 for h in handles {
                     rest_out.push(h.join().unwrap());
@@ -1806,32 +1816,38 @@ pub fn compile_package(
     let mut interner = Interner::with_capacity(512);
     let mut pkg_map: FxHashMap<PathBuf, PackageId> = FxHashMap::default();
     let mut file_pkgs: Vec<PackageId> = Vec::new();
+    let mut file_is_std: Vec<bool> = Vec::new();
     let mut file_imports: Vec<Vec<(crate::span::SymId, PackageId)>> = Vec::new();
     let mut all_items: Vec<TopItem> = Vec::new();
 
-    fn resolve_pkg_target(root: &Path, segs: &[String]) -> Option<PathBuf> {
+    fn resolve_pkg_target(root: &Path, segs: &[String]) -> Option<(PathBuf, bool)> {
         let mut rel = PathBuf::new();
         for s in segs {
             rel.push(s);
         }
-        let candidates = [
-            root.join(&rel),
-            root.join(&rel).with_extension("neo"),
+        let local_cands = [root.join(&rel), root.join(&rel).with_extension("neo")];
+        if let Some(c) = local_cands.into_iter().find(|c| c.is_dir() || c.is_file()) {
+            return Some((c, false));
+        }
+        let std_cands = [
             PathBuf::from("std").join(&rel),
             PathBuf::from("std").join(&rel).with_extension("neo"),
         ];
-        candidates
+        std_cands
             .into_iter()
             .find(|c| c.is_dir() || c.is_file())
+            .map(|c| (c, true))
     }
 
     #[allow(clippy::too_many_arguments)]
     fn load_pkg(
         root: &Path,
         target: &Path,
+        is_std: bool,
         pkg_map: &mut FxHashMap<PathBuf, PackageId>,
         sources: &mut SourceMap,
         file_pkgs: &mut Vec<PackageId>,
+        file_is_std: &mut Vec<bool>,
         file_imports: &mut Vec<Vec<(crate::span::SymId, PackageId)>>,
         all_items: &mut Vec<TopItem>,
         interner: &mut Interner,
@@ -1870,6 +1886,7 @@ pub fn compile_package(
             };
             let fid = sources.add_file(fpath.display().to_string(), text);
             file_pkgs.push(pid);
+            file_is_std.push(is_std);
             file_imports.push(Vec::new());
             let src_ref = sources.files()[fid.0 as usize].text.as_str();
             let items = scan_top_level(src_ref, 0, src_ref.len(), fid, interner, diags);
@@ -1895,13 +1912,15 @@ pub fn compile_package(
         }
 
         for (fid, segs, alias, sp) in pending_uses {
-            if let Some(sub_target) = resolve_pkg_target(root, &segs) {
+            if let Some((sub_target, sub_is_std)) = resolve_pkg_target(root, &segs) {
                 let sub_pid = load_pkg(
                     root,
                     &sub_target,
+                    sub_is_std,
                     pkg_map,
                     sources,
                     file_pkgs,
+                    file_is_std,
                     file_imports,
                     all_items,
                     interner,
@@ -1928,9 +1947,11 @@ pub fn compile_package(
     load_pkg(
         pkg_dir,
         pkg_dir,
+        false,
         &mut pkg_map,
         &mut sources,
         &mut file_pkgs,
+        &mut file_is_std,
         &mut file_imports,
         &mut all_items,
         &mut interner,
@@ -1946,6 +1967,7 @@ pub fn compile_package(
     index.set_target_os(opts.target_os);
     index.set_target_arch(opts.target);
     index.configure_packages(file_pkgs, &file_imports);
+    index.std_files = file_is_std;
     let (prog, _) = compile_files_core(sources, index, &all_items, opts, timings, diags, false)?;
     Ok(prog)
 }
@@ -2176,6 +2198,8 @@ fn run_codegen_worker(
                 && !keep_ir
                 && !sig.contracts.needs_inspect()
                 && !sig.contracts.needs_meta()
+                && !sig.contracts.assert_no_traps
+                && (sig.forbids & (crate::config::CAP_NO_FLOAT | crate::config::CAP_NO_SIMD)) == 0
                 && !inline_needs_full.get(fi).copied().unwrap_or(false)
             {
                 inline_irs_ref.get(fi).and_then(|o| o.as_ref())
@@ -2481,8 +2505,9 @@ fn run_codegen_worker(
                     if line_len > 0 {
                         chunk.line_spans.extend_from_slice(lspans);
                     }
+                    let cur_ir = cached_inline.unwrap_or(&scratch.ir);
                     let is_interrupt = matches!(
-                        scratch.ir.call_conv,
+                        cur_ir.call_conv,
                         crate::ir::CallConv::Interrupt | crate::ir::CallConv::InterruptErrorCode
                     );
                     let over_align = scratch.frame.stack_align > 16;
@@ -2496,12 +2521,14 @@ fn run_codegen_worker(
                                     || over_align
                                     || is_interrupt;
                                 let lr_bytes = if save_fp { 16 } else { 0 };
+                                let isr_extra = if is_interrupt { 16 } else { 0 };
                                 let base = (scratch.frame.stack_size + lr_bytes + 15) & !15;
-                                base + if over_align { scratch.frame.stack_align - 16 } else { 0 }
+                                base + isr_extra
+                                    + if over_align { scratch.frame.stack_align - 16 } else { 0 }
                             }
                         }
                         TargetArch::X86_64 => {
-                            let entry_bytes: u32 = match scratch.ir.call_conv {
+                            let entry_bytes: u32 = match cur_ir.call_conv {
                                 crate::ir::CallConv::InterruptErrorCode => 48,
                                 crate::ir::CallConv::Interrupt => 40,
                                 _ => 8,
@@ -2512,7 +2539,7 @@ fn run_codegen_worker(
                                 let use_fp = (target.frame_pointers || over_align) && !is_interrupt;
                                 let pushed = scratch.frame.saved_gp.len() + usize::from(use_fp);
                                 let entry_misalign = usize::from(
-                                    scratch.ir.call_conv != crate::ir::CallConv::InterruptErrorCode,
+                                    cur_ir.call_conv != crate::ir::CallConv::InterruptErrorCode,
                                 );
                                 let align_pad = if (pushed + entry_misalign) % 2 == 1 { 8 } else { 0 };
                                 entry_bytes
@@ -2523,8 +2550,8 @@ fn run_codegen_worker(
                             }
                         }
                     };
-                    let has_unknown_call = scratch.ir.blocks.iter().any(|b| {
-                        scratch.ir.insts[b.insts_range()].iter().any(|inst| {
+                    let has_unknown_call = cur_ir.blocks.iter().any(|b| {
+                        cur_ir.insts[b.insts_range()].iter().any(|inst| {
                             matches!(
                                 inst.op,
                                 crate::ir::Op::CallIndirect { .. }
@@ -2684,17 +2711,9 @@ fn compile_files_core(
         .iter()
         .map(|f| f.line_starts().to_vec())
         .collect();
-    index.std_files = sources
-        .files()
-        .iter()
-        .map(|f| {
-            let name = f.name.as_str();
-            name.starts_with("std/")
-                || name.starts_with("std\\")
-                || name.contains("/std/")
-                || name.contains("\\std\\")
-        })
-        .collect();
+    if index.std_files.len() < sources.files().len() {
+        index.std_files.resize(sources.files().len(), false);
+    }
     timings.source_map += t_sm.elapsed();
     let t_sema = Instant::now();
     index.register_items_multi(&file_srcs, all_items, &mut diags);
@@ -3039,15 +3058,17 @@ pub fn compile_file(
         entry.as_ref().and_then(|m| m.get(name).copied())
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn collect_imports(
         fpath: &Path,
+        from_std: bool,
         sf: &crate::span::SourceFile,
         base_dir: &Path,
         std_dirs: &mut Option<Vec<PathBuf>>,
         dir_cache: &mut FxHashMap<PathBuf, Option<FxHashMap<OsString, bool>>>,
         visited: &mut FxHashSet<PathBuf>,
         seen_imports: &mut FxHashSet<(PathBuf, String)>,
-        next_wave: &mut Vec<PathBuf>,
+        next_wave: &mut Vec<(PathBuf, bool)>,
     ) {
         let cur_dir = fpath
             .parent()
@@ -3099,8 +3120,8 @@ pub fn compile_file(
             }
             let rel_neo = rel.with_extension("neo");
 
-            let local_cands: [(Option<PathBuf>, bool); 3] = [
-                (Some(cur_dir.join(&rel_neo)), false),
+            let local_cands: [(Option<PathBuf>, bool, bool); 3] = [
+                (Some(cur_dir.join(&rel_neo)), false, from_std),
                 (
                     if base_dir != cur_dir {
                         Some(base_dir.join(&rel_neo))
@@ -3108,11 +3129,12 @@ pub fn compile_file(
                         None
                     },
                     false,
+                    false,
                 ),
-                (Some(cur_dir.join(&rel)), true),
+                (Some(cur_dir.join(&rel)), true, from_std),
             ];
             let mut resolved = false;
-            for (cand_opt, dir_only) in local_cands {
+            for (cand_opt, dir_only, cand_is_std) in local_cands {
                 let Some(cand) = cand_opt else {
                     continue;
                 };
@@ -3127,7 +3149,7 @@ pub fn compile_file(
                 match lookup_dir_entry(dir_cache, parent, name) {
                     Some(false) if !dir_only => {
                         if visited.insert(cand.clone()) {
-                            next_wave.push(cand);
+                            next_wave.push((cand, cand_is_std));
                         }
                         resolved = true;
                         break;
@@ -3148,7 +3170,7 @@ pub fn compile_file(
                             sub_files.sort();
                             for sf in sub_files {
                                 if visited.insert(sf.clone()) {
-                                    next_wave.push(sf);
+                                    next_wave.push((sf, cand_is_std));
                                 }
                             }
                         }
@@ -3205,7 +3227,7 @@ pub fn compile_file(
                 };
                 if lookup_dir_entry(dir_cache, parent, name) == Some(false) {
                     if visited.insert(cand.clone()) {
-                        next_wave.push(cand);
+                        next_wave.push((cand, true));
                     }
                     break;
                 }
@@ -3218,9 +3240,10 @@ pub fn compile_file(
         entry_path.display().to_string(),
         entry_text,
     );
-    let mut wave: Vec<PathBuf> = Vec::new();
+    let mut wave: Vec<(PathBuf, bool)> = Vec::new();
     collect_imports(
         entry_path,
+        false,
         &entry_sf,
         &base_dir,
         &mut std_dirs,
@@ -3237,7 +3260,9 @@ pub fn compile_file(
     }
 
     let mut modules: Vec<crate::span::SourceFile> = Vec::new();
+    let mut file_is_std: Vec<bool> = Vec::new();
     modules.push(entry_sf);
+    file_is_std.push(false);
 
     let max_io_threads = std::thread::available_parallelism()
         .map(|n| n.get())
@@ -3245,20 +3270,20 @@ pub fn compile_file(
         .min(6);
 
     while !wave.is_empty() {
-        let loaded: Vec<(PathBuf, std::io::Result<crate::span::SourceFile>)> =
+        let loaded: Vec<(PathBuf, bool, std::io::Result<crate::span::SourceFile>)> =
             if wave.len() < 4 || max_io_threads <= 1 {
                 wave.into_iter()
-                    .map(|p| {
+                    .map(|(p, is_std)| {
                         let res = std::fs::read_to_string(&p).map(|text| {
                             crate::span::SourceFile::new(FileId(0), p.display().to_string(), text)
                         });
-                        (p, res)
+                        (p, is_std, res)
                     })
                     .collect()
             } else {
                 let n_threads = max_io_threads.min(wave.len());
                 let chunk_size = wave.len().div_ceil(n_threads);
-                let mut results: Vec<(PathBuf, std::io::Result<crate::span::SourceFile>)> =
+                let mut results: Vec<(PathBuf, bool, std::io::Result<crate::span::SourceFile>)> =
                     Vec::with_capacity(wave.len());
                 std::thread::scope(|s| {
                     let mut chunks = wave.chunks(chunk_size);
@@ -3269,7 +3294,7 @@ pub fn compile_file(
                                 .stack_size(2 * 1024 * 1024)
                                 .spawn_scoped(s, move || {
                                     let mut out = Vec::with_capacity(ch.len());
-                                    for p in ch {
+                                    for (p, is_std) in ch {
                                         let res = std::fs::read_to_string(p).map(|text| {
                                             crate::span::SourceFile::new(
                                                 FileId(0),
@@ -3277,18 +3302,18 @@ pub fn compile_file(
                                                 text,
                                             )
                                         });
-                                        out.push((p.clone(), res));
+                                        out.push((p.clone(), *is_std, res));
                                     }
                                     out
                                 })
                                 .unwrap()
                         })
                         .collect();
-                    for p in first_chunk {
+                    for (p, is_std) in first_chunk {
                         let res = std::fs::read_to_string(p).map(|text| {
                             crate::span::SourceFile::new(FileId(0), p.display().to_string(), text)
                         });
-                        results.push((p.clone(), res));
+                        results.push((p.clone(), *is_std, res));
                     }
                     for h in handles {
                         results.extend(h.join().unwrap());
@@ -3297,12 +3322,13 @@ pub fn compile_file(
                 results
             };
 
-        let mut next_wave: Vec<PathBuf> = Vec::new();
-        for (p, res) in loaded {
+        let mut next_wave: Vec<(PathBuf, bool)> = Vec::new();
+        for (p, is_std, res) in loaded {
             match res {
                 Ok(sf) => {
                     collect_imports(
                         &p,
+                        is_std,
                         &sf,
                         &base_dir,
                         &mut std_dirs,
@@ -3312,6 +3338,7 @@ pub fn compile_file(
                         &mut next_wave,
                     );
                     modules.push(sf);
+                    file_is_std.push(is_std);
                 }
                 Err(_) => {
                     diags.error(
@@ -3451,7 +3478,8 @@ pub fn compile_file(
         return Err(CompileError::new(sources, diags));
     }
 
-    let index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
+    let mut index = ProgramIndex::new(interner, opts.profile, opts.target_simd_bytes);
+    index.std_files = file_is_std;
     let (prog, _) = compile_files_core(sources, index, &all_items, opts, timings, diags, false)?;
     Ok(prog)
 }

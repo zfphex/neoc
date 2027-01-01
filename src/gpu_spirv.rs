@@ -13,11 +13,11 @@
 
 use crate::ast::*;
 use crate::config::CompileProfile;
-use crate::gpu_msl::{CheckedGpuFn, CheckedGpuTable, ShaderUsage, is_simd_vec};
+use crate::gpu_msl::{CheckedGpuFn, CheckedGpuTable, ShaderUsage, is_simd_vec, is_stage_io_int};
 use crate::runtime::RuntimeFn;
 use crate::sema::{
-    FnId, GpuIntrinsicOp, GpuStage, GpuTexOp, LocalId, PolyMathOp, ProgramIndex, ResolvedCall,
-    ResolvedField, TypeId, TypeKind, TypedBody,
+    ConstVal, FnId, GpuIntrinsicOp, GpuStage, GpuTexOp, LocalId, PolyMathOp, ProgramIndex,
+    ResolvedCall, ResolvedField, TypeId, TypeKind, TypedBody,
 };
 use crate::span::SymId;
 
@@ -35,7 +35,7 @@ const CAP_TABLE: [u32; 15] = [
     55,   // 4: StorageImageReadWithoutFormat
     56,   // 5: StorageImageWriteWithoutFormat
     4427, // 6: DrawParameters
-    4428, // 7: GroupNonUniformVote
+    62,   // 7: GroupNonUniformVote
     4433, // 8: StorageBuffer16BitAccess
     4448, // 9: StorageBuffer8BitAccess
     5301, // 10: ShaderNonUniform
@@ -61,8 +61,8 @@ const CAP_BIT_STORAGE_NON_UNIFORM: u32 = 1 << 13;
 const CAP_BIT_PHYS_STORAGE_BUF: u32 = 1 << 14;
 
 #[allow(dead_code)]
-const OP_GROUP_NON_UNIFORM_ALL: u16 = 339;
-const OP_GROUP_NON_UNIFORM_ANY: u16 = 340;
+const OP_GROUP_NON_UNIFORM_ALL: u16 = 334;
+const OP_GROUP_NON_UNIFORM_ANY: u16 = 335;
 const SCOPE_SUBGROUP: u32 = 3;
 
 // Addressing / Memory models
@@ -88,6 +88,7 @@ const SC_PHYSICAL_STORAGE_BUFFER: u32 = 5349;
 const DEC_BLOCK: u32 = 2;
 const DEC_ARRAY_STRIDE: u32 = 6;
 const DEC_BUILTIN: u32 = 11;
+const DEC_FLAT: u32 = 14;
 const DEC_LOCATION: u32 = 30;
 const DEC_BINDING: u32 = 33;
 const DEC_DESCRIPTOR_SET: u32 = 34;
@@ -124,7 +125,7 @@ const TY_TAG_ARRAY: u64 = 5 << 56;
 const MEM_ALIGNED: u32 = 0x2;
 const IMAGE_OP_LOD: u32 = 0x2;
 const SCOPE_WORKGROUP: u32 = 2;
-const SEM_ACQUIRE_RELEASE_WORKGROUP: u32 = 0x0108;
+const SEM_ACQUIRE_RELEASE_WORKGROUP: u32 = 0x0148;
 
 // Opcodes
 const OP_EXT_INST_IMPORT: u16 = 11;
@@ -163,6 +164,7 @@ const OP_MEMBER_DECORATE: u16 = 72;
 const OP_VECTOR_SHUFFLE: u16 = 79;
 const OP_COMPOSITE_CONSTRUCT: u16 = 80;
 const OP_COMPOSITE_EXTRACT: u16 = 81;
+const OP_COMPOSITE_INSERT: u16 = 82;
 const OP_SAMPLED_IMAGE: u16 = 86;
 const OP_IMAGE_SAMPLE_IMPLICIT_LOD: u16 = 87;
 const OP_IMAGE_SAMPLE_EXPLICIT_LOD: u16 = 88;
@@ -193,7 +195,10 @@ const OP_F_REM: u16 = 140;
 const OP_VECTOR_TIMES_SCALAR: u16 = 142;
 const OP_LOGICAL_EQUAL: u16 = 164;
 const OP_LOGICAL_NOT_EQUAL: u16 = 165;
+const OP_LOGICAL_OR: u16 = 166;
+const OP_LOGICAL_AND: u16 = 167;
 const OP_LOGICAL_NOT: u16 = 168;
+const OP_SELECT: u16 = 169;
 const OP_I_EQUAL: u16 = 170;
 const OP_I_NOT_EQUAL: u16 = 171;
 const OP_U_GT: u16 = 172;
@@ -238,6 +243,7 @@ const OP_BRANCH: u16 = 249;
 const OP_BRANCH_CONDITIONAL: u16 = 250;
 const OP_RETURN: u16 = 253;
 const OP_RETURN_VALUE: u16 = 254;
+const OP_UNREACHABLE: u16 = 255;
 const OP_COPY_LOGICAL: u16 = 400;
 
 // GLSL.std.450 opcodes
@@ -427,7 +433,7 @@ struct SpvModule<'a, 's> {
 
     // Fixed-domain stack caches (0 = unallocated)
     scalar_tys: [u32; 11],
-    vec_tys: [u32; 12], // group(f32=0, i32=1, u32=2, bool=3) * 3 + (lanes - 2)
+    vec_tys: [u32; 33], // scalar_slot (0..11) * 3 + (lanes - 2)
     const_bool: [u32; 2],
     builtin_vars: [u32; 7],
 
@@ -461,7 +467,7 @@ impl<'a, 's> SpvModule<'a, 's> {
             caps_mask: CAP_BIT_SHADER | CAP_BIT_PHYS_STORAGE_BUF | CAP_BIT_INT64,
             glsl_ext: 1,
             scalar_tys: [0; 11],
-            vec_tys: [0; 12],
+            vec_tys: [0; 33],
             const_bool: [0; 2],
             builtin_vars: [0; 7],
             ty_slice_val: 0,
@@ -593,19 +599,13 @@ impl<'a, 's> SpvModule<'a, 's> {
     }
 
     fn ty_vec(&mut self, scalar_slot: usize, lanes: u32) -> u32 {
-        let group = match scalar_slot {
-            SC_F32 => 0,
-            SC_I32 => 1,
-            SC_U32 => 2,
-            SC_BOOL => 3,
-            _ => 0,
-        };
-        let idx = group * 3 + (lanes.clamp(2, 4) as usize - 2);
+        let slot = scalar_slot.min(10);
+        let idx = slot * 3 + (lanes.clamp(2, 4) as usize - 2);
         let cached = self.vec_tys[idx];
         if cached != 0 {
             return cached;
         }
-        let elem = self.ty_scalar(scalar_slot);
+        let elem = self.ty_scalar(slot);
         let id = self.alloc_id();
         push_inst(&mut self.s.types_consts, OP_TYPE_VECTOR, &[id, elem, lanes]);
         self.vec_tys[idx] = id;
@@ -718,6 +718,9 @@ impl<'a, 's> SpvModule<'a, 's> {
 
     fn ty_neolang(&mut self, typed: Option<&TypedBody>, tid: TypeId, layout: bool) -> u32 {
         let tid = self.unwrap_distinct(typed, tid);
+        if tid == TypeId::BOOL && layout {
+            return self.ty_scalar(SC_U8);
+        }
         if let Some(slot) = Self::scalar_slot_of(tid) {
             return self.ty_scalar(slot);
         }
@@ -727,9 +730,10 @@ impl<'a, 's> SpvModule<'a, 's> {
             None => index.type_meta(tid),
         };
         match &meta.kind {
+            TypeKind::Mask(lanes) => self.ty_vec(SC_BOOL, *lanes as u32),
             TypeKind::Struct(sm) => {
                 if is_simd_vec(sm) {
-                    let lane = sm.simd_lane.unwrap_or(TypeId::F32);
+                    let lane = self.unwrap_distinct(typed, sm.simd_lane.unwrap_or(TypeId::F32));
                     let slot = Self::scalar_slot_of(lane).unwrap_or(SC_F32);
                     return self.ty_vec(slot, sm.simd_lanes as u32);
                 }
@@ -897,8 +901,10 @@ impl<'a, 's> SpvModule<'a, 's> {
         self.const64(ty, v)
     }
 
-    fn const_int_for_ty(&mut self, tid: TypeId, v: i128) -> u32 {
+    fn const_int_for_ty(&mut self, typed: Option<&TypedBody>, tid: TypeId, v: i128) -> u32 {
+        let tid = self.unwrap_distinct(typed, tid);
         match tid {
+            TypeId::BOOL => self.const_bool(v != 0),
             TypeId::U32 => self.const_u32(v as u32),
             TypeId::I32 => self.const_i32(v as i32),
             TypeId::U64 => self.const_u64(v as u64),
@@ -906,10 +912,21 @@ impl<'a, 's> SpvModule<'a, 's> {
                 let ty = self.ty_scalar(SC_I64);
                 self.const64(ty, v as u64)
             }
-            TypeId::U8 | TypeId::I8 | TypeId::U16 | TypeId::I16 => {
-                let slot = Self::scalar_slot_of(tid).unwrap_or(SC_I32);
-                let ty = self.ty_scalar(slot);
-                self.const32(ty, v as u32)
+            TypeId::U8 => {
+                let ty = self.ty_scalar(SC_U8);
+                self.const32(ty, (v as u8) as u32)
+            }
+            TypeId::I8 => {
+                let ty = self.ty_scalar(SC_I8);
+                self.const32(ty, (v as i8 as i32) as u32)
+            }
+            TypeId::U16 => {
+                let ty = self.ty_scalar(SC_U16);
+                self.const32(ty, (v as u16) as u32)
+            }
+            TypeId::I16 => {
+                let ty = self.ty_scalar(SC_I16);
+                self.const32(ty, (v as i16 as i32) as u32)
             }
             TypeId::F32 | TypeId::F64 => self.const_f32(v as f32),
             _ => self.const_i32(v as i32),
@@ -1395,8 +1412,314 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
         fp
     }
 
-    fn bda_load(&mut self, addr_u64: u32, tid: TypeId) -> u32 {
+    fn type_contains_bool(&self, tid: TypeId) -> bool {
+        let u = self.m.unwrap_distinct(Some(&self.cf.typed), tid);
+        if u == TypeId::BOOL {
+            return true;
+        }
+        if u.0 < 16 {
+            return false;
+        }
+        match &self.tmeta(u).kind {
+            TypeKind::Struct(sm) if !is_simd_vec(sm) => {
+                for f in &sm.fields {
+                    if self.type_contains_bool(f.ty) {
+                        return true;
+                    }
+                }
+                false
+            }
+            TypeKind::Array { elem, .. } => self.type_contains_bool(*elem),
+            _ => false,
+        }
+    }
+
+    fn convert_from_layout(&mut self, val: u32, tid: TypeId) -> u32 {
         let val_ty = self.m.ty_neolang(Some(&self.cf.typed), tid, false);
+        let layout_ty = self.m.ty_neolang(Some(&self.cf.typed), tid, true);
+        if layout_ty == val_ty {
+            return val;
+        }
+        if !self.type_contains_bool(tid) {
+            let copied = self.m.alloc_id();
+            push_inst(
+                &mut self.m.s.body,
+                OP_COPY_LOGICAL,
+                &[val_ty, copied, val],
+            );
+            return copied;
+        }
+        let u = self.m.unwrap_distinct(Some(&self.cf.typed), tid);
+        if u == TypeId::BOOL {
+            let u8_zero = self.m.const_int_for_ty(None, TypeId::U8, 0);
+            let id = self.m.alloc_id();
+            push_inst(&mut self.m.s.body, OP_I_NOT_EQUAL, &[val_ty, id, val, u8_zero]);
+            return id;
+        }
+        match &self.tmeta(u).kind {
+            TypeKind::Struct(sm) => {
+                let nfields = sm.fields.len();
+                let base = self.m.s.tmp_ids.len();
+                for fi in 0..nfields {
+                    let fty = sm.fields[fi].ty;
+                    let flayout = self.m.ty_neolang(Some(&self.cf.typed), fty, true);
+                    let raw = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[flayout, raw, val, fi as u32],
+                    );
+                    let conv = self.convert_from_layout(raw, fty);
+                    self.m.s.tmp_ids.push(conv);
+                }
+                let id = self.m.alloc_id();
+                push_head(&mut self.m.s.body, OP_COMPOSITE_CONSTRUCT, 2 + nfields);
+                self.m.s.body.push(val_ty);
+                self.m.s.body.push(id);
+                self.m.s.body.extend_from_slice(&self.m.s.tmp_ids[base..]);
+                self.m.s.tmp_ids.truncate(base);
+                id
+            }
+            TypeKind::Array { elem, len } => {
+                let elem_ty = *elem;
+                let len_val = *len;
+                let elayout = self.m.ty_neolang(Some(&self.cf.typed), elem_ty, true);
+                let eval_spv = self.m.ty_neolang(Some(&self.cf.typed), elem_ty, false);
+                if len_val <= 16 {
+                    let base = self.m.s.tmp_ids.len();
+                    for i in 0..len_val {
+                        let raw = self.m.alloc_id();
+                        push_inst(
+                            &mut self.m.s.body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[elayout, raw, val, i],
+                        );
+                        let conv = self.convert_from_layout(raw, elem_ty);
+                        self.m.s.tmp_ids.push(conv);
+                    }
+                    let id = self.m.alloc_id();
+                    push_head(
+                        &mut self.m.s.body,
+                        OP_COMPOSITE_CONSTRUCT,
+                        2 + len_val as usize,
+                    );
+                    self.m.s.body.push(val_ty);
+                    self.m.s.body.push(id);
+                    self.m.s.body.extend_from_slice(&self.m.s.tmp_ids[base..]);
+                    self.m.s.tmp_ids.truncate(base);
+                    id
+                } else {
+                    let src_ptr_ty = self.m.ty_ptr(SC_FUNCTION, layout_ty);
+                    let src_var = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.var_decls,
+                        OP_VARIABLE,
+                        &[src_ptr_ty, src_var, SC_FUNCTION],
+                    );
+                    push_inst(&mut self.m.s.body, OP_STORE, &[src_var, val]);
+                    let (dst_var, _) = self.alloc_local(None, None, u);
+                    let (ivar, u32_ty) = self.alloc_local(None, None, TypeId::U32);
+                    let c0 = self.m.const_u32(0);
+                    let c1 = self.m.const_u32(1);
+                    let clen = self.m.const_u32(len_val);
+                    push_inst(&mut self.m.s.body, OP_STORE, &[ivar, c0]);
+
+                    let header_bb = self.m.alloc_id();
+                    let body_bb = self.m.alloc_id();
+                    let cont_bb = self.m.alloc_id();
+                    let merge_bb = self.m.alloc_id();
+                    self.emit_branch(header_bb);
+                    self.emit_label(header_bb);
+                    let cur = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_LOAD, &[u32_ty, cur, ivar]);
+                    let bty = self.m.ty_bool();
+                    let cond = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_U_LT, &[bty, cond, cur, clen]);
+                    push_inst(&mut self.m.s.body, OP_LOOP_MERGE, &[merge_bb, cont_bb, 0]);
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_BRANCH_CONDITIONAL,
+                        &[cond, body_bb, merge_bb],
+                    );
+                    self.terminated = true;
+
+                    self.emit_label(body_bb);
+                    let sp_ty = self.m.ty_ptr(SC_FUNCTION, elayout);
+                    let sp = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_ACCESS_CHAIN, &[sp_ty, sp, src_var, cur]);
+                    let sv = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_LOAD, &[elayout, sv, sp]);
+                    let dv = self.convert_from_layout(sv, elem_ty);
+                    let dp_ty = self.m.ty_ptr(SC_FUNCTION, eval_spv);
+                    let dp = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_ACCESS_CHAIN, &[dp_ty, dp, dst_var, cur]);
+                    push_inst(&mut self.m.s.body, OP_STORE, &[dp, dv]);
+                    self.emit_branch(cont_bb);
+
+                    self.emit_label(cont_bb);
+                    let cur2 = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_LOAD, &[u32_ty, cur2, ivar]);
+                    let next = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_I_ADD, &[u32_ty, next, cur2, c1]);
+                    push_inst(&mut self.m.s.body, OP_STORE, &[ivar, next]);
+                    self.emit_branch(header_bb);
+
+                    self.emit_label(merge_bb);
+                    let res = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_LOAD, &[val_ty, res, dst_var]);
+                    res
+                }
+            }
+            _ => val,
+        }
+    }
+
+    fn convert_to_layout(&mut self, val: u32, tid: TypeId) -> u32 {
+        let val_ty = self.m.ty_neolang(Some(&self.cf.typed), tid, false);
+        let layout_ty = self.m.ty_neolang(Some(&self.cf.typed), tid, true);
+        if layout_ty == val_ty {
+            return val;
+        }
+        if !self.type_contains_bool(tid) {
+            let copied = self.m.alloc_id();
+            push_inst(
+                &mut self.m.s.body,
+                OP_COPY_LOGICAL,
+                &[layout_ty, copied, val],
+            );
+            return copied;
+        }
+        let u = self.m.unwrap_distinct(Some(&self.cf.typed), tid);
+        if u == TypeId::BOOL {
+            let u8_one = self.m.const_int_for_ty(None, TypeId::U8, 1);
+            let u8_zero = self.m.const_int_for_ty(None, TypeId::U8, 0);
+            let id = self.m.alloc_id();
+            push_inst(
+                &mut self.m.s.body,
+                OP_SELECT,
+                &[layout_ty, id, val, u8_one, u8_zero],
+            );
+            return id;
+        }
+        match &self.tmeta(u).kind {
+            TypeKind::Struct(sm) => {
+                let nfields = sm.fields.len();
+                let base = self.m.s.tmp_ids.len();
+                for fi in 0..nfields {
+                    let fty = sm.fields[fi].ty;
+                    let fval_spv = self.m.ty_neolang(Some(&self.cf.typed), fty, false);
+                    let raw = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_COMPOSITE_EXTRACT,
+                        &[fval_spv, raw, val, fi as u32],
+                    );
+                    let conv = self.convert_to_layout(raw, fty);
+                    self.m.s.tmp_ids.push(conv);
+                }
+                let id = self.m.alloc_id();
+                push_head(&mut self.m.s.body, OP_COMPOSITE_CONSTRUCT, 2 + nfields);
+                self.m.s.body.push(layout_ty);
+                self.m.s.body.push(id);
+                self.m.s.body.extend_from_slice(&self.m.s.tmp_ids[base..]);
+                self.m.s.tmp_ids.truncate(base);
+                id
+            }
+            TypeKind::Array { elem, len } => {
+                let elem_ty = *elem;
+                let len_val = *len;
+                let elayout = self.m.ty_neolang(Some(&self.cf.typed), elem_ty, true);
+                let eval_spv = self.m.ty_neolang(Some(&self.cf.typed), elem_ty, false);
+                if len_val <= 16 {
+                    let base = self.m.s.tmp_ids.len();
+                    for i in 0..len_val {
+                        let raw = self.m.alloc_id();
+                        push_inst(
+                            &mut self.m.s.body,
+                            OP_COMPOSITE_EXTRACT,
+                            &[eval_spv, raw, val, i],
+                        );
+                        let conv = self.convert_to_layout(raw, elem_ty);
+                        self.m.s.tmp_ids.push(conv);
+                    }
+                    let id = self.m.alloc_id();
+                    push_head(
+                        &mut self.m.s.body,
+                        OP_COMPOSITE_CONSTRUCT,
+                        2 + len_val as usize,
+                    );
+                    self.m.s.body.push(layout_ty);
+                    self.m.s.body.push(id);
+                    self.m.s.body.extend_from_slice(&self.m.s.tmp_ids[base..]);
+                    self.m.s.tmp_ids.truncate(base);
+                    id
+                } else {
+                    let (src_var, _) = self.alloc_local(None, None, u);
+                    push_inst(&mut self.m.s.body, OP_STORE, &[src_var, val]);
+                    let dst_ptr_ty = self.m.ty_ptr(SC_FUNCTION, layout_ty);
+                    let dst_var = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.var_decls,
+                        OP_VARIABLE,
+                        &[dst_ptr_ty, dst_var, SC_FUNCTION],
+                    );
+                    let (ivar, u32_ty) = self.alloc_local(None, None, TypeId::U32);
+                    let c0 = self.m.const_u32(0);
+                    let c1 = self.m.const_u32(1);
+                    let clen = self.m.const_u32(len_val);
+                    push_inst(&mut self.m.s.body, OP_STORE, &[ivar, c0]);
+
+                    let header_bb = self.m.alloc_id();
+                    let body_bb = self.m.alloc_id();
+                    let cont_bb = self.m.alloc_id();
+                    let merge_bb = self.m.alloc_id();
+                    self.emit_branch(header_bb);
+                    self.emit_label(header_bb);
+                    let cur = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_LOAD, &[u32_ty, cur, ivar]);
+                    let bty = self.m.ty_bool();
+                    let cond = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_U_LT, &[bty, cond, cur, clen]);
+                    push_inst(&mut self.m.s.body, OP_LOOP_MERGE, &[merge_bb, cont_bb, 0]);
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_BRANCH_CONDITIONAL,
+                        &[cond, body_bb, merge_bb],
+                    );
+                    self.terminated = true;
+
+                    self.emit_label(body_bb);
+                    let sp_ty = self.m.ty_ptr(SC_FUNCTION, eval_spv);
+                    let sp = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_ACCESS_CHAIN, &[sp_ty, sp, src_var, cur]);
+                    let sv = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_LOAD, &[eval_spv, sv, sp]);
+                    let dv = self.convert_to_layout(sv, elem_ty);
+                    let dp_ty = self.m.ty_ptr(SC_FUNCTION, elayout);
+                    let dp = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_ACCESS_CHAIN, &[dp_ty, dp, dst_var, cur]);
+                    push_inst(&mut self.m.s.body, OP_STORE, &[dp, dv]);
+                    self.emit_branch(cont_bb);
+
+                    self.emit_label(cont_bb);
+                    let cur2 = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_LOAD, &[u32_ty, cur2, ivar]);
+                    let next = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_I_ADD, &[u32_ty, next, cur2, c1]);
+                    push_inst(&mut self.m.s.body, OP_STORE, &[ivar, next]);
+                    self.emit_branch(header_bb);
+
+                    self.emit_label(merge_bb);
+                    let res = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_LOAD, &[layout_ty, res, dst_var]);
+                    res
+                }
+            }
+            _ => val,
+        }
+    }
+
+    fn bda_load(&mut self, addr_u64: u32, tid: TypeId) -> u32 {
         let layout_ty = self.m.ty_neolang(Some(&self.cf.typed), tid, true);
         let align = self.tmeta(tid).align.max(1);
         let fp = self.bda_field_ptr(addr_u64, layout_ty);
@@ -1406,42 +1729,224 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
             OP_LOAD,
             &[layout_ty, loaded, fp, MEM_ALIGNED, align],
         );
-        if layout_ty != val_ty {
-            let copied = self.m.alloc_id();
-            push_inst(
-                &mut self.m.s.body,
-                OP_COPY_LOGICAL,
-                &[val_ty, copied, loaded],
-            );
-            copied
-        } else {
-            loaded
-        }
+        self.convert_from_layout(loaded, tid)
     }
 
     fn bda_store(&mut self, addr_u64: u32, tid: TypeId, val: u32) {
-        let val_ty = self.m.ty_neolang(Some(&self.cf.typed), tid, false);
         let layout_ty = self.m.ty_neolang(Some(&self.cf.typed), tid, true);
         let align = self.tmeta(tid).align.max(1);
-
-        let store_val = if layout_ty != val_ty {
-            let copied = self.m.alloc_id();
-            push_inst(
-                &mut self.m.s.body,
-                OP_COPY_LOGICAL,
-                &[layout_ty, copied, val],
-            );
-            copied
-        } else {
-            val
-        };
-
+        let store_val = self.convert_to_layout(val, tid);
         let fp = self.bda_field_ptr(addr_u64, layout_ty);
         push_inst(
             &mut self.m.s.body,
             OP_STORE,
             &[fp, store_val, MEM_ALIGNED, align],
         );
+    }
+
+    fn common_ty(&self, a: TypeId, b: TypeId) -> TypeId {
+        let au = self.m.unwrap_distinct(Some(&self.cf.typed), a);
+        let bu = self.m.unwrap_distinct(Some(&self.cf.typed), b);
+        if au == bu {
+            au
+        } else if au.can_widen_to(bu) {
+            bu
+        } else if bu.can_widen_to(au) {
+            au
+        } else {
+            au
+        }
+    }
+
+    fn emit_const_val(&mut self, cv: ConstVal, tid: TypeId) -> u32 {
+        match cv {
+            ConstVal::Int(v) => self.m.const_int_for_ty(Some(&self.cf.typed), tid, v as i128),
+            ConstVal::Float(v) => self.m.const_f32(v as f32),
+            ConstVal::Bool(b) => self.m.const_bool(b),
+            ConstVal::Aggregate(agg_idx) => {
+                let u = self.m.unwrap_distinct(Some(&self.cf.typed), tid);
+                let spv_ty = self.m.ty_neolang(Some(&self.cf.typed), u, false);
+                let agg_len = self.m.index.const_aggregates[agg_idx as usize].len();
+                let base = self.m.s.tmp_ids.len();
+                match &self.tmeta(u).kind {
+                    TypeKind::Struct(sm) if is_simd_vec(sm) => {
+                        let lane_ty = sm.simd_lane.unwrap_or(TypeId::F32);
+                        for i in 0..agg_len {
+                            let ecv = self.m.index.const_aggregates[agg_idx as usize][i];
+                            let v = self.emit_const_val(ecv, lane_ty);
+                            self.m.s.tmp_ids.push(v);
+                        }
+                    }
+                    TypeKind::Struct(sm) => {
+                        for (fi, f) in sm.fields.iter().enumerate() {
+                            let v = if fi < agg_len {
+                                let fcv = self.m.index.const_aggregates[agg_idx as usize][fi];
+                                self.emit_const_val(fcv, f.ty)
+                            } else {
+                                let fspv = self.m.ty_neolang(Some(&self.cf.typed), f.ty, false);
+                                self.m.const_null(fspv)
+                            };
+                            self.m.s.tmp_ids.push(v);
+                        }
+                    }
+                    TypeKind::Array { elem, len } => {
+                        let elem_ty = *elem;
+                        let n = *len as usize;
+                        for i in 0..n {
+                            let v = if i < agg_len {
+                                let ecv = self.m.index.const_aggregates[agg_idx as usize][i];
+                                self.emit_const_val(ecv, elem_ty)
+                            } else {
+                                let espv = self.m.ty_neolang(Some(&self.cf.typed), elem_ty, false);
+                                self.m.const_null(espv)
+                            };
+                            self.m.s.tmp_ids.push(v);
+                        }
+                    }
+                    _ => {
+                        return self.m.const_null(spv_ty);
+                    }
+                }
+                let count = self.m.s.tmp_ids.len() - base;
+                let id = self.m.alloc_id();
+                push_head(&mut self.m.s.body, OP_COMPOSITE_CONSTRUCT, 2 + count);
+                self.m.s.body.push(spv_ty);
+                self.m.s.body.push(id);
+                self.m.s.body.extend_from_slice(&self.m.s.tmp_ids[base..]);
+                self.m.s.tmp_ids.truncate(base);
+                id
+            }
+            ConstVal::Str(_) => {
+                let spv_ty = self.m.ty_neolang(Some(&self.cf.typed), tid, false);
+                self.m.const_null(spv_ty)
+            }
+        }
+    }
+
+    fn emit_if_expr(
+        &mut self,
+        cond: ExprId,
+        then_stmts: IdRange,
+        else_stmts: IdRange,
+        uniform_skip: bool,
+        ety: TypeId,
+    ) -> u32 {
+        let produces_val = !matches!(ety, TypeId::VOID | TypeId::NEVER | TypeId::ERROR);
+        let cond_v = self.emit_expr(cond);
+        let has_else = else_stmts.len > 0;
+        let outer_merge_bb = if uniform_skip && !has_else && !produces_val {
+            self.m.caps_mask |= CAP_BIT_GROUP_NON_UNIFORM_VOTE;
+            let bool_ty = self.m.ty_bool();
+            let scope_c = self.m.const_u32(SCOPE_SUBGROUP);
+            let any_v = self.m.alloc_id();
+            push_inst(
+                &mut self.m.s.body,
+                OP_GROUP_NON_UNIFORM_ANY,
+                &[bool_ty, any_v, scope_c, cond_v],
+            );
+            let inner_bb = self.m.alloc_id();
+            let outer_merge = self.m.alloc_id();
+            push_inst(&mut self.m.s.body, OP_SELECTION_MERGE, &[outer_merge, 0]);
+            push_inst(
+                &mut self.m.s.body,
+                OP_BRANCH_CONDITIONAL,
+                &[any_v, inner_bb, outer_merge],
+            );
+            self.terminated = true;
+            self.emit_label(inner_bb);
+            Some(outer_merge)
+        } else {
+            None
+        };
+
+        let val_slot = if produces_val {
+            Some(self.alloc_local(None, None, ety))
+        } else {
+            None
+        };
+
+        let then_bb = self.m.alloc_id();
+        let merge_bb = self.m.alloc_id();
+        let else_bb = if has_else {
+            self.m.alloc_id()
+        } else {
+            merge_bb
+        };
+        push_inst(&mut self.m.s.body, OP_SELECTION_MERGE, &[merge_bb, 0]);
+        push_inst(
+            &mut self.m.s.body,
+            OP_BRANCH_CONDITIONAL,
+            &[cond_v, then_bb, else_bb],
+        );
+        self.terminated = true;
+
+        self.emit_label(then_bb);
+        if let Some((tmp, _)) = val_slot {
+            self.emit_if_val_branch(then_stmts, tmp, ety);
+        } else {
+            self.emit_stmts(then_stmts);
+        }
+        let then_term = self.terminated;
+        self.emit_branch(merge_bb);
+
+        let mut else_term = false;
+        if has_else {
+            self.emit_label(else_bb);
+            if let Some((tmp, _)) = val_slot {
+                self.emit_if_val_branch(else_stmts, tmp, ety);
+            } else {
+                self.emit_stmts(else_stmts);
+            }
+            else_term = self.terminated;
+            self.emit_branch(merge_bb);
+        }
+        self.emit_label(merge_bb);
+        if let Some(outer_merge) = outer_merge_bb {
+            self.emit_branch(outer_merge);
+            self.emit_label(outer_merge);
+        }
+        if let Some((tmp, res_spv)) = val_slot {
+            if has_else && then_term && else_term {
+                push_inst(&mut self.m.s.body, OP_UNREACHABLE, &[]);
+                self.terminated = true;
+                self.m.const_null(res_spv)
+            } else {
+                let res = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_LOAD, &[res_spv, res, tmp]);
+                res
+            }
+        } else {
+            0
+        }
+    }
+
+    fn emit_if_val_branch(&mut self, stmts: IdRange, tmp: u32, ety: TypeId) {
+        let start = stmts.start as usize;
+        let len = stmts.len as usize;
+        if len == 0 {
+            return;
+        }
+        for i in 0..len - 1 {
+            if self.terminated {
+                return;
+            }
+            let sid = self.cf.ast.stmt_ids[start + i];
+            self.emit_stmt(sid);
+        }
+        if self.terminated {
+            return;
+        }
+        let last_sid = self.cf.ast.stmt_ids[start + len - 1];
+        if let StmtKind::Expr(tail_e) = self.cf.ast.stmt(last_sid).kind {
+            let tail_ty = self.cf.typed.expr_types[tail_e.0 as usize];
+            let tv = self.emit_expr(tail_e);
+            if !self.terminated {
+                let tv = self.emit_cast(tv, tail_ty, ety);
+                push_inst(&mut self.m.s.body, OP_STORE, &[tmp, tv]);
+            }
+        } else {
+            self.emit_stmt(last_sid);
+        }
     }
 
     fn bda_elem_addr(
@@ -1486,9 +1991,11 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
     fn emit_stmt(&mut self, sid: StmtId) {
         match self.cf.ast.stmt(sid).kind {
             StmtKind::VarDecl { name, init, .. } => {
-                let vty = self.cf.typed.expr_types[init.0 as usize];
-                let val = self.emit_expr(init);
                 let lid = self.cf.typed.stmt_locals.get(sid.0 as usize).copied().flatten();
+                let init_ty = self.cf.typed.expr_types[init.0 as usize];
+                let vty = lid.map_or(init_ty, |l| self.cf.typed.locals[l.0 as usize].ty);
+                let val = self.emit_expr(init);
+                let val = self.emit_cast(val, init_ty, vty);
                 let (var_id, _) = self.alloc_local(lid, Some(name), vty);
                 push_inst(&mut self.m.s.body, OP_STORE, &[var_id, val]);
             }
@@ -1509,20 +2016,63 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                         .get(lid.0 as usize)
                         .map_or(true, |s| s.0 == 0)
                 {
-                    let vty = self.cf.typed.expr_types[value.0 as usize];
+                    let val_ty = self.cf.typed.expr_types[value.0 as usize];
+                    let vty = self.cf.typed.locals[lid.0 as usize].ty;
                     let val = self.emit_expr(value);
+                    let val = self.emit_cast(val, val_ty, vty);
                     let (var_id, _) = self.alloc_local(Some(lid), Some(sym), vty);
                     push_inst(&mut self.m.s.body, OP_STORE, &[var_id, val]);
                     return;
                 }
+                let val_ty = self.cf.typed.expr_types[value.0 as usize];
+                let target_ty = self.cf.typed.expr_types[target.0 as usize];
                 let rhs = self.emit_expr(value);
-                self.emit_assign(target, op, rhs);
+                let (rhs, rhs_ty) = if matches!(op, AssignOp::Assign) {
+                    (self.emit_cast(rhs, val_ty, target_ty), target_ty)
+                } else {
+                    (rhs, val_ty)
+                };
+                self.emit_assign(target, op, rhs, rhs_ty);
             }
-            StmtKind::MultiAssign { values, .. } => {
-                for i in values.as_usize() {
-                    let ve = self.cf.ast.expr_ids[i];
-                    let _ = self.emit_expr(ve);
+            StmtKind::MultiAssign { targets, values } => {
+                let vstart = values.start as usize;
+                let vlen = values.len as usize;
+                let tstart = targets.start as usize;
+                let tlen = targets.len as usize;
+                let base = self.m.s.tmp_ids.len();
+                for i in 0..vlen {
+                    let ve = self.cf.ast.expr_ids[vstart + i];
+                    let v = self.emit_expr(ve);
+                    self.m.s.tmp_ids.push(v);
                 }
+                for i in 0..tlen {
+                    let t = self.cf.ast.multi_targets[tstart + i];
+                    if t.is_wildcard || i >= vlen {
+                        continue;
+                    }
+                    let Some(lid) = self.cf.typed.multi_target_locals[tstart + i] else {
+                        continue;
+                    };
+                    let dst_ty = self.cf.typed.locals[lid.0 as usize].ty;
+                    let src_e = self.cf.ast.expr_ids[vstart + i];
+                    let src_ty = self.cf.typed.expr_types[src_e.0 as usize];
+                    let raw_v = self.m.s.tmp_ids[base + i];
+                    let val = self.emit_cast(raw_v, src_ty, dst_ty);
+                    let existing = self
+                        .m
+                        .s
+                        .local_slots
+                        .get(lid.0 as usize)
+                        .copied()
+                        .unwrap_or((0, TypeId::VOID, 0));
+                    if existing.0 != 0 {
+                        push_inst(&mut self.m.s.body, OP_STORE, &[existing.0, val]);
+                    } else {
+                        let (var_id, _) = self.alloc_local(Some(lid), Some(t.name), dst_ty);
+                        push_inst(&mut self.m.s.body, OP_STORE, &[var_id, val]);
+                    }
+                }
+                self.m.s.tmp_ids.truncate(base);
             }
             StmtKind::Expr(e) => {
                 if let ExprKind::If {
@@ -1532,61 +2082,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     uniform_skip,
                 } = self.cf.ast.expr(e).kind
                 {
-                    let cond_v = self.emit_expr(cond);
-                    let has_else = else_stmts.len > 0;
-                    let outer_merge_bb = if uniform_skip && !has_else {
-                        self.m.caps_mask |= CAP_BIT_GROUP_NON_UNIFORM_VOTE;
-                        let bool_ty = self.m.ty_bool();
-                        let scope_c = self.m.const_u32(SCOPE_SUBGROUP);
-                        let any_v = self.m.alloc_id();
-                        push_inst(
-                            &mut self.m.s.body,
-                            OP_GROUP_NON_UNIFORM_ANY,
-                            &[bool_ty, any_v, scope_c, cond_v],
-                        );
-                        let inner_bb = self.m.alloc_id();
-                        let outer_merge = self.m.alloc_id();
-                        push_inst(&mut self.m.s.body, OP_SELECTION_MERGE, &[outer_merge, 0]);
-                        push_inst(
-                            &mut self.m.s.body,
-                            OP_BRANCH_CONDITIONAL,
-                            &[any_v, inner_bb, outer_merge],
-                        );
-                        self.terminated = true;
-                        self.emit_label(inner_bb);
-                        Some(outer_merge)
-                    } else {
-                        None
-                    };
-                    let then_bb = self.m.alloc_id();
-                    let merge_bb = self.m.alloc_id();
-                    let else_bb = if has_else {
-                        self.m.alloc_id()
-                    } else {
-                        merge_bb
-                    };
-                    push_inst(&mut self.m.s.body, OP_SELECTION_MERGE, &[merge_bb, 0]);
-                    push_inst(
-                        &mut self.m.s.body,
-                        OP_BRANCH_CONDITIONAL,
-                        &[cond_v, then_bb, else_bb],
-                    );
-                    self.terminated = true;
-
-                    self.emit_label(then_bb);
-                    self.emit_stmts(then_stmts);
-                    self.emit_branch(merge_bb);
-
-                    if has_else {
-                        self.emit_label(else_bb);
-                        self.emit_stmts(else_stmts);
-                        self.emit_branch(merge_bb);
-                    }
-                    self.emit_label(merge_bb);
-                    if let Some(outer_merge) = outer_merge_bb {
-                        self.emit_branch(outer_merge);
-                        self.emit_label(outer_merge);
-                    }
+                    let _ = self.emit_if_expr(cond, then_stmts, else_stmts, uniform_skip, TypeId::VOID);
                 } else {
                     let _ = self.emit_expr(e);
                 }
@@ -1597,7 +2093,10 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     self.terminated = true;
                 } else {
                     let e = self.cf.ast.expr_ids[vals.start as usize];
+                    let ety = self.cf.typed.expr_types[e.0 as usize];
+                    let ret_ty = self.m.index.fns[self.cf.fid.0 as usize].ret_ty;
                     let rv = self.emit_expr(e);
+                    let rv = self.emit_cast(rv, ety, ret_ty);
                     if self.is_entry {
                         self.emit_entry_return(rv);
                     } else {
@@ -1667,10 +2166,18 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     ..
                 } = self.cf.ast.for_loops[fl_idx as usize];
                 if let ExprKind::Binary(BinOp::Range, lo, hi) = self.cf.ast.expr(iter).kind {
-                    let vty = self.cf.typed.expr_types[lo.0 as usize];
-                    let lo_v = self.emit_expr(lo);
-                    let hi_v = self.emit_expr(hi);
+                    let lo_ty = self.cf.typed.expr_types[lo.0 as usize];
+                    let hi_ty = self.cf.typed.expr_types[hi.0 as usize];
                     let lid = self.cf.typed.stmt_locals.get(sid.0 as usize).copied().flatten();
+                    let vty = match lid {
+                        Some(l) => self.cf.typed.locals[l.0 as usize].ty,
+                        None => self.common_ty(lo_ty, hi_ty),
+                    };
+                    let cmp_ty = self.common_ty(vty, hi_ty);
+                    let lo_v = self.emit_expr(lo);
+                    let lo_v = self.emit_cast(lo_v, lo_ty, vty);
+                    let hi_v = self.emit_expr(hi);
+                    let hi_v = self.emit_cast(hi_v, hi_ty, cmp_ty);
                     let (ivar, ivar_spv_ty) = self.alloc_local(lid, Some(var), vty);
                     push_inst(&mut self.m.s.body, OP_STORE, &[ivar, lo_v]);
 
@@ -1683,14 +2190,15 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     self.emit_label(header_bb);
                     let cur = self.m.alloc_id();
                     push_inst(&mut self.m.s.body, OP_LOAD, &[ivar_spv_ty, cur, ivar]);
-                    let cmp_op = if self.is_signed(vty) {
+                    let cur_cmp = self.emit_cast(cur, vty, cmp_ty);
+                    let cmp_op = if self.is_signed(cmp_ty) {
                         OP_S_LT
                     } else {
                         OP_U_LT
                     };
                     let bty = self.m.ty_bool();
                     let cond = self.m.alloc_id();
-                    push_inst(&mut self.m.s.body, cmp_op, &[bty, cond, cur, hi_v]);
+                    push_inst(&mut self.m.s.body, cmp_op, &[bty, cond, cur_cmp, hi_v]);
                     push_inst(&mut self.m.s.body, OP_LOOP_MERGE, &[merge_bb, cont_bb, 0]);
                     push_inst(
                         &mut self.m.s.body,
@@ -1723,7 +2231,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     self.emit_label(cont_bb);
                     let cur2 = self.m.alloc_id();
                     push_inst(&mut self.m.s.body, OP_LOAD, &[ivar_spv_ty, cur2, ivar]);
-                    let one = self.m.const_int_for_ty(vty, 1);
+                    let one = self.m.const_int_for_ty(Some(&self.cf.typed), vty, 1);
                     let next = self.m.alloc_id();
                     push_inst(
                         &mut self.m.s.body,
@@ -1759,7 +2267,10 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 push_inst(&mut self.m.s.body, OP_STORE, &[col_var, rv]);
             }
             StageOut::VertexStruct { pos_var } => {
-                let ret_ty = self.m.index.fns[self.cf.fid.0 as usize].ret_ty;
+                let ret_ty = self.m.unwrap_distinct(
+                    Some(&self.cf.typed),
+                    self.m.index.fns[self.cf.fid.0 as usize].ret_ty,
+                );
                 if pos_var != 0 {
                     let pos_idx = if let TypeKind::Struct(ref sm) = self.tmeta(ret_ty).kind {
                         sm.fields.iter().position(|f| {
@@ -1803,18 +2314,22 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
         self.terminated = true;
     }
 
-    fn apply_compound(&mut self, op: AssignOp, lhs: u32, rhs: u32, ty: TypeId) -> u32 {
+    fn apply_compound(
+        &mut self,
+        op: AssignOp,
+        lhs: u32,
+        rhs: u32,
+        ty: TypeId,
+        rhs_ty: TypeId,
+    ) -> u32 {
         let bin = match op {
             AssignOp::Assign => return rhs,
-            AssignOp::AddAssign | AssignOp::WrappingAddAssign | AssignOp::SaturatingAddAssign => {
-                BinOp::Add
-            }
-            AssignOp::SubAssign | AssignOp::WrappingSubAssign | AssignOp::SaturatingSubAssign => {
-                BinOp::Sub
-            }
-            AssignOp::MulAssign | AssignOp::WrappingMulAssign | AssignOp::SaturatingMulAssign => {
-                BinOp::Mul
-            }
+            AssignOp::AddAssign | AssignOp::WrappingAddAssign => BinOp::Add,
+            AssignOp::SaturatingAddAssign => BinOp::SaturatingAdd,
+            AssignOp::SubAssign | AssignOp::WrappingSubAssign => BinOp::Sub,
+            AssignOp::SaturatingSubAssign => BinOp::SaturatingSub,
+            AssignOp::MulAssign | AssignOp::WrappingMulAssign => BinOp::Mul,
+            AssignOp::SaturatingMulAssign => BinOp::SaturatingMul,
             AssignOp::DivAssign => BinOp::Div,
             AssignOp::RemAssign => BinOp::Rem,
             AssignOp::BitAndAssign => BinOp::BitAnd,
@@ -1823,141 +2338,474 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
             AssignOp::ShlAssign => BinOp::Shl,
             AssignOp::ShrAssign => BinOp::Shr,
         };
-        self.emit_binop(bin, lhs, ty, rhs, ty, ty)
+        self.emit_binop(bin, lhs, ty, rhs, rhs_ty, ty)
     }
 
-    fn store_local_assign(&mut self, ptr: u32, spv_ty: u32, ty: TypeId, op: AssignOp, rhs: u32) {
+    fn store_local_assign(
+        &mut self,
+        ptr: u32,
+        spv_ty: u32,
+        ty: TypeId,
+        op: AssignOp,
+        rhs: u32,
+        rhs_ty: TypeId,
+    ) {
         let val = if matches!(op, AssignOp::Assign) {
             rhs
         } else {
             let cur = self.m.alloc_id();
             push_inst(&mut self.m.s.body, OP_LOAD, &[spv_ty, cur, ptr]);
-            self.apply_compound(op, cur, rhs, ty)
+            self.apply_compound(op, cur, rhs, ty, rhs_ty)
         };
         push_inst(&mut self.m.s.body, OP_STORE, &[ptr, val]);
     }
 
-    fn store_bda_assign(&mut self, addr: u32, ty: TypeId, op: AssignOp, rhs: u32) {
+    fn store_bda_assign(
+        &mut self,
+        addr: u32,
+        ty: TypeId,
+        op: AssignOp,
+        rhs: u32,
+        rhs_ty: TypeId,
+    ) {
         let val = if matches!(op, AssignOp::Assign) {
             rhs
         } else {
             let cur = self.bda_load(addr, ty);
-            self.apply_compound(op, cur, rhs, ty)
+            self.apply_compound(op, cur, rhs, ty, rhs_ty)
         };
         self.bda_store(addr, ty, val);
     }
 
-    fn emit_assign(&mut self, target: ExprId, op: AssignOp, rhs: u32) {
+    fn swizzle_lanes(&self, eid: ExprId, fsym: SymId) -> (usize, [u8; 4]) {
+        let mut perm = [0u8; 4];
+        match self.cf.typed.field_targets[eid.0 as usize] {
+            ResolvedField::Swizzle { lanes, perm: p, .. } => {
+                let n = (lanes as usize).min(4);
+                perm[..n].copy_from_slice(&p[..n]);
+                (n, perm)
+            }
+            ResolvedField::StructField { offset, field_ty } => {
+                perm[0] = (offset / self.tmeta(field_ty).size.max(1)) as u8;
+                (1, perm)
+            }
+            _ => {
+                let fname = self.cf.locals.resolve(&self.m.index.interner, fsym);
+                let bytes = fname.as_bytes();
+                let n = bytes.len().min(4);
+                for i in 0..n {
+                    perm[i] = swizzle_index(bytes[i]).unwrap_or(0) as u8;
+                }
+                (n, perm)
+            }
+        }
+    }
+
+    fn apply_swizzle_vec_write(
+        &mut self,
+        mut cur_vec: u32,
+        vec_ty: TypeId,
+        vec_spv: u32,
+        lanes: usize,
+        perm: [u8; 4],
+        target_ty: TypeId,
+        op: AssignOp,
+        rhs: u32,
+        rhs_ty: TypeId,
+    ) -> u32 {
+        let target_spv = self.m.ty_neolang(Some(&self.cf.typed), target_ty, false);
+        let new_swiz = if matches!(op, AssignOp::Assign) {
+            rhs
+        } else {
+            let cur_swiz = self.m.alloc_id();
+            push_head(&mut self.m.s.body, OP_VECTOR_SHUFFLE, 4 + lanes);
+            self.m.s.body.push(target_spv);
+            self.m.s.body.push(cur_swiz);
+            self.m.s.body.push(cur_vec);
+            self.m.s.body.push(cur_vec);
+            for k in 0..lanes {
+                self.m.s.body.push(perm[k] as u32);
+            }
+            self.apply_compound(op, cur_swiz, rhs, target_ty, rhs_ty)
+        };
+        let (lane_ty, _) = self.simd_info(vec_ty).unwrap_or((TypeId::F32, 4));
+        let lane_spv = self.m.ty_neolang(Some(&self.cf.typed), lane_ty, false);
+        for k in 0..lanes {
+            let lv = self.m.alloc_id();
+            push_inst(
+                &mut self.m.s.body,
+                OP_COMPOSITE_EXTRACT,
+                &[lane_spv, lv, new_swiz, k as u32],
+            );
+            let next_vec = self.m.alloc_id();
+            push_inst(
+                &mut self.m.s.body,
+                OP_COMPOSITE_INSERT,
+                &[vec_spv, next_vec, lv, cur_vec, perm[k] as u32],
+            );
+            cur_vec = next_vec;
+        }
+        cur_vec
+    }
+
+    fn emit_sandbox_bounds_guard(
+        &mut self,
+        idx_val: u32,
+        idx_ty: TypeId,
+        bound_u64: u32,
+        merge_stack: &mut [u32; 16],
+        merge_len: &mut usize,
+    ) {
+        let idx64 = self.to_u64(idx_val, idx_ty);
+        let bty_spv = self.m.ty_bool();
+        let in_b = self.m.alloc_id();
+        push_inst(&mut self.m.s.body, OP_U_LT, &[bty_spv, in_b, idx64, bound_u64]);
+        let then_bb = self.m.alloc_id();
+        let merge_bb = self.m.alloc_id();
+        push_inst(&mut self.m.s.body, OP_SELECTION_MERGE, &[merge_bb, 0]);
+        push_inst(
+            &mut self.m.s.body,
+            OP_BRANCH_CONDITIONAL,
+            &[in_b, then_bb, merge_bb],
+        );
+        self.terminated = true;
+        self.emit_label(then_bb);
+        if *merge_len < merge_stack.len() {
+            merge_stack[*merge_len] = merge_bb;
+            *merge_len += 1;
+        }
+    }
+
+    fn close_merge_stack(&mut self, merge_stack: &[u32; 16], merge_len: usize) {
+        for i in (0..merge_len).rev() {
+            let mbb = merge_stack[i];
+            self.emit_branch(mbb);
+            self.emit_label(mbb);
+        }
+    }
+
+    fn emit_assign(&mut self, target: ExprId, op: AssignOp, rhs: u32, rhs_ty: TypeId) {
+        #[derive(Clone, Copy)]
+        enum Step {
+            Field(ExprId, ExprId, SymId),
+            Index(ExprId, ExprId),
+        }
+        let mut steps_stack = [Step::Index(target, target); 16];
+        let mut steps_heap: Vec<Step> = Vec::new();
+        let mut nsteps = 0usize;
+        let mut cur = target;
+        loop {
+            match self.cf.ast.expr(cur).kind {
+                ExprKind::Paren(inner) => cur = inner,
+                ExprKind::Field(base, fsym) => {
+                    let st = Step::Field(cur, base, fsym);
+                    if !steps_heap.is_empty() {
+                        steps_heap.push(st);
+                    } else if nsteps < steps_stack.len() {
+                        steps_stack[nsteps] = st;
+                    } else {
+                        steps_heap.extend_from_slice(&steps_stack);
+                        steps_heap.push(st);
+                    }
+                    nsteps += 1;
+                    cur = base;
+                }
+                ExprKind::Index(base, idx) => {
+                    let st = Step::Index(base, idx);
+                    if !steps_heap.is_empty() {
+                        steps_heap.push(st);
+                    } else if nsteps < steps_stack.len() {
+                        steps_stack[nsteps] = st;
+                    } else {
+                        steps_heap.extend_from_slice(&steps_stack);
+                        steps_heap.push(st);
+                    }
+                    nsteps += 1;
+                    cur = base;
+                }
+                _ => break,
+            }
+        }
+        let root_expr = cur;
+        let steps: &mut [Step] = if steps_heap.is_empty() {
+            &mut steps_stack[..nsteps]
+        } else {
+            &mut steps_heap
+        };
+        steps.reverse();
+
+        let is_sandbox = self.m.index.profile == CompileProfile::Sandbox;
         let target_ty = self.cf.typed.expr_types[target.0 as usize];
-        match self.cf.ast.expr(target).kind {
-            ExprKind::Index(base, idx) => {
-                let bty = self.cf.typed.expr_types[base.0 as usize];
-                let idx_ty = self.cf.typed.expr_types[idx.0 as usize];
-                let bu = self.m.unwrap_distinct(Some(&self.cf.typed), bty);
-                let (is_slice, gpu_elem) = match self.tmeta(bu).kind {
-                    TypeKind::GpuSlice { elem, .. } => (true, Some(elem)),
-                    TypeKind::GpuPtr { elem, .. } => (false, Some(elem)),
-                    _ => (false, None),
-                };
-                if let Some(elem) = gpu_elem {
+
+        // Find the outermost step whose base is a BDA `GpuSlice` or `GpuPtr`.
+        let mut last_gpu_step: Option<usize> = None;
+        for (si, st) in steps.iter().enumerate() {
+            let base = match *st {
+                Step::Field(_, b, _) | Step::Index(b, _) => b,
+            };
+            let bu = self
+                .m
+                .unwrap_distinct(Some(&self.cf.typed), self.cf.typed.expr_types[base.0 as usize]);
+            if matches!(
+                self.tmeta(bu).kind,
+                TypeKind::GpuSlice { .. } | TypeKind::GpuPtr { .. }
+            ) {
+                last_gpu_step = Some(si);
+            }
+        }
+
+        let mut merge_stack = [0u32; 16];
+        let mut merge_len = 0usize;
+
+        if let Some(gk) = last_gpu_step {
+            let u64_ty = self.m.ty_u64();
+            let (mut addr, mut cur_ty, start_si) = match steps[gk] {
+                Step::Index(base, idx) => {
+                    let bu = self.m.unwrap_distinct(
+                        Some(&self.cf.typed),
+                        self.cf.typed.expr_types[base.0 as usize],
+                    );
+                    let idx_ty = self.cf.typed.expr_types[idx.0 as usize];
+                    let (is_slice, elem) = match self.tmeta(bu).kind {
+                        TypeKind::GpuSlice { elem, .. } => (true, elem),
+                        TypeKind::GpuPtr { elem, .. } => (false, elem),
+                        _ => return,
+                    };
                     let elem_size = self.tmeta(elem).size;
                     let base_v = self.emit_expr(base);
                     let idx_v = self.emit_expr(idx);
-                    let (ptr_u64, merge_bb) = if is_slice {
-                        let u64_ty = self.m.ty_u64();
+                    let ptr_u64 = if is_slice {
                         let ptr_u64 = self.m.alloc_id();
                         push_inst(
                             &mut self.m.s.body,
                             OP_COMPOSITE_EXTRACT,
                             &[u64_ty, ptr_u64, base_v, 0],
                         );
-                        let mbb = if self.m.index.profile == CompileProfile::Sandbox {
+                        if is_sandbox {
                             let len_u64 = self.m.alloc_id();
                             push_inst(
                                 &mut self.m.s.body,
                                 OP_COMPOSITE_EXTRACT,
                                 &[u64_ty, len_u64, base_v, 1],
                             );
-                            let idx64 = self.to_u64(idx_v, idx_ty);
-                            let bty_spv = self.m.ty_bool();
-                            let in_b = self.m.alloc_id();
-                            push_inst(
-                                &mut self.m.s.body,
-                                OP_U_LT,
-                                &[bty_spv, in_b, idx64, len_u64],
+                            self.emit_sandbox_bounds_guard(
+                                idx_v,
+                                idx_ty,
+                                len_u64,
+                                &mut merge_stack,
+                                &mut merge_len,
                             );
-                            let then_bb = self.m.alloc_id();
-                            let merge_bb = self.m.alloc_id();
-                            push_inst(&mut self.m.s.body, OP_SELECTION_MERGE, &[merge_bb, 0]);
-                            push_inst(
-                                &mut self.m.s.body,
-                                OP_BRANCH_CONDITIONAL,
-                                &[in_b, then_bb, merge_bb],
-                            );
-                            self.terminated = true;
-                            self.emit_label(then_bb);
-                            Some(merge_bb)
-                        } else {
-                            None
-                        };
-                        (ptr_u64, mbb)
+                        }
+                        ptr_u64
                     } else {
-                        (base_v, None)
+                        base_v
                     };
-                    let addr = self.bda_elem_addr(ptr_u64, idx_v, idx_ty, elem_size);
-                    self.store_bda_assign(addr, elem, op, rhs);
-                    if let Some(mbb) = merge_bb {
-                        self.emit_branch(mbb);
-                        self.emit_label(mbb);
-                    }
-                    return;
+                    let a = self.bda_elem_addr(ptr_u64, idx_v, idx_ty, elem_size);
+                    (a, elem, gk + 1)
                 }
-            }
-            ExprKind::Field(base, fsym) => {
-                let bty = self.cf.typed.expr_types[base.0 as usize];
-                let bu = self.m.unwrap_distinct(Some(&self.cf.typed), bty);
-                if let TypeKind::GpuPtr { elem, .. } = self.tmeta(bu).kind {
-                    let base_u64 = self.emit_expr(base);
-                    if let Some((off, fty)) = self.resolve_gpu_field(target, elem, fsym) {
-                        let u64_ty = self.m.ty_u64();
-                        let addr = if off == 0 {
-                            base_u64
+                Step::Field(_, base, _) => {
+                    let bu = self.m.unwrap_distinct(
+                        Some(&self.cf.typed),
+                        self.cf.typed.expr_types[base.0 as usize],
+                    );
+                    let TypeKind::GpuPtr { elem, .. } = self.tmeta(bu).kind else {
+                        return;
+                    };
+                    (self.emit_expr(base), elem, gk)
+                }
+            };
+
+            for si in start_si..nsteps {
+                match steps[si] {
+                    Step::Field(step_eid, _, fsym) => {
+                        if let Some((lane_ty, _)) = self.simd_info(cur_ty) {
+                            let (nlanes, perm) = self.swizzle_lanes(step_eid, fsym);
+                            if nlanes > 1 {
+                                let vec_spv = self.m.ty_neolang(Some(&self.cf.typed), cur_ty, false);
+                                let cur_vec = self.bda_load(addr, cur_ty);
+                                let new_vec = self.apply_swizzle_vec_write(
+                                    cur_vec, cur_ty, vec_spv, nlanes, perm, target_ty, op, rhs,
+                                    rhs_ty,
+                                );
+                                self.bda_store(addr, cur_ty, new_vec);
+                                self.close_merge_stack(&merge_stack, merge_len);
+                                return;
+                            }
+                            let lane_off = (perm[0] as u32) * self.tmeta(lane_ty).size;
+                            if lane_off != 0 {
+                                let off_c = self.m.const_u64(lane_off as u64);
+                                let a = self.m.alloc_id();
+                                push_inst(&mut self.m.s.body, OP_I_ADD, &[u64_ty, a, addr, off_c]);
+                                addr = a;
+                            }
+                            cur_ty = lane_ty;
+                        } else if let Some((off, fty)) =
+                            self.resolve_gpu_field(step_eid, cur_ty, fsym)
+                        {
+                            if off != 0 {
+                                let off_c = self.m.const_u64(off as u64);
+                                let a = self.m.alloc_id();
+                                push_inst(&mut self.m.s.body, OP_I_ADD, &[u64_ty, a, addr, off_c]);
+                                addr = a;
+                            }
+                            cur_ty = fty;
                         } else {
-                            let off_c = self.m.const_u64(off as u64);
-                            let a = self.m.alloc_id();
-                            push_inst(&mut self.m.s.body, OP_I_ADD, &[u64_ty, a, base_u64, off_c]);
-                            a
-                        };
-                        self.store_bda_assign(addr, fty, op, rhs);
+                            self.close_merge_stack(&merge_stack, merge_len);
+                            return;
+                        }
                     }
-                    return;
+                    Step::Index(_, idx) => {
+                        let cu = self.m.unwrap_distinct(Some(&self.cf.typed), cur_ty);
+                        let (elem_ty, bound) = match self.tmeta(cu).kind {
+                            TypeKind::Array { elem, len } => (elem, len as u64),
+                            _ => match self.simd_info(cu) {
+                                Some((lt, lanes)) => (lt, lanes as u64),
+                                None => {
+                                    self.close_merge_stack(&merge_stack, merge_len);
+                                    return;
+                                }
+                            },
+                        };
+                        let idx_ty = self.cf.typed.expr_types[idx.0 as usize];
+                        let iv = self.emit_expr(idx);
+                        if is_sandbox {
+                            let bc = self.m.const_u64(bound);
+                            self.emit_sandbox_bounds_guard(
+                                iv,
+                                idx_ty,
+                                bc,
+                                &mut merge_stack,
+                                &mut merge_len,
+                            );
+                        }
+                        let elem_size = self.tmeta(elem_ty).size;
+                        addr = self.bda_elem_addr(addr, iv, idx_ty, elem_size);
+                        cur_ty = elem_ty;
+                    }
                 }
             }
-            _ => {}
+
+            self.store_bda_assign(addr, cur_ty, op, rhs, rhs_ty);
+            self.close_merge_stack(&merge_stack, merge_len);
+            return;
         }
-        if let Some((ptr, spv_ty)) = self.emit_local_ptr(target) {
-            self.store_local_assign(ptr, spv_ty, target_ty, op, rhs);
+
+        // Local variable place chain.
+        let ExprKind::Ident(sym) = self.cf.ast.expr(root_expr).kind else {
+            return;
+        };
+        let Some((mut cur_ptr, mut cur_ty, mut cur_spv)) = self.find_local(root_expr, sym) else {
+            return;
+        };
+
+        for si in 0..nsteps {
+            match steps[si] {
+                Step::Field(step_eid, _, fsym) => {
+                    if self.simd_info(cur_ty).is_some() {
+                        let (nlanes, perm) = self.swizzle_lanes(step_eid, fsym);
+                        if nlanes > 1 {
+                            let cur_vec = self.m.alloc_id();
+                            push_inst(&mut self.m.s.body, OP_LOAD, &[cur_spv, cur_vec, cur_ptr]);
+                            let new_vec = self.apply_swizzle_vec_write(
+                                cur_vec, cur_ty, cur_spv, nlanes, perm, target_ty, op, rhs, rhs_ty,
+                            );
+                            push_inst(&mut self.m.s.body, OP_STORE, &[cur_ptr, new_vec]);
+                            self.close_merge_stack(&merge_stack, merge_len);
+                            return;
+                        }
+                        let fty = self.cf.typed.expr_types[step_eid.0 as usize];
+                        let fspv = self.m.ty_neolang(Some(&self.cf.typed), fty, false);
+                        let fptr_ty = self.m.ty_ptr(SC_FUNCTION, fspv);
+                        let c_idx = self.m.const_u32(perm[0] as u32);
+                        let ptr = self.m.alloc_id();
+                        push_inst(
+                            &mut self.m.s.body,
+                            OP_ACCESS_CHAIN,
+                            &[fptr_ty, ptr, cur_ptr, c_idx],
+                        );
+                        cur_ptr = ptr;
+                        cur_ty = fty;
+                        cur_spv = fspv;
+                    } else if let Some((fidx, _, fty)) = self.find_field(cur_ty, fsym) {
+                        let fspv = self.m.ty_neolang(Some(&self.cf.typed), fty, false);
+                        let fptr_ty = self.m.ty_ptr(SC_FUNCTION, fspv);
+                        let c_idx = self.m.const_u32(fidx as u32);
+                        let ptr = self.m.alloc_id();
+                        push_inst(
+                            &mut self.m.s.body,
+                            OP_ACCESS_CHAIN,
+                            &[fptr_ty, ptr, cur_ptr, c_idx],
+                        );
+                        cur_ptr = ptr;
+                        cur_ty = fty;
+                        cur_spv = fspv;
+                    } else {
+                        self.close_merge_stack(&merge_stack, merge_len);
+                        return;
+                    }
+                }
+                Step::Index(_, idx) => {
+                    let cu = self.m.unwrap_distinct(Some(&self.cf.typed), cur_ty);
+                    let (elem_ty, bound) = match self.tmeta(cu).kind {
+                        TypeKind::Array { elem, len } => (elem, len as u64),
+                        _ => match self.simd_info(cu) {
+                            Some((lt, lanes)) => (lt, lanes as u64),
+                            None => {
+                                self.close_merge_stack(&merge_stack, merge_len);
+                                return;
+                            }
+                        },
+                    };
+                    let idx_ty = self.cf.typed.expr_types[idx.0 as usize];
+                    let iv = self.emit_expr(idx);
+                    if is_sandbox {
+                        let bc = self.m.const_u64(bound);
+                        self.emit_sandbox_bounds_guard(
+                            iv,
+                            idx_ty,
+                            bc,
+                            &mut merge_stack,
+                            &mut merge_len,
+                        );
+                    }
+                    let espv = self.m.ty_neolang(Some(&self.cf.typed), elem_ty, false);
+                    let eptr_ty = self.m.ty_ptr(SC_FUNCTION, espv);
+                    let ptr = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_ACCESS_CHAIN,
+                        &[eptr_ty, ptr, cur_ptr, iv],
+                    );
+                    cur_ptr = ptr;
+                    cur_ty = elem_ty;
+                    cur_spv = espv;
+                }
+            }
         }
+
+        self.store_local_assign(cur_ptr, cur_spv, cur_ty, op, rhs, rhs_ty);
+        self.close_merge_stack(&merge_stack, merge_len);
     }
 
-    fn emit_local_ptr(&mut self, eid: ExprId) -> Option<(u32, u32)> {
+    fn emit_local_ptr_guarded(
+        &mut self,
+        eid: ExprId,
+        merge_stack: &mut [u32; 16],
+        merge_len: &mut usize,
+    ) -> Option<(u32, u32)> {
         let ety = self.cf.typed.expr_types[eid.0 as usize];
         match self.cf.ast.expr(eid).kind {
+            ExprKind::Paren(inner) => self.emit_local_ptr_guarded(inner, merge_stack, merge_len),
             ExprKind::Ident(sym) => self.find_local(eid, sym).map(|(v, _, ty)| (v, ty)),
             ExprKind::Field(base, fsym) => {
-                let (bptr, _) = self.emit_local_ptr(base)?;
+                let (bptr, _) = self.emit_local_ptr_guarded(base, merge_stack, merge_len)?;
                 let bty = self.cf.typed.expr_types[base.0 as usize];
                 let idx = if self.simd_info(bty).is_some() {
-                    match self.cf.typed.field_targets[eid.0 as usize] {
-                        ResolvedField::StructField { offset, field_ty } => {
-                            (offset / self.tmeta(field_ty).size.max(1)) as usize
-                        }
-                        ResolvedField::Swizzle { perm, .. } => perm[0] as usize,
-                        _ => {
-                            let fname = self.cf.locals.resolve(&self.m.index.interner, fsym);
-                            swizzle_index(fname.as_bytes().first().copied().unwrap_or(b'x'))?
-                        }
+                    let (nlanes, perm) = self.swizzle_lanes(eid, fsym);
+                    if nlanes != 1 {
+                        return None;
                     }
+                    perm[0] as usize
                 } else {
                     self.find_field(bty, fsym)?.0
                 };
@@ -1973,8 +2821,27 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 Some((ptr, fspv))
             }
             ExprKind::Index(base, idx) => {
-                let (bptr, _) = self.emit_local_ptr(base)?;
+                let bty = self.cf.typed.expr_types[base.0 as usize];
+                let bu = self.m.unwrap_distinct(Some(&self.cf.typed), bty);
+                if matches!(
+                    self.tmeta(bu).kind,
+                    TypeKind::GpuSlice { .. } | TypeKind::GpuPtr { .. }
+                ) {
+                    return None;
+                }
+                let (bptr, _) = self.emit_local_ptr_guarded(base, merge_stack, merge_len)?;
                 let iv = self.emit_expr(idx);
+                if self.m.index.profile == CompileProfile::Sandbox {
+                    let bound = match self.tmeta(bu).kind {
+                        TypeKind::Array { len, .. } => Some(len as u64),
+                        _ => self.simd_info(bu).map(|(_, l)| l as u64),
+                    };
+                    if let Some(n) = bound {
+                        let idx_ty = self.cf.typed.expr_types[idx.0 as usize];
+                        let bc = self.m.const_u64(n);
+                        self.emit_sandbox_bounds_guard(iv, idx_ty, bc, merge_stack, merge_len);
+                    }
+                }
                 let espv = self.m.ty_neolang(Some(&self.cf.typed), ety, false);
                 let eptr_ty = self.m.ty_ptr(SC_FUNCTION, espv);
                 let ptr = self.m.alloc_id();
@@ -1986,6 +2853,41 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 Some((ptr, espv))
             }
             _ => None,
+        }
+    }
+
+    fn is_local_place(&self, mut eid: ExprId) -> bool {
+        loop {
+            match self.cf.ast.expr(eid).kind {
+                ExprKind::Paren(inner) => eid = inner,
+                ExprKind::Ident(sym) => return self.find_local(eid, sym).is_some(),
+                ExprKind::Field(base, fsym) => {
+                    let bty = self.cf.typed.expr_types[base.0 as usize];
+                    let bu = self.m.unwrap_distinct(Some(&self.cf.typed), bty);
+                    if matches!(
+                        self.tmeta(bu).kind,
+                        TypeKind::GpuPtr { .. } | TypeKind::GpuSlice { .. }
+                    ) {
+                        return false;
+                    }
+                    if self.simd_info(bu).is_some() && self.swizzle_lanes(eid, fsym).0 != 1 {
+                        return false;
+                    }
+                    eid = base;
+                }
+                ExprKind::Index(base, _) => {
+                    let bty = self.cf.typed.expr_types[base.0 as usize];
+                    let bu = self.m.unwrap_distinct(Some(&self.cf.typed), bty);
+                    if matches!(
+                        self.tmeta(bu).kind,
+                        TypeKind::GpuPtr { .. } | TypeKind::GpuSlice { .. }
+                    ) {
+                        return false;
+                    }
+                    eid = base;
+                }
+                _ => return false,
+            }
         }
     }
 
@@ -2015,12 +2917,39 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
 
     fn emit_expr(&mut self, eid: ExprId) -> u32 {
         let ety = self.cf.typed.expr_types[eid.0 as usize];
+        if let Some(&cv) = self.cf.typed.expr_consts.get(&eid.0)
+            && !matches!(cv, ConstVal::Str(_))
+        {
+            return self.emit_const_val(cv, ety);
+        }
+        match self.cf.typed.field_targets[eid.0 as usize] {
+            ResolvedField::EnumUnitVariant { tag, .. } => {
+                return self
+                    .m
+                    .const_int_for_ty(Some(&self.cf.typed), ety, tag as i128);
+            }
+            ResolvedField::FlagVariant { value, .. } => {
+                return self
+                    .m
+                    .const_int_for_ty(Some(&self.cf.typed), ety, value as i128);
+            }
+            _ => {}
+        }
+
         match self.cf.ast.expr(eid).kind {
-            ExprKind::Int(v, _) => self.m.const_int_for_ty(ety, v as i128),
-            ExprKind::IntWide(idx, _) => self.m.const_int_for_ty(ety, self.cf.ast.wide_ints[idx as usize]),
+            ExprKind::Int(v, _) => self
+                .m
+                .const_int_for_ty(Some(&self.cf.typed), ety, v as i128),
+            ExprKind::IntWide(idx, _) => self.m.const_int_for_ty(
+                Some(&self.cf.typed),
+                ety,
+                self.cf.ast.wide_ints[idx as usize],
+            ),
             ExprKind::Float(v, _) => self.m.const_f32(v as f32),
             ExprKind::Bool(b) => self.m.const_bool(b),
-            ExprKind::Byte(b) => self.m.const_int_for_ty(ety, b as i128),
+            ExprKind::Byte(b) => self
+                .m
+                .const_int_for_ty(Some(&self.cf.typed), ety, b as i128),
             ExprKind::Ident(sym) => {
                 if let Some((var_id, _, spv_ty)) = self.find_local(eid, sym) {
                     let id = self.m.alloc_id();
@@ -2032,9 +2961,46 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 }
             }
             ExprKind::Paren(inner) => self.emit_expr(inner),
+            ExprKind::ArrayLit(elems) => {
+                let u = self.m.unwrap_distinct(Some(&self.cf.typed), ety);
+                let spv_ty = self.m.ty_neolang(Some(&self.cf.typed), u, false);
+                let elem_ty = match self.tmeta(u).kind {
+                    TypeKind::Array { elem, .. } => elem,
+                    _ => TypeId::U32,
+                };
+                let start = elems.start as usize;
+                let len = elems.len as usize;
+                let base = self.m.s.tmp_ids.len();
+                for i in 0..len {
+                    let ee = self.cf.ast.expr_ids[start + i];
+                    let e_ty = self.cf.typed.expr_types[ee.0 as usize];
+                    let v = self.emit_expr(ee);
+                    let v = self.emit_cast(v, e_ty, elem_ty);
+                    self.m.s.tmp_ids.push(v);
+                }
+                let id = self.m.alloc_id();
+                push_head(&mut self.m.s.body, OP_COMPOSITE_CONSTRUCT, 2 + len);
+                self.m.s.body.push(spv_ty);
+                self.m.s.body.push(id);
+                self.m.s.body.extend_from_slice(&self.m.s.tmp_ids[base..]);
+                self.m.s.tmp_ids.truncate(base);
+                id
+            }
+            ExprKind::If {
+                cond,
+                then_stmts,
+                else_stmts,
+                uniform_skip,
+            } => self.emit_if_expr(cond, then_stmts, else_stmts, uniform_skip, ety),
             ExprKind::Unary(op, inner) => {
                 if let ResolvedCall::DirectFn(fid) = self.cf.typed.call_targets[eid.0 as usize] {
+                    let arg_ty = self.cf.typed.expr_types[inner.0 as usize];
+                    let pty = self.m.index.fns[fid.0 as usize]
+                        .params
+                        .first()
+                        .map_or(arg_ty, |p| p.ty);
                     let arg = self.emit_expr(inner);
+                    let arg = self.emit_cast(arg, arg_ty, pty);
                     return self.emit_helper_call(fid, &[arg], ety);
                 }
                 let iv = self.emit_expr(inner);
@@ -2056,8 +3022,20 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
             }
             ExprKind::Binary(op, lhs, rhs) => {
                 if let ResolvedCall::DirectFn(fid) = self.cf.typed.call_targets[eid.0 as usize] {
+                    let lty = self.cf.typed.expr_types[lhs.0 as usize];
+                    let rty = self.cf.typed.expr_types[rhs.0 as usize];
+                    let p0_ty = self.m.index.fns[fid.0 as usize]
+                        .params
+                        .first()
+                        .map_or(lty, |p| p.ty);
+                    let p1_ty = self.m.index.fns[fid.0 as usize]
+                        .params
+                        .get(1)
+                        .map_or(rty, |p| p.ty);
                     let lv = self.emit_expr(lhs);
+                    let lv = self.emit_cast(lv, lty, p0_ty);
                     let rv = self.emit_expr(rhs);
+                    let rv = self.emit_cast(rv, rty, p1_ty);
                     return self.emit_helper_call(fid, &[lv, rv], ety);
                 }
                 if matches!(op, BinOp::And | BinOp::Or) {
@@ -2111,35 +3089,13 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     TypeKind::Struct(sm) if is_simd_vec(sm) => {
                         let bv = self.emit_expr(base);
                         let res_spv = self.m.ty_neolang(Some(&self.cf.typed), ety, false);
-                        let mut idxs = [0u32; 4];
-                        let len = match self.cf.typed.field_targets[eid.0 as usize] {
-                            ResolvedField::Swizzle { lanes, perm, .. } => {
-                                let n = (lanes as usize).min(4);
-                                for i in 0..n {
-                                    idxs[i] = perm[i] as u32;
-                                }
-                                n
-                            }
-                            ResolvedField::StructField { offset, field_ty } => {
-                                idxs[0] = offset / self.tmeta(field_ty).size.max(1);
-                                1
-                            }
-                            _ => {
-                                let fname = self.cf.locals.resolve(&self.m.index.interner, fsym);
-                                let bytes = fname.as_bytes();
-                                let n = bytes.len().min(4);
-                                for i in 0..n {
-                                    idxs[i] = swizzle_index(bytes[i]).unwrap_or(0) as u32;
-                                }
-                                n
-                            }
-                        };
+                        let (len, perm) = self.swizzle_lanes(eid, fsym);
                         let id = self.m.alloc_id();
                         if len == 1 {
                             push_inst(
                                 &mut self.m.s.body,
                                 OP_COMPOSITE_EXTRACT,
-                                &[res_spv, id, bv, idxs[0]],
+                                &[res_spv, id, bv, perm[0] as u32],
                             );
                         } else {
                             push_head(&mut self.m.s.body, OP_VECTOR_SHUFFLE, 4 + len);
@@ -2147,7 +3103,9 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                             self.m.s.body.push(id);
                             self.m.s.body.push(bv);
                             self.m.s.body.push(bv);
-                            self.m.s.body.extend_from_slice(&idxs[..len]);
+                            for k in 0..len {
+                                self.m.s.body.push(perm[k] as u32);
+                            }
                         }
                         return id;
                     }
@@ -2234,16 +3192,91 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                         let addr = self.bda_elem_addr(ptr_u64, iv, idx_ty, elem_size);
                         self.bda_load(addr, elem)
                     }
-                } else if let Some((ptr, spv_ty)) = self.emit_local_ptr(eid) {
-                    let id = self.m.alloc_id();
-                    push_inst(&mut self.m.s.body, OP_LOAD, &[spv_ty, id, ptr]);
-                    id
+                } else if self.is_local_place(eid) {
+                    let mut merge_stack = [0u32; 16];
+                    let mut merge_len = 0usize;
+                    if self.m.index.profile == CompileProfile::Sandbox {
+                        let (tmp, espv) = self.alloc_local(None, None, ety);
+                        let zero = self.m.const_null(espv);
+                        push_inst(&mut self.m.s.body, OP_STORE, &[tmp, zero]);
+                        if let Some((ptr, spv_ty)) =
+                            self.emit_local_ptr_guarded(eid, &mut merge_stack, &mut merge_len)
+                        {
+                            let loaded = self.m.alloc_id();
+                            push_inst(&mut self.m.s.body, OP_LOAD, &[spv_ty, loaded, ptr]);
+                            push_inst(&mut self.m.s.body, OP_STORE, &[tmp, loaded]);
+                        }
+                        self.close_merge_stack(&merge_stack, merge_len);
+                        let res = self.m.alloc_id();
+                        push_inst(&mut self.m.s.body, OP_LOAD, &[espv, res, tmp]);
+                        res
+                    } else if let Some((ptr, spv_ty)) =
+                        self.emit_local_ptr_guarded(eid, &mut merge_stack, &mut merge_len)
+                    {
+                        let id = self.m.alloc_id();
+                        push_inst(&mut self.m.s.body, OP_LOAD, &[spv_ty, id, ptr]);
+                        id
+                    } else {
+                        let spv_ty = self.m.ty_neolang(Some(&self.cf.typed), ety, false);
+                        self.m.const_null(spv_ty)
+                    }
                 } else {
-                    let spv_ty = self.m.ty_neolang(Some(&self.cf.typed), ety, false);
-                    self.m.const_null(spv_ty)
+                    let bound = match self.tmeta(bu).kind {
+                        TypeKind::Array { len, .. } => Some(len as u64),
+                        _ => self.simd_info(bu).map(|(_, l)| l as u64),
+                    };
+                    if let Some(n) = bound {
+                        let bv = self.emit_expr(base);
+                        let iv = self.emit_expr(idx);
+                        let (btmp, _) = self.alloc_local(None, None, bty);
+                        push_inst(&mut self.m.s.body, OP_STORE, &[btmp, bv]);
+                        let espv = self.m.ty_neolang(Some(&self.cf.typed), ety, false);
+                        let eptr_ty = self.m.ty_ptr(SC_FUNCTION, espv);
+                        if self.m.index.profile == CompileProfile::Sandbox {
+                            let (tmp, _) = self.alloc_local(None, None, ety);
+                            let zero = self.m.const_null(espv);
+                            push_inst(&mut self.m.s.body, OP_STORE, &[tmp, zero]);
+                            let mut merge_stack = [0u32; 16];
+                            let mut merge_len = 0usize;
+                            let bc = self.m.const_u64(n);
+                            self.emit_sandbox_bounds_guard(
+                                iv,
+                                idx_ty,
+                                bc,
+                                &mut merge_stack,
+                                &mut merge_len,
+                            );
+                            let ep = self.m.alloc_id();
+                            push_inst(
+                                &mut self.m.s.body,
+                                OP_ACCESS_CHAIN,
+                                &[eptr_ty, ep, btmp, iv],
+                            );
+                            let loaded = self.m.alloc_id();
+                            push_inst(&mut self.m.s.body, OP_LOAD, &[espv, loaded, ep]);
+                            push_inst(&mut self.m.s.body, OP_STORE, &[tmp, loaded]);
+                            self.close_merge_stack(&merge_stack, merge_len);
+                            let res = self.m.alloc_id();
+                            push_inst(&mut self.m.s.body, OP_LOAD, &[espv, res, tmp]);
+                            res
+                        } else {
+                            let ep = self.m.alloc_id();
+                            push_inst(
+                                &mut self.m.s.body,
+                                OP_ACCESS_CHAIN,
+                                &[eptr_ty, ep, btmp, iv],
+                            );
+                            let res = self.m.alloc_id();
+                            push_inst(&mut self.m.s.body, OP_LOAD, &[espv, res, ep]);
+                            res
+                        }
+                    } else {
+                        let spv_ty = self.m.ty_neolang(Some(&self.cf.typed), ety, false);
+                        self.m.const_null(spv_ty)
+                    }
                 }
             }
-            ExprKind::Call { args, .. } => self.emit_call(eid, args, ety),
+            ExprKind::Call { args, spread, .. } => self.emit_call(eid, args, spread, ety),
             _ => {
                 let spv_ty = self.m.ty_neolang(Some(&self.cf.typed), ety, false);
                 if spv_ty == self.m.ty_void() {
@@ -2301,6 +3334,305 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
         id
     }
 
+    fn const_int_or_splat(&mut self, elem_ty: TypeId, lanes: Option<u32>, spv_ty: u32, v: i128) -> u32 {
+        let c = self.m.const_int_for_ty(Some(&self.cf.typed), elem_ty, v);
+        if let Some(l) = lanes {
+            self.splat_scalar(c, l, spv_ty)
+        } else {
+            c
+        }
+    }
+
+    fn emit_saturating_binop(
+        &mut self,
+        op: BinOp,
+        lv: u32,
+        rv: u32,
+        op_ty: TypeId,
+        res_spv: u32,
+    ) -> u32 {
+        let (elem_ty, lanes) = if let Some((lt, l)) = self.simd_info(op_ty) {
+            (self.m.unwrap_distinct(Some(&self.cf.typed), lt), Some(l))
+        } else {
+            (self.m.unwrap_distinct(Some(&self.cf.typed), op_ty), None)
+        };
+        let bits = self.tmeta(elem_ty).size * 8;
+        let is_sgn = self.is_signed(elem_ty);
+        let bool_spv = if let Some(l) = lanes {
+            self.m.ty_vec(SC_BOOL, l)
+        } else {
+            self.m.ty_bool()
+        };
+
+        if !is_sgn && matches!(op, BinOp::SaturatingSub) {
+            let diff = self.m.alloc_id();
+            push_inst(&mut self.m.s.body, OP_I_SUB, &[res_spv, diff, lv, rv]);
+            let uf = self.m.alloc_id();
+            push_inst(&mut self.m.s.body, OP_U_LT, &[bool_spv, uf, lv, rv]);
+            let zero = self.m.const_null(res_spv);
+            let res = self.m.alloc_id();
+            push_inst(&mut self.m.s.body, OP_SELECT, &[res_spv, res, uf, zero, diff]);
+            return res;
+        }
+
+        if bits < 64 {
+            let ext = self.m.glsl_ext;
+            if !is_sgn {
+                let u64_spv = if let Some(l) = lanes {
+                    self.m.ty_vec(SC_U64, l)
+                } else {
+                    self.m.ty_u64()
+                };
+                let lw = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_U_CONVERT, &[u64_spv, lw, lv]);
+                let rw = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_U_CONVERT, &[u64_spv, rw, rv]);
+                let opc = if matches!(op, BinOp::SaturatingAdd) {
+                    OP_I_ADD
+                } else {
+                    OP_I_MUL
+                };
+                let wide = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, opc, &[u64_spv, wide, lw, rw]);
+                let max_v = ((1u64 << bits) - 1) as i128;
+                let max_c = self.const_int_or_splat(TypeId::U64, lanes, u64_spv, max_v);
+                let clamped = self.m.alloc_id();
+                push_inst(
+                    &mut self.m.s.body,
+                    OP_EXT_INST,
+                    &[u64_spv, clamped, ext, GLSL_UMIN, wide, max_c],
+                );
+                let res = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_U_CONVERT, &[res_spv, res, clamped]);
+                return res;
+            } else {
+                let i64_spv = if let Some(l) = lanes {
+                    self.m.ty_vec(SC_I64, l)
+                } else {
+                    self.m.ty_scalar(SC_I64)
+                };
+                let lw = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_S_CONVERT, &[i64_spv, lw, lv]);
+                let rw = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_S_CONVERT, &[i64_spv, rw, rv]);
+                let opc = match op {
+                    BinOp::SaturatingAdd => OP_I_ADD,
+                    BinOp::SaturatingSub => OP_I_SUB,
+                    _ => OP_I_MUL,
+                };
+                let wide = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, opc, &[i64_spv, wide, lw, rw]);
+                let min_v = -(1i128 << (bits - 1));
+                let max_v = (1i128 << (bits - 1)) - 1;
+                let min_c = self.const_int_or_splat(TypeId::I64, lanes, i64_spv, min_v);
+                let max_c = self.const_int_or_splat(TypeId::I64, lanes, i64_spv, max_v);
+                let clamped = self.m.alloc_id();
+                push_inst(
+                    &mut self.m.s.body,
+                    OP_EXT_INST,
+                    &[i64_spv, clamped, ext, GLSL_SCLAMP, wide, min_c, max_c],
+                );
+                let res = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_S_CONVERT, &[res_spv, res, clamped]);
+                return res;
+            }
+        }
+
+        // 64-bit saturating arithmetic (`u64` / `i64` scalars & vectors).
+        if !is_sgn {
+            let max_c = self.const_int_or_splat(TypeId::U64, lanes, res_spv, u64::MAX as i128);
+            if matches!(op, BinOp::SaturatingAdd) {
+                let sum = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_I_ADD, &[res_spv, sum, lv, rv]);
+                let ovf = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_U_LT, &[bool_spv, ovf, sum, lv]);
+                let res = self.m.alloc_id();
+                push_inst(
+                    &mut self.m.s.body,
+                    OP_SELECT,
+                    &[res_spv, res, ovf, max_c, sum],
+                );
+                res
+            } else {
+                let zero = self.m.const_null(res_spv);
+                let one = self.const_int_or_splat(TypeId::U64, lanes, res_spv, 1);
+                let rz = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_I_EQUAL, &[bool_spv, rz, rv, zero]);
+                let rnz = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_LOGICAL_NOT, &[bool_spv, rnz, rz]);
+                let safe_rv = self.m.alloc_id();
+                push_inst(
+                    &mut self.m.s.body,
+                    OP_SELECT,
+                    &[res_spv, safe_rv, rz, one, rv],
+                );
+                let lim = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_U_DIV, &[res_spv, lim, max_c, safe_rv]);
+                let gt = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_U_GT, &[bool_spv, gt, lv, lim]);
+                let ovf = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_LOGICAL_AND, &[bool_spv, ovf, rnz, gt]);
+                let prod = self.m.alloc_id();
+                push_inst(&mut self.m.s.body, OP_I_MUL, &[res_spv, prod, lv, rv]);
+                let res = self.m.alloc_id();
+                push_inst(
+                    &mut self.m.s.body,
+                    OP_SELECT,
+                    &[res_spv, res, ovf, max_c, prod],
+                );
+                res
+            }
+        } else {
+            let zero = self.m.const_null(res_spv);
+            let min_c = self.const_int_or_splat(TypeId::I64, lanes, res_spv, i64::MIN as i128);
+            let max_c = self.const_int_or_splat(TypeId::I64, lanes, res_spv, i64::MAX as i128);
+            match op {
+                BinOp::SaturatingAdd => {
+                    let sum = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_I_ADD, &[res_spv, sum, lv, rv]);
+                    let x1 = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_BIT_XOR, &[res_spv, x1, sum, lv]);
+                    let x2 = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_BIT_XOR, &[res_spv, x2, sum, rv]);
+                    let and = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_BIT_AND, &[res_spv, and, x1, x2]);
+                    let ovf = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_S_LT, &[bool_spv, ovf, and, zero]);
+                    let lneg = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_S_LT, &[bool_spv, lneg, lv, zero]);
+                    let bound = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_SELECT,
+                        &[res_spv, bound, lneg, min_c, max_c],
+                    );
+                    let res = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_SELECT,
+                        &[res_spv, res, ovf, bound, sum],
+                    );
+                    res
+                }
+                BinOp::SaturatingSub => {
+                    let diff = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_I_SUB, &[res_spv, diff, lv, rv]);
+                    let x1 = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_BIT_XOR, &[res_spv, x1, lv, rv]);
+                    let x2 = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_BIT_XOR, &[res_spv, x2, lv, diff]);
+                    let and = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_BIT_AND, &[res_spv, and, x1, x2]);
+                    let ovf = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_S_LT, &[bool_spv, ovf, and, zero]);
+                    let lneg = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_S_LT, &[bool_spv, lneg, lv, zero]);
+                    let bound = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_SELECT,
+                        &[res_spv, bound, lneg, min_c, max_c],
+                    );
+                    let res = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_SELECT,
+                        &[res_spv, res, ovf, bound, diff],
+                    );
+                    res
+                }
+                _ => {
+                    let u64_spv = if let Some(l) = lanes {
+                        self.m.ty_vec(SC_U64, l)
+                    } else {
+                        self.m.ty_u64()
+                    };
+                    let lneg = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_S_LT, &[bool_spv, lneg, lv, zero]);
+                    let rneg = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_S_LT, &[bool_spv, rneg, rv, zero]);
+                    let neg = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_LOGICAL_NOT_EQUAL,
+                        &[bool_spv, neg, lneg, rneg],
+                    );
+                    let nlv = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_S_NEGATE, &[res_spv, nlv, lv]);
+                    let nrv = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_S_NEGATE, &[res_spv, nrv, rv]);
+                    let alv = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_SELECT,
+                        &[res_spv, alv, lneg, nlv, lv],
+                    );
+                    let arv = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_SELECT,
+                        &[res_spv, arv, rneg, nrv, rv],
+                    );
+                    let ua = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_BITCAST, &[u64_spv, ua, alv]);
+                    let ub = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_BITCAST, &[u64_spv, ub, arv]);
+                    let uzero = self.m.const_null(u64_spv);
+                    let uone = self.const_int_or_splat(TypeId::U64, lanes, u64_spv, 1);
+                    let lim_neg = self.const_int_or_splat(
+                        TypeId::U64,
+                        lanes,
+                        u64_spv,
+                        0x8000_0000_0000_0000u64 as i128,
+                    );
+                    let lim_pos = self.const_int_or_splat(
+                        TypeId::U64,
+                        lanes,
+                        u64_spv,
+                        0x7FFF_FFFF_FFFF_FFFFu64 as i128,
+                    );
+                    let lim = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_SELECT,
+                        &[u64_spv, lim, neg, lim_neg, lim_pos],
+                    );
+                    let ubz = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_I_EQUAL, &[bool_spv, ubz, ub, uzero]);
+                    let ubnz = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_LOGICAL_NOT, &[bool_spv, ubnz, ubz]);
+                    let safe_ub = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_SELECT,
+                        &[u64_spv, safe_ub, ubz, uone, ub],
+                    );
+                    let q = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_U_DIV, &[u64_spv, q, lim, safe_ub]);
+                    let gt = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_U_GT, &[bool_spv, gt, ua, q]);
+                    let ovf = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_LOGICAL_AND, &[bool_spv, ovf, ubnz, gt]);
+                    let prod = self.m.alloc_id();
+                    push_inst(&mut self.m.s.body, OP_I_MUL, &[res_spv, prod, lv, rv]);
+                    let bound = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_SELECT,
+                        &[res_spv, bound, neg, min_c, max_c],
+                    );
+                    let res = self.m.alloc_id();
+                    push_inst(
+                        &mut self.m.s.body,
+                        OP_SELECT,
+                        &[res_spv, res, ovf, bound, prod],
+                    );
+                    res
+                }
+            }
+        }
+    }
+
     fn emit_binop(
         &mut self,
         op: BinOp,
@@ -2311,13 +3643,28 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
         ety: TypeId,
     ) -> u32 {
         let res_spv = self.m.ty_neolang(Some(&self.cf.typed), ety, false);
-        let is_flt = self.is_float(lty) || self.is_float(rty);
-        let is_sgn = self.is_signed(lty);
-
         let l_vec = self.simd_info(lty);
         let r_vec = self.simd_info(rty);
-        if let (Some((_, lanes)), None) = (l_vec, r_vec) {
-            if matches!(op, BinOp::Mul | BinOp::WrappingMul | BinOp::SaturatingMul) && is_flt {
+        let is_cmp = matches!(
+            op,
+            BinOp::Eq | BinOp::Ne | BinOp::Lt | BinOp::Le | BinOp::Gt | BinOp::Ge
+        );
+        let is_shift = matches!(op, BinOp::Shl | BinOp::Shr);
+
+        let op_ty = if is_shift {
+            lv = self.emit_cast(lv, lty, ety);
+            if let (Some((_, lanes)), None) = (l_vec, r_vec) {
+                let ru = self.m.unwrap_distinct(Some(&self.cf.typed), rty);
+                let r_slot = SpvModule::scalar_slot_of(ru).unwrap_or(SC_U32);
+                let r_vec_spv = self.m.ty_vec(r_slot, lanes);
+                rv = self.splat_scalar(rv, lanes, r_vec_spv);
+            }
+            ety
+        } else if let (Some((lane_ty, lanes)), None) = (l_vec, r_vec) {
+            rv = self.emit_cast(rv, rty, lane_ty);
+            if matches!(op, BinOp::Mul | BinOp::WrappingMul | BinOp::SaturatingMul)
+                && self.is_float(lane_ty)
+            {
                 let id = self.m.alloc_id();
                 push_inst(
                     &mut self.m.s.body,
@@ -2328,8 +3675,12 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
             }
             let l_spv = self.m.ty_neolang(Some(&self.cf.typed), lty, false);
             rv = self.splat_scalar(rv, lanes, l_spv);
-        } else if let (None, Some((_, lanes))) = (l_vec, r_vec) {
-            if matches!(op, BinOp::Mul | BinOp::WrappingMul | BinOp::SaturatingMul) && is_flt {
+            lty
+        } else if let (None, Some((lane_ty, lanes))) = (l_vec, r_vec) {
+            lv = self.emit_cast(lv, lty, lane_ty);
+            if matches!(op, BinOp::Mul | BinOp::WrappingMul | BinOp::SaturatingMul)
+                && self.is_float(lane_ty)
+            {
                 let id = self.m.alloc_id();
                 push_inst(
                     &mut self.m.s.body,
@@ -2340,9 +3691,33 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
             }
             let r_spv = self.m.ty_neolang(Some(&self.cf.typed), rty, false);
             lv = self.splat_scalar(lv, lanes, r_spv);
+            rty
+        } else {
+            let ct = if is_cmp {
+                self.common_ty(lty, rty)
+            } else {
+                ety
+            };
+            lv = self.emit_cast(lv, lty, ct);
+            rv = self.emit_cast(rv, rty, ct);
+            ct
+        };
+
+        let is_flt = self.is_float(op_ty);
+        let is_sgn = self.is_signed(op_ty);
+        let op_u = self.m.unwrap_distinct(Some(&self.cf.typed), op_ty);
+        let is_bool_op =
+            op_u == TypeId::BOOL || matches!(self.tmeta(op_u).kind, TypeKind::Mask(_));
+
+        if !is_flt
+            && matches!(
+                op,
+                BinOp::SaturatingAdd | BinOp::SaturatingSub | BinOp::SaturatingMul
+            )
+        {
+            return self.emit_saturating_binop(op, lv, rv, op_ty, res_spv);
         }
 
-        let is_bool_lhs = self.m.unwrap_distinct(Some(&self.cf.typed), lty) == TypeId::BOOL;
         let opc = match op {
             BinOp::Add | BinOp::WrappingAdd | BinOp::SaturatingAdd | BinOp::Range => {
                 if is_flt {
@@ -2383,9 +3758,27 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     OP_U_MOD
                 }
             }
-            BinOp::BitAnd => OP_BIT_AND,
-            BinOp::BitOr => OP_BIT_OR,
-            BinOp::BitXor => OP_BIT_XOR,
+            BinOp::BitAnd => {
+                if is_bool_op {
+                    OP_LOGICAL_AND
+                } else {
+                    OP_BIT_AND
+                }
+            }
+            BinOp::BitOr => {
+                if is_bool_op {
+                    OP_LOGICAL_OR
+                } else {
+                    OP_BIT_OR
+                }
+            }
+            BinOp::BitXor => {
+                if is_bool_op {
+                    OP_LOGICAL_NOT_EQUAL
+                } else {
+                    OP_BIT_XOR
+                }
+            }
             BinOp::Shl => OP_SHL,
             BinOp::Shr => {
                 if is_sgn {
@@ -2395,7 +3788,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 }
             }
             BinOp::Eq => {
-                if is_bool_lhs {
+                if is_bool_op {
                     OP_LOGICAL_EQUAL
                 } else if is_flt {
                     OP_F_ORD_EQUAL
@@ -2404,7 +3797,7 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                 }
             }
             BinOp::Ne => {
-                if is_bool_lhs {
+                if is_bool_op {
                     OP_LOGICAL_NOT_EQUAL
                 } else if is_flt {
                     OP_F_UNORD_NOT_EQUAL
@@ -2458,6 +3851,11 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
     fn emit_cast(&mut self, val: u32, from_ty: TypeId, to_ty: TypeId) -> u32 {
         let fu = self.m.unwrap_distinct(Some(&self.cf.typed), from_ty);
         let tu = self.m.unwrap_distinct(Some(&self.cf.typed), to_ty);
+        if matches!(fu, TypeId::VOID | TypeId::NEVER | TypeId::ERROR)
+            || matches!(tu, TypeId::VOID | TypeId::NEVER | TypeId::ERROR)
+        {
+            return val;
+        }
         let f_spv = self.m.ty_neolang(Some(&self.cf.typed), fu, false);
         let t_spv = self.m.ty_neolang(Some(&self.cf.typed), tu, false);
         if f_spv == t_spv {
@@ -2468,6 +3866,22 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
         let f_sgn = self.is_signed(fu);
         let t_sgn = self.is_signed(tu);
         let id = self.m.alloc_id();
+        if fu == TypeId::BOOL {
+            let one = self.m.const_int_for_ty(Some(&self.cf.typed), tu, 1);
+            let zero = self.m.const_null(t_spv);
+            push_inst(&mut self.m.s.body, OP_SELECT, &[t_spv, id, val, one, zero]);
+            return id;
+        }
+        if tu == TypeId::BOOL {
+            let zero = self.m.const_null(f_spv);
+            let opc = if f_flt {
+                OP_F_UNORD_NOT_EQUAL
+            } else {
+                OP_I_NOT_EQUAL
+            };
+            push_inst(&mut self.m.s.body, opc, &[t_spv, id, val, zero]);
+            return id;
+        }
         if f_flt && !t_flt {
             let opc = if t_sgn {
                 OP_CONVERT_F_TO_S
@@ -2521,6 +3935,90 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
         self.m.s.body.extend_from_slice(&self.m.s.tmp_ids[base..]);
         self.m.s.tmp_ids.truncate(base);
         id
+    }
+
+    fn emit_fn_call_spv(
+        &mut self,
+        fid: FnId,
+        args: IdRange,
+        receiver: Option<ExprId>,
+        ret_ty: TypeId,
+    ) -> u32 {
+        let index = self.m.index;
+        let sig = &index.fns[fid.0 as usize];
+        let astart = args.start as usize;
+        let alen = args.len as usize;
+        let base = self.m.s.tmp_ids.len();
+        let mut wb_stack = [(ExprId(0), 0u32, 0u32, TypeId::VOID); 8];
+        let mut wb_len = 0usize;
+        let mut wb_heap: Vec<(ExprId, u32, u32, TypeId)> = Vec::new();
+        let mut pi = 0usize;
+
+        let total = usize::from(receiver.is_some()) + alen;
+        for step in 0..total {
+            let arg_expr = if step == 0 && receiver.is_some() {
+                receiver.unwrap()
+            } else {
+                let ai = step - usize::from(receiver.is_some());
+                self.cf.ast.call_args[astart + ai].expr
+            };
+            let arg_ty = self.cf.typed.expr_types[arg_expr.0 as usize];
+            let (is_mut, param_ty) = if pi < sig.params.len() {
+                (sig.params[pi].mode == ParamMode::Mut, sig.params[pi].ty)
+            } else {
+                (false, arg_ty)
+            };
+            pi += 1;
+
+            if is_mut {
+                let mut u = arg_expr;
+                while let ExprKind::Paren(inner) = self.cf.ast.expr(u).kind {
+                    u = inner;
+                }
+                let p_spv = self.m.ty_neolang(Some(&self.cf.typed), param_ty, false);
+                if let ExprKind::Ident(sym) = self.cf.ast.expr(u).kind
+                    && let Some((var_id, _, l_spv)) = self.find_local(u, sym)
+                    && l_spv == p_spv
+                {
+                    self.m.s.tmp_ids.push(var_id);
+                } else {
+                    let init_v = self.emit_expr(arg_expr);
+                    let init_v = self.emit_cast(init_v, arg_ty, param_ty);
+                    let (tmp_var, tmp_spv) = self.alloc_local(None, None, param_ty);
+                    push_inst(&mut self.m.s.body, OP_STORE, &[tmp_var, init_v]);
+                    self.m.s.tmp_ids.push(tmp_var);
+                    let entry = (arg_expr, tmp_var, tmp_spv, param_ty);
+                    if !wb_heap.is_empty() {
+                        wb_heap.push(entry);
+                    } else if wb_len < wb_stack.len() {
+                        wb_stack[wb_len] = entry;
+                        wb_len += 1;
+                    } else {
+                        wb_heap.extend_from_slice(&wb_stack);
+                        wb_heap.push(entry);
+                    }
+                }
+            } else {
+                let v = self.emit_expr(arg_expr);
+                let v = self.emit_cast(v, arg_ty, param_ty);
+                self.m.s.tmp_ids.push(v);
+            }
+        }
+
+        let res = self.emit_helper_call_from_tmp(fid, base, ret_ty);
+        let wbs: &[(ExprId, u32, u32, TypeId)] = if wb_heap.is_empty() {
+            &wb_stack[..wb_len]
+        } else {
+            &wb_heap
+        };
+        for &(arg_expr, tmp_var, tmp_spv, param_ty) in wbs {
+            let updated = self.m.alloc_id();
+            push_inst(&mut self.m.s.body, OP_LOAD, &[tmp_spv, updated, tmp_var]);
+            let dst_ty = self.cf.typed.expr_types[arg_expr.0 as usize];
+            let wb_v = self.emit_cast(updated, param_ty, dst_ty);
+            self.emit_assign(arg_expr, AssignOp::Assign, wb_v, dst_ty);
+        }
+        res
     }
 
     fn load_bindless_descriptor(&mut self, arr_var: u32, elem_ty: u32, slot: u32) -> u32 {
@@ -2577,7 +4075,26 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
         id
     }
 
-    fn emit_call(&mut self, eid: ExprId, args: IdRange, ret_ty: TypeId) -> u32 {
+    fn coerce_math_arg(&mut self, arg_expr: ExprId, target_ty: TypeId) -> u32 {
+        let arg_ty = self.cf.typed.expr_types[arg_expr.0 as usize];
+        let v = self.emit_expr(arg_expr);
+        if let Some((lane_ty, lanes)) = self.simd_info(target_ty)
+            && self.simd_info(arg_ty).is_none()
+        {
+            let w = self.emit_cast(v, arg_ty, lane_ty);
+            let target_spv = self.m.ty_neolang(Some(&self.cf.typed), target_ty, false);
+            return self.splat_scalar(w, lanes, target_spv);
+        }
+        self.emit_cast(v, arg_ty, target_ty)
+    }
+
+    fn emit_call(
+        &mut self,
+        eid: ExprId,
+        args: IdRange,
+        spread: Option<StructSpread>,
+        ret_ty: TypeId,
+    ) -> u32 {
         let astart = args.start as usize;
         let alen = args.len as usize;
         let call = self.cf.typed.call_targets[eid.0 as usize];
@@ -2666,17 +4183,33 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                         _ => unreachable!(),
                     };
                     let tex_slot = self.emit_expr(recv);
-                    let samp_slot = self.emit_expr(self.cf.ast.call_args[astart].expr);
-                    let coord = if op == GpuTexOp::Sample2dArray {
-                        let uv = self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
-                        let layer_u = self.emit_expr(self.cf.ast.call_args[astart + 2].expr);
-                        let f32_ty = self.m.ty_f32();
-                        let layer_f = self.m.alloc_id();
+                    let samp_expr = self.cf.ast.call_args[astart].expr;
+                    let samp_ty = self.cf.typed.expr_types[samp_expr.0 as usize];
+                    let samp_slot_raw = self.emit_expr(samp_expr);
+                    let samp_slot_u32 = self.emit_cast(samp_slot_raw, samp_ty, TypeId::U32);
+                    let samp_slot = if self.m.index.profile == CompileProfile::Sandbox {
+                        let c12 = self.m.const_u32(12);
+                        let c0 = self.m.const_u32(0);
+                        let bty = self.m.ty_bool();
+                        let ok = self.m.alloc_id();
+                        push_inst(&mut self.m.s.body, OP_U_LT, &[bty, ok, samp_slot_u32, c12]);
+                        let u32_ty = self.m.ty_u32();
+                        let safe = self.m.alloc_id();
                         push_inst(
                             &mut self.m.s.body,
-                            OP_CONVERT_U_TO_F,
-                            &[f32_ty, layer_f, layer_u],
+                            OP_SELECT,
+                            &[u32_ty, safe, ok, samp_slot_u32, c0],
                         );
+                        safe
+                    } else {
+                        samp_slot_u32
+                    };
+                    let coord = if op == GpuTexOp::Sample2dArray {
+                        let uv = self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
+                        let layer_e = self.cf.ast.call_args[astart + 2].expr;
+                        let layer_ty = self.cf.typed.expr_types[layer_e.0 as usize];
+                        let layer_v = self.emit_expr(layer_e);
+                        let layer_f = self.emit_cast(layer_v, layer_ty, TypeId::F32);
                         let f3_ty = self.m.ty_vec(SC_F32, 3);
                         let c = self.m.alloc_id();
                         push_inst(
@@ -2771,28 +4304,53 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                         let sem = self.m.const_u32(SEM_NONE);
                         let res = self.m.alloc_id();
                         if op == GpuPtrOp::AtomicCas {
-                            let expected = self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
-                            let desired = self.emit_expr(self.cf.ast.call_args[astart + 2].expr);
+                            let exp_e = self.cf.ast.call_args[astart + 1].expr;
+                            let des_e = self.cf.ast.call_args[astart + 2].expr;
+                            let exp_ty = self.cf.typed.expr_types[exp_e.0 as usize];
+                            let des_ty = self.cf.typed.expr_types[des_e.0 as usize];
+                            let expected = self.emit_expr(exp_e);
+                            let expected = self.emit_cast(expected, exp_ty, elem_ty);
+                            let desired = self.emit_expr(des_e);
+                            let desired = self.emit_cast(desired, des_ty, elem_ty);
                             push_inst(
                                 &mut self.m.s.body,
                                 OP_ATOMIC_COMPARE_EXCHANGE,
                                 &[elem_spv, res, elem_ptr, scope, sem, sem, desired, expected],
                             );
                         } else {
-                            let val = self.emit_expr(self.cf.ast.call_args[astart + 1].expr);
+                            let val_e = self.cf.ast.call_args[astart + 1].expr;
+                            let val_ty = self.cf.typed.expr_types[val_e.0 as usize];
+                            let val = self.emit_expr(val_e);
+                            let val = self.emit_cast(val, val_ty, elem_ty);
                             let is_signed = elem_ty == TypeId::I32;
                             let spv_op = match op {
                                 GpuPtrOp::AtomicAdd => OP_ATOMIC_IADD,
                                 GpuPtrOp::AtomicSub => OP_ATOMIC_ISUB,
-                                GpuPtrOp::AtomicMin => if is_signed { OP_ATOMIC_SMIN } else { OP_ATOMIC_UMIN },
-                                GpuPtrOp::AtomicMax => if is_signed { OP_ATOMIC_SMAX } else { OP_ATOMIC_UMAX },
+                                GpuPtrOp::AtomicMin => {
+                                    if is_signed {
+                                        OP_ATOMIC_SMIN
+                                    } else {
+                                        OP_ATOMIC_UMIN
+                                    }
+                                }
+                                GpuPtrOp::AtomicMax => {
+                                    if is_signed {
+                                        OP_ATOMIC_SMAX
+                                    } else {
+                                        OP_ATOMIC_UMAX
+                                    }
+                                }
                                 GpuPtrOp::AtomicAnd => OP_ATOMIC_AND,
                                 GpuPtrOp::AtomicOr => OP_ATOMIC_OR,
                                 GpuPtrOp::AtomicXor => OP_ATOMIC_XOR,
                                 GpuPtrOp::AtomicExchange => OP_ATOMIC_EXCHANGE,
                                 _ => unreachable!(),
                             };
-                            push_inst(&mut self.m.s.body, spv_op, &[elem_spv, res, elem_ptr, scope, sem, val]);
+                            push_inst(
+                                &mut self.m.s.body,
+                                spv_op,
+                                &[elem_spv, res, elem_ptr, scope, sem, val],
+                            );
                         }
                         res
                     }
@@ -2828,12 +4386,24 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
             }
             ResolvedCall::StructInit(stid) => {
                 let spv_ty = self.m.ty_neolang(Some(&self.cf.typed), stid, false);
+                let base_v = if let Some(StructSpread::Base(base_expr)) = spread {
+                    Some(self.emit_expr(base_expr))
+                } else {
+                    None
+                };
+                let mut has_named = false;
+                for ai in 0..alen {
+                    if self.cf.ast.call_args[astart + ai].name.is_some() {
+                        has_named = true;
+                        break;
+                    }
+                }
                 let base = self.m.s.tmp_ids.len();
                 if let TypeKind::Struct(sm) = &self.tmeta(stid).kind
-                    && !is_simd_vec(sm)
+                    && (!is_simd_vec(sm) || has_named || base_v.is_some() || spread.is_some())
                 {
                     let nfields = sm.fields.len();
-                    for (decl_i, f) in sm.fields.iter().enumerate() {
+                    for (fi, f) in sm.fields.iter().enumerate() {
                         let mut arg_i = None;
                         for ai in 0..alen {
                             if self.cf.ast.call_args[astart + ai].name == Some(f.name) {
@@ -2841,11 +4411,29 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                                 break;
                             }
                         }
-                        if arg_i.is_none() && decl_i < alen {
-                            arg_i = Some(decl_i);
+                        let di = f.decl_index as usize;
+                        if arg_i.is_none()
+                            && di < alen
+                            && self.cf.ast.call_args[astart + di].name.is_none()
+                        {
+                            arg_i = Some(di);
                         }
                         let v = if let Some(ai) = arg_i {
-                            self.emit_expr(self.cf.ast.call_args[astart + ai].expr)
+                            let ae = self.cf.ast.call_args[astart + ai].expr;
+                            let aty = self.cf.typed.expr_types[ae.0 as usize];
+                            let raw = self.emit_expr(ae);
+                            self.emit_cast(raw, aty, f.ty)
+                        } else if let Some(bv) = base_v {
+                            let fspv = self.m.ty_neolang(Some(&self.cf.typed), f.ty, false);
+                            let ext = self.m.alloc_id();
+                            push_inst(
+                                &mut self.m.s.body,
+                                OP_COMPOSITE_EXTRACT,
+                                &[fspv, ext, bv, fi as u32],
+                            );
+                            ext
+                        } else if let Some(dv) = f.default_val {
+                            self.emit_const_val(dv, f.ty)
                         } else {
                             let fspv = self.m.ty_neolang(Some(&self.cf.typed), f.ty, false);
                             self.m.const_null(fspv)
@@ -2860,13 +4448,24 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     self.m.s.tmp_ids.truncate(base);
                     id
                 } else {
+                    let simd = self.simd_info(stid);
                     for i in 0..alen {
-                        let v = self.emit_expr(self.cf.ast.call_args[astart + i].expr);
+                        let ae = self.cf.ast.call_args[astart + i].expr;
+                        let aty = self.cf.typed.expr_types[ae.0 as usize];
+                        let mut v = self.emit_expr(ae);
+                        if let Some((lane_ty, _)) = simd
+                            && self.simd_info(aty).is_none()
+                        {
+                            v = self.emit_cast(v, aty, lane_ty);
+                        }
                         self.m.s.tmp_ids.push(v);
                     }
                     if alen == 1
-                        && let Some((_, lanes)) = self.simd_info(stid)
+                        && let Some((_, lanes)) = simd
                         && lanes > 1
+                        && self
+                            .simd_info(self.cf.typed.expr_types[self.cf.ast.call_args[astart].expr.0 as usize])
+                            .is_none()
                     {
                         let s = self.m.s.tmp_ids[base];
                         self.m.s.tmp_ids.truncate(base);
@@ -2881,32 +4480,18 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
                     id
                 }
             }
-            ResolvedCall::DirectFn(fid) => {
-                let base = self.m.s.tmp_ids.len();
-                for i in 0..alen {
-                    let v = self.emit_expr(self.cf.ast.call_args[astart + i].expr);
-                    self.m.s.tmp_ids.push(v);
-                }
-                self.emit_helper_call_from_tmp(fid, base, ret_ty)
-            }
+            ResolvedCall::DirectFn(fid) => self.emit_fn_call_spv(fid, args, None, ret_ty),
             ResolvedCall::UfcsFn { fid, receiver } => {
-                let base = self.m.s.tmp_ids.len();
-                let rv = self.emit_expr(receiver);
-                self.m.s.tmp_ids.push(rv);
-                for i in 0..alen {
-                    let v = self.emit_expr(self.cf.ast.call_args[astart + i].expr);
-                    self.m.s.tmp_ids.push(v);
-                }
-                self.emit_helper_call_from_tmp(fid, base, ret_ty)
+                self.emit_fn_call_spv(fid, args, Some(receiver), ret_ty)
             }
             ResolvedCall::PolyMath { op, receiver, .. } => {
                 let base = self.m.s.tmp_ids.len();
                 if let Some(r) = receiver {
-                    let rv = self.emit_expr(r);
+                    let rv = self.coerce_math_arg(r, ret_ty);
                     self.m.s.tmp_ids.push(rv);
                 }
                 for i in 0..alen {
-                    let v = self.emit_expr(self.cf.ast.call_args[astart + i].expr);
+                    let v = self.coerce_math_arg(self.cf.ast.call_args[astart + i].expr, ret_ty);
                     self.m.s.tmp_ids.push(v);
                 }
                 let is_flt = self.is_float(ret_ty);
@@ -2961,17 +4546,17 @@ impl<'a, 's, 'm> FnEmitter<'a, 's, 'm> {
             ResolvedCall::Runtime(rt) => {
                 let base = self.m.s.tmp_ids.len();
                 for i in 0..alen {
-                    let v = self.emit_expr(self.cf.ast.call_args[astart + i].expr);
+                    let v = self.coerce_math_arg(self.cf.ast.call_args[astart + i].expr, ret_ty);
                     self.m.s.tmp_ids.push(v);
                 }
                 self.emit_runtime_math(rt, base, ret_ty)
             }
             ResolvedCall::UfcsRuntime { func, receiver } => {
                 let base = self.m.s.tmp_ids.len();
-                let rv = self.emit_expr(receiver);
+                let rv = self.coerce_math_arg(receiver, ret_ty);
                 self.m.s.tmp_ids.push(rv);
                 for i in 0..alen {
-                    let v = self.emit_expr(self.cf.ast.call_args[astart + i].expr);
+                    let v = self.coerce_math_arg(self.cf.ast.call_args[astart + i].expr, ret_ty);
                     self.m.s.tmp_ids.push(v);
                 }
                 self.emit_runtime_math(func, base, ret_ty)
@@ -3080,7 +4665,12 @@ fn emit_helper_spv<'a>(m: &mut SpvModule<'a, '_>, cf: &'a CheckedGpuFn, stage: G
     let nparams = sig.params.len();
     let pty_base = m.s.tmp_ids.len();
     for p in &sig.params {
-        let pspv = m.ty_neolang(Some(&cf.typed), p.ty, false);
+        let val_spv = m.ty_neolang(Some(&cf.typed), p.ty, false);
+        let pspv = if p.mode == ParamMode::Mut {
+            m.ty_ptr(SC_FUNCTION, val_spv)
+        } else {
+            val_spv
+        };
         m.s.tmp_ids.push(pspv);
     }
     let fn_ty = {
@@ -3114,8 +4704,18 @@ fn emit_helper_spv<'a>(m: &mut SpvModule<'a, '_>, cf: &'a CheckedGpuFn, stage: G
 
     for (i, p) in sig.params.iter().enumerate() {
         let pid = fe.m.s.tmp_ids[pid_base + i];
-        let (var_id, _) = fe.alloc_local(Some(LocalId(i as u32)), Some(p.name), p.ty);
-        push_inst(&mut fe.m.s.body, OP_STORE, &[var_id, pid]);
+        if p.mode == ParamMode::Mut {
+            let val_spv = fe.m.ty_neolang(Some(&cf.typed), p.ty, false);
+            if i >= fe.m.s.local_slots.len() {
+                fe.m.s.local_slots.resize(i + 1, (0, TypeId::VOID, 0));
+            }
+            fe.m.s.local_slots[i] = (pid, p.ty, val_spv);
+            fe.m.s.local_syms.push(p.name);
+            fe.m.s.local_sym_info.push((pid, p.ty, val_spv));
+        } else {
+            let (var_id, _) = fe.alloc_local(Some(LocalId(i as u32)), Some(p.name), p.ty);
+            push_inst(&mut fe.m.s.body, OP_STORE, &[var_id, pid]);
+        }
     }
 
     fe.emit_stmts(cf.body_stmts);
@@ -3157,7 +4757,8 @@ fn emit_entry_fn_spv<'a>(
 
     let stage_out = match stage {
         GpuStage::Vertex => {
-            if let TypeKind::Struct(ref sm) = cf.typed.type_meta(m.index, sig.ret_ty).kind {
+            let ret_u = m.unwrap_distinct(Some(&cf.typed), sig.ret_ty);
+            if let TypeKind::Struct(ref sm) = cf.typed.type_meta(m.index, ret_u).kind {
                 if is_simd_vec(sm) {
                     let f4 = m.ty_vec(SC_F32, 4);
                     let ptr_ty = m.ty_ptr(SC_OUTPUT, f4);
@@ -3185,6 +4786,9 @@ fn emit_entry_fn_spv<'a>(
                             let ov = m.alloc_id();
                             push_inst(&mut m.s.globals, OP_VARIABLE, &[ptr_ty, ov, SC_OUTPUT]);
                             m.decorate(ov, DEC_LOCATION, &[loc]);
+                            if is_stage_io_int(m.index, Some(&cf.typed), f.ty) {
+                                m.decorate(ov, DEC_FLAT, &[]);
+                            }
                             m.add_interface(ov);
                             m.s.stage_out_fields.push((idx, ov));
                             loc += 1;
@@ -3221,7 +4825,8 @@ fn emit_entry_fn_spv<'a>(
     let index = fe.m.index;
     for (i, p) in sig.params.iter().enumerate() {
         let lid = Some(LocalId(i as u32));
-        match &cf.typed.type_meta(index, p.ty).kind {
+        let pu = fe.m.unwrap_distinct(Some(&cf.typed), p.ty);
+        match &cf.typed.type_meta(index, pu).kind {
             TypeKind::GpuPtr { .. } => {
                 let push_var = fe.m.ensure_push_root();
                 let u64_ty = fe.m.ty_u64();
@@ -3260,6 +4865,9 @@ fn emit_entry_fn_spv<'a>(
                         let iv = fe.m.alloc_id();
                         push_inst(&mut fe.m.s.globals, OP_VARIABLE, &[ptr_ty, iv, SC_INPUT]);
                         fe.m.decorate(iv, DEC_LOCATION, &[loc]);
+                        if is_stage_io_int(index, Some(&cf.typed), f.ty) {
+                            fe.m.decorate(iv, DEC_FLAT, &[]);
+                        }
                         fe.m.add_interface(iv);
                         let loaded = fe.m.alloc_id();
                         push_inst(&mut fe.m.s.body, OP_LOAD, &[fspv, loaded, iv]);

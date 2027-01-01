@@ -633,7 +633,10 @@ crate::export_rt! {
         }
         unsafe {
             let m = &*(handle as *const NeoFileMap);
-            m.refcount.fetch_add(1, Ordering::Relaxed);
+            if m.refcount.fetch_add(1, Ordering::Relaxed) >= i32::MAX as u32 {
+                eprintln!("neoc runtime abort: FileMap refcount overflow");
+                std::process::abort();
+            }
         }
         handle
     }

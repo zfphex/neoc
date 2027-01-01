@@ -497,10 +497,10 @@ fn paint(root: Gpu[Root]):
     let CompiledShader::Msl(msl) = &prog.index.gpu_shaders[0].1 else {
         panic!("expected Metal shader");
     };
-    assert!(msl.contains("uint sample_color = "), "{msl}");
+    assert!(msl.contains("uint _v_sample_color = "), "{msl}");
     assert!(
         msl.lines()
-            .any(|line| line.trim() == "color = sample_color;"),
+            .any(|line| line.trim() == "_v_color = _v_sample_color;"),
         "{msl}"
     );
 }

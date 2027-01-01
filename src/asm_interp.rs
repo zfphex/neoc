@@ -166,6 +166,9 @@ fn arm64_fminnm_f32(a: f32, b: f32) -> f32 {
 }
 
 fn x86_round_f32(x: f32, mode: u8) -> f32 {
+    if (mode & 4) != 0 {
+        return x.round_ties_even();
+    }
     match mode & 3 {
         0 => x.round_ties_even(),
         1 => x.floor(),
@@ -175,6 +178,9 @@ fn x86_round_f32(x: f32, mode: u8) -> f32 {
 }
 
 fn x86_round_f64(x: f64, mode: u8) -> f64 {
+    if (mode & 4) != 0 {
+        return x.round_ties_even();
+    }
     match mode & 3 {
         0 => x.round_ties_even(),
         1 => x.floor(),
@@ -1185,25 +1191,27 @@ pub fn eval_asm_op(
         }
         I::SseCvttpd2dq => {
             let a = v128_to_f64x2(vec_arg(0));
-            let cvt = |f: f64| -> u32 {
-                if f.is_nan() || f < (i32::MIN as f64) || f > (i32::MAX as f64) {
+            let mut o = [0u32; 4];
+            for i in 0..2 {
+                let t = a[i].trunc();
+                o[i] = if t.is_nan() || t < (i32::MIN as f64) || t > (i32::MAX as f64) {
                     0x8000_0000u32
                 } else {
-                    (f.trunc() as i32) as u32
-                }
-            };
-            vecs[dst.0 as usize] = u32x4_to_v128([cvt(a[0]), cvt(a[1]), 0, 0]);
+                    (t as i32) as u32
+                };
+            }
+            vecs[dst.0 as usize] = u32x4_to_v128(o);
             Ok(0)
         }
         I::Avx2Vcvttpd2dq => {
             let ab = v256_to_bytes(vec_arg(0));
             let mut o = [0u32; 4];
             for i in 0..4 {
-                let f = f64::from_bits(u64::from_le_bytes(ab[i * 8..i * 8 + 8].try_into().unwrap()));
-                o[i] = if f.is_nan() || f < (i32::MIN as f64) || f > (i32::MAX as f64) {
+                let t = f64::from_bits(u64::from_le_bytes(ab[i * 8..i * 8 + 8].try_into().unwrap())).trunc();
+                o[i] = if t.is_nan() || t < (i32::MIN as f64) || t > (i32::MAX as f64) {
                     0x8000_0000u32
                 } else {
-                    (f.trunc() as i32) as u32
+                    (t as i32) as u32
                 };
             }
             vecs[dst.0 as usize] = u32x4_to_v128(o);
