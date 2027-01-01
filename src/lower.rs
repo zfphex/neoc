@@ -1719,7 +1719,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             ScopeExitRet::StorePtr(p) => p,
                             _ => {
                                 let m = self.index.type_meta(exit_ret_ty);
-                                let slot = self.ir.new_slot(m.size.max(1), m.align);
+                                let slot = self.ir.new_no_escape_slot(m.size.max(1), m.align);
                                 self.ir
                                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                             }
@@ -1963,6 +1963,19 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
                 self.local_vals[lid.0 as usize] = asp;
             } else {
+                if !self.typed.is_scalar_ir(self.index, ety)
+                    && !self.typed.locals[lid.0 as usize].is_borrowed()
+                {
+                    let def_idx = self.ir.val_def.get(val.0 as usize).copied().unwrap_or(u32::MAX);
+                    if def_idx != u32::MAX
+                        && (def_idx as usize) < self.ir.insts.len()
+                        && let Op::SlotAddr(s) = self.ir.insts[def_idx as usize].op
+                        && self.ir.slots[s.0 as usize].no_escape
+                    {
+                        self.ir.slots[s.0 as usize].no_escape = false;
+                        self.cleanups.push(CleanupEntry::SlotDead(s));
+                    }
+                }
                 self.local_vals[lid.0 as usize] = val;
             }
         }
@@ -2056,6 +2069,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 if self.typed.is_scalar_ir(self.index, ety) {
                     let m = self.tmeta(ety);
                     let slot = self.ir.new_slot(m.size.max(1), m.align.max(1));
+                    self.cleanups.push(CleanupEntry::SlotDead(slot));
                     let sp = self
                         .ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -2108,7 +2122,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                         .unwrap_or_else(|| {
                             let m = self.index.type_meta(exit_ret_ty);
-                            let slot = self.ir.new_slot(m.size.max(1), m.align);
+                            let slot = self.ir.new_no_escape_slot(m.size.max(1), m.align);
                             self.ir
                                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                         });
@@ -2224,7 +2238,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     #[inline]
     fn ensure_simd_ptr(&mut self, val: ValueId, ty: TypeId) -> ValueId {
         if self.simd_v128_ty(ty).is_some() {
-            let slot = self.ir.new_slot(16, 16);
+            let slot = self.ir.new_no_escape_slot(16, 16);
             let ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
             self.ir.push_inst(
                 self.cur_bb,
@@ -3102,7 +3116,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             Some((dp, dt)) if dt == ty => dp,
             _ => {
                 let meta = self.tmeta(ty);
-                let slot = self.ir.new_slot(meta.size.max(1), meta.align.max(1));
+                let slot = self.ir.new_no_escape_slot(meta.size.max(1), meta.align.max(1));
                 self.ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
             }
@@ -5828,7 +5842,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let mut n_args = 0usize;
         let sret_val = if uses_sret {
             let m = self.index.type_meta(sig.ret_ty);
-            let slot = self.ir.new_slot(m.size.max(1), m.align);
+            let slot = self.ir.new_no_escape_slot(m.size.max(1), m.align);
             let p = self
                 .ir
                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -6829,9 +6843,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let lane_sz = self.tmeta(lty).size.max(1) as i32;
                         let lane_ir = self.scalar_ty(lty);
                         let bytes = (lane_sz * step as i32).max(16) as u32;
-                        let l_slot = self.ir.new_slot(bytes, 16);
-                        let r_slot = self.ir.new_slot(bytes, 16);
-                        let d_slot = self.ir.new_slot(bytes, 16);
+                        let l_slot = self.ir.new_no_escape_slot(bytes, 16);
+                        let r_slot = self.ir.new_no_escape_slot(bytes, 16);
+                        let d_slot = self.ir.new_no_escape_slot(bytes, 16);
                         let lp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(l_slot));
                         let rp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(r_slot));
                         let dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(d_slot));
@@ -9439,7 +9453,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         match cv {
             ConstVal::Str(sp) => {
                 let sptr = dest_ptr.unwrap_or_else(|| {
-                    let slot = self.ir.new_slot(16, 8);
+                    let slot = self.ir.new_no_escape_slot(16, 8);
                     self.ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                 });
@@ -9512,7 +9526,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let ptr = match dest_ptr {
                     Some(p) => p,
                     None => {
-                        let slot = self.ir.new_slot(sz.max(1), al);
+                        let slot = self.ir.new_no_escape_slot(sz.max(1), al);
                         self.ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                     }
@@ -9751,7 +9765,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             let m = self.index.type_meta(eff_ty_opt);
             let ptr = dest_ptr.unwrap_or_else(|| {
-                let slot = self.ir.new_slot(m.size.max(1), m.align);
+                let slot = self.ir.new_no_escape_slot(m.size.max(1), m.align);
                 self.ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
             });
@@ -9939,7 +9953,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         return self.ir.push_inst(self.cur_bb, et_ir, Op::ConstInt(tag));
                     }
                     let meta = self.tmeta(enum_ty);
-                    let slot = self.ir.new_slot(meta.size.max(1), meta.align);
+                    let slot = self.ir.new_no_escape_slot(meta.size.max(1), meta.align);
                     let ptr = self
                         .ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -10098,7 +10112,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let base_ptr = match dest {
                     Some((dp, dt)) if dt == ty => dp,
                     _ => {
-                        let slot = self.ir.new_slot(sz.max(1), align);
+                        let slot = self.ir.new_no_escape_slot(sz.max(1), align);
                         self.ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                     }
@@ -10448,7 +10462,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         }
 
         let dst_ptr = if is_scalar_v128 {
-            let slot = self.ir.new_slot(16, 16);
+            let slot = self.ir.new_no_escape_slot(16, 16);
             self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
         } else {
             self.dest_or_slot(dest, simd_ty, struct_size.max(1), struct_align)
@@ -10624,7 +10638,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     return v;
                 }
                 let meta = self.tmeta(struct_ty);
-                let slot = self.ir.new_slot(meta.size.max(1), meta.align);
+                let slot = self.ir.new_no_escape_slot(meta.size.max(1), meta.align);
                 let dst_ptr = self
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -10647,7 +10661,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.ir.push_inst(self.cur_bb, ir_ty, Op::ConstInt(tag))
                 } else {
                     let m = self.tmeta(enum_ty);
-                    let slot = self.ir.new_slot(m.size.max(1), m.align);
+                    let slot = self.ir.new_no_escape_slot(m.size.max(1), m.align);
                     let ptr = self
                         .ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -10684,7 +10698,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     return self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(0));
                 }
                 let m = self.index.type_meta(opt_ty);
-                let slot = self.ir.new_slot(m.size.max(1), m.align);
+                let slot = self.ir.new_no_escape_slot(m.size.max(1), m.align);
                 let ptr = self
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -10748,7 +10762,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     if is_move_non_copy {
                         let m = self.tmeta(field_ty);
                         let sz = m.size.max(1);
-                        let slot = self.ir.new_slot(sz, m.align);
+                        let slot = self.ir.new_no_escape_slot(sz, m.align);
                         let dst_ptr = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -11613,12 +11627,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             if dt == arr_ty {
                 dp
             } else {
-                let slot = self.ir.new_slot(sz, al);
+                let slot = self.ir.new_no_escape_slot(sz, al);
                 self.ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
             }
         } else {
-            let slot = self.ir.new_slot(sz, al);
+            let slot = self.ir.new_no_escape_slot(sz, al);
             self.ir
                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
         };
@@ -11752,7 +11766,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let base_ptr = match dest {
             Some((dp, dt)) if dt == arr_ty => dp,
             _ => {
-                let slot = self.ir.new_slot(sz, al);
+                let slot = self.ir.new_no_escape_slot(sz, al);
                 self.ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
             }
@@ -13185,7 +13199,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     }
 
     fn emit_slice_header(&mut self, data_ptr: ValueId, len: ValueId) -> ValueId {
-        let slot = self.ir.new_slot(16, 8);
+        let slot = self.ir.new_no_escape_slot(16, 8);
         let sptr = self
             .ir
             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -13284,7 +13298,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let iv64 = self.coerce_index_u64(idx);
                 self.emit_count_bounds_check(owner_ptr, iv64);
                 let smeta = self.tmeta(struct_ty);
-                let slot = self.ir.new_slot(smeta.size.max(1), smeta.align);
+                let slot = self.ir.new_no_escape_slot(smeta.size.max(1), smeta.align);
                 let dst_ptr = self
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -13364,7 +13378,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 },
             );
             let opt_meta = self.tmeta(result_ty);
-            let slot = self.ir.new_slot(opt_meta.size.max(1), opt_meta.align);
+            let slot = self.ir.new_no_escape_slot(opt_meta.size.max(1), opt_meta.align);
             let opt_ptr = self
                 .ir
                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -15087,7 +15101,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
     ) -> ValueId {
         let kp = self.emit_map_key_ptr(key_ty, key_expr);
         if self.is_option_niche(opt_ty) {
-            let slot = self.ir.new_slot(8, 8);
+            let slot = self.ir.new_no_escape_slot(8, 8);
             let out_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
             let r = self.ir.push_args(&[mp, kp, out_p]);
             let tag = self.ir.push_inst(
@@ -15103,7 +15117,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             return self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Select { cond: tag, a: loaded, b: z });
         }
         let om = self.tmeta(opt_ty);
-        let slot = self.ir.new_slot(om.size.max(1), om.align);
+        let slot = self.ir.new_no_escape_slot(om.size.max(1), om.align);
         let opt_ptr = self
             .ir
             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -15364,7 +15378,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             return val;
         }
         let m = self.tmeta(ty);
-        let slot = self.ir.new_slot(m.size.max(1), m.align.max(1));
+        let slot = self.ir.new_no_escape_slot(m.size.max(1), m.align.max(1));
         let p = self
             .ir
             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -15773,12 +15787,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         dp
                     } else {
                         let m = self.tmeta(uninit_ty);
-                        let slot = self.ir.new_slot(m.size.max(1), m.align);
+                        let slot = self.ir.new_no_escape_slot(m.size.max(1), m.align);
                         self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                     }
                 } else {
                     let m = self.tmeta(uninit_ty);
-                    let slot = self.ir.new_slot(m.size.max(1), m.align);
+                    let slot = self.ir.new_no_escape_slot(m.size.max(1), m.align);
                     self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                 }
             }
@@ -15813,7 +15827,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                     MaskOp::Count => self.ir.push_inst(self.cur_bb, IrType::I32, Op::Popcnt(mv)),
                     MaskOp::First => {
-                        let slot = self.ir.new_slot(8, 4);
+                        let slot = self.ir.new_no_escape_slot(8, 4);
                         let opt_ptr =
                             self.ir
                                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -15911,7 +15925,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                         let meta = self.tmeta(sel_ty);
                         let (sz, al) = (meta.size, meta.align);
-                        let slot = self.ir.new_slot(sz.max(1), al.max(1));
+                        let slot = self.ir.new_no_escape_slot(sz.max(1), al.max(1));
                         let dst = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -15969,7 +15983,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let count_off = align_up(sz, 4);
                 let t_al = al.max(4);
                 let t_sz = align_up(count_off + 4, t_al);
-                let slot = self.ir.new_slot(t_sz.max(1), t_al);
+                let slot = self.ir.new_no_escape_slot(t_sz.max(1), t_al);
                 let dst = self
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -16098,7 +16112,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                         let a_ptr = self.ensure_simd_ptr(a_val, ty);
                         let idx_ptr = self.ensure_simd_ptr(idx_val, ty);
-                        let slot = self.ir.new_slot(sz, 16);
+                        let slot = self.ir.new_no_escape_slot(sz, 16);
                         let dst = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -16204,7 +16218,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                         let a_ptr = self.ensure_simd_ptr(a_val, ty);
                         let b_ptr = self.ensure_simd_ptr(b_val, ty);
-                        let slot = self.ir.new_slot(sz.max(1), al.max(1));
+                        let slot = self.ir.new_no_escape_slot(sz.max(1), al.max(1));
                         let dst = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -16390,7 +16404,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                         let a_ptr = a_val;
                         let b_ptr = b_val;
-                        let slot = self.ir.new_slot(sz.max(1), al.max(1));
+                        let slot = self.ir.new_no_escape_slot(sz.max(1), al.max(1));
                         let dst = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -16490,7 +16504,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             return self.ir.push_inst(self.cur_bb, vty, Op::VDiv(vone, denom));
                         }
                         let a_ptr = a_val;
-                        let slot = self.ir.new_slot(sz.max(1), al.max(1));
+                        let slot = self.ir.new_no_escape_slot(sz.max(1), al.max(1));
                         let dst = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -16948,18 +16962,18 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                 }
                 let ptr = if out_v128.is_some() {
-                    let slot = self.ir.new_slot(meta.size.max(1), meta.align);
+                    let slot = self.ir.new_no_escape_slot(meta.size.max(1), meta.align);
                     self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                 } else if let Some((dp, dt)) = dest {
                     if dt == stid {
                         dp
                     } else {
-                        let slot = self.ir.new_slot(meta.size.max(1), meta.align);
+                        let slot = self.ir.new_no_escape_slot(meta.size.max(1), meta.align);
                         self.ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                     }
                 } else {
-                    let slot = self.ir.new_slot(meta.size.max(1), meta.align);
+                    let slot = self.ir.new_no_escape_slot(meta.size.max(1), meta.align);
                     self.ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                 };
@@ -17320,7 +17334,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                         _ => return ValueId::NONE,
                     };
-                let slot = self.ir.new_slot(meta.size.max(4), meta.align);
+                let slot = self.ir.new_no_escape_slot(meta.size.max(4), meta.align);
                 let ptr = self
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -17374,7 +17388,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ResolvedCall::EnumFromInt(enum_ty) => {
                 let val = self.lower_expr(call_args[0].expr);
                 let opt_meta = self.index.type_meta(ty);
-                let slot = self.ir.new_slot(opt_meta.size.max(4), opt_meta.align);
+                let slot = self.ir.new_no_escape_slot(opt_meta.size.max(4), opt_meta.align);
                 let ptr = self
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -17434,7 +17448,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     self.emit_tagged_value(res_ty, 0, arg.expr, ok_ty)
                 } else {
                     let meta = self.tmeta(res_ty);
-                    let slot = self.ir.new_slot(meta.size.max(1), meta.align.max(1));
+                    let slot = self.ir.new_no_escape_slot(meta.size.max(1), meta.align.max(1));
                     let ptr = self
                         .ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -17777,7 +17791,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         self.emit_fmt_val(a.expr, "");
                     }
                 }
-                let slot = self.ir.new_slot(24, 8);
+                let slot = self.ir.new_no_escape_slot(24, 8);
                 let sp = self
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -17858,7 +17872,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         },
                     );
                     // Result[String, i32]: tag at 0 (0=Ok, 1=Err), payload at offset 8 (align 8), total 32 bytes.
-                    let slot = self.ir.new_slot(32, 8);
+                    let slot = self.ir.new_no_escape_slot(32, 8);
                     let res_p = self
                         .ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -18086,7 +18100,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                     StringOp::Pop => {
                         let om = self.tmeta(ty);
-                        let slot = self.ir.new_slot(om.size.max(1), om.align);
+                        let slot = self.ir.new_no_escape_slot(om.size.max(1), om.align);
                         let opt_ptr =
                             self.ir
                                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -18201,7 +18215,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         ValueId::NONE
                     }
                     StringOp::AsStr | StringOp::AsBytes => {
-                        let slot = self.ir.new_slot(16, 8);
+                        let slot = self.ir.new_no_escape_slot(16, 8);
                         let out_p = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -18217,7 +18231,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         out_p
                     }
                     StringOp::IntoBytes => {
-                        let slot = self.ir.new_slot(24, 8);
+                        let slot = self.ir.new_no_escape_slot(24, 8);
                         let out_p = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -18335,7 +18349,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         Some((dp, dt)) if dt == ty => dp,
                         _ => {
                             let m = self.tmeta(elem_ty);
-                            let slot = self.ir.new_slot(m.size.max(1), m.align.max(1));
+                            let slot = self.ir.new_no_escape_slot(m.size.max(1), m.align.max(1));
                             self.ir
                                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                         }
@@ -18545,7 +18559,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     };
 
                     // Pack 32-byte GpuBuffer[T]: { block: u32 @ 0, _pad: u32 @ 4, len: u64 @ 8, gpu: u64 @ 16, cpu: u64 @ 24 }
-                    let out_slot = self.ir.new_slot(32, 8);
+                    let out_slot = self.ir.new_no_escape_slot(32, 8);
                     let out_ptr =
                         self.ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(out_slot));
@@ -18777,7 +18791,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     }
                     VecOp::Pop => {
                         if self.is_option_niche(ty) {
-                            let slot = self.ir.new_slot(8, 8);
+                            let slot = self.ir.new_no_escape_slot(8, 8);
                             let out_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
                             let eszv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(esz));
                             let r = self.ir.push_args(&[vp, eszv, out_p]);
@@ -18794,7 +18808,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             return self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Select { cond: tag, a: loaded, b: z });
                         }
                         let om = self.tmeta(ty);
-                        let slot = self.ir.new_slot(om.size.max(1), om.align);
+                        let slot = self.ir.new_no_escape_slot(om.size.max(1), om.align);
                         let opt_ptr =
                             self.ir
                                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -18850,7 +18864,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     VecOp::Remove => {
                         let i64v = self.coerce_index_u64(call_args[0].expr);
                         let em = self.tmeta(elem_ty);
-                        let slot = self.ir.new_slot(em.size.max(1), em.align);
+                        let slot = self.ir.new_no_escape_slot(em.size.max(1), em.align);
                         let out_p = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -19229,7 +19243,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             },
                         );
                         self.emit_print_args(call_args, false);
-                        let slot = self.ir.new_slot(16, 8);
+                        let slot = self.ir.new_no_escape_slot(16, 8);
                         let out_p = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -20089,7 +20103,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let byte_len =
                             self.ir
                                 .push_inst(self.cur_bb, IrType::I64, Op::Mul(len, esz_v));
-                        let vec_slot = self.ir.new_slot(24, 8);
+                        let vec_slot = self.ir.new_no_escape_slot(24, 8);
                         let vp =
                             self.ir
                                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(vec_slot));
@@ -20246,7 +20260,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 if self.typed.is_scalar_ir(self.index, ty) {
                     id32
                 } else {
-                    let slot = self.ir.new_slot(4, 4);
+                    let slot = self.ir.new_no_escape_slot(4, 4);
                     let out = self
                         .ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -20799,7 +20813,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let right_dp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::Add(dp, byte_off));
                         let right_len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, mid));
 
-                        let slot = self.ir.new_slot(32, 8);
+                        let slot = self.ir.new_no_escape_slot(32, 8);
                         let out_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
                         self.ir.push_inst(
                             self.cur_bb,
@@ -21072,7 +21086,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let iv64 = self.coerce_index_u64(call_args[0].expr);
                         self.emit_count_bounds_check(tp, iv64);
                         let rm = self.tmeta(tm.row_ty);
-                        let slot = self.ir.new_slot(rm.size.max(1), rm.align);
+                        let slot = self.ir.new_no_escape_slot(rm.size.max(1), rm.align);
                         let dst = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -21153,7 +21167,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             IrType::I8,
                             Op::ICmp(ICmpCond::Ult, iv64, cnt64),
                         );
-                        let slot = self.ir.new_slot(16, 8);
+                        let slot = self.ir.new_no_escape_slot(16, 8);
                         let opt_ptr =
                             self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
                         self.ir.push_inst(
@@ -21287,7 +21301,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let m = self.tmeta(elem_ty);
                     let sz = m.size.max(1);
                     let al = m.align.max(1);
-                    let slot = self.ir.new_slot(sz, al);
+                    let slot = self.ir.new_no_escape_slot(sz, al);
                     let tmp = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
                     self.ir.push_inst(self.cur_bb, IrType::Void, Op::Memcpy { dst: tmp, src: pa, size: sz });
                     self.ir.push_inst(self.cur_bb, IrType::Void, Op::Memcpy { dst: pa, src: pb, size: sz });
@@ -21786,7 +21800,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     },
                 );
                 let tup_ptr = dest.map(|(p, _)| p).unwrap_or_else(|| {
-                    let slot = self.ir.new_slot(16, 8);
+                    let slot = self.ir.new_no_escape_slot(16, 8);
                     self.ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                 });
@@ -21816,7 +21830,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     RingOp::WriteSlice => {
                         let max_v = self.lower_expr(call_args[0].expr);
                         let max_v = self.coerce_value(max_v, TypeId::U64);
-                        let slot = self.ir.new_slot(16, 8);
+                        let slot = self.ir.new_no_escape_slot(16, 8);
                         let sp = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -21834,7 +21848,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     RingOp::ReadSlice => {
                         let max_v = self.lower_expr(call_args[0].expr);
                         let max_v = self.coerce_value(max_v, TypeId::U64);
-                        let slot = self.ir.new_slot(16, 8);
+                        let slot = self.ir.new_no_escape_slot(16, 8);
                         let sp = self
                             .ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -21983,7 +21997,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     _ => self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::ConstInt(0)),
                 };
                 let tup_ptr = dest.map(|(p, _)| p).unwrap_or_else(|| {
-                    let slot = self.ir.new_slot(16, 8);
+                    let slot = self.ir.new_no_escape_slot(16, 8);
                     self.ir
                         .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                 });
@@ -22942,7 +22956,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let dst = match dest {
                     Some((dp, _)) => dp,
                     None => {
-                        let slot = self.ir.new_slot(16, 8);
+                        let slot = self.ir.new_no_escape_slot(16, 8);
                         self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                     }
                 };
@@ -23256,7 +23270,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 ValueId::NONE
             }
             L::VConstF32x4 => {
-                let slot = self.ir.new_slot(16, 16);
+                let slot = self.ir.new_no_escape_slot(16, 16);
                 let sptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
                 for i in 0..4 {
                     let val = self.lower_expr(arg_expr(i));
@@ -23399,7 +23413,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             let meta = self.tmeta(container_ty);
             (meta.size.max(1), meta.align)
         };
-        let slot = self.ir.new_slot(size, align);
+        let slot = self.ir.new_no_escape_slot(size, align);
         let ptr = self
             .ir
             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -24771,7 +24785,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::DataAddr(data_id));
                 let lval = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(len));
-                let slot = self.ir.new_slot(16, 8);
+                let slot = self.ir.new_no_escape_slot(16, 8);
                 let lit_ptr = self
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -24886,6 +24900,31 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         self.local_vals[idx] = sp;
                     } else {
+                        if !self.typed.is_scalar_ir(self.index, loc.ty) && !loc.is_borrowed() {
+                            let mut cur = sval;
+                            for _ in 0..4 {
+                                let di = self
+                                    .ir
+                                    .val_def
+                                    .get(cur.0 as usize)
+                                    .copied()
+                                    .unwrap_or(u32::MAX);
+                                if di == u32::MAX || (di as usize) >= self.ir.insts.len() {
+                                    break;
+                                }
+                                match self.ir.insts[di as usize].op {
+                                    Op::SlotAddr(s) => {
+                                        if self.ir.slots[s.0 as usize].no_escape {
+                                            self.ir.slots[s.0 as usize].no_escape = false;
+                                            self.cleanups.push(CleanupEntry::SlotDead(s));
+                                        }
+                                        break;
+                                    }
+                                    Op::Copy(a) | Op::Add(a, _) => cur = a,
+                                    _ => break,
+                                }
+                            }
+                        }
                         self.local_vals[idx] = sval;
                     }
                     self.local_live[idx] = true;
@@ -25512,7 +25551,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let found_idx = self.ir.block_param(found_bb, 0);
         let found_res = if let Some(oty) = ret_option_ty {
             let om = self.tmeta(oty);
-            let slot = self.ir.new_slot(om.size.max(1), om.align);
+            let slot = self.ir.new_no_escape_slot(om.size.max(1), om.align);
             let opt_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
             let tag1 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
             self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: 0, val: tag1 });
@@ -25529,7 +25568,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         self.cur_bb = not_found_bb;
         let nf_res = if let Some(oty) = ret_option_ty {
             let om = self.tmeta(oty);
-            let slot = self.ir.new_slot(om.size.max(1), om.align);
+            let slot = self.ir.new_no_escape_slot(om.size.max(1), om.align);
             let opt_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
             let tag0 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
             self.ir.push_inst(self.cur_bb, IrType::Void, Op::Store { ptr: opt_ptr, offset: 0, val: tag0 });
@@ -25589,7 +25628,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.ir.push_inst(self.cur_bb, sty, Op::Load { ptr: ep, offset: 0 })
         } else {
             let em = self.tmeta(elem_ty);
-            let slot = self.ir.new_slot(em.size.max(1), em.align);
+            let slot = self.ir.new_no_escape_slot(em.size.max(1), em.align);
             let out_p = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
             self.ir.push_inst(self.cur_bb, IrType::Void, Op::Memcpy { dst: out_p, src: ep, size: em.size });
             out_p
@@ -25825,7 +25864,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         let opt_slot_info =
             if matches!(kind, SlicePredKind::Position | SlicePredKind::Find) && !is_niche_find {
                 let om = self.tmeta(ret_ty);
-                let slot = self.ir.new_slot(om.size.max(1), om.align);
+                let slot = self.ir.new_no_escape_slot(om.size.max(1), om.align);
                 let opt_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
                 Some((opt_ptr, align_up(1, om.align) as i32))
             } else {
@@ -26596,7 +26635,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             ColMaskOp::First => {
                 let om = self.tmeta(ret_ty);
-                let slot = self.ir.new_slot(om.size.max(1), om.align);
+                let slot = self.ir.new_no_escape_slot(om.size.max(1), om.align);
                 let opt_ptr = self.ir.push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
                 let p_off = align_up(1, om.align) as i32;
 
@@ -27187,10 +27226,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.cur_bb = then_bb;
             self.terminated = false;
             self.ir.begin_block(then_bb);
+            let then_cleanup_mark = self.cleanups.len();
             if let Some((data_ptr, idx64, elem_ty, k, inner_pat, arr_ty)) = chunk_bind {
                 let raw_esz = self.tmeta(elem_ty).size;
                 let am = self.tmeta(arr_ty);
                 let slot = self.ir.new_slot(am.size.max(1), am.align);
+                self.cleanups.push(CleanupEntry::SlotDead(slot));
                 let dst_p = self.ir.push_inst(then_bb, IrType::Ptr, Op::SlotAddr(slot));
                 if raw_esz > 0 {
                     let src_p = self.emit_unchecked_elem_ptr(data_ptr, idx64, elem_ty);
@@ -27248,6 +27289,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     },
                 );
             }
+            self.cleanups.truncate(then_cleanup_mark);
 
             self.local_vals
                 .copy_from_slice(&self.saved_locals_stack[save_mark..save_mark + n_locals]);
@@ -27389,7 +27431,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             (TypeKind::Vec(_), TypeKind::Slice { .. }) => self.emit_vec_to_slice(v),
             (TypeKind::Table(tm), TypeKind::View(dst_vm)) => {
                 let slot_sz = (8 + dst_vm.columns.len() * 8) as u32;
-                let slot = self.ir.new_slot(slot_sz, 8);
+                let slot = self.ir.new_no_escape_slot(slot_sz, 8);
                 let vp = self
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -27426,7 +27468,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             }
             (TypeKind::View(src_vm), TypeKind::View(dst_vm)) if src_ty != dst_ty => {
                 let slot_sz = (8 + dst_vm.columns.len() * 8) as u32;
-                let slot = self.ir.new_slot(slot_sz, 8);
+                let slot = self.ir.new_no_escape_slot(slot_sz, 8);
                 let vp = self
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -27543,7 +27585,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let dmeta = self.tmeta(dst_ty);
                 let (dsz, dal) = (dmeta.size, dmeta.align);
                 let d_esz = self.tmeta(d_lane).size as i32;
-                let slot = self.ir.new_slot(dsz.max(1), dal.max(1));
+                let slot = self.ir.new_no_escape_slot(dsz.max(1), dal.max(1));
                 let dst = self
                     .ir
                     .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));

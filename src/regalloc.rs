@@ -3065,8 +3065,9 @@ fn layout_stack_slots(
     }
 
     // Extend slots touched across loops (innermost-to-outermost) so loop-carried slots never overlap.
-    // Loop-local `no_escape` temporaries strictly inside `[hdr_p, back_p]` cannot be loop-carried
-    // (any terminator-carried address already sets `slot_escaping`), so they keep their tight range.
+    // Loop-local `no_escape` temporaries and lexical-scope locals (`slot_dead <= back_p`) strictly
+    // inside `[hdr_p, back_p]` cannot be loop-carried (any terminator-carried or stored address
+    // already sets `slot_escaping`), so they keep their tight range.
     if lf.loops.len() > 1 {
         for lp in lf.loops[1..].iter().rev() {
             let hdr_p = block_start[lp.begin as usize];
@@ -3076,7 +3077,8 @@ fn layout_stack_slots(
                     continue;
                 }
                 if slot_start[s] <= back_p && slot_end[s] >= hdr_p {
-                    if func.slots[s].no_escape
+                    if (func.slots[s].no_escape
+                        || (slot_dead[s] != u32::MAX && slot_dead[s] <= back_p))
                         && slot_start[s] >= hdr_p
                         && slot_end[s] <= back_p
                     {
