@@ -1500,6 +1500,154 @@ impl LinearScanClassState {
     }
 }
 
+#[cold]
+#[inline(never)]
+#[allow(clippy::too_many_arguments)]
+fn alloc_arm64_ldn_group(
+    func: &IrFunc,
+    cfg: &OptConfig,
+    scratch: &mut RegAllocScratch,
+    out: &mut RegAllocation,
+    st: &mut LinearScanClassState,
+    idx: usize,
+    iv: LiveInterval,
+    count: u8,
+) {
+    let group_mask = (1u64 << count) - 1;
+    let all_mask = st.caller_mask | st.callee_mask;
+    let avail = all_mask & !st.used_mask;
+    let hi_end = 32u8.saturating_sub(count);
+    let lo_end = 16u8.saturating_sub(count);
+
+    let mut lane_end = [iv.start + 1; 4];
+    for next_iv in &out.intervals[idx + 1..] {
+        if next_iv.start > iv.end + 1 {
+            break;
+        }
+        let ndi = func.val_def.get(next_iv.val.0 as usize).copied().unwrap_or(u32::MAX);
+        if ndi != u32::MAX && (ndi as usize) < func.insts.len() {
+            if let Op::Arm64LdNLane { ld, lane } = func.insts[ndi as usize].op {
+                if ld == iv.val && (lane as usize) < count as usize {
+                    if next_iv.start > lane_end[lane as usize] {
+                        lane_end[lane as usize] = next_iv.start;
+                    }
+                }
+            }
+        }
+    }
+
+    let mut base_r = u8::MAX;
+    for r in (18u8..=hi_end).chain(0u8..=lo_end) {
+        if ((avail >> r) & group_mask) == group_mask {
+            base_r = r;
+            break;
+        }
+    }
+
+    if base_r == u8::MAX {
+        let mut best_cost = u64::MAX;
+        let mut best_occ = u8::MAX;
+        for r in (18u8..=hi_end).chain(0u8..=lo_end) {
+            if ((all_mask >> r) & group_mask) != group_mask {
+                continue;
+            }
+            let mut ok = true;
+            let mut occ = 0u8;
+            let mut cost = 0u64;
+            for k in 0..count as usize {
+                let rk = r as usize + k;
+                if (st.used_mask & (1u64 << rk)) != 0 {
+                    let ev = st.reg_val[rk];
+                    if ev == ValueId::NONE {
+                        ok = false;
+                        break;
+                    }
+                    let edi = func.val_def.get(ev.0 as usize).copied().unwrap_or(u32::MAX);
+                    if edi != u32::MAX
+                        && (edi as usize) < func.insts.len()
+                        && matches!(func.insts[edi as usize].op, Op::Arm64LdN { .. })
+                    {
+                        ok = false;
+                        break;
+                    }
+                    occ += 1;
+                    if !(cfg.reg_hints
+                        && out.remats.len() < u16::MAX as usize
+                        && remat_op_for(func, ev).is_some())
+                    {
+                        let rlen =
+                            (st.reg_end[rk].saturating_sub(st.reg_start[rk])).max(1) as u64;
+                        let rd = (scratch.val_live[ev.0 as usize].weight as u64 * 1024)
+                            / rlen;
+                        cost = cost.saturating_add(rd.max(1));
+                    }
+                }
+            }
+            if ok && (cost < best_cost || (cost == best_cost && occ < best_occ)) {
+                best_cost = cost;
+                best_occ = occ;
+                base_r = r;
+            }
+        }
+        debug_assert!(base_r != u8::MAX, "no evictable Arm64LdN register window");
+        for k in 0..count as usize {
+            let rk = base_r as usize + k;
+            if (st.used_mask & (1u64 << rk)) != 0 {
+                let ev = st.reg_val[rk];
+                let es = st.reg_start[rk];
+                let ee = st.reg_end[rk];
+                if cfg.reg_hints && out.remats.len() < u16::MAX as usize {
+                    if let Some(rop) = remat_op_for(func, ev) {
+                        let ridx = out.remats.len() as u16;
+                        out.remats.push(rop);
+                        out.locs[ev.0 as usize] = Loc::Remat(ridx);
+                        continue;
+                    }
+                }
+                let mut slot = u16::MAX;
+                for (si, se) in scratch.spill_ends.iter_mut().enumerate() {
+                    if *se <= es {
+                        *se = ee;
+                        slot = si as u16;
+                        break;
+                    }
+                }
+                if slot == u16::MAX {
+                    slot = scratch.spill_ends.len() as u16;
+                    scratch.spill_ends.push(ee);
+                    out.num_spills = scratch.spill_ends.len() as u16;
+                }
+                out.locs[ev.0 as usize] = Loc::Spill(slot);
+            }
+        }
+    }
+
+    let r = base_r as usize;
+    let mask = group_mask << r;
+    st.used_mask |= mask;
+    st.ever_used |= mask;
+    out.locs[iv.val.0 as usize] = Loc::Reg(PReg(base_r));
+    st.reg_start[r] = iv.start;
+    st.reg_end[r] = iv.end;
+    st.reg_val[r] = iv.val;
+    for k in 1..count as usize {
+        let rk = r + k;
+        st.reg_start[rk] = iv.start;
+        st.reg_end[rk] = lane_end[k];
+        st.reg_val[rk] = ValueId::NONE;
+    }
+    let mut nm = st.used_mask;
+    let mut next_min = u32::MAX;
+    while nm != 0 {
+        let ar = nm.trailing_zeros() as usize;
+        nm &= nm - 1;
+        if st.reg_end[ar] < next_min {
+            next_min = st.reg_end[ar];
+        }
+    }
+    st.min_active_end = next_min;
+}
+
 fn run_linear_scan(
     func: &IrFunc,
     target: &TargetDesc,
@@ -1778,140 +1926,7 @@ fn run_linear_scan(
             }
         }
         if ldn_count != 0 {
-            let count = ldn_count;
-            let group_mask = (1u64 << count) - 1;
-            let all_mask = st.caller_mask | st.callee_mask;
-            let avail = all_mask & !st.used_mask;
-            let hi_end = 32u8.saturating_sub(count);
-            let lo_end = 16u8.saturating_sub(count);
-
-            let mut lane_end = [iv.start + 1; 4];
-            for next_iv in &out.intervals[idx + 1..] {
-                if next_iv.start > iv.end + 1 {
-                    break;
-                }
-                let ndi = func.val_def.get(next_iv.val.0 as usize).copied().unwrap_or(u32::MAX);
-                if ndi != u32::MAX && (ndi as usize) < func.insts.len() {
-                    if let Op::Arm64LdNLane { ld, lane } = func.insts[ndi as usize].op {
-                        if ld == iv.val && (lane as usize) < count as usize {
-                            if next_iv.start > lane_end[lane as usize] {
-                                lane_end[lane as usize] = next_iv.start;
-                            }
-                        }
-                    }
-                }
-            }
-
-            let mut base_r = u8::MAX;
-            for r in (18u8..=hi_end).chain(0u8..=lo_end) {
-                if ((avail >> r) & group_mask) == group_mask {
-                    base_r = r;
-                    break;
-                }
-            }
-
-            if base_r == u8::MAX {
-                let mut best_cost = u64::MAX;
-                let mut best_occ = u8::MAX;
-                for r in (18u8..=hi_end).chain(0u8..=lo_end) {
-                    if ((all_mask >> r) & group_mask) != group_mask {
-                        continue;
-                    }
-                    let mut ok = true;
-                    let mut occ = 0u8;
-                    let mut cost = 0u64;
-                    for k in 0..count as usize {
-                        let rk = r as usize + k;
-                        if (st.used_mask & (1u64 << rk)) != 0 {
-                            let ev = st.reg_val[rk];
-                            if ev == ValueId::NONE {
-                                ok = false;
-                                break;
-                            }
-                            let edi = func.val_def.get(ev.0 as usize).copied().unwrap_or(u32::MAX);
-                            if edi != u32::MAX
-                                && (edi as usize) < func.insts.len()
-                                && matches!(func.insts[edi as usize].op, Op::Arm64LdN { .. })
-                            {
-                                ok = false;
-                                break;
-                            }
-                            occ += 1;
-                            if !(cfg.reg_hints
-                                && out.remats.len() < u16::MAX as usize
-                                && remat_op_for(func, ev).is_some())
-                            {
-                                let rlen =
-                                    (st.reg_end[rk].saturating_sub(st.reg_start[rk])).max(1) as u64;
-                                let rd = (scratch.val_live[ev.0 as usize].weight as u64 * 1024)
-                                    / rlen;
-                                cost = cost.saturating_add(rd.max(1));
-                            }
-                        }
-                    }
-                    if ok && (cost < best_cost || (cost == best_cost && occ < best_occ)) {
-                        best_cost = cost;
-                        best_occ = occ;
-                        base_r = r;
-                    }
-                }
-                debug_assert!(base_r != u8::MAX, "no evictable Arm64LdN register window");
-                for k in 0..count as usize {
-                    let rk = base_r as usize + k;
-                    if (st.used_mask & (1u64 << rk)) != 0 {
-                        let ev = st.reg_val[rk];
-                        let es = st.reg_start[rk];
-                        let ee = st.reg_end[rk];
-                        if cfg.reg_hints && out.remats.len() < u16::MAX as usize {
-                            if let Some(rop) = remat_op_for(func, ev) {
-                                let ridx = out.remats.len() as u16;
-                                out.remats.push(rop);
-                                out.locs[ev.0 as usize] = Loc::Remat(ridx);
-                                continue;
-                            }
-                        }
-                        let mut slot = u16::MAX;
-                        for (si, se) in scratch.spill_ends.iter_mut().enumerate() {
-                            if *se <= es {
-                                *se = ee;
-                                slot = si as u16;
-                                break;
-                            }
-                        }
-                        if slot == u16::MAX {
-                            slot = scratch.spill_ends.len() as u16;
-                            scratch.spill_ends.push(ee);
-                            out.num_spills = scratch.spill_ends.len() as u16;
-                        }
-                        out.locs[ev.0 as usize] = Loc::Spill(slot);
-                    }
-                }
-            }
-
-            let r = base_r as usize;
-            let mask = group_mask << r;
-            st.used_mask |= mask;
-            st.ever_used |= mask;
-            out.locs[iv.val.0 as usize] = Loc::Reg(PReg(base_r));
-            st.reg_start[r] = iv.start;
-            st.reg_end[r] = iv.end;
-            st.reg_val[r] = iv.val;
-            for k in 1..count as usize {
-                let rk = r + k;
-                st.reg_start[rk] = iv.start;
-                st.reg_end[rk] = lane_end[k];
-                st.reg_val[rk] = ValueId::NONE;
-            }
-            let mut nm = st.used_mask;
-            let mut next_min = u32::MAX;
-            while nm != 0 {
-                let ar = nm.trailing_zeros() as usize;
-                nm &= nm - 1;
-                if st.reg_end[ar] < next_min {
-                    next_min = st.reg_end[ar];
-                }
-            }
-            st.min_active_end = next_min;
+            alloc_arm64_ldn_group(func, cfg, scratch, out, st, idx, iv, ldn_count);
             continue;
         }
         let hint = if ldn_lane_hint != PReg::NONE {

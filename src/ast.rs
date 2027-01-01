@@ -1053,6 +1053,9 @@ pub struct AstArena {
     pub pat_calls: Vec<(SymId, Option<SymId>, IdRange)>,
     pub for_loops: Vec<ForLoopData>,
     pub par_loops: Vec<ParLoopData>,
+    /// True iff any control-flow block expression (`If`, `Match`, `With`, `Unsafe`, `CoalesceBlock`)
+    /// appears nested inside another expression (e.g. call arg, binary op, index).
+    pub has_subexpr_control: bool,
 }
 
 pub const LOOP_REQ_NO_CALLS: u8 = 1 << 0;
@@ -1085,6 +1088,7 @@ impl AstArena {
         self.pat_calls.clear();
         self.for_loops.clear();
         self.par_loops.clear();
+        self.has_subexpr_control = false;
     }
 
     #[inline]

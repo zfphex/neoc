@@ -1821,13 +1821,24 @@ pub fn skip_indented_body(bytes: &[u8], mut pos: usize) -> usize {
     pos
 }
 
-/// Fast path for `skip_indented_body` when the caller already verified whether the chunk
-/// contains any raw strings (`r#*"..."#*`). Uses 8-byte SWAR newline skipping on the common path.
+/// Fast path for `skip_indented_body` that uses a single 8-byte SWAR pass to scan for
+/// newlines and raw-string quotes (`r#*"`) simultaneously. Falls back to `skip_indented_body`
+/// only when a raw string or rare column-0 continuation line is actually encountered.
+/// Sets `*saw_raw = true` if a raw-string quote is detected.
 #[inline]
-pub fn skip_indented_body_fast(bytes: &[u8], body_start: usize, chunk_has_raw: bool) -> usize {
+pub fn skip_indented_body_fast(
+    bytes: &[u8],
+    body_start: usize,
+    chunk_has_raw: bool,
+    saw_raw: &mut bool,
+) -> usize {
     if chunk_has_raw {
         return skip_indented_body(bytes, body_start);
     }
+    const LO: u64 = 0x0101_0101_0101_0101;
+    const HI: u64 = 0x8080_8080_8080_8080;
+    const NL: u64 = 0x0A0A_0A0A_0A0A_0A0A;
+    const QUOT: u64 = 0x2222_2222_2222_2222;
     let len = bytes.len();
     let mut pos = body_start;
     while pos < len {
@@ -1839,66 +1850,117 @@ pub fn skip_indented_body_fast(bytes: &[u8], body_start: usize, chunk_has_raw: b
             // Rare column-0 continuation line (e.g. multiline `(` / `[`): verify exact depth.
             return skip_indented_body(bytes, body_start);
         }
-        let nl = find_newline(bytes, pos);
+        // Fused SWAR scan for '\n' or '"' in the current line.
+        let mut i = pos;
+        let nl = 'line: loop {
+            while i + 8 <= len {
+                let word = u64::from_ne_bytes(bytes[i..i + 8].try_into().unwrap());
+                let x_nl = word ^ NL;
+                let x_q = word ^ QUOT;
+                let m_nl = x_nl.wrapping_sub(LO) & !x_nl & HI;
+                let m_q = x_q.wrapping_sub(LO) & !x_q & HI;
+                if (m_nl | m_q) != 0 {
+                    let tz_nl = if m_nl != 0 {
+                        if cfg!(target_endian = "little") {
+                            (m_nl.trailing_zeros() >> 3) as usize
+                        } else {
+                            (m_nl.leading_zeros() >> 3) as usize
+                        }
+                    } else {
+                        8
+                    };
+                    let tz_q = if m_q != 0 {
+                        if cfg!(target_endian = "little") {
+                            (m_q.trailing_zeros() >> 3) as usize
+                        } else {
+                            (m_q.leading_zeros() >> 3) as usize
+                        }
+                    } else {
+                        8
+                    };
+                    if tz_q < tz_nl {
+                        let q_pos = i + tz_q;
+                        if is_raw_string_quote(bytes, q_pos) {
+                            *saw_raw = true;
+                            return skip_indented_body(bytes, body_start);
+                        }
+                        i = q_pos + 1;
+                        continue 'line;
+                    }
+                    break 'line i + tz_nl;
+                }
+                i += 8;
+            }
+            while i < len {
+                let c = bytes[i];
+                if c == b'\n' {
+                    break 'line i;
+                }
+                if c == b'"' && is_raw_string_quote(bytes, i) {
+                    *saw_raw = true;
+                    return skip_indented_body(bytes, body_start);
+                }
+                i += 1;
+            }
+            break 'line len;
+        };
         pos = if nl < len { nl + 1 } else { len };
     }
     len
 }
 
-/// Splits a large source buffer into `num_chunks` byte ranges aligned on
-/// column-0 top-level declaration boundaries (never splitting inside a body,
-/// multiline raw string, unclosed delimiter, or between an `@attr` and its declaration).
-pub fn split_top_level_chunks(bytes: &[u8], num_chunks: usize) -> Vec<(usize, usize)> {
-    split_top_level_chunks_with_raw(bytes, num_chunks).0
-}
-
-/// Same as `split_top_level_chunks`, also returning whether the buffer contains any raw string
-/// (`r"..."` / `r#+"..."#+`) so callers can avoid re-scanning each chunk in `scan_top_level`.
-pub fn split_top_level_chunks_with_raw(
-    bytes: &[u8],
-    num_chunks: usize,
-) -> (Vec<(usize, usize)>, bool) {
+/// Fast speculative top-level chunk splitter assuming no multiline raw strings span a split
+/// boundary. Callers that use this must detect raw strings during scanning and fall back to
+/// `split_top_level_chunks_exact` if any worker encounters a raw string.
+pub fn split_top_level_chunks_speculative(bytes: &[u8], num_chunks: usize) -> Vec<(usize, usize)> {
     let len = bytes.len();
     if len == 0 || num_chunks <= 1 {
-        return (vec![(0, len)], has_raw_string(bytes));
+        return vec![(0, len)];
     }
     let chunk_size = len / num_chunks;
     if chunk_size < 4096 {
-        return (vec![(0, len)], has_raw_string(bytes));
+        return vec![(0, len)];
     }
-
-    let any_raw = has_raw_string(bytes);
-
     let mut bounds = Vec::with_capacity(num_chunks + 1);
     bounds.push(0usize);
-
-    if !any_raw {
-        for k in 1..num_chunks {
-            let approx = k * chunk_size;
-            let prev = *bounds.last().unwrap();
-            if approx <= prev {
-                continue;
-            }
-            let mut p = find_newline(bytes, approx);
-            if p < len {
-                p += 1;
-            }
-            while p < len {
-                if starts_safe_split_decl(bytes, p) {
-                    let split = rewind_leading_attrs(bytes, p);
-                    if split > prev {
-                        bounds.push(split);
-                        break;
-                    }
-                }
-                let nl = find_newline(bytes, p);
-                p = if nl < len { nl + 1 } else { len };
-            }
+    for k in 1..num_chunks {
+        let approx = k * chunk_size;
+        let prev = *bounds.last().unwrap();
+        if approx <= prev {
+            continue;
         }
-        bounds.push(len);
-        return (bounds.windows(2).map(|w| (w[0], w[1])).collect(), false);
+        let mut p = find_newline(bytes, approx);
+        if p < len {
+            p += 1;
+        }
+        while p < len {
+            if starts_safe_split_decl(bytes, p) {
+                let split = rewind_leading_attrs(bytes, p);
+                if split > prev {
+                    bounds.push(split);
+                    break;
+                }
+            }
+            let nl = find_newline(bytes, p);
+            p = if nl < len { nl + 1 } else { len };
+        }
     }
+    bounds.push(len);
+    bounds.windows(2).map(|w| (w[0], w[1])).collect()
+}
 
+/// Exact depth- and raw-string-aware top-level chunk splitter.
+pub fn split_top_level_chunks_exact(bytes: &[u8], num_chunks: usize) -> Vec<(usize, usize)> {
+    let len = bytes.len();
+    if len == 0 || num_chunks <= 1 {
+        return vec![(0, len)];
+    }
+    let chunk_size = len / num_chunks;
+    if chunk_size < 4096 {
+        return vec![(0, len)];
+    }
+    let mut bounds = Vec::with_capacity(num_chunks + 1);
+    bounds.push(0usize);
     let mut next_k = 1usize;
     let mut target = chunk_size;
     let mut depth: u32 = 0;
@@ -1950,7 +2012,18 @@ pub fn split_top_level_chunks_with_raw(
     }
 
     bounds.push(len);
-    (bounds.windows(2).map(|w| (w[0], w[1])).collect(), true)
+    bounds.windows(2).map(|w| (w[0], w[1])).collect()
+}
+
+/// Splits a large source buffer into `num_chunks` byte ranges aligned on
+/// column-0 top-level declaration boundaries (never splitting inside a body,
+/// multiline raw string, unclosed delimiter, or between an `@attr` and its declaration).
+pub fn split_top_level_chunks(bytes: &[u8], num_chunks: usize) -> Vec<(usize, usize)> {
+    if has_raw_string(bytes) {
+        split_top_level_chunks_exact(bytes, num_chunks)
+    } else {
+        split_top_level_chunks_speculative(bytes, num_chunks)
+    }
 }
 
 #[inline]

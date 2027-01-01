@@ -78,21 +78,10 @@ pub fn scan_top_level(
     interner: &mut Interner,
     diags: &mut DiagBag,
 ) -> Vec<TopItem> {
-    let bytes = full_src.as_bytes();
-    let end = byte_end.min(bytes.len());
-    let chunk_has_raw = has_raw_string(&bytes[byte_start..end]);
-    scan_top_level_with_raw(
-        full_src,
-        byte_start,
-        byte_end,
-        file,
-        chunk_has_raw,
-        interner,
-        diags,
-    )
+    scan_top_level_detect_raw(full_src, byte_start, byte_end, file, false, interner, diags).0
 }
 
-pub fn scan_top_level_with_raw(
+pub fn scan_top_level_detect_raw(
     full_src: &str,
     byte_start: usize,
     byte_end: usize,
@@ -100,13 +89,14 @@ pub fn scan_top_level_with_raw(
     chunk_has_raw: bool,
     interner: &mut Interner,
     diags: &mut DiagBag,
-) -> Vec<TopItem> {
+) -> (Vec<TopItem>, bool) {
     let bytes = full_src.as_bytes();
     let end = byte_end.min(bytes.len());
     let mut pos = byte_start;
     let mut items = Vec::new();
     let mut hdr_toks = Tokens::with_capacity(64);
     let mut pending_attrs: Vec<Attr> = Vec::new();
+    let mut saw_raw = chunk_has_raw;
 
     while pos < end {
         let b = bytes[pos];
@@ -125,6 +115,9 @@ pub fn scan_top_level_with_raw(
             let is_file_attr = pos + 1 < end && bytes[pos + 1] == b'!';
             let nl = find_newline(bytes, pos);
             let line_end = nl.min(end);
+            if !saw_raw && has_raw_string(&bytes[pos..line_end]) {
+                saw_raw = true;
+            }
             if is_file_attr && !pending_attrs.is_empty() {
                 for a in pending_attrs.drain(..) {
                     diags.error(
@@ -164,7 +157,7 @@ pub fn scan_top_level_with_raw(
         match kw {
             b"fn" | b"kernel" | b"asm" => {
                 // Header may span multiple lines inside `(...)` before `:`.
-                let hdr_end = find_header_colon_eol(bytes, pos, end);
+                let hdr_end = find_header_colon_eol(bytes, pos, end, &mut saw_raw);
                 let body_start = hdr_end;
                 lex_slice(
                     full_src,
@@ -182,7 +175,8 @@ pub fn scan_top_level_with_raw(
                 } else {
                     crate::ast::LeadingSetHint::None
                 };
-                let body_end = skip_indented_body_fast(&bytes[..end], body_start, chunk_has_raw);
+                let body_end =
+                    skip_indented_body_fast(&bytes[..end], body_start, chunk_has_raw, &mut saw_raw);
                 if let Some(mut hdr) = hdr_opt {
                     hdr.body_span = Span::new(file, body_start as u32, body_end as u32);
                     hdr.leading_set = leading_set;
@@ -191,8 +185,9 @@ pub fn scan_top_level_with_raw(
                 pos = body_end;
             }
             b"struct" | b"enum" | b"flags" | b"view" | b"vtable" | b"objc" | b"extern" => {
-                let hdr_end = find_header_colon_eol(bytes, pos, end);
-                let block_end = skip_indented_body_fast(&bytes[..end], hdr_end, chunk_has_raw);
+                let hdr_end = find_header_colon_eol(bytes, pos, end, &mut saw_raw);
+                let block_end =
+                    skip_indented_body_fast(&bytes[..end], hdr_end, chunk_has_raw, &mut saw_raw);
                 lex_slice(
                     full_src,
                     item_start as u32,
@@ -244,7 +239,7 @@ pub fn scan_top_level_with_raw(
                 pos = block_end;
             }
             b"const" => {
-                let line_end = find_header_colon_eol(bytes, pos, end);
+                let line_end = find_header_colon_eol(bytes, pos, end, &mut saw_raw);
                 lex_slice(
                     full_src,
                     item_start as u32,
@@ -261,7 +256,7 @@ pub fn scan_top_level_with_raw(
                 pos = line_end;
             }
             b"type" => {
-                let line_end = find_header_colon_eol(bytes, pos, end);
+                let line_end = find_header_colon_eol(bytes, pos, end, &mut saw_raw);
                 lex_slice(
                     full_src,
                     item_start as u32,
@@ -334,6 +329,9 @@ pub fn scan_top_level_with_raw(
                     scan += 1;
                 }
                 let sp = Span::new(file, item_start as u32, scan as u32);
+                if !saw_raw && has_raw_string(&bytes[item_start..scan.min(end)]) {
+                    saw_raw = true;
+                }
                 items.push(TopItem::StaticAssert(crate::ast::StaticAssertHeader {
                     expr_span: sp,
                     span: sp,
@@ -343,6 +341,10 @@ pub fn scan_top_level_with_raw(
             }
             _ => {
                 let nl = find_newline(bytes, pos);
+                let line_end = nl.min(end);
+                if !saw_raw && has_raw_string(&bytes[pos..line_end]) {
+                    saw_raw = true;
+                }
                 diags.error(
                     Span::new(file, item_start as u32, kw_end.max(item_start + 1) as u32),
                     "items.toplevel",
@@ -366,7 +368,7 @@ pub fn scan_top_level_with_raw(
         }
     }
 
-    items
+    (items, saw_raw)
 }
 
 #[inline]
@@ -491,7 +493,7 @@ fn peek_leading_set_hint(
 
 /// Finds the byte position immediately after the newline terminating a top-level
 /// header (respecting balanced `()`, `[]`, `{}` and raw strings across multi-line headers).
-fn find_header_colon_eol(bytes: &[u8], mut i: usize, end: usize) -> usize {
+fn find_header_colon_eol(bytes: &[u8], mut i: usize, end: usize, saw_raw: &mut bool) -> usize {
     let mut depth: u32 = 0;
     let mut in_str = false;
     while i < end {
@@ -552,6 +554,7 @@ fn find_header_colon_eol(bytes: &[u8], mut i: usize, end: usize) -> usize {
                     p += 1;
                 }
                 if p < end && bytes[p] == b'"' {
+                    *saw_raw = true;
                     let hashes = p - (i + 1);
                     i = p + 1;
                     while i < end {
@@ -2178,6 +2181,7 @@ pub fn parse_leading_set_params<I: SymInterner>(
         scratch,
         forbid_as_cast: false,
         expr_depth: 0,
+        block_base_expr_depth: 0,
     };
     p.skip_newlines();
     let _ = p.eat(TokKind::Indent);
@@ -2214,6 +2218,7 @@ pub fn parse_body_with_scratch<I: SymInterner>(
         scratch,
         forbid_as_cast: false,
         expr_depth: 0,
+        block_base_expr_depth: 0,
     };
     p.skip_newlines();
     let indented = p.eat(TokKind::Indent);
@@ -2297,6 +2302,7 @@ pub fn parse_expr_span_with_scratch<I: SymInterner>(
         scratch,
         forbid_as_cast: false,
         expr_depth: 0,
+        block_base_expr_depth: 0,
     };
     p.skip_newlines();
     p.parse_expr(0)
@@ -2308,6 +2314,7 @@ struct BodyParser<'a, I: SymInterner> {
     scratch: &'a mut ParserScratch,
     forbid_as_cast: bool,
     expr_depth: u16,
+    block_base_expr_depth: u16,
 }
 
 impl<'a, I: SymInterner> std::ops::Deref for BodyParser<'a, I> {
@@ -2490,6 +2497,8 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     fn parse_block(&mut self) -> Option<IdRange> {
         self.skip_newlines();
         self.expect(TokKind::Indent, "lex.indent.stack")?;
+        let prev_base = self.block_base_expr_depth;
+        self.block_base_expr_depth = self.expr_depth;
         let mark = self.scratch.stmt_buf.len();
         while !matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
             self.skip_newlines();
@@ -2503,6 +2512,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             }
             self.skip_newlines();
         }
+        self.block_base_expr_depth = prev_base;
         self.expect(TokKind::Dedent, "lex.indent.stack");
         let range = self.arena.push_stmt_ids(&self.scratch.stmt_buf[mark..]);
         self.scratch.stmt_buf.truncate(mark);
@@ -2513,7 +2523,11 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         if self.peek() == TokKind::Newline {
             self.parse_block()
         } else {
-            let st = self.parse_stmt()?;
+            let prev_base = self.block_base_expr_depth;
+            self.block_base_expr_depth = self.expr_depth;
+            let st_opt = self.parse_stmt();
+            self.block_base_expr_depth = prev_base;
+            let st = st_opt?;
             Some(self.arena.push_stmt_ids(&[st]))
         }
     }
@@ -3843,6 +3857,9 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                             );
                             return None;
                         }
+                        if self.expr_depth > self.block_base_expr_depth + 1 {
+                            self.arena.has_subexpr_control = true;
+                        }
                         let stmts = self.parse_block()?;
                         let end = self.cur_span();
                         let sp = self.arena.expr(lhs).span.merge(end);
@@ -3853,7 +3870,14 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                         self.peek(),
                         TokKind::KwBreak | TokKind::KwContinue | TokKind::KwReturn
                     ) {
-                        let st = self.parse_stmt()?;
+                        if self.expr_depth > self.block_base_expr_depth + 1 {
+                            self.arena.has_subexpr_control = true;
+                        }
+                        let prev_base = self.block_base_expr_depth;
+                        self.block_base_expr_depth = self.expr_depth;
+                        let st_opt = self.parse_stmt();
+                        self.block_base_expr_depth = prev_base;
+                        let st = st_opt?;
                         let stmts = self.arena.push_stmt_ids(&[st]);
                         let end = self.cur_span();
                         let sp = self.arena.expr(lhs).span.merge(end);
@@ -4074,10 +4098,30 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 let sp = start.merge(self.arena.expr(e).span);
                 Some(self.arena.alloc_expr(ExprKind::Spawn(e), sp))
             }
-            TokKind::KwIf => self.parse_if_expr(),
-            TokKind::KwMatch => self.parse_match_expr(),
-            TokKind::KwUnsafe => self.parse_unsafe_expr(),
-            TokKind::KwWith => self.parse_with_expr(),
+            TokKind::KwIf => {
+                if self.expr_depth > self.block_base_expr_depth + 1 {
+                    self.arena.has_subexpr_control = true;
+                }
+                self.parse_if_expr()
+            }
+            TokKind::KwMatch => {
+                if self.expr_depth > self.block_base_expr_depth + 1 {
+                    self.arena.has_subexpr_control = true;
+                }
+                self.parse_match_expr()
+            }
+            TokKind::KwUnsafe => {
+                if self.expr_depth > self.block_base_expr_depth + 1 {
+                    self.arena.has_subexpr_control = true;
+                }
+                self.parse_unsafe_expr()
+            }
+            TokKind::KwWith => {
+                if self.expr_depth > self.block_base_expr_depth + 1 {
+                    self.arena.has_subexpr_control = true;
+                }
+                self.parse_with_expr()
+            }
             TokKind::LBracket => {
                 self.bump();
                 if self.eat(TokKind::RBracket) {

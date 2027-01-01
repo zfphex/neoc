@@ -8,7 +8,10 @@ use crate::diag::render_diagnostics;
 use crate::ir::{IrFunc, VerifyScratch};
 #[cfg(any(debug_assertions, test))]
 use crate::ir::verify_ir_with;
-use crate::lexer::{Tokens, split_top_level_chunks, split_top_level_chunks_with_raw};
+use crate::lexer::{
+    Tokens, split_top_level_chunks, split_top_level_chunks_exact,
+    split_top_level_chunks_speculative,
+};
 use crate::link::{
     ChunkFnEntry, ChunkThunkEntry, CodeBuf, LineEntry, LinkedProgram, RelocKind, WORKER_THUNK_TAG,
     WorkerCodeChunk, compute_live_in_chunks, jit::JitMemory, link_worker_chunks_full,
@@ -17,7 +20,7 @@ use crate::lower::lower_fn_with_outlining;
 use crate::lower::LowerScratch;
 use crate::opt::{OptScratch, pass_inline_with, run_ir_opts};
 use crate::parser::{
-    ParserScratch, parse_body_with_scratch, scan_top_level, scan_top_level_with_raw,
+    ParserScratch, parse_body_with_scratch, scan_top_level, scan_top_level_detect_raw,
 };
 use crate::regalloc::{
     FramePlan, RegAllocScratch, RegAllocation, TargetDesc, allocate_regs_with_loops,
@@ -1375,23 +1378,26 @@ fn compile_borrowed_core(
 
     // --- Pass 1: Parallel Column-0 Byte-Range Scan (skips all function bodies!) ---
     let t_p1 = Instant::now();
-    let (byte_chunks, any_raw) = split_top_level_chunks_with_raw(src.as_bytes(), num_threads);
-    let (all_items, master_interner) = if let Some((&(start0, end0), rest)) =
-        byte_chunks.split_first()
-    {
-        let (items0, mut master_interner, diags0, rest_results) = if rest.is_empty() {
+    let mut byte_chunks = split_top_level_chunks_speculative(src.as_bytes(), num_threads);
+    let mut exact_raw = false;
+    let (all_items, master_interner) = loop {
+        let Some((&(start0, end0), rest)) = byte_chunks.split_first() else {
+            timings.pass1_scan = t_p1.elapsed();
+            break (Vec::new(), Interner::with_capacity(256));
+        };
+        let (items0, mut master_interner, diags0, rest_results, any_raw) = if rest.is_empty() {
             let mut local_interner = Interner::with_capacity(1024);
             let mut local_diags = DiagBag::new();
-            let items = scan_top_level_with_raw(
+            let (items, saw_raw) = scan_top_level_detect_raw(
                 src,
                 start0,
                 end0,
                 file_id,
-                any_raw,
+                exact_raw,
                 &mut local_interner,
                 &mut local_diags,
             );
-            (items, local_interner, local_diags, Vec::new())
+            (items, local_interner, local_diags, Vec::new(), saw_raw)
         } else {
             std::thread::scope(|s| {
                 let mut handles = Vec::with_capacity(rest.len());
@@ -1399,29 +1405,43 @@ fn compile_borrowed_core(
                     handles.push(s.spawn(move || {
                         let mut local_interner = Interner::with_capacity(1024);
                         let mut local_diags = DiagBag::new();
-                        let items = scan_top_level_with_raw(
+                        let (items, saw_raw) = scan_top_level_detect_raw(
                             src,
                             start,
                             end,
                             file_id,
-                            any_raw,
+                            exact_raw,
                             &mut local_interner,
                             &mut local_diags,
                         );
-                        (items, local_interner, local_diags)
+                        (items, local_interner, local_diags, saw_raw)
                     }));
                 }
                 let mut int0 = Interner::with_capacity(1024);
                 let mut d0 = DiagBag::new();
-                let items0 =
-                    scan_top_level_with_raw(src, start0, end0, file_id, any_raw, &mut int0, &mut d0);
+                let (items0, mut any_raw) = scan_top_level_detect_raw(
+                    src,
+                    start0,
+                    end0,
+                    file_id,
+                    exact_raw,
+                    &mut int0,
+                    &mut d0,
+                );
                 let mut rest_out = Vec::with_capacity(handles.len());
                 for h in handles {
-                    rest_out.push(h.join().unwrap());
+                    let (it, li, ld, sr) = h.join().unwrap();
+                    any_raw |= sr;
+                    rest_out.push((it, li, ld));
                 }
-                (items0, int0, d0, rest_out)
+                (items0, int0, d0, rest_out, any_raw)
             })
         };
+        if !exact_raw && any_raw && byte_chunks.len() > 1 {
+            byte_chunks = split_top_level_chunks_exact(src.as_bytes(), num_threads);
+            exact_raw = true;
+            continue;
+        }
         timings.pass1_scan = t_p1.elapsed();
         let t_p1_merge = Instant::now();
         diags = diags0;
@@ -1437,10 +1457,7 @@ fn compile_borrowed_core(
             all_items.extend(items);
         }
         timings.pass1_merge = t_p1_merge.elapsed();
-        (all_items, master_interner)
-    } else {
-        timings.pass1_scan = t_p1.elapsed();
-        (Vec::new(), Interner::with_capacity(256))
+        break (all_items, master_interner);
     };
     if diags.has_errors() {
         return Err(diags);

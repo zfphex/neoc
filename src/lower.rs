@@ -567,6 +567,8 @@ pub struct LowerScratch {
     mutated_buf: Vec<LocalId>,
     tys_buf: Vec<IrType>,
     vals_buf: Vec<ValueId>,
+    c_abi_agg_params: Vec<Option<CAbiLanes>>,
+    expr_has_control: Vec<u8>,
     /// Per-function flat caches for synthesized FFI thunks
     trampoline_stubs: Vec<(TypeId, u32, u32)>,
     com_vtbl_thunks: Vec<(TypeId, u32, u32, u32)>,
@@ -598,6 +600,8 @@ impl LowerScratch {
         self.mutated_buf.clear();
         self.tys_buf.clear();
         self.vals_buf.clear();
+        self.c_abi_agg_params.clear();
+        self.expr_has_control.clear();
         self.trampoline_stubs.clear();
         self.com_vtbl_thunks.clear();
         self.com_vtbl_fids.clear();
@@ -767,34 +771,48 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         out.param_types.push(IrType::Ptr);
         scratch.tys_buf.push(IrType::Ptr);
     }
-    let mut c_abi_agg_params: Vec<Option<CAbiLanes>> = Vec::new();
-    for (pi, p) in sig.params.iter().enumerate() {
-        let is_by_ptr_self = (sig.is_com_fn && pi == 0) || sig.objc_owner.is_some() || p.mode == ParamMode::Mut;
-        if sig.is_c_abi && !is_by_ptr_self && is_c_abi_agg_ty(index, &[], p.ty) {
-            if let CAbiAgg::Regs(lanes) = classify_c_abi_agg(index, &[], p.ty, target_arch, eff_c_os) {
-                for &(_, ir_ty) in &lanes {
-                    out.param_types.push(ir_ty);
-                    scratch.tys_buf.push(ir_ty);
+    if sig.is_c_abi {
+        for (pi, p) in sig.params.iter().enumerate() {
+            let is_by_ptr_self =
+                (sig.is_com_fn && pi == 0) || sig.objc_owner.is_some() || p.mode == ParamMode::Mut;
+            if !is_by_ptr_self && is_c_abi_agg_ty(index, &[], p.ty) {
+                if let CAbiAgg::Regs(lanes) =
+                    classify_c_abi_agg(index, &[], p.ty, target_arch, eff_c_os)
+                {
+                    for &(_, ir_ty) in &lanes {
+                        out.param_types.push(ir_ty);
+                        scratch.tys_buf.push(ir_ty);
+                    }
+                    scratch.c_abi_agg_params.push(Some(lanes));
+                    continue;
                 }
-                c_abi_agg_params.push(Some(lanes));
-                continue;
+                if index.simd_v128_lane(&[], p.ty).is_some() {
+                    // Indirect C-ABI aggregate (e.g., Win64 16-byte struct passed by pointer).
+                    out.param_types.push(IrType::Ptr);
+                    scratch.tys_buf.push(IrType::Ptr);
+                    scratch.c_abi_agg_params.push(None);
+                    continue;
+                }
             }
-            if index.simd_v128_lane(&[], p.ty).is_some() {
-                // Indirect C-ABI aggregate (e.g., Win64 16-byte struct passed by pointer).
-                out.param_types.push(IrType::Ptr);
-                scratch.tys_buf.push(IrType::Ptr);
-                c_abi_agg_params.push(None);
-                continue;
-            }
+            let pt = if is_mut_scalar_by_ptr(sig, index, p) {
+                IrType::Ptr
+            } else {
+                lower_scalar_type(index, p.ty)
+            };
+            out.param_types.push(pt);
+            scratch.tys_buf.push(pt);
+            scratch.c_abi_agg_params.push(None);
         }
-        let pt = if is_mut_scalar_by_ptr(sig, index, p) {
-            IrType::Ptr
-        } else {
-            lower_scalar_type(index, p.ty)
-        };
-        out.param_types.push(pt);
-        scratch.tys_buf.push(pt);
-        c_abi_agg_params.push(None);
+    } else {
+        for p in &sig.params {
+            let pt = if is_mut_scalar_by_ptr(sig, index, p) {
+                IrType::Ptr
+            } else {
+                lower_scalar_type(index, p.ty)
+            };
+            out.param_types.push(pt);
+            scratch.tys_buf.push(pt);
+        }
     }
     // `items.fn.set.lowering`: append plain `set` fields as direct parameters, and pass each
     // `set ..Struct as alias` spread group as a single `Ptr` parameter pointing to the struct.
@@ -838,8 +856,9 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
     }
     // Any scalar local whose address is taken via `.as_ptr()` / `.as_mut_ptr()`, `swap(a, b)`,
     // or passed to a `mut` scalar-IR parameter MUST live in a dedicated stack slot.
-    for (ei, ct) in typed.call_targets.iter().enumerate() {
-        match *ct {
+    for &eid in &typed.addr_taken_call_exprs {
+        let ei = eid.0 as usize;
+        match typed.call_targets[ei] {
             ResolvedCall::AsPtr { recv, .. } => {
                 mark_addr_taken_expr(recv, ast, index, typed, out, &mut scratch.addr_taken_slots);
             }
@@ -953,7 +972,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         }
     }
     for i in 0..sig.params.len() {
-        let pv = if let Some(Some(lanes)) = c_abi_agg_params.get(i) {
+        let pv = if let Some(Some(lanes)) = scratch.c_abi_agg_params.get(i) {
             let pm = index.type_meta(sig.params[i].ty);
             let slot = out.new_slot(pm.size.max(1), pm.align.max(1));
             let sp = out.push_inst(entry_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -1056,6 +1075,7 @@ pub fn lower_fn_with_outlining<I: SymInterner>(
         loop_stack: &mut scratch.loop_stack,
         saved_locals_stack: &mut scratch.saved_locals_stack,
         mutated_buf: &mut scratch.mutated_buf,
+        expr_has_control: &mut scratch.expr_has_control,
         tys_buf: &mut scratch.tys_buf,
         vals_buf: &mut scratch.vals_buf,
         enable_profiling,
@@ -1340,6 +1360,7 @@ struct Lowerer<'a, I: SymInterner> {
     loop_stack: &'a mut Vec<LoopCtx>,
     saved_locals_stack: &'a mut Vec<ValueId>,
     mutated_buf: &'a mut Vec<LocalId>,
+    expr_has_control: &'a mut Vec<u8>,
     tys_buf: &'a mut Vec<IrType>,
     vals_buf: &'a mut Vec<ValueId>,
     enable_profiling: bool,
@@ -17094,13 +17115,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                     }
                 }
-                let has_padding = {
-                    let mut fsum = 0u32;
-                    for f in fields {
-                        fsum = fsum.saturating_add(self.index.type_meta(f.ty).size);
-                    }
-                    fsum < meta.size
-                };
+                let has_padding = matches!(&meta.kind, TypeKind::Struct(sm) if sm.has_padding);
                 let pre_zeroed = (has_padding && meta.size > 0) || if meta.size >= 32 {
                     let mut zero_omitted = 0usize;
                     for f in fields {
@@ -22126,17 +22141,13 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
 
                 let target_sig = &self.index.fns[target_fid.0 as usize];
-                let has_c_abi_agg = target_sig
-                    .params
-                    .iter()
-                    .enumerate()
-                    .any(|(pi, p)| {
+                let has_c_abi_agg = (target_sig.is_extern || target_sig.is_c_abi)
+                    && (target_sig.params.iter().enumerate().any(|(pi, p)| {
                         p.mode != ParamMode::Mut
                             && !(target_sig.is_com_fn && pi == 0)
                             && target_sig.objc_owner.is_none()
                             && is_c_abi_agg_ty(self.index, self.typed.extra_types, p.ty)
-                    })
-                    || (target_sig.ret_ty != TypeId::VOID
+                    }) || (target_sig.ret_ty != TypeId::VOID
                         && target_sig.ret_ty != TypeId::ERROR
                         && target_sig.ret_ty != TypeId::NEVER
                         && !(target_sig.is_extern
@@ -22144,7 +22155,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                                 self.tmeta(target_sig.ret_ty).kind,
                                 TypeKind::Result(_, _) | TypeKind::Option(_)
                             ))
-                        && is_c_abi_agg_ty(self.index, self.typed.extra_types, target_sig.ret_ty));
+                        && is_c_abi_agg_ty(self.index, self.typed.extra_types, target_sig.ret_ty)));
                 if (target_sig.is_extern
                     && (!target_sig.from_out_params.is_empty()
                         || !target_sig.derived_len_params.is_empty()
@@ -27927,7 +27938,139 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         has_bc
     }
 
+    fn ensure_expr_has_control(&mut self) {
+        let n = self.ast.exprs.len();
+        self.expr_has_control.clear();
+        self.expr_has_control.reserve(n);
+        let mut any = false;
+        for i in 0..n {
+            let ctrl = match self.ast.exprs[i].kind {
+                ExprKind::Int(..)
+                | ExprKind::IntWide(..)
+                | ExprKind::Float(..)
+                | ExprKind::Bool(_)
+                | ExprKind::Byte(_)
+                | ExprKind::Str(_)
+                | ExprKind::Ident(_) => 0u8,
+                ExprKind::If { .. }
+                | ExprKind::Match { .. }
+                | ExprKind::With { .. }
+                | ExprKind::Unsafe { .. }
+                | ExprKind::CoalesceBlock(..) => {
+                    any = true;
+                    1u8
+                }
+                _ if !any => 0u8,
+                ExprKind::Paren(inner)
+                | ExprKind::Unary(_, inner)
+                | ExprKind::Field(inner, _)
+                | ExprKind::Cast(inner, _, _)
+                | ExprKind::Try(inner)
+                | ExprKind::Spawn(inner)
+                | ExprKind::Is { scrutinee: inner, .. } => self.expr_has_control[inner.0 as usize],
+                ExprKind::Binary(_, l, r) | ExprKind::Index(l, r) | ExprKind::Coalesce(l, r) => {
+                    self.expr_has_control[l.0 as usize] | self.expr_has_control[r.0 as usize]
+                }
+                ExprKind::SliceRange { lo, hi } => {
+                    let a = lo.map_or(0, |e| self.expr_has_control[e.0 as usize]);
+                    let b = hi.map_or(0, |e| self.expr_has_control[e.0 as usize]);
+                    a | b
+                }
+                ExprKind::Call {
+                    callee,
+                    args,
+                    spread,
+                } => {
+                    let mut h = self.expr_has_control[callee.0 as usize];
+                    let astart = args.start as usize;
+                    let alen = args.len as usize;
+                    for j in 0..alen {
+                        h |= self.expr_has_control[self.ast.call_args[astart + j].expr.0 as usize];
+                    }
+                    if let Some(StructSpread::Base(sp)) = spread {
+                        h |= self.expr_has_control[sp.0 as usize];
+                    }
+                    h
+                }
+                ExprKind::GenericInit { args, .. } => {
+                    let mut h = 0u8;
+                    let astart = args.start as usize;
+                    let alen = args.len as usize;
+                    for j in 0..alen {
+                        h |= self.expr_has_control[self.ast.call_args[astart + j].expr.0 as usize];
+                    }
+                    h
+                }
+                ExprKind::Tuple(elems) | ExprKind::ArrayLit(elems) => {
+                    let mut h = 0u8;
+                    let estart = elems.start as usize;
+                    let elen = elems.len as usize;
+                    for j in 0..elen {
+                        h |= self.expr_has_control[self.ast.expr_ids[estart + j].0 as usize];
+                    }
+                    h
+                }
+            };
+            self.expr_has_control.push(ctrl);
+        }
+    }
+
+    #[inline]
     fn collect_expr_assigned_locals_mask(&mut self, eid: ExprId, mask: &mut u64) -> bool {
+        if !self.has_cursor_locals {
+            if !self.ast.has_subexpr_control {
+                return match self.ast.expr(eid).kind {
+                    ExprKind::If {
+                        then_stmts,
+                        else_stmts,
+                        ..
+                    } => {
+                        let mut has_bc = self.collect_assigned_locals_mask(then_stmts, mask);
+                        has_bc |= self.collect_assigned_locals_mask(else_stmts, mask);
+                        has_bc
+                    }
+                    ExprKind::Match { arms, .. } => {
+                        let mut has_bc = false;
+                        let a_start = arms.start as usize;
+                        let a_len = arms.len as usize;
+                        for ai in 0..a_len {
+                            let arm = self.ast.match_arms[a_start + ai];
+                            has_bc |= self.collect_assigned_locals_mask(arm.body, mask);
+                        }
+                        has_bc
+                    }
+                    ExprKind::With {
+                        is_mut,
+                        expr,
+                        alias,
+                        body,
+                    } => {
+                        if is_mut && alias.is_some() {
+                            let ec = self.strip_parens(expr);
+                            if let Some(orig_lid) = self.typed.expr_locals[ec.0 as usize] {
+                                if orig_lid.0 < 64 {
+                                    *mask |= 1u64 << orig_lid.0;
+                                } else {
+                                    self.mutated_buf.push(orig_lid);
+                                }
+                            }
+                        }
+                        self.collect_assigned_locals_mask(body, mask)
+                    }
+                    ExprKind::Unsafe { body } | ExprKind::CoalesceBlock(_, body) => {
+                        self.collect_assigned_locals_mask(body, mask)
+                    }
+                    ExprKind::Paren(inner) => self.collect_expr_assigned_locals_mask(inner, mask),
+                    _ => false,
+                };
+            }
+            if self.expr_has_control.is_empty() {
+                self.ensure_expr_has_control();
+            }
+            if self.expr_has_control[eid.0 as usize] == 0 {
+                return false;
+            }
+        }
         let mut has_bc = false;
         if self.has_cursor_locals
             && let ResolvedCall::CursorAdvance { recv, .. } =
@@ -28173,6 +28316,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 loop_stack: &mut sub_scratch.loop_stack,
                 saved_locals_stack: &mut sub_scratch.saved_locals_stack,
                 mutated_buf: &mut sub_scratch.mutated_buf,
+                expr_has_control: &mut sub_scratch.expr_has_control,
                 tys_buf: &mut sub_scratch.tys_buf,
                 vals_buf: &mut sub_scratch.vals_buf,
                 enable_profiling: self.enable_profiling,
