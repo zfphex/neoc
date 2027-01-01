@@ -709,7 +709,9 @@ fn compute_liveness(
                             | crate::runtime::RuntimeFn::TrapBoundsAt
                             | crate::runtime::RuntimeFn::TrapBoundsLoc
                             | crate::runtime::RuntimeFn::TrapDivZero
-                            | crate::runtime::RuntimeFn::TrapOverflow,
+                            | crate::runtime::RuntimeFn::TrapOverflow
+                            | crate::runtime::RuntimeFn::TrapUtf8
+                            | crate::runtime::RuntimeFn::TrapUtf8Loc,
                         ..
                     }
                 );
@@ -1293,7 +1295,9 @@ fn try_branch_aware_linear_scan(
                             | crate::runtime::RuntimeFn::TrapBoundsAt
                             | crate::runtime::RuntimeFn::TrapBoundsLoc
                             | crate::runtime::RuntimeFn::TrapDivZero
-                            | crate::runtime::RuntimeFn::TrapOverflow,
+                            | crate::runtime::RuntimeFn::TrapOverflow
+                            | crate::runtime::RuntimeFn::TrapUtf8
+                            | crate::runtime::RuntimeFn::TrapUtf8Loc,
                         ..
                     }
                 );

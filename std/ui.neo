@@ -2615,10 +2615,10 @@ fn wrap_text_lines(mut ui: Ui, txt: str, px_size: f32, max_w: f32, do_wrap: bool
     mut p_start: u64 = 0
     loop p_start <= n:
         mut p_end = p_start
-        loop p_end < n && txt[p_end] != '\n':
+        loop p_end < n && txt[p_end] != b'\n':
             p_end += 1
         mut content_end = p_end
-        if content_end > p_start && txt[content_end - 1] == '\r':
+        if content_end > p_start && txt[content_end - 1] == b'\r':
             content_end -= 1
 
         if content_end == p_start:
@@ -2645,10 +2645,10 @@ fn wrap_text_lines(mut ui: Ui, txt: str, px_size: f32, max_w: f32, do_wrap: bool
                 mut cur = p_start
                 loop cur < content_end:
                     ws_start = cur
-                    loop cur < content_end && txt[cur] == ' ':
+                    loop cur < content_end && txt[cur] == b' ':
                         cur += 1
                     word_start = cur
-                    loop cur < content_end && txt[cur] != ' ':
+                    loop cur < content_end && txt[cur] != b' ':
                         cur += 1
                     word_end = cur
                     if word_start == word_end:
@@ -2863,7 +2863,7 @@ fn Ui.text(mut ui: Ui, txt: str) -> State:
 
     mut has_nl = false
     loop ci in (0 as u64)..txt.len():
-        if txt[ci] == '\n':
+        if txt[ci] == b'\n':
             has_nl = true
             break
 
@@ -3061,7 +3061,7 @@ fn Ui.circle(mut ui: Ui) -> State:
 
 @inline
 fn ti_is_word(c: u8) -> bool:
-    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c >= 0x80
+    return (c >= b'a' && c <= b'z') || (c >= b'A' && c <= b'Z') || (c >= b'0' && c <= b'9') || c == b'_' || c >= 0x80
 
 fn ti_prev_cp(s: str, pos: u64) -> u64:
     if pos == 0:
@@ -3245,11 +3245,16 @@ fn Ui.text_input(
                         mut clean = String.with_capacity(clip.len())
                         with clip.as_str() as cs:
                             mut ci: u64 = 0
+                            mut run_start: u64 = 0
                             loop ci < cs.len():
                                 bch = cs[ci]
-                                if bch != '\r' && bch != '\n':
-                                    clean.push(bch)
+                                if bch == b'\r' || bch == b'\n':
+                                    if ci > run_start:
+                                        clean.push_str(cs[run_start..ci])
+                                    run_start = ci + 1
                                 ci += 1
+                            if ci > run_start:
+                                clean.push_str(cs[run_start..ci])
                         if clean.len() > 0:
                             d_lo = min(ui.ti_caret, ui.ti_anchor)
                             d_hi = max(ui.ti_caret, ui.ti_anchor)
@@ -3320,7 +3325,8 @@ fn Ui.text_input(
                     clen = chars.len() as i32
                     loop ci in 0..clen:
                         cp = chars[ci as u64]
-                        if cp >= 0x20 && cp != 0x7F:
+                        u = cp as u32
+                        if u >= 0x20 && u != 0x7F:
                             d_lo = min(ui.ti_caret, ui.ti_anchor)
                             d_hi = max(ui.ti_caret, ui.ti_anchor)
                             if d_hi > d_lo:

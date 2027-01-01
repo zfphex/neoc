@@ -152,20 +152,7 @@ fn write_bytes(path: str, data: [u8]) -> Result[u64, FileError]:
     return Result.Ok(pos)
 
 fn write_string(path: str, text: str) -> Result[u64, FileError]:
-    mut f = file_open(path, FileMode.Write)?
-    h = f.handle or return Result.Err(FileError.Io)
-    mut pos: u64 = 0
-    loop pos < text.len():
-        sub = text[pos..text.len()]
-        mut n: i64 = 0
-        unsafe:
-            n = neolang_file_write(h, sub.as_ptr(), sub.len())
-        if n < 0:
-            return Result.Err(file_err(n))
-        if n == 0:
-            return Result.Err(FileError.Io)
-        pos += n as u64
-    return Result.Ok(pos)
+    return write_bytes(path, text.as_bytes())
 
 fn file_exists(path: str) -> bool:
     mut ok: i32 = 0

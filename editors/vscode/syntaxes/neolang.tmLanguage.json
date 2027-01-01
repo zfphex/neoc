@@ -50,13 +50,24 @@
           ]
         },
         {
+          "name": "string.quoted.single.byte.neo",
+          "begin": "b'",
+          "end": "'",
+          "patterns": [
+            {
+              "name": "constant.character.escape.neo",
+              "match": "\\\\(?:[nrt0\\\\\"']|x[0-9a-fA-F]{2})"
+            }
+          ]
+        },
+        {
           "name": "string.quoted.single.neo",
           "begin": "'",
           "end": "'",
           "patterns": [
             {
               "name": "constant.character.escape.neo",
-              "match": "\\\\(?:[nrt0\\\\\"']|x[0-9a-fA-F]{2})"
+              "match": "\\\\(?:[nrt0\\\\\"']|x[0-7][0-9a-fA-F]|u\\{[0-9a-fA-F]{1,6}\\})"
             }
           ]
         }
@@ -170,7 +181,7 @@
         },
         {
           "name": "entity.name.type.primitive.neo",
-          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|str|void|Region)\\b"
+          "match": "\\b(i8|i16|i32|i64|u8|u16|u32|u64|f32|f64|bool|char|str|void|Region)\\b"
         },
         {
           "name": "entity.name.type.neo",

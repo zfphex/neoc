@@ -4410,6 +4410,11 @@ pub extern "C" fn rt_print_bool(v: u8) {
     emit_print(format_args!("{}", if v != 0 { "true" } else { "false" }));
 }
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_print_char(cp: u32) {
+    let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+    emit_print(format_args!("{ch}"));
+}
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_print_str(ptr: *const u8, len: u64) {
     if len == 0 || ptr.is_null() {
         return;
@@ -4529,6 +4534,46 @@ pub extern "C" fn rt_trap_overflow() -> ! {
     trap_runtime("runtime.overflow", "", "integer arithmetic overflow");
 }
 
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_trap_utf8() -> ! {
+    trap_runtime("runtime.utf8", "", "byte index is not a UTF-8 char boundary");
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_trap_utf8_loc(
+    file_cstr: *const u8,
+    packed_line_col: u64,
+    idx: i64,
+    len: i64,
+) -> ! {
+    let file = if !file_cstr.is_null() {
+        let mut n = 0usize;
+        unsafe {
+            while *file_cstr.add(n) != 0 {
+                n += 1;
+            }
+            std::str::from_utf8(std::slice::from_raw_parts(file_cstr, n)).unwrap_or("")
+        }
+    } else {
+        ""
+    };
+    let line = packed_line_col >> 12;
+    let col = packed_line_col & 0xFFF;
+    let loc = if line == 0 {
+        String::new()
+    } else if !file.is_empty() {
+        format!("{file}:{line}:{col}")
+    } else {
+        format!("line {line}:{col}")
+    };
+    let detail = if len >= 0 {
+        format!("byte index {idx} is not a UTF-8 char boundary (len is {len})")
+    } else {
+        "byte index is not a UTF-8 char boundary".to_string()
+    };
+    trap_runtime("runtime.utf8", &loc, &detail);
+}
+
 // ---------------------------------------------------------------------------
 // 6b. Built-In Smart `assert(...)` Diffing & `@test` Recovery (`spec/09`)
 // ---------------------------------------------------------------------------
@@ -4603,6 +4648,41 @@ pub extern "C" fn rt_string_push_str(s: *mut NeoVec, ptr: *const u8, len: u64) {
             std::ptr::copy_nonoverlapping(ptr, dst, len as usize);
         }
         (*s).len = new_len;
+    }
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_string_push_char(s: *mut NeoVec, cp: u32) {
+    let Some(ch) = char::from_u32(cp) else {
+        return;
+    };
+    let mut buf = [0u8; 4];
+    let enc = ch.encode_utf8(&mut buf);
+    rt_string_push_str(s, enc.as_ptr(), enc.len() as u64);
+}
+
+#[unsafe(no_mangle)]
+pub extern "C" fn rt_string_pop_char(s: *mut NeoVec, out_cp: *mut u32) -> u8 {
+    if s.is_null() {
+        return 0;
+    }
+    unsafe {
+        let len = (*s).len as usize;
+        if len == 0 {
+            return 0;
+        }
+        let data = (*s).ptr;
+        let mut start = len - 1;
+        while start > 0 && (*data.add(start) & 0xC0) == 0x80 {
+            start -= 1;
+        }
+        let mut cp: u32 = 0;
+        rt_str_next_char(data, len as u64, start as u64, &mut cp);
+        (*s).len = start as u64;
+        if !out_cp.is_null() {
+            *out_cp = cp;
+        }
+        1
     }
 }
 
@@ -4756,17 +4836,25 @@ pub extern "C" fn rt_str_next_line(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_str_from_utf8(ptr: *const u8, len: u64) -> u8 {
+    if len == 0 {
+        return 1;
+    }
+    if ptr.is_null() {
+        return 0;
+    }
+    let slice = unsafe { std::slice::from_raw_parts(ptr, len as usize) };
+    u8::from(std::str::from_utf8(slice).is_ok())
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_string_from_utf8(bytes: *const NeoVec) -> u8 {
     if bytes.is_null() {
         return 0;
     }
     unsafe {
         let b = &*bytes;
-        if b.len == 0 {
-            return 1;
-        }
-        let slice = std::slice::from_raw_parts(b.ptr, b.len as usize);
-        u8::from(std::str::from_utf8(slice).is_ok())
+        rt_str_from_utf8(b.ptr, b.len)
     }
 }
 
@@ -4941,7 +5029,7 @@ impl<'a> MetaReader<'a> {
 
 #[derive(Clone, Debug)]
 enum AssertTypeDesc {
-    I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Bool, Str,
+    I8, I16, I32, I64, U8, U16, U32, U64, F32, F64, Bool, Str, Char,
     Struct { name: String, fields: Vec<(String, u32, AssertTypeDesc)> },
     Enum { name: String, tag_size: u8, variants: Vec<(String, i64)> },
     Slice { elem_size: u32, elem: Box<AssertTypeDesc> },
@@ -4993,6 +5081,7 @@ fn decode_type_desc(r: &mut MetaReader<'_>) -> AssertTypeDesc {
                 .collect(),
         ),
         18 => AssertTypeDesc::Ptr,
+        19 => AssertTypeDesc::Char,
         _ => AssertTypeDesc::Unknown { size: r.read_u32() },
     }
 }
@@ -5043,6 +5132,11 @@ unsafe fn fmt_value_into(desc: &AssertTypeDesc, ptr: *const u8, out: &mut String
             AssertTypeDesc::F32 => fmt_scalar!(f32),
             AssertTypeDesc::F64 => fmt_scalar!(f64),
             AssertTypeDesc::Bool => out.push_str(if *ptr != 0 { "true" } else { "false" }),
+            AssertTypeDesc::Char => {
+                let cp = std::ptr::read_unaligned(ptr as *const u32);
+                let ch = char::from_u32(cp).unwrap_or('\u{FFFD}');
+                let _ = write!(out, "'{ch}'");
+            }
             AssertTypeDesc::Str => {
                 let data = std::ptr::read_unaligned(ptr as *const *const u8);
                 let len = std::ptr::read_unaligned(ptr.add(8) as *const u64) as usize;

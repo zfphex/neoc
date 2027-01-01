@@ -3446,6 +3446,7 @@ impl<'a, I: SymInterner> AsmVerifier<'a, I> {
             | ExprKind::IntWide(_, _)
             | ExprKind::Float(_, _)
             | ExprKind::Bool(_)
+            | ExprKind::Char(_)
             | ExprKind::Byte(_)
             | ExprKind::Str(_)
             | ExprKind::Ident(_) => {}

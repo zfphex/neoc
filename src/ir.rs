@@ -1166,7 +1166,9 @@ impl IrFunc {
                 | Op::CallRuntime {
                     func: crate::runtime::RuntimeFn::TrapBounds
                         | crate::runtime::RuntimeFn::TrapBoundsAt
-                        | crate::runtime::RuntimeFn::TrapBoundsLoc,
+                        | crate::runtime::RuntimeFn::TrapBoundsLoc
+                        | crate::runtime::RuntimeFn::TrapUtf8
+                        | crate::runtime::RuntimeFn::TrapUtf8Loc,
                     ..
                 } => OriginTag::BoundsCheck,
                 Op::CallRuntime {
@@ -4493,6 +4495,7 @@ fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, St
         | RuntimeFn::PrintU64
         | RuntimeFn::PrintF64
         | RuntimeFn::PrintBool
+        | RuntimeFn::PrintChar
         | RuntimeFn::PrintStr
         | RuntimeFn::PrintDebugVal
         | RuntimeFn::PrintNewline
@@ -4502,6 +4505,9 @@ fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, St
         }
         RuntimeFn::TrapDivZero => return Err("trap: division by zero".into()),
         RuntimeFn::TrapOverflow => return Err("trap: integer overflow".into()),
+        RuntimeFn::TrapUtf8 | RuntimeFn::TrapUtf8Loc => {
+            return Err("trap: invalid UTF-8 char boundary".into())
+        }
         _ => return Err(format!("runtime fn {rt:?} requires native execution")),
     })
 }

@@ -73,6 +73,7 @@ pub enum TokKind {
     IntLit,
     FloatLit,
     StrLit,
+    CharLit,
     ByteLit,
 
     // Keywords: Declarations
@@ -198,6 +199,7 @@ impl TokKind {
             TokKind::IntLit => "integer literal",
             TokKind::FloatLit => "float literal",
             TokKind::StrLit => "string literal",
+            TokKind::CharLit => "character literal",
             TokKind::ByteLit => "byte literal",
             TokKind::KwUse => "keyword `use`",
             TokKind::KwFn => "keyword `fn`",
@@ -674,6 +676,33 @@ pub fn lex_slice(
                         continue;
                     }
                 }
+                // Byte literal: `b'A'`, `b'\xFF'`, `b'\n'`, ... (`lex.lit.byte`)
+                if b == b'b' && i + 1 < end && bytes[i + 1] == b'\'' {
+                    let start = i;
+                    i += 2;
+                    let mut closed = false;
+                    while i < end {
+                        match bytes[i] {
+                            b'\\' => i += 2,
+                            b'\'' => {
+                                i += 1;
+                                closed = true;
+                                break;
+                            }
+                            b'\n' => break,
+                            _ => i += 1,
+                        }
+                    }
+                    if !closed {
+                        diags.error(
+                            Span::new(file, start as u32, i.min(end) as u32),
+                            "lex.lit.byte",
+                            "unterminated byte literal",
+                        );
+                    }
+                    out.push(TokKind::ByteLit, start as u32, i.min(end) as u32);
+                    continue;
+                }
                 let start = i;
                 i += 1;
                 while i < end && IDENT_CONT[bytes[i] as usize] {
@@ -810,11 +839,11 @@ pub fn lex_slice(
                 if !closed {
                     diags.error(
                         Span::new(file, start as u32, i.min(end) as u32),
-                        "lex.lit.byte",
-                        "unterminated byte literal",
+                        "lex.lit.char",
+                        "unterminated character literal",
                     );
                 }
-                out.push(TokKind::ByteLit, start as u32, i.min(end) as u32);
+                out.push(TokKind::CharLit, start as u32, i.min(end) as u32);
             }
             b'(' => {
                 paren_depth += 1;

@@ -1607,21 +1607,27 @@ fn resolved_call_desc(call: ResolvedCall) -> &'static str {
             StringOp::Cap => "Returns the allocated byte capacity of the string.",
             StringOp::IsEmpty => "Returns `true` if the string has zero bytes.",
             StringOp::PushStr => "Appends a `str` slice to the end of the string.",
-            StringOp::Push => "Appends a single byte (`u8`) to the end of the string.",
-            StringOp::Pop => "Removes and returns the last byte (`u8`), or `None` if empty.",
-            StringOp::Truncate => "Shortens the string to at most `new_len` bytes.",
+            StringOp::Push => "Appends a Unicode scalar (`char`) to the end of the string.",
+            StringOp::Pop => "Removes and returns the last Unicode scalar (`char`), or `None` if empty.",
+            StringOp::Truncate => "Shortens the string to at most `new_len` bytes, trapping with `runtime.utf8` if `new_len` is not a UTF-8 char boundary.",
             StringOp::PushFmt => "Formats `template` with `args` and appends the result to the string.",
             StringOp::Reserve => "Ensures capacity for at least `cap` total bytes.",
             StringOp::Clear => "Clears the string to empty without freeing its buffer.",
             StringOp::AsStr => "Borrows the string contents as a read-only `str` slice.",
             StringOp::AsBytes => "Borrows the UTF-8 bytes of the string as a `[u8]` slice.",
+            StringOp::AsPtr => "Returns a raw read-only `Ptr[u8]` to the UTF-8 byte buffer (requires `unsafe:`).",
             StringOp::IntoBytes => "Consumes the `String` and returns its backing `Vec[u8]` without copying.",
         },
         ResolvedCall::StrMethod { op, .. } => match op {
             StrOp::Hash => "Computes a 64-bit hash of the string bytes.",
+            StrOp::IsEmpty => "Returns `true` if the string has zero bytes.",
+            StrOp::IsCharBoundary => "Returns `true` if byte index `idx` is on a UTF-8 character boundary (`0 <= idx <= len`).",
             StrOp::CmpIgnoreAsciiCase => "Compares two strings ignoring ASCII case (`< 0`, `0`, or `> 0`).",
             StrOp::EqIgnoreAsciiCase => "Returns `true` if two strings are equal ignoring ASCII case.",
         },
+        ResolvedCall::StrFromUtf8 => "Validates UTF-8 bytes in a `[u8]` slice and returns a zero-copy borrowed `Result[str, Utf8Error]`.",
+        ResolvedCall::CharFromU32 => "Validates a 32-bit code point and returns `Some(char)` if it is a valid Unicode scalar value, or `None`.",
+        ResolvedCall::CharLenUtf8 { .. } => "Returns the number of UTF-8 bytes (1 to 4) required to encode this `char`.",
         ResolvedCall::AsciiMethod { op, .. } => match op {
             AsciiOp::ToAsciiLower => "Converts an ASCII uppercase byte (`'A'..'Z'`) to lowercase.",
             AsciiOp::ToAsciiUpper => "Converts an ASCII lowercase byte (`'a'..'z'`) to uppercase.",
@@ -2157,6 +2163,15 @@ fn hover_from_resolved_call(
         ResolvedCall::HeapAlloc { elem_ty, .. } => {
             let t = index.format_type(Some(typed), elem_ty);
             Some(format!("```neolang\nunsafe fn heap_alloc(own val: {t}) -> mut Ptr[{t}]\n```"))
+        }
+        ResolvedCall::StrFromUtf8 => {
+            Some("```neolang\nfn str.from_utf8(bytes: [u8]) -> Result[str, Utf8Error]\n```".into())
+        }
+        ResolvedCall::CharFromU32 => {
+            Some("```neolang\nfn char.from_u32(v: u32) -> Option[char]\n```".into())
+        }
+        ResolvedCall::CharLenUtf8 { .. } => {
+            Some("```neolang\nfn char.len_utf8(self) -> u64\n```".into())
         }
         ResolvedCall::HeapFree { elem_ty, .. } => {
             let t = index.format_type(Some(typed), elem_ty);
@@ -3817,19 +3832,23 @@ const STRING_METHODS: &[(&str, u32, &str)] = &[
     ("cap", completion_item_kind::METHOD, "fn() -> u64"),
     ("is_empty", completion_item_kind::METHOD, "fn() -> bool"),
     ("push_str", completion_item_kind::METHOD, "fn(s: str)"),
-    ("push", completion_item_kind::METHOD, "fn(b: u8)"),
-    ("pop", completion_item_kind::METHOD, "fn() -> Option[u8]"),
+    ("push", completion_item_kind::METHOD, "fn(c: char)"),
+    ("pop", completion_item_kind::METHOD, "fn() -> Option[char]"),
     ("truncate", completion_item_kind::METHOD, "fn(new_len: u64)"),
     ("push_fmt", completion_item_kind::METHOD, "fn(template: str, args...)"),
     ("reserve", completion_item_kind::METHOD, "fn(cap: u64)"),
     ("clear", completion_item_kind::METHOD, "fn()"),
     ("as_str", completion_item_kind::METHOD, "fn() -> str"),
     ("as_bytes", completion_item_kind::METHOD, "fn() -> [u8]"),
+    ("as_ptr", completion_item_kind::METHOD, "fn() -> Ptr[u8] (unsafe, native)"),
+    ("is_char_boundary", completion_item_kind::METHOD, "fn(idx: u64) -> bool"),
     ("into_bytes", completion_item_kind::METHOD, "fn() -> Vec[u8]"),
 ];
 
 const STR_METHODS: &[(&str, u32, &str)] = &[
-    ("len", completion_item_kind::FIELD, "u64"),
+    ("len", completion_item_kind::METHOD, "fn() -> u64"),
+    ("is_empty", completion_item_kind::METHOD, "fn() -> bool"),
+    ("is_char_boundary", completion_item_kind::METHOD, "fn(idx: u64) -> bool"),
     ("as_ptr", completion_item_kind::METHOD, "fn() -> Ptr[u8] (unsafe, native)"),
     ("hash", completion_item_kind::METHOD, "fn() -> u64"),
     ("cmp_ignore_ascii_case", completion_item_kind::METHOD, "fn(other: str) -> i32"),
@@ -5155,7 +5174,7 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
             Some((ST_KEYWORD, mods))
         } else if matches!(kind, TokKind::IntLit | TokKind::FloatLit) {
             Some((ST_NUMBER, 0))
-        } else if matches!(kind, TokKind::StrLit | TokKind::ByteLit) {
+        } else if matches!(kind, TokKind::StrLit | TokKind::CharLit | TokKind::ByteLit) {
             Some((ST_STRING, 0))
         } else if is_operator_tok(kind) {
             Some((ST_OPERATOR, 0))
@@ -5198,7 +5217,7 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
             continue;
         };
 
-        if matches!(kind, TokKind::StrLit | TokKind::ByteLit) {
+        if matches!(kind, TokKind::StrLit | TokKind::CharLit | TokKind::ByteLit) {
             let slice = &src[start as usize..end as usize];
             if kind == TokKind::StrLit && slice.starts_with('r') {
                 let mut line_start = start;

@@ -1997,6 +1997,8 @@ pub fn check_kernel_ir_contracts(
                             | crate::runtime::RuntimeFn::TrapBoundsLoc
                             | crate::runtime::RuntimeFn::TrapOverflow
                             | crate::runtime::RuntimeFn::TrapDivZero
+                            | crate::runtime::RuntimeFn::TrapUtf8
+                            | crate::runtime::RuntimeFn::TrapUtf8Loc
                             | crate::runtime::RuntimeFn::AssertFailBool
                             | crate::runtime::RuntimeFn::AssertFailCmp,
                         ..

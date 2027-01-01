@@ -325,8 +325,8 @@ fn artist_letter(s: str) -> str:
     if s.len() == 0:
         return "#"
     ch = s[0].to_ascii_upper()
-    if ch >= 'A' && ch <= 'Z':
-        idx = (ch - 'A') as u64
+    if ch >= b'A' && ch <= b'Z':
+        idx = (ch - b'A') as u64
         return ALPHABET[idx..(idx + 1)]
     return "#"
 

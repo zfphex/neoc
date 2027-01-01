@@ -226,24 +226,25 @@ fn win_char_ring_new() -> WinCharRing:
         )
 
 @inline
-fn win_char_ring_push_ptr(s: Ptr[WinSharedState], cp: u32):
+fn win_char_ring_push_ptr(s: Ptr[WinSharedState], cp: char):
     unsafe:
         tail = s.typed_chars.tail.val.load(Ordering.Relaxed)
         head = s.typed_chars.head.val.load(Ordering.Acquire)
         if (tail -% head) >= WIN_CHAR_RING_CAP:
             return
-        s.typed_chars.buf[tail & WIN_CHAR_RING_MASK].store(cp)
+        s.typed_chars.buf[tail & WIN_CHAR_RING_MASK].store(cp as u32)
         s.typed_chars.tail.val.store(tail +% 1, Ordering.Release)
 
 @inline
-fn win_char_ring_drain_ptr(s: Ptr[WinSharedState], mut out: Vec[u32]):
+fn win_char_ring_drain_ptr(s: Ptr[WinSharedState], mut out: Vec[char]):
     unsafe:
         mut head = s.typed_chars.head.val.load(Ordering.Relaxed)
         tail = s.typed_chars.tail.val.load(Ordering.Acquire)
         if head == tail:
             return
         loop head != tail:
-            out.push(s.typed_chars.buf[head & WIN_CHAR_RING_MASK].load())
+            if char.from_u32(s.typed_chars.buf[head & WIN_CHAR_RING_MASK].load()) is Some(c):
+                out.push(c)
             head = head +% 1
         s.typed_chars.head.val.store(head, Ordering.Release)
 
@@ -375,7 +376,7 @@ fn win_shared_set_key_ptr(s: Ptr[WinSharedState], vk: i32, down: bool):
     win_shared_bump_event_ptr(s)
 
 @inline
-fn win_shared_push_char_ptr(s: Ptr[WinSharedState], cp: u32):
+fn win_shared_push_char_ptr(s: Ptr[WinSharedState], cp: char):
     win_char_ring_push_ptr(s, cp)
     win_shared_bump_event_ptr(s)
 
@@ -473,7 +474,8 @@ fn win_wstr_len(p: Ptr[u16]) -> u64:
 fn win_push_utf8_cstr_chars(s: Ptr[WinSharedState], c: CStr):
     unsafe:
         loop cp in c.as_str().chars():
-            if cp >= 0x20 && cp != 0x7F && !(cp >= 0xF700 && cp <= 0xF8FF):
+            u = cp as u32
+            if u >= 0x20 && u != 0x7F && !(u >= 0xF700 && u <= 0xF8FF):
                 win_shared_push_char_ptr(s, cp)
 
 fn win_utf16_to_string(p: Ptr[u16], len: u64) -> String:
@@ -488,13 +490,15 @@ fn win_utf16_to_string(p: Ptr[u16], len: u64) -> String:
                     lo = p[i] as u32
                     if lo >= 0xDC00 && lo <= 0xDFFF:
                         i +=% 1
-                        out.push_char(0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00)))
+                        if char.from_u32(0x10000 + (((u - 0xD800) << 10) | (lo - 0xDC00))) is Some(c):
+                            out.push(c)
                         continue
-                out.push_char(0xFFFD)
+                out.push('\u{FFFD}')
             else if u >= 0xDC00 && u <= 0xDFFF:
-                out.push_char(0xFFFD)
+                out.push('\u{FFFD}')
             else:
-                out.push_char(u)
+                if char.from_u32(u) is Some(c):
+                    out.push(c)
     return out
 
 # ------------------------------------------------------------------------------

@@ -47,6 +47,7 @@ TypeArg :
   [`i8`, `i16`, `i32`, `i64`], [1, 2, 4, 8], [1, 2, 4, 8], [Two's-complement signed integers.],
   [`u8`, `u16`, `u32`, `u64`], [1, 2, 4, 8], [1, 2, 4, 8], [Unsigned integers (`u8` also provides `.to_ascii_lower() -> u8` and `.to_ascii_upper() -> u8`).],
   [`f32`, `f64`], [4, 8], [4, 8], [IEEE-754 single and double precision floats.],
+  [`char`], [4], [4], [Unicode scalar value (`0x0000`..`0xD7FF`, `0xE000`..`0x10FFFF`); supports `char.from_u32(v: u32) -> Option[char]` and `.len_utf8() -> u64`.],
   [`str`], [16], [8], [Immutable UTF-8 string slice `{ ptr: *u8, len: u64 }`.],
 )
 
@@ -534,24 +535,30 @@ SliceType :
     automatically on scope exit (`Drop`).
   - *Construction & conversion:* `String()` (empty), `String.with_capacity(cap)`,
     `String.from(s: str)` (clones a `str` slice), `String.from_utf8(own bytes: Vec[u8]) ->
-    Result[String, Utf8Error]`, and `s.into_bytes() -> Vec[u8]` (zero-copy ownership
-    transfer).
-  - *Mutation:* `s.push_str(text: str)`, `s.push_fmt(template, args...)`, `s.reserve(n)`,
-    and `s.clear()` mutate the buffer in place while preserving UTF-8 validity. `std.str`
-    also provides UTF-8 edit helpers: `s.push_char(cp: u32)`, `s.pop_char() -> bool`,
-    `s.remove_range(lo, hi)`, `s.replace_range(lo, hi, part) -> u64`,
-    `s.insert_str(pos, part) -> u64`, and `s.insert_char(pos, cp) -> u64`.
+    Result[String, Utf8Error]`, `str.from_utf8(bytes: [u8]) -> Result[str, Utf8Error]`
+    (zero-copy validated borrow from `bytes`), and `s.into_bytes() -> Vec[u8]` (zero-copy
+    ownership transfer).
+  - *Mutation:* `s.push(c: char)`, `s.pop() -> Option[char]`, `s.push_str(text: str)`,
+    `s.push_fmt(template, args...)`, `s.truncate(new_len: u64)` (traps with `runtime.utf8`
+    if `new_len < s.len()` and `new_len` is not a UTF-8 char boundary), `s.reserve(n)`, and
+    `s.clear()` mutate the buffer in place while preserving UTF-8 validity. Raw-byte
+    index mutation (`s[i] = b`) on `str` or `String` is a compile-time error. `std.str`
+    also provides UTF-8 edit helpers: `s.remove_range(lo, hi)`,
+    `s.replace_range(lo, hi, part) -> u64`, `s.insert_str(pos, part) -> u64`, and
+    `s.insert_char(pos, c: char) -> u64`.
   - *Borrowing:* `String` borrows as a lexically scoped `str` via `.as_str()` (and
     implicitly borrows as `str` when passed to a `str` parameter) and as `[u8]` via
     `.as_bytes()`. Mutating a `String` while a `str` or `[u8]` borrow is live is a
     compile-time error.
   - *Inspection, comparison, & iteration:* `str` and `String` support `.len() -> u64`,
-    `.is_empty() -> bool`, `.hash() -> u64`, `.cmp_ignore_ascii_case(other: str) -> i32`,
-    `.eq_ignore_ascii_case(other: str) -> bool`, `.as_ptr() -> Ptr[u8]`, sub-slicing
-    `s[lo..hi] -> str`, bytewise lexicographical comparison (`==`, `!=`, `<`, `<=`, `>`,
-    `>=`), Unicode scalar iteration via `loop ch in s.chars():` (yielding `u32`), and
-    zero-copy line iteration via `loop line in s.lines():` (yielding `str` slices with
-    trailing `\r` stripped). `String` additionally exposes `.cap() -> u64`.
+    `.is_empty() -> bool`, `.is_char_boundary(idx: u64) -> bool`, `.hash() -> u64`,
+    `.cmp_ignore_ascii_case(other: str) -> i32`, `.eq_ignore_ascii_case(other: str) -> bool`,
+    `.as_ptr() -> Ptr[u8]` (inside `unsafe:` in `native` profile), sub-slicing
+    `s[lo..hi] -> str` (trapping with `runtime.utf8` if `lo` or `hi` is not a UTF-8 char
+    boundary), bytewise lexicographical comparison (`==`, `!=`, `<`, `<=`, `>`, `>=`),
+    Unicode scalar iteration via `loop ch in s.chars():` (yielding `char`), and zero-copy
+    line iteration via `loop line in s.lines():` (yielding `str` slices with trailing `\r`
+    stripped). `String` additionally exposes `.cap() -> u64`.
 ]
 
 #rule("types.vec")[

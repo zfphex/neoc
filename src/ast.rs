@@ -781,6 +781,7 @@ pub enum ExprKind {
     IntWide(u32, LitSuffix), // into `wide_ints`
     Float(f64, LitSuffix),
     Bool(bool),
+    Char(u32),
     Byte(u8),
     Str(Span),
     Ident(SymId),

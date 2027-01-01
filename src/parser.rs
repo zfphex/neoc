@@ -6,8 +6,9 @@
 
 use crate::ast::*;
 use crate::lexer::{
-    TokKind, Tokens, find_newline, has_raw_string, lex_slice, parse_float_literal,
-    parse_int_literal, skip_indented_body_fast, split_lit_suffix, unescape_string_literal,
+    StringEscape, TokKind, Tokens, find_newline, has_raw_string, lex_slice, parse_float_literal,
+    parse_int_literal, parse_string_escape, skip_indented_body_fast, split_lit_suffix,
+    unescape_string_literal,
 };
 use crate::span::{DiagBag, Diagnostic, FileId, Interner, Span, SymId, SymInterner};
 
@@ -17,6 +18,7 @@ fn describe_found(kind: TokKind, text: &str) -> String {
         | TokKind::IntLit
         | TokKind::FloatLit
         | TokKind::StrLit
+        | TokKind::CharLit
         | TokKind::ByteLit
             if !text.is_empty() && text.len() <= 24 =>
         {
@@ -3981,6 +3983,18 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 let sp = self.bump().1;
                 Some(self.arena.alloc_expr(ExprKind::Str(sp), sp))
             }
+            TokKind::CharLit => {
+                let txt = self.cur_text();
+                let sp = self.bump().1;
+                let val = match parse_char_literal(txt) {
+                    Ok(v) => v,
+                    Err(msg) => {
+                        self.diags.error(sp, "lex.lit.char", msg);
+                        0
+                    }
+                };
+                Some(self.arena.alloc_expr(ExprKind::Char(val), sp))
+            }
             TokKind::ByteLit => {
                 let txt = self.cur_text();
                 let sp = self.bump().1;
@@ -4514,6 +4528,39 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 let sp = self.bump().1;
                 Some(self.arena.alloc_pat(PatKind::Str(sp), sp))
             }
+            TokKind::CharLit => {
+                let txt = self.cur_text();
+                let mut end = self.bump().1;
+                let lo = match parse_char_literal(txt) {
+                    Ok(v) => v as i128,
+                    Err(msg) => {
+                        self.diags.error(end, "lex.lit.char", msg);
+                        0
+                    }
+                };
+                let hi = if self.eat(TokKind::DotDot) {
+                    let htxt = self.cur_text();
+                    end = self.expect(TokKind::CharLit, "pat.exhaustiveness")?;
+                    let v = match parse_char_literal(htxt) {
+                        Ok(v) => v as i128,
+                        Err(msg) => {
+                            self.diags.error(end, "lex.lit.char", msg);
+                            0
+                        }
+                    };
+                    Some(v)
+                } else {
+                    None
+                };
+                let kind = if hi.is_none() {
+                    PatKind::Int(lo as i64)
+                } else {
+                    let idx = self.arena.pat_int_ranges.len() as u32;
+                    self.arena.pat_int_ranges.push((lo, hi));
+                    PatKind::IntRange(idx)
+                };
+                Some(self.arena.alloc_pat(kind, start.merge(end)))
+            }
             TokKind::ByteLit => {
                 let txt = self.cur_text();
                 let mut end = self.bump().1;
@@ -4764,8 +4811,39 @@ fn infix_bp(k: TokKind) -> Option<(BinOp, u8, u8)> {
     })
 }
 
-fn parse_byte_literal(txt: &str) -> Result<u8, &'static str> {
+fn parse_char_literal(txt: &str) -> Result<u32, &'static str> {
     let Some(inner) = txt.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')) else {
+        // Lexer already reported "unterminated character literal".
+        return Ok(0);
+    };
+    let b = inner.as_bytes();
+    if b.is_empty() {
+        return Err("empty character literal");
+    }
+    if b[0] == b'\\' {
+        if b.len() < 2 {
+            return Err("invalid escape sequence in character literal");
+        }
+        return match parse_string_escape(b, 0) {
+            StringEscape::Char { len, ch } if len == b.len() => Ok(ch as u32),
+            StringEscape::Char { .. } => {
+                Err("character literal must contain a single Unicode scalar value")
+            }
+            StringEscape::Error { msg, .. } => Err(msg),
+            StringEscape::Percent | StringEscape::Unknown { .. } => {
+                Err("invalid escape sequence in character literal")
+            }
+        };
+    }
+    let mut chars = inner.chars();
+    match (chars.next(), chars.next()) {
+        (Some(c), None) => Ok(c as u32),
+        _ => Err("character literal must contain a single Unicode scalar value"),
+    }
+}
+
+fn parse_byte_literal(txt: &str) -> Result<u8, &'static str> {
+    let Some(inner) = txt.strip_prefix("b'").and_then(|s| s.strip_suffix('\'')) else {
         // Lexer already reported "unterminated byte literal".
         return Ok(0);
     };

@@ -6251,8 +6251,8 @@ fn str_cmp_ci(a: str, b: str) -> i32:
     loop i in 0..n:
         a_ch = a[i]
         b_ch = b[i]
-        ca = select(a_ch >= 'A' && a_ch <= 'Z', a_ch | 32, a_ch)
-        cb = select(b_ch >= 'A' && b_ch <= 'Z', b_ch | 32, b_ch)
+        ca = select(a_ch >= b'A' && a_ch <= b'Z', a_ch | 32, a_ch)
+        cb = select(b_ch >= b'A' && b_ch <= b'Z', b_ch | 32, b_ch)
         if ca != cb:
             return (ca as i32) - (cb as i32)
     return (a.len() as i32) - (b.len() as i32)
@@ -6276,7 +6276,7 @@ fn count_alpha(target: u8) -> i32:
 fn main() -> i32:
     c = str_cmp_ci("Hello", "hello")
     s = sum_arr3([10, 20, 30], ["a", "bb", "ccc"])
-    h = count_alpha('M')
+    h = count_alpha(b'M')
     return c + s + h
 "#;
     let (prog_bce, ir_bce) =

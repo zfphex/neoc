@@ -59,6 +59,7 @@ impl TypeId {
     pub const ASM_U16X16: Self = Self(32);
     pub const ASM_U64X4: Self = Self(33);
     pub const ASM_F64X4: Self = Self(34);
+    pub const CHAR: Self = Self(35);
     /// Top bit marks a Pass 1.5 numeric inference variable indexed into `SemaScratch::infer_vars`.
     pub const INFER_BIT: u32 = 1 << 31;
 
@@ -1206,6 +1207,21 @@ impl ProgramIndex {
             });
         }
 
+        // Built-in 4-byte Unicode scalar type (`TypeId::CHAR == TypeId(35)`).
+        {
+            let tid = TypeId(types.len() as u32);
+            debug_assert_eq!(tid, TypeId::CHAR);
+            let sym = interner.intern("char");
+            types.push(TypeMeta {
+                name: sym,
+                size: 4,
+                align: 4,
+                is_copy: true,
+                kind: TypeKind::Primitive,
+            });
+            type_by_name.insert(sym, tid);
+        }
+
         // Pre-intern builtin call and namespace names so `check_call` skips string checks on user calls.
         let builtin_call_names: [&str; 76] = [
             "assert", "static_assert",
@@ -1228,16 +1244,16 @@ impl ProgramIndex {
             "clock_cycles", "clock_nanos", "clock_seconds", "clock_unix_seconds",
             "clock_utc_offset", "clock_frequency", "timer_overhead",
         ];
-        let builtin_ns_names: [&str; 16] = [
+        let builtin_ns_names: [&str; 18] = [
             "arm64", "neon", "x64", "sse", "avx2",
-            "String", "Task", "Option", "Result", "gpu", "Region",
+            "String", "str", "char", "Task", "Option", "Result", "gpu", "Region",
             "Box", "Shared", "Atomic", "Com", "Objc",
         ];
         let mut call_syms = [SymId::INVALID; 76];
         for (i, &s) in builtin_call_names.iter().enumerate() {
             call_syms[i] = interner.intern(s);
         }
-        let mut ns_syms = [SymId::INVALID; 16];
+        let mut ns_syms = [SymId::INVALID; 18];
         for (i, &s) in builtin_ns_names.iter().enumerate() {
             ns_syms[i] = interner.intern(s);
         }
@@ -1872,8 +1888,8 @@ impl ProgramIndex {
                 StringOp::Cap => "fn String.cap(self) -> u64".to_string(),
                 StringOp::IsEmpty => "fn String.is_empty(self) -> bool".to_string(),
                 StringOp::PushStr => "fn String.push_str(mut self, s: str)".to_string(),
-                StringOp::Push => "fn String.push(mut self, b: u8)".to_string(),
-                StringOp::Pop => "fn String.pop(mut self) -> Option[u8]".to_string(),
+                StringOp::Push => "fn String.push(mut self, c: char)".to_string(),
+                StringOp::Pop => "fn String.pop(mut self) -> Option[char]".to_string(),
                 StringOp::Truncate => "fn String.truncate(mut self, new_len: u64)".to_string(),
                 StringOp::PushFmt => {
                     "fn String.push_fmt(mut self, template: str, args...)".to_string()
@@ -1882,10 +1898,13 @@ impl ProgramIndex {
                 StringOp::Clear => "fn String.clear(mut self)".to_string(),
                 StringOp::AsStr => "fn String.as_str(self) -> str".to_string(),
                 StringOp::AsBytes => "fn String.as_bytes(self) -> [u8]".to_string(),
+                StringOp::AsPtr => "unsafe fn String.as_ptr(self) -> Ptr[u8]".to_string(),
                 StringOp::IntoBytes => "fn String.into_bytes(own self) -> Vec[u8]".to_string(),
             }),
             ResolvedCall::StrMethod { op, .. } => Some(match op {
                 StrOp::Hash => "fn str.hash(self) -> u64".to_string(),
+                StrOp::IsEmpty => "fn str.is_empty(self) -> bool".to_string(),
+                StrOp::IsCharBoundary => "fn str.is_char_boundary(self, idx: u64) -> bool".to_string(),
                 StrOp::CmpIgnoreAsciiCase => {
                     "fn str.cmp_ignore_ascii_case(self, other: str) -> i32".to_string()
                 }
@@ -1893,6 +1912,15 @@ impl ProgramIndex {
                     "fn str.eq_ignore_ascii_case(self, other: str) -> bool".to_string()
                 }
             }),
+            ResolvedCall::StrFromUtf8 => {
+                Some("fn str.from_utf8(bytes: [u8]) -> Result[str, Utf8Error]".to_string())
+            }
+            ResolvedCall::CharFromU32 => {
+                Some("fn char.from_u32(v: u32) -> Option[char]".to_string())
+            }
+            ResolvedCall::CharLenUtf8 { .. } => {
+                Some("fn char.len_utf8(self) -> u64".to_string())
+            }
             ResolvedCall::AsciiMethod { op, .. } => Some(match op {
                 AsciiOp::ToAsciiLower => "fn u8.to_ascii_lower(self) -> u8".to_string(),
                 AsciiOp::ToAsciiUpper => "fn u8.to_ascii_upper(self) -> u8".to_string(),
@@ -2272,6 +2300,7 @@ impl ProgramIndex {
         let ty = self.peel_distinct(ty);
         if ty.is_numeric()
             || ty == TypeId::BOOL
+            || ty == TypeId::CHAR
             || ty == TypeId::VOID
             || ty == TypeId::REGION
             || ty == TypeId::ORDERING
@@ -6991,7 +7020,7 @@ const fn target_pair_mask(os_mask: u8, arch_mask: u8) -> u8 {
 }
 
 fn is_pod_type(index: &ProgramIndex, extra: &[TypeMeta], tid: TypeId) -> bool {
-    if tid == TypeId::BOOL || tid.is_numeric() {
+    if tid == TypeId::BOOL || tid == TypeId::CHAR || tid.is_numeric() {
         return true;
     }
     let meta = type_meta_slice(index, extra, tid);
@@ -7020,7 +7049,7 @@ fn is_table_pod_type(index: &ProgramIndex, extra: &[TypeMeta], tid: TypeId, dept
     if depth >= 32 {
         return false;
     }
-    if tid == TypeId::BOOL || tid.is_numeric() || tid == TypeId::STR {
+    if tid == TypeId::BOOL || tid == TypeId::CHAR || tid.is_numeric() || tid == TypeId::STR {
         return true;
     }
     let meta = type_meta_slice(index, extra, tid);
@@ -7115,7 +7144,7 @@ fn is_shared_field_ok(types: &[TypeMeta], tid: TypeId, depth: u8) -> bool {
     if depth >= 32 || (tid.0 as usize) >= types.len() {
         return false;
     }
-    if tid == TypeId::ERROR || tid == TypeId::BOOL || tid.is_numeric() {
+    if tid == TypeId::ERROR || tid == TypeId::BOOL || tid == TypeId::CHAR || tid.is_numeric() {
         return true;
     }
     match &types[tid.0 as usize].kind {
@@ -7140,6 +7169,7 @@ fn is_gpu_valid_type(index: &ProgramIndex, extra: &[TypeMeta], tid: TypeId, dept
         || tid == TypeId::VOID
         || tid == TypeId::NEVER
         || tid == TypeId::BOOL
+        || tid == TypeId::CHAR
         || tid.is_numeric()
         || tid.is_infer()
     {
@@ -7418,7 +7448,7 @@ pub fn is_option_null_niche_in(index: &ProgramIndex, extra: &[TypeMeta], elem: T
 }
 
 fn is_c_abi_compatible_in(index: &ProgramIndex, extra: &[TypeMeta], ty: TypeId) -> bool {
-    if ty == TypeId::VOID || ty == TypeId::BOOL || ty.is_numeric() {
+    if ty == TypeId::VOID || ty == TypeId::BOOL || ty == TypeId::CHAR || ty.is_numeric() {
         return true;
     }
     match &type_meta_slice(index, extra, ty).kind {
@@ -8739,6 +8769,7 @@ fn eval_const_expr_inner<I: SymInterner>(
             Some((ty, ConstVal::Float(*v)))
         }
         ExprKind::Bool(b) => Some((TypeId::BOOL, ConstVal::Bool(*b))),
+        ExprKind::Char(c) => Some((TypeId::CHAR, ConstVal::Int(*c as i64))),
         ExprKind::Byte(b) => Some((TypeId::U8, ConstVal::Int(*b as i64))),
         ExprKind::Str(sp) => Some((TypeId::STR, ConstVal::Str(*sp))),
         ExprKind::Ident(sym) => {
@@ -10302,6 +10333,7 @@ pub enum StringOp {
     Clear,
     AsStr,
     AsBytes,
+    AsPtr,
     IntoBytes,
 }
 
@@ -10401,6 +10433,8 @@ pub enum BitOp {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum StrOp {
     Hash,
+    IsEmpty,
+    IsCharBoundary,
     CmpIgnoreAsciiCase,
     EqIgnoreAsciiCase,
 }
@@ -10843,6 +10877,11 @@ pub enum ResolvedCall {
     StrMethod {
         recv: ExprId,
         op: StrOp,
+    },
+    StrFromUtf8,
+    CharFromU32,
+    CharLenUtf8 {
+        recv: ExprId,
     },
     AsciiMethod {
         recv: ExprId,
@@ -12733,7 +12772,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let mut any_rid = false;
         for i in before_locals..self.out.locals.len() {
             let ty = self.out.locals[i].ty;
-            if ty.is_numeric() || ty == TypeId::BOOL || ty == TypeId::ERROR || ty == TypeId::VOID {
+            if ty.is_numeric() || ty == TypeId::BOOL || ty == TypeId::CHAR || ty == TypeId::ERROR || ty == TypeId::VOID {
                 continue;
             }
             if matches!(self.tmeta(ty).kind, TypeKind::RowId(_))
@@ -15577,6 +15616,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             | ExprKind::IntWide(_, _)
             | ExprKind::Float(_, _)
             | ExprKind::Bool(_)
+            | ExprKind::Char(_)
             | ExprKind::Byte(_) => 0,
             ExprKind::Paren(inner) => self.classify_simd_affine_iv(inner, var_lid),
             ExprKind::Binary(BinOp::Add | BinOp::WrappingAdd, l, r) => {
@@ -15618,6 +15658,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             | ExprKind::IntWide(_, _)
             | ExprKind::Float(_, _)
             | ExprKind::Bool(_)
+            | ExprKind::Char(_)
             | ExprKind::Byte(_)
             | ExprKind::Ident(_) => {
                 if self.out.expr_locals[eid.0 as usize] == Some(plan.var_lid) {
@@ -17451,7 +17492,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     is_str_chars = true;
                                     self.out.field_targets[iter.0 as usize] =
                                         ResolvedField::StrChars(recv);
-                                    self.out.expr_types[iter.0 as usize] = TypeId::U32;
+                                    self.out.expr_types[iter.0 as usize] = TypeId::CHAR;
                                 }
                             } else if mname == "indices" {
                                 let rty = self.check_expr(recv, None);
@@ -17467,7 +17508,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let iter_ty = if is_str_lines {
                     TypeId::STR
-                } else if is_str_chars || is_mask_indices {
+                } else if is_str_chars {
+                    TypeId::CHAR
+                } else if is_mask_indices {
                     TypeId::U32
                 } else {
                     self.check_zip_iter(*iter, *is_simd, span)
@@ -17491,7 +17534,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 }
                 let elem_ty = if is_str_lines {
                     TypeId::STR
-                } else if is_str_chars || is_mask_indices {
+                } else if is_str_chars {
+                    TypeId::CHAR
+                } else if is_mask_indices {
                     TypeId::U32
                 } else {
                     let iter_kind = match self.tmeta(iter_ty).kind {
@@ -18333,6 +18378,24 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             ptr_or_slice_err = true;
                             break;
                         }
+                        TypeKind::Primitive if bty == TypeId::STR => {
+                            self.diags.error(
+                                span,
+                                "types.string",
+                                "cannot mutate bytes of immutable `str`",
+                            );
+                            ptr_or_slice_err = true;
+                            break;
+                        }
+                        TypeKind::String => {
+                            self.diags.error(
+                                span,
+                                "types.string",
+                                "cannot mutate bytes of `String` by index; use `push`, `pop`, `push_str`, or `into_bytes`",
+                            );
+                            ptr_or_slice_err = true;
+                            break;
+                        }
                         TypeKind::Slice { is_mut: true, .. } => {
                             is_mut_slice_write = true;
                             break;
@@ -18841,6 +18904,11 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let arg_list = &self.ast.call_args[args.as_usize()];
                 match self.out.call_targets[eid.0 as usize] {
                     ResolvedCall::SliceFromRawParts { .. } | ResolvedCall::StrFromRawParts { .. } => (Some(0), 0),
+                    ResolvedCall::StrFromUtf8 => arg_list
+                        .first()
+                        .map_or((None, self.scope_depth as u32), |a| {
+                            self.infer_slice_provenance(a.expr)
+                        }),
                     ResolvedCall::StructInit(_) | ResolvedCall::EnumInit { .. } => {
                         let mut acc = (Some(0u64), 0u32);
                         for a in arg_list {
@@ -19241,6 +19309,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 _ => self.new_infer_float(),
             },
             ExprKind::Bool(_) => TypeId::BOOL,
+            ExprKind::Char(_) => TypeId::CHAR,
             ExprKind::Byte(_) => TypeId::U8,
             ExprKind::Str(_) => match expected {
                 Some(TypeId::CSTR) => TypeId::CSTR,
@@ -20452,6 +20521,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                         let dst_kind = &self.tmeta(dst_ty).kind;
                         let numeric_cast = self.is_numeric_ty(src_ty) && dst_ty.is_numeric();
                         let bool_to_int = src_ty == TypeId::BOOL && dst_ty.is_int();
+                        let char_to_int = src_ty == TypeId::CHAR
+                            && matches!(dst_ty, TypeId::U32 | TypeId::U64 | TypeId::I64);
+                        let u8_to_char = src_ty == TypeId::U8 && dst_ty == TypeId::CHAR;
                         let flags_to_int = matches!(src_kind, TypeKind::Flags(_)) && dst_ty.is_int();
                         let src_is_ptr = matches!(
                             src_kind,
@@ -20502,6 +20574,8 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                     || (dst_is_ptr && self.constrain_int(src_ty))));
                         let simd_cast = !(numeric_cast
                             || bool_to_int
+                            || char_to_int
+                            || u8_to_char
                             || flags_to_int
                             || ptr_cast
                             || fnptr_cast)
@@ -20511,11 +20585,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             );
                         if !(numeric_cast
                             || bool_to_int
+                            || char_to_int
+                            || u8_to_char
                             || flags_to_int
                             || simd_cast
                             || ptr_cast
                             || fnptr_cast)
                         {
+                            if dst_ty == TypeId::CHAR && src_ty != TypeId::ERROR {
+                                let src_s = self.fmt_ty(src_ty);
+                                self.diags.error(
+                                    span,
+                                    "types.char",
+                                    format!("cannot cast `{src_s}` directly to `char`; use `char.from_u32(...)` for validated conversion or `u8 as char`"),
+                                );
+                                break 'cast;
+                            }
                             let src_s = self.fmt_ty(src_ty);
                             let dst_s = self.fmt_ty(dst_ty);
                             let rule = if src_is_fn || dst_is_fn {
@@ -21310,6 +21395,19 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             format!("arrays only support `==` and `!=` between identical `[T, N]` types, got `{lt_s}` and `{rt_s}`"),
                         );
                     }
+                }
+                if lt != TypeId::ERROR
+                    && rt != TypeId::ERROR
+                    && (lt == TypeId::CHAR || rt == TypeId::CHAR)
+                    && lt != rt
+                {
+                    let lt_s = self.fmt_ty(lt);
+                    let rt_s = self.fmt_ty(rt);
+                    self.diags.error(
+                        span,
+                        "types.char",
+                        format!("cannot compare `{lt_s}` with `{rt_s}` (cast explicitly via `c as u32` or `b as char`)"),
+                    );
                 }
                 if matches!(self.tmeta(lt).kind, TypeKind::FnPtr(_))
                     || matches!(self.tmeta(rt).kind, TypeKind::FnPtr(_))
@@ -23506,7 +23604,9 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let bname = self.interner.resolve_sym(bsym);
                 let cur_file = self.sig.header_span.file;
                 // Go-style package-qualified calls: `pkg.func(...)` or `pkg.Type(...)` (`items.use.forms`).
-                if let Some(target_pkg) = self.index.resolve_import(cur_file, bsym) {
+                if !(bname == "str" && mname == "from_utf8")
+                    && let Some(target_pkg) = self.index.resolve_import(cur_file, bsym)
+                {
                     if let Some(&fid) = self.index.pkg_fns.get(&(target_pkg, method_sym)) {
                         return self.check_direct_fn_call(eid, fid, None, &arg_list, span);
                     }
@@ -23663,6 +23763,74 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 false,
                             );
                         }
+                    }
+                    // Built-in `str.from_utf8(bytes: [u8]) -> Result[str, Utf8Error]` (`types.string`)
+                    if bname == "str" && mname == "from_utf8" {
+                        let call = ResolvedCall::StrFromUtf8;
+                        self.out.call_targets[eid.0 as usize] = call;
+                        let slice_u8 = self.intern_local_slice(TypeId::U8, false);
+                        if self.check_builtin_arity(span, TypeId::STR, "from_utf8", 1, arg_list.len(), call) {
+                            let arg_e = arg_list[0].expr;
+                            let at = self.check_expr(arg_e, Some(slice_u8));
+                            let ok_u8_seq = matches!(
+                                self.tmeta(at).kind,
+                                TypeKind::Slice { elem: TypeId::U8, .. }
+                                    | TypeKind::Vec(TypeId::U8)
+                                    | TypeKind::Array { elem: TypeId::U8, .. }
+                            );
+                            if at != TypeId::ERROR && !ok_u8_seq {
+                                let at_s = self.fmt_ty(at);
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.string",
+                                    format!("`str.from_utf8` expects `[u8]`, `Vec[u8]`, or `[u8, N]`, found `{at_s}`"),
+                                );
+                            } else if matches!(
+                                self.tmeta(at).kind,
+                                TypeKind::Vec(_) | TypeKind::Array { .. }
+                            ) {
+                                if let Some((lid, field)) = self.resolve_place(arg_e) {
+                                    self.check_borrow_conflict(lid, field, false, span);
+                                    self.push_borrow(lid, field, false, span);
+                                } else {
+                                    self.diags.error(
+                                        span,
+                                        "mem.borrow.origin",
+                                        "cannot borrow a temporary value via `str.from_utf8`; bind it to a variable first",
+                                    );
+                                }
+                            }
+                        }
+                        if let Some(&t) = self
+                            .index
+                            .composite_cache
+                            .get(&CompositeKey::Result(TypeId::STR, TypeId::UTF8_ERROR))
+                        {
+                            return t;
+                        }
+                        return self.intern_local_type(
+                            TypeKind::Result(TypeId::STR, TypeId::UTF8_ERROR),
+                            24,
+                            8,
+                            true,
+                        );
+                    }
+                    // Built-in `char.from_u32(v: u32) -> Option[char]` (`types.char`)
+                    if bname == "char" && mname == "from_u32" {
+                        let call = ResolvedCall::CharFromU32;
+                        self.out.call_targets[eid.0 as usize] = call;
+                        if self.check_builtin_arity(span, TypeId::CHAR, "from_u32", 1, arg_list.len(), call) {
+                            let at = self.check_expr(arg_list[0].expr, Some(TypeId::U32));
+                            if at != TypeId::ERROR && !self.types_compatible(at, TypeId::U32) {
+                                let at_s = self.fmt_ty(at);
+                                self.diags.error(
+                                    arg_list[0].span,
+                                    "types.char",
+                                    format!("`char.from_u32` expects `u32`, found `{at_s}`"),
+                                );
+                            }
+                        }
+                        return self.intern_local_option(TypeId::CHAR);
                     }
                     // Built-in `Task.is_cancelled() -> bool` and `Task.join_all(...)` (`conc.task.ops`)
                     if bname == "Task" {
@@ -24591,6 +24759,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 Region,
                 String,
                 Str,
+                Char,
                 U8,
                 Mask(u8),
                 ColMask(TypeId, bool),
@@ -24687,6 +24856,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 TypeKind::Region => RecvKind::Region,
                 TypeKind::String => RecvKind::String,
                 TypeKind::Primitive if recv_ty == TypeId::STR => RecvKind::Str,
+                TypeKind::Primitive if recv_ty == TypeId::CHAR => RecvKind::Char,
                 TypeKind::Primitive if recv_ty == TypeId::U8 => RecvKind::U8,
                 TypeKind::Mask(n) => RecvKind::Mask(*n),
                 TypeKind::ColMask { owner_ty, is_view } => RecvKind::ColMask(*owner_ty, *is_view),
@@ -25280,6 +25450,22 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.check_builtin_arity(span, recv_ty, "hash", 0, arg_list.len(), call);
                             return TypeId::U64;
                         }
+                        "is_char_boundary" => {
+                            let call = ResolvedCall::StrMethod { recv: base, op: StrOp::IsCharBoundary };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            if self.check_builtin_arity(span, recv_ty, "is_char_boundary", 1, arg_list.len(), call) {
+                                let at = self.check_expr(arg_list[0].expr, Some(TypeId::U64));
+                                if at != TypeId::ERROR && !self.types_compatible(at, TypeId::U64) {
+                                    let got_s = self.fmt_ty(at);
+                                    self.diags.error(
+                                        arg_list[0].span,
+                                        "types.string",
+                                        format!("`is_char_boundary` expects `u64`, found `{got_s}`"),
+                                    );
+                                }
+                            }
+                            return TypeId::BOOL;
+                        }
                         "cmp_ignore_ascii_case" | "eq_ignore_ascii_case" => {
                             let is_cmp = mname == "cmp_ignore_ascii_case";
                             let op = if is_cmp { StrOp::CmpIgnoreAsciiCase } else { StrOp::EqIgnoreAsciiCase };
@@ -25308,6 +25494,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             self.check_builtin_arity(span, recv_ty, "len", 0, arg_list.len(), call);
                             return TypeId::U64;
                         }
+                        if mname == "is_empty" {
+                            let call = ResolvedCall::StrMethod { recv: base, op: StrOp::IsEmpty };
+                            self.out.call_targets[eid.0 as usize] = call;
+                            self.check_builtin_arity(span, recv_ty, "is_empty", 0, arg_list.len(), call);
+                            return TypeId::BOOL;
+                        }
                         if mname == "as_ptr" {
                             let call = ResolvedCall::SliceMethod { recv: base, elem_ty: TypeId::U8, op: SliceOp::AsPtr };
                             self.out.call_targets[eid.0 as usize] = call;
@@ -25325,7 +25517,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             ("cap", StringOp::Cap, None, TypeId::U64, false),
                             ("is_empty", StringOp::IsEmpty, None, TypeId::BOOL, false),
                             ("push_str", StringOp::PushStr, Some(TypeId::STR), TypeId::VOID, true),
-                            ("push", StringOp::Push, Some(TypeId::U8), TypeId::VOID, true),
+                            ("push", StringOp::Push, Some(TypeId::CHAR), TypeId::VOID, true),
                             ("truncate", StringOp::Truncate, Some(TypeId::U64), TypeId::VOID, true),
                             ("reserve", StringOp::Reserve, Some(TypeId::U64), TypeId::VOID, true),
                             ("clear", StringOp::Clear, None, TypeId::VOID, true),
@@ -25388,7 +25580,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             let call = ResolvedCall::StringMethod { recv: base, op: StringOp::Pop };
                             self.out.call_targets[eid.0 as usize] = call;
                             self.check_builtin_arity(span, recv_ty, "pop", 0, arg_list.len(), call);
-                            Some(self.intern_local_option(TypeId::U8))
+                            Some(self.intern_local_option(TypeId::CHAR))
                         } else if mname == "push_fmt" {
                             let call = ResolvedCall::StringMethod { recv: base, op: StringOp::PushFmt };
                             self.out.call_targets[eid.0 as usize] = call;
@@ -25420,6 +25612,13 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                                 }
                                 return if is_str { TypeId::STR } else { self.intern_local_slice(TypeId::U8, false) };
                             }
+                            "as_ptr" => {
+                                let call = ResolvedCall::StringMethod { recv: base, op: StringOp::AsPtr };
+                                self.out.call_targets[eid.0 as usize] = call;
+                                self.check_builtin_arity(span, recv_ty, "as_ptr", 0, arg_list.len(), call);
+                                self.require_native(span, "`String.as_ptr()`", true);
+                                return self.intern_local_ptr(TypeId::U8);
+                            }
                             "into_bytes" => {
                                 if is_shared_recv {
                                     self.diags.error(span, "conc.shared.ops", "cannot consume `String` via `.into_bytes()` through `Shared[T]`");
@@ -25433,6 +25632,12 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             _ => {}
                         }
                     }
+                }
+                RecvKind::Char if mname == "len_utf8" => {
+                    let call = ResolvedCall::CharLenUtf8 { recv: base };
+                    self.out.call_targets[eid.0 as usize] = call;
+                    self.check_builtin_arity(span, recv_ty, "len_utf8", 0, arg_list.len(), call);
+                    return TypeId::U64;
                 }
                 RecvKind::U8 if matches!(mname, "to_ascii_lower" | "to_ascii_upper") => {
                     let op = if mname == "to_ascii_lower" {
@@ -28961,6 +29166,7 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
         let is_displayable = base == TypeId::STR
             || base == TypeId::STRING
             || base == TypeId::BOOL
+            || base == TypeId::CHAR
             || self.is_numeric_ty(base);
         if !is_displayable {
             let ts = self.fmt_ty(ty);

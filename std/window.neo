@@ -30,7 +30,7 @@ struct WindowInner:
     key_released: [u64, 4]
     key_just_pressed: [u64, 4]
     pressed_list: Vec[i32]
-    typed_chars: Vec[u32]
+    typed_chars: Vec[char]
     scroll_events: Vec[ScrollEvent]
     hovered_strings: Vec[String]
     hovered_files: Vec[WinStrSlice]
@@ -115,7 +115,7 @@ fn _win_inner_create(title: str, width: i32, height: i32, gpu: bool) -> mut Ptr[
             key_released: splat(0),
             key_just_pressed: splat(0),
             pressed_list: Vec[i32](),
-            typed_chars: Vec[u32](),
+            typed_chars: Vec[char](),
             scroll_events: Vec[ScrollEvent](),
             hovered_strings: Vec[String](),
             hovered_files: Vec[WinStrSlice](),
@@ -454,7 +454,7 @@ fn pressed_keys(win: Window) -> [KeyCode] from win:
     unsafe:
         return (win.inner.pressed_list.as_ptr() as Ptr[KeyCode]).as_slice(win.inner.pressed_list.len())
 
-fn typed_chars(win: Window) -> [u32] from win:
+fn typed_chars(win: Window) -> [char] from win:
     unsafe:
         return win.inner.typed_chars.as_ptr().as_slice(win.inner.typed_chars.len())
 

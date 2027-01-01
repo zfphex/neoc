@@ -130,6 +130,7 @@ Literal :
       IntLiteral
     | FloatLiteral
     | StringLiteral
+    | CharLiteral
     | ByteLiteral
     | BoolLiteral
 
@@ -157,12 +158,15 @@ EscapeSeq :
     | '\x' [0-7] [0-9a-fA-F]
     | '\u{' [0-9a-fA-F]{1,6} '}'
 
+CharLiteral :
+    "'" ( EscapeSeq | ([^'\\\n]) ) "'"
+
 ByteEscape :
       '\n' | '\r' | '\t' | '\0' | '\\' | "\'" | '\"'
     | '\x' [0-9a-fA-F] [0-9a-fA-F]
 
 ByteLiteral :
-    "'" ( ByteEscape | ([\x00-\x7F] - ['\\\n]) ) "'"
+    "b'" ( ByteEscape | ([\x00-\x7F] - ['\\\n]) ) "'"
 
 BoolLiteral :
     "true" | "false"
@@ -208,12 +212,20 @@ BoolLiteral :
   span multiple lines.
 ]
 
+#rule("lex.lit.char")[
+  Single-quoted character literals (`'A'`, `'é'`, `'\n'`, `'\x7F'`, `'\u{1F3B5}'`) evaluate
+  to a 4-byte Unicode scalar value with concrete type `char`. Character literals support the
+  same escape sequences as double-quoted strings (excluding `\%`) and MUST contain exactly
+  one valid Unicode scalar value (`0x0000`..`0xD7FF` or `0xE000`..`0x10FFFF`). Empty
+  literals, multi-scalar literals, and invalid escapes are compile-time errors.
+]
+
 #rule("lex.lit.byte")[
-  Single-quoted byte literals (`'A'`, `'0'`, `'\n'`, `'\r'`, `'\t'`, `'\0'`, `'\\'`, `'\''`,
-  `'\"'`, `'\xHH'`) evaluate to a single byte with concrete type `u8`. Unescaped characters
-  MUST be single ASCII bytes (`\x00`..`\x7F`), while `'\xHH'` accepts any byte value
+  Byte literals (`b'A'`, `b'0'`, `b'\n'`, `b'\r'`, `b'\t'`, `b'\0'`, `b'\\'`, `b'\''`,
+  `b'\"'`, `b'\xHH'`) evaluate to a single byte with concrete type `u8`. Unescaped characters
+  MUST be single ASCII bytes (`\x00`..`\x7F`), while `b'\xHH'` accepts any byte value
   (`\x00`..`\xFF`). Empty literals and non-ASCII or multi-byte unescaped characters inside
-  single quotes are compile-time errors.
+  byte quotes are compile-time errors.
 ]
 
 == Operators and Punctuation

@@ -577,11 +577,13 @@ fn _win32_wnd_proc(hwnd: Hwnd, msg: u32, wparam: u64, lparam: i64) -> i64:
                 else if unit >= 0xDC00 && unit <= 0xDFFF:
                     hi = s.high_surrogate.swap(0, Ordering.Relaxed)
                     if hi != 0:
-                        win_shared_push_char_ptr(s, 0x10000 + (((hi - 0xD800) << 10) | (unit - 0xDC00)))
+                        if char.from_u32(0x10000 + (((hi - 0xD800) << 10) | (unit - 0xDC00))) is Some(c):
+                            win_shared_push_char_ptr(s, c)
                 else:
                     s.high_surrogate.store(0, Ordering.Relaxed)
                     if unit >= 0x20 && unit != 0x7F:
-                        win_shared_push_char_ptr(s, unit)
+                        if char.from_u32(unit) is Some(c):
+                            win_shared_push_char_ptr(s, c)
                 return 0
             WIN_WM_MOUSEMOVE:
                 scale = max(s.scale.load(Ordering.Relaxed), 1)

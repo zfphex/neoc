@@ -104,21 +104,21 @@ fn string_hash_case_and_utf8_chars() {
     assert(s_owned.eq_ignore_ascii_case("HELLO"))
 
     # ASCII u8 helpers
-    assert(('A' as u8).to_ascii_lower() == ('a' as u8))
-    assert(('z' as u8).to_ascii_lower() == ('z' as u8))
-    assert(('m' as u8).to_ascii_upper() == ('M' as u8))
-    assert(('5' as u8).to_ascii_upper() == ('5' as u8))
+    assert(b'A'.to_ascii_lower() == b'a')
+    assert(b'z'.to_ascii_lower() == b'z')
+    assert(b'm'.to_ascii_upper() == b'M')
+    assert(b'5'.to_ascii_upper() == b'5')
 
-    # UTF-8 str.chars() across 1, 2, 3, and 4 byte codepoints
+    # UTF-8 str.chars() across 1, 2, 3, and 4 byte codepoints (yielding `char`)
     utf = "Aé·🎵"
-    mut cps = Vec[u32]()
+    mut cps = Vec[char]()
     loop cp in utf.chars():
         cps.push(cp)
     assert(cps.len() == 4)
-    assert(cps[0] == 0x41)
-    assert(cps[1] == 0xE9)
-    assert(cps[2] == 0xB7)
-    assert(cps[3] == 0x1F3B5)
+    assert(cps[0] == 'A' && (cps[0] as u32) == 0x41)
+    assert(cps[1] == 'é' && (cps[1] as u32) == 0xE9)
+    assert(cps[2] == '·' && (cps[2] as u32) == 0xB7)
+    assert(cps[3] == '🎵' && (cps[3] as u32) == 0x1F3B5)
 
     return 0
 "#;
@@ -256,9 +256,9 @@ fn main() -> i32:
     assert(s.len() == 3 && s == "hi!")
     assert(s.pop() is Some('!'))
     assert(s.len() == 2 && s == "hi")
-    s.push_char(0x00E9)
-    assert(s.len() == 4)
-    assert(s.pop_char())
+    s.push('\u{00E9}')
+    assert(s.len() == 4 && s == "hié")
+    assert(s.pop() is Some('é'))
     assert(s.len() == 2 && s == "hi")
     s.truncate(1)
     assert(s.len() == 1 && s == "h")
@@ -840,8 +840,8 @@ fn main() -> i32:
     vb.extend("hel")
     vb.extend("lo!")
     assert(vb.len() == 6)
-    assert(vb[0] == ('h' as u8))
-    assert(vb[5] == ('!' as u8))
+    assert(vb[0] == b'h')
+    assert(vb[5] == b'!')
 
     # Vec[Pair].extend with struct elements
     mut vp = Vec[Pair]()
@@ -864,14 +864,14 @@ fn main() -> i32:
         pb = vb.as_ptr()
         pb_off = pb.byte_add(3)
         sb = pb_off.as_slice(3)
-        assert(sb[0] == ('l' as u8))
-        assert(sb[1] == ('o' as u8))
-        assert(sb[2] == ('!' as u8))
+        assert(sb[0] == b'l')
+        assert(sb[1] == b'o')
+        assert(sb[2] == b'!')
 
         pv = pb as Ptr[void]
         pv_off = pv.byte_add(2) as Ptr[u8]
         sb2 = pv_off.as_slice(1)
-        assert(sb2[0] == ('l' as u8))
+        assert(sb2[0] == b'l')
 
         # add on struct pointer scales by sizeof(Pair) == 8
         pp = vp.as_ptr()
@@ -931,4 +931,198 @@ fn main() -> i32:
         Ok(_) => panic!("Ptr[void].add must fail"),
     };
     assert!(err2.contains("use `byte_add`"), "got:\n{err2}");
+}
+
+#[test]
+fn char_type_and_utf8_guarantee_enforcement() {
+    // 1. Runtime coverage: char literals, b'...' byte literals, char.from_u32, len_utf8,
+    //    casts, comparisons, match ranges, format/print, String.push/pop/truncate/as_ptr,
+    //    str.is_empty/is_char_boundary/from_utf8, and multi-byte std/str.neo helpers.
+    let src = r#"use str
+
+fn main() -> i32:
+    # char literals & len_utf8
+    c1: char = 'A'
+    c2: char = 'é'
+    c3: char = '€'
+    c4: char = '🎵'
+    assert(c1.len_utf8() == 1)
+    assert(c2.len_utf8() == 2)
+    assert(c3.len_utf8() == 3)
+    assert(c4.len_utf8() == 4)
+    assert('\n'.len_utf8() == 1 && '\x7F'.len_utf8() == 1 && '\u{1F3B5}' == c4)
+
+    # char.from_u32 validation
+    assert(char.from_u32(0) is Some('\0'))
+    assert(char.from_u32(0x41) is Some('A'))
+    assert(char.from_u32(0xD7FF) is Some(_))
+    assert(char.from_u32(0xD800) is None)
+    assert(char.from_u32(0xDFFF) is None)
+    assert(char.from_u32(0xE000) is Some(_))
+    assert(char.from_u32(0x10FFFF) is Some(_))
+    assert(char.from_u32(0x110000) is None)
+    assert(char.from_u32(0xFFFFFFFF) is None)
+
+    # Lossless casts & comparisons & match
+    b: u8 = b'Z'
+    assert((b as char) == 'Z')
+    assert((c4 as u32) == 0x1F3B5)
+    assert((c4 as u64) == 0x1F3B5)
+    assert('a' < 'z' && 'é' > 'z' && '🎵' > '€')
+    is_lower = match 'm':
+        'a'..'z': true
+        _: false
+    assert(is_lower)
+    assert(format("ch=%!", 'é') == "ch=é!")
+
+    # String.push(char), String.pop() -> Option[char], s.chars() roundtrip
+    mut s = String()
+    assert(s.is_empty())
+    assert("".is_empty())
+    assert(!"a".is_empty())
+    s.push('A')
+    s.push('é')
+    s.push('€')
+    s.push('🎵')
+    assert(s.len() == 10 && s == "Aé€🎵")
+
+    mut rebuilt = String()
+    loop ch in s.chars():
+        rebuilt.push(ch)
+    assert(rebuilt == s)
+
+    # is_char_boundary on str and String
+    # Byte layout: 'A' [0], 'é' [1..3], '€' [3..6], '🎵' [6..10]
+    assert(s.is_char_boundary(0))
+    assert(s.is_char_boundary(1))
+    assert(!s.is_char_boundary(2))
+    assert(s.is_char_boundary(3))
+    assert(!s.is_char_boundary(4))
+    assert(!s.is_char_boundary(5))
+    assert(s.is_char_boundary(6))
+    assert(!s.is_char_boundary(7))
+    assert(!s.is_char_boundary(8))
+    assert(!s.is_char_boundary(9))
+    assert(s.is_char_boundary(10))
+    assert(!s.is_char_boundary(11))
+
+    with s.as_str() as raw:
+        assert(raw.is_char_boundary(0) && !raw.is_char_boundary(2) && raw.is_char_boundary(6))
+        assert(raw[0..1] == "A")
+        assert(raw[1..3] == "é")
+        assert(raw[3..6] == "€")
+        assert(raw[6..10] == "🎵")
+        assert(raw[3..] == "€🎵")
+        assert(raw[..3] == "Aé")
+        assert(raw[1..1] == "")
+
+    # String.as_ptr() -> Ptr[u8]
+    unsafe:
+        p: Ptr[u8] = s.as_ptr()
+        assert(p[0] == b'A')
+        assert(p[1] == 0xC3)
+        assert(p[2] == 0xA9)
+
+    # Valid pop & truncate on char boundaries
+    assert(s.pop() is Some('🎵'))
+    assert(s == "Aé€")
+    s.truncate(3)
+    assert(s == "Aé")
+    s.truncate(99)
+    assert(s == "Aé")
+    s.truncate(0)
+    assert(s.is_empty())
+    assert(s.pop() is None)
+
+    # std/str.neo split_once and insert_char on multi-byte UTF-8
+    pair_ok = match "éa=🎵b".split_once("="):
+        Some((l, r)): l == "éa" && r == "🎵b"
+        None: false
+    assert(pair_ok)
+    pair2_ok = match "é🎵z".split_once("🎵"):
+        Some((l, r)): l == "é" && r == "z"
+        None: false
+    assert(pair2_ok)
+    mut ed = String.from("A🎵")
+    new_pos = ed.insert_char(1, 'é')
+    assert(new_pos == 3 && ed == "Aé🎵")
+    ed.remove_range(1, 3)
+    assert(ed == "A🎵")
+
+    # Zero-copy str.from_utf8 on [u8], Vec[u8], and [u8, N]
+    ok_arr: [u8, 4] = [b'A', 0xC3, 0xA9, b'!']
+    arr_ok = match str.from_utf8(ok_arr):
+        Ok(st): st == "Aé!"
+        Err(_): false
+    assert(arr_ok)
+
+    mut v_ok = Vec[u8]()
+    v_ok.extend("🎵ok")
+    vec_ok = match str.from_utf8(v_ok):
+        Ok(st): st == "🎵ok"
+        Err(_): false
+    assert(vec_ok)
+
+    bad_arr: [u8, 2] = [0xC3, 0x28]
+    bad_err = match str.from_utf8(bad_arr):
+        Ok(_): false
+        Err(_): true
+    assert(bad_err)
+
+    return 0
+"#;
+    assert_eq!(run_neo("char_type_and_utf8_guarantee", src), 0);
+
+    // 2. Compile-time rejections
+    let dir = std::env::temp_dir().join("neolang_utf8_tests");
+    std::fs::create_dir_all(&dir).unwrap();
+    let opts = CompileOptions {
+        profile: CompileProfile::Native,
+        ..CompileOptions::default()
+    };
+
+    for (name, code, expect) in [
+        ("empty_char.neo", "fn main():\n    _ = ''\n", "empty character literal"),
+        ("multi_char.neo", "fn main():\n    _ = 'ab'\n", "single Unicode scalar"),
+        ("surrogate_char.neo", "fn main():\n    _ = '\\u{D800}'\n", "invalid Unicode scalar"),
+        ("high_hex_char.neo", "fn main():\n    _ = '\\xFF'\n", "ASCII"),
+        ("empty_byte.neo", "fn main():\n    _ = b''\n", "empty byte literal"),
+        ("non_ascii_byte.neo", "fn main():\n    _ = b'é'\n", "single ASCII"),
+        ("push_byte.neo", "fn main():\n    mut s = String()\n    s.push(b'a')\n", "expects `char`, found `u8`"),
+        ("push_u8.neo", "fn main():\n    mut s = String()\n    x: u8 = 0xFF\n    s.push(x)\n", "expects `char`, found `u8`"),
+        ("cast_u32_to_char.neo", "fn main():\n    x: u32 = 0xD800\n    _ = x as char\n", "char.from_u32"),
+        ("str_index_assign.neo", "fn main():\n    mut s: str = \"hi\"\n    s[0] = b'x'\n", "cannot mutate bytes of immutable `str`"),
+        ("from_utf8_dangling.neo", "fn bad() -> Result[str, Utf8Error]:\n    mut v = Vec[u8]()\n    v.push(65)\n    return str.from_utf8(v)\nfn main():\n    _ = bad()\n", "from"),
+        ("from_utf8_alias_mut.neo", "fn main():\n    mut v = Vec[u8]()\n    v.push(65)\n    r = str.from_utf8(v)\n    v.push(66)\n    _ = r\n", "borrowed"),
+    ] {
+        let p = dir.join(name);
+        std::fs::write(&p, code).unwrap();
+        let err = match compile_file(&p, opts.clone()) {
+            Err(e) => e.render(),
+            Ok(_) => panic!("{name} must fail to compile"),
+        };
+        assert!(err.contains(expect), "{name}: expected `{expect}`, got:\n{err}");
+    }
+
+    // 3. Runtime `runtime.utf8` traps on non-char-boundary slicing & truncation
+    for (name, code) in [
+        ("trap_str_slice_hi.neo", "fn main():\n    s = \"Aé\"\n    _ = s[0..2]\n"),
+        ("trap_str_slice_lo.neo", "fn main():\n    s = \"Aé\"\n    _ = s[2..3]\n"),
+        ("trap_string_slice.neo", "fn main():\n    s = String.from(\"🎵\")\n    _ = s[..2]\n"),
+        ("trap_string_truncate.neo", "fn main():\n    mut s = String.from(\"Aé\")\n    s.truncate(2)\n"),
+        ("trap_remove_range.neo", "use str\nfn main():\n    mut s = String.from(\"Aé\")\n    s.remove_range(0, 2)\n"),
+        ("trap_insert_str.neo", "use str\nfn main():\n    mut s = String.from(\"Aé\")\n    _ = s.insert_str(2, \"x\")\n"),
+    ] {
+        let p = dir.join(name);
+        std::fs::write(&p, code).unwrap();
+        let prog = compile_file(&p, opts.clone()).unwrap_or_else(|e| {
+            panic!("{name} failed to compile:\n{}", e.render());
+        });
+        let entry = prog.linked.entry_offset.expect("missing main");
+        let jit = JitMemory::from_code(&prog.linked.code).expect("JIT load");
+        let fn_ptr = jit.fn_ptr(entry);
+        let res = neoc::runtime::run_jit_test_catching(fn_ptr, None);
+        let msg = res.expect_err(&format!("{name} should have trapped with runtime.utf8"));
+        assert!(msg.contains("runtime.utf8"), "{name}: expected runtime.utf8 trap, got: {msg}");
+    }
 }

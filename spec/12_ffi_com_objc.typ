@@ -41,7 +41,9 @@ UnsafeStmt :
     dangling pointers aligned to `align_of(T)`.
   - Forming bounded slices via `ptr.as_slice(len: u64) -> [T]`,
     `ptr.as_mut_slice(len: u64) -> mut [T]` (requiring `mut Ptr[T]`), and borrowed UTF-8
-    strings via `ptr.as_str(len: u64) -> str` (on `Ptr[u8]`).
+    strings via `ptr.as_str(len: u64) -> str` (on `Ptr[u8]`; the caller MUST guarantee the
+    `len` bytes are valid UTF-8, or use `str.from_utf8(ptr.as_slice(len))` to validate
+    untrusted foreign buffers).
   - Owned single-value heap handoff (`b.into_raw() -> mut Ptr[T]`,
     `Box.from_raw(ptr: mut Ptr[T]) -> Box[T]`), raw heap allocation
     (`heap_alloc(own val: T) -> mut Ptr[T]`, `heap_free(ptr: mut Ptr[T])`), and raw
@@ -63,7 +65,9 @@ UnsafeStmt :
     `Option[Ptr[T]]` with `None`.
   - Non-null pointer fields and `Box[T]` fields cannot be zero-initialized via `..default`.
   - Inside `unsafe:`, `CStr` provides `c.len() -> u64` (NUL-terminated byte length) and
-    `c.as_str() -> str` (borrowed UTF-8 byte slice covering `c[0..c.len()]`).
+    `c.as_str() -> str` (borrowed UTF-8 byte slice covering `c[0..c.len()]`; the caller MUST
+    guarantee the bytes before NUL are valid UTF-8, or validate with
+    `str.from_utf8((c as Ptr[u8]).as_slice(c.len()))`).
   - Non-zero integer-to-pointer casts (such as Win32 pseudo-handles `(-4 as i64) as Ptr[void]`
     or `(32512 as u64) as Ptr[u16]`) remain permitted inside `unsafe:`.
 ]

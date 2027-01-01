@@ -2639,8 +2639,14 @@ impl<'a> FileFormatter<'a> {
                 self.doc.text(&raw)
             }
             ExprKind::Bool(b) => self.doc.text(if *b { "true" } else { "false" }),
+            ExprKind::Char(c) => {
+                let raw = self.raw_span_or(expr.span, || {
+                    format!("'{}'", char::from_u32(*c).unwrap_or('\u{FFFD}'))
+                });
+                self.doc.text(&raw)
+            }
             ExprKind::Byte(b) => {
-                let raw = self.raw_span_or(expr.span, || format!("'{}'", *b as char));
+                let raw = self.raw_span_or(expr.span, || format!("b'{}'", *b as char));
                 self.doc.text(&raw)
             }
             ExprKind::Str(sp) => {

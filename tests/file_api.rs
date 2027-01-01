@@ -211,14 +211,18 @@ fn main() -> i32:
     assert(!("abc" < "abc"))
     assert(String.from("a") < String.from("b"))
 
-    # byte literals (`'A'` -> u8)
-    b = 'A'
+    # byte literals (`b'A'` -> u8) and char literals (`'A'` -> char)
+    b = b'A'
     assert(b == 65)
-    assert('\n' == 10 && '\t' == 9 && '\'' == 39 && '\\' == 92 && '\0' == 0)
-    is_digit = match '5':
-        '0'..'9': true
+    assert(b'\n' == 10 && b'\t' == 9 && b'\'' == 39 && b'\\' == 92 && b'\0' == 0)
+    is_digit = match b'5':
+        b'0'..b'9': true
         _: false
     assert(is_digit)
+    is_char_digit = match '5':
+        '0'..'9': true
+        _: false
+    assert(is_char_digit)
 
     # std/str.neo helpers
     assert(("-42".parse_i32() or 0) == -42)

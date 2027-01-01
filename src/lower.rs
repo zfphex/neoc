@@ -414,7 +414,7 @@ fn classify_c_abi_agg(
 
 #[inline]
 fn is_c_abi_agg_ty(index: &ProgramIndex, extra: &[TypeMeta], ty: TypeId) -> bool {
-    if ty.is_numeric() || ty == TypeId::BOOL || ty == TypeId::VOID {
+    if ty.is_numeric() || ty == TypeId::BOOL || ty == TypeId::CHAR || ty == TypeId::VOID {
         return false;
     }
     let meta = if (ty.0 as usize) < index.types.len() {
@@ -441,7 +441,7 @@ pub fn lower_scalar_type(index: &ProgramIndex, ty: TypeId) -> IrType {
         TypeId::VOID | TypeId::NEVER | TypeId::ERROR => IrType::Void,
         TypeId::BOOL | TypeId::I8 | TypeId::U8 | TypeId::ORDERING => IrType::I8,
         TypeId::I16 | TypeId::U16 => IrType::I16,
-        TypeId::I32 | TypeId::U32 | TypeId::UTF8_ERROR => IrType::I32,
+        TypeId::I32 | TypeId::U32 | TypeId::CHAR | TypeId::UTF8_ERROR => IrType::I32,
         TypeId::I64 | TypeId::U64 => IrType::I64,
         TypeId::F32 => IrType::F32,
         TypeId::F64 => IrType::F64,
@@ -6706,6 +6706,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             return self.ir.push_inst(self.cur_bb, vty, Op::VSplat(c));
         }
         match self.ast.expr(eid).kind {
+            ExprKind::Char(c) => {
+                let cv = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(c as i64));
+                self.ir.push_inst(self.cur_bb, vty, Op::VSplat(cv))
+            }
             ExprKind::Byte(b) => {
                 let c = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(b as i64));
                 self.ir.push_inst(self.cur_bb, vty, Op::VSplat(c))
@@ -9851,6 +9855,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 self.ir
                     .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(*b as i64))
             }
+            ExprKind::Char(c) => {
+                self.ir
+                    .push_inst(self.cur_bb, IrType::I32, Op::ConstInt(*c as i64))
+            }
             ExprKind::Byte(b) => {
                 self.ir
                     .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(*b as i64))
@@ -11654,6 +11662,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                         ExprKind::Float(v, _) => Some(ConstVal::Float(*v)),
                         ExprKind::Bool(b) => Some(ConstVal::Bool(*b)),
+                        ExprKind::Char(c) => Some(ConstVal::Int(*c as i64)),
                         ExprKind::Byte(b) => Some(ConstVal::Int(*b as i64)),
                         _ => None,
                     },
@@ -11990,7 +11999,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.ir
                 .push_inst(self.cur_bb, IrType::I8, Op::FCmp(fc, lv, rv))
         } else {
-            let unsigned = base_ty.is_unsigned_int();
+            let unsigned = base_ty.is_unsigned_int() || base_ty == TypeId::CHAR;
             let ic = match (op, unsigned) {
                 (BinOp::Eq, _) => ICmpCond::Eq,
                 (BinOp::Ne, _) => ICmpCond::Ne,
@@ -12278,6 +12287,16 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     args: r,
                 },
             );
+        } else if at == TypeId::CHAR {
+            let r = self.ir.push_args(&[v]);
+            self.ir.push_inst(
+                self.cur_bb,
+                IrType::Void,
+                Op::CallRuntime {
+                    func: RuntimeFn::PrintChar,
+                    args: r,
+                },
+            );
         } else if at.is_float() {
             let v64 = self.coerce_value(v, TypeId::F64);
             if spec.is_empty() || spec == "?" {
@@ -12475,6 +12494,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             TypeId::F64 => out.push(9),
             TypeId::BOOL => out.push(10),
             TypeId::STR | TypeId::STRING => out.push(11),
+            TypeId::CHAR => out.push(19),
             _ => {
                 let meta = self.tmeta(base_ty);
                 match &meta.kind {
@@ -13224,6 +13244,89 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         sptr
     }
 
+    fn emit_utf8_boundary_check(
+        &mut self,
+        data_ptr: ValueId,
+        len: ValueId,
+        idx: ValueId,
+        known_lt_len: bool,
+    ) {
+        let ok_bb = self.ir.create_block(&[]);
+        if !known_lt_len {
+            let chk_bb = self.ir.create_block(&[]);
+            let lt = self
+                .ir
+                .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ult, idx, len));
+            self.ir.set_term(
+                self.cur_bb,
+                Term::BrIf {
+                    cond: lt,
+                    then_bb: chk_bb,
+                    then_args: ArgRange::EMPTY,
+                    else_bb: ok_bb,
+                    else_args: ArgRange::EMPTY,
+                },
+            );
+            self.cur_bb = chk_bb;
+            self.ir.begin_block(chk_bb);
+        }
+        let addr = self
+            .ir
+            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(data_ptr, idx));
+        let byte = self.ir.push_inst(
+            self.cur_bb,
+            IrType::I8,
+            Op::Load {
+                ptr: addr,
+                offset: 0,
+            },
+        );
+        let m64 = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(-64));
+        // UTF-8 continuation bytes 0x80..=0xBF are signed -128..=-65 (< -64).
+        let is_cont = self
+            .ir
+            .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Slt, byte, m64));
+        let trap_bb = self.ir.create_block(&[]);
+        self.ir.blocks[trap_bb.0 as usize].is_cold = true;
+        self.ir.set_term(
+            self.cur_bb,
+            Term::BrIf {
+                cond: is_cont,
+                then_bb: trap_bb,
+                then_args: ArgRange::EMPTY,
+                else_bb: ok_bb,
+                else_args: ArgRange::EMPTY,
+            },
+        );
+        self.cur_bb = trap_bb;
+        self.ir.begin_block(trap_bb);
+        if self.freestanding {
+            self.ir.push_inst(trap_bb, IrType::Void, Op::Trap);
+            self.ir.set_term(trap_bb, Term::Unreachable);
+        } else {
+            let loc_id = self.pack_trap_loc(self.ir.cur_span);
+            let (did, packed) = self.ir.trap_locs[loc_id as usize];
+            let fp = self.ir.push_inst(trap_bb, IrType::Ptr, Op::DataAddr(did));
+            let plc = self
+                .ir
+                .push_inst(trap_bb, IrType::I64, Op::ConstInt(packed as i64));
+            let args = self.ir.push_args(&[fp, plc, idx, len]);
+            self.ir.push_inst(
+                trap_bb,
+                IrType::Void,
+                Op::CallRuntime {
+                    func: RuntimeFn::TrapUtf8Loc,
+                    args,
+                },
+            );
+            self.ir.set_term(trap_bb, Term::Unreachable);
+        }
+        self.cur_bb = ok_bb;
+        self.ir.begin_block(ok_bb);
+    }
+
     fn emit_sub_slice(
         &mut self,
         data_ptr: ValueId,
@@ -13231,17 +13334,24 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         elem_ty: TypeId,
         lo: Option<ExprId>,
         hi: Option<ExprId>,
+        check_utf8: bool,
     ) -> ValueId {
         let (lv64_opt, rv64) = match (lo, hi) {
             (None, None) => return self.emit_slice_header(data_ptr, len),
             (None, Some(h)) => {
                 let rv64 = self.coerce_index_u64(h);
                 self.emit_trap_bounds(rv64, len, true);
+                if check_utf8 && self.const_int_expr(h) != Some(0) {
+                    self.emit_utf8_boundary_check(data_ptr, len, rv64, false);
+                }
                 (None, rv64)
             }
             (Some(l), None) => {
                 let lv64 = self.coerce_index_u64(l);
                 self.emit_trap_bounds(lv64, len, true);
+                if check_utf8 && self.const_int_expr(l) != Some(0) {
+                    self.emit_utf8_boundary_check(data_ptr, len, lv64, false);
+                }
                 (Some(lv64), len)
             }
             (Some(l), Some(h)) => {
@@ -13249,6 +13359,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let rv64 = self.coerce_index_u64(h);
                 self.emit_trap_bounds(lv64, rv64, true);
                 self.emit_trap_bounds(rv64, len, true);
+                if check_utf8 {
+                    if self.const_int_expr(l) != Some(0) {
+                        self.emit_utf8_boundary_check(data_ptr, len, lv64, false);
+                    }
+                    if self.const_int_expr(h) != Some(0) {
+                        self.emit_utf8_boundary_check(data_ptr, len, rv64, false);
+                    }
+                }
                 (Some(lv64), rv64)
             }
         };
@@ -13333,7 +13451,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         );
                         let len = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(cnt32));
                         let col = self.emit_col_ptr(owner, col_idx as usize, is_view);
-                        return self.emit_sub_slice(col, len, col_ty, lo, hi);
+                        return self.emit_sub_slice(col, len, col_ty, lo, hi, false);
                     }
                     let index = self.coerce_index_u64(idx);
                     if is_view
@@ -13486,7 +13604,8 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 );
                 (dp, ln)
             };
-            return self.emit_sub_slice(data_ptr, len, elem_ty, lo, hi);
+            let is_str_slice = bty == TypeId::STR || matches!(self.tmeta(bty).kind, TypeKind::String);
+            return self.emit_sub_slice(data_ptr, len, elem_ty, lo, hi, is_str_slice);
         }
 
         // Raw pointer indexing `ptr[i]` (`ffi.ptr.quarantine`).
@@ -13860,7 +13979,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             TypeId::I16 => out.push('s'),
             TypeId::U16 => out.push('S'),
             TypeId::I32 => out.push('i'),
-            TypeId::U32 => out.push('I'),
+            TypeId::U32 | TypeId::CHAR => out.push('I'),
             TypeId::I64 => out.push('q'),
             TypeId::U64 => out.push('Q'),
             TypeId::F32 => out.push('f'),
@@ -17987,6 +18106,70 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             },
                         )
                     }
+                    StrOp::IsEmpty => {
+                        let z = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(0));
+                        self.ir
+                            .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, a_len, z))
+                    }
+                    StrOp::IsCharBoundary => {
+                        let idx_raw = self.lower_expr(call_args[0].expr);
+                        let idx = self.coerce_value(idx_raw, TypeId::U64);
+                        let eq_len = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::ICmp(ICmpCond::Eq, idx, a_len),
+                        );
+                        let lt_len = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::ICmp(ICmpCond::Ult, idx, a_len),
+                        );
+                        let check_bb = self.ir.create_block(&[]);
+                        let done_bb = self.ir.create_block(&[IrType::I8]);
+                        let fast_args = self.ir.push_args(&[eq_len]);
+                        self.ir.set_term(
+                            self.cur_bb,
+                            Term::BrIf {
+                                cond: lt_len,
+                                then_bb: check_bb,
+                                then_args: ArgRange::EMPTY,
+                                else_bb: done_bb,
+                                else_args: fast_args,
+                            },
+                        );
+                        self.cur_bb = check_bb;
+                        self.ir.begin_block(check_bb);
+                        let addr = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Add(a_ptr, idx));
+                        let byte = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::Load {
+                                ptr: addr,
+                                offset: 0,
+                            },
+                        );
+                        let m64 = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I8, Op::ConstInt(-64));
+                        let is_b = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I8,
+                            Op::ICmp(ICmpCond::Sge, byte, m64),
+                        );
+                        let chk_args = self.ir.push_args(&[is_b]);
+                        self.ir.set_term(
+                            self.cur_bb,
+                            Term::Br {
+                                target: done_bb,
+                                args: chk_args,
+                            },
+                        );
+                        self.cur_bb = done_bb;
+                        self.ir.begin_block(done_bb);
+                        self.ir.block_param(done_bb, 0)
+                    }
                     StrOp::CmpIgnoreAsciiCase | StrOp::EqIgnoreAsciiCase => {
                         let bp = self.lower_expr(call_args[0].expr);
                         let b_ptr = self
@@ -18012,6 +18195,206 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         }
                     }
                 }
+            }
+            ResolvedCall::StrFromUtf8 => {
+                let arg_e = call_args[0].expr;
+                let arg_ty = self.typed.expr_types[arg_e.0 as usize];
+                let arg_v = self.lower_expr(arg_e);
+                let (dptr, dlen) = match self.tmeta(arg_ty).kind {
+                    TypeKind::Array { len, .. } => {
+                        let lv = self
+                            .ir
+                            .push_inst(self.cur_bb, IrType::I64, Op::ConstInt(len as i64));
+                        (arg_v, lv)
+                    }
+                    _ => {
+                        let p = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::Ptr,
+                            Op::Load {
+                                ptr: arg_v,
+                                offset: 0,
+                            },
+                        );
+                        let l = self.ir.push_inst(
+                            self.cur_bb,
+                            IrType::I64,
+                            Op::Load {
+                                ptr: arg_v,
+                                offset: 8,
+                            },
+                        );
+                        (p, l)
+                    }
+                };
+                let r_chk = self.ir.push_args(&[dptr, dlen]);
+                let ok_flag = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I8,
+                    Op::CallRuntime {
+                        func: RuntimeFn::StrFromUtf8,
+                        args: r_chk,
+                    },
+                );
+                // Result[str, Utf8Error]: tag at 0 (0=Ok, 1=Err), payload at offset 8 (align 8), total 24 bytes.
+                let slot = self.ir.new_slot(24, 8);
+                let res_p = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                let ok_bb = self.ir.create_block(&[]);
+                let err_bb = self.ir.create_block(&[]);
+                let done_bb = self.ir.create_block(&[]);
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::BrIf {
+                        cond: ok_flag,
+                        then_bb: ok_bb,
+                        then_args: ArgRange::EMPTY,
+                        else_bb: err_bb,
+                        else_args: ArgRange::EMPTY,
+                    },
+                );
+                self.cur_bb = ok_bb;
+                self.ir.begin_block(ok_bb);
+                let tag_ok = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(0));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: res_p,
+                        offset: 0,
+                        val: tag_ok,
+                    },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: res_p,
+                        offset: 8,
+                        val: dptr,
+                    },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: res_p,
+                        offset: 16,
+                        val: dlen,
+                    },
+                );
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: done_bb,
+                        args: ArgRange::EMPTY,
+                    },
+                );
+                self.cur_bb = err_bb;
+                self.ir.begin_block(err_bb);
+                let tag_err = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: res_p,
+                        offset: 0,
+                        val: tag_err,
+                    },
+                );
+                let err_code = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(1));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: res_p,
+                        offset: 8,
+                        val: err_code,
+                    },
+                );
+                self.ir.set_term(
+                    self.cur_bb,
+                    Term::Br {
+                        target: done_bb,
+                        args: ArgRange::EMPTY,
+                    },
+                );
+                self.cur_bb = done_bb;
+                self.ir.begin_block(done_bb);
+                res_p
+            }
+            ResolvedCall::CharFromU32 => {
+                let raw = self.lower_expr(call_args[0].expr);
+                let v = self.coerce_value(raw, TypeId::U32);
+                let max_cp = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0x10_FFFF));
+                let le_max = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Ule, v, max_cp));
+                let sur_mask = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0xFFFF_F800u32 as i32 as i64));
+                let sur_tag = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0xD800));
+                let masked = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I32, Op::And(v, sur_mask));
+                let not_sur = self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::I8,
+                    Op::ICmp(ICmpCond::Ne, masked, sur_tag),
+                );
+                let ok = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I8, Op::And(le_max, not_sur));
+                let slot = self.ir.new_no_escape_slot(8, 4);
+                let opt_p = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: opt_p,
+                        offset: 0,
+                        val: ok,
+                    },
+                );
+                self.ir.push_inst(
+                    self.cur_bb,
+                    IrType::Void,
+                    Op::Store {
+                        ptr: opt_p,
+                        offset: 4,
+                        val: v,
+                    },
+                );
+                opt_p
+            }
+            ResolvedCall::CharLenUtf8 { recv } => {
+                let c = self.lower_expr(recv);
+                let c80 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0x80));
+                let c800 = self.ir.push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0x800));
+                let c10000 = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I32, Op::ConstInt(0x1_0000));
+                let g1 = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Uge, c, c80));
+                let g2 = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Uge, c, c800));
+                let g3 = self
+                    .ir
+                    .push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Uge, c, c10000));
+                let a1 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::Add(g1, g2));
+                let a2 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::Add(a1, g3));
+                let one = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ConstInt(1));
+                let n8 = self.ir.push_inst(self.cur_bb, IrType::I8, Op::Add(a2, one));
+                self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(n8))
             }
             ResolvedCall::AsciiMethod { recv, op } => {
                 let v = self.lower_expr(recv);
@@ -18083,16 +18466,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         ValueId::NONE
                     }
                     StringOp::Push => {
-                        let ev = self.lower_expr(call_args[0].expr);
-                        let ev = self.coerce_value(ev, TypeId::U8);
-                        let ep = self.spill_scalar_to_temp(ev, TypeId::U8);
-                        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                        let r = self.ir.push_args(&[sp, one, ep]);
+                        let cv = self.lower_expr(call_args[0].expr);
+                        let cv32 = self.coerce_value(cv, TypeId::U32);
+                        let r = self.ir.push_args(&[sp, cv32]);
                         self.ir.push_inst(
                             self.cur_bb,
                             IrType::Void,
                             Op::CallRuntime {
-                                func: RuntimeFn::VecPush,
+                                func: RuntimeFn::StringPushChar,
                                 args: r,
                             },
                         );
@@ -18111,13 +18492,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let out_p =
                             self.ir
                                 .push_inst(self.cur_bb, IrType::Ptr, Op::Add(opt_ptr, off_v));
-                        let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                        let r = self.ir.push_args(&[sp, one, out_p]);
+                        let r = self.ir.push_args(&[sp, out_p]);
                         let tag = self.ir.push_inst(
                             self.cur_bb,
                             IrType::I8,
                             Op::CallRuntime {
-                                func: RuntimeFn::VecPop,
+                                func: RuntimeFn::StringPopChar,
                                 args: r,
                             },
                         );
@@ -18145,16 +18525,46 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             IrType::I8,
                             Op::ICmp(ICmpCond::Ult, n64, cur_len),
                         );
-                        let new_len = self.emit_select(lt, n64, cur_len, IrType::I64);
+                        let trunc_bb = self.ir.create_block(&[]);
+                        let done_bb = self.ir.create_block(&[]);
+                        self.ir.set_term(
+                            self.cur_bb,
+                            Term::BrIf {
+                                cond: lt,
+                                then_bb: trunc_bb,
+                                then_args: ArgRange::EMPTY,
+                                else_bb: done_bb,
+                                else_args: ArgRange::EMPTY,
+                            },
+                        );
+                        self.cur_bb = trunc_bb;
+                        self.ir.begin_block(trunc_bb);
+                        if self.const_int_expr(call_args[0].expr) != Some(0) {
+                            let data_ptr = self.ir.push_inst(
+                                self.cur_bb,
+                                IrType::Ptr,
+                                Op::Load { ptr: sp, offset: 0 },
+                            );
+                            self.emit_utf8_boundary_check(data_ptr, cur_len, n64, true);
+                        }
                         self.ir.push_inst(
                             self.cur_bb,
                             IrType::Void,
                             Op::Store {
                                 ptr: sp,
                                 offset: 8,
-                                val: new_len,
+                                val: n64,
                             },
                         );
+                        self.ir.set_term(
+                            self.cur_bb,
+                            Term::Br {
+                                target: done_bb,
+                                args: ArgRange::EMPTY,
+                            },
+                        );
+                        self.cur_bb = done_bb;
+                        self.ir.begin_block(done_bb);
                         ValueId::NONE
                     }
                     StringOp::PushFmt => {
@@ -18229,6 +18639,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             },
                         );
                         out_p
+                    }
+                    StringOp::AsPtr => {
+                        self.ir
+                            .push_inst(self.cur_bb, IrType::Ptr, Op::Load { ptr: sp, offset: 0 })
                     }
                     StringOp::IntoBytes => {
                         let slot = self.ir.new_no_escape_slot(24, 8);
@@ -24661,7 +25075,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     } else {
                         sty
                     };
-                    let (ge_cc, lt_cc) = if base_ty.is_unsigned_int() {
+                    let (ge_cc, lt_cc) = if base_ty.is_unsigned_int() || base_ty == TypeId::CHAR {
                         (ICmpCond::Uge, ICmpCond::Ult)
                     } else {
                         (ICmpCond::Sge, ICmpCond::Slt)
@@ -25256,6 +25670,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             | ExprKind::IntWide(_, _)
             | ExprKind::Float(_, _)
             | ExprKind::Bool(_)
+            | ExprKind::Char(_)
             | ExprKind::Byte(_)
             | ExprKind::Str(_)
             | ExprKind::Ident(_) => true,
@@ -26971,6 +27386,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             ExprKind::Bool(_)
             | ExprKind::Int(_, _)
             | ExprKind::Float(_, _)
+            | ExprKind::Char(_)
             | ExprKind::Byte(_)
             | ExprKind::Ident(_) => true,
             ExprKind::Paren(inner) | ExprKind::Unary(_, inner) | ExprKind::Cast(inner, _, _) => {
@@ -28021,6 +28437,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 | ExprKind::IntWide(..)
                 | ExprKind::Float(..)
                 | ExprKind::Bool(_)
+                | ExprKind::Char(_)
                 | ExprKind::Byte(_)
                 | ExprKind::Str(_)
                 | ExprKind::Ident(_) => 0u8,
@@ -28261,6 +28678,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             | ExprKind::IntWide(..)
             | ExprKind::Float(..)
             | ExprKind::Bool(_)
+            | ExprKind::Char(_)
             | ExprKind::Byte(_)
             | ExprKind::Str(_)
             | ExprKind::Ident(_) => {}
