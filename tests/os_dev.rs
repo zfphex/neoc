@@ -309,10 +309,10 @@ fn efi_main() -> u64:
 }
 
 #[test]
-fn neokernel_builds_cleanly_for_both_x64_and_arm64_and_boots_in_qemu() {
+fn neokernel_x64_builds_and_boots_in_qemu() {
     let entry = Path::new("examples/neokernel/main.neo");
 
-    // 1. Compile x86-64 UEFI image and verify zero imports + zero SIMD instructions
+    // Compile x86-64 UEFI image and verify zero imports + zero SIMD instructions
     let mut x64_opts = uefi_opts(TargetArch::X86_64);
     x64_opts.record_lines = true;
     let x64_prog = compile_file(entry, x64_opts)
@@ -328,46 +328,54 @@ fn neokernel_builds_cleanly_for_both_x64_and_arm64_and_boots_in_qemu() {
         );
     }
 
-    // 2. Compile AArch64-v8 UEFI image and verify zero imports + zero LSE + 2048B vector alignment
-    let mut arm_opts = uefi_opts(TargetArch::AArch64);
-    arm_opts.arm64_lse = false;
-    let arm_prog = compile_file(entry, arm_opts)
-        .unwrap_or_else(|e| panic!("neokernel arm64-v8 build failed:\n{e}"));
-    assert!(arm_prog.linked.imports.is_empty());
-    let vbar_off = arm_prog
-        .linked
-        .fn_symbols
-        .iter()
-        .find(|(n, _)| n == "arm64_el1_vectors")
-        .map(|(_, o)| *o)
-        .expect("arm64_el1_vectors symbol");
-    assert_eq!(vbar_off % 2048, 0, "arm64_el1_vectors must be 2048-byte aligned");
-
-    // 3. Boot x86-64 UEFI kernel in 4-core QEMU if QEMU + OVMF are installed on host
+    // Boot x86-64 UEFI kernel in 4-core QEMU if QEMU + OVMF are installed on host
     let qemu_x64 = Path::new(r"C:\Program Files\qemu\qemu-system-x86_64.exe");
     let ovmf_x64 = Path::new(r"C:\Program Files\qemu\share\edk2-x86_64-code.fd");
     if qemu_x64.is_file() && ovmf_x64.is_file() {
-        let esp = std::env::temp_dir().join("neoc_test_esp_x64");
+        let pid = std::process::id();
+        let esp = std::env::temp_dir().join(format!("neoc_test_esp_x64_{pid}"));
+        let log_path = std::env::temp_dir().join(format!("neoc_test_serial_x64_{pid}.log"));
+        let _ = std::fs::remove_dir_all(&esp);
         let boot_dir = esp.join("EFI").join("BOOT");
         std::fs::create_dir_all(&boot_dir).unwrap();
         std::fs::write(boot_dir.join("BOOTX64.EFI"), emit_uefi_pe(&x64_prog.linked)).unwrap();
+        let log_file = std::fs::File::create(&log_path).unwrap();
 
-        let out = std::process::Command::new(qemu_x64)
+        let mut child = std::process::Command::new(qemu_x64)
             .args([
                 "-machine", "pc",
                 "-cpu", "max",
                 "-smp", "4",
-                "-m", "256M",
+                "-m", "128M",
+                "-net", "none",
+                "-boot", "menu=on,splash-time=0",
                 "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", ovmf_x64.display()),
-                "-drive", &format!("format=raw,file=fat:rw:{}", esp.display()),
+                "-drive", &format!("if=virtio,format=raw,readonly=on,file=fat:ro:{}", esp.display()),
                 "-serial", "stdio",
                 "-display", "none",
                 "-no-reboot",
                 "-device", "isa-debug-exit,iobase=0xf4,iosize=0x04",
             ])
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(log_file))
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .expect("failed to launch qemu-system-x86_64");
-        let serial = String::from_utf8_lossy(&out.stdout);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let serial = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let _ = std::fs::remove_dir_all(&esp);
+                let _ = std::fs::remove_file(&log_path);
+                panic!("qemu-system-x86_64 timed out after 20s:\n{serial}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let serial = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&esp);
+        let _ = std::fs::remove_file(&log_path);
         for expected in [
             "[PASS] per_cpu_gs_root",
             "[PASS] mmio_volatile_and_pci",
@@ -386,32 +394,74 @@ fn neokernel_builds_cleanly_for_both_x64_and_arm64_and_boots_in_qemu() {
                 "missing `{expected}` in QEMU x64 serial output:\n{serial}"
             );
         }
-        let _ = std::fs::remove_dir_all(&esp);
     }
+}
 
-    // 4. Boot AArch64-v8 UEFI kernel in QEMU (`cortex-a53`) if QEMU + AArch64 OVMF are installed
+#[test]
+fn neokernel_arm64_builds_and_boots_in_qemu() {
+    let entry = Path::new("examples/neokernel/main.neo");
+
+    // Compile AArch64-v8 UEFI image and verify zero imports + zero LSE + 2048B vector alignment
+    let mut arm_opts = uefi_opts(TargetArch::AArch64);
+    arm_opts.arm64_lse = false;
+    let arm_prog = compile_file(entry, arm_opts)
+        .unwrap_or_else(|e| panic!("neokernel arm64-v8 build failed:\n{e}"));
+    assert!(arm_prog.linked.imports.is_empty());
+    let vbar_off = arm_prog
+        .linked
+        .fn_symbols
+        .iter()
+        .find(|(n, _)| n == "arm64_el1_vectors")
+        .map(|(_, o)| *o)
+        .expect("arm64_el1_vectors symbol");
+    assert_eq!(vbar_off % 2048, 0, "arm64_el1_vectors must be 2048-byte aligned");
+
+    // Boot AArch64-v8 UEFI kernel in QEMU (`cortex-a53`) if QEMU + AArch64 OVMF are installed
     let qemu_arm = Path::new(r"C:\Program Files\qemu\qemu-system-aarch64.exe");
     let ovmf_arm = Path::new(r"C:\Program Files\qemu\share\edk2-aarch64-code.fd");
     if qemu_arm.is_file() && ovmf_arm.is_file() {
-        let esp = std::env::temp_dir().join("neoc_test_esp_arm64");
+        let pid = std::process::id();
+        let esp = std::env::temp_dir().join(format!("neoc_test_esp_arm64_{pid}"));
+        let log_path = std::env::temp_dir().join(format!("neoc_test_serial_arm64_{pid}.log"));
+        let _ = std::fs::remove_dir_all(&esp);
         let boot_dir = esp.join("EFI").join("BOOT");
         std::fs::create_dir_all(&boot_dir).unwrap();
         std::fs::write(boot_dir.join("BOOTAA64.EFI"), emit_uefi_pe(&arm_prog.linked)).unwrap();
+        let log_file = std::fs::File::create(&log_path).unwrap();
 
-        let out = std::process::Command::new(qemu_arm)
+        let mut child = std::process::Command::new(qemu_arm)
             .args([
                 "-machine", "virt",
                 "-cpu", "cortex-a53",
-                "-m", "256M",
+                "-m", "128M",
+                "-net", "none",
+                "-boot", "menu=on,splash-time=0",
                 "-drive", &format!("if=pflash,format=raw,readonly=on,file={}", ovmf_arm.display()),
-                "-drive", &format!("format=raw,file=fat:rw:{}", esp.display()),
+                "-drive", &format!("format=raw,readonly=on,file=fat:ro:{}", esp.display()),
                 "-serial", "stdio",
                 "-display", "none",
                 "-no-reboot",
             ])
-            .output()
+            .stdin(std::process::Stdio::null())
+            .stdout(std::process::Stdio::from(log_file))
+            .stderr(std::process::Stdio::null())
+            .spawn()
             .expect("failed to launch qemu-system-aarch64");
-        let serial = String::from_utf8_lossy(&out.stdout);
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(20);
+        while child.try_wait().unwrap().is_none() {
+            if std::time::Instant::now() >= deadline {
+                let _ = child.kill();
+                let _ = child.wait();
+                let serial = std::fs::read_to_string(&log_path).unwrap_or_default();
+                let _ = std::fs::remove_dir_all(&esp);
+                let _ = std::fs::remove_file(&log_path);
+                panic!("qemu-system-aarch64 timed out after 20s:\n{serial}");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        let serial = std::fs::read_to_string(&log_path).unwrap_or_default();
+        let _ = std::fs::remove_dir_all(&esp);
+        let _ = std::fs::remove_file(&log_path);
         for expected in [
             "[PASS] arm64_tpidr_el1_root",
             "[PASS] stack_align_4096",
@@ -425,7 +475,6 @@ fn neokernel_builds_cleanly_for_both_x64_and_arm64_and_boots_in_qemu() {
                 "missing `{expected}` in QEMU arm64 serial output:\n{serial}"
             );
         }
-        let _ = std::fs::remove_dir_all(&esp);
     }
 }
 
