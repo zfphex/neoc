@@ -4603,7 +4603,7 @@ fn emit_x64_inst(
                 ),
             }
         }
-        Op::TrapBounds { .. } | Op::Assume { .. } => {}
+        Op::TrapBounds { .. } | Op::Assume { .. } | Op::SlotDead(_) => {}
         Op::Trap => {
             X64Enc::new(buf).ud2();
         }

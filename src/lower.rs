@@ -1285,6 +1285,7 @@ enum CleanupEntry {
     DropValue {
         lid: LocalId,
     },
+    SlotDead(SlotId),
     RegionRestore {
         region_val: ValueId,
         cp_val: ValueId,
@@ -1652,6 +1653,10 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 }
                 CleanupEntry::DropValue { lid } => {
                     self.emit_drop_local(lid);
+                }
+                CleanupEntry::SlotDead(slot) => {
+                    self.ir
+                        .push_inst(self.cur_bb, IrType::Void, Op::SlotDead(slot));
                 }
                 CleanupEntry::RegionRestore { region_val, cp_val } => {
                     let args = self.ir.push_args(&[region_val, cp_val]);
@@ -3859,6 +3864,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         (dm.size, dm.align.max(1).max(extra_al))
                     };
                     let slot = self.ir.new_slot(sz.max(1), al);
+                    self.cleanups.push(CleanupEntry::SlotDead(slot));
                     Some((
                         self.ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot)),
@@ -3879,12 +3885,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let v = self.lower_expr(*init);
                 self.pending_dest = prev_dest;
                 if dst_slot_p.is_none() {
-                    if let Some(a) = *align {
-                        if let Some(inst) = self.ir.insts.iter().rev().find(|i| i.dst == v) {
-                            if let Op::SlotAddr(s) = inst.op {
-                                let cur = &mut self.ir.slots[s.0 as usize].align;
-                                *cur = (*cur).max(a);
-                            }
+                    let def_idx = self.ir.val_def.get(v.0 as usize).copied().unwrap_or(u32::MAX);
+                    if def_idx != u32::MAX
+                        && (def_idx as usize) < self.ir.insts.len()
+                        && let Op::SlotAddr(s) = self.ir.insts[def_idx as usize].op
+                    {
+                        if let Some(a) = *align {
+                            let cur = &mut self.ir.slots[s.0 as usize].align;
+                            *cur = (*cur).max(a);
+                        }
+                        if !self.typed.is_scalar_ir(self.index, dst_ty)
+                            && self.typed.locals[lid.0 as usize].borrow_origin == BorrowOrigin::None
+                        {
+                            self.ir.slots[s.0 as usize].no_escape = false;
+                            self.cleanups.push(CleanupEntry::SlotDead(s));
                         }
                     }
                 }
@@ -4451,6 +4465,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     };
                     let dp = if is_new {
                         let slot = self.ir.new_slot(sz.max(1), al);
+                        self.cleanups.push(CleanupEntry::SlotDead(slot));
                         self.ir
                             .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
                     } else {
@@ -4472,6 +4487,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let rhs = self.lower_expr(*value);
                 self.pending_dest = prev_dest;
                 let rhs = self.coerce_value(rhs, dst_ty);
+                if is_new
+                    && dst_slot_p.is_none()
+                    && is_agg_assign
+                    && !self.typed.locals[lid.0 as usize].is_borrowed()
+                {
+                    let def_idx = self.ir.val_def.get(rhs.0 as usize).copied().unwrap_or(u32::MAX);
+                    if def_idx != u32::MAX
+                        && (def_idx as usize) < self.ir.insts.len()
+                        && let Op::SlotAddr(s) = self.ir.insts[def_idx as usize].op
+                    {
+                        self.ir.slots[s.0 as usize].no_escape = false;
+                        self.cleanups.push(CleanupEntry::SlotDead(s));
+                    }
+                }
                 let new_val = if *op == AssignOp::Assign {
                     if let Some((dst_p, sz)) = dst_slot_p {
                         if rhs != dst_p && rhs != ValueId::NONE && sz > 0 {
@@ -4983,6 +5012,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                             (fm.size, fm.align.max(1))
                         };
                         let slot = self.ir.new_slot(sz.max(1), al);
+                        self.cleanups.push(CleanupEntry::SlotDead(slot));
                         let dst_p =
                             self.ir
                                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot));
@@ -11389,7 +11419,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         {
             dp
         } else {
-            let slot = self.ir.new_slot(size, align);
+            let slot = self.ir.new_no_escape_slot(size, align);
             self.ir
                 .push_inst(self.cur_bb, IrType::Ptr, Op::SlotAddr(slot))
         }

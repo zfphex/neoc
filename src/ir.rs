@@ -651,6 +651,8 @@ pub enum Op {
         b: ValueId,
         kind: u8,
     },
+    /// Lexical end-of-scope lifetime marker for a stack slot (zero machine code emitted).
+    SlotDead(SlotId),
     Trap,
 }
 
@@ -696,6 +698,7 @@ impl Inst {
             | Op::CallRet(_)
             | Op::TrapBounds { .. }
             | Op::Assume { .. }
+            | Op::SlotDead(_)
             | Op::Trap
             | Op::SAddTrap(..)
             | Op::UAddTrap(..)
@@ -748,6 +751,7 @@ impl Inst {
             | Op::ConstInt(_)
             | Op::ConstFloat(_)
             | Op::SlotAddr(_)
+            | Op::SlotDead(_)
             | Op::DataAddr(_)
             | Op::ObjcSelRef(_)
             | Op::ObjcClassRef(_)
@@ -1202,6 +1206,7 @@ impl IrFunc {
             | Op::ConstInt(_)
             | Op::ConstFloat(_)
             | Op::SlotAddr(_)
+            | Op::SlotDead(_)
             | Op::DataAddr(_)
             | Op::ObjcSelRef(_)
             | Op::ObjcClassRef(_)
@@ -2080,6 +2085,11 @@ fn verify_inst_types(func: &IrFunc, bi: usize, inst: Inst) -> Result<(), String>
             }
             if inst.ty != IrType::Ptr {
                 return Err(format!("bb{bi}: slot_addr must produce Ptr"));
+            }
+        }
+        Op::SlotDead(slot) => {
+            if (slot.0 as usize) >= func.slots.len() {
+                return Err(format!("bb{bi}: invalid stack slot {}", slot.0));
             }
         }
         Op::Load { ptr, .. }
@@ -4327,7 +4337,7 @@ fn interp_call(
                         }
                         0
                     }
-                    Op::Assume { .. } => 0,
+                    Op::Assume { .. } | Op::SlotDead(_) => 0,
                     Op::Trap => return Err("trap executed".into()),
                 };
                 if inst.dst != ValueId::NONE {

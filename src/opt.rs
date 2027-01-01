@@ -4471,7 +4471,7 @@ fn clone_callee_inst(
         inst.dst = val_map[inst.dst.0 as usize];
     }
     match &mut inst.op {
-        Op::SlotAddr(s) => s.0 += slot_off,
+        Op::SlotAddr(s) | Op::SlotDead(s) => s.0 += slot_off,
         Op::TrapBounds { idx, len, loc_id } => {
             *idx = val_map[idx.0 as usize];
             *len = val_map[len.0 as usize];

@@ -4583,7 +4583,7 @@ fn emit_arm64_inst(
                 emit_arm64_move(dst_loc, ret_loc, inst.ty, frame, cfg, buf);
             }
         }
-        Op::TrapBounds { .. } | Op::Assume { .. } => {}
+        Op::TrapBounds { .. } | Op::Assume { .. } | Op::SlotDead(_) => {}
         Op::Trap => {
             Arm64Enc::new(buf).brk(0);
         }

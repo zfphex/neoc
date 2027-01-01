@@ -377,7 +377,9 @@ pub struct RegAllocScratch {
     slot_val: Vec<u32>,
     slot_start: Vec<u32>,
     slot_end: Vec<u32>,
+    slot_dead: Vec<u32>,
     slot_escaping: Vec<bool>,
+    slot_call_escaping: Vec<bool>,
     slot_live: Vec<usize>,
     slot_active: Vec<(u32, u32, u32)>, // (end_pos, byte_start, byte_end), kept sorted by byte_start
     // Cold-path scratch for branch-aware regalloc (untouched when `num_spills == 0`).
@@ -417,7 +419,9 @@ impl RegAllocScratch {
         self.slot_val.clear();
         self.slot_start.clear();
         self.slot_end.clear();
+        self.slot_dead.clear();
         self.slot_escaping.clear();
+        self.slot_call_escaping.clear();
         self.slot_live.clear();
         self.slot_active.clear();
         self.ba_old_locs.clear();
@@ -2869,6 +2873,10 @@ fn layout_stack_slots(
     scratch.slot_end.resize(nslots, 0);
     scratch.slot_escaping.clear();
     scratch.slot_escaping.resize(nslots, false);
+    scratch.slot_dead.clear();
+    scratch.slot_dead.resize(nslots, u32::MAX);
+    scratch.slot_call_escaping.clear();
+    scratch.slot_call_escaping.resize(nslots, false);
     let lf: &LoopForest = if let Some(lf) =
         precomputed_loops.filter(|lf| lf.block_lpos.len() == nblocks)
     {
@@ -2888,7 +2896,9 @@ fn layout_stack_slots(
     let val_slot = &mut scratch.slot_val;
     let slot_start = &mut scratch.slot_start;
     let slot_end = &mut scratch.slot_end;
+    let slot_dead = &mut scratch.slot_dead;
     let slot_escaping = &mut scratch.slot_escaping;
+    let slot_call_escaping = &mut scratch.slot_call_escaping;
     let block_start = &mut scratch.block_start;
     let block_end = &mut scratch.block_end;
     let layout = &lf.layout;
@@ -2918,6 +2928,12 @@ fn layout_stack_slots(
                         if p > slot_end[s] {
                             slot_end[s] = p;
                         }
+                    }
+                }
+                Op::SlotDead(sid) => {
+                    let s = sid.0 as usize;
+                    if slot_dead[s] == u32::MAX || p > slot_dead[s] {
+                        slot_dead[s] = p;
                     }
                 }
                 Op::Copy(a) => {
@@ -2996,8 +3012,14 @@ fn layout_stack_slots(
                 let s = val_slot[u.0 as usize];
                 if s != NO_SLOT {
                     let si = s as usize;
-                    if op_escapes_uses && !(is_default_call && func.slots[si].no_escape) {
-                        slot_escaping[si] = true;
+                    if op_escapes_uses {
+                        if is_default_call {
+                            if !func.slots[si].no_escape {
+                                slot_call_escaping[si] = true;
+                            }
+                        } else {
+                            slot_escaping[si] = true;
+                        }
                     }
                     if p < slot_start[si] {
                         slot_start[si] = p;
@@ -3028,8 +3050,23 @@ fn layout_stack_slots(
     }
     let total_pos = pos;
 
-    // Extend any non-escaping slot touched inside a loop across the full loop span
-    // `[hdr_p, back_p]` (innermost-to-outermost) so loop-carried slots never overlap.
+    // Bound call-escaping named-local slots by their lexical `Op::SlotDead` scope exit
+    // (or fall back to full-function escaping if no `SlotDead` marker was emitted).
+    for s in 0..nslots {
+        if slot_call_escaping[s] && !slot_escaping[s] && slot_start[s] != u32::MAX {
+            if slot_dead[s] != u32::MAX {
+                if slot_dead[s] > slot_end[s] {
+                    slot_end[s] = slot_dead[s];
+                }
+            } else {
+                slot_escaping[s] = true;
+            }
+        }
+    }
+
+    // Extend slots touched across loops (innermost-to-outermost) so loop-carried slots never overlap.
+    // Loop-local `no_escape` temporaries strictly inside `[hdr_p, back_p]` cannot be loop-carried
+    // (any terminator-carried address already sets `slot_escaping`), so they keep their tight range.
     if lf.loops.len() > 1 {
         for lp in lf.loops[1..].iter().rev() {
             let hdr_p = block_start[lp.begin as usize];
@@ -3039,6 +3076,12 @@ fn layout_stack_slots(
                     continue;
                 }
                 if slot_start[s] <= back_p && slot_end[s] >= hdr_p {
+                    if func.slots[s].no_escape
+                        && slot_start[s] >= hdr_p
+                        && slot_end[s] <= back_p
+                    {
+                        continue;
+                    }
                     if hdr_p < slot_start[s] {
                         slot_start[s] = hdr_p;
                     }
