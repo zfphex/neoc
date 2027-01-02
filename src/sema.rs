@@ -31174,26 +31174,39 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                 let vname = self.interner.resolve_sym(vname_sym);
                 let mut payload_arr = [TypeId::ERROR; 8];
                 let mut payload_len = 0usize;
+                let mut matched_variant = false;
                 match &self.tmeta(scrutinee_ty).kind {
                     TypeKind::Option(t) if vname == "Some" => {
                         payload_arr[0] = *t;
                         payload_len = 1;
+                        matched_variant = true;
                     }
                     TypeKind::Result(ok, _) if vname == "Ok" => {
                         payload_arr[0] = *ok;
                         payload_len = 1;
+                        matched_variant = true;
                     }
                     TypeKind::Result(_, err) if vname == "Err" => {
                         payload_arr[0] = *err;
                         payload_len = 1;
+                        matched_variant = true;
                     }
                     TypeKind::Enum(em) => {
                         if let Some(v) = em.variants.iter().find(|v| v.name == vname_sym) {
                             payload_len = v.payload.len().min(8);
                             payload_arr[..payload_len].copy_from_slice(&v.payload[..payload_len]);
+                            matched_variant = true;
                         }
                     }
                     _ => {}
+                }
+                if !matched_variant && scrutinee_ty != TypeId::ERROR {
+                    let got = self.fmt_ty(scrutinee_ty);
+                    self.diags.error(
+                        pat.span,
+                        "pat.type",
+                        format!("pattern `{vname}(...)` cannot match value of type `{got}`"),
+                    );
                 }
                 let sstart = sub_range.start as usize;
                 let slen = sub_range.len as usize;
