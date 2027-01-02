@@ -708,6 +708,7 @@ fn compute_liveness(
                         func: crate::runtime::RuntimeFn::TrapBounds
                             | crate::runtime::RuntimeFn::TrapBoundsAt
                             | crate::runtime::RuntimeFn::TrapBoundsLoc
+                            | crate::runtime::RuntimeFn::TrapContractLoc
                             | crate::runtime::RuntimeFn::TrapDivZero
                             | crate::runtime::RuntimeFn::TrapOverflow
                             | crate::runtime::RuntimeFn::TrapUtf8
@@ -1294,6 +1295,7 @@ fn try_branch_aware_linear_scan(
                         func: crate::runtime::RuntimeFn::TrapBounds
                             | crate::runtime::RuntimeFn::TrapBoundsAt
                             | crate::runtime::RuntimeFn::TrapBoundsLoc
+                            | crate::runtime::RuntimeFn::TrapContractLoc
                             | crate::runtime::RuntimeFn::TrapDivZero
                             | crate::runtime::RuntimeFn::TrapOverflow
                             | crate::runtime::RuntimeFn::TrapUtf8

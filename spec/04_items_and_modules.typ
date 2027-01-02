@@ -204,7 +204,7 @@ FunctionDecl :
     "fn" ( Identifier "." )? Identifier
     "(" ParamList? ")"
     ( "->" ReturnType FromClause? )? ":" NEWLINE
-    INDENT SetParam* Statement+ DEDENT
+    ( INDENT SetParam* Statement* DEDENT )?
 
 FromClause :
     "from" ( Identifier | "(" Identifier ( "," Identifier )* ","? ")" )
@@ -257,7 +257,9 @@ SetSpreadArgs :
 #rule("items.fn.tail-return")[
   A function MAY return explicitly via `return expr` or implicitly by evaluating a final
   tail expression at the end of its body (or at the end of every branch of a tail `if` or
-  `match` expression).
+  `match` expression). A `void` function MAY have an empty body (a bare `fn name():` with
+  no indented statements underneath); a non-`void` function with an empty body is a
+  compile-time return-type error.
 ]
 
 #rule("items.fn.multi-return")[

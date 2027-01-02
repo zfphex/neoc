@@ -9463,21 +9463,71 @@ fn main() -> i32:
         123
     );
 
-    // Signed `@requires(x >= 0)` and `@requires(x > 0)` must trap on negative inputs.
+    // Signed `@requires(x >= 0)` and `@requires(x > 0)`:
+    // - Statically-known violating constant arguments are caught at compile time (`codegen.contract`).
+    // - Dynamic violating arguments trap at runtime with a contract violation message.
     for (pred, arg) in [("x >= 0", "-1"), ("x > 0", "-1"), ("x > 0", "0")] {
-        let trap_src = format!(
+        let static_src = format!(
             "@requires({pred})\nfn f(x: i32) -> i32:\n    return x\nfn main() -> i32:\n    return f({arg})\n"
+        );
+        let err = compile_source("signed_static.neo", &static_src, CompileOptions::default())
+            .err()
+            .expect("static signed contract violation must fail at compile time");
+        assert!(err.has_rule("codegen.contract"), "{err}");
+
+        let trap_src = format!(
+            "@requires({pred})\nfn f(x: i32) -> i32:\n    return x\nfn main() -> i32:\n    mut v: i32 = {arg}\n    return f(v)\n"
         );
         let (tp, tir) =
             compile_source_with_ir("signed_trap.neo", &trap_src, CompileOptions::default())
                 .expect("compile signed trap test");
         let res =
             interp_program_with_rodata(&tir, &tp.rodata, tp.index.entry_fn.unwrap().0 as usize, &[]);
+        let err_msg = res.expect_err(&format!("expected `@requires({pred})` to trap on `{arg}`"));
         assert!(
-            res.is_err(),
-            "expected `@requires({pred})` to trap on `{arg}`, got {res:?}"
+            err_msg.contains(&format!("@requires({pred})")),
+            "expected contract trap message for `{pred}`, got `{err_msg}`"
         );
     }
+
+    // Sequence length relation `@requires(a.len() == b.len())`:
+    // - Fixed arrays with mismatched lengths are caught at compile time.
+    let len_static_src = r#"
+@requires(a.len() == b.len())
+fn pair(a: [i32], b: [i32]) -> i64:
+    return a.len() as i64
+fn main() -> i32:
+    x: [i32, 5] = [1, 2, 3, 4, 5]
+    y: [i32, 6] = [1, 2, 3, 4, 5, 6]
+    return pair(x, y) as i32
+"#;
+    let err = compile_source("len_static.neo", len_static_src, CompileOptions::default())
+        .err()
+        .expect("static len relation violation must fail at compile time");
+    assert!(err.has_rule("codegen.contract"), "{err}");
+
+    // - Dynamic slices with mismatched lengths trap at runtime with the `@requires` clause.
+    let len_dyn_src = r#"
+@requires(a.len() == b.len())
+fn pair(a: [i32], b: [i32]) -> i64:
+    return a.len() as i64
+fn call_pair(a: [i32], b: [i32]) -> i64:
+    return pair(a, b)
+fn main() -> i32:
+    x: [i32, 5] = [1, 2, 3, 4, 5]
+    y: [i32, 6] = [1, 2, 3, 4, 5, 6]
+    return call_pair(x, y) as i32
+"#;
+    let (tp, tir) =
+        compile_source_with_ir("len_dyn.neo", len_dyn_src, CompileOptions::default())
+            .expect("compile dynamic len trap test");
+    let err_msg =
+        interp_program_with_rodata(&tir, &tp.rodata, tp.index.entry_fn.unwrap().0 as usize, &[])
+            .expect_err("expected dynamic len contract to trap");
+    assert!(
+        err_msg.contains("@requires(a.len() == b.len())"),
+        "expected contract trap message, got `{err_msg}`"
+    );
 
     // Offset contract against a constant must produce a `codegen.contract` diagnostic.
     let bad_off = "@requires(i + 4 <= 16)\nfn f(i: u64) -> u64:\n    return i\nfn main() -> i32:\n    return 0\n";
@@ -10529,6 +10579,106 @@ fn main() -> i32:
         "fn main():\n    unsafe:\n        _ = Com.ptr()\n",
         "ffi.com.vtbl",
     );
+}
+
+#[test]
+fn bare_blocks_and_empty_functions() {
+    // Bare functions, structs, if/else/else-if, loops, unsafe, match arms, and comment-only bodies.
+    let src = r#"
+struct Empty:
+
+fn bare_eof_neighbor():
+
+fn bare_comment_only():
+    # TODO: implement later
+
+fn bare_immediate_next():
+fn helper(x: i32) -> i32:
+    if x > 0:
+    if x > 10:
+        # TODO
+    if x > 20:
+    else:
+        return x + 1
+    if x > 30:
+        return x + 2
+    else:
+    if x > 40:
+    else if x > 5:
+        return x + 3
+    else:
+    loop i in 0..3:
+    mut n = 0
+    loop n < 0:
+    unsafe:
+    match x:
+        0:
+        1:
+            return 100
+        _:
+    return x
+
+fn main() -> i32:
+    bare_eof_neighbor()
+    bare_comment_only()
+    bare_immediate_next()
+    a = helper(5)   # hits `else: return x + 1` => 6
+    b = helper(25)  # hits `else if x > 5: return x + 3` => 28
+    c = helper(35)  # hits `if x > 30: return x + 2` => 37
+    return a + b + c
+"#;
+    assert_eq!(
+        run_jit_i32(src, CompileOptions::default()).expect("bare blocks JIT"),
+        6 + 28 + 37
+    );
+
+    // Bare `fn main():` at EOF with and without trailing newline.
+    for src in [
+        "fn main():",
+        "fn main():\n",
+        "fn main():\n    x = 1\n    if x > 0:",
+        "fn main():\n    x = 1\n    if x > 0:\n",
+        "fn main():\n    x = 1\n    if x > 0:\n    else:",
+    ] {
+        compile_source("bare_eof.neo", src, CompileOptions::default())
+            .unwrap_or_else(|e| panic!("expected `{src}` to compile, got: {e}"));
+    }
+
+    // Bare `if` followed by a parenthesized statement on the next line must NOT attach `(...)` as a call.
+    let src_next_paren = r#"
+fn pair() -> (i32, i32):
+    return (10, 32)
+
+fn main() -> i32:
+    x = 1
+    if x > 0:
+    (a, b) = pair()
+    return a + b
+"#;
+    assert_eq!(
+        run_jit_i32(src_next_paren, CompileOptions::default()).expect("bare if before paren stmt"),
+        42
+    );
+
+    // Bare non-void function still produces a semantic missing-return error, not a parse error.
+    expect_error_rule("fn bad() -> i32:\n", "items.fn.tail-return");
+
+    // Inline `if`, `else:`, `unsafe:`, and `loop:` are still rejected.
+    expect_error_rule("fn main():\n    if true: x = 1\n", "expr.control.value");
+    expect_error_rule(
+        "fn main():\n    if true:\n        x = 1\n    else: x = 2\n",
+        "expr.control.value",
+    );
+    expect_error_rule("fn main():\n    unsafe: x = 1\n", "ffi.ptr.quarantine");
+    expect_error_rule("fn main():\n    loop: break\n", "lex.indent.stack");
+
+    // Formatter handles bare functions and bare `if` statements idempotently.
+    let fmt_in = "fn test():\n\nfn main():\n    x = 1\n    if x > 0:\n    y = 2\n";
+    let formatted = neoc::fmt::format_source(fmt_in, neoc::fmt::FmtConfig::default())
+        .expect("format bare blocks");
+    let formatted2 = neoc::fmt::format_source(&formatted, neoc::fmt::FmtConfig::default())
+        .expect("reformat bare blocks");
+    assert_eq!(formatted, formatted2);
 }
 
 

@@ -1995,6 +1995,7 @@ pub fn check_kernel_ir_contracts(
                         func: crate::runtime::RuntimeFn::TrapBounds
                             | crate::runtime::RuntimeFn::TrapBoundsAt
                             | crate::runtime::RuntimeFn::TrapBoundsLoc
+                            | crate::runtime::RuntimeFn::TrapContractLoc
                             | crate::runtime::RuntimeFn::TrapOverflow
                             | crate::runtime::RuntimeFn::TrapDivZero
                             | crate::runtime::RuntimeFn::TrapUtf8

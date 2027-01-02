@@ -1,6 +1,5 @@
+@requires(gas.len() == cost.len())
 kernel can_complete_circuit(gas: [i32], cost: [i32]) -> i64:
-    assert(gas.len() == cost.len())
-
     mut tank = 0
     mut start = 0
 

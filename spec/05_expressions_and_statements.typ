@@ -360,7 +360,7 @@ IsExpr :
 
 MatchExpr :
     "match" Expr ":" NEWLINE
-    INDENT MatchArm+ DEDENT
+    ( INDENT MatchArm+ DEDENT )?
 
 MatchArm :
     Pattern ( "if" Expr )? ":" ( Stmt NEWLINE | Block )
@@ -372,13 +372,14 @@ UnsafeExpr :
 
 #rule("expr.control.value")[
   `if`, `match`, and `unsafe:` MAY be used in expression position. `:` always introduces
-  an indented block on the next line (`if cond:`, `else:`, `unsafe:`, `or:`); inline `if`
-  is not supported. For inline value selection, use the built-in `select(cond, a, b)`
-  intrinsic (which also lowers to vector blend inside `simd loop`). Single-line `match`
-  arms accept any single-line statement (expression, assignment, `return`, `break`, or
-  `continue`). When used as an expression, every branch MUST evaluate to a compatible
-  type (or diverge via `return`, `break`, `continue`), and the final expression of each
-  branch is its yielded value.
+  a block on the next line (`if cond:`, `else:`, `unsafe:`, `or:`), which MAY be empty
+  (evaluating to `void`, with no `pass` keyword required); inline `if`, `else:`,
+  `unsafe:`, and `or:` on the same line are not supported. For inline value selection, use
+  the built-in `select(cond, a, b)` intrinsic (which also lowers to vector blend inside
+  `simd loop`). Single-line `match` arms accept any single-line statement (expression,
+  assignment, `return`, `break`, or `continue`). When used as an expression, every branch
+  MUST evaluate to a compatible type (or diverge via `return`, `break`, `continue`), and
+  the final expression of each branch is its yielded value.
 ]
 
 #rule("expr.is.pattern")[

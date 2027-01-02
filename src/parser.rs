@@ -1418,47 +1418,51 @@ impl<'a, I: SymInterner> TokCursor<'a, I> {
         let start = self.expect(TokKind::KwStruct, "types.struct.layout")?;
         let (name, _) = self.expect_ident("types.struct.layout")?;
         self.expect(TokKind::Colon, "types.struct.layout")?;
+        if !matches!(self.peek(), TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
+            self.expect(TokKind::Indent, "types.struct.layout")?;
+        }
         self.skip_newlines();
-        self.expect(TokKind::Indent, "types.struct.layout")?;
         let mut fields = Vec::new();
-        while !matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
-            self.skip_newlines();
-            if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
-                break;
-            }
-            let mut fattrs = Vec::new();
-            while self.peek() == TokKind::At {
-                self.parse_attr_line(&mut fattrs, false);
+        if self.eat(TokKind::Indent) {
+            while !matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+                self.skip_newlines();
+                if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+                    break;
+                }
+                let mut fattrs = Vec::new();
+                while self.peek() == TokKind::At {
+                    self.parse_attr_line(&mut fattrs, false);
+                    self.skip_newlines();
+                }
+                let (fname, fstart) = self.expect_ident("types.struct.layout")?;
+                self.expect(TokKind::Colon, "types.struct.layout")?;
+                let fty = self.parse_type_ref()?;
+                let mut default_span = None;
+                let mut fend = fty.span;
+                if self.eat(TokKind::Eq) {
+                    let d_start = self.cur_span().start;
+                    let mut d_end = d_start;
+                    while !matches!(
+                        self.peek(),
+                        TokKind::Newline | TokKind::Dedent | TokKind::Eof
+                    ) {
+                        d_end = self.bump().1.end;
+                    }
+                    default_span = Some(Span::new(self.file, d_start, d_end));
+                    fend = Span::new(self.file, d_start, d_end);
+                }
+                fields.push(StructFieldDecl {
+                    attrs: fattrs,
+                    name: fname,
+                    ty: fty,
+                    default_span,
+                    span: fstart.merge(fend),
+                });
                 self.skip_newlines();
             }
-            let (fname, fstart) = self.expect_ident("types.struct.layout")?;
-            self.expect(TokKind::Colon, "types.struct.layout")?;
-            let fty = self.parse_type_ref()?;
-            let mut default_span = None;
-            let mut fend = fty.span;
-            if self.eat(TokKind::Eq) {
-                let d_start = self.cur_span().start;
-                let mut d_end = d_start;
-                while !matches!(
-                    self.peek(),
-                    TokKind::Newline | TokKind::Dedent | TokKind::Eof
-                ) {
-                    d_end = self.bump().1.end;
-                }
-                default_span = Some(Span::new(self.file, d_start, d_end));
-                fend = Span::new(self.file, d_start, d_end);
-            }
-            fields.push(StructFieldDecl {
-                attrs: fattrs,
-                name: fname,
-                ty: fty,
-                default_span,
-                span: fstart.merge(fend),
-            });
-            self.skip_newlines();
+            self.eat(TokKind::Dedent);
         }
         let end = self.cur_span();
-        self.eat(TokKind::Dedent);
         Some(StructHeader {
             attrs,
             name,
@@ -2497,8 +2501,15 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     }
 
     fn parse_block(&mut self) -> Option<IdRange> {
+        if !matches!(self.peek(), TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
+            self.expect(TokKind::Indent, "lex.indent.stack")?;
+        }
+        let saved = self.pos;
         self.skip_newlines();
-        self.expect(TokKind::Indent, "lex.indent.stack")?;
+        if !self.eat(TokKind::Indent) {
+            self.pos = saved;
+            return Some(IdRange::EMPTY);
+        }
         let prev_base = self.block_base_expr_depth;
         self.block_base_expr_depth = self.expr_depth;
         let mark = self.scratch.stmt_buf.len();
@@ -2522,7 +2533,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     }
 
     fn parse_match_arm_body(&mut self) -> Option<IdRange> {
-        if self.peek() == TokKind::Newline {
+        if matches!(self.peek(), TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
             self.parse_block()
         } else {
             let prev_base = self.block_base_expr_depth;
@@ -2595,7 +2606,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
             TokKind::KwUnsafe => {
                 self.bump();
                 self.expect(TokKind::Colon, "ffi.ptr.quarantine")?;
-                if self.peek() != TokKind::Newline {
+                if !matches!(self.peek(), TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
                     let sp = self.cur_span();
                     self.diags.error(
                         sp,
@@ -3850,7 +3861,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 TokKind::KwOr if 1 >= min_bp => {
                     self.bump();
                     if self.eat(TokKind::Colon) {
-                        if self.peek() != TokKind::Newline {
+                        if !matches!(self.peek(), TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
                             let sp = self.cur_span();
                             self.diags.error(
                                 sp,
@@ -4332,7 +4343,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         let start = self.expect(TokKind::KwIf, "expr.control.value")?;
         let cond = self.parse_expr(0)?;
         self.expect(TokKind::Colon, "expr.control.value")?;
-        if self.peek() != TokKind::Newline {
+        if !matches!(self.peek(), TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
             let sp = self.cur_span();
             self.diags.error(
                 sp,
@@ -4366,7 +4377,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
                 return Some(self.arena.push_stmt_ids(&[st]));
             }
             self.expect(TokKind::Colon, "expr.control.value")?;
-            if self.peek() != TokKind::Newline {
+            if !matches!(self.peek(), TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
                 let sp = self.cur_span();
                 self.diags.error(
                     sp,
@@ -4384,7 +4395,7 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
     fn parse_unsafe_expr(&mut self) -> Option<ExprId> {
         let start = self.expect(TokKind::KwUnsafe, "ffi.ptr.quarantine")?;
         self.expect(TokKind::Colon, "ffi.ptr.quarantine")?;
-        if self.peek() != TokKind::Newline {
+        if !matches!(self.peek(), TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
             let sp = self.cur_span();
             self.diags.error(
                 sp,
@@ -4436,46 +4447,53 @@ impl<'a, I: SymInterner> BodyParser<'a, I> {
         let start = self.expect(TokKind::KwMatch, "pat.exhaustiveness")?;
         let scrutinee = self.parse_expr(0)?;
         self.expect(TokKind::Colon, "pat.exhaustiveness")?;
+        if !matches!(self.peek(), TokKind::Newline | TokKind::Dedent | TokKind::Eof) {
+            self.expect(TokKind::Indent, "pat.exhaustiveness")?;
+        }
+        let saved = self.pos;
         self.skip_newlines();
-        self.expect(TokKind::Indent, "pat.exhaustiveness")?;
         let mark = self.scratch.arm_buf.len();
-        while !matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
-            self.skip_newlines();
-            if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
-                break;
-            }
-            let astart = self.cur_span();
-            let Some(pat) = self.parse_pat() else {
-                self.scratch.arm_buf.truncate(mark);
-                return None;
-            };
-            let guard = if self.eat(TokKind::KwIf) {
-                let Some(g) = self.parse_expr(0) else {
+        if self.eat(TokKind::Indent) {
+            while !matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+                self.skip_newlines();
+                if matches!(self.peek(), TokKind::Dedent | TokKind::Eof) {
+                    break;
+                }
+                let astart = self.cur_span();
+                let Some(pat) = self.parse_pat() else {
                     self.scratch.arm_buf.truncate(mark);
                     return None;
                 };
-                Some(g)
-            } else {
-                None
-            };
-            if self.expect(TokKind::Colon, "pat.exhaustiveness").is_none() {
-                self.scratch.arm_buf.truncate(mark);
-                return None;
+                let guard = if self.eat(TokKind::KwIf) {
+                    let Some(g) = self.parse_expr(0) else {
+                        self.scratch.arm_buf.truncate(mark);
+                        return None;
+                    };
+                    Some(g)
+                } else {
+                    None
+                };
+                if self.expect(TokKind::Colon, "pat.exhaustiveness").is_none() {
+                    self.scratch.arm_buf.truncate(mark);
+                    return None;
+                }
+                let Some(body) = self.parse_match_arm_body() else {
+                    self.scratch.arm_buf.truncate(mark);
+                    return None;
+                };
+                let end = self.cur_span();
+                self.scratch.arm_buf.push(MatchArm {
+                    pat,
+                    guard,
+                    body,
+                    span: astart.merge(end),
+                });
+                self.skip_newlines();
             }
-            let Some(body) = self.parse_match_arm_body() else {
-                self.scratch.arm_buf.truncate(mark);
-                return None;
-            };
-            let end = self.cur_span();
-            self.scratch.arm_buf.push(MatchArm {
-                pat,
-                guard,
-                body,
-                span: astart.merge(end),
-            });
-            self.skip_newlines();
+            self.expect(TokKind::Dedent, "pat.exhaustiveness");
+        } else {
+            self.pos = saved;
         }
-        self.expect(TokKind::Dedent, "pat.exhaustiveness");
         let end = self.cur_span();
         let range = self.arena.push_match_arms(&self.scratch.arm_buf[mark..]);
         self.scratch.arm_buf.truncate(mark);

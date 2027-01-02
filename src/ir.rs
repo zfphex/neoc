@@ -272,6 +272,15 @@ pub enum AtomicRmwKind {
 /// Bit 31 of `Op::TrapBounds::loc_id`: `0` = trap if `idx >= len` (`Ult`), `1` = trap if `idx > len` (`Ule`).
 pub const TRAP_BOUNDS_ULE: u32 = 1 << 31;
 
+/// Per-trap source location and optional contract message for `Op::TrapBounds`.
+#[derive(Clone, Copy, Debug)]
+pub struct TrapLoc {
+    pub file_did: DataId,
+    pub packed_line_col: u32,
+    /// `DataId(u32::MAX)` for standard bounds traps; otherwise null-terminated contract detail C string in rodata.
+    pub contract_did: DataId,
+}
+
 /// Kind tags for compile-time `Op::Assume { a, b, kind }` fact seeds.
 pub const ASSUME_ULE: u8 = 0;
 pub const ASSUME_ULT: u8 = 1;
@@ -989,8 +998,8 @@ pub struct IrFunc {
     pub args: Vec<ValueId>,
     pub blocks: Vec<Block>,
     pub slots: Vec<StackSlot>,
-    /// Per-trap source locations `(file_cstr_data_id, (line << 12) | col)` for `Op::TrapBounds`.
-    pub trap_locs: Vec<(DataId, u32)>,
+    /// Per-trap source locations and optional contract messages for `Op::TrapBounds`.
+    pub trap_locs: Vec<TrapLoc>,
     /// Bitflags (`IR_FLAG_*`) set during emission to skip unused analyses in O(1).
     pub ir_flags: u8,
     /// `val_def[v]` = instruction index defining `v` (`u32::MAX` for block params).
@@ -1167,6 +1176,7 @@ impl IrFunc {
                     func: crate::runtime::RuntimeFn::TrapBounds
                         | crate::runtime::RuntimeFn::TrapBoundsAt
                         | crate::runtime::RuntimeFn::TrapBoundsLoc
+                        | crate::runtime::RuntimeFn::TrapContractLoc
                         | crate::runtime::RuntimeFn::TrapUtf8
                         | crate::runtime::RuntimeFn::TrapUtf8Loc,
                     ..
@@ -4335,6 +4345,18 @@ fn interp_call(
                             iv >= lv
                         };
                         if oob {
+                            let tl = func.trap_locs[(loc_id & !TRAP_BOUNDS_ULE) as usize];
+                            if tl.contract_did != DataId(u32::MAX) {
+                                let msg = data_addrs
+                                    .get(tl.contract_did.0 as usize)
+                                    .and_then(|&off| mem.get(off as usize..))
+                                    .and_then(|b| {
+                                        let end = b.iter().position(|&c| c == 0).unwrap_or(b.len());
+                                        std::str::from_utf8(&b[..end]).ok()
+                                    })
+                                    .unwrap_or("contract violation");
+                                return Err(format!("trap: {msg}"));
+                            }
                             return Err("trap: index out of bounds".into());
                         }
                         0
@@ -4513,6 +4535,9 @@ fn interp_runtime(rt: crate::runtime::RuntimeFn, args: &[i64]) -> Result<i64, St
         | RuntimeFn::PrintSpace => 0,
         RuntimeFn::TrapBounds | RuntimeFn::TrapBoundsAt | RuntimeFn::TrapBoundsLoc => {
             return Err("trap: index out of bounds".into())
+        }
+        RuntimeFn::TrapContractLoc => {
+            return Err("trap: contract violation".into())
         }
         RuntimeFn::TrapDivZero => return Err("trap: division by zero".into()),
         RuntimeFn::TrapOverflow => return Err("trap: integer overflow".into()),

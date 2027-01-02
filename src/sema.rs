@@ -767,6 +767,57 @@ impl ProgramIndex {
         &self.value_contracts[s..s + sig.postconds_len as usize]
     }
 
+    pub fn format_value_contract(&self, c: ValueContract, sig: &FnSig) -> String {
+        use crate::ast::ContractCmp;
+        let cmp_str = |op: ContractCmp| match op {
+            ContractCmp::Lt => "<",
+            ContractCmp::Le => "<=",
+            ContractCmp::Gt => ">",
+            ContractCmp::Ge => ">=",
+            ContractCmp::Eq => "==",
+            ContractCmp::Ne => "!=",
+        };
+        let pname = |idx: u8| self.interner.resolve(sig.params[idx as usize].name);
+        match c {
+            ValueContract::CmpConst { param, op, val } => {
+                let n = pname(param);
+                if sig.params[param as usize].ty.is_int() {
+                    format!("{n} {} {val}", cmp_str(op))
+                } else {
+                    format!("{n}.len() {} {val}", cmp_str(op))
+                }
+            }
+            ValueContract::ModPow2 { param, mask } => {
+                format!("{} % {} == 0", pname(param), mask + 1)
+            }
+            ValueContract::Aligned { param, mask } => {
+                format!("aligned({}, {})", pname(param), mask + 1)
+            }
+            ValueContract::CmpLen { param, off, op, seq } => {
+                let p = pname(param);
+                let s = pname(seq);
+                if off == 0 {
+                    format!("{p} {} {s}.len()", cmp_str(op))
+                } else {
+                    format!("{p} + {off} {} {s}.len()", cmp_str(op))
+                }
+            }
+            ValueContract::SumLeLen { a, b, off, seq } => {
+                let an = pname(a);
+                let bn = pname(b);
+                let sn = pname(seq);
+                if off == 0 {
+                    format!("{an} + {bn} <= {sn}.len()")
+                } else {
+                    format!("{an} + {bn} + {off} <= {sn}.len()")
+                }
+            }
+            ValueContract::LenRel { lhs, op, rhs } => {
+                format!("{}.len() {} {}.len()", pname(lhs), cmp_str(op), pname(rhs))
+            }
+        }
+    }
+
     fn is_contract_seq_ty(&self, ty: TypeId) -> bool {
         ty == TypeId::STR
             || matches!(
@@ -13134,6 +13185,17 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
             }
             _ => false,
         }
+    }
+
+    fn const_seq_len(&self, eid: ExprId) -> Option<u64> {
+        let ty = self.out.expr_types[eid.0 as usize];
+        if let TypeKind::Array { len, .. } = self.tmeta(ty).kind {
+            return Some(len as u64);
+        }
+        if let ExprKind::Paren(inner) = self.ast.expr(eid).kind {
+            return self.const_seq_len(inner);
+        }
+        None
     }
 
     fn eval_const_int_expr(&self, eid: ExprId, depth: u8) -> Option<i128> {
@@ -29554,6 +29616,147 @@ impl<'a, I: SymInterner> BodyChecker<'a, I> {
                             "`RowId[T]` argument is not provably bound to the passed `Table[T]` argument",
                         );
                     }
+                }
+            }
+        }
+
+        // Validate `@requires(...)` value contracts when arguments are statically known.
+        if target_sig.preconds_len > 0 && total_args == visible_len {
+            let arg_for_param = |target_pi: u8| -> Option<ExprId> {
+                let target_pi = target_pi as usize;
+                for i in 0..(args.len() + n_recv) {
+                    let pi = if !has_hidden {
+                        (i < target_sig.params.len()).then_some(i)
+                    } else if i >= visible_len {
+                        None
+                    } else if !visible_overflow.is_empty() {
+                        visible_overflow.get(i).copied()
+                    } else {
+                        Some(visible_stack[i])
+                    };
+                    if pi == Some(target_pi) {
+                        return Some(if i == 0 && ufcs_recv.is_some() {
+                            ufcs_recv.unwrap()
+                        } else {
+                            args[i - n_recv].expr
+                        });
+                    }
+                }
+                None
+            };
+            let eval_cmp_i128 = |op: crate::ast::ContractCmp, a: i128, b: i128| match op {
+                crate::ast::ContractCmp::Lt => a < b,
+                crate::ast::ContractCmp::Le => a <= b,
+                crate::ast::ContractCmp::Gt => a > b,
+                crate::ast::ContractCmp::Ge => a >= b,
+                crate::ast::ContractCmp::Eq => a == b,
+                crate::ast::ContractCmp::Ne => a != b,
+            };
+            for &c in self.index.fn_preconds(target_sig) {
+                let violation: Option<String> = match c {
+                    ValueContract::CmpConst { param, op, val } => {
+                        if let Some(aexpr) = arg_for_param(param) {
+                            let pty = target_sig.params[param as usize].ty;
+                            if pty.is_int() {
+                                self.eval_const_int_expr(aexpr, 0).and_then(|av| {
+                                    let ok = if pty.is_unsigned_int() {
+                                        av >= 0 && eval_cmp_i128(op, av, (val as u64) as i128)
+                                    } else {
+                                        eval_cmp_i128(op, av, val as i128)
+                                    };
+                                    (!ok).then(|| format!("got `{av}`"))
+                                })
+                            } else {
+                                self.const_seq_len(aexpr).and_then(|alen| {
+                                    (!eval_cmp_i128(op, alen as i128, val as i128))
+                                        .then(|| format!("got length `{alen}`"))
+                                })
+                            }
+                        } else {
+                            None
+                        }
+                    }
+                    ValueContract::ModPow2 { param, mask } => {
+                        arg_for_param(param)
+                            .and_then(|e| self.eval_const_int_expr(e, 0))
+                            .and_then(|av| {
+                                let ok = av >= 0 && ((av as u64) & mask) == 0;
+                                (!ok).then(|| format!("got `{av}`"))
+                            })
+                    }
+                    ValueContract::Aligned { .. } => None,
+                    ValueContract::CmpLen { param, off, op, seq } => {
+                        match (
+                            arg_for_param(param).and_then(|e| self.eval_const_int_expr(e, 0)),
+                            arg_for_param(seq).and_then(|e| self.const_seq_len(e)),
+                        ) {
+                            (Some(iv), Some(slen)) => {
+                                let ok = iv >= 0 && eval_cmp_i128(op, iv + (off as i128), slen as i128);
+                                (!ok).then(|| {
+                                    if off == 0 {
+                                        format!("got `{iv}` and length `{slen}`")
+                                    } else {
+                                        format!("got `{iv} + {off}` and length `{slen}`")
+                                    }
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
+                    ValueContract::SumLeLen { a, b, off, seq } => {
+                        match (
+                            arg_for_param(a).and_then(|e| self.eval_const_int_expr(e, 0)),
+                            arg_for_param(b).and_then(|e| self.eval_const_int_expr(e, 0)),
+                            arg_for_param(seq).and_then(|e| self.const_seq_len(e)),
+                        ) {
+                            (Some(av), Some(bv), Some(slen)) => {
+                                let ok = av >= 0
+                                    && bv >= 0
+                                    && av.saturating_add(bv).saturating_add(off as i128) <= slen as i128;
+                                (!ok).then(|| {
+                                    if off == 0 {
+                                        format!("got `{av} + {bv}` and length `{slen}`")
+                                    } else {
+                                        format!("got `{av} + {bv} + {off}` and length `{slen}`")
+                                    }
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
+                    ValueContract::LenRel { lhs, op, rhs } => {
+                        match (
+                            arg_for_param(lhs).and_then(|e| self.const_seq_len(e)),
+                            arg_for_param(rhs).and_then(|e| self.const_seq_len(e)),
+                        ) {
+                            (Some(l1), Some(l2)) => {
+                                (!eval_cmp_i128(op, l1 as i128, l2 as i128)).then(|| {
+                                    let lname = self.index.interner.resolve(target_sig.params[lhs as usize].name);
+                                    let rname = self.index.interner.resolve(target_sig.params[rhs as usize].name);
+                                    format!("`{lname}.len()` is `{l1}` but `{rname}.len()` is `{l2}`")
+                                })
+                            }
+                            _ => None,
+                        }
+                    }
+                };
+                if let Some(detail) = violation {
+                    let fn_name = self.index.interner.resolve(target_sig.name);
+                    let pred = self.index.format_value_contract(c, target_sig);
+                    self.diags.emit(
+                        Diagnostic::error(
+                            span,
+                            format!(
+                                "precondition `@requires({pred})` violated when calling `{fn_name}`: {detail}"
+                            ),
+                        )
+                        .with_rule("codegen.contract")
+                        .with_primary_label(detail)
+                        .with_label(
+                            target_sig.header_span,
+                            format!("`{fn_name}` requires `{pred}`"),
+                        ),
+                    );
                 }
             }
         }

@@ -1074,7 +1074,7 @@ function activate(context) {
           return ci;
         });
       }
-    }, '.', ':', ' ')
+    }, '.', ':', ' ', '@')
   );
 
   // Signature Help Provider

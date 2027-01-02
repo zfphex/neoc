@@ -4525,6 +4525,47 @@ pub extern "C" fn rt_trap_bounds_loc(
 }
 
 #[unsafe(no_mangle)]
+pub extern "C" fn rt_trap_contract_loc(
+    file_cstr: *const u8,
+    packed_line_col: u64,
+    msg_cstr: *const u8,
+) -> ! {
+    let file = if !file_cstr.is_null() {
+        let mut n = 0usize;
+        unsafe {
+            while *file_cstr.add(n) != 0 {
+                n += 1;
+            }
+            std::str::from_utf8(std::slice::from_raw_parts(file_cstr, n)).unwrap_or("")
+        }
+    } else {
+        ""
+    };
+    let msg = if !msg_cstr.is_null() {
+        let mut n = 0usize;
+        unsafe {
+            while *msg_cstr.add(n) != 0 {
+                n += 1;
+            }
+            std::str::from_utf8(std::slice::from_raw_parts(msg_cstr, n))
+                .unwrap_or("contract violation")
+        }
+    } else {
+        "contract violation"
+    };
+    let line = packed_line_col >> 12;
+    let col = packed_line_col & 0xFFF;
+    let loc = if line == 0 {
+        String::new()
+    } else if !file.is_empty() {
+        format!("{file}:{line}:{col}")
+    } else {
+        format!("line {line}:{col}")
+    };
+    trap_runtime("runtime.contract", &loc, msg);
+}
+
+#[unsafe(no_mangle)]
 pub extern "C" fn rt_trap_div_zero() -> ! {
     trap_runtime("runtime.div_zero", "", "integer division or modulo by zero");
 }

@@ -1529,6 +1529,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
 
     #[inline]
     fn pack_trap_loc(&mut self, span: Span) -> u32 {
+        self.pack_trap_loc_with_contract(span, DataId(u32::MAX))
+    }
+
+    #[inline]
+    fn pack_trap_loc_with_contract(&mut self, span: Span, contract_did: DataId) -> u32 {
         let did = if self.preinterned_file_cstrs {
             let fi = span.file.0 as usize;
             if fi < self.index.file_names.len() {
@@ -1574,13 +1579,22 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         };
         let packed = (((line as u32).min(0xF_FFFF)) << 12) | ((col as u32).min(0xFFF));
         let loc_id = self.ir.trap_locs.len() as u32;
-        self.ir.trap_locs.push((did, packed));
+        self.ir.trap_locs.push(crate::ir::TrapLoc {
+            file_did: did,
+            packed_line_col: packed,
+            contract_did,
+        });
         loc_id
     }
 
     #[inline]
     fn emit_trap_bounds(&mut self, idx: ValueId, len: ValueId, is_ule: bool) {
-        let loc_id = self.pack_trap_loc(self.ir.cur_span)
+        self.emit_trap_bounds_msg(idx, len, is_ule, DataId(u32::MAX));
+    }
+
+    #[inline]
+    fn emit_trap_bounds_msg(&mut self, idx: ValueId, len: ValueId, is_ule: bool, contract_did: DataId) {
+        let loc_id = self.pack_trap_loc_with_contract(self.ir.cur_span, contract_did)
             | if is_ule { crate::ir::TRAP_BOUNDS_ULE } else { 0 };
         self.ir.push_inst(
             self.cur_bb,
@@ -11168,6 +11182,14 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
         if self.ir.record_meta {
             self.ir.cur_origin = crate::link::OriginTag::BoundsCheck;
         }
+        let fn_name = self.index.interner.resolve(sig.name);
+        let pred = self.index.format_value_contract(c, sig);
+        let msg = if call_arg_base.is_some() {
+            format!("precondition `@requires({pred})` failed when calling `{fn_name}`\0")
+        } else {
+            format!("postcondition `@ensures({pred})` failed in `{fn_name}`\0")
+        };
+        let msg_did = self.intern_rodata(msg.as_bytes());
         match c {
             ValueContract::CmpConst { param, op, val } => {
                 let pty = params[param as usize].ty;
@@ -11181,24 +11203,24 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let v = self.emit_contract_int_u64(v_raw, if pty.is_int() { pty } else { TypeId::U64 });
                     let cv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(val));
                     match op {
-                        ContractCmp::Lt => self.emit_trap_bounds(v, cv, false),
-                        ContractCmp::Le => self.emit_trap_bounds(v, cv, true),
-                        ContractCmp::Gt => self.emit_trap_bounds(cv, v, false),
-                        ContractCmp::Ge => self.emit_trap_bounds(cv, v, true),
+                        ContractCmp::Lt => self.emit_trap_bounds_msg(v, cv, false, msg_did),
+                        ContractCmp::Le => self.emit_trap_bounds_msg(v, cv, true, msg_did),
+                        ContractCmp::Gt => self.emit_trap_bounds_msg(cv, v, false, msg_did),
+                        ContractCmp::Ge => self.emit_trap_bounds_msg(cv, v, true, msg_did),
                         ContractCmp::Eq => {
                             let diff = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Xor(v, cv));
                             let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                            self.emit_trap_bounds(diff, one, false);
+                            self.emit_trap_bounds_msg(diff, one, false, msg_did);
                         }
                         ContractCmp::Ne => {
                             if val == 0 {
                                 let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                                self.emit_trap_bounds(one, v, true);
+                                self.emit_trap_bounds_msg(one, v, true, msg_did);
                             } else {
                                 let eq = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, v, cv));
                                 let eq64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(eq));
                                 let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                                self.emit_trap_bounds(eq64, one, false);
+                                self.emit_trap_bounds_msg(eq64, one, false, msg_did);
                             }
                         }
                     }
@@ -11216,7 +11238,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                     let bad = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(fail_cc, v_raw, cv));
                     let bad64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(bad));
                     let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                    self.emit_trap_bounds(bad64, one, false);
+                    self.emit_trap_bounds_msg(bad64, one, false, msg_did);
                 }
             }
             ValueContract::ModPow2 { param, mask } => {
@@ -11226,7 +11248,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let mv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(mask as i64));
                 let rem = self.ir.push_inst(self.cur_bb, IrType::I64, Op::And(v, mv));
                 let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                self.emit_trap_bounds(rem, one, false);
+                self.emit_trap_bounds_msg(rem, one, false, msg_did);
             }
             ValueContract::Aligned { param, mask } => {
                 self.ir.ir_flags |= crate::ir::IR_FLAG_HAS_ALIGN_QUERY;
@@ -11237,7 +11259,7 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let mv = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(mask as i64));
                 let rem = self.ir.push_inst(self.cur_bb, IrType::I64, Op::And(pi, mv));
                 let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                self.emit_trap_bounds(rem, one, false);
+                self.emit_trap_bounds_msg(rem, one, false, msg_did);
             }
             ValueContract::CmpLen { param, off, op, seq } => {
                 let pty = params[param as usize].ty;
@@ -11248,9 +11270,9 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let len = self.emit_contract_load_len(sv, sty);
                 if off > 0 && matches!(op, ContractCmp::Lt | ContractCmp::Le) {
                     let ov = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(off as i64));
-                    self.emit_trap_bounds(ov, len, true);
+                    self.emit_trap_bounds_msg(ov, len, true, msg_did);
                     let rem = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, ov));
-                    self.emit_trap_bounds(iv, rem, op == ContractCmp::Le);
+                    self.emit_trap_bounds_msg(iv, rem, op == ContractCmp::Le, msg_did);
                 } else {
                     if !pty.is_unsigned_int()
                         && matches!(op, ContractCmp::Gt | ContractCmp::Ge)
@@ -11259,23 +11281,23 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                         let neg = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Slt, pv, zero));
                         let neg64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(neg));
                         let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                        self.emit_trap_bounds(neg64, one, false);
+                        self.emit_trap_bounds_msg(neg64, one, false, msg_did);
                     }
                     match op {
-                        ContractCmp::Lt => self.emit_trap_bounds(iv, len, false),
-                        ContractCmp::Le => self.emit_trap_bounds(iv, len, true),
-                        ContractCmp::Gt => self.emit_trap_bounds(len, iv, false),
-                        ContractCmp::Ge => self.emit_trap_bounds(len, iv, true),
+                        ContractCmp::Lt => self.emit_trap_bounds_msg(iv, len, false, msg_did),
+                        ContractCmp::Le => self.emit_trap_bounds_msg(iv, len, true, msg_did),
+                        ContractCmp::Gt => self.emit_trap_bounds_msg(len, iv, false, msg_did),
+                        ContractCmp::Ge => self.emit_trap_bounds_msg(len, iv, true, msg_did),
                         ContractCmp::Eq => {
                             let diff = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Xor(iv, len));
                             let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                            self.emit_trap_bounds(diff, one, false);
+                            self.emit_trap_bounds_msg(diff, one, false, msg_did);
                         }
                         ContractCmp::Ne => {
                             let eq = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, iv, len));
                             let eq64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(eq));
                             let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                            self.emit_trap_bounds(eq64, one, false);
+                            self.emit_trap_bounds_msg(eq64, one, false, msg_did);
                         }
                     }
                 }
@@ -11290,15 +11312,15 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let av = self.emit_contract_int_u64(raw_a, aty);
                 let bv = self.emit_contract_int_u64(raw_b, bty);
                 let len = self.emit_contract_load_len(raw_s, sty);
-                self.emit_trap_bounds(av, len, true);
+                self.emit_trap_bounds_msg(av, len, true, msg_did);
                 let rem1 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(len, av));
                 if off > 0 {
                     let ov = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(off as i64));
-                    self.emit_trap_bounds(ov, rem1, true);
+                    self.emit_trap_bounds_msg(ov, rem1, true, msg_did);
                     let rem2 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Sub(rem1, ov));
-                    self.emit_trap_bounds(bv, rem2, true);
+                    self.emit_trap_bounds_msg(bv, rem2, true, msg_did);
                 } else {
-                    self.emit_trap_bounds(bv, rem1, true);
+                    self.emit_trap_bounds_msg(bv, rem1, true, msg_did);
                 }
             }
             ValueContract::LenRel { lhs, op, rhs } => {
@@ -11309,20 +11331,20 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 let l1 = self.emit_contract_load_len(lv, lty);
                 let l2 = self.emit_contract_load_len(rv, rty);
                 match op {
-                    ContractCmp::Lt => self.emit_trap_bounds(l1, l2, false),
-                    ContractCmp::Le => self.emit_trap_bounds(l1, l2, true),
-                    ContractCmp::Gt => self.emit_trap_bounds(l2, l1, false),
-                    ContractCmp::Ge => self.emit_trap_bounds(l2, l1, true),
+                    ContractCmp::Lt => self.emit_trap_bounds_msg(l1, l2, false, msg_did),
+                    ContractCmp::Le => self.emit_trap_bounds_msg(l1, l2, true, msg_did),
+                    ContractCmp::Gt => self.emit_trap_bounds_msg(l2, l1, false, msg_did),
+                    ContractCmp::Ge => self.emit_trap_bounds_msg(l2, l1, true, msg_did),
                     ContractCmp::Eq => {
                         let diff = self.ir.push_inst(self.cur_bb, IrType::I64, Op::Xor(l1, l2));
                         let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                        self.emit_trap_bounds(diff, one, false);
+                        self.emit_trap_bounds_msg(diff, one, false, msg_did);
                     }
                     ContractCmp::Ne => {
                         let eq = self.ir.push_inst(self.cur_bb, IrType::I8, Op::ICmp(ICmpCond::Eq, l1, l2));
                         let eq64 = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ZExt(eq));
                         let one = self.ir.push_inst(self.cur_bb, IrType::I64, Op::ConstInt(1));
-                        self.emit_trap_bounds(eq64, one, false);
+                        self.emit_trap_bounds_msg(eq64, one, false, msg_did);
                     }
                 }
             }
@@ -13393,11 +13415,11 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
             self.ir.set_term(trap_bb, Term::Unreachable);
         } else {
             let loc_id = self.pack_trap_loc(self.ir.cur_span);
-            let (did, packed) = self.ir.trap_locs[loc_id as usize];
-            let fp = self.ir.push_inst(trap_bb, IrType::Ptr, Op::DataAddr(did));
+            let tl = self.ir.trap_locs[loc_id as usize];
+            let fp = self.ir.push_inst(trap_bb, IrType::Ptr, Op::DataAddr(tl.file_did));
             let plc = self
                 .ir
-                .push_inst(trap_bb, IrType::I64, Op::ConstInt(packed as i64));
+                .push_inst(trap_bb, IrType::I64, Op::ConstInt(tl.packed_line_col as i64));
             let args = self.ir.push_args(&[fp, plc, idx, len]);
             self.ir.push_inst(
                 trap_bb,
@@ -23282,9 +23304,12 @@ impl<'a, I: SymInterner> Lowerer<'a, I> {
                 };
                 let arg_base = vm + usize::from(uses_sret);
                 if target_sig.preconds_len > 0 {
+                    let prev_span = self.ir.cur_span;
+                    self.ir.cur_span = self.ast.expr(eid).span;
                     for &c in self.index.fn_preconds(target_sig) {
                         self.emit_value_contract_check(c, Some(arg_base), target_sig);
                     }
+                    self.ir.cur_span = prev_span;
                 }
                 let range = self.ir.push_args(&self.vals_buf[vm..]);
                 let call_cc = match target_sig.extern_abi {

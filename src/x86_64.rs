@@ -1417,6 +1417,7 @@ struct ColdBoundsTrap {
     len_const: Option<i64>,
     file_did: DataId,
     packed_line_col: u32,
+    contract_did: DataId,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -1503,7 +1504,7 @@ pub struct X64EmitScratch {
     pre_prologue_alloc_locs: Vec<Loc>,
     stack_loads: Vec<(Loc, i32, IrType)>,
     cold_traps: Vec<ColdBoundsTrap>,
-    trap_files: Vec<(DataId, Label)>,
+    trap_files: Vec<(DataId, bool, Label)>,
     block_addr_flags: Vec<u8>,
     addr_exprs: Vec<AddrExpr>,
     addr_skip: Vec<u8>,
@@ -2660,7 +2661,7 @@ pub fn emit_x64_with_mode(
             }
             if let Op::TrapBounds { idx, len, loc_id } = inst.op {
                 let is_ule = (loc_id & TRAP_BOUNDS_ULE) != 0;
-                let (file_did, packed_line_col) = func.trap_locs[(loc_id & !TRAP_BOUNDS_ULE) as usize];
+                let tl = func.trap_locs[(loc_id & !TRAP_BOUNDS_ULE) as usize];
                 let trap_lbl = buf.new_label();
                 let idx_loc = cur_locs[idx.0 as usize];
                 let len_loc = cur_locs[len.0 as usize];
@@ -2672,8 +2673,9 @@ pub fn emit_x64_with_mode(
                     len_loc,
                     idx_const,
                     len_const,
-                    file_did,
-                    packed_line_col,
+                    file_did: tl.file_did,
+                    packed_line_col: tl.packed_line_col,
+                    contract_did: tl.contract_did,
                 });
                 let r_idx = if let Some(c) = idx_const {
                     if matches!(idx_loc, Loc::Reg(_))
@@ -3129,11 +3131,16 @@ pub fn emit_x64_with_mode(
             let a3 = Gpr(rt_gp_args[3]);
             for i in 0..scratch.cold_traps.len() {
                 let ct = scratch.cold_traps[i];
-                let common_lbl = if let Some(&(_, lbl)) = scratch.trap_files.iter().find(|&&(d, _)| d == ct.file_did) {
+                let is_contract = ct.contract_did != DataId(u32::MAX);
+                let common_lbl = if let Some(&(_, _, lbl)) = scratch
+                    .trap_files
+                    .iter()
+                    .find(|&&(d, ic, _)| d == ct.file_did && ic == is_contract)
+                {
                     lbl
                 } else {
                     let lbl = buf.new_label();
-                    scratch.trap_files.push((ct.file_did, lbl));
+                    scratch.trap_files.push((ct.file_did, is_contract, lbl));
                     lbl
                 };
                 if buf.inspect_enabled() {
@@ -3144,44 +3151,51 @@ pub fn emit_x64_with_mode(
                     );
                 }
                 buf.bind_label(ct.label);
-                // Move `(idx -> a2, len -> a3)` safely even if their registers cross.
-                scratch.tmp_copies.clear();
-                if ct.idx_const.is_none() {
-                    scratch.tmp_copies.push((Loc::Reg(PReg(a2.0)), ct.idx_loc, IrType::I64));
-                }
-                if ct.len_const.is_none() {
-                    scratch.tmp_copies.push((Loc::Reg(PReg(a3.0)), ct.len_loc, IrType::I64));
-                }
-                if !scratch.tmp_copies.is_empty() {
-                    resolve_parallel_copies(
-                        &scratch.tmp_copies,
-                        PReg(XS0.0),
-                        PReg(target.fp_scratch0),
-                        &mut scratch.resolved,
-                    );
-                    for &mv in &scratch.resolved {
-                        emit_x64_move(
-                            mv.dst,
-                            mv.src,
-                            mv.ty,
-                            Xmm(target.fp_scratch1),
-                            frame,
-                            cfg,
-                            buf,
-                        );
+                if is_contract {
+                    let mut e = X64Enc::new(buf);
+                    e.lea_rip_data(a2, ct.contract_did.0);
+                    e.mov_imm32(a1, ct.packed_line_col);
+                    e.jmp(common_lbl);
+                } else {
+                    // Move `(idx -> a2, len -> a3)` safely even if their registers cross.
+                    scratch.tmp_copies.clear();
+                    if ct.idx_const.is_none() {
+                        scratch.tmp_copies.push((Loc::Reg(PReg(a2.0)), ct.idx_loc, IrType::I64));
                     }
+                    if ct.len_const.is_none() {
+                        scratch.tmp_copies.push((Loc::Reg(PReg(a3.0)), ct.len_loc, IrType::I64));
+                    }
+                    if !scratch.tmp_copies.is_empty() {
+                        resolve_parallel_copies(
+                            &scratch.tmp_copies,
+                            PReg(XS0.0),
+                            PReg(target.fp_scratch0),
+                            &mut scratch.resolved,
+                        );
+                        for &mv in &scratch.resolved {
+                            emit_x64_move(
+                                mv.dst,
+                                mv.src,
+                                mv.ty,
+                                Xmm(target.fp_scratch1),
+                                frame,
+                                cfg,
+                                buf,
+                            );
+                        }
+                    }
+                    let mut e = X64Enc::new(buf);
+                    if let Some(c) = ct.idx_const {
+                        e.mov_imm64(a2, c as u64);
+                    }
+                    if let Some(c) = ct.len_const {
+                        e.mov_imm64(a3, c as u64);
+                    }
+                    e.mov_imm32(a1, ct.packed_line_col);
+                    e.jmp(common_lbl);
                 }
-                let mut e = X64Enc::new(buf);
-                if let Some(c) = ct.idx_const {
-                    e.mov_imm64(a2, c as u64);
-                }
-                if let Some(c) = ct.len_const {
-                    e.mov_imm64(a3, c as u64);
-                }
-                e.mov_imm32(a1, ct.packed_line_col);
-                e.jmp(common_lbl);
             }
-            for &(file_did, common_lbl) in &scratch.trap_files {
+            for &(file_did, is_contract, common_lbl) in &scratch.trap_files {
                 buf.bind_label(common_lbl);
                 let mut e = X64Enc::new(buf);
                 e.lea_rip_data(a0, file_did.0);
@@ -3193,7 +3207,11 @@ pub fn emit_x64_with_mode(
                 if rt_win64 {
                     e.sub_imm(true, Gpr::RSP, 32);
                 }
-                let rt = crate::runtime::RuntimeFn::TrapBoundsLoc;
+                let rt = if is_contract {
+                    crate::runtime::RuntimeFn::TrapContractLoc
+                } else {
+                    crate::runtime::RuntimeFn::TrapBoundsLoc
+                };
                 if aot {
                     e.call_runtime_reloc(rt as u32);
                 } else {

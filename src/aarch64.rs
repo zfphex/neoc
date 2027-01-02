@@ -1424,6 +1424,7 @@ struct ColdBoundsTrap {
     len_const: Option<i64>,
     file_did: DataId,
     packed_line_col: u32,
+    contract_did: DataId,
 }
 
 /// Reusable scratch buffers for zero-allocation AArch64 code emission.
@@ -1445,7 +1446,7 @@ pub struct Arm64EmitScratch {
     pre_locs: Vec<Loc>,
     stack_params: Vec<(Loc, u32, IrType)>,
     cold_traps: Vec<ColdBoundsTrap>,
-    trap_files: Vec<(DataId, Label)>,
+    trap_files: Vec<(DataId, bool, Label)>,
 }
 
 impl Arm64EmitScratch {
@@ -2130,7 +2131,7 @@ pub fn emit_arm64_with_mode(
             }
             if let Op::TrapBounds { idx, len, loc_id } = inst.op {
                 let is_ule = (loc_id & TRAP_BOUNDS_ULE) != 0;
-                let (file_did, packed_line_col) = func.trap_locs[(loc_id & !TRAP_BOUNDS_ULE) as usize];
+                let tl = func.trap_locs[(loc_id & !TRAP_BOUNDS_ULE) as usize];
                 let trap_lbl = buf.new_label();
                 let idx_loc = cur_locs[idx.0 as usize];
                 let len_loc = cur_locs[len.0 as usize];
@@ -2142,8 +2143,9 @@ pub fn emit_arm64_with_mode(
                     len_loc,
                     idx_const,
                     len_const,
-                    file_did,
-                    packed_line_col,
+                    file_did: tl.file_did,
+                    packed_line_col: tl.packed_line_col,
+                    contract_did: tl.contract_did,
                 });
                 let r_idx = if let Some(c) = idx_const {
                     if !cfg.addr_folding
@@ -2709,11 +2711,16 @@ pub fn emit_arm64_with_mode(
             let a3 = Gpr(target.gp_args[3]);
             for i in 0..scratch.cold_traps.len() {
                 let ct = scratch.cold_traps[i];
-                let common_lbl = if let Some(&(_, lbl)) = scratch.trap_files.iter().find(|&&(d, _)| d == ct.file_did) {
+                let is_contract = ct.contract_did != DataId(u32::MAX);
+                let common_lbl = if let Some(&(_, _, lbl)) = scratch
+                    .trap_files
+                    .iter()
+                    .find(|&&(d, ic, _)| d == ct.file_did && ic == is_contract)
+                {
                     lbl
                 } else {
                     let lbl = buf.new_label();
-                    scratch.trap_files.push((ct.file_did, lbl));
+                    scratch.trap_files.push((ct.file_did, is_contract, lbl));
                     lbl
                 };
                 if buf.inspect_enabled() {
@@ -2724,39 +2731,50 @@ pub fn emit_arm64_with_mode(
                     );
                 }
                 buf.bind_label(ct.label);
-                scratch.tmp_copies.clear();
-                if ct.idx_const.is_none() {
-                    scratch.tmp_copies.push((Loc::Reg(PReg(a2.0)), ct.idx_loc, IrType::I64));
-                }
-                if ct.len_const.is_none() {
-                    scratch.tmp_copies.push((Loc::Reg(PReg(a3.0)), ct.len_loc, IrType::I64));
-                }
-                if !scratch.tmp_copies.is_empty() {
-                    resolve_parallel_copies(
-                        &scratch.tmp_copies,
-                        PReg(S0.0),
-                        PReg(FS0.0),
-                        &mut scratch.resolved,
-                    );
-                    for &mv in &scratch.resolved {
-                        emit_arm64_move(mv.dst, mv.src, mv.ty, frame, cfg, buf);
+                if is_contract {
+                    let mut e = Arm64Enc::new(buf);
+                    e.adr_data_reloc(a2, ct.contract_did.0);
+                    e.mov_imm64(a1, ct.packed_line_col as u64);
+                    e.b(common_lbl);
+                } else {
+                    scratch.tmp_copies.clear();
+                    if ct.idx_const.is_none() {
+                        scratch.tmp_copies.push((Loc::Reg(PReg(a2.0)), ct.idx_loc, IrType::I64));
                     }
+                    if ct.len_const.is_none() {
+                        scratch.tmp_copies.push((Loc::Reg(PReg(a3.0)), ct.len_loc, IrType::I64));
+                    }
+                    if !scratch.tmp_copies.is_empty() {
+                        resolve_parallel_copies(
+                            &scratch.tmp_copies,
+                            PReg(S0.0),
+                            PReg(FS0.0),
+                            &mut scratch.resolved,
+                        );
+                        for &mv in &scratch.resolved {
+                            emit_arm64_move(mv.dst, mv.src, mv.ty, frame, cfg, buf);
+                        }
+                    }
+                    let mut e = Arm64Enc::new(buf);
+                    if let Some(c) = ct.idx_const {
+                        e.mov_imm64(a2, c as u64);
+                    }
+                    if let Some(c) = ct.len_const {
+                        e.mov_imm64(a3, c as u64);
+                    }
+                    e.mov_imm64(a1, ct.packed_line_col as u64);
+                    e.b(common_lbl);
                 }
-                let mut e = Arm64Enc::new(buf);
-                if let Some(c) = ct.idx_const {
-                    e.mov_imm64(a2, c as u64);
-                }
-                if let Some(c) = ct.len_const {
-                    e.mov_imm64(a3, c as u64);
-                }
-                e.mov_imm64(a1, ct.packed_line_col as u64);
-                e.b(common_lbl);
             }
-            for &(file_did, common_lbl) in &scratch.trap_files {
+            for &(file_did, is_contract, common_lbl) in &scratch.trap_files {
                 buf.bind_label(common_lbl);
                 let mut e = Arm64Enc::new(buf);
                 e.adr_data_reloc(a0, file_did.0);
-                let rt = crate::runtime::RuntimeFn::TrapBoundsLoc;
+                let rt = if is_contract {
+                    crate::runtime::RuntimeFn::TrapContractLoc
+                } else {
+                    crate::runtime::RuntimeFn::TrapBoundsLoc
+                };
                 if aot {
                     e.bl_runtime_reloc(rt as u32);
                 } else {

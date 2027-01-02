@@ -19,7 +19,7 @@
 #syntax[
 ```
 Block :
-    ":" NEWLINE INDENT Statement+ DEDENT
+    ":" NEWLINE ( INDENT Statement+ DEDENT )?
 ```
 ]
 
@@ -34,6 +34,15 @@ Block :
   - If it is less than the top of the stack, values are popped and one `DEDENT` token is
     emitted per popped level. If the resulting column does not match any level on the
     stack, it is a lexical error.
+]
+
+#rule("lex.indent.empty-block")[
+  Any `:`-introduced block (`fn`, `if`, `else`, `loop`, `with`, `unsafe`, `parallel`,
+  `profile`, `or:`, `match` arms, and `struct`) MAY be empty: if `:` is followed by a
+  newline, `DEDENT`, or `EOF` with no indented statements underneath (including when only
+  blank lines or comments appear), the block parses as an empty block (a no-op yielding
+  `void`) with no `pass` placeholder required. Placing a statement inline on the same line
+  after `:` remains a syntax error (except for single-line `match` arms).
 ]
 
 #rule("lex.indent.delimiters")[

@@ -96,7 +96,7 @@ TypeArg :
 StructDecl :
     Attribute*
     "struct" Identifier ":" NEWLINE
-    INDENT StructField+ DEDENT
+    ( INDENT StructField+ DEDENT )?
 
 StructField :
     Attribute* Identifier ":" Type ( "=" Expr )? NEWLINE
@@ -104,7 +104,8 @@ StructField :
 ]
 
 #rule("types.struct.layout")[
-  A `struct` is a nominal product type. Fields MAY declare compile-time default
+  A `struct` is a nominal product type. A `struct` MAY have zero fields (a bare
+  `struct Name:` with no indented body). Fields MAY declare compile-time default
   expressions.
   - *Default layout:* The compiler MAY reorder fields (typically by descending alignment)
     to minimize internal padding. Field offsets are computed during Pass 1 and remain

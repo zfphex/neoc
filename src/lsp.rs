@@ -3048,6 +3048,10 @@ fn get_hover(
 ) -> JsonValue {
     let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, character);
 
+    if let Some(attr_hover) = hover_attr_at_offset(doc, offset) {
+        return attr_hover;
+    }
+
     if let Some((target, span)) = resolve_cursor_target(doc, offset) {
         let md: Option<String> = match target {
             CursorTarget::UseImport(_) => None,
@@ -4331,6 +4335,945 @@ fn push_dot_completions(
     }
 }
 
+// ---------------------------------------------------------------------------
+// Attribute Catalog, Context Detection, Hover, Completion & Signature Help
+// ---------------------------------------------------------------------------
+
+const ATTR_FN: u16 = 1 << 0;
+const ATTR_KERNEL: u16 = 1 << 1;
+const ATTR_ASM: u16 = 1 << 2;
+const ATTR_STRUCT: u16 = 1 << 3;
+const ATTR_FIELD: u16 = 1 << 4;
+const ATTR_ENUM: u16 = 1 << 5;
+const ATTR_FLAGS: u16 = 1 << 6;
+const ATTR_VIEW: u16 = 1 << 7;
+const ATTR_TYPE: u16 = 1 << 8;
+const ATTR_CONST: u16 = 1 << 9;
+const ATTR_EXTERN: u16 = 1 << 10;
+const ATTR_STMT: u16 = 1 << 11;
+const ATTR_FILE: u16 = 1 << 12;
+
+const ATTR_CALLABLE: u16 = ATTR_FN | ATTR_KERNEL | ATTR_ASM;
+const ATTR_TOP_ALL: u16 = ATTR_CALLABLE
+    | ATTR_STRUCT
+    | ATTR_ENUM
+    | ATTR_FLAGS
+    | ATTR_VIEW
+    | ATTR_TYPE
+    | ATTR_CONST
+    | ATTR_EXTERN;
+
+struct AttrDoc {
+    name: &'static str,
+    sig: &'static str,
+    detail: &'static str,
+    doc: &'static str,
+    targets: u16,
+    params: &'static [&'static str],
+}
+
+const ATTR_DOCS: &[AttrDoc] = &[
+    AttrDoc {
+        name: "requires",
+        sig: "@requires(contract, ...)",
+        detail: "Compile-time codegen, capability, or value precondition contract",
+        doc: "Enforces compile-time codegen contracts (`no_calls`, `no_checks`, `no_traps`, `no_spills`, `no_tail`, `max_bytes(N)`, `max_stack_bytes(N)`, `max_live_gp(N)`, `max_live_vec(N)`), execution-domain capabilities (`no_alloc`, `no_lock`, `no_io`, `no_blocking`, `no_float`, `no_simd`, `main_thread`, `com_sta`, `com_mta`, `offthread`, `interrupts_disabled`), or comma-separated value preconditions over parameters (e.g. `n > 0`, `n % 8 == 0`, `aligned(dst, 32)`, `i < data.len()`).\n\nAlso supported on `loop`/`simd loop` (`no_calls`, `no_checks`, `no_spills`) and as a file-level `@!requires(...)` attribute.",
+        targets: ATTR_CALLABLE | ATTR_STMT | ATTR_FILE | ATTR_TYPE | ATTR_EXTERN,
+        params: &["contract: codegen | capability | predicate", "..."],
+    },
+    AttrDoc {
+        name: "ensures",
+        sig: "@ensures(predicate, ...)",
+        detail: "Restricted value postcondition over parameters",
+        doc: "Declares comma-separated value postconditions on a `fn` / `kernel` / `asm` (e.g. `@ensures(v.len() >= needed)`). Checked before callee returns (elided when statically proven) and assumed true in the caller immediately after the call.",
+        targets: ATTR_CALLABLE,
+        params: &["predicate: value_contract", "..."],
+    },
+    AttrDoc {
+        name: "inline",
+        sig: "@inline",
+        detail: "Mandatory inlining at call sites",
+        doc: "Marks a function for mandatory inlining at all direct CPU call sites. With inlining enabled, any surviving direct call to an `@inline` function is a compile-time error.",
+        targets: ATTR_CALLABLE,
+        params: &[],
+    },
+    AttrDoc {
+        name: "cold",
+        sig: "@cold",
+        detail: "Hint that function or branch is unlikely to execute",
+        doc: "Hints that a function or statement branch is unlikely to execute, guiding code layout and register allocation.",
+        targets: ATTR_CALLABLE | ATTR_STMT,
+        params: &[],
+    },
+    AttrDoc {
+        name: "wrapping",
+        sig: "@wrapping",
+        detail: "Wrap integer arithmetic on overflow instead of trapping",
+        doc: "Switches integer arithmetic inside the function or statement from trapping overflow to two's-complement wrapping. Forbidden in the `sandbox` profile.",
+        targets: ATTR_CALLABLE | ATTR_STMT,
+        params: &[],
+    },
+    AttrDoc {
+        name: "align",
+        sig: "@align(N)",
+        detail: "Power-of-two byte alignment",
+        doc: "Requests power-of-two byte alignment `N` on a `struct` (`N <= 1048576`), function (`N <= 4096`), or local stack binding (`N <= 4096`).",
+        targets: ATTR_CALLABLE | ATTR_STRUCT | ATTR_STMT,
+        params: &["N: power_of_two_bytes"],
+    },
+    AttrDoc {
+        name: "cache_align",
+        sig: "@cache_align",
+        detail: "Align to destructive-interference cache line (64B x64 / 128B arm64)",
+        doc: "Aligns to the target cache line (`64` bytes on x86-64, `128` bytes on AArch64): pads structs and struct fields to prevent false sharing, or aligns function entry / local stack bindings.",
+        targets: ATTR_CALLABLE | ATTR_STRUCT | ATTR_FIELD | ATTR_STMT,
+        params: &[],
+    },
+    AttrDoc {
+        name: "test",
+        sig: "@test(\"name\")",
+        detail: "Unit test executed by `neoc test`",
+        doc: "Marks a zero-parameter function (`fn()` or `fn() -> Result[void, E]`) as a unit test executed by `neoc test` via the JIT; skipped completely in normal builds.",
+        targets: ATTR_FN,
+        params: &["name?: str"],
+    },
+    AttrDoc {
+        name: "bench",
+        sig: "@bench(\"name\")",
+        detail: "Microbenchmark executed by `neoc bench`",
+        doc: "Marks a zero-parameter function as a microbenchmark executed by `neoc bench`. Accepts an optional name (`@bench(\"label\")`), iteration count (`@bench(1000)`), or `@bench(iters(N))`.",
+        targets: ATTR_FN,
+        params: &["name_or_iters?: str | int | iters(N)"],
+    },
+    AttrDoc {
+        name: "profile",
+        sig: "@profile(\"tag\")",
+        detail: "Instrument function with profiler timestamps",
+        doc: "Instruments a function with entry and exit profiler timestamps (defaulting to the function name; compiles to zero instructions when profiling is disabled).",
+        targets: ATTR_CALLABLE,
+        params: &["tag?: str"],
+    },
+    AttrDoc {
+        name: "allow",
+        sig: "@allow(lint, ...)",
+        detail: "Suppress compiler lint warnings (`unused`, `set_collision`)",
+        doc: "Suppresses specified compiler warnings on a function or file (`@!allow(...)`), including `unused` and `set_collision`.",
+        targets: ATTR_CALLABLE | ATTR_FILE,
+        params: &["lint: unused | set_collision", "..."],
+    },
+    AttrDoc {
+        name: "with",
+        sig: "@with(exit_fn)",
+        detail: "Require `with` block at call sites; optional scope-exit hook",
+        doc: "Marks a function as requiring a `with` block at call sites. An optional `exit_fn` registers a per-function scope-exit hook invoked automatically when leaving the `with` block.",
+        targets: ATTR_FN,
+        params: &["exit_fn?: fn_name"],
+    },
+    AttrDoc {
+        name: "offthread",
+        sig: "@offthread",
+        detail: "Run `fn main` off the OS main thread",
+        doc: "Marks a top-level zero-parameter `fn main` to run off the OS main thread (useful for UI/window event-loop integration).",
+        targets: ATTR_FN,
+        params: &[],
+    },
+    AttrDoc {
+        name: "gpu",
+        sig: "@gpu(stage)",
+        detail: "GPU shader entry point (`vertex`, `fragment`, `compute`) or helper",
+        doc: "Marks a function as a GPU shader helper (`@gpu`) or shader entry point (`@gpu(vertex)`, `@gpu(fragment)`, `@gpu(compute)`, `@gpu(compute, x, y, z)`).",
+        targets: ATTR_FN,
+        params: &["stage?: vertex | fragment | compute", "x?: u32", "y?: u32", "z?: u32"],
+    },
+    AttrDoc {
+        name: "arch",
+        sig: "@arch(target)",
+        detail: "Scope declaration or file to CPU architecture (`x64`, `arm64`)",
+        doc: "Scopes a function or file (`@!arch(...)`) to a specific CPU architecture (`x64` or `arm64`), permitting disjoint arch-specific overloads and direct hardware intrinsic calls inside `unsafe:` blocks.",
+        targets: ATTR_CALLABLE | ATTR_FILE,
+        params: &["target: x64 | arm64"],
+    },
+    AttrDoc {
+        name: "os",
+        sig: "@os(target)",
+        detail: "Scope declaration or file to target OS (`macos`, `windows`, `linux`, `uefi`)",
+        doc: "Scopes a declaration or file (`@!os(...)`) to one or more target operating systems (`macos`, `windows`, `linux`, `uefi`).",
+        targets: ATTR_TOP_ALL | ATTR_FILE,
+        params: &["target: macos | windows | linux | uefi"],
+    },
+    AttrDoc {
+        name: "extern",
+        sig: "@extern(\"abi\")",
+        detail: "Use platform C ABI for FFI callbacks",
+        doc: "Marks a top-level function in the `native` profile to use the C ABI (`\"c\"`, `\"win64\"`, or `\"sysv\"`) so it may be passed as an `extern fn(...)` callback across FFI boundaries.",
+        targets: ATTR_FN,
+        params: &["abi?: \"c\" | \"win64\" | \"sysv\""],
+    },
+    AttrDoc {
+        name: "entry",
+        sig: "@entry",
+        detail: "Custom freestanding / UEFI program entry point",
+        doc: "Marks a top-level function as the program's custom entry point (implying C ABI validation without requiring `@extern`), used for freestanding and UEFI targets.",
+        targets: ATTR_FN,
+        params: &[],
+    },
+    AttrDoc {
+        name: "interrupt",
+        sig: "@interrupt(error_code)",
+        detail: "Hardware interrupt / exception handler (`iretq` / `eret`)",
+        doc: "Marks a `void`-returning top-level function as a hardware interrupt handler (`CallConv::Interrupt`). Saves/restores all GP registers, synthesizes `Ptr[InterruptFrame]` (plus `error_code: u64` with `@interrupt(error_code)`), requires `no_alloc, no_blocking, no_float, no_simd`, and grants `interrupts_disabled`.",
+        targets: ATTR_FN,
+        params: &["mode?: error_code"],
+    },
+    AttrDoc {
+        name: "naked",
+        sig: "@naked",
+        detail: "Omit function prologue and epilogue",
+        doc: "Omits the compiler-generated function prologue and epilogue for low-level OS/firmware routines.",
+        targets: ATTR_FN | ATTR_ASM,
+        params: &[],
+    },
+    AttrDoc {
+        name: "grants",
+        sig: "@grants(capability, ...)",
+        detail: "Mint execution-domain capability (`main_thread`, `com_sta`, ...)",
+        doc: "Grants one or more execution-domain capabilities (`main_thread`, `com_sta`, `com_mta`, `offthread`, `interrupts_disabled`) inside the annotated function or block.",
+        targets: ATTR_CALLABLE | ATTR_EXTERN,
+        params: &["capability: main_thread | com_sta | com_mta | offthread | interrupts_disabled", "..."],
+    },
+    AttrDoc {
+        name: "link",
+        sig: "@link(\"lib\", weak)",
+        detail: "Link external native library or framework",
+        doc: "Links an external native library or macOS framework. Optional `weak` argument marks the link as weak. Forbidden in the `sandbox` profile.",
+        targets: ATTR_CALLABLE | ATTR_EXTERN,
+        params: &["lib: str", "weak?: weak"],
+    },
+    AttrDoc {
+        name: "cname",
+        sig: "@cname(\"symbol\")",
+        detail: "Override C linkage symbol name",
+        doc: "Overrides the external C symbol name for a function or `extern:` declaration.",
+        targets: ATTR_CALLABLE | ATTR_EXTERN,
+        params: &["symbol: str"],
+    },
+    AttrDoc {
+        name: "abi_verify",
+        sig: "@abi_verify(\"header.h\", \"c_name\")",
+        detail: "Verify ABI layout/signature against a C header",
+        doc: "Verifies struct layout or function ABI against a C header declaration.",
+        targets: ATTR_CALLABLE | ATTR_STRUCT | ATTR_EXTERN,
+        params: &["header: str", "c_name?: str"],
+    },
+    AttrDoc {
+        name: "com_fn",
+        sig: "@com_fn",
+        detail: "COM interface method / callback",
+        doc: "Marks a function or vtable member as a COM interface method.",
+        targets: ATTR_FN | ATTR_EXTERN,
+        params: &[],
+    },
+    AttrDoc {
+        name: "sel",
+        sig: "@sel(\"selector:\")",
+        detail: "Objective-C selector binding",
+        doc: "Binds an Objective-C method declaration to an explicit selector string.",
+        targets: ATTR_FN | ATTR_EXTERN,
+        params: &["selector: str"],
+    },
+    AttrDoc {
+        name: "simd",
+        sig: "@simd",
+        detail: "Hardware SIMD vector struct or distinct array type",
+        doc: "Lays out a homogeneous numeric `struct` (2, 3, or power-of-two lanes up to 64 bytes) or distinct numeric array (`@simd type Name = [T, N]`) in hardware vector registers with lane-wise arithmetic.",
+        targets: ATTR_STRUCT | ATTR_TYPE,
+        params: &[],
+    },
+    AttrDoc {
+        name: "swizzle",
+        sig: "@swizzle",
+        detail: "Enable zero-cost lane swizzles (e.g. `v.yx`, `c.bgra`)",
+        doc: "Enables zero-cost same-arity lane swizzles on a `@simd` struct whose fields are single ASCII letters.",
+        targets: ATTR_STRUCT,
+        params: &[],
+    },
+    AttrDoc {
+        name: "repr",
+        sig: "@repr(c | packed)",
+        detail: "Struct memory layout (`c` or `packed`)",
+        doc: "Lays out a `struct` in declaration order with C-ABI natural alignment (`@repr(c)`) or 1-byte packed alignment with zero padding (`@repr(packed)`).",
+        targets: ATTR_STRUCT,
+        params: &["layout: c | packed"],
+    },
+    AttrDoc {
+        name: "op",
+        sig: "@op(symbol, fn_name)",
+        detail: "Bind operator (`+`, `*`, `+|`, ...) on a struct",
+        doc: "Binds an operator (`+`, `-`, `*`, `/`, `+%`, `+|`, `==`, `<`, etc.) on a `struct` to a concrete function `fn_name(Self, Rhs) -> Ret` (or unary `fn_name(Self) -> Ret`).",
+        targets: ATTR_STRUCT,
+        params: &["symbol: operator", "fn_name: ident"],
+    },
+    AttrDoc {
+        name: "drop",
+        sig: "@drop(fn_name)",
+        detail: "Register affine destructor `fn(mut x: T)`",
+        doc: "Registers a destructor `fn(mut x: T)` invoked automatically when an owned value of this type leaves scope without being moved.",
+        targets: ATTR_STRUCT,
+        params: &["fn_name: ident"],
+    },
+    AttrDoc {
+        name: "shared",
+        sig: "@shared",
+        detail: "Mark struct as shared across threads/domains",
+        doc: "Marks a `struct` as safe to share across concurrent tasks/domains.",
+        targets: ATTR_STRUCT,
+        params: &[],
+    },
+    AttrDoc {
+        name: "packed",
+        sig: "@packed",
+        detail: "Keep nested struct interleaved as a single column in `Table[T]`",
+        doc: "Marks a nested POD or `@simd` struct field inside a `Table[T]` element struct to remain interleaved as a single column rather than flattening into scalar sub-columns.",
+        targets: ATTR_FIELD,
+        params: &[],
+    },
+    AttrDoc {
+        name: "com_refs",
+        sig: "@com_refs",
+        detail: "Mark struct field as COM reference-counted pointer",
+        doc: "Marks a struct field as holding a COM reference-counted interface pointer.",
+        targets: ATTR_FIELD,
+        params: &[],
+    },
+    AttrDoc {
+        name: "open",
+        sig: "@open",
+        detail: "Mark enum as extensible (requires `_` wildcard in `match`)",
+        doc: "Marks an `enum` as open/extensible, requiring a wildcard `_` arm in `match` expressions.",
+        targets: ATTR_ENUM,
+        params: &[],
+    },
+    AttrDoc {
+        name: "nullable",
+        sig: "@nullable",
+        detail: "Mark extern/ObjC pointer return as nullable",
+        doc: "Marks an `extern:` or `objc` function return pointer as nullable.",
+        targets: ATTR_EXTERN,
+        params: &[],
+    },
+    AttrDoc {
+        name: "lanes",
+        sig: "@lanes(W)",
+        detail: "Override SIMD loop vector lane width (`2..=64`, power of two)",
+        doc: "Overrides the SIMD vector lane width `W` (power of two in `2..=64`) on a `simd loop`.",
+        targets: ATTR_STMT,
+        params: &["W: power_of_two_in_2..=64"],
+    },
+    AttrDoc {
+        name: "stream",
+        sig: "@stream(unfenced)",
+        detail: "Emit non-temporal streaming stores in `simd loop`",
+        doc: "Emits non-temporal streaming stores bypassing cache (`movntdq` on x86-64, `stnp` on AArch64) in a `simd loop`. Use `@stream(unfenced)` to omit the trailing fence when manually calling `simd_stream_fence()`.",
+        targets: ATTR_STMT,
+        params: &["mode?: unfenced"],
+    },
+    AttrDoc {
+        name: "uniform_skip",
+        sig: "@uniform_skip",
+        detail: "Skip all-inactive SIMD lanes uniformly",
+        doc: "Marks an `if`, `simd loop`, or `par simd loop` for uniform all-inactive lane skipping.",
+        targets: ATTR_STMT,
+        params: &[],
+    },
+];
+
+struct AttrArgDoc {
+    attr: &'static str,
+    name: &'static str,
+    detail: &'static str,
+    doc: &'static str,
+    stmt_ok: bool,
+    file_ok: bool,
+}
+
+const ATTR_ARG_DOCS: &[AttrArgDoc] = &[
+    // @requires codegen contracts
+    AttrArgDoc { attr: "requires", name: "no_calls", detail: "codegen contract", doc: "Forbids any surviving direct, indirect, runtime, or tail calls after optimization.", stmt_ok: true, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "no_checks", detail: "codegen contract", doc: "Forbids any surviving bounds checks or integer overflow traps after optimization.", stmt_ok: true, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "no_traps", detail: "codegen contract", doc: "Forbids any surviving trap instruction (`TrapBounds`, overflow, division/remainder, `Trap`, or `assert` failure).", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "no_spills", detail: "codegen contract", doc: "Forbids any register spills during register allocation.", stmt_ok: true, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "no_tail", detail: "codegen contract", doc: "Forbids emitting a scalar tail loop for a `simd loop`.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "max_bytes", detail: "max_bytes(N) — codegen contract", doc: "Bounds emitted machine code size to at most `N` bytes.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "max_stack_bytes", detail: "max_stack_bytes(N) — codegen contract", doc: "Bounds whole-call-graph worst-case stack usage to at most `N` bytes (rejecting unbounded recursion).", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "max_live_gp", detail: "max_live_gp(N) — codegen contract", doc: "Bounds peak simultaneously live general-purpose registers to at most `N`.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "max_live_vec", detail: "max_live_vec(N) — codegen contract", doc: "Bounds peak simultaneously live vector/FP registers to at most `N`.", stmt_ok: false, file_ok: true },
+    // @requires capability contracts
+    AttrArgDoc { attr: "requires", name: "no_alloc", detail: "capability contract", doc: "Forbids heap allocation (`Vec`, `String`, `Region`, `heap_alloc`, etc.) anywhere in the call graph.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "no_lock", detail: "capability contract", doc: "Forbids acquiring locks (required for `try_fault` targets and real-time paths).", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "no_io", detail: "capability contract", doc: "Forbids I/O operations (`print`, `write`, `debug`, file I/O) anywhere in the call graph.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "no_blocking", detail: "capability contract", doc: "Forbids blocking operations (`Atomic.wait`, `Task.join`, etc.) anywhere in the call graph.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "no_float", detail: "capability contract", doc: "Forbids scalar floating-point codegen (for OS kernels and interrupt handlers).", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "no_simd", detail: "capability contract", doc: "Forbids SIMD/vector register codegen (for OS kernels and interrupt handlers).", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "main_thread", detail: "capability contract", doc: "Requires execution on the OS main thread.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "com_sta", detail: "capability contract", doc: "Requires a COM Single-Threaded Apartment (STA) context.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "com_mta", detail: "capability contract", doc: "Requires a COM Multi-Threaded Apartment (MTA) context.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "offthread", detail: "capability contract", doc: "Requires `@offthread` on `fn main`.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "requires", name: "interrupts_disabled", detail: "capability contract", doc: "Requires hardware interrupts to be disabled.", stmt_ok: false, file_ok: true },
+    // Value contract helper
+    AttrArgDoc { attr: "requires", name: "aligned", detail: "aligned(param, K) — value precondition", doc: "Asserts that slice/array/`Vec`/`str`/`Ptr` parameter `param` is aligned to power-of-two byte boundary `K >= 2`.", stmt_ok: false, file_ok: false },
+    AttrArgDoc { attr: "ensures", name: "aligned", detail: "aligned(param, K) — value postcondition", doc: "Ensures that `mut` slice/array/`Vec`/`str`/`Ptr` parameter `param` is aligned to power-of-two byte boundary `K >= 2` on return.", stmt_ok: false, file_ok: false },
+    // @grants
+    AttrArgDoc { attr: "grants", name: "main_thread", detail: "capability", doc: "Grants the `main_thread` execution-domain capability.", stmt_ok: false, file_ok: false },
+    AttrArgDoc { attr: "grants", name: "com_sta", detail: "capability", doc: "Grants the `com_sta` (COM Single-Threaded Apartment) capability.", stmt_ok: false, file_ok: false },
+    AttrArgDoc { attr: "grants", name: "com_mta", detail: "capability", doc: "Grants the `com_mta` (COM Multi-Threaded Apartment) capability.", stmt_ok: false, file_ok: false },
+    AttrArgDoc { attr: "grants", name: "offthread", detail: "capability", doc: "Grants the `offthread` capability.", stmt_ok: false, file_ok: false },
+    AttrArgDoc { attr: "grants", name: "interrupts_disabled", detail: "capability", doc: "Grants the `interrupts_disabled` capability.", stmt_ok: false, file_ok: false },
+    // @allow
+    AttrArgDoc { attr: "allow", name: "unused", detail: "lint", doc: "Silences the `items.lint.unused` warning for unreferenced functions.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "allow", name: "set_collision", detail: "lint", doc: "Silences `set` builder field name collision warnings.", stmt_ok: false, file_ok: true },
+    // @gpu
+    AttrArgDoc { attr: "gpu", name: "vertex", detail: "GPU shader stage", doc: "Marks this function as a GPU vertex shader entry point.", stmt_ok: false, file_ok: false },
+    AttrArgDoc { attr: "gpu", name: "fragment", detail: "GPU shader stage", doc: "Marks this function as a GPU fragment shader entry point.", stmt_ok: false, file_ok: false },
+    AttrArgDoc { attr: "gpu", name: "compute", detail: "GPU shader stage", doc: "Marks this function as a GPU compute shader entry point (`@gpu(compute)` or `@gpu(compute, x, y, z)`).", stmt_ok: false, file_ok: false },
+    // @repr
+    AttrArgDoc { attr: "repr", name: "c", detail: "C-ABI struct layout", doc: "Lays out struct fields in declaration order with C-ABI natural alignment.", stmt_ok: false, file_ok: false },
+    AttrArgDoc { attr: "repr", name: "packed", detail: "1-byte packed struct layout", doc: "Lays out struct fields in declaration order with 1-byte alignment and zero padding.", stmt_ok: false, file_ok: false },
+    // @arch
+    AttrArgDoc { attr: "arch", name: "x64", detail: "x86-64 architecture", doc: "Targets x86-64 CPUs (enables `x64.*`, `sse.*`, `avx2.*` intrinsics inside `unsafe:` blocks).", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "arch", name: "arm64", detail: "AArch64 architecture", doc: "Targets AArch64 / ARM64 CPUs (enables `arm64.*`, `neon.*` intrinsics inside `unsafe:` blocks).", stmt_ok: false, file_ok: true },
+    // @os
+    AttrArgDoc { attr: "os", name: "macos", detail: "macOS target", doc: "Includes this declaration only when targeting macOS.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "os", name: "windows", detail: "Windows target", doc: "Includes this declaration only when targeting Windows.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "os", name: "linux", detail: "Linux target", doc: "Includes this declaration only when targeting Linux.", stmt_ok: false, file_ok: true },
+    AttrArgDoc { attr: "os", name: "uefi", detail: "UEFI target", doc: "Includes this declaration only when targeting UEFI freestanding builds.", stmt_ok: false, file_ok: true },
+    // @interrupt
+    AttrArgDoc { attr: "interrupt", name: "error_code", detail: "interrupt mode", doc: "Synthesizes an additional `error_code: u64` parameter for CPU exceptions that push an error code.", stmt_ok: false, file_ok: false },
+    // @stream
+    AttrArgDoc { attr: "stream", name: "unfenced", detail: "streaming store mode", doc: "Omits the automatic trailing store fence after a `@stream` SIMD loop (call `simd_stream_fence()` manually).", stmt_ok: true, file_ok: false },
+    // @bench
+    AttrArgDoc { attr: "bench", name: "iters", detail: "iters(N) — iteration count", doc: "Sets the fixed number of benchmark iterations `N`.", stmt_ok: false, file_ok: false },
+    // @link
+    AttrArgDoc { attr: "link", name: "weak", detail: "weak link flag", doc: "Marks the linked native library or framework as weakly linked.", stmt_ok: false, file_ok: false },
+];
+
+fn find_attr_doc(name: &str) -> Option<&'static AttrDoc> {
+    ATTR_DOCS.iter().find(|a| a.name == name)
+}
+
+fn find_attr_arg_doc(attr: &str, arg: &str) -> Option<&'static AttrArgDoc> {
+    ATTR_ARG_DOCS
+        .iter()
+        .find(|a| a.attr == attr && a.name == arg)
+}
+
+fn format_attr_hover(doc: &AttrDoc, is_file: bool) -> String {
+    let sig = if is_file {
+        format!("@!{}", doc.sig.trim_start_matches('@'))
+    } else {
+        doc.sig.to_string()
+    };
+    format!("```neolang\n{sig}\n```\n*(attribute)* {}", doc.doc)
+}
+
+fn format_attr_arg_hover(arg: &AttrArgDoc) -> String {
+    format!(
+        "```neolang\n@{}(..., {}, ...)\n```\n*({})* {}",
+        arg.attr, arg.name, arg.detail, arg.doc
+    )
+}
+
+#[derive(Debug)]
+enum AttrContext<'a> {
+    Name {
+        is_file: bool,
+        prefix: &'a str,
+    },
+    Arg {
+        is_file: bool,
+        attr_name: &'a str,
+        nested_call: Option<&'a str>,
+        prefix: &'a str,
+        arg_idx: u32,
+        after_dot: bool,
+    },
+}
+
+fn detect_attr_context<'a>(src: &'a str, line_start: usize, cursor: usize) -> Option<AttrContext<'a>> {
+    let line_prefix = &src[line_start..cursor];
+    let lead_ws = line_prefix
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+    let trimmed = &line_prefix[lead_ws..];
+    if !trimmed.starts_with('@') {
+        return None;
+    }
+    let is_file = trimmed.starts_with("@!");
+    let after_at = if is_file { &trimmed[2..] } else { &trimmed[1..] };
+    let bytes = after_at.as_bytes();
+
+    // Track paren stack: (ident_before_lparen, comma_count)
+    let mut stack: Vec<(&'a str, u32)> = Vec::new();
+    let mut in_str = false;
+    let mut last_ident: Option<(usize, usize)> = None;
+    let mut cur_ident_start: Option<usize> = None;
+    let mut expecting_name = true;
+    let mut seen_name_end_ws = false;
+
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_str {
+            if b == b'"' && (i == 0 || bytes[i - 1] != b'\\') {
+                in_str = false;
+            }
+            continue;
+        }
+        if b == b'"' {
+            if let Some(s) = cur_ident_start.take() {
+                last_ident = Some((s, i));
+            }
+            in_str = true;
+            if stack.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        if is_ident_byte(b) {
+            if stack.is_empty() && seen_name_end_ws {
+                // Past the attribute on the same line (e.g. `@cold if x`).
+                return None;
+            }
+            if cur_ident_start.is_none() {
+                cur_ident_start = Some(i);
+            }
+            continue;
+        }
+        if let Some(s) = cur_ident_start.take() {
+            last_ident = Some((s, i));
+            if stack.is_empty() {
+                expecting_name = false;
+            }
+        }
+        match b {
+            b'(' => {
+                let name = last_ident
+                    .map(|(s, e)| &after_at[s..e])
+                    .unwrap_or("");
+                stack.push((name, 0));
+                last_ident = None;
+            }
+            b')' => {
+                if stack.pop().is_none() {
+                    return None;
+                }
+                if stack.is_empty() {
+                    expecting_name = false;
+                    seen_name_end_ws = false;
+                }
+                last_ident = None;
+            }
+            b',' => {
+                if let Some(top) = stack.last_mut() {
+                    top.1 += 1;
+                } else {
+                    expecting_name = true;
+                    seen_name_end_ws = false;
+                }
+                last_ident = None;
+            }
+            b' ' | b'\t' => {
+                if stack.is_empty() && !expecting_name {
+                    seen_name_end_ws = true;
+                }
+            }
+            _ => {
+                if stack.is_empty() {
+                    return None;
+                }
+                last_ident = None;
+            }
+        }
+    }
+
+    if in_str {
+        return None;
+    }
+
+    let prefix = if let Some(s) = cur_ident_start {
+        &after_at[s..]
+    } else {
+        ""
+    };
+
+    if stack.is_empty() {
+        if seen_name_end_ws {
+            return None;
+        }
+        if expecting_name || cur_ident_start.is_some() {
+            return Some(AttrContext::Name { is_file, prefix });
+        }
+        return None;
+    }
+
+    let attr_name = stack[0].0;
+    let nested_call = if stack.len() >= 2 {
+        Some(stack[stack.len() - 1].0)
+    } else {
+        None
+    };
+    let arg_idx = stack[stack.len() - 1].1;
+    let before_prefix = &after_at[..after_at.len() - prefix.len()];
+    let after_dot = before_prefix.ends_with('.');
+
+    Some(AttrContext::Arg {
+        is_file,
+        attr_name,
+        nested_call,
+        prefix,
+        arg_idx,
+        after_dot,
+    })
+}
+
+fn detect_attr_target(doc: &DocAnalysis, line_idx: usize, offset: u32, is_file: bool) -> u16 {
+    if is_file {
+        return ATTR_FILE;
+    }
+    let src = doc.active_src();
+    let line_starts = &doc.active_file().line_starts;
+    let cur_start = line_starts[line_idx.min(line_starts.len().saturating_sub(1))] as usize;
+    let cur_end = line_starts
+        .get(line_idx + 1)
+        .map(|&s| s as usize)
+        .unwrap_or(src.len());
+    let cur_line = &src[cur_start..cur_end];
+    let cur_indent = cur_line
+        .bytes()
+        .take_while(|&b| b == b' ' || b == b'\t')
+        .count();
+
+    for next_idx in (line_idx + 1)..line_starts.len() {
+        let ls = line_starts[next_idx] as usize;
+        let le = line_starts
+            .get(next_idx + 1)
+            .map(|&s| s as usize)
+            .unwrap_or(src.len());
+        let line = &src[ls..le];
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indent = line
+            .bytes()
+            .take_while(|&b| b == b' ' || b == b'\t')
+            .count();
+        if indent < cur_indent {
+            break;
+        }
+        if trimmed.starts_with('@') {
+            continue;
+        }
+        let first_word = trimmed
+            .split(|c: char| !c.is_ascii_alphanumeric() && c != '_')
+            .next()
+            .unwrap_or("");
+        return match first_word {
+            "fn" => ATTR_FN,
+            "kernel" => ATTR_KERNEL,
+            "asm" => ATTR_ASM,
+            "struct" => ATTR_STRUCT,
+            "enum" => ATTR_ENUM,
+            "flags" => ATTR_FLAGS,
+            "view" => ATTR_VIEW,
+            "type" => ATTR_TYPE,
+            "const" => ATTR_CONST,
+            "extern" | "vtable" | "objc" => ATTR_EXTERN,
+            "loop" | "simd" | "par" | "if" | "mut" => ATTR_STMT,
+            _ => {
+                if cur_indent > 0 {
+                    if doc.enclosing_fn(offset).is_some() {
+                        ATTR_STMT
+                    } else if trimmed.contains(':') {
+                        ATTR_FIELD
+                    } else {
+                        ATTR_EXTERN | ATTR_FIELD
+                    }
+                } else {
+                    ATTR_TOP_ALL
+                }
+            }
+        };
+    }
+
+    if cur_indent > 0 {
+        if doc.enclosing_fn(offset).is_some() {
+            ATTR_STMT
+        } else {
+            ATTR_FIELD | ATTR_EXTERN
+        }
+    } else {
+        ATTR_TOP_ALL
+    }
+}
+
+/// Extracts `(param_name, type_text)` pairs from the `fn`/`kernel`/`asm` header
+/// immediately following an attribute line. Works even when the attribute line
+/// itself has an unclosed `(` that prevented Pass 1 from parsing the header.
+fn find_following_callable_params(doc: &DocAnalysis, line_idx: usize) -> Vec<(String, String)> {
+    let src = doc.active_src();
+    let line_starts = &doc.active_file().line_starts;
+    let mut header_line_start = None;
+    let mut header_line_end = None;
+
+    for next_idx in (line_idx + 1)..line_starts.len() {
+        let ls = line_starts[next_idx] as usize;
+        let le = line_starts
+            .get(next_idx + 1)
+            .map(|&s| s as usize)
+            .unwrap_or(src.len());
+        let trimmed = src[ls..le].trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') || trimmed.starts_with('@') {
+            continue;
+        }
+        if trimmed.starts_with("fn ")
+            || trimmed.starts_with("kernel ")
+            || trimmed.starts_with("asm ")
+        {
+            header_line_start = Some(ls);
+            header_line_end = Some(le);
+        }
+        break;
+    }
+
+    let (Some(hls), Some(hle)) = (header_line_start, header_line_end) else {
+        return Vec::new();
+    };
+
+    // Fast path: use typed FnSig if Pass 1 succeeded for this header.
+    for sig in &doc.index.fns {
+        if sig.header_span.file == FileId(0)
+            && (sig.header_span.start as usize) >= hls
+            && (sig.header_span.start as usize) < hle
+        {
+            return sig
+                .params
+                .iter()
+                .map(|p| {
+                    let pname = doc.index.interner.resolve(p.name).to_string();
+                    let pty = format!(
+                        "{}{}",
+                        format_param_mode(p.mode),
+                        format_type(&doc.index, None, p.ty)
+                    );
+                    (pname, pty)
+                })
+                .collect();
+        }
+    }
+
+    // Fallback: lightweight scan of `fn name(p1: T1, mut p2: T2)` on the header line.
+    let line = &src[hls..hle];
+    let Some(lp) = line.find('(') else {
+        return Vec::new();
+    };
+    let rest = &line[lp + 1..];
+    let mut depth = 1i32;
+    let mut rp = rest.len();
+    for (i, b) in rest.bytes().enumerate() {
+        match b {
+            b'(' | b'[' => depth += 1,
+            b')' | b']' => {
+                depth -= 1;
+                if depth == 0 {
+                    rp = i;
+                    break;
+                }
+            }
+            _ => {}
+        }
+    }
+    let params_str = &rest[..rp];
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut bdepth = 0i32;
+    for (i, b) in params_str.bytes().enumerate() {
+        match b {
+            b'(' | b'[' => bdepth += 1,
+            b')' | b']' => bdepth -= 1,
+            b',' if bdepth == 0 => {
+                if let Some(pair) = parse_param_snippet(&params_str[start..i]) {
+                    out.push(pair);
+                }
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    if start < params_str.len() {
+        if let Some(pair) = parse_param_snippet(&params_str[start..]) {
+            out.push(pair);
+        }
+    }
+    out
+}
+
+fn parse_param_snippet(s: &str) -> Option<(String, String)> {
+    let (lhs, rhs) = s.split_once(':')?;
+    let lhs = lhs.trim();
+    let (mode, name) = if let Some(n) = lhs.strip_prefix("mut ") {
+        ("mut ", n.trim())
+    } else if let Some(n) = lhs.strip_prefix("own ") {
+        ("own ", n.trim())
+    } else {
+        ("", lhs)
+    };
+    if name.is_empty() || !name.bytes().all(is_ident_byte) {
+        return None;
+    }
+    Some((name.to_string(), format!("{mode}{}", rhs.trim())))
+}
+
+fn hover_attr_at_offset(doc: &DocAnalysis, offset: u32) -> Option<JsonValue> {
+    let src = doc.active_src();
+    let (word, ws, we) = word_at_offset(src, offset)?;
+    let line_idx = doc.active_file().offset_to_line(offset) as usize;
+    let line_start = doc.active_file().line_starts
+        [line_idx.min(doc.active_file().line_starts.len().saturating_sub(1))]
+        as usize;
+    let ctx = detect_attr_context(src, line_start, ws as usize)?;
+    let span = Some(Span::new(FileId(0), ws, we));
+
+    match ctx {
+        AttrContext::Name { is_file, .. } => {
+            let ad = find_attr_doc(word)?;
+            Some(make_hover_json(doc, format_attr_hover(ad, is_file), span))
+        }
+        AttrContext::Arg {
+            attr_name,
+            after_dot,
+            ..
+        } => {
+            if after_dot && word == "len" && matches!(attr_name, "requires" | "ensures") {
+                return Some(make_hover_json(
+                    doc,
+                    "```neolang\nseq.len() -> u64\n```\n*(contract)* Sequence length predicate in value contracts.".to_string(),
+                    span,
+                ));
+            }
+            if let Some(arg_doc) = find_attr_arg_doc(attr_name, word) {
+                return Some(make_hover_json(doc, format_attr_arg_hover(arg_doc), span));
+            }
+            if matches!(attr_name, "requires" | "ensures") {
+                for (pname, pty) in find_following_callable_params(doc, line_idx) {
+                    if pname == word {
+                        return Some(make_hover_json(
+                            doc,
+                            format!("```neolang\n(parameter) {pname}: {pty}\n```"),
+                            span,
+                        ));
+                    }
+                }
+            }
+            None
+        }
+    }
+}
+
+fn push_attr_completions(
+    doc: &DocAnalysis,
+    line_idx: usize,
+    offset: u32,
+    ctx: AttrContext<'_>,
+    out: &mut CompletionCollector,
+) {
+    match ctx {
+        AttrContext::Name { is_file, .. } => {
+            let target = detect_attr_target(doc, line_idx, offset, is_file);
+            for ad in ATTR_DOCS {
+                if (ad.targets & target) != 0 {
+                    out.push_doc(
+                        ad.name,
+                        completion_item_kind::KEYWORD,
+                        ad.detail,
+                        format_attr_hover(ad, is_file),
+                    );
+                }
+            }
+        }
+        AttrContext::Arg {
+            is_file,
+            attr_name,
+            nested_call,
+            arg_idx,
+            after_dot,
+            ..
+        } => {
+            if after_dot {
+                if matches!(attr_name, "requires" | "ensures") {
+                    out.push_doc(
+                        "len",
+                        completion_item_kind::METHOD,
+                        "len() -> u64",
+                        "Sequence length in value contract predicate.",
+                    );
+                }
+                return;
+            }
+            let target = detect_attr_target(doc, line_idx, offset, is_file);
+            let is_stmt = (target & ATTR_STMT) != 0 && !is_file;
+
+            // Inside `aligned(param, K)` -> suggest parameters of following callable.
+            if nested_call == Some("aligned") && arg_idx == 0 {
+                for (pname, pty) in find_following_callable_params(doc, line_idx) {
+                    out.push(pname, completion_item_kind::VARIABLE, pty);
+                }
+                return;
+            }
+            if nested_call.is_some() {
+                return;
+            }
+
+            // Static attribute argument completions (contracts, capabilities, stages, layouts, lints, targets).
+            for arg in ATTR_ARG_DOCS {
+                if arg.attr != attr_name {
+                    continue;
+                }
+                if is_file && !arg.file_ok {
+                    continue;
+                }
+                if is_stmt && !arg.stmt_ok {
+                    continue;
+                }
+                out.push_doc(
+                    arg.name,
+                    completion_item_kind::ENUM_MEMBER,
+                    arg.detail,
+                    format_attr_arg_hover(arg),
+                );
+            }
+
+            // Parameter names for `@requires(...)` / `@ensures(...)` on callables.
+            if !is_file && !is_stmt && matches!(attr_name, "requires" | "ensures") {
+                for (pname, pty) in find_following_callable_params(doc, line_idx) {
+                    out.push(pname, completion_item_kind::VARIABLE, pty);
+                }
+            }
+
+            // Function names for `@drop(fn_name)`, `@with(fn_name)`, `@op(sym, fn_name)`.
+            if matches!(attr_name, "drop" | "with") || (attr_name == "op" && arg_idx >= 1) {
+                for sig in &doc.index.fns {
+                    if sig.owner_type.is_none() {
+                        out.push(
+                            doc.index.interner.resolve(sig.name),
+                            completion_item_kind::FUNCTION,
+                            format_fn_sig(&doc.index, sig),
+                        );
+                    }
+                }
+            }
+        }
+    }
+}
+
 fn push_type_completions(doc: &DocAnalysis, out: &mut CompletionCollector) {
     const PRIMITIVES: &[&str] = &[
         "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "f32", "f64", "bool", "str", "void",
@@ -4365,6 +5308,17 @@ fn get_completions(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue {
         as usize;
     let cursor = (offset as usize).min(src.len());
     let line_prefix = &src[line_start..cursor];
+
+    // 0. `@attribute` / `@!attribute` name and argument completion.
+    if let Some(attr_ctx) = detect_attr_context(src, line_start, cursor) {
+        let attr_prefix = match &attr_ctx {
+            AttrContext::Name { prefix, .. } => *prefix,
+            AttrContext::Arg { prefix, .. } => *prefix,
+        };
+        let mut attr_out = CompletionCollector::new(attr_prefix);
+        push_attr_completions(doc, line as usize, offset, attr_ctx, &mut attr_out);
+        return attr_out.items;
+    }
 
     // Split trailing identifier prefix currently being typed.
     let ident_len = line_prefix
@@ -4525,6 +5479,57 @@ fn get_signature_help(doc: &DocAnalysis, line: u32, character: u32) -> JsonValue
     let offset = doc.active_file().lsp_to_offset(&doc.combined_src, line, character) as usize;
     let src = doc.active_src();
     let cursor = offset.min(src.len());
+
+    // 0. Attribute signature help (`@requires(`, `@ensures(`, `@op(`, `@align(`, etc.).
+    let line_start = doc.active_file().line_starts
+        [(line as usize).min(doc.active_file().line_starts.len().saturating_sub(1))]
+        as usize;
+    if let Some(AttrContext::Arg {
+        is_file,
+        attr_name,
+        nested_call,
+        arg_idx,
+        ..
+    }) = detect_attr_context(src, line_start, cursor)
+    {
+        if let Some(nc) = nested_call {
+            if nc == "aligned" {
+                let params = vec!["param: slice | array | Vec | str | Ptr".to_string(), "K: power_of_two_bytes".to_string()];
+                return make_signature_help(
+                    "aligned(param, K)".to_string(),
+                    Some("Asserts that `param` is aligned to a power-of-two byte boundary `K >= 2`.".to_string()),
+                    &params,
+                    arg_idx,
+                );
+            }
+            if matches!(nc, "max_bytes" | "max_stack_bytes" | "max_live_gp" | "max_live_vec" | "iters") {
+                let (sig, desc, param) = match nc {
+                    "max_bytes" => ("max_bytes(N)", "Bounds emitted machine code size to at most `N` bytes.", "N: u32"),
+                    "max_stack_bytes" => ("max_stack_bytes(N)", "Bounds whole-call-graph worst-case stack usage to at most `N` bytes.", "N: u32"),
+                    "max_live_gp" => ("max_live_gp(N)", "Bounds peak live general-purpose registers to at most `N` (`0..=64`).", "N: u32"),
+                    "max_live_vec" => ("max_live_vec(N)", "Bounds peak live vector/FP registers to at most `N` (`0..=64`).", "N: u32"),
+                    _ => ("iters(N)", "Sets fixed benchmark iteration count `N`.", "N: u64"),
+                };
+                return make_signature_help(
+                    sig.to_string(),
+                    Some(desc.to_string()),
+                    &[param.to_string()],
+                    arg_idx,
+                );
+            }
+        } else if let Some(ad) = find_attr_doc(attr_name)
+            && !ad.params.is_empty()
+        {
+            let sig = if is_file {
+                format!("@!{}", ad.sig.trim_start_matches('@'))
+            } else {
+                ad.sig.to_string()
+            };
+            let params: Vec<String> = ad.params.iter().map(|s| s.to_string()).collect();
+            return make_signature_help(sig, Some(ad.doc.to_string()), &params, arg_idx);
+        }
+    }
+
     let fa = doc.enclosing_fn(cursor as u32);
     let scan_start = fa
         .map(|f| doc.index.fns[f.fid.0 as usize].body_span.start as usize)
@@ -5132,14 +6137,16 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
             in_attr_line = true;
             attr_paren_depth = 0;
         } else if in_attr_line {
-            if kind == TokKind::LParen {
+            if kind == TokKind::Bang && prev_sig_kind == TokKind::At {
+                // File-level `@!` attribute prefix: stay in `in_attr_line`.
+            } else if kind == TokKind::LParen {
                 attr_paren_depth += 1;
             } else if kind == TokKind::RParen {
                 attr_paren_depth = attr_paren_depth.saturating_sub(1);
             } else if attr_paren_depth == 0
                 && kind != TokKind::Comma
                 && !((kind == TokKind::Ident || is_keyword_tok(kind))
-                    && matches!(prev_sig_kind, TokKind::At | TokKind::Comma))
+                    && matches!(prev_sig_kind, TokKind::At | TokKind::Bang | TokKind::Comma))
             {
                 in_attr_line = false;
             }
@@ -5156,7 +6163,7 @@ fn get_semantic_tokens(doc: &DocAnalysis) -> JsonValue {
         } else if in_attr_line
             && attr_paren_depth == 0
             && (kind == TokKind::Ident || is_keyword_tok(kind))
-            && matches!(prev_sig_kind, TokKind::At | TokKind::Comma)
+            && matches!(prev_sig_kind, TokKind::At | TokKind::Bang | TokKind::Comma)
         {
             Some((ST_KEYWORD, MOD_CONTROL_FLOW))
         } else if is_keyword_tok(kind) {
@@ -7449,7 +8456,7 @@ impl<R: BufRead, W: Write> LspServer<R, W> {
                                     prepareProvider: true,
                                 },
                                 completionProvider: {
-                                    triggerCharacters: [".", ":", " "],
+                                    triggerCharacters: [".", ":", " ", "@"],
                                 },
                                 signatureHelpProvider: {
                                     triggerCharacters: ["(", ","],
@@ -10177,5 +11184,149 @@ asm avx2.single_number(nums: [u32]) -> u32:
         // AVX2 & SSE completions inside `asm avx2.*`
         assert!(labels(19).contains(&"vpxor".to_string()), "avx2.vp got: {:?}", labels(19));
         assert_eq!(labels(20), vec!["pxor".to_string()]);
+    }
+
+    #[test]
+    fn lsp_attribute_completions_hover_signature_help_and_file_attrs() {
+        let uri = "file:///tmp/test_attrs.neo";
+        let src = concat!(
+            "@!\n",                                               // 0: file-level `@!`
+            "@\n",                                                // 1: bare `@` above fn
+            "fn helper(x: i32) -> i32:\n",                        // 2
+            "    return x\n",                                     // 3
+            "@\n",                                                // 4: bare `@` above kernel
+            "kernel fill_u32(mut dst: mut [u32], val: u32):\n",   // 5
+            "    @\n",                                            // 6: bare `@` above simd loop
+            "    simd loop i in 0..dst.len():\n",                 // 7
+            "        dst[i] = val\n",                             // 8
+            "@requires(no_calls, )\n",                            // 9: arg completion inside @requires
+            "@ensures()\n",                                       // 10: arg completion inside @ensures
+            "kernel copy_u32(mut out: mut [u32], src: [u32]):\n", // 11
+            "    loop i in 0..out.len():\n",                      // 12
+            "        out[i] = src[i]\n",                          // 13
+            "@\n",                                                // 14: bare `@` above struct
+            "struct Vec2:\n",                                     // 15
+            "    x: f32\n",                                       // 16
+            "    y: f32\n",                                       // 17
+            "@requires(no_spills, out.len() >= 8)\n",             // 18: hover on @requires, no_spills, out
+            "fn check_buf(out: [u32]):\n",                        // 19
+            "    _ = out.len()\n",                                // 20
+            "@gpu()\n",                                           // 21: @gpu( completion
+            "fn vs():\n",                                         // 22
+            "    return\n",                                       // 23
+            "@requires(aligned(out, ))\n",                        // 24: signature help for aligned(out, |)
+            "fn aligned_fn(out: [u32]):\n",                       // 25
+            "    _ = out.len()\n",                                // 26
+        );
+
+        let msgs = vec![
+            object! { jsonrpc: "2.0", id: 1, method: "initialize", params: {} },
+            object! { jsonrpc: "2.0", method: "textDocument/didOpen", params: { textDocument: { uri: uri, text: src, version: 1 } } },
+            // id 2: `@!` file-level completion (line 0, col 2)
+            object! { jsonrpc: "2.0", id: 2, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 0, character: 2 } } },
+            // id 3: `@` above `fn` (line 1, col 1)
+            object! { jsonrpc: "2.0", id: 3, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 1, character: 1 } } },
+            // id 4: `@` above `kernel` (line 4, col 1)
+            object! { jsonrpc: "2.0", id: 4, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 4, character: 1 } } },
+            // id 5: `@` inside fn above `simd loop` (line 6, col 5)
+            object! { jsonrpc: "2.0", id: 5, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 6, character: 5 } } },
+            // id 6: `@requires(no_calls, |)` above `kernel copy_u32` (line 9, col 20)
+            object! { jsonrpc: "2.0", id: 6, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 9, character: 20 } } },
+            // id 7: `@ensures(|)` above `kernel copy_u32` (line 10, col 9)
+            object! { jsonrpc: "2.0", id: 7, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 10, character: 9 } } },
+            // id 8: `@` above `struct` (line 14, col 1)
+            object! { jsonrpc: "2.0", id: 8, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 14, character: 1 } } },
+            // id 9: `@gpu(|)` (line 21, col 5)
+            object! { jsonrpc: "2.0", id: 9, method: "textDocument/completion", params: { textDocument: { uri: uri }, position: { line: 21, character: 5 } } },
+            // id 10: hover on `requires` (line 18, col 3)
+            object! { jsonrpc: "2.0", id: 10, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 18, character: 3 } } },
+            // id 11: hover on `no_spills` (line 18, col 13)
+            object! { jsonrpc: "2.0", id: 11, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 18, character: 13 } } },
+            // id 12: hover on `out` parameter in `@requires` (line 18, col 23)
+            object! { jsonrpc: "2.0", id: 12, method: "textDocument/hover", params: { textDocument: { uri: uri }, position: { line: 18, character: 23 } } },
+            // id 13: signature help inside `@requires(no_calls, |)` (line 9, col 20)
+            object! { jsonrpc: "2.0", id: 13, method: "textDocument/signatureHelp", params: { textDocument: { uri: uri }, position: { line: 9, character: 20 } } },
+            // id 14: signature help inside `@requires(aligned(out, |))` (line 24, col 23)
+            object! { jsonrpc: "2.0", id: 14, method: "textDocument/signatureHelp", params: { textDocument: { uri: uri }, position: { line: 24, character: 23 } } },
+            object! { jsonrpc: "2.0", id: 99, method: "shutdown", params: {} },
+        ];
+
+        let responses = run_session(&msgs);
+        let by_id = |id: i64| {
+            responses
+                .iter()
+                .find(|r| r["id"].as_i64() == Some(id))
+                .expect("missing response")
+        };
+        let labels = |id: i64| -> Vec<String> {
+            by_id(id)["result"]
+                .members()
+                .filter_map(|it| it["label"].as_str().map(String::from))
+                .collect()
+        };
+
+        // Trigger characters include `@`
+        let triggers: Vec<&str> = by_id(1)["result"]["capabilities"]["completionProvider"]
+            ["triggerCharacters"]
+            .members()
+            .filter_map(|v| v.as_str())
+            .collect();
+        assert!(triggers.contains(&"@"), "triggers missing `@`: {triggers:?}");
+
+        // File-level `@!`
+        let file_l = labels(2);
+        assert!(file_l.contains(&"requires".to_string()) && file_l.contains(&"arch".to_string()) && file_l.contains(&"os".to_string()) && file_l.contains(&"allow".to_string()), "file attrs: {file_l:?}");
+        assert!(!file_l.contains(&"simd".to_string()), "file attrs should not contain simd: {file_l:?}");
+
+        // `@` above `fn`
+        let fn_l = labels(3);
+        assert!(fn_l.contains(&"requires".to_string()) && fn_l.contains(&"ensures".to_string()) && fn_l.contains(&"inline".to_string()) && fn_l.contains(&"bench".to_string()), "fn attrs: {fn_l:?}");
+        assert!(!fn_l.contains(&"repr".to_string()) && !fn_l.contains(&"simd".to_string()), "fn attrs should not contain struct-only attrs: {fn_l:?}");
+
+        // `@` above `kernel`
+        let kern_l = labels(4);
+        assert!(kern_l.contains(&"requires".to_string()) && kern_l.contains(&"ensures".to_string()) && kern_l.contains(&"inline".to_string()), "kernel attrs: {kern_l:?}");
+
+        // `@` inside fn above `simd loop`
+        let stmt_l = labels(5);
+        assert!(stmt_l.contains(&"requires".to_string()) && stmt_l.contains(&"lanes".to_string()) && stmt_l.contains(&"stream".to_string()) && stmt_l.contains(&"uniform_skip".to_string()), "stmt attrs: {stmt_l:?}");
+
+        // `@requires(no_calls, |)` above `kernel copy_u32`
+        let req_l = labels(6);
+        assert!(req_l.contains(&"no_spills".to_string()) && req_l.contains(&"no_checks".to_string()) && req_l.contains(&"aligned".to_string()), "req contracts: {req_l:?}");
+        assert!(req_l.contains(&"out".to_string()) && req_l.contains(&"src".to_string()), "req params: {req_l:?}");
+
+        // `@ensures(|)` above `kernel copy_u32`
+        let ens_l = labels(7);
+        assert!(ens_l.contains(&"out".to_string()) && ens_l.contains(&"src".to_string()) && ens_l.contains(&"aligned".to_string()), "ensures: {ens_l:?}");
+        assert!(!ens_l.contains(&"no_calls".to_string()), "ensures should not suggest no_calls: {ens_l:?}");
+
+        // `@` above `struct`
+        let struct_l = labels(8);
+        assert!(struct_l.contains(&"simd".to_string()) && struct_l.contains(&"repr".to_string()) && struct_l.contains(&"op".to_string()) && struct_l.contains(&"drop".to_string()), "struct attrs: {struct_l:?}");
+        assert!(!struct_l.contains(&"bench".to_string()), "struct attrs should not contain bench: {struct_l:?}");
+
+        // `@gpu(|)`
+        let gpu_l = labels(9);
+        assert_eq!(gpu_l, vec!["vertex", "fragment", "compute"]);
+
+        // Hovers
+        let h_req = by_id(10)["result"]["contents"]["value"].as_str().unwrap_or("");
+        assert!(h_req.contains("@requires(contract, ...)") && h_req.contains("*(attribute)*"), "hover @requires: {h_req}");
+
+        let h_spills = by_id(11)["result"]["contents"]["value"].as_str().unwrap_or("");
+        assert!(h_spills.contains("no_spills") && h_spills.contains("register spills"), "hover no_spills: {h_spills}");
+
+        let h_param = by_id(12)["result"]["contents"]["value"].as_str().unwrap_or("");
+        assert!(h_param.contains("(parameter) out: [u32]"), "hover param in @requires: {h_param}");
+
+        // Signature help
+        let sh_req = &by_id(13)["result"];
+        assert!(sh_req["signatures"][0]["label"].as_str().unwrap_or("").contains("@requires("), "sh @requires: {sh_req}");
+        assert_eq!(sh_req["activeParameter"].as_u32(), Some(1));
+
+        let sh_aligned = &by_id(14)["result"];
+        assert_eq!(sh_aligned["signatures"][0]["label"].as_str(), Some("aligned(param, K)"));
+        assert_eq!(sh_aligned["activeParameter"].as_u32(), Some(1));
     }
 }

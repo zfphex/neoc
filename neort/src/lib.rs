@@ -387,6 +387,7 @@ define_runtime_fns! {
     TrapBounds          => rt_trap_bounds,
     TrapBoundsAt        => rt_trap_bounds_at,
     TrapBoundsLoc       => rt_trap_bounds_loc,
+    TrapContractLoc     => rt_trap_contract_loc,
     TrapDivZero         => rt_trap_div_zero,
     TrapOverflow        => rt_trap_overflow,
     TrapUtf8            => rt_trap_utf8,
