@@ -2,22 +2,22 @@ kernel can_complete_circuit(gas: [i32], cost: [i32]) -> i64:
     assert(gas.len() == cost.len())
 
     mut tank = 0
-    mut total = 0
     mut start = 0
 
-    loop i in 0..gas.len():
-        diff = gas[i] - cost[i]
-        total += diff
-        tank += diff
+    mut total: i32 = 0
+    mut min_val: i32 = 0
+    mut min_idx: i64 = -1
 
-        if tank < 0:
-            start = i + 1
-            tank = 0
-            
+    loop i in 0..gas.len():
+        total += gas[i] - cost[i]
+        if total < min_val:
+            min_val = total
+            min_idx = i as i64
+
     if total < 0:
         return -1
     else:
-        return start as i64
+        return min_idx + 1
 
 # @requires(no_calls, no_checks, no_spills)
 # asm arm64.can_complete_circuit(gas: [i32], cost: [i32]) -> i64:
